@@ -19,7 +19,9 @@
 //! * a failing `COMMIT` ends the block - the connection reports `I`, not `E`,
 //!   so the next statement runs instead of failing with `25P02`;
 //! * every portal is destroyed when the block ends, so a named portal created
-//!   inside the block cannot execute its plan afterwards;
+//!   inside the block cannot execute its plan afterwards, and `ROLLBACK TO
+//!   SAVEPOINT` destroys the ones created after the savepoint
+//!   ([`PortalLifetimes`]);
 //! * savepoints snapshot the block's staged state; `ROLLBACK TO SAVEPOINT`
 //!   truncates it and recovers a failed block. `COMMIT`/`ROLLBACK AND CHAIN`
 //!   and `DISCARD ALL` inside a block are still refused with PostgreSQL's
@@ -32,7 +34,7 @@
 //!   block's `COMMIT` and `ROLLBACK TO SAVEPOINT` restore them, and `COMMIT`
 //!   ends every `SET LOCAL` override.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -263,6 +265,75 @@ pub(crate) enum Isolation {
     ReadCommitted,
 }
 
+/// When the open portals of a block were created, and which have completed.
+///
+/// pgwire's store keeps neither. Only portals created inside the block have a
+/// creation number; one that was bound before it is older than any savepoint
+/// and gets an entry, with number zero, only once it has completed. An entry
+/// goes with its portal, so there are never more of them than portals.
+#[derive(Debug, Default)]
+pub(crate) struct PortalLifetimes {
+    /// The number of the latest portal. It never goes back, so a savepoint can
+    /// be rolled back to again after more portals were created.
+    latest: u64,
+    open: HashMap<String, PortalLifetime>,
+}
+
+#[derive(Debug, Default)]
+struct PortalLifetime {
+    created: u64,
+    /// The portal ran a command without rows and cannot run again. pgwire
+    /// holds only an empty portal for it.
+    completed: bool,
+}
+
+impl PortalLifetimes {
+    /// A `Bind` or `DECLARE` created the portal `name`, replacing an older one.
+    pub(crate) fn create(&mut self, name: &str) {
+        self.latest += 1;
+        let lifetime = PortalLifetime {
+            created: self.latest,
+            completed: false,
+        };
+        self.open.insert(name.to_string(), lifetime);
+    }
+
+    /// The command of `name` has run. The portal stays as old as it is.
+    pub(crate) fn complete(&mut self, name: &str) {
+        self.open.entry(name.to_string()).or_default().completed = true;
+    }
+
+    pub(crate) fn is_completed(&self, name: &str) -> bool {
+        self.open.get(name).is_some_and(|portal| portal.completed)
+    }
+
+    pub(crate) fn close(&mut self, name: &str) {
+        self.open.remove(name);
+    }
+
+    /// Closes every portal but `running`, the one that executes `CLOSE ALL`.
+    pub(crate) fn close_all(&mut self, running: Option<&str>) {
+        self.open.retain(|name, _| Some(name.as_str()) == running);
+    }
+
+    /// Closes the portals created after number `mark` and returns their names.
+    fn close_after(&mut self, mark: u64) -> Vec<String> {
+        self.open
+            .extract_if(|_, portal| portal.created > mark)
+            .map(|(name, _)| name)
+            .collect()
+    }
+}
+
+/// What `ROLLBACK TO SAVEPOINT` leaves to clean up outside the block's lock.
+struct RolledBack {
+    /// Writes staged after the savepoint, whose files must be deleted.
+    discarded: Vec<StagedWrite>,
+    settings: ConnectionSettingsState,
+    /// Portals created after the savepoint.
+    portals: Vec<String>,
+}
+
 /// One open transaction block on a connection.
 #[derive(Debug)]
 pub(crate) struct TransactionState {
@@ -272,9 +343,8 @@ pub(crate) struct TransactionState {
     /// transaction of a pipeline or of a multi-statement `Query`. `Sync`
     /// commits it and any error rolls it back.
     implicit: bool,
-    /// Non-row commands that have run and cannot be executed again. pgwire
-    /// holds only an empty portal for each; the names expire with the block.
-    pub completed_portals: HashSet<String>,
+    /// The portals `ROLLBACK TO SAVEPOINT` ends and the completed ones.
+    pub portals: PortalLifetimes,
     /// When `BEGIN` opened the block.
     pub started: Instant,
     /// Writes waiting for `COMMIT`, in statement order.
@@ -330,6 +400,9 @@ pub(crate) struct Savepoint {
     /// The block's access mode at the savepoint: `ROLLBACK TO` restores it,
     /// as PostgreSQL restores `transaction_read_only` with the subtransaction.
     pub read_only: bool,
+    /// The number of the latest portal at the savepoint. `RELEASE` needs no
+    /// bookkeeping: its portals are later than the enclosing savepoint too.
+    latest_portal: u64,
 }
 
 impl TransactionState {
@@ -337,7 +410,7 @@ impl TransactionState {
         Self {
             isolation,
             implicit: false,
-            completed_portals: HashSet::new(),
+            portals: PortalLifetimes::default(),
             started: Instant::now(),
             pending: Vec::new(),
             ddl: DdlChanges::default(),
@@ -368,15 +441,13 @@ impl TransactionState {
             staged_bytes: self.staged_bytes,
             settings: self.settings.mark(settings),
             read_only: self.read_only,
+            latest_portal: self.portals.latest,
         }
     }
 
-    /// Restore the state captured by `savepoint`; returns the writes that were
-    /// staged after it and must be deleted, and the settings to restore.
-    fn rollback_to(
-        &mut self,
-        index: usize,
-    ) -> (Vec<StagedWrite>, ConnectionSettingsState) {
+    /// Restore the state captured by the savepoint at `index`; returns what
+    /// the caller has to drop and to restore outside the block.
+    fn rollback_to(&mut self, index: usize) -> RolledBack {
         let savepoint = self.savepoints[index].clone();
         let discarded = self.pending.split_off(savepoint.pending_len);
         self.ddl = savepoint.ddl;
@@ -387,7 +458,11 @@ impl TransactionState {
         self.read_only = savepoint.read_only;
         let settings = self.settings.rollback_to(&savepoint.settings);
         self.savepoints.truncate(index + 1);
-        (discarded, settings)
+        RolledBack {
+            discarded,
+            settings,
+            portals: self.portals.close_after(savepoint.latest_portal),
+        }
     }
 }
 
@@ -1538,9 +1613,18 @@ impl LakeSoulTransactionHook {
                     .as_mut()
                     .map(|state| state.rollback_to(index));
                 let discarded = match rolled_back {
-                    // The settings go back with the rest of the savepoint's
+                    // The later portals, also if they never ran, and the
+                    // settings go back with the rest of the savepoint's
                     // state, before the cancellable file cleanup below.
-                    Some((discarded, settings)) => {
+                    Some(RolledBack {
+                        discarded,
+                        settings,
+                        portals,
+                    }) => {
+                        for portal in &portals {
+                            client.portal_store().rm_portal(portal);
+                            session.forget_portal(client, portal);
+                        }
                         crate::transaction_settings::restore(
                             &session,
                             client.metadata_mut(),
@@ -2241,6 +2325,35 @@ mod staged_limit_tests {
                 "{series} missing in:\n{closed}"
             );
         }
+    }
+
+    /// Creation numbers are never reused, a completed portal keeps its own, and
+    /// closed portals leave nothing behind.
+    #[test]
+    fn portal_lifetimes_follow_creation_and_stay_bounded() {
+        let mut portals = PortalLifetimes::default();
+        portals.create("old");
+        portals.complete("before the block");
+        let mark = portals.latest;
+        for _ in 0..3 {
+            portals.create("new");
+            portals.complete("new");
+            portals.complete("old");
+            assert_eq!(portals.close_after(mark), ["new"]);
+            assert!(!portals.is_completed("new"));
+        }
+        assert!(portals.is_completed("old"));
+        assert!(portals.is_completed("before the block"));
+        assert_eq!(portals.latest, mark + 3);
+
+        for _ in 0..100 {
+            portals.create("");
+        }
+        assert_eq!(portals.open.len(), 3);
+        portals.close_all(Some("old"));
+        assert!(portals.is_completed("old"));
+        portals.close("old");
+        assert!(portals.open.is_empty());
     }
 
     /// The idle timeout accepts PostgreSQL's time units and bare milliseconds.

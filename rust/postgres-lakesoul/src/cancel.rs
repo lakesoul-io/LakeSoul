@@ -443,6 +443,11 @@ impl ExecutionState {
         *self.result_outcome.lock() = Some(outcome);
     }
 
+    /// Whether the statement holds a slot: it runs, or its portal has rows left.
+    pub fn holds_permit(&self) -> bool {
+        self.permit.lock().is_some()
+    }
+
     /// Takes the statement's slot, unless the portal already holds it.
     fn ensure_permit(&self) -> Result<(), PgWireError> {
         let mut permit = self.permit.lock();
@@ -734,6 +739,16 @@ impl QueryCancellation {
         self.portals.lock().get(portal).cloned()
     }
 
+    /// The portal whose `Execute` is the statement this connection is running.
+    pub fn running_portal(&self) -> Option<String> {
+        let running = self.running()?;
+        self.portals
+            .lock()
+            .iter()
+            .find(|(_, state)| Arc::ptr_eq(state, &running))
+            .map(|(name, _)| name.clone())
+    }
+
     /// How many portals this connection has statements for: tests assert that
     /// the count stays bounded by the portals that exist.
     #[cfg(test)]
@@ -756,11 +771,13 @@ impl QueryCancellation {
     /// The prepared statement it was bound to keeps its identity: closing a
     /// portal does not close the statement, and the next `Execute` of that
     /// prepared statement is a new execution of it.
+    ///
+    /// The statement that is running right now is only detached, as in
+    /// [`forget_all_portals`](Self::forget_all_portals): a `ROLLBACK TO` that
+    /// was bound after its savepoint drops its own portal.
     pub fn forget_portal(&self, portal: &str) {
-        if let Some(state) = self.portals.lock().remove(portal) {
-            self.finish_execution(&state);
-            state.end(StatementOutcome::Abandoned);
-        }
+        let removed = self.portals.lock().remove(portal);
+        self.abandon(removed);
     }
 
     /// Forgets a portal whose statement goes on without it: a `COPY` keeps its
@@ -785,13 +802,13 @@ impl QueryCancellation {
     /// dropped - the portal is gone - so nothing is left behind by a
     /// transaction end, which destroys portals without a `Close` message.
     pub fn forget_all_portals(&self) {
-        let running = self.current.lock().as_ref().map(Arc::clone);
-        let removed: Vec<Arc<ExecutionState>> = self
-            .portals
-            .lock()
-            .drain()
-            .map(|(_, state)| state)
-            .collect();
+        let removed = std::mem::take(&mut *self.portals.lock());
+        self.abandon(removed.into_values());
+    }
+
+    /// Ends the statements of portals that are gone, but not the running one.
+    fn abandon(&self, removed: impl IntoIterator<Item = Arc<ExecutionState>>) {
+        let running = self.running();
         for state in removed {
             if running
                 .as_ref()
@@ -1591,7 +1608,9 @@ mod tests {
         let state = cancellation
             .begin_execution("c", "s", None)
             .expect("statement admitted");
+        cancellation.finish_execution(&state);
         cancellation.forget_portal("c");
+        assert!(!state.holds_permit(), "the closed portal returns its slot");
         assert!(!cancellation.cancel(), "the closed portal runs nothing");
 
         let next = cancellation
@@ -1601,6 +1620,23 @@ mod tests {
             !Arc::ptr_eq(&state, &next),
             "a name reused after close gets a fresh statement"
         );
+    }
+
+    /// A command that closes the portal it runs in keeps its slot and stays
+    /// cancellable until its response is sent.
+    #[test]
+    fn forgetting_the_running_portal_does_not_end_its_statement() {
+        let cancellation =
+            QueryCancellation::new(ServerLimits::new(Limits::default()), "user_a");
+        let state = cancellation
+            .begin_execution("c", "s", None)
+            .expect("statement admitted");
+        assert_eq!(cancellation.running_portal().as_deref(), Some("c"));
+        cancellation.forget_portal("c");
+        assert_eq!(cancellation.portal_count(), 0);
+        assert_eq!(cancellation.running_portal(), None);
+        assert!(state.holds_permit());
+        assert!(cancellation.cancel(), "the statement is still cancellable");
     }
 
     /// `CLOSE ALL` forgets every portal, and each of them stops keeping its

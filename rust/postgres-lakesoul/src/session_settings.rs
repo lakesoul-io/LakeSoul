@@ -821,7 +821,7 @@ impl SessionSettingsHook {
                 reset_row_security(client);
                 let defaults = session_defaults(client)?;
                 defaults.restore_all(context, &settings, client.metadata_mut())?;
-                crate::cursor::clear_with_portals(client);
+                crate::cursor::close_all(client);
                 Ok(Response::Execution(Tag::new("DISCARD ALL")))
             }
             other => Err(feature_not_supported(format!(

@@ -49,14 +49,18 @@ use datafusion_postgres::pgwire::api::results::{
     FieldInfo, QueryResponse, Response, Tag,
 };
 use datafusion_postgres::pgwire::api::stmt::StoredStatement;
-use datafusion_postgres::pgwire::api::store::PortalStore;
+use datafusion_postgres::pgwire::api::store::{Entry, PortalStore};
 use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use datafusion_postgres::pgwire::messages::data::DataRow;
 use futures::stream::{self, BoxStream, StreamExt};
 use parking_lot::Mutex;
 
+use crate::server::ConnectionSession;
+
 /// `duplicate_cursor`: a cursor with this name is already open.
 const DUPLICATE_CURSOR: &str = "42P03";
+/// `invalid_cursor_state`: the cursor cannot be closed now.
+const INVALID_CURSOR_STATE: &str = "24000";
 /// `invalid_cursor_name`: the requested cursor does not exist.
 const INVALID_CURSOR_NAME: &str = "34000";
 /// `feature_not_supported`.
@@ -91,10 +95,6 @@ impl CursorStore {
 
     fn clear(&self) {
         self.cursors.lock().clear();
-    }
-
-    fn names(&self) -> Vec<String> {
-        self.cursors.lock().keys().cloned().collect()
     }
 
     fn snapshot(&self) -> Vec<CursorInfo> {
@@ -271,16 +271,37 @@ pub(crate) fn clear(client: &(impl ClientInfo + ?Sized)) {
     }
 }
 
-/// Clears the cursors and the portals that carry their described shape.
-///
-/// `DISCARD ALL` includes `CLOSE ALL`; `COMMIT`/`ROLLBACK` already clear every
-/// portal through the transaction hook.
-pub(crate) fn clear_with_portals(client: &mut dyn HookClient) {
-    let store = store(client);
-    for name in store.names() {
-        client.portal_store().rm_portal(&name);
+/// Drops the cursor of a portal that was closed or replaced.
+pub(crate) fn forget(client: &(impl ClientInfo + ?Sized), name: &str) {
+    if let Some(store) = client.session_extensions().get::<CursorStore>() {
+        store.remove(name);
     }
-    store.clear();
+}
+
+/// `CLOSE ALL`, which `DISCARD ALL` includes: closes the cursors and every
+/// portal of the extended protocol, also one bound before the block.
+///
+/// As in PostgreSQL, the portal that runs the command stays. Prepared
+/// statements are not portals and stay too.
+pub(crate) fn close_all(client: &mut dyn HookClient) {
+    let session = client.session_extensions().get::<ConnectionSession>();
+    let running = session
+        .as_ref()
+        .and_then(|session| session.cancellation.running_portal());
+    let running_portal = running
+        .as_deref()
+        .and_then(|name| client.portal_store().get_portal(name));
+    client.portal_store().clear_portals();
+    if let Some(Entry::Value(portal)) = running_portal {
+        client.portal_store().put_portal(portal);
+    }
+    clear(client);
+    if let Some(session) = session {
+        if let Some(block) = session.transaction.lock().as_mut() {
+            block.portals.close_all(running.as_deref());
+        }
+        session.cancellation.forget_all_portals();
+    }
 }
 
 fn cursor_error(code: &str, message: String) -> PgWireError {
@@ -445,6 +466,9 @@ async fn declare(
             .start(QueryResponse::new(fields, stream::empty()))
             .await;
         client.portal_store().put_portal(Arc::new(portal));
+        if let Some(session) = client.session_extensions().get::<ConnectionSession>() {
+            session.portal_created(name);
+        }
     }
     Ok(Response::Execution(Tag::new("DECLARE CURSOR")))
 }
@@ -495,21 +519,30 @@ async fn fetch(
     }
 }
 
-fn close(cursor: &CloseCursor, client: &mut dyn HookClient) -> Response {
-    let cursors = store(client);
+/// Closes a cursor, or a portal that the extended protocol created, with the
+/// execution it is suspended in. A failed block never gets here.
+fn close(cursor: &CloseCursor, client: &mut dyn HookClient) -> PgWireResult<Response> {
     match cursor {
-        CloseCursor::All => {
-            for name in cursors.names() {
-                client.portal_store().rm_portal(&name);
-            }
-            cursors.clear();
-        }
+        CloseCursor::All => close_all(client),
         CloseCursor::Specific { name } => {
-            cursors.remove(&name.value);
-            client.portal_store().rm_portal(&name.value);
+            let name = &name.value;
+            let session = client.session_extensions().get::<ConnectionSession>();
+            if let Some(session) = &session
+                && session.cancellation.running_portal().as_ref() == Some(name)
+            {
+                return Err(cursor_error(
+                    INVALID_CURSOR_STATE,
+                    format!("cannot drop active portal \"{name}\""),
+                ));
+            }
+            client.portal_store().rm_portal(name);
+            match session {
+                Some(session) => session.forget_portal(client, name),
+                None => forget(client, name),
+            }
         }
     }
-    Response::Execution(Tag::new("CLOSE CURSOR"))
+    Ok(Response::Execution(Tag::new("CLOSE CURSOR")))
 }
 
 /// Cancellation-aware `DECLARE`/`FETCH`/`CLOSE`.
@@ -533,7 +566,7 @@ impl QueryHook for CancellableCursorHook {
                     into,
                     ..
                 } => Some(fetch(name, direction, into, client).await),
-                Statement::Close { cursor } => Some(Ok(close(cursor, client))),
+                Statement::Close { cursor } => Some(close(cursor, client)),
                 _ => None,
             }
         })
@@ -591,7 +624,7 @@ impl QueryHook for CancellableCursorHook {
                     into,
                     ..
                 } => Some(fetch(name, direction, into, client).await),
-                Statement::Close { cursor } => Some(Ok(close(cursor, client))),
+                Statement::Close { cursor } => Some(close(cursor, client)),
                 _ => None,
             }
         })

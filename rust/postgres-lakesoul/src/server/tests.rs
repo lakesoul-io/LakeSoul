@@ -36,7 +36,7 @@ use pgwire::api::{
 };
 use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::extendedquery::{
-    Bind, Close, Execute, Parse, TARGET_TYPE_BYTE_PORTAL,
+    Bind, Close, Execute, Parse, Sync as PgSync, TARGET_TYPE_BYTE_PORTAL,
 };
 use pgwire::messages::simplequery::Query;
 use pgwire::messages::{
@@ -1945,6 +1945,191 @@ async fn a_resumed_portal_keeps_its_slot_until_its_result_ends() {
     }
 }
 
+/// A connection whose unnamed portal is suspended after its first row and holds
+/// the only slot. A named portal `p` is bound but has not run. With `in_block`,
+/// this happens in an explicit block and `Sync` has passed.
+async fn suspended_at_one_slot(
+    factory: &PgSessionFactory,
+    router: &LakeSoulQueryRouter,
+    in_block: bool,
+) -> (TrackingClient, Arc<ConnectionSession>) {
+    let mut mock = MockClient::new();
+    let limits = Limits {
+        max_queries_per_user: 1,
+        ..Limits::default()
+    };
+    let state = attach_session_with_limits(factory, &mut mock, "user_a", limits).await;
+    let mut client = TrackingClient::new(mock);
+    if in_block {
+        router
+            .on_query(&mut client, Query::new("begin".to_string()))
+            .await
+            .expect("begin");
+    }
+    router
+        .on_parse(&mut client, unnamed_parse(THREE_ROWS))
+        .await
+        .expect("parse");
+    let named = Bind::new(Some("p".to_string()), None, vec![], vec![], vec![]);
+    for bind in [named, unnamed_bind()] {
+        router.on_bind(&mut client, bind).await.expect("bind");
+    }
+    expect_next_row(router, &mut client, "1").await;
+    if in_block {
+        router
+            .on_sync(&mut client, PgSync::new())
+            .await
+            .expect("sync");
+    }
+    (client, state)
+}
+
+/// Fetches one row from the unnamed portal and checks which one it is.
+async fn expect_next_row(
+    router: &LakeSoulQueryRouter,
+    client: &mut TrackingClient,
+    expected: &str,
+) {
+    router
+        .on_execute(client, Execute::new(None, 1))
+        .await
+        .expect("the unnamed portal has another row");
+    let row = client
+        .inner
+        .sent_messages()
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            PgWireBackendMessage::DataRow(row) => Some(row.data.to_vec()),
+            _ => None,
+        })
+        .expect("a row was sent");
+    // One text column: its length, then its value.
+    assert_eq!(row[4..], *expected.as_bytes());
+}
+
+fn assert_refused<T: std::fmt::Debug>(case: &str, result: PgWireResult<T>) {
+    match result {
+        Err(PgWireError::UserError(info)) => assert_eq!(info.code, "53400", "{case}"),
+        other => panic!("{case} must be refused at the limit: {other:?}"),
+    }
+}
+
+/// `Parse` and the `Execute` of another portal do not replace the unnamed
+/// portal. At the limit they are refused, and neither its slot nor its position
+/// changes. `Close` needs no slot and lets them run.
+///
+/// The connection loop, which would turn the error into a failed transaction,
+/// is not part of this test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_request_leaves_the_suspended_unnamed_portal_alone() {
+    let factory = test_factory().await;
+    let router = LakeSoulQueryRouter::new();
+    for in_block in [false, true] {
+        let (mut client, state) =
+            suspended_at_one_slot(&factory, &router, in_block).await;
+        let other = || Execute::new(Some("p".to_string()), 0);
+        let next = || Parse::new(Some("next".to_string()), "select 1".into(), vec![]);
+
+        assert_refused("Parse", router.on_parse(&mut client, next()).await);
+        assert_refused("Execute", router.on_execute(&mut client, other()).await);
+        assert_eq!(
+            state.cancellation.portal_count(),
+            1,
+            "only the unnamed portal"
+        );
+        assert_refused("slot", state.cancellation.begin_statement(None, None));
+        expect_next_row(&router, &mut client, "2").await;
+        assert_refused("Parse", router.on_parse(&mut client, next()).await);
+
+        router
+            .on_close(&mut client, Close::new(TARGET_TYPE_BYTE_PORTAL, None))
+            .await
+            .expect("Close needs no slot");
+        router
+            .on_parse(&mut client, next())
+            .await
+            .expect("Parse after Close");
+        router
+            .on_execute(&mut client, other())
+            .await
+            .expect("Execute after Close");
+    }
+}
+
+/// A simple `Query` with a statement replaces the unnamed portal, so it can use
+/// that portal's slot: a client can always send `ROLLBACK`. A ping leaves the
+/// portal alone. So does a text that is refused for its length, because nobody
+/// has looked whether it has a statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_simple_query_takes_the_slot_of_the_unnamed_portal() {
+    let factory = test_factory().await;
+    let router = LakeSoulQueryRouter::new();
+    for sql in ["select 1", "rollback"] {
+        let (mut client, state) = suspended_at_one_slot(&factory, &router, true).await;
+        router
+            .on_query(&mut client, Query::new(sql.to_string()))
+            .await
+            .unwrap_or_else(|error| panic!("{sql} is locked out: {error}"));
+        router
+            .on_execute(&mut client, Execute::new(None, 1))
+            .await
+            .expect_err("the unnamed portal is gone");
+        assert_eq!(state.transaction.lock().is_none(), sql == "rollback");
+    }
+
+    let (mut client, _state) = suspended_at_one_slot(&factory, &router, true).await;
+    for ping in ["", " ; ", "-- ping"] {
+        router
+            .on_query(&mut client, Query::new(ping.to_string()))
+            .await
+            .unwrap_or_else(|error| panic!("{ping:?} is locked out: {error}"));
+    }
+    expect_next_row(&router, &mut client, "2").await;
+    let long = "x".repeat(9000);
+    for sql in [
+        format!("-- {long}"),
+        format!("select 1 -- {long}"),
+        " ".repeat(9000),
+    ] {
+        let refused = router.on_query(&mut client, Query::new(sql)).await;
+        assert_refused("a long text", refused);
+        // The connection loop does this after an error.
+        client.set_state(PgWireConnectionState::ReadyForQuery);
+    }
+    expect_next_row(&router, &mut client, "3").await;
+}
+
+/// A simple `Query` that is refused for another reason closes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_simple_query_keeps_an_unnamed_portal_without_a_slot() {
+    let factory = test_factory().await;
+    let router = LakeSoulQueryRouter::new();
+    let (mut client, state) = suspended_at_one_slot(&factory, &router, true).await;
+    router
+        .on_bind(&mut client, unnamed_bind())
+        .await
+        .expect("the new binding returns the slot");
+    router
+        .on_execute(&mut client, Execute::new(Some("p".to_string()), 1))
+        .await
+        .expect("the named portal takes it");
+
+    let query = Query::new("select 1".to_string());
+    assert_refused("Query", router.on_query(&mut client, query).await);
+    client.set_state(PgWireConnectionState::ReadyForQuery);
+    let named = state.cancellation.execution_for("p");
+    assert!(named.is_some_and(|execution| execution.holds_permit()));
+    router
+        .on_close(
+            &mut client,
+            Close::new(TARGET_TYPE_BYTE_PORTAL, Some("p".to_string())),
+        )
+        .await
+        .expect("close");
+    expect_next_row(&router, &mut client, "1").await;
+}
+
 /// A statement the server cancels must give its slot back: otherwise a
 /// connection would be stuck at its own limit until it disconnects.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2251,9 +2436,8 @@ async fn a_failed_statement_reports_the_status_the_batch_left_behind() {
     );
 }
 
-/// SQL `CLOSE` removes a portal without a protocol `Close` message: the
-/// upstream cursor hook only drops the portal from pgwire's store, so the
-/// cleanup hook must forget the statement the closed portal kept in the
+/// SQL `CLOSE` removes a portal without a protocol `Close` message, so the
+/// cursor hook must also forget the statement the closed portal kept in the
 /// cancellation map.
 #[tokio::test]
 async fn a_sql_close_forgots_the_portal_s_statement() {
@@ -4836,7 +5020,7 @@ async fn transport_cleanup_bounds_bind_complete() {
 /// new frame. Each timeout must request a drop, not another error write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn transport_cleanup_bounds_describe_close_sync_and_flush() {
-    use pgwire::messages::extendedquery::{Describe, Flush, Sync as PgSync};
+    use pgwire::messages::extendedquery::{Describe, Flush};
 
     let router = LakeSoulQueryRouter::new();
     for op in ["Describe", "Close", "Sync", "Flush"] {

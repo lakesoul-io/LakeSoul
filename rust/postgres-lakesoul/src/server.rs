@@ -22,6 +22,8 @@ use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::scalar_subquery::ScalarSubqueryCardinalityError;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{Reset, ResetStatement, Set, Statement};
+use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use datafusion_postgres::datafusion_pg_catalog::sql::PostgresCompatibilityParser;
 use datafusion_postgres::pgwire;
 use datafusion_postgres::{DfSessionService, Parser};
@@ -80,20 +82,18 @@ use crate::transport::{ControlWriter, run_with_cleanup, transport_control};
 /// The response holds the row stream, so dropping it is what releases the
 /// execution behind it - and the statement must not outlive the portal either.
 fn release_portal<C>(
-    client: &mut C,
-    cancellation: &QueryCancellation,
+    client: &C,
+    session: &ConnectionSession,
     portal: &str,
     execution: &Arc<ExecutionState>,
 ) where
-    C: ClientPortalStore,
+    C: ClientInfo + ClientPortalStore,
     C::PortalStore: PortalStore,
 {
-    client.portal_store().rm_portal(portal);
-    cancellation.finish_execution(execution);
-    // `forget_portal` ends the statement if it had not ended yet (it reports
-    // it as abandoned), and drops the mapping, so nothing is kept for a portal
-    // pgwire no longer has.
-    cancellation.forget_portal(portal);
+    session.cancellation.finish_execution(execution);
+    // This ends the statement if it had not ended yet (it reports it as
+    // abandoned), and nothing is kept for a portal pgwire no longer has.
+    session.close_portal(client, portal);
 }
 
 /// State owned by one PostgreSQL connection.
@@ -128,16 +128,36 @@ impl ConnectionSession {
         self.transaction
             .lock()
             .as_ref()
-            .is_some_and(|block| block.completed_portals.contains(name))
+            .is_some_and(|block| block.portals.is_completed(name))
     }
 
-    /// A closed or replaced portal keeps neither a suspended execution nor
-    /// the completion marker of a command without rows.
-    pub(crate) fn forget_portal(&self, name: &str) {
+    /// Records a portal that `Bind` or `DECLARE` created. The one it replaced,
+    /// if any, keeps no suspended execution.
+    pub(crate) fn portal_created(&self, name: &str) {
         self.cancellation.forget_portal(name);
         if let Some(block) = self.transaction.lock().as_mut() {
-            block.completed_portals.remove(name);
+            block.portals.create(name);
         }
+    }
+
+    /// Drops what the connection keeps for a portal that pgwire has dropped:
+    /// its suspended execution, its SQL cursor and its lifetime in the block.
+    pub(crate) fn forget_portal(&self, client: &(impl ClientInfo + ?Sized), name: &str) {
+        if let Some(block) = self.transaction.lock().as_mut() {
+            block.portals.close(name);
+        }
+        crate::cursor::forget(client, name);
+        self.cancellation.forget_portal(name);
+    }
+
+    /// Drops a portal and everything the connection keeps for it.
+    fn close_portal<C>(&self, client: &C, name: &str)
+    where
+        C: ClientInfo + ClientPortalStore,
+        C::PortalStore: PortalStore,
+    {
+        client.portal_store().rm_portal(name);
+        self.forget_portal(client, name);
     }
 }
 
@@ -469,6 +489,8 @@ impl LakeSoulQueryRouter {
         // If registration is refused, inspect only small inputs: long inputs
         // are refused without parsing. The parser distinguishes empty batches,
         // including comment-only text, from requests that carry a statement.
+        // Such a request replaces the unnamed portal, so if that portal holds
+        // a slot, it is closed first and the request is registered again.
         let mut pending = match state
             .cancellation
             .begin_statement(state.cancellation.execution_timeout(client), None)
@@ -478,13 +500,26 @@ impl LakeSoulQueryRouter {
                 // A refused request has no cancellation registration or
                 // statement deadline. Only inspect a small input here; long
                 // inputs are refused without scanning or parsing them.
-                if query_text.len() > 8192
-                    || !split_statements(&query_text)
-                        .is_some_and(|batch| batch.statements.is_empty())
-                {
+                if query_text.len() > 8192 {
                     return Err(refused);
                 }
-                None
+                if split_statements(&query_text)
+                    .is_some_and(|batch| batch.statements.is_empty())
+                {
+                    None
+                } else if state
+                    .cancellation
+                    .execution_for(DEFAULT_NAME)
+                    .is_some_and(|unnamed| unnamed.holds_permit())
+                {
+                    state.close_portal(client, DEFAULT_NAME);
+                    Some(state.cancellation.begin_statement(
+                        state.cancellation.execution_timeout(client),
+                        None,
+                    )?)
+                } else {
+                    return Err(refused);
+                }
             }
         };
 
@@ -550,6 +585,10 @@ impl LakeSoulQueryRouter {
                         .map_err(PgWireError::from)
                 })
                 .await?;
+            } else {
+                // A simple query runs in the unnamed portal's place, as in
+                // PostgreSQL. One without a statement leaves it alone.
+                state.close_portal(client, DEFAULT_NAME);
             }
             // A batch PostgreSQL would run in an implicit transaction cannot
             // contain DDL: the metadata commit cannot be rolled back by the
@@ -882,6 +921,21 @@ fn is_empty_query(sql: &str) -> bool {
     sql.chars().all(|c| c == ';' || c.is_whitespace())
 }
 
+/// Whether `sql` has no statement: it is empty or holds only comments, as the
+/// ping of some drivers does. Other text is told by its first character.
+fn has_no_statement(sql: &str) -> bool {
+    let text = sql.trim_start_matches(|c: char| c == ';' || c.is_whitespace());
+    text.is_empty()
+        || (text.starts_with("--") || text.starts_with("/*"))
+            && Tokenizer::new(&PostgreSqlDialect {}, text)
+                .tokenize()
+                .is_ok_and(|tokens| {
+                    tokens.iter().all(|token| {
+                        matches!(token, Token::Whitespace(_) | Token::SemiColon)
+                    })
+                })
+}
+
 // Construction tokenizes the compatibility blacklist. Reuse the parser
 // instead of paying that cost on each request.
 static COMPATIBILITY_PARSER: std::sync::LazyLock<PostgresCompatibilityParser> =
@@ -934,7 +988,7 @@ fn split_statements(sql: &str) -> Option<SimpleBatch> {
     // Without a semicolon there cannot be a batch.
     // An empty query carries no statement at all: report it as an empty batch
     // so the statement quota is not charged for it.
-    if is_empty_query(sql) {
+    if has_no_statement(sql) {
         return Some(SimpleBatch::default());
     }
     if !sql.contains(';') {
@@ -2076,7 +2130,8 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
                     .0
                     .lock() = portal.result_column_format.clone();
             }
-            state.forget_portal(&portal);
+            crate::cursor::forget(client, &portal);
+            state.portal_created(&portal);
         }
         result
     }
@@ -2155,7 +2210,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             .await
             {
                 execution.end(StatementOutcome::Failed);
-                release_portal(client, &state.cancellation, &portal.name, &execution);
+                release_portal(client, &state, &portal.name, &execution);
                 return Err(error);
             }
         }
@@ -2179,7 +2234,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             Ok(result) => result.map_err(map_statement_error),
             Err(interruption) => {
                 execution.end(interruption.outcome());
-                release_portal(client, &state.cancellation, &portal, &execution);
+                release_portal(client, &state, &portal, &execution);
                 crate::copy_in::discard_copy(client);
                 return Err(interruption.error());
             }
@@ -2207,7 +2262,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             // a result that ended on its own (the result limit, a failing row)
             // keeps that ending, a completed one takes the failure.
             execution.end_after_send(StatementOutcome::Failed);
-            release_portal(client, &state.cancellation, &portal, &execution);
+            release_portal(client, &state, &portal, &execution);
             crate::copy_in::discard_copy(client);
         } else if !execution.ran_a_stream() && !copying {
             // A response without rows (`SET`, a transaction command) has no
@@ -2228,7 +2283,9 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             && matches!(
                 client.portal_store().get_portal(&portal),
                 Some(pgwire::api::store::Entry::Value(portal))
-                    if crate::transaction::is_unstarted(&portal)
+                    // A statement that is only a comment can run again.
+                    if portal.statement.statement.1.is_some()
+                        && crate::transaction::is_unstarted(&portal)
             );
         if completed {
             // pgwire 0.43 leaves non-row commands in Initial, so another
@@ -2236,17 +2293,22 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             // entry for Describe, but not the plan, parameters or execution.
             // The block distinguishes it from a real empty query. A standalone
             // write is already committed and has no block to keep it alive.
-            if copying {
-                client.portal_store().rm_portal(&portal);
-                state.cancellation.detach_portal(&portal);
-            } else {
+            // A command that dropped its own portal does not get here.
+            let kept = !copying
+                && state
+                    .transaction
+                    .lock()
+                    .as_mut()
+                    .map(|block| block.portals.complete(&portal))
+                    .is_some();
+            if kept {
+                client.portal_store().put_empty_portal(&portal);
                 state.cancellation.forget_portal(&portal);
-                if let Some(block) = state.transaction.lock().as_mut() {
-                    client.portal_store().put_empty_portal(&portal);
-                    block.completed_portals.insert(portal);
-                } else {
-                    client.portal_store().rm_portal(&portal);
+            } else {
+                if copying {
+                    state.cancellation.detach_portal(&portal);
                 }
+                state.close_portal(client, &portal);
             }
         }
         result
@@ -2268,7 +2330,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         let state = connection_session(client)?;
         let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
         match message.target_type {
-            TARGET_TYPE_BYTE_PORTAL => state.forget_portal(name),
+            TARGET_TYPE_BYTE_PORTAL => state.forget_portal(client, name),
             // A closed prepared statement: pgwire drops it, so the statement it
             // was charged for goes with it.
             _ => {
@@ -2281,11 +2343,12 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         writer.finish(sent).await
     }
 
-    /// `Sync` commits the implicit transaction and lets pgwire drop the unnamed
-    /// portal, so its statement goes with it. The commit can fail; the error
-    /// then takes the place of `on_sync`, and the connection loop follows it
-    /// with `ReadyForQuery`.
-    async fn on_sync<C>(&self, client: &mut C, message: PgSync) -> PgWireResult<()>
+    /// `Sync` commits the implicit transaction and drops the unnamed portal. An
+    /// explicit block goes on, also if it has failed and can be recovered, so
+    /// it keeps that portal; pgwire's own `on_sync` would always drop it. The
+    /// commit can fail; the connection loop then follows the error with
+    /// `ReadyForQuery`.
+    async fn on_sync<C>(&self, client: &mut C, _message: PgSync) -> PgWireResult<()>
     where
         C: ClientInfo
             + ClientPortalStore
@@ -2297,12 +2360,15 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         C::Error: std::fmt::Debug + Into<PgWireError>,
     {
         let state = connection_session(client)?;
-        state.forget_portal(DEFAULT_NAME);
         let mut writer = ControlWriter::new(client);
         let committed = crate::transaction::finish_implicit_block(&mut writer).await;
+        let status = writer.transaction_status();
+        if !crate::transaction::is_open(&state, status) {
+            state.close_portal(&writer, DEFAULT_NAME);
+        }
         report_changes(&mut writer).await?;
         let sent = match committed {
-            Ok(()) => state.service.on_sync(&mut writer, message).await,
+            Ok(()) => send_ready_for_query(&mut writer, status).await,
             Err(error) => Err(error),
         };
         writer.finish(sent).await

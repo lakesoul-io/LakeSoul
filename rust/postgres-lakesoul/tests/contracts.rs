@@ -20,7 +20,7 @@ mod metadata_faults;
 #[path = "support/write_race.rs"]
 mod write_race;
 
-/// Raw wire client shared by the pipeline and session lifecycle contracts.
+/// Raw wire client shared by the pipeline, portal and session lifecycle contracts.
 #[path = "contracts/pipeline_wire.rs"]
 mod pipeline_wire;
 
@@ -95,6 +95,9 @@ mod rbac_contract;
 
 #[path = "contracts/rls_contract.rs"]
 mod rls_contract;
+
+#[path = "contracts/portal_lifetimes.rs"]
+mod portal_lifetimes;
 
 #[path = "contracts/read_snapshot_contract.rs"]
 mod read_snapshot_contract;

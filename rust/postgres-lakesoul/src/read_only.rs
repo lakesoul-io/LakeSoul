@@ -63,8 +63,8 @@ use datafusion::common::ParamValues;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
-    CloseCursor, DiscardObject, Expr, ObjectName, ObjectType, Query, Set, SetExpr,
-    Statement, TransactionIsolationLevel, TransactionMode,
+    DiscardObject, Expr, ObjectName, ObjectType, Query, Set, SetExpr, Statement,
+    TransactionIsolationLevel, TransactionMode,
 };
 use datafusion_postgres::QueryHook;
 use datafusion_postgres::hooks::HookClient;
@@ -109,9 +109,8 @@ pub(crate) fn statement_hooks_with(
 ) -> Vec<Arc<dyn QueryHook>> {
     let mut hooks: Vec<Arc<dyn QueryHook>> = vec![
         Arc::new(ReadCommittedOnlyGuard), // new
-        Arc::new(PortalCloseCleanup),     // new
         // The failed-transaction gate and the transaction hook run before the
-        // cursor hook: a failed block must reject DECLARE/FETCH with `25P02`,
+        // cursor hook: a failed block must reject DECLARE/FETCH/CLOSE with `25P02`,
         // and COMMIT/ROLLBACK must close the block's cursors.
         Arc::new(FailedTransactionGuard), // new
         Arc::new(crate::transaction::LakeSoulTransactionHook),
@@ -162,70 +161,6 @@ pub(crate) fn statement_hooks_with(
         Arc::new(ReadOnlyStatementGuard), // new
     ]);
     hooks
-}
-
-/// Removes the cancellation state of portals closed through SQL.
-///
-/// SQL `CLOSE name` and `CLOSE ALL` are answered by [`crate::cursor`], which
-/// removes the cursor's portal from pgwire's store. A portal that the extended
-/// protocol created (and whose statement the cancellation map keeps for cancel
-/// requests) would otherwise stay registered forever. This hook runs before
-/// the cursor hook and forgets what the closed portal kept; it never claims the
-/// statement.
-struct PortalCloseCleanup;
-
-fn forget_closed_portal(statement: &Statement, client: &dyn HookClient) {
-    let Statement::Close { cursor } = statement else {
-        return;
-    };
-    let Some(session) = client.session_extensions().get::<ConnectionSession>() else {
-        return;
-    };
-    match cursor {
-        CloseCursor::Specific { name } => session.forget_portal(&name.value),
-        CloseCursor::All => session.cancellation.forget_all_portals(),
-    }
-}
-
-impl QueryHook for PortalCloseCleanup {
-    fn handle_simple_query<'a>(
-        &'a self,
-        statement: &'a Statement,
-        _session_context: &'a SessionContext,
-        client: &'a mut dyn HookClient,
-    ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
-        Box::pin(async move {
-            forget_closed_portal(statement, client);
-            None
-        })
-    }
-
-    fn handle_extended_parse_query<'a>(
-        &'a self,
-        _statement: &'a Statement,
-        _session_context: &'a SessionContext,
-        _client: &'a (dyn ClientInfo + Send + Sync),
-    ) -> futures::future::BoxFuture<'a, Option<PgWireResult<LogicalPlan>>> {
-        Box::pin(async move {
-            // A portal's statement is registered when it executes, so parse time
-            // has nothing to forget.
-            None
-        })
-    }
-
-    fn handle_extended_query<'a>(
-        &'a self,
-        statement: &'a Statement,
-        _logical_plan: &'a LogicalPlan,
-        _params: &'a ParamValues,
-        _session_context: &'a SessionContext,
-        client: &'a mut dyn HookClient,
-    ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
-        Box::pin(async move {
-            forget_closed_portal(statement, client);
-            None
-        })
-    }
 }
 
 /// Rejects transaction isolation levels the server cannot honor.
