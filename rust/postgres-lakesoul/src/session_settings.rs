@@ -187,6 +187,12 @@ impl SettingsGeneration {
             .is_some_and(|planned_at| *planned_at != version)
     }
 
+    /// Whether anything is recorded for `statement`.
+    pub(crate) fn tracks(&self, statement: &str) -> bool {
+        self.planned_at.lock().contains_key(statement)
+            || self.acl_at.lock().contains_key(statement)
+    }
+
     /// The connection no longer holds `statement`.
     pub(crate) fn forget(&self, statement: &str) {
         self.planned_at.lock().remove(statement);

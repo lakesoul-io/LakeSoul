@@ -37,6 +37,7 @@ use pgwire::api::{
 use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::extendedquery::{
     Bind, Close, Execute, Parse, Sync as PgSync, TARGET_TYPE_BYTE_PORTAL,
+    TARGET_TYPE_BYTE_STATEMENT,
 };
 use pgwire::messages::simplequery::Query;
 use pgwire::messages::{
@@ -1943,6 +1944,95 @@ async fn a_resumed_portal_keeps_its_slot_until_its_result_ends() {
             .begin_statement(None, None)
             .unwrap_or_else(|error| panic!("{ending} kept the slot: {error}"));
     }
+}
+
+/// The look-ahead keeps a `Close` only if it can have an effect: that is
+/// decided before the `Execute`, by everything the connection keeps per name.
+#[tokio::test]
+async fn a_close_has_an_effect_on_what_the_connection_keeps() {
+    const PORTAL: u8 = TARGET_TYPE_BYTE_PORTAL;
+    const STATEMENT: u8 = TARGET_TYPE_BYTE_STATEMENT;
+    let factory = test_factory().await;
+    let router = LakeSoulQueryRouter::new();
+    let mut client = MockClient::new();
+    let state = attach_session(&factory, &mut client, "user_a").await;
+    let some = |name: &str| Some(name.to_string());
+    for (name, sql) in [
+        ("rows", "select 1"),
+        ("declare", "declare c cursor for select 1"),
+        ("empty", ""),
+    ] {
+        let parse = Parse::new(some(name), sql.to_string(), vec![]);
+        router.on_parse(&mut client, parse).await.expect("parse");
+        let bind = Bind::new(some(name), some(name), vec![], vec![], vec![]);
+        router.on_bind(&mut client, bind).await.expect("bind");
+    }
+    let portal =
+        |client: &MockClient, name: &str| match client.portal_store().get_portal(name) {
+            Some(pgwire::api::store::Entry::Value(portal)) => portal,
+            _ => panic!("no portal {name}"),
+        };
+    let rows = portal(&client, "rows");
+    let declare = portal(&client, "declare");
+    let check = |client: &MockClient, running, cases: &[(u8, Option<&str>, bool)]| {
+        for &(target_type, name, expected) in cases {
+            let close = Close::new(target_type, name.map(str::to_string));
+            assert_eq!(
+                state.can_close(client, running, &close),
+                expected,
+                "{} {name:?}",
+                char::from(target_type)
+            );
+        }
+    };
+    check(
+        &client,
+        &rows,
+        &[
+            (PORTAL, Some("rows"), true),
+            (PORTAL, Some("empty"), true),
+            (STATEMENT, Some("rows"), true),
+            (STATEMENT, Some("empty"), true),
+            (PORTAL, None, false),
+            (STATEMENT, None, false),
+            (PORTAL, Some("missing"), false),
+            (STATEMENT, Some("missing"), false),
+            (PORTAL, Some("c"), false),
+        ],
+    );
+    check(
+        &client,
+        &declare,
+        &[(PORTAL, Some("c"), true), (STATEMENT, Some("c"), false)],
+    );
+    router
+        .on_parse(&mut client, unnamed_parse("select 1"))
+        .await
+        .expect("parse");
+    router
+        .on_bind(&mut client, unnamed_bind())
+        .await
+        .expect("bind");
+    check(
+        &client,
+        &rows,
+        &[(PORTAL, None, true), (STATEMENT, None, true)],
+    );
+
+    // A portal outlives its statement, and running it records the statement's
+    // identity again although pgwire no longer has the statement.
+    let close = || Close::new(STATEMENT, some("rows"));
+    router.on_close(&mut client, close()).await.expect("close");
+    check(&client, &declare, &[(STATEMENT, Some("rows"), false)]);
+    check(&client, &rows, &[(STATEMENT, Some("rows"), true)]);
+    router
+        .on_execute(&mut client, Execute::new(some("rows"), 0))
+        .await
+        .expect("execute");
+    assert!(client.portal_store().get_statement("rows").is_none());
+    check(&client, &declare, &[(STATEMENT, Some("rows"), true)]);
+    router.on_close(&mut client, close()).await.expect("close");
+    check(&client, &declare, &[(STATEMENT, Some("rows"), false)]);
 }
 
 /// A connection whose unnamed portal is suspended after its first row and holds

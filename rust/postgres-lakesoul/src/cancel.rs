@@ -786,6 +786,11 @@ impl QueryCancellation {
         self.portals.lock().remove(portal);
     }
 
+    /// Whether a prepared statement has an identity here.
+    pub fn has_statement(&self, statement: &str) -> bool {
+        self.statements.lock().contains_key(statement)
+    }
+
     /// Forgets a prepared statement pgwire has closed or replaced: nothing
     /// should report under its identity again.
     pub fn forget_statement(&self, statement: &str) {

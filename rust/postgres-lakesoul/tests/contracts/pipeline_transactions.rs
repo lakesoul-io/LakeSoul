@@ -1011,3 +1011,219 @@ async fn unstaged_statements_run_alone(h: &Harness) -> Result<()> {
     ensure!(left == 0, "TRUNCATE left {left} rows");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pipeline_looks_past_every_close() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            closes_leave_a_statement_alone(h).await?;
+            what_follows_the_closes_joins_the_group(h).await?;
+            a_failed_execute_skips_its_closes(h).await?;
+            an_interrupted_wait_drops_the_closes(h).await?;
+            a_declared_cursor_can_be_closed(h).await
+        })
+    })
+    .await
+}
+
+const TRUNCATE: &str = "TRUNCATE TABLE pk_items";
+/// More than the server reads from the socket at once.
+const LONG_TRAIN: usize = 20_000;
+
+/// Queues `count` valid `Close`s: of `targets` in turn, and between them of
+/// names that never existed, each a different one.
+fn close_all(wire: &mut Wire, targets: &[(u8, &str)], count: usize) {
+    for index in 0..count {
+        if index % 2 == 0 {
+            let (kind, name) = targets[index / 2 % targets.len()];
+            wire.close(kind, name);
+        } else {
+            let kind = if index % 4 == 1 { b'P' } else { b'S' };
+            wire.close(kind, &format!("missing_{index}"));
+        }
+    }
+}
+
+/// `count` times `CloseComplete`, each with a space before it.
+fn closed(count: usize) -> String {
+    " 3".repeat(count)
+}
+
+/// Any number of `Close`s may stand between `Execute` and `Sync`. Each gets its
+/// answer, and those of real objects take effect.
+async fn closes_leave_a_statement_alone(h: &Harness) -> Result<()> {
+    // The portal that runs and its statement, another pair, and an empty pair.
+    const TARGETS: &[(u8, &str)] = &[
+        (b'P', "running"),
+        (b'S', "truncate"),
+        (b'P', "bound"),
+        (b'S', "other"),
+        (b'P', "empty"),
+        (b'S', "empty"),
+        (b'P', ""),
+        (b'S', ""),
+    ];
+    for (id, count) in [
+        (7801, 0),
+        (7802, 7),
+        (7803, 8),
+        (7804, 9),
+        (7805, LONG_TRAIN),
+    ] {
+        let mut wire = Wire::connect(h).await?;
+        let transcript = wire
+            .insert(id)
+            .parse("other", "SELECT 1")
+            .bind("bound", "other", &[])
+            .parse("empty", "")
+            .bind("empty", "empty", &[])
+            .finish()
+            .await?;
+        expect("prepare", &transcript, &format!("{INSERTED} 1 2 1 2 Z(I)"))?;
+
+        wire.parse("truncate", TRUNCATE)
+            .bind("running", "truncate", &[])
+            .execute("running", 0);
+        close_all(&mut wire, TARGETS, count);
+        let transcript = wire.finish().await?;
+        ensure!(
+            transcript == format!("1 2 C(TRUNCATE TABLE){} Z(I)", closed(count)),
+            "{count} closes: got {transcript:.200}"
+        );
+        expect_ids(h, &mut wire, (7801, 7805), &[]).await?;
+
+        if count == LONG_TRAIN {
+            for portal in ["running", "bound", "empty"] {
+                let transcript = wire.describe_portal(portal).finish().await?;
+                expect(portal, &transcript, "E(34000) Z(I)")?;
+            }
+            for statement in ["truncate", "other", "empty"] {
+                let transcript = wire.bind("", statement, &[]).finish().await?;
+                expect(statement, &transcript, "E(26000) Z(I)")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A statement, an invalid `Close` or a `Flush` after the `Close`s still opens
+/// the group, and is itself processed once.
+async fn what_follows_the_closes_joins_the_group(h: &Harness) -> Result<()> {
+    const TARGETS: &[(u8, &str)] = &[(b'P', ""), (b'S', "")];
+    let mut wire = Wire::connect(h).await?;
+    expect(
+        "row",
+        &wire.insert(7811).finish().await?,
+        &format!("{INSERTED} Z(I)"),
+    )?;
+    for count in [9, LONG_TRAIN] {
+        let closed = closed(count);
+        wire.run(TRUNCATE);
+        close_all(&mut wire, TARGETS, count);
+        let transcript = wire.insert(7812).finish().await?;
+        expect("then a statement", &transcript, "1 2 E(0A000) Z(I)")?;
+
+        wire.run(TRUNCATE);
+        close_all(&mut wire, TARGETS, count);
+        let transcript = wire.close(b'x', "").finish().await?;
+        expect("then an invalid Close", &transcript, "1 2 E(0A000) Z(I)")?;
+
+        wire.run(TRUNCATE);
+        close_all(&mut wire, TARGETS, count);
+        expect("then Flush", &wire.flush(3).await?, "1 2 E(0A000)")?;
+        expect("its Sync", &wire.finish().await?, "Z(I)")?;
+
+        wire.insert(7812);
+        close_all(&mut wire, TARGETS, count);
+        let transcript = wire.insert(7812).insert(7813).finish().await?;
+        ensure!(
+            transcript == format!("{INSERTED}{closed} 1 2 E(23505) Z(I)"),
+            "a later failure after {count} closes: got {transcript:.200}"
+        );
+        expect_ids(h, &mut wire, (7811, 7819), &[7811]).await?;
+    }
+
+    wire.insert(7812);
+    close_all(&mut wire, TARGETS, 9);
+    let transcript = wire.insert(7813).finish().await?;
+    let answer = format!("{INSERTED}{} {INSERTED} Z(I)", closed(9));
+    expect("a later success", &transcript, &answer)?;
+    expect_ids(h, &mut wire, (7811, 7819), &[7811, 7812, 7813]).await
+}
+
+/// The error of the `Execute` skips to `Sync`, so nothing is closed.
+async fn a_failed_execute_skips_its_closes(h: &Harness) -> Result<()> {
+    const INSERT: &str = "INSERT INTO pk_items (id, val, label) VALUES ($1, 1, 'kept')";
+    let mut wire = Wire::connect(h).await?;
+    wire.parse("ins", INSERT)
+        .bind("", "ins", &[7821])
+        .execute("", 0);
+    let transcript = wire.finish().await?;
+    expect("row", &transcript, "1 2 C(INSERT 0 1) Z(I)")?;
+
+    wire.bind("", "ins", &[7821]).execute("", 0);
+    close_all(&mut wire, &[(b'S', "ins")], 9);
+    let transcript = wire.finish().await?;
+    expect("duplicate key", &transcript, "2 E(23505) Z(I)")?;
+    let transcript = wire
+        .bind("", "ins", &[7822])
+        .execute("", 0)
+        .finish()
+        .await?;
+    expect("still prepared", &transcript, "2 C(INSERT 0 1) Z(I)")?;
+    expect_ids(h, &mut wire, (7821, 7822), &[7821, 7822]).await
+}
+
+/// While the server waits for the end of the `Close`s, a cancel stops the
+/// statement and a lost connection never runs it. Neither closes anything.
+async fn an_interrupted_wait_drops_the_closes(h: &Harness) -> Result<()> {
+    let mut wire = Wire::connect(h).await?;
+    expect(
+        "row",
+        &wire.insert(7831).finish().await?,
+        &format!("{INSERTED} Z(I)"),
+    )?;
+    wire.parse("truncate", TRUNCATE)
+        .bind("", "truncate", &[])
+        .execute("", 0);
+    close_all(&mut wire, &[(b'S', "truncate")], LONG_TRAIN);
+    wire.send().await?;
+    expect("prepared", &wire.read(2).await?, "1 2")?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    wire::cancel(h, &wire.cancel_key()).await?;
+    expect("cancelled", &wire.read(1).await?, "E(57014)")?;
+    close_all(&mut wire, &[(b'S', "truncate")], 9);
+    expect("skipped to Sync", &wire.finish().await?, "Z(I)")?;
+    let transcript = wire.bind("", "truncate", &[]).finish().await?;
+    expect("still prepared", &transcript, "2 Z(I)")?;
+    expect_ids(h, &mut wire, (7831, 7831), &[7831]).await?;
+
+    let mut lost = Wire::connect(h).await?;
+    lost.run(TRUNCATE);
+    close_all(&mut lost, &[(b'P', "")], LONG_TRAIN);
+    lost.send().await?;
+    expect("prepared", &lost.read(2).await?, "1 2")?;
+    drop(lost);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    expect_ids(h, &mut wire, (7831, 7831), &[7831]).await
+}
+
+/// `DECLARE` creates its portal after the server has read the `Close` for it.
+async fn a_declared_cursor_can_be_closed(h: &Harness) -> Result<()> {
+    const DECLARE: &str = "DECLARE late CURSOR FOR SELECT 1";
+    let mut wire = Wire::connect(h).await?;
+    let answer = format!("1 2 C(DECLARE CURSOR){} Z(I)", closed(12));
+    // A cursor that was left open would make the second round fail.
+    for round in 1..=2 {
+        wire.run(DECLARE);
+        close_all(&mut wire, &[(b'S', "late"), (b'P', "late")], 12);
+        expect("closed", &wire.finish().await?, &answer)?;
+        let transcript = wire.describe_portal("late").finish().await?;
+        expect(&format!("round {round}"), &transcript, "E(34000) Z(I)")?;
+    }
+    wire.run(DECLARE);
+    close_all(&mut wire, &[(b'S', "late"), (b'P', "other")], 12);
+    expect("not closed", &wire.finish().await?, &answer)?;
+    let transcript = wire.describe_portal("late").finish().await?;
+    expect("still open", &transcript, "T Z(I)")
+}

@@ -150,6 +150,36 @@ impl ConnectionSession {
         self.cancellation.forget_portal(name);
     }
 
+    /// Whether `close` can have an effect after the portal `running` has
+    /// executed: the connection keeps something under that name, not only in
+    /// pgwire's store, or the execution itself can leave something there.
+    ///
+    /// Only for an `Execute` outside a transaction, where no block has portals.
+    pub(crate) fn can_close(
+        &self,
+        client: &dyn datafusion_postgres::hooks::HookClient,
+        running: &Portal<<DfSessionService as ExtendedQueryHandler>::Statement>,
+        close: &Close,
+    ) -> bool {
+        let name = close.name.as_deref().unwrap_or(DEFAULT_NAME);
+        if close.target_type == TARGET_TYPE_BYTE_PORTAL {
+            client.portal_store().get_portal(name).is_some()
+                || crate::cursor::is_open(client, name)
+                || self.cancellation.execution_for(name).is_some()
+                || matches!(
+                    &running.statement.statement.1,
+                    Some((statement, _)) if crate::cursor::declares(statement, name)
+                )
+        } else {
+            // Executing a portal records its statement again, also one that was
+            // closed before.
+            client.portal_store().get_statement(name).is_some()
+                || self.settings.tracks(name)
+                || self.cancellation.has_statement(name)
+                || running.statement.id == name
+        }
+    }
+
     /// Drops a portal and everything the connection keeps for it.
     fn close_portal<C>(&self, client: &C, name: &str)
     where

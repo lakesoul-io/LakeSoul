@@ -278,6 +278,25 @@ pub(crate) fn forget(client: &(impl ClientInfo + ?Sized), name: &str) {
     }
 }
 
+/// Whether a cursor of this name is open.
+pub(crate) fn is_open(client: &(impl ClientInfo + ?Sized), name: &str) -> bool {
+    client
+        .session_extensions()
+        .get::<CursorStore>()
+        .is_some_and(|store| store.contains(name))
+}
+
+/// Whether executing `statement` creates the cursor `name`.
+pub(crate) fn declares(statement: &Statement, name: &str) -> bool {
+    let Statement::Declare { stmts } = statement else {
+        return false;
+    };
+    stmts
+        .iter()
+        .flat_map(|declaration| &declaration.names)
+        .any(|declared| declared.value == name)
+}
+
 /// `CLOSE ALL`, which `DISCARD ALL` includes: closes the cursors and every
 /// portal of the extended protocol, also one bound before the block.
 ///
