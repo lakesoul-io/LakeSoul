@@ -878,8 +878,13 @@ pub(crate) async fn reconcile(session: &ConnectionSession, status: TransactionSt
 /// Idle time is the wait between statements, as in PostgreSQL, whose timer
 /// runs only while the backend waits for the client: the returned
 /// [`StatementActivity`] restarts the block's clock when the statement that
-/// holds it finishes, so a statement's own run time never counts. An implicit
-/// block does not expire: the client may pause between a pipeline's messages.
+/// holds it finishes, so a statement's own run time never counts.
+///
+/// An implicit block does not expire. PostgreSQL starts the timer when it sends
+/// `ReadyForQuery` inside a transaction, so a pipeline that waits for messages
+/// before its `Sync` is not idle. An abandoned one keeps its locks and files
+/// until its connection ends; "Open pipelines" in the crate README lists what
+/// it holds and how to bound that.
 pub(crate) async fn expire_idle_block(
     session: &ConnectionSession,
 ) -> PgWireResult<StatementActivity> {

@@ -2661,6 +2661,17 @@ where
     drop(take_open_copy(client));
 }
 
+/// Ends the open copy, if any, after an error. When this returns, its writer
+/// has stopped without publishing and its statement slot is free.
+pub(crate) async fn abort_copy<C>(client: &C)
+where
+    C: ClientInfo + ?Sized,
+{
+    if let Some(mut state) = take_open_copy(client) {
+        state.abort().await;
+    }
+}
+
 /// Feed one `CopyData` frame into the open copy.
 pub(crate) async fn push_copy_data<C>(client: &C, data: &[u8]) -> PgWireResult<()>
 where
@@ -2724,9 +2735,7 @@ async fn fail_copy<C>(client: &C, message: &str) -> PgWireError
 where
     C: ClientInfo + ?Sized,
 {
-    if let Some(mut state) = take_open_copy(client) {
-        state.abort().await;
-    }
+    abort_copy(client).await;
     PgWireError::UserError(Box::new(ErrorInfo::new(
         "ERROR".to_string(),
         QUERY_CANCELED.to_string(),

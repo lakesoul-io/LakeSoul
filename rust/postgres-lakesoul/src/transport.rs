@@ -48,6 +48,7 @@ use tokio::time::sleep;
 use tracing::{debug, info, warn};
 
 use crate::cancel::with_cancellation;
+use crate::copy_in::abort_copy;
 use crate::server::connection_session;
 use crate::transaction::{
     PipelineStart, abort_implicit_transaction, begin_pipeline, pipeline_start,
@@ -441,9 +442,12 @@ where
         match result {
             Ok(()) => {}
             Err(mut error) => {
-                // The error ends an implicit transaction here, not at `Sync`:
-                // its locks and files must not wait for the client.
+                // The error ends an open COPY and an implicit transaction here,
+                // not at `Sync`: their slot, locks and files must not wait for
+                // the client. The COPY goes first, because its writer works
+                // inside the transaction.
                 if !control.force_close_requested() {
+                    abort_copy(&socket).await;
                     abort_implicit_transaction(&mut socket).await;
                 }
                 error_handler.on_error(&socket, &mut error);

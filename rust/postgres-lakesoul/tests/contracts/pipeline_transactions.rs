@@ -402,8 +402,7 @@ async fn pipeline_interruptions_leave_nothing_behind() -> Result<()> {
         Box::pin(async move {
             a_closed_connection_rolls_back(h).await?;
             a_cancelled_statement_rolls_back(h).await?;
-            a_failed_commit_is_reported_at_sync(h).await?;
-            waiting_inside_a_group_is_not_idle(h).await
+            a_failed_commit_is_reported_at_sync(h).await
         })
     })
     .await
@@ -506,17 +505,172 @@ async fn a_failed_commit_is_reported_at_sync(h: &Harness) -> Result<()> {
     expect_ids(h, &mut wire, (7711, 7712), &[7711]).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pipeline_holds_and_releases_resources() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            an_unexpected_message_ends_a_copy(h).await?;
+            waiting_inside_a_group_is_not_idle(h).await?;
+            an_adopted_group_can_be_idle(h).await
+        })
+    })
+    .await
+}
+
+/// What the clients of the server hold: statement slots, open transactions and
+/// staged files.
+async fn expect_held(h: &Harness, case: &str, expected: [f64; 3]) -> Result<()> {
+    let mut held = [0.0; 3];
+    for (value, gauge) in held.iter_mut().zip([
+        "lakesoul_active_queries",
+        "lakesoul_open_transactions",
+        "lakesoul_staged_files",
+    ]) {
+        *value = support::scrape_metric(h.metrics_addr, gauge, &[])
+            .await?
+            .with_context(|| format!("{gauge} is not exported"))?;
+    }
+    ensure!(
+        held == expected,
+        "{case}: holds {held:?} [slots, transactions, files], expected {expected:?}"
+    );
+    Ok(())
+}
+
+/// Any message but `Flush` and `Sync` ends an open COPY with an error. The
+/// statement slot, the writer and its files are gone when the error arrives, so
+/// nothing below waits for them, and the connection stays open throughout.
+async fn an_unexpected_message_ends_a_copy(h: &Harness) -> Result<()> {
+    // Without a primary key there is no sort, so the writer opens its file on
+    // the first batch and not at `CopyDone`.
+    const APPEND: &str = "COPY copy_broken FROM STDIN";
+    h.lake
+        .batch_execute("CREATE TABLE copy_broken (id BIGINT, label TEXT)")
+        .await
+        .context("create the table")?;
+    h.lake
+        .batch_execute("INSERT INTO copy_broken VALUES (-1, 'published')")
+        .await
+        .context("publish a row, which creates the table's directory")?;
+    let before = h.authoritative_snapshot().await?;
+    let mut wire = Wire::connect(h).await?;
+    expect_held(h, "before", [0.0, 0.0, 0.0]).await?;
+
+    // In a pipeline, the error also rolls back what the group wrote before.
+    wire.insert(7760).run(APPEND).send().await?;
+    expect("group", &wire.read(6).await?, "1 2 C(INSERT 0 1) 1 2 G")?;
+    interrupt_copy(h, &mut wire, "group", [1.0, 1.0, 1.0]).await?;
+    expect_held(h, "failed group", [0.0, 0.0, 0.0]).await?;
+    ensure!(
+        h.authoritative_snapshot().await? == before,
+        "the failed group left metadata or files behind"
+    );
+    expect("group", &wire.finish().await?, "Z(I)")?;
+
+    // An explicit block fails, but stays open until the client ends it.
+    let transcript = wire.run("BEGIN").finish().await?;
+    expect("block", &transcript, "1 2 C(BEGIN) Z(T)")?;
+    wire.run(APPEND).send().await?;
+    expect("block", &wire.read(3).await?, "1 2 G")?;
+    interrupt_copy(h, &mut wire, "block", [1.0, 1.0, 0.0]).await?;
+    expect_held(h, "failed block", [0.0, 1.0, 0.0]).await?;
+    expect("block", &wire.finish().await?, "Z(E)")?;
+    let transcript = wire.run("ROLLBACK").finish().await?;
+    expect("block", &transcript, "1 2 C(ROLLBACK) Z(I)")?;
+
+    // A simple COPY does not wait for `Sync` to recover.
+    wire.query(APPEND).send().await?;
+    expect("simple", &wire.read(1).await?, "G")?;
+    interrupt_copy(h, &mut wire, "simple", [1.0, 0.0, 0.0]).await?;
+    expect("simple", &wire.read(1).await?, "Z(I)")?;
+    expect_held(h, "failed simple COPY", [0.0, 0.0, 0.0]).await?;
+    ensure!(
+        h.authoritative_snapshot().await? == before,
+        "a failed COPY left metadata or files behind"
+    );
+
+    wire.run(COPY).copy_data("7760\t1\tcopy\n").copy_done();
+    let transcript = wire.finish().await?;
+    expect("next COPY", &transcript, "1 2 G C(COPY 1) Z(I)")?;
+    expect_ids(h, &mut wire, (7760, 7760), &[7760]).await
+}
+
+/// Sends an open COPY enough rows to start its writer, then a `Parse`, and
+/// reads the error. `held` is what the clients hold in between.
+async fn interrupt_copy(
+    h: &Harness,
+    wire: &mut Wire,
+    case: &str,
+    held: [f64; 3],
+) -> Result<()> {
+    // The writer starts with the first full batch of 8192 rows.
+    let rows: String = (0..12_000).map(|id| format!("{id}\tcopy\n")).collect();
+    let files = h.table_file_bytes("copy_broken").await?.len();
+    wire.copy_data(&rows).send().await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while h.table_file_bytes("copy_broken").await?.len() == files {
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "{case}: the COPY opened no file"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    expect_held(h, case, held).await?;
+    wire.parse("", "SELECT 1").send().await?;
+    expect(case, &wire.read(1).await?, "E(08P01)")
+}
+
 /// `idle_in_transaction_session_timeout` does not count the time between the
-/// messages of a pipeline.
+/// messages of a pipeline: PostgreSQL starts that timer only with a
+/// `ReadyForQuery`. Until `Sync` the group keeps what it holds, with or without
+/// a timeout, and nothing of it is published.
 async fn waiting_inside_a_group_is_not_idle(h: &Harness) -> Result<()> {
+    const SET: &str = "SELECT set_config('application_name', 'paused', false)";
+    const PAUSE: Duration = Duration::from_millis(300);
+    let mut wire = Wire::connect(h).await?;
+    for (timeout, id) in [("100ms", 7721), ("0", 7723)] {
+        let set = format!("SET idle_in_transaction_session_timeout = '{timeout}'");
+        expect("SET", &wire.run(&set).finish().await?, "1 2 C(SET) Z(I)")?;
+
+        expect("staged", &wire.insert(id).flush(3).await?, INSERTED)?;
+        tokio::time::sleep(PAUSE).await;
+        expect_held(h, "paused after a write", [0.0, 1.0, 1.0]).await?;
+        let peer = ids(&h.lake, id, id + 1).await?;
+        ensure!(peer.is_empty(), "published before Sync: {peer:?}");
+        let transcript = wire.insert(id + 1).finish().await?;
+        expect("after a pause", &transcript, &format!("{INSERTED} Z(I)"))?;
+        expect_held(h, "after Sync", [0.0, 0.0, 0.0]).await?;
+
+        let transcript = wire.run(SET).flush(4).await?;
+        expect("set_config", &transcript, "1 2 D(paused) C(SELECT 1)")?;
+        tokio::time::sleep(PAUSE).await;
+        expect_held(h, "paused after set_config", [0.0, 1.0, 0.0]).await?;
+        expect("only Sync", &wire.finish().await?, "Z(I)")?;
+        expect_held(h, "after Sync", [0.0, 0.0, 0.0]).await?;
+    }
+    expect_ids(h, &mut wire, (7721, 7724), &[7721, 7722, 7723, 7724]).await
+}
+
+/// `BEGIN` makes the group an explicit block, which can time out after `Sync`.
+async fn an_adopted_group_can_be_idle(h: &Harness) -> Result<()> {
+    let before = h.authoritative_snapshot().await?;
     let mut wire = Wire::connect(h).await?;
     let set = "SET idle_in_transaction_session_timeout = '100ms'";
     expect("SET", &wire.run(set).finish().await?, "1 2 C(SET) Z(I)")?;
-    expect("staged", &wire.insert(7721).flush(3).await?, INSERTED)?;
+    let transcript = wire.insert(7725).run("BEGIN").finish().await?;
+    expect(
+        "BEGIN",
+        &transcript,
+        &format!("{INSERTED} 1 2 C(BEGIN) Z(T)"),
+    )?;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let transcript = wire.insert(7722).finish().await?;
-    expect("after a pause", &transcript, &format!("{INSERTED} Z(I)"))?;
-    expect_ids(h, &mut wire, (7721, 7722), &[7721, 7722]).await
+    wire.query("SELECT 1").send().await?;
+    expect("expired", &wire.read(1).await?, "E(25P03)")?;
+    ensure!(
+        h.authoritative_snapshot().await? == before,
+        "the expired block left metadata or files behind"
+    );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
