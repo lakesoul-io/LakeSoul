@@ -32,7 +32,8 @@
 //!
 //! Plans without such an aggregate are returned as they are, so no query that
 //! could run before is planned differently. A shape the rule does not cover is
-//! left alone as well and keeps DataFusion's error.
+//! left alone as well and keeps DataFusion's error. So is the whole statement if
+//! a rewritten subquery would skip a query level, which DataFusion cannot plan.
 
 use std::sync::Arc;
 
@@ -63,8 +64,15 @@ impl AnalyzerRule for OuterReferenceAggregates {
         // Bottom-up, so an aggregate moves out one query at a time until it
         // reaches the query that owns it.
         let mut left_behind = Vec::new();
-        plan.transform_up_with_subqueries(|node| rewrite_node(node, &mut left_behind))
-            .map(|rewritten| rewritten.data)
+        let rewritten = plan
+            .clone()
+            .transform_up_with_subqueries(|node| rewrite_node(node, &mut left_behind))?
+            .data;
+        Ok(if has_stranded_value(&rewritten, &left_behind)? {
+            plan
+        } else {
+            rewritten
+        })
     }
 
     fn name(&self) -> &str {
@@ -93,9 +101,10 @@ fn reads_outer(aggregate: &Aggregate) -> bool {
 /// Replace the scalar subqueries in the expressions of one plan node. The node
 /// is returned unchanged when the result would not be valid at its place.
 ///
-/// `left_behind` collects the rewritten SELECT values that still refer to a
-/// query further out. Only those may be lifted from a subquery that has no such
-/// aggregate itself; other subqueries of the statement are none of our business.
+/// `left_behind` collects the rewritten expressions that still refer to a query
+/// further out, directly or from a subquery. Only those may be lifted from a
+/// subquery that has no such aggregate itself; other subqueries of the statement
+/// are none of our business.
 fn rewrite_node(
     plan: LogicalPlan,
     left_behind: &mut Vec<Expr>,
@@ -106,25 +115,22 @@ fn rewrite_node(
         LogicalPlan::Aggregate(aggregate) => &aggregate.input,
         _ => return Ok(Transformed::no(plan)),
     };
+    let from = from_schema(input);
     let mut query = EnclosingQuery {
-        from: from_schema(input),
+        from,
         aggregates: Vec::new(),
         left_behind,
     };
     let names = NamePreserver::new(&plan);
-    let mut changed = false;
+    let mut changed = Vec::new();
     let mut exprs = Vec::new();
-    let mut values_with_outer = Vec::new();
     for expr in plan.expressions() {
         let name = names.save(&expr);
         let rewritten = expr.transform_down(|expr| query.replace_subquery(expr))?;
-        if rewritten.transformed && rewritten.data.contains_outer() {
-            values_with_outer.push(rewritten.data.clone().unalias());
-        }
-        changed |= rewritten.transformed;
+        changed.push(rewritten.transformed);
         exprs.push(name.restore(rewritten.data));
     }
-    if !changed {
+    if !changed.contains(&true) {
         return Ok(Transformed::no(plan));
     }
     let new_input = if query.aggregates.is_empty() {
@@ -139,12 +145,56 @@ fn rewrite_node(
         };
         input
     };
-    if !columns_are_available(&exprs, query.from, new_input.schema())? {
+    if !columns_are_available(&exprs, from, new_input.schema())? {
         return Ok(Transformed::no(plan));
     }
-    left_behind.append(&mut values_with_outer);
-    plan.with_new_exprs(exprs, vec![new_input])
-        .map(Transformed::yes)
+    let rewritten = plan.with_new_exprs(exprs, vec![new_input])?;
+    for (expr, changed) in rewritten.expressions().into_iter().zip(changed) {
+        if changed && (expr.contains_outer() || skips_query(&expr, from)?) {
+            left_behind.push(expr.unalias());
+        }
+    }
+    Ok(Transformed::yes(rewritten))
+}
+
+/// Whether a subquery in `expr` reads a query further out than the one around
+/// it, whose FROM clause is `from`.
+fn skips_query(expr: &Expr, from: &DFSchema) -> Result<bool> {
+    Ok(subquery_outer_columns(expr)?
+        .iter()
+        .any(|column| !has_field(from, column)))
+}
+
+/// Whether one of the `left_behind` expressions still skips a query, because the
+/// queries around it could not take it over.
+fn has_stranded_value(plan: &LogicalPlan, left_behind: &[Expr]) -> Result<bool> {
+    let mut stranded = false;
+    // EXISTS does not evaluate its SELECT list.
+    let mut unread = Vec::new();
+    plan.apply_with_subqueries(|node| {
+        let is_unread = matches!(node, LogicalPlan::Projection(_))
+            && unread.contains(&std::ptr::from_ref(node));
+        node.apply_expressions(|expr| {
+            expr.apply(|expr| {
+                if let Expr::Exists(exists) = expr {
+                    unread.push(Arc::as_ptr(&exists.subquery.subquery));
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            if !is_unread && left_behind.contains(&expr.clone().unalias()) {
+                for input in node.inputs() {
+                    stranded |= skips_query(expr, from_schema(input))?;
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        Ok(if stranded {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(stranded)
 }
 
 /// The aggregation a SELECT list or HAVING clause reads, if any.
@@ -246,25 +296,60 @@ fn contains_subquery(expr: &Expr) -> Result<bool> {
     expr.exists(|expr| Ok(subquery_of(expr).is_some()))
 }
 
-/// The columns that subqueries in `expr`, at any depth, read from outside.
+/// The columns that the subqueries in `expr` read from outside themselves.
+/// `Expr::contains_outer` and `LogicalPlan::all_out_ref_exprs` do not look into
+/// nested subqueries.
 fn subquery_outer_columns(expr: &Expr) -> Result<Vec<Column>> {
     let mut columns = Vec::new();
     expr.apply(|expr| {
         if let Some(subquery) = subquery_of(expr) {
-            subquery.subquery.apply_with_subqueries(|node| {
-                node.apply_expressions(|expr| {
-                    expr.apply(|expr| {
-                        if let Expr::OuterReferenceColumn(_, column) = expr {
-                            columns.push(column.clone());
-                        }
-                        Ok(TreeNodeRecursion::Continue)
-                    })
-                })
-            })?;
+            columns.append(&mut outer_columns(&subquery.subquery)?);
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(columns)
+}
+
+/// The columns that the query `plan` reads from outside, at any depth. What a
+/// nested subquery reads belongs to the nearest query that has the column.
+fn outer_columns(plan: &LogicalPlan) -> Result<Vec<Column>> {
+    let mut columns = Vec::new();
+    let inputs = plan.inputs();
+    plan.apply_expressions(|expr| {
+        expr.apply(|expr| {
+            if let Expr::OuterReferenceColumn(_, column) = expr {
+                columns.push(column.clone());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        let mut nested = subquery_outer_columns(expr)?;
+        nested.retain(|column| {
+            !inputs
+                .iter()
+                .any(|input| has_field(from_schema(input), column))
+        });
+        columns.append(&mut nested);
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    for input in inputs {
+        let mut below = outer_columns(input)?;
+        if let LogicalPlan::Join(join) = plan
+            && is_lateral(input)
+        {
+            below.retain(|column| !has_field(join.left.schema(), column));
+        }
+        columns.append(&mut below);
+    }
+    Ok(columns)
+}
+
+/// Whether `input` of a join is a LATERAL subquery that reads outer columns,
+/// which can be those of the other side.
+fn is_lateral(input: &LogicalPlan) -> bool {
+    match input {
+        LogicalPlan::SubqueryAlias(alias) => is_lateral(&alias.input),
+        input => matches!(input, LogicalPlan::Subquery(_)),
+    }
 }
 
 /// What a scalar subquery returns, in terms of the query around it.
@@ -577,10 +662,11 @@ fn operands_cannot_fail(function: &AggregateFunction, schema: &DFSchema) -> Resu
                 | Expr::Case(_) => true,
                 Expr::BinaryExpr(binary) => match binary.op {
                     Operator::And | Operator::Or => true,
-                    // Wraps for integers; decimals and dates can overflow.
+                    // Integers, decimals and dates can overflow. PostgreSQL
+                    // sessions have replaced the integer operators by checked
+                    // functions before this rule, which are not safe either.
                     Operator::Plus | Operator::Minus | Operator::Multiply => {
-                        let result = expr.get_type(schema)?;
-                        result.is_integer() || result.is_floating()
+                        expr.get_type(schema)?.is_floating()
                     }
                     Operator::Eq
                     | Operator::NotEq
@@ -718,7 +804,9 @@ mod tests {
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 
-    use datafusion::prelude::SessionContext;
+    use datafusion::arrow::array::{ArrayRef, AsArray};
+    use datafusion::arrow::datatypes::Int64Type;
+    use datafusion::prelude::{SessionConfig, SessionContext};
 
     use super::*;
 
@@ -746,6 +834,27 @@ mod tests {
             "{sql}"
         );
         (plan, analyzed)
+    }
+
+    /// The rows of a query over BIGINT columns, sorted.
+    fn execute(sql: &str) -> Vec<Vec<Option<i64>>> {
+        // One partition needs no Tokio runtime.
+        let config = SessionConfig::new().with_target_partitions(1);
+        let context = SessionContext::new_with_config(config);
+        context.add_analyzer_rule(Arc::new(OuterReferenceAggregates));
+        let batches =
+            block_on(async { context.sql(sql).await?.collect().await }).expect(sql);
+        let mut rows = Vec::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                let value = |column: &ArrayRef| {
+                    column.as_primitive::<Int64Type>().iter().nth(row).flatten()
+                };
+                rows.push(batch.columns().iter().map(value).collect());
+            }
+        }
+        rows.sort();
+        rows
     }
 
     const OUTER: &str = "(VALUES (1, 2), (2, 0)) o(k, c)";
@@ -790,7 +899,7 @@ mod tests {
 
         // Operands that cannot fail may be computed whatever the condition is.
         shape(&format!(
-            "(SELECT sum(CASE WHEN x + 1 > 3 THEN CAST(x AS DOUBLE) ELSE -1 END) \
+            "(SELECT sum(CASE WHEN x > 3 THEN CAST(x AS DOUBLE) + 1.5 ELSE -1 END) \
              FILTER (WHERE c <> 0 AND a IN (1, 2)) FROM {INNER})"
         ));
     }
@@ -809,6 +918,91 @@ mod tests {
             "(SELECT (SELECT sum(o.k) FROM {INNER}) FROM (VALUES (5)) m(b))"
         ));
         assert!(far.starts_with("Projection: CASE WHEN"), "{far}");
+    }
+
+    /// A condition on both the inner and the outer query puts the outer column
+    /// into a subquery, which has to move out just the same.
+    #[test]
+    fn mixed_filter_moves_out_with_its_subquery() {
+        let rows = |values: [i64; 2]| values.map(|value| vec![Some(value)]).to_vec();
+        assert_eq!(
+            execute(
+                "SELECT (SELECT (SELECT count(x) FILTER (WHERE a = c) \
+                 FROM (VALUES (1,10),(2,20)) i(a,x)) FROM (VALUES (1)) m(b)) \
+                 FROM (VALUES (1,2),(2,0)) o(k,c)"
+            ),
+            rows([0, 1])
+        );
+
+        let two = "(VALUES (1, 10), (2, 20)) i(a, x)";
+        let count = format!("(SELECT count(x) FILTER (WHERE a = c) FROM {two})");
+        // Three levels, inside an expression, and with the rows of `m` deciding.
+        for (value, expected) in [
+            (
+                format!("(SELECT (SELECT {count} FROM (VALUES (1)) m(b)) FROM {INNER})"),
+                [Some(1), Some(0)],
+            ),
+            (
+                format!("(SELECT {count} + 1 FROM (VALUES (1), (2)) m(b) LIMIT 1)"),
+                [Some(2), Some(1)],
+            ),
+            (
+                format!("(SELECT {count} FROM (VALUES (2)) m(b) WHERE b = k)"),
+                [None, Some(0)],
+            ),
+        ] {
+            assert_eq!(
+                execute(&format!("SELECT k, {value} FROM {OUTER}")),
+                [vec![Some(1), expected[0]], vec![Some(2), expected[1]]],
+                "{value}"
+            );
+        }
+
+        // The nearest query with that column owns it: `c` is 1 for every row.
+        assert_eq!(
+            execute(&format!(
+                "SELECT (SELECT (SELECT count(x) FILTER (WHERE a = o.c) FROM {two}) \
+                 FROM (VALUES (1)) o(c)) FROM {OUTER}"
+            )),
+            rows([1, 1])
+        );
+    }
+
+    /// References that stay within the subquery do not count as outer ones.
+    #[test]
+    fn references_inside_a_subquery_keep_their_scope() {
+        let from = "(VALUES (1, 10), (2, 20)) i(a, x)";
+        for source in [
+            // `m` is the EXISTS subquery's own table, not the enclosing one.
+            format!(
+                "{from} WHERE EXISTS (SELECT 1 FROM (VALUES (1), (2)) m(b) WHERE b = i.a)"
+            ),
+            format!(
+                "{from}, LATERAL (SELECT z FROM (VALUES (1), (2)) j(z) WHERE z = i.a) l"
+            ),
+        ] {
+            let count = format!("(SELECT count(x) FILTER (WHERE a = c) FROM {source})");
+            for value in [
+                count.clone(),
+                format!("(SELECT {count} FROM (VALUES (1)) m(b))"),
+            ] {
+                assert_eq!(
+                    execute(&format!("SELECT k, {value} FROM {OUTER}")),
+                    [vec![Some(1), Some(1)], vec![Some(2), Some(0)]],
+                    "{value}"
+                );
+            }
+        }
+
+        // EXISTS does not evaluate a SELECT list that could not be moved out.
+        let count = format!("(SELECT count(x) FILTER (WHERE a = c) FROM {from})");
+        assert_eq!(
+            execute(&format!(
+                "SELECT k, {count} FROM {OUTER} \
+                 WHERE EXISTS (SELECT {count} FROM (VALUES (1)) m(b))"
+            )),
+            [vec![Some(1), Some(1)], vec![Some(2), Some(0)]]
+        );
     }
 
     #[test]
@@ -874,6 +1068,29 @@ mod tests {
             ),
             format!(
                 "SELECT (SELECT count(x) FILTER (WHERE 10 / c > 1) FROM {INNER}) \
+                 FROM {OUTER}"
+            ),
+            // The condition may guard an integer overflow.
+            format!(
+                "SELECT (SELECT sum(x + 1) FILTER (WHERE c <> 0) FROM {INNER}) \
+                 FROM {OUTER}"
+            ),
+            format!(
+                "SELECT (SELECT count(x) FILTER (WHERE a = k AND x * 2 > 1) \
+                 FROM {INNER}) FROM {OUTER}"
+            ),
+            // The inner result depends on two queries, so neither can take it over.
+            format!(
+                "SELECT (SELECT (SELECT count(x) FILTER (WHERE a = c AND x > b) \
+                 FROM {INNER}) FROM (VALUES (1)) m(b)) FROM {OUTER}"
+            ),
+            format!(
+                "SELECT (SELECT (SELECT count(x) FILTER (WHERE a = c) FROM {INNER}) + b \
+                 FROM (VALUES (1)) m(b)) FROM {OUTER}"
+            ),
+            format!(
+                "SELECT (SELECT count(*) FROM (VALUES (1)) m(b) \
+                 WHERE (SELECT count(x) FILTER (WHERE a = c) FROM {INNER}) > 0) \
                  FROM {OUTER}"
             ),
             // The two aggregates could read different rows.

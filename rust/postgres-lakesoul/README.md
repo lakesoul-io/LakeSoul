@@ -109,9 +109,9 @@ LAKESOUL_SLT_FILTER=queries.slt cargo -q test --profile test-fast -p postgres-la
   there is no automatic answer-update mode. Both legacy/v2 CI compatibility
   commands explicitly include `--test sqllogic`.
 
-The standalone normal corpus has 16 files and 313 SQL records (193 queries, 120
+The standalone normal corpus has 17 files and 355 SQL records (227 queries, 128
 statements). Distributed mode runs those same files plus the 11-record remote-write
-script (17 files, 324 records total). Records include expected errors, not just
+script (18 files, 366 records total). Records include expected errors, not just
 successful commands; enabling worker discovery alone is not accepted as remote
 execution evidence. `pg/semantic_boundaries.slt` distinguishes `ROWS`, `RANGE`
 and `GROUPS` using tied and gapped sort keys, and checks aggregate `FILTER` on
@@ -135,21 +135,22 @@ unchanged and answers come from PostgreSQL's checked-in outputs. Of these,
 62 queries and all 41 setup statements enter `tests/slt/pg/upstream/` and the
 ordinary four protocol/execution runners, including eight `join.sql` queries
 enabled by the `USING` join fix and two `subselect.sql` queries enabled by the
-PostgreSQL-compatible FLOAT text formatter. The second selection adds 22
-self-contained queries from `aggregates.sql` and `window.sql`: 20 run in the
+PostgreSQL-compatible FLOAT text formatter. The second selection adds 39
+self-contained queries from `aggregates.sql` and `window.sql`: 36 run in the
 normal gate, including six `RANGE` frame queries near the
 `smallint`/`int`/`bigint` limits enabled by the `generate_series` alias fix, the
 bounded sliding-frame `bool_and`/`bool_or` query enabled by the `retract_batch`
 fix, and the `lag`/`lead` query over an unconstrained `::numeric` enabled by
 the minimal-scale numeric formatter. CI needs no source downloads.
 
-The three incompatible queries across both batches keep strict PostgreSQL
-answers in `tests/known_defects/upstream/`: a correlated `IN` subquery at
-`subselect.sql:75–78` and two outer references in aggregate `FILTER` clauses.
-They are not counted as passing coverage. A named ignored test first validates
-the reference PostgreSQL answers, then checks
-every LakeSoul query in all four protocol/execution combinations and reports all
-failures; a fixture failure still stops that suite. Run it explicitly:
+The four incompatible queries across both selections keep strict PostgreSQL
+answers in `tests/known_defects/upstream/`. A correlated `IN` subquery at
+`subselect.sql:75–78` fails during planning. The other three run but differ in
+result type (`any_value` over an untyped NULL, `sum(int8)`) or floating-point
+precision (`var_pop`). They are not counted as passing coverage. A named ignored
+test first validates the reference PostgreSQL answers, then checks every LakeSoul
+query in all four protocol/execution combinations and reports all failures; a
+fixture failure still stops that suite. Run it explicitly:
 
 ```sh
 cargo -q test --profile test-fast -p postgres-lakesoul --test sqllogic upstream_postgresql_known_defects -- --exact --ignored --nocapture
