@@ -14,6 +14,7 @@ from conftest import connect, description, one
 from psycopg import pq
 
 UNSPECIFIED, INT4, TEXT, FLOAT8, VARCHAR, UUID = 0, 23, 25, 701, 1043, 2950
+JSON, JSONB = 114, 3802
 ELEMENT = uuid.UUID("11111111-2222-3333-4444-555555555555")
 
 
@@ -89,3 +90,71 @@ def test_subscript_parameter(connection, array_table, oid):
 def test_subscript_in_predicates(connection, array_table):
     sql = f"SELECT id FROM {array_table} WHERE u[1] = %s AND t[2] = %s"
     assert connection.execute(sql, (ELEMENT, "b")).fetchall() == [(1,)]
+
+
+@pytest.fixture
+def item_table(table_factory):
+    table = table_factory(
+        "id bigint PRIMARY KEY, x integer, u uuid, v varchar(4), j json, b jsonb",
+        "client_subscript_agg",
+    )
+    with closing(connect("psycopg3")) as connection:
+        connection.execute(
+            f"INSERT INTO {table} VALUES "
+            f"(1, 30, '{ELEMENT}', 'wxyz', '{{\"a\": 1}}', '{{\"a\": 1}}'), "
+            f"(2, 10, '{uuid.UUID(int=0)}', 'b', '{{}}', '{{}}'), "
+            f"(3, 20, '{uuid.UUID(int=0)}', 'c', '{{}}', '{{}}')"
+        )
+    return table
+
+
+# The literal is planned as an ordered aggregate, the expression as a subscript.
+@pytest.mark.parametrize("index", ["3", "1 + 2"])
+@pytest.mark.parametrize("binary", [False, True])
+def test_aggregate_subscript_types_and_values(connection, item_table, index, binary):
+    columns = ", ".join(
+        f"(array_agg({name} ORDER BY id DESC))[{index}] AS {name}" for name in "xuvjb"
+    )
+    with connection.cursor(binary=binary) as cursor:
+        cursor.execute(f"SELECT {columns} FROM {item_table}")
+        assert cursor.fetchall() == [(30, ELEMENT, "wxyz", {"a": 1}, {"a": 1})]
+        assert description(cursor) == [
+            ("x", INT4),
+            ("u", UUID),
+            ("v", VARCHAR),
+            ("j", JSON),
+            ("b", JSONB),
+        ]
+
+
+@pytest.mark.parametrize("index", ["0", "-1", "4", "NULL", "NULL::int", "1 - 2"])
+def test_aggregate_subscript_outside_the_array(connection, item_table, index):
+    row = connection.execute(
+        f"SELECT (array_agg(x ORDER BY x))[{index}] FROM {item_table}"
+    )
+    assert row.fetchall() == [(None,)]
+
+
+@pytest.mark.parametrize("oid", [UNSPECIFIED, INT4])
+def test_aggregate_subscript_parameter(connection, item_table, oid):
+    sql = f"SELECT (array_agg(x ORDER BY x))[$1] FROM {item_table}".encode()
+    pg = connection.pgconn
+    prepared = pg.prepare(b"", sql)
+    assert prepared.status == pq.ExecStatus.COMMAND_OK, prepared.error_message
+    assert pg.describe_prepared(b"").param_type(0) == INT4
+    for index, expected in [(b"2", b"20"), (b"0", None), (b"-1", None), (None, None)]:
+        result = pg.exec_params(sql, [index], [oid], [pq.Format.TEXT])
+        assert result.status == pq.ExecStatus.TUPLES_OK, result.error_message
+        assert (result.ntuples, result.nfields, result.ftype(0)) == (1, 1, INT4)
+        assert result.get_value(0, 0) == expected
+
+
+@pytest.mark.parametrize("binary", [False, True])
+def test_json_array_subscript(connection, binary):
+    with connection.cursor(binary=binary) as cursor:
+        cursor.execute(
+            "SELECT (ARRAY['{\"a\": 1}']::json[])[1] AS j, "
+            "(ARRAY['{\"a\": 1}']::jsonb[])[1] AS b"
+        )
+        assert cursor.fetchall() == [({"a": 1}, {"a": 1})]
+        assert description(cursor) == [("j", JSON), ("b", JSONB)]
