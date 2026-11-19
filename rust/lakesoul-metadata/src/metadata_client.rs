@@ -401,6 +401,7 @@ async fn delete_table_by_table_id_cascade_in_transaction(
 async fn commit_data_commits_in_transaction(
     transaction: &(impl tokio_postgres::GenericClient + Sync),
     commits: &[TransactionTableCommit],
+    retry_append_race: bool,
 ) -> Result<Vec<String>> {
     if commits.is_empty() {
         return Ok(Vec::new());
@@ -521,6 +522,14 @@ async fn commit_data_commits_in_transaction(
                 .await
             {
                 if error.code().is_some_and(|code| code.code() == "23505") {
+                    if retry_append_race {
+                        return Err(LakeSoulMetaDataError::InsertConflict {
+                            table_id: table_id.clone(),
+                            partition_desc: partition_desc.to_string(),
+                            expected_version: current_version,
+                            actual_version: next_version,
+                        });
+                    }
                     return Err(LakeSoulMetaDataError::CommitConflict(format!(
                         "lost the partition version race on table {table_id} \
                          partition {partition_desc} version {current_version}"
@@ -2958,7 +2967,69 @@ impl MetaDataClient {
         for alter in &alters {
             apply_table_definition(transaction, &alter.expected, &alter.update).await?;
         }
-        commit_data_commits_in_transaction(transaction, &data).await
+        commit_data_commits_in_transaction(transaction, &data, false).await
+    }
+
+    /// Publish an unconditional append atomically, validating the table
+    /// definition under its identity lock. Retry only definite aborts caused
+    /// by partition version races, serialization conflicts, or deadlocks.
+    /// An unknown COMMIT result is reported without retrying so the caller
+    /// can retain files that may already be visible.
+    pub async fn commit_append(
+        &self,
+        table_info: &TableInfo,
+        data_commits: Vec<DataCommitInfo>,
+    ) -> Result<Vec<String>> {
+        if data_commits.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut commits = [TransactionTableCommit {
+            table_info: table_info.clone(),
+            data_commits,
+            expected: None,
+        }];
+        validate_and_sort_data_commits(&mut commits)?;
+        let pool = self.client.lock().await.clone();
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut connection = pool.get(QueryType::RW).await?;
+            let transaction = connection.transaction().await?;
+            let commit_ids = match commit_data_commits_in_transaction(
+                &transaction,
+                &commits,
+                true,
+            )
+            .await
+            {
+                Ok(commit_ids) => commit_ids,
+                Err(error) => {
+                    if let Err(rollback) = transaction.rollback().await {
+                        connection.discard_on_return();
+                        warn!(%rollback, "discarding connection after append rollback failed");
+                    }
+                    let retryable =
+                        matches!(error, LakeSoulMetaDataError::InsertConflict { .. })
+                            || is_retryable_conflict(&error);
+                    if !retryable || attempt == MAX_COMMIT_ATTEMPTS {
+                        return Err(error);
+                    }
+                    drop(connection);
+                    commit_backoff(attempt).await;
+                    continue;
+                }
+            };
+            match transaction.commit().await.map_err(commit_error) {
+                Ok(()) => return Ok(commit_ids),
+                Err(error)
+                    if is_retryable_conflict(&error) && attempt < MAX_COMMIT_ATTEMPTS =>
+                {
+                    drop(connection);
+                    commit_backoff(attempt).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Commit data files for one table and publish all affected partitions together.

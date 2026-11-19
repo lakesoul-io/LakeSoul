@@ -41,6 +41,14 @@ impl Harness {
     /// The peer is registered before readiness checks, so startup failure,
     /// assertion failure and timeout all use the suite's ordinary teardown.
     pub async fn connect_peer_coordinator(&self) -> Result<Client> {
+        self.connect_peer_with_metadata(None).await
+    }
+
+    /// Override only this child's metadata endpoint (e.g. a fault proxy).
+    pub async fn connect_peer_with_metadata(
+        &self,
+        metadata: Option<(SocketAddr, &Config)>,
+    ) -> Result<Client> {
         ensure!(
             self.state.jwt.is_none() && !self.state.rbac,
             "peer fixture requires unauthenticated suite"
@@ -82,6 +90,23 @@ impl Harness {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
+        if let Some((address, config)) = metadata {
+            let db = config
+                .get_dbname()
+                .context("metadata database name missing")?;
+            let user = config.get_user().context("metadata user missing")?;
+            let password =
+                std::str::from_utf8(config.get_password().unwrap_or_default())?;
+            command
+                .env_remove("lakesoul_home")
+                .env(
+                    "LAKESOUL_PG_URL",
+                    format!("jdbc:postgresql://{address}/{db}?stringtype=unspecified"),
+                )
+                .env("LAKESOUL_PG_USERNAME", user)
+                .env("LAKESOUL_PG_PASSWORD", password)
+                .env_remove("LAKESOUL_PG_SECONDARY_URL");
+        }
         if let Some(workers) = &self.state.workers {
             command
                 .args(["--discovery", "static", "--distributed-workers"])

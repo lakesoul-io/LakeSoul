@@ -18,6 +18,11 @@ use std::sync::Arc;
 pub use lakesoul_io::writer::async_writer::NotNullViolation;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+/// Opt in to single-transaction publication for SQL autocommit appends.
+/// The coordinator reads this from its task context, not from a worker.
+#[derive(Debug)]
+pub struct AtomicAppendPublication;
+
 /// What an insert does when a row's key is already present.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ConflictMode {

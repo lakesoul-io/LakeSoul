@@ -14,6 +14,9 @@ mod support;
 #[path = "contracts/acl_contract.rs"]
 mod acl_contract;
 
+#[path = "contracts/append_publication_contract.rs"]
+mod append_publication_contract;
+
 #[path = "contracts/bi_contract.rs"]
 mod bi_contract;
 

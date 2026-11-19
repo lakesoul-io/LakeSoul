@@ -635,6 +635,18 @@ COMMIT;
 - The metadata publication runs detached from the statement, so a cancel request or `statement_timeout` cannot make a `COMMIT` delete files it may have published: the task publishes or deletes exactly once. A cancellation during the (post-publication) index build costs shards, never data (`server::tests::dropping_a_published_block_deletes_nothing`).
 - **Bounds and cleanup.** `--max-staged-files-per-transaction` / `--max-staged-bytes-per-transaction` (`LAKESOUL_PG_MAX_STAGED_*`) refuse a write that would exceed them with `54000` and keep the block's accepted writes staged (`transaction::staged_limit_tests`); the counter `lakesoul_transaction_staged_limit_total{resource}` records refusals. A connection that goes away with an open block hands its staged files to a deletion task (`Drop for ConnectionSession`); without a live runtime the files are left to GC. `idle_in_transaction_session_timeout` is **not** implemented. A hook cannot close the socket (`ClientInfo` has no such call), so the only available behaviour is to expire the block at the next statement boundary and answer `FATAL 25P03` (pgwire closes on a fatal response); a client that never sends another message keeps its block - and its files - until it disconnects, when they are deleted.
 
+### Autocommit append publication
+
+For PG autocommit `INSERT` into tables without a primary key, the coordinator
+validates the table identity and publishes the statement's data commits and
+partition versions in one metadata transaction. Partition version races and
+definite serialization or deadlock aborts can retry with a fresh head.
+
+On a definite abort, the coordinator deletes only the files from that write.
+A lost metadata `COMMIT` reply returns `40003`: the coordinator retains the
+files and does not replay the write. Native callers' commit protocols and
+explicit PG transaction publication are unchanged.
+
 ### Phase eleven: DELETE and TRUNCATE
 
 `DELETE` and `TRUNCATE` are handled by `src/delete.rs` and `src/truncate.rs`.

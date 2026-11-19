@@ -16,6 +16,9 @@ mod acl_resolution;
 #[path = "metadata_contracts/alter_table_definition.rs"]
 mod alter_table_definition;
 
+#[path = "metadata_contracts/append_commit.rs"]
+mod append_commit;
+
 #[path = "metadata_contracts/commit_occ.rs"]
 mod commit_occ;
 
