@@ -53,7 +53,7 @@ use lakesoul_metadata::error::LakeSoulMetaDataError;
 use lakesoul_metadata::transfusion::DataFileInfo;
 use lakesoul_metadata::utils::qualify_path;
 use lakesoul_metadata_proto::entity::{
-    CommitOp, DataCommitInfo, PartitionInfo, TableInfo,
+    CommitOp, DataCommitInfo, FileOp, PartitionInfo, TableInfo,
 };
 use rootcause::compat::boxed_error::IntoBoxedError;
 use rootcause::prelude::ResultExt;
@@ -509,7 +509,12 @@ impl LakeSoulTableProvider {
     /// this function never asks the metadata client for a newer version and
     /// never opens the object store. Results stay in partition order so file
     /// version order and mixed-format order are deterministic.
-    async fn list_partition_file_infos_for_scan(
+    ///
+    /// The connection's open transaction block is laid over the result: its
+    /// staged adds and deletes are applied in statement order, so a statement
+    /// that scans a table it (or an earlier statement of the block) rewrote
+    /// reads the rows the rewrite left visible.
+    pub(crate) async fn list_partition_file_infos_for_scan(
         &self,
         ctx: &SessionState,
         partition_filters: &[Expr],
@@ -602,9 +607,10 @@ impl LakeSoulTableProvider {
         });
         // Read-your-writes: the block's own staged files are not published, so
         // its later statements would otherwise read (and validate keys
-        // against) the state from before its own writes. They belong at the
-        // end of their partition's file list: merge-on-read treats later
-        // versions as the live rows.
+        // against) the state from before its own writes. Adds belong at the
+        // end of their partition's file list (merge-on-read treats later
+        // versions as the live rows), and a rewrite's dels retire the paths it
+        // replaced before its adds are read.
         if let Some(sink) = crate::write_mode::LakeSoulDeferredCommit::from_session(ctx) {
             let staged = sink.staged_commits(self.table_id());
             if !staged.is_empty() {
@@ -3129,13 +3135,19 @@ fn is_vector_type(data_type: &DataType) -> bool {
     }
 }
 
-/// Appends a transaction block's staged files to the partitions a scan will
+/// Applies a transaction block's staged files to the partitions a scan will
 /// read.
 ///
 /// The staged commits are not published, so a scan that lists the published
-/// snapshot misses them. Each commit goes after the files its partition
-/// already has: merge-on-read reads later versions as the live rows, so the
-/// block's own writes win over the rows they replace.
+/// snapshot misses them. A commit's file operations are applied in order, and
+/// the commits themselves in statement order:
+///
+/// * an `add` goes after the files its partition already has: merge-on-read
+///   reads later versions as the live rows, so the block's own write wins over
+///   the rows it replaces;
+/// * a `del` removes that path from the partition. It names a file an earlier
+///   statement of the block (or the published snapshot) listed, never one a
+///   later statement added, so a rewrite hides exactly what it replaced.
 fn overlay_staged_files(
     listed: &mut Vec<(PartitionInfo, Vec<DataFileInfo>)>,
     staged: Vec<DataCommitInfo>,
@@ -3144,28 +3156,23 @@ fn overlay_staged_files(
         if commit.file_ops.is_empty() {
             continue;
         }
-        let files = commit
-            .file_ops
+        let index = match listed
             .iter()
-            .map(|file| DataFileInfo {
-                partition_desc: commit.partition_desc.clone(),
-                path: file.path.clone(),
-                file_op: "add".to_string(),
-                size: file.size,
-                modification_time: commit.timestamp,
-                file_exist_cols: file.file_exist_cols.clone(),
-                ..Default::default()
-            })
-            .collect::<Vec<_>>();
-        match listed
-            .iter_mut()
-            .find(|(info, _)| info.partition_desc == commit.partition_desc)
+            .position(|(info, _)| info.partition_desc == commit.partition_desc)
         {
-            Some((_, existing)) => existing.extend(files),
+            Some(index) => index,
             None => {
                 // A partition the block created: no published version
                 // describes it yet, so the staged files are all the scan
-                // reads.
+                // reads. A commit that only deletes names files of a
+                // partition the scan did not ask for.
+                if !commit
+                    .file_ops
+                    .iter()
+                    .any(|file| file.file_op() == FileOp::Add)
+                {
+                    continue;
+                }
                 listed.push((
                     PartitionInfo {
                         table_id: commit.table_id.clone(),
@@ -3176,8 +3183,38 @@ fn overlay_staged_files(
                         snapshot: commit.commit_id.into_iter().collect(),
                         ..Default::default()
                     },
-                    files,
+                    Vec::new(),
                 ));
+                listed.len() - 1
+            }
+        };
+        let files = &mut listed[index].1;
+        let removed: HashMap<&str, usize> = commit
+            .file_ops
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.file_op() == FileOp::Del)
+            .map(|(index, file)| (file.path.as_str(), index))
+            .collect();
+        if !removed.is_empty() {
+            files.retain(|active| !removed.contains_key(active.path.as_str()));
+        }
+        for (index, file) in commit.file_ops.iter().enumerate() {
+            match file.file_op() {
+                FileOp::Del => {}
+                FileOp::Add
+                    if removed
+                        .get(file.path.as_str())
+                        .is_some_and(|&del| del > index) => {}
+                FileOp::Add => files.push(DataFileInfo {
+                    partition_desc: commit.partition_desc.clone(),
+                    path: file.path.clone(),
+                    file_op: "add".to_string(),
+                    size: file.size,
+                    modification_time: commit.timestamp,
+                    file_exist_cols: file.file_exist_cols.clone(),
+                    ..Default::default()
+                }),
             }
         }
     }

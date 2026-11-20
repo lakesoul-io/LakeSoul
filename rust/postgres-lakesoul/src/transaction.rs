@@ -53,6 +53,7 @@ use lakesoul_datafusion::write_mode::{
 use lakesoul_metadata::{
     LakeSoulMetaDataError, MetaDataClientRef, TransactionTableCommit,
 };
+use lakesoul_metadata_proto::entity::{CommitOp, FileOp};
 use pgwire::api::ClientInfo;
 use pgwire::api::results::{Response, Tag};
 use pgwire::api::store::PortalStore;
@@ -114,9 +115,10 @@ pub(crate) struct TransactionState {
     pub savepoints: Vec<Savepoint>,
     /// Connection and identity locks retained by this client block.
     pub metadata: Arc<tokio::sync::Mutex<Option<lakesoul_metadata::MetadataTransaction>>>,
-    /// Files the block holds, for its limits.
+    /// Files the block created, for its limits. Rewrite `Del` operations name
+    /// published files and are not counted: the block holds nothing for them.
     pub staged_files: usize,
-    /// Bytes the block holds, for its limits.
+    /// Bytes the block created, for its limits.
     pub staged_bytes: u64,
     /// The transactional session settings at `BEGIN` and the session values
     /// that `SET LOCAL` overrides hide.
@@ -268,17 +270,19 @@ impl StagedWriteSink for BlockSink {
                 "the transaction block ended while the statement was writing".to_string(),
             ));
         };
-        let files = write
-            .data_commits
-            .iter()
-            .map(|commit| commit.file_ops.len())
-            .sum::<usize>();
-        let bytes = write
-            .data_commits
-            .iter()
-            .flat_map(|commit| commit.file_ops.iter())
-            .map(|file| file.size.max(0) as u64)
-            .sum::<u64>();
+        // Count only the files the block created: a rewrite's `Del`
+        // operations name published files, which the block does not hold and
+        // must never delete.
+        let mut files = 0usize;
+        let mut bytes = 0u64;
+        for commit in &write.data_commits {
+            for file in &commit.file_ops {
+                if file.file_op() == FileOp::Add {
+                    files += 1;
+                    bytes += file.size.max(0) as u64;
+                }
+            }
+        }
         // The block holds unreferenced files until `COMMIT`: bound both count
         // and size, so an open block cannot fill the warehouse.
         let over_files = self.limits.max_staged_files_per_transaction > 0
@@ -363,13 +367,17 @@ fn clear_sink(session: &ConnectionSession) {
     }
 }
 
-/// Owns the files a block staged until the block's publication outcome is
+/// Owns the files a block created until the block's publication outcome is
 /// known.
 ///
 /// A `COMMIT` can be cancelled or time out while it waits for the metadata
 /// transaction, which drops the statement's future; the block's state is gone
 /// by then, so this is the last owner. The destructor deletes the files unless
 /// the caller declared them published (or possibly published).
+///
+/// Only `add` operations name files the block created. A rewrite's `del`
+/// operations name published files that must never be unlinked: older
+/// snapshots may still reference them, and GC owns them once no snapshot does.
 pub(crate) struct StagedFiles {
     context: SessionContext,
     writes: Option<Vec<StagedWrite>>,
@@ -560,6 +568,13 @@ impl LakeSoulTransactionHook {
         // block gives up with a serialization failure instead of publishing one
         // statement's rows over the peer's. A table with any append-only write
         // is never compared: its files are disjoint from every writer's.
+        //
+        // A rewrite (`CommitOp::UpdateCommit`) is published like any staged
+        // commit: the metadata layer turns the partition's staged sequence into
+        // its version, replacing the previous file set when the sequence
+        // contains a rewrite. Nothing here filters the file operations - the
+        // rewrite's `Del` operations and the replacement semantics travel to
+        // the metadata commit as staged, so incrementals rebuild.
         struct TablePlan {
             table_info: lakesoul_metadata_proto::entity::TableInfo,
             data_commits: Vec<lakesoul_metadata_proto::entity::DataCommitInfo>,
@@ -793,22 +808,25 @@ impl LakeSoulTransactionHook {
                 }
             };
             let target = &mut targets[index].1;
-            // Several statements may now write one partition: the index has to
-            // cover every file they published, not just the last statement's.
+            // Index only newly written paths that survive the whole block.
+            // A rewrite replaces the entire partition, including earlier
+            // staged files and their row counts.
             for commit in &write.data_commits {
-                let paths = commit
-                    .file_ops
-                    .iter()
-                    .map(|op| op.path.clone())
-                    .collect::<Vec<_>>();
-                match target.files.get_mut(&commit.partition_desc) {
-                    Some((staged_paths, _)) => staged_paths.extend(paths),
-                    None => {
-                        target
-                            .files
-                            .insert(commit.partition_desc.clone(), (paths, 0));
-                    }
+                let entry = target
+                    .files
+                    .entry(commit.partition_desc.clone())
+                    .or_default();
+                if commit.commit_op() == CommitOp::UpdateCommit {
+                    entry.0.clear();
+                    entry.1 = 0;
                 }
+                entry.0.extend(
+                    commit
+                        .file_ops
+                        .iter()
+                        .filter(|op| op.file_op() == FileOp::Add)
+                        .map(|op| op.path.clone()),
+                );
             }
             for (partition_desc, rows) in &write.rows {
                 if let Some((_, staged_rows)) = target.files.get_mut(partition_desc) {

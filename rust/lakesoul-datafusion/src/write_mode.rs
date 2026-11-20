@@ -431,6 +431,13 @@ pub struct StagedWrite {
     /// One `data_commit_info` per partition, in the order the statement wrote
     /// them. `COMMIT` publishes them and keeps that order: merge-on-read reads
     /// the partition snapshot as version order.
+    ///
+    /// A rewrite (SQL `UPDATE`/`DELETE`) stages one commit per rewritten
+    /// partition with `CommitOp::UpdateCommit`: its `Del` operations name the
+    /// published paths the statement replaced and its `Add` operations the
+    /// files it wrote. That commit's snapshot replaces the partition's file
+    /// set instead of extending it, and the block's `COMMIT` publishes the
+    /// replacement as an update so incrementals rebuild.
     pub data_commits: Vec<lakesoul_metadata_proto::entity::DataCommitInfo>,
     /// The partition versions the statement was validated against.
     ///
@@ -457,8 +464,10 @@ pub trait StagedWriteSink: Send + Sync {
     /// Records one statement's output in the open block.
     ///
     /// Called once per statement, after its files are fully written. The block
-    /// owns those files from then on: only its `COMMIT` publishes them, and
-    /// only its `ROLLBACK` (or its failure) deletes them.
+    /// owns the files the statement created from then on: only its `COMMIT`
+    /// publishes them, and only its `ROLLBACK` (or its failure) deletes them.
+    /// A rewrite's `Del` operations name published files instead; the block
+    /// never owns those, and they are never unlinked.
     fn stage(&self, write: StagedWrite) -> datafusion::error::Result<()>;
 
     /// The block's staged commits for one table, in statement order.
@@ -590,22 +599,30 @@ pub fn table_source_has_staged_writes(
         .is_some_and(|provider| provider.block_has_staged_writes())
 }
 
-/// Deletes the files of staged writes: `ROLLBACK` and a failed `COMMIT` must
+/// Deletes the files a block created: `ROLLBACK` and a failed `COMMIT` must
 /// leave no object behind.
 ///
-/// The object store comes from `session`'s runtime. A file that is already gone
-/// is not an error, and a failure here is the caller's to log: the files are
-/// unreferenced, so GC is the backstop.
+/// Only `add` operations name files the block created; a `del` names a
+/// published file a rewrite replaced, which must never be unlinked (older
+/// snapshots may still reference it, and GC owns it). Existing writers always
+/// write fresh paths, so filtering by operation is exact rather than a
+/// heuristic. The object store comes from `session`'s runtime. A file that is
+/// already gone is not an error, and a failure here is the caller's to log:
+/// the files are unreferenced, so GC is the backstop.
 pub async fn discard_staged_writes(
     session: &datafusion::prelude::SessionContext,
     writes: &[StagedWrite],
 ) -> datafusion::error::Result<()> {
-    let paths: Vec<String> = writes
-        .iter()
-        .flat_map(|write| write.data_commits.iter())
-        .flat_map(|commit| commit.file_ops.iter())
-        .map(|file| file.path.clone())
-        .collect();
+    let mut paths = Vec::new();
+    for write in writes {
+        for commit in &write.data_commits {
+            for file in &commit.file_ops {
+                if file.file_op() == lakesoul_metadata_proto::entity::FileOp::Add {
+                    paths.push(file.path.clone());
+                }
+            }
+        }
+    }
     if paths.is_empty() {
         return Ok(());
     }
