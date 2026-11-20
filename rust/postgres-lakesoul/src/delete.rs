@@ -35,7 +35,6 @@ use datafusion::sql::sqlparser::ast::{
     Delete, FromTable, Statement, TableFactor, TableObject,
 };
 use datafusion_postgres::QueryHook;
-use datafusion_postgres::datafusion_pg_catalog::sql::PostgresCompatibilityParser;
 use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire::api::ClientInfo;
 use datafusion_postgres::pgwire::api::portal::Format;
@@ -660,49 +659,5 @@ fn table_object(delete: &Delete) -> PgWireResult<TableObject> {
             "0A000",
             "DELETE of a table function or subquery is not supported".to_string(),
         )),
-    }
-}
-
-/// Position of the first `DELETE` in a multi-statement simple-query message.
-pub(crate) fn first_delete_in_batch(statements: &[String]) -> Option<usize> {
-    if statements.len() < 2 {
-        return None;
-    }
-    let parser = PostgresCompatibilityParser::new();
-    statements.iter().position(|sql| {
-        parser.parse(sql).is_ok_and(|parsed| {
-            parsed
-                .iter()
-                .any(|statement| matches!(statement, Statement::Delete(_)))
-        })
-    })
-}
-
-/// The failure for a `DELETE` that shares its simple-query message.
-pub(crate) fn refuse_delete_in_batch() -> PgWireError {
-    crate::ddl::feature_not_supported(
-        "DELETE cannot be combined with other statements in one simple-query \
-         message: implicit transaction support for multi-statement batches is not available yet; \
-         split the statements or use an explicit BEGIN block"
-            .to_string(),
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_batch_with_delete_is_detected() {
-        let statements = vec![
-            "select 1".to_string(),
-            "delete from t where id = 1".to_string(),
-        ];
-        assert_eq!(first_delete_in_batch(&statements), Some(1));
-    }
-
-    #[test]
-    fn a_single_delete_is_not_a_batch() {
-        assert_eq!(first_delete_in_batch(&["delete from t".to_string()]), None);
     }
 }
