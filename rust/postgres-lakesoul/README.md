@@ -661,7 +661,7 @@ reclaimed by GC after the retention window.
 | Table / predicate | Representation |
 | --- | --- |
 | CDC table with a primary key | tombstone row (`change column = 'delete'`) written through the ordinary INSERT sink |
-| ordinary primary-key table, no `RETURNING` | atomic partition rewrites against exact file lists; can stage inside an explicit transaction |
+| ordinary primary-key table, no `RETURNING` or applicable row policies | atomic partition rewrites against exact file lists; can stage inside an explicit transaction |
 | non-CDC, predicate only names range-partition columns | `commit_replace` with empty snapshots for the matching partitions |
 | non-CDC, any other predicate | the affected partitions are rewritten without the matching rows and replaced with one `UpdateCommit` |
 | no primary key | the whole table or the affected partitions are rewritten |
@@ -674,6 +674,12 @@ the same partition files, including transaction-local additions and removals.
 The commit checks the table identity and partition versions. A race returns
 `40001`; if the commit outcome is unknown (`40003`), the coordinator retains
 potentially published files. Incremental readers rebuild rewritten partitions.
+
+This path supports `IN (SELECT ...)`, uncorrelated `NOT IN`, and
+`EXISTS`/`NOT EXISTS` in the predicate. It evaluates subqueries in a single
+`WHERE` query against the fixed target files, then rewrites survivors by key.
+Nested or correlated `NOT IN` and quantified `ANY`/`ALL` are refused with
+`0A000` rather than risking different SQL NULL semantics.
 
 The other rewrites run a survivor query with a fixed snapshot, collect its
 files through a private `StagedWriteSink`, and publish with

@@ -326,7 +326,15 @@ async fn execute(
         DeletePlan::Keyed(plan) => {
             let deleted = keyed::execute_delete(session_context, plan, params)
                 .await
-                .map_err(insert_error)?;
+                .map_err(|error| {
+                    if let datafusion::error::DataFusionError::External(cause) = &error
+                        && let Some(error) =
+                            cause.downcast_ref::<keyed::DeletePlanError>()
+                    {
+                        return user_error(error.sqlstate(), error.to_string());
+                    }
+                    insert_error(error)
+                })?;
             return Ok(Response::Execution(
                 Tag::new("DELETE").with_rows(deleted as usize),
             ));

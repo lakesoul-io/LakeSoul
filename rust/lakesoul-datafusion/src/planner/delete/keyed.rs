@@ -33,30 +33,38 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use arrow::array::{Array, ArrayRef, BooleanArray};
+use arrow::array::{Array, ArrayRef, BooleanArray, UInt64Array};
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaBuilder, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use arrow::row::{RowConverter, SortField};
 use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, ParamValues, TableReference};
+use datafusion::common::{Column, ParamValues, ScalarValue, TableReference};
 use datafusion::datasource::{DefaultTableSource, TableProvider, source_as_provider};
 use datafusion::error::{DataFusionError, Result as DFResult};
-use datafusion::execution::TaskContext;
+use datafusion::execution::{SessionState, TaskContext};
 use datafusion::logical_expr::dml::{DmlStatement, WriteOp};
+use datafusion::logical_expr::logical_plan::{SubqueryAlias, TableScanBuilder};
+use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{
     Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, TableSource, TableType,
 };
+use datafusion::physical_expr::expressions::{Column as PhysicalColumn, Literal};
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, Partitioning, PlanProperties,
     SendableRecordBatchStream, execute_stream,
 };
+use datafusion::physical_planner::PhysicalPlanner;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::parser::Statement as DfStatement;
 use datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken;
@@ -74,6 +82,7 @@ use lakesoul_metadata_proto::entity::{
 };
 use rootcause::compat::boxed_error::IntoBoxedError;
 
+use super::super::physical_planner::LakeSoulPhysicalPlanner;
 use super::super::update::{RuntimeSubqueryGuard, SnapshotMode};
 use crate::catalog::LakeSoulProviderOptions;
 use crate::datasource::file_format::{
@@ -81,7 +90,7 @@ use crate::datasource::file_format::{
     remove_files,
 };
 use crate::datasource::table_provider::LakeSoulTableProvider;
-use crate::distributed::planner::plan_contains_subquery;
+use crate::distributed::planner::{local_key_scan_session, plan_contains_subquery};
 use crate::write_mode::{
     FixedSnapshot, FixedSnapshotCommitKind, LakeSoulDeferredCommit,
     LakeSoulFixedSnapshot, LakeSoulSnapshotGuard, StagedWrite, UpdateUnsupported,
@@ -95,6 +104,9 @@ pub const UNDEFINED_TABLE: &str = "42P01";
 
 /// Column name of the predicate result the analysis plan carries.
 const MATCHED_COLUMN: &str = "__lakesoul_delete_matched";
+const PARTITION_COLUMN: &str = "__lakesoul_delete_partition";
+
+type PartitionFiles = (PartitionInfo, Vec<DataFileInfo>);
 
 /// The identity a prepared `DELETE` was analysed against.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,7 +400,7 @@ pub async fn plan_delete_with_provider(
     let schema = provider.schema();
     let primary_keys = provider.primary_key_columns().to_vec();
 
-    let marker = marker_column(&schema);
+    let marker = internal_column(&schema, MATCHED_COLUMN);
     let analysis_query =
         analysis_query(&table, &schema, &marker, delete.selection.as_ref());
     let analysis_plan = match session
@@ -636,68 +648,123 @@ pub async fn execute_delete(
         let predicate = predicate.expect("checked above");
         let key_fields = key_fields(&schema, &primary_keys)?;
 
-        for partition_files in partitions {
-            if partition_files.1.is_empty() {
-                continue;
-            }
-            let fixed = Arc::new(DeletePartition {
+        let partitions = Arc::new(partitions);
+        let mut matched = if has_membership_subquery(&analysis_input)? {
+            let partition_column = internal_column(&schema, PARTITION_COLUMN);
+            let mut tagged_schema = SchemaBuilder::from(schema.as_ref());
+            tagged_schema.push(Field::new(&partition_column, DataType::UInt64, false));
+            let source = Arc::new(DefaultTableSource::new(Arc::new(DeleteTarget {
                 provider: Arc::clone(&provider),
-                partition_files,
-            });
-            let partition_scan = fixed_partition_plan(
-                &scan_input,
-                Arc::new(DefaultTableSource::new(fixed.clone())),
-            )?;
-            let (partition, active) = &fixed.partition_files;
-            let scan = scan_matched(
+                partitions: Arc::clone(&partitions),
+                schema: Arc::new(tagged_schema.finish()),
+            })));
+            let target = fixed_target_plan(&scan_input, source)?;
+            let matched = scan_subquery_matches(
                 &state,
-                partition_scan.clone(),
-                &predicate,
+                target,
+                predicate.clone(),
                 &schema,
                 &primary_keys,
                 &key_fields,
-                &marker,
+                &partition_column,
+                partitions.len(),
                 &task_ctx,
             )
             .await?;
-            if scan.matched == 0 {
+            Some(matched)
+        } else {
+            None
+        };
+
+        for (id, (partition, active)) in partitions.iter().enumerate() {
+            if active.is_empty() {
                 continue;
             }
-            deleted += scan.matched;
-            if scan.matched == scan.total {
-                // Every visible row in the partition matched: publish an
-                // empty partition without a second scan or an empty file.
-                commits.push(update_commit(&table_info, partition, active, Vec::new()));
-                rows.push((partition.partition_desc.clone(), 0));
-                continue;
-            }
+            let matched_keys = match &mut matched {
+                Some(matched) => match matched.remove(&id) {
+                    Some(keys) => Some(keys),
+                    None => continue,
+                },
+                None => None,
+            };
+            let source = Arc::new(DefaultTableSource::new(Arc::new(DeletePartition {
+                provider: Arc::clone(&provider),
+                partitions: Arc::clone(&partitions),
+                id,
+            })));
+            let partition_scan = fixed_target_plan(&scan_input, source)?;
+            let (keys, matched_rows, expected_survivors) =
+                if let Some(keys) = matched_keys {
+                    let matched_rows = keys.len() as u64;
+                    (keys, matched_rows, None)
+                } else {
+                    let scan = scan_matched(
+                        &state,
+                        partition_scan.clone(),
+                        &predicate,
+                        &schema,
+                        &primary_keys,
+                        &key_fields,
+                        &marker,
+                        &task_ctx,
+                    )
+                    .await?;
+                    if scan.matched == 0 {
+                        continue;
+                    }
+                    if scan.matched == scan.total {
+                        // The first pass counted every row. No rewrite is needed.
+                        deleted += scan.matched;
+                        commits.push(update_commit(
+                            &table_info,
+                            partition,
+                            active,
+                            Vec::new(),
+                        ));
+                        rows.push((partition.partition_desc.clone(), 0));
+                        continue;
+                    }
+                    (scan.keys, scan.matched, Some(scan.total - scan.matched))
+                };
+            let counts = expected_survivors
+                .is_none()
+                .then(|| Arc::new(RewriteCounts::default()));
 
             let (mut survivors, attempted) = write_survivors(
                 &state,
                 partition_scan,
                 &schema,
                 &primary_keys,
-                scan.keys,
+                keys,
                 &table_info,
                 &task_ctx,
+                counts.clone(),
             )
             .await?;
             // Own every path the writer opened before checking the report: a
             // rejected or truncated report must not leak a written file.
             files.add(attempted);
-            let (adds, survivor_rows) =
-                survivors.remove(&partition.partition_desc).ok_or_else(|| {
-                    DataFusionError::Internal(format!(
-                        "DELETE did not rewrite survivors of partition {}",
+            let expected_survivors = if let Some(counts) = counts {
+                if counts.removed.load(Ordering::Relaxed) != matched_rows {
+                    return Err(DataFusionError::Internal(format!(
+                        "DELETE did not remove its matched keys from partition {}",
                         partition.partition_desc,
-                    ))
-                })?;
-            if !survivors.is_empty() || survivor_rows != scan.total - scan.matched {
+                    )));
+                }
+                counts.kept.load(Ordering::Relaxed)
+            } else {
+                expected_survivors.expect("the first pass counted the survivors")
+            };
+            let (adds, survivor_rows) = survivors
+                .remove(&partition.partition_desc)
+                .unwrap_or_default();
+            if !survivors.is_empty() || survivor_rows != expected_survivors {
                 return Err(DataFusionError::Internal(format!(
                     "DELETE rewrite did not preserve exactly the survivors of partition {}",
                     partition.partition_desc,
                 )));
             }
+            deleted += matched_rows;
             commits.push(update_commit(&table_info, partition, active, adds));
             rows.push((partition.partition_desc.clone(), survivor_rows));
         }
@@ -889,6 +956,86 @@ async fn scan_matched(
     })
 }
 
+/// Evaluate one real WHERE over all outer partitions, before writing any
+/// files. Only the matched (partition ID, key) pairs cross into the rewrite.
+#[allow(clippy::too_many_arguments)]
+async fn scan_subquery_matches(
+    state: &SessionState,
+    target: LogicalPlan,
+    predicate: Expr,
+    schema: &Schema,
+    primary_keys: &[String],
+    key_fields: &[SortField],
+    partition_column: &str,
+    partition_count: usize,
+    task_ctx: &Arc<TaskContext>,
+) -> DFResult<HashMap<usize, HashSet<Vec<u8>>>> {
+    let columns = primary_keys
+        .iter()
+        .map(|key| Expr::Column(Column::from_name(key)))
+        .chain(std::iter::once(Expr::Column(Column::from_name(
+            partition_column,
+        ))))
+        .collect::<Vec<_>>();
+    let plan = LogicalPlanBuilder::from(target)
+        .filter(predicate)?
+        .project(columns)?
+        .build()?;
+    let state = local_key_scan_session(state)?;
+    let plan = state.optimize(&plan)?;
+    if has_membership_subquery(&plan)? {
+        return Err(unsupported_subquery(
+            "a subquery that cannot be decorrelated",
+        ));
+    }
+    // Partition IDs refer to this coordinator's captured file list. Do not
+    // replan this scan or split its subquery execution across worker stages.
+    let physical = LakeSoulPhysicalPlanner::new()
+        .create_physical_plan(&plan, &state)
+        .await?;
+    let mut stream = execute_stream(physical, Arc::clone(task_ctx))?;
+    let converter = RowConverter::new(key_fields.to_vec())?;
+    let mut matched = HashMap::<usize, HashSet<Vec<u8>>>::new();
+    let key_types = primary_keys
+        .iter()
+        .map(|key| schema.field_with_name(key).map(Field::data_type))
+        .collect::<Result<Vec<_>, _>>()?;
+    while let Some(batch) = stream.next().await {
+        let batch = batch?;
+        let ids = batch
+            .column_by_name(partition_column)
+            .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| {
+                DataFusionError::Internal("DELETE lost its partition ID".into())
+            })?;
+        let keys = primary_keys
+            .iter()
+            .zip(&key_types)
+            .map(|(key, data_type)| {
+                let value = batch.column_by_name(key).ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "DELETE key column '{key}' is missing"
+                    ))
+                })?;
+                Ok(cast(value, data_type)?)
+            })
+            .collect::<DFResult<Vec<_>>>()?;
+        let keys = converter.convert_columns(&keys)?;
+        for (id, key) in ids.iter().zip(keys.iter()) {
+            let id = id
+                .and_then(|id| usize::try_from(id).ok())
+                .filter(|&id| id < partition_count)
+                .ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "DELETE produced an invalid partition ID".into(),
+                    )
+                })?;
+            matched.entry(id).or_default().insert(key.as_ref().to_vec());
+        }
+    }
+    Ok(matched)
+}
+
 /// Rewrite one partition's survivors and return the writer's file reports.
 #[allow(clippy::too_many_arguments)]
 async fn write_survivors(
@@ -899,6 +1046,7 @@ async fn write_survivors(
     keys: HashSet<Vec<u8>>,
     table_info: &Arc<TableInfo>,
     task_ctx: &Arc<TaskContext>,
+    counts: Option<Arc<RewriteCounts>>,
 ) -> DFResult<(PartitionedFile, Vec<String>)> {
     let projection = schema
         .fields()
@@ -914,6 +1062,7 @@ async fn write_survivors(
         Arc::new(keys),
         primary_keys,
         schema,
+        counts,
     )?);
 
     let writer = LakeSoulWriteExec::new(input, None, Arc::clone(table_info))
@@ -972,7 +1121,8 @@ async fn count_rows(
 #[derive(Debug)]
 struct DeletePartition {
     provider: Arc<LakeSoulTableProvider>,
-    partition_files: (PartitionInfo, Vec<DataFileInfo>),
+    partitions: Arc<Vec<PartitionFiles>>,
+    id: usize,
 }
 
 #[async_trait]
@@ -993,27 +1143,96 @@ impl TableProvider for DeletePartition {
         _limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         self.provider
-            .scan_fixed_partition(session, projection, &self.partition_files)
+            .scan_fixed_partition(session, projection, &self.partitions[self.id])
             .await
     }
 }
 
-/// Repoint just the outer target, preserving its qualifiers. Scans inside the
-/// DELETE predicate's subqueries still see the statement's full snapshot.
-fn fixed_partition_plan(
+/// The match query sees all the outer target's captured partitions at once.
+/// Tag each scan with its index in the file list, not a value derived from SQL
+/// partition columns. Only the outer target uses this source.
+#[derive(Debug)]
+struct DeleteTarget {
+    provider: Arc<LakeSoulTableProvider>,
+    partitions: Arc<Vec<PartitionFiles>>,
+    schema: SchemaRef,
+}
+
+#[async_trait]
+impl TableProvider for DeleteTarget {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        session: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        _filters: &[Expr],
+        _limit: Option<usize>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let id_column = self.schema.fields().len() - 1;
+        let projected = match projection {
+            Some(indices) => indices.clone(),
+            None => (0..=id_column).collect(),
+        };
+        let columns = projected
+            .iter()
+            .copied()
+            .filter(|&index| index != id_column)
+            .collect();
+        let mut plans = Vec::new();
+        for (id, partition) in self.partitions.iter().enumerate() {
+            if partition.1.is_empty() {
+                continue;
+            }
+            let scan = self
+                .provider
+                .scan_fixed_partition(session, Some(&columns), partition)
+                .await?;
+            let mut input_col = 0;
+            let expressions = projected.iter().map(|&index| {
+                let name = self.schema.field(index).name();
+                let expr: Arc<dyn PhysicalExpr> = if index == id_column {
+                    Arc::new(Literal::new(ScalarValue::UInt64(Some(id as u64))))
+                } else {
+                    let column = PhysicalColumn::new(name, input_col);
+                    input_col += 1;
+                    Arc::new(column)
+                };
+                (expr, name.clone())
+            });
+            plans.push(Arc::new(ProjectionExec::try_new(expressions, scan)?)
+                as Arc<dyn ExecutionPlan>);
+        }
+        if plans.is_empty() {
+            return Ok(Arc::new(EmptyExec::new(Arc::new(
+                self.schema.project(&projected)?,
+            ))));
+        }
+        UnionExec::try_new(plans)
+    }
+}
+
+/// Repoint just the outer target, preserving its qualifiers. Rebuild the
+/// schema because the statement-wide match scan also exposes a partition ID.
+fn fixed_target_plan(
     scan_input: &LogicalPlan,
     source: Arc<dyn TableSource>,
 ) -> DFResult<LogicalPlan> {
     match scan_input {
-        LogicalPlan::TableScan(scan) => {
-            let mut scan = scan.clone();
-            scan.source = source;
-            Ok(LogicalPlan::TableScan(scan))
-        }
+        LogicalPlan::TableScan(scan) => Ok(LogicalPlan::TableScan(
+            TableScanBuilder::new(scan.table_name.clone(), source).build()?,
+        )),
         LogicalPlan::SubqueryAlias(alias) => {
-            let mut alias = alias.clone();
-            alias.input = Arc::new(fixed_partition_plan(&alias.input, source)?);
-            Ok(LogicalPlan::SubqueryAlias(alias))
+            Ok(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                Arc::new(fixed_target_plan(&alias.input, source)?),
+                alias.alias.clone(),
+            )?))
         }
         _ => Err(DataFusionError::Internal(
             "DELETE analysis did not produce a single target scan".to_string(),
@@ -1134,7 +1353,7 @@ async fn validate_where(
     reject_window_in_where(predicate)?;
     // DataFusion's own `WHERE` analysis rejects an aggregate; the projection
     // path does not. Its error text is the only signal it gives.
-    session
+    let plan = session
         .state()
         .statement_to_plan(DfStatement::Statement(Box::new(Statement::Query(
             Box::new(where_validation_query(target, predicate)),
@@ -1150,7 +1369,75 @@ async fn validate_where(
                 DeletePlanError::DataFusion(error)
             }
         })?;
+    validate_membership_subqueries(&plan)
+}
+
+/// A mark join encodes both FALSE and UNKNOWN as FALSE. Membership is safe
+/// as a direct filter conjunct, where only TRUE matters, but not as the
+/// input to another expression. DataFusion's null-aware anti join also
+/// does not implement per-correlation-group NULL checks for NOT IN.
+fn validate_membership_subqueries(plan: &LogicalPlan) -> Result<(), DeletePlanError> {
+    fn check(expr: &Expr) -> DFResult<TreeNodeRecursion> {
+        expr.apply(|node| {
+            let reason = match node {
+                Expr::InSubquery(_) => {
+                    "an IN or NOT IN subquery outside a top-level WHERE conjunct"
+                }
+                Expr::SetComparison(_) => "a quantified comparison subquery",
+                _ => return Ok(TreeNodeRecursion::Continue),
+            };
+            Err(unsupported_subquery(reason))
+        })
+    }
+
+    plan.apply_with_subqueries(|node| match node {
+        LogicalPlan::Filter(filter) => {
+            for conjunct in split_conjunction(&filter.predicate) {
+                let (candidate, negated) = match conjunct {
+                    Expr::Not(inner) => (inner.as_ref(), true),
+                    _ => (conjunct, false),
+                };
+                if let Expr::InSubquery(in_query) = candidate {
+                    if (negated ^ in_query.negated)
+                        && !in_query.subquery.outer_ref_columns.is_empty()
+                    {
+                        return Err(unsupported_subquery("a correlated NOT IN subquery"));
+                    }
+                    check(&in_query.expr)?;
+                } else {
+                    check(conjunct)?;
+                }
+            }
+            Ok(TreeNodeRecursion::Continue)
+        }
+        _ => node.apply_expressions(check),
+    })
+    .map_err(|error| match error {
+        DataFusionError::External(cause) => match cause.downcast::<DeletePlanError>() {
+            Ok(error) => *error,
+            Err(cause) => DeletePlanError::DataFusion(DataFusionError::External(cause)),
+        },
+        error => DeletePlanError::DataFusion(error),
+    })?;
     Ok(())
+}
+
+fn unsupported_subquery(reason: &str) -> DataFusionError {
+    DataFusionError::External(Box::new(DeletePlanError::Unsupported(reason.to_string())))
+}
+
+fn has_membership_subquery(plan: &LogicalPlan) -> DFResult<bool> {
+    Ok(plan.apply_with_subqueries(|node| {
+        node.apply_expressions(|expr| {
+            expr.apply(|node| {
+                Ok(if matches!(node, Expr::InSubquery(_) | Expr::Exists(_)) {
+                    TreeNodeRecursion::Stop
+                } else {
+                    TreeNodeRecursion::Continue
+                })
+            })
+        })
+    })? == TreeNodeRecursion::Stop)
 }
 
 /// `SELECT true FROM <target> WHERE <predicate>`: the validation plan.
@@ -1257,8 +1544,8 @@ fn query_with_target(
     }
 }
 
-fn marker_column(schema: &Schema) -> String {
-    let mut marker = MATCHED_COLUMN.to_string();
+fn internal_column(schema: &Schema, name: &str) -> String {
+    let mut marker = name.to_string();
     while schema.column_with_name(&marker).is_some() {
         marker.push('_');
     }
@@ -1416,6 +1703,12 @@ impl Drop for NewFilesGuard {
     }
 }
 
+#[derive(Debug, Default)]
+struct RewriteCounts {
+    removed: AtomicU64,
+    kept: AtomicU64,
+}
+
 /// Physical filter that drops rows whose primary key the first pass matched.
 ///
 /// The scan is a merge-on-read view; it may produce a different physical
@@ -1429,6 +1722,7 @@ struct SurvivorFilterExec {
     key_fields: Vec<SortField>,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
+    counts: Option<Arc<RewriteCounts>>,
 }
 
 impl SurvivorFilterExec {
@@ -1437,6 +1731,7 @@ impl SurvivorFilterExec {
         keys: Arc<HashSet<Vec<u8>>>,
         primary_keys: &[String],
         table_schema: &SchemaRef,
+        counts: Option<Arc<RewriteCounts>>,
     ) -> DFResult<Self> {
         let schema = input.schema();
         let key_indices = primary_keys
@@ -1470,6 +1765,7 @@ impl SurvivorFilterExec {
             key_fields,
             schema,
             properties,
+            counts,
         })
     }
 }
@@ -1552,6 +1848,7 @@ impl ExecutionPlan for SurvivorFilterExec {
             key_fields: self.key_fields.clone(),
             schema: Arc::clone(&self.schema),
             properties: Arc::clone(&self.properties),
+            counts: self.counts.clone(),
         }))
     }
 
@@ -1571,6 +1868,7 @@ impl ExecutionPlan for SurvivorFilterExec {
             key_indices,
             key_types,
             converter: RowConverter::new(self.key_fields.clone())?,
+            counts: self.counts.clone(),
         };
         let stream = futures::stream::unfold(state, next_survivor_batch);
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
@@ -1583,6 +1881,7 @@ struct SurvivorFilterState {
     key_indices: Vec<usize>,
     key_types: Vec<DataType>,
     converter: RowConverter,
+    counts: Option<Arc<RewriteCounts>>,
 }
 
 /// Advance the survivor stream by one non-empty filtered batch.
@@ -1617,7 +1916,14 @@ impl SurvivorFilterState {
             rows.iter()
                 .map(|row| Some(!self.keys.contains::<[u8]>(row.as_ref()))),
         );
-        if mask.true_count() == batch.num_rows() {
+        let kept = mask.true_count();
+        if let Some(counts) = &self.counts {
+            counts.kept.fetch_add(kept as u64, Ordering::Relaxed);
+            counts
+                .removed
+                .fetch_add((batch.num_rows() - kept) as u64, Ordering::Relaxed);
+        }
+        if kept == batch.num_rows() {
             return Ok(batch);
         }
         Ok(arrow::compute::filter_record_batch(&batch, &mask)?)

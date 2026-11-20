@@ -874,3 +874,6 @@ async fn a_peer_commit_between_statements_is_a_serialization_failure(
 
 #[path = "keyed_delete_contract.rs"]
 mod keyed_delete_contract;
+
+#[path = "keyed_delete_subqueries.rs"]
+mod keyed_delete_subqueries;
