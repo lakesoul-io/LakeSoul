@@ -393,7 +393,7 @@ impl LakeSoulTableProvider {
         Ok(Arc::new(infos))
     }
 
-    async fn lock_transaction_table(&self) -> DFResult<()> {
+    pub(crate) async fn lock_transaction_table(&self) -> DFResult<()> {
         if let Some(sink) = self
             .deferred_commit
             .as_ref()

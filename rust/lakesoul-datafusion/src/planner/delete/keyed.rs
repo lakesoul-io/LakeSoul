@@ -132,6 +132,11 @@ impl PlannedDelete {
     pub fn plan(&self) -> &LogicalPlan {
         &self.plan
     }
+
+    /// Durable table definition used to validate and publish the rewrite.
+    pub fn table_info(&self) -> &TableInfo {
+        &self.table_info
+    }
 }
 
 impl fmt::Debug for PlannedDelete {
@@ -310,8 +315,6 @@ pub async fn plan_delete(
     table_ref: TableReference,
     mode: SnapshotMode,
 ) -> Result<PlannedDelete, DeletePlanError> {
-    reject_clauses(delete)?;
-    let table = delete_table(delete)?.clone();
     let table_name = table_ref.to_string();
 
     let provider = session
@@ -324,6 +327,19 @@ pub async fn plan_delete(
                 DeletePlanError::DataFusion(error)
             }
         })?;
+    plan_delete_with_provider(session, delete, table_ref, mode, provider).await
+}
+
+/// Plan a keyed rewrite using its already-resolved target provider.
+pub async fn plan_delete_with_provider(
+    session: &SessionContext,
+    delete: &Delete,
+    table_ref: TableReference,
+    mode: SnapshotMode,
+    provider: Arc<dyn TableProvider>,
+) -> Result<PlannedDelete, DeletePlanError> {
+    reject_clauses(delete)?;
+    let table = delete_table(delete)?.clone();
     let provider_source = Arc::clone(&provider);
     let provider: &dyn std::any::Any = provider.as_ref();
     let provider = provider
@@ -441,6 +457,7 @@ pub async fn plan_delete(
     let mut snapshot = None;
     let mut snapshot_guard = None;
     if mode == SnapshotMode::Capture {
+        provider.lock_transaction_table().await?;
         let captured = provider.primary_snapshot().await.map_err(|report| {
             DeletePlanError::DataFusion(DataFusionError::External(
                 report.into_boxed_error(),

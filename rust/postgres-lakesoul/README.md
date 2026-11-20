@@ -661,17 +661,24 @@ reclaimed by GC after the retention window.
 | Table / predicate | Representation |
 | --- | --- |
 | CDC table with a primary key | tombstone row (`change column = 'delete'`) written through the ordinary INSERT sink |
+| ordinary primary-key table, no `RETURNING` | atomic partition rewrites against exact file lists; can stage inside an explicit transaction |
 | non-CDC, predicate only names range-partition columns | `commit_replace` with empty snapshots for the matching partitions |
 | non-CDC, any other predicate | the affected partitions are rewritten without the matching rows and replaced with one `UpdateCommit` |
 | no primary key | the whole table or the affected partitions are rewritten |
 | `appendOnly` | `0A000` |
 | CDC without a primary key | `0A000` |
 
-The rewrite runs the survivor query (`CASE WHEN predicate THEN FALSE ELSE TRUE
-END`, which preserves rows whose predicate is NULL) with a fixed snapshot,
-collects its files through a private `StagedWriteSink`, and publishes them with
-`MetaDataClient::commit_replace`. The private sink reports no staged commits, so
-the survivor query reads the published relation rather than its own output.
+For the primary-key rewrite, only `TRUE` matches the `WHERE` predicate; `FALSE`
+and `NULL` keep the row. The coordinator binds the match and survivor scans to
+the same partition files, including transaction-local additions and removals.
+The commit checks the table identity and partition versions. A race returns
+`40001`; if the commit outcome is unknown (`40003`), the coordinator retains
+potentially published files. Incremental readers rebuild rewritten partitions.
+
+The other rewrites run a survivor query with a fixed snapshot, collect its
+files through a private `StagedWriteSink`, and publish with
+`MetaDataClient::commit_replace`. That sink reports no staged commits, so the
+query reads the published relation rather than its own output.
 `DELETE ... RETURNING` evaluates the returning projection on the same fixed
 snapshot before the commit.
 
@@ -690,7 +697,7 @@ Contracts (`tests/contracts/delete_truncate_contract.rs`, coordinator and two-wo
 | CDC tombstone | `DELETE` hides the key, a later insert revives it, a block stages the tombstone and read-your-writes hides it, rollback restores it, no-PK CDC is `0A000` |
 | Partition clear | `DELETE ... WHERE part = ...` publishes an empty snapshot without rewriting; a general predicate rewrites the remaining partitions |
 | `TRUNCATE` | single/multi-table, `PARTITION (...)`, prepared/extended protocol, `IF EXISTS`, `RESTART IDENTITY CASCADE`, empty snapshots, writes after truncate |
-| Refusals | missing table `42P01`, `DELETE ... USING` `0A000`, appendOnly `DELETE` `0A000`, rewrite/`TRUNCATE` in a block `0A000`, simple-query batch `0A000` |
+| Refusals | missing table `42P01`, `DELETE ... USING` and append-only `DELETE` `0A000`; `TRUNCATE` and non-CDC rewrites other than the ordinary primary-key path are refused inside a block; simple-query write batches are `0A000` |
 | Distributed | the rewrite path runs with two real Flight workers and local fallback disabled |
 
 The vector/text coverage proof now also requires every indexed file to still be
@@ -700,11 +707,10 @@ could answer an index-only query with stale candidates. After a rewrite the
 server rebuilds pending vector/text index shards; a failed build is logged and
 leaves the search path on its exact fallback.
 
-Known Phase 1 boundaries: `DELETE ... USING`/`ORDER BY`/`LIMIT` and multi-table
-`DELETE` are refused; a non-CDC rewrite and `TRUNCATE` are refused inside an
-explicit transaction block (their publication is not staged yet); `MERGE` is not
-implemented. The rewrite cost is the affected partition size, not the deleted
-row count; a key-targeted file rewrite is the planned optimization.
+`DELETE ... USING`/`ORDER BY`/`LIMIT` and multi-table `DELETE` are refused.
+`TRUNCATE` cannot run inside an explicit transaction. The rewrite cost is the
+size of the affected partitions, not the number of rows deleted. `MERGE` is
+not implemented.
 
 ### Time travel: `lakesoul_table_scan(table, mode, value)`
 

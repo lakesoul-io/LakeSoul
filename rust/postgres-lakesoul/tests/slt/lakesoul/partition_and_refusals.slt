@@ -36,6 +36,9 @@ DELETE FROM slt_parts USING slt_parts AS other WHERE slt_parts.id = other.id
 statement error (0A000)
 INSERT INTO slt_parts SELECT 4, id, 40 FROM slt_parts WHERE part = 1 RETURNING id + 1
 
+statement count 3
+DELETE FROM slt_parts WHERE id = 1
+
 statement error (0A000)
 CREATE TABLE slt_ctas AS SELECT * FROM slt_parts
 
@@ -45,7 +48,7 @@ SET LOCAL lakesoul.read.time_travel = '2026-01-01T00:00:00Z'
 query I
 SELECT COUNT(*) FROM slt_parts
 ----
-4
+1
 
 statement ok
 DROP TABLE slt_parts

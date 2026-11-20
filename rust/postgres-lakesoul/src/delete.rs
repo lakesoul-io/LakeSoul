@@ -46,7 +46,8 @@ use datafusion_postgres::pgwire::messages::response::TransactionStatus;
 use futures::stream;
 use lakesoul_datafusion::datasource::table_provider::LakeSoulTableProvider;
 use lakesoul_datafusion::planner::delete::{
-    DeletePlanError, DeleteStrategy, PlannedDelete, plan_delete,
+    DeletePlanError, DeleteStrategy, PlannedDelete, keyed, plan_delete_with_provider,
+    resolve_delete_provider,
 };
 use lakesoul_datafusion::planner::update::SnapshotMode;
 use lakesoul_datafusion::write_mode::{
@@ -85,11 +86,11 @@ impl QueryHook for DeleteStatementHook {
                         &database,
                         SnapshotMode::Capture,
                         &meta_client,
+                        status,
                     )
                     .await?;
-                    reject_for_strategy(status, session_context, planned.strategy)?;
                     let format = current_result_format(client);
-                    execute(&planned, None, &format, session_context, &meta_client).await
+                    execute(planned, None, &format, session_context, &meta_client).await
                 }
                 .await,
             )
@@ -116,10 +117,13 @@ impl QueryHook for DeleteStatementHook {
                         &database,
                         SnapshotMode::PlanOnly,
                         &meta_client,
+                        status,
                     )
                     .await?;
-                    reject_for_strategy(status, session_context, planned.strategy)?;
-                    Ok(planned.describe)
+                    Ok(match planned {
+                        DeletePlan::Standard(plan) => plan.describe,
+                        DeletePlan::Keyed(plan) => plan.plan,
+                    })
                 }
                 .await,
             )
@@ -164,12 +168,12 @@ impl QueryHook for DeleteStatementHook {
                         &database,
                         SnapshotMode::Capture,
                         &meta_client,
+                        status,
                     )
                     .await?;
-                    reject_for_strategy(status, session_context, planned.strategy)?;
                     let format = current_result_format(client);
                     execute(
-                        &planned,
+                        planned,
                         Some(params),
                         &format,
                         session_context,
@@ -200,40 +204,76 @@ fn meta_client(client: &(impl ClientInfo + ?Sized)) -> PgWireResult<MetaDataClie
     Ok(Arc::clone(&session.meta_client))
 }
 
+// One plan is built and consumed per DELETE; boxing adds an allocation.
+#[allow(clippy::large_enum_variant)]
+enum DeletePlan {
+    Standard(PlannedDelete),
+    Keyed(keyed::PlannedDelete),
+}
+
 async fn plan_with(
     delete: &Delete,
     session_context: &SessionContext,
     database: &str,
     mode: SnapshotMode,
     meta_client: &MetaDataClientRef,
-) -> PgWireResult<PlannedDelete> {
+    status: TransactionStatus,
+) -> PgWireResult<DeletePlan> {
     let (table_ref, table_name) = target_reference(&table_object(delete)?, database)?;
-    let provider = session_context
-        .table_provider(table_ref.clone())
-        .await
-        .map_err(|error| {
-            user_error(
-                UNDEFINED_TABLE,
-                format!("relation \"{table_name}\" does not exist: {error}"),
-            )
-        })?;
-    let schema = provider.schema();
-    let read = crate::policy_rules::delete_read_columns(delete, &schema);
-    crate::acl::require_table_delete(session_context, database, &table_name, &read)
-        .await?;
-    let planned = plan_delete(session_context, delete, table_ref, mode)
+    let provider = resolve_delete_provider(session_context, delete, &table_ref)
         .await
         .map_err(plan_error)?;
+    let read = crate::policy_rules::delete_read_columns(delete, &provider.schema());
+    let access =
+        crate::acl::require_table_delete(session_context, database, &table_name, &read)
+            .await?;
+    // Fixed-file target scans do not run through the row-policy analyzer.
+    let needs_row_policy = access.is_some_and(|access| access.subject_to_rls());
+    let table: &dyn std::any::Any = provider.as_ref();
+    let planned = if !needs_row_policy
+        && delete.returning.is_none()
+        && table
+            .downcast_ref::<LakeSoulTableProvider>()
+            .is_some_and(|table| table.update_unsupported().is_none())
+    {
+        let plan = keyed::plan_delete_with_provider(
+            session_context,
+            delete,
+            table_ref,
+            mode,
+            provider,
+        )
+        .await
+        .map_err(|error| match error {
+            keyed::DeletePlanError::DataFusion(error) => {
+                PgWireError::ApiError(Box::new(error))
+            }
+            other => user_error(other.sqlstate(), other.to_string()),
+        })?;
+        reject_transaction(status, session_context, "DELETE")?;
+        DeletePlan::Keyed(plan)
+    } else {
+        let plan =
+            plan_delete_with_provider(session_context, delete, table_ref, mode, provider)
+                .await
+                .map_err(plan_error)?;
+        reject_for_strategy(status, session_context, plan.strategy)?;
+        DeletePlan::Standard(plan)
+    };
+    let table_info = match &planned {
+        DeletePlan::Standard(plan) => plan.table_info.as_ref(),
+        DeletePlan::Keyed(plan) => plan.table_info(),
+    };
     if let Some(policy) = crate::policy_rules::policy_session(session_context) {
         policy.set_statement_context(crate::policy_rules::PolicyContext {
             command: lakesoul_metadata::acl::PolicyCommand::Delete,
-            target_table_id: Some(planned.identity.table_id.clone()),
+            target_table_id: Some(table_info.table_id.clone()),
             apply_select_to_target: delete.selection.is_some()
                 || delete.returning.is_some(),
             skip_column_check_target: true,
         });
     }
-    if crate::alter::subscription_of(meta_client, &planned.identity.table_id)
+    if crate::alter::subscription_of(meta_client, &table_info.table_id)
         .await?
         .is_some()
     {
@@ -241,7 +281,7 @@ async fn plan_with(
             "DELETE is not supported on \"{table_name}\": it is the target of a subscription"
         )));
     }
-    if crate::alter::is_ivm_table(&planned.table_info) {
+    if crate::alter::is_ivm_table(table_info) {
         return Err(crate::ddl::feature_not_supported(format!(
             "DELETE is not supported on \"{table_name}\": IVM owns the table"
         )));
@@ -275,12 +315,23 @@ fn plan_error(error: DeletePlanError) -> PgWireError {
 }
 
 async fn execute(
-    planned: &PlannedDelete,
+    planned: DeletePlan,
     params: Option<&ParamValues>,
     format: &Format,
     session_context: &SessionContext,
     meta_client: &MetaDataClientRef,
 ) -> PgWireResult<Response> {
+    let planned = match planned {
+        DeletePlan::Standard(plan) => plan,
+        DeletePlan::Keyed(plan) => {
+            let deleted = keyed::execute_delete(session_context, plan, params)
+                .await
+                .map_err(insert_error)?;
+            return Ok(Response::Execution(
+                Tag::new("DELETE").with_rows(deleted as usize),
+            ));
+        }
+    };
     let count = session_context
         .execute_logical_plan(bind(&planned.count, params)?)
         .await
@@ -323,8 +374,8 @@ async fn execute(
             dataframe.collect().await.map_err(insert_error)?;
         }
         DeleteStrategy::Rewrite => {
-            let writes = execute_rewrite(planned, params, session_context).await?;
-            publish_rewrite(planned, writes, session_context, meta_client).await?;
+            let writes = execute_rewrite(&planned, params, session_context).await?;
+            publish_rewrite(&planned, writes, session_context, meta_client).await?;
         }
         DeleteStrategy::PartitionClear => {
             let expected = planned

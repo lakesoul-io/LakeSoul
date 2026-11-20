@@ -182,11 +182,20 @@ async fn plan_delete_impl(
     table_ref: TableReference,
     mode: SnapshotMode,
 ) -> Result<PlannedDelete, DeletePlanError> {
-    reject_shape(delete)?;
+    let provider = resolve_delete_provider(session, delete, &table_ref).await?;
+    plan_delete_with_provider(session, delete, table_ref, mode, provider).await
+}
 
-    let (target_name, table_factor) = delete_target(delete)?;
+/// Resolve the target once when choosing between DELETE strategies.
+pub async fn resolve_delete_provider(
+    session: &SessionContext,
+    delete: &Delete,
+    table_ref: &TableReference,
+) -> Result<Arc<dyn TableProvider>, DeletePlanError> {
+    reject_shape(delete)?;
+    let (target_name, _) = delete_target(delete)?;
     let table_name = target_name.to_string();
-    let provider = session
+    session
         .table_provider(table_ref.clone())
         .await
         .map_err(|error| {
@@ -195,7 +204,19 @@ async fn plan_delete_impl(
             } else {
                 DeletePlanError::DataFusion(error)
             }
-        })?;
+        })
+}
+
+/// Plan a DELETE using its already-resolved target provider.
+pub async fn plan_delete_with_provider(
+    session: &SessionContext,
+    delete: &Delete,
+    table_ref: TableReference,
+    mode: SnapshotMode,
+    provider: Arc<dyn TableProvider>,
+) -> Result<PlannedDelete, DeletePlanError> {
+    let (target_name, table_factor) = delete_target(delete)?;
+    let table_name = target_name.to_string();
     let provider_source = Arc::clone(&provider);
     let provider_any: &dyn std::any::Any = provider.as_ref();
     let provider = provider_any
