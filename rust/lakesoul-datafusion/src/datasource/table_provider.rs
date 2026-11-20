@@ -2558,6 +2558,86 @@ impl TableProvider for LakeSoulTableProvider {
         TableType::Base
     }
 
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> DFResult<Vec<TableProviderFilterPushDown>> {
+        let verdicts = filters
+            .iter()
+            .map(|filter| {
+                filter_pushdown_verdict(
+                    self.pushdown_filters,
+                    &self.primary_keys,
+                    &self.range_partitions,
+                    filter,
+                )
+            })
+            .collect::<Vec<_>>();
+        trace!(
+            filter_count = filters.len(),
+            ?filters,
+            ?verdicts,
+            "evaluated filter pushdown"
+        );
+        Ok(verdicts)
+    }
+
+    #[instrument(
+        name = "table_insert_plan",
+        level = "info",
+        skip_all,
+        fields(
+            table_id = %self.table_id(),
+            table_name = %self._table_name(),
+            insert_op = ?insert_op,
+        ),
+        err
+    )]
+    // The async wrapper is needed to coerce the inner future to 'async_trait.
+    #[allow(clippy::redundant_async_block)]
+    fn insert_into<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        state: &'life1 dyn Session,
+        input: Arc<dyn ExecutionPlan>,
+        insert_op: InsertOp,
+    ) -> futures::future::BoxFuture<'async_trait, DFResult<Arc<dyn ExecutionPlan>>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let state = state.as_any().downcast_ref::<SessionState>().unwrap();
+        // Sink related option, apart from format
+        let config = FileSinkConfig {
+            original_url: "".to_string(),
+            object_store_url: self.table_paths()[0].object_store(),
+            table_paths: self.table_paths().clone(),
+            file_group: FileGroup::new(vec![]),
+            output_schema: self.schema(),
+            table_partition_cols: self.options().table_partition_cols.clone(),
+            insert_op,
+            keep_partition_by_columns: false,
+            // The table's own format decides the sink's file extension; the
+            // LakeSoul sink writes one file per input partition itself.
+            // Actually, we don't need to set `file_extension` here, as the
+            // LakeSoul sink will set it to the table's format extension.
+            file_extension: self.options().format.get_ext(),
+            file_output_mode: FileOutputMode::Automatic,
+        };
+
+        let _unsorted: Vec<Vec<Expr>> = vec![];
+        // todo: fix this
+        let order_requirements = None;
+
+        let future = self.options().format.create_writer_physical_plan(
+            input,
+            state,
+            config,
+            order_requirements,
+        );
+        Box::pin(async move { future.await })
+    }
+
     #[instrument(
         name = "table_scan",
         level = "info",
@@ -2578,8 +2658,36 @@ impl TableProvider for LakeSoulTableProvider {
         filters: &[Expr], // TODO
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        self.scan_inner(session_state, projection, filters, limit, None)
+            .await
+    }
+}
+
+impl LakeSoulTableProvider {
+    /// Scan exactly the files already listed for this partition, including
+    /// transaction-local changes. Do not re-list or prune them by SQL values.
+    pub(crate) async fn scan_fixed_partition(
+        &self,
+        session: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        partition: &(PartitionInfo, Vec<DataFileInfo>),
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        self.scan_inner(session, projection, &[], None, Some(partition))
+            .await
+    }
+
+    async fn scan_inner(
+        &self,
+        session_state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+        fixed_partition: Option<&(PartitionInfo, Vec<DataFileInfo>)>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let scan_started = Instant::now();
-        self.lock_transaction_table().await?;
+        if fixed_partition.is_none() {
+            self.lock_transaction_table().await?;
+        }
         let session_state = session_state
             .as_any()
             .downcast_ref::<SessionState>()
@@ -2592,7 +2700,8 @@ impl TableProvider for LakeSoulTableProvider {
         // The vector/text indexes describe the latest files; a pinned read
         // view must not use them, or it could return rows that only exist in
         // a newer version.  The scan then falls back to merge-on-read.
-        let index_pushdown_allowed = self.read_snapshot.is_none()
+        let index_pushdown_allowed = fixed_partition.is_none()
+            && self.read_snapshot.is_none()
             && crate::write_mode::LakeSoulFixedSnapshot::from_session(session_state)
                 .is_none();
         let vector_search = if index_pushdown_allowed {
@@ -2680,7 +2789,9 @@ impl TableProvider for LakeSoulTableProvider {
         // key) let the scan fetch only the matching rows (vortex only); the
         // optimizer keeps re-applying the filter above the scan, so a
         // superset candidate set is safe.
-        let key_constraint = {
+        let key_constraint = if classified.pk_candidates.is_empty() {
+            None
+        } else {
             let fields = self
                 .primary_keys
                 .iter()
@@ -2713,18 +2824,24 @@ impl TableProvider for LakeSoulTableProvider {
         // range or list request is issued, and the provider builds descriptors
         // rather than per-file scan plans.
         let list_started = Instant::now();
-        let fixed_snapshot = self.scan_snapshot(session_state)?;
-        let partition_file_infos = self
-            .list_partition_file_infos_for_scan(
-                session_state,
-                &classified.partition_pruning,
-                fixed_snapshot,
-            )
-            .await
-            .map_err(|report| match report.downcast_report::<DataFusionError>() {
-                Ok(report) => report.into_current_context(),
-                Err(report) => DataFusionError::External(report.into_boxed_error()),
-            })?;
+        let listed;
+        let partition_file_infos = if let Some(partition) = fixed_partition {
+            std::slice::from_ref(partition)
+        } else {
+            let fixed_snapshot = self.scan_snapshot(session_state)?;
+            listed = self
+                .list_partition_file_infos_for_scan(
+                    session_state,
+                    &classified.partition_pruning,
+                    fixed_snapshot,
+                )
+                .await
+                .map_err(|report| match report.downcast_report::<DataFusionError>() {
+                    Ok(report) => report.into_current_context(),
+                    Err(report) => DataFusionError::External(report.into_boxed_error()),
+                })?;
+            listed.as_slice()
+        };
         let list_ms = list_started.elapsed().as_secs_f64() * 1000.0;
 
         if partition_file_infos
@@ -2803,7 +2920,7 @@ impl TableProvider for LakeSoulTableProvider {
         // in the order the selected snapshot produced them, and each unit keeps
         // every version of its own keys together.
         let mut partition_units = Vec::<Vec<ScanWorkUnit>>::new();
-        for (partition, files) in &partition_file_infos {
+        for (partition, files) in partition_file_infos {
             let units = self.lazy_work_units_for_partition(partition, files)?;
             if !units.is_empty() {
                 partition_units.push(units);
@@ -2995,86 +3112,6 @@ impl TableProvider for LakeSoulTableProvider {
             "scan planning table summary"
         );
         result
-    }
-
-    fn supports_filters_pushdown(
-        &self,
-        filters: &[&Expr],
-    ) -> DFResult<Vec<TableProviderFilterPushDown>> {
-        let verdicts = filters
-            .iter()
-            .map(|filter| {
-                filter_pushdown_verdict(
-                    self.pushdown_filters,
-                    &self.primary_keys,
-                    &self.range_partitions,
-                    filter,
-                )
-            })
-            .collect::<Vec<_>>();
-        trace!(
-            filter_count = filters.len(),
-            ?filters,
-            ?verdicts,
-            "evaluated filter pushdown"
-        );
-        Ok(verdicts)
-    }
-
-    #[instrument(
-        name = "table_insert_plan",
-        level = "info",
-        skip_all,
-        fields(
-            table_id = %self.table_id(),
-            table_name = %self._table_name(),
-            insert_op = ?insert_op,
-        ),
-        err
-    )]
-    // The async wrapper is needed to coerce the inner future to 'async_trait.
-    #[allow(clippy::redundant_async_block)]
-    fn insert_into<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        state: &'life1 dyn Session,
-        input: Arc<dyn ExecutionPlan>,
-        insert_op: InsertOp,
-    ) -> futures::future::BoxFuture<'async_trait, DFResult<Arc<dyn ExecutionPlan>>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        let state = state.as_any().downcast_ref::<SessionState>().unwrap();
-        // Sink related option, apart from format
-        let config = FileSinkConfig {
-            original_url: "".to_string(),
-            object_store_url: self.table_paths()[0].object_store(),
-            table_paths: self.table_paths().clone(),
-            file_group: FileGroup::new(vec![]),
-            output_schema: self.schema(),
-            table_partition_cols: self.options().table_partition_cols.clone(),
-            insert_op,
-            keep_partition_by_columns: false,
-            // The table's own format decides the sink's file extension; the
-            // LakeSoul sink writes one file per input partition itself.
-            // Actually, we don't need to set `file_extension` here, as the
-            // LakeSoul sink will set it to the table's format extension.
-            file_extension: self.options().format.get_ext(),
-            file_output_mode: FileOutputMode::Automatic,
-        };
-
-        let _unsorted: Vec<Vec<Expr>> = vec![];
-        // todo: fix this
-        let order_requirements = None;
-
-        let future = self.options().format.create_writer_physical_plan(
-            input,
-            state,
-            config,
-            order_requirements,
-        );
-        Box::pin(async move { future.await })
     }
 }
 

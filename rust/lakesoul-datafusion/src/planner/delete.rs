@@ -21,6 +21,8 @@
 //! of deleting the key. Phase 1 therefore rewrites the affected partitions;
 //! a key-targeted file rewrite is a later optimization.
 
+pub mod keyed;
+
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
