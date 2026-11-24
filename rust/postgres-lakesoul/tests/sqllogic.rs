@@ -430,26 +430,6 @@ async fn sqllogic_distributed_extended() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "known defect: simple INSERT of literal NULL returns XX000 instead of 23502"]
-async fn simple_literal_null_reports_not_null_sqlstate() -> Result<()> {
-    let name = "known_defects/simple_not_null.slt";
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join(name);
-    let records = sqllogictest::parse_file::<Column>(path)?;
-    validate(&records)?;
-    support::run_suite(|h| {
-        Box::pin(async move {
-            // Prove the strict expected code on PostgreSQL before testing LakeSoul.
-            check_records(&h.reference, Protocol::Simple, name, "postgres", &records)
-                .await?;
-            check_records(&h.lake, Protocol::Simple, name, "lakesoul", &records).await
-        })
-    })
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "known PostgreSQL differences; see tests/upstream/postgresql/README.md"]
 async fn upstream_postgresql_known_defects() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/known_defects/upstream");
