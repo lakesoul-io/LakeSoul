@@ -10,5 +10,8 @@
 #[path = "datafusion_contracts/discovery_tests.rs"]
 mod discovery_tests;
 
+#[path = "datafusion_contracts/pg_plan.rs"]
+mod pg_plan;
+
 #[path = "datafusion_contracts/session_config_env.rs"]
 mod session_config_env;

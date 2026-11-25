@@ -13,9 +13,9 @@
 //! lost the metadata.
 //!
 //! [`cast_values_to_declared_types`] therefore gives the `Values` node physical
-//! (metadata-free) column types and puts a projection above it that casts each
-//! column back to the declared type. A projection evaluates arrays directly, so
-//! the cast's target field — metadata included — reaches the batch. The
+//! (metadata-free) column types and puts a projection above it that casts list
+//! columns back to the declared types. A projection evaluates arrays directly,
+//! so the cast's target field — metadata included — reaches the batch. The
 //! projection keeps the original column names, so the insert planner's
 //! projection above it still resolves.
 //!
@@ -30,7 +30,7 @@ use datafusion::common::Column;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, Result, TableReference};
 use datafusion::logical_expr::logical_plan::builder::LogicalPlanBuilder;
-use datafusion::logical_expr::{Cast, Expr, ExprSchemable, LogicalPlan, Values};
+use datafusion::logical_expr::{Cast, Expr, ExprSchemable, LogicalPlan, Union, Values};
 
 /// Normalize `Values` sources before Arrow builds their batches.
 pub fn cast_values_to_declared_types(plan: LogicalPlan) -> Result<LogicalPlan> {
@@ -43,7 +43,14 @@ fn rewrite_values(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
     }
     let rewritten = plan.map_children(rewrite_values)?;
     if rewritten.transformed {
-        rewritten.map_data(LogicalPlan::recompute_schema)
+        rewritten.map_data(|plan| match plan {
+            // DataFusion retains the old Union schema when widths match.
+            // The analyzer may not yet have coerced the input types.
+            LogicalPlan::Union(union) => {
+                Union::try_new_with_loose_types(union.inputs).map(LogicalPlan::Union)
+            }
+            other => other.recompute_schema(),
+        })
     } else {
         Ok(rewritten)
     }
@@ -104,8 +111,17 @@ fn cast_values(mut values: Values) -> Result<Transformed<LogicalPlan>> {
                 Some(qualifier) => Column::new(Some(qualifier.clone()), source.name()),
                 None => Column::new_unqualified(source.name()),
             });
-            Expr::Cast(Cast::new_from_field(Box::new(column), Arc::clone(field)))
-                .alias(field.name())
+            let expression = if has_list_metadata(field.data_type()) {
+                let target = if field.is_nullable() {
+                    Arc::clone(field)
+                } else {
+                    Arc::new(field.as_ref().clone().with_nullable(true))
+                };
+                Expr::Cast(Cast::new_from_field(Box::new(column), target))
+            } else {
+                column
+            };
+            expression.alias(field.name())
         })
         .collect::<Vec<_>>();
     LogicalPlanBuilder::from(LogicalPlan::Values(values))
