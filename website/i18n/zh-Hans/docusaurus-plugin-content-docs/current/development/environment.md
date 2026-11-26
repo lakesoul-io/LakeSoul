@@ -27,14 +27,14 @@ Flake Shell 和 Devenv 服务相互补充：`nix develop` 提供开发工具，`
 # Rust 工具、语言服务器和 Formatter
 nix develop
 
-# 使用 Java 11 的 FHS 风格 Shell，适合 Maven/Spark/Flink 开发
-nix develop .#fhs
+# 使用 Java 11 的原生 Shell，适合 Maven/Spark/Flink 开发
+nix develop .#jdk11
 
 # 只包含仓库 Formatter 的最小 Shell
 nix develop .#formatter
 ```
 
-默认和 FHS Shell 会配置 `JAVA_HOME`、`HADOOP_HOME`、`HADOOP_CONF_DIR`、`CLASSPATH`、`LIBCLANG_PATH`、`LD_LIBRARY_PATH`、`MAVEN_OPTS` 和 UTC 时区数据。
+默认和 JDK 11 Shell 会配置 `JAVA_HOME`、`HADOOP_HOME`、`HADOOP_CONF_DIR`、`CLASSPATH`、`LIBCLANG_PATH`、`LD_LIBRARY_PATH`、`MAVEN_OPTS` 和 UTC 时区数据。
 
 Flake 只负责 `flake.nix` 中声明的包。进入 Shell 后，各组件仍使用自己的包管理器：Rust 使用 Cargo，JVM 使用 Maven，Python 使用 `uv`，网站使用 npm。如果所选 Shell 中没有某个组件命令，应单独安装或将它加入 `flake.nix`，不要在 CI 敏感的工作中无意使用另一套系统版本。
 

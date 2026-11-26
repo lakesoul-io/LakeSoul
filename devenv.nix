@@ -76,6 +76,9 @@
         END IF;
       END
       $$;
+
+      -- The ACL/RBAC test fixture creates PostgreSQL roles for test domains.
+      ALTER ROLE lakesoul_test CREATEROLE;
       SQL
 
       # Keep metadata objects owned by the test user. Do not run meta_cleanup.sql.

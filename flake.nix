@@ -75,7 +75,7 @@
       treefmt
     ];
 
-    commonPackages =
+    devPackages =
       formatterPackages
       ++ [rustDevToolchain]
       ++ (with pkgs; [
@@ -90,42 +90,6 @@
         lld
         llvmPackages.libclang
 
-        temurin-bin-17
-        hadoop
-
-        metals
-        jdt-language-server
-
-        postgresql_18
-
-        tzdata
-
-        git
-        which
-        file
-        pkg-config
-
-        unstable.ty
-
-        kubectl
-        k9s
-      ]);
-
-    fhsPackages =
-      formatterPackages
-      ++ [rustDevToolchain]
-      ++ (with pkgs; [
-        actionlint
-
-        # The `vortex` git dependency's build script runs `flatc` to generate
-        # its FlatBuffers bindings (overridable with $FLATC).
-        flatbuffers
-
-        clang
-        lld
-        llvmPackages.libclang
-
-        temurin-bin-11
         hadoop
 
         metals
@@ -140,6 +104,8 @@
         pkg-config
 
         unstable.ty
+
+        openssl
       ]);
 
     envFor = javaPkg: ''
@@ -178,8 +144,11 @@
       echo
     '';
 
-    commonEnv = envFor pkgs.temurin-bin-17;
-    fhsEnv = envFor pkgs.temurin-bin-11;
+    mkDevShell = javaPkg: extraPackages: pkgs.mkShell {
+      hardeningDisable = ["fortify" "fortify3"];
+      packages = devPackages ++ [javaPkg] ++ extraPackages;
+      shellHook = envFor javaPkg;
+    };
 
     #
     # Container image: postgres-lakesoul (coordinator) + lakesoul-worker
@@ -427,46 +396,13 @@
         packages = formatterPackages ++ [pkgs.rustfmt];
       };
 
-      #
-      # 普通开发环境（推荐）
-      #
-      default = pkgs.mkShell {
-        hardeningDisable = ["fortify" "fortify3"];
-        packages = commonPackages;
+      default = mkDevShell pkgs.temurin-bin-17 (with pkgs; [
+        jdt-language-server
+        kubectl
+        k9s
+      ]);
 
-        shellHook = commonEnv;
-      };
-
-      #
-      # Ubuntu/FHS 环境
-      #
-      fhs =
-        (pkgs.buildFHSEnv {
-          name = "lakesoul-fhs";
-
-          targetPkgs = p:
-            fhsPackages
-            ++ (with p; [
-              bash
-
-              coreutils
-              findutils
-              gnugrep
-              gnused
-              gawk
-
-              glibc
-              glibcLocales
-
-              zlib
-              openssl
-
-              curl
-              wget
-            ]);
-
-          profile = fhsEnv;
-        }).env;
+      jdk11 = mkDevShell pkgs.temurin-bin-11 [];
     };
 
     packages.${system} = {
