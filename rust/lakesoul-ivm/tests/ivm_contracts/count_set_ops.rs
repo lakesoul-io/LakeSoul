@@ -6,9 +6,9 @@
 //! keeps `min(count_l, count_r)` (INTERSECT) or `max(count_l - count_r, 0)`
 //! (EXCEPT) copies per tuple.
 //!
-//! DataFusion evaluates a raw `INTERSECT ALL` / `EXCEPT ALL` as a membership
-//! join (no per-tuple counts), so the oracle recomputes the standard counts in
-//! Rust from the current source state and compares them with the view.
+//! The oracle recomputes the standard counts in Rust from the current source
+//! state and compares them with the view, independently of how DataFusion
+//! plans the statement.
 
 use std::collections::HashMap;
 use std::sync::Arc;

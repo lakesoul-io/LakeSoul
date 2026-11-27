@@ -105,9 +105,22 @@ pub fn analyze_select(
     let plan = normalize_quantified_comparisons(plan)?;
     // `INTERSECT ALL` / `EXCEPT ALL` expand their copies with an `Unnest`;
     // they are analyzed as the semi/anti join they are maintained from.
+    // Callers restore before optimizing; this covers an optimized plan
+    // whose counted form survived intact.
     let plan = restore_set_operation_joins(&plan)?;
+    // A user `UNNEST` is refused outright, even next to a set operation that
+    // alone would fall back.
     if plan_contains_unnest(&plan) {
         return Err(unnest_unsupported());
+    }
+    if contains_set_operation_unnest(&plan) {
+        // The optimizer reshaped the counted form (an empty side drops the
+        // join): not maintained, but not the user's `UNNEST` either, so a
+        // fallback target may still recompute it.
+        return Err(unsupported(
+            "INTERSECT ALL/EXCEPT ALL whose counted plan the optimizer \
+             reshaped (restore set operations before optimizing)",
+        ));
     }
     // The optimizer keeps a projection over a projection around a pruned
     // subquery select list (a filtered window subquery, say); every shape
@@ -1207,12 +1220,13 @@ pub(crate) fn plan_label(plan: &LogicalPlan) -> &'static str {
     }
 }
 
-/// Whether the plan contains an `Unnest` node, including inside an embedded
-/// lateral/correlated subquery.
+/// Whether the plan contains a user `Unnest` node, including inside an
+/// embedded lateral/correlated subquery.  The `Unnest` that expands
+/// `INTERSECT ALL` / `EXCEPT ALL` copies is the planner's, not the user's.
 fn plan_contains_unnest(plan: &LogicalPlan) -> bool {
     let mut found = false;
     let _ = plan.apply_with_subqueries(|node| {
-        if matches!(node, LogicalPlan::Unnest(_)) {
+        if matches!(node, LogicalPlan::Unnest(unnest) if !is_copies_unnest(unnest)) {
             found = true;
             return Ok(TreeNodeRecursion::Stop);
         }

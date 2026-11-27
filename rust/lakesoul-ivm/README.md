@@ -215,10 +215,9 @@ Supported within the shapes above:
   `rank > count_r` (`EXCEPT ALL`), so a left insertion or deletion
   re-evaluates its whole tuple.  A NULL-capable join column makes the view
   null-safe, so `NULL` matches `NULL` exactly as the set operations require.
-  Plain (batch) `INTERSECT ALL`/`EXCEPT ALL` queries still use DataFusion's
-  plain membership join and do not honor the counts (LakeSoul issue #1320);
-  maintain the operation as an IVM view when exact multiset semantics are
-  required;
+  The patched `datafusion-sql` plans `INTERSECT ALL`/`EXCEPT ALL` with
+  grouped counts expanded by `unnest(range(...))`. The IVM analyzer restores
+  the semi/anti join before optimization and maintains the counts from it;
 * an **inner or outer join** may use null-safe keys (`a JOIN b ON a.v IS NOT
   DISTINCT FROM b.v`, plain columns only): NULL then matches NULL on both
   sides, and the join key columns of the output are nullable.  A `LEFT JOIN`

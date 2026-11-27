@@ -172,8 +172,8 @@ distinct row per side, join the counts and expand the surviving copies. The
 same file keeps a null-safe `EXISTS` a membership test, and
 `tests/slt/lakesoul/set_all_membership.slt` does the same for an explicit
 `LEFT SEMI/ANTI JOIN ... IS NOT DISTINCT FROM`, which PostgreSQL cannot parse.
-IVM analyzes the counted plan as the semi/anti join it maintains the counts
-from.
+IVM restores the counted plan to the semi/anti join before optimizing it for
+analysis and maintains the counts from the join.
 
 Local validation on 2026-11-16 used an isolated PostgreSQL 18.6 metadata
 instance: legacy/v2 each **4 passed / 1 ignored** in `sqllogic`, and each
