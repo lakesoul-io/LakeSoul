@@ -1302,6 +1302,11 @@ impl IvmSqlExecutor {
             .state()
             .optimize(&plan)
             .map_err(|error| rootcause::report!("optimize `{select_sql}`: {error}"))?;
+        // Derived steps are cut out of this plan, so a set operation below
+        // one must already have its analyzed (semi/anti join) form.  The plan
+        // is only analyzed and read for its schema; a fallback recomputes
+        // from `select_sql`.
+        let plan = crate::sql::restore_set_operation_joins(&plan)?;
 
         let request = AnalyzeRequest {
             view_id: view_id.clone(),

@@ -152,6 +152,118 @@ pub(super) fn analyze_set_operation(
     })
 }
 
+/// Names the SQL planner gives the per-row counts and the copy list of an
+/// `INTERSECT ALL` / `EXCEPT ALL` plan (LakeSoul's `datafusion-sql` patch,
+/// after apache/datafusion#25767). The planner appends `_<n>` when an input
+/// column already has the name.
+const SET_OPERATION_LEFT_COUNT: &str = "__datafusion_set_operation_left_count";
+const SET_OPERATION_RIGHT_COUNT: &str = "__datafusion_set_operation_right_count";
+const SET_OPERATION_COPIES: &str = "__datafusion_set_operation_copies";
+
+/// Restores the semi/anti join form of `INTERSECT ALL` / `EXCEPT ALL`.
+///
+/// The SQL planner counts every distinct row of each side, joins the counts
+/// null-safely (inner for `INTERSECT ALL`, left for `EXCEPT ALL`) and expands
+/// each row back into `min(m, n)` or `max(m - n, 0)` copies with
+/// `unnest(range(...))`. The analyzer maintains those multiplicities itself
+/// from the null-safe semi/anti join of the two inputs (`count_mode` in
+/// [`analyze_set_operation`]), so the plan is analyzed in that form.
+///
+/// The result is for analysis only: executed, the bare join would return
+/// membership semantics, not the multiset counts.
+pub(crate) fn restore_set_operation_joins(plan: &LogicalPlan) -> Result<LogicalPlan> {
+    let mut restored = false;
+    plan.clone()
+        .transform_up_with_subqueries(|node| {
+            if let Some(join) = set_operation_join(&node)? {
+                restored = true;
+                return Ok(Transformed::yes(join));
+            }
+            if restored {
+                // The join drops the counts and the copy column, so the
+                // schemas above it are rebuilt.
+                return node.recompute_schema().map(Transformed::yes);
+            }
+            Ok(Transformed::no(node))
+        })
+        .map(|transformed| transformed.data)
+        .map_err(|error| unsupported(format!("restore INTERSECT/EXCEPT ALL: {error}")))
+}
+
+/// The semi/anti join of the counted inputs, when `node` is the `Unnest` that
+/// expands the copies of an `INTERSECT ALL` / `EXCEPT ALL`.
+fn set_operation_join(
+    node: &LogicalPlan,
+) -> datafusion::error::Result<Option<LogicalPlan>> {
+    let LogicalPlan::Unnest(unnest) = node else {
+        return Ok(None);
+    };
+    if !matches!(
+        unnest.exec_columns.as_slice(),
+        [column] if column.name.starts_with(SET_OPERATION_COPIES)
+    ) {
+        return Ok(None);
+    }
+    // The copy-count projection, and for `EXCEPT ALL` the filter that drops
+    // the rows without surplus copies.
+    let mut input = unnest.input.as_ref();
+    loop {
+        match input {
+            LogicalPlan::Projection(projection) => input = &projection.input,
+            LogicalPlan::Filter(filter) => input = &filter.input,
+            _ => break,
+        }
+    }
+    let LogicalPlan::Join(join) = input else {
+        return Ok(None);
+    };
+    let join_type = match join.join_type {
+        JoinType::Inner => JoinType::LeftSemi,
+        JoinType::Left => JoinType::LeftAnti,
+        _ => return Ok(None),
+    };
+    if join.null_equality != NullEquality::NullEqualsNull || join.filter.is_some() {
+        return Ok(None);
+    }
+    let (Some(left), Some(right)) = (
+        counted_input(&join.left, SET_OPERATION_LEFT_COUNT),
+        counted_input(&join.right, SET_OPERATION_RIGHT_COUNT),
+    ) else {
+        return Ok(None);
+    };
+    // The aggregates group by plain columns, so the join keys name the
+    // columns of their inputs as well.
+    Join::try_new(
+        Arc::clone(left),
+        Arc::clone(right),
+        join.on.clone(),
+        None,
+        join_type,
+        datafusion::logical_expr::JoinConstraint::On,
+        NullEquality::NullEqualsNull,
+        false,
+    )
+    .map(|join| Some(LogicalPlan::Join(join)))
+}
+
+/// The input of `plan` when it is the per-row count of one set-operation side.
+fn counted_input<'a>(plan: &'a LogicalPlan, count: &str) -> Option<&'a Arc<LogicalPlan>> {
+    let LogicalPlan::Aggregate(aggregate) = plan else {
+        return None;
+    };
+    let counted = aggregate.aggr_expr.len() == 1
+        && aggregate
+            .group_expr
+            .iter()
+            .all(|expr| matches!(expr, Expr::Column(_)))
+        && aggregate
+            .schema
+            .field(aggregate.group_expr.len())
+            .name()
+            .starts_with(count);
+    counted.then_some(&aggregate.input)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,6 +386,73 @@ mod tests {
         };
         assert!(!count_mode);
         assert_eq!(output_columns, vec!["g".to_string(), "k".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn restores_counted_set_operation_joins() {
+        let ctx = SessionContext::new();
+        for name in ["src", "dim"] {
+            let mem = MemTable::try_new(schema(), vec![vec![]]).unwrap();
+            ctx.register_table(name, Arc::new(mem)).unwrap();
+        }
+        for (sql, join_type) in [
+            (
+                "select g from src intersect all select g from dim",
+                JoinType::LeftSemi,
+            ),
+            (
+                "select k, v from src except all select k, v from dim",
+                JoinType::LeftAnti,
+            ),
+            // Both sides read `src`: the planner requalifies them.
+            (
+                "select g from src intersect all select g from src",
+                JoinType::LeftSemi,
+            ),
+            // Nothing reads the set operation's columns above it.
+            (
+                "select count(*) from \
+                 (select g from src except all select g from dim) t",
+                JoinType::LeftAnti,
+            ),
+        ] {
+            let plan = ctx.sql(sql).await.unwrap().logical_plan().clone();
+            let plan = ctx.state().optimize(&plan).unwrap();
+            assert!(plan_contains_unnest(&plan), "{sql}");
+            let restored = restore_set_operation_joins(&plan).unwrap();
+            assert!(!plan_contains_unnest(&restored), "{sql}");
+            let mut joins = Vec::new();
+            restored
+                .apply(|node| {
+                    if let LogicalPlan::Join(join) = node {
+                        joins.push((join.join_type, join.null_equality));
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+                .unwrap();
+            assert_eq!(
+                joins,
+                [(join_type, NullEquality::NullEqualsNull)],
+                "{sql}\n{}",
+                restored.display_indent()
+            );
+            assert!(
+                !format!("{}", restored.display_indent())
+                    .contains("__datafusion_set_operation"),
+                "{sql}\n{}",
+                restored.display_indent()
+            );
+        }
+
+        // The distinct variants plan no counts and are left alone.
+        let plan = ctx
+            .sql("select g from src intersect select g from dim")
+            .await
+            .unwrap()
+            .logical_plan()
+            .clone();
+        let plan = ctx.state().optimize(&plan).unwrap();
+        assert_eq!(restore_set_operation_joins(&plan).unwrap(), plan);
     }
 
     #[tokio::test]

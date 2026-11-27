@@ -46,6 +46,7 @@ use self::aggregates::*;
 use self::joins::*;
 use self::multi_join::*;
 use self::rows::*;
+pub(crate) use self::set_ops::restore_set_operation_joins;
 use self::set_ops::*;
 pub(crate) use self::unions::union_key_output_name;
 use self::unions::*;
@@ -102,6 +103,9 @@ pub fn analyze_select(
     // SQL standard; normalizing them before planning makes DataFusion plan the
     // semi/anti joins the analyzer models instead of mark joins.
     let plan = normalize_quantified_comparisons(plan)?;
+    // `INTERSECT ALL` / `EXCEPT ALL` expand their copies with an `Unnest`;
+    // they are analyzed as the semi/anti join they are maintained from.
+    let plan = restore_set_operation_joins(&plan)?;
     if plan_contains_unnest(&plan) {
         return Err(unnest_unsupported());
     }

@@ -1,0 +1,87 @@
+# Keep the PostgreSQL answers: INTERSECT ALL takes the smaller multiplicity
+# and EXCEPT ALL subtracts it. NULL participates as a set-operation value.
+query I
+WITH l(x) AS (VALUES (1), (1), (1), (1), (2), (4), (NULL), (NULL), (NULL), (NULL)),
+     r(x) AS (VALUES (1), (1), (2), (2), (3), (NULL), (NULL))
+SELECT x FROM l INTERSECT ALL SELECT x FROM r ORDER BY x NULLS LAST
+----
+1
+1
+2
+NULL
+NULL
+
+query I
+WITH l(x) AS (VALUES (1), (1), (1), (1), (2), (4), (NULL), (NULL), (NULL), (NULL)),
+     r(x) AS (VALUES (1), (1), (2), (2), (3), (NULL), (NULL))
+SELECT x FROM l EXCEPT ALL SELECT x FROM r ORDER BY x NULLS LAST
+----
+1
+1
+4
+NULL
+NULL
+
+# Several columns count as one row; NULL matches NULL in any column.
+query IT
+WITH l(a, b) AS (VALUES (1, 'x'), (1, 'x'), (1, 'y'), (2, NULL), (2, NULL)),
+     r(a, b) AS (VALUES (1, 'x'), (1, 'y'), (1, 'y'), (2, NULL))
+SELECT a, b FROM l INTERSECT ALL SELECT a, b FROM r ORDER BY a, b NULLS LAST
+----
+1 x
+1 y
+2 NULL
+
+query IT
+WITH l(a, b) AS (VALUES (1, 'x'), (1, 'x'), (1, 'y'), (2, NULL), (2, NULL)),
+     r(a, b) AS (VALUES (1, 'x'), (1, 'y'), (1, 'y'), (2, NULL))
+SELECT a, b FROM l EXCEPT ALL SELECT a, b FROM r ORDER BY a, b NULLS LAST
+----
+1 x
+2 NULL
+
+# Nested: r INTERSECT ALL s is {1, 2, 2, NULL}.
+query I
+WITH l(x) AS (VALUES (1), (1), (1), (1), (2), (4), (NULL), (NULL), (NULL), (NULL)),
+     r(x) AS (VALUES (1), (1), (2), (2), (3), (NULL), (NULL)),
+     s(x) AS (VALUES (1), (2), (2), (NULL))
+SELECT x FROM l EXCEPT ALL (SELECT x FROM r INTERSECT ALL SELECT x FROM s)
+ORDER BY x NULLS LAST
+----
+1
+1
+1
+4
+NULL
+NULL
+NULL
+
+# 0.0 and -0.0 are equal, so they are copies of one row. Counted, because
+# which copy survives is not specified.
+query II
+WITH l(x) AS (VALUES (0.0::float8), (-0.0::float8)),
+     r(x) AS (VALUES (0.0::float8))
+SELECT (SELECT count(*) FROM (SELECT x FROM l INTERSECT ALL SELECT x FROM r) t) AS kept,
+       (SELECT count(*) FROM (SELECT x FROM l EXCEPT ALL SELECT x FROM r) t) AS left_over
+----
+1 1
+
+# Values equal only after coercion to the common type are copies too.
+query II
+WITH l(x) AS (VALUES (1::integer), (1::integer), (2::integer)),
+     r(x) AS (VALUES (1.0::float8), (2.5::float8))
+SELECT (SELECT count(*) FROM (SELECT x FROM l INTERSECT ALL SELECT x FROM r) t) AS kept,
+       (SELECT count(*) FROM (SELECT x FROM l EXCEPT ALL SELECT x FROM r) t) AS left_over
+----
+1 2
+
+# A null-safe EXISTS is a membership test: every copy of a matching row.
+query II
+WITH l(x) AS (VALUES (1), (1), (1), (1), (2), (4), (NULL), (NULL), (NULL), (NULL)),
+     r(x) AS (VALUES (1), (1), (2), (2), (3), (NULL), (NULL))
+SELECT (SELECT count(*) FROM l WHERE EXISTS
+          (SELECT 1 FROM r WHERE r.x IS NOT DISTINCT FROM l.x)) AS matched,
+       (SELECT count(*) FROM l WHERE NOT EXISTS
+          (SELECT 1 FROM r WHERE r.x IS NOT DISTINCT FROM l.x)) AS unmatched
+----
+9 1
