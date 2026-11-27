@@ -27,6 +27,7 @@
 
 mod catalog;
 pub mod compare;
+mod observed;
 mod peer;
 mod state;
 mod storage;
@@ -34,6 +35,8 @@ pub mod tpch;
 mod tpch_driver;
 mod tpch_workers;
 pub mod vector;
+
+pub use observed::ParameterProbe;
 
 use std::any::Any;
 use std::future::Future;

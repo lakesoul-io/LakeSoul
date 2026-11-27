@@ -26,7 +26,11 @@
 //!   SQLSTATEs instead of reaching DataFusion;
 //! * the block's statements read their own staged writes: a scan appends them
 //!   to the published snapshot as its newest versions, so a later statement
-//!   sees an earlier one's rows and validates its keys against them.
+//!   sees an earlier one's rows and validates its keys against them;
+//! * the transactional session settings ([`crate::transaction_settings`]) are
+//!   snapshotted at `BEGIN` and at each `SAVEPOINT`: `ROLLBACK`, a failed
+//!   block's `COMMIT` and `ROLLBACK TO SAVEPOINT` restore them, and `COMMIT`
+//!   ends every `SET LOCAL` override.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -59,6 +63,7 @@ use tracing::{debug, warn};
 use crate::ddl_transaction::{DdlChanges, PendingAcl, PendingCatalog};
 use crate::server::ConnectionSession;
 use crate::session::PgSession;
+use crate::transaction_settings::{BlockSettings, SettingsMark, TimeZoneState};
 
 /// SQLSTATE for statements this front end does not implement.
 const FEATURE_NOT_SUPPORTED: &str = "0A000";
@@ -107,6 +112,9 @@ pub(crate) struct TransactionState {
     pub staged_files: usize,
     /// Bytes the block holds, for its limits.
     pub staged_bytes: u64,
+    /// The transactional session settings at `BEGIN` and the session values
+    /// that `SET LOCAL` overrides hide.
+    pub settings: BlockSettings,
 }
 
 /// One `SAVEPOINT` marker.
@@ -120,10 +128,11 @@ pub(crate) struct Savepoint {
     pub pending_acl: PendingAcl,
     pub staged_files: usize,
     pub staged_bytes: u64,
+    pub settings: SettingsMark,
 }
 
 impl TransactionState {
-    fn new(isolation: Isolation) -> Self {
+    fn new(isolation: Isolation, settings: BlockSettings) -> Self {
         Self {
             isolation,
             started: Instant::now(),
@@ -135,10 +144,13 @@ impl TransactionState {
             metadata: Arc::new(tokio::sync::Mutex::new(None)),
             staged_files: 0,
             staged_bytes: 0,
+            settings,
         }
     }
 
-    fn savepoint(&self, name: String) -> Savepoint {
+    /// The marker for a savepoint taken while the connection's settings are
+    /// `settings`.
+    fn savepoint(&self, name: String, settings: TimeZoneState) -> Savepoint {
         Savepoint {
             name,
             pending_len: self.pending.len(),
@@ -147,12 +159,13 @@ impl TransactionState {
             pending_acl: self.pending_acl.clone(),
             staged_files: self.staged_files,
             staged_bytes: self.staged_bytes,
+            settings: self.settings.mark(settings),
         }
     }
 
     /// Restore the state captured by `savepoint`; returns the writes that were
-    /// staged after it and must be deleted.
-    fn rollback_to(&mut self, index: usize) -> Vec<StagedWrite> {
+    /// staged after it and must be deleted, and the settings to restore.
+    fn rollback_to(&mut self, index: usize) -> (Vec<StagedWrite>, TimeZoneState) {
         let savepoint = self.savepoints[index].clone();
         let discarded = self.pending.split_off(savepoint.pending_len);
         self.ddl = savepoint.ddl;
@@ -160,8 +173,9 @@ impl TransactionState {
         self.pending_acl = savepoint.pending_acl;
         self.staged_files = savepoint.staged_files;
         self.staged_bytes = savepoint.staged_bytes;
+        let settings = self.settings.rollback_to(&savepoint.settings);
         self.savepoints.truncate(index + 1);
-        discarded
+        (discarded, settings)
     }
 }
 
@@ -848,8 +862,12 @@ impl LakeSoulTransactionHook {
                         .discard()
                         .await;
                 }
+                let settings = BlockSettings::begin(TimeZoneState::capture(
+                    &session.session,
+                    client.metadata(),
+                ));
                 *session.transaction.lock() =
-                    Some(TransactionState::new(Self::ISOLATION));
+                    Some(TransactionState::new(Self::ISOLATION, settings));
                 install_sink(&session);
                 Ok(Some(Response::TransactionStart(Tag::new("BEGIN"))))
             }
@@ -868,9 +886,11 @@ impl LakeSoulTransactionHook {
                 if let Some(transaction) = metadata.lock().await.as_mut() {
                     transaction.savepoint(index).await.map_err(commit_error)?;
                 }
+                let settings =
+                    TimeZoneState::capture(&session.session, client.metadata());
                 let mut block = session.transaction.lock();
                 if let Some(state) = block.as_mut() {
-                    let savepoint = state.savepoint(savepoint_name(name));
+                    let savepoint = state.savepoint(savepoint_name(name), settings);
                     state.savepoints.push(savepoint);
                 }
                 Ok(Some(Response::Execution(Tag::new("SAVEPOINT"))))
@@ -925,11 +945,24 @@ impl LakeSoulTransactionHook {
                         .await
                         .map_err(commit_error)?;
                 }
-                let discarded = session
+                let rolled_back = session
                     .transaction
                     .lock()
                     .as_mut()
-                    .map_or_else(Vec::new, |state| state.rollback_to(index));
+                    .map(|state| state.rollback_to(index));
+                let (discarded, changed) = match rolled_back {
+                    // The settings go back with the rest of the savepoint's
+                    // state, before the cancellable file cleanup below.
+                    Some((discarded, settings)) => (
+                        discarded,
+                        crate::transaction_settings::restore(
+                            &session,
+                            client.metadata_mut(),
+                            &settings,
+                        )?,
+                    ),
+                    None => (Vec::new(), None),
+                };
                 if !discarded.is_empty() {
                     StagedFiles::delete(&session.session.context, &discarded).await;
                 }
@@ -937,6 +970,7 @@ impl LakeSoulTransactionHook {
                 // transaction usable and reports no error state.
                 session.settings.bump();
                 client.set_transaction_status(TransactionStatus::Transaction);
+                crate::transaction_settings::report(client, changed).await?;
                 Ok(Some(Response::Execution(Tag::new("ROLLBACK"))))
             }
             Statement::Commit { .. } => {
@@ -955,6 +989,7 @@ impl LakeSoulTransactionHook {
                     pending,
                     ddl,
                     metadata,
+                    settings,
                     ..
                 } = state;
                 let has_ddl = !ddl.is_empty();
@@ -969,8 +1004,15 @@ impl LakeSoulTransactionHook {
                     if has_ddl {
                         session.settings.bump();
                     }
+                    // A failed block is rolled back, settings included.
+                    let changed = crate::transaction_settings::restore(
+                        &session,
+                        client.metadata_mut(),
+                        settings.at_begin(),
+                    );
                     rollback_metadata(&metadata).await;
                     staged.discard().await;
+                    crate::transaction_settings::report(client, changed?).await?;
                     return Ok(Some(Response::TransactionEnd(Tag::new("ROLLBACK"))));
                 }
                 let publication = Self::publish_detached(
@@ -987,7 +1029,30 @@ impl LakeSoulTransactionHook {
                 // in a failed transaction it never entered, and a failure
                 // reports idle just as PostgreSQL does for a failed COMMIT.
                 client.set_transaction_status(TransactionStatus::Idle);
-                match publication.await {
+                // `SET LOCAL` overrides end with the block. They are dropped
+                // before the publication is awaited: a cancel while it runs
+                // must not leave a block-scoped value in the session.
+                let mut changed = match settings.at_commit() {
+                    Some(session_values) => crate::transaction_settings::restore(
+                        &session,
+                        client.metadata_mut(),
+                        session_values,
+                    )?,
+                    None => None,
+                };
+                // A failed publication aborts the transaction, so its
+                // settings go back to their values at `BEGIN`.
+                let mut abort_settings = |client: &mut dyn HookClient| {
+                    if let Some(zone) = crate::transaction_settings::restore(
+                        &session,
+                        client.metadata_mut(),
+                        settings.at_begin(),
+                    )? {
+                        changed = Some(zone);
+                    }
+                    Ok::<_, PgWireError>(())
+                };
+                let outcome = match publication.await {
                     Ok(Ok(writes)) => {
                         // Published, and the files are no longer ours to
                         // delete. Index maintenance is cancellable: a cancel
@@ -1007,6 +1072,7 @@ impl LakeSoulTransactionHook {
                         if has_ddl {
                             session.settings.bump();
                         }
+                        abort_settings(client)?;
                         Err(commit_error(error))
                     }
                     Err(join) => {
@@ -1016,9 +1082,12 @@ impl LakeSoulTransactionHook {
                         if has_ddl {
                             session.settings.bump();
                         }
+                        abort_settings(client)?;
                         Err(user_error(INTERNAL_ERROR, format!("COMMIT failed: {join}")))
                     }
-                }
+                };
+                crate::transaction_settings::report(client, changed).await?;
+                outcome
             }
             Statement::Rollback { .. } => {
                 let state = session.transaction.lock().take();
@@ -1034,8 +1103,14 @@ impl LakeSoulTransactionHook {
                     if !state.ddl.is_empty() {
                         session.settings.bump();
                     }
+                    let changed = crate::transaction_settings::restore(
+                        &session,
+                        client.metadata_mut(),
+                        state.settings.at_begin(),
+                    );
                     rollback_metadata(&state.metadata).await;
                     staged.discard().await;
+                    crate::transaction_settings::report(client, changed?).await?;
                 }
                 Ok(Some(Response::TransactionEnd(Tag::new("ROLLBACK"))))
             }
@@ -1268,7 +1343,10 @@ mod staged_limit_tests {
             ),
         ] {
             let transaction = shared();
-            *transaction.lock() = Some(TransactionState::new(Isolation::ReadCommitted));
+            *transaction.lock() = Some(TransactionState::new(
+                Isolation::ReadCommitted,
+                BlockSettings::default(),
+            ));
             let sink = BlockSink {
                 transaction: Arc::clone(&transaction),
                 limits,

@@ -67,6 +67,7 @@ mod snapshot;
 mod subscribe;
 mod time_travel;
 mod transaction;
+mod transaction_settings;
 mod truncate;
 mod update;
 mod user;

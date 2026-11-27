@@ -40,7 +40,7 @@ statement error (0A000)
 CREATE TABLE slt_ctas AS SELECT * FROM slt_parts
 
 statement error (0A000)
-SET LOCAL TIME ZONE 'UTC'
+SET LOCAL lakesoul.read.time_travel = '2026-01-01T00:00:00Z'
 
 query I
 SELECT COUNT(*) FROM slt_parts

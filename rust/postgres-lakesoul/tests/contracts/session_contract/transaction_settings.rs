@@ -1,0 +1,496 @@
+// SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! `TimeZone` follows transaction blocks the way PostgreSQL's does.
+//!
+//! One script of transaction scenarios runs on LakeSoul and on the PostgreSQL
+//! reference, once over the simple protocol (one statement per wire message)
+//! and once over the extended protocol. At every checkpoint each backend
+//! reports:
+//!
+//! * `SHOW TimeZone` over both protocols;
+//! * a cast whose result depends on the execution time zone, as simple-query
+//!   text and as an extended-protocol binary instant;
+//! * the same cast through a statement prepared before any setting changed,
+//!   so a stale plan would show the old zone;
+//! * the `TimeZone` value of the last `ParameterStatus` its driver received;
+//! * the same readings from a peer connection, which must stay on UTC.
+//!
+//! The readings are checked against the expected zone, and the LakeSoul
+//! transcript must equal PostgreSQL's.
+
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Utc};
+use tokio_postgres::{Client, Statement};
+
+use super::common;
+use crate::support::{Harness, ParameterProbe, compare};
+
+const INSTANT_SQL: &str =
+    "SELECT CAST(TIMESTAMP '2020-01-01 00:00:00.123456' AS TIMESTAMPTZ) AS instant";
+const UTC: &str = "UTC";
+const NEW_YORK: &str = "America/New_York";
+const TOKYO: &str = "Asia/Tokyo";
+/// A statement that fails on both backends, leaving a block failed.
+const FAILING: &str = "SELECT * FROM missing_table_xyz";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    /// One simple-query message per statement.
+    Simple,
+    /// Parse/Bind/Execute per statement.
+    Extended,
+}
+
+/// One step of a scenario.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// Must succeed.
+    Run(&'static str),
+    /// Must fail with a server error (and so fail an open block).
+    Fail(&'static str),
+    /// Checkpoint: the connection's effective zone is this one.
+    Expect(&'static str),
+    /// The notices received since the last checkpoint have these SQLSTATEs.
+    Notices(&'static [&'static str]),
+}
+
+use Step::{Expect, Fail, Notices, Run};
+
+/// The scenarios, each starting and ending on UTC.
+fn scenarios(protocol: Protocol) -> Vec<(&'static str, Vec<Step>)> {
+    let mut scenarios = vec![
+        (
+            // The reported reproduction.
+            "rollback-restores-set",
+            vec![
+                Run("SET TIME ZONE 'UTC'"),
+                Run("BEGIN"),
+                Run("SET TIME ZONE 'America/New_York'"),
+                Expect(NEW_YORK),
+                Run("ROLLBACK"),
+                Expect(UTC),
+            ],
+        ),
+        (
+            "commit-keeps-set",
+            vec![
+                Run("BEGIN"),
+                Run("SET timezone = 'America/New_York'"),
+                Run("COMMIT"),
+                Expect(NEW_YORK),
+                Run("SET TIME ZONE 'UTC'"),
+                Expect(UTC),
+            ],
+        ),
+        (
+            "set-local-expires-at-commit",
+            vec![
+                Run("BEGIN"),
+                Run("SET LOCAL TIME ZONE 'America/New_York'"),
+                Expect(NEW_YORK),
+                Run("COMMIT"),
+                Expect(UTC),
+            ],
+        ),
+        (
+            "set-local-expires-at-rollback",
+            vec![
+                Run("BEGIN"),
+                Run("SET LOCAL timezone = 'America/New_York'"),
+                Expect(NEW_YORK),
+                Run("ROLLBACK"),
+                Expect(UTC),
+            ],
+        ),
+        (
+            "commit-keeps-session-value-under-local",
+            vec![
+                Run("BEGIN"),
+                Run("SET TIME ZONE 'Asia/Tokyo'"),
+                Run("SET LOCAL TIME ZONE 'America/New_York'"),
+                Expect(NEW_YORK),
+                Run("COMMIT"),
+                Expect(TOKYO),
+                Run("SET TIME ZONE 'UTC'"),
+                Expect(UTC),
+            ],
+        ),
+        (
+            "set-after-local-is-the-session-value",
+            vec![
+                Run("BEGIN"),
+                Run("SET LOCAL TIME ZONE 'America/New_York'"),
+                Run("SET TIME ZONE 'Asia/Tokyo'"),
+                Expect(TOKYO),
+                Run("SET LOCAL timezone TO 'America/New_York'"),
+                Expect(NEW_YORK),
+                Run("COMMIT"),
+                Expect(TOKYO),
+                Run("SET TIME ZONE 'UTC'"),
+                Expect(UTC),
+            ],
+        ),
+        (
+            "failed-block-rollback",
+            vec![
+                Run("BEGIN"),
+                Run("SET TIME ZONE 'America/New_York'"),
+                Fail(FAILING),
+                Run("ROLLBACK"),
+                Expect(UTC),
+            ],
+        ),
+        (
+            "failed-block-commit",
+            vec![
+                Run("BEGIN"),
+                Run("SET TIME ZONE 'America/New_York'"),
+                Run("SET LOCAL TIME ZONE 'Asia/Tokyo'"),
+                Fail(FAILING),
+                // PostgreSQL answers with the ROLLBACK tag and rolls back.
+                Run("COMMIT"),
+                Expect(UTC),
+            ],
+        ),
+        (
+            "rollback-to-savepoint",
+            vec![
+                Run("BEGIN"),
+                Run("SET TIME ZONE 'America/New_York'"),
+                Run("SAVEPOINT a"),
+                Run("SET LOCAL TIME ZONE 'Asia/Tokyo'"),
+                Expect(TOKYO),
+                Run("ROLLBACK TO SAVEPOINT a"),
+                Expect(NEW_YORK),
+                Run("SET TIME ZONE 'Asia/Tokyo'"),
+                Run("RELEASE SAVEPOINT a"),
+                Expect(TOKYO),
+                Run("COMMIT"),
+                Expect(TOKYO),
+                Run("SET TIME ZONE 'UTC'"),
+                Expect(UTC),
+            ],
+        ),
+        (
+            "rollback-to-savepoint-recovers-failed-block",
+            vec![
+                Run("BEGIN"),
+                Run("SET LOCAL TIME ZONE 'America/New_York'"),
+                Run("SAVEPOINT a"),
+                Run("SET TIME ZONE 'Asia/Tokyo'"),
+                Fail(FAILING),
+                Run("ROLLBACK TO SAVEPOINT a"),
+                Expect(NEW_YORK),
+                // The override taken before the savepoint is still local.
+                Run("COMMIT"),
+                Expect(UTC),
+            ],
+        ),
+        (
+            "reset-is-rolled-back",
+            vec![
+                Run("SET TIME ZONE 'America/New_York'"),
+                Run("BEGIN"),
+                Run("RESET timezone"),
+                Run("ROLLBACK"),
+                Expect(NEW_YORK),
+                Run("BEGIN"),
+                Run("RESET TIME ZONE"),
+                Run("ROLLBACK"),
+                Expect(NEW_YORK),
+                Run("BEGIN"),
+                Run("SET TIME ZONE DEFAULT"),
+                Run("ROLLBACK"),
+                Expect(NEW_YORK),
+                Run("SET TIME ZONE 'UTC'"),
+                Expect(UTC),
+            ],
+        ),
+        (
+            // Outside a block PostgreSQL warns (25P01) and changes nothing.
+            "set-local-outside-a-block",
+            vec![
+                Run("SET LOCAL TIME ZONE 'America/New_York'"),
+                Notices(&["25P01"]),
+                Expect(UTC),
+                Run("SET LOCAL timezone = 'America/New_York'"),
+                Notices(&["25P01"]),
+                Expect(UTC),
+            ],
+        ),
+    ];
+    if protocol == Protocol::Simple {
+        // A whole block in one message: the statements after BEGIN run in it.
+        scenarios.push((
+            "block-in-one-message",
+            vec![
+                Run("BEGIN; SET LOCAL TIME ZONE 'America/New_York'; COMMIT"),
+                Expect(UTC),
+                Run("BEGIN; SET TIME ZONE 'America/New_York'; ROLLBACK"),
+                Expect(UTC),
+                Run("BEGIN; SET TIME ZONE 'America/New_York'; COMMIT"),
+                Expect(NEW_YORK),
+                Run("SET TIME ZONE 'UTC'"),
+                Expect(UTC),
+            ],
+        ));
+    }
+    scenarios
+}
+
+/// What one connection reports at a checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reading {
+    show_simple: String,
+    show_extended: String,
+    text: String,
+    instant: DateTime<Utc>,
+    prepared_instant: DateTime<Utc>,
+    parameter_status: Option<String>,
+}
+
+/// One backend: the connection under test and an idle peer.
+struct Backend {
+    label: &'static str,
+    client: Client,
+    probe: ParameterProbe,
+    /// Prepared before any scenario changed a setting.
+    prepared: Statement,
+    peer: Client,
+    peer_probe: ParameterProbe,
+    peer_prepared: Statement,
+}
+
+impl Backend {
+    async fn connect(h: &Harness, label: &'static str) -> Result<Self> {
+        let reference = label == "PostgreSQL";
+        let connect = || async {
+            if reference {
+                h.connect_reference_observed().await
+            } else {
+                h.connect_lake_observed().await
+            }
+        };
+        let (client, probe) = connect().await?;
+        let (peer, peer_probe) = connect().await?;
+        let prepared = client
+            .prepare(INSTANT_SQL)
+            .await
+            .with_context(|| format!("backend={label}: prepare before any SET"))?;
+        let peer_prepared = peer
+            .prepare(INSTANT_SQL)
+            .await
+            .with_context(|| format!("backend={label}: prepare on the peer"))?;
+        Ok(Self {
+            label,
+            client,
+            probe,
+            prepared,
+            peer,
+            peer_probe,
+            peer_prepared,
+        })
+    }
+
+    async fn execute(
+        &self,
+        protocol: Protocol,
+        sql: &str,
+    ) -> Result<(), tokio_postgres::Error> {
+        match protocol {
+            Protocol::Simple => self.client.batch_execute(sql).await,
+            Protocol::Extended => self.client.execute(sql, &[]).await.map(|_| ()),
+        }
+    }
+}
+
+async fn read(
+    client: &Client,
+    probe: &ParameterProbe,
+    prepared: &Statement,
+    context: &str,
+) -> Result<Reading> {
+    let show = compare::simple(client, "SHOW TimeZone")
+        .await
+        .with_context(|| format!("{context}: SHOW TimeZone (simple)"))?;
+    let show_simple = show
+        .rows
+        .first()
+        .and_then(|row| row.first().cloned().flatten())
+        .with_context(|| format!("{context}: SHOW TimeZone returned no value"))?;
+    let show_extended: String = client
+        .query_one("SHOW TimeZone", &[])
+        .await
+        .with_context(|| format!("{context}: SHOW TimeZone (extended)"))?
+        .try_get(0)
+        .with_context(|| format!("{context}: SHOW TimeZone (extended) decode"))?;
+    let text = compare::simple(client, INSTANT_SQL)
+        .await
+        .with_context(|| format!("{context}: {INSTANT_SQL} (simple)"))?
+        .rows
+        .first()
+        .and_then(|row| row.first().cloned().flatten())
+        .with_context(|| format!("{context}: {INSTANT_SQL} returned no value"))?;
+    let instant = client
+        .query_one(INSTANT_SQL, &[])
+        .await
+        .with_context(|| format!("{context}: {INSTANT_SQL} (extended)"))?
+        .try_get(0)
+        .with_context(|| format!("{context}: binary TIMESTAMPTZ decode"))?;
+    let prepared_instant = client
+        .query_one(prepared, &[])
+        .await
+        .with_context(|| format!("{context}: statement prepared before the SET"))?
+        .try_get(0)
+        .with_context(|| format!("{context}: prepared binary TIMESTAMPTZ decode"))?;
+    let parameter_status = probe.parameter(client, "TimeZone").await?;
+    Ok(Reading {
+        show_simple,
+        show_extended,
+        text,
+        instant,
+        prepared_instant,
+        parameter_status,
+    })
+}
+
+/// The reading every backend must report with `zone` in effect.
+fn expected(zone: &str) -> Reading {
+    let (text, offset_hours) = match zone {
+        UTC => ("2020-01-01 00:00:00.123456+00", 0),
+        NEW_YORK => ("2020-01-01 00:00:00.123456-05", 5),
+        TOKYO => ("2020-01-01 00:00:00.123456+09", -9),
+        other => panic!("no expectation for zone {other}"),
+    };
+    let instant = "2020-01-01T00:00:00.123456Z"
+        .parse::<DateTime<Utc>>()
+        .expect("a valid instant")
+        + chrono::Duration::hours(offset_hours);
+    Reading {
+        show_simple: zone.to_string(),
+        show_extended: zone.to_string(),
+        text: text.to_string(),
+        instant,
+        prepared_instant: instant,
+        parameter_status: Some(zone.to_string()),
+    }
+}
+
+/// Run every scenario on one backend; returns its transcript of checkpoints.
+async fn run_script(backend: &Backend, protocol: Protocol) -> Result<Vec<String>> {
+    let mut transcript = Vec::new();
+    for (scenario, steps) in scenarios(protocol) {
+        for (index, step) in steps.iter().enumerate() {
+            let context = format!(
+                "case=time-zone-transaction scenario={scenario} step={index} \
+                 {step:?} backend={} protocol={protocol:?}",
+                backend.label
+            );
+            match *step {
+                Run(sql) => backend
+                    .execute(protocol, sql)
+                    .await
+                    .with_context(|| format!("{context}: expected success"))?,
+                Fail(sql) => match backend.execute(protocol, sql).await {
+                    Ok(()) => {
+                        bail!("{context}: expected a failing statement, actual success")
+                    }
+                    Err(error) => ensure!(
+                        error.as_db_error().is_some(),
+                        "{context}: expected a server error, actual {error}"
+                    ),
+                },
+                Expect(zone) => {
+                    let actual = read(
+                        &backend.client,
+                        &backend.probe,
+                        &backend.prepared,
+                        &context,
+                    )
+                    .await?;
+                    ensure!(
+                        actual == expected(zone),
+                        "{context}: expected {:?}, actual {actual:?}",
+                        expected(zone)
+                    );
+                    let peer = read(
+                        &backend.peer,
+                        &backend.peer_probe,
+                        &backend.peer_prepared,
+                        &format!("{context} peer"),
+                    )
+                    .await?;
+                    ensure!(
+                        peer == expected(UTC),
+                        "{context}: the peer connection must stay on UTC, actual {peer:?}"
+                    );
+                    transcript.push(format!("{scenario}#{index}: {actual:?}"));
+                }
+                Notices(codes) => {
+                    let actual = backend.probe.take_notices(&backend.client).await?;
+                    ensure!(
+                        actual == codes,
+                        "{context}: expected notices {codes:?}, actual {actual:?}"
+                    );
+                    transcript.push(format!("{scenario}#{index}: notices {actual:?}"));
+                }
+            }
+        }
+    }
+    Ok(transcript)
+}
+
+/// Every scenario, both protocols, LakeSoul against PostgreSQL.
+pub async fn time_zone_follows_transaction_blocks(h: &Harness) -> Result<()> {
+    for protocol in [Protocol::Simple, Protocol::Extended] {
+        let lake = Backend::connect(h, "LakeSoul").await?;
+        let reference = Backend::connect(h, "PostgreSQL").await?;
+        // Drain the notices of connection setup before the first scenario.
+        lake.probe.take_notices(&lake.client).await?;
+        reference.probe.take_notices(&reference.client).await?;
+        let lake_transcript = run_script(&lake, protocol).await?;
+        let reference_transcript = run_script(&reference, protocol).await?;
+        ensure!(
+            lake_transcript == reference_transcript,
+            "case=time-zone-transaction protocol={protocol:?}: LakeSoul differs from \
+             PostgreSQL\nLakeSoul:   {lake_transcript:#?}\nPostgreSQL: {reference_transcript:#?}"
+        );
+        eprintln!(
+            "sql-compat case=time-zone-transaction protocol={protocol:?} \
+             classification=pg-equivalent checkpoints={}",
+            lake_transcript.len()
+        );
+    }
+    set_local_in_an_implicit_block_is_refused(h).await
+}
+
+/// LakeSoul boundary: a multi-statement message outside an explicit block is
+/// PostgreSQL's implicit block, where `SET LOCAL` would apply to the rest of
+/// the message. LakeSoul has no implicit blocks, so it refuses the statement
+/// (`0A000`) instead of silently doing nothing, and the zone stays unchanged.
+async fn set_local_in_an_implicit_block_is_refused(h: &Harness) -> Result<()> {
+    let client = h.connect_lake().await?;
+    for sql in [
+        "SET LOCAL TIME ZONE 'America/New_York'; SELECT 1",
+        "SELECT 1; SET LOCAL timezone = 'America/New_York'",
+    ] {
+        let context = format!("case=time-zone-set-local-batch SQL={sql}");
+        let error = match client.batch_execute(sql).await {
+            Ok(()) => bail!("{context}: expected 0A000, actual success"),
+            Err(error) => error,
+        };
+        common::ensure_sqlstate(&error, "0A000", &context)?;
+        let zone: String = client.query_one("SHOW TimeZone", &[]).await?.try_get(0)?;
+        ensure!(
+            zone == UTC,
+            "{context}: the zone must not change, actual {zone:?}"
+        );
+    }
+    eprintln!(
+        "sql-compat case=time-zone-set-local-batch classification=lakesoul-explicit-refusal \
+         sqlstate=0A000 state=unchanged"
+    );
+    Ok(())
+}

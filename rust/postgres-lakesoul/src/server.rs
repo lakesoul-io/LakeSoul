@@ -42,7 +42,7 @@ use pgwire::api::results::{
     DescribePortalResponse, DescribeStatementResponse, FieldInfo, Response,
 };
 use pgwire::api::stmt::{QueryParser, StoredStatement};
-use pgwire::api::store::PortalStore;
+use pgwire::api::store::{Entry, PortalStore};
 use pgwire::api::{
     ClientInfo, ClientPortalStore, ConnectionGuard, ConnectionHandle, ConnectionManager,
     DEFAULT_NAME, ErrorHandler, METADATA_DATABASE, METADATA_USER, PgWireConnectionState,
@@ -126,6 +126,23 @@ pub struct ConnectionSession {
 /// hook that produces rows itself must encode them with the same format.
 #[derive(Default)]
 pub(crate) struct ResultFormatCell(pub(crate) parking_lot::Mutex<Format>);
+
+/// Set when the statement an `Execute` ran moved a failed block back to an
+/// open one (`ROLLBACK TO SAVEPOINT`).
+///
+/// pgwire's `Execute` reads the transaction status before the statement and
+/// writes it back afterwards, adjusted only for `BEGIN`/`COMMIT`-style
+/// responses, and an in-transaction transition keeps a failed status failed.
+/// Without this the hook's recovery would be undone and the block would stay
+/// failed over the extended protocol.
+#[derive(Default)]
+struct RecoveredBlock(parking_lot::Mutex<bool>);
+
+fn recovered_block<C: ClientInfo + ?Sized>(client: &C) -> Arc<RecoveredBlock> {
+    client
+        .session_extensions()
+        .get_or_insert_with(RecoveredBlock::default)
+}
 
 impl Drop for ConnectionSession {
     /// A connection that goes away with an open block leaves its staged files
@@ -460,8 +477,13 @@ impl LakeSoulQueryRouter {
             // A batch PostgreSQL would run in an implicit transaction cannot
             // contain DDL: the metadata commit cannot be rolled back.
             crate::ddl::refuse_ddl_in_batch(&statements)?;
-            // Refuse at the first write, after streaming any earlier reads.
+            // PostgreSQL applies a `SET LOCAL` in such a batch to the rest of
+            // its implicit block; LakeSoul has none, so the statement is
+            // refused unless an explicit block is open when it runs.
+            let set_local_positions =
+                crate::transaction_settings::set_local_time_zone_positions(&statements);
             for (index, statement) in statements.into_iter().enumerate() {
+                // Refuse at the first write, after streaming any earlier reads.
                 if let Some((position, verb)) = refused_write
                     && position == index
                 {
@@ -471,6 +493,11 @@ impl LakeSoulQueryRouter {
                          simple-query message: LakeSoul cannot roll back an implicit \
                          batch transaction"
                     )));
+                }
+                if set_local_positions.contains(&index)
+                    && !crate::transaction::is_open(&state, client.transaction_status())
+                {
+                    return Err(crate::transaction_settings::refuse_set_local_in_batch());
                 }
                 if is_empty_query(&statement) {
                     client
@@ -1399,14 +1426,27 @@ impl LakeSoulQueryRouter {
         {
             return Err(changed_result_type());
         }
-        let planned = replanned;
-        let mut replacement = Portal::default();
-        replacement.name = portal.name.clone();
-        replacement.statement = Arc::new(StoredStatement::new(
+        let replanned = Arc::new(StoredStatement::new(
             statement.id.clone(),
-            planned,
+            replanned,
             statement.parameter_types.clone(),
         ));
+        // The generation recorded below covers the stored statement, not just
+        // this portal: the next Bind builds its portal from the store, and
+        // with no setting changed since, it is not replanned again. Keep the
+        // stale plan there and a second Execute after one `SET` would run
+        // under the settings of `Parse`. Replace it only if it is still the
+        // statement this portal was bound from, not a later `Parse` of the
+        // same name.
+        if let Some(Entry::Value(stored)) =
+            client.portal_store().get_statement(&statement.id)
+            && Arc::ptr_eq(&stored, statement)
+        {
+            client.portal_store().put_statement(Arc::clone(&replanned));
+        }
+        let mut replacement = Portal::default();
+        replacement.name = portal.name.clone();
+        replacement.statement = replanned;
         replacement.parameter_format = portal.parameter_format.clone();
         replacement.parameters = portal.parameters.clone();
         replacement.result_column_format = portal.result_column_format.clone();
@@ -1820,6 +1860,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         // socket write. When the limit ends it, the portal must not keep the
         // response it borrows - dropping that response is what releases the
         // execution behind its rows.
+        *recovered_block(client).0.lock() = false;
         let execute = tracing::Instrument::instrument(
             self._on_execute(client, message),
             execution.span(),
@@ -1838,6 +1879,12 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         // slot: it still holds rows - until its result ends, is closed, or the
         // connection goes away.
         state.cancellation.finish_execution(&execution);
+        if result.is_ok()
+            && std::mem::take(&mut *recovered_block(client).0.lock())
+            && client.transaction_status() == TransactionStatus::Error
+        {
+            client.set_transaction_status(TransactionStatus::Transaction);
+        }
         if result.is_err() {
             // The send failed, or a row failed while pgwire was collecting it:
             // a result that ended on its own (the result limit, a failing row)
@@ -1953,6 +2000,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         let _statement = state
             .session
             .label_statement(execution.query_id(), &execution.span());
+        let status_before = client.transaction_status();
         let response = match run_under_limit(
             &execution,
             <DfSessionService as ExtendedQueryHandler>::do_query(
@@ -1970,6 +2018,12 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
                 return Err(error);
             }
         };
+        if status_before == TransactionStatus::Error
+            && client.transaction_status() == TransactionStatus::Transaction
+            && !matches!(response, Response::Error(_))
+        {
+            *recovered_block(client).0.lock() = true;
+        }
         // A binary DECIMAL cell carries only its value: the column scale lives
         // in the statement's Arrow schema. Re-encode zero cells with it so a
         // typed client decodes `0.00` as scale 2, as PostgreSQL sends it.

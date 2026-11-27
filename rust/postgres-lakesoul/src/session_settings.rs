@@ -37,11 +37,11 @@
 //!
 //! Boundaries kept deliberately:
 //!
-//! * `SET LOCAL TIME ZONE` is refused with `0A000`: a transaction-scoped
-//!   setting would have to revert on `COMMIT`/`ROLLBACK`, and the session
-//!   settings here outlive a transaction. Refusing it is honest; applying it
-//!   as a session-wide setting would not be (PostgreSQL's documented
-//!   behaviour for `SET LOCAL`).
+//! * The time zone is transactional ([`crate::transaction_settings`]): inside
+//!   a block, `SET LOCAL TIME ZONE` lasts until the block ends, and `ROLLBACK`
+//!   or `ROLLBACK TO SAVEPOINT` undoes an ordinary `SET TIME ZONE`. Outside a
+//!   block, `SET LOCAL TIME ZONE` validates its value, warns with `25P01` and
+//!   changes nothing, as PostgreSQL does. `SET GLOBAL` stays refused.
 //! * Time zones are IANA names (and the aliases the time-zone database
 //!   resolves, including `UTC`). Numeric offsets and `INTERVAL` forms are
 //!   refused with `22023` instead of being stored as strings the query engine
@@ -51,10 +51,9 @@
 //!   after `TIME`). A single-statement `RESET TIME ZONE` is rewritten to
 //!   `RESET timezone` before parsing ([`rewrite_reset_time_zone`]); in a
 //!   multi-statement batch the unrewritten form remains a syntax error.
-//! * `SET` is applied immediately. Inside an explicit transaction, PostgreSQL
-//!   would roll a session `SET` back on `ROLLBACK`; none of this server's
-//!   `SET` statements (including the upstream `datafusion.*` ones) are
-//!   transactional today.
+//! * Every other `SET` (including the upstream `datafusion.*` ones) is
+//!   applied immediately and is not transactional: PostgreSQL would roll it
+//!   back on `ROLLBACK`, this server keeps it.
 //! * `DISCARD ALL` restores every setting the server tracks and closes
 //!   server-side cursors, matching PostgreSQL's `CLOSE ALL` component. SQL
 //!   `PREPARE` is still refused and this server has no `DEALLOCATE`.
@@ -87,12 +86,14 @@ use pgwire::api::results::{
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
 use pgwire::messages::data::DataRow;
+use pgwire::messages::response::NoticeResponse;
 use pgwire::messages::startup::ParameterStatus;
 
 use crate::cancel::STATEMENT_TIMEOUT_KEY;
 use crate::pg_settings::{PgParameters, TIME_TRAVEL_PARAMETER, description, show_name};
 use crate::server::{ConnectionSession, session_not_initialized};
 use crate::session::PgSession;
+use crate::transaction_settings::{note_local_time_zone, note_session_time_zone};
 
 /// SQLSTATE of a rejected statement.
 const FEATURE_NOT_SUPPORTED: &str = "0A000";
@@ -100,6 +101,8 @@ const FEATURE_NOT_SUPPORTED: &str = "0A000";
 const INVALID_PARAMETER_VALUE: &str = "22023";
 /// SQLSTATE of an unrecognized configuration parameter.
 const UNDEFINED_OBJECT: &str = "42704";
+/// SQLSTATE of PostgreSQL's warning for `SET LOCAL` outside a block.
+const NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
 
 /// Client metadata key the upstream `SET TIME ZONE` path and `SHOW TimeZone`
 /// use. Mirrors `datafusion_postgres::client`'s private constant: the hook
@@ -255,7 +258,7 @@ impl SessionDefaults {
             // `timezone`, `time.zone` and DataFusion's canonical key are the
             // same setting; restoring it must also restore the metadata the
             // `SHOW` path reads.
-            "timezone" | "time.zone" | "datafusion.execution.time_zone" => {
+            _ if is_time_zone_parameter(&name) => {
                 let zone = self.config.options().execution.time_zone.clone();
                 write_config(context, move |current| {
                     current.options_mut().execution.time_zone = zone;
@@ -444,11 +447,12 @@ impl SessionSettingsHook {
         match set {
             Set::SetTimeZone { local, value } => {
                 if *local {
-                    return Some(Err(set_local_error()));
+                    return Some(assign_local_time_zone(value, context, client).await);
                 }
                 // sqlparser collapses `SET SESSION TIME ZONE` (and `SET
                 // GLOBAL TIME ZONE`) onto this variant with `local: false`;
-                // only `LOCAL` is distinguishable, and it is refused above.
+                // only `LOCAL` is distinguishable.
+                note_session_time_zone(client);
                 Some(assign_time_zone(value, context, client).await)
             }
             Set::SingleAssignment {
@@ -468,18 +472,16 @@ impl SessionSettingsHook {
                 variable,
                 values,
             } if !*hivevar && is_timezone_variable(variable) => {
-                match scope {
-                    None | Some(ContextModifier::Session) => {}
-                    Some(ContextModifier::Local) => {
-                        return Some(Err(set_local_error()));
-                    }
+                let local = match scope {
+                    None | Some(ContextModifier::Session) => false,
+                    Some(ContextModifier::Local) => true,
                     Some(ContextModifier::Global) => {
                         return Some(Err(feature_not_supported(
                             "SET GLOBAL is not supported: use SET or SET SESSION"
                                 .to_string(),
                         )));
                     }
-                }
+                };
                 if values.len() != 1 {
                     let joined = values
                         .iter()
@@ -491,7 +493,26 @@ impl SessionSettingsHook {
                         Some("expected a single time zone name"),
                     )));
                 }
+                if local {
+                    return Some(
+                        assign_local_time_zone(&values[0], context, client).await,
+                    );
+                }
+                note_session_time_zone(client);
                 Some(assign_time_zone(&values[0], context, client).await)
+            }
+            Set::SingleAssignment {
+                scope,
+                hivevar: false,
+                variable,
+                ..
+            } if !matches!(scope, Some(ContextModifier::Local))
+                && normalized_parameter(variable) == "datafusion.execution.time_zone" =>
+            {
+                // The upstream hook applies DataFusion's own spelling; for the
+                // block it is an ordinary assignment of the session time zone.
+                note_session_time_zone(client);
+                None
             }
             _ => None,
         }
@@ -536,12 +557,16 @@ impl SessionSettingsHook {
         }
         match reset {
             Reset::ALL => {
+                note_session_time_zone(client);
                 let defaults = session_defaults(client)?;
                 defaults.restore_all(context, client.metadata_mut())?;
                 Ok(Response::Execution(Tag::new("RESET")))
             }
             Reset::ConfigurationParameter(variable) => {
                 let name = normalized_parameter(variable);
+                if is_time_zone_parameter(&name) {
+                    note_session_time_zone(client);
+                }
                 let defaults = session_defaults(client)?;
                 let time_zone_changed =
                     defaults.restore_parameter(&name, context, client.metadata_mut())?;
@@ -683,6 +708,15 @@ fn is_timezone_variable(variable: &ObjectName) -> bool {
             .is_some_and(|ident| ident.value.eq_ignore_ascii_case("timezone"))
 }
 
+/// The `RESET` names of the time zone: `timezone`, `time.zone` (the
+/// rewritten `RESET TIME ZONE`) and DataFusion's canonical key.
+fn is_time_zone_parameter(name: &str) -> bool {
+    matches!(
+        name,
+        "timezone" | "time.zone" | "datafusion.execution.time_zone"
+    )
+}
+
 /// Resolve one `SET TIME ZONE` value expression.
 enum ZoneValue {
     Name(String),
@@ -754,6 +788,46 @@ async fn assign_time_zone(
             Some("only IANA time zone names are supported"),
         )),
     }
+}
+
+/// `SET LOCAL TIME ZONE ...` / `SET LOCAL timezone = ...`.
+///
+/// Inside a block the override is applied like `SET`, after the block noted
+/// the session value it hides; the block's end restores that value. Outside a
+/// block PostgreSQL validates the value, warns and changes nothing: the local
+/// value would expire with the statement's own transaction.
+async fn assign_local_time_zone(
+    value: &Expr,
+    context: &SessionContext,
+    client: &mut dyn HookClient,
+) -> PgWireResult<Response> {
+    if note_local_time_zone(client) {
+        return assign_time_zone(value, context, client).await;
+    }
+    match zone_value(value) {
+        ZoneValue::Default => {}
+        ZoneValue::Name(raw) => {
+            if canonical_time_zone(&raw).is_none() {
+                return Err(invalid_time_zone_value(&raw, None));
+            }
+        }
+        ZoneValue::Unsupported(raw) => {
+            return Err(invalid_time_zone_value(
+                &raw,
+                Some("only IANA time zone names are supported"),
+            ));
+        }
+    }
+    client
+        .send_message(PgWireBackendMessage::NoticeResponse(NoticeResponse::from(
+            ErrorInfo::new(
+                "WARNING".to_string(),
+                NO_ACTIVE_SQL_TRANSACTION.to_string(),
+                "SET LOCAL can only be used in transaction blocks".to_string(),
+            ),
+        )))
+        .await?;
+    Ok(Response::Execution(Tag::new("SET")))
 }
 
 /// `SET lakesoul.read.time_travel = '<RFC3339>' | DEFAULT`.
@@ -880,7 +954,7 @@ fn reset_session_parameter(client: &dyn HookClient, name: &str) {
     }
 }
 
-async fn send_time_zone_status(
+pub(crate) async fn send_time_zone_status(
     client: &mut dyn HookClient,
     zone: String,
 ) -> PgWireResult<()> {
@@ -1046,15 +1120,6 @@ fn invalid_time_zone_value(value: &str, detail: Option<&str>) -> PgWireError {
         INVALID_PARAMETER_VALUE.to_string(),
         message,
     )))
-}
-
-fn set_local_error() -> PgWireError {
-    feature_not_supported(
-        "SET LOCAL is not supported: a transaction-scoped time zone cannot \
-         be reverted on COMMIT/ROLLBACK in this session; use SET TIME ZONE \
-         for a connection-local setting"
-            .to_string(),
-    )
 }
 
 fn unrecognized_parameter(name: &str) -> PgWireError {
