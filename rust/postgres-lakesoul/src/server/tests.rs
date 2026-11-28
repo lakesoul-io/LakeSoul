@@ -3799,7 +3799,8 @@ async fn a_block_installs_and_clears_the_deferred_commit_sink() {
 }
 
 /// The block's `COMMIT` maps metadata failures to the SQLSTATEs a client
-/// retries on, and everything else to `XX000`.
+/// retries on, a lost metadata `COMMIT` answer to `40003`, and every other
+/// (pre-publication) failure to `XX000`.
 #[test]
 fn commit_failures_map_to_postgres_sqlstates() {
     let code = |error: lakesoul_metadata::LakeSoulMetaDataError| {
@@ -3832,6 +3833,46 @@ fn commit_failures_map_to_postgres_sqlstates() {
     assert_eq!(
         code(lakesoul_metadata::LakeSoulMetaDataError::Internal(
             "bug".to_string()
+        )),
+        "XX000"
+    );
+    // Any client error without a SQLSTATE stands in for a dropped connection.
+    let connection_error = || {
+        "port=not-a-port"
+            .parse::<tokio_postgres::Config>()
+            .expect_err("an invalid port is a client-side error")
+    };
+    // The metadata layer reports an unknown outcome only for the `COMMIT`
+    // round trip itself: the block may be published, and a replay would
+    // publish it twice.
+    assert_eq!(
+        code(
+            lakesoul_metadata::LakeSoulMetaDataError::InsertCommitOutcomeUnknown(
+                connection_error()
+            )
+        ),
+        "40003"
+    );
+    // The message speaks for the `COMMIT`, not for the INSERT wording of the
+    // metadata error it wraps.
+    match crate::transaction::commit_error(
+        lakesoul_metadata::LakeSoulMetaDataError::InsertCommitOutcomeUnknown(
+            connection_error(),
+        ),
+    ) {
+        pgwire::error::PgWireError::UserError(info) => assert!(
+            info.message.starts_with("COMMIT outcome is unknown")
+                && !info.message.contains("INSERT"),
+            "{}",
+            info.message
+        ),
+        other => panic!("COMMIT failures must be user errors, got {other:?}"),
+    }
+    // The same connection error before `COMMIT` was sent rolled the
+    // metadata transaction back: nothing was published.
+    assert_eq!(
+        code(lakesoul_metadata::LakeSoulMetaDataError::PostgresError(
+            connection_error()
         )),
         "XX000"
     );

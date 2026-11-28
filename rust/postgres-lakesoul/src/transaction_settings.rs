@@ -43,6 +43,11 @@
 //!   because PostgreSQL aborts a transaction whose commit fails. A `COMMIT`
 //!   cancelled while it publishes leaves the committed session values in
 //!   effect.
+//! * A `COMMIT` answered `40003` follows the failed-`COMMIT` rule too, even
+//!   though its block may be published. The server cannot tell the two
+//!   outcomes apart, so no choice matches the data in both; restoring the
+//!   `BEGIN` values keeps one rule for every `COMMIT` that returns an error,
+//!   and the restored `TimeZone` is reported before the error.
 //! * The `SET datafusion.execution.time_zone` alias goes through the upstream
 //!   `SET` hook. `ROLLBACK` still restores the zone it wrote, and a block that
 //!   uses it counts as making an ordinary (session) assignment.

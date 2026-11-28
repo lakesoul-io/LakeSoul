@@ -2,7 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Plain TCP metadata test proxy. Forward a real COMMIT but withhold its reply.
+//! Metadata fault helpers shared by the publication contracts: a plain TCP
+//! proxy that forwards a real COMMIT but withholds its reply, and the lock
+//! that serializes trigger faults on `public.partition_info`.
 
 use std::io;
 use std::net::SocketAddr;
@@ -14,6 +16,20 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_postgres::{Config, config::Host};
+
+/// Held by every case that creates or drops a trigger on the shared
+/// `public.partition_info`, from its `CREATE` through its `DROP`.
+///
+/// Trigger DDL takes `SHARE ROW EXCLUSIVE` on the table, and PostgreSQL queues
+/// every later insert behind a waiting request. A case whose writer holds its
+/// partition insert while the test waits on an advisory gate (the gate opens
+/// only after a peer insert) would then never see that insert: the peer is
+/// queued behind another suite's trigger DDL, which waits for the gated writer.
+/// PostgreSQL cannot detect that cycle through the test process, so it ends
+/// only in statement timeouts. Holding this lock keeps such windows apart
+/// within the contracts binary.
+pub static PARTITION_INFO_FAULTS: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
 
 pub struct CommitReplyDropper {
     pub addr: SocketAddr,
