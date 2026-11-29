@@ -1354,11 +1354,8 @@ impl MetaDataClient {
     /// Insert one data commit row without publishing it, so a later
     /// `commit_data` marks it committed during publication.
     ///
-    /// The insert locks `table_info` `for share` by this row's `table_id` and
-    /// stores that row's domain. The caller's domain is ignored. Doing both
-    /// in one transaction closes the window where a cascade `DROP TABLE`
-    /// could commit after a separate domain read and leave an orphan
-    /// uncommitted `data_commit_info` row.
+    /// The insert takes the domain from `table_info`. The foreign key
+    /// serializes staging with cascade DROP and prevents orphan commit rows.
     pub async fn insert_data_commit_info(
         &self,
         data_commit_info: &DataCommitInfo,

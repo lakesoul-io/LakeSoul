@@ -863,9 +863,17 @@ async fn get_prepared_statement<'a>(
             "delete from discard_compressed_file_info
             where table_path = $1::TEXT and partition_desc = $2::TEXT and timestamp <= $3::BIGINT",
 
+        DaoType::InsertDataCommitInfo =>
+            "insert into data_commit_info(
+                table_id, partition_desc, commit_id, file_ops,
+                commit_op, timestamp, committed, domain
+            )
+            select table_id, $2::TEXT, $3::UUID, $4::_data_file_op,
+                   $5::TEXT, $6::BIGINT, $7::BOOL, domain
+            from table_info where table_id = $1::TEXT",
+
         // not prepared
         DaoType::UpdateTableInfoById |
-        DaoType::InsertDataCommitInfo |
         DaoType::TransactionInsertDataCommitInfo |
         DaoType::TransactionInsertPartitionInfo |
         DaoType::TransactionInsertDiscardCompressedFile |
@@ -1748,57 +1756,9 @@ pub async fn execute_insert(
                 .ok_or(LakeSoulMetaDataError::Internal("commit_id missing".into()))?;
             let _uuid = uuid::Uuid::from_u64_pair(commit_id.high, commit_id.low);
 
-            // Lock the parent by `table_id` and insert in one transaction.
-            // Cascade DROP takes `table_info` FOR UPDATE before it deletes
-            // child rows, so it cannot commit between a domain read and this
-            // insert and leave an orphan uncommitted row. The locked domain
-            // is authoritative: a caller-supplied domain would disagree with
-            // the table, and an empty one is invisible under RBAC policies.
-            let transaction = client.transaction().await?;
-            let locked = match transaction
-                .query_opt(
-                    "select domain from table_info where table_id = $1::TEXT for share",
-                    &[&data_commit_info.table_id],
-                )
-                .await
-            {
-                Ok(locked) => locked,
-                Err(error) => {
-                    transaction.rollback().await?;
-                    return Err(LakeSoulMetaDataError::from(error));
-                }
-            };
-            let Some(locked) = locked else {
-                transaction.rollback().await?;
-                return Err(LakeSoulMetaDataError::NotFound(format!(
-                    "table {} no longer exists",
-                    data_commit_info.table_id
-                )));
-            };
-            let domain: String = locked.get(0);
-            let prepared = transaction
-                .prepare(
-                    "insert into data_commit_info(
-                        table_id,
-                        partition_desc,
-                        commit_id,
-                        file_ops,
-                        commit_op,
-                        timestamp,
-                        committed,
-                        domain
-                    )
-                    values($1::TEXT, $2::TEXT, $3::UUID, $4::_data_file_op, $5::TEXT, $6::BIGINT, $7::BOOL, $8::TEXT)",
-                )
-                .await;
-            let statement = match prepared {
-                Ok(statement) => statement,
-                Err(error) => {
-                    transaction.rollback().await?;
-                    return Err(LakeSoulMetaDataError::from(error));
-                }
-            };
-            if let Err(error) = transaction
+            // Read the authoritative domain under the SELECT policy. PostgreSQL's
+            // foreign key check acquires the parent lock independently of RLS.
+            let result = client
                 .execute(
                     &statement,
                     &[
@@ -1809,19 +1769,24 @@ pub async fn execute_insert(
                         &data_commit_info.commit_op().as_str_name(),
                         &data_commit_info.timestamp,
                         &data_commit_info.committed,
-                        &domain,
                     ],
                 )
-                .await
-            {
-                error!(error = %error, "data commit metadata insert failed");
-                transaction.rollback().await?;
-                return Err(LakeSoulMetaDataError::from(error));
+                .await;
+            let missing_table = match &result {
+                Ok(count) => *count == 0,
+                Err(error) => error.as_db_error().is_some_and(|error| {
+                    error.code()
+                        == &tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION
+                        && error.constraint() == Some("data_commit_info_table_id_fkey")
+                }),
+            };
+            if missing_table {
+                return Err(LakeSoulMetaDataError::NotFound(format!(
+                    "table {} no longer exists",
+                    data_commit_info.table_id
+                )));
             }
-            match transaction.commit().await {
-                Ok(()) => Ok(1u64),
-                Err(error) => Err(error),
-            }
+            result
         }
         DaoType::TransactionInsertPartitionInfo => {
             let publication = wrapper.partition_info_commit.ok_or_else(|| {

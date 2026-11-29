@@ -1293,39 +1293,43 @@ async fn drop_blocks_single_record_staging_and_leaves_no_orphan() -> Result<()> 
     Ok(())
 }
 
-/// Staging holds `table_info` FOR SHARE and is blocked on its insert.
+/// A staged row holds a foreign key lock on `table_info` until commit.
 /// DROP must wait for that lock before deleting, then remove the staged row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_record_staging_blocks_drop_until_the_row_is_removed() -> Result<()> {
     let name = unique_name("stage_holds");
-    let stage_application = format!("stage_{}", uuid::Uuid::new_v4().simple());
     let drop_application = format!("drop_{}", uuid::Uuid::new_v4().simple());
-    let stager = named_client(&stage_application).await?;
+    let stager = MetaDataClient::from_env().await?;
     let dropper = named_client(&drop_application).await?;
     let pool = pool().await?;
     let table_id = create_test_table(&stager, &name).await?;
     let before = metadata_state(&pool, &table_id).await?;
 
     let mut connection = pool.get(QueryType::RW).await?;
-    let gate = connection.transaction().await?;
-    gate.batch_execute("lock table data_commit_info in share mode")
-        .await?;
+    let staging = connection.transaction().await?;
+    // Keep the insert transaction open after the FK check has locked the parent.
+    assert_eq!(
+        staging
+            .execute(
+                "insert into data_commit_info (table_id, partition_desc, commit_id) \
+                 values ($1, 'p1', $2)",
+                &[&table_id, &uuid::Uuid::new_v4()],
+            )
+            .await?,
+        1
+    );
+    let stage_pid: i32 = staging
+        .query_one("select pg_backend_pid()", &[])
+        .await?
+        .get(0);
 
-    let stage_table_id = table_id.clone();
-    let stage_task = tokio::spawn(async move {
-        stager
-            .insert_data_commit_info(&staged_commit(&stage_table_id, "p1"))
-            .await
-    });
-    let (stage_pid, _) = blocked_backend(&pool, &stage_application).await?;
     let drop_name = name.clone();
     let drop_task =
         tokio::spawn(async move { dropper.drop_table(&drop_name, NAMESPACE).await });
     let (_, drop_blockers) = blocked_backend(&pool, &drop_application).await?;
     assert!(
         drop_blockers.contains(&stage_pid),
-        "DROP must wait for staging's table_info FOR SHARE before deleting: \
-         {drop_blockers:?}"
+        "DROP must wait for staging's foreign key lock before deleting: {drop_blockers:?}"
     );
     assert_eq!(
         metadata_state(&pool, &table_id).await?,
@@ -1333,14 +1337,81 @@ async fn single_record_staging_blocks_drop_until_the_row_is_removed() -> Result<
         "DROP must not delete metadata while staging holds the parent row"
     );
 
-    gate.commit().await?;
-    finish(stage_task, "staging").await?;
+    staging.commit().await?;
     finish(drop_task, "DROP").await?;
     assert_eq!(
         metadata_state(&pool, &table_id).await?,
         Vec::<String>::new(),
         "DROP must remove the staged row and every other metadata row"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rw_non_manager_can_stage_a_commit_under_rls() -> Result<()> {
+    let admin_pool = pool().await?;
+    let mut connection = admin_pool.get(QueryType::RW).await?;
+    let available: bool = connection
+        .query_one(
+            "select (select relrowsecurity from pg_class where oid = 'table_info'::regclass) \
+             and (select relrowsecurity from pg_class where oid = 'data_commit_info'::regclass) \
+             and exists (select 1 from pg_roles where rolname = 'base_user_role')",
+            &[],
+        )
+        .await?
+        .get(0);
+    if !available {
+        eprintln!(
+            "skipping staging RLS test: metadata RLS or base_user_role is unavailable"
+        );
+        return Ok(());
+    }
+    let role_check = connection.transaction().await?;
+    let role_result = role_check
+        .batch_execute("set local role base_user_role")
+        .await;
+    role_check.rollback().await?;
+    if let Err(error) = role_result {
+        if error.code() == Some(&tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE)
+        {
+            eprintln!("skipping staging RLS test: cannot assume base_user_role");
+            return Ok(());
+        }
+        return Err(error.into());
+    }
+    drop(connection);
+
+    let admin = MetaDataClient::from_env().await?;
+    let name = unique_name("stage_rls");
+    // Public tables give base_user_role rw. The table creator is the admin.
+    let table_id = create_test_table(&admin, &name).await?;
+    let config = pg_config_from_env(PRIMARY_URL_PROP_KEY, PRIMARY_URL_ENV_KEY)?;
+    let writer_config = format!("{config} options='-c role=base_user_role'");
+    let result: Result<i32> = async {
+        let writer_pool = PooledClient::try_new(writer_config, None).await?;
+        let access = writer_pool
+            .query(
+                "select row_security_active('table_info'), \
+                        row_security_active('data_commit_info'), \
+                        lakesoul_table_privilege($1, current_user), \
+                        lakesoul_can_manage_table($1, current_user)",
+                QueryType::RW,
+                &[&table_id],
+            )
+            .await?;
+        assert!(access[0].get::<_, bool>(0));
+        assert!(access[0].get::<_, bool>(1));
+        assert_eq!(access[0].get::<_, String>(2), "rw");
+        assert!(!access[0].get::<_, bool>(3));
+
+        let writer = MetaDataClient::from_pooled(writer_pool);
+        writer
+            .insert_data_commit_info(&staged_commit(&table_id, "p1"))
+            .await
+    }
+    .await;
+    admin.drop_table(&name, NAMESPACE).await?;
+    assert_eq!(result?, 1);
     Ok(())
 }
 
