@@ -34,6 +34,8 @@ DELETE FROM orders WHERE id = 42 RETURNING id, amount;
 
 非 CDC 的重写会读取当前 merge-on-read 关系，把存活行写成新文件，并用一个 `UpdateCommit` 替换受影响分区。成本取决于分区大小，而不是删除行数；只涉及分区列的谓词（`day = ...`、`part IN (...)`）会走空 snapshot，完全不重写。
 
+CDC tombstone 是可 rebase 的 merge commit：兼容的并发写会并入新 snapshot，而不是返回 `40001`；若中间出现 update/delete 重写仍会冲突。CDC `UPDATE` 走同一路径：一次提交内为旧键写 tombstone、再写新行版本。
+
 `DELETE ... RETURNING` 返回被删除的行。结果在 metadata commit 之前收集，并受服务端结果行数/字节数限制。
 
 ### 边界

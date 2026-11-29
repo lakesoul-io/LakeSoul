@@ -23,8 +23,11 @@ VALUES (1, DATE '2026-01-01', 'APAC', 42.00);
 On a primary-key table, a plain insert is **insert-only**: a duplicate key is
 rejected with SQLSTATE `23505`. Use `ON CONFLICT` to upsert.
 
-An `INSERT` that omits a column writes `NULL` to it. It is not a sparse upsert;
-list every column whose value should be preserved.
+A plain `INSERT` writes `NULL` for an omitted column. With
+`ON CONFLICT DO UPDATE`, a column that is not assigned can instead be *absent*
+from the written file: LakeSoul's partial-file merge then preserves its old
+value for an existing key (a new key reads it as `NULL`). An explicit `NULL`
+assignment still overwrites.
 
 ## Upsert
 
@@ -42,13 +45,16 @@ Two conflict actions are supported:
 | Clause | Behaviour |
 | --- | --- |
 | `ON CONFLICT (key) DO NOTHING` | Drops rows that conflict with an existing key |
-| `ON CONFLICT (key) DO UPDATE SET col = EXCLUDED.col` | Replaces the row; every non-key column must be assigned |
+| `ON CONFLICT (key) DO UPDATE SET col = EXCLUDED.col` | Writes only the assigned columns and keys; unassigned columns keep their old values |
 
-`DO UPDATE` only accepts assignments of the form `column = EXCLUDED.column`,
-and the assignment list must cover **every non-key column**. The `INSERT` must
-name every table column, or omit the column list. An expression over the old row
-(`SET amount = orders.amount + EXCLUDED.amount`) would require read-modify-write
-and is refused.
+For the sparse form, `DO UPDATE` accepts assignments of the form
+`column = EXCLUDED.column`, and the `INSERT` must supply every key. Unassigned
+columns are absent from the data file and keep their old values; `RETURNING`
+still reports the full logical row. This form is rebaseable, so a compatible
+concurrent commit does not cause `40001`. An assignment that reads the old row
+(`SET amount = orders.amount + EXCLUDED.amount`) or a conflict `WHERE` requires
+read-modify-write: it writes a full row and keeps strict CAS, so a concurrent
+change produces `40001` and the statement should be retried on a fresh snapshot.
 
 `ON CONFLICT` is not supported on a range-partitioned table: LakeSoul unique keys
 are partition-local.
@@ -98,7 +104,7 @@ general upserts in autocommit statements.
 | `42601` | Source and target columns do not line up |
 | `42804` | An expression is not assignment-castable to the target column |
 | `22P02` | A string literal does not convert to the target type |
-| `0A000` | `RETURNING` with `ON CONFLICT DO NOTHING`, a `RETURNING` expression, `ON CONFLICT` on a range-partitioned or CDC table, an assignment list that misses a non-key column, or a general `DO UPDATE` inside a transaction block |
+| `0A000` | `RETURNING` with `ON CONFLICT DO NOTHING`, a `RETURNING` expression, `ON CONFLICT` on a range-partitioned or CDC table, or a general `DO UPDATE` inside a transaction block |
 
 `INSERT ... VALUES ... RETURNING`, `INSERT ... SELECT ... RETURNING` and
 `UPDATE ... RETURNING` and `INSERT ... ON CONFLICT DO UPDATE ... RETURNING`
@@ -138,10 +144,12 @@ SET day = EXCLUDED.day,
 ```
 
 `$1` is a JSON **array of objects**, one object per row. Keys map to column
-names (a lowercase fallback is applied); a missing key writes `NULL`. A JSON
-array of arrays is also accepted and maps values positionally to the columns
-named in the `INSERT` column list. Both `DO NOTHING` and `DO UPDATE` conflict
-actions behave the same as for a `VALUES` insert.
+names (a lowercase fallback is applied); a missing key writes `NULL` for that
+row. A JSON array of arrays is also accepted and maps values positionally to
+the columns named in the `INSERT` column list. With an explicit `INSERT` column
+list, the sparse `DO UPDATE` rules above apply: columns outside that list are
+not written and keep their old values. Both `DO NOTHING` and `DO UPDATE`
+conflict actions behave the same as for a `VALUES` insert.
 
 ```json
 [

@@ -394,6 +394,9 @@ pub struct UpsertExecProto {
     pub mode: i32,
     #[prost(uint64, optional, tag = "13")]
     pub order_column: Option<u64>,
+    /// Table column positions written by a sparse upsert; empty means all.
+    #[prost(uint64, repeated, tag = "14")]
+    pub output_columns: Vec<u64>,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -546,6 +549,7 @@ impl PhysicalExtensionCodec for UpsertExecCodec {
         let exec = UpsertExec::try_new(
             Arc::clone(input),
             output_schema,
+            decode("output", &proto.output_columns)?,
             decode("key", &proto.key_columns)?,
             usize::try_from(proto.order_column.ok_or_else(|| {
                 DataFusionError::Internal(
@@ -608,6 +612,7 @@ impl PhysicalExtensionCodec for UpsertExecCodec {
         let proto = UpsertExecProto {
             codec_version: CODEC_VERSION,
             output_schema: Some(output_schema),
+            output_columns: exec.output_columns().iter().map(|v| *v as u64).collect(),
             key_columns: exec.key_columns().iter().map(|v| *v as u64).collect(),
             order_column: Some(exec.order_column() as u64),
             old_columns: exec.old_columns().iter().map(|v| *v as u64).collect(),

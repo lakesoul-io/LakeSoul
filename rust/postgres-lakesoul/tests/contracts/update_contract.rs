@@ -84,6 +84,71 @@ const TYPES: &str = "update_types";
 const CDC_EMPTY: &str = "update_cdc_empty";
 const REBUILD: &str = "update_rebuild_target";
 
+/// CDC UPDATE writes two row versions but publishes one merge commit, so
+/// concurrent updates of distinct keys rebase instead of reporting `40001`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_update_rebases_concurrent_commits() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            h.lake
+                .batch_execute(
+                    "CREATE TABLE update_cdc_race (\
+                     id BIGINT PRIMARY KEY, op TEXT, val BIGINT) \
+                     WITH (use_cdc = true, lakesoul_cdc_change_column = 'op')",
+                )
+                .await
+                .context("CREATE TABLE update_cdc_race")?;
+            h.lake
+                .batch_execute(
+                    "INSERT INTO update_cdc_race \
+                     SELECT i AS id, 'insert' AS op, i AS val \
+                     FROM generate_series(0, 12) AS t(i)",
+                )
+                .await
+                .context("INSERT update_cdc_race")?;
+            let clients =
+                futures::future::try_join_all((0..12).map(|_| h.connect_lake()))
+                    .await
+                    .context("connect twelve CDC update clients")?;
+            let mut tasks = Vec::new();
+            for (index, client) in clients.iter().enumerate() {
+                let id = (index + 1) as i64;
+                let value = 100 + id;
+                tasks.push(async move {
+                    client
+                        .execute(
+                            "UPDATE update_cdc_race SET val = $2 WHERE id = $1",
+                            &[&id, &value],
+                        )
+                        .await
+                        .map(|_| ())
+                });
+            }
+            for result in futures::future::join_all(tasks).await {
+                result.with_context(|| "concurrent CDC update rebased on the head")?;
+            }
+            for index in 1..=12 {
+                let value: i64 = h
+                    .lake
+                    .query_one(
+                        &format!("SELECT val FROM update_cdc_race WHERE id = {index}"),
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                ensure_eq(
+                    &format!("CDC update rebased key {index}"),
+                    value,
+                    100 + index,
+                )?;
+            }
+            eprintln!("PASS case=cdc-update-rebase concurrent=12");
+            Ok(())
+        })
+    })
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn update_contract() -> Result<()> {
     support::run_suite(|h| Box::pin(async move { update_scenarios(h).await })).await
@@ -137,6 +202,7 @@ async fn update_scenarios(h: &Harness) -> Result<()> {
     prepared_update_rebinds_and_reads_new_commits(h).await?;
     subquery_assignments_and_quoted_columns(h).await?;
     late_failures_publish_nothing(h).await?;
+    cdc_update_writes_tombstone_and_new_row(h).await?;
     refused_updates_change_nothing(h).await?;
     batch_with_leading_read_never_runs_the_update(h).await?;
     prepared_update_after_drop_and_recreate(h).await?;
@@ -1090,6 +1156,85 @@ async fn returning_reports_new_rows(h: &Harness) -> Result<()> {
     Ok(())
 }
 
+/// A CDC UPDATE is a tombstone for the old key plus a new row version, in one
+/// rebaseable merge commit. The change column is reserved for those markers.
+async fn cdc_update_writes_tombstone_and_new_row(h: &Harness) -> Result<()> {
+    for (table, change_column, ddl) in [
+        (
+            "update_cdc_ok",
+            "op",
+            "CREATE TABLE update_cdc_ok (\
+             id BIGINT NOT NULL, op TEXT, val BIGINT, PRIMARY KEY (id)) \
+             WITH (use_cdc = true, lakesoul_cdc_change_column = 'op')",
+        ),
+        (
+            "update_cdc_ok_default",
+            "rowkinds",
+            "CREATE TABLE update_cdc_ok_default (\
+             id BIGINT NOT NULL, rowkinds TEXT, val BIGINT, PRIMARY KEY (id)) \
+             WITH (use_cdc = true)",
+        ),
+        (
+            "update_cdc_ok_column",
+            "op",
+            "CREATE TABLE update_cdc_ok_column (\
+             id BIGINT NOT NULL, op TEXT, val BIGINT, PRIMARY KEY (id)) \
+             WITH (lakesoul_cdc_change_column = 'op')",
+        ),
+    ] {
+        h.lake
+            .simple_query(ddl)
+            .await
+            .with_context(|| format!("CDC UPDATE fixture: {ddl}"))?;
+        let seed = format!(
+            "INSERT INTO {table} (id, {change_column}, val) \
+             VALUES (1, 'insert', 10), (2, 'insert', 20)"
+        );
+        h.lake.simple_query(&seed).await?;
+        let sql = format!(
+            "UPDATE {table} SET val = 11 WHERE id = 1 \
+             RETURNING id, {change_column}, val"
+        );
+        let rows = h.lake.query(&sql, &[]).await.with_context(|| sql.clone())?;
+        ensure_eq("CDC UPDATE RETURNING row count", rows.len(), 1)?;
+        ensure_eq("CDC UPDATE RETURNING key", rows[0].get::<_, i64>(0), 1)?;
+        ensure_eq(
+            "CDC UPDATE RETURNING marker",
+            rows[0].get::<_, String>(1),
+            "insert".to_string(),
+        )?;
+        ensure_eq("CDC UPDATE RETURNING value", rows[0].get::<_, i64>(2), 11)?;
+        let projection =
+            format!("SELECT id, {change_column}, val FROM {table} ORDER BY id");
+        let rows = h.lake.query(&projection, &[]).await?;
+        ensure_eq("CDC UPDATE visible row count", rows.len(), 2)?;
+        ensure_eq("CDC UPDATE new value", rows[0].get::<_, i64>(2), 11)?;
+        ensure_eq(
+            "CDC UPDATE marker",
+            rows[0].get::<_, String>(1),
+            "insert".to_string(),
+        )?;
+        ensure_eq("CDC UPDATE other key", rows[1].get::<_, i64>(2), 20)?;
+        let zero = h
+            .lake
+            .execute(&format!("UPDATE {table} SET val = 99 WHERE false"), &[])
+            .await?;
+        ensure_eq("CDC UPDATE zero match", zero, 0)?;
+        let prepared = h
+            .lake
+            .prepare(&format!(
+                "UPDATE {table} SET val = $1 WHERE id = $2 \
+                 RETURNING id, {change_column}, val"
+            ))
+            .await?;
+        let rows = h.lake.query(&prepared, &[&42i64, &1i64]).await?;
+        ensure_eq("CDC prepared UPDATE row count", rows.len(), 1)?;
+        ensure_eq("CDC prepared UPDATE value", rows[0].get::<_, i64>(2), 42)?;
+        eprintln!("PASS case=cdc-update-markers table={table}");
+    }
+    Ok(())
+}
+
 async fn refused_updates_change_nothing(h: &Harness) -> Result<()> {
     // CDC configuration is two distinct effective shapes: an explicit change
     // column, and `use_cdc = true` resolving the declared default column.
@@ -1137,44 +1282,13 @@ async fn refused_updates_change_nothing(h: &Harness) -> Result<()> {
     let counters_before = committed_commits(h, &table_id(h, COUNTERS).await?).await?;
     let ranges_before = committed_per_partition(h, &table_id(h, RANGES).await?).await?;
 
-    // CDC is refused for the table's effective properties, so a zero-match
-    // predicate, an empty table and a `SET` of the change column are refused
-    // too — the statement must not even read the table.
+    // CDC tables now accept UPDATE as a tombstone + new-row merge write;
+    // only assigning the change column itself stays reserved for the markers.
     let refusals: &[(&str, &str, &str)] = &[
-        (
-            "UPDATE update_cdc SET val = 11 WHERE id = 1",
-            FEATURE_NOT_SUPPORTED,
-            "cdc explicit change column",
-        ),
-        (
-            "UPDATE update_cdc SET val = val WHERE 1 = 0",
-            FEATURE_NOT_SUPPORTED,
-            "cdc zero-match predicate",
-        ),
         (
             "UPDATE update_cdc SET op = 'delete' WHERE id = 1",
             FEATURE_NOT_SUPPORTED,
             "cdc change column assignment",
-        ),
-        (
-            "UPDATE update_cdc_default SET val = 11 WHERE id = 1",
-            FEATURE_NOT_SUPPORTED,
-            "cdc default change column",
-        ),
-        (
-            "UPDATE update_cdc_column SET val = 11 WHERE id = 1",
-            FEATURE_NOT_SUPPORTED,
-            "cdc change column without use_cdc",
-        ),
-        (
-            "UPDATE update_cdc_empty SET val = 1 WHERE id = 1",
-            FEATURE_NOT_SUPPORTED,
-            "cdc empty table",
-        ),
-        (
-            "UPDATE update_cdc_empty SET val = 1 WHERE false",
-            FEATURE_NOT_SUPPORTED,
-            "cdc empty table and false predicate",
         ),
         (
             "UPDATE update_append SET val = 11 WHERE id = 1",

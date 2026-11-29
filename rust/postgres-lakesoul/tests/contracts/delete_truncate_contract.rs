@@ -15,6 +15,56 @@ async fn delete_and_truncate_contract() -> Result<()> {
 }
 
 /// The rewrite path with two real Flight workers and local fallback disabled.
+/// CDC tombstones are merge commits, so concurrent deletes of distinct keys
+/// rebase on the partition head instead of reporting `40001`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_delete_rebases_concurrent_commits() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            h.lake
+                .batch_execute(
+                    "CREATE TABLE del_cdc_race (id BIGINT PRIMARY KEY, op TEXT, \
+                     val BIGINT) WITH (use_cdc = true, \
+                     lakesoul_cdc_change_column = 'op')",
+                )
+                .await
+                .context("CREATE TABLE del_cdc_race")?;
+            h.lake
+                .batch_execute(
+                    "INSERT INTO del_cdc_race \
+                     SELECT i AS id, 'insert' AS op, i AS val \
+                     FROM generate_series(0, 12) AS t(i)",
+                )
+                .await
+                .context("INSERT del_cdc_race")?;
+            let clients =
+                futures::future::try_join_all((0..12).map(|_| h.connect_lake()))
+                    .await
+                    .context("connect twelve CDC delete clients")?;
+            let mut tasks = Vec::new();
+            for (index, client) in clients.iter().enumerate() {
+                let id = (index + 1) as i64;
+                tasks.push(async move {
+                    client
+                        .execute("DELETE FROM del_cdc_race WHERE id = $1", &[&id])
+                        .await
+                        .map(|_| ())
+                });
+            }
+            for result in futures::future::join_all(tasks).await {
+                result.with_context(|| "concurrent CDC delete rebased on the head")?;
+            }
+            ensure!(
+                scalar(h, "SELECT count(*) FROM del_cdc_race").await? == 1,
+                "only the untouched key must remain visible"
+            );
+            eprintln!("PASS case=cdc-delete-rebase concurrent=12");
+            Ok(())
+        })
+    })
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn distributed_delete_contract() -> Result<()> {
     support::run_distributed_insert_suite(|h| {

@@ -21,16 +21,17 @@
 //! publishes them with an exact version comparison. A concurrent commit makes
 //! the statement fail with `40001` instead of silently rebasing it.
 //!
-//! Refused with `0A000`: CDC tables (by effective configuration, before any
-//! scan, so an empty table or `WHERE false` does not slip through), tables
-//! without a primary key, `appendOnly` tables, tables with a non-overwrite
-//! merge operator, assignments to a primary-key or range-partition column,
-//! `UPDATE ... FROM`, and a multi-statement simple-query batch. Inside a
-//! transaction block an `UPDATE` is staged and published by `COMMIT`.
-//! `UPDATE ... RETURNING` returns the new rows projected from the same
-//! read-modify-write plan the sink commits (columns and `*`, not expressions);
-//! changing a key is still refused because it would leave the old row behind
-//! without a delete path.
+//! On a CDC table the same statement writes two versions per matched row in
+//! one merge commit: a tombstone for the old key and a new row with an
+//! `insert` change marker. That path rebases over compatible commits like a
+//! full-row upsert. Refused with `0A000`: tables without a primary key,
+//! `appendOnly` tables, tables with a non-overwrite merge operator, assignments
+//! to a primary-key, range-partition or CDC change column, `UPDATE ... FROM`,
+//! and a multi-statement simple-query batch. Inside a transaction block an
+//! `UPDATE` is staged and published by `COMMIT`. `UPDATE ... RETURNING`
+//! returns the new rows projected from the same read-modify-write plan the
+//! sink commits (columns and `*`, not expressions); changing a key is still
+//! refused because it would leave the old row behind without a delete path.
 
 use datafusion::common::ParamValues;
 use datafusion::datasource::source_as_provider;

@@ -22,7 +22,7 @@ VALUES (1, DATE '2026-01-01', 'APAC', 42.00);
 
 在主键表上，普通插入是**只插入**：重复主键会以 SQLSTATE `23505` 拒绝。需要 upsert 时用 `ON CONFLICT`。
 
-`INSERT` 省略的列会写入 `NULL`，不是稀疏 upsert。需要保留值的列都要显式列出。
+普通 `INSERT` 省略的列会写入 `NULL`。在 `ON CONFLICT DO UPDATE` 中，未赋值的列可以**不写入文件**：LakeSoul 的 partial-file merge 会保留已有行的旧值（新键读到 `NULL`）。显式赋 `NULL` 仍会覆盖旧值。
 
 ## Upsert
 
@@ -40,9 +40,9 @@ SET day = EXCLUDED.day,
 | 子句 | 行为 |
 | --- | --- |
 | `ON CONFLICT (key) DO NOTHING` | 丢弃与已有主键冲突的行 |
-| `ON CONFLICT (key) DO UPDATE SET col = EXCLUDED.col` | 替换该行；必须给每个非主键列赋值 |
+| `ON CONFLICT (key) DO UPDATE SET col = EXCLUDED.col` | 只写入赋值列和主键；未赋值列保留旧值 |
 
-`DO UPDATE` 只接受 `column = EXCLUDED.column` 形式，而且赋值列表必须覆盖**每一个非主键列**。`INSERT` 必须列出所有表列，或省略列清单。对旧行做表达式（`SET amount = orders.amount + EXCLUDED.amount`）需要读改写，会被拒绝。
+稀疏形式下 `DO UPDATE` 接受 `column = EXCLUDED.column` 形式，`INSERT` 必须提供全部主键。未赋值列不出现在数据文件中，保留旧值；`RETURNING` 仍返回完整逻辑行。这种形式可 rebase：兼容的并发提交不会导致 `40001`。任何读取旧行的赋值（`SET amount = orders.amount + EXCLUDED.amount`）或冲突 `WHERE` 需要读改写：仍写整行并保留严格 CAS，并发变更会产生 `40001`，客户端应基于新快照重试。
 
 范围分区表不支持 `ON CONFLICT`：LakeSoul 的唯一键是分区本地的。
 
@@ -84,7 +84,7 @@ SET day = EXCLUDED.day,
 | `42601` | 源列与目标列对不上 |
 | `42804` | 表达式无法赋值转换到目标列 |
 | `22P02` | 字符串字面量无法转换为目标类型 |
-| `0A000` | `RETURNING` 搭配 `ON CONFLICT DO NOTHING`、`RETURNING` 表达式、分区表或 CDC 表上的 `ON CONFLICT`、赋值列表缺少非主键列，或事务块内的通用 `DO UPDATE` |
+| `0A000` | `RETURNING` 搭配 `ON CONFLICT DO NOTHING`、`RETURNING` 表达式、分区表或 CDC 表上的 `ON CONFLICT`，或事务块内的通用 `DO UPDATE` |
 
 `INSERT ... VALUES ... RETURNING`、`INSERT ... SELECT ... RETURNING` 和
 `UPDATE ... RETURNING` 和 `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` 会返回
@@ -117,8 +117,9 @@ SET day = EXCLUDED.day,
 ```
 
 `$1` 是一个**对象数组**，每个对象对应一行。对象的键映射到列名（会尝试小写匹配），
-缺失的键写入 `NULL`。也可以传入数组的数组，此时按位置映射到 `INSERT` 列清单中
-指定的列。`DO NOTHING` 与 `DO UPDATE` 两种冲突处理与普通 `VALUES` 插入行为一致。
+缺失的键对该行写入 `NULL`。也可以传入数组的数组，此时按位置映射到 `INSERT` 列清单中
+指定的列。如果显式给出 `INSERT` 列清单，则适用上面的稀疏 `DO UPDATE` 规则：清单外的列
+不写入，保留旧值。`DO NOTHING` 与 `DO UPDATE` 两种冲突处理与普通 `VALUES` 插入行为一致。
 
 ```json
 [
