@@ -187,7 +187,7 @@ create table if not exists data_commit_info
     domain         text default 'public',
     primary key (table_id, partition_desc, commit_id),
     constraint data_commit_info_table_id_fkey
-        foreign key (table_id) references table_info (table_id)
+        foreign key (table_id) references table_info (table_id) on delete cascade
 );
 CREATE INDEX CONCURRENTLY IF NOT EXISTS data_commit_info_commit_id ON data_commit_info (commit_id);
 ALTER TABLE data_commit_info REPLICA IDENTITY FULL;

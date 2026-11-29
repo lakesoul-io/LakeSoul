@@ -4,7 +4,8 @@
 
 -- Serialize commit staging with DROP through the foreign key check, which
 -- does not require the writer to pass the parent row's RLS UPDATE policy.
--- Cascade DROP already deletes commit rows before deleting the table row.
+-- The Rust cascade DROP deletes commit rows before the table row, while the
+-- Spark and Flink DROP paths delete table_info first, so the key cascades.
 -- Install the constraint before removing orphans left by earlier versions.
 do $$
 begin
@@ -15,7 +16,8 @@ begin
     ) then
         alter table data_commit_info
             add constraint data_commit_info_table_id_fkey
-            foreign key (table_id) references table_info (table_id) not valid;
+            foreign key (table_id) references table_info (table_id)
+            on delete cascade not valid;
     end if;
 end
 $$;
