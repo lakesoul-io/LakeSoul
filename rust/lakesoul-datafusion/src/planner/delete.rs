@@ -440,7 +440,15 @@ async fn plan_delete_impl(
             table_name: identity.table_name.clone(),
             table_info: Arc::clone(&table_info),
             partitions: Arc::clone(&captured),
-            commit_kind: crate::write_mode::FixedSnapshotCommitKind::Strict,
+            // A CDC tombstone is an append of a new row version, just like
+            // a full-row upsert: it stays correct when the commit rebases
+            // over a compatible peer. Non-CDC rewrite/clear publications
+            // still replace file sets and keep strict CAS.
+            commit_kind: if matches!(strategy, DeleteStrategy::CdcTombstone) {
+                crate::write_mode::FixedSnapshotCommitKind::Merge
+            } else {
+                crate::write_mode::FixedSnapshotCommitKind::Strict
+            },
         });
         snapshot = Some(captured);
         snapshot_guard = Some(installed);

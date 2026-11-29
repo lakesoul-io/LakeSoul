@@ -249,7 +249,8 @@ impl std::error::Error for WriteConflict {}
 pub enum UpdateUnsupported {
     /// No primary key: a row has no identity inside a partition.
     NoPrimaryKey,
-    /// CDC table: changes are written as change events, not as new row values.
+    /// CDC table without a usable change column or primary key for the
+    /// tombstone + new-row write. Eligible CDC tables support UPDATE.
     Cdc,
     /// `appendOnly` table: updates would violate its write contract.
     AppendOnly,

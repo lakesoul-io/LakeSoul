@@ -40,6 +40,12 @@ replaces the affected partitions with one `UpdateCommit`. The cost is the size
 of those partitions, not the number of deleted rows. A partition-only
 predicate (`day = ...`, `part IN (...)`) avoids the rewrite entirely.
 
+A CDC tombstone is a rebaseable merge commit, so a compatible concurrent write
+folds into the new partition snapshot instead of returning `40001`; an
+intervening update/delete rewrite still conflicts. CDC `UPDATE` uses the same
+path: it writes a tombstone for the old key and a new row version in one
+commit.
+
 `DELETE ... RETURNING` returns the deleted rows. The result is collected before
 the metadata commit and is subject to the server's result limits.
 

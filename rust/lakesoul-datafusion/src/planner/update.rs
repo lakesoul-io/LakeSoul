@@ -11,6 +11,12 @@
 //! write/commit pair appends the new versions and publishes them against the
 //! partition snapshot the scan read.
 //!
+//! On a CDC table the plan instead writes two versions per matched row: the
+//! old key with a `delete` change marker first, then the new row with an
+//! `insert` marker. A hidden sort token keeps that order inside one key, and
+//! the pair is published as one rebaseable merge commit. `RETURNING` still
+//! reads only the new-row projection.
+//!
 //! All assignment expressions are evaluated against the same scanned row, so
 //! `SET a = b, b = a` swaps values, while `WHERE` runs before the projection.
 //! The statement binds one primary-metadata snapshot before the scan is
@@ -38,8 +44,10 @@ use datafusion::prelude::SessionContext;
 use datafusion::sql::parser::Statement as DfStatement;
 use datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken;
 use datafusion::sql::sqlparser::ast::{
-    AssignmentTarget, Expr, GroupByExpr, Ident, ObjectName, Query, Select, SelectFlavor,
-    SelectItem, SetExpr, Statement, TableFactor, TableWithJoins, Update,
+    AssignmentTarget, CastKind, DataType as SqlDataType, Expr, GroupByExpr, Ident,
+    ObjectName, OrderBy, OrderByKind, Query, Select, SelectFlavor, SelectItem, SetExpr,
+    SetOperator, SetQuantifier, Statement, TableFactor, TableWithJoins, TimezoneInfo,
+    Update, Value, ValueWithSpan,
 };
 use lakesoul_metadata_proto::entity::PartitionInfo;
 use rootcause::compat::boxed_error::IntoBoxedError;
@@ -355,19 +363,22 @@ pub async fn plan_update(
             table: provider_info.table_name.clone(),
         });
     }
-    if let Some(reason) = LakeSoulTableProvider::update_unsupported_for(
+    let durable_reason = LakeSoulTableProvider::update_unsupported_for(
         &authoritative,
         provider.has_custom_merge_operators(),
-    ) {
-        return Err(UpdatePlanError::Table(reason));
-    }
+    );
     // The durable properties are not the only source of the effective
     // configuration: a provider built by a native front end may carry CDC /
     // merge settings directly in its io config without repeating them as
     // table properties. Ask the instance as well so no native CDC provider
     // bypasses the refusal.
-    if let Some(reason) = provider.update_unsupported() {
-        return Err(UpdatePlanError::Table(reason));
+    let instance_reason = provider.update_unsupported();
+    let cdc = matches!(durable_reason, Some(UpdateUnsupported::Cdc))
+        || matches!(instance_reason, Some(UpdateUnsupported::Cdc));
+    for reason in [durable_reason, instance_reason].into_iter().flatten() {
+        if reason != UpdateUnsupported::Cdc {
+            return Err(UpdatePlanError::Table(reason));
+        }
     }
 
     let schema = provider.schema();
@@ -382,6 +393,51 @@ pub async fn plan_update(
         .map(|column| column.to_lowercase())
         .collect::<Vec<_>>();
 
+    // A CDC table records changes as row versions: the old key gets a
+    // tombstone and the new row gets an insert marker. The change column is
+    // reserved for those markers and cannot also be an assignment target.
+    let cdc_column = if cdc {
+        let requested = {
+            let configured = provider.io_config.cdc_column();
+            if configured.trim().is_empty() {
+                "rowKinds".to_string()
+            } else {
+                configured
+            }
+        };
+        let field = schema
+            .fields()
+            .iter()
+            .find(|field| field.name().eq_ignore_ascii_case(&requested))
+            .ok_or_else(|| {
+                UpdatePlanError::Unsupported(format!(
+                    "a CDC table whose change column \"{requested}\" is not in the schema"
+                ))
+            })?;
+        if !matches!(
+            field.data_type(),
+            arrow::datatypes::DataType::Utf8
+                | arrow::datatypes::DataType::LargeUtf8
+                | arrow::datatypes::DataType::Utf8View
+        ) {
+            return Err(UpdatePlanError::Unsupported(
+                "a CDC change column that is not a text column".to_string(),
+            ));
+        }
+        if primary_keys
+            .iter()
+            .chain(range_partitions.iter())
+            .any(|column| column.eq_ignore_ascii_case(field.name()))
+        {
+            return Err(UpdatePlanError::Unsupported(
+                "a CDC change column that is also a key or partition column".to_string(),
+            ));
+        }
+        Some(field.name().clone())
+    } else {
+        None
+    };
+
     // Resolve every assignment target against the table schema first, so a
     // key/partition column or an unknown column is refused before planning.
     let mut assigned: BTreeMap<usize, Expr> = BTreeMap::new();
@@ -392,6 +448,14 @@ pub async fn plan_update(
             ));
         };
         let (index, column) = resolve_column(name, &schema)?;
+        if cdc_column
+            .as_deref()
+            .is_some_and(|change| change.eq_ignore_ascii_case(&column))
+        {
+            return Err(UpdatePlanError::Unsupported(
+                "an assignment to the CDC change column".to_string(),
+            ));
+        }
         if primary_keys.contains(&column) || range_partitions.contains(&column) {
             return Err(UpdatePlanError::Unsupported(format!(
                 "an assignment to key or partition column \"{column}\""
@@ -402,31 +466,75 @@ pub async fn plan_update(
         }
     }
 
-    let query = full_row_query(update, &schema, &assigned);
-    // Plan the new-row query itself before wrapping it in the insert DML, then
+    let new_query = full_row_query(update, &schema, &assigned);
+    // On a CDC table the logical row is written twice: the old key first with
+    // a `delete` marker, then the new row with an `insert` marker. The hidden
+    // order token sorts the pair inside one key; it is projected away before
+    // the write, so the table schema is unchanged.
+    let (write_query, returning_query) = match &cdc_column {
+        Some(change) => {
+            let tombstone = full_row_query(update, &schema, &BTreeMap::new());
+            let tombstone = with_cdc_marker(tombstone, change, "delete", Some("0"));
+            let insert = with_cdc_marker(new_query.clone(), change, "insert", Some("1"));
+            let SetExpr::Select(tombstone) = *tombstone.body else {
+                unreachable!("with_cdc_marker keeps a SELECT body")
+            };
+            let SetExpr::Select(insert) = *insert.body else {
+                unreachable!("with_cdc_marker keeps a SELECT body")
+            };
+            let mut order_by = primary_keys
+                .iter()
+                .map(|key| Ident::with_quote('"', key.clone()).into())
+                .collect::<Vec<_>>();
+            order_by.push(Ident::new(CDC_ORDER_COLUMN).into());
+            let union = Query {
+                with: None,
+                body: Box::new(SetExpr::SetOperation {
+                    left: Box::new(SetExpr::Select(tombstone)),
+                    op: SetOperator::Union,
+                    set_quantifier: SetQuantifier::All,
+                    right: Box::new(SetExpr::Select(insert)),
+                }),
+                order_by: Some(OrderBy {
+                    kind: OrderByKind::Expressions(order_by),
+                    interpolate: None,
+                }),
+                limit_clause: None,
+                fetch: None,
+                locks: Vec::new(),
+                for_clause: None,
+                settings: None,
+                format_clause: None,
+                pipe_operators: Vec::new(),
+            };
+            (union, with_cdc_marker(new_query, change, "insert", None))
+        }
+        None => (new_query.clone(), new_query),
+    };
+    // Plan the new-row query before wrapping it in the insert DML, then
     // OPTIMIZE it, so the assignment and predicate expressions get normal
-    // query treatment: a correlated scalar subquery in the projection is
-    // decorrelated (the optimizer would leave it inside the write plan, and
-    // the physical planner rejects an outer reference there), and an
-    // uncorrelated one must stay a runtime subquery so its cardinality error
-    // can still be raised. `RuntimeSubqueryGuard` keeps the latter possible in
-    // a distributed session, which otherwise disables physical subqueries; the
-    // guard also lives through execution, where the same option decides
-    // whether the plan can be split into worker stages.
-    let select_plan = session
+    // query treatment. `RuntimeSubqueryGuard` keeps an uncorrelated scalar
+    // subquery executable in a distributed session and lives through commit.
+    let returning_plan = session
         .state()
         .statement_to_plan(DfStatement::Statement(Box::new(Statement::Query(
-            Box::new(query),
+            Box::new(returning_query),
         ))))
         .await?;
-    // `PlanOnly` (extended Parse) never executes this plan - Execute re-plans
-    // with `Capture` - so only an executing statement changes the session's
-    // subquery planning state, and only for as long as this statement runs.
+    // `PlanOnly` (extended Parse) never executes these plans - Execute re-plans
+    // with `Capture` - so only an executing statement changes session state.
     let subquery_guard = (mode == SnapshotMode::Capture
-        && plan_contains_subquery(&select_plan))
+        && plan_contains_subquery(&returning_plan))
     .then(|| RuntimeSubqueryGuard::install(session));
-    let select_plan = session.state().optimize(&select_plan)?;
-    let source_schema = select_plan.schema().clone();
+    let returning_plan = session.state().optimize(&returning_plan)?;
+    let write_plan = session
+        .state()
+        .statement_to_plan(DfStatement::Statement(Box::new(Statement::Query(
+            Box::new(write_query),
+        ))))
+        .await?;
+    let write_plan = session.state().optimize(&write_plan)?;
+    let source_schema = returning_plan.schema().clone();
     for (index, value) in &assigned {
         let field = schema.field(*index);
         check_assignment(value, field, source_schema.field(*index).data_type())?;
@@ -437,31 +545,35 @@ pub async fn plan_update(
             table_ref.clone(),
             schema.as_ref(),
         )?);
-    let projection = schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(index, target)| {
-            let source = source_schema.field(index);
-            let expr = DfExpr::Column(Column::new_unqualified(source.name()));
-            if source.data_type() != target.data_type() {
-                Ok(expr
-                    .cast_to(target.data_type(), &source_schema)?
-                    .alias(target.name()))
-            } else {
-                Ok(expr.alias(target.name()))
-            }
-        })
-        .collect::<Result<Vec<_>, DataFusionError>>()?;
-    let input = Arc::new(LogicalPlan::Projection(Projection::try_new_with_schema(
-        projection,
-        Arc::new(select_plan),
-        projection_schema,
-    )?));
+    let mut projection = Vec::with_capacity(schema.fields().len());
+    for (index, target) in schema.fields().iter().enumerate() {
+        let source = source_schema.field(index);
+        let expr = DfExpr::Column(Column::new_unqualified(source.name()));
+        projection.push(if source.data_type() != target.data_type() {
+            expr.cast_to(target.data_type(), &source_schema)?
+                .alias(target.name())
+        } else {
+            expr.alias(target.name())
+        });
+    }
+    let build_input = |plan: LogicalPlan| -> Result<Arc<LogicalPlan>, DataFusionError> {
+        Ok(Arc::new(LogicalPlan::Projection(
+            Projection::try_new_with_schema(
+                projection.clone(),
+                Arc::new(plan),
+                Arc::clone(&projection_schema),
+            )?,
+        )))
+    };
+    let write_input = build_input(write_plan)?;
+    let wants_returning = update.returning.is_some();
+    let returning_input = wants_returning
+        .then(|| build_input(returning_plan))
+        .transpose()?;
     let source = Arc::new(DefaultTableSource::new(Arc::clone(&provider_source)))
         as Arc<dyn TableSource>;
     let plan = LogicalPlanBuilder::insert_into(
-        input.as_ref().clone(),
+        write_input.as_ref().clone(),
         table_ref.clone(),
         source,
         InsertOp::Replace,
@@ -503,18 +615,24 @@ pub async fn plan_update(
             table_name: identity.table_name.clone(),
             table_info: Arc::new(authoritative.clone()),
             partitions: Arc::clone(&captured),
-            commit_kind: crate::write_mode::FixedSnapshotCommitKind::Strict,
+            // A CDC update only appends two row versions (tombstone + new
+            // row), so like a full-row upsert it stays correct when the
+            // commit rebases over a compatible peer.
+            commit_kind: if cdc {
+                crate::write_mode::FixedSnapshotCommitKind::Merge
+            } else {
+                crate::write_mode::FixedSnapshotCommitKind::Strict
+            },
         });
         snapshot = Some(captured);
         snapshot_guard = Some(installed);
     }
 
-    let wants_returning = update.returning.is_some();
     Ok(PlannedUpdate {
         plan,
         identity,
         snapshot,
-        returning_input: wants_returning.then(|| Arc::clone(&input)),
+        returning_input,
         returning_schema: wants_returning.then(|| schema.clone()),
         _snapshot_guard: snapshot_guard,
         _subquery_guard: subquery_guard,
@@ -556,6 +674,48 @@ pub async fn plan_update_sql(
 /// characters an unquoted identifier cannot express (or be named like
 /// `rowKinds`). Quoting preserves the exact stored spelling instead of letting
 /// the parser re-fold or mis-parse it.
+/// A placeholder inside a `UNION ALL` branch has no type until bind time,
+/// which makes the union's column types ambiguous to the optimizer. Give it
+/// the target column's SQL type in the projected expression; the enclosing
+/// DML projection still applies the final assignment cast.
+fn typed_assignment(value: Expr, field: &Field) -> Expr {
+    let is_placeholder = matches!(
+        &value,
+        Expr::Value(ValueWithSpan {
+            value: Value::Placeholder(_),
+            ..
+        })
+    );
+    if !is_placeholder {
+        return value;
+    }
+    use arrow::datatypes::DataType as ArrowType;
+    let data_type = match field.data_type() {
+        ArrowType::Int64 | ArrowType::UInt64 => SqlDataType::BigInt(None),
+        ArrowType::Int32 | ArrowType::UInt32 => SqlDataType::Int(None),
+        ArrowType::Int16 | ArrowType::Int8 | ArrowType::UInt16 | ArrowType::UInt8 => {
+            SqlDataType::SmallInt(None)
+        }
+        ArrowType::Float64 => SqlDataType::DoublePrecision,
+        ArrowType::Float32 => SqlDataType::Real,
+        ArrowType::Boolean => SqlDataType::Boolean,
+        ArrowType::Date32 | ArrowType::Date64 => SqlDataType::Date,
+        ArrowType::Timestamp(_, _) => SqlDataType::Timestamp(None, TimezoneInfo::None),
+        ArrowType::Utf8 | ArrowType::LargeUtf8 | ArrowType::Utf8View => SqlDataType::Text,
+        ArrowType::Binary | ArrowType::LargeBinary | ArrowType::BinaryView => {
+            SqlDataType::Bytea
+        }
+        _ => SqlDataType::Text,
+    };
+    Expr::Cast {
+        kind: CastKind::Cast,
+        expr: Box::new(value),
+        data_type,
+        array: false,
+        format: None,
+    }
+}
+
 fn full_row_query(
     update: &Update,
     schema: &arrow::datatypes::Schema,
@@ -573,7 +733,7 @@ fn full_row_query(
             // also keeps the stored spelling intact.
             let alias = Ident::with_quote('"', field.name());
             let expr = match assigned.get(&index) {
-                Some(value) => value.clone(),
+                Some(value) => typed_assignment(value.clone(), field),
                 None => Expr::Identifier(alias.clone()),
             };
             SelectItem::ExprWithAlias { expr, alias }
@@ -616,6 +776,45 @@ fn full_row_query(
         format_clause: None,
         pipe_operators: Vec::new(),
     }
+}
+
+/// Hidden source-order column for the tombstone + new-row union. It is
+/// projected away before the write, so it never reaches the table schema.
+const CDC_ORDER_COLUMN: &str = "__lakesoul_cdc_write_order";
+
+/// Force a CDC change marker on a full-row query and optionally append a
+/// stable sort token. The marker replaces the projection item for the change
+/// column; every other value comes from the same pinned live-row scan.
+fn with_cdc_marker(
+    mut query: Query,
+    change_column: &str,
+    marker: &str,
+    order_token: Option<&str>,
+) -> Query {
+    if let SetExpr::Select(select) = query.body.as_mut() {
+        for item in select.projection.iter_mut() {
+            if let SelectItem::ExprWithAlias { expr, alias } = item
+                && alias.value == change_column
+            {
+                *expr = Expr::Value(ValueWithSpan {
+                    value: Value::SingleQuotedString(marker.to_string()),
+                    span: datafusion::sql::sqlparser::tokenizer::Span::empty(),
+                });
+            }
+        }
+    }
+    if let Some(token) = order_token
+        && let SetExpr::Select(select) = query.body.as_mut()
+    {
+        select.projection.push(SelectItem::ExprWithAlias {
+            expr: Expr::Value(ValueWithSpan {
+                value: Value::Number(token.to_string(), false),
+                span: datafusion::sql::sqlparser::tokenizer::Span::empty(),
+            }),
+            alias: Ident::new(CDC_ORDER_COLUMN),
+        });
+    }
+    query
 }
 
 /// The full definition of a planned `INSERT`/`UPDATE` DML target, when it is
