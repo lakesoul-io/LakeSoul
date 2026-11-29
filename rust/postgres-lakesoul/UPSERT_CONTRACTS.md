@@ -28,7 +28,7 @@ was not partially applied. The values below are measurements, not expectations.
 
 | Cases | Scenario | Measured result | Consequence for the implementation |
 |---|---|---|---|
-| S01–S04b, S21 | Partial `INSERT` column list plus partial `SET`; values of unassigned columns and of `EXCLUDED` | `INSERT 0 1` / `INSERT 0 2`; unassigned columns keep the old value (S04a); with a full-column `INSERT` the unassigned `label` still keeps the old `keep` (S21); an unlisted `n` is NULL inside `EXCLUDED` (S04b); new keys are padded per `INSERT` rules (S02) | The conflict branch is old row plus `SET`; `EXCLUDED` is the complete would-be inserted row after the existing `INSERT` padding, not only the explicitly listed columns |
+| S01–S04b, S21 | Partial `INSERT` column list plus partial `SET`; values of unassigned columns and of `EXCLUDED` | `INSERT 0 1` / `INSERT 0 2`; unassigned columns keep the old value (S04a); with a full-column `INSERT` the unassigned `label` still keeps the old `keep` (S21); an unlisted `n` is NULL inside `EXCLUDED` (S04b); new keys are padded per `INSERT` rules (S02) | The conflict branch is old row plus `SET`; `EXCLUDED` is the complete would-be inserted row after the existing `INSERT` padding, not only the explicitly listed columns. For the pure `col = EXCLUDED.col` form the implementation writes a sparse file (unassigned columns absent) and relies on partial-file merge; old-value expressions still write full rows under strict CAS |
 | S05 | Explicit `SET label = NULL` | `INSERT 0 1`, overriding the old non-NULL value | "Unassigned" and "explicit NULL" must be distinguished; NULL cannot signal an unassigned column |
 | S06a, S06b | Qualified `SET` target `t.n`, `s06.t.n` | `42703` both times, relation unchanged | A `SET` target accepts only a bare column name; report `42703` like PostgreSQL |
 | S07, S08 | Alias `AS x` with `x.n`; quoted and mixed-case columns | `INSERT 0 1`; `n=15`, `Weird Col='old/new'` | Aliases and quoted identifiers must be supported |
@@ -93,12 +93,12 @@ but their conclusions are not cited.
 | U03 | Non-CDC table, absent key, `WHERE` false | `UPDATE 0`, no file and no metadata publication |
 | U04 | A historical version satisfies `WHERE`, the current one does not | No update; no historical row resurrected |
 | U05 | Prepared statement rebound several times, data changes between executions | Each execution uses its own parameters and a new snapshot; the connection recovers after an error |
-| U06 | UPSERT with mixed old and new keys, partial `INSERT`/`SET` columns | New keys follow `INSERT` rules; unassigned columns keep the old values |
+| U06 | UPSERT with mixed old and new keys, partial `INSERT`/`SET` columns | New keys follow `INSERT` rules; unassigned columns keep the old values. The pure `EXCLUDED` form writes only key/assigned columns physically; `RETURNING` still reports the full logical row |
 | U07 | UPSERT old-value and `EXCLUDED` expressions, conflict `WHERE` | Expression results and row counts match PostgreSQL |
 | U08 | Duplicate source keys including conflict-`WHERE` boundaries | Matches PostgreSQL `21000`/skip behaviour; a failure publishes nothing |
 | U09 | VALUES/SELECT source evaluated once | Proved with an observable source: no duplicated scan side effects, no divergent branch results |
 | U10 | Type, `NOT NULL` and expression failures discovered late | The whole statement fails, no partial result is exposed, cleanup does not delete published objects |
-| U11 | Two connections incrementing the same old value concurrently | Both cannot succeed while only one increment lands; version conflict is `40001` and a whole-statement retry produces the correct result |
+| U11 | Two connections incrementing the same old value concurrently | Both cannot succeed while only one increment lands; version conflict is `40001` and a whole-statement retry produces the correct result. A sparse `col = EXCLUDED.col` upsert instead rebases over compatible commits (`MergeCommit`) |
 | U12 | Cross-coordinator and competing with a plain writer | No process lock; same-partition conflicts are reported honestly, other partitions are not refused for no reason |
 | U13 | Multi-range-partition update with one conflicting partition | All partitions publish or none does; no partially visible metadata |
 | U14 | `DROP` / same-name rebuild interleaved with prepared UPDATE/UPSERT | Nothing publishes to the wrong `table_id`; lifecycle contract and orphan-object checks hold |

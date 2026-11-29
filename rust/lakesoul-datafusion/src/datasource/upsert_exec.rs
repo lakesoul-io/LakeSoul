@@ -17,6 +17,7 @@
 //! [`UpsertExec`]; the latter is encoded for a worker by
 //! [`crate::distributed::codec`].
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -62,6 +63,9 @@ const OUTPUT_BATCH_ROWS: usize = 1024;
 pub struct UpsertNode {
     pub input: LogicalPlan,
     pub output_schema: DFSchemaRef,
+    /// Table schema positions written by this upsert, in output order. Empty
+    /// means every table column (the original full-row form).
+    pub output_columns: Vec<usize>,
     pub key_columns: Vec<usize>,
     pub order_column: usize,
     pub old_columns: Vec<usize>,
@@ -79,6 +83,7 @@ impl UpsertNode {
     pub fn new(
         input: LogicalPlan,
         output_schema: DFSchemaRef,
+        output_columns: Vec<usize>,
         key_columns: Vec<usize>,
         order_column: usize,
         old_columns: Vec<usize>,
@@ -93,6 +98,7 @@ impl UpsertNode {
         Self {
             input,
             output_schema,
+            output_columns,
             key_columns,
             old_columns,
             order_column,
@@ -111,6 +117,7 @@ impl std::hash::Hash for UpsertNode {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.table_name.hash(state);
         self.mode.hash(state);
+        self.output_columns.hash(state);
         self.key_columns.hash(state);
         self.order_column.hash(state);
         self.old_columns.hash(state);
@@ -204,6 +211,7 @@ fn null_literal() -> Expr {
 pub struct UpsertExec {
     input: Arc<dyn ExecutionPlan>,
     output_schema: SchemaRef,
+    output_columns: Vec<usize>,
     key_columns: Vec<usize>,
     order_column: usize,
     input_ordering: OrderingRequirements,
@@ -223,6 +231,7 @@ impl UpsertExec {
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
         output_schema: SchemaRef,
+        output_columns: Vec<usize>,
         key_columns: Vec<usize>,
         order_column: usize,
         old_columns: Vec<usize>,
@@ -235,6 +244,13 @@ impl UpsertExec {
         mode: UpsertMode,
     ) -> DFResult<Self> {
         let input_fields = input.schema().fields().len();
+        // `new_columns` is always one slot per table column; a sparse upsert
+        // picks a subset of those slots for the physical output.
+        let width = new_columns.len();
+        let mut output_columns = output_columns;
+        if output_columns.is_empty() {
+            output_columns = (0..width).collect();
+        }
         for index in key_columns
             .iter()
             .chain(old_columns.iter())
@@ -242,6 +258,7 @@ impl UpsertExec {
             .chain(matched_column.iter())
             .chain(std::iter::once(&order_column))
             .chain(not_null_columns.iter().map(|(index, _)| index))
+            .chain(output_columns.iter())
         {
             if *index >= input_fields {
                 return Err(DataFusionError::Plan(format!(
@@ -249,12 +266,14 @@ impl UpsertExec {
                 )));
             }
         }
-        let width = output_schema.fields().len();
+        let distinct = output_columns.iter().collect::<BTreeSet<_>>();
         if key_columns.is_empty()
-            || new_columns.len() != width
             || assignments.len() != width
             || (mode == UpsertMode::Update
                 && (old_columns.len() != width || matched_column.is_none()))
+            || output_columns.len() != output_schema.fields().len()
+            || distinct.len() != output_columns.len()
+            || output_columns.iter().any(|index| *index >= width)
         {
             return Err(DataFusionError::Plan(
                 "LakeSoulUpsert requires keys, complete row mappings and update expressions"
@@ -310,6 +329,7 @@ impl UpsertExec {
         Ok(Self {
             input,
             output_schema,
+            output_columns,
             key_columns,
             order_column,
             input_ordering: ordering.into(),
@@ -331,6 +351,10 @@ impl UpsertExec {
 
     pub fn output_schema(&self) -> &SchemaRef {
         &self.output_schema
+    }
+
+    pub fn output_columns(&self) -> &[usize] {
+        &self.output_columns
     }
 
     pub fn key_columns(&self) -> &[usize] {
@@ -466,6 +490,7 @@ impl ExecutionPlan for UpsertExec {
         Ok(Arc::new(Self::try_new(
             Arc::clone(input),
             self.output_schema.clone(),
+            self.output_columns.clone(),
             self.key_columns.clone(),
             self.order_column,
             self.old_columns.clone(),
@@ -528,6 +553,7 @@ impl ExecutionPlan for UpsertExec {
 struct Machine {
     current: Option<(RecordBatch, Rows, usize)>,
     output_schema: SchemaRef,
+    output_columns: Vec<usize>,
     converter: RowConverter,
     key_columns: Vec<usize>,
     old_columns: Vec<usize>,
@@ -573,6 +599,7 @@ impl Machine {
         Ok(Self {
             current: None,
             output_schema: exec.output_schema.clone(),
+            output_columns: exec.output_columns.clone(),
             converter,
             key_columns: exec.key_columns.clone(),
             old_columns: exec.old_columns.clone(),
@@ -672,36 +699,43 @@ impl Machine {
                 None => true,
             };
             if produce {
-                for index in 0..self.output.len() {
+                for (output_index, column_index) in self.output_columns.iter().enumerate()
+                {
                     let value = if let Some(one) = &one {
-                        match &self.assignments[index] {
+                        match &self.assignments[*column_index] {
                             Some(expression) => {
                                 evaluate_scalar(expression.as_ref(), one)?
                             }
                             None => ScalarValue::try_from_array(
-                                batch.column(self.old_columns[index]),
+                                batch.column(self.old_columns[*column_index]),
                                 row,
                             )?,
                         }
                     } else {
                         ScalarValue::try_from_array(
-                            batch.column(self.new_columns[index]),
+                            batch.column(self.new_columns[*column_index]),
                             row,
                         )?
                     };
                     // A scan may expose a view array while the proposed row is
                     // a plain string; one batch can mix both encodings, so
                     // normalise each value to the declared output type.
-                    let value =
-                        value.cast_to(self.output_schema.field(index).data_type())?;
-                    if !self.output_schema.field(index).is_nullable() && value.is_null() {
+                    let value = value
+                        .cast_to(self.output_schema.field(output_index).data_type())?;
+                    if !self.output_schema.field(output_index).is_nullable()
+                        && value.is_null()
+                    {
                         return Err(DataFusionError::External(Box::new(
                             EncodedViolation::new(WriteViolation::NotNull {
-                                column: self.output_schema.field(index).name().clone(),
+                                column: self
+                                    .output_schema
+                                    .field(output_index)
+                                    .name()
+                                    .clone(),
                             }),
                         )));
                     }
-                    let values = &mut self.output[index];
+                    let values = &mut self.output[output_index];
                     if values.len() == values.capacity() {
                         let capacity = values
                             .capacity()

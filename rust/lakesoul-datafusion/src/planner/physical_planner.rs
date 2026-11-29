@@ -119,6 +119,7 @@ impl PhysicalPlanner for LakeSoulPhysicalPlanner {
                 let exec = UpsertExec::try_new(
                     input,
                     Arc::new(node.output_schema.as_arrow().clone()),
+                    node.output_columns.clone(),
                     node.key_columns.clone(),
                     node.order_column,
                     node.old_columns.clone(),

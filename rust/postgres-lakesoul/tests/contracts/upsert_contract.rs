@@ -37,7 +37,7 @@
 
 use crate::support;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio_postgres::types::Type;
@@ -102,6 +102,8 @@ async fn indexed_upsert_contract() -> Result<()> {
 /// The behavior matrix shared by the coordinator-only and distributed runs.
 async fn upsert_scenarios(h: &Harness) -> Result<()> {
     mixed_keys_partial_columns_and_expressions(h).await?;
+    sparse_upsert_writes_only_assigned_columns(h).await?;
+    sparse_json_upsert_keeps_unassigned_column(h).await?;
     simultaneous_assignments_and_same_value_counts(h).await?;
     conflict_where_matrix(h).await?;
     duplicate_source_key_matrix(h).await?;
@@ -646,6 +648,151 @@ async fn mixed_keys_partial_columns_and_expressions(h: &Harness) -> Result<()> {
         )
         .await?;
     }
+    Ok(())
+}
+
+/// A partial `col = EXCLUDED.col` upsert writes a sparse data file: the
+/// unassigned column is physically absent, so partial-file merge keeps its old
+/// value both in the relation and in `RETURNING`.
+async fn sparse_upsert_writes_only_assigned_columns(h: &Harness) -> Result<()> {
+    const TABLE: &str = "upsert_sparse_physical";
+    h.lake
+        .batch_execute(&format!(
+            "CREATE TABLE {TABLE} (id BIGINT NOT NULL, n BIGINT, label TEXT, \
+             PRIMARY KEY (id)) WITH (file_format = 'parquet')"
+        ))
+        .await
+        .context("create sparse upsert table")?;
+    h.lake
+        .batch_execute(&format!(
+            "INSERT INTO {TABLE} (id, n, label) VALUES (1,10,'keep'),(2,20,'two')"
+        ))
+        .await
+        .context("seed sparse upsert table")?;
+    let before = h
+        .meta()
+        .get_data_files_by_table_name(TABLE, &h.lake_namespace)
+        .await?
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+
+    let rows = h
+        .lake
+        .query(
+            &format!(
+                "INSERT INTO {TABLE} (id, label) VALUES (1,'changed') \
+                 ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label \
+                 RETURNING id, n, label"
+            ),
+            &[],
+        )
+        .await
+        .context("sparse upsert with RETURNING")?;
+    ensure_eq("sparse RETURNING row count", rows.len(), 1)?;
+    ensure_eq("sparse RETURNING key", rows[0].get::<_, i64>(0), 1)?;
+    ensure_eq(
+        "sparse RETURNING keeps unassigned column",
+        rows[0].get::<_, i64>(1),
+        10,
+    )?;
+    ensure_eq(
+        "sparse RETURNING assigned column",
+        rows[0].get::<_, String>(2),
+        "changed".to_string(),
+    )?;
+
+    let after = h
+        .meta()
+        .get_data_files_by_table_name(TABLE, &h.lake_namespace)
+        .await?;
+    let new_files = after
+        .iter()
+        .filter(|file| !before.contains(*file))
+        .collect::<Vec<_>>();
+    ensure!(!new_files.is_empty(), "sparse upsert published no new file");
+    for file in new_files {
+        let path = std::path::Path::new(file.strip_prefix("file://").unwrap_or(file));
+        let builder =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                std::fs::File::open(path)?,
+            )
+            .with_context(|| format!("open sparse Parquet file {file}"))?;
+        let columns = builder
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            columns.contains("id") && columns.contains("label") && !columns.contains("n"),
+            "sparse file {file} wrote unexpected columns {columns:?}"
+        );
+    }
+    ensure_rows(
+        h,
+        &format!("SELECT id, n, label FROM {TABLE} ORDER BY id"),
+        text_rows(&[
+            &[Some("1"), Some("10"), Some("changed")],
+            &[Some("2"), Some("20"), Some("two")],
+        ]),
+        "sparse upsert keeps unassigned values",
+    )
+    .await?;
+    eprintln!("PASS case=sparse-upsert-physical columns=id,label unassigned=n preserved");
+    Ok(())
+}
+
+/// The vector.dev JSON shape honours an explicit INSERT column list: the
+/// unassigned column is absent from the sparse write, not overwritten by the
+/// `NULL` that the JSON rewrite uses for omitted keys.
+async fn sparse_json_upsert_keeps_unassigned_column(h: &Harness) -> Result<()> {
+    const TABLE: &str = "upsert_sparse_json";
+    h.lake
+        .batch_execute(&format!(
+            "CREATE TABLE {TABLE} (id BIGINT NOT NULL, n BIGINT, label TEXT, \
+             PRIMARY KEY (id))"
+        ))
+        .await
+        .context("create sparse JSON upsert table")?;
+    h.lake
+        .batch_execute(&format!(
+            "INSERT INTO {TABLE} (id, n, label) VALUES (1,10,'keep')"
+        ))
+        .await
+        .context("seed sparse JSON upsert table")?;
+    let rows = h
+        .lake
+        .query(
+            &format!(
+                "INSERT INTO {TABLE} (id, label) \
+                 SELECT * FROM jsonb_populate_recordset(NULL::{TABLE}, \
+                   '[{{\"id\":1,\"label\":\"json\"}}]') \
+                 ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label \
+                 RETURNING id, n, label"
+            ),
+            &[],
+        )
+        .await
+        .context("sparse JSON upsert")?;
+    ensure_eq("sparse JSON RETURNING row count", rows.len(), 1)?;
+    ensure_eq(
+        "sparse JSON RETURNING unassigned n",
+        rows[0].get::<_, i64>(1),
+        10,
+    )?;
+    ensure_eq(
+        "sparse JSON RETURNING label",
+        rows[0].get::<_, String>(2),
+        "json".to_string(),
+    )?;
+    ensure_rows(
+        h,
+        &format!("SELECT id, n, label FROM {TABLE}"),
+        text_rows(&[&[Some("1"), Some("10"), Some("json")]]),
+        "sparse JSON upsert keeps n",
+    )
+    .await?;
+    eprintln!("PASS case=sparse-json-upsert unassigned=n preserved");
     Ok(())
 }
 

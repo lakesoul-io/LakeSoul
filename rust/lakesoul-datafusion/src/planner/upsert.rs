@@ -22,6 +22,11 @@
 //! Every proposed column remains in the operator's input schema, so nullable
 //! casts and volatile source expressions cannot be pruned because the
 //! conflict action skips a row. Incoming NOT NULL checks precede that action.
+//!
+//! A `col = EXCLUDED.col` upsert with no conflict `WHERE` is sparse-safe: only
+//! the keys and written columns are emitted, and partial-file merge preserves
+//! the rest. That form rebases over compatible commits; an assignment reading
+//! the old row must keep strict CAS instead.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -382,6 +387,13 @@ async fn plan_upsert_impl(
     }
 
     let legacy = legacy_full_row_excluded(conflict, insert, &schema, &primary_keys);
+    // A partial `col = EXCLUDED.col` upsert is sparse-safe when the INSERT
+    // supplies every key: no old row is read, so a compatible commit can be
+    // rebased underneath it without losing an update. Any expression that
+    // reads the old row stays on the general (strict CAS) path.
+    let sparse_present = (!legacy)
+        .then(|| sparse_safe_columns(conflict, insert, &schema, &primary_keys))
+        .flatten();
     let append_only = table_is_append_only(&authoritative);
     // `appendOnly` has no update semantics at all, including the legacy
     // full-row form.
@@ -464,7 +476,7 @@ async fn plan_upsert_impl(
     // so the merged row is exactly the incoming row. Projecting the source
     // also avoids executing the custom UpsertNode a second time.
     let wants_returning = insert.returning.is_some();
-    let returning_input = if wants_returning {
+    let mut returning_input = if wants_returning {
         let projections = schema
             .fields()
             .iter()
@@ -486,6 +498,9 @@ async fn plan_upsert_impl(
     } else {
         None
     };
+    let output_columns = sparse_present
+        .clone()
+        .unwrap_or_else(|| (0..schema.fields().len()).collect::<Vec<_>>());
     let new_indices = (0..schema.fields().len())
         .map(|index| {
             incoming_schema.index_of_column(&Column::new(
@@ -498,15 +513,30 @@ async fn plan_upsert_impl(
         .fields()
         .iter()
         .enumerate()
-        .filter(|(_, field)| !field.is_nullable())
+        .filter(|(index, field)| !field.is_nullable() && output_columns.contains(index))
         .map(|(index, field)| (new_indices[index], field.name().clone()))
         .collect::<Vec<_>>();
     let table_name = provider_info.table_name.clone();
+    // A sparse upsert writes only the selected columns, so its output schema
+    // is narrower than the table: the writer records exactly that column set
+    // in `file_exist_cols` and partial-file merge keeps the rest.
+    let write_schema = if sparse_present.is_some() {
+        Arc::new(Schema::new_with_metadata(
+            output_columns
+                .iter()
+                .map(|index| Arc::new(schema.field(*index).clone()))
+                .collect::<Vec<_>>(),
+            schema.metadata().clone(),
+        ))
+    } else {
+        Arc::clone(&schema)
+    };
     let output_schema: DFSchemaRef = Arc::new(DFSchema::try_from_qualified_schema(
         table_ref.clone(),
-        schema.as_ref(),
+        write_schema.as_ref(),
     )?);
 
+    let target_ref = TableReference::bare(target_qualifier.clone());
     let node = if legacy_mode {
         // The legacy full-row EXCLUDED form writes the proposed row itself;
         // no old row is read and only a repeated source key can fail.
@@ -543,6 +573,7 @@ async fn plan_upsert_impl(
         UpsertNode::new(
             sorted,
             output_schema.clone(),
+            output_columns.clone(),
             key_columns,
             order_index,
             Vec::new(),
@@ -557,7 +588,6 @@ async fn plan_upsert_impl(
     } else {
         let target =
             build_target(session, insert, &target_qualifier, &marker_column).await?;
-        let target_ref = TableReference::bare(target_qualifier.clone());
         let internal = internal_qualifier(&target_qualifier);
         let internal_ref = TableReference::bare(internal.clone());
         let mut keys_left = Vec::with_capacity(primary_keys.len());
@@ -618,6 +648,34 @@ async fn plan_upsert_impl(
             .map_err(UpsertPlanError::DataFusion)?
             .build()
             .map_err(UpsertPlanError::DataFusion)?;
+
+        // A sparse write omits columns the conflict action did not assign.
+        // `RETURNING` still has to describe the full logical row, so read the
+        // written columns from the proposed source and the rest from the old
+        // row (NULL for a new key). This is the same paired snapshot the
+        // executor reads; the UpsertNode itself is never run twice.
+        if wants_returning && sparse_present.is_some() {
+            let projections = schema
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    let relation = if output_columns.contains(&index) {
+                        excluded_ref.clone()
+                    } else {
+                        target_ref.clone()
+                    };
+                    Expr::Column(Column::new(Some(relation), field.name().clone()))
+                        .alias(field.name())
+                })
+                .collect::<Vec<_>>();
+            let projected = LogicalPlanBuilder::from(paired.clone())
+                .project(projections)
+                .map_err(UpsertPlanError::DataFusion)?
+                .build()
+                .map_err(UpsertPlanError::DataFusion)?;
+            returning_input = Some(Arc::new(projected));
+        }
 
         let where_expr = match &conflict.action {
             OnConflictAction::DoUpdate(update) => match &update.selection {
@@ -705,7 +763,10 @@ async fn plan_upsert_impl(
         let order_index = paired_schema
             .index_of_column(&Column::new(Some(internal_ref.clone()), order_column))?;
         let mut general_not_null = Vec::new();
-        for field in schema.fields().iter().filter(|field| !field.is_nullable()) {
+        for (position, field) in schema.fields().iter().enumerate() {
+            if field.is_nullable() || !output_columns.contains(&position) {
+                continue;
+            }
             let index = paired_schema.index_of_column(&Column::new(
                 Some(excluded_ref.clone()),
                 field.name().clone(),
@@ -715,6 +776,7 @@ async fn plan_upsert_impl(
         UpsertNode::new(
             sorted,
             output_schema.clone(),
+            output_columns.clone(),
             key_columns,
             order_index,
             old_indices,
@@ -775,13 +837,15 @@ async fn plan_upsert_impl(
             table_name: identity.table_name.clone(),
             table_info: Arc::new(authoritative.clone()),
             partitions: Arc::clone(&captured),
-            // Only a full-row `col = EXCLUDED.col` upsert is a plain replacement
-            // whose rows stay correct when the commit rebases over a compatible
-            // peer. An assignment that reads the old row (e.g.
+            // A plain replacement (full-row `col = EXCLUDED.col`) or a sparse
+            // write of only the assigned columns and keys stays correct when
+            // the commit rebases over a compatible peer: omitted columns are
+            // absent from the file and partial-file merge keeps their old
+            // values. An assignment that reads the old row (e.g.
             // `v = t.v + EXCLUDED.v`) computed its new value from a stale row,
             // so it must keep strict CAS and let the client retry on a new
             // snapshot rather than lose the peer's increment.
-            commit_kind: if legacy {
+            commit_kind: if legacy || sparse_present.is_some() {
                 crate::write_mode::FixedSnapshotCommitKind::Merge
             } else {
                 crate::write_mode::FixedSnapshotCommitKind::Strict
@@ -1722,6 +1786,82 @@ fn is_table_not_found(error: &DataFusionError) -> bool {
     message.contains("No table named") || message.contains("does not exist")
 }
 
+/// The columns assigned by a `DO UPDATE` whose every assignment is exactly
+/// `column = EXCLUDED.column`, with no conflict `WHERE`.
+///
+/// Such assignments never read the old row, so the resulting rows stay correct
+/// when the commit rebases over a compatible peer.
+fn excluded_assignments(conflict: &OnConflict) -> Option<BTreeSet<String>> {
+    let OnConflictAction::DoUpdate(update) = &conflict.action else {
+        return None;
+    };
+    if update.selection.is_some() {
+        return None;
+    }
+    let mut assigned = BTreeSet::new();
+    for assignment in &update.assignments {
+        let AssignmentTarget::ColumnName(name) = &assignment.target else {
+            return None;
+        };
+        let [part] = name.0.as_slice() else {
+            return None;
+        };
+        let ident = part.as_ident()?;
+        let Ok(column) = normalize_column(ident) else {
+            return None;
+        };
+        let SqlExpr::CompoundIdentifier(parts) = &assignment.value else {
+            return None;
+        };
+        let [qualifier, value] = parts.as_slice() else {
+            return None;
+        };
+        let Ok(qualifier) = normalize_qualifier(qualifier) else {
+            return None;
+        };
+        let Ok(value) = normalize_column(value) else {
+            return None;
+        };
+        if qualifier != EXCLUDED || value != column {
+            return None;
+        }
+        if !assigned.insert(column) {
+            return None;
+        }
+    }
+    Some(assigned)
+}
+
+/// The columns explicitly listed by the `INSERT`, or all table columns when
+/// the statement has no column list.
+fn inserted_columns(
+    insert: &datafusion::sql::sqlparser::ast::Insert,
+    schema: &Schema,
+) -> Option<BTreeSet<String>> {
+    let all = schema
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .collect::<BTreeSet<_>>();
+    if insert.columns.is_empty() {
+        return Some(all);
+    }
+    let mut inserted = BTreeSet::new();
+    for name in &insert.columns {
+        let [part] = name.0.as_slice() else {
+            return None;
+        };
+        let ident = part.as_ident()?;
+        let Ok(column) = normalize_column(ident) else {
+            return None;
+        };
+        if !inserted.insert(column) {
+            return None;
+        }
+    }
+    Some(inserted)
+}
+
 /// Whether the statement is the pre-existing full-row `EXCLUDED` form.
 ///
 /// That form inserts every column and assigns every non-key column to the
@@ -1735,37 +1875,17 @@ fn legacy_full_row_excluded(
     schema: &Schema,
     primary_keys: &[String],
 ) -> bool {
-    let OnConflictAction::DoUpdate(update) = &conflict.action else {
+    let Some(assigned) = excluded_assignments(conflict) else {
         return false;
     };
-    if update.selection.is_some() {
+    let Some(inserted) = inserted_columns(insert, schema) else {
         return false;
-    }
+    };
     let all = schema
         .fields()
         .iter()
         .map(|field| field.name().clone())
         .collect::<BTreeSet<_>>();
-    let inserted = if insert.columns.is_empty() {
-        all.clone()
-    } else {
-        let mut inserted = BTreeSet::new();
-        for name in &insert.columns {
-            let [part] = name.0.as_slice() else {
-                return false;
-            };
-            let Some(ident) = part.as_ident() else {
-                return false;
-            };
-            let Ok(column) = normalize_column(ident) else {
-                return false;
-            };
-            if !inserted.insert(column) {
-                return false;
-            }
-        }
-        inserted
-    };
     if inserted != all {
         return false;
     }
@@ -1774,40 +1894,44 @@ fn legacy_full_row_excluded(
         .filter(|column| !primary_keys.iter().any(|key| key == *column))
         .cloned()
         .collect::<BTreeSet<_>>();
-    let mut assigned = BTreeSet::new();
-    for assignment in &update.assignments {
-        let AssignmentTarget::ColumnName(name) = &assignment.target else {
-            return false;
-        };
-        let [part] = name.0.as_slice() else {
-            return false;
-        };
-        let Some(ident) = part.as_ident() else {
-            return false;
-        };
-        let Ok(column) = normalize_column(ident) else {
-            return false;
-        };
-        let SqlExpr::CompoundIdentifier(parts) = &assignment.value else {
-            return false;
-        };
-        let [qualifier, value] = parts.as_slice() else {
-            return false;
-        };
-        let Ok(qualifier) = normalize_qualifier(qualifier) else {
-            return false;
-        };
-        let Ok(value) = normalize_column(value) else {
-            return false;
-        };
-        if qualifier != EXCLUDED || value != column {
-            return false;
-        }
-        if !assigned.insert(column) {
-            return false;
-        }
-    }
     assigned == expected
+}
+
+/// Table schema positions a sparse, old-row-independent upsert must write.
+///
+/// The INSERT must supply every key so key values are real; only the assigned
+/// columns and the keys are written. Unlisted columns stay absent from the
+/// data file, so LakeSoul's partial-file merge preserves their old values.
+fn sparse_safe_columns(
+    conflict: &OnConflict,
+    insert: &datafusion::sql::sqlparser::ast::Insert,
+    schema: &Schema,
+    primary_keys: &[String],
+) -> Option<Vec<usize>> {
+    let assigned = excluded_assignments(conflict)?;
+    let inserted = inserted_columns(insert, schema)?;
+    if primary_keys.iter().any(|key| !inserted.contains(key)) {
+        return None;
+    }
+    // INSERT-listed columns are written for fresh keys; on a matched row the
+    // executor takes the old value for any column without an assignment, so
+    // including them does not overwrite it. NOT NULL columns stay in the
+    // output so a fresh key is rejected by the executor's NOT NULL check
+    // rather than by a missing physical column.
+    let mut present = inserted;
+    present.extend(assigned);
+    present.extend(primary_keys.iter().cloned());
+    present.extend(
+        schema
+            .fields()
+            .iter()
+            .filter(|field| !field.is_nullable())
+            .map(|field| field.name().clone()),
+    );
+    present
+        .iter()
+        .map(|column| schema.index_of(column).ok())
+        .collect::<Option<Vec<_>>>()
 }
 
 fn table_is_append_only(table_info: &lakesoul_metadata_proto::entity::TableInfo) -> bool {
