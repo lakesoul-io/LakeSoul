@@ -1,0 +1,11 @@
+# LakeSoul extension: PostgreSQL has no LEFT SEMI/ANTI JOIN syntax.
+# A null-safe semi/anti join on every column has the shape DataFusion used to
+# plan INTERSECT ALL / EXCEPT ALL with, but it is a membership test: every
+# copy of a matching left row is kept (semi) or dropped (anti).
+query II
+WITH l(x) AS (VALUES (1), (1), (1), (1), (2), (4), (NULL), (NULL), (NULL), (NULL)),
+     r(x) AS (VALUES (1), (1), (2), (2), (3), (NULL), (NULL))
+SELECT (SELECT count(*) FROM l LEFT SEMI JOIN r ON l.x IS NOT DISTINCT FROM r.x) AS matched,
+       (SELECT count(*) FROM l LEFT ANTI JOIN r ON l.x IS NOT DISTINCT FROM r.x) AS unmatched
+----
+9 1

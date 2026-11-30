@@ -453,31 +453,16 @@ async fn simple_literal_null_reports_not_null_sqlstate() -> Result<()> {
 #[ignore = "known PostgreSQL differences; see tests/upstream/postgresql/README.md"]
 async fn upstream_postgresql_known_defects() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/known_defects/upstream");
-    run_known_defects(&root, files_in(&root)?, "UPSTREAM").await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "known defect: INTERSECT ALL and EXCEPT ALL mishandle multiplicities"]
-async fn set_all_multiplicity_matches_postgres() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/known_defects");
-    run_known_defects(&root, vec![root.join("set_all.slt")], "SET ALL").await
-}
-
-async fn run_known_defects(
-    root: &Path,
-    paths: Vec<PathBuf>,
-    suite: &'static str,
-) -> Result<()> {
-    let scripts = paths
+    let scripts = files_in(&root)?
         .into_iter()
         .map(|path| {
-            let name = path.strip_prefix(root)?.to_string_lossy().into_owned();
+            let name = path.strip_prefix(&root)?.to_string_lossy().into_owned();
             let records = sqllogictest::parse_file::<Column>(path)?;
             validate(&records)?;
             Ok((name, records))
         })
         .collect::<Result<Vec<_>>>()?;
-    ensure!(!scripts.is_empty(), "no {suite} defect reproductions");
+    ensure!(!scripts.is_empty(), "no upstream defect reproductions");
 
     let mut failures = Vec::new();
     for execution in [Execution::Local, Execution::Distributed] {
@@ -486,17 +471,13 @@ async fn run_known_defects(
             let result = match execution {
                 Execution::Local => {
                     support::run_suite(|h| {
-                        Box::pin(check_known_defects(
-                            h, protocol, execution, scripts, suite,
-                        ))
+                        Box::pin(check_known_defects(h, protocol, execution, scripts))
                     })
                     .await
                 }
                 Execution::Distributed => {
                     support::run_distributed_insert_suite(|h| {
-                        Box::pin(check_known_defects(
-                            h, protocol, execution, scripts, suite,
-                        ))
+                        Box::pin(check_known_defects(h, protocol, execution, scripts))
                     })
                     .await
                 }
@@ -515,7 +496,6 @@ async fn check_known_defects(
     protocol: Protocol,
     execution: Execution,
     scripts: Vec<(String, Vec<Record<Column>>)>,
-    suite: &str,
 ) -> Result<()> {
     if execution == Execution::Distributed {
         // Retain the ordinary runner's proof of actual worker use.
@@ -542,7 +522,7 @@ async fn check_known_defects(
         // PostgreSQL must accept every original SQL/answer first.
         check_records(&h.reference, protocol, &name, "postgres", &records).await?;
         eprintln!(
-            "PASS SLT reference suite={suite} file={name} protocol={protocol:?} execution={execution:?}"
+            "PASS SLT reference suite=UPSTREAM file={name} protocol={protocol:?} execution={execution:?}"
         );
         for record in &records {
             queries += usize::from(matches!(record, Record::Query { .. }));
@@ -564,13 +544,13 @@ async fn check_known_defects(
         }
     }
     eprintln!(
-        "{suite} REPRO execution={execution:?} protocol={protocol:?} queries={queries} failures={}",
+        "UPSTREAM REPRO execution={execution:?} protocol={protocol:?} queries={queries} failures={}",
         differences.len()
     );
     // Report all strict query failures, without accepting current wrong answers.
     ensure!(
         differences.is_empty(),
-        "{suite} execution={execution:?} protocol={protocol:?}: {} differences:\n{}",
+        "UPSTREAM execution={execution:?} protocol={protocol:?}: {} differences:\n{}",
         differences.len(),
         differences.join("\n")
     );

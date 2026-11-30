@@ -1298,6 +1298,14 @@ impl IvmSqlExecutor {
             .await
             .map_err(|error| rootcause::report!("plan `{select_sql}`: {error}"))?;
         let plan = crate::sql::normalize_quantified_comparisons(&plan)?;
+        // `INTERSECT ALL` / `EXCEPT ALL` are analyzed as the semi/anti join
+        // they are maintained from.  The planner's counted form is restored
+        // before optimizing: the optimizer reshapes it (an empty side drops
+        // the join but keeps the `Unnest`) and optimizes the restored join as
+        // it always has.  Derived steps are cut out of this plan, and it is
+        // only analyzed and read for its schema; a fallback recomputes from
+        // `select_sql`.
+        let plan = crate::sql::restore_set_operation_joins(&plan)?;
         let plan = session
             .state()
             .optimize(&plan)

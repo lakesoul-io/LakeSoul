@@ -23,7 +23,7 @@ LAKESOUL_IO_USE_V2_MERGE=true cargo -q test -p postgres-lakesoul --test contract
 
 This requires a reachable, initialized, and migrated PostgreSQL, plus the repository's native build dependencies such as `protoc`, the Vortex `flatc`, and Clang/libclang; the TPC-H targets additionally require Python 3.11+ and use only the standard library. No separate PG wire service or hand-made fixtures are needed; these targets use a local warehouse, do not depend on S3/RustFS, and do not require pgvector in a reference PostgreSQL.
 
-The physical executor uses the `datafusion-physical-plan` patch pinned by Git `rev` in the root `Cargo.toml` (`mag1c1an1/datafusion`, branch `feature/lakesoul-physical-plan-55.2`), and no longer keeps a local crate copy. That branch is based on upstream `55.2.0` and retains the repartition spill-pool deadlock fix and the `ScalarSubqueryCardinalityError` used for SQLSTATE `21000` mapping. The patch manifest's other DataFusion dependencies still come from crates.io, avoiding two incompatible type sets; when updating `rev`, keep the existing dependency versions and rerun the scalar-subquery, spill, and real PG protocol regressions.
+The workspace pins `datafusion-physical-plan` and `datafusion-sql` to the same Git `rev` in the root `Cargo.toml` (`mag1c1an1/datafusion`, branch `feature/lakesoul-55.2`, based on upstream `55.2.0`). The physical-plan patch retains the repartition spill-pool deadlock fix and the `ScalarSubqueryCardinalityError` used for SQLSTATE `21000` mapping; the SQL patch preserves `INTERSECT ALL` and `EXCEPT ALL` multiplicities. The other DataFusion crates still come from crates.io to avoid incompatible type sets. When updating the pin, rerun the scalar-subquery, spill, and set-operation regressions.
 
 In addition to the existing legacy/v2 default member tests, CI explicitly runs:
 
@@ -108,9 +108,9 @@ LAKESOUL_SLT_FILTER=queries.slt cargo -q test --profile test-fast -p postgres-la
   there is no automatic answer-update mode. Both legacy/v2 CI compatibility
   commands explicitly include `--test sqllogic`.
 
-The standalone normal corpus has 12 files and 206 SQL records (117 query, 89
-statement). Distributed mode runs those same files plus the 11-record remote-write
-script (13 files, 217 records total). Records include expected errors, not just
+The standalone normal corpus has 14 files and 219 SQL records (130 queries, 89
+statements). Distributed mode runs those same files plus the 11-record remote-write
+script (15 files, 230 records total). Records include expected errors, not just
 successful commands; enabling worker discovery alone is not accepted as remote
 execution evidence. `pg/semantic_boundaries.slt` distinguishes `ROWS`, `RANGE`
 and `GROUPS` using tied and gapped sort keys, and checks aggregate `FILTER` on
@@ -158,22 +158,22 @@ fixed query to the normal gate. The imports are selections, not a claim that
 PostgreSQL's full regression suite passes. Imported queries use `rowsort`,
 preserving duplicate rows; handwritten cases also check explicit ordering.
 
-`tests/known_defects/set_all.slt` separately checks `INTERSECT ALL` and
-`EXCEPT ALL` with unequal duplicate and NULL counts. PostgreSQL keeps the
-smaller count for intersection and subtracts counts for difference. LakeSoul
-currently keeps all matching left copies for intersection and drops all
-matching left copies for difference. Both queries returned incorrect results
-in both protocols and execution modes on legacy and v2. Run the strict
-reproduction explicitly; it must currently fail after checking PostgreSQL:
+Before the set-operation fix, the complete default target passed with
+**6 passed / 3 ignored** on each merge mode. The upstream reproduction and the
+literal-NULL SQLSTATE case remain ignored.
 
-```sh
-cargo -q test --profile test-fast -p postgres-lakesoul --test sqllogic set_all_multiplicity_matches_postgres -- --exact --ignored --nocapture
-```
-
-The complete default target passed with **6 passed / 3 ignored** on each merge
-mode, including all three new normal queries in both protocols and execution
-modes. The three named ignores are the upstream reproduction, the literal-NULL
-SQLSTATE case and the `ALL` multiplicity reproduction.
+`tests/slt/pg/set_all.slt` checks `INTERSECT ALL` and `EXCEPT ALL` with
+unequal duplicate and NULL counts, several columns, nesting, `0.0`/`-0.0` and
+values equal only after type coercion. PostgreSQL keeps the smaller count for
+intersection and subtracts counts for difference. Upstream DataFusion 55 plans
+both as a membership semi/anti join (apache/datafusion#12955, #12956); the
+workspace patches `datafusion-sql` (lakesoul-io/LakeSoul#1320) to count each
+distinct row per side, join the counts and expand the surviving copies. The
+same file keeps a null-safe `EXISTS` a membership test, and
+`tests/slt/lakesoul/set_all_membership.slt` does the same for an explicit
+`LEFT SEMI/ANTI JOIN ... IS NOT DISTINCT FROM`, which PostgreSQL cannot parse.
+IVM restores the counted plan to the semi/anti join before optimizing it for
+analysis and maintains the counts from the join.
 
 Local validation on 2026-11-16 used an isolated PostgreSQL 18.6 metadata
 instance: legacy/v2 each **4 passed / 1 ignored** in `sqllogic`, and each
