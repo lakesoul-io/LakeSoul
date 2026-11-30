@@ -41,7 +41,6 @@ use datafusion::sql::sqlparser::ast::{
     AssignmentTarget, Statement, TableFactor, TableObject, TableWithJoins, Update,
 };
 use datafusion_postgres::QueryHook;
-use datafusion_postgres::datafusion_pg_catalog::sql::PostgresCompatibilityParser;
 use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire::api::ClientInfo;
 use datafusion_postgres::pgwire::api::portal::Format;
@@ -360,36 +359,6 @@ fn plan_identity(plan: &LogicalPlan) -> Option<String> {
         .map(|provider| provider.table_info().table_id.clone())
 }
 
-/// Position of the first `UPDATE` in a multi-statement simple-query message.
-///
-/// A simple-query batch runs in an implicit transaction, which LakeSoul cannot
-/// honour: the UPDATE commits immediately and a later failure in the batch
-/// could not roll it back. The statement itself is refused, so statements
-/// before it still stream their rows.
-pub(crate) fn first_update_in_batch(statements: &[String]) -> Option<usize> {
-    if statements.len() < 2 {
-        return None;
-    }
-    let parser = PostgresCompatibilityParser::new();
-    statements.iter().position(|sql| {
-        parser.parse(sql).is_ok_and(|parsed| {
-            parsed
-                .iter()
-                .any(|statement| matches!(statement, Statement::Update(_)))
-        })
-    })
-}
-
-/// The failure for an `UPDATE` that shares its simple-query message.
-pub(crate) fn refuse_update_in_batch() -> PgWireError {
-    crate::ddl::feature_not_supported(
-        "UPDATE cannot be combined with other statements in one simple-query \
-         message: implicit transaction support for multi-statement batches is not available yet; \
-         split the statements or use an explicit BEGIN block"
-            .to_string(),
-    )
-}
-
 /// `target_reference` takes a table object; `Update.table` is a
 /// `TableWithJoins`, so expose its relation that way.
 fn table_object(table: &TableWithJoins) -> PgWireResult<TableObject> {
@@ -399,33 +368,5 @@ fn table_object(table: &TableWithJoins) -> PgWireResult<TableObject> {
             "0A000",
             "UPDATE of a table function or subquery is not supported".to_string(),
         )),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_batch_with_update_is_detected() {
-        let statements = vec!["select 1".to_string(), "update t set n = 1".to_string()];
-        assert_eq!(first_update_in_batch(&statements), Some(1));
-    }
-
-    #[test]
-    fn a_single_update_is_not_a_batch() {
-        assert_eq!(
-            first_update_in_batch(&["update t set n = 1".to_string()]),
-            None
-        );
-    }
-
-    #[test]
-    fn batch_refusal_is_feature_not_supported() {
-        let error = refuse_update_in_batch();
-        match error {
-            PgWireError::UserError(info) => assert_eq!(info.code, "0A000"),
-            other => panic!("unexpected error: {other:?}"),
-        }
     }
 }

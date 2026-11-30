@@ -52,3 +52,28 @@ async fn session_contract_phase_two() -> Result<()> {
 async fn time_zone_changes_query_and_is_connection_local() -> Result<()> {
     support::run_suite(|h| Box::pin(state::time_zone_is_connection_local(h))).await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extended_parse_rejects_multiple_statements() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            let before = common::snapshot(h, "before rejected Parse").await?;
+            for sql in ["DELETE FROM pk_items; SELECT 1", "SELECT 1; SELECT 2"] {
+                for client in [&h.lake, &h.reference] {
+                    let error = client.prepare(sql).await.expect_err(
+                        "Parse must reject a batch, not keep its first statement",
+                    );
+                    common::ensure_sqlstate(&error, "42601", sql)?;
+                }
+            }
+            for client in [&h.lake, &h.reference] {
+                let stmt = client.prepare("SELECT CAST($$a;b$$ AS TEXT); -- ;").await?;
+                let value: String = client.query_one(&stmt, &[]).await?.get(0);
+                assert_eq!(value, "a;b");
+            }
+            let after = common::snapshot(h, "after rejected Parse").await?;
+            common::ensure_snapshot_unchanged(&before, &after, "rejected Parse")
+        })
+    })
+    .await
+}

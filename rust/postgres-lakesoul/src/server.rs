@@ -21,6 +21,7 @@ use datafusion::error::DataFusionError;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::scalar_subquery::ScalarSubqueryCardinalityError;
 use datafusion::prelude::SessionContext;
+use datafusion::sql::sqlparser::ast::Statement;
 use datafusion_postgres::datafusion_pg_catalog::sql::PostgresCompatibilityParser;
 use datafusion_postgres::pgwire;
 use datafusion_postgres::{DfSessionService, Parser};
@@ -406,7 +407,7 @@ impl LakeSoulQueryRouter {
                 // inputs are refused without scanning or parsing them.
                 if query_text.len() > 8192
                     || !split_statements(&query_text)
-                        .is_some_and(|statements| statements.is_empty())
+                        .is_some_and(|(statements, _)| statements.is_empty())
                 {
                     return Err(refused);
                 }
@@ -447,8 +448,8 @@ impl LakeSoulQueryRouter {
             // parser reads everything after `COPY ... FROM STDIN;` as inline
             // copy data and would hide the statements that follow.
             crate::copy_in::refuse_copy_in_batch(&query_text)?;
-            let statements =
-                split_statements(&query_text).unwrap_or_else(|| vec![query_text.clone()]);
+            let (statements, refused_write) =
+                split_statements(&query_text).unwrap_or_else(|| (vec![query_text], None));
             if statements.is_empty() {
                 client
                     .feed(PgWireBackendMessage::EmptyQueryResponse(
@@ -459,24 +460,17 @@ impl LakeSoulQueryRouter {
             // A batch PostgreSQL would run in an implicit transaction cannot
             // contain DDL: the metadata commit cannot be rolled back.
             crate::ddl::refuse_ddl_in_batch(&statements)?;
-            // Refused at the INSERT itself so statements before it still run
-            // and stream their rows, as PostgreSQL does before the failure.
-            let insert_position = crate::insert::first_insert_in_batch(&statements);
-            let update_position = crate::update::first_update_in_batch(&statements);
-            let truncate_position = crate::truncate::first_truncate_in_batch(&statements);
-            let delete_position = crate::delete::first_delete_in_batch(&statements);
+            // Refuse at the first write, after streaming any earlier reads.
             for (index, statement) in statements.into_iter().enumerate() {
-                if insert_position == Some(index) {
-                    return Err(crate::insert::refuse_insert_in_batch());
-                }
-                if update_position == Some(index) {
-                    return Err(crate::update::refuse_update_in_batch());
-                }
-                if truncate_position == Some(index) {
-                    return Err(crate::truncate::refuse_truncate_in_batch());
-                }
-                if delete_position == Some(index) {
-                    return Err(crate::delete::refuse_delete_in_batch());
+                if let Some((position, verb)) = refused_write
+                    && position == index
+                {
+                    transaction_status = transaction_status.to_error_state();
+                    return Err(crate::ddl::feature_not_supported(format!(
+                        "{verb} cannot be combined with other statements in one \
+                         simple-query message: LakeSoul cannot roll back an implicit \
+                         batch transaction"
+                    )));
                 }
                 if is_empty_query(&statement) {
                     client
@@ -708,40 +702,70 @@ fn is_empty_query(sql: &str) -> bool {
     sql.chars().all(|c| c == ';' || c.is_whitespace())
 }
 
+// Construction tokenizes the compatibility blacklist. Reuse the parser
+// instead of paying that cost on each request.
+static COMPATIBILITY_PARSER: std::sync::LazyLock<PostgresCompatibilityParser> =
+    std::sync::LazyLock::new(PostgresCompatibilityParser::new);
+
+type SimpleBatch = (Vec<String>, Option<(usize, &'static str)>);
+
 /// Splits a SimpleQuery into its statements the way the upstream service
 /// parses them, so each one gets its own cancellation token and deadline.
 ///
 /// Returns `None` when there is nothing to split - a single statement, or text
 /// this parser cannot handle - in which case the query is passed through
 /// unchanged and the upstream service reports its own error.
-fn split_statements(sql: &str) -> Option<Vec<String>> {
-    // The compatibility parser rewrites PostgreSQL into what DataFusion
-    // accepts, and constructing it parses every entry of its blacklist with
-    // sqlparser (tens of statements, ~0.3 ms).  That cost was paid per
-    // SimpleQuery message and dominated a short statement: a client sending
-    // `SELECT 1` spent 0.68 ms of a 0.79 ms statement here.  The parser is
-    // immutable after construction, so one is built per process, and a text
-    // without a statement separator cannot be a batch: it is answered without
-    // parsing at all (the caller treats `None` as one statement).
-    static PARSER: std::sync::LazyLock<PostgresCompatibilityParser> =
-        std::sync::LazyLock::new(PostgresCompatibilityParser::new);
+fn split_statements(sql: &str) -> Option<SimpleBatch> {
+    // Without a semicolon there cannot be a batch.
     // An empty query carries no statement at all: report it as an empty batch
     // so the statement quota is not charged for it.
     if is_empty_query(sql) {
-        return Some(Vec::new());
+        return Some((Vec::new(), None));
     }
     if !sql.contains(';') {
         return None;
     }
-    let statements = PARSER.parse(sql).ok()?;
+    let statements = COMPATIBILITY_PARSER.parse(sql).ok()?;
     if statements.is_empty() {
-        return Some(Vec::new());
+        return Some((Vec::new(), None));
     }
     if statements.len() == 1 {
         return None;
     }
-    Some(statements.iter().map(ToString::to_string).collect())
+    let refused_write = statements.iter().enumerate().find_map(|(index, stmt)| {
+        let verb = match stmt {
+            Statement::Insert(_) => "INSERT",
+            Statement::Update(_) => "UPDATE",
+            Statement::Delete(_) => "DELETE",
+            Statement::Truncate { .. } => "TRUNCATE",
+            _ => return None,
+        };
+        Some((index, verb))
+    });
+    Some((
+        statements.iter().map(ToString::to_string).collect(),
+        refused_write,
+    ))
 }
+
+/// PostgreSQL's extended protocol accepts at most one statement per Parse.
+/// Use the upstream parser's statement boundaries, not raw semicolons.
+fn reject_prepared_batch(sql: &str) -> PgWireResult<()> {
+    if sql.contains(';')
+        && COMPATIBILITY_PARSER
+            .parse(sql)
+            .is_ok_and(|statements| statements.len() > 1)
+    {
+        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+            "ERROR".to_string(),
+            "42601".to_string(),
+            "cannot insert multiple commands into a prepared statement".to_string(),
+        ))));
+    }
+    // Leave empty input and syntax errors to the upstream parser.
+    Ok(())
+}
+
 /// Startup handler: authenticates the connection, then creates its session.
 ///
 /// Without JWT authentication the `Startup` message completes the handshake
@@ -1251,6 +1275,7 @@ impl QueryParser for __ConnectionParser {
         let sql =
             crate::subscribe::sql::rewrite(&sql)?.unwrap_or_else(|| sql.to_string());
         let sql = crate::snapshot::rewrite(&sql).unwrap_or(sql);
+        reject_prepared_batch(&sql)?;
         let state = connection_session(client)?;
         let parser = state.service.query_parser();
         parser.parse_sql(client, &sql, types).await
@@ -1621,37 +1646,25 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         // upstream parser cannot read; the statement stored here is the one
         // `Execute` plans from, so the rewrite must happen before it is parsed
         // (the log line above kept the text the client sent).
-        let mut message = message;
-        if let Some(rewritten) =
-            crate::session_settings::rewrite_reset_time_zone(&message.query)
-        {
-            message.query = rewritten;
-        }
-        let rewrite = match rewrite_special_statements(&message.query) {
-            Ok(rewritten) => {
-                message.query = rewritten;
-                Ok(())
-            }
-            Err(error) => Err(error),
-        };
-        // Capture the ACL version before planning; a peer may publish a new
-        // view while `on_parse` runs, and the plan must remember the version it
-        // was actually built against.
+        // Keep the ACL version used to plan, even if it changes before Parse returns.
         let acl_version_before_plan = state.session.acl().map(|acl| acl.version());
-        let result = match rewrite {
-            Ok(()) => {
-                run_under_limit(
-                    &execution,
-                    <DfSessionService as ExtendedQueryHandler>::on_parse(
-                        state.service.as_ref(),
-                        client,
-                        message,
-                    ),
-                )
-                .await
+        let result = run_under_limit(&execution, async {
+            let mut message = message;
+            if let Some(rewritten) =
+                crate::session_settings::rewrite_reset_time_zone(&message.query)
+            {
+                message.query = rewritten;
             }
-            Err(error) => Err(error),
-        };
+            message.query = rewrite_special_statements(&message.query)?;
+            reject_prepared_batch(&message.query)?;
+            <DfSessionService as ExtendedQueryHandler>::on_parse(
+                state.service.as_ref(),
+                client,
+                message,
+            )
+            .await
+        })
+        .await;
         match result {
             // Planned, not run: the connection has nothing in flight, though
             // the statement keeps its identity (and its log line) for the

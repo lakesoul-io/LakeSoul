@@ -70,7 +70,6 @@ use datafusion_postgres::QueryHook;
 use datafusion_postgres::arrow_pg::datatypes::arrow_schema_to_pg_fields;
 use datafusion_postgres::arrow_pg::datatypes::df::parse_vector_text;
 use datafusion_postgres::arrow_pg::encode_recordbatch;
-use datafusion_postgres::datafusion_pg_catalog::sql::PostgresCompatibilityParser;
 use datafusion_postgres::datafusion_pg_catalog::sql::is_vector_type;
 use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire::api::ClientInfo;
@@ -2067,35 +2066,4 @@ fn internal(message: &str) -> PgWireError {
         "XX000".to_string(),
         message.to_string(),
     )))
-}
-
-/// Position of the first `INSERT` in a multi-statement simple-query message.
-///
-/// PostgreSQL runs a simple-query message in an implicit transaction, so a
-/// statement after the `INSERT` failing would roll the insert back. LakeSoul
-/// commits each statement immediately and cannot undo it, so such a batch is
-/// refused at the `INSERT` itself: statements before it still stream their
-/// results, and no `INSERT` runs.
-pub(crate) fn first_insert_in_batch(statements: &[String]) -> Option<usize> {
-    if statements.len() < 2 {
-        return None;
-    }
-    let parser = PostgresCompatibilityParser::new();
-    statements.iter().position(|sql| {
-        parser.parse(sql).is_ok_and(|parsed| {
-            parsed
-                .iter()
-                .any(|statement| matches!(statement, Statement::Insert(_)))
-        })
-    })
-}
-
-/// The failure for an `INSERT` that shares its simple-query message.
-pub(crate) fn refuse_insert_in_batch() -> PgWireError {
-    feature_not_supported(
-        "INSERT cannot be combined with other statements in one simple-query \
-         message: implicit transaction support for multi-statement batches is not available yet; \
-         split the statements or use an explicit BEGIN block"
-            .to_string(),
-    )
 }
