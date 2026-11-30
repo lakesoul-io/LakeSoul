@@ -29,6 +29,7 @@ SPDX-License-Identifier: Apache-2.0
 | [dlt](dlt.md) | `INSERT` 与 CSV `COPY`；append/replace | Limited：需要单语句 DDL 设置；merge 阻塞 |
 | [Apache SeaTunnel](seatunnel.md) | JDBC 批量 INSERT、`INSERT ... ON CONFLICT` upsert | Certified：真实本地引擎，append/upsert |
 | [Flink JDBC](flink-jdbc.md) | JDBC INSERT、`INSERT ... ON CONFLICT` upsert/delete | Certified：真实 connector，append/upsert/delete |
+| [ADBC](adbc.md) | binary `COPY (query) TO STDOUT` 与 `adbc_ingest` binary `COPY FROM STDIN` | Certified：读 + flat scalar ingest；数组写入/metadata 待补 |
 
 语言驱动基线是另一套：psycopg2、psycopg3、SQLAlchemy、pgjdbc 和 pgvector 见
 [`client-compat`](https://github.com/lakesoul-io/LakeSoul/tree/main/rust/postgres-lakesoul/client-compat)。
@@ -52,7 +53,8 @@ metadata PostgreSQL 需要先初始化仓库 schema。构建 server 后运行：
 
 ```sh
 cargo build --profile test-fast -p postgres-lakesoul
-TOOLS=vector,dlt ./rust/postgres-lakesoul/client-compat/integrations/run.sh
+TOOLS=vector,dlt,seatunnel,flink-jdbc,adbc \
+  ./rust/postgres-lakesoul/client-compat/integrations/run.sh
 ```
 
 runner 会启动自己的 server，使用 `--require-tls`、临时 warehouse 和随机 loopback 端口。所有工具都用 `sslmode=require` 连接。版本固定在

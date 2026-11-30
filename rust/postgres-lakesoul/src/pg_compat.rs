@@ -106,6 +106,13 @@ pub fn register_pg_catalog_shims(
     context.register_udf(ScalarUDF::from(PgGetSerialSequence));
     context.register_udf(ScalarUDF::from(PgVisibility("pg_type_is_visible")));
     context.register_udf(ScalarUDF::from(PgVisibility("pg_function_is_visible")));
+    // The upstream parse_ident does not ignore whitespace around an
+    // identifier separator. ADBC passes a quoted `"schema" . "table"` string
+    // to a regclass cast, so trim that cosmetic whitespace before parsing.
+    context.deregister_udf("parse_ident");
+    context.register_udf(ScalarUDF::from(TrimParseIdent(
+        datafusion_postgres::datafusion_pg_catalog::pg_catalog::quote_ident_udf::ParseIdentUDF::new(),
+    )));
     context.register_udf(ScalarUDF::from(ToRegtype));
     // Replaces the upstream UDF, which hard-codes "postgres". `current_user`
     // is rewritten to this function by the compatibility parser.
@@ -120,6 +127,82 @@ pub fn register_pg_catalog_shims(
     // built-in resolvable, so drop it first.
     context.deregister_udf("to_char");
     context.register_udf(ScalarUDF::from(PgToChar));
+}
+
+/// `parse_ident` with whitespace around an unquoted component separator
+/// removed. PostgreSQL accepts `"public" . "table"`; the upstream UDF keeps
+/// the spaces as part of the names.
+#[derive(Debug, Hash, PartialEq, Eq)]
+struct TrimParseIdent(
+    datafusion_postgres::datafusion_pg_catalog::pg_catalog::quote_ident_udf::ParseIdentUDF,
+);
+
+fn trim_ident_separators(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    let mut quoted = false;
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            quoted = !quoted;
+            out.push(ch);
+            continue;
+        }
+        if !quoted && ch == '.' {
+            while out.chars().last().is_some_and(char::is_whitespace) {
+                out.pop();
+            }
+            out.push('.');
+            while chars.peek().is_some_and(|ch| ch.is_whitespace()) {
+                chars.next();
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+impl ScalarUDFImpl for TrimParseIdent {
+    fn signature(&self) -> &Signature {
+        self.0.signature()
+    }
+
+    fn return_type(&self, arg_types: &[DataType]) -> DFResult<DataType> {
+        self.0.return_type(arg_types)
+    }
+
+    fn name(&self) -> &str {
+        "parse_ident"
+    }
+
+    fn invoke_with_args(&self, mut args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        if let Some(first) = args.args.first_mut() {
+            *first = match &*first {
+                ColumnarValue::Scalar(ScalarValue::Utf8(Some(value))) => {
+                    ColumnarValue::Scalar(ScalarValue::Utf8(Some(trim_ident_separators(
+                        value,
+                    ))))
+                }
+                ColumnarValue::Array(array) => {
+                    let strings = array
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .ok_or_else(|| {
+                            datafusion::error::DataFusionError::Execution(
+                                "parse_ident expects UTF-8 input".to_string(),
+                            )
+                        })?;
+                    let trimmed = strings
+                        .iter()
+                        .map(|value| value.map(trim_ident_separators))
+                        .collect::<StringArray>();
+                    ColumnarValue::Array(Arc::new(trimmed))
+                }
+                other => other.clone(),
+            };
+        }
+        self.0.invoke_with_args(args)
+    }
 }
 
 /// `session_user` (and, through the compatibility parser's rewrite,
@@ -1155,6 +1238,109 @@ async fn jdbc_primary_keys_sql(
 ) -> Option<DFResult<String>> {
     let request = jdbc_primary_keys_request(statement)?;
     Some(jdbc_primary_keys_sql_for_request(&request, session_context).await)
+}
+
+/// ADBC's PostgreSQL driver builds its type resolver with this catalog query:
+///
+/// ```sql
+/// SELECT oid, typname, typreceive, typbasetype, typrelid, typarray
+/// FROM pg_catalog.pg_type
+/// WHERE (typreceive != 0 OR typsend != 0)
+///   AND typtype != 'r' AND typreceive::TEXT != 'array_recv'
+/// ```
+///
+/// `typreceive`/`typsend` are `regproc` in PostgreSQL: the comparison to `0`
+/// is numeric, while the text output is the function name that ADBC uses to
+/// select its binary reader. LakeSoul's `pg_type` export stores the function
+/// names as text, so the numeric comparison cannot be planned. Rewrite the
+/// zero test to the text placeholder used by that export; the selected names
+/// stay unchanged for ADBC.
+pub struct AdbcTypeResolverHook;
+
+fn adbc_type_resolver_sql(statement: &Statement) -> Option<String> {
+    if !matches!(statement, Statement::Query(_)) {
+        return None;
+    }
+    let sql = statement.to_string();
+    let lower = sql.to_ascii_lowercase();
+    if !lower.contains("pg_type")
+        || !lower.contains("typreceive")
+        || !lower.contains("typsend")
+        || !lower.contains("array_recv")
+    {
+        return None;
+    }
+    let mut rewritten = sql.replace(
+        "(typreceive != 0 OR typsend != 0)",
+        "((typreceive::TEXT <> '-') OR (typsend::TEXT <> '-'))",
+    );
+    if rewritten == sql {
+        rewritten = sql.replace(
+            "(typreceive <> 0 OR typsend <> 0)",
+            "((typreceive::TEXT <> '-') OR (typsend::TEXT <> '-'))",
+        );
+    }
+    (rewritten != sql).then_some(rewritten)
+}
+
+impl QueryHook for AdbcTypeResolverHook {
+    fn handle_simple_query<'a>(
+        &'a self,
+        statement: &'a Statement,
+        session_context: &'a SessionContext,
+        client: &'a mut dyn HookClient,
+    ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
+        Box::pin(async move {
+            let sql = adbc_type_resolver_sql(statement)?;
+            Some(
+                async move {
+                    let dataframe = session_context
+                        .sql(&sql)
+                        .await
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+                    let options =
+                        Arc::new(FormatOptions::from_client_metadata(client.metadata()));
+                    let response =
+                        encode_dataframe(dataframe, &Format::UnifiedText, Some(options))
+                            .await?;
+                    Ok(Response::Query(response))
+                }
+                .await,
+            )
+        })
+    }
+
+    fn handle_extended_parse_query<'a>(
+        &'a self,
+        statement: &'a Statement,
+        session_context: &'a SessionContext,
+        _client: &'a (dyn ClientInfo + Send + Sync),
+    ) -> futures::future::BoxFuture<'a, Option<PgWireResult<LogicalPlan>>> {
+        Box::pin(async move {
+            let sql = adbc_type_resolver_sql(statement)?;
+            Some(
+                async move {
+                    session_context
+                        .sql(&sql)
+                        .await
+                        .map(|dataframe| dataframe.logical_plan().clone())
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))
+                }
+                .await,
+            )
+        })
+    }
+
+    fn handle_extended_query<'a>(
+        &'a self,
+        _statement: &'a Statement,
+        _logical_plan: &'a LogicalPlan,
+        _params: &'a datafusion::common::ParamValues,
+        _session_context: &'a SessionContext,
+        _client: &'a mut dyn HookClient,
+    ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
+        Box::pin(async move { None })
+    }
 }
 
 impl QueryHook for JdbcPrimaryKeysHook {

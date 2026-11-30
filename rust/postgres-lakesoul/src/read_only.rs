@@ -136,6 +136,9 @@ pub(crate) fn statement_hooks_with(
         // in their column queries, which the pinned planner cannot execute.
         // Claim those catalog queries and answer their equivalent shape.
         Arc::new(crate::pg_compat::CatalogProjectionHook) as Arc<dyn QueryHook>,
+        // ADBC's type resolver compares regproc columns to 0; the catalog
+        // stores them as text names, so rewrite that predicate only.
+        Arc::new(crate::pg_compat::AdbcTypeResolverHook) as Arc<dyn QueryHook>,
         // psql 18's publication probe has two unaliased NULL projections,
         // which DataFusion refuses; LakeSoul has no publications.
         Arc::new(crate::pg_compat::PgPublicationHook) as Arc<dyn QueryHook>,

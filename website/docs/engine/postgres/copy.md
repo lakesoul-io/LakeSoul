@@ -26,7 +26,8 @@ The client streams the rows, ends the copy, and the server answers
 
 ## Formats
 
-TEXT (the default), CSV and binary are implemented for the import direction:
+TEXT (the default), CSV and binary are implemented in both directions. The
+binary export path is what Arrow clients such as ADBC use by default:
 
 ```sql
 COPY orders FROM STDIN;
@@ -35,7 +36,7 @@ COPY orders FROM STDIN WITH (FORMAT binary);
 COPY orders FROM STDIN WITH (FORMAT text, DELIMITER '|', NULL 'NULL');
 ```
 
-| Option | TEXT | CSV | Binary (import) |
+| Option | TEXT | CSV | Binary |
 | --- | --- | --- | --- |
 | `FORMAT text` / `FORMAT csv` / `FORMAT binary` | yes | yes | yes |
 | `DELIMITER` | one byte, default tab | one byte, default comma | refused (`42601`) |
@@ -63,8 +64,13 @@ split across `CopyData` frames. The supported binary value types are the core
 scalars: `boolean`, `smallint`, `integer`, `bigint`, `real`, `double
 precision`, `numeric`, `text`/`varchar`/`char`, `bytea`, `uuid`, `money`,
 `date`, `time`, `timestamp`, `timestamptz`, `json` and `jsonb`. Binary arrays
-and pgvector values are refused with `0A000`. `COPY ... TO STDOUT WITH
-(FORMAT binary)` is also refused; export supports TEXT and CSV only.
+and pgvector values are refused on import with `0A000`.
+
+Binary export uses the same `PGCOPY` header and trailer. Each row is one
+`CopyData` message; an empty result is a header plus the `-1` trailer. The
+Arrow encoder covers the same scalar types plus one-dimensional arrays,
+`uuid`, `json`/`jsonb` and `money`; this is the default path for ADBC's
+`COPY (<query>) TO STDOUT (FORMAT binary)` read.
 
 Column values are converted by the target column's PostgreSQL input rules:
 `boolean`, `smallint`/`integer`/`bigint`, `real`/`double precision`,
@@ -98,23 +104,25 @@ date/time) instead of writing a different value.
 ```sql
 COPY orders TO STDOUT;
 COPY orders (id, amount) TO STDOUT WITH (FORMAT csv, HEADER true);
+COPY orders TO STDOUT WITH (FORMAT binary);
 COPY (SELECT id, amount FROM orders WHERE amount > 0 ORDER BY id)
   TO STDOUT WITH (FORMAT csv);
 ```
 
 The server streams one `CopyData` row at a time and ends with `COPY <rows>`.
 `HEADER` is written together with the first data row; an export with zero rows
-carries no header. TEXT and CSV use the same options as the import direction. The rows come from
-the query plan, so a table copy sees the block's staged writes inside a
-transaction, and a query copy supports `ORDER BY`, filters and joins. A table
-copy without `ORDER BY` has no guaranteed row order.
+carries no header in TEXT/CSV and a header plus binary trailer in `FORMAT
+binary`. TEXT, CSV and binary use the same options as the import direction.
+The rows come from the query plan, so a table copy sees the block's staged
+writes inside a transaction, and a query copy supports `ORDER BY`, filters and
+joins. A table copy without `ORDER BY` has no guaranteed row order.
 
 ## Not supported
 
 These are refused explicitly instead of being approximated:
 
 - `COPY ... TO` a file or program, and `COPY ... FROM` a file or program
-- `FORMAT binary` on export, and binary arrays or vector values on import
+- binary arrays and pgvector values on import
 - text/CSV-only options (`DELIMITER`, `NULL`, `HEADER`, `QUOTE`, `ESCAPE`)
   combined with `FORMAT binary`
 - `FREEZE`, `FORCE_QUOTE`, `FORCE_NOT_NULL`
@@ -128,6 +136,7 @@ These are refused explicitly instead of being approximated:
 | psycopg3 | `cursor.copy(...)` with `copy.write` / `copy.write_row` / `copy.read` |
 | pgjdbc | `connection.unwrap(PGConnection.class).getCopyAPI().copyIn(...)` / `copyOut(...)` |
 | psql | `\copy orders FROM 'orders.csv' ...` / `\copy orders TO 'orders.csv' ...` |
+| ADBC PostgreSQL driver | default binary `COPY` for query results and `adbc_ingest`; see [ADBC](integrations/adbc.md) |
 
 ```python
 with cursor.copy(

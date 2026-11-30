@@ -24,7 +24,8 @@ COPY orders (id, day, region, amount) FROM STDIN;
 
 ## 格式
 
-导入方向支持 TEXT（默认）、CSV 和 binary：
+两个方向都支持 TEXT（默认）、CSV 和 binary。ADBC 等 Arrow 客户端默认使用
+binary 导出：
 
 ```sql
 COPY orders FROM STDIN;
@@ -33,7 +34,7 @@ COPY orders FROM STDIN WITH (FORMAT binary);
 COPY orders FROM STDIN WITH (FORMAT text, DELIMITER '|', NULL 'NULL');
 ```
 
-| 选项 | TEXT | CSV | binary（导入） |
+| 选项 | TEXT | CSV | binary |
 | --- | --- | --- | --- |
 | `FORMAT text` / `csv` / `binary` | 支持 | 支持 | 支持 |
 | `DELIMITER` | 单字节，默认 tab | 单字节，默认逗号 | 拒绝（`42601`） |
@@ -56,9 +57,13 @@ flags 为 0、扩展长度为 0），随后每行一个 `int16` 字段数，每�
 任意一段都可以跨 `CopyData` 帧拆分。支持的 binary 值类型为核心标量：
 `boolean`、`smallint`、`integer`、`bigint`、`real`、`double precision`、
 `numeric`、`text`/`varchar`/`char`、`bytea`、`uuid`、`money`、`date`、`time`、
-`timestamp`、`timestamptz`、`json` 和 `jsonb`。binary 数组和 pgvector 值以
-`0A000` 拒绝。`COPY ... TO STDOUT WITH (FORMAT binary)` 同样拒绝；导出仅支持
-TEXT 和 CSV。
+`timestamp`、`timestamptz`、`json` 和 `jsonb`。binary 数组和 pgvector 值在导入
+方向以 `0A000` 拒绝。
+
+binary 导出使用相同的 `PGCOPY` 头和 trailer。每行一个 `CopyData`；空结果是一个
+头和 `-1` trailer。Arrow 编码器覆盖相同的标量类型以及一维数组、`uuid`、
+`json`/`jsonb` 和 `money`；这是 ADBC 默认
+`COPY (<query>) TO STDOUT (FORMAT binary)` 读取路径。
 
 列值按目标列的 PostgreSQL 输入规则转换：`boolean`、`smallint`/`integer`/
 `bigint`、`real`/`double precision`、`numeric(p,s)`（按列 scale 四舍五入）、
@@ -89,22 +94,24 @@ TEXT 和 CSV。
 ```sql
 COPY orders TO STDOUT;
 COPY orders (id, amount) TO STDOUT WITH (FORMAT csv, HEADER true);
+COPY orders TO STDOUT WITH (FORMAT binary);
 COPY (SELECT id, amount FROM orders WHERE amount > 0 ORDER BY id)
   TO STDOUT WITH (FORMAT csv);
 ```
 
 服务端逐行流式发送 `CopyData`，最后返回 `COPY <rows>`。
 
-`HEADER` 会与第一行数据一起发送；零行导出不带表头。TEXT 和 CSV 使用与导入
-相同的选项。行来自查询计划，因此事务块内的表导出能看到本块 staged 的写入，
-查询导出支持 `ORDER BY`、过滤和 join。没有 `ORDER BY` 的表导出不保证行顺序。
+`HEADER` 会与第一行数据一起发送；TEXT/CSV 的零行导出不带表头，binary 的零行
+导出是一个头加 trailer。TEXT、CSV 和 binary 使用与导入相同的选项。行来自查询
+计划，因此事务块内的表导出能看到本块 staged 的写入，查询导出支持 `ORDER BY`、
+过滤和 join。没有 `ORDER BY` 的表导出不保证行顺序。
 
 ## 不支持
 
 以下形式会显式拒绝，而不是近似执行：
 
 - `COPY ... TO` 文件或程序，以及 `COPY ... FROM` 文件或程序
-- 导出使用 `FORMAT binary`，导入使用 binary 数组或 vector 值
+- 导入使用 binary 数组或 vector 值
 - `FORMAT binary` 与 TEXT/CSV 专用选项（`DELIMITER`、`NULL`、`HEADER`、
   `QUOTE`、`ESCAPE`）组合
 - `FREEZE`、`FORCE_QUOTE`、`FORCE_NOT_NULL`
@@ -118,6 +125,7 @@ COPY (SELECT id, amount FROM orders WHERE amount > 0 ORDER BY id)
 | psycopg3 | `cursor.copy(...)`，配合 `copy.write` / `copy.write_row` / `copy.read` |
 | pgjdbc | `connection.unwrap(PGConnection.class).getCopyAPI().copyIn(...)` / `copyOut(...)` |
 | psql | `\copy orders FROM 'orders.csv' ...` / `\copy orders TO 'orders.csv' ...` |
+| ADBC PostgreSQL driver | 查询结果默认 binary `COPY`，写入用 `adbc_ingest`；见 [ADBC](integrations/adbc.md) |
 
 ```python
 with cursor.copy(
