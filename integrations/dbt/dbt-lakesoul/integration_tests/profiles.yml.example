@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# Copy to a profiles directory and adjust, or use run.sh which writes this
+# profile into a temporary directory.
+
+dbt_lakesoul_integration:
+  target: dev
+  outputs:
+    dev:
+      type: lakesoul
+      host: 127.0.0.1
+      port: 55432
+      user: lakesoul_test
+      password: lakesoul_test
+      dbname: default
+      schema: public
+      threads: 2

@@ -1,0 +1,51 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dbt-lakesoul"
+version = "0.1.0"
+description = "A thin dbt adapter for the LakeSoul PostgreSQL wire endpoint"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "LakeSoul Contributors" }]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+  "dbt-core>=1.10,<1.13",
+  "dbt-adapters>=1.14,<2",
+  "dbt-postgres>=1.10,<1.12",
+  "psycopg2-binary>=2.9",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.urls]
+Homepage = "https://github.com/lakesoul-io/LakeSoul"
+Repository = "https://github.com/lakesoul-io/LakeSoul/tree/main/integrations/dbt/dbt-lakesoul"
+Issues = "https://github.com/lakesoul-io/LakeSoul/issues"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["dbt.adapters.lakesoul*", "dbt.include.lakesoul*"]
+namespaces = true
+
+[tool.setuptools.package-data]
+"dbt.include.lakesoul" = ["dbt_project.yml", "macros/**/*.sql", "macros/*.sql"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

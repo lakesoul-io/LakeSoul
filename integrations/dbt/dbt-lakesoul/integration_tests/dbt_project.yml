@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: "dbt_lakesoul_integration"
+version: "1.0.0"
+config-version: 2
+profile: "dbt_lakesoul_integration"
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+target-path: "target"
+clean-targets: ["target", "dbt_packages"]
+
+models:
+  dbt_lakesoul_integration:
+    +materialized: table

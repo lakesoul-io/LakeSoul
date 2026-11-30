@@ -1,0 +1,101 @@
+name: dbt-lakesoul adapter
+
+on:
+  push:
+    paths:
+      - "integrations/dbt/dbt-lakesoul/**"
+      - ".github/workflows/dbt-lakesoul-ci.yml"
+    branches:
+      - "main"
+      - "release/**"
+  pull_request:
+    paths:
+      - "integrations/dbt/dbt-lakesoul/**"
+      - ".github/workflows/dbt-lakesoul-ci.yml"
+    branches:
+      - "main"
+      - "release/**"
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  adapter:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dbt-core: "1.10.9"
+            dbt-postgres: "1.10.2"
+          - dbt-core: "1.11.9"
+            dbt-postgres: "1.11.0"
+          - dbt-core: "1.12.7"
+            dbt-postgres: "1.10.2"
+    services:
+      postgres:
+        image: swr.ap-southeast-3.myhuaweicloud.com/dmetasoul-repo/postgres:18
+        env:
+          POSTGRES_PASSWORD: lakesoul_test
+          POSTGRES_USER: lakesoul_test
+          POSTGRES_DB: lakesoul_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install dbt and the adapter
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            "dbt-core==${{ matrix.dbt-core }}" \
+            "dbt-postgres==${{ matrix.dbt-postgres }}" \
+            pytest
+          python -m pip install -e integrations/dbt/dbt-lakesoul
+
+      - name: Unit tests
+        run: pytest -q integrations/dbt/dbt-lakesoul
+
+      - name: Create integration database
+        run: |
+          python - <<'PY'
+          import psycopg2
+
+          connection = psycopg2.connect(
+              host="127.0.0.1",
+              port=5432,
+              user="lakesoul_test",
+              password="lakesoul_test",
+              dbname="lakesoul_test",
+          )
+          connection.autocommit = True
+          with connection.cursor() as cursor:
+              cursor.execute("drop database if exists dbt_lakesoul_test")
+              cursor.execute("create database dbt_lakesoul_test")
+          connection.close()
+          PY
+
+      - name: Integration tests
+        working-directory: integrations/dbt/dbt-lakesoul/integration_tests
+        env:
+          LAKESOUL_DBT_HOST: 127.0.0.1
+          LAKESOUL_DBT_PORT: "5432"
+          LAKESOUL_DBT_DATABASE: dbt_lakesoul_test
+          LAKESOUL_DBT_USER: lakesoul_test
+          LAKESOUL_DBT_PASSWORD: lakesoul_test
+        run: ./run.sh
