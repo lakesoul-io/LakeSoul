@@ -179,8 +179,8 @@ gate is implemented, catalog compatibility is the remaining item.
 - [x] UPDATE：`USING` + `WITH CHECK` + 列级 UPDATE/SELECT。
 - [x] DELETE：`USING` + 列级 SELECT（WHERE/RETURNING）。
 - [x] `UPDATE ... RETURNING` 和 `INSERT ... RETURNING` 在 RLS 表上明确
-      返回 `0A000`，避免返回未被 SELECT 策略允许的行；DELETE RETURNING
-      走 SELECT 策略。
+      返回 `0A000`，避免返回未被 SELECT 策略允许的行；`INSERT ... RETURNING`
+      在只有列级 SELECT 授权的表上也拒绝；DELETE RETURNING 走 SELECT 策略。
 - [x] 受限表上的 `ON CONFLICT DO UPDATE` 返回 `0A000`。
 - [x] 测试：违规 insert/update/delete、WITH CHECK、COPY、RETURNING 拒绝。
 

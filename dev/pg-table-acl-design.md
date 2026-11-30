@@ -529,7 +529,8 @@ RLS 与其它 `ALTER TABLE` 动作不能混在一条语句里；policy/RLS DDL �
 
 - 第一版不支持策略表达式中的子查询、聚合、窗口、volatile 函数。
 - `UPDATE ... RETURNING` / `INSERT ... RETURNING` 在 RLS 表上拒绝（返回
-  `0A000`）；`DELETE ... RETURNING` 可用。
+  `0A000`）；`INSERT ... RETURNING` 在只有列级 SELECT 授权的表上也拒绝。
+  `DELETE ... RETURNING` 可用。
 - 受限表上的 `INSERT ... ON CONFLICT DO UPDATE` 拒绝。
 - `pg_policies` / `pg_class.relrowsecurity` / `has_*_privilege` /
   `information_schema.column_privileges` 的 catalog 兼容面尚未实现
