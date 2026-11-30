@@ -1822,9 +1822,14 @@ async fn every_statement_of_a_batch_gets_its_own_deadline() {
     let factory = test_factory().await;
     let mut client = MockClient::new();
     attach_session(&factory, &mut client, "user_a").await;
+    // From here on the deadline only passes when the test advances the clock:
+    // planning, however slow the machine, cannot use it up. Paused after the
+    // session exists, so connecting to the metadata database runs on real time.
+    tokio::time::pause();
+    let timeout = std::time::Duration::from_secs(60);
     client.metadata_mut().insert(
         crate::cancel::STATEMENT_TIMEOUT_KEY.to_string(),
-        "1".to_string(),
+        timeout.as_millis().to_string(),
     );
     let router = LakeSoulQueryRouter::new();
 
@@ -1844,7 +1849,7 @@ async fn every_statement_of_a_batch_gets_its_own_deadline() {
         None,
         "the SET applied to the connection"
     );
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    tokio::time::advance(timeout + std::time::Duration::from_secs(1)).await;
     let mut stream = query_rows(&mut responses);
     match futures::StreamExt::next(&mut stream).await {
         Some(Err(PgWireError::UserError(info))) => {
