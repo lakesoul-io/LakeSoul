@@ -731,7 +731,10 @@ async fn prepare(
     let provider_any: &dyn std::any::Any = provider.as_ref();
     if let Some(provider) = provider_any.downcast_ref::<LakeSoulTableProvider>() {
         let schema = provider.schema();
-        let columns = crate::policy_rules::insert_columns(insert, &schema)?;
+        let columns: Vec<String> = crate::policy_rules::insert_columns(insert, &schema)?
+            .into_iter()
+            .filter(|column| schema.index_of(column).is_ok())
+            .collect();
         crate::acl::require_table_insert(
             session_context,
             database,

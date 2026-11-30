@@ -222,7 +222,10 @@ async fn prepare_with(
             )
         })?;
     let schema = provider.schema();
-    let assigned = crate::policy_rules::assigned_columns(update)?;
+    let assigned: Vec<String> = crate::policy_rules::assigned_columns(update)?
+        .into_iter()
+        .filter(|column| schema.index_of(column).is_ok())
+        .collect();
     let read = crate::policy_rules::update_read_columns(update, &schema);
     crate::acl::require_table_update(
         session_context,

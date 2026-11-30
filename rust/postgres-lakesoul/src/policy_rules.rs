@@ -895,7 +895,14 @@ pub(crate) fn assigned_columns(update: &Update) -> PgWireResult<Vec<String>> {
                     .last()
                     .and_then(|part| part.as_ident())
                     .ok_or_else(|| user_error("42703", "invalid assignment target"))?;
-                columns.push(normalize_column_ident(ident)?);
+                // Do not reject a quoted or unknown name here: the update
+                // planner reports PostgreSQL's 42703 for an unknown column.
+                // The privilege check only cares about columns the schema has.
+                columns.push(if ident.quote_style.is_some() {
+                    ident.value.clone()
+                } else {
+                    ident.value.to_ascii_lowercase()
+                });
             }
             _ => {
                 return Err(feature_not_supported(
