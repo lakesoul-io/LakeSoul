@@ -22,7 +22,7 @@
 //! the harness's UTC session settings.
 
 #[path = "session_contract/common.rs"]
-mod common;
+pub(crate) mod common;
 #[path = "session_contract/readonly.rs"]
 mod readonly;
 #[path = "session_contract/state.rs"]

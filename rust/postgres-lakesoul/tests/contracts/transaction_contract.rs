@@ -9,9 +9,7 @@
 //! before any write is staged: which statements it answers, which it refuses
 //! with which SQLSTATE, and how a failed block ends.
 
-#[path = "session_contract/common.rs"]
-#[allow(dead_code)] // the block contract uses only part of the shared assertions
-mod common;
+use crate::session_contract::common;
 #[allow(dead_code)] // this target uses only the fixtures and `run_suite`
 use crate::support;
 
