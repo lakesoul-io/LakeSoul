@@ -20,7 +20,7 @@ covered today.
 | --- | --- | --- |
 | **Connectivity** | A PostgreSQL client can connect and run a query | `psql`, pgjdbc, psycopg, libpq-based tools; broader BI/import tool certification is in progress |
 | **SQL surface** | The statements and semantics below | See the tables on this page |
-| **Data integration** | Tools that write through PostgreSQL sinks | vector.dev, SeaTunnel and Flink JDBC (certified), dlt (limited); see [Data integration tools](integrations/index.md) |
+| **Data integration** | Tools that write through PostgreSQL sinks | vector.dev, SeaTunnel, Flink JDBC and ADBC (certified), dlt (limited); see [Data integration tools](integrations/index.md) |
 | **Ecosystem** | Tools that rely on PostgreSQL catalog behaviour | `pg_catalog`, `information_schema`, `psql \d`; broader BI introspection is in progress |
 
 ## Supported
@@ -29,7 +29,7 @@ covered today.
 | --- | --- |
 | Queries | `SELECT` with joins, aggregates, windows, CTEs, `UNION`/`INTERSECT`/`EXCEPT`, subqueries |
 | DDL | `CREATE DATABASE [IF NOT EXISTS]` for LakeSoul namespaces, `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE` schema evolution (add/widen columns, `SET`/`RESET` supported options), `CREATE INDEX` for vector/text declarations, `REINDEX TABLE`, primary keys, `PARTITIONED BY`, `WITH (...)` |
-| Writes | `INSERT ... VALUES` and `INSERT ... SELECT` (both with `RETURNING *`/column references), `COPY ... FROM STDIN` (TEXT, CSV and binary) and `COPY ... TO STDOUT` (TEXT and CSV), `UPDATE` on primary-key tables (CDC writes a tombstone plus a new row version), `DELETE` (CDC tombstone, partition clear or partition rewrite) and `TRUNCATE` (including `PARTITION (...)`), `ON CONFLICT DO NOTHING`, general `ON CONFLICT ... DO UPDATE` (partial column lists, expressions and conflict `WHERE`) |
+| Writes | `INSERT ... VALUES` and `INSERT ... SELECT` (both with `RETURNING *`/column references), `COPY ... FROM STDIN` (TEXT, CSV and binary) and `COPY ... TO STDOUT` (TEXT, CSV and binary), `UPDATE` on primary-key tables (CDC writes a tombstone plus a new row version), `DELETE` (CDC tombstone, partition clear or partition rewrite) and `TRUNCATE` (including `PARTITION (...)`), `ON CONFLICT DO NOTHING`, general `ON CONFLICT ... DO UPDATE` (partial column lists, expressions and conflict `WHERE`) |
 | Subscriptions | `CREATE SUBSCRIPTION`, `ALTER SUBSCRIPTION ... ENABLE/DISABLE`, `DROP SUBSCRIPTION` for logical replication into a LakeSoul CDC table |
 | Transactions | Autocommit and `READ COMMITTED`; `BEGIN`/`COMMIT`/`ROLLBACK` with deferred publication for LakeSoul writes |
 | Catalog | `pg_catalog`, `information_schema`, `psql \d`/`\dt`/`\l`/`\dn`, `pg_cursors`, `pg_settings`, `pg_roles`, `current_database()`, `current_user`/`session_user`, `to_regtype`, `current_setting`/`set_config`, SQLAlchemy reflection through the `psycopg2` dialect |
@@ -47,8 +47,8 @@ These return SQLSTATE `0A000` rather than being silently ignored:
 
 - `CREATE TABLE AS`, `CREATE TEMP TABLE`, `DELETE ... USING`
 - `COPY ... TO` a file or program, `COPY ... FROM` a file or program,
-  `FORMAT binary` on export, binary arrays/vector values, and the COPY
-  options listed in [COPY](copy.md)
+  binary arrays/vector values on import, and the COPY options listed in
+  [COPY](copy.md)
 - Writes, `COPY` and table DDL inside a multi-statement simple-query batch;
   `CREATE INDEX`, `REINDEX`, IVM maintenance, subscriptions, a non-CDC `DELETE`
   rewrite and `TRUNCATE` inside an explicit transaction block
@@ -101,8 +101,8 @@ A real-driver baseline lives in
 `rust/postgres-lakesoul/client-compat/`. It currently runs psycopg2, psycopg3,
 SQLAlchemy and pgjdbc against a live endpoint and covers connect/`SELECT`,
 parameterized writes including `bytea`, `COPY ... FROM STDIN` (TEXT, CSV and
-binary) and `COPY ... TO STDOUT` (TEXT and CSV through psycopg2, psycopg3 and
-pgjdbc `CopyManager`), batches, UPSERT,
+binary) and `COPY ... TO STDOUT` (TEXT, CSV and binary through psycopg2,
+psycopg3 and pgjdbc `CopyManager`), batches, UPSERT,
 transactions, duplicate-key recovery, catalog discovery (`SHOW`, `pg_settings`,
 `pg_roles`, psql `\dt`/`\l`/`\dn`), SQLAlchemy reflection, forward-only named
 cursors, fetch-size cursors and Metabase-style startup statements.

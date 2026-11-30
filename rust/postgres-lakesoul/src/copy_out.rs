@@ -10,9 +10,11 @@
 //! the DataFusion plan (so a table copy sees staged writes inside a
 //! transaction block), and nothing is collected in memory.
 //!
-//! TEXT (the default) and CSV are implemented with the same `WITH` options
-//! the load path accepts. `COPY ... TO` a file or program and `FORMAT binary`
-//! stay explicit `0A000` refusals.
+//! TEXT (the default), CSV and binary are implemented. The binary path uses
+//! the same Arrow-to-PostgreSQL encoder as the wire result path, so UUID,
+//! JSONB, numeric, money, arrays and nested values keep their PostgreSQL
+//! binary representation. `COPY ... TO` a file or program stays an explicit
+//! `0A000` refusal.
 
 use std::sync::Arc;
 
@@ -33,8 +35,13 @@ use datafusion::prelude::{DataFrame, SessionContext};
 use datafusion::sql::sqlparser::ast::{
     CopySource, CopyTarget, Ident, ObjectName, Query, Statement, TableObject,
 };
+use datafusion_postgres::arrow_pg::datatypes::arrow_schema_to_pg_fields;
+use datafusion_postgres::arrow_pg::encoder::encode_value;
 use datafusion_postgres::pgwire::api::ClientInfo;
-use datafusion_postgres::pgwire::api::results::{CopyResponse, Response};
+use datafusion_postgres::pgwire::api::portal::Format;
+use datafusion_postgres::pgwire::api::results::{
+    CopyEncoder, CopyResponse, FieldInfo, Response,
+};
 use datafusion_postgres::pgwire::error::{PgWireError, PgWireResult};
 use datafusion_postgres::pgwire::messages::copy::CopyData;
 use futures::stream::{self, StreamExt};
@@ -100,26 +107,59 @@ where
     };
     let schema: SchemaRef = Arc::new(dataframe.schema().as_arrow().clone());
     let columns = schema.fields().len();
-    let batches = dataframe
+    let mut batches = dataframe
         .execute_stream()
         .await
         .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+    // Peek one batch so an empty binary export can put the PGCOPY header and
+    // trailer in one CopyData. `CopyResponse` appends its trailer
+    // automatically only for format 1, so the empty case uses format 0 while
+    // carrying the binary header and trailer itself.
+    let first = batches.next().await;
+    let empty_binary = request.options.format == CopyFormat::Binary && first.is_none();
+    let batches = stream::iter(first).chain(batches);
     let header_pending = request.options.header;
+    let binary_fields = if request.options.format == CopyFormat::Binary {
+        Some(Arc::new(arrow_schema_to_pg_fields(
+            &schema,
+            &Format::UnifiedBinary,
+            None,
+        )?))
+    } else {
+        None
+    };
+    let binary_encoder = binary_fields
+        .as_ref()
+        .map(|fields| CopyEncoder::new_binary(Arc::clone(fields)));
+    let format = i8::from(binary_fields.is_some() && !empty_binary);
     let state = CopyOutState {
         options: request.options,
         schema,
         header_pending,
         batch: None,
         row: 0,
+        binary_fields,
+        binary_encoder,
+        binary_rows: 0,
     };
     let data_stream = stream::unfold(Some((batches, state)), |state| async move {
         let (mut batches, mut state) = state?;
         loop {
-            if let Some(batch) = state.batch.as_ref()
+            if let Some(batch) = state.batch.clone()
                 && state.row < batch.num_rows()
             {
+                if state.options.format == CopyFormat::Binary {
+                    let row = state.row;
+                    let data = match encode_binary_row(&mut state, &batch, row) {
+                        Ok(data) => data,
+                        Err(error) => return Some((Err(error), None)),
+                    };
+                    state.row += 1;
+                    state.binary_rows += 1;
+                    return Some((Ok(data), Some((batches, state))));
+                }
                 let mut bytes =
-                    match encode_row(batch, state.row, &state.schema, &state.options) {
+                    match encode_row(&batch, state.row, &state.schema, &state.options) {
                         Ok(bytes) => bytes,
                         Err(error) => return Some((Err(error), None)),
                     };
@@ -144,12 +184,24 @@ where
                 Some(Err(error)) => {
                     return Some((Err(PgWireError::ApiError(Box::new(error))), None));
                 }
-                None => return None,
+                None => {
+                    // `CopyEncoder` writes the PGCOPY header with its first
+                    // row; an empty result still needs the header before the
+                    // trailer that `CopyResponse` appends.
+                    if state.options.format == CopyFormat::Binary
+                        && state.binary_rows == 0
+                    {
+                        let mut empty = BytesMut::from(PGCOPY_HEADER);
+                        empty.extend_from_slice(&[0xff, 0xff]);
+                        return Some((Ok(CopyData::new(empty.freeze())), None));
+                    }
+                    return None;
+                }
             }
         }
     });
     Ok(Response::CopyOut(CopyResponse::new(
-        0,
+        format,
         columns,
         data_stream,
     )))
@@ -205,11 +257,6 @@ where
         }
     }
     let options = parse_options(options, legacy_options)?;
-    if options.format == CopyFormat::Binary {
-        return Err(feature_not_supported(
-            "COPY ... TO STDOUT with FORMAT binary is not supported".to_string(),
-        ));
-    }
     let sql = match source {
         CopySource::Table {
             table_name,
@@ -290,12 +337,41 @@ fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// PostgreSQL's 19-byte PGCOPY header: signature, zero flags and zero
+/// extension length. `CopyEncoder` writes it with the first row; an empty
+/// export needs it explicitly.
+const PGCOPY_HEADER: &[u8] = b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0";
+
 struct CopyOutState {
     options: CopyOptions,
     schema: SchemaRef,
     header_pending: bool,
     batch: Option<RecordBatch>,
     row: usize,
+    binary_fields: Option<Arc<Vec<FieldInfo>>>,
+    binary_encoder: Option<CopyEncoder>,
+    binary_rows: usize,
+}
+
+fn encode_binary_row(
+    state: &mut CopyOutState,
+    batch: &RecordBatch,
+    row: usize,
+) -> PgWireResult<CopyData> {
+    let fields = state.binary_fields.as_ref().ok_or_else(|| {
+        PgWireError::ApiError(Box::new(datafusion::error::DataFusionError::Internal(
+            "binary COPY has no field metadata".to_string(),
+        )))
+    })?;
+    let encoder = state.binary_encoder.as_mut().ok_or_else(|| {
+        PgWireError::ApiError(Box::new(datafusion::error::DataFusionError::Internal(
+            "binary COPY has no encoder".to_string(),
+        )))
+    })?;
+    for (index, field) in batch.schema().fields().iter().enumerate() {
+        encode_value(encoder, batch.column(index), row, field, &fields[index])?;
+    }
+    Ok(encoder.take_copy())
 }
 
 fn encode_header(schema: &SchemaRef, options: &CopyOptions) -> Bytes {

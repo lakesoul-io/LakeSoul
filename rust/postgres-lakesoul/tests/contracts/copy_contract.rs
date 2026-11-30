@@ -44,6 +44,7 @@ async fn copy_scenarios(h: &Harness) -> Result<()> {
     csv_round_trip(h).await?;
     csv_force_null(h).await?;
     binary_round_trip(h).await?;
+    binary_export_round_trip(h).await?;
     binary_stream_errors(h).await?;
     custom_options(h).await?;
     whole_table_and_omitted_columns(h).await?;
@@ -312,6 +313,131 @@ async fn binary_round_trip(h: &Harness) -> Result<()> {
     Ok(())
 }
 
+/// Binary export uses PostgreSQL's PGCOPY stream. Feed the exact bytes back
+/// through binary import to prove the header, field payloads, NULLs and
+/// trailer round-trip; ADBC reads queries through this path.
+async fn binary_export_round_trip(h: &Harness) -> Result<()> {
+    h.lake
+        .batch_execute(
+            "CREATE TABLE copy_binary_export (\
+               id BIGINT NOT NULL PRIMARY KEY, flag BOOLEAN, n INTEGER, \
+               amount NUMERIC(20,4), day DATE, at TIMESTAMPTZ, data BYTEA, \
+               doc JSONB, uid UUID, cash MONEY\
+             )",
+        )
+        .await
+        .context("create copy_binary_export")?;
+
+    let bytes = copy_out_bytes(
+        &h.lake,
+        "COPY copy_binary_types TO STDOUT WITH (FORMAT binary)",
+    )
+    .await?;
+    ensure!(
+        bytes.starts_with(b"PGCOPY\n\xff\r\n\0"),
+        "binary export header"
+    );
+    ensure!(
+        bytes.ends_with(&(-1i16).to_be_bytes()),
+        "binary export trailer"
+    );
+
+    let mut sink = pin!(
+        h.lake
+            .copy_in("COPY copy_binary_export FROM STDIN WITH (FORMAT binary)")
+            .await
+            .context("start binary export re-import")?
+    );
+    sink.send(Bytes::from(bytes))
+        .await
+        .context("send exported binary stream")?;
+    ensure_eq!(sink.finish().await?, 2, "binary export re-import row count");
+
+    let row = h
+        .lake
+        .query_one(
+            "SELECT flag, n, amount, day, at, data, doc::text, uid::text, cash::text \
+             FROM copy_binary_export WHERE id = 1",
+            &[],
+        )
+        .await?;
+    ensure_eq!(row.get::<_, bool>(0), true, "exported boolean");
+    ensure_eq!(row.get::<_, i32>(1), -42, "exported integer");
+    ensure_eq!(
+        row.get::<_, rust_decimal::Decimal>(2).to_string(),
+        "12.3400",
+        "exported numeric keeps its scale"
+    );
+    ensure_eq!(
+        row.get::<_, chrono::NaiveDate>(3).to_string(),
+        "2024-01-02",
+        "exported date"
+    );
+    ensure_eq!(
+        row.get::<_, chrono::DateTime<chrono::Utc>>(4).to_rfc3339(),
+        "2024-01-02T03:04:05+00:00",
+        "exported timestamptz"
+    );
+    ensure_eq!(row.get::<_, Vec<u8>>(5), vec![0xde, 0xad], "exported bytea");
+    ensure_eq!(row.get::<_, String>(6), r#"{"a":1}"#, "exported jsonb");
+    ensure_eq!(
+        row.get::<_, String>(7),
+        "550e8400-e29b-41d4-a716-446655440000",
+        "exported uuid"
+    );
+    ensure_eq!(row.get::<_, String>(8), "1234.56", "exported money");
+
+    let empty = copy_out_bytes(
+        &h.lake,
+        "COPY (SELECT * FROM copy_binary_types WHERE false) \
+         TO STDOUT WITH (FORMAT binary)",
+    )
+    .await?;
+    let mut expected = b"PGCOPY\n\xff\r\n\0".to_vec();
+    expected.extend_from_slice(&[0; 8]);
+    expected.extend_from_slice(&[0xff, 0xff]);
+    ensure_eq!(
+        empty,
+        expected,
+        "empty binary export is one header and one trailer"
+    );
+
+    h.lake
+        .batch_execute("CREATE TABLE copy_binary_projection (id BIGINT, flag BOOLEAN)")
+        .await
+        .context("create copy_binary_projection")?;
+    let projection = copy_out_bytes(
+        &h.lake,
+        "COPY (SELECT id, flag FROM copy_binary_types ORDER BY id) \
+         TO STDOUT WITH (FORMAT binary)",
+    )
+    .await?;
+    let mut sink = pin!(
+        h.lake
+            .copy_in(
+                "COPY copy_binary_projection (id, flag) FROM STDIN \
+                 WITH (FORMAT binary)"
+            )
+            .await
+            .context("start binary projection import")?
+    );
+    sink.send(Bytes::from(projection))
+        .await
+        .context("send binary projection")?;
+    ensure_eq!(sink.finish().await?, 2, "binary projection row count");
+    ensure_eq!(
+        h.lake
+            .query_one("SELECT flag FROM copy_binary_projection WHERE id = 1", &[])
+            .await?
+            .get::<_, bool>(0),
+        true,
+        "binary query projection value"
+    );
+
+    eprintln!("PASS case=copy-binary-export table=query empty=header rows=2");
+    Ok(())
+}
+
 /// Malformed binary framing is a `22P04` and publishes nothing.
 async fn binary_stream_errors(h: &Harness) -> Result<()> {
     h.lake
@@ -338,8 +464,8 @@ async fn binary_stream_errors(h: &Harness) -> Result<()> {
     binary_error(h, &bad_count, "wrong field count").await?;
 
     let mut truncated = binary_header();
-    truncated.extend_from_slice(&good);
-    binary_error(h, &truncated, "missing trailer").await?;
+    truncated.extend_from_slice(&good[..good.len() - 1]);
+    binary_error(h, &truncated, "truncated last field").await?;
 
     let mut trailing = binary_header();
     trailing.extend_from_slice(&good);
@@ -1082,11 +1208,6 @@ async fn refusal_matrix_changes_nothing(h: &Harness) -> Result<()> {
     }
 
     for (sql, code, case) in [
-        (
-            "COPY empty_items TO STDOUT WITH (FORMAT binary)",
-            "0A000",
-            "binary copy-out",
-        ),
         (
             "COPY empty_items TO '/tmp/items.csv'",
             "0A000",

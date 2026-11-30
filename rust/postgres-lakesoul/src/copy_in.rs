@@ -1260,7 +1260,13 @@ impl BinaryDecoder {
             return Ok(Vec::new());
         }
         self.drain()?;
-        if matches!(self.phase, BinaryPhase::Done) && self.buffer.is_empty() {
+        // PostgreSQL clients, including the ADBC driver, may end the copy
+        // with CopyDone instead of sending the optional `-1` row. A complete
+        // row boundary with no buffered bytes is a valid end; a partial
+        // field or row remains an error below.
+        if matches!(self.phase, BinaryPhase::Done | BinaryPhase::FieldCount)
+            && self.buffer.is_empty()
+        {
             return Ok(Vec::new());
         }
         Err(user_error(
@@ -2655,12 +2661,22 @@ mod tests {
     }
 
     #[test]
-    fn binary_requires_a_trailer() {
+    fn binary_accepts_copy_done_without_a_trailer() {
         let mut stream = binary_stream(&[binary_row(&[Some(b"1")])]);
         stream.truncate(stream.len() - 2);
-        // The row is still emitted by push; finish reports the truncation.
+        // ADBC ends a binary copy with CopyDone rather than sending the
+        // optional `-1` row; the complete row is still published.
         let mut decoder = RowDecoder::new(&binary_options(), &[]);
         assert_eq!(decoder.push(&stream).unwrap().len(), 1);
+        assert!(decoder.finish().is_ok());
+    }
+
+    #[test]
+    fn binary_rejects_a_truncated_field() {
+        let mut stream = binary_stream(&[binary_row(&[Some(b"1")])]);
+        stream.truncate(stream.len() - 3);
+        let mut decoder = RowDecoder::new(&binary_options(), &[]);
+        assert_eq!(decoder.push(&stream).unwrap().len(), 0);
         assert!(decoder.finish().is_err());
     }
 

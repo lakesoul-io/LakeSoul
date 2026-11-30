@@ -14,6 +14,7 @@ against a disposable server.
 | `dlt` | `INSERT` and `COPY` load jobs; `write_disposition="append"` / `"replace"` | real pipeline; merge is not claimed |
 | `seatunnel` | generated `INSERT` and `INSERT ... ON CONFLICT ... DO UPDATE` | real local Zeta engine, append/upsert |
 | `flink-jdbc` | Flink JDBC `INSERT`, `ON CONFLICT` upsert and `DELETE` | real connector, append/upsert/delete |
+| `adbc` | ADBC binary `COPY (query) TO STDOUT` and `adbc_ingest` `COPY FROM STDIN` | real Python driver; flat scalar read/write, arrays read |
 
 `dlt` merge/upsert is deliberately outside this baseline. dlt generates
 `MERGE INTO` and stages rows in temporary/staging tables; the wire front end
@@ -30,8 +31,8 @@ cargo build --profile test-fast -p postgres-lakesoul
 ./rust/postgres-lakesoul/client-compat/integrations/run.sh
 ```
 
-Use `TOOLS=vector,dlt,seatunnel,flink-jdbc` to select suites (the default is
-`vector,dlt`). The runner starts its own server with TLS required, a temporary
+Use `TOOLS=vector,dlt,seatunnel,flink-jdbc,adbc` to select suites (the default
+is `vector,dlt`). The runner starts its own server with TLS required, a temporary
 warehouse, and a free loopback port; it exports the usual
 `PGHOST`/`PGPORT`/`PGDATABASE`/`PGUSER`/`PGPASSWORD` variables and
 `PGSSLMODE=require`. SeaTunnel's distribution is about 430 MB and is cached;
