@@ -30,12 +30,25 @@ generates, the certification level, and the version that was tested.
 | --- | --- | --- |
 | [vector.dev](vector.md) | `INSERT ... SELECT * FROM jsonb_populate_recordset(NULL::t, $1)` | Certified: real binary, append |
 | [dlt](dlt.md) | `INSERT` and CSV `COPY`; append and replace | Limited: requires one-statement DDL setting; merge is blocked |
-| Apache SeaTunnel | JDBC batch insert, `INSERT ... ON CONFLICT` upsert | Planned |
-| Flink JDBC | JDBC insert and `INSERT ... ON CONFLICT` upsert/delete | Planned |
+| [Apache SeaTunnel](seatunnel.md) | JDBC batch insert, `INSERT ... ON CONFLICT` upsert | Certified: real local engine, append/upsert |
+| [Flink JDBC](flink-jdbc.md) | JDBC insert and `INSERT ... ON CONFLICT` upsert/delete | Certified: real connector, append/upsert/delete |
 
 The language-driver baseline is separate: see
 [`client-compat`](https://github.com/lakesoul-io/LakeSoul/tree/main/rust/postgres-lakesoul/client-compat)
 for psycopg2, psycopg3, SQLAlchemy, pgjdbc and pgvector.
+
+## Not yet certified
+
+| Tool | Status | Why |
+| --- | --- | --- |
+| Kafka Connect JDBC sink | Planned | JDBC batch/upsert/delete path; needs a Kafka Connect harness |
+| Debezium JDBC sink | Planned | Same Kafka Connect runtime; generated `ON CONFLICT` upsert |
+| DataX | Planned | JDBC batch insert; launcher needs a Java entry point |
+| Embulk | Limited target | `insert_direct` uses COPY; merge modes need intermediate tables and CTEs |
+| Airbyte destination-postgres | Planned | 3.x Direct Load needs a connector-level SQL check |
+| Apache NiFi | Planned | `PutDatabaseRecord` over JDBC; Docker test is heavy |
+| Meltano target-postgres | Blocked | Temporary tables, data-modifying CTEs and `xmax` |
+| dbt-postgres | Blocked | Table models use `CREATE TABLE AS`; views and incremental models need unsupported DDL |
 
 ## Running the baselines
 
@@ -44,7 +57,8 @@ run the selected tools:
 
 ```sh
 cargo build --profile test-fast -p postgres-lakesoul
-TOOLS=vector,dlt ./rust/postgres-lakesoul/client-compat/integrations/run.sh
+TOOLS=vector,dlt,seatunnel,flink-jdbc \
+  ./rust/postgres-lakesoul/client-compat/integrations/run.sh
 ```
 
 The runner starts its own server with `--require-tls`, a temporary warehouse and

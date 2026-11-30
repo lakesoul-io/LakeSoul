@@ -27,11 +27,24 @@ SPDX-License-Identifier: Apache-2.0
 | --- | --- | --- |
 | [vector.dev](vector.md) | `INSERT ... SELECT * FROM jsonb_populate_recordset(NULL::t, $1)` | Certified：真实二进制，append |
 | [dlt](dlt.md) | `INSERT` 与 CSV `COPY`；append/replace | Limited：需要单语句 DDL 设置；merge 阻塞 |
-| Apache SeaTunnel | JDBC 批量 INSERT、`INSERT ... ON CONFLICT` upsert | Planned |
-| Flink JDBC | JDBC INSERT、`INSERT ... ON CONFLICT` upsert/delete | Planned |
+| [Apache SeaTunnel](seatunnel.md) | JDBC 批量 INSERT、`INSERT ... ON CONFLICT` upsert | Certified：真实本地引擎，append/upsert |
+| [Flink JDBC](flink-jdbc.md) | JDBC INSERT、`INSERT ... ON CONFLICT` upsert/delete | Certified：真实 connector，append/upsert/delete |
 
 语言驱动基线是另一套：psycopg2、psycopg3、SQLAlchemy、pgjdbc 和 pgvector 见
 [`client-compat`](https://github.com/lakesoul-io/LakeSoul/tree/main/rust/postgres-lakesoul/client-compat)。
+
+## 尚未认证
+
+| 工具 | 状态 | 原因 |
+| --- | --- | --- |
+| Kafka Connect JDBC sink | Planned | JDBC 批量/upsert/delete 路径；需要 Kafka Connect harness |
+| Debezium JDBC sink | Planned | 同一套 Kafka Connect runtime；生成 `ON CONFLICT` upsert |
+| DataX | Planned | JDBC 批量 INSERT；启动器需要 Java 入口 |
+| Embulk | Limited 目标 | `insert_direct` 走 COPY；merge 模式需要中间表和 CTE |
+| Airbyte destination-postgres | Planned | 3.x Direct Load 需要 connector 级 SQL 验证 |
+| Apache NiFi | Planned | `PutDatabaseRecord` over JDBC；Docker 测试较重 |
+| Meltano target-postgres | Blocked | 临时表、数据修改 CTE 和 `xmax` |
+| dbt-postgres | Blocked | table 模型用 `CREATE TABLE AS`；view 和 incremental 需要不支持的 DDL |
 
 ## 运行基线
 

@@ -25,11 +25,12 @@ commits and checks that a `WHERE` clause applies to the pinned rows; the Rust
 contract covers `tag` and `snapshot_id`.
 
 Data-integration tools have their own baselines under
-[`integrations/`](integrations/README.md): vector.dev runs its real binary and
-dlt runs a real pipeline. dlt needs `supports_multiple_statements=False`
-because the front end refuses DDL in a multi-statement simple-query batch, and
-its merge disposition is not claimed because it needs `MERGE INTO` and staging
-tables.
+[`integrations/`](integrations/README.md): vector.dev runs its real binary, dlt
+runs a real pipeline, SeaTunnel runs its local Zeta engine, and Flink runs the
+real JDBC connector in a MiniCluster. dlt needs
+`supports_multiple_statements=False` because the front end refuses DDL in a
+multi-statement simple-query batch, and its merge disposition is not claimed
+because it needs `MERGE INTO` and staging tables.
 
 The suite asserts **explicit refusal** for currently unsupported paths:
 

@@ -78,7 +78,9 @@ append_info = pipeline.run(
     loader_file_format="insert_values",
 )
 assert target_formats(append_info) == {"insert_values"}, target_formats(append_info)
-print(f"dlt target formats for insert_values append: {sorted(target_formats(append_info))}")
+print(
+    f"dlt target formats for insert_values append: {sorted(target_formats(append_info))}"
+)
 assert count_rows() == 2, values()
 
 pipeline.run(

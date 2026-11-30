@@ -10,8 +10,10 @@ against a disposable server.
 
 | Tool | Write path | Status |
 | --- | --- | --- |
-| `vector` | `INSERT ... SELECT * FROM jsonb_populate_recordset(NULL::t, $1)`, optional `DO NOTHING` | real binary, append |
+| `vector` | `INSERT ... SELECT * FROM jsonb_populate_recordset(NULL::t, $1)` | real binary, append |
 | `dlt` | `INSERT` and `COPY` load jobs; `write_disposition="append"` / `"replace"` | real pipeline; merge is not claimed |
+| `seatunnel` | generated `INSERT` and `INSERT ... ON CONFLICT ... DO UPDATE` | real local Zeta engine, append/upsert |
+| `flink-jdbc` | Flink JDBC `INSERT`, `ON CONFLICT` upsert and `DELETE` | real connector, append/upsert/delete |
 
 `dlt` merge/upsert is deliberately outside this baseline. dlt generates
 `MERGE INTO` and stages rows in temporary/staging tables; the wire front end
@@ -28,10 +30,12 @@ cargo build --profile test-fast -p postgres-lakesoul
 ./rust/postgres-lakesoul/client-compat/integrations/run.sh
 ```
 
-Use `TOOLS=vector,dlt` to select suites. The runner starts its own server with
-TLS required, a temporary warehouse, and a free loopback port; it exports the
-usual `PGHOST`/`PGPORT`/`PGDATABASE`/`PGUSER`/`PGPASSWORD` variables and
-`PGSSLMODE=require`.
+Use `TOOLS=vector,dlt,seatunnel,flink-jdbc` to select suites (the default is
+`vector,dlt`). The runner starts its own server with TLS required, a temporary
+warehouse, and a free loopback port; it exports the usual
+`PGHOST`/`PGPORT`/`PGDATABASE`/`PGUSER`/`PGPASSWORD` variables and
+`PGSSLMODE=require`. SeaTunnel's distribution is about 430 MB and is cached;
+Flink resolves its connector dependencies through Maven.
 
 Set `POSTGRES_LAKESOUL_BIN` when the binary lives elsewhere. Downloadable tool
 archives are cached in `$CLIENT_COMPAT_CACHE` (default
@@ -44,10 +48,12 @@ together with its documentation page and the recorded baseline.
 ## Assertions
 
 Each tool owns a table and checks the exact rows after the tool exits. The
-vector suite covers a batch larger than `max_events` and the
-`on_conflict = "do_nothing"` path. The dlt suite covers append through the
-`insert_values` and `csv` loaders plus `write_disposition="replace"`; it queries
-the table with psycopg2 after every run.
+vector suite covers a batch larger than `max_events`. The dlt suite covers
+append through the `insert_values` and `csv` loaders plus
+`write_disposition="replace"`; it queries the table with psycopg2 after every
+run. SeaTunnel runs an append job and an upsert job (including an update and a
+new key). Flink runs a changelog with insert, update and delete plus a separate
+append-only insert, then reads both tables back with JDBC.
 
 A tool that starts failing must update its page's status and the table above
 instead of silently widening the compatibility claim.

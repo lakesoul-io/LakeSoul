@@ -116,5 +116,5 @@ jobs:
       - name: Run data integration baselines
         env:
           POSTGRES_LAKESOUL_BIN: rust/target/test-fast/postgres-lakesoul
-          TOOLS: vector,dlt
+          TOOLS: vector,dlt,seatunnel,flink-jdbc
         run: ./rust/postgres-lakesoul/client-compat/integrations/run.sh
