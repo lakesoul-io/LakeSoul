@@ -27,14 +27,14 @@ The repository Flake currently supports `x86_64-linux` and exposes three shells:
 # Rust tooling, language servers, and formatters
 nix develop
 
-# FHS-style shell with Java 11, useful for Maven/Spark/Flink work
-nix develop .#fhs
+# Native Java 11 shell for Maven/Spark/Flink work
+nix develop .#jdk11
 
 # Minimal shell containing only repository formatters
 nix develop .#formatter
 ```
 
-The default and FHS shells configure `JAVA_HOME`, `HADOOP_HOME`, `HADOOP_CONF_DIR`, `CLASSPATH`, `LIBCLANG_PATH`, `LD_LIBRARY_PATH`, `MAVEN_OPTS`, and UTC timezone data.
+The default and JDK 11 shells configure `JAVA_HOME`, `HADOOP_HOME`, `HADOOP_CONF_DIR`, `CLASSPATH`, `LIBCLANG_PATH`, `LD_LIBRARY_PATH`, `MAVEN_OPTS`, and UTC timezone data.
 
 Both shells provide Rust and Cargo through `rust-overlay`, using the channel,
 profile, and components in `rust-toolchain.toml` (currently stable with rustfmt,
