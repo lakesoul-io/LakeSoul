@@ -95,6 +95,9 @@ pgvector = { version = "0.4", features = ["postgres"] }
 metrics-exporter-prometheus = { workspace = true }
 rustls-pki-types = "1"
 lakesoul-vector = { path = "../lakesoul-vector" }
+# `tokio::time::pause`/`advance` for deadline tests that must not depend on
+# how fast the machine is.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

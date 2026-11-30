@@ -1213,23 +1213,23 @@ async fn a_statement_timeout_interrupts_a_slow_statement() {
 async fn a_set_statement_timeout_bounds_the_next_statement() {
     let factory = test_factory().await;
     let mut client = MockClient::new();
-    attach_session(&factory, &mut client, "user_a").await;
+    let state = attach_session(&factory, &mut client, "user_a").await;
     let router = LakeSoulQueryRouter::new();
+    HeldRows::install(&state);
 
-    // The statement after the `SET` streams from a source whose size the test
-    // controls: how long a scan of `pg_catalog` streams depends on the
-    // environment, and the 1ms deadline must be what ends this one. The
-    // runtime is multi-threaded because the deadline has to be polled while
-    // the rows are being sent.
-    let error = router
-        .run_statements(
+    // The statement after the `SET` reads from a source that never yields, so
+    // the 1ms deadline is the only thing that can end it, however fast the
+    // machine is. Multi-threaded like the server runtime.
+    let error = tokio::time::timeout(
+        HeldRows::WAIT,
+        router.run_statements(
             &mut client,
-            "SET statement_timeout = '1ms'; \
-             select x from generate_series(1, 200000) as g(x)"
-                .to_string(),
-        )
-        .await
-        .expect_err("the statement after the SET must be timed out");
+            "SET statement_timeout = '1ms'; select x from held_rows()".to_string(),
+        ),
+    )
+    .await
+    .expect("the deadline ends the statement")
+    .expect_err("the statement after the SET must be timed out");
     match error {
         PgWireError::UserError(info) => {
             assert_eq!(info.code, "57014");
@@ -1267,13 +1267,96 @@ async fn parse_is_a_bounded_execution_of_its_own() {
     );
 }
 
+/// A row source that holds its statement in flight for good:
+/// `select x from held_rows()` signals when the statement first asks it for
+/// rows and then never yields one.
+///
+/// This is the barrier the cancel and timeout tests wait on. Catching a long
+/// scan while it streams by polling depends on scheduling (a descheduled poller
+/// misses the window) and on how long the scan takes; with this source the
+/// statement is provably running when the test acts, and only a cancel or a
+/// deadline that wakes the stalled stream can end it.
+#[derive(Debug, Clone)]
+struct HeldRows {
+    schema: datafusion::arrow::datatypes::SchemaRef,
+    started: Arc<tokio::sync::Notify>,
+}
+
+impl HeldRows {
+    /// Bounds every wait on the barrier, so a regression fails instead of
+    /// hanging the suite. The whole library suite runs in about two seconds,
+    /// so this leaves ample headroom for a loaded CI runner.
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Registers `held_rows()` on the connection's context.
+    fn install(state: &ConnectionSession) -> Self {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        let held = Self {
+            schema: Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)])),
+            started: Arc::new(tokio::sync::Notify::new()),
+        };
+        state
+            .session
+            .context
+            .register_udtf("held_rows", Arc::new(held.clone()));
+        held
+    }
+
+    /// Waits until a statement is reading from this source.
+    async fn started(&self) {
+        tokio::time::timeout(Self::WAIT, self.started.notified())
+            .await
+            .expect("the statement reaches its source");
+    }
+}
+
+impl datafusion::catalog::TableFunctionImpl for HeldRows {
+    fn call_with_args(
+        &self,
+        _args: datafusion::catalog::TableFunctionArgs,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::catalog::TableProvider>> {
+        Ok(Arc::new(
+            datafusion::catalog::streaming::StreamingTable::try_new(
+                Arc::clone(&self.schema),
+                vec![Arc::new(self.clone())],
+            )?,
+        ))
+    }
+}
+
+impl datafusion::physical_plan::streaming::PartitionStream for HeldRows {
+    fn schema(&self) -> &datafusion::arrow::datatypes::SchemaRef {
+        &self.schema
+    }
+
+    fn execute(
+        &self,
+        _context: Arc<datafusion::execution::TaskContext>,
+    ) -> datafusion::execution::SendableRecordBatchStream {
+        let started = Arc::clone(&self.started);
+        let rows = futures::stream::once(async move {
+            // `notify_one` keeps a permit for a waiter that is not there yet,
+            // so the test cannot miss the signal.
+            started.notify_one();
+            std::future::pending::<
+                datafusion::error::Result<datafusion::arrow::record_batch::RecordBatch>,
+            >()
+            .await
+        });
+        Box::pin(
+            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                rows,
+            ),
+        )
+    }
+}
+
 /// A cancel request during a batch hits the statement that is being executed
 /// and sent, not the last statement of the batch, and the statements after it
 /// never run.
 ///
-/// Needs a multi-thread runtime: sending a ready row stream never yields, so on
-/// a current-thread runtime the canceller would only run once the statement is
-/// done (the server itself runs on a multi-thread runtime).
+/// Multi-threaded like the server runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cancel_during_a_batch_hits_the_statement_being_sent() {
     let factory = test_factory().await;
@@ -1281,16 +1364,11 @@ async fn a_cancel_during_a_batch_hits_the_statement_being_sent() {
     let state = attach_session(&factory, &mut client, "user_a").await;
     let cancellation = Arc::clone(&state.cancellation);
     let router = Arc::new(LakeSoulQueryRouter::new());
+    let held = HeldRows::install(&state);
 
-    // A streaming source with a row count the test controls: how long a scan of
-    // `pg_catalog` streams depends on the environment (an empty local database
-    // has a handful of rows, CI may have preset data). The session is
-    // read-only, so the batch selects from the `generate_series` table function
-    // instead of creating a table. The first statement streams for long enough
-    // to be cancelled while its rows are being sent; the `SET` that follows it
-    // must never run.
-    let batch = "select x from generate_series(1, 200000) as g(x); \
-                 set statement_timeout = '7s'";
+    // The first statement stays in flight until the cancel ends it; the `SET`
+    // that follows it must never run.
+    let batch = "select x from held_rows(); set statement_timeout = '7s'";
     let runner = Arc::clone(&router);
     let batch_task = tokio::spawn(async move {
         let result = <LakeSoulQueryRouter as SimpleQueryHandler>::on_query(
@@ -1302,19 +1380,19 @@ async fn a_cancel_during_a_batch_hits_the_statement_being_sent() {
         (result, client)
     });
 
-    // Poll until the first statement is in flight instead of sleeping a fixed
-    // delay: how fast the session initializes varies, and a fixed wait could
-    // land before the statement is registered at all.
-    let mut cancelled = false;
-    for _ in 0..500 {
-        if cancellation.cancel() {
-            cancelled = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
-    assert!(cancelled, "the first statement is in flight");
-    let (result, client) = batch_task.await.expect("batch task");
+    held.started().await;
+    assert!(cancellation.cancel(), "the first statement is in flight");
+    // The source never yields, so only the cancel waking the stalled stream
+    // can end the batch.
+    let (result, client) = tokio::time::timeout(HeldRows::WAIT, batch_task)
+        .await
+        .expect("the cancel ends the stalled statement")
+        .expect("batch task");
+    assert_eq!(
+        sent_data_rows(&client),
+        0,
+        "the source never produced a row"
+    );
 
     let error = result.expect_err("a cancelled statement fails the batch");
     match error {
@@ -1595,35 +1673,31 @@ async fn a_cancelled_statement_does_not_keep_its_slot() {
     .await;
     let cancellation = Arc::clone(&state.cancellation);
     let router = Arc::new(LakeSoulQueryRouter::new());
+    let held = HeldRows::install(&state);
 
-    // A streaming source whose row count the test controls, for the same reason
-    // as above: the environment decides how long a `pg_catalog` scan streams,
-    // so the statement must not rely on it.
-    let batch = "select x from generate_series(1, 200000) as g(x); \
-                 set statement_timeout = '7s'";
+    // The statement holds the connection's only slot until it is cancelled.
     let runner = Arc::clone(&router);
     let batch_task = tokio::spawn(async move {
         let result = <LakeSoulQueryRouter as SimpleQueryHandler>::on_query(
             runner.as_ref(),
             &mut client,
-            Query::new(batch.to_string()),
+            Query::new("select x from held_rows()".to_string()),
         )
         .await;
         (result, client)
     });
-    // Poll until the statement is registered: a fixed wait could land before
-    // it is, and a cancel with nothing in flight would be discarded.
-    let mut cancelled = false;
-    for _ in 0..500 {
-        if cancellation.cancel() {
-            cancelled = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
-    assert!(cancelled, "a statement is in flight");
-    let (result, mut client) = batch_task.await.expect("batch task");
+    held.started().await;
+    assert!(cancellation.cancel(), "a statement is in flight");
+    let (result, mut client) = tokio::time::timeout(HeldRows::WAIT, batch_task)
+        .await
+        .expect("the cancel ends the stalled statement")
+        .expect("batch task");
     assert!(result.is_err(), "the cancelled statement fails the batch");
+    assert_eq!(
+        sent_data_rows(&client),
+        0,
+        "the source never produced a row"
+    );
 
     // The slot came back with the cancelled statement.
     <LakeSoulQueryRouter as ExtendedQueryHandler>::on_parse(
@@ -1748,9 +1822,14 @@ async fn every_statement_of_a_batch_gets_its_own_deadline() {
     let factory = test_factory().await;
     let mut client = MockClient::new();
     attach_session(&factory, &mut client, "user_a").await;
+    // From here on the deadline only passes when the test advances the clock:
+    // planning, however slow the machine, cannot use it up. Paused after the
+    // session exists, so connecting to the metadata database runs on real time.
+    tokio::time::pause();
+    let timeout = std::time::Duration::from_secs(60);
     client.metadata_mut().insert(
         crate::cancel::STATEMENT_TIMEOUT_KEY.to_string(),
-        "1".to_string(),
+        timeout.as_millis().to_string(),
     );
     let router = LakeSoulQueryRouter::new();
 
@@ -1770,7 +1849,7 @@ async fn every_statement_of_a_batch_gets_its_own_deadline() {
         None,
         "the SET applied to the connection"
     );
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    tokio::time::advance(timeout + std::time::Duration::from_secs(1)).await;
     let mut stream = query_rows(&mut responses);
     match futures::StreamExt::next(&mut stream).await {
         Some(Err(PgWireError::UserError(info))) => {
