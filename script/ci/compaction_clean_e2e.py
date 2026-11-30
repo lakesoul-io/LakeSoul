@@ -311,9 +311,20 @@ def scenario_update_commit() -> None:
             f" ARRAY['{commit_id}'::uuid], 'public')"
         )
 
+    # data_commit_info.table_id references table_info, so the commits need
+    # their table row first.
+    insert_table = (
+        "insert into table_info(table_id, table_namespace, table_name,"
+        " table_path, table_schema, properties, partitions, domain) values"
+        f" ('{table_id}', 'default', '{name}', '{base}', '[]', '{{}}', ';',"
+        " 'public')"
+    )
+
     try:
         _psql(
             "begin; "
+            + insert_table
+            + "; "
             + insert_commit(
                 compaction_commit,
                 "CompactionCommit",
@@ -393,6 +404,7 @@ def scenario_update_commit() -> None:
         _psql(
             f"delete from data_commit_info where table_id = '{table_id}';"
             f" delete from partition_info where table_id = '{table_id}';"
+            f" delete from table_info where table_id = '{table_id}';"
         )
         for path in (shared, expired, updated):
             with contextlib.suppress(FileNotFoundError):
