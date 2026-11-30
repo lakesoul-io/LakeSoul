@@ -42,6 +42,7 @@ COPY orders FROM STDIN WITH (FORMAT text, DELIMITER '|', NULL 'NULL');
 | `NULL` | default `\N` | default unquoted empty field | `-1` field length |
 | `HEADER` | refused (`42601`) | import: skips the first record; export: writes column names | refused (`42601`) |
 | `QUOTE`, `ESCAPE` | refused (`42601`) | one byte, default `"` | refused (`42601`) |
+| `FORCE_NULL` | refused (`42601`) | listed columns treat a quoted empty field as NULL | refused (`42601`) |
 | `ENCODING` | `UTF8` only | `UTF8` only | `UTF8` only |
 
 TEXT values follow PostgreSQL's COPY escaping: `\b`, `\f`, `\n`, `\r`, `\t`,
@@ -50,8 +51,9 @@ protects it. A line of `\.` ends the data stream.
 
 CSV values may be quoted, and a quoted field can contain the delimiter,
 newlines and doubled quotes; `\r\n` record terminators are accepted. Only an
-unquoted empty field is NULL, so `""` is the empty string. With a custom
-`NULL` string, a quoted field with that text is still data.
+unquoted empty field is NULL, so `""` is the empty string unless `FORCE_NULL`
+lists its column. With a custom `NULL` string, a quoted field with that text is
+still data.
 
 Binary import follows PostgreSQL's `PGCOPY` stream format: a 19-byte header
 (`PGCOPY\n\xff\r\n\0`, zero flags, zero extension length), then one `int16`
@@ -115,7 +117,7 @@ These are refused explicitly instead of being approximated:
 - `FORMAT binary` on export, and binary arrays or vector values on import
 - text/CSV-only options (`DELIMITER`, `NULL`, `HEADER`, `QUOTE`, `ESCAPE`)
   combined with `FORMAT binary`
-- `FREEZE`, `FORCE_QUOTE`, `FORCE_NOT_NULL`, `FORCE_NULL`
+- `FREEZE`, `FORCE_QUOTE`, `FORCE_NOT_NULL`
 - data embedded in the statement text (`COPY t FROM STDIN; ...`)
 
 ## Clients

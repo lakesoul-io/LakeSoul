@@ -1,0 +1,4 @@
+# Pinned dlt environment for the compatibility baseline.
+# The Postgres extra provides the destination and psycopg2.
+dlt[postgres]==1.32.0
+psycopg2-binary>=2.9,<3

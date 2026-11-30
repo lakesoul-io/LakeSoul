@@ -40,14 +40,15 @@ COPY orders FROM STDIN WITH (FORMAT text, DELIMITER '|', NULL 'NULL');
 | `NULL` | 默认 `\N` | 默认未加引号的空字段 | 字段长度 `-1` |
 | `HEADER` | 拒绝（`42601`） | 导入时跳过第一条记录；导出时写列名 | 拒绝（`42601`） |
 | `QUOTE`、`ESCAPE` | 拒绝（`42601`） | 单字节，默认 `"` | 拒绝（`42601`） |
+| `FORCE_NULL` | 拒绝（`42601`） | 列出的列把加引号空字段当作 NULL | 拒绝（`42601`） |
 | `ENCODING` | 仅 `UTF8` | 仅 `UTF8` | 仅 `UTF8` |
 
 TEXT 值遵循 PostgreSQL 的 COPY 转义：`\b`、`\f`、`\n`、`\r`、`\t`、`\v`、`\\`、
 八进制和 `\x` 序列；分隔符前的反斜杠表示它是数据。单独一行 `\.` 表示数据结束。
 
 CSV 字段可以加引号；引号字段内可以包含分隔符、换行和成对引号；接受 `\r\n` 行
-结束符。只有未加引号的空字段是 NULL，因此 `""` 是空字符串。使用自定义 `NULL`
-字符串时，内容相同的加引号字段仍然是数据。
+结束符。只有未加引号的空字段是 NULL，因此 `""` 是空字符串，除非该列在
+`FORCE_NULL` 列表中。使用自定义 `NULL` 字符串时，内容相同的加引号字段仍然是数据。
 
 binary 导入遵循 PostgreSQL 的 `PGCOPY` 流格式：19 字节头（`PGCOPY\n\xff\r\n\0`、
 flags 为 0、扩展长度为 0），随后每行一个 `int16` 字段数，每个字段一个 `int32`
@@ -106,7 +107,7 @@ COPY (SELECT id, amount FROM orders WHERE amount > 0 ORDER BY id)
 - 导出使用 `FORMAT binary`，导入使用 binary 数组或 vector 值
 - `FORMAT binary` 与 TEXT/CSV 专用选项（`DELIMITER`、`NULL`、`HEADER`、
   `QUOTE`、`ESCAPE`）组合
-- `FREEZE`、`FORCE_QUOTE`、`FORCE_NOT_NULL`、`FORCE_NULL`
+- `FREEZE`、`FORCE_QUOTE`、`FORCE_NOT_NULL`
 - 语句文本内嵌数据（`COPY t FROM STDIN; ...`）
 
 ## 客户端

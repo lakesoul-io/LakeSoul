@@ -19,6 +19,7 @@ LakeSoul 是 **PostgreSQL-native，不是 drop-in 的 PostgreSQL**。wire protoc
 | --- | --- | --- |
 | **连接性** | PostgreSQL 客户端可以连接并执行查询 | `psql`、pgjdbc、psycopg、libpq 工具；更广泛的 BI/导入工具认证仍在进行 |
 | **SQL 表面** | 下面列出的语句和语义 | 见本页表格 |
+| **数据集成** | 通过 PostgreSQL sink 写入的工具 | vector.dev（已认证）、dlt（有限支持）；见[数据集成工具](integrations/index.md) |
 | **生态** | 依赖 PostgreSQL catalog 行为的工具 | `pg_catalog`、`information_schema`、`psql \d`；更广泛的 BI introspection 仍在进行 |
 
 ## 支持

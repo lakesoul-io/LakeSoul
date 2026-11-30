@@ -42,6 +42,7 @@ async fn copy_contract() -> Result<()> {
 async fn copy_scenarios(h: &Harness) -> Result<()> {
     text_round_trip(h).await?;
     csv_round_trip(h).await?;
+    csv_force_null(h).await?;
     binary_round_trip(h).await?;
     binary_stream_errors(h).await?;
     custom_options(h).await?;
@@ -158,6 +159,48 @@ async fn csv_round_trip(h: &Harness) -> Result<()> {
         "quoted empty CSV field is an empty string"
     );
     eprintln!("PASS case=copy-csv rows=3 header=skipped quotes=ok null=ok");
+    Ok(())
+}
+
+/// CSV `FORCE_NULL` converts a *quoted* empty field to NULL for the listed
+/// columns; without the option it remains an empty string (as the CSV case
+/// above proves).
+async fn csv_force_null(h: &Harness) -> Result<()> {
+    h.lake
+        .batch_execute("CREATE TABLE copy_force_null (id BIGINT, label TEXT)")
+        .await
+        .context("CREATE TABLE copy_force_null")?;
+    let mut sink = pin!(
+        h.lake
+            .copy_in(
+                "COPY copy_force_null (id, label) FROM STDIN \
+                 WITH (FORMAT csv, FORCE_NULL (label))",
+            )
+            .await
+            .context("start CSV FORCE_NULL COPY")?
+    );
+    sink.send(Bytes::from_static(b"1,\"\"\n2,keep\n"))
+        .await
+        .context("send CSV FORCE_NULL frames")?;
+    let rows = sink.finish().await.context("finish CSV FORCE_NULL COPY")?;
+    ensure_eq!(rows, 2, "CSV FORCE_NULL COPY tag row count");
+    ensure_eq!(
+        h.lake
+            .query_one("SELECT label FROM copy_force_null WHERE id = 1", &[])
+            .await?
+            .get::<_, Option<String>>(0),
+        None,
+        "quoted empty field is NULL when FORCE_NULL lists the column"
+    );
+    ensure_eq!(
+        h.lake
+            .query_one("SELECT label FROM copy_force_null WHERE id = 2", &[])
+            .await?
+            .get::<_, String>(0),
+        "keep",
+        "non-empty FORCE_NULL column is unchanged"
+    );
+    eprintln!("PASS case=copy-csv-force-null quoted-empty=null");
     Ok(())
 }
 
