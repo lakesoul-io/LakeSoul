@@ -88,9 +88,8 @@ pub async fn verify_permission_by_table_path(
     // gateway is the only path that can enforce them.
     let restricted = meta_data_client
         .direct_access_restricted_by_path(path, user, group)
-        .await?
-        .unwrap_or(true);
-    if restricted {
+        .await?;
+    if restricted == Some(true) {
         return Err(LakeSoulMetaDataError::PermissionDenied(format!(
             "user {user} in group {group} cannot access table {path} directly: \
              it has row-level security or column privileges; use the SQL gateway"

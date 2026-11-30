@@ -733,6 +733,12 @@ pub(crate) async fn guard_insert(
             ));
         }
     }
+    if insert.returning.is_some() && !access.privilege.can_read() {
+        return Err(feature_not_supported(format!(
+            "INSERT ... RETURNING is not supported on \"{table_name}\": the \
+             table has column-level SELECT restrictions"
+        )));
+    }
     if !access.subject_to_rls() {
         return Ok(plan);
     }
