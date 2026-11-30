@@ -105,6 +105,70 @@ create table if not exists domain_admin
 );
 CREATE INDEX CONCURRENTLY IF NOT EXISTS domain_admin_user_index ON domain_admin (user_name, domain);
 
+-- Row-level security (RLS) metadata. A table without a row here has RLS
+-- disabled, which keeps every pre-RLS table readable and writable as before.
+-- `enabled` is PostgreSQL's relrowsecurity; `forced` is relforcerowsecurity
+-- and makes the table owner subject to the policies too.
+create table if not exists table_rls
+(
+    table_id   text primary key references table_info (table_id) on delete cascade,
+    enabled    boolean not null default false,
+    forced     boolean not null default false,
+    updated_by text not null,
+    updated_at timestamptz not null default now()
+);
+
+-- PostgreSQL-compatible row policies. `roles` is empty for PUBLIC and
+-- otherwise holds `user`, `domain.user` or `public` entries. `using_expr`
+-- filters SELECT/UPDATE/DELETE rows; `check_expr` validates INSERT/UPDATE
+-- new rows. Both are SQL expressions over the table's own columns.
+create table if not exists row_policy
+(
+    table_id    text not null references table_info (table_id) on delete cascade,
+    policy_name text not null,
+    permissive  boolean not null default true,
+    command     text not null default 'all',
+    roles       text[] not null default '{}',
+    using_expr  text,
+    check_expr  text,
+    created_by  text not null,
+    updated_at  timestamptz not null default now(),
+    primary key (table_id, policy_name),
+    constraint row_policy_command_check
+        check (command in ('all', 'select', 'insert', 'update', 'delete')),
+    constraint row_policy_using_check
+        check (command <> 'insert' or using_expr is null),
+    constraint row_policy_check_check
+        check (command not in ('select', 'delete') or check_expr is null)
+);
+create index if not exists row_policy_table_index on row_policy (table_id);
+
+-- Column-level grants. The existing table-level `ro`/`rw` grant still covers
+-- every column; these rows add per-column SELECT/INSERT/UPDATE privileges for
+-- users whose table-level grant does not cover the command. DELETE and
+-- TRUNCATE have no column form, matching PostgreSQL.
+create table if not exists table_column_acl
+(
+    table_id       text not null references table_info (table_id) on delete cascade,
+    grantee_domain text not null,
+    grantee_kind   text not null,
+    grantee        text not null,
+    column_name    text not null,
+    privilege      text not null,
+    granted_by     text not null,
+    updated_at     timestamptz not null default now(),
+    primary key (table_id, grantee_domain, grantee_kind, grantee,
+                 column_name, privilege),
+    constraint table_column_acl_grantee_kind_check
+        check (grantee_kind in ('user', 'domain')),
+    constraint table_column_acl_privilege_check
+        check (privilege in ('select', 'insert', 'update'))
+);
+create index if not exists table_column_acl_grantee_index
+    on table_column_acl (grantee_domain, grantee_kind, grantee, table_id);
+create index if not exists table_column_acl_table_index
+    on table_column_acl (table_id);
+
 -- Domain registry and the pg-wire user directory. Domains remain created by
 -- script/meta_rbac_add_domain.sql; the tables let a domain administrator
 -- create users without inventing a SQL CREATE DOMAIN statement.

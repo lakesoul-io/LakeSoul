@@ -212,14 +212,57 @@ async fn prepare_with(
 ) -> PgWireResult<PlannedUpdate> {
     let (table_ref, table_name) =
         target_reference(&table_object(&update.table)?, database)?;
-    crate::acl::require_table_write(session_context, database, &table_name).await?;
-    let mut rewritten = update.clone();
-    if let Ok(provider) = session_context.table_provider(table_ref.clone()).await {
-        rewrite_update_literals(&mut rewritten, &provider.schema());
-    }
-    plan_update(session_context, &rewritten, table_ref, mode)
+    let provider = session_context
+        .table_provider(table_ref.clone())
         .await
-        .map_err(plan_error)
+        .map_err(|error| {
+            user_error(
+                UNDEFINED_TABLE,
+                format!("relation \"{table_name}\" does not exist: {error}"),
+            )
+        })?;
+    let schema = provider.schema();
+    let assigned = crate::policy_rules::assigned_columns(update)?;
+    let read = crate::policy_rules::update_read_columns(update, &schema);
+    crate::acl::require_table_update(
+        session_context,
+        database,
+        &table_name,
+        &assigned,
+        &read,
+    )
+    .await?;
+    let table_id = {
+        let any: &dyn std::any::Any = provider.as_ref();
+        any.downcast_ref::<LakeSoulTableProvider>()
+            .map(|provider| provider.table_info().table_id.clone())
+    };
+    if let Some(policy) = crate::policy_rules::policy_session(session_context)
+        && let Some(table_id) = table_id
+    {
+        policy.set_statement_context(crate::policy_rules::PolicyContext {
+            command: lakesoul_metadata::acl::PolicyCommand::Update,
+            target_table_id: Some(table_id),
+            apply_select_to_target: crate::policy_rules::update_reads_target(
+                update, &schema,
+            ),
+            skip_column_check_target: true,
+        });
+    }
+    let mut rewritten = update.clone();
+    rewrite_update_literals(&mut rewritten, &schema);
+    let mut planned = plan_update(session_context, &rewritten, table_ref, mode)
+        .await
+        .map_err(plan_error)?;
+    planned.plan = crate::policy_rules::guard_update_check(
+        session_context,
+        database,
+        &table_name,
+        &schema,
+        update,
+        planned.plan,
+    )?;
+    Ok(planned)
 }
 
 /// Normalize UUID/money/large-numeric literals the same way INSERT does.

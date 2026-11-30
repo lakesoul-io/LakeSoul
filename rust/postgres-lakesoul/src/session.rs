@@ -140,6 +140,8 @@ pub struct PgSession {
     catalog_snapshot: Arc<CatalogSnapshot>,
     /// The connection's ACL view; `None` when `--rbac` is off.
     acl: Option<Arc<AclEntry>>,
+    /// Row-policy / column-privilege state; `None` when `--rbac` is off.
+    policy: Option<Arc<crate::policy_rules::PolicySession>>,
     /// The connection-level database list, updated when the ACL view refreshes.
     catalog_list: Arc<PgDatabaseCatalogList>,
     /// The domain new tables are created in under a shared cluster.
@@ -150,6 +152,7 @@ pub struct PgSession {
 }
 
 impl PgSession {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         identity: SessionIdentity,
         context: Arc<SessionContext>,
@@ -157,6 +160,7 @@ impl PgSession {
         parameters: Arc<PgParameters>,
         catalog_snapshot: Arc<CatalogSnapshot>,
         acl: Option<Arc<AclEntry>>,
+        policy: Option<Arc<crate::policy_rules::PolicySession>>,
         catalog_list: Arc<PgDatabaseCatalogList>,
         cluster_domain: Option<String>,
         distributed: bool,
@@ -179,6 +183,7 @@ impl PgSession {
             distributed,
             catalog_snapshot,
             acl,
+            policy,
             catalog_list,
             cluster_domain,
             transaction,
@@ -187,6 +192,10 @@ impl PgSession {
 
     pub(crate) fn acl(&self) -> Option<&Arc<AclEntry>> {
         self.acl.as_ref()
+    }
+
+    pub(crate) fn policy(&self) -> Option<&Arc<crate::policy_rules::PolicySession>> {
+        self.policy.as_ref()
     }
 
     pub(crate) fn cluster_domain(&self) -> Option<&str> {
@@ -532,6 +541,13 @@ impl PgSessionFactory {
         } else {
             None
         };
+        let policy = acl.as_ref().map(|acl| {
+            crate::policy_rules::PolicySession::new(
+                Arc::clone(acl),
+                identity.user.clone(),
+                token_domain.clone().into_iter().collect(),
+            )
+        });
         // Namespace visibility is snapshotted once per connection; the sync
         // catalog interfaces later read this snapshot without blocking. Under
         // --rbac the ACL view decides visible namespaces (including
@@ -613,6 +629,9 @@ impl PgSessionFactory {
                 transaction: Arc::clone(&transaction),
             }));
         }
+        if let Some(policy) = &policy {
+            config.set_extension(Arc::clone(policy));
+        }
         if let Some(federation) = &self.federation {
             config.set_extension(Arc::new(crate::federation::PgFederationSession {
                 runtime: Arc::clone(federation),
@@ -645,9 +664,24 @@ impl PgSessionFactory {
         config.set_extension(Arc::new(
             lakesoul_datafusion::write_mode::LakeSoulDeferredCommit::new(),
         ));
-        let state = SessionStateBuilder::new_from_existing(state)
-            .with_config(config)
-            .build();
+        let mut builder =
+            SessionStateBuilder::new_from_existing(state).with_config(config);
+        if let Some(policy) = &policy {
+            // The RLS rule must run before type coercion, so insert it at the
+            // front of the existing analyzer list.
+            if let Some(analyzer) = builder.analyzer() {
+                analyzer.rules.insert(
+                    0,
+                    Arc::new(crate::policy_rules::RowPolicyRule::new(Arc::clone(policy))),
+                );
+            }
+            // Column checks run last, after projection pushdown has decided
+            // which columns the scan reads.
+            builder = builder.with_optimizer_rule(Arc::new(
+                crate::policy_rules::ColumnPrivilegeRule::new(Arc::clone(policy)),
+            ));
+        }
+        let state = builder.build();
         // Created before the catalog: the catalog pins local table scans to
         // `lakesoul.read.time_travel`, which lives in this map.
         let parameters = Arc::new(PgParameters::new(&identity, settings));
@@ -691,6 +725,7 @@ impl PgSessionFactory {
             &context,
             &parameters,
             &identity.user,
+            policy.clone(),
         );
         // pgvector syntax (`<->`, `<#>`, `<=>` and `'[...]'` literals).  The
         // install rebuilds the state from the existing one, so the LakeSoul
@@ -751,6 +786,9 @@ impl PgSessionFactory {
             )),
         );
         lakesoul_datafusion::udf::vector_batch::register(&context);
+        if let Some(policy) = &policy {
+            policy.set_session_context(&context);
+        }
         let mut session = PgSession::new(
             identity,
             context,
@@ -758,6 +796,7 @@ impl PgSessionFactory {
             parameters,
             Arc::clone(self.base.catalog_snapshot()),
             acl,
+            policy,
             Arc::clone(&catalog_list),
             cluster_domain,
             self.distributed,

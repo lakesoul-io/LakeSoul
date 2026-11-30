@@ -208,10 +208,31 @@ async fn plan_with(
     meta_client: &MetaDataClientRef,
 ) -> PgWireResult<PlannedDelete> {
     let (table_ref, table_name) = target_reference(&table_object(delete)?, database)?;
-    crate::acl::require_table_write(session_context, database, &table_name).await?;
+    let provider = session_context
+        .table_provider(table_ref.clone())
+        .await
+        .map_err(|error| {
+            user_error(
+                UNDEFINED_TABLE,
+                format!("relation \"{table_name}\" does not exist: {error}"),
+            )
+        })?;
+    let schema = provider.schema();
+    let read = crate::policy_rules::delete_read_columns(delete, &schema);
+    crate::acl::require_table_delete(session_context, database, &table_name, &read)
+        .await?;
     let planned = plan_delete(session_context, delete, table_ref, mode)
         .await
         .map_err(plan_error)?;
+    if let Some(policy) = crate::policy_rules::policy_session(session_context) {
+        policy.set_statement_context(crate::policy_rules::PolicyContext {
+            command: lakesoul_metadata::acl::PolicyCommand::Delete,
+            target_table_id: Some(planned.identity.table_id.clone()),
+            apply_select_to_target: delete.selection.is_some()
+                || delete.returning.is_some(),
+            skip_column_check_target: true,
+        });
+    }
     if crate::alter::subscription_of(meta_client, &planned.identity.table_id)
         .await?
         .is_some()

@@ -59,6 +59,8 @@ mod pg_numeric;
 mod pg_settings;
 mod pg_types;
 mod pg_vector;
+mod policy;
+mod policy_rules;
 mod read_only;
 mod server;
 mod session;

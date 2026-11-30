@@ -83,6 +83,19 @@ pub async fn verify_permission_by_table_path(
     write: bool,
     meta_data_client: MetaDataClientRef,
 ) -> crate::Result<()> {
+    // A direct reader sees whole files, not SQL rows/columns. Refuse it when
+    // the table has row policies or only partial column grants; the SQL
+    // gateway is the only path that can enforce them.
+    let restricted = meta_data_client
+        .direct_access_restricted_by_path(path, user, group)
+        .await?
+        .unwrap_or(true);
+    if restricted {
+        return Err(LakeSoulMetaDataError::PermissionDenied(format!(
+            "user {user} in group {group} cannot access table {path} directly: \
+             it has row-level security or column privileges; use the SQL gateway"
+        )));
+    }
     let privilege = meta_data_client
         .table_privilege_by_path(path, user, group)
         .await?
@@ -145,6 +158,8 @@ mod tests {
 
     async fn clear_cache() {
         let mut cache = VERIFY_PERMISSION_BY_TABLE_NAME.lock().await;
+        cache.cache_clear();
+        let mut cache = VERIFY_PERMISSION_BY_TABLE_PATH.lock().await;
         cache.cache_clear();
     }
 
@@ -235,6 +250,72 @@ mod tests {
         );
 
         drop_table(uuid.as_str(), &table_path, metadata_client).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_file_access_is_refused_for_restricted_tables() -> crate::Result<()> {
+        use crate::acl::PolicyChange;
+
+        let metadata_client = Arc::new(MetaDataClient::from_env().await?);
+        let table_name = format!("test_rls_direct_{}", uuid::Uuid::new_v4().simple());
+        let table_path = format!("file:///tmp/{table_name}");
+        let table_id = create_table(
+            &table_name,
+            &table_path,
+            "lake-czads",
+            metadata_client.clone(),
+        )
+        .await?;
+        clear_cache().await;
+        assert!(
+            verify_permission_by_table_path(
+                "lake-iam-001",
+                "lake-czads",
+                &table_path,
+                false,
+                metadata_client.clone(),
+            )
+            .await
+            .is_ok(),
+            "the same-domain default grants direct read while RLS is off"
+        );
+
+        metadata_client
+            .apply_policy_changes(&[PolicyChange::SetTableRls {
+                table_id: table_id.clone(),
+                enabled: Some(true),
+                forced: Some(false),
+                updated_by: "test".to_string(),
+            }])
+            .await?;
+        clear_cache().await;
+        assert!(
+            verify_permission_by_table_path(
+                "lake-iam-001",
+                "lake-czads",
+                &table_path,
+                false,
+                metadata_client.clone(),
+            )
+            .await
+            .is_err(),
+            "a subject user must not read the files behind an RLS table"
+        );
+        assert!(
+            verify_permission_by_table_path(
+                "lake-iam-001",
+                "lake-czads",
+                &table_path,
+                true,
+                metadata_client.clone(),
+            )
+            .await
+            .is_err(),
+            "a subject user must not write the files behind an RLS table"
+        );
+
+        drop_table(&table_id, &table_path, metadata_client).await?;
         Ok(())
     }
 }

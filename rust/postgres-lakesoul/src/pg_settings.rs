@@ -161,6 +161,12 @@ const PARAMETERS: &[ParameterSpec] = &[
         settable: true,
     },
     ParameterSpec {
+        name: "lakesoul.current_domain",
+        default: "",
+        description: "LakeSoul domain the session acts in.",
+        settable: false,
+    },
+    ParameterSpec {
         name: "search_path",
         default: "public, pg_catalog",
         description: "Sets the schema search order for names that are not schema-qualified.",
@@ -265,6 +271,14 @@ impl PgParameters {
                     .unwrap_or_else(|| "0".to_string()),
             );
             defaults.insert("session_authorization", identity.user.clone());
+            defaults.insert(
+                "lakesoul.current_domain",
+                identity
+                    .access
+                    .as_ref()
+                    .map(|access| access.domain().to_string())
+                    .unwrap_or_default(),
+            );
         }
         parameters
     }

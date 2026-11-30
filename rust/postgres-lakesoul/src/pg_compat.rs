@@ -99,6 +99,7 @@ pub fn register_pg_catalog_shims(
     context: &SessionContext,
     parameters: &Arc<PgParameters>,
     user: &str,
+    policy: Option<Arc<crate::policy_rules::PolicySession>>,
 ) {
     context.register_udf(ScalarUDF::from(PgRelationIsPublishable));
     context.register_udf(ScalarUDF::from(PgVersion));
@@ -118,12 +119,19 @@ pub fn register_pg_catalog_shims(
     )));
     context.register_udf(ScalarUDF::from(ToRegtype));
     // Replaces the upstream UDF, which hard-codes "postgres". `current_user`
-    // is rewritten to this function by the compatibility parser.
+    // is rewritten to `session_user` by the compatibility parser for
+    // statements; policy expressions are parsed directly, so register the
+    // keyword spelling as well.
     context.register_udf(ScalarUDF::from(PgSessionUser::new(user)));
+    context.register_udf(ScalarUDF::from(PgSessionUser::current_user(user)));
+    crate::policy_rules::register_assert_udf(context);
     context.register_udf(ScalarUDF::from(PgCurrentSetting::new(Arc::clone(
         parameters,
     ))));
-    context.register_udf(ScalarUDF::from(PgSetConfig::new(Arc::clone(parameters))));
+    context.register_udf(ScalarUDF::from(PgSetConfig::new(
+        Arc::clone(parameters),
+        policy,
+    )));
     // Replaces DataFusion's strftime-based `to_char`: PostgreSQL patterns
     // (`YYYY-MM-DD`) are not chrono patterns, and the old function silently
     // returned the pattern text for them. `register_udf` alone leaves the
@@ -211,17 +219,33 @@ impl ScalarUDFImpl for TrimParseIdent {
 /// `session_user` (and, through the compatibility parser's rewrite,
 /// `current_user`) for this connection.
 #[derive(Debug, PartialEq, Eq, Hash)]
-struct PgSessionUser(String);
+struct PgSessionUser {
+    name: &'static str,
+    user: String,
+}
 
 impl PgSessionUser {
     fn new(user: &str) -> Self {
-        Self(user.to_string())
+        Self {
+            name: "session_user",
+            user: user.to_string(),
+        }
+    }
+
+    /// The same value under the parenthesis-less PostgreSQL keyword name.
+    /// `CREATE POLICY` expressions are parsed through `create_logical_expr`,
+    /// which does not apply the statement-level `current_user` rewrite.
+    fn current_user(user: &str) -> Self {
+        Self {
+            name: "current_user",
+            user: user.to_string(),
+        }
     }
 }
 
 impl ScalarUDFImpl for PgSessionUser {
     fn name(&self) -> &str {
-        "session_user"
+        self.name
     }
 
     fn signature(&self) -> &Signature {
@@ -235,8 +259,10 @@ impl ScalarUDFImpl for PgSessionUser {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
-        let array: ArrayRef =
-            Arc::new(StringArray::from(vec![self.0.as_str(); args.number_rows]));
+        let array: ArrayRef = Arc::new(StringArray::from(vec![
+            self.user.as_str();
+            args.number_rows
+        ]));
         Ok(ColumnarValue::Array(array))
     }
 }
@@ -351,17 +377,26 @@ impl ScalarUDFImpl for PgCurrentSetting {
 #[derive(Debug)]
 struct PgSetConfig {
     parameters: Arc<PgParameters>,
+    policy: Option<Arc<crate::policy_rules::PolicySession>>,
 }
 
 impl PgSetConfig {
-    fn new(parameters: Arc<PgParameters>) -> Self {
-        Self { parameters }
+    fn new(
+        parameters: Arc<PgParameters>,
+        policy: Option<Arc<crate::policy_rules::PolicySession>>,
+    ) -> Self {
+        Self { parameters, policy }
     }
 }
 
 impl PartialEq for PgSetConfig {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.parameters, &other.parameters)
+            && match (&self.policy, &other.policy) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
@@ -370,6 +405,9 @@ impl Eq for PgSetConfig {}
 impl Hash for PgSetConfig {
     fn hash<H: Hasher>(&self, state: &mut H) {
         Arc::as_ptr(&self.parameters).hash(state);
+        if let Some(policy) = &self.policy {
+            Arc::as_ptr(policy).hash(state);
+        }
     }
 }
 
@@ -442,6 +480,12 @@ impl ScalarUDFImpl for PgSetConfig {
             } else {
                 value
             };
+            if name.eq_ignore_ascii_case("row_security")
+                && let Some(policy) = &self.policy
+                && let Some(enabled) = crate::session_settings::parse_row_security(value)
+            {
+                policy.set_row_security(enabled);
+            }
             match self.parameters.set(name, value) {
                 Some(_) => result.append_value(value),
                 None => result.append_null(),

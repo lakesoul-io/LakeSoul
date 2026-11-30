@@ -311,6 +311,13 @@ impl QueryHook for InsertStatementHook {
                         logical_plan.clone()
                     };
                     let write_plan = bind_insert(write_plan, params)?;
+                    let write_plan = crate::policy_rules::guard_insert(
+                        session_context,
+                        &database,
+                        insert,
+                        write_plan,
+                    )
+                    .await?;
                     let returning = execute_returning(
                         &target,
                         &write_plan,
@@ -363,6 +370,14 @@ pub(crate) async fn prepare_upsert(
     let mut rewritten = insert.clone();
     if let Ok(provider) = session_context.table_provider(table_ref.clone()).await {
         rewrite_target_literals(&mut rewritten, &provider.schema())?;
+        let any: &dyn std::any::Any = provider.as_ref();
+        if let Some(lakesoul) = any.downcast_ref::<LakeSoulTableProvider>() {
+            crate::policy_rules::reject_upsert_under_rls(
+                session_context,
+                &table_name,
+                lakesoul,
+            )?;
+        }
     }
     plan_upsert(session_context, &rewritten, table_ref, mode)
         .await
@@ -715,19 +730,21 @@ async fn prepare(
         })?;
     let provider_any: &dyn std::any::Any = provider.as_ref();
     if let Some(provider) = provider_any.downcast_ref::<LakeSoulTableProvider>() {
-        crate::acl::require_table_write(session_context, database, &table_name).await?;
+        let schema = provider.schema();
+        let columns = crate::policy_rules::insert_columns(insert, &schema)?;
+        crate::acl::require_table_insert(
+            session_context,
+            database,
+            &table_name,
+            &columns,
+        )
+        .await?;
         reject_transaction(status, session_context, "INSERT")?;
         let table_info = provider.table_info();
         let (range, primary_keys) = split_partitions(&table_info.partitions);
         let mode = conflict_plan(insert, &primary_keys, &range)?;
-        let statement =
-            checked_statement(insert, &provider.schema(), session_context).await?;
-        return target_from(
-            TargetKind::LakeSoul(mode),
-            insert,
-            provider.schema(),
-            statement,
-        );
+        let statement = checked_statement(insert, &schema, session_context).await?;
+        return target_from(TargetKind::LakeSoul(mode), insert, schema, statement);
     }
 
     if let Some(provider) = provider_any.downcast_ref::<FederationTableProvider>() {
@@ -1614,7 +1631,8 @@ pub(crate) async fn execute_copy_write(
     .map_err(|error| PgWireError::ApiError(Box::new(error)))?
     .build()
     .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
-    let table_source: Arc<dyn TableSource> = Arc::new(DefaultTableSource::new(provider));
+    let table_source: Arc<dyn TableSource> =
+        Arc::new(DefaultTableSource::new(Arc::clone(&provider)));
     let mut projections = Vec::with_capacity(table_schema.fields().len());
     for (index, field) in table_schema.fields().iter().enumerate() {
         let expression = match supplied.iter().position(|column| *column == index) {
@@ -1645,6 +1663,26 @@ pub(crate) async fn execute_copy_write(
     .map_err(|error| PgWireError::ApiError(Box::new(error)))?
     .build()
     .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+    let plan = {
+        let any: &dyn std::any::Any = provider.as_ref();
+        match any.downcast_ref::<LakeSoulTableProvider>() {
+            Some(lakesoul) => {
+                let columns: Vec<String> = supplied
+                    .iter()
+                    .map(|index| table_schema.field(*index).name().clone())
+                    .collect();
+                crate::policy_rules::guard_insert_columns(
+                    session_context,
+                    database,
+                    &table_name,
+                    lakesoul,
+                    &columns,
+                    plan,
+                )?
+            }
+            None => plan,
+        }
+    };
     let dataframe = session_context
         .execute_logical_plan(plan)
         .await
@@ -1717,6 +1755,9 @@ async fn execute_write(
 ) -> PgWireResult<(usize, Tag, Option<ReturnedRows>)> {
     let target = prepare(insert, session_context, status, database).await?;
     let write_plan = plan_target(&target, session_context).await?;
+    let write_plan =
+        crate::policy_rules::guard_insert(session_context, database, insert, write_plan)
+            .await?;
     // Evaluate RETURNING before the write so a failing returning expression
     // cannot leave a committed insert without its response rows.
     let returning =

@@ -274,6 +274,19 @@ fn map_statement_error(error: PgWireError) -> PgWireError {
         {
             return cardinality_violation_error();
         }
+        if let Some(acl) = cause
+            .downcast_ref::<crate::policy_rules::AclError>()
+            .or_else(
+                || match cause.downcast_ref::<DataFusionError>()?.find_root() {
+                    DataFusionError::External(inner) => {
+                        inner.downcast_ref::<crate::policy_rules::AclError>()
+                    }
+                    _ => None,
+                },
+            )
+        {
+            return acl.to_pg_error();
+        }
         let metadata = cause
             .downcast_ref::<lakesoul_metadata::LakeSoulMetaDataError>()
             .or_else(
@@ -1163,6 +1176,11 @@ pub(crate) fn connection_statement_hooks(
     hooks.push(Arc::new(crate::snapshot::SnapshotDdlHook::new(
         Arc::clone(factory.meta_client()),
         database.to_string(),
+    )));
+    hooks.push(Arc::new(crate::policy::PolicyStatementHook::new(
+        Arc::clone(factory.meta_client()),
+        database.to_string(),
+        identity.user.clone(),
     )));
     hooks.push(Arc::new(crate::ddl::DdlStatementHook::new(
         Arc::clone(factory.meta_client()),
