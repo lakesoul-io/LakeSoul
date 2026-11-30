@@ -110,6 +110,8 @@ pub(crate) struct CopyOptions {
     pub(crate) escape: u8,
     /// Skip the first record (CSV only).
     pub(crate) header: bool,
+    /// CSV columns for which a quoted empty field is NULL (`FORCE_NULL`).
+    pub(crate) force_null: Vec<String>,
 }
 
 /// A target column of the copy, in the order the client sends it.
@@ -184,13 +186,22 @@ impl CopyInState {
                 .map(|column| Field::new(&column.name, column.data_type.clone(), true))
                 .collect::<Vec<_>>(),
         ));
+        let force_null = columns
+            .iter()
+            .map(|column| {
+                options
+                    .force_null
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&column.name))
+            })
+            .collect::<Vec<_>>();
         Self {
             table,
             target_columns,
             columns,
             schema,
             format: options.format,
-            decoder: RowDecoder::new(options),
+            decoder: RowDecoder::new(options, &force_null),
             rows: Vec::new(),
             header_pending: options.header,
         }
@@ -614,6 +625,7 @@ pub(crate) fn parse_options(
         quote: b'"',
         escape: b'"',
         header: false,
+        force_null: Vec::new(),
     };
     for option in options {
         match option {
@@ -654,9 +666,17 @@ pub(crate) fn parse_options(
                     "COPY ... FREEZE is not supported".to_string(),
                 ));
             }
-            CopyOption::ForceQuote(_)
-            | CopyOption::ForceNotNull(_)
-            | CopyOption::ForceNull(_) => {
+            CopyOption::ForceNull(columns) => {
+                if resolved.format != CopyFormat::Csv {
+                    return Err(user_error(
+                        SYNTAX_ERROR,
+                        "COPY FORCE_NULL is only available in CSV format".to_string(),
+                    ));
+                }
+                resolved.force_null =
+                    columns.iter().map(|column| column.value.clone()).collect();
+            }
+            CopyOption::ForceQuote(_) | CopyOption::ForceNotNull(_) => {
                 return Err(feature_not_supported(format!(
                     "COPY option {option} is not supported"
                 )));
@@ -815,7 +835,7 @@ enum RowDecoder {
 }
 
 impl RowDecoder {
-    fn new(options: &CopyOptions) -> Self {
+    fn new(options: &CopyOptions, force_null: &[bool]) -> Self {
         match options.format {
             CopyFormat::Text => RowDecoder::Text(TextDecoder {
                 delimiter: options.delimiter,
@@ -823,7 +843,9 @@ impl RowDecoder {
                 buffer: Vec::new(),
                 ended: false,
             }),
-            CopyFormat::Csv => RowDecoder::Csv(CsvDecoder::new(options)),
+            CopyFormat::Csv => {
+                RowDecoder::Csv(CsvDecoder::new(options, force_null.to_vec()))
+            }
             CopyFormat::Binary => RowDecoder::Binary(BinaryDecoder::new()),
         }
     }
@@ -1023,22 +1045,25 @@ struct CsvDecoder {
     quote: u8,
     escape: u8,
     null: Vec<u8>,
+    /// Per target-column `FORCE_NULL`: a quoted empty field is NULL.
+    force_null: Vec<bool>,
     state: CsvState,
     field: Vec<u8>,
     /// Whether the current field was quoted; a quoted empty field is `''`,
-    /// never NULL.
+    /// never NULL unless `FORCE_NULL` lists its column.
     quoted: bool,
     fields: Vec<Option<Vec<u8>>>,
     started: bool,
 }
 
 impl CsvDecoder {
-    fn new(options: &CopyOptions) -> Self {
+    fn new(options: &CopyOptions, force_null: Vec<bool>) -> Self {
         Self {
             delimiter: options.delimiter,
             quote: options.quote,
             escape: options.escape,
             null: options.null.clone(),
+            force_null,
             state: CsvState::FieldStart,
             field: Vec::new(),
             quoted: false,
@@ -1136,7 +1161,11 @@ impl CsvDecoder {
 
     fn end_field(&mut self) {
         let value = std::mem::take(&mut self.field);
-        let value = if !self.quoted && value == self.null {
+        let index = self.fields.len();
+        let force_null = self.force_null.get(index).copied().unwrap_or(false);
+        let value = if (!self.quoted && value == self.null)
+            || (self.quoted && force_null && value.is_empty())
+        {
             None
         } else {
             Some(value)
@@ -2454,6 +2483,7 @@ mod tests {
             quote: b'"',
             escape: b'"',
             header: false,
+            force_null: Vec::new(),
         }
     }
 
@@ -2465,6 +2495,7 @@ mod tests {
             quote: b'"',
             escape: b'"',
             header: false,
+            force_null: Vec::new(),
         }
     }
 
@@ -2476,6 +2507,7 @@ mod tests {
             quote: b'"',
             escape: b'"',
             header: false,
+            force_null: Vec::new(),
         }
     }
 
@@ -2506,7 +2538,7 @@ mod tests {
     }
 
     fn decode_all(options: &CopyOptions, chunks: &[&[u8]]) -> Vec<Vec<Option<Vec<u8>>>> {
-        let mut decoder = RowDecoder::new(options);
+        let mut decoder = RowDecoder::new(options, &[]);
         let mut rows = Vec::new();
         for chunk in chunks {
             rows.extend(decoder.push(chunk).unwrap());
@@ -2579,8 +2611,20 @@ mod tests {
     }
 
     #[test]
+    fn csv_force_null_treats_a_quoted_empty_field_as_null() {
+        let mut decoder = RowDecoder::new(&csv_options(), &[true, false]);
+        let mut rows = decoder.push(b"\"\",x\n\"\",\"\"\n").unwrap();
+        rows.extend(decoder.finish().unwrap());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], None);
+        assert_eq!(rows[0][1].as_deref(), Some(b"x".as_slice()));
+        assert_eq!(rows[1][0], None);
+        assert_eq!(rows[1][1].as_deref(), Some(b"".as_slice()));
+    }
+
+    #[test]
     fn csv_rejects_an_unterminated_quote() {
-        let mut decoder = RowDecoder::new(&csv_options());
+        let mut decoder = RowDecoder::new(&csv_options(), &[]);
         decoder.push(b"1,\"open").unwrap();
         let error = decoder.finish().unwrap_err();
         assert!(error.to_string().contains("unterminated"));
@@ -2606,7 +2650,7 @@ mod tests {
     fn binary_refuses_data_after_the_trailer() {
         let mut stream = binary_stream(&[binary_row(&[Some(b"1")])]);
         stream.extend_from_slice(&[0, 1]);
-        let mut decoder = RowDecoder::new(&binary_options());
+        let mut decoder = RowDecoder::new(&binary_options(), &[]);
         decoder.push(&stream).unwrap_err();
     }
 
@@ -2615,7 +2659,7 @@ mod tests {
         let mut stream = binary_stream(&[binary_row(&[Some(b"1")])]);
         stream.truncate(stream.len() - 2);
         // The row is still emitted by push; finish reports the truncation.
-        let mut decoder = RowDecoder::new(&binary_options());
+        let mut decoder = RowDecoder::new(&binary_options(), &[]);
         assert_eq!(decoder.push(&stream).unwrap().len(), 1);
         assert!(decoder.finish().is_err());
     }
@@ -2624,13 +2668,13 @@ mod tests {
     fn binary_checks_the_header_and_field_framing() {
         let mut bad = binary_stream(&[]);
         bad[0] = b'X';
-        let mut decoder = RowDecoder::new(&binary_options());
+        let mut decoder = RowDecoder::new(&binary_options(), &[]);
         assert!(decoder.push(&bad).is_err());
 
         let mut bad_length = binary_stream(&[binary_row(&[Some(b"1")])]);
         // Corrupt the first field's length to a negative value other than -1.
         bad_length[21] = 0xfe;
-        let mut decoder = RowDecoder::new(&binary_options());
+        let mut decoder = RowDecoder::new(&binary_options(), &[]);
         assert!(decoder.push(&bad_length).is_err());
     }
 

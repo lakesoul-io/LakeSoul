@@ -20,6 +20,7 @@ covered today.
 | --- | --- | --- |
 | **Connectivity** | A PostgreSQL client can connect and run a query | `psql`, pgjdbc, psycopg, libpq-based tools; broader BI/import tool certification is in progress |
 | **SQL surface** | The statements and semantics below | See the tables on this page |
+| **Data integration** | Tools that write through PostgreSQL sinks | vector.dev, SeaTunnel and Flink JDBC (certified), dlt (limited); see [Data integration tools](integrations/index.md) |
 | **Ecosystem** | Tools that rely on PostgreSQL catalog behaviour | `pg_catalog`, `information_schema`, `psql \d`; broader BI introspection is in progress |
 
 ## Supported

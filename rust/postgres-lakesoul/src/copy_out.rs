@@ -760,6 +760,7 @@ mod tests {
             quote: b'"',
             escape: b'"',
             header: false,
+            force_null: Vec::new(),
         }
     }
 
@@ -771,6 +772,7 @@ mod tests {
             quote: b'"',
             escape: b'"',
             header: true,
+            force_null: Vec::new(),
         }
     }
 

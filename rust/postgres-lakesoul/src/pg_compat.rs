@@ -998,7 +998,10 @@ fn invalid_bytea_literal(text: &str) -> PgWireError {
 /// is not implemented here, so the query never reaches the catalog scan.
 /// LakeSoul's catalog keeps the primary-key columns in the table provider, so
 /// the hook answers pgjdbc's outer six-column projection directly from those
-/// columns. `pg_index` is not populated for LakeSoul user tables.
+/// columns. `pg_index` is not populated for LakeSoul user tables. Both the
+/// literal form and the prepared `$1`/`$2` form are answered: SeaTunnel (and
+/// other pgjdbc users that prepare the metadata query) bind the schema and
+/// table names instead of embedding them in the SQL text.
 pub struct JdbcPrimaryKeysHook;
 
 fn quoted_value_after(sql: &str, marker: &str) -> Option<String> {
@@ -1030,13 +1033,84 @@ fn jdbc_primary_keys_request(statement: &Statement) -> Option<PrimaryKeyRequest>
     Some(PrimaryKeyRequest { table, schema })
 }
 
-async fn jdbc_primary_keys_sql(
+/// The same pgjdbc primary-key query with bound schema/table parameters.
+///
+/// pgjdbc uses `$1`/`$2` when it can prepare the metadata query, while the
+/// literal form above is produced by other call paths. The parse phase has no
+/// parameter values, so it returns a six-column placeholder; the execute phase
+/// replaces the placeholders with the bound schema and table.
+fn jdbc_primary_keys_is_parameterized(statement: &Statement) -> bool {
+    if !matches!(statement, Statement::Query(_)) {
+        return false;
+    }
+    let sql = statement.to_string().to_ascii_lowercase();
+    sql.contains("_pg_expandarray")
+        && sql.contains("i.indisprimary")
+        && sql.contains("n.nspname = $")
+        && sql.contains("ct.relname = $")
+}
+
+fn placeholder_after(sql: &str, marker: &str) -> Option<String> {
+    let rest = &sql[sql.find(marker)? + marker.len()..];
+    let rest = rest.trim_start();
+    let start = rest.find('$')?;
+    let end = start
+        + rest[start + 1..]
+            .find(|ch: char| !ch.is_ascii_digit())
+            .unwrap_or(rest.len() - start - 1)
+        + 1;
+    Some(rest[start..end].to_string())
+}
+
+fn parameter_text(params: &datafusion::common::ParamValues, id: &str) -> Option<String> {
+    let value = params.get_placeholders_with_values(id).ok()?;
+    match value.value {
+        ScalarValue::Utf8(Some(value))
+        | ScalarValue::LargeUtf8(Some(value))
+        | ScalarValue::Utf8View(Some(value)) => Some(value),
+        _ => None,
+    }
+}
+
+fn jdbc_primary_keys_parameterized_request(
     statement: &Statement,
+    params: &datafusion::common::ParamValues,
+) -> Option<PrimaryKeyRequest> {
+    if !jdbc_primary_keys_is_parameterized(statement) {
+        return None;
+    }
+    let sql = statement.to_string().to_ascii_lowercase();
+    let schema = parameter_text(params, &placeholder_after(&sql, "n.nspname = ")?)?;
+    let table = parameter_text(params, &placeholder_after(&sql, "ct.relname = ")?)?;
+    Some(PrimaryKeyRequest { schema, table })
+}
+
+fn jdbc_primary_keys_placeholder_plan() -> LogicalPlan {
+    use datafusion::logical_expr::EmptyRelation;
+    let fields = vec![
+        Field::new("table_cat", DataType::Utf8, true),
+        Field::new("table_schem", DataType::Utf8, true),
+        Field::new("table_name", DataType::Utf8, true),
+        Field::new("column_name", DataType::Utf8, true),
+        Field::new("key_seq", DataType::Int32, true),
+        Field::new("pk_name", DataType::Utf8, true),
+    ];
+    LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: Arc::new(
+            Schema::new(fields)
+                .to_dfschema()
+                .expect("static pgjdbc primary-key schema"),
+        ),
+    })
+}
+
+async fn jdbc_primary_keys_sql_for_request(
+    request: &PrimaryKeyRequest,
     session_context: &SessionContext,
-) -> Option<DFResult<String>> {
-    let request = jdbc_primary_keys_request(statement)?;
+) -> DFResult<String> {
     let table_ref = TableReference::from(format!("{}.{}", request.schema, request.table));
-    let result = async move {
+    async move {
         let provider = session_context.table_provider(table_ref).await?;
         let provider_any: &dyn std::any::Any = provider.as_ref();
         let Some(provider) = provider_any.downcast_ref::<LakeSoulTableProvider>() else {
@@ -1072,8 +1146,15 @@ async fn jdbc_primary_keys_sql(
             .collect::<Vec<_>>();
         Ok(selects.join(" UNION ALL "))
     }
-    .await;
-    Some(result)
+    .await
+}
+
+async fn jdbc_primary_keys_sql(
+    statement: &Statement,
+    session_context: &SessionContext,
+) -> Option<DFResult<String>> {
+    let request = jdbc_primary_keys_request(statement)?;
+    Some(jdbc_primary_keys_sql_for_request(&request, session_context).await)
 }
 
 impl QueryHook for JdbcPrimaryKeysHook {
@@ -1112,6 +1193,9 @@ impl QueryHook for JdbcPrimaryKeysHook {
         _client: &'a (dyn ClientInfo + Send + Sync),
     ) -> futures::future::BoxFuture<'a, Option<PgWireResult<LogicalPlan>>> {
         Box::pin(async move {
+            if jdbc_primary_keys_is_parameterized(statement) {
+                return Some(Ok(jdbc_primary_keys_placeholder_plan()));
+            }
             let sql = jdbc_primary_keys_sql(statement, session_context).await?;
             Some(
                 async move {
@@ -1130,13 +1214,34 @@ impl QueryHook for JdbcPrimaryKeysHook {
 
     fn handle_extended_query<'a>(
         &'a self,
-        _statement: &'a Statement,
+        statement: &'a Statement,
         _logical_plan: &'a LogicalPlan,
-        _params: &'a datafusion::common::ParamValues,
-        _session_context: &'a SessionContext,
-        _client: &'a mut dyn HookClient,
+        params: &'a datafusion::common::ParamValues,
+        session_context: &'a SessionContext,
+        client: &'a mut dyn HookClient,
     ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
-        Box::pin(async move { None })
+        Box::pin(async move {
+            let request = jdbc_primary_keys_parameterized_request(statement, params)?;
+            Some(
+                async move {
+                    let sql =
+                        jdbc_primary_keys_sql_for_request(&request, session_context)
+                            .await
+                            .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+                    let dataframe = session_context
+                        .sql(&sql)
+                        .await
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+                    let options =
+                        Arc::new(FormatOptions::from_client_metadata(client.metadata()));
+                    let response =
+                        encode_dataframe(dataframe, &Format::UnifiedText, Some(options))
+                            .await?;
+                    Ok(Response::Query(response))
+                }
+                .await,
+            )
+        })
     }
 }
 

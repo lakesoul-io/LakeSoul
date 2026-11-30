@@ -1,0 +1,17 @@
+# Vector postgres sink shape used by the compatibility baseline. `test.sh`
+# substitutes the endpoint and table before starting the real binary.
+[sources.in]
+type = "stdin"
+decoding.codec = "json"
+framing.method = "newline_delimited"
+
+[sinks.pg]
+type = "postgres"
+inputs = ["in"]
+endpoint = "__ENDPOINT__"
+table = "__TABLE__"
+pool_size = 1
+
+[sinks.pg.batch]
+max_events = 2
+timeout_secs = 1
