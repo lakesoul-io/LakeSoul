@@ -1,0 +1,143 @@
+---
+sidebar_position: 6.5
+---
+
+# dbt
+
+<!--
+SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+
+SPDX-License-Identifier: Apache-2.0
+-->
+
+`dbt-lakesoul` is a thin dbt adapter for the PostgreSQL wire endpoint. It is
+built on `dbt-postgres`, but generates only the SQL that LakeSoul can execute
+and fails early for PostgreSQL features LakeSoul does not model. It requires a
+server with transactional DDL support.
+
+The adapter lives in
+[`integrations/dbt/dbt-lakesoul`](https://github.com/lakesoul-io/LakeSoul/tree/main/integrations/dbt/dbt-lakesoul).
+
+## Supported workflow
+
+- `dbt seed`, `dbt run`, `dbt test`, `dbt docs generate`
+- `materialized='table'`
+- `incremental` with `append`, `merge`, `delete+insert` and the default
+  strategy when `unique_key` is simple
+- `on_schema_change`: `ignore`, `fail`, `append_new_columns`
+- `--full-refresh`
+- `dbt compile`, `dbt parse`, `dbt show`, `dbt debug`
+
+Not supported yet:
+
+- views, materialized views and snapshots
+- custom schemas
+- enforced contracts
+- comments, grants and indexes
+- temporary tables and `ALTER TABLE ... RENAME`
+- incremental `microbatch`, custom strategies and predicates
+- expressions in `unique_key`
+- `store_failures`
+
+Unsupported features raise a compiler or database error; they are not silently
+changed into different semantics.
+
+## Install
+
+```sh
+cd integrations/dbt/dbt-lakesoul
+python -m pip install -e .
+```
+
+Use the same Python environment as `dbt-core`/`dbt-postgres`.
+
+## Profile
+
+```yaml
+your_project:
+  target: dev
+  outputs:
+    dev:
+      type: lakesoul
+      host: 127.0.0.1
+      port: 55432
+      user: lakesoul_test
+      password: lakesoul_test
+      dbname: default      # the LakeSoul namespace served by the endpoint
+      schema: public
+      threads: 4
+```
+
+`dbname`/`database` is the LakeSoul namespace, not a PostgreSQL database.
+`schema` must be `public`; a custom schema is rejected while dbt compiles.
+Relations render as `public.<name>`.
+
+Model, seed and column identifiers must be lowercase letters, digits and
+underscores. LakeSoul folds unquoted identifiers and rejects quoted names whose
+folding would change them.
+
+## How models are built
+
+`materialized='table'` does not use `CREATE TABLE AS`. The adapter:
+
+1. infers the query columns with `select * from (<model>) ... limit 0`;
+2. drops the existing target;
+3. creates the target with explicit PostgreSQL types;
+4. runs `insert into ... select ...`.
+
+dbt wraps them in one transaction, so a failed build rolls the drop/create/insert
+back and keeps the previous table. A table model must not reference its own
+target (`{{ this }}`), because the target is dropped before the insert.
+
+`incremental` with a simple `unique_key` creates the target with a primary key
+and uses `INSERT ... ON CONFLICT DO UPDATE`. LakeSoul rejects that statement
+inside an explicit transaction, so the adapter commits pending schema changes
+and runs the upsert outside a transaction. A failed upsert publishes nothing;
+schema changes already committed during the same run are kept.
+
+`delete+insert` is implemented as an upsert. The model must then produce every
+target column; otherwise the adapter fails instead of silently keeping old
+values. Use `merge` for partial column lists.
+
+## Types
+
+The adapter maps the PostgreSQL types reported by the endpoint to LakeSoul DDL
+types. Because the endpoint does not report typmods for result columns, a
+`numeric` result without a typmod becomes `numeric(76,38)`, and `varchar`
+becomes unbounded `character varying`. `timestamp(p)`/`time(p)` precision is
+not carried through inference. pgvector columns must be cast to text for now.
+
+Seeds use dbt's agate inference with `text`, `bigint`, `double precision`,
+`boolean`, `date`, `timestamp` and `time`.
+
+## Catalog
+
+The endpoint's `information_schema.columns` describes Arrow physical types.
+The adapter reads `pg_class`/`pg_attribute` and `pg_catalog.format_type`
+instead, so `dbt docs generate` shows PostgreSQL types and schema-change
+detection sees stable names.
+
+## Try it
+
+The integration project can run against a LakeSoul endpoint or regular
+PostgreSQL:
+
+```sh
+cd integrations/dbt/dbt-lakesoul/integration_tests
+LAKESOUL_DBT_HOST=127.0.0.1 \
+LAKESOUL_DBT_PORT=55432 \
+LAKESOUL_DBT_DATABASE=default \
+LAKESOUL_DBT_USER=lakesoul_test \
+LAKESOUL_DBT_PASSWORD=lakesoul_test \
+./run.sh
+```
+
+See the adapter
+[README](https://github.com/lakesoul-io/LakeSoul/tree/main/integrations/dbt/dbt-lakesoul)
+for the full behavioural notes and limitations.
+
+## Next
+
+- [Transactions and catalog](transactions-and-catalog.md)
+- [DDL](ddl.md)
+- [Compatibility](compatibility.md)

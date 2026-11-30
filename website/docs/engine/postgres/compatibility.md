@@ -137,4 +137,5 @@ Treat the tables above as the contract.
 - [Insert and upsert](insert-and-upsert.md)
 - [COPY](copy.md)
 - [Transactions and catalog](transactions-and-catalog.md)
+- [dbt](dbt.md)
 - [SQL errors](../../reference/sql-errors.md)

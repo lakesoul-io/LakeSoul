@@ -124,4 +124,5 @@ SQLAlchemy 等驱动初始化 PostgreSQL dialect。后缀标明实际引擎；�
 - [DELETE 与 TRUNCATE](delete-and-truncate.md)
 - [COPY](copy.md)
 - [事务与目录](transactions-and-catalog.md)
+- [dbt](dbt.md)
 - [SQL 错误](../../reference/sql-errors.md)

@@ -1,0 +1,146 @@
+---
+sidebar_position: 6.5
+---
+
+# dbt
+
+<!--
+SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+
+SPDX-License-Identifier: Apache-2.0
+-->
+
+`dbt-lakesoul` 是 PostgreSQL wire endpoint 的轻量 dbt adapter。它基于
+`dbt-postgres`，但只生成 LakeSoul 能执行的 SQL，并对 LakeSoul 没有建模的
+PostgreSQL 特性尽早报错。使用前需要服务端支持事务性 DDL
+（`BEGIN`/`COMMIT` 能够暂存 `CREATE TABLE`、`DROP TABLE`、`ALTER TABLE`）。
+
+Adapter 代码位于
+[`integrations/dbt/dbt-lakesoul`](https://github.com/lakesoul-io/LakeSoul/tree/main/integrations/dbt/dbt-lakesoul)。
+
+## 支持的工作流
+
+- `dbt seed`、`dbt run`、`dbt test`、`dbt docs generate`
+- `materialized='table'`
+- `incremental` 的 `append`、`merge`、`delete+insert`，以及带简单
+  `unique_key` 的默认策略
+- `on_schema_change`：`ignore`、`fail`、`append_new_columns`
+- `--full-refresh`
+- `dbt compile`、`dbt parse`、`dbt show`、`dbt debug`
+
+暂不支持：
+
+- view、materialized view 和 snapshot
+- 自定义 schema
+- contract
+- comment、grant 和 index
+- 临时表、`ALTER TABLE ... RENAME`
+- incremental `microbatch`、自定义策略和 predicates
+- `unique_key` 中使用表达式
+- `store_failures`
+- source freshness
+
+不支持的配置会抛出明确的编译错误或数据库错误，不会静默改变语义。
+
+## 安装
+
+```sh
+cd integrations/dbt/dbt-lakesoul
+python -m pip install -e .
+```
+
+请与 `dbt-core`/`dbt-postgres` 安装在同一个 Python 环境中。
+
+## Profile
+
+```yaml
+your_project:
+  target: dev
+  outputs:
+    dev:
+      type: lakesoul
+      host: 127.0.0.1
+      port: 55432
+      user: lakesoul_test
+      password: lakesoul_test
+      dbname: default      # 连接对应的 LakeSoul namespace
+      schema: public
+      threads: 4
+```
+
+`dbname`/`database` 是 LakeSoul namespace，不是 PostgreSQL 数据库。
+`schema` 必须是 `public`；自定义 schema 会在 dbt 编译阶段被拒绝。关系会渲染为
+`public.<name>`。
+
+模型、seed 和列名必须是小写字母、数字和下划线。LakeSoul 会折叠未加引号的
+标识符，并拒绝折叠后会改变名称的引号标识符。adapter 总是给列名加引号；如果
+模型或 seed 名本身是 SQL 保留字，请在 profile 中启用标识符引号，或者改名。
+
+## 模型如何构建
+
+`materialized='table'` 不使用 `CREATE TABLE AS`。adapter 会：
+
+1. 用 `select * from (<model>) ... limit 0` 推断查询的列和类型；
+2. 如果目标表已存在，先 drop；
+3. 用显式 PostgreSQL 类型创建目标表；
+4. 执行 `insert into ... select ...`。
+
+dbt 会把这几步放在同一个事务中，因此构建失败时会回滚 drop/create/insert，
+保留旧表。table 模型不能引用自己的目标表（`{{ this }}`），因为目标表在 insert
+之前已经被删除。
+
+带简单 `unique_key` 的 `incremental` 会在建表时创建主键，并使用
+`INSERT ... ON CONFLICT DO UPDATE`。LakeSoul 拒绝在显式事务中执行该语句，
+因此 adapter 会先提交待处理的 schema 变更，再在事务外执行 upsert。upsert 失败
+不会发布数据；同一次运行中已经提交的 schema 变更会保留。
+
+`delete+insert` 按 upsert 实现，因此模型必须产出目标表的全部列；否则 adapter
+会直接报错，而不是静默保留旧值。需要部分列更新时请使用 `merge`。
+
+## 类型
+
+adapter 会把 endpoint 返回的 PostgreSQL 类型映射为 LakeSoul DDL 类型。由于
+endpoint 不会在查询结果中报告 typmod：
+
+- 没有 typmod 的 `numeric` 会落成 `numeric(76,38)`；
+- `varchar` 会落成不带长度的 `character varying`；
+- `timestamp(p)`/`time(p)` 的精度不会保留；
+- `char(n)` 会落成 `character varying`，因为 LakeSoul 不模拟 PostgreSQL 的
+  空格填充；
+- pgvector 列暂不推断，需要先在模型里 cast 成 text，或者单独创建向量列。
+
+Seed 使用 dbt 的 agate 类型推断，映射为 `text`、`bigint`、
+`double precision`、`boolean`、`date`、`timestamp` 和 `time`。
+
+## Catalog
+
+LakeSoul 的 `information_schema.columns` 描述的是 Arrow 物理类型
+（`Int64`、`Utf8` 等）。adapter 改为读取 `pg_class`/`pg_attribute` 和
+`pg_catalog.format_type`，因此 `dbt docs generate` 展示的是 PostgreSQL 类型，
+schema change 检测也能看到稳定的类型名。
+
+LakeSoul 没有 view、index 和 comment，所以 catalog 只返回表，comment 和 index
+元数据为空。
+
+## 试用
+
+集成项目可以直接对 LakeSoul endpoint 或普通 PostgreSQL 运行：
+
+```sh
+cd integrations/dbt/dbt-lakesoul/integration_tests
+LAKESOUL_DBT_HOST=127.0.0.1 \
+LAKESOUL_DBT_PORT=55432 \
+LAKESOUL_DBT_DATABASE=default \
+LAKESOUL_DBT_USER=lakesoul_test \
+LAKESOUL_DBT_PASSWORD=lakesoul_test \
+./run.sh
+```
+
+完整的行为说明和限制见
+[adapter README](https://github.com/lakesoul-io/LakeSoul/tree/main/integrations/dbt/dbt-lakesoul)。
+
+## 下一步
+
+- [事务与目录](transactions-and-catalog.md)
+- [DDL](ddl.md)
+- [兼容性](compatibility.md)

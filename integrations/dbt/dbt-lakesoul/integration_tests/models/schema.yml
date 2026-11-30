@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+version: 2
+
+models:
+  - name: dbt_it_table
+    columns:
+      - name: country_code
+        tests:
+          - not_null
+          - unique
+      - name: population
+        tests:
+          - not_null
+
+  - name: dbt_it_append
+    columns:
+      - name: country_code
+        tests:
+          - not_null
+          - unique
+
+  - name: dbt_it_upsert
+    columns:
+      - name: country_code
+        tests:
+          - not_null
+          - unique

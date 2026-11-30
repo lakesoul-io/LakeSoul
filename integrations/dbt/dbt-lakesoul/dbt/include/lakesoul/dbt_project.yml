@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+config-version: 2
+name: dbt_lakesoul
+version: 1.0
+
+macro-paths: ["macros"]
