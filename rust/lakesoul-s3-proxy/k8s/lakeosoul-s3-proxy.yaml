@@ -25,7 +25,7 @@ spec:
               memory: 1Gi
             requests:
               cpu: 100m
-              memory: 300m
+              memory: 300Mi
           imagePullPolicy: Always
           name: lakesoul-s3-proxy
           ports:
