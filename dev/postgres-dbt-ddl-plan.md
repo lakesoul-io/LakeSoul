@@ -26,8 +26,8 @@ materializations from server support.
 ## Implementation status
 
 - PR1 (permanent CTAS, Parquet-backed temporary tables and `pg_temp`, adapter
-  temp-column reflection, store-failures/unit-test support): implemented on
-  `feature/pg-ctas-temp-tables`, stacked on the dbt-adapter branch.
+  temp-column reflection, store-failures/unit-test support): implemented in
+  [#1413](https://github.com/lakesoul-io/LakeSoul/pull/1413).
 - PR2 (views) and PR3 (snapshots, `UPDATE ... FROM`) are not implemented yet.
 
 ## Target dbt features
