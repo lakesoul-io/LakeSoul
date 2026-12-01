@@ -223,3 +223,5 @@ Workspace isolation is the outer boundary; table ACL refines access inside a
 workspace (owner write, same-workspace read-only, cross-workspace read-only
 grants). For the rules, `GRANT` / `REVOKE` examples and SQL `CREATE USER`, see
 [Authentication and Permissions](../engine/postgres/authentication.md#table-acl).
+Row-level security and column-level grants refine a table grant further; see
+[Row-level security and column privileges](../engine/postgres/row-level-security.md).

@@ -156,4 +156,4 @@ PGPASSWORD=lakesoul_test psql -h localhost -p 5432 -U lakesoul_test \
 
 ## 表级访问控制
 
-工作空间隔离是外层边界；表级 ACL 在空间内部进一步控制访问（owner 可写、同空间默认只读、跨空间只读授权）。具体规则、`GRANT` / `REVOKE` 示例和 SQL `CREATE USER` 见[认证与权限](../engine/postgres/authentication.md#表级-acl)。
+工作空间隔离是外层边界；表级 ACL 在空间内部进一步控制访问（owner 可写、同空间默认只读、跨空间只读授权）。具体规则、`GRANT` / `REVOKE` 示例和 SQL `CREATE USER` 见[认证与权限](../engine/postgres/authentication.md#表级-acl)。行级安全和列级授权在表级 grant 之上进一步收窄访问，见[行级安全与列级权限](../engine/postgres/row-level-security.md)。

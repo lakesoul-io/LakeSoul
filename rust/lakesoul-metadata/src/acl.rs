@@ -94,6 +94,262 @@ impl AclGranteeKind {
     }
 }
 
+/// Command a row policy applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyCommand {
+    All,
+    Select,
+    Insert,
+    Update,
+    Delete,
+}
+
+impl PolicyCommand {
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "select" => Self::Select,
+            "insert" => Self::Insert,
+            "update" => Self::Update,
+            "delete" => Self::Delete,
+            _ => Self::All,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Select => "select",
+            Self::Insert => "insert",
+            Self::Update => "update",
+            Self::Delete => "delete",
+        }
+    }
+
+    /// Whether a policy written for `self` applies to `command`.
+    pub fn covers(self, command: Self) -> bool {
+        self == Self::All || self == command
+    }
+}
+
+/// One principal a policy applies to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyRole {
+    /// Every user that can see the table.
+    Public,
+    /// A user in the table's own domain.
+    User { name: String },
+    /// `domain.name`, a user in another domain.
+    UserInDomain { domain: String, name: String },
+}
+
+impl PolicyRole {
+    pub fn parse(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("public") {
+            Self::Public
+        } else if let Some((domain, name)) = value.split_once('.') {
+            Self::UserInDomain {
+                domain: domain.to_string(),
+                name: name.to_string(),
+            }
+        } else {
+            Self::User {
+                name: value.to_string(),
+            }
+        }
+    }
+
+    pub fn as_str(&self) -> String {
+        match self {
+            Self::Public => "public".to_string(),
+            Self::User { name } => name.clone(),
+            Self::UserInDomain { domain, name } => format!("{domain}.{name}"),
+        }
+    }
+
+    pub fn matches(&self, user: &str, domains: &[String], table_domain: &str) -> bool {
+        match self {
+            Self::Public => true,
+            Self::User { name } => {
+                name == user
+                    && (is_public_domain(table_domain)
+                        || domains.iter().any(|domain| domain == table_domain))
+            }
+            Self::UserInDomain { domain, name } => {
+                name == user && domains.iter().any(|candidate| candidate == domain)
+            }
+        }
+    }
+}
+
+/// One PostgreSQL-compatible row policy.
+#[derive(Debug, Clone)]
+pub struct RowPolicy {
+    pub table_id: String,
+    pub name: String,
+    pub permissive: bool,
+    pub command: PolicyCommand,
+    /// Empty means `PUBLIC`.
+    pub roles: Vec<PolicyRole>,
+    pub using_expr: Option<String>,
+    pub check_expr: Option<String>,
+}
+
+impl RowPolicy {
+    pub fn applies_to(&self, user: &str, domains: &[String], table_domain: &str) -> bool {
+        self.roles.is_empty()
+            || self
+                .roles
+                .iter()
+                .any(|role| role.matches(user, domains, table_domain))
+    }
+}
+
+/// A column-level command. `DELETE`/`TRUNCATE` have no column form, matching
+/// PostgreSQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnPrivilegeKind {
+    Select,
+    Insert,
+    Update,
+}
+
+impl ColumnPrivilegeKind {
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "insert" => Self::Insert,
+            "update" => Self::Update,
+            _ => Self::Select,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Select => "select",
+            Self::Insert => "insert",
+            Self::Update => "update",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ColumnPrivilegeSet {
+    pub select: bool,
+    pub insert: bool,
+    pub update: bool,
+}
+
+/// The column grants one user holds on one table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColumnPrivileges {
+    columns: HashMap<String, ColumnPrivilegeSet>,
+    /// A domain-level column grant exists for the table's own domain. Such a
+    /// grant replaces the implicit same-domain `ro` default, so
+    /// `GRANT SELECT (col) TO PUBLIC` really exposes only `col`.
+    domain_explicit: bool,
+}
+
+impl ColumnPrivileges {
+    pub fn allows(&self, column: &str, kind: ColumnPrivilegeKind) -> bool {
+        let Some(set) = self.columns.get(column) else {
+            return false;
+        };
+        match kind {
+            ColumnPrivilegeKind::Select => set.select,
+            ColumnPrivilegeKind::Insert => set.insert,
+            ColumnPrivilegeKind::Update => set.update,
+        }
+    }
+
+    /// The explicit column grants, for catalog views that list them.
+    pub fn grants(&self) -> impl Iterator<Item = (&str, ColumnPrivilegeSet)> {
+        self.columns
+            .iter()
+            .map(|(column, set)| (column.as_str(), *set))
+    }
+
+    pub fn any_select(&self) -> bool {
+        self.columns.values().any(|set| set.select)
+    }
+
+    pub fn any_insert(&self) -> bool {
+        self.columns.values().any(|set| set.insert)
+    }
+
+    pub fn any_update(&self) -> bool {
+        self.columns.values().any(|set| set.update)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.columns.is_empty()
+    }
+
+    pub fn domain_explicit(&self) -> bool {
+        self.domain_explicit
+    }
+
+    pub fn grant(&mut self, column: &str, kind: ColumnPrivilegeKind, domain: bool) {
+        let set = self.columns.entry(column.to_string()).or_default();
+        match kind {
+            ColumnPrivilegeKind::Select => set.select = true,
+            ColumnPrivilegeKind::Insert => set.insert = true,
+            ColumnPrivilegeKind::Update => set.update = true,
+        }
+        if domain {
+            self.domain_explicit = true;
+        }
+    }
+
+    pub fn revoke(&mut self, column: &str, kind: Option<ColumnPrivilegeKind>) {
+        match kind {
+            Some(ColumnPrivilegeKind::Select) => {
+                if let Some(set) = self.columns.get_mut(column) {
+                    set.select = false;
+                }
+            }
+            Some(ColumnPrivilegeKind::Insert) => {
+                if let Some(set) = self.columns.get_mut(column) {
+                    set.insert = false;
+                }
+            }
+            Some(ColumnPrivilegeKind::Update) => {
+                if let Some(set) = self.columns.get_mut(column) {
+                    set.update = false;
+                }
+            }
+            None => {
+                self.columns.remove(column);
+            }
+        }
+        if let Some(set) = self.columns.get(column)
+            && !set.select
+            && !set.insert
+            && !set.update
+        {
+            self.columns.remove(column);
+        }
+    }
+
+    /// Drop write grants, keeping SELECT. Used when a read-only namespace caps
+    /// the table privilege.
+    pub fn retain_select(&mut self) {
+        self.columns.retain(|_, set| set.select);
+        for set in self.columns.values_mut() {
+            set.insert = false;
+            set.update = false;
+        }
+    }
+
+    pub fn covers_all_select<'a>(&self, columns: impl Iterator<Item = &'a str>) -> bool {
+        columns
+            .into_iter()
+            .all(|column| self.allows(column, ColumnPrivilegeKind::Select))
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (&String, &ColumnPrivilegeSet)> {
+        self.columns.iter()
+    }
+}
+
 /// Which part of an existing table grant a `REVOKE` removes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AclRevokeScope {
@@ -128,15 +384,100 @@ pub enum AclChange {
         scope: AclRevokeScope,
         granted_by: String,
     },
+    /// Grant one column-level command (`select`, `insert` or `update`).
+    GrantColumn {
+        table_id: String,
+        grantee_domain: String,
+        grantee_kind: AclGranteeKind,
+        grantee: String,
+        column: String,
+        privilege: ColumnPrivilegeKind,
+        granted_by: String,
+    },
+    /// Revoke one column-level command, or every command when `privilege` is
+    /// `None`.
+    RevokeColumn {
+        table_id: String,
+        grantee_domain: String,
+        grantee_kind: AclGranteeKind,
+        grantee: String,
+        column: String,
+        privilege: Option<ColumnPrivilegeKind>,
+        granted_by: String,
+    },
 }
 
 impl AclChange {
     fn table_id(&self) -> &str {
         match self {
-            Self::GrantTable { table_id, .. } | Self::RevokeTable { table_id, .. } => {
-                table_id
-            }
+            Self::GrantTable { table_id, .. }
+            | Self::RevokeTable { table_id, .. }
+            | Self::GrantColumn { table_id, .. }
+            | Self::RevokeColumn { table_id, .. } => table_id,
         }
+    }
+}
+
+/// One atomic RLS/policy mutation.
+#[derive(Debug, Clone)]
+pub enum PolicyChange {
+    /// Enable/disable RLS or FORCE on one table. `None` keeps the current
+    /// value.
+    SetTableRls {
+        table_id: String,
+        enabled: Option<bool>,
+        forced: Option<bool>,
+        updated_by: String,
+    },
+    CreatePolicy {
+        policy: RowPolicy,
+        created_by: String,
+    },
+    AlterPolicy {
+        table_id: String,
+        policy_name: String,
+        new_name: Option<String>,
+        /// `None` keeps the stored list; `Some` replaces it.
+        roles: Option<Vec<PolicyRole>>,
+        /// `None` keeps the stored expression; `Some(None)` clears it.
+        using_expr: Option<Option<String>>,
+        check_expr: Option<Option<String>>,
+    },
+    DropPolicy {
+        table_id: String,
+        policy_name: String,
+        if_exists: bool,
+    },
+}
+
+impl PolicyChange {
+    fn table_id(&self) -> &str {
+        match self {
+            Self::SetTableRls { table_id, .. }
+            | Self::AlterPolicy { table_id, .. }
+            | Self::DropPolicy { table_id, .. } => table_id,
+            Self::CreatePolicy { policy, .. } => &policy.table_id,
+        }
+    }
+}
+
+fn validate_policy_expression_fields(
+    command: PolicyCommand,
+    using_expr: Option<&str>,
+    check_expr: Option<&str>,
+) -> Result<()> {
+    match command {
+        PolicyCommand::Insert if using_expr.is_some() => {
+            Err(LakeSoulMetaDataError::PermissionDenied(
+                "INSERT policies take WITH CHECK, not USING".to_string(),
+            ))
+        }
+        PolicyCommand::Select | PolicyCommand::Delete if check_expr.is_some() => {
+            Err(LakeSoulMetaDataError::PermissionDenied(
+                "SELECT/DELETE policies take USING, not WITH CHECK".to_string(),
+            ))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -160,6 +501,12 @@ pub struct TableAccess {
     pub owner: bool,
     pub admin: bool,
     pub privilege: Privilege,
+    pub rls_enabled: bool,
+    pub rls_forced: bool,
+    pub policies: Vec<RowPolicy>,
+    /// The column grants this user holds. Empty when the table-level grant
+    /// already covers every column of every command.
+    pub columns: ColumnPrivileges,
 }
 
 impl TableAccess {
@@ -169,6 +516,54 @@ impl TableAccess {
 
     pub fn can_ddl(&self) -> bool {
         self.owner || self.admin
+    }
+
+    /// Visible when the table-level grant or at least one column grant makes
+    /// the table reachable. A write-only column grant still needs the relation
+    /// to exist for `INSERT`.
+    pub fn is_visible(&self) -> bool {
+        self.privilege != Privilege::None || !self.columns.is_empty()
+    }
+
+    /// Whether row policies apply to this user. The owner bypasses RLS unless
+    /// the table is forced; a space admin is the superuser analogue and always
+    /// bypasses.
+    pub fn subject_to_rls(&self) -> bool {
+        self.rls_enabled && !self.admin && (!self.owner || self.rls_forced)
+    }
+
+    /// Whether `column` is usable for `kind`. A table-level `rw` covers every
+    /// column and command; a table-level `ro` covers SELECT.
+    pub fn column_allowed(&self, column: &str, kind: ColumnPrivilegeKind) -> bool {
+        if self.privilege.can_write() {
+            return true;
+        }
+        if kind == ColumnPrivilegeKind::Select && self.privilege.can_read() {
+            return true;
+        }
+        self.columns.allows(column, kind)
+    }
+
+    /// A scan with no column references (`count(*)`, `SELECT 1`) only needs
+    /// some read access to the relation.
+    pub fn can_select_any(&self) -> bool {
+        self.privilege.can_read() || self.columns.any_select()
+    }
+
+    /// Whether direct file access would expose rows or columns this user may
+    /// not read. The S3 proxy uses it to fail closed for restricted tables.
+    pub fn restricted_for_direct_access(&self) -> bool {
+        if self.subject_to_rls() {
+            return true;
+        }
+        if self.privilege.can_read() {
+            // A table-level read covers every column; only RLS could restrict
+            // this user, and `subject_to_rls` already answered that.
+            return false;
+        }
+        // Only column grants (or nothing at all) remain; a column-level grant
+        // cannot be enforced at the file layer.
+        true
     }
 }
 
@@ -302,6 +697,10 @@ impl AclView {
             .await?;
 
         let mut tables = HashMap::with_capacity(table_rows.len());
+        // The raw table-level grant and same-domain flag are kept aside so the
+        // privilege can be recomputed after column grants load: a domain-level
+        // column grant replaces the same-domain default `ro`.
+        let mut raw_acls = HashMap::with_capacity(table_rows.len());
         for row in &table_rows {
             let table_id: String = row.get(0);
             let namespace: String = row.get(1);
@@ -314,7 +713,9 @@ impl AclView {
                 .map(|v| Privilege::parse(&v));
             let owner = !creator.is_empty() && creator == user;
             let same_domain = domains.iter().any(|candidate| candidate == &domain);
-            let privilege = table_privilege(&domain, owner, admin, same_domain, acl);
+            let privilege =
+                table_privilege(&domain, owner, admin, same_domain, acl, true);
+            raw_acls.insert(table_id.clone(), (acl, same_domain));
             tables.insert(
                 (namespace.clone(), table.to_ascii_lowercase()),
                 TableAccess {
@@ -326,14 +727,50 @@ impl AclView {
                     owner,
                     admin,
                     privilege,
+                    rls_enabled: false,
+                    rls_forced: false,
+                    policies: Vec::new(),
+                    columns: ColumnPrivileges::default(),
                 },
             );
         }
 
+        let table_ids: Vec<String> = tables
+            .values()
+            .map(|table| table.table_id.clone())
+            .collect();
+        let table_domains: HashMap<String, String> = tables
+            .values()
+            .map(|table| (table.table_id.clone(), table.domain.clone()))
+            .collect();
+        let extras =
+            load_table_extras(&connection, &table_ids, user, domains, &table_domains)
+                .await?;
+        for table in tables.values_mut() {
+            if let Some(extra) = extras.get(&table.table_id) {
+                table.rls_enabled = extra.rls_enabled;
+                table.rls_forced = extra.rls_forced;
+                table.policies = extra.policies.clone();
+                table.columns = extra.columns.clone();
+            }
+            let (acl, same_domain) = raw_acls
+                .get(&table.table_id)
+                .copied()
+                .unwrap_or((None, false));
+            table.privilege = table_privilege(
+                &table.domain,
+                table.owner,
+                table.admin,
+                same_domain,
+                acl,
+                !table.columns.domain_explicit(),
+            );
+        }
+
         // A namespace outside the user's domains becomes visible read-only
-        // when at least one table inside it is visible through an ACL. A
-        // same-domain namespace keeps its own privilege (including an explicit
-        // `none`) as the upper bound.
+        // when at least one table inside it is visible through an ACL or a
+        // column grant. A same-domain namespace keeps its own privilege
+        // (including an explicit `none`) as the upper bound.
         for (namespace, access) in namespaces.iter_mut() {
             if access.privilege != Privilege::None
                 || session_domains.contains(&access.domain)
@@ -341,7 +778,7 @@ impl AclView {
                 continue;
             }
             let has_visible_table = tables.iter().any(|((table_namespace, _), table)| {
-                table_namespace == namespace && table.privilege.can_read()
+                table_namespace == namespace && table.is_visible()
             });
             if has_visible_table {
                 access.privilege = Privilege::Read;
@@ -359,7 +796,119 @@ impl AclView {
     pub fn is_domain_admin(&self, domain: &str) -> bool {
         self.domain_admins.contains(domain)
     }
+}
 
+/// RLS flags, policies, and the user's column grants for a set of tables.
+#[derive(Debug, Clone, Default)]
+struct TableExtras {
+    rls_enabled: bool,
+    rls_forced: bool,
+    policies: Vec<RowPolicy>,
+    columns: ColumnPrivileges,
+}
+
+async fn load_table_extras(
+    connection: &tokio_postgres::Client,
+    table_ids: &[String],
+    user: &str,
+    domains: &[String],
+    table_domains: &HashMap<String, String>,
+) -> Result<HashMap<String, TableExtras>> {
+    let mut extras: HashMap<String, TableExtras> = table_ids
+        .iter()
+        .map(|table_id| (table_id.clone(), TableExtras::default()))
+        .collect();
+    if table_ids.is_empty() {
+        return Ok(extras);
+    }
+
+    let rls_rows = connection
+        .query(
+            "select table_id, enabled, forced
+             from table_rls
+             where table_id = any($1)",
+            &[&table_ids],
+        )
+        .await?;
+    for row in &rls_rows {
+        let table_id: String = row.get(0);
+        if let Some(extra) = extras.get_mut(&table_id) {
+            extra.rls_enabled = row.get(1);
+            extra.rls_forced = row.get(2);
+        }
+    }
+
+    let policy_rows = connection
+        .query(
+            "select table_id, policy_name, permissive, command, roles,
+                    using_expr, check_expr
+             from row_policy
+             where table_id = any($1)
+             order by table_id, policy_name",
+            &[&table_ids],
+        )
+        .await?;
+    for row in &policy_rows {
+        let table_id: String = row.get(0);
+        let Some(extra) = extras.get_mut(&table_id) else {
+            continue;
+        };
+        let roles: Vec<String> = row.get(4);
+        extra.policies.push(RowPolicy {
+            table_id: table_id.clone(),
+            name: row.get(1),
+            permissive: row.get(2),
+            command: PolicyCommand::parse(&row.get::<_, String>(3)),
+            roles: roles.iter().map(|role| PolicyRole::parse(role)).collect(),
+            using_expr: row.get(5),
+            check_expr: row.get(6),
+        });
+    }
+
+    let column_rows = connection
+        .query(
+            "select table_id, grantee_domain, grantee_kind, grantee,
+                    column_name, privilege
+             from table_column_acl
+             where table_id = any($1)",
+            &[&table_ids],
+        )
+        .await?;
+    for row in &column_rows {
+        let table_id: String = row.get(0);
+        let Some(extra) = extras.get_mut(&table_id) else {
+            continue;
+        };
+        let table_domain = table_domains
+            .get(&table_id)
+            .map(String::as_str)
+            .unwrap_or("");
+        let grantee_domain: String = row.get(1);
+        let grantee_kind: String = row.get(2);
+        let grantee: String = row.get(3);
+        let column: String = row.get(4);
+        let privilege: String = row.get(5);
+        let same_domain = domains.iter().any(|domain| domain == table_domain);
+        let applies = match grantee_kind.as_str() {
+            "user" => {
+                domains.iter().any(|domain| domain == &grantee_domain) && grantee == user
+            }
+            "domain" => same_domain && grantee_domain == table_domain && grantee == "*",
+            _ => false,
+        };
+        if applies {
+            extra.columns.grant(
+                &column,
+                ColumnPrivilegeKind::parse(&privilege),
+                grantee_kind == "domain",
+            );
+        }
+    }
+
+    Ok(extras)
+}
+
+impl AclView {
     /// Resolve one table live, bypassing the cached view. Used when a table
     /// created by another engine is not in the view yet.
     pub async fn load_table(
@@ -408,8 +957,8 @@ impl AclView {
             .map(|v| Privilege::parse(&v));
         let owner = !creator.is_empty() && creator == user;
         let same_domain = domains.iter().any(|candidate| candidate == &domain);
-        let privilege = table_privilege(&domain, owner, admin, same_domain, acl);
-        Ok(Some(TableAccess {
+        let privilege = table_privilege(&domain, owner, admin, same_domain, acl, true);
+        let mut access = TableAccess {
             table_id,
             namespace,
             table,
@@ -418,7 +967,36 @@ impl AclView {
             owner,
             admin,
             privilege,
-        }))
+            rls_enabled: false,
+            rls_forced: false,
+            policies: Vec::new(),
+            columns: ColumnPrivileges::default(),
+        };
+        let table_domains =
+            HashMap::from([(access.table_id.clone(), access.domain.clone())]);
+        let extras = load_table_extras(
+            &connection,
+            &[access.table_id.clone()],
+            user,
+            domains,
+            &table_domains,
+        )
+        .await?;
+        if let Some(extra) = extras.get(&access.table_id) {
+            access.rls_enabled = extra.rls_enabled;
+            access.rls_forced = extra.rls_forced;
+            access.policies = extra.policies.clone();
+            access.columns = extra.columns.clone();
+        }
+        access.privilege = table_privilege(
+            &access.domain,
+            access.owner,
+            access.admin,
+            same_domain,
+            acl,
+            !access.columns.domain_explicit(),
+        );
+        Ok(Some(access))
     }
 
     /// Resolve one table by path live, bypassing the cached view.
@@ -467,8 +1045,8 @@ impl AclView {
             .map(|v| Privilege::parse(&v));
         let owner = !creator.is_empty() && creator == user;
         let same_domain = domains.iter().any(|candidate| candidate == &domain);
-        let privilege = table_privilege(&domain, owner, admin, same_domain, acl);
-        Ok(Some(TableAccess {
+        let privilege = table_privilege(&domain, owner, admin, same_domain, acl, true);
+        let mut access = TableAccess {
             table_id,
             namespace,
             table,
@@ -477,7 +1055,36 @@ impl AclView {
             owner,
             admin,
             privilege,
-        }))
+            rls_enabled: false,
+            rls_forced: false,
+            policies: Vec::new(),
+            columns: ColumnPrivileges::default(),
+        };
+        let table_domains =
+            HashMap::from([(access.table_id.clone(), access.domain.clone())]);
+        let extras = load_table_extras(
+            &connection,
+            &[access.table_id.clone()],
+            user,
+            domains,
+            &table_domains,
+        )
+        .await?;
+        if let Some(extra) = extras.get(&access.table_id) {
+            access.rls_enabled = extra.rls_enabled;
+            access.rls_forced = extra.rls_forced;
+            access.policies = extra.policies.clone();
+            access.columns = extra.columns.clone();
+        }
+        access.privilege = table_privilege(
+            &access.domain,
+            access.owner,
+            access.admin,
+            same_domain,
+            acl,
+            !access.columns.domain_explicit(),
+        );
+        Ok(Some(access))
     }
 
     pub fn namespace_access(&self, namespace: &str) -> Option<&NamespaceAccess> {
@@ -515,12 +1122,20 @@ impl AclView {
         table: &str,
     ) -> Option<TableAccess> {
         let mut access = self.table_access(namespace, table)?.clone();
-        access.privilege = self.effective_table_privilege(namespace, table);
+        let namespace_privilege = self.namespace_privilege(namespace);
+        access.privilege = namespace_privilege.min(access.privilege);
+        if !namespace_privilege.can_write() {
+            access.columns.retain_select();
+        }
         Some(access)
     }
 
     pub fn table_is_visible(&self, namespace: &str, table: &str) -> bool {
-        self.effective_table_privilege(namespace, table).can_read()
+        if !self.namespace_privilege(namespace).can_read() {
+            return false;
+        }
+        self.table_access(namespace, table)
+            .is_some_and(TableAccess::is_visible)
     }
 
     pub fn visible_namespaces(&self) -> BTreeSet<String> {
@@ -537,9 +1152,7 @@ impl AclView {
             .iter()
             .filter(|((table_namespace, _), access)| {
                 table_namespace == namespace
-                    && self
-                        .effective_table_privilege(namespace, &access.table)
-                        .can_read()
+                    && self.table_is_visible(namespace, &access.table)
             })
             .map(|(_, access)| access.table.clone())
             .collect();
@@ -578,7 +1191,7 @@ impl AclView {
         let mut tables: Vec<&TableAccess> = self
             .tables
             .values()
-            .filter(|access| access.privilege.can_read())
+            .filter(|access| access.is_visible())
             .collect();
         tables.sort_by(|left, right| {
             (left.namespace.as_str(), left.table.as_str())
@@ -593,6 +1206,30 @@ impl AclView {
             access.owner.hash(&mut hasher);
             access.admin.hash(&mut hasher);
             access.privilege.as_str().hash(&mut hasher);
+            access.rls_enabled.hash(&mut hasher);
+            access.rls_forced.hash(&mut hasher);
+            access.columns.domain_explicit().hash(&mut hasher);
+            let mut policies: Vec<&RowPolicy> = access.policies.iter().collect();
+            policies.sort_by(|left, right| left.name.cmp(&right.name));
+            for policy in policies {
+                policy.name.hash(&mut hasher);
+                policy.permissive.hash(&mut hasher);
+                policy.command.as_str().hash(&mut hasher);
+                for role in &policy.roles {
+                    role.as_str().hash(&mut hasher);
+                }
+                policy.using_expr.hash(&mut hasher);
+                policy.check_expr.hash(&mut hasher);
+            }
+            let mut columns: Vec<(&String, &ColumnPrivilegeSet)> =
+                access.columns.entries().collect();
+            columns.sort_by(|left, right| left.0.cmp(right.0));
+            for (column, set) in columns {
+                column.hash(&mut hasher);
+                set.select.hash(&mut hasher);
+                set.insert.hash(&mut hasher);
+                set.update.hash(&mut hasher);
+            }
         }
         let mut admins: Vec<&String> = self.domain_admins.iter().collect();
         admins.sort();
@@ -609,6 +1246,7 @@ fn table_privilege(
     admin: bool,
     same_domain: bool,
     acl: Option<Privilege>,
+    default_read: bool,
 ) -> Privilege {
     if is_public_domain(domain) {
         return Privilege::Write;
@@ -632,7 +1270,7 @@ fn table_privilege(
             }
         }
         None => {
-            if same_domain {
+            if same_domain && default_read {
                 Privilege::Read
             } else {
                 Privilege::None
@@ -950,6 +1588,65 @@ impl MetaDataClient {
         )))
     }
 
+    /// Resolve the full access record for a table path, including RLS flags
+    /// and the user's column grants. The S3 proxy uses it to refuse direct
+    /// file access to tables whose rows or columns are restricted.
+    pub async fn table_access_by_path(
+        &self,
+        path: &str,
+        user: &str,
+        domain: &str,
+    ) -> Result<Option<TableAccess>> {
+        let Some(access) =
+            AclView::load_table_by_path(self, user, &[domain.to_string()], path).await?
+        else {
+            return Ok(None);
+        };
+        let view = AclView::load(self, user, &[domain.to_string()]).await?;
+        Ok(view.effective_table_access(&access.namespace, &access.table))
+    }
+
+    /// Whether a direct file read of the table at `path` would bypass row or
+    /// column restrictions. Uses the SECURITY DEFINER SQL resolver when it is
+    /// installed, so a domain-scoped S3 proxy account can still see the table;
+    /// otherwise falls back to the Rust resolver.
+    pub async fn direct_access_restricted_by_path(
+        &self,
+        path: &str,
+        user: &str,
+        domain: &str,
+    ) -> Result<Option<bool>> {
+        let pooled = self.pooled_client();
+        let locked = pooled.lock().await;
+        let connection = locked.get(QueryType::RW).await?;
+        let installed: bool = connection
+            .query_one(
+                "select to_regprocedure(
+                    'lakesoul_direct_access_restricted_by_path(text,text,text)'
+                 ) is not null",
+                &[],
+            )
+            .await?
+            .get(0);
+        if installed {
+            let row = connection
+                .query_opt(
+                    "select lakesoul_direct_access_restricted_by_path(
+                        $1::TEXT, $2::TEXT, $3::TEXT
+                     )",
+                    &[&path, &user, &domain],
+                )
+                .await?;
+            return Ok(row.map(|row| row.get(0)));
+        }
+        drop(connection);
+        drop(locked);
+        Ok(self
+            .table_access_by_path(path, user, domain)
+            .await?
+            .map(|access| access.restricted_for_direct_access()))
+    }
+
     /// Resolve one table id to its effective privilege for `user` in `domain`.
     ///
     /// The explicit-domain SQL resolver is used when available; otherwise the
@@ -1084,6 +1781,18 @@ impl MetaDataClient {
                     ..
                 }
                 | AclChange::RevokeTable {
+                    grantee_domain,
+                    grantee_kind,
+                    grantee,
+                    ..
+                }
+                | AclChange::GrantColumn {
+                    grantee_domain,
+                    grantee_kind,
+                    grantee,
+                    ..
+                }
+                | AclChange::RevokeColumn {
                     grantee_domain,
                     grantee_kind,
                     grantee,
@@ -1229,6 +1938,302 @@ impl MetaDataClient {
                         }
                     }
                 }
+                AclChange::GrantColumn {
+                    column,
+                    privilege,
+                    granted_by,
+                    ..
+                } => {
+                    if column.is_empty() {
+                        transaction.rollback().await?;
+                        return Err(LakeSoulMetaDataError::PermissionDenied(
+                            "a column grant must name a column".to_string(),
+                        ));
+                    }
+                    if *privilege != ColumnPrivilegeKind::Select
+                        && grantee_domain != table_domain
+                    {
+                        transaction.rollback().await?;
+                        return Err(LakeSoulMetaDataError::PermissionDenied(
+                            "a cross-domain column grant can only be SELECT".to_string(),
+                        ));
+                    }
+                    transaction
+                        .execute(
+                            "insert into table_column_acl
+                               (table_id, grantee_domain, grantee_kind, grantee,
+                                column_name, privilege, granted_by)
+                             values ($1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT,
+                                     $5::TEXT, $6::TEXT, $7::TEXT)
+                             on conflict
+                                 (table_id, grantee_domain, grantee_kind, grantee,
+                                  column_name, privilege)
+                             do update set
+                                 granted_by = excluded.granted_by,
+                                 updated_at = now()",
+                            &[
+                                &table_id,
+                                grantee_domain,
+                                &grantee_kind.as_str(),
+                                grantee,
+                                column,
+                                &privilege.as_str(),
+                                granted_by,
+                            ],
+                        )
+                        .await?;
+                }
+                AclChange::RevokeColumn {
+                    column, privilege, ..
+                } => {
+                    if column.is_empty() {
+                        transaction.rollback().await?;
+                        return Err(LakeSoulMetaDataError::PermissionDenied(
+                            "a column revoke must name a column".to_string(),
+                        ));
+                    }
+                    match privilege {
+                        Some(privilege) => {
+                            transaction
+                                .execute(
+                                    "delete from table_column_acl
+                                     where table_id = $1::TEXT
+                                       and grantee_domain = $2::TEXT
+                                       and grantee_kind = $3::TEXT
+                                       and grantee = $4::TEXT
+                                       and column_name = $5::TEXT
+                                       and privilege = $6::TEXT",
+                                    &[
+                                        &table_id,
+                                        grantee_domain,
+                                        &grantee_kind.as_str(),
+                                        grantee,
+                                        column,
+                                        &privilege.as_str(),
+                                    ],
+                                )
+                                .await?;
+                        }
+                        None => {
+                            transaction
+                                .execute(
+                                    "delete from table_column_acl
+                                     where table_id = $1::TEXT
+                                       and grantee_domain = $2::TEXT
+                                       and grantee_kind = $3::TEXT
+                                       and grantee = $4::TEXT
+                                       and column_name = $5::TEXT",
+                                    &[
+                                        &table_id,
+                                        grantee_domain,
+                                        &grantee_kind.as_str(),
+                                        grantee,
+                                        column,
+                                    ],
+                                )
+                                .await?;
+                        }
+                    }
+                }
+            }
+        }
+
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Apply RLS/policy DDL atomically.
+    ///
+    /// The front end validates ownership and expression syntax; this method
+    /// only serializes against a concurrent `DROP TABLE` and writes the
+    /// metadata rows in one transaction.
+    pub async fn apply_policy_changes(&self, changes: &[PolicyChange]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+
+        let mut table_ids: Vec<&str> =
+            changes.iter().map(PolicyChange::table_id).collect();
+        table_ids.sort_unstable();
+        table_ids.dedup();
+
+        let pooled = self.pooled_client();
+        let guard = pooled.lock().await;
+        let mut connection = guard.get(QueryType::RW).await?;
+        let transaction = connection.transaction().await?;
+
+        for table_id in table_ids {
+            let row = transaction
+                .query_opt(
+                    "select 1 from table_info
+                     where table_id = $1::TEXT for share",
+                    &[&table_id],
+                )
+                .await?;
+            if row.is_none() {
+                transaction.rollback().await?;
+                return Err(LakeSoulMetaDataError::NotFound(format!(
+                    "table {table_id} no longer exists"
+                )));
+            }
+        }
+
+        for change in changes {
+            match change {
+                PolicyChange::SetTableRls {
+                    table_id,
+                    enabled,
+                    forced,
+                    updated_by,
+                } => {
+                    transaction
+                        .execute(
+                            "insert into table_rls
+                               (table_id, enabled, forced, updated_by)
+                             values ($1::TEXT, coalesce($2::BOOLEAN, false),
+                                     coalesce($3::BOOLEAN, false), $4::TEXT)
+                             on conflict (table_id) do update set
+                                 enabled = coalesce($2::BOOLEAN, table_rls.enabled),
+                                 forced = coalesce($3::BOOLEAN, table_rls.forced),
+                                 updated_by = excluded.updated_by,
+                                 updated_at = now()",
+                            &[table_id, enabled, forced, updated_by],
+                        )
+                        .await?;
+                }
+                PolicyChange::CreatePolicy { policy, created_by } => {
+                    validate_policy_expression_fields(
+                        policy.command,
+                        policy.using_expr.as_deref(),
+                        policy.check_expr.as_deref(),
+                    )?;
+                    let roles: Vec<String> =
+                        policy.roles.iter().map(PolicyRole::as_str).collect();
+                    let inserted = transaction
+                        .execute(
+                            "insert into row_policy
+                               (table_id, policy_name, permissive, command,
+                                roles, using_expr, check_expr, created_by)
+                             values ($1::TEXT, $2::TEXT, $3::BOOLEAN,
+                                     $4::TEXT, $5::TEXT[], $6::TEXT, $7::TEXT,
+                                     $8::TEXT)
+                             on conflict (table_id, policy_name) do nothing",
+                            &[
+                                &policy.table_id,
+                                &policy.name,
+                                &policy.permissive,
+                                &policy.command.as_str(),
+                                &roles,
+                                &policy.using_expr,
+                                &policy.check_expr,
+                                created_by,
+                            ],
+                        )
+                        .await?;
+                    if inserted == 0 {
+                        transaction.rollback().await?;
+                        return Err(LakeSoulMetaDataError::AlreadyExists(format!(
+                            "policy \"{}\" already exists on table {}",
+                            policy.name, policy.table_id
+                        )));
+                    }
+                }
+                PolicyChange::AlterPolicy {
+                    table_id,
+                    policy_name,
+                    new_name,
+                    roles,
+                    using_expr,
+                    check_expr,
+                } => {
+                    let row = transaction
+                        .query_opt(
+                            "select command, roles, using_expr, check_expr
+                             from row_policy
+                             where table_id = $1::TEXT and policy_name = $2::TEXT
+                             for update",
+                            &[table_id, policy_name],
+                        )
+                        .await?;
+                    let Some(row) = row else {
+                        transaction.rollback().await?;
+                        return Err(LakeSoulMetaDataError::NotFound(format!(
+                            "policy \"{policy_name}\" does not exist on table {table_id}"
+                        )));
+                    };
+                    let command = PolicyCommand::parse(&row.get::<_, String>(0));
+                    let stored_roles: Vec<String> = row.get(1);
+                    let stored_using: Option<String> = row.get(2);
+                    let stored_check: Option<String> = row.get(3);
+                    let final_roles: Vec<String> = match roles {
+                        Some(roles) => roles.iter().map(PolicyRole::as_str).collect(),
+                        None => stored_roles,
+                    };
+                    let final_using = using_expr.clone().unwrap_or(stored_using);
+                    let final_check = check_expr.clone().unwrap_or(stored_check);
+                    validate_policy_expression_fields(
+                        command,
+                        final_using.as_deref(),
+                        final_check.as_deref(),
+                    )?;
+                    let final_name = new_name
+                        .as_ref()
+                        .map(|name| name.as_str())
+                        .unwrap_or(policy_name);
+                    if final_name != policy_name {
+                        let exists = transaction
+                            .query_opt(
+                                "select 1 from row_policy
+                                 where table_id = $1::TEXT and policy_name = $2::TEXT",
+                                &[table_id, &final_name],
+                            )
+                            .await?;
+                        if exists.is_some() {
+                            transaction.rollback().await?;
+                            return Err(LakeSoulMetaDataError::AlreadyExists(format!(
+                                "policy \"{final_name}\" already exists on table {table_id}"
+                            )));
+                        }
+                    }
+                    transaction
+                        .execute(
+                            "update row_policy
+                             set policy_name = $3::TEXT,
+                                 roles = $4::TEXT[],
+                                 using_expr = $5::TEXT,
+                                 check_expr = $6::TEXT,
+                                 updated_at = now()
+                             where table_id = $1::TEXT and policy_name = $2::TEXT",
+                            &[
+                                table_id,
+                                policy_name,
+                                &final_name,
+                                &final_roles,
+                                &final_using,
+                                &final_check,
+                            ],
+                        )
+                        .await?;
+                }
+                PolicyChange::DropPolicy {
+                    table_id,
+                    policy_name,
+                    if_exists,
+                } => {
+                    let deleted = transaction
+                        .execute(
+                            "delete from row_policy
+                             where table_id = $1::TEXT and policy_name = $2::TEXT",
+                            &[table_id, policy_name],
+                        )
+                        .await?;
+                    if deleted == 0 && !if_exists {
+                        transaction.rollback().await?;
+                        return Err(LakeSoulMetaDataError::NotFound(format!(
+                            "policy \"{policy_name}\" does not exist on table {table_id}"
+                        )));
+                    }
+                }
             }
         }
 
@@ -1348,27 +2353,27 @@ mod tests {
     #[test]
     fn table_rules_cover_defaults_and_public() {
         assert_eq!(
-            table_privilege("team_a", false, false, true, None),
+            table_privilege("team_a", false, false, true, None, true),
             Privilege::Read
         );
         assert_eq!(
-            table_privilege("team_a", false, false, false, None),
+            table_privilege("team_a", false, false, false, None, true),
             Privilege::None
         );
         assert_eq!(
-            table_privilege("team_a", false, false, false, Some(Privilege::Read)),
+            table_privilege("team_a", false, false, false, Some(Privilege::Read), true),
             Privilege::Read
         );
         assert_eq!(
-            table_privilege("team_a", false, false, false, Some(Privilege::Write)),
+            table_privilege("team_a", false, false, false, Some(Privilege::Write), true),
             Privilege::Read
         );
         assert_eq!(
-            table_privilege("team_a", true, false, true, Some(Privilege::None)),
+            table_privilege("team_a", true, false, true, Some(Privilege::None), true),
             Privilege::Write
         );
         assert_eq!(
-            table_privilege("public", false, false, false, Some(Privilege::None)),
+            table_privilege("public", false, false, false, Some(Privilege::None), true),
             Privilege::Write
         );
     }
@@ -1377,38 +2382,38 @@ mod tests {
     fn owner_and_admin_are_limited_to_the_session_domain() {
         // A cross-domain session cannot use ownership or space-admin rights.
         assert_eq!(
-            table_privilege("team_a", true, false, false, None),
+            table_privilege("team_a", true, false, false, None, true),
             Privilege::None
         );
         assert_eq!(
-            table_privilege("team_a", false, true, false, None),
+            table_privilege("team_a", false, true, false, None, true),
             Privilege::None
         );
         // An explicit cross-domain grant still applies, but only as read.
         assert_eq!(
-            table_privilege("team_a", true, false, false, Some(Privilege::Read)),
+            table_privilege("team_a", true, false, false, Some(Privilege::Read), true),
             Privilege::Read
         );
         assert_eq!(
-            table_privilege("team_a", false, true, false, Some(Privilege::Read)),
+            table_privilege("team_a", false, true, false, Some(Privilege::Read), true),
             Privilege::Read
         );
         // An explicit deny is not overridden by owner/admin identity.
         assert_eq!(
-            table_privilege("team_a", true, false, false, Some(Privilege::None)),
+            table_privilege("team_a", true, false, false, Some(Privilege::None), true),
             Privilege::None
         );
         assert_eq!(
-            table_privilege("team_a", false, true, false, Some(Privilege::None)),
+            table_privilege("team_a", false, true, false, Some(Privilege::None), true),
             Privilege::None
         );
         // The same domain keeps the owner/admin shortcut.
         assert_eq!(
-            table_privilege("team_a", true, false, true, None),
+            table_privilege("team_a", true, false, true, None, true),
             Privilege::Write
         );
         assert_eq!(
-            table_privilege("team_a", false, true, true, None),
+            table_privilege("team_a", false, true, true, None, true),
             Privilege::Write
         );
 

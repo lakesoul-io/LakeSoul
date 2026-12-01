@@ -303,11 +303,12 @@ REVOKE { SELECT | INSERT | UPDATE | DELETE | TRUNCATE | ALL }
 - `ON ALL TABLES IN SCHEMA public` 枚举当前 namespace 的表，public 表跳过；
   任一非 public 表不可管理则整条语句失败。
 - 语句在 metadata 中单事务提交，但 pg-wire 事务块内不支持（与 DDL 一致）。
-- 不支持角色成员、列级权限、`WITH GRANT OPTION`、group ACL；ACL 变更当前
-  连接立即生效，其他连接和 S3 proxy 在 5 秒 TTL 内生效。
+- 不支持角色成员、`WITH GRANT OPTION`、group ACL；列级权限见 10.6。ACL
+  变更当前连接立即生效，其他连接和 S3 proxy 在 5 秒 TTL 内生效。
 - ACL 视图刷新后如果可见权限发生变化，连接会 bump prepared-plan generation；
   `Execute` 前重新 plan，避免 revoke 之后旧 plan 继续读表。
-- `information_schema` / `pg_class.relacl` / `psql \dp` 暂不反射 ACL。
+- 列级权限、`information_schema.table_privileges` / `column_privileges`、
+  `pg_class.relacl` 以及 psql `\d` / `\dp` 的反射见 10.6。
 
 实现位于 `rust/postgres-lakesoul/src/grant.rs`，ACL 写入通过
 `lakesoul-metadata::acl::apply_acl_changes` 在一个事务里完成；它按
@@ -439,7 +440,7 @@ S3 proxy 对表路径的访问增加 ACL 检查：
 - v1 不做 group ACL（表结构预留 `grantee_kind`）。
 - SQL `GRANT/REVOKE` 只覆盖表级子集；namespace ACL 仍由管理 API/直接元数据
   操作维护。角色成员、列级权限、`WITH GRANT OPTION` 不做。
-- v1 不做列级权限、用户自定义 RLS、`SET ROLE`。
+- v1 不做 `SET ROLE`。
 - HDFS 存储层授权暂不做；对象存储必须通过 S3 proxy 访问。
 - `public` / `lake-public` 表完全开放读写；DDL 仍由 creator / space admin
   控制（避免任意用户 DROP 共享表）。
@@ -450,3 +451,151 @@ S3 proxy 对表路径的访问增加 ACL 检查：
   写语义，因为 server 可能持有远端凭据）。
 - `CREATE USER` 只创建普通用户；`ALTER USER`/`DROP USER` 与密码轮换后续实现。
 - 连接时的用户目录校验只在 `--rbac` 下启用；token CLI 在 `domain_user` 表存在时校验，旧 metadata 库保持离线签发。`pg_roles` 的完整目录同步后续完善。
+
+## 10. 行级安全与列级权限（2026-11 新增）
+
+第一版在 pg-wire 网关实现 PostgreSQL 语法的行级安全和列级权限；Flight SQL
+后续复用同一套规则。
+
+### 10.1 支持的语法
+
+```sql
+ALTER TABLE t ENABLE | DISABLE | FORCE | NO FORCE ROW LEVEL SECURITY;
+CREATE POLICY p ON t [AS PERMISSIVE|RESTRICTIVE] [FOR ALL|SELECT|INSERT|UPDATE|DELETE]
+  [TO PUBLIC|user|"domain.user"] [USING (...)] [WITH CHECK (...)];
+ALTER POLICY p ON t RENAME TO p2;
+ALTER POLICY p ON t TO ... USING (...) WITH CHECK (...);
+DROP POLICY [IF EXISTS] p ON t;
+GRANT SELECT|INSERT|UPDATE (column, ...) ON t TO ...;
+REVOKE SELECT|INSERT|UPDATE (column, ...) ON t FROM ...;
+SET row_security = on|off;
+```
+
+RLS 与其它 `ALTER TABLE` 动作不能混在一条语句里；policy/RLS DDL 在事务块内
+仍按现有 DDL 规则拒绝。
+
+### 10.2 元数据
+
+- `table_rls(table_id, enabled, forced)`：`relrowsecurity` /
+  `relforcerowsecurity`。
+- `row_policy(table_id, policy_name, permissive, command, roles, using_expr,
+  check_expr)`：`roles` 为空表示 `PUBLIC`。
+- `table_column_acl(table_id, grantee_domain, grantee_kind, grantee,
+  column_name, privilege)`：`select|insert|update`。
+- `AclView` 随表级 ACL 一起加载，并纳入 `fingerprint`；策略/列授权变化会推进
+  `AclEntry.version`，prepared plan 由 `replan_if_stale` 从 SQL 重建。
+- `meta_rbac_init.sql` 给三张新表安装 RLS：读按表可见性，写按
+  `lakesoul_can_manage_table`。
+
+### 10.3 执行语义
+
+- 行策略：permissive 之间 OR、restrictive 之间 AND；某命令没有 permissive
+  策略即默认拒绝。owner 默认绕过，`FORCE` 后受约束；domain admin 按 superuser
+  类比绕过；`row_security=off` 对受约束用户返回 `42501`。
+- UPDATE/DELETE 需要读时，在命令 `USING` 之外叠加 SELECT 策略；RETURNING 行
+  必须满足 SELECT 策略。
+- 策略表达式只允许表列、`current_user`、`session_user`、
+  `current_setting(...)` 和 stable/immutable 标量函数；拒绝子查询、聚合、
+  窗口、集合返回函数和 volatile 函数。
+- 列级：表级 `rw` 覆盖所有列/命令，`ro` 覆盖所有列 SELECT；否则按列检查。
+  `SELECT *` 要求所有列可读，`count(*)` 只要求任意列 SELECT 或表级读。
+  只要存在显式 domain 级授权（表级或列级），同 domain 默认 `ro` 被替换为
+  显式授权，因此 `GRANT SELECT (a) TO PUBLIC` 能真正限制同 domain 用户。
+- `INSERT`/`UPDATE` 的 `WITH CHECK` 由内部 UDF `lakesoul_rls_assert` 执行：
+  违规返回 `42501`，不会静默丢行。
+
+### 10.4 规划器落点
+
+- `RowPolicyRule`（analyzer，TypeCoercion 之前）给每个 LakeSoul `TableScan`
+  上方加 `USING` Filter；不把 RLS 条件放进 `TableScan.filters`。
+- `ColumnPrivilegeRule`（optimizer 最后）在 projection pushdown 之后检查
+  `TableScan.projection`；DML 目标表由 hook 按 AST 精确检查。
+- DML hook 负责 INSERT/COPY 的 `WITH CHECK`、UPDATE 的 `USING`/`WITH CHECK`、
+  DELETE 的 `USING` 和命令级列检查。
+- 同一语句可能被 DataFusion 优化两次；`PolicySession` 按 `(source, table)`
+  记录已过滤的扫描，避免重复加 Filter。
+- 其它引擎在 ACL 刷新前新建的表：按 provider 的 `creator/domain` +
+  domain admin 走 fallback identity 解析；显式跨域授权等待下一次刷新。
+
+### 10.5 直连路径
+
+- S3 proxy 的 `verify_permission_by_table_path` 在读写前检查
+  `lakesoul_direct_access_restricted_by_path`：RLS 受约束、或只有部分列授权
+  的表直接返回 `PermissionDenied`，提示走 SQL 网关。owner（未 FORCE）/
+  domain admin 仍可直连。
+- Spark/Flink/Python 直连引擎内部不做行/列裁剪；这要求对象存储访问必须经过
+  S3 proxy，否则受限表可被绕过。
+
+### 10.6 Catalog 兼容
+
+catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-catalog` fork：
+
+- 一个 per-connection `RelationPlanner` 在 `pg_catalog.pg_class` 的 scan 上方
+  加 projection，把 `relrowsecurity` / `relforcerowsecurity` 替换为读取当前
+  session ACL view 的 UDF，并在末尾追加 stock 没有的 `relacl` 列（当前用户的
+  `{user=letters/grantor}` 文本）；其它 `pg_class` 列保持 stock catalog 的值。
+- 同一个 planner 提供虚拟表 `pg_policy` 和 `pg_policies`：策略来自 ACL view，
+  只列出当前连接所在 database 中用户可见的表；`polqual`/`polwithcheck` 以文本
+  保存，`pg_get_expr` 覆盖为文本 passthrough。`pg_policy.polrelid` 在 scan 时
+  从 stock `pg_class` 读取同一份 OID，因此可以和 `pg_class` join。
+- psql `\d` 的策略查询会在进入兼容 parser 之前被项目侧改写：去掉 fork
+  blacklist 无法处理的 `array(SELECT ...)` 角色展开，并把 `polrelid` 的带引号
+  OID 字面量改为整数。psql 因此能正常显示 `Policies:` 段
+  （FORCE 时显示 `Policies (forced row security enabled):`）。
+- psql `\dp` 的查询同样含 `ARRAY(SELECT ...)`；项目侧改写保留 relation、
+  `relacl` 和过滤列，把 Column privileges / Policies 两列置空。psql 因此能
+  显示当前用户的 `Access privileges`（如 `{bob=r/alice}`）。
+- `information_schema.column_privileges` 由 planner 提供：表级 `ro/rw` 展开到
+  表的所有列，显式列级 grant 覆盖对应列；`grantee` 为当前用户，`grantor`
+  取表 creator（未知时用当前用户），`is_grantable` 恒为 `NO`。
+- `information_schema.table_privileges` 提供表级 `ro/rw` 对应的
+  SELECT/INSERT/UPDATE/DELETE/TRUNCATE 行；只有列级 grant 的用户没有 table
+  级行。
+- `has_table_privilege` / `has_any_column_privilege` / `has_column_privilege`
+  覆盖 stock UDF：表级授权看 `ro/rw`，列级授权看用户列 grant；
+  `has_*` 的 user 参数只接受当前 session user，其它用户返回 false。
+- 非 `--rbac` 会话仍返回 stock 的“完全访问”语义；`--rbac` 下按 ACL view 解析，
+  与查询规划器使用同一份 5s TTL 的视图。
+
+### 10.7 明确限制
+
+- 第一版不支持策略表达式中的子查询、聚合、窗口、volatile 函数。
+- `UPDATE ... RETURNING` / `INSERT ... RETURNING` 在 RLS 表上拒绝（返回
+  `0A000`）；`INSERT ... RETURNING` 在只有列级 SELECT 授权的表上也拒绝。
+  `DELETE ... RETURNING` 可用。
+- 受限表上的 `INSERT ... ON CONFLICT DO UPDATE` 拒绝；`DO NOTHING` 允许，
+  冲突行被跳过，新行仍经过 `WITH CHECK`。
+- 策略谓词读取的列不再要求用户的列级 SELECT：`RowPolicyRule` 记录本语句
+  策略独占的列（`PolicySession::policy_columns`），`ColumnPrivilegeRule`
+  跳过它们；用户显式引用同名策略列时仍会检查。
+- catalog 虚拟表只在 `--rbac` 会话安装：非 `--rbac` 会话没有 ACL 数据，
+  `pg_policy` 仍是 stock 的空表，`pg_policies` / `relacl` /
+  `information_schema.table_privileges` / `column_privileges` 不存在或为空。
+- `information_schema.table_privileges` / `column_privileges` 只反映当前
+  session user 的有效权限，不展开 role membership；`is_grantable` 恒为 `NO`。
+  两张表也不在 `information_schema.tables` 的列举中（DataFusion 的 info schema
+  列表是固定集合），直接查询可用。
+- `pg_class.relacl` 只显示当前用户的一条，不展开其他角色；`pg_attribute.attacl`
+  未填充，`\dp` 的列权限和策略列为空。
+- Flight SQL 尚未接入；规则已在 pg-wire 侧独立，可迁移复用。
+
+### 10.8 部署与测试
+
+- 升级时先执行 metadata 迁移（`meta_init.sql` 或
+  `script/metadata-migrations/V4000001__release_4_1_0.sql`），再重跑
+  `script/meta_rbac_init.sql`；存量表默认 RLS 关闭，无需数据迁移。
+- `rust/postgres-lakesoul/tests/contracts/rls_contract.rs` 覆盖读策略、
+  FORCE/owner、`row_security=off`、permissive/restrictive 角色、列级
+  SELECT/INSERT/UPDATE、UPDATE/DELETE 策略、COPY FROM、prepared plan
+  在 `ALTER POLICY` 后重规划。
+- `lakesoul-metadata/src/rbac.rs` 的单测覆盖 S3 proxy 对 RLS 表的直连拒绝。
+- `rls_contract::catalog_compat_contract` 覆盖 `pg_class` RLS 标志、
+  `pg_policies` / `pg_policy`、`pg_get_expr`、psql `\d` 原始策略查询
+  （经服务端改写后按 relation OID 过滤）以及三个 `has_*` 函数；
+  `information_schema.column_privileges` 覆盖表级授权展开、owner 全权限和
+  只有列级 grant 的用户；`table_privileges`、`relacl` 以及 psql `\dp` 的
+  原始查询也由同一测试覆盖。
+- `policy_columns_need_no_column_grant` 覆盖策略读取的列不需要用户列授权，
+  以及显式选择策略列仍然被拒绝。
+- `on_conflict_do_nothing_contract` 覆盖 RLS 表上的 `DO NOTHING` 和继续拒绝的
+  `DO UPDATE`。

@@ -291,6 +291,48 @@ AS $$
     WHERE p.table_path = p_path;
 $$;
 
+-- Whether a direct (file-level) read of this table would bypass row or column
+-- restrictions. The S3 proxy uses it to refuse direct access to tables whose
+-- rows/columns are only enforced by the SQL gateway. `privilege` is the
+-- effective table-level value: a column-only grant resolves to `none` and is
+-- treated as restricted, because a file contains every column.
+CREATE OR REPLACE FUNCTION lakesoul_direct_access_restricted_by_path(
+    p_path TEXT, p_user TEXT, p_domain TEXT
+)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+    WITH target AS (
+        SELECT ti.table_id,
+               ti.domain,
+               coalesce(ti.creator, '') AS creator,
+               lakesoul_effective_table_privilege_for_domains(
+                   ti.table_id, p_user, ARRAY[p_domain]::TEXT[]
+               ) AS privilege
+        FROM table_path_id p
+        JOIN table_info ti ON ti.table_id = p.table_id
+        WHERE p.table_path = p_path
+    )
+    SELECT coalesce((
+        SELECT CASE
+            WHEN coalesce(r.enabled, false)
+                 AND NOT EXISTS (
+                     SELECT 1 FROM domain_admin da
+                     WHERE da.domain = t.domain AND da.user_name = p_user
+                 )
+                 AND (t.creator <> p_user OR coalesce(r.forced, false))
+                THEN true
+            WHEN t.privilege IS NULL OR t.privilege = 'none' THEN true
+            ELSE false
+        END
+        FROM target t
+        LEFT JOIN table_rls r ON r.table_id = t.table_id
+    ), false);
+$$;
+
 CREATE OR REPLACE FUNCTION lakesoul_table_privilege(p_table_id TEXT, p_user TEXT)
 RETURNS TEXT
 LANGUAGE sql
@@ -349,6 +391,9 @@ ALTER TABLE data_commit_info ENABLE ROW LEVEL SECURITY;
 ALTER TABLE table_acl ENABLE ROW LEVEL SECURITY;
 ALTER TABLE namespace_acl ENABLE ROW LEVEL SECURITY;
 ALTER TABLE domain_admin ENABLE ROW LEVEL SECURITY;
+ALTER TABLE table_rls ENABLE ROW LEVEL SECURITY;
+ALTER TABLE row_policy ENABLE ROW LEVEL SECURITY;
+ALTER TABLE table_column_acl ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS read_policy ON namespace;
 DROP POLICY IF EXISTS update_policy ON namespace;
@@ -398,6 +443,12 @@ DROP POLICY IF EXISTS namespace_acl_read_acl ON namespace_acl;
 DROP POLICY IF EXISTS namespace_acl_write_acl ON namespace_acl;
 DROP POLICY IF EXISTS domain_admin_read_acl ON domain_admin;
 DROP POLICY IF EXISTS domain_admin_write_acl ON domain_admin;
+DROP POLICY IF EXISTS table_rls_read_acl ON table_rls;
+DROP POLICY IF EXISTS table_rls_write_acl ON table_rls;
+DROP POLICY IF EXISTS row_policy_read_acl ON row_policy;
+DROP POLICY IF EXISTS row_policy_write_acl ON row_policy;
+DROP POLICY IF EXISTS table_column_acl_read_acl ON table_column_acl;
+DROP POLICY IF EXISTS table_column_acl_write_acl ON table_column_acl;
 
 -- namespace
 CREATE POLICY namespace_read_acl ON namespace FOR SELECT
@@ -493,6 +544,25 @@ CREATE POLICY domain_admin_read_acl ON domain_admin FOR SELECT USING (true);
 CREATE POLICY domain_admin_write_acl ON domain_admin FOR ALL
     USING (pg_has_role(current_user, 'base_super_admin_role', 'member'))
     WITH CHECK (pg_has_role(current_user, 'base_super_admin_role', 'member'));
+
+-- RLS and column-grant metadata. They follow the table they describe: a user
+-- who cannot see the table cannot read its policies either, and only the
+-- table owner or a space admin may change them.
+CREATE POLICY table_rls_read_acl ON table_rls FOR SELECT
+    USING (lakesoul_table_privilege(table_id, current_user) <> 'none');
+CREATE POLICY table_rls_write_acl ON table_rls FOR ALL
+    USING (lakesoul_can_manage_table(table_id, current_user))
+    WITH CHECK (lakesoul_can_manage_table(table_id, current_user));
+CREATE POLICY row_policy_read_acl ON row_policy FOR SELECT
+    USING (lakesoul_table_privilege(table_id, current_user) <> 'none');
+CREATE POLICY row_policy_write_acl ON row_policy FOR ALL
+    USING (lakesoul_can_manage_table(table_id, current_user))
+    WITH CHECK (lakesoul_can_manage_table(table_id, current_user));
+CREATE POLICY table_column_acl_read_acl ON table_column_acl FOR SELECT
+    USING (lakesoul_table_privilege(table_id, current_user) <> 'none');
+CREATE POLICY table_column_acl_write_acl ON table_column_acl FOR ALL
+    USING (lakesoul_can_manage_table(table_id, current_user))
+    WITH CHECK (lakesoul_can_manage_table(table_id, current_user));
 
 -- create table if not exists casbin_rule
 -- (
@@ -641,6 +711,9 @@ REVOKE INSERT, UPDATE, DELETE ON TABLE domain FROM base_admin_role, base_user_ro
 GRANT SELECT ON TABLE table_acl TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT SELECT ON TABLE namespace_acl TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT SELECT ON TABLE domain_admin TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT SELECT ON TABLE table_rls TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT SELECT ON TABLE row_policy TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT SELECT ON TABLE table_column_acl TO base_super_admin_role, base_admin_role, base_user_role;
 
 GRANT EXECUTE ON FUNCTION lakesoul_current_domains(TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_is_domain_admin(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
@@ -650,6 +723,7 @@ GRANT EXECUTE ON FUNCTION lakesoul_table_privilege(TEXT, TEXT) TO base_super_adm
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege(TEXT, TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege_by_path(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege_by_path(TEXT, TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT EXECUTE ON FUNCTION lakesoul_direct_access_restricted_by_path(TEXT, TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_namespace_privilege(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_namespace_privilege_for_domains(TEXT, TEXT, TEXT[]) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_can_manage_table(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;

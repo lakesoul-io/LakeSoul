@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire;
 use lakesoul_metadata::MetaDataClientRef;
-use lakesoul_metadata::acl::{AclView, TableAccess};
+use lakesoul_metadata::acl::{AclView, ColumnPrivilegeKind, TableAccess};
 use parking_lot::{Mutex, RwLock};
 use pgwire::api::ClientInfo;
 use pgwire::api::results::Response;
@@ -308,6 +308,137 @@ pub(crate) async fn require_table_write(
     }
 }
 
+/// Resolve the effective access for a DML check, including a live lookup for
+/// a table another engine created after the last view refresh.
+async fn resolve_access(
+    session: &SessionContext,
+    namespace: &str,
+    table: &str,
+) -> PgWireResult<Option<TableAccess>> {
+    let Some(acl) = pg_acl(session) else {
+        return Ok(None);
+    };
+    let view = acl.acl.view();
+    if let Some(access) = view.effective_table_access(namespace, table)
+        && access.is_visible()
+    {
+        return Ok(Some(access));
+    }
+    let Some(mut live) = acl
+        .acl
+        .live_table_access(namespace, table)
+        .await
+        .map_err(refresh_error)?
+    else {
+        return Ok(None);
+    };
+    let cap = view.namespace_privilege(namespace);
+    live.privilege = cap.min(live.privilege);
+    if !cap.can_write() {
+        live.columns.retain_select();
+    }
+    Ok(Some(live))
+}
+
+/// Require INSERT on every target column. A table-level `rw` covers all
+/// columns; otherwise the user's column grants decide.
+pub(crate) async fn require_table_insert(
+    session: &SessionContext,
+    namespace: &str,
+    table: &str,
+    columns: &[String],
+) -> PgWireResult<()> {
+    let Some(acl) = pg_acl(session) else {
+        return Ok(());
+    };
+    let Some(access) = resolve_access(session, namespace, table).await? else {
+        return Err(invisible(table));
+    };
+    if !write_domain_allows(&acl, &access) {
+        return Err(insufficient(table));
+    }
+    if access.privilege.can_write() {
+        return Ok(());
+    }
+    for column in columns {
+        if !access.column_allowed(column, ColumnPrivilegeKind::Insert) {
+            return Err(user_error(
+                INSUFFICIENT_PRIVILEGE,
+                format!("permission denied for table {table} (column \"{column}\")"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Require UPDATE on every assigned column and SELECT on every column the
+/// statement reads. A table-level `rw` covers both.
+pub(crate) async fn require_table_update(
+    session: &SessionContext,
+    namespace: &str,
+    table: &str,
+    assigned: &[String],
+    read: &[String],
+) -> PgWireResult<()> {
+    let Some(acl) = pg_acl(session) else {
+        return Ok(());
+    };
+    let Some(access) = resolve_access(session, namespace, table).await? else {
+        return Err(invisible(table));
+    };
+    if !write_domain_allows(&acl, &access) {
+        return Err(insufficient(table));
+    }
+    if access.privilege.can_write() {
+        return Ok(());
+    }
+    for column in assigned {
+        if !access.column_allowed(column, ColumnPrivilegeKind::Update) {
+            return Err(user_error(
+                INSUFFICIENT_PRIVILEGE,
+                format!("permission denied for table {table} (column \"{column}\")"),
+            ));
+        }
+    }
+    for column in read {
+        if !access.column_allowed(column, ColumnPrivilegeKind::Select) {
+            return Err(user_error(
+                INSUFFICIENT_PRIVILEGE,
+                format!("permission denied for table {table} (column \"{column}\")"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Require table-level DELETE and SELECT on the columns the WHERE/RETURNING
+/// clauses read.
+pub(crate) async fn require_table_delete(
+    session: &SessionContext,
+    namespace: &str,
+    table: &str,
+    read: &[String],
+) -> PgWireResult<()> {
+    let Some(acl) = pg_acl(session) else {
+        return Ok(());
+    };
+    let Some(access) = resolve_access(session, namespace, table).await? else {
+        return Err(invisible(table));
+    };
+    if !write_domain_allows(&acl, &access) || !access.privilege.can_write() {
+        return Err(insufficient(table));
+    }
+    for column in read {
+        if !access.column_allowed(column, ColumnPrivilegeKind::Select) {
+            return Err(user_error(
+                INSUFFICIENT_PRIVILEGE,
+                format!("permission denied for table {table} (column \"{column}\")"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Require that the user may create a table in `namespace`.
 pub(crate) fn require_namespace_write(
     session: &SessionContext,
@@ -383,6 +514,12 @@ async fn refresh_for(client: &(impl ClientInfo + ?Sized)) -> PgWireResult<()> {
     let Some(session) = client.session_extensions().get::<ConnectionSession>() else {
         return Ok(());
     };
+    // Each statement starts with a clean policy command/target context and a
+    // fresh set of scans; DataFusion may optimize one statement twice, and the
+    // rule must not double-filter.
+    if let Some(policy) = session.session.policy() {
+        policy.begin_statement();
+    }
     let Some(acl) = session.session.acl() else {
         return Ok(());
     };

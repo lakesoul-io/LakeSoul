@@ -1,0 +1,365 @@
+---
+sidebar_position: 10
+sidebar_label: Row-level security
+---
+
+# Row-level security and column privileges
+
+<!--
+SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+
+SPDX-License-Identifier: Apache-2.0
+-->
+
+`postgres-lakesoul` implements PostgreSQL row-level security (RLS) and
+column-level privileges on top of the domain isolation and table ACLs described
+in [Authentication and permissions](authentication.md).
+
+- A **row policy** filters which rows a statement can see or write. Policies are
+  stored per table and combine with `OR` (permissive) and `AND` (restrictive).
+- A **column privilege** narrows the commands a user may run on individual
+  columns of a table that they can already see.
+
+Both features need a client identity, so the server must run with
+`--jwt-auth --rbac`. Without `--rbac`, `GRANT` / `REVOKE` and `CREATE POLICY`
+are refused with `0A000`, and every visible table stays fully accessible.
+
+## Requirements
+
+1. Start the server with `--rbac`; see [Authentication and permissions](authentication.md).
+2. Apply the metadata migration that adds `table_rls`, `row_policy` and
+   `table_column_acl` (`script/meta_init.sql`, or
+   `script/metadata-migrations/V4000001__release_4_1_0.sql` for an existing
+   4.x database).
+3. Re-run `script/meta_rbac_init.sql` so the metadata-side policies and the
+   direct-access helper functions exist.
+
+Existing tables keep RLS disabled and have no column grants. Nothing changes
+until a table owner or a space administrator enables RLS or grants a column.
+
+## Row-level security
+
+### Enable and force
+
+```sql
+ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE documents FORCE ROW LEVEL SECURITY;
+ALTER TABLE documents NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE documents DISABLE ROW LEVEL SECURITY;
+```
+
+Only the table owner or a space administrator of the table's domain may run
+these statements. They commit immediately and, like other DDL, are refused
+inside an explicit transaction block.
+
+| Principal | Policies apply |
+| --- | --- |
+| Table owner | No, unless the table is `FORCE` |
+| Space administrator | Never; the administrator is the superuser analogue |
+| Any other user who can see the table | Yes |
+
+`FORCE` makes the owner subject to the table's policies too. A space
+administrator still bypasses them.
+
+### Policies
+
+```sql
+CREATE POLICY tenant_rows ON documents
+  FOR ALL
+  TO alice, "team_b.bob"
+  USING (tenant = 'team_a')
+  WITH CHECK (tenant = 'team_a');
+
+CREATE POLICY own_rows ON documents
+  FOR SELECT
+  USING (owner = current_user);
+
+CREATE POLICY no_archived ON documents
+  AS RESTRICTIVE
+  FOR SELECT
+  USING (archived = false);
+```
+
+The accepted shape is PostgreSQL's:
+
+```text
+CREATE POLICY name ON table
+  [ AS PERMISSIVE | AS RESTRICTIVE ]
+  [ FOR ALL | SELECT | INSERT | UPDATE | DELETE ]
+  [ TO role [, ...] ]
+  [ USING ( expression ) ]
+  [ WITH CHECK ( expression ) ]
+```
+
+- The default is `PERMISSIVE` and `FOR ALL`.
+- `TO` accepts user names in the table's domain, a quoted `"domain.user"`
+  identifier for a user in another domain, and `PUBLIC`. The default
+  `TO PUBLIC` means every user that can see the table.
+- `ALTER POLICY name ON table [RENAME TO ...] [TO ...] [USING (...)]
+  [WITH CHECK (...)]` and `DROP POLICY [IF EXISTS] name ON table` work the same
+  way. Policy DDL requires `--rbac` and is refused inside a transaction block.
+
+Evaluation follows PostgreSQL:
+
+| Rule | Effect |
+| --- | --- |
+| At least one matching permissive policy | Rows must satisfy `OR` over all permissive policies |
+| No matching permissive policy | No rows pass; the table denies every command |
+| Restrictive policies | Additional `AND` conditions on top of the permissive result |
+| `WITH CHECK` omitted | Falls back to `USING`, and to `true` when both are omitted |
+
+### What each statement checks
+
+| Statement | `USING` policies read rows | `WITH CHECK` policies validate new rows |
+| --- | --- | --- |
+| `SELECT` | `SELECT` + `ALL` | — |
+| `INSERT` / `COPY ... FROM` | — | `INSERT` + `ALL` |
+| `UPDATE` | `UPDATE` + `ALL`; also `SELECT` when the statement reads the target (a `WHERE`, `RETURNING` or an assignment that reads the old row) | `UPDATE` + `ALL` |
+| `DELETE` | `DELETE` + `ALL`; also `SELECT` when there is a `WHERE` or `RETURNING` | — |
+
+`INSERT ... ON CONFLICT DO UPDATE` is refused with `0A000` on a table subject
+to RLS. `DO NOTHING` is allowed: it needs no `SELECT` policy, the proposed rows
+still pass the `INSERT` `WITH CHECK` policies, and a conflicting row is
+skipped. `INSERT ... RETURNING` remains refused on an RLS table (the returned
+row could reveal columns the insert itself does not check). `DELETE ...
+RETURNING` is allowed and passes through the `SELECT` policies.
+
+### Policy expressions
+
+A policy expression is a boolean SQL expression over the table's own columns
+and functions:
+
+```sql
+USING (tenant = current_setting('lakesoul.current_domain'))
+USING (owner = current_user AND deleted_at IS NULL)
+```
+
+`current_user` / `session_user` and `current_setting('lakesoul.current_domain')`
+are available. The expression is evaluated for the connection's identity, not
+for the table owner.
+
+The first version accepts only scalar expressions. These are rejected when the
+policy is created or altered:
+
+- subqueries (`EXISTS`, `IN (SELECT ...)`, scalar subqueries)
+- aggregates, window functions and grouping sets
+- set-returning functions and lambdas
+- volatile functions
+- parameters and references to other tables
+
+### `row_security`
+
+The PostgreSQL GUC is supported per session:
+
+```sql
+SET row_security = on;
+SET row_security = off;
+RESET row_security;
+```
+
+- `on` (the default) evaluates policies.
+- `off` is allowed only when no policy would be applied to the statement, for
+  example because the caller owns the table and the table is not `FORCE`. When a
+  policy *would* apply, the statement is refused with `42501` instead of
+  silently returning unfiltered rows, matching PostgreSQL.
+- `force` is not accepted; `FORCE` is a table property. `SET LOCAL
+  row_security` is refused; use `SET row_security`.
+
+`row_security` only controls RLS. Table-level and column-level privileges are
+always enforced.
+
+### Planning and ACL refresh
+
+Policies are part of the connection's five-second ACL view. When a policy is
+created, changed or dropped by another connection, prepared statements on this
+connection are replanned before they execute; a cached plan cannot keep
+returning rows that a new policy hides. The creating connection sees its own
+policy immediately.
+
+## Column privileges
+
+Column grants overlay the table-level `ro` / `rw` grant:
+
+```sql
+GRANT SELECT (id, tenant), UPDATE (tenant) ON documents TO bob;
+REVOKE UPDATE (tenant) ON documents FROM bob;
+
+GRANT INSERT (id, tenant, body) ON documents TO alice;
+```
+
+`GRANT SELECT (column)`, `GRANT INSERT (column)` and `GRANT UPDATE (column)`
+are accepted; `DELETE` and `TRUNCATE` have no column form in PostgreSQL and are
+not accepted with a column list. `WITH GRANT OPTION`, `GRANTED BY`,
+`AS GRANTOR` and `CURRENT GRANTS` are refused.
+
+The effective privilege for a column and command is:
+
+| Table grant | Column grant | Effective |
+| --- | --- | --- |
+| `rw` | — | Every column, every command |
+| `ro` | — | Every column, `SELECT` |
+| `ro` + explicit column grant | The named columns | The table default, with the named columns added for their command |
+| No table grant | `SELECT (a)`, `INSERT (b)`, … | Only the named columns and commands |
+
+A same-domain user has an implicit `ro` grant on other users' tables. An
+explicit column grant to that user, or a domain-level `GRANT ... TO PUBLIC`
+with columns, **replaces** that implicit default: after
+`GRANT SELECT (body) ON documents TO PUBLIC`, same-domain users can read
+`body` but no longer the other columns, unless they hold a table-level grant.
+
+Enforcement uses the columns a statement actually references:
+
+| Statement | Checked columns |
+| --- | --- |
+| `SELECT` | Projection, `WHERE`, `JOIN`, `ORDER BY`, `GROUP BY` — every column the scan reads. `SELECT count(*)` only needs some read access |
+| `UPDATE` | Assigned columns need `UPDATE`; columns read by `WHERE`, `RETURNING` or an assignment need `SELECT` |
+| `INSERT` / `COPY ... FROM` | Target columns need `INSERT` |
+| `DELETE` | Columns read by `WHERE` / `RETURNING` need `SELECT`; no column-level `DELETE` |
+| `TRUNCATE` | Table-level `rw`; a column-only grant is not enough |
+
+A denied column returns `42501` with the column name:
+
+```text
+ERROR:  permission denied for table documents (column "body")
+```
+
+`INSERT ... RETURNING` is refused when the user has only column-level `SELECT`
+access, because the returned row is the full table row.
+
+## Catalog compatibility
+
+The connection's catalog reflects its own ACL view:
+
+| Object | Support |
+| --- | --- |
+| `pg_class.relrowsecurity` / `relforcerowsecurity` | The table's RLS flags, per connection |
+| `pg_class.relacl` | The session user's table-level access as an `aclitem[]`-style text value (`{user=letters/grantor}`); NULL without a table-level grant |
+| `pg_policy` | One row per policy: `polname`, `polrelid` (the `pg_class` OID), `polcmd`, `polpermissive`, `polroles`, `polqual`, `polwithcheck` |
+| `pg_policies` | The text view (`schemaname`, `tablename`, `policyname`, `permissive`, `roles`, `cmd`, `qual`, `with_check`) |
+| `pg_get_expr(polqual, polrelid)` | Returns the stored policy text |
+| `has_table_privilege` / `has_any_column_privilege` / `has_column_privilege` | Evaluated against the session's grants and columns |
+| `information_schema.table_privileges` | One row per table-level privilege the session user holds |
+| `information_schema.column_privileges` | One row per column privilege the session user holds |
+
+`psql \d <table>` shows the policies:
+
+```text
+Table "public.documents"
+ Column |  Type  | Collation | Nullable | Default
+--------+--------+-----------+----------+---------
+ id     | bigint |           | not null |
+ tenant | text   |           |          |
+ body   | text   |           |          |
+Policies:
+    POLICY "tenant_rows" FOR ALL
+      USING (tenant = 'team_a')
+      WITH CHECK (tenant = 'team_a')
+```
+
+`information_schema.column_privileges` expands a table-level grant to every
+column of the relation and lists explicit column grants for their columns.
+`information_schema.table_privileges` lists table-level grants only. In this
+implementation `grantee` is the session user, `grantor` is the table creator
+(or the session user when unknown), and `is_grantable` is always `NO`.
+
+`psql \dp` reads `pg_class.relacl` and shows the session user's entry, for
+example `{bob=r/alice}`. Its Column privileges and Policies columns are blank:
+use `psql \d` for policies and `information_schema.column_privileges` for
+column grants.
+
+`pg_policy.polroles` and `pg_policies.roles` are returned as text, not as
+PostgreSQL `oid[]` / `name[]` values.
+
+## Direct file access
+
+RLS and column filtering are enforced by the SQL engine. A client that reads
+the table's Parquet files directly with Spark, Flink, Python or a plain S3
+client bypasses both. For any deployment that uses these features:
+
+- Route object-store traffic through the LakeSoul S3 proxy, which rejects
+  direct access to a table that is subject to RLS or has column-only grants
+  (`PERMISSION_DENIED`, asking the client to use the SQL gateway).
+- The owner (before `FORCE`) and space administrators remain allowed to read
+  the files directly.
+
+Without the proxy in front of the bucket, a user with object-store credentials
+can read every row and column of a restricted table.
+
+## Limitations
+
+- RLS and column privileges require `--rbac`. The catalog views (`pg_policy`,
+  `pg_policies`, `information_schema.table_privileges`,
+  `information_schema.column_privileges`) are installed only in that mode;
+  without it those relations do not exist (except the stock empty `pg_policy`)
+  and `relacl` is always NULL.
+- Policy DDL and column grants only apply to LakeSoul tables. Foreign tables
+  and views keep the federation / table-owner rules and cannot carry a policy
+  or a column grant here.
+- `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` cannot be combined with other
+  `ALTER TABLE` actions in one statement.
+- `INSERT ... RETURNING` and `UPDATE ... RETURNING` are refused on a table
+  subject to RLS; `INSERT ... RETURNING` is also refused with only column-level
+  `SELECT` access.
+- `INSERT ... ON CONFLICT DO UPDATE` is refused on a table subject to RLS;
+  `DO NOTHING` is supported.
+- Policy expressions cannot contain subqueries, aggregates, window functions,
+  set-returning functions or volatile functions.
+- `row_security = force` is not accepted; use `ALTER TABLE ... FORCE ROW LEVEL
+  SECURITY`.
+- Role membership and `SET ROLE` are not implemented: a connection acts as the
+  user in its token, with the domains the token carries.
+- `ALTER TABLE ... OWNER TO`, `ALTER USER` and `DROP USER` are not implemented.
+- `information_schema.role_table_grants` and `role_column_grants` are not
+  provided. `table_privileges` and `column_privileges` are answered by virtual
+  tables and are not listed in `information_schema.tables`.
+- `has_table_privilege`, `has_any_column_privilege` and `has_column_privilege`
+  only answer for the session user; an explicit other-user argument returns
+  `false`. `has_schema_privilege` and `has_database_privilege` still return the
+  stock always-true answer.
+- `pg_class.relacl` shows only the session user's table-level entry, not every
+  role's grant, and `pg_attribute.attacl` is not populated. `psql \dp` therefore
+  leaves its column and policy columns blank.
+- Flight SQL does not yet apply these rules; the pg-wire server is the only
+  enforced SQL endpoint. Object storage must still be protected by the S3 proxy.
+
+## Example
+
+```sql
+-- As the owner, in a --rbac connection.
+CREATE TABLE documents (
+  id bigint NOT NULL PRIMARY KEY,
+  tenant text NOT NULL,
+  owner text NOT NULL,
+  archived boolean NOT NULL,
+  body text
+);
+
+ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_rows ON documents
+  FOR ALL USING (tenant = 'team_a')
+  WITH CHECK (tenant = 'team_a');
+
+CREATE POLICY no_archived ON documents
+  AS RESTRICTIVE FOR SELECT
+  USING (archived = false);
+
+-- bob may read the key, tenant and policy columns and update the tenant,
+-- nothing else.
+GRANT SELECT (id, tenant, archived), UPDATE (tenant) ON documents TO bob;
+```
+
+As `bob`:
+
+```sql
+SELECT id, tenant FROM documents;   -- allowed, and filtered by the policies
+SELECT body FROM documents;         -- 42501, column "body"
+UPDATE documents SET tenant = 'team_a' WHERE id = 1;  -- allowed
+INSERT INTO documents (id, tenant) VALUES (2, 'team_a'); -- 42501, INSERT needs a column grant
+```
+
+## Next
+
+- [Authentication and permissions](authentication.md)
+- [Workspace and RBAC](../../operations/workspace-and-rbac.md)
+- [Compatibility](compatibility.md)

@@ -1,0 +1,1070 @@
+// SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Row-level security contracts against the real pg-wire server.
+
+use std::pin::pin;
+
+use crate::support;
+
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use futures::SinkExt;
+use tokio_postgres::Client;
+
+use crate::support::{Harness, RBAC_TEAM_A};
+
+fn unique(tag: &str) -> String {
+    format!("rls_{tag}_{}", uuid::Uuid::new_v4().simple())
+}
+
+async fn connect_as(
+    h: &Harness,
+    label: &str,
+    database: &str,
+    user: &str,
+    token: &str,
+) -> Result<Client> {
+    h.ensure_token_user(token).await?;
+    let config = h.lake_config_as(database, user, Some(token));
+    h.connect_attempt(&config)
+        .await?
+        .with_context(|| format!("{label}: connect as {user}"))
+}
+
+async fn count(client: &Client, table: &str) -> Result<i64> {
+    let row = client
+        .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+        .await?;
+    Ok(row.get(0))
+}
+
+async fn sqlstate(client: &Client, sql: &str) -> Result<String> {
+    match client.simple_query(sql).await {
+        Ok(_) => anyhow::bail!("{sql}: expected a server error"),
+        Err(error) => Ok(error
+            .as_db_error()
+            .map(|db| db.code().code().to_string())
+            .unwrap_or_else(|| format!("client-side: {error}"))),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_policy_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("basic");
+
+            let alice =
+                connect_as(h, "rls-alice", &namespace, "alice", &alice_token).await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("INSERT INTO {table} VALUES (1, 1), (2, 2)"))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY only_one ON {table} FOR SELECT USING (val = 1)"
+                ))
+                .await?;
+
+            let bob = connect_as(h, "rls-bob", &namespace, "bob", &bob_token).await?;
+            ensure!(
+                count(&bob, &table).await? == 1,
+                "bob saw every row despite the policy"
+            );
+            ensure!(
+                count(&alice, &table).await? == 2,
+                "the owner should bypass RLS before FORCE"
+            );
+
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"))
+                .await?;
+            ensure!(
+                count(&alice, &table).await? == 1,
+                "FORCE should make the owner subject to the policy"
+            );
+
+            bob.batch_execute("SET row_security = off").await?;
+            ensure!(
+                sqlstate(&bob, &format!("SELECT count(*) FROM {table}")).await?
+                    == "42501",
+                "row_security=off must be refused for a subject table"
+            );
+            bob.batch_execute("SET row_security = on").await?;
+
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"))
+                .await?;
+            // bob's ACL view is refreshed on a five-second TTL. A new
+            // connection refreshes the shared (user, domain) entry at once.
+            let bob2 = connect_as(h, "rls-bob-2", &namespace, "bob", &bob_token).await?;
+            ensure!(
+                count(&bob2, &table).await? == 2,
+                "disabling RLS should expose every row again"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_roles_and_with_check() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("write");
+
+            let alice =
+                connect_as(h, "rls-write-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY own_rows ON {table} FOR ALL TO bob \
+                     USING (val = 1) WITH CHECK (val = 1)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("GRANT INSERT ON {table} TO bob"))
+                .await?;
+
+            let bob =
+                connect_as(h, "rls-write-bob", &namespace, "bob", &bob_token).await?;
+            bob.batch_execute(&format!("INSERT INTO {table} VALUES (1, 1)"))
+                .await?;
+            ensure!(
+                sqlstate(&bob, &format!("INSERT INTO {table} VALUES (2, 2)")).await?
+                    == "42501",
+                "WITH CHECK must reject a row outside the policy"
+            );
+            ensure!(
+                count(&bob, &table).await? == 1,
+                "bob should see only the row his policy allows"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_conflict_do_nothing_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("conflict");
+
+            let alice =
+                connect_as(h, "rls-conflict-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("INSERT INTO {table} VALUES (1, 1)"))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY own_rows ON {table} FOR ALL TO bob \
+                     USING (val = 1) WITH CHECK (val = 1)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("GRANT INSERT ON {table} TO bob"))
+                .await?;
+
+            let bob =
+                connect_as(h, "rls-conflict-bob", &namespace, "bob", &bob_token).await?;
+            // A conflicting row is skipped: PostgreSQL allows DO NOTHING
+            // under RLS, it needs no SELECT or UPDATE policy.
+            let rows = bob
+                .execute(
+                    &format!(
+                        "INSERT INTO {table} VALUES (1, 1) \
+                         ON CONFLICT (id) DO NOTHING"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(rows == 0, "a conflicting row should be skipped, got {rows}");
+            // A non-conflicting row still passes the INSERT WITH CHECK.
+            let rows = bob
+                .execute(
+                    &format!(
+                        "INSERT INTO {table} VALUES (2, 1) \
+                         ON CONFLICT (id) DO NOTHING"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(rows == 1, "a new row should be inserted, got {rows}");
+            ensure!(
+                sqlstate(
+                    &bob,
+                    &format!(
+                        "INSERT INTO {table} VALUES (3, 2) \
+                         ON CONFLICT (id) DO NOTHING"
+                    )
+                )
+                .await?
+                    == "42501",
+                "WITH CHECK must still reject a new row outside the policy"
+            );
+            // DO UPDATE reads and rewrites the conflicting row, so it stays
+            // refused on an RLS table.
+            ensure!(
+                sqlstate(
+                    &bob,
+                    &format!(
+                        "INSERT INTO {table} VALUES (2, 1) \
+                         ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val"
+                    )
+                )
+                .await?
+                    == "0A000",
+                "ON CONFLICT DO UPDATE must stay unsupported under RLS"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn column_privileges_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("columns");
+
+            let alice =
+                connect_as(h, "rls-col-alice", &namespace, "alice", &alice_token).await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("INSERT INTO {table} VALUES (1, 10), (2, 20)"))
+                .await?;
+            // Suppress the same-domain default ro, then expose one column.
+            alice
+                .batch_execute(&format!("REVOKE ALL ON {table} FROM PUBLIC"))
+                .await?;
+            alice
+                .batch_execute(&format!("GRANT SELECT (val) ON {table} TO bob"))
+                .await?;
+
+            let bob = connect_as(h, "rls-col-bob", &namespace, "bob", &bob_token).await?;
+            let rows = bob.query(&format!("SELECT val FROM {table}"), &[]).await?;
+            ensure!(rows.len() == 2, "bob should read the granted column");
+            ensure!(
+                sqlstate(&bob, &format!("SELECT id FROM {table}")).await? == "42501",
+                "a column without SELECT must be denied"
+            );
+            ensure!(
+                sqlstate(&bob, &format!("SELECT * FROM {table}")).await? == "42501",
+                "SELECT * needs every column"
+            );
+            ensure!(
+                count(&bob, &table).await? == 2,
+                "count(*) only needs some read access"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_policy_update_and_delete() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("mutate");
+
+            let alice =
+                connect_as(h, "rls-mut-alice", &namespace, "alice", &alice_token).await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("INSERT INTO {table} VALUES (1, 1), (2, 2)"))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY visible_one ON {table} FOR ALL TO bob \
+                     USING (val = 1) WITH CHECK (val = 1)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("GRANT UPDATE, DELETE ON {table} TO bob"))
+                .await?;
+
+            let bob = connect_as(h, "rls-mut-bob", &namespace, "bob", &bob_token).await?;
+            // The unseen row is outside the UPDATE policy: no rows affected.
+            bob.batch_execute(&format!("UPDATE {table} SET val = 1 WHERE id = 2"))
+                .await?;
+            // The visible row passes WITH CHECK.
+            bob.batch_execute(&format!("UPDATE {table} SET val = 1 WHERE id = 1"))
+                .await?;
+            // The same visible row with a failing check is refused.
+            ensure!(
+                sqlstate(&bob, &format!("UPDATE {table} SET val = 2 WHERE id = 1"))
+                    .await?
+                    == "42501",
+                "UPDATE WITH CHECK must reject the new row"
+            );
+            // DELETE sees only the policy rows; id=2 is invisible.
+            bob.batch_execute(&format!("DELETE FROM {table} WHERE id = 2"))
+                .await?;
+            ensure!(
+                count(&bob, &table).await? == 1,
+                "DELETE should not remove an invisible row"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn column_update_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("col_update");
+
+            let alice =
+                connect_as(h, "rls-colup-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("INSERT INTO {table} VALUES (1, 10), (2, 20)"))
+                .await?;
+            alice
+                .batch_execute(&format!("REVOKE ALL ON {table} FROM PUBLIC"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "GRANT SELECT (id, val), UPDATE (val) ON {table} TO bob"
+                ))
+                .await?;
+
+            let bob =
+                connect_as(h, "rls-colup-bob", &namespace, "bob", &bob_token).await?;
+            bob.batch_execute(&format!("UPDATE {table} SET val = 11 WHERE id = 1"))
+                .await?;
+            ensure!(
+                sqlstate(&bob, &format!("UPDATE {table} SET id = 9 WHERE id = 1"))
+                    .await?
+                    == "42501",
+                "UPDATE on a column without UPDATE privilege must be denied"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn column_insert_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("col_insert");
+
+            let alice =
+                connect_as(h, "rls-colins-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!("CREATE TABLE {table} (a BIGINT, b BIGINT)"))
+                .await?;
+            alice
+                .batch_execute(&format!("REVOKE ALL ON {table} FROM PUBLIC"))
+                .await?;
+            alice
+                .batch_execute(&format!("GRANT INSERT (a) ON {table} TO bob"))
+                .await?;
+
+            let bob =
+                connect_as(h, "rls-colins-bob", &namespace, "bob", &bob_token).await?;
+            bob.batch_execute(&format!("INSERT INTO {table} (a) VALUES (1)"))
+                .await?;
+            ensure!(
+                sqlstate(&bob, &format!("INSERT INTO {table} (a, b) VALUES (2, 2)"))
+                    .await?
+                    == "42501",
+                "INSERT on a column without INSERT privilege must be denied"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_plan_replans_after_policy_change() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("replan");
+
+            let alice =
+                connect_as(h, "rls-replan-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "INSERT INTO {table} VALUES (1, 1), (2, 2), (3, 2)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY only_one ON {table} FOR SELECT USING (val = 1)"
+                ))
+                .await?;
+
+            let bob =
+                connect_as(h, "rls-replan-bob", &namespace, "bob", &bob_token).await?;
+            let prepared = bob
+                .prepare(&format!("SELECT count(*) FROM {table}"))
+                .await?;
+            let rows: i64 = bob.query_one(&prepared, &[]).await?.get(0);
+            ensure!(
+                rows == 1,
+                "initial policy should expose one row, got {rows}"
+            );
+
+            alice
+                .batch_execute(&format!(
+                    "ALTER POLICY only_one ON {table} USING (val = 2)"
+                ))
+                .await?;
+            // A new connection refreshes the shared (user, domain) ACL entry;
+            // bob's prepared statement must notice the new policy version and
+            // replan from SQL.
+            let bob2 =
+                connect_as(h, "rls-replan-bob-2", &namespace, "bob", &bob_token).await?;
+            let rows: i64 = bob.query_one(&prepared, &[]).await?.get(0);
+            ensure!(
+                rows == 2,
+                "the prepared statement kept the old policy (got {rows})"
+            );
+            ensure!(
+                count(&bob2, &table).await? == 2,
+                "the refreshed connection sees the new policy"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_from_respects_insert_policy() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("copy");
+
+            let alice =
+                connect_as(h, "rls-copy-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY insert_one ON {table} FOR INSERT TO bob \
+                     WITH CHECK (val = 1)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("GRANT INSERT ON {table} TO bob"))
+                .await?;
+
+            let bob =
+                connect_as(h, "rls-copy-bob", &namespace, "bob", &bob_token).await?;
+            let mut sink = pin!(
+                bob.copy_in(&format!("COPY {table} (id, val) FROM STDIN"))
+                    .await
+                    .context("start allowed COPY")?
+            );
+            sink.send(Bytes::from_static(b"1\t1\n"))
+                .await
+                .context("send allowed COPY row")?;
+            let rows = sink.finish().await.context("finish allowed COPY")?;
+            ensure!(rows == 1, "allowed COPY wrote {rows} rows, expected 1");
+
+            let mut sink = pin!(
+                bob.copy_in(&format!("COPY {table} (id, val) FROM STDIN"))
+                    .await
+                    .context("start rejected COPY")?
+            );
+            sink.send(Bytes::from_static(b"2\t2\n"))
+                .await
+                .context("send rejected COPY row")?;
+            match sink.finish().await {
+                Ok(rows) => {
+                    anyhow::bail!("COPY bypassed WITH CHECK and wrote {rows} rows")
+                }
+                Err(error) => {
+                    let db = error
+                        .as_db_error()
+                        .context("COPY rejection should be a server error")?;
+                    ensure!(
+                        db.code().code() == "42501",
+                        "COPY gave {} ({}), expected 42501",
+                        db.code().code(),
+                        db.message()
+                    );
+                }
+            }
+            ensure!(
+                count(&alice, &table).await? == 1,
+                "the rejected COPY row must not be committed"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_can_use_current_user_and_current_setting() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("identity");
+
+            let alice =
+                connect_as(h, "rls-id-alice", &namespace, "alice", &alice_token).await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, owner TEXT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "INSERT INTO {table} VALUES (1, 'alice'), (2, 'bob')"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY own_row ON {table} FOR SELECT \
+                     USING (owner = current_user AND \
+                            current_setting('lakesoul.current_domain') = '{RBAC_TEAM_A}')"
+                ))
+                .await?;
+
+            let bob = connect_as(h, "rls-id-bob", &namespace, "bob", &bob_token).await?;
+            let row = bob
+                .query_one(&format!("SELECT owner FROM {table}"), &[])
+                .await?;
+            ensure!(
+                row.get::<_, String>(0) == "bob",
+                "current_user should select bob's row only"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn policy_columns_need_no_column_grant() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("policycols");
+
+            let alice =
+                connect_as(h, "rls-pcols-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} \
+                     (id BIGINT NOT NULL PRIMARY KEY, tenant TEXT, \
+                      archived BOOLEAN, body TEXT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "INSERT INTO {table} VALUES \
+                     (1, 'a', false, 'x'), (2, 'a', true, 'y')"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY visible ON {table} FOR SELECT \
+                     USING (archived = false)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("REVOKE ALL ON {table} FROM PUBLIC"))
+                .await?;
+            alice
+                .batch_execute(&format!("GRANT SELECT (id, tenant) ON {table} TO bob"))
+                .await?;
+
+            let bob =
+                connect_as(h, "rls-pcols-bob", &namespace, "bob", &bob_token).await?;
+            // `archived` is read by the policy only: no grant is needed.
+            let rows = bob
+                .query(&format!("SELECT id, tenant FROM {table}"), &[])
+                .await
+                .context("policy column read")?;
+            ensure!(
+                rows.len() == 1,
+                "the policy should filter the archived row: {rows:?}"
+            );
+            // `count(*)` has no statement columns of its own; the policy
+            // columns must still be readable and the row count filtered.
+            let count: i64 = bob
+                .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                .await?
+                .get(0);
+            ensure!(count == 1, "count(*) should apply the policy: {count}");
+            // A prepared statement runs the optimizer on later executions
+            // without re-running the analyzer; the exemption must survive.
+            let prepared = bob
+                .prepare(&format!("SELECT id, tenant FROM {table}"))
+                .await?;
+            for attempt in 0..2 {
+                let rows = bob
+                    .query(&prepared, &[])
+                    .await
+                    .with_context(|| format!("prepared execution {attempt}"))?;
+                ensure!(rows.len() == 1, "prepared rows on attempt {attempt}");
+            }
+            // Naming the policy column explicitly is a user read and needs
+            // its own grant.
+            ensure!(
+                sqlstate(&bob, &format!("SELECT archived FROM {table}")).await?
+                    == "42501",
+                "an explicitly selected policy column still needs SELECT"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_compat_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("catalog");
+
+            let alice =
+                connect_as(h, "rls-cat-alice", &namespace, "alice", &alice_token).await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("INSERT INTO {table} VALUES (1, 1), (2, 2)"))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY only_one ON {table} FOR SELECT USING (val = 1)"
+                ))
+                .await?;
+
+            let bob = connect_as(h, "rls-cat-bob", &namespace, "bob", &bob_token).await?;
+            let row = bob
+                .query_one(
+                    "SELECT relrowsecurity, relforcerowsecurity \
+                     FROM pg_catalog.pg_class WHERE relname = $1",
+                    &[&table],
+                )
+                .await
+                .context("pg_class RLS flags")?;
+            ensure!(row.get::<_, bool>(0), "relrowsecurity should be true");
+            ensure!(
+                !row.get::<_, bool>(1),
+                "relforcerowsecurity should be false before FORCE"
+            );
+
+            let row = bob
+                .query_one(
+                    "SELECT policyname, permissive, cmd, qual \
+                     FROM pg_catalog.pg_policies WHERE tablename = $1",
+                    &[&table],
+                )
+                .await
+                .context("pg_policies row")?;
+            ensure!(row.get::<_, String>(0) == "only_one");
+            ensure!(row.get::<_, String>(1) == "PERMISSIVE");
+            ensure!(row.get::<_, String>(2) == "SELECT");
+            ensure!(row.get::<_, String>(3) == "val = 1");
+
+            let row = bob
+                .query_one(
+                    "SELECT polname, polcmd, polpermissive \
+                     FROM pg_catalog.pg_policy WHERE polname = 'only_one'",
+                    &[],
+                )
+                .await
+                .context("pg_policy row")?;
+            ensure!(row.get::<_, String>(0) == "only_one");
+            ensure!(row.get::<_, String>(1) == "r");
+            ensure!(row.get::<_, bool>(2));
+            let qual: String = bob
+                .query_one(
+                    "SELECT pg_get_expr(polqual, 0) FROM pg_catalog.pg_policy \
+                     WHERE polname = 'only_one'",
+                    &[],
+                )
+                .await?
+                .get(0);
+            ensure!(qual == "val = 1", "pg_get_expr should pass policy text");
+
+            // psql's `\d` policy query, sent verbatim: the server rewrites it
+            // past the compatibility blacklist and filters by the relation OID
+            // read from `pg_class`.
+            let relid: u32 = bob
+                .query_one(
+                    "SELECT oid FROM pg_catalog.pg_class WHERE relname = $1",
+                    &[&table],
+                )
+                .await?
+                .get(0);
+            let psql_policy = format!(
+                "SELECT pol.polname, pol.polpermissive,\n\
+                 CASE WHEN pol.polroles = '{{0}}' THEN NULL ELSE \
+                 pg_catalog.array_to_string(array(select rolname from \
+                 pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,\n\
+                 pg_catalog.pg_get_expr(pol.polqual, pol.polrelid),\n\
+                 pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid),\n\
+                 CASE pol.polcmd\n\
+                 WHEN 'r' THEN 'SELECT'\n\
+                 WHEN 'a' THEN 'INSERT'\n\
+                 WHEN 'w' THEN 'UPDATE'\n\
+                 WHEN 'd' THEN 'DELETE'\n\
+                 END AS cmd\n\
+                 FROM pg_catalog.pg_policy pol\n\
+                 WHERE pol.polrelid = '{relid}' ORDER BY 1"
+            );
+            let row = bob
+                .query_one(&psql_policy, &[])
+                .await
+                .context("psql policy query")?;
+            ensure!(row.get::<_, String>(0) == "only_one");
+            ensure!(row.get::<_, bool>(1), "policy should be permissive");
+            ensure!(
+                row.get::<_, Option<String>>(2).is_none(),
+                "PUBLIC policy roles should render as NULL"
+            );
+            ensure!(row.get::<_, String>(3) == "val = 1");
+            ensure!(row.get::<_, Option<String>>(4).is_none());
+            ensure!(row.get::<_, String>(5) == "SELECT");
+
+            // information_schema.column_privileges: a table-level read covers
+            // every column of the relation.
+            let rows = bob
+                .query(
+                    "SELECT grantor, grantee, table_catalog, table_schema, \
+                            column_name, privilege_type, is_grantable \
+                     FROM information_schema.column_privileges \
+                     WHERE table_name = $1 ORDER BY column_name, privilege_type",
+                    &[&table],
+                )
+                .await
+                .context("column_privileges rows")?;
+            ensure!(rows.len() == 2, "expected SELECT on both columns: {rows:?}");
+            ensure!(rows[0].get::<_, String>(4) == "id");
+            ensure!(rows[0].get::<_, String>(5) == "SELECT");
+            ensure!(rows[1].get::<_, String>(4) == "val");
+            ensure!(rows[1].get::<_, String>(5) == "SELECT");
+            ensure!(rows[0].get::<_, String>(0) == "alice");
+            ensure!(rows[0].get::<_, String>(1) == "bob");
+            ensure!(rows[0].get::<_, String>(2) == namespace);
+            ensure!(rows[0].get::<_, String>(3) == "public");
+            ensure!(rows[0].get::<_, String>(6) == "NO");
+
+            // The owner sees the full column privilege set.
+            let rows = alice
+                .query(
+                    "SELECT column_name, privilege_type \
+                     FROM information_schema.column_privileges \
+                     WHERE table_name = $1 ORDER BY column_name, privilege_type",
+                    &[&table],
+                )
+                .await?;
+            ensure!(rows.len() == 6, "owner column privileges: {rows:?}");
+
+            // pg_class.relacl renders the session user's table-level grant.
+            let relacl: Option<String> = bob
+                .query_one(
+                    "SELECT relacl FROM pg_catalog.pg_class WHERE relname = $1",
+                    &[&table],
+                )
+                .await?
+                .get(0);
+            ensure!(
+                relacl.as_deref() == Some("{bob=r/alice}"),
+                "bob relacl: {relacl:?}"
+            );
+            let relacl: Option<String> = alice
+                .query_one(
+                    "SELECT relacl FROM pg_catalog.pg_class WHERE relname = $1",
+                    &[&table],
+                )
+                .await?
+                .get(0);
+            ensure!(
+                relacl.as_deref() == Some("{alice=arwdD/alice}"),
+                "owner relacl: {relacl:?}"
+            );
+
+            // information_schema.table_privileges lists table-level grants.
+            let rows = bob
+                .query(
+                    "SELECT privilege_type \
+                     FROM information_schema.table_privileges \
+                     WHERE table_name = $1 ORDER BY privilege_type",
+                    &[&table],
+                )
+                .await
+                .context("bob table_privileges")?;
+            ensure!(
+                rows.len() == 1 && rows[0].get::<_, String>(0) == "SELECT",
+                "bob table privileges: {rows:?}"
+            );
+            let rows = alice
+                .query(
+                    "SELECT privilege_type \
+                     FROM information_schema.table_privileges \
+                     WHERE table_name = $1 ORDER BY privilege_type",
+                    &[&table],
+                )
+                .await?;
+            let owner_privileges: Vec<String> =
+                rows.iter().map(|row| row.get(0)).collect();
+            ensure!(
+                owner_privileges
+                    == [
+                        "DELETE".to_string(),
+                        "INSERT".to_string(),
+                        "SELECT".to_string(),
+                        "TRUNCATE".to_string(),
+                        "UPDATE".to_string(),
+                    ],
+                "owner table privileges: {owner_privileges:?}"
+            );
+
+            let row = bob
+                .query_one(
+                    "SELECT has_table_privilege($1, 'SELECT'), \
+                            has_column_privilege($1, 'val', 'SELECT'), \
+                            has_any_column_privilege($1, 'SELECT')",
+                    &[&table],
+                )
+                .await
+                .context("has_*_privilege")?;
+            ensure!(row.get::<_, bool>(0), "table SELECT should be granted");
+            ensure!(row.get::<_, bool>(1), "column SELECT should be granted");
+            ensure!(row.get::<_, bool>(2), "any-column SELECT should be granted");
+
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"))
+                .await?;
+            let row = alice
+                .query_one(
+                    "SELECT relforcerowsecurity FROM pg_catalog.pg_class \
+                     WHERE relname = $1",
+                    &[&table],
+                )
+                .await?;
+            ensure!(
+                row.get::<_, bool>(0),
+                "relforcerowsecurity should be true after FORCE"
+            );
+
+            // A column-only user: table-level SELECT is false, the granted
+            // column is true, the other column is false.
+            let columns = unique("catalog_cols");
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {columns} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("REVOKE ALL ON {columns} FROM PUBLIC"))
+                .await?;
+            alice
+                .batch_execute(&format!("GRANT SELECT (val) ON {columns} TO bob"))
+                .await?;
+            // Refresh bob's ACL view after the out-of-band-equivalent grant
+            // sequence above; a new connection refreshes the shared entry.
+            let bob2 =
+                connect_as(h, "rls-cat-bob-2", &namespace, "bob", &bob_token).await?;
+            let row = bob2
+                .query_one(
+                    "SELECT has_table_privilege($1, 'SELECT'), \
+                            has_column_privilege($1, 'val', 'SELECT'), \
+                            has_column_privilege($1, 'id', 'SELECT'), \
+                            has_any_column_privilege($1, 'SELECT')",
+                    &[&columns],
+                )
+                .await?;
+            ensure!(
+                !row.get::<_, bool>(0),
+                "table-level SELECT must be false for a column-only grant"
+            );
+            ensure!(row.get::<_, bool>(1), "granted column SELECT");
+            ensure!(!row.get::<_, bool>(2), "denied column SELECT");
+            ensure!(row.get::<_, bool>(3), "any-column SELECT");
+
+            // Only the column grant is listed, not the table's other columns.
+            let rows = bob2
+                .query(
+                    "SELECT column_name, privilege_type \
+                     FROM information_schema.column_privileges \
+                     WHERE table_name = $1 ORDER BY column_name, privilege_type",
+                    &[&columns],
+                )
+                .await
+                .context("column-only column_privileges")?;
+            ensure!(
+                rows.len() == 1,
+                "a column-only user should see one privilege: {rows:?}"
+            );
+            ensure!(rows[0].get::<_, String>(0) == "val");
+            ensure!(rows[0].get::<_, String>(1) == "SELECT");
+
+            // A column-only grant has no table-level relacl or
+            // table_privileges row.
+            let relacl: Option<String> = bob2
+                .query_one(
+                    "SELECT relacl FROM pg_catalog.pg_class WHERE relname = $1",
+                    &[&columns],
+                )
+                .await?
+                .get(0);
+            ensure!(relacl.is_none(), "column-only relacl: {relacl:?}");
+            let rows = bob2
+                .query(
+                    "SELECT privilege_type \
+                     FROM information_schema.table_privileges \
+                     WHERE table_name = $1",
+                    &[&columns],
+                )
+                .await?;
+            ensure!(
+                rows.is_empty(),
+                "a column-only user has no table privileges: {rows:?}"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            alice
+                .batch_execute(&format!("DROP TABLE {columns}"))
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}

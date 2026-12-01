@@ -1,0 +1,1479 @@
+// SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Project-side PG catalog compatibility for RLS and column privileges.
+//!
+//! The pinned `datafusion-pg-catalog` already provides `pg_class`, `pg_roles`
+//! and the rest of the static catalog, but it has no per-session ACL data.
+//! Rather than fork it for these two features, this module:
+//!
+//! * installs a relation planner that wraps the stock `pg_class` scan,
+//!   replaces `relrowsecurity`/`relforcerowsecurity` with session-aware UDFs
+//!   and appends the stock table's missing `relacl`;
+//! * adds `pg_policy`, `pg_policies`, `information_schema.table_privileges`
+//!   and `information_schema.column_privileges` virtual tables built from the
+//!   ACL view;
+//! * replaces the stock always-true `has_table_privilege` /
+//!   `has_any_column_privilege` UDFs and adds `has_column_privilege`.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use datafusion::arrow::array::{
+    Array, ArrayRef, BooleanArray, Int32Array, RecordBatch, StringArray,
+};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::{Column, DFSchema, TableReference};
+use datafusion::datasource::{DefaultTableSource, MemTable};
+use datafusion::error::{DataFusionError, Result as DFResult};
+use datafusion::logical_expr::planner::{
+    PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning,
+};
+use datafusion::logical_expr::{
+    ColumnarValue, Expr as DfExpr, LogicalPlan, LogicalPlanBuilder, Projection,
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TableSource, TableType,
+    TypeSignature, Volatility,
+};
+use datafusion::physical_plan::{ExecutionPlan, collect};
+use datafusion::sql::sqlparser::ast::{ObjectName, ObjectNamePart, TableFactor};
+use lakesoul_metadata::acl::{
+    AclView, ColumnPrivilegeKind, PolicyCommand, PolicyRole, Privilege, TableAccess,
+};
+
+use crate::policy_rules::PolicySession;
+
+const PG_CATALOG: &str = "pg_catalog";
+const INFORMATION_SCHEMA: &str = "information_schema";
+const PUBLIC_SCHEMA: &str = "public";
+
+/// Register the session-aware privilege UDFs. `register_udf` replaces the
+/// fork's same-named stubs.
+pub(crate) fn register_udfs(
+    context: &datafusion::prelude::SessionContext,
+    policy: Option<Arc<PolicySession>>,
+) {
+    context.register_udf(ScalarUDF::from(PgClassRls::new(
+        "lakesoul_pg_relrowsecurity",
+        policy.clone(),
+        false,
+    )));
+    context.register_udf(ScalarUDF::from(PgClassRls::new(
+        "lakesoul_pg_relforcerowsecurity",
+        policy.clone(),
+        true,
+    )));
+    context.register_udf(ScalarUDF::from(PgPrivilege::new(
+        "has_table_privilege",
+        PrivilegeScope::Table,
+        policy.clone(),
+    )));
+    context.register_udf(ScalarUDF::from(PgPrivilege::new(
+        "has_any_column_privilege",
+        PrivilegeScope::AnyColumn,
+        policy.clone(),
+    )));
+    context.register_udf(ScalarUDF::from(PgPrivilege::new(
+        "has_column_privilege",
+        PrivilegeScope::Column,
+        policy.clone(),
+    )));
+    context.register_udf(ScalarUDF::from(PgClassRelacl::new(policy)));
+    context.register_udf(ScalarUDF::from(PgGetExprPassthrough));
+}
+
+/// `pg_class.relrowsecurity` / `relforcerowsecurity` for the current session.
+#[derive(Debug)]
+struct PgClassRls {
+    name: &'static str,
+    policy: Option<Arc<PolicySession>>,
+    forced: bool,
+}
+
+impl PgClassRls {
+    fn new(name: &'static str, policy: Option<Arc<PolicySession>>, forced: bool) -> Self {
+        Self {
+            name,
+            policy,
+            forced,
+        }
+    }
+}
+
+impl PartialEq for PgClassRls {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.forced == other.forced
+            && match (&self.policy, &other.policy) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for PgClassRls {}
+
+impl std::hash::Hash for PgClassRls {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.forced.hash(state);
+        if let Some(policy) = &self.policy {
+            Arc::as_ptr(policy).hash(state);
+        }
+    }
+}
+
+impl ScalarUDFImpl for PgClassRls {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::exact(vec![DataType::Utf8], Volatility::Stable)
+            });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let names = args.args[0].clone().into_array(args.number_rows)?;
+        let names = names
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| {
+                DataFusionError::Plan(
+                    "relation RLS check requires a text relation name".to_string(),
+                )
+            })?;
+        let mut values = Vec::with_capacity(args.number_rows);
+        for index in 0..args.number_rows {
+            if names.is_null(index) {
+                values.push(false);
+                continue;
+            }
+            let value = match &self.policy {
+                Some(policy) => policy
+                    .acl
+                    .view()
+                    .table_access(&policy.database, names.value(index))
+                    .map(|access| {
+                        if self.forced {
+                            access.rls_forced
+                        } else {
+                            access.rls_enabled
+                        }
+                    })
+                    .unwrap_or(false),
+                None => false,
+            };
+            values.push(value);
+        }
+        Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(values))))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PrivilegeScope {
+    Table,
+    AnyColumn,
+    Column,
+}
+
+/// `has_table_privilege`, `has_any_column_privilege` and
+/// `has_column_privilege`, evaluated against the session's ACL view.
+#[derive(Debug)]
+struct PgPrivilege {
+    name: &'static str,
+    scope: PrivilegeScope,
+    policy: Option<Arc<PolicySession>>,
+}
+
+impl PgPrivilege {
+    fn new(
+        name: &'static str,
+        scope: PrivilegeScope,
+        policy: Option<Arc<PolicySession>>,
+    ) -> Self {
+        Self {
+            name,
+            scope,
+            policy,
+        }
+    }
+}
+
+impl PartialEq for PgPrivilege {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.scope == other.scope
+            && match (&self.policy, &other.policy) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for PgPrivilege {}
+
+impl std::hash::Hash for PgPrivilege {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.scope.hash(state);
+        if let Some(policy) = &self.policy {
+            Arc::as_ptr(policy).hash(state);
+        }
+    }
+}
+
+impl ScalarUDFImpl for PgPrivilege {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        static TABLE_SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::one_of(
+                    vec![
+                        TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8]),
+                        TypeSignature::Exact(vec![
+                            DataType::Utf8,
+                            DataType::Utf8,
+                            DataType::Utf8,
+                        ]),
+                    ],
+                    Volatility::Stable,
+                )
+            });
+        static COLUMN_SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::one_of(
+                    vec![
+                        TypeSignature::Exact(vec![
+                            DataType::Utf8,
+                            DataType::Utf8,
+                            DataType::Utf8,
+                        ]),
+                        TypeSignature::Exact(vec![
+                            DataType::Utf8,
+                            DataType::Utf8,
+                            DataType::Utf8,
+                            DataType::Utf8,
+                        ]),
+                    ],
+                    Volatility::Stable,
+                )
+            });
+        match self.scope {
+            PrivilegeScope::Table | PrivilegeScope::AnyColumn => &TABLE_SIGNATURE,
+            PrivilegeScope::Column => &COLUMN_SIGNATURE,
+        }
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let arrays: Vec<ArrayRef> = args
+            .args
+            .iter()
+            .map(|value| value.clone().into_array(args.number_rows))
+            .collect::<DFResult<_>>()?;
+        let strings: Vec<&StringArray> = arrays
+            .iter()
+            .map(|array| {
+                array.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
+                    DataFusionError::Plan(format!(
+                        "{} requires text arguments",
+                        self.name
+                    ))
+                })
+            })
+            .collect::<DFResult<_>>()?;
+        let mut values = Vec::with_capacity(args.number_rows);
+        for index in 0..args.number_rows {
+            if strings.iter().any(|array| array.is_null(index)) {
+                values.push(false);
+                continue;
+            }
+            let (user, table, column, privilege) = match self.scope {
+                PrivilegeScope::Table | PrivilegeScope::AnyColumn => {
+                    if strings.len() == 2 {
+                        (None, strings[0].value(index), None, strings[1].value(index))
+                    } else {
+                        (
+                            Some(strings[0].value(index)),
+                            strings[1].value(index),
+                            None,
+                            strings[2].value(index),
+                        )
+                    }
+                }
+                PrivilegeScope::Column => {
+                    if strings.len() == 3 {
+                        (
+                            None,
+                            strings[0].value(index),
+                            Some(strings[1].value(index)),
+                            strings[2].value(index),
+                        )
+                    } else {
+                        (
+                            Some(strings[0].value(index)),
+                            strings[1].value(index),
+                            Some(strings[2].value(index)),
+                            strings[3].value(index),
+                        )
+                    }
+                }
+            };
+            values.push(self.allows(user, table, column, privilege));
+        }
+        Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(values))))
+    }
+}
+
+impl PgPrivilege {
+    fn allows(
+        &self,
+        user: Option<&str>,
+        table: &str,
+        column: Option<&str>,
+        privilege: &str,
+    ) -> bool {
+        let Some(policy) = &self.policy else {
+            // No --rbac session: keep the stock "full access" behaviour.
+            return true;
+        };
+        if user.is_some_and(|user| user != policy.user) {
+            return false;
+        }
+        let table_name = table.rsplit('.').next().unwrap_or(table);
+        let view = policy.acl.view();
+        let Some(access) = view.table_access(&policy.database, table_name) else {
+            return false;
+        };
+        let privilege = privilege.to_ascii_uppercase();
+        match (self.scope, column) {
+            (PrivilegeScope::Table, _) => match privilege.as_str() {
+                "SELECT" => access.privilege.can_read(),
+                "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" | "ALL" => {
+                    access.privilege.can_write()
+                }
+                "REFERENCES" => false,
+                _ => false,
+            },
+            (PrivilegeScope::AnyColumn, _) => match privilege.as_str() {
+                "SELECT" => access.can_select_any(),
+                "INSERT" => access.privilege.can_write() || access.columns.any_insert(),
+                "UPDATE" => access.privilege.can_write() || access.columns.any_update(),
+                "ALL" => access.privilege.can_write() || !access.columns.is_empty(),
+                _ => false,
+            },
+            (PrivilegeScope::Column, Some(column)) => {
+                let kind = match privilege.as_str() {
+                    "SELECT" => ColumnPrivilegeKind::Select,
+                    "INSERT" => ColumnPrivilegeKind::Insert,
+                    "UPDATE" => ColumnPrivilegeKind::Update,
+                    _ => return false,
+                };
+                access.column_allowed(column, kind)
+            }
+            (PrivilegeScope::Column, None) => false,
+        }
+    }
+}
+
+/// `pg_class.relacl` for the connection's own table-level grants.
+///
+/// The ACL view holds effective privileges, not PostgreSQL `aclitem[]` rows for
+/// every role. Rendering the session user's entry keeps `psql \dp` and other
+/// catalog clients working: a `{user=letters/grantor}` array literal, or NULL
+/// when the table grants the session no table-level privilege.
+#[derive(Debug)]
+struct PgClassRelacl {
+    policy: Option<Arc<PolicySession>>,
+}
+
+impl PgClassRelacl {
+    fn new(policy: Option<Arc<PolicySession>>) -> Self {
+        Self { policy }
+    }
+}
+
+impl PartialEq for PgClassRelacl {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.policy, &other.policy) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PgClassRelacl {}
+
+impl std::hash::Hash for PgClassRelacl {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if let Some(policy) = &self.policy {
+            Arc::as_ptr(policy).hash(state);
+        }
+    }
+}
+
+impl ScalarUDFImpl for PgClassRelacl {
+    fn name(&self) -> &str {
+        "lakesoul_pg_relacl"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::exact(vec![DataType::Utf8], Volatility::Stable)
+            });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let names = args.args[0].clone().into_array(args.number_rows)?;
+        let names = names
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| {
+                DataFusionError::Plan(
+                    "relation ACL lookup requires a text relation name".to_string(),
+                )
+            })?;
+        let mut builder = datafusion::arrow::array::StringBuilder::new();
+        for index in 0..args.number_rows {
+            let value = match (&self.policy, names.is_null(index)) {
+                (Some(policy), false) => policy
+                    .acl
+                    .view()
+                    .table_access(&policy.database, names.value(index))
+                    .and_then(|access| relacl_text(access, &policy.user)),
+                _ => None,
+            };
+            match value {
+                Some(value) => builder.append_value(value),
+                None => builder.append_null(),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+    }
+}
+
+/// PostgreSQL `relacl` letters for the privileges an effective grant covers.
+fn relacl_text(access: &TableAccess, user: &str) -> Option<String> {
+    let letters = if access.privilege == Privilege::Write {
+        // a=INSERT, r=SELECT, w=UPDATE, d=DELETE, D=TRUNCATE.
+        "arwdD"
+    } else if access.privilege == Privilege::Read {
+        "r"
+    } else {
+        return None;
+    };
+    let grantor = if access.creator.is_empty() {
+        user
+    } else {
+        &access.creator
+    };
+    Some(format!("{{{user}={letters}/{grantor}}}"))
+}
+
+/// `pg_get_expr(text, oid)` over our text-form policy expressions.
+///
+/// The stock UDF returns an empty string; policy `qual`/`with_check` columns
+/// are already text, so passing the first argument through is the useful
+/// catalog behaviour.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PgGetExprPassthrough;
+
+impl ScalarUDFImpl for PgGetExprPassthrough {
+    fn name(&self) -> &str {
+        "pg_get_expr"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::one_of(
+                    vec![
+                        TypeSignature::Exact(vec![DataType::Utf8, DataType::Int32]),
+                        TypeSignature::Exact(vec![DataType::Utf8, DataType::UInt32]),
+                        TypeSignature::Exact(vec![DataType::Utf8, DataType::Int64]),
+                        TypeSignature::Exact(vec![DataType::Utf8, DataType::UInt64]),
+                        TypeSignature::Exact(vec![
+                            DataType::Utf8,
+                            DataType::Int32,
+                            DataType::Boolean,
+                        ]),
+                        TypeSignature::Exact(vec![
+                            DataType::Utf8,
+                            DataType::UInt32,
+                            DataType::Boolean,
+                        ]),
+                        TypeSignature::Exact(vec![
+                            DataType::Utf8,
+                            DataType::Int64,
+                            DataType::Boolean,
+                        ]),
+                        TypeSignature::Exact(vec![
+                            DataType::Utf8,
+                            DataType::UInt64,
+                            DataType::Boolean,
+                        ]),
+                    ],
+                    Volatility::Stable,
+                )
+            });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let values = args.args[0].clone().into_array(args.number_rows)?;
+        let values = values
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| {
+                DataFusionError::Plan(
+                    "pg_get_expr requires a text expression".to_string(),
+                )
+            })?;
+        let mut builder = datafusion::arrow::array::StringBuilder::new();
+        for index in 0..args.number_rows {
+            if values.is_null(index) {
+                builder.append_null();
+            } else {
+                builder.append_value(values.value(index));
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+    }
+}
+
+/// Rewrites the policy query psql sends for `\d <table>`, and the permissions
+/// query it sends for `\dp`.
+///
+/// The compatibility parser's blacklist replaces psql's original policy
+/// statement with an empty stub because of the `array(SELECT ...)` role
+/// expansion. The ACL view already stores roles and policy expressions as
+/// text, so the same projection can be expressed without the array
+/// constructor. The relation OID filter is kept, with its quoted literal
+/// turned into an integer.
+///
+/// `\dp` uses `ARRAY(SELECT ...)` twice for the column and policy columns;
+/// that constructor is unsupported too. Its access-privileges column is kept
+/// and the two array columns are answered as NULL.
+pub(crate) fn rewrite(sql: &str) -> Option<String> {
+    rewrite_policy_query(sql).or_else(|| rewrite_permissions_query(sql))
+}
+
+fn rewrite_policy_query(sql: &str) -> Option<String> {
+    let lower = sql.to_ascii_lowercase();
+    // Match psql's statement, not just any query over `pg_policy`: the
+    // replacement supplies its own projection.
+    if !lower.contains("array(select rolname")
+        || !lower.contains("pol.polroles = '{0}'")
+        || !lower.contains("pg_catalog.pg_get_expr(pol.polqual")
+    {
+        return None;
+    }
+    let marker = "from pg_catalog.pg_policy pol";
+    let start = lower.find("select pol.polname")?;
+    let position = lower.find(marker)?;
+    if start >= position {
+        return None;
+    }
+    let tail = &sql[position + marker.len()..];
+    Some(format!(
+        "{}SELECT pol.polname, pol.polpermissive, \
+         CASE WHEN pol.polroles = 'PUBLIC' THEN NULL ELSE pol.polroles END, \
+         pg_catalog.pg_get_expr(pol.polqual, pol.polrelid), \
+         pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid), \
+         CASE pol.polcmd \
+         WHEN 'r' THEN 'SELECT' \
+         WHEN 'a' THEN 'INSERT' \
+         WHEN 'w' THEN 'UPDATE' \
+         WHEN 'd' THEN 'DELETE' \
+         END AS cmd \
+         {marker}{}",
+        &sql[..start],
+        rewrite_policy_filter(tail)
+    ))
+}
+
+/// psql `\dp` / `\z`: drop the `ARRAY(SELECT ...)` column and policy columns
+/// and keep the relation, access-privileges and filter columns.
+fn rewrite_permissions_query(sql: &str) -> Option<String> {
+    let lower = sql.to_ascii_lowercase();
+    if !lower.contains("as \"access privileges\"")
+        || !lower.contains("as \"column privileges\"")
+    {
+        return None;
+    }
+    let marker = "from pg_catalog.pg_class c";
+    let position = lower.rfind(marker)?;
+    let tail = &sql[position + marker.len()..];
+    if !tail
+        .to_ascii_lowercase()
+        .contains("left join pg_catalog.pg_namespace n")
+    {
+        return None;
+    }
+    Some(format!(
+        "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", \
+         CASE c.relkind \
+         WHEN 'r' THEN 'table' \
+         WHEN 'v' THEN 'view' \
+         WHEN 'm' THEN 'materialized view' \
+         WHEN 'S' THEN 'sequence' \
+         WHEN 'f' THEN 'foreign table' \
+         WHEN 'p' THEN 'partitioned table' \
+         END AS \"Type\", \
+         CASE WHEN c.relacl IS NULL THEN '(none)' ELSE c.relacl END \
+         AS \"Access privileges\", \
+         NULL::TEXT AS \"Column privileges\", \
+         NULL::TEXT AS \"Policies\" \
+         {marker}{tail}"
+    ))
+}
+
+/// `pol.polrelid = '<oid>'` -> `polrelid = <oid>`: the server's oid columns are
+/// integers and its coercion rules do not accept an implicitly quoted number.
+fn rewrite_policy_filter(tail: &str) -> String {
+    let lower = tail.to_ascii_lowercase();
+    let Some(position) = lower.find("pol.polrelid") else {
+        return tail.to_string();
+    };
+    let after = position + "pol.polrelid".len();
+    let rest = &tail[after..];
+    let mut out = String::with_capacity(tail.len());
+    out.push_str(&tail[..position]);
+    if let Some(after_eq) = rest.trim_start().strip_prefix('=')
+        && let Some(quoted) = after_eq.trim_start().strip_prefix('\'')
+        && let Some(end) = quoted.find('\'')
+        && !quoted[..end].is_empty()
+        && quoted[..end].bytes().all(|byte| byte.is_ascii_digit())
+    {
+        out.push_str("polrelid = ");
+        out.push_str(&quoted[..end]);
+        out.push_str(&quoted[end + 1..]);
+        return out;
+    }
+    // Unknown form (`$1`, an expression): keep it, only drop the alias.
+    out.push_str("polrelid");
+    out.push_str(rest);
+    out
+}
+
+/// Relation planner for the virtual RLS catalog tables.
+#[derive(Debug)]
+pub(crate) struct PgCatalogAclPlanner {
+    policy: Arc<PolicySession>,
+}
+
+impl PgCatalogAclPlanner {
+    pub(crate) fn new(policy: Arc<PolicySession>) -> Self {
+        Self { policy }
+    }
+}
+
+impl RelationPlanner for PgCatalogAclPlanner {
+    fn plan_relation(
+        &self,
+        relation: TableFactor,
+        context: &mut dyn RelationPlannerContext,
+    ) -> DFResult<RelationPlanning> {
+        let TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            ..
+        } = &relation
+        else {
+            return Ok(RelationPlanning::Original(Box::new(relation)));
+        };
+        let Some(parts) = object_parts(name) else {
+            return Ok(RelationPlanning::Original(Box::new(relation)));
+        };
+
+        // An unqualified name resolves through `search_path`, where
+        // `pg_catalog` is implicitly searched first.
+        let pg_catalog =
+            parts.len() == 1 || parts.first().is_some_and(|part| *part == PG_CATALOG);
+        if pg_catalog && parts.len() <= 2 {
+            let table = parts.last().copied().unwrap_or_default();
+            match table {
+                "pg_class" => {
+                    let table_ref = TableReference::Partial {
+                        schema: PG_CATALOG.into(),
+                        table: "pg_class".into(),
+                    };
+                    let source = context
+                        .context_provider()
+                        .get_table_source(table_ref.clone())?;
+                    let plan = pg_class_plan(source, table_ref, &self.policy)?;
+                    return Ok(RelationPlanning::Planned(Box::new(
+                        PlannedRelation::new(plan, alias.clone()),
+                    )));
+                }
+                "pg_policy" | "pg_policies" => {
+                    let table_ref = TableReference::Partial {
+                        schema: PG_CATALOG.into(),
+                        table: table.into(),
+                    };
+                    let provider: Arc<dyn TableProvider> = Arc::new(AclPolicyTable::new(
+                        Arc::clone(&self.policy),
+                        table == "pg_policy",
+                    ));
+                    let plan = virtual_table_plan(provider, table_ref)?;
+                    return Ok(RelationPlanning::Planned(Box::new(
+                        PlannedRelation::new(plan, alias.clone()),
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        if let [INFORMATION_SCHEMA, table] = parts.as_slice() {
+            let provider: Option<Arc<dyn TableProvider>> = match *table {
+                "column_privileges" => Some(Arc::new(AclColumnPrivilegesTable::new(
+                    Arc::clone(&self.policy),
+                ))),
+                "table_privileges" => Some(Arc::new(AclTablePrivilegesTable::new(
+                    Arc::clone(&self.policy),
+                ))),
+                _ => None,
+            };
+            if let Some(provider) = provider {
+                let table_ref = TableReference::Partial {
+                    schema: INFORMATION_SCHEMA.into(),
+                    table: (*table).into(),
+                };
+                let plan = virtual_table_plan(provider, table_ref)?;
+                return Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(
+                    plan,
+                    alias.clone(),
+                ))));
+            }
+        }
+
+        Ok(RelationPlanning::Original(Box::new(relation)))
+    }
+}
+
+fn object_parts(name: &ObjectName) -> Option<Vec<&str>> {
+    name.0
+        .iter()
+        .map(|part| match part {
+            ObjectNamePart::Identifier(ident) => Some(ident.value.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn virtual_table_plan(
+    provider: Arc<dyn TableProvider>,
+    table_ref: TableReference,
+) -> DFResult<LogicalPlan> {
+    let source = Arc::new(DefaultTableSource::new(provider)) as Arc<dyn TableSource>;
+    LogicalPlanBuilder::scan(table_ref.clone(), source, None)?
+        .alias(table_ref)?
+        .build()
+}
+
+/// Wrap the stock `pg_class` scan so the two RLS columns come from the
+/// connection's ACL view.
+fn pg_class_plan(
+    source: Arc<dyn TableSource>,
+    table_ref: TableReference,
+    policy: &Arc<PolicySession>,
+) -> DFResult<LogicalPlan> {
+    let scan = LogicalPlanBuilder::scan(table_ref, source, None)?.build()?;
+    let schema = scan.schema().clone();
+    let rls = Arc::new(ScalarUDF::from(PgClassRls::new(
+        "lakesoul_pg_relrowsecurity",
+        Some(Arc::clone(policy)),
+        false,
+    )));
+    let forced = Arc::new(ScalarUDF::from(PgClassRls::new(
+        "lakesoul_pg_relforcerowsecurity",
+        Some(Arc::clone(policy)),
+        true,
+    )));
+    let relacl = Arc::new(ScalarUDF::from(PgClassRelacl::new(Some(Arc::clone(
+        policy,
+    )))));
+    let mut expressions = Vec::with_capacity(schema.fields().len() + 1);
+    for field in schema.fields() {
+        let expression = match field.name().as_str() {
+            "relrowsecurity" => DfExpr::ScalarFunction(
+                datafusion::logical_expr::expr::ScalarFunction::new_udf(
+                    Arc::clone(&rls),
+                    vec![DfExpr::Column(Column::new_unqualified("relname"))],
+                ),
+            )
+            .alias("relrowsecurity"),
+            "relforcerowsecurity" => DfExpr::ScalarFunction(
+                datafusion::logical_expr::expr::ScalarFunction::new_udf(
+                    Arc::clone(&forced),
+                    vec![DfExpr::Column(Column::new_unqualified("relname"))],
+                ),
+            )
+            .alias("relforcerowsecurity"),
+            _ => DfExpr::Column(Column::new_unqualified(field.name())),
+        };
+        expressions.push(expression);
+    }
+    // The stock `pg_class` has no `relacl`; append it so `psql \dp` and
+    // catalog clients that read access privileges do not fail.
+    let qualifier = schema
+        .iter()
+        .next()
+        .and_then(|(qualifier, _)| qualifier.cloned());
+    expressions.push(
+        DfExpr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction::new_udf(
+            Arc::clone(&relacl),
+            vec![DfExpr::Column(Column::new_unqualified("relname"))],
+        ))
+        .alias("relacl"),
+    );
+    let mut fields: Vec<(Option<TableReference>, Arc<Field>)> = schema
+        .iter()
+        .map(|(qualifier, field)| (qualifier.cloned(), Arc::new(field.as_ref().clone())))
+        .collect();
+    fields.push((
+        qualifier,
+        Arc::new(Field::new("relacl", DataType::Utf8, true)),
+    ));
+    let out_schema = Arc::new(DFSchema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    )?);
+    let projection = LogicalPlan::Projection(Projection::try_new_with_schema(
+        expressions,
+        Arc::new(scan),
+        out_schema,
+    )?);
+    LogicalPlanBuilder::from(projection)
+        .alias(TableReference::Partial {
+            schema: PG_CATALOG.into(),
+            table: "pg_class".into(),
+        })?
+        .build()
+}
+
+/// The tables this connection may see, in its own database only. The ACL view
+/// covers every namespace the user can reach; `pg_catalog` is per database.
+fn visible_access<'a>(policy: &PolicySession, view: &'a AclView) -> Vec<&'a TableAccess> {
+    view.tables()
+        .filter(|access| {
+            access.namespace == policy.database
+                && view.table_is_visible(&policy.database, &access.table)
+        })
+        .collect()
+}
+
+fn pg_policy_schema() -> SchemaRef {
+    static SCHEMA: std::sync::LazyLock<SchemaRef> = std::sync::LazyLock::new(|| {
+        Arc::new(Schema::new(vec![
+            Field::new("polname", DataType::Utf8, false),
+            Field::new("polrelid", DataType::Int32, false),
+            Field::new("polcmd", DataType::Utf8, false),
+            Field::new("polpermissive", DataType::Boolean, false),
+            Field::new("polroles", DataType::Utf8, true),
+            Field::new("polqual", DataType::Utf8, true),
+            Field::new("polwithcheck", DataType::Utf8, true),
+        ]))
+    });
+    Arc::clone(&SCHEMA)
+}
+
+fn pg_policies_schema() -> SchemaRef {
+    static SCHEMA: std::sync::LazyLock<SchemaRef> = std::sync::LazyLock::new(|| {
+        Arc::new(Schema::new(vec![
+            Field::new("schemaname", DataType::Utf8, false),
+            Field::new("tablename", DataType::Utf8, false),
+            Field::new("policyname", DataType::Utf8, false),
+            Field::new("permissive", DataType::Utf8, false),
+            Field::new("roles", DataType::Utf8, true),
+            Field::new("cmd", DataType::Utf8, false),
+            Field::new("qual", DataType::Utf8, true),
+            Field::new("with_check", DataType::Utf8, true),
+        ]))
+    });
+    Arc::clone(&SCHEMA)
+}
+
+fn column_privileges_schema() -> SchemaRef {
+    static SCHEMA: std::sync::LazyLock<SchemaRef> = std::sync::LazyLock::new(|| {
+        Arc::new(Schema::new(vec![
+            Field::new("grantor", DataType::Utf8, false),
+            Field::new("grantee", DataType::Utf8, false),
+            Field::new("table_catalog", DataType::Utf8, false),
+            Field::new("table_schema", DataType::Utf8, false),
+            Field::new("table_name", DataType::Utf8, false),
+            Field::new("column_name", DataType::Utf8, false),
+            Field::new("privilege_type", DataType::Utf8, false),
+            Field::new("is_grantable", DataType::Utf8, false),
+        ]))
+    });
+    Arc::clone(&SCHEMA)
+}
+
+fn table_privileges_schema() -> SchemaRef {
+    static SCHEMA: std::sync::LazyLock<SchemaRef> = std::sync::LazyLock::new(|| {
+        Arc::new(Schema::new(vec![
+            Field::new("grantor", DataType::Utf8, false),
+            Field::new("grantee", DataType::Utf8, false),
+            Field::new("table_catalog", DataType::Utf8, false),
+            Field::new("table_schema", DataType::Utf8, false),
+            Field::new("table_name", DataType::Utf8, false),
+            Field::new("privilege_type", DataType::Utf8, false),
+            Field::new("is_grantable", DataType::Utf8, false),
+        ]))
+    });
+    Arc::clone(&SCHEMA)
+}
+
+/// `pg_policy` (the table psql reads) or `pg_policies` (the text view).
+#[derive(Debug)]
+struct AclPolicyTable {
+    policy: Arc<PolicySession>,
+    pg_policy: bool,
+}
+
+impl AclPolicyTable {
+    fn new(policy: Arc<PolicySession>, pg_policy: bool) -> Self {
+        Self { policy, pg_policy }
+    }
+}
+
+#[async_trait]
+impl TableProvider for AclPolicyTable {
+    fn schema(&self) -> SchemaRef {
+        if self.pg_policy {
+            pg_policy_schema()
+        } else {
+            pg_policies_schema()
+        }
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::View
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[DfExpr],
+        limit: Option<usize>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let batch = if self.pg_policy {
+            policy_batch(&self.policy, state).await?
+        } else {
+            policies_batch(&self.policy)?
+        };
+        let table = MemTable::try_new(self.schema(), vec![vec![batch]])?;
+        table.scan(state, projection, filters, limit).await
+    }
+}
+
+async fn policy_batch(
+    policy: &PolicySession,
+    state: &dyn Session,
+) -> DFResult<RecordBatch> {
+    // `polrelid` must be the same OID the stock `pg_class` reports, so psql's
+    // `\d` filter (and client joins on the OID) select this table's policies.
+    let oids = relation_oids(state).await?;
+    let view = policy.acl.view();
+    let mut names = Vec::new();
+    let mut relids = Vec::new();
+    let mut commands = Vec::new();
+    let mut permissive = Vec::new();
+    let mut roles = Vec::new();
+    let mut quals = Vec::new();
+    let mut checks = Vec::new();
+    for access in visible_access(policy, &view) {
+        let relid = oids.get(&access.table).copied().unwrap_or(0);
+        for row in &access.policies {
+            names.push(row.name.clone());
+            relids.push(relid);
+            commands.push(policy_command_char(&row.command));
+            permissive.push(row.permissive);
+            roles.push(roles_text(&row.roles));
+            quals.push(row.using_expr.clone());
+            checks.push(row.check_expr.clone());
+        }
+    }
+    RecordBatch::try_new(
+        pg_policy_schema(),
+        vec![
+            Arc::new(StringArray::from(names)),
+            Arc::new(Int32Array::from(relids)),
+            Arc::new(StringArray::from(commands)),
+            Arc::new(BooleanArray::from(permissive)),
+            Arc::new(StringArray::from(roles)),
+            Arc::new(StringArray::from(quals)),
+            Arc::new(StringArray::from(checks)),
+        ],
+    )
+    .map_err(Into::into)
+}
+
+fn policies_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
+    let view = policy.acl.view();
+    let mut schemas = Vec::new();
+    let mut tables = Vec::new();
+    let mut names = Vec::new();
+    let mut permissive = Vec::new();
+    let mut roles = Vec::new();
+    let mut commands = Vec::new();
+    let mut quals = Vec::new();
+    let mut checks = Vec::new();
+    for access in visible_access(policy, &view) {
+        for row in &access.policies {
+            schemas.push(PUBLIC_SCHEMA.to_string());
+            tables.push(access.table.clone());
+            names.push(row.name.clone());
+            permissive.push(row.permissive);
+            roles.push(roles_text(&row.roles));
+            commands.push(row.command);
+            quals.push(row.using_expr.clone());
+            checks.push(row.check_expr.clone());
+        }
+    }
+    RecordBatch::try_new(
+        pg_policies_schema(),
+        vec![
+            Arc::new(StringArray::from(schemas)),
+            Arc::new(StringArray::from(tables)),
+            Arc::new(StringArray::from(names)),
+            Arc::new(StringArray::from(
+                permissive
+                    .iter()
+                    .map(|value| if *value { "PERMISSIVE" } else { "RESTRICTIVE" })
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(roles)),
+            Arc::new(StringArray::from(
+                commands
+                    .iter()
+                    .map(|command| policy_command_name(*command))
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(quals)),
+            Arc::new(StringArray::from(checks)),
+        ],
+    )
+    .map_err(Into::into)
+}
+
+/// The OIDs the stock `pg_class` assigns to the visible relations.
+///
+/// There is no public name-to-OID accessor in the pinned catalog; the OID
+/// cache is private. Scanning `pg_class` reads the same cache the client's
+/// earlier catalog query used, so the values agree.
+async fn relation_oids(state: &dyn Session) -> DFResult<HashMap<String, i32>> {
+    let Some(provider) = catalog_table(state, PG_CATALOG, "pg_class").await? else {
+        return Ok(HashMap::new());
+    };
+    let table_schema = provider.schema();
+    let (Ok(oid_index), Ok(name_index)) = (
+        table_schema.index_of("oid"),
+        table_schema.index_of("relname"),
+    ) else {
+        return Ok(HashMap::new());
+    };
+    let projection = vec![oid_index, name_index];
+    let plan = provider.scan(state, Some(&projection), &[], None).await?;
+    let batches = collect(plan, state.task_ctx()).await?;
+    let mut oids = HashMap::new();
+    for batch in batches {
+        let (Some(oid), Some(name)) = (
+            batch.column(0).as_any().downcast_ref::<Int32Array>(),
+            batch.column(1).as_any().downcast_ref::<StringArray>(),
+        ) else {
+            continue;
+        };
+        for index in 0..batch.num_rows() {
+            if !name.is_null(index) {
+                oids.insert(name.value(index).to_string(), oid.value(index));
+            }
+        }
+    }
+    Ok(oids)
+}
+
+async fn catalog_table(
+    state: &dyn Session,
+    schema_name: &str,
+    table: &str,
+) -> DFResult<Option<Arc<dyn TableProvider>>> {
+    let catalog_name = state.config_options().catalog.default_catalog.clone();
+    let Some(catalog) = state.catalog_list().catalog(&catalog_name) else {
+        return Ok(None);
+    };
+    let Some(schema) = catalog.schema(schema_name) else {
+        return Ok(None);
+    };
+    schema.table(table).await
+}
+
+/// The column names of one table, as the session's catalog resolves it.
+async fn table_columns(
+    state: &dyn Session,
+    table: &str,
+) -> DFResult<Option<Vec<String>>> {
+    let schema_name = state.config_options().catalog.default_schema.clone();
+    let Some(provider) = catalog_table(state, &schema_name, table).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        provider
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect(),
+    ))
+}
+
+/// `information_schema.column_privileges` for the session's effective grants.
+///
+/// A table-level grant expands to every column of the relation, matching
+/// PostgreSQL; explicit column grants replace that default for the columns
+/// they name. Every row here is held by the connection's own user, so
+/// `grantee` is that user and `grantor` the table creator when known.
+#[derive(Debug)]
+struct AclColumnPrivilegesTable {
+    policy: Arc<PolicySession>,
+}
+
+impl AclColumnPrivilegesTable {
+    fn new(policy: Arc<PolicySession>) -> Self {
+        Self { policy }
+    }
+}
+
+#[async_trait]
+impl TableProvider for AclColumnPrivilegesTable {
+    fn schema(&self) -> SchemaRef {
+        column_privileges_schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::View
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[DfExpr],
+        limit: Option<usize>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let batch = column_privileges_batch(&self.policy, state).await?;
+        let table = MemTable::try_new(self.schema(), vec![vec![batch]])?;
+        table.scan(state, projection, filters, limit).await
+    }
+}
+
+async fn column_privileges_batch(
+    policy: &PolicySession,
+    state: &dyn Session,
+) -> DFResult<RecordBatch> {
+    let view = policy.acl.view();
+    let mut rows: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for access in visible_access(policy, &view) {
+        // PostgreSQL lists column-level SELECT/INSERT/UPDATE; table-level
+        // rights cover every column, and explicit grants add their columns.
+        let table_privileges: &[&str] = if access.privilege.can_write() {
+            &["INSERT", "SELECT", "UPDATE"]
+        } else if access.privilege.can_read() {
+            &["SELECT"]
+        } else {
+            &[]
+        };
+        if !table_privileges.is_empty()
+            && let Some(columns) = table_columns(state, &access.table).await?
+        {
+            for column in columns {
+                for privilege in table_privileges {
+                    rows.insert((
+                        access.table.clone(),
+                        column.clone(),
+                        (*privilege).to_string(),
+                    ));
+                }
+            }
+        }
+        for (column, grants) in access.columns.grants() {
+            for (granted, privilege) in [
+                (grants.select, "SELECT"),
+                (grants.insert, "INSERT"),
+                (grants.update, "UPDATE"),
+            ] {
+                if granted {
+                    rows.insert((
+                        access.table.clone(),
+                        column.to_string(),
+                        privilege.to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut grantors = Vec::with_capacity(rows.len());
+    let mut grantees = Vec::with_capacity(rows.len());
+    let mut catalogs = Vec::with_capacity(rows.len());
+    let mut schemas = Vec::with_capacity(rows.len());
+    let mut tables = Vec::with_capacity(rows.len());
+    let mut columns = Vec::with_capacity(rows.len());
+    let mut privileges = Vec::with_capacity(rows.len());
+    let mut grantable = Vec::with_capacity(rows.len());
+    for (table, column, privilege) in rows {
+        let grantor = view
+            .table_access(&policy.database, &table)
+            .map(|access| access.creator.clone())
+            .filter(|creator| !creator.is_empty())
+            .unwrap_or_else(|| policy.user.clone());
+        grantors.push(grantor);
+        grantees.push(policy.user.clone());
+        catalogs.push(policy.database.clone());
+        schemas.push(PUBLIC_SCHEMA.to_string());
+        tables.push(table);
+        columns.push(column);
+        privileges.push(privilege);
+        grantable.push("NO".to_string());
+    }
+    RecordBatch::try_new(
+        column_privileges_schema(),
+        vec![
+            Arc::new(StringArray::from(grantors)),
+            Arc::new(StringArray::from(grantees)),
+            Arc::new(StringArray::from(catalogs)),
+            Arc::new(StringArray::from(schemas)),
+            Arc::new(StringArray::from(tables)),
+            Arc::new(StringArray::from(columns)),
+            Arc::new(StringArray::from(privileges)),
+            Arc::new(StringArray::from(grantable)),
+        ],
+    )
+    .map_err(Into::into)
+}
+
+/// `information_schema.table_privileges` for the session's effective grants.
+///
+/// Only table-level privileges appear; a user holding column grants alone is
+/// listed by `column_privileges` instead, matching PostgreSQL.
+#[derive(Debug)]
+struct AclTablePrivilegesTable {
+    policy: Arc<PolicySession>,
+}
+
+impl AclTablePrivilegesTable {
+    fn new(policy: Arc<PolicySession>) -> Self {
+        Self { policy }
+    }
+}
+
+#[async_trait]
+impl TableProvider for AclTablePrivilegesTable {
+    fn schema(&self) -> SchemaRef {
+        table_privileges_schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::View
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[DfExpr],
+        limit: Option<usize>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let batch = table_privileges_batch(&self.policy)?;
+        let table = MemTable::try_new(self.schema(), vec![vec![batch]])?;
+        table.scan(state, projection, filters, limit).await
+    }
+}
+
+fn table_privileges_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
+    let view = policy.acl.view();
+    let mut rows: BTreeSet<(String, String)> = BTreeSet::new();
+    for access in visible_access(policy, &view) {
+        let privileges: &[&str] = if access.privilege.can_write() {
+            &["DELETE", "INSERT", "SELECT", "TRUNCATE", "UPDATE"]
+        } else if access.privilege.can_read() {
+            &["SELECT"]
+        } else {
+            &[]
+        };
+        for privilege in privileges {
+            rows.insert((access.table.clone(), (*privilege).to_string()));
+        }
+    }
+
+    let mut grantors = Vec::with_capacity(rows.len());
+    let mut grantees = Vec::with_capacity(rows.len());
+    let mut catalogs = Vec::with_capacity(rows.len());
+    let mut schemas = Vec::with_capacity(rows.len());
+    let mut tables = Vec::with_capacity(rows.len());
+    let mut privileges = Vec::with_capacity(rows.len());
+    let mut grantable = Vec::with_capacity(rows.len());
+    for (table, privilege) in rows {
+        let grantor = view
+            .table_access(&policy.database, &table)
+            .map(|access| access.creator.clone())
+            .filter(|creator| !creator.is_empty())
+            .unwrap_or_else(|| policy.user.clone());
+        grantors.push(grantor);
+        grantees.push(policy.user.clone());
+        catalogs.push(policy.database.clone());
+        schemas.push(PUBLIC_SCHEMA.to_string());
+        tables.push(table);
+        privileges.push(privilege);
+        grantable.push("NO".to_string());
+    }
+    RecordBatch::try_new(
+        table_privileges_schema(),
+        vec![
+            Arc::new(StringArray::from(grantors)),
+            Arc::new(StringArray::from(grantees)),
+            Arc::new(StringArray::from(catalogs)),
+            Arc::new(StringArray::from(schemas)),
+            Arc::new(StringArray::from(tables)),
+            Arc::new(StringArray::from(privileges)),
+            Arc::new(StringArray::from(grantable)),
+        ],
+    )
+    .map_err(Into::into)
+}
+
+fn roles_text(roles: &[PolicyRole]) -> Option<String> {
+    if roles.is_empty() {
+        Some("PUBLIC".to_string())
+    } else {
+        Some(
+            roles
+                .iter()
+                .map(PolicyRole::as_str)
+                .collect::<Vec<_>>()
+                .join(","),
+        )
+    }
+}
+
+fn policy_command_char(command: &PolicyCommand) -> String {
+    match command {
+        PolicyCommand::All => "*",
+        PolicyCommand::Select => "r",
+        PolicyCommand::Insert => "a",
+        PolicyCommand::Update => "w",
+        PolicyCommand::Delete => "d",
+    }
+    .to_string()
+}
+
+fn policy_command_name(command: PolicyCommand) -> &'static str {
+    match command {
+        PolicyCommand::All => "ALL",
+        PolicyCommand::Select => "SELECT",
+        PolicyCommand::Insert => "INSERT",
+        PolicyCommand::Update => "UPDATE",
+        PolicyCommand::Delete => "DELETE",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rewrite;
+
+    /// The statement psql sends for one table's policies in `\d`.
+    const PSQL_POLICY_QUERY: &str = "SELECT pol.polname, pol.polpermissive,
+          CASE WHEN pol.polroles = '{0}' THEN NULL ELSE pg_catalog.array_to_string(array(select rolname from pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,
+          pg_catalog.pg_get_expr(pol.polqual, pol.polrelid),
+          pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid),
+          CASE pol.polcmd
+            WHEN 'r' THEN 'SELECT'
+            WHEN 'a' THEN 'INSERT'
+            WHEN 'w' THEN 'UPDATE'
+            WHEN 'd' THEN 'DELETE'
+            END AS cmd
+        FROM pg_catalog.pg_policy pol
+        WHERE pol.polrelid = '16384' ORDER BY 1;";
+
+    #[test]
+    fn rewrites_the_psql_policy_query() {
+        let rewritten = rewrite(PSQL_POLICY_QUERY).expect("psql policy query");
+        assert!(!rewritten.contains("array(select rolname"));
+        assert!(rewritten.contains("WHERE polrelid = 16384 ORDER BY 1"));
+        assert!(rewritten.contains("pg_catalog.pg_get_expr(pol.polqual"));
+    }
+
+    #[test]
+    fn keeps_statements_before_the_policy_query() {
+        let sql = format!("SELECT 1; {PSQL_POLICY_QUERY}");
+        let rewritten = rewrite(&sql).expect("batched psql policy query");
+        assert!(rewritten.starts_with("SELECT 1; SELECT pol.polname"));
+    }
+
+    /// The permissions query psql sends for `\dp`.
+    const PSQL_PERMISSIONS_QUERY: &str = "SELECT n.nspname as \"Schema\",
+  c.relname as \"Name\",
+  CASE c.relkind WHEN 'r' THEN 'table' END as \"Type\",
+  CASE WHEN pg_catalog.array_length(c.relacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(c.relacl, E'\\n') END AS \"Access privileges\",
+  pg_catalog.array_to_string(ARRAY(SELECT attname FROM pg_catalog.pg_attribute a WHERE attrelid = c.oid), E'\\n') AS \"Column privileges\",
+  pg_catalog.array_to_string(ARRAY(SELECT polname FROM pg_catalog.pg_policy pol WHERE polrelid = c.oid), E'\\n') AS \"Policies\"
+FROM pg_catalog.pg_class c
+     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r') AND c.relname = 't'
+ORDER BY 1, 2;";
+
+    #[test]
+    fn rewrites_the_psql_permissions_query() {
+        let rewritten = rewrite(PSQL_PERMISSIONS_QUERY).expect("psql permissions query");
+        assert!(!rewritten.contains("ARRAY("));
+        assert!(rewritten.contains("c.relacl IS NULL"));
+        assert!(rewritten.contains("AS \"Column privileges\""));
+        assert!(rewritten.contains("LEFT JOIN pg_catalog.pg_namespace n"));
+        assert!(rewritten.ends_with("ORDER BY 1, 2;"));
+    }
+
+    #[test]
+    fn leaves_other_policy_queries_alone() {
+        assert!(rewrite("SELECT * FROM pg_catalog.pg_policy").is_none());
+        assert!(rewrite("SELECT relname FROM pg_catalog.pg_class").is_none());
+        assert!(
+            rewrite(
+                "SELECT pol.polname FROM pg_catalog.pg_policy pol \
+                 WHERE pol.polrelid = 1"
+            )
+            .is_none()
+        );
+    }
+}

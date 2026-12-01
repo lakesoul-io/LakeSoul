@@ -267,8 +267,10 @@ REVOKE ALL ON t FROM bob;
   within the five-second ACL cache for other sessions and the S3 proxy. When a
   refresh changes visibility, prepared statements on that connection are
   replanned before execution, so a revoke cannot be bypassed by an old plan.
-- Role membership, column privileges, `WITH GRANT OPTION`, group ACLs and
-  `information_schema` / `psql \dp` reflection are not implemented.
+- Role membership, `WITH GRANT OPTION` and group ACLs are not implemented.
+  Column privileges and row-level security are supported, including
+  `psql \d` / `\dp`; see
+  [Row-level security and column privileges](row-level-security.md).
 
 ## Creating users
 

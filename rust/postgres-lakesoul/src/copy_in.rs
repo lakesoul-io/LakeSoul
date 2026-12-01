@@ -435,7 +435,27 @@ where
         .downcast_ref::<LakeSoulTableProvider>()
         .is_some()
     {
-        crate::acl::require_table_write(session_context, &database, &table_name).await?;
+        let schema = provider.schema();
+        let columns: Vec<String> = if request.columns.is_empty() {
+            schema
+                .fields()
+                .iter()
+                .map(|field| field.name().clone())
+                .collect()
+        } else {
+            request
+                .columns
+                .iter()
+                .map(normalize_column_ident)
+                .collect::<PgWireResult<_>>()?
+        };
+        crate::acl::require_table_insert(
+            session_context,
+            &database,
+            &table_name,
+            &columns,
+        )
+        .await?;
     } else if provider
         .as_ref()
         .downcast_ref::<lakesoul_datafusion::federation::FederationTableProvider>()

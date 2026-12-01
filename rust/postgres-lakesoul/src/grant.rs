@@ -29,7 +29,8 @@ use datafusion_postgres::QueryHook;
 use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire;
 use lakesoul_metadata::acl::{
-    AclChange, AclGranteeKind, AclRevokeScope, Privilege, TableAccess,
+    AclChange, AclGranteeKind, AclRevokeScope, ColumnPrivilegeKind, Privilege,
+    TableAccess,
 };
 use lakesoul_metadata::{LakeSoulMetaDataError, MetaDataClientRef};
 use pgwire::api::ClientInfo;
@@ -39,7 +40,10 @@ use pgwire::messages::response::TransactionStatus;
 
 use crate::acl::{INSUFFICIENT_PRIVILEGE, PgAclSession, UNDEFINED_TABLE, pg_acl};
 use crate::catalog::PUBLIC_SCHEMA;
-use crate::ddl::{feature_not_supported, name_parts, reject_in_transaction, user_error};
+use crate::ddl::{
+    feature_not_supported, name_parts, normalize_column_ident, reject_in_transaction,
+    user_error,
+};
 use crate::server::ConnectionSession;
 use crate::session_settings::SessionSettingsHook;
 
@@ -49,6 +53,20 @@ use crate::session_settings::SessionSettingsHook;
 enum AclAction {
     Grant(Privilege),
     Revoke(AclRevokeScope),
+}
+
+/// One column-level action from the same GRANT/REVOKE.
+#[derive(Debug, Clone)]
+enum ColumnSpec {
+    Grant {
+        privilege: ColumnPrivilegeKind,
+        columns: Vec<String>,
+    },
+    Revoke {
+        /// `None` revokes every command on the column.
+        privilege: Option<ColumnPrivilegeKind>,
+        columns: Vec<String>,
+    },
 }
 
 /// Tables a statement applies to.
@@ -93,17 +111,18 @@ impl GranteeSpec {
 /// The validated, still connection-independent form of a GRANT/REVOKE.
 #[derive(Debug, Clone)]
 struct ParsedAcl {
-    action: AclAction,
+    grant: bool,
+    /// Table-level action, when the statement has one. A column-only GRANT or
+    /// REVOKE leaves this `None`.
+    table: Option<AclAction>,
+    columns: Vec<ColumnSpec>,
     target: Target,
     grantees: Vec<GranteeSpec>,
 }
 
 impl ParsedAcl {
     fn verb(&self) -> &'static str {
-        match self.action {
-            AclAction::Grant(_) => "GRANT",
-            AclAction::Revoke(_) => "REVOKE",
-        }
+        if self.grant { "GRANT" } else { "REVOKE" }
     }
 }
 
@@ -361,8 +380,11 @@ fn parse_grant(grant: &Grant) -> PgWireResult<ParsedAcl> {
             "AS GRANTOR, GRANTED BY and CURRENT GRANTS are not supported".to_string(),
         ));
     }
+    let (table, columns) = grant_parts(&grant.privileges)?;
     Ok(ParsedAcl {
-        action: AclAction::Grant(grant_level(&grant.privileges)?),
+        grant: true,
+        table,
+        columns,
         target: parse_targets(grant.objects.as_ref())?,
         grantees: parse_grantees(&grant.grantees)?,
     })
@@ -376,81 +398,138 @@ fn parse_revoke(revoke: &Revoke) -> PgWireResult<ParsedAcl> {
     }
     // CASCADE/RESTRICT is accepted as a no-op: there are no dependent grants
     // to cascade to in the LakeSoul ACL model.
+    let (table, columns) = revoke_parts(&revoke.privileges)?;
     Ok(ParsedAcl {
-        action: AclAction::Revoke(revoke_scope(&revoke.privileges)?),
+        grant: false,
+        table,
+        columns,
         target: parse_targets(revoke.objects.as_ref())?,
         grantees: parse_grantees(&revoke.grantees)?,
     })
 }
 
-fn grant_level(privileges: &Privileges) -> PgWireResult<Privilege> {
+fn column_names(columns: &[Ident]) -> PgWireResult<Vec<String>> {
+    if columns.is_empty() {
+        return Err(feature_not_supported(
+            "a column privilege needs at least one column".to_string(),
+        ));
+    }
+    columns.iter().map(normalize_column_ident).collect()
+}
+
+fn grant_parts(
+    privileges: &Privileges,
+) -> PgWireResult<(Option<AclAction>, Vec<ColumnSpec>)> {
+    let mut read = false;
+    let mut write = false;
+    let mut columns = Vec::new();
     match privileges {
-        Privileges::All { .. } => Ok(Privilege::Write),
+        Privileges::All { .. } => write = true,
         Privileges::Actions(actions) => {
-            let mut write = false;
             for action in actions {
                 match action {
-                    Action::Select { columns: None } => {}
-                    Action::Select { columns: Some(_) } => {
-                        return Err(column_privilege_error());
+                    Action::Select { columns: None } => read = true,
+                    Action::Select {
+                        columns: Some(cols),
+                    } => {
+                        columns.push(ColumnSpec::Grant {
+                            privilege: ColumnPrivilegeKind::Select,
+                            columns: column_names(cols)?,
+                        });
                     }
                     Action::Insert { columns: None }
                     | Action::Update { columns: None }
                     | Action::Delete
                     | Action::Truncate => write = true,
-                    Action::Insert { columns: Some(_) }
-                    | Action::Update { columns: Some(_) } => {
-                        return Err(column_privilege_error());
+                    Action::Insert {
+                        columns: Some(cols),
+                    } => {
+                        columns.push(ColumnSpec::Grant {
+                            privilege: ColumnPrivilegeKind::Insert,
+                            columns: column_names(cols)?,
+                        });
+                    }
+                    Action::Update {
+                        columns: Some(cols),
+                    } => {
+                        columns.push(ColumnSpec::Grant {
+                            privilege: ColumnPrivilegeKind::Update,
+                            columns: column_names(cols)?,
+                        });
                     }
                     other => return Err(unsupported_privilege(other)),
                 }
             }
-            Ok(if write {
-                Privilege::Write
-            } else {
-                Privilege::Read
-            })
         }
     }
+    let table = if write {
+        Some(AclAction::Grant(Privilege::Write))
+    } else if read {
+        Some(AclAction::Grant(Privilege::Read))
+    } else {
+        None
+    };
+    Ok((table, columns))
 }
 
-fn revoke_scope(privileges: &Privileges) -> PgWireResult<AclRevokeScope> {
+fn revoke_parts(
+    privileges: &Privileges,
+) -> PgWireResult<(Option<AclAction>, Vec<ColumnSpec>)> {
+    let mut all = false;
+    let mut read = false;
+    let mut write = false;
+    let mut columns = Vec::new();
     match privileges {
-        Privileges::All { .. } => Ok(AclRevokeScope::All),
+        Privileges::All { .. } => all = true,
         Privileges::Actions(actions) => {
-            let mut read = false;
             for action in actions {
                 match action {
                     Action::Select { columns: None } => read = true,
-                    Action::Select { columns: Some(_) } => {
-                        return Err(column_privilege_error());
+                    Action::Select {
+                        columns: Some(cols),
+                    } => {
+                        columns.push(ColumnSpec::Revoke {
+                            privilege: Some(ColumnPrivilegeKind::Select),
+                            columns: column_names(cols)?,
+                        });
                     }
                     Action::Insert { columns: None }
                     | Action::Update { columns: None }
                     | Action::Delete
-                    | Action::Truncate => {}
-                    Action::Insert { columns: Some(_) }
-                    | Action::Update { columns: Some(_) } => {
-                        return Err(column_privilege_error());
+                    | Action::Truncate => write = true,
+                    Action::Insert {
+                        columns: Some(cols),
+                    } => {
+                        columns.push(ColumnSpec::Revoke {
+                            privilege: Some(ColumnPrivilegeKind::Insert),
+                            columns: column_names(cols)?,
+                        });
+                    }
+                    Action::Update {
+                        columns: Some(cols),
+                    } => {
+                        columns.push(ColumnSpec::Revoke {
+                            privilege: Some(ColumnPrivilegeKind::Update),
+                            columns: column_names(cols)?,
+                        });
                     }
                     other => return Err(unsupported_privilege(other)),
                 }
             }
-            // Revoking SELECT (with or without write privileges) removes the
-            // whole grant: this model has no write-without-read state.
-            Ok(if read {
-                AclRevokeScope::Read
-            } else {
-                AclRevokeScope::Write
-            })
         }
     }
-}
-
-fn column_privilege_error() -> PgWireError {
-    feature_not_supported(
-        "column-level privileges are not supported; grant on the whole table".to_string(),
-    )
+    // Revoking SELECT (with or without write privileges) removes the whole
+    // table grant: this model has no write-without-read state.
+    let table = if all {
+        Some(AclAction::Revoke(AclRevokeScope::All))
+    } else if read {
+        Some(AclAction::Revoke(AclRevokeScope::Read))
+    } else if write {
+        Some(AclAction::Revoke(AclRevokeScope::Write))
+    } else {
+        None
+    };
+    Ok((table, columns))
 }
 
 fn unsupported_privilege(action: &Action) -> PgWireError {
@@ -623,33 +702,74 @@ fn build_changes(
         for grantee in &parsed.grantees {
             let (grantee_kind, grantee_domain, grantee_name) =
                 grantee.resolve(&table.domain);
-            match parsed.action {
-                AclAction::Grant(privilege) => {
-                    if privilege == Privilege::Write && grantee_domain != table.domain {
-                        return Err(feature_not_supported(
-                            "a cross-domain grant can only be read-only; \
-                             grant SELECT instead"
-                                .to_string(),
-                        ));
+            if let Some(action) = parsed.table {
+                match action {
+                    AclAction::Grant(privilege) => {
+                        if privilege == Privilege::Write && grantee_domain != table.domain
+                        {
+                            return Err(feature_not_supported(
+                                "a cross-domain grant can only be read-only; \
+                                 grant SELECT instead"
+                                    .to_string(),
+                            ));
+                        }
+                        changes.push(AclChange::GrantTable {
+                            table_id: table.table_id.clone(),
+                            grantee_domain: grantee_domain.clone(),
+                            grantee_kind,
+                            grantee: grantee_name.clone(),
+                            privilege,
+                            granted_by: granted_by.to_string(),
+                        });
                     }
-                    changes.push(AclChange::GrantTable {
-                        table_id: table.table_id.clone(),
-                        grantee_domain,
-                        grantee_kind,
-                        grantee: grantee_name,
-                        privilege,
-                        granted_by: granted_by.to_string(),
-                    });
+                    AclAction::Revoke(scope) => {
+                        changes.push(AclChange::RevokeTable {
+                            table_id: table.table_id.clone(),
+                            grantee_domain: grantee_domain.clone(),
+                            grantee_kind,
+                            grantee: grantee_name.clone(),
+                            scope,
+                            granted_by: granted_by.to_string(),
+                        });
+                    }
                 }
-                AclAction::Revoke(scope) => {
-                    changes.push(AclChange::RevokeTable {
-                        table_id: table.table_id.clone(),
-                        grantee_domain,
-                        grantee_kind,
-                        grantee: grantee_name,
-                        scope,
-                        granted_by: granted_by.to_string(),
-                    });
+            }
+            for spec in &parsed.columns {
+                match spec {
+                    ColumnSpec::Grant { privilege, columns } => {
+                        if *privilege != ColumnPrivilegeKind::Select
+                            && grantee_domain != table.domain
+                        {
+                            return Err(feature_not_supported(
+                                "a cross-domain column grant can only be SELECT"
+                                    .to_string(),
+                            ));
+                        }
+                        for column in columns {
+                            changes.push(AclChange::GrantColumn {
+                                table_id: table.table_id.clone(),
+                                grantee_domain: grantee_domain.clone(),
+                                grantee_kind,
+                                grantee: grantee_name.clone(),
+                                column: column.clone(),
+                                privilege: *privilege,
+                                granted_by: granted_by.to_string(),
+                            });
+                        }
+                    }
+                    ColumnSpec::Revoke { privilege, columns } => {
+                        for column in columns {
+                            changes.push(AclChange::RevokeColumn {
+                                table_id: table.table_id.clone(),
+                                grantee_domain: grantee_domain.clone(),
+                                grantee_kind,
+                                grantee: grantee_name.clone(),
+                                column: column.clone(),
+                                privilege: *privilege,
+                                granted_by: granted_by.to_string(),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -736,7 +856,10 @@ mod tests {
         let parsed = parse_acl(&parse("GRANT SELECT ON t TO bob"))
             .expect("grant")
             .expect("valid");
-        assert!(matches!(parsed.action, AclAction::Grant(Privilege::Read)));
+        assert!(matches!(
+            parsed.table,
+            Some(AclAction::Grant(Privilege::Read))
+        ));
         assert!(matches!(parsed.target, Target::Tables(ref names) if names == &["t"]));
         assert_eq!(
             parsed.grantees,
@@ -751,7 +874,10 @@ mod tests {
         ))
         .expect("grant")
         .expect("valid");
-        assert!(matches!(parsed.action, AclAction::Grant(Privilege::Write)));
+        assert!(matches!(
+            parsed.table,
+            Some(AclAction::Grant(Privilege::Write))
+        ));
         assert_eq!(
             parsed.grantees,
             vec![
@@ -776,23 +902,60 @@ mod tests {
             parse_acl(&parse(sql))
                 .expect("revoke")
                 .expect("valid")
-                .action
+                .table
         };
         assert!(matches!(
             revoke("REVOKE ALL ON t FROM bob"),
-            AclAction::Revoke(AclRevokeScope::All)
+            Some(AclAction::Revoke(AclRevokeScope::All))
         ));
         assert!(matches!(
             revoke("REVOKE SELECT ON t FROM bob"),
-            AclAction::Revoke(AclRevokeScope::Read)
+            Some(AclAction::Revoke(AclRevokeScope::Read))
         ));
         assert!(matches!(
             revoke("REVOKE INSERT, UPDATE ON t FROM bob"),
-            AclAction::Revoke(AclRevokeScope::Write)
+            Some(AclAction::Revoke(AclRevokeScope::Write))
         ));
         assert!(matches!(
             revoke("REVOKE SELECT, INSERT ON t FROM bob"),
-            AclAction::Revoke(AclRevokeScope::Read)
+            Some(AclAction::Revoke(AclRevokeScope::Read))
+        ));
+    }
+
+    #[test]
+    fn parses_column_privileges() {
+        let parsed = parse_acl(&parse(
+            "GRANT SELECT (id, status), UPDATE (status) ON t TO bob",
+        ))
+        .expect("grant")
+        .expect("valid");
+        assert!(parsed.table.is_none());
+        assert_eq!(parsed.columns.len(), 2);
+        assert!(matches!(
+            &parsed.columns[0],
+            ColumnSpec::Grant {
+                privilege: ColumnPrivilegeKind::Select,
+                columns,
+            } if columns == &["id".to_string(), "status".to_string()]
+        ));
+        assert!(matches!(
+            &parsed.columns[1],
+            ColumnSpec::Grant {
+                privilege: ColumnPrivilegeKind::Update,
+                columns,
+            } if columns == &["status".to_string()]
+        ));
+
+        let parsed = parse_acl(&parse("REVOKE SELECT (status) ON t FROM bob"))
+            .expect("revoke")
+            .expect("valid");
+        assert!(parsed.table.is_none());
+        assert!(matches!(
+            &parsed.columns[0],
+            ColumnSpec::Revoke {
+                privilege: Some(ColumnPrivilegeKind::Select),
+                columns,
+            } if columns == &["status".to_string()]
         ));
     }
 
@@ -800,7 +963,6 @@ mod tests {
     fn rejects_unsupported_clauses() {
         for sql in [
             "GRANT SELECT ON t TO bob WITH GRANT OPTION",
-            "GRANT SELECT(id) ON t TO bob",
             "GRANT REFERENCES ON t TO bob",
             "GRANT INSERT ON t TO GROUP g",
             "GRANT SELECT ON DATABASE db TO bob",

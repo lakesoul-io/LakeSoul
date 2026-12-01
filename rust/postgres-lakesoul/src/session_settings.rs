@@ -445,6 +445,34 @@ impl SessionSettingsHook {
         client: &mut dyn HookClient,
     ) -> Option<PgWireResult<Response>> {
         match set {
+            Set::SingleAssignment {
+                scope,
+                hivevar,
+                variable,
+                values,
+            } if !*hivevar
+                && normalized_parameter(variable)
+                    .eq_ignore_ascii_case("row_security") =>
+            {
+                match scope {
+                    None | Some(ContextModifier::Session) => {}
+                    Some(ContextModifier::Local) => {
+                        return Some(Err(feature_not_supported(
+                            "SET LOCAL row_security is not supported: row \
+                             security is a connection-local setting; use SET \
+                             row_security"
+                                .to_string(),
+                        )));
+                    }
+                    Some(ContextModifier::Global) => {
+                        return Some(Err(feature_not_supported(
+                            "SET GLOBAL is not supported: use SET or SET SESSION"
+                                .to_string(),
+                        )));
+                    }
+                }
+                Some(assign_row_security(values, client))
+            }
             Set::SetTimeZone { local, value } => {
                 if *local {
                     return Some(assign_local_time_zone(value, context, client).await);
@@ -555,6 +583,16 @@ impl SessionSettingsHook {
                 }
             }
         }
+        if matches!(reset, Reset::ALL)
+            || matches!(
+                reset,
+                Reset::ConfigurationParameter(variable)
+                    if normalized_parameter(variable)
+                        .eq_ignore_ascii_case("row_security")
+            )
+        {
+            reset_row_security(client);
+        }
         match reset {
             Reset::ALL => {
                 note_session_time_zone(client);
@@ -594,6 +632,7 @@ impl SessionSettingsHook {
                     // connection-local overrides `SET`/`set_config` wrote.
                     session.session.parameters.reset_all();
                 }
+                reset_row_security(client);
                 let defaults = session_defaults(client)?;
                 defaults.restore_all(context, client.metadata_mut())?;
                 crate::cursor::clear_with_portals(client);
@@ -922,6 +961,63 @@ pub(crate) fn canonical_time_travel(raw: &str) -> Result<Option<String>, String>
 
 fn expr_text(expr: &Expr) -> String {
     expr.to_string()
+}
+
+/// Apply `SET row_security = on|off`.
+///
+/// The value is stored both in the PostgreSQL parameter map (`SHOW`) and in
+/// the connection's [`PolicySession`], which the planner rules read.
+fn assign_row_security(
+    values: &[Expr],
+    client: &mut dyn HookClient,
+) -> PgWireResult<Response> {
+    if values.len() != 1 {
+        return Err(invalid_row_security_value(
+            &values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    let raw = values[0].to_string();
+    let raw = raw.trim_matches('\'');
+    let enabled =
+        parse_row_security(raw).ok_or_else(|| invalid_row_security_value(raw))?;
+    if let Some(session) = client.session_extensions().get::<ConnectionSession>() {
+        session
+            .session
+            .parameters
+            .set("row_security", if enabled { "on" } else { "off" });
+        if let Some(policy) = session.session.policy() {
+            policy.set_row_security(enabled);
+        }
+    }
+    Ok(Response::Execution(Tag::new("SET")))
+}
+
+pub(crate) fn parse_row_security(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" | "default" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn reset_row_security(client: &dyn HookClient) {
+    if let Some(session) = client.session_extensions().get::<ConnectionSession>()
+        && let Some(policy) = session.session.policy()
+    {
+        policy.set_row_security(true);
+    }
+}
+
+fn invalid_row_security_value(value: &str) -> PgWireError {
+    PgWireError::UserError(Box::new(ErrorInfo::new(
+        "ERROR".to_string(),
+        INVALID_PARAMETER_VALUE.to_string(),
+        format!("invalid value for parameter \"row_security\": \"{value}\""),
+    )))
 }
 
 fn invalid_time_travel_value(value: &str, detail: Option<&str>) -> PgWireError {

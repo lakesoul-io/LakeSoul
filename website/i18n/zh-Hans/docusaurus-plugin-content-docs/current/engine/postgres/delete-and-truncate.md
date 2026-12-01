@@ -38,6 +38,8 @@ CDC tombstone 是可 rebase 的 merge commit：兼容的并发写会并入新 sn
 
 `DELETE ... RETURNING` 返回被删除的行。结果在 metadata commit 之前收集，并受服务端结果行数/字节数限制。
 
+开启 `--rbac` 时，`DELETE` 应用表的 `DELETE` 行策略；有 `WHERE` 或 `RETURNING` 时还会应用 `SELECT` 策略。谓词读取的列需要列级 `SELECT` 权限；`DELETE` 本身没有列级形式。见[行级安全与列级权限](row-level-security.md)。
+
 ### 边界
 
 - `DELETE ... USING`、`ORDER BY`、`LIMIT` 和多表 DELETE 在 Phase 1 以 `0A000` 拒绝。
@@ -60,6 +62,8 @@ TRUNCATE TABLE IF EXISTS staging;              -- 表不存在时成功
 - 多表 TRUNCATE 在一个 metadata 事务中发布：要么全部清空，要么都不变。
 - `ONLY`、`CASCADE`、`RESTART IDENTITY` 接受为 no-op（不发送 `NOTICE`）：LakeSoul 没有继承、外键或 sequence。
 - 表不存在时返回 `42P01`，除非指定 `IF EXISTS`。
+- 开启 `--rbac` 时，`TRUNCATE` 需要表级写权限；只有列级 grant 不够。行策略
+  不作用于 `TRUNCATE`，与 PostgreSQL 一致。
 
 Phase 1 中 `TRUNCATE` 在显式事务块内会被拒绝，原因与重写 DELETE 相同。
 

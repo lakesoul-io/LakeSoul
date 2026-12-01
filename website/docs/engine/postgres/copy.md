@@ -100,6 +100,11 @@ date/time) instead of writing a different value.
   statement reports `57014`. The connection stays usable.
 - Rows are buffered in memory until `CopyDone`, because one statement must
   become one commit. Split very large loads into several `COPY` statements.
+- With `--rbac`, `COPY` enforces row policies and column privileges like the
+  equivalent `SELECT` / `INSERT`: `COPY ... FROM` applies the `INSERT` column
+  checks and `WITH CHECK` policies, `COPY ... TO` applies the `SELECT` column
+  checks and `USING` policies. See
+  [Row-level security and column privileges](row-level-security.md).
 
 ## Export: COPY TO STDOUT
 

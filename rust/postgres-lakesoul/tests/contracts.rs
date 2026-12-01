@@ -54,6 +54,9 @@ mod ivm_contract;
 #[path = "contracts/rbac_contract.rs"]
 mod rbac_contract;
 
+#[path = "contracts/rls_contract.rs"]
+mod rls_contract;
+
 #[path = "contracts/read_snapshot_contract.rs"]
 mod read_snapshot_contract;
 
