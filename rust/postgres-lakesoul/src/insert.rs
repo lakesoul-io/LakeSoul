@@ -13,9 +13,11 @@
 //! planned by [`lakesoul_datafusion::planner::upsert`]; this module only
 //! routes it there.
 //!
-//! `INSERT ... VALUES ... RETURNING` is projected from the write's input
-//! plan, so the returned rows are the values the sink consumed. `RETURNING`
-//! over `INSERT ... SELECT`, `ON CONFLICT` and `UPDATE` is still refused.
+//! `INSERT ... RETURNING` evaluates the write's input plan a second time,
+//! before the write, and projects the returned rows from it. That is only
+//! sound when the source produces the same rows twice, so a source that reads
+//! a table or calls a non-immutable function is refused; `VALUES` of literals
+//! and parameters, and a `SELECT` of them, qualify.
 //!
 //! `COPY ... FROM STDIN` uses the same write path through
 //! [`execute_copy_write`]: it plans the `Dml` node directly from the decoded
@@ -1293,10 +1295,10 @@ fn reject_unsupported(insert: &Insert) -> PgWireResult<()> {
                 "INSERT ... RETURNING needs a source".to_string(),
             ));
         };
-        // A SELECT source is re-evaluated for RETURNING from the write's
-        // input plan. Table scans and parameters are deterministic; a volatile
-        // source function would be evaluated twice, so keep the same boundary
-        // VALUES uses and refuse it.
+        // RETURNING evaluates the source a second time. `VALUES` rows are
+        // limited to literals and parameters here; every source is also
+        // checked on its plan in `plan_target`, which refuses one that reads
+        // a table or calls a non-immutable function.
         if let SetExpr::Values(values) = source.body.as_ref() {
             for row in &values.rows {
                 for expr in &row.content {
@@ -1521,14 +1523,41 @@ async fn plan_target(
 ) -> PgWireResult<LogicalPlan> {
     // The namespace is resolved by the catalog while planning, so the
     // statement's own spelling is kept.
-    session_context
+    let plan = session_context
         .state()
         .statement_to_plan(DfStatement::Statement(Box::new(Statement::Insert(
             target.statement.clone(),
         ))))
         .await
         .and_then(lakesoul_datafusion::pg_plan::cast_values_to_declared_types)
-        .map_err(|error| PgWireError::ApiError(Box::new(error)))
+        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+    // RETURNING evaluates the source a second time, before the write and
+    // without a fixed snapshot, so it must produce the rows the write will.
+    if target.returning.is_some()
+        && let LogicalPlan::Dml(dml) = &plan
+    {
+        use lakesoul_datafusion::pg_plan::{
+            UnrepeatableSource, unrepeatable_returning_source,
+        };
+        match unrepeatable_returning_source(&dml.input) {
+            Some(UnrepeatableSource::ReadsTable) => {
+                return Err(feature_not_supported(
+                    "INSERT ... RETURNING with a source that reads a table is not \
+                     supported"
+                        .to_string(),
+                ));
+            }
+            Some(UnrepeatableSource::Reevaluates) => {
+                return Err(feature_not_supported(
+                    "INSERT ... RETURNING with a volatile or stable function or a \
+                     subquery in its source is not supported"
+                        .to_string(),
+                ));
+            }
+            None => {}
+        }
+    }
+    Ok(plan)
 }
 
 fn write_mode(session_context: &SessionContext) -> PgWireResult<Arc<LakeSoulWriteMode>> {

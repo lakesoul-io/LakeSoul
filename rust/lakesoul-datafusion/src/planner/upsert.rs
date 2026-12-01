@@ -37,13 +37,11 @@ use std::sync::Arc;
 
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{Column, DFSchema, DFSchemaRef, ScalarValue, TableReference};
 use datafusion::datasource::{DefaultTableSource, source_as_provider};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder, TableSource,
-    Volatility, when,
+    Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder, TableSource, when,
 };
 use datafusion::prelude::SessionContext;
 use datafusion::sql::parser::Statement as DfStatement;
@@ -486,17 +484,18 @@ async fn plan_upsert_impl(
     // subqueries.
     let wants_returning = insert.returning.is_some();
     if wants_returning {
-        if incoming.exists(|node| Ok(matches!(node, LogicalPlan::TableScan(_))))? {
-            return Err(UpsertPlanError::Unsupported(
-                RETURNING_TABLE_SOURCE.to_string(),
-            ));
-        }
-        if incoming
-            .exists(|node| Ok(node.expressions().iter().any(repeats_differently)))?
-        {
-            return Err(UpsertPlanError::Unsupported(
-                RETURNING_REEVALUATION.to_string(),
-            ));
+        match crate::pg_plan::unrepeatable_returning_source(&incoming) {
+            Some(crate::pg_plan::UnrepeatableSource::ReadsTable) => {
+                return Err(UpsertPlanError::Unsupported(
+                    RETURNING_TABLE_SOURCE.to_string(),
+                ));
+            }
+            Some(crate::pg_plan::UnrepeatableSource::Reevaluates) => {
+                return Err(UpsertPlanError::Unsupported(
+                    RETURNING_REEVALUATION.to_string(),
+                ));
+            }
+            None => {}
         }
     }
     // The legacy full-row EXCLUDED form (CDC and custom merge tables) writes
@@ -727,8 +726,11 @@ async fn plan_upsert_impl(
         // that repeated row fails this plan first, in which case that error
         // is reported instead. Nothing is published or returned either way.
         if wants_returning {
-            if repeats_differently(&where_expr)
-                || assignments.iter().flatten().any(repeats_differently)
+            if crate::pg_plan::reevaluates_differently(&where_expr)
+                || assignments
+                    .iter()
+                    .flatten()
+                    .any(crate::pg_plan::reevaluates_differently)
             {
                 return Err(UpsertPlanError::Unsupported(
                     RETURNING_REEVALUATION.to_string(),
@@ -2033,26 +2035,6 @@ const RETURNING_TABLE_SOURCE: &str = "RETURNING and a source that reads a table"
 /// The refusal for a RETURNING whose second evaluation could differ.
 const RETURNING_REEVALUATION: &str = "RETURNING and a volatile or stable function or a \
      subquery in its source, SET or WHERE";
-
-/// Whether evaluating `expr` again for RETURNING could give a different value
-/// than the write saw: it calls a function that is not immutable (`random()`,
-/// and also `now()`, whose second evaluation sees a later time) or holds a
-/// subquery, which reads outside the fixed snapshot.
-fn repeats_differently(expr: &Expr) -> bool {
-    expr.exists(|node| {
-        Ok(match node {
-            Expr::ScalarFunction(function) => {
-                function.func.signature().volatility != Volatility::Immutable
-            }
-            Expr::ScalarSubquery(_)
-            | Expr::Exists(_)
-            | Expr::InSubquery(_)
-            | Expr::SetComparison(_) => true,
-            _ => false,
-        })
-    })
-    .expect("the visitor never fails")
-}
 
 fn table_is_append_only(table_info: &lakesoul_metadata_proto::entity::TableInfo) -> bool {
     serde_json::from_str::<crate::catalog::LakeSoulTableProperty>(&table_info.properties)

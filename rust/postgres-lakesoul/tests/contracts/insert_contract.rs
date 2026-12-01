@@ -672,8 +672,13 @@ async fn returning_returns_inserted_rows(h: &Harness) -> Result<()> {
     Ok(())
 }
 
-/// `INSERT ... SELECT ... RETURNING` reports the rows the write consumed,
-/// with the same column names and NULL handling as a `VALUES` source.
+/// `INSERT ... SELECT ... RETURNING` evaluates the source a second time for
+/// the returned rows, so only a source that produces the same rows twice is
+/// accepted: a `SELECT` of literals or parameters returns the rows the write
+/// consumed, with the same column names and NULL handling as `VALUES`. A
+/// source that reads a table (no snapshot is pinned between the two reads) or
+/// calls a non-immutable function is refused with `0A000` on both protocols
+/// and writes nothing; without `RETURNING` the table source still inserts.
 async fn returning_from_select(h: &Harness) -> Result<()> {
     h.lake
         .batch_execute("CREATE TABLE returning_src (id INTEGER, val INTEGER, label TEXT)")
@@ -682,44 +687,62 @@ async fn returning_from_select(h: &Harness) -> Result<()> {
     h.lake
         .batch_execute(
             "INSERT INTO returning_src VALUES \
-             (5601, 61, 'from-select'), (5602, NULL, NULL)",
+             (5611, 71, 'from-table'), (5612, NULL, NULL)",
         )
         .await
         .context("seed returning_src")?;
 
-    let messages = h
-        .lake
-        .simple_query(
-            "INSERT INTO empty_items (id, val, label) \
-             SELECT id, val, label FROM returning_src \
-             RETURNING id, val, label",
-        )
-        .await
-        .context("simple INSERT ... SELECT ... RETURNING")?;
-    let rows = messages
-        .iter()
-        .filter_map(|message| match message {
-            SimpleQueryMessage::Row(row) => Some(row),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    ensure_eq("SELECT RETURNING row count", rows.len(), 2)?;
-    ensure_eq("SELECT RETURNING id", rows[0].get("id"), Some("5601"))?;
-    ensure_eq("SELECT RETURNING val", rows[0].get("val"), Some("61"))?;
-    ensure_eq("SELECT RETURNING label", rows[1].get("label"), None)?;
+    let returned = |messages: Vec<SimpleQueryMessage>| {
+        messages
+            .into_iter()
+            .filter_map(|message| match message {
+                SimpleQueryMessage::Row(row) => Some(
+                    (0..row.len())
+                        .map(|i| row.get(i).map(str::to_owned))
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let rows = returned(
+        h.lake
+            .simple_query(
+                "INSERT INTO empty_items (id, val, label) \
+                 SELECT 5601, 61, 'from-select' RETURNING id, val, label",
+            )
+            .await
+            .context("simple INSERT ... SELECT literals ... RETURNING")?,
+    );
+    ensure_eq(
+        "SELECT RETURNING row",
+        rows,
+        vec![vec![
+            Some("5601".to_string()),
+            Some("61".to_string()),
+            Some("from-select".to_string()),
+        ]],
+    )?;
+    let rows = returned(
+        h.lake
+            .simple_query(
+                "INSERT INTO empty_items (id, val, label) \
+                 SELECT 5602, NULL AS val, NULL AS label RETURNING id, val, label",
+            )
+            .await
+            .context("simple INSERT ... SELECT NULLs ... RETURNING")?,
+    );
+    ensure_eq(
+        "SELECT RETURNING NULLs",
+        rows,
+        vec![vec![Some("5602".to_string()), None, None]],
+    )?;
 
-    h.lake
-        .batch_execute("TRUNCATE TABLE returning_src")
-        .await
-        .context("truncate returning_src")?;
-    h.lake
-        .batch_execute("INSERT INTO returning_src VALUES (5603, 63, 'extended')")
-        .await?;
     let statement = h
         .lake
         .prepare_typed(
             "INSERT INTO empty_items (id, val, label) \
-             SELECT id, $1, label FROM returning_src \
+             SELECT 5603, $1, 'extended' \
              RETURNING id AS new_id, val, label AS new_label",
             &[Type::INT4],
         )
@@ -746,16 +769,60 @@ async fn returning_from_select(h: &Harness) -> Result<()> {
         "extended".to_string(),
     )?;
 
+    let before = h.authoritative_snapshot().await?;
+    for (sql, case) in [
+        (
+            "INSERT INTO empty_items (id, val, label) \
+             SELECT id, val, label FROM returning_src RETURNING id",
+            "source reads another table",
+        ),
+        (
+            "INSERT INTO empty_items (id, val, label) \
+             SELECT id + 100, val, label FROM empty_items WHERE id = 5601 RETURNING id",
+            "source reads the target",
+        ),
+        (
+            "INSERT INTO empty_items (id, val, label) \
+             SELECT 5604, CAST(random() * 10 AS INTEGER), 'random' RETURNING id",
+            "volatile source function",
+        ),
+    ] {
+        for protocol in Protocol::BOTH {
+            let code = rejection(&h.lake, sql, protocol).await?;
+            ensure_eq(
+                &format!("{case}/{}: SQLSTATE", protocol.label()),
+                code.as_deref(),
+                Some("0A000"),
+            )?;
+        }
+    }
+    let after = h.authoritative_snapshot().await?;
+    ensure_snapshot_unchanged(
+        &before,
+        &after,
+        "refused INSERT ... SELECT ... RETURNING",
+    )?;
+
+    h.lake
+        .batch_execute(
+            "INSERT INTO empty_items (id, val, label) \
+             SELECT id, val, label FROM returning_src",
+        )
+        .await
+        .context("INSERT ... SELECT from a table without RETURNING")?;
     ensure_eq(
         "SELECT RETURNING rows committed",
         lake_i64(
             h,
-            "SELECT count(*) FROM empty_items WHERE id BETWEEN 5601 AND 5603",
+            "SELECT count(*) FROM empty_items WHERE id BETWEEN 5601 AND 5612",
         )
         .await?,
-        3,
+        5,
     )?;
-    eprintln!("PASS case=insert-returning-select simple=rows extended=rows aliases=ok");
+    eprintln!(
+        "PASS case=insert-returning-select literals=rows params=rows \
+         table-source=0A000 volatile=0A000 without-returning=inserted"
+    );
     Ok(())
 }
 

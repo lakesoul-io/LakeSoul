@@ -32,9 +32,13 @@ INSERT INTO slt_parts VALUES (1, 1, 99) ON CONFLICT (id) DO NOTHING
 statement error (0A000)
 DELETE FROM slt_parts USING slt_parts AS other WHERE slt_parts.id = other.id
 
-# RETURNING can project columns from an INSERT SELECT, but not expressions.
+# RETURNING projects columns, not expressions.
 statement error (0A000)
-INSERT INTO slt_parts SELECT 4, id, 40 FROM slt_parts WHERE part = 1 RETURNING id + 1
+INSERT INTO slt_parts VALUES (4, 1, 40) RETURNING id + 1
+
+# RETURNING evaluates the source again, so a source that reads a table is refused.
+statement error (0A000)
+INSERT INTO slt_parts SELECT 4, id, 40 FROM slt_parts WHERE part = 1 RETURNING id
 
 statement count 3
 DELETE FROM slt_parts WHERE id = 1

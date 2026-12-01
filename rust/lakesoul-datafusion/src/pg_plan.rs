@@ -22,6 +22,10 @@
 //! `INSERT ... VALUES` also inherits its top-level nullability from the
 //! destination. Allow NULLs in the source batch so the sink can enforce the
 //! destination's NOT NULL constraints and report the actual target column.
+//!
+//! [`unrepeatable_returning_source`] decides whether a write source may be
+//! evaluated a second time for `RETURNING`: the returned rows come from that
+//! second evaluation, so it must produce the rows the write consumed.
 
 use std::sync::Arc;
 
@@ -30,7 +34,56 @@ use datafusion::common::Column;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, Result, TableReference};
 use datafusion::logical_expr::logical_plan::builder::LogicalPlanBuilder;
-use datafusion::logical_expr::{Cast, Expr, ExprSchemable, LogicalPlan, Union, Values};
+use datafusion::logical_expr::{
+    Cast, Expr, ExprSchemable, LogicalPlan, Union, Values, Volatility,
+};
+
+/// Why a write source cannot be evaluated again for `RETURNING` with the
+/// same result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnrepeatableSource {
+    /// It reads a table. A plain INSERT pins no snapshot and an upsert pins
+    /// only its target, so another commit can land between the two reads;
+    /// even a pinned scan can return rows in another order, which changes
+    /// what an unordered `LIMIT` or `DISTINCT ON` picks.
+    ReadsTable,
+    /// It calls a function that is not immutable (`random()`, and `now()`,
+    /// whose second evaluation sees a later time) or holds a subquery.
+    Reevaluates,
+}
+
+/// Whether `source`, the input of a write, could produce other rows when it
+/// is evaluated again for `RETURNING`.
+pub fn unrepeatable_returning_source(source: &LogicalPlan) -> Option<UnrepeatableSource> {
+    let reads_table = source
+        .exists(|node| Ok(matches!(node, LogicalPlan::TableScan(_))))
+        .expect("the visitor never fails");
+    if reads_table {
+        return Some(UnrepeatableSource::ReadsTable);
+    }
+    let reevaluates = source
+        .exists(|node| Ok(node.expressions().iter().any(reevaluates_differently)))
+        .expect("the visitor never fails");
+    reevaluates.then_some(UnrepeatableSource::Reevaluates)
+}
+
+/// Whether evaluating `expr` again could give a different value: it calls a
+/// function that is not immutable or holds a subquery.
+pub fn reevaluates_differently(expr: &Expr) -> bool {
+    expr.exists(|node| {
+        Ok(match node {
+            Expr::ScalarFunction(function) => {
+                function.func.signature().volatility != Volatility::Immutable
+            }
+            Expr::ScalarSubquery(_)
+            | Expr::Exists(_)
+            | Expr::InSubquery(_)
+            | Expr::SetComparison(_) => true,
+            _ => false,
+        })
+    })
+    .expect("the visitor never fails")
+}
 
 /// Normalize `Values` sources before Arrow builds their batches.
 pub fn cast_values_to_declared_types(plan: LogicalPlan) -> Result<LogicalPlan> {
