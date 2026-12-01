@@ -97,6 +97,11 @@ public class DataFileReadLeaseGuardTest {
                 statement.setString(1, tableId);
                 statement.executeUpdate();
             }
+            try (PreparedStatement statement =
+                    connection.prepareStatement("delete from table_info where table_id = ?")) {
+                statement.setString(1, tableId);
+                statement.executeUpdate();
+            }
             if (directory != null) {
                 String root = DataFileReadLeaseGuard.normalizePath(directory.toString());
                 try (PreparedStatement statement =
@@ -281,6 +286,17 @@ public class DataFileReadLeaseGuardTest {
 
     @Test
     public void snapshotTagPinsRemainProtected() throws Exception {
+        // data_commit_info.table_id references table_info, so the commit needs its table row.
+        try (PreparedStatement statement =
+                connection.prepareStatement(
+                        "insert into table_info(table_id,table_namespace,table_name,table_path,"
+                                + "table_schema,properties,partitions,domain)"
+                                + " values(?,'default',?,?,'[]','{}',';','public')")) {
+            statement.setString(1, tableId);
+            statement.setString(2, tableId);
+            statement.setString(3, directory.toUri().toString());
+            statement.executeUpdate();
+        }
         try (PreparedStatement statement =
                 connection.prepareStatement(
                         "insert into"

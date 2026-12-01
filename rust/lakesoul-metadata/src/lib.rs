@@ -774,18 +774,6 @@ async fn get_prepared_statement<'a>(
                 expression,
                 domain)
             values($1::TEXT, $2::TEXT, $3::INT, $4::TEXT, $5::_UUID, $6::TEXT, $7::TEXT)",
-        DaoType::InsertDataCommitInfo =>
-            "insert into data_commit_info(
-                table_id,
-                partition_desc,
-                commit_id,
-                file_ops,
-                commit_op,
-                timestamp,
-                committed,
-                domain
-            )
-            values($1::TEXT, $2::TEXT, $3::UUID, $4::_data_file_op, $5::TEXT, $6::BIGINT, $7::BOOL, $8::TEXT)",
 
         DaoType::InsertDiscardCompressedFileInfo =>
             "insert into discard_compressed_file_info(
@@ -874,6 +862,15 @@ async fn get_prepared_statement<'a>(
         DaoType::DeleteDiscardCompressedFileByFilterCondition =>
             "delete from discard_compressed_file_info
             where table_path = $1::TEXT and partition_desc = $2::TEXT and timestamp <= $3::BIGINT",
+
+        DaoType::InsertDataCommitInfo =>
+            "insert into data_commit_info(
+                table_id, partition_desc, commit_id, file_ops,
+                commit_op, timestamp, committed, domain
+            )
+            select table_id, $2::TEXT, $3::UUID, $4::_data_file_op,
+                   $5::TEXT, $6::BIGINT, $7::BOOL, domain
+            from table_info where table_id = $1::TEXT",
 
         // not prepared
         DaoType::UpdateTableInfoById |
@@ -1759,7 +1756,9 @@ pub async fn execute_insert(
                 .ok_or(LakeSoulMetaDataError::Internal("commit_id missing".into()))?;
             let _uuid = uuid::Uuid::from_u64_pair(commit_id.high, commit_id.low);
 
-            client
+            // Read the authoritative domain under the SELECT policy. PostgreSQL's
+            // foreign key check acquires the parent lock independently of RLS.
+            let result = client
                 .execute(
                     &statement,
                     &[
@@ -1770,10 +1769,24 @@ pub async fn execute_insert(
                         &data_commit_info.commit_op().as_str_name(),
                         &data_commit_info.timestamp,
                         &data_commit_info.committed,
-                        &data_commit_info.domain,
                     ],
                 )
-                .await
+                .await;
+            let missing_table = match &result {
+                Ok(count) => *count == 0,
+                Err(error) => error.as_db_error().is_some_and(|error| {
+                    error.code()
+                        == &tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION
+                        && error.constraint() == Some("data_commit_info_table_id_fkey")
+                }),
+            };
+            if missing_table {
+                return Err(LakeSoulMetaDataError::NotFound(format!(
+                    "table {} no longer exists",
+                    data_commit_info.table_id
+                )));
+            }
+            result
         }
         DaoType::TransactionInsertPartitionInfo => {
             let publication = wrapper.partition_info_commit.ok_or_else(|| {
