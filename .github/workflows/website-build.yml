@@ -21,6 +21,13 @@ defaults:
   run:
     shell: bash
 
+concurrency:
+  # A newer pull request or release-branch push supersedes the previous run.
+  # Main, tag, schedule and manual runs get their own group, so they never
+  # cancel a run that is still in progress.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main')) && 'active' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main') }}
+
 jobs:
   build:
     runs-on: ubuntu-24.04
