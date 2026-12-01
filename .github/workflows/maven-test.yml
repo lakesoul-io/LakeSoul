@@ -575,7 +575,6 @@ jobs:
 
   flink-test-1:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
     needs: [build-rust-linux-x86_64]
 
     services:
