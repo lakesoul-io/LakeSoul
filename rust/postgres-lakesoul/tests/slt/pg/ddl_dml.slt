@@ -21,6 +21,9 @@ statement error (23505)
 INSERT INTO slt_items VALUES (1, 99, 'duplicate')
 
 statement error (23502)
+INSERT INTO slt_items VALUES (NULL, 99, 'null key')
+
+statement error (23502)
 INSERT INTO slt_items (id, n, label) SELECT CASE WHEN id = 2 THEN CAST(NULL AS BIGINT) ELSE CAST(id AS BIGINT) END, val, label FROM items WHERE id = 2
 
 statement error (42601)

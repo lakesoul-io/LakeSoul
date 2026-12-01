@@ -967,15 +967,23 @@ async fn duplicate_key_leaves_no_state(h: &Harness) -> Result<()> {
 /// A NULL in a NOT NULL column is `23502` and commits nothing.
 async fn not_null_violation_is_23502(h: &Harness) -> Result<()> {
     let before = h.authoritative_snapshot().await?;
+    let sql = "INSERT INTO pk_items (val, id, label) VALUES \
+               (1, 9004, 'valid row'), (2, NULL, 'null key')";
     let error = h
         .lake
-        .execute(
-            "INSERT INTO pk_items (id, val, label) VALUES (NULL, 1, 'x')",
-            &[],
-        )
+        .simple_query(sql)
         .await
-        .expect_err("NOT NULL column must reject NULL");
-    ensure_sqlstate(&error, "23502", "NOT NULL violation")?;
+        .expect_err("simple INSERT must reject the NULL key");
+    ensure_sqlstate(&error, "23502", "simple NOT NULL violation")?;
+    let after_simple = h.authoritative_snapshot().await?;
+    ensure_snapshot_unchanged(&before, &after_simple, "simple NOT NULL violation")?;
+
+    let error = h
+        .lake
+        .execute(sql, &[])
+        .await
+        .expect_err("extended INSERT must reject the NULL key");
+    ensure_sqlstate(&error, "23502", "extended NOT NULL violation")?;
     let after = h.authoritative_snapshot().await?;
     ensure_snapshot_unchanged(&before, &after, "NOT NULL violation")?;
     Ok(())

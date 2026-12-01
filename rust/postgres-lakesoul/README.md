@@ -34,9 +34,9 @@ cargo -q test --profile test-fast -p postgres-lakesoul --test contracts --test s
 The workspace `default-members` is unchanged. Known defects are kept as named,
 explicitly ignored strict reproductions; they are excluded from passing
 compatibility claims, and normal tests never skip for lack of a service.
-The SQLLogicTest reproduction below records a simple-protocol NOT NULL mapping
-defect. Projection scalar subquery multi-row, `SET TIME ZONE`/connection reset,
-SHOW metadata and NUMERIC zero scale have been fixed and are normal gates.
+Projection scalar subquery multi-row, `SET TIME ZONE`/connection reset,
+SHOW metadata, NUMERIC zero scale, and the NOT NULL error for a literal `NULL`
+in `INSERT ... VALUES` have been fixed and are normal gates.
 
 ## SQLLogicTest over the PostgreSQL service
 
@@ -108,25 +108,18 @@ LAKESOUL_SLT_FILTER=queries.slt cargo -q test --profile test-fast -p postgres-la
   there is no automatic answer-update mode. Both legacy/v2 CI compatibility
   commands explicitly include `--test sqllogic`.
 
-The standalone normal corpus has 14 files and 219 SQL records (130 queries, 89
+The standalone normal corpus has 14 files and 220 SQL records (130 queries, 90
 statements). Distributed mode runs those same files plus the 11-record remote-write
-script (15 files, 230 records total). Records include expected errors, not just
+script (15 files, 231 records total). Records include expected errors, not just
 successful commands; enabling worker discovery alone is not accepted as remote
 execution evidence. `pg/semantic_boundaries.slt` distinguishes `ROWS`, `RANGE`
 and `GROUPS` using tied and gapped sort keys, and checks aggregate `FILTER` on
 FALSE/NULL predicates, NULL values and empty input.
-`tests/known_defects/simple_not_null.slt` is a separate strict reproduction:
-simple `INSERT ... VALUES (NULL, ...)` into a NOT NULL primary key currently
-returns `XX000` from Arrow, while PostgreSQL and the extended path report
-`23502`. The normal portable file exercises a nullable SELECT expression that
-does reach the typed NOT NULL check in both protocols. The literal case keeps
-the correct `23502` expectation, first verifies it against PostgreSQL, and is
-a named ignored SQLLogicTest case; running it explicitly must currently
-fail and still reclaim its resources:
-
-```sh
-cargo -q test --profile test-fast -p postgres-lakesoul --test sqllogic simple_literal_null_reports_not_null_sqlstate -- --exact --ignored --nocapture
-```
+`pg/ddl_dml.slt` checks that both a literal `NULL` in `INSERT ... VALUES`
+and a nullable `INSERT ... SELECT` expression return `23502` when written
+to a `NOT NULL` column, over both wire protocols. The literal case
+previously returned an Arrow `XX000` in the simple protocol. INSERT source
+batches now allow NULLs so the sink can enforce the target constraint.
 
 The upstream regression fixtures are pinned to PostgreSQL **REL_18_6**, full
 commit `724edf9bde9d356724ad384a2e196edc3c9f80f7`. Original SQL, `.out`,
@@ -159,8 +152,8 @@ PostgreSQL's full regression suite passes. Imported queries use `rowsort`,
 preserving duplicate rows; handwritten cases also check explicit ordering.
 
 Before the set-operation fix, the complete default target passed with
-**6 passed / 3 ignored** on each merge mode. The upstream reproduction and the
-literal-NULL SQLSTATE case remain ignored.
+**6 passed / 3 ignored** on each merge mode. Only the upstream reproduction
+remains ignored.
 
 `tests/slt/pg/set_all.slt` checks `INTERSECT ALL` and `EXCEPT ALL` with
 unequal duplicate and NULL counts, several columns, nesting, `0.0`/`-0.0` and
@@ -178,10 +171,10 @@ analysis and maintains the counts from the join.
 Local validation on 2026-11-16 used an isolated PostgreSQL 18.6 metadata
 instance: legacy/v2 each **4 passed / 1 ignored** in `sqllogic`, and each
 **5 passed / 0 ignored** in the existing `sql_compat` target. Explicitly running
-the named defect fails with the expected `23502` versus `XX000` mismatch. A
-runtime-added wrong-answer file failed both protocols and was removed; a filter
-matching no files failed before process startup. Harness cleanup proofs cover
-normal and failed runs; final metadata/index/schema/connection counts were zero,
+the then-ignored literal-NULL case failed with a `23502` versus `XX000`
+mismatch. A runtime-added wrong-answer file failed both protocols and was
+removed; a filter matching no files failed before process startup. Harness
+cleanup proofs cover normal and failed runs; final metadata/index/schema/connection counts were zero,
 and the temporary PostgreSQL was stopped and removed. Target-scoped Clippy
 (`--no-deps -- -D warnings`), changed-file rustfmt and workflow actionlint passed.
 These initial standalone results do not claim a new run of TPC-H, all other
@@ -213,7 +206,7 @@ passed in both modes (**6 passed / 2 ignored** each).
 After adding the distributed runners and that correction, PostgreSQL 18.6
 acceptance on 2026-11-16 passed in both legacy and v2: `sqllogic` **6 passed /
 1 ignored**, `sql_compat` **5 passed**, `update_contract` **4 passed**, and
-`upsert_contract` **4 passed**. The sole ignored test remains the separate simple
+`upsert_contract` **4 passed**. At the time, the only ignored test was the
 literal-NULL SQLSTATE reproduction. Each distributed protocol run observed four
 source commits/files, remote two-task shuffle with runtime metrics, and one
 publication containing five real files with a common write id and task indexes
@@ -526,7 +519,7 @@ Boundaries: there is no schema history, so time travel reads old snapshots with 
 | Writes, visibility, and metadata | After a multi-row `VALUES` write to an append table, both the same connection and new connections can read immediately; one `INSERT` produces exactly one committed `data_commit_info` and one `partition_info` (first version is 0); committed files exist in this warehouse | `insert_contract::plain_insert_writes_rows_metadata_and_files` |
 | Extended protocol and parameters | A prepared `INSERT` with an explicit column list declares parameter types (primary key `int8`), and the same Statement bound and executed twice in a row yields correct row counts and results | `insert_contract::parameterized_insert_executes_twice` |
 | Primary-key conflict semantics | A plain `INSERT` into a PK table hitting an existing key returns `23505` without overwriting or committing; the authoritative snapshot is completely identical before and after the failed statement | `insert_contract::duplicate_key_leaves_no_state` |
-| NOT NULL | A NULL primary-key column returns `23502` and commits no files or metadata | `insert_contract::not_null_violation_is_23502` |
+| NOT NULL | `INSERT ... VALUES` with a literal NULL for a `NOT NULL` primary-key column returns `23502` and commits no files or metadata, in both simple and extended protocols | `insert_contract::not_null_violation_is_23502` |
 | `ON CONFLICT DO NOTHING` | Conflicting rows are discarded and non-conflicting rows are written, with the tag counting only actually inserted rows; existing keys' values are unchanged | `insert_contract::on_conflict_do_nothing_skips_conflicts` |
 | `ON CONFLICT DO UPDATE` | The existing "all columns `EXCLUDED`, each non-key column `= EXCLUDED.col`" form remains compatible with a whole-row replace; general partial-column/expression/conflict-`WHERE` forms are covered by "General UPSERT" below | `insert_contract::on_conflict_do_update_replaces_the_row`, `upsert_contract::upsert_contract` |
 | Atomic multi-partition publication | When one `INSERT` writes 3 range partitions, all rows become visible at once; each partition has one committed `data_commit_info`, `partition_info` has 3 rows all at version 0, and all committed files exist | `insert_contract::multi_partition_insert_publishes_atomically` |

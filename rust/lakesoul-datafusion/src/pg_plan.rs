@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Logical-plan rewrites that preserve PostgreSQL semantic field metadata.
+//! Logical-plan rewrites for PostgreSQL `INSERT` sources.
 //!
 //! A PostgreSQL array column is an Arrow `List` whose element field carries
 //! the semantic type (`pg.type`, `pg.typmod`, JSON extension). DataFusion's
@@ -13,11 +13,15 @@
 //! lost the metadata.
 //!
 //! [`cast_values_to_declared_types`] therefore gives the `Values` node physical
-//! (metadata-free) column types and puts a projection above it that casts each
-//! column back to the declared type. A projection evaluates arrays directly, so
-//! the cast's target field — metadata included — reaches the batch. The
+//! (metadata-free) column types and puts a projection above it that casts the
+//! columns back to the declared types. A projection evaluates arrays directly,
+//! so the cast's target field — metadata included — reaches the batch. The
 //! projection keeps the original column names, so the insert planner's
 //! projection above it still resolves.
+//!
+//! `INSERT ... VALUES` also inherits its top-level nullability from the
+//! destination. Allow NULLs in the source batch so the sink can enforce the
+//! destination's NOT NULL constraints and report the actual target column.
 
 use std::sync::Arc;
 
@@ -26,74 +30,101 @@ use datafusion::common::Column;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, Result, TableReference};
 use datafusion::logical_expr::logical_plan::builder::LogicalPlanBuilder;
-use datafusion::logical_expr::{Cast, Expr, ExprSchemable, LogicalPlan, Values};
+use datafusion::logical_expr::{Cast, Expr, ExprSchemable, LogicalPlan, Union, Values};
 
-/// Rewrite `Values` nodes so semantic list metadata survives execution.
+/// Normalize `Values` sources before Arrow builds their batches.
 pub fn cast_values_to_declared_types(plan: LogicalPlan) -> Result<LogicalPlan> {
-    plan.transform_up(|node| match node {
-        LogicalPlan::Values(values) => cast_values(values).map(Transformed::yes),
-        plan => Ok(Transformed::no(plan)),
-    })
-    .map(|transformed| transformed.data)
+    Ok(rewrite_values(plan)?.data)
 }
 
-fn cast_values(values: Values) -> Result<LogicalPlan> {
-    let declared: Vec<Arc<Field>> = values
+fn rewrite_values(plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
+    if let LogicalPlan::Values(values) = plan {
+        return cast_values(values);
+    }
+    let rewritten = plan.map_children(rewrite_values)?;
+    if rewritten.transformed {
+        rewritten.map_data(|plan| match plan {
+            // DataFusion retains the old Union schema when widths match.
+            // The analyzer may not yet have coerced the input types.
+            LogicalPlan::Union(union) => {
+                Union::try_new_with_loose_types(union.inputs).map(LogicalPlan::Union)
+            }
+            other => other.recompute_schema(),
+        })
+    } else {
+        Ok(rewritten)
+    }
+}
+
+fn cast_values(mut values: Values) -> Result<Transformed<LogicalPlan>> {
+    let restore_list_metadata = values
         .schema
+        .fields()
         .iter()
-        .map(|(_, field)| Arc::clone(field))
-        .collect();
-    if !declared
-        .iter()
-        .any(|field| has_list_metadata(field.data_type()))
-    {
-        return Ok(LogicalPlan::Values(values));
+        .any(|field| has_list_metadata(field.data_type()));
+    if !restore_list_metadata && values.schema.fields().iter().all(|f| f.is_nullable()) {
+        return Ok(Transformed::no(LogicalPlan::Values(values)));
     }
 
     let physical_fields: Vec<(Option<TableReference>, Arc<Field>)> = values
         .schema
         .iter()
         .map(|(qualifier, field)| {
-            (
-                qualifier.cloned(),
-                Arc::new(strip_list_metadata(field.as_ref())),
-            )
+            let strip_metadata =
+                restore_list_metadata && has_list_metadata(field.data_type());
+            let physical = if strip_metadata {
+                Arc::new(physical_field(field.as_ref()).with_nullable(true))
+            } else if !field.is_nullable() {
+                Arc::new(field.as_ref().clone().with_nullable(true))
+            } else {
+                Arc::clone(field)
+            };
+            (qualifier.cloned(), physical)
         })
         .collect();
     let physical_schema =
         DFSchema::new_with_metadata(physical_fields, values.schema.metadata().clone())?;
 
-    let mut values = values;
+    if !restore_list_metadata {
+        values.schema = Arc::new(physical_schema);
+        return Ok(Transformed::yes(LogicalPlan::Values(values)));
+    }
+
+    let declared = std::mem::replace(&mut values.schema, Arc::new(physical_schema));
     for row in &mut values.values {
         for (index, expression) in row.iter_mut().enumerate() {
-            let physical = physical_schema.field(index).data_type().clone();
-            if expression.get_type(&physical_schema)? != physical {
+            let physical = values.schema.field(index).data_type().clone();
+            if expression.get_type(&values.schema)? != physical {
                 *expression =
                     Expr::Cast(Cast::new(Box::new(expression.clone()), physical));
             }
         }
     }
 
-    let values = LogicalPlan::Values(Values {
-        values: values.values,
-        schema: Arc::new(physical_schema.clone()),
-    });
     let projections = declared
+        .fields()
         .iter()
         .enumerate()
         .map(|(index, field)| {
-            let (qualifier, source) = physical_schema.qualified_field(index);
+            let (qualifier, source) = values.schema.qualified_field(index);
             let column = Expr::Column(match qualifier {
                 Some(qualifier) => Column::new(Some(qualifier.clone()), source.name()),
                 None => Column::new_unqualified(source.name()),
             });
-            Expr::Cast(Cast::new_from_field(Box::new(column), Arc::clone(field)))
-                .alias(field.name())
+            // Bound parameters can differ from the declared type even in
+            // columns whose list metadata did not need stripping.
+            let target = if field.is_nullable() {
+                Arc::clone(field)
+            } else {
+                Arc::new(field.as_ref().clone().with_nullable(true))
+            };
+            Expr::Cast(Cast::new_from_field(Box::new(column), target)).alias(field.name())
         })
         .collect::<Vec<_>>();
-    LogicalPlanBuilder::from(values)
+    LogicalPlanBuilder::from(LogicalPlan::Values(values))
         .project(projections)?
         .build()
+        .map(Transformed::yes)
 }
 
 /// True when the type is a list whose element field still carries metadata.
@@ -108,11 +139,6 @@ fn has_list_metadata(data_type: &DataType) -> bool {
         }
         _ => false,
     }
-}
-
-/// Strip the semantic metadata from list element fields, recursively.
-fn strip_list_metadata(field: &Field) -> Field {
-    physical_field(field)
 }
 
 fn physical_data_type(data_type: &DataType) -> DataType {
