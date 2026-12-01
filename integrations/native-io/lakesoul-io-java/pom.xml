@@ -25,7 +25,7 @@ SPDX-License-Identifier: Apache-2.0
     <properties>
         <maven.compiler.source>8</maven.compiler.source>
         <maven.compiler.target>8</maven.compiler.target>
-        <arrow.version>15.0.2</arrow.version>
+        <arrow.version>19.0.0</arrow.version>
         <scala.binary.version>2.12</scala.binary.version>
         <scala.version>2.12.15</scala.version>
         <scalatest.version>3.1.0</scalatest.version>

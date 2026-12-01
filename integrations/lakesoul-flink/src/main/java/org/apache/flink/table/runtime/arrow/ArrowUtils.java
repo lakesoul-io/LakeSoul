@@ -975,5 +975,30 @@ public final class ArrowUtils {
         public LogicalType visit(ArrowType.Duration type) {
             return null;
         }
+
+        @Override
+        public LogicalType visit(ArrowType.Utf8View type) {
+            return null;
+        }
+
+        @Override
+        public LogicalType visit(ArrowType.BinaryView type) {
+            return null;
+        }
+
+        @Override
+        public LogicalType visit(ArrowType.ListView type) {
+            return null;
+        }
+
+        @Override
+        public LogicalType visit(ArrowType.LargeListView type) {
+            return null;
+        }
+
+        @Override
+        public LogicalType visit(ArrowType.RunEndEncoded type) {
+            return null;
+        }
     }
 }

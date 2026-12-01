@@ -475,6 +475,31 @@ public class SubstraitUtil {
         public Type visit(ArrowType.Duration duration) {
             return null;
         }
+
+        @Override
+        public Type visit(ArrowType.Utf8View utf8View) {
+            return null;
+        }
+
+        @Override
+        public Type visit(ArrowType.BinaryView binaryView) {
+            return null;
+        }
+
+        @Override
+        public Type visit(ArrowType.ListView listView) {
+            return null;
+        }
+
+        @Override
+        public Type visit(ArrowType.LargeListView largeListView) {
+            return null;
+        }
+
+        @Override
+        public Type visit(ArrowType.RunEndEncoded runEndEncoded) {
+            return null;
+        }
     }
 
     public static Expression.Literal typedNull(Type type) {
