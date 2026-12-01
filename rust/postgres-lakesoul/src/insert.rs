@@ -404,7 +404,7 @@ fn upsert_returning_spec(
     ReturningSpec::new(items, target_schema).map(Some)
 }
 
-/// Parse-time RETURNING plan for a full-row `DO UPDATE` upsert.
+/// Parse-time RETURNING plan for a `DO UPDATE` upsert.
 pub(crate) fn upsert_returning_plan(
     insert: &Insert,
     planned: &lakesoul_datafusion::planner::upsert::PlannedUpsert,
@@ -419,9 +419,10 @@ pub(crate) fn upsert_returning_plan(
     carry_parameter_types(&planned.plan, projection).map(Some)
 }
 
-/// Evaluate an upsert's RETURNING rows from the merged new-row plan. Because
-/// the PG wire form only permits `col = EXCLUDED.col` assignments, that plan
-/// is exactly the source row for both fresh inserts and conflicts.
+/// Evaluate an upsert's RETURNING rows from the planner's RETURNING input: the
+/// conflict action applied to the same fixed snapshot the write reads, so a
+/// fresh key returns its proposed row, an updated key its new row, and a key
+/// the conflict `WHERE` skips nothing.
 pub(crate) async fn upsert_returning_rows(
     insert: &Insert,
     planned: &lakesoul_datafusion::planner::upsert::PlannedUpsert,

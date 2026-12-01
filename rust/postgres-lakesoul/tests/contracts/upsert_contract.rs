@@ -117,6 +117,7 @@ async fn upsert_scenarios(h: &Harness) -> Result<()> {
     empty_and_all_skipped_change_nothing(h).await?;
     legacy_full_row_and_plain_insert_regressions(h).await?;
     returning_merged_rows(h).await?;
+    returning_reports_committed_rows(h).await?;
     refused_upserts_change_nothing(h).await?;
     Ok(())
 }
@@ -2120,6 +2121,156 @@ async fn returning_merged_rows(h: &Harness) -> Result<()> {
     )
     .await?;
     eprintln!("PASS case=upsert-returning simple=rows extended=star parity=ok");
+    Ok(())
+}
+
+/// `RETURNING` reports the row the conflict action produced, as PostgreSQL
+/// does: an INSERT-listed but unassigned column keeps its old value on a
+/// conflict and its INSERT value on a fresh key, an old-value assignment
+/// returns the computed value, a key the conflict `WHERE` skips is not
+/// returned, and rows come back in source order. A volatile source, assignment
+/// or conflict `WHERE` would be evaluated a second time for `RETURNING`, so
+/// it is refused rather than reporting values that were not written.
+async fn returning_reports_committed_rows(h: &Harness) -> Result<()> {
+    const DDL: &str = "CREATE TABLE {t} (id BIGINT NOT NULL PRIMARY KEY, a BIGINT, b BIGINT, label TEXT)";
+    const SEED: &str = "INSERT INTO {t} VALUES (1, 10, 20, 'one'), (2, 30, 40, 'two')";
+    let cases = [
+        (
+            "listed",
+            "INSERT INTO {t} (id, a, b) VALUES (3, 300, 888), (1, 100, 999) \
+             ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING id, a, b, label",
+        ),
+        (
+            "old_value",
+            "INSERT INTO {t} (id, a) VALUES (1, 5), (3, 7) \
+             ON CONFLICT (id) DO UPDATE SET a = {t}.a + EXCLUDED.a RETURNING *",
+        ),
+        (
+            "where_skips",
+            "INSERT INTO {t} (id, a) VALUES (1, 5), (2, 6), (3, 7) \
+             ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a WHERE {t}.a > 15 \
+             RETURNING id, a, b",
+        ),
+        (
+            "aliased",
+            "INSERT INTO {t} AS cur (id, a, b) VALUES (4, 8, 9), (2, 5, 6) \
+             ON CONFLICT (id) DO UPDATE SET b = cur.a + EXCLUDED.b, \
+             label = cur.label || '!' RETURNING label, b, id",
+        ),
+        (
+            "sparse",
+            "INSERT INTO {t} (id, a) VALUES (5, 60), (1, 50) \
+             ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING *",
+        ),
+    ];
+    // Every case runs on its own table, so a divergence is recorded and the
+    // remaining cases still run.
+    let mut divergences = Vec::new();
+    for protocol in Protocol::BOTH {
+        for (base, sql) in cases {
+            let table = table_name(&format!("returning_{base}"), protocol);
+            create_mirrored_table(
+                h,
+                &render(DDL, &table),
+                &render(DDL, &table),
+                &render(SEED, &table),
+            )
+            .await?;
+            let sql = render(sql, &table);
+            let context = format!("returning-{base}/{}", protocol.label());
+            let reference = compare::simple(&h.reference, &sql)
+                .await
+                .with_context(|| format!("{context}: PostgreSQL {sql}"))?;
+            let outcome = async {
+                let lake = match protocol {
+                    Protocol::Simple => compare::simple(&h.lake, &sql).await,
+                    Protocol::Extended => compare::query_binary(&h.lake, &sql).await,
+                }
+                .with_context(|| format!("{context}: LakeSoul {sql}"))?;
+                ensure_eq(&format!("{context}: names"), &lake.names, &reference.names)?;
+                compare::compare_rows(&lake.rows, &reference.rows, true).with_context(
+                    || {
+                        format!(
+                            "{context}: RETURNING rows (PostgreSQL {:?}, LakeSoul {:?})",
+                            reference.rows, lake.rows
+                        )
+                    },
+                )?;
+                ensure_relation_parity(
+                    h,
+                    &format!("SELECT * FROM {table} ORDER BY id"),
+                    &context,
+                )
+                .await?;
+                Ok::<_, anyhow::Error>(lake.rows.len())
+            }
+            .await;
+            match outcome {
+                Ok(rows) => eprintln!(
+                    "PASS case=returning-{base} protocol={} rows={rows}",
+                    protocol.label()
+                ),
+                Err(error) => {
+                    eprintln!("DIVERGES {error:#}");
+                    divergences.push(format!("{error:#}"));
+                }
+            }
+        }
+    }
+
+    let table = "upsert_returning_volatile";
+    create_mirrored_table(
+        h,
+        &render(DDL, table),
+        &render(DDL, table),
+        &render(SEED, table),
+    )
+    .await?;
+    for protocol in Protocol::BOTH {
+        for (base, sql) in [
+            (
+                "source",
+                "INSERT INTO {t} (id, a) VALUES (1, (random() * 1000)::BIGINT) \
+                 ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING a",
+            ),
+            (
+                "assignment",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = (random() * 1000)::BIGINT RETURNING a",
+            ),
+            (
+                "where",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a WHERE random() < 0.5 \
+                 RETURNING a",
+            ),
+        ] {
+            let context = format!("returning-volatile-{base}");
+            match reject_lake_only(
+                h,
+                protocol,
+                &render(sql, table),
+                FEATURE_NOT_SUPPORTED,
+                &context,
+            )
+            .await
+            {
+                Ok(()) => eprintln!(
+                    "PASS case={context} protocol={} refused=0A000 snapshot=unchanged",
+                    protocol.label()
+                ),
+                Err(error) => {
+                    eprintln!("DIVERGES {error:#}");
+                    divergences.push(format!("{error:#}"));
+                }
+            }
+        }
+    }
+    ensure!(
+        divergences.is_empty(),
+        "upsert RETURNING diverges from PostgreSQL:\n{}",
+        divergences.join("\n")
+    );
     Ok(())
 }
 
