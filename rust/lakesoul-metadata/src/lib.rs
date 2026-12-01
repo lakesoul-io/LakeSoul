@@ -33,6 +33,7 @@ pub use metadata_client::{
 
 pub mod transfusion;
 
+pub mod discard;
 pub mod error;
 mod jwt;
 use crate::DaoType::SelectOnePartitionVersionByTableIdAndDesc;
