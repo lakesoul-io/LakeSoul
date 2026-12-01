@@ -533,16 +533,21 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   加 projection，把 `relrowsecurity` / `relforcerowsecurity` 替换为读取当前
   session ACL view 的 UDF；其它 `pg_class` 列保持 stock catalog 的值。
 - 同一个 planner 提供虚拟表 `pg_policy` 和 `pg_policies`：策略来自 ACL view，
-  只列出当前用户可见的表；`polqual`/`polwithcheck` 以文本保存，
-  `pg_get_expr` 覆盖为文本 passthrough。
+  只列出当前连接所在 database 中用户可见的表；`polqual`/`polwithcheck` 以文本
+  保存，`pg_get_expr` 覆盖为文本 passthrough。`pg_policy.polrelid` 在 scan 时
+  从 stock `pg_class` 读取同一份 OID，因此可以和 `pg_class` join。
+- psql `\d` 的策略查询会在进入兼容 parser 之前被项目侧改写：去掉 fork
+  blacklist 无法处理的 `array(SELECT ...)` 角色展开，并把 `polrelid` 的带引号
+  OID 字面量改为整数。psql 因此能正常显示 `Policies:` 段
+  （FORCE 时显示 `Policies (forced row security enabled):`）。
+- `information_schema.column_privileges` 由 planner 提供：表级 `ro/rw` 展开到
+  表的所有列，显式列级 grant 覆盖对应列；`grantee` 为当前用户，`grantor`
+  取表 creator（未知时用当前用户），`is_grantable` 恒为 `NO`。
 - `has_table_privilege` / `has_any_column_privilege` / `has_column_privilege`
   覆盖 stock UDF：表级授权看 `ro/rw`，列级授权看用户列 grant；
   `has_*` 的 user 参数只接受当前 session user，其它用户返回 false。
 - 非 `--rbac` 会话仍返回 stock 的“完全访问”语义；`--rbac` 下按 ACL view 解析，
   与查询规划器使用同一份 5s TTL 的视图。
-- psql `\d` 的 `pg_policy` 查询仍在 fork 的兼容 blacklist 中，psql 不显示
-  Policies 行；`SELECT * FROM pg_policies` / `pg_policy` 可用。
-- `information_schema.column_privileges` 暂未实现。
 
 ### 10.7 明确限制
 
@@ -551,6 +556,13 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   `0A000`）；`INSERT ... RETURNING` 在只有列级 SELECT 授权的表上也拒绝。
   `DELETE ... RETURNING` 可用。
 - 受限表上的 `INSERT ... ON CONFLICT DO UPDATE` 拒绝。
+- catalog 虚拟表只在 `--rbac` 会话安装：非 `--rbac` 会话没有 ACL 数据，
+  `pg_policy` 仍是 stock 的空表，`information_schema.column_privileges`
+  不存在。
+- `information_schema.column_privileges` 只反映当前 session user 的有效权限，
+  不展开 role membership；`is_grantable` 恒为 `NO`。该表也不在
+  `information_schema.tables` 的列举中（DataFusion 的 info schema 列表是固定
+  集合），直接查询可用。
 - Flight SQL 尚未接入；规则已在 pg-wire 侧独立，可迁移复用。
 
 ### 10.8 部署与测试
@@ -564,4 +576,7 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   在 `ALTER POLICY` 后重规划。
 - `lakesoul-metadata/src/rbac.rs` 的单测覆盖 S3 proxy 对 RLS 表的直连拒绝。
 - `rls_contract::catalog_compat_contract` 覆盖 `pg_class` RLS 标志、
-  `pg_policies` / `pg_policy`、`pg_get_expr` 以及三个 `has_*` 函数。
+  `pg_policies` / `pg_policy`、`pg_get_expr`、psql `\d` 原始策略查询
+  （经服务端改写后按 relation OID 过滤）以及三个 `has_*` 函数；
+  `information_schema.column_privileges` 覆盖表级授权展开、owner 全权限和
+  只有列级 grant 的用户。

@@ -644,6 +644,80 @@ async fn catalog_compat_contract() -> Result<()> {
                 .get(0);
             ensure!(qual == "val = 1", "pg_get_expr should pass policy text");
 
+            // psql's `\d` policy query, sent verbatim: the server rewrites it
+            // past the compatibility blacklist and filters by the relation OID
+            // read from `pg_class`.
+            let relid: u32 = bob
+                .query_one(
+                    "SELECT oid FROM pg_catalog.pg_class WHERE relname = $1",
+                    &[&table],
+                )
+                .await?
+                .get(0);
+            let psql_policy = format!(
+                "SELECT pol.polname, pol.polpermissive,\n\
+                 CASE WHEN pol.polroles = '{{0}}' THEN NULL ELSE \
+                 pg_catalog.array_to_string(array(select rolname from \
+                 pg_catalog.pg_roles where oid = any (pol.polroles) order by 1),',') END,\n\
+                 pg_catalog.pg_get_expr(pol.polqual, pol.polrelid),\n\
+                 pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid),\n\
+                 CASE pol.polcmd\n\
+                 WHEN 'r' THEN 'SELECT'\n\
+                 WHEN 'a' THEN 'INSERT'\n\
+                 WHEN 'w' THEN 'UPDATE'\n\
+                 WHEN 'd' THEN 'DELETE'\n\
+                 END AS cmd\n\
+                 FROM pg_catalog.pg_policy pol\n\
+                 WHERE pol.polrelid = '{relid}' ORDER BY 1"
+            );
+            let row = bob
+                .query_one(&psql_policy, &[])
+                .await
+                .context("psql policy query")?;
+            ensure!(row.get::<_, String>(0) == "only_one");
+            ensure!(row.get::<_, bool>(1), "policy should be permissive");
+            ensure!(
+                row.get::<_, Option<String>>(2).is_none(),
+                "PUBLIC policy roles should render as NULL"
+            );
+            ensure!(row.get::<_, String>(3) == "val = 1");
+            ensure!(row.get::<_, Option<String>>(4).is_none());
+            ensure!(row.get::<_, String>(5) == "SELECT");
+
+            // information_schema.column_privileges: a table-level read covers
+            // every column of the relation.
+            let rows = bob
+                .query(
+                    "SELECT grantor, grantee, table_catalog, table_schema, \
+                            column_name, privilege_type, is_grantable \
+                     FROM information_schema.column_privileges \
+                     WHERE table_name = $1 ORDER BY column_name, privilege_type",
+                    &[&table],
+                )
+                .await
+                .context("column_privileges rows")?;
+            ensure!(rows.len() == 2, "expected SELECT on both columns: {rows:?}");
+            ensure!(rows[0].get::<_, String>(4) == "id");
+            ensure!(rows[0].get::<_, String>(5) == "SELECT");
+            ensure!(rows[1].get::<_, String>(4) == "val");
+            ensure!(rows[1].get::<_, String>(5) == "SELECT");
+            ensure!(rows[0].get::<_, String>(0) == "alice");
+            ensure!(rows[0].get::<_, String>(1) == "bob");
+            ensure!(rows[0].get::<_, String>(2) == namespace);
+            ensure!(rows[0].get::<_, String>(3) == "public");
+            ensure!(rows[0].get::<_, String>(6) == "NO");
+
+            // The owner sees the full column privilege set.
+            let rows = alice
+                .query(
+                    "SELECT column_name, privilege_type \
+                     FROM information_schema.column_privileges \
+                     WHERE table_name = $1 ORDER BY column_name, privilege_type",
+                    &[&table],
+                )
+                .await?;
+            ensure!(rows.len() == 6, "owner column privileges: {rows:?}");
+
             let row = bob
                 .query_one(
                     "SELECT has_table_privilege($1, 'SELECT'), \
@@ -706,6 +780,23 @@ async fn catalog_compat_contract() -> Result<()> {
             ensure!(row.get::<_, bool>(1), "granted column SELECT");
             ensure!(!row.get::<_, bool>(2), "denied column SELECT");
             ensure!(row.get::<_, bool>(3), "any-column SELECT");
+
+            // Only the column grant is listed, not the table's other columns.
+            let rows = bob2
+                .query(
+                    "SELECT column_name, privilege_type \
+                     FROM information_schema.column_privileges \
+                     WHERE table_name = $1 ORDER BY column_name, privilege_type",
+                    &[&columns],
+                )
+                .await
+                .context("column-only column_privileges")?;
+            ensure!(
+                rows.len() == 1,
+                "a column-only user should see one privilege: {rows:?}"
+            );
+            ensure!(rows[0].get::<_, String>(0) == "val");
+            ensure!(rows[0].get::<_, String>(1) == "SELECT");
 
             alice.batch_execute(&format!("DROP TABLE {table}")).await?;
             alice

@@ -1,8 +1,7 @@
 # PostgreSQL 行级安全与列级权限实施计划
 
-Status: Phase A–E implemented on `feature/pg-rls-column-acl`; Flight and the
-optional psql `\d` / `information_schema.column_privileges` surface remain.
-Scope approved 2026-11-30.
+Status: Phase A–E implemented on `feature/pg-rls-column-acl`; only the Flight
+integration remains. Scope approved 2026-11-30.
 
 ## 1. 目标与范围
 
@@ -184,7 +183,7 @@ Flight integration and the optional psql `\d` / `information_schema` display.
 - [x] 受限表上的 `ON CONFLICT DO UPDATE` 返回 `0A000`。
 - [x] 测试：违规 insert/update/delete、WITH CHECK、COPY、RETURNING 拒绝。
 
-### Phase E: 直连闸门、Catalog、文档（完成，可选展示项除外）
+### Phase E: 直连闸门、Catalog、文档（完成）
 
 - [x] `rbac.rs` 路径校验解析完整 `TableAccess`；S3 proxy 对受限表 fail-closed。
       新增 SECURITY DEFINER `lakesoul_direct_access_restricted_by_path`
@@ -192,15 +191,20 @@ Flight integration and the optional psql `\d` / `information_schema` display.
 - [x] `pg_class.relrowsecurity/relforcerowsecurity`：project-side relation
       planner 包装 stock `pg_class`，用 session ACL UDF 替换两列；不需要
       fork 改动。
-- [x] `pg_policy` / `pg_policies`：project-side relation planner 构建虚拟表。
+- [x] `pg_policy` / `pg_policies`：project-side relation planner 构建虚拟表；
+      `polrelid` 在 scan 时从 stock `pg_class` 取同一份 OID。
 - [x] `has_table_privilege` / `has_column_privilege` /
       `has_any_column_privilege` ACL-aware UDF；`pg_get_expr` 改为文本
       passthrough。
-- [ ] `information_schema.column_privileges`、psql `\d` 展示（可选；psql
-      的 `pg_policy` 查询仍在 fork 的兼容 blacklist 中）。
+- [x] psql `\d` 展示：项目侧改写 psql 的 `pg_policy` 查询，绕开 fork 的
+      兼容 blacklist；已验证 `Policies:` 与
+      `Policies (forced row security enabled):` 输出。
+- [x] `information_schema.column_privileges`：表级权限展开到所有列，显式列级
+      grant 覆盖对应列。
 - [x] 更新 `dev/pg-table-acl-design.md` 的 RLS/列级章节。
 - [x] 测试：S3 proxy 拒绝（`rbac.rs` 单测）、catalog 查询
-      （`rls_contract::catalog_compat_contract`）。
+      （`rls_contract::catalog_compat_contract`，含 psql 原始查询与
+      `column_privileges`）。
 
 ## 6. 关键实现约束
 

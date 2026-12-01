@@ -260,6 +260,13 @@ impl ColumnPrivileges {
         }
     }
 
+    /// The explicit column grants, for catalog views that list them.
+    pub fn grants(&self) -> impl Iterator<Item = (&str, ColumnPrivilegeSet)> {
+        self.columns
+            .iter()
+            .map(|(column, set)| (column.as_str(), *set))
+    }
+
     pub fn any_select(&self) -> bool {
         self.columns.values().any(|set| set.select)
     }
