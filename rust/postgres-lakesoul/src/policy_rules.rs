@@ -18,7 +18,7 @@
 //! Both rules fail closed: a table that is in a plan but missing from the ACL
 //! view is treated as restricted rather than as fully readable.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ use datafusion::arrow::array::{Array, BooleanArray, StringArray};
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::{
     Column, DFSchema, ScalarValue,
-    tree_node::{Transformed, TransformedResult, TreeNode},
+    tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion},
 };
 use datafusion::datasource::{TableProvider, source_as_provider};
 use datafusion::error::{DataFusionError, Result as DFResult};
@@ -159,6 +159,11 @@ pub(crate) struct PolicySession {
     /// same plan twice (the fork's execute path and
     /// `execute_logical_plan`), so the rule must not wrap a scan again.
     filtered: Mutex<HashSet<(usize, String)>>,
+    /// Columns the applicable policy predicates read, per table. A
+    /// column-restricted user needs no SELECT grant on them: PostgreSQL
+    /// checks column privileges against the statement's own references, not
+    /// against the predicates row security adds.
+    policy_columns: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 impl fmt::Debug for PolicySession {
@@ -189,6 +194,7 @@ impl PolicySession {
             context: Mutex::new(PolicyContext::default()),
             session_context: Mutex::new(Weak::new()),
             filtered: Mutex::new(HashSet::new()),
+            policy_columns: Mutex::new(HashMap::new()),
         })
     }
 
@@ -197,6 +203,23 @@ impl PolicySession {
     pub(crate) fn begin_statement(&self) {
         *self.context.lock() = PolicyContext::default();
         self.filtered.lock().clear();
+        self.policy_columns.lock().clear();
+    }
+
+    /// Record a column read only by a policy predicate of this statement.
+    pub(crate) fn allow_policy_column(&self, table_id: &str, column: &str) {
+        self.policy_columns
+            .lock()
+            .entry(table_id.to_string())
+            .or_default()
+            .insert(column.to_string());
+    }
+
+    pub(crate) fn is_policy_column(&self, table_id: &str, column: &str) -> bool {
+        self.policy_columns
+            .lock()
+            .get(table_id)
+            .is_some_and(|columns| columns.contains(column))
     }
 
     /// Mark a scan as filtered. Returns false when it already was, so a second
@@ -298,8 +321,47 @@ impl AnalyzerRule for RowPolicyRule {
             return Ok(plan);
         };
         let state = context.state();
-        plan.transform_up(|node| self.rewrite(node, &state)).data()
+        // The statement's own column references, before any policy predicate
+        // is added. A policy column that does not appear here is read by the
+        // policy alone and must not require a user grant.
+        let statement_columns = statement_columns(&plan);
+        plan.transform_up(|node| self.rewrite(node, &state, &statement_columns))
+            .data()
     }
+}
+
+/// Every column name the plan's own expressions reference.
+///
+/// The plan is the analyzed user statement, so this covers projections,
+/// filters, joins, sorts and aggregates. A later pass over an already wrapped
+/// plan also sees the policy columns; entries already recorded for the
+/// statement are not removed, which keeps the first pass authoritative.
+fn statement_columns(plan: &LogicalPlan) -> HashSet<String> {
+    let mut columns = HashSet::new();
+    let _ = plan.apply(|node| {
+        for expression in node.expressions() {
+            let _ = expression.apply(|expr| {
+                if let DfExpr::Column(column) = expr {
+                    columns.insert(column.name.clone());
+                }
+                Ok(TreeNodeRecursion::Continue)
+            });
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    columns
+}
+
+/// The columns a policy predicate reads.
+fn predicate_columns(predicate: &DfExpr) -> HashSet<String> {
+    let mut columns = HashSet::new();
+    let _ = predicate.apply(|expr| {
+        if let DfExpr::Column(column) = expr {
+            columns.insert(column.name.clone());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    columns
 }
 
 impl RowPolicyRule {
@@ -307,6 +369,7 @@ impl RowPolicyRule {
         &self,
         node: LogicalPlan,
         state: &SessionState,
+        statement_columns: &HashSet<String>,
     ) -> DFResult<Transformed<LogicalPlan>> {
         let LogicalPlan::TableScan(scan) = node else {
             return Ok(Transformed::no(node));
@@ -396,6 +459,13 @@ impl RowPolicyRule {
         ) {
             return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
         }
+        // A policy column the statement does not reference is part of the
+        // policy's own evaluation, not a read the user must be granted.
+        for column in predicate_columns(&predicate) {
+            if !statement_columns.contains(&column) {
+                self.session.allow_policy_column(&info.table_id, &column);
+            }
+        }
         let source = Arc::as_ptr(&scan.source) as *const () as usize;
         let table_name = scan.table_name.to_string();
         if !self.session.begin_filtered_scan(source, &table_name) {
@@ -478,6 +548,10 @@ impl OptimizerRule for ColumnPrivilegeRule {
                 return Ok(Transformed::no(node));
             }
             for field in fields {
+                if self.session.is_policy_column(&info.table_id, field.name()) {
+                    // Read only by the statement's row policy.
+                    continue;
+                }
                 if !access.column_allowed(field.name(), ColumnPrivilegeKind::Select) {
                     return Err(DataFusionError::External(Box::new(
                         AclError::ColumnDenied {
@@ -752,10 +826,13 @@ pub(crate) async fn guard_insert(
              table has row-level security"
         )));
     }
-    if insert.on.is_some() {
+    if crate::insert::is_do_update(insert) {
+        // `DO NOTHING` does not read or update the conflicting row, so
+        // PostgreSQL allows it under RLS; `DO UPDATE` is refused earlier, in
+        // `prepare_upsert`, before this guard runs.
         return Err(feature_not_supported(format!(
-            "INSERT ... ON CONFLICT is not supported on \"{table_name}\": \
-             the table has row-level security"
+            "INSERT ... ON CONFLICT DO UPDATE is not supported on \
+             \"{table_name}\": the table has row-level security"
         )));
     }
     if !policy.row_security() {

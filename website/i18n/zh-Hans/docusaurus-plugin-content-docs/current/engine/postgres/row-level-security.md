@@ -111,9 +111,10 @@ CREATE POLICY name ON table
 | `UPDATE` | `UPDATE` + `ALL`；语句读取目标表时（`WHERE`、`RETURNING`，或读取旧行的赋值）还应用 `SELECT` | `UPDATE` + `ALL` |
 | `DELETE` | `DELETE` + `ALL`；有 `WHERE` 或 `RETURNING` 时还应用 `SELECT` | — |
 
-受 RLS 约束的表上，`ON CONFLICT` 以 `0A000` 拒绝，`INSERT ... RETURNING` 同样拒绝
-（返回的行可能暴露插入检查未覆盖的列）。`DELETE ... RETURNING` 允许，并经过
-`SELECT` 策略。
+受 RLS 约束的表上，`INSERT ... ON CONFLICT DO UPDATE` 以 `0A000` 拒绝。
+`DO NOTHING` 允许：不需要 `SELECT` 策略，待插入的行仍然要经过 `INSERT` 的
+`WITH CHECK` 策略，冲突行会被跳过。`INSERT ... RETURNING` 仍然拒绝（返回的行可能
+暴露插入检查未覆盖的列）。`DELETE ... RETURNING` 允许，并经过 `SELECT` 策略。
 
 ### 策略表达式
 
@@ -216,10 +217,12 @@ ERROR:  permission denied for table documents (column "body")
 | 对象 | 支持情况 |
 | --- | --- |
 | `pg_class.relrowsecurity` / `relforcerowsecurity` | 返回该表当前的 RLS 标志 |
+| `pg_class.relacl` | 当前用户的表级授权，形如 `{user=letters/grantor}` 的 `aclitem[]` 文本；没有表级授权时为 NULL |
 | `pg_policy` | 每条策略一行：`polname`、`polrelid`（`pg_class` 的 OID）、`polcmd`、`polpermissive`、`polroles`、`polqual`、`polwithcheck` |
 | `pg_policies` | 文本视图（`schemaname`、`tablename`、`policyname`、`permissive`、`roles`、`cmd`、`qual`、`with_check`） |
 | `pg_get_expr(polqual, polrelid)` | 返回保存的策略文本 |
 | `has_table_privilege` / `has_any_column_privilege` / `has_column_privilege` | 按当前会话的表级和列级授权求值 |
+| `information_schema.table_privileges` | 当前用户持有的每个表级权限一行 |
 | `information_schema.column_privileges` | 当前用户持有的每个列级权限一行 |
 
 `psql \d <table>` 会显示策略：
@@ -238,11 +241,15 @@ Policies:
 ```
 
 `information_schema.column_privileges` 会把表级授权展开到关系的每一列，并列出显式
-列授权。本实现中 `grantee` 是当前会话用户，`grantor` 是建表者（未知时用当前用户），
-`is_grantable` 恒为 `NO`。
+列授权；`information_schema.table_privileges` 只列 table 级授权。本实现中 `grantee`
+是当前会话用户，`grantor` 是建表者（未知时用当前用户），`is_grantable` 恒为 `NO`。
+
+`psql \dp` 读取 `pg_class.relacl`，显示当前用户的条目，例如 `{bob=r/alice}`。
+它的 Column privileges 和 Policies 两列为空：策略用 `psql \d` 查看，列级授权用
+`information_schema.column_privileges` 查看。
 
 `pg_policy.polroles` 和 `pg_policies.roles` 以文本返回，不是 PostgreSQL 的
-`oid[]` / `name[]`。本引擎的 `pg_class` 没有 `relacl` 列，因此暂不支持 `psql \dp`。
+`oid[]` / `name[]`。
 
 ## 直连文件访问
 
@@ -258,28 +265,27 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
 ## 限制
 
 - RLS 和列级权限需要 `--rbac`。catalog 视图（`pg_policy`、`pg_policies`、
-  `information_schema.column_privileges`）也只在该模式下安装；未开启时
-  `pg_policies` 和 `column_privileges` 不存在，`pg_policy` 是 stock 空表。
+  `information_schema.table_privileges`、`information_schema.column_privileges`）
+  也只在该模式下安装；未开启时这些关系不存在（`pg_policy` 是 stock 空表），
+  `relacl` 恒为 NULL。
 - 策略 DDL 和列级授权只适用于 LakeSoul 表。foreign table 和视图仍遵循
   federation / 表 owner 规则，不能在这里配置策略或列级授权。
 - 一条 `ALTER TABLE` 中不能把 `ENABLE ROW LEVEL SECURITY` 与其他 ALTER 动作混用。
 - 受 RLS 约束的表上拒绝 `INSERT ... RETURNING` 和 `UPDATE ... RETURNING`；
   只有列级 `SELECT` 权限时也拒绝 `INSERT ... RETURNING`。
-- 受 RLS 约束的表上拒绝 `INSERT ... ON CONFLICT`（`DO NOTHING` 和 `DO UPDATE`
-  两种形式）。
+- 受 RLS 约束的表上拒绝 `INSERT ... ON CONFLICT DO UPDATE`；`DO NOTHING` 支持。
 - 策略表达式不能包含子查询、聚合、窗口函数、集合返回函数或 volatile 函数。
-- 策略表达式读取的列也会计入列级权限。用户只有列级授权时，必须对适用的策略引用的
-  所有列都有 `SELECT`，否则即使语句没有直接写该列也会被拒绝。
 - 不接受 `row_security = force`；请使用 `ALTER TABLE ... FORCE ROW LEVEL SECURITY`。
 - 未实现角色成员和 `SET ROLE`：连接以 token 中的用户身份执行，域也来自 token。
 - 未实现 `ALTER TABLE ... OWNER TO`、`ALTER USER` 和 `DROP USER`。
-- 未提供 `information_schema.table_privileges`、`role_table_grants` 和
-  `role_column_grants`。`column_privileges` 由虚拟表提供，不会出现在
+- 未提供 `information_schema.role_table_grants` 和 `role_column_grants`。
+  `table_privileges` 和 `column_privileges` 由虚拟表提供，不会出现在
   `information_schema.tables` 的列表中。
 - `has_table_privilege`、`has_any_column_privilege` 和
   `has_column_privilege` 只对当前会话用户作答；显式传入其他用户返回 `false`。
   `has_schema_privilege` 和 `has_database_privilege` 仍返回 stock 的恒 true。
-- `pg_class.relacl` / `pg_attribute.attacl` 未填充，`psql \dp` 不显示授权。
+- `pg_class.relacl` 只显示当前用户的表级条目，不显示其他角色的授权；
+  `pg_attribute.attacl` 未填充。`psql \dp` 的列权限和策略两列为空。
 - Flight SQL 尚未应用这些规则；pg-wire 是唯一强制执行规则的 SQL 入口。对象存储仍需
   由 S3 proxy 保护。
 

@@ -201,10 +201,18 @@ Flight integration and the optional psql `\d` / `information_schema` display.
       `Policies (forced row security enabled):` 输出。
 - [x] `information_schema.column_privileges`：表级权限展开到所有列，显式列级
       grant 覆盖对应列。
+- [x] `information_schema.table_privileges`：表级 `ro/rw` 展开为
+      SELECT/INSERT/UPDATE/DELETE/TRUNCATE 行。
+- [x] `pg_class.relacl`：追加当前用户的 `{user=letters/grantor}`；项目侧改写
+      psql `\dp` 的 `ARRAY(SELECT ...)` 查询，已验证 `\dp` 输出。
+- [x] 策略谓词读取的列不再要求用户的列级 SELECT（`PolicySession::policy_columns`），
+      显式引用策略列仍然检查。
+- [x] RLS 表上的 `INSERT ... ON CONFLICT DO NOTHING` 允许；`DO UPDATE` 仍拒绝。
 - [x] 更新 `dev/pg-table-acl-design.md` 的 RLS/列级章节。
 - [x] 测试：S3 proxy 拒绝（`rbac.rs` 单测）、catalog 查询
-      （`rls_contract::catalog_compat_contract`，含 psql 原始查询与
-      `column_privileges`）。
+      （`rls_contract::catalog_compat_contract`，含 psql 原始查询、
+      `relacl`、`table_privileges` 与 `column_privileges`）、策略列交互和
+      `ON CONFLICT DO NOTHING`。
 
 ## 6. 关键实现约束
 

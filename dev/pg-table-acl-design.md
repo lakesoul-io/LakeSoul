@@ -303,11 +303,12 @@ REVOKE { SELECT | INSERT | UPDATE | DELETE | TRUNCATE | ALL }
 - `ON ALL TABLES IN SCHEMA public` 枚举当前 namespace 的表，public 表跳过；
   任一非 public 表不可管理则整条语句失败。
 - 语句在 metadata 中单事务提交，但 pg-wire 事务块内不支持（与 DDL 一致）。
-- 不支持角色成员、列级权限、`WITH GRANT OPTION`、group ACL；ACL 变更当前
-  连接立即生效，其他连接和 S3 proxy 在 5 秒 TTL 内生效。
+- 不支持角色成员、`WITH GRANT OPTION`、group ACL；列级权限见 10.6。ACL
+  变更当前连接立即生效，其他连接和 S3 proxy 在 5 秒 TTL 内生效。
 - ACL 视图刷新后如果可见权限发生变化，连接会 bump prepared-plan generation；
   `Execute` 前重新 plan，避免 revoke 之后旧 plan 继续读表。
-- `information_schema` / `pg_class.relacl` / `psql \dp` 暂不反射 ACL。
+- 列级权限、`information_schema.table_privileges` / `column_privileges`、
+  `pg_class.relacl` 以及 psql `\d` / `\dp` 的反射见 10.6。
 
 实现位于 `rust/postgres-lakesoul/src/grant.rs`，ACL 写入通过
 `lakesoul-metadata::acl::apply_acl_changes` 在一个事务里完成；它按
@@ -531,7 +532,8 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
 
 - 一个 per-connection `RelationPlanner` 在 `pg_catalog.pg_class` 的 scan 上方
   加 projection，把 `relrowsecurity` / `relforcerowsecurity` 替换为读取当前
-  session ACL view 的 UDF；其它 `pg_class` 列保持 stock catalog 的值。
+  session ACL view 的 UDF，并在末尾追加 stock 没有的 `relacl` 列（当前用户的
+  `{user=letters/grantor}` 文本）；其它 `pg_class` 列保持 stock catalog 的值。
 - 同一个 planner 提供虚拟表 `pg_policy` 和 `pg_policies`：策略来自 ACL view，
   只列出当前连接所在 database 中用户可见的表；`polqual`/`polwithcheck` 以文本
   保存，`pg_get_expr` 覆盖为文本 passthrough。`pg_policy.polrelid` 在 scan 时
@@ -540,9 +542,15 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   blacklist 无法处理的 `array(SELECT ...)` 角色展开，并把 `polrelid` 的带引号
   OID 字面量改为整数。psql 因此能正常显示 `Policies:` 段
   （FORCE 时显示 `Policies (forced row security enabled):`）。
+- psql `\dp` 的查询同样含 `ARRAY(SELECT ...)`；项目侧改写保留 relation、
+  `relacl` 和过滤列，把 Column privileges / Policies 两列置空。psql 因此能
+  显示当前用户的 `Access privileges`（如 `{bob=r/alice}`）。
 - `information_schema.column_privileges` 由 planner 提供：表级 `ro/rw` 展开到
   表的所有列，显式列级 grant 覆盖对应列；`grantee` 为当前用户，`grantor`
   取表 creator（未知时用当前用户），`is_grantable` 恒为 `NO`。
+- `information_schema.table_privileges` 提供表级 `ro/rw` 对应的
+  SELECT/INSERT/UPDATE/DELETE/TRUNCATE 行；只有列级 grant 的用户没有 table
+  级行。
 - `has_table_privilege` / `has_any_column_privilege` / `has_column_privilege`
   覆盖 stock UDF：表级授权看 `ro/rw`，列级授权看用户列 grant；
   `has_*` 的 user 参数只接受当前 session user，其它用户返回 false。
@@ -555,17 +563,20 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
 - `UPDATE ... RETURNING` / `INSERT ... RETURNING` 在 RLS 表上拒绝（返回
   `0A000`）；`INSERT ... RETURNING` 在只有列级 SELECT 授权的表上也拒绝。
   `DELETE ... RETURNING` 可用。
-- 受限表上的 `INSERT ... ON CONFLICT` 两种形式（`DO NOTHING` / `DO UPDATE`）
-  都拒绝；PostgreSQL 只限制 `DO UPDATE`，这是更严格的实现。
-- 策略表达式读取的列也计入列级 SELECT 检查：只有列级授权的用户必须对策略
-  引用的列也有 SELECT，否则即使没有直接查询该列也会被拒绝。
+- 受限表上的 `INSERT ... ON CONFLICT DO UPDATE` 拒绝；`DO NOTHING` 允许，
+  冲突行被跳过，新行仍经过 `WITH CHECK`。
+- 策略谓词读取的列不再要求用户的列级 SELECT：`RowPolicyRule` 记录本语句
+  策略独占的列（`PolicySession::policy_columns`），`ColumnPrivilegeRule`
+  跳过它们；用户显式引用同名策略列时仍会检查。
 - catalog 虚拟表只在 `--rbac` 会话安装：非 `--rbac` 会话没有 ACL 数据，
-  `pg_policy` 仍是 stock 的空表，`pg_policies` /
-  `information_schema.column_privileges` 不存在。
-- `information_schema.column_privileges` 只反映当前 session user 的有效权限，
-  不展开 role membership；`is_grantable` 恒为 `NO`。该表也不在
-  `information_schema.tables` 的列举中（DataFusion 的 info schema 列表是固定
-  集合），直接查询可用。
+  `pg_policy` 仍是 stock 的空表，`pg_policies` / `relacl` /
+  `information_schema.table_privileges` / `column_privileges` 不存在或为空。
+- `information_schema.table_privileges` / `column_privileges` 只反映当前
+  session user 的有效权限，不展开 role membership；`is_grantable` 恒为 `NO`。
+  两张表也不在 `information_schema.tables` 的列举中（DataFusion 的 info schema
+  列表是固定集合），直接查询可用。
+- `pg_class.relacl` 只显示当前用户的一条，不展开其他角色；`pg_attribute.attacl`
+  未填充，`\dp` 的列权限和策略列为空。
 - Flight SQL 尚未接入；规则已在 pg-wire 侧独立，可迁移复用。
 
 ### 10.8 部署与测试
@@ -582,4 +593,9 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   `pg_policies` / `pg_policy`、`pg_get_expr`、psql `\d` 原始策略查询
   （经服务端改写后按 relation OID 过滤）以及三个 `has_*` 函数；
   `information_schema.column_privileges` 覆盖表级授权展开、owner 全权限和
-  只有列级 grant 的用户。
+  只有列级 grant 的用户；`table_privileges`、`relacl` 以及 psql `\dp` 的
+  原始查询也由同一测试覆盖。
+- `policy_columns_need_no_column_grant` 覆盖策略读取的列不需要用户列授权，
+  以及显式选择策略列仍然被拒绝。
+- `on_conflict_do_nothing_contract` 覆盖 RLS 表上的 `DO NOTHING` 和继续拒绝的
+  `DO UPDATE`。

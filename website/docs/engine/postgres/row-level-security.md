@@ -117,10 +117,12 @@ Evaluation follows PostgreSQL:
 | `UPDATE` | `UPDATE` + `ALL`; also `SELECT` when the statement reads the target (a `WHERE`, `RETURNING` or an assignment that reads the old row) | `UPDATE` + `ALL` |
 | `DELETE` | `DELETE` + `ALL`; also `SELECT` when there is a `WHERE` or `RETURNING` | — |
 
-`ON CONFLICT` is refused with `0A000` on a table subject to RLS, and so is
-`INSERT ... RETURNING` (the returned row could reveal columns the insert itself
-does not check). `DELETE ... RETURNING` is allowed and passes through the
-`SELECT` policies.
+`INSERT ... ON CONFLICT DO UPDATE` is refused with `0A000` on a table subject
+to RLS. `DO NOTHING` is allowed: it needs no `SELECT` policy, the proposed rows
+still pass the `INSERT` `WITH CHECK` policies, and a conflicting row is
+skipped. `INSERT ... RETURNING` remains refused on an RLS table (the returned
+row could reveal columns the insert itself does not check). `DELETE ...
+RETURNING` is allowed and passes through the `SELECT` policies.
 
 ### Policy expressions
 
@@ -231,10 +233,12 @@ The connection's catalog reflects its own ACL view:
 | Object | Support |
 | --- | --- |
 | `pg_class.relrowsecurity` / `relforcerowsecurity` | The table's RLS flags, per connection |
+| `pg_class.relacl` | The session user's table-level access as an `aclitem[]`-style text value (`{user=letters/grantor}`); NULL without a table-level grant |
 | `pg_policy` | One row per policy: `polname`, `polrelid` (the `pg_class` OID), `polcmd`, `polpermissive`, `polroles`, `polqual`, `polwithcheck` |
 | `pg_policies` | The text view (`schemaname`, `tablename`, `policyname`, `permissive`, `roles`, `cmd`, `qual`, `with_check`) |
 | `pg_get_expr(polqual, polrelid)` | Returns the stored policy text |
 | `has_table_privilege` / `has_any_column_privilege` / `has_column_privilege` | Evaluated against the session's grants and columns |
+| `information_schema.table_privileges` | One row per table-level privilege the session user holds |
 | `information_schema.column_privileges` | One row per column privilege the session user holds |
 
 `psql \d <table>` shows the policies:
@@ -253,13 +257,18 @@ Policies:
 ```
 
 `information_schema.column_privileges` expands a table-level grant to every
-column of the relation and lists explicit column grants for their columns. In
-this implementation `grantee` is the session user, `grantor` is the table
-creator (or the session user when unknown), and `is_grantable` is always `NO`.
+column of the relation and lists explicit column grants for their columns.
+`information_schema.table_privileges` lists table-level grants only. In this
+implementation `grantee` is the session user, `grantor` is the table creator
+(or the session user when unknown), and `is_grantable` is always `NO`.
+
+`psql \dp` reads `pg_class.relacl` and shows the session user's entry, for
+example `{bob=r/alice}`. Its Column privileges and Policies columns are blank:
+use `psql \d` for policies and `information_schema.column_privileges` for
+column grants.
 
 `pg_policy.polroles` and `pg_policies.roles` are returned as text, not as
-PostgreSQL `oid[]` / `name[]` values. `psql \dp` is not supported yet because
-`pg_class` has no `relacl` column in this engine.
+PostgreSQL `oid[]` / `name[]` values.
 
 ## Direct file access
 
@@ -279,9 +288,10 @@ can read every row and column of a restricted table.
 ## Limitations
 
 - RLS and column privileges require `--rbac`. The catalog views (`pg_policy`,
-  `pg_policies`, `information_schema.column_privileges`) are installed only in
-  that mode; without it `pg_policies` and `column_privileges` do not exist and
-  `pg_policy` is the stock empty table.
+  `pg_policies`, `information_schema.table_privileges`,
+  `information_schema.column_privileges`) are installed only in that mode;
+  without it those relations do not exist (except the stock empty `pg_policy`)
+  and `relacl` is always NULL.
 - Policy DDL and column grants only apply to LakeSoul tables. Foreign tables
   and views keep the federation / table-owner rules and cannot carry a policy
   or a column grant here.
@@ -290,28 +300,25 @@ can read every row and column of a restricted table.
 - `INSERT ... RETURNING` and `UPDATE ... RETURNING` are refused on a table
   subject to RLS; `INSERT ... RETURNING` is also refused with only column-level
   `SELECT` access.
-- `INSERT ... ON CONFLICT` (both `DO NOTHING` and `DO UPDATE`) is refused on a
-  table subject to RLS.
+- `INSERT ... ON CONFLICT DO UPDATE` is refused on a table subject to RLS;
+  `DO NOTHING` is supported.
 - Policy expressions cannot contain subqueries, aggregates, window functions,
   set-returning functions or volatile functions.
-- A column that a policy expression reads counts as a read for column
-  privileges too. On a table where the user holds only column grants, grant
-  `SELECT` on every column the applicable policies reference; otherwise the
-  statement is refused even though the user did not name that column.
 - `row_security = force` is not accepted; use `ALTER TABLE ... FORCE ROW LEVEL
   SECURITY`.
 - Role membership and `SET ROLE` are not implemented: a connection acts as the
   user in its token, with the domains the token carries.
 - `ALTER TABLE ... OWNER TO`, `ALTER USER` and `DROP USER` are not implemented.
-- `information_schema.table_privileges`, `role_table_grants` and
-  `role_column_grants` are not provided. `column_privileges` is answered by a
-  virtual table and is not listed in `information_schema.tables`.
+- `information_schema.role_table_grants` and `role_column_grants` are not
+  provided. `table_privileges` and `column_privileges` are answered by virtual
+  tables and are not listed in `information_schema.tables`.
 - `has_table_privilege`, `has_any_column_privilege` and `has_column_privilege`
   only answer for the session user; an explicit other-user argument returns
   `false`. `has_schema_privilege` and `has_database_privilege` still return the
   stock always-true answer.
-- `pg_class.relacl` / `pg_attribute.attacl` are not populated, so `psql \dp`
-  does not show grants.
+- `pg_class.relacl` shows only the session user's table-level entry, not every
+  role's grant, and `pg_attribute.attacl` is not populated. `psql \dp` therefore
+  leaves its column and policy columns blank.
 - Flight SQL does not yet apply these rules; the pg-wire server is the only
   enforced SQL endpoint. Object storage must still be protected by the S3 proxy.
 
