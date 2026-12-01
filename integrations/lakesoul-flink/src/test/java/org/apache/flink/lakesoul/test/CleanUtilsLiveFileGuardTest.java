@@ -317,8 +317,12 @@ public class CleanUtilsLiveFileGuardTest {
      */
     @Test
     public void tableWithoutVectorIndexSkipsRetirementFences() throws Exception {
+        // Clear the vector index declaration instead of deleting the table row:
+        // data_commit_info references table_info with ON DELETE CASCADE, so dropping the row
+        // would also drop the commit rows the cleanup needs and make it abort.
         try (PreparedStatement ps =
-                connection.prepareStatement("delete from table_info where table_id = ?")) {
+                connection.prepareStatement(
+                        "update table_info set properties = '{}'::json where table_id = ?")) {
             ps.setString(1, tableId);
             ps.executeUpdate();
         }
