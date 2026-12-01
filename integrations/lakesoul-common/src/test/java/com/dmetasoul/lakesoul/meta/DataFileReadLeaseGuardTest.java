@@ -8,7 +8,9 @@ import static org.junit.Assert.*;
 
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -17,7 +19,6 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.util.Comparator;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -28,6 +29,9 @@ import java.util.concurrent.TimeoutException;
 
 /** PostgreSQL-only integration tests; no JNI, Spark, or Flink runtime required. */
 public class DataFileReadLeaseGuardTest {
+    @Rule
+    public final TemporaryFolder tempFolder = TemporaryFolder.builder().assureDeletion().build();
+
     private final String tableId = "read_lease_cleaner_" + UUID.randomUUID();
     private final UUID leaseId = UUID.randomUUID();
     private Connection connection;
@@ -48,7 +52,7 @@ public class DataFileReadLeaseGuardTest {
     public void setup() throws Exception {
         Class.forName("org.postgresql.Driver");
         connection = connect();
-        directory = Files.createTempDirectory("read-lease-cleaner-");
+        directory = tempFolder.getRoot().toPath();
         file = Files.write(directory.resolve("vectors.parquet"), new byte[] {1, 2, 3});
     }
 
@@ -116,21 +120,6 @@ public class DataFileReadLeaseGuardTest {
                 }
             }
             connection.close();
-        }
-        if (directory != null) {
-            assertTrue(
-                    directory.toAbsolutePath().toString().startsWith("/tmp/read-lease-cleaner-"));
-            try (java.util.stream.Stream<Path> paths = Files.walk(directory)) {
-                paths.sorted(Comparator.reverseOrder())
-                        .forEach(
-                                path -> {
-                                    try {
-                                        Files.deleteIfExists(path);
-                                    } catch (IOException error) {
-                                        throw new RuntimeException(error);
-                                    }
-                                });
-            }
         }
     }
 
