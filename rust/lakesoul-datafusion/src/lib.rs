@@ -18,6 +18,7 @@ use crate::session::{LakeSoulSessionFactory, LakeSoulSessionOptions};
 pub mod catalog;
 pub mod cli;
 pub mod datasource;
+pub mod discard;
 pub mod distributed;
 mod error;
 pub mod federation;

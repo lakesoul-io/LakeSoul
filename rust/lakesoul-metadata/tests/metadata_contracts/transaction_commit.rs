@@ -20,6 +20,20 @@ fn unique_name(tag: &str) -> String {
     format!("txn_{tag}_{}", uuid::Uuid::new_v4().simple())
 }
 
+fn alternate_scheme(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("file:///") {
+        format!("file:/{rest}")
+    } else if let Some(rest) = path.strip_prefix("file:/") {
+        format!("file:///{rest}")
+    } else if let Some(rest) = path.strip_prefix("s3a://") {
+        format!("s3://{rest}")
+    } else if let Some(rest) = path.strip_prefix("s3://") {
+        format!("s3a://{rest}")
+    } else {
+        path.to_owned()
+    }
+}
+
 async fn create_test_table(client: &MetaDataClient, name: &str) -> Result<String> {
     let table_id = format!("table_{}", uuid::Uuid::new_v4());
     client
@@ -633,6 +647,7 @@ async fn compaction_registers_only_unpinned_discard_paths() -> Result<()> {
     };
     let pinned = file("first");
     let plain = file("second");
+    let queued = file("queued");
     client
         .commit_data_files_with_commit_op(
             &name,
@@ -646,15 +661,43 @@ async fn compaction_registers_only_unpinned_discard_paths() -> Result<()> {
         .commit_data_files_with_commit_op(
             &name,
             NAMESPACE,
-            vec![plain.clone()],
+            vec![plain.clone(), queued.clone()],
             CommitOp::AppendCommit,
         )
         .await?;
     let read = latest(&client, &id, "p1").await?.unwrap();
-    let inputs = client
+    let mut inputs = client
         .get_data_file_infos_of_single_partition(&read)
         .await?;
-    assert_eq!(inputs.len(), 2);
+    assert_eq!(inputs.len(), 3);
+    // A newly registered old input starts its retention window at publication.
+    for input in &mut inputs {
+        input.modification_time = 1;
+    }
+    // A pinned commit may spell the same path with a different file: scheme;
+    // canonicalization must still keep it out of the discard queue.
+    let pinned_discard_path = alternate_scheme(&pinned.path);
+    for input in &mut inputs {
+        if input.path == pinned.path {
+            input.path = pinned_discard_path.clone();
+        }
+    }
+    let pool = client.pooled_client().lock().await.clone();
+    let registration_floor: i64 = {
+        let db = pool.get(lakesoul_metadata::QueryType::RW).await?;
+        db.execute(
+            "insert into discard_compressed_file_info(file_path,timestamp)
+                    values ($1,1)",
+            &[&queued.path],
+        )
+        .await?;
+        db.query_one(
+            "select floor(extract(epoch from statement_timestamp()) * 1000)::bigint",
+            &[],
+        )
+        .await?
+        .get(0)
+    };
     let discarded: Vec<_> = inputs.iter().collect();
     let publication = uuid::Uuid::new_v4();
     assert!(
@@ -669,7 +712,37 @@ async fn compaction_registers_only_unpinned_discard_paths() -> Result<()> {
             .await?
     );
     assert!(client.compaction_is_published(&read, publication).await?);
-    for (path, count) in [(pinned.path, 0), (plain.path, 1)] {
+    {
+        let db = pool.get(lakesoul_metadata::QueryType::RW).await?;
+        let existing = db
+            .query_one(
+                "select timestamp from discard_compressed_file_info where file_path=$1",
+                &[&queued.path],
+            )
+            .await?;
+        assert_eq!(existing.get::<_, i64>(0), 1);
+        let row = db.query_one(
+            "select timestamp >= $2 and timestamp <= floor(extract(epoch from statement_timestamp()) * 1000)::bigint,
+                    timestamp <= $2 - 604800000::bigint,
+                    t_date = to_timestamp(timestamp / 1000.0)::date
+             from discard_compressed_file_info where file_path = $1",
+            &[&plain.path, &registration_floor],
+        ).await?;
+        assert!(
+            row.get::<_, bool>(0),
+            "discard must use PG registration time"
+        );
+        assert!(
+            !row.get::<_, bool>(1),
+            "fresh discard passed the seven-day cutoff"
+        );
+        assert!(row.get::<_, bool>(2), "discard date must match timestamp");
+    }
+    for (path, count) in [
+        (pinned.path.clone(), 0),
+        (pinned_discard_path.clone(), 0),
+        (plain.path.clone(), 1),
+    ] {
         let rows = client
             .execute_query(
                 DaoType::SelectDiscardCompressedFileInfoByFilePath as i32,

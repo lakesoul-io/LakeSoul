@@ -3122,7 +3122,6 @@ impl MetaDataClient {
             })
             .collect();
         let paths: Vec<_> = discarded.iter().map(|f| f.path.as_str()).collect();
-        let timestamps: Vec<_> = discarded.iter().map(|f| f.modification_time).collect();
         let pool = self.client.lock().await.clone();
         let mut connection = pool.get(QueryType::RW).await?;
         for _ in 0..self.max_retry.max(1) {
@@ -3146,7 +3145,6 @@ impl MetaDataClient {
                 &table.table_path,
                 &read.partition_desc,
                 &paths,
-                &timestamps,
             )
             .await?;
             tx.commit().await.map_err(commit_error)?;
@@ -4900,23 +4898,30 @@ async fn insert_compaction_discards(
     table_path: &str,
     partition: &str,
     paths: &[&str],
-    timestamps: &[i64],
 ) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
+    // Start the cleaner's retention window when PG registers the discard.
+    // Existing registrations may already have a Flink timer or queued delete.
+    // Pinned commits may spell the same path with a different file:/s3a:
+    // scheme; normalize both sides before excluding it from the queue.
     tx.execute(
         "insert into discard_compressed_file_info
              (file_path, table_path, partition_desc, timestamp, t_date)
-         select path, $1, $2, mtime, to_timestamp(mtime / 1000.0)::date
-         from unnest($3::text[], $4::bigint[]) as d(path,mtime)
+         select distinct path, $1::text, $2::text,
+                floor(extract(epoch from statement_timestamp()) * 1000)::bigint,
+                statement_timestamp()::date
+         from unnest($3::text[]) as d(path)
          where not exists (
              select 1 from data_commit_info c
              cross join lateral unnest(c.file_ops) as f
-             where c.pinned and f.path = d.path
+             where c.pinned and
+                 regexp_replace(regexp_replace(f.path,'^file:/+','/'),'^s3a://','s3://') =
+                 regexp_replace(regexp_replace(d.path,'^file:/+','/'),'^s3a://','s3://')
          )
          on conflict (file_path) do nothing",
-        &[&table_path, &partition, &paths, &timestamps],
+        &[&table_path, &partition, &paths],
     )
     .await?;
     Ok(())
