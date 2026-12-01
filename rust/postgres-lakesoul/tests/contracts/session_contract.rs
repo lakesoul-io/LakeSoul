@@ -14,7 +14,9 @@
 //!
 //! `time_zone_changes_query_and_is_connection_local` is a separate normal gate:
 //! it exercises `SET TIME ZONE`, its spellings, `ParameterStatus`, explicit
-//! `LOCAL`/`GLOBAL` refusals and `RESET`/`DISCARD ALL` on its own harness.
+//! `LOCAL`/`GLOBAL` scopes and `RESET`/`DISCARD ALL` on its own harness.
+//! `time_zone_follows_transaction_blocks` compares how the time zone follows
+//! `COMMIT`, `ROLLBACK`, savepoints and `SET LOCAL` with PostgreSQL.
 //!
 //! Every case leaves both clients idle, out of any transaction, and restored to
 //! the harness's UTC session settings.
@@ -25,6 +27,8 @@ mod common;
 mod readonly;
 #[path = "session_contract/state.rs"]
 mod state;
+#[path = "session_contract/transaction_settings.rs"]
+mod transaction_settings;
 use crate::support;
 #[path = "session_contract/visibility.rs"]
 mod visibility;
@@ -45,8 +49,8 @@ async fn session_contract_phase_two() -> Result<()> {
     .await
 }
 
-/// Normal gate: `SET TIME ZONE`, its spellings, explicit `LOCAL`/`GLOBAL`
-/// refusals, `ParameterStatus`, and `RESET`/`DISCARD ALL` restoring this
+/// Normal gate: `SET TIME ZONE`, its spellings, `SET LOCAL` outside a block
+/// and the `GLOBAL` refusal, `ParameterStatus`, and `RESET`/`DISCARD ALL` restoring this
 /// connection's startup defaults without leaking to peers or new connections.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn time_zone_changes_query_and_is_connection_local() -> Result<()> {
@@ -74,6 +78,20 @@ async fn extended_parse_rejects_multiple_statements() -> Result<()> {
             let after = common::snapshot(h, "after rejected Parse").await?;
             common::ensure_snapshot_unchanged(&before, &after, "rejected Parse")
         })
+    })
+    .await
+}
+
+/// Normal gate: `TimeZone` is transactional. `ROLLBACK`, a failed block's
+/// `COMMIT` and `ROLLBACK TO SAVEPOINT` restore it, `SET LOCAL` expires with
+/// the block, and `SHOW`, query results, prepared statements and
+/// `ParameterStatus` all match PostgreSQL over both protocols.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn time_zone_follows_transaction_blocks() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(transaction_settings::time_zone_follows_transaction_blocks(
+            h,
+        ))
     })
     .await
 }

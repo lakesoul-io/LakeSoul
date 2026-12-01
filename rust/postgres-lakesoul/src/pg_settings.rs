@@ -367,6 +367,13 @@ impl PgParameters {
         entries
     }
 
+    /// The connection-local override of `name`, `None` when the parameter
+    /// shows its default (or is unknown).
+    pub(crate) fn override_value(&self, name: &str) -> Option<String> {
+        let canonical = Self::canonical(name)?;
+        self.overrides.lock().get(canonical).cloned()
+    }
+
     /// Whether a value differs from its default.
     pub(crate) fn is_overridden(&self, name: &str) -> bool {
         Self::canonical(name)

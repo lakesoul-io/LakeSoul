@@ -817,44 +817,57 @@ async fn time_zone_invalid_value_is_rejected(h: &Harness) -> Result<()> {
     Ok(())
 }
 
-/// `LOCAL`/`GLOBAL` scopes are not silently applied as session-wide changes.
+/// `LOCAL` outside a transaction block, and the refused `GLOBAL` scope.
 ///
-/// PostgreSQL's `SET LOCAL` outside a transaction only warns and does nothing,
-/// so this explicit refusal is a LakeSoul boundary, not a PG-equivalent case.
+/// PostgreSQL's `SET LOCAL` outside a block warns (`25P01`) and changes
+/// nothing; LakeSoul now does the same, compared differentially. Inside a
+/// block it is covered by `time_zone_follows_transaction_blocks`. `SET GLOBAL`
+/// stays an explicit LakeSoul refusal (`0A000`); PostgreSQL's grammar has no
+/// `GLOBAL` scope at all.
 async fn time_zone_local_and_global_scopes(h: &Harness) -> Result<()> {
     for sql in [
         "SET LOCAL TIME ZONE 'America/New_York'",
         "SET LOCAL timezone = 'America/New_York'",
-        "SET GLOBAL timezone = 'America/New_York'",
     ] {
+        for (label, client) in [("LakeSoul", &h.lake), ("PostgreSQL", &h.reference)] {
+            let context = format!(
+                "case=time-zone-scope SQL={sql} backend={label} protocol=simple-text \
+                 expected a warning and no change"
+            );
+            client
+                .batch_execute(sql)
+                .await
+                .with_context(|| format!("{context}: expected success"))?;
+            assert_show(client, "SHOW TimeZone", "UTC", &context).await?;
+            let statement = client
+                .prepare(sql)
+                .await
+                .with_context(|| format!("{context}: extended Parse"))?;
+            client
+                .execute(&statement, &[])
+                .await
+                .with_context(|| format!("{context}: extended Bind/Execute"))?;
+            assert_show(client, "SHOW TimeZone", "UTC", &context).await?;
+        }
+    }
+    // The value is still validated, as PostgreSQL does.
+    let sql = "SET LOCAL TIME ZONE 'Not/AZone'";
+    for (label, client) in [("LakeSoul", &h.lake), ("PostgreSQL", &h.reference)] {
         let context = format!(
-            "case=time-zone-scope SQL={sql} protocol=simple-text expected SQLSTATE=0A000"
+            "case=time-zone-scope-invalid SQL={sql} backend={label} expected SQLSTATE=22023"
         );
-        let error = match h.lake.simple_query(sql).await {
+        let error = match client.simple_query(sql).await {
             Ok(_) => bail!("{context}: expected rejection, actual success"),
             Err(error) => error,
         };
-        common::ensure_sqlstate(&error, "0A000", &context)?;
-        assert_show(
-            &h.lake,
-            "SHOW TimeZone",
-            "UTC",
-            &format!("case=time-zone-scope-recovery SQL={sql}"),
-        )
-        .await?;
+        common::ensure_sqlstate(&error, "22023", &context)?;
     }
 
-    let sql = "SET LOCAL TIME ZONE 'America/New_York'";
-    let statement = h
-        .lake
-        .prepare(sql)
-        .await
-        .with_context(|| format!("case=time-zone-local-parse SQL={sql}"))?;
+    let sql = "SET GLOBAL timezone = 'America/New_York'";
     let context = format!(
-        "case=time-zone-local-extended SQL={sql} protocol=extended-Bind/Execute \
-         expected SQLSTATE=0A000"
+        "case=time-zone-scope SQL={sql} protocol=simple-text expected SQLSTATE=0A000"
     );
-    let error = match h.lake.execute(&statement, &[]).await {
+    let error = match h.lake.simple_query(sql).await {
         Ok(_) => bail!("{context}: expected rejection, actual success"),
         Err(error) => error,
     };
@@ -863,17 +876,17 @@ async fn time_zone_local_and_global_scopes(h: &Harness) -> Result<()> {
         &h.lake,
         "SHOW TimeZone",
         "UTC",
-        "case=time-zone-local-recovery: rejected LOCAL must not apply",
+        "case=time-zone-scope-recovery: rejected GLOBAL must not apply",
     )
     .await?;
     common::assert_items_intact(
         &h.lake,
-        "case=time-zone-local-recovery: first read after rejected LOCAL",
+        "case=time-zone-scope-recovery: first read after rejected GLOBAL",
     )
     .await?;
     eprintln!(
-        "sql-compat case=time-zone-scope classification=lakesoul-explicit-refusal \
-         local=0A000 global=0A000 state=unchanged"
+        "sql-compat case=time-zone-scope local-outside-block=pg-equivalent-warning \
+         global=lakesoul-explicit-refusal-0A000 state=unchanged"
     );
     Ok(())
 }
