@@ -39,8 +39,11 @@ INSERT INTO slt_parts SELECT 4, id, 40 FROM slt_parts WHERE part = 1 RETURNING i
 statement count 3
 DELETE FROM slt_parts WHERE id = 1
 
-statement error (0A000)
+statement ok
 CREATE TABLE slt_ctas AS SELECT * FROM slt_parts
+
+statement ok
+DROP TABLE slt_ctas
 
 statement error (0A000)
 SET LOCAL lakesoul.read.time_travel = '2026-01-01T00:00:00Z'

@@ -11,6 +11,11 @@ SPDX-License-Identifier: Apache-2.0
 Implemented in `integrations/dbt/dbt-lakesoul` (first usable version). See the
 adapter README for the delivered behavior and the remaining TODOs.
 
+The server-side follow-up (CTAS, temporary tables, views and snapshots) is
+planned in [`postgres-dbt-ddl-plan.md`](postgres-dbt-ddl-plan.md). PR1 of that
+plan (CTAS and Parquet-backed temporary tables) is implemented; views and
+snapshots remain.
+
 Implementation notes that differ from the original sketch:
 
 - incremental models upsert directly from the model query; no permanent staging

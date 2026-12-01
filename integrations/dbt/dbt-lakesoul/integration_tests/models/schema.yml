@@ -28,3 +28,14 @@ models:
         tests:
           - not_null
           - unique
+
+unit_tests:
+  - name: dbt_it_table_unit
+    model: dbt_it_table
+    given:
+      - input: ref('dbt_it_countries')
+        rows:
+          - { country_code: AA, country_name: aa, population: 1 }
+    expect:
+      rows:
+        - { country_code: AA, country_name: AA, population: 1 }

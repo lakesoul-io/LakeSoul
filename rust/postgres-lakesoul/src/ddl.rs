@@ -24,15 +24,18 @@ use std::sync::Arc;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use datafusion::catalog::SchemaProvider;
 use datafusion::common::{Constraints, TableReference, ToDFSchema};
+use datafusion::dataframe::DataFrame;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
     AlterTable, ColumnDef, ColumnOption, ConstraintCharacteristics, CreateTable,
     CreateTableOptions, DataType as SqlDataType, ExactNumberInfo, Expr,
     HiveDistributionStyle, Ident, IndexColumn, IndexOption, IndexType, ObjectName,
-    ObjectType, SqlOption, Statement, TableConstraint, TimezoneInfo, UnaryOperator,
-    Value,
+    ObjectType, Query, SqlOption, Statement, TableConstraint, TimezoneInfo,
+    UnaryOperator, Value,
 };
+use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+use datafusion::sql::sqlparser::parser::Parser;
 use datafusion_postgres::QueryHook;
 use datafusion_postgres::arrow_pg::datatypes::PG_VECTOR_KEY;
 use datafusion_postgres::datafusion_pg_catalog::sql::{
@@ -40,6 +43,7 @@ use datafusion_postgres::datafusion_pg_catalog::sql::{
 };
 use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire;
+use datafusion_postgres::pgwire::api::portal::Format;
 use lakesoul_common::schema_evolution::column_names_collide;
 use lakesoul_datafusion::catalog::{CatalogSnapshot, LakeSoulProviderOptions};
 use lakesoul_datafusion::datasource::table_provider::{
@@ -123,6 +127,21 @@ pub(crate) fn target_table(_database: &str, name: &ObjectName) -> PgWireResult<S
              connection addresses exactly one database"
                 .to_string(),
         )),
+    }
+}
+
+/// A table name resolved for `DROP TABLE`: a session temp table or a
+/// persistent `public` table.
+enum DropTarget {
+    Temp(String),
+    Table(String),
+}
+
+impl DropTarget {
+    fn name(&self) -> &str {
+        match self {
+            Self::Temp(name) | Self::Table(name) => name,
+        }
     }
 }
 
@@ -223,6 +242,43 @@ impl DdlStatementHook {
         target_table(&self.database, name)
     }
 
+    /// Resolve a `DROP TABLE` name. An unqualified name selects a session
+    /// temp table before `public`, matching PostgreSQL's shadowing rule;
+    /// `pg_temp.name` always selects the temp table and `public.name` always
+    /// selects the persistent one.
+    fn drop_target(
+        &self,
+        name: &ObjectName,
+        context: &SessionContext,
+    ) -> PgWireResult<DropTarget> {
+        let parts = name_parts(name)?;
+        let temp = crate::temp_table::temp_catalog(context);
+        match parts.as_slice() {
+            [table] => {
+                if temp.as_ref().is_some_and(|temp| temp.exists(table)) {
+                    Ok(DropTarget::Temp(table.clone()))
+                } else {
+                    Ok(DropTarget::Table(table.clone()))
+                }
+            }
+            [schema, table] if schema == crate::temp_table::TEMP_SCHEMA => {
+                Ok(DropTarget::Temp(table.clone()))
+            }
+            [schema, table] if schema == PUBLIC_SCHEMA => {
+                Ok(DropTarget::Table(table.clone()))
+            }
+            [schema, _] => Err(user_error(
+                INVALID_SCHEMA_NAME,
+                format!("schema \"{schema}\" does not exist"),
+            )),
+            _ => Err(feature_not_supported(
+                "cross-database DROP TABLE is not supported: a connection \
+                 addresses exactly one database"
+                    .to_string(),
+            )),
+        }
+    }
+
     fn table_location(&self, warehouse: &str, table: &str) -> PgWireResult<String> {
         // The database and the table become path segments; validation keeps
         // them from adding segments of their own.
@@ -243,13 +299,6 @@ impl DdlStatementHook {
     ) -> PgWireResult<(String, LakeSoulTableProvider)> {
         reject_unsupported_create(create)?;
         crate::acl::require_namespace_write(context, &self.database)?;
-        let warehouse = self.warehouse.as_deref().ok_or_else(|| {
-            feature_not_supported(
-                "CREATE TABLE needs a configured warehouse: start the server with \
-                 --warehouse-prefix so table data has a location"
-                    .to_string(),
-            )
-        })?;
         let table = self.target(&create.name)?;
         let (schema, primary_key) = build_schema(&create.columns, &create.constraints)?;
         let primary_keys = primary_key_names(&schema, primary_key.as_deref());
@@ -262,6 +311,49 @@ impl DdlStatementHook {
             &primary_keys,
         )?;
         check_create_options(&table, &options)?;
+        let provider = self
+            .prepare_table(
+                &table,
+                &schema,
+                primary_key.as_deref(),
+                partition_cols,
+                options,
+                create.if_not_exists,
+                context,
+            )
+            .await?;
+        Ok((table, provider))
+    }
+
+    /// Build a table provider from a validated schema. Shared by `CREATE
+    /// TABLE` and `CREATE TABLE AS`; `primary_key` is a list of column
+    /// indices, if the table declares one.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_table(
+        &self,
+        table: &str,
+        schema: &Schema,
+        primary_key: Option<&[usize]>,
+        partition_cols: Vec<String>,
+        mut options: HashMap<String, String>,
+        if_not_exists: bool,
+        context: &SessionContext,
+    ) -> PgWireResult<LakeSoulTableProvider> {
+        let warehouse = self.warehouse.as_deref().ok_or_else(|| {
+            feature_not_supported(
+                "CREATE TABLE needs a configured warehouse: start the server with \
+                 --warehouse-prefix so table data has a location"
+                    .to_string(),
+            )
+        })?;
+        let primary_keys = primary_key_names(schema, primary_key);
+        crate::index_ddl::normalize_and_validate_index_options(
+            table,
+            &mut options,
+            schema,
+            &primary_keys,
+        )?;
+        check_create_options(table, &options)?;
 
         let mut location_options = options;
         location_options
@@ -271,7 +363,7 @@ impl DdlStatementHook {
             .entry("hash_bucket_num".to_string())
             .or_insert_with(|| DEFAULT_HASH_BUCKET_NUM.to_string());
 
-        normalize_cdc_options(&mut location_options, &schema)?;
+        normalize_cdc_options(&mut location_options, schema)?;
         // Set after the user's options were validated, which refuses this key:
         // the domain comes from the connection's token, never from SQL.
         if let Some(domain) = &self.domain {
@@ -282,22 +374,23 @@ impl DdlStatementHook {
         let mut constraints = Constraints::default();
         if let Some(indices) = primary_key {
             constraints.extend(Constraints::new_unverified(vec![
-                datafusion::common::Constraint::PrimaryKey(indices),
+                datafusion::common::Constraint::PrimaryKey(indices.to_vec()),
             ]));
         }
         let command = datafusion::logical_expr::CreateExternalTable {
             schema: Arc::new(
                 schema
+                    .clone()
                     .to_dfschema()
                     .map_err(|error| PgWireError::ApiError(Box::new(error)))?,
             ),
             // The provider reads the namespace from the schema part of the
             // name; registration below uses the bare table name in `public`.
-            name: TableReference::partial(self.database.clone(), table.clone()),
-            locations: vec![self.table_location(warehouse, &table)?],
+            name: TableReference::partial(self.database.clone(), table.to_string()),
+            locations: vec![self.table_location(warehouse, table)?],
             file_type: "LAKESOUL".to_string(),
             table_partition_cols: partition_cols,
-            if_not_exists: create.if_not_exists,
+            if_not_exists,
             or_replace: false,
             temporary: false,
             definition: None,
@@ -309,7 +402,7 @@ impl DdlStatementHook {
         };
 
         let state = context.state();
-        let provider = LakeSoulTableProvider::new_from_create_external_table(
+        LakeSoulTableProvider::new_from_create_external_table(
             &state,
             Arc::clone(&self.client),
             &command,
@@ -317,8 +410,323 @@ impl DdlStatementHook {
         .await
         .map_err(|error| {
             user_error("XX000", format!("creating table \"{table}\": {error}"))
+        })
+    }
+
+    /// Plan a CTAS query and return its DataFrame (the rows are written later,
+    /// once the target table exists).
+    async fn query_dataframe(
+        &self,
+        create: &CreateTable,
+        context: &SessionContext,
+    ) -> PgWireResult<DataFrame> {
+        let query = create.query.as_ref().ok_or_else(|| {
+            user_error(INTERNAL_ERROR, "CTAS without a query".to_string())
         })?;
-        Ok((table, provider))
+        let sql = query.to_string();
+        let plan = context
+            .state()
+            .create_logical_plan(&sql)
+            .await
+            .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+        Ok(DataFrame::new(context.state(), plan))
+    }
+
+    /// Normalize the query's output names the way `CREATE TABLE` normalizes
+    /// column identifiers. A CTAS column list renames the output columns; the
+    /// insert later projects by position, so the query itself does not need
+    /// rewriting.
+    fn query_schema(
+        &self,
+        create: &CreateTable,
+        schema: &Schema,
+    ) -> PgWireResult<Schema> {
+        if !create.columns.is_empty() && create.columns.len() != schema.fields().len() {
+            return Err(user_error(
+                SYNTAX_ERROR,
+                format!(
+                    "CREATE TABLE AS specifies {} column names but the query \
+                     returns {} columns",
+                    create.columns.len(),
+                    schema.fields().len()
+                ),
+            ));
+        }
+        let mut names = Vec::with_capacity(schema.fields().len());
+        for (index, field) in schema.fields().iter().enumerate() {
+            let ident = match create.columns.get(index) {
+                Some(column) => &column.name,
+                None => &Ident::new(field.name()),
+            };
+            let name = normalize_column_ident(ident)?;
+            if let Some(existing) = names
+                .iter()
+                .find(|existing: &&String| column_names_collide(existing, &name))
+            {
+                return Err(user_error(
+                    DUPLICATE_COLUMN,
+                    format!(
+                        "column \"{name}\" collides with column \"{existing}\" in \
+                         the query result"
+                    ),
+                ));
+            }
+            names.push(name);
+        }
+        let fields = schema
+            .fields()
+            .iter()
+            .zip(names)
+            .map(|(field, name)| {
+                Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_name(name)
+                        .with_metadata(field.metadata().clone()),
+                )
+            })
+            .collect::<Vec<_>>();
+        Ok(Schema::new_with_metadata(fields, schema.metadata().clone()))
+    }
+
+    /// Run `INSERT INTO <table> <query>` through the ordinary insert path.
+    async fn insert_query(
+        &self,
+        table: &str,
+        query: &Query,
+        context: &SessionContext,
+        status: TransactionStatus,
+    ) -> PgWireResult<Response> {
+        let quoted = table.replace('"', "\"\"");
+        let sql = format!("INSERT INTO \"{quoted}\" {query}");
+        let statements = Parser::parse_sql(&PostgreSqlDialect {}, &sql)
+            .map_err(|error| user_error(SYNTAX_ERROR, error.to_string()))?;
+        let Some(Statement::Insert(insert)) = statements.into_iter().next() else {
+            return Err(user_error(
+                INTERNAL_ERROR,
+                "CTAS insert did not parse as INSERT".to_string(),
+            ));
+        };
+        crate::insert::run(
+            &insert,
+            context,
+            status,
+            &self.database,
+            &Format::UnifiedText,
+        )
+        .await
+    }
+
+    /// Validate and build a permanent CTAS target without publishing it.
+    async fn prepare_create_as(
+        &self,
+        create: &CreateTable,
+        context: &SessionContext,
+    ) -> PgWireResult<(String, LakeSoulTableProvider, DataFrame)> {
+        reject_unsupported_ctas(create)?;
+        crate::acl::require_namespace_write(context, &self.database)?;
+        let table = self.target(&create.name)?;
+        if crate::temp_table::temp_catalog(context)
+            .is_some_and(|temp| temp.exists(&table))
+        {
+            return Err(user_error(
+                DUPLICATE_TABLE,
+                format!("relation \"{table}\" already exists as a temporary table"),
+            ));
+        }
+        let data = self.query_dataframe(create, context).await?;
+        let schema = self.query_schema(create, data.schema().as_arrow())?;
+        let options = table_options(&create.table_options)?;
+        let provider = self
+            .prepare_table(
+                &table,
+                &schema,
+                None,
+                Vec::new(),
+                options,
+                create.if_not_exists,
+                context,
+            )
+            .await?;
+        Ok((table, provider, data))
+    }
+
+    async fn create_table_as(
+        &self,
+        create: &CreateTable,
+        context: &SessionContext,
+        status: TransactionStatus,
+    ) -> PgWireResult<Response> {
+        let (table, provider, _data) = self.prepare_create_as(create, context).await?;
+        let schema_provider = self.public_schema(context)?;
+        let provider: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(provider);
+        let existed = schema_provider
+            .register_table(table.clone(), provider)
+            .map_err(|error| PgWireError::ApiError(Box::new(error)))?
+            .is_some();
+        if existed {
+            if create.if_not_exists {
+                return Ok(Response::Execution(Tag::new("SELECT")));
+            }
+            return Err(user_error(
+                DUPLICATE_TABLE,
+                format!("relation \"{table}\" already exists"),
+            ));
+        }
+        let query = create.query.as_ref().ok_or_else(|| {
+            user_error(INTERNAL_ERROR, "CTAS without a query".to_string())
+        })?;
+        if let Err(error) = self.insert_query(&table, query, context, status).await {
+            // PostgreSQL's CTAS is atomic. Outside a block there is no staged
+            // metadata to roll back, so remove the target on a best-effort
+            // basis.
+            let _ = schema_provider.deregister_table(&table);
+            return Err(error);
+        }
+        Ok(Response::Execution(Tag::new("SELECT")))
+    }
+
+    async fn create_table_as_staged(
+        &self,
+        create: &CreateTable,
+        context: &SessionContext,
+        transaction: &crate::transaction::SharedTransaction,
+        status: TransactionStatus,
+    ) -> PgWireResult<Response> {
+        let (table, provider, _data) = self.prepare_create_as(create, context).await?;
+        let schema_provider = self.public_schema(context)?;
+        if schema_provider.table_exist(&table) {
+            if create.if_not_exists {
+                return Ok(Response::Execution(Tag::new("SELECT")));
+            }
+            return Err(user_error(
+                DUPLICATE_TABLE,
+                format!("relation \"{table}\" already exists"),
+            ));
+        }
+        let table_info = provider.table_info().as_ref().clone();
+        let pending_provider: Arc<dyn datafusion::catalog::TableProvider> =
+            Arc::new(provider.mark_pending_definition());
+        {
+            let mut block = transaction.lock();
+            let Some(state) = block.as_mut() else {
+                return Err(user_error(
+                    INTERNAL_ERROR,
+                    "the transaction block ended while CREATE TABLE AS was running"
+                        .to_string(),
+                ));
+            };
+            if state.ddl.creates.contains_key(&table)
+                || state.catalog.table(&table).is_some()
+            {
+                if create.if_not_exists {
+                    return Ok(Response::Execution(Tag::new("SELECT")));
+                }
+                return Err(user_error(
+                    DUPLICATE_TABLE,
+                    format!("relation \"{table}\" already exists"),
+                ));
+            }
+            state.ddl.creates.insert(
+                table.clone(),
+                crate::ddl_transaction::PendingCreate { table_info },
+            );
+            state.catalog.register(table.clone(), pending_provider);
+            state.pending_acl.created.insert(table.clone());
+        }
+        let query = create.query.as_ref().ok_or_else(|| {
+            user_error(INTERNAL_ERROR, "CTAS without a query".to_string())
+        })?;
+        self.insert_query(&table, query, context, status).await?;
+        Ok(Response::Execution(Tag::new("SELECT")))
+    }
+
+    async fn create_temp_table(
+        &self,
+        create: &CreateTable,
+        context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+    ) -> PgWireResult<Response> {
+        reject_unsupported_temp_create(create)?;
+        let parts = name_parts(&create.name)?;
+        let table = match parts.as_slice() {
+            [table] => table.clone(),
+            [schema, table] if schema == crate::temp_table::TEMP_SCHEMA => table.clone(),
+            [schema, _] => {
+                return Err(feature_not_supported(format!(
+                    "temporary tables live in pg_temp, not schema \"{schema}\""
+                )));
+            }
+            _ => {
+                return Err(feature_not_supported(
+                    "cross-database temporary tables are not supported".to_string(),
+                ));
+            }
+        };
+        let temp = crate::temp_table::temp_catalog(context).ok_or_else(|| {
+            user_error(
+                INTERNAL_ERROR,
+                "the connection has no temporary-table catalog".to_string(),
+            )
+        })?;
+        if temp.exists(&table) {
+            if create.if_not_exists {
+                return Ok(Response::Execution(Tag::new("CREATE TABLE")));
+            }
+            return Err(user_error(
+                DUPLICATE_TABLE,
+                format!("relation \"{table}\" already exists"),
+            ));
+        }
+        let dir = temp.allocate_dir().map_err(|error| {
+            user_error(
+                INTERNAL_ERROR,
+                format!("creating temporary table directory: {error}"),
+            )
+        })?;
+        let schema = if create.query.is_some() {
+            let data = self.query_dataframe(create, context).await?;
+            let schema = self.query_schema(create, data.schema().as_arrow())?;
+            let original: Vec<String> = data
+                .schema()
+                .as_arrow()
+                .fields()
+                .iter()
+                .map(|field| field.name().clone())
+                .collect();
+            let mut data = data;
+            for (index, old) in original.iter().enumerate() {
+                let new = schema.field(index).name();
+                if old != new {
+                    data = data
+                        .with_column_renamed(old, new)
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+                }
+            }
+            if let Err(error) = crate::temp_table::write_parquet_dir(data, &dir).await {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(PgWireError::ApiError(Box::new(error)));
+            }
+            Arc::new(schema)
+        } else {
+            let (schema, _) = build_schema(&create.columns, &create.constraints)?;
+            Arc::new(schema)
+        };
+        let provider = Arc::new(crate::temp_table::TempTableProvider::new(
+            table.clone(),
+            dir,
+            schema,
+        ));
+        let provider_id = provider.id();
+        temp.register(table.clone(), provider);
+        if let Some(transaction) = transaction {
+            let mut block = transaction.lock();
+            if let Some(state) = block.as_mut() {
+                state.temp_created.push((table, provider_id));
+            }
+        }
+        Ok(Response::Execution(Tag::new("CREATE TABLE")))
     }
 
     async fn create_table(
@@ -388,46 +796,73 @@ impl DdlStatementHook {
         context: &SessionContext,
     ) -> PgWireResult<Response> {
         let schema_provider = self.public_schema(context)?;
+        let temp = crate::temp_table::temp_catalog(context);
         // Resolve every name before the first deletion: PostgreSQL leaves the
         // named tables alone when a later name in the same statement fails,
         // and a metadata delete cannot be undone.
-        let mut targets: Vec<String> = Vec::with_capacity(names.len());
+        let mut targets: Vec<DropTarget> = Vec::with_capacity(names.len());
         for name in names {
-            let table = self.target(name)?;
-            if !targets.contains(&table) {
-                targets.push(table);
+            let target = self.drop_target(name, context)?;
+            let duplicate = targets.iter().any(|existing| match (existing, &target) {
+                (DropTarget::Temp(a), DropTarget::Temp(b))
+                | (DropTarget::Table(a), DropTarget::Table(b)) => a == b,
+                _ => false,
+            });
+            if !duplicate {
+                targets.push(target);
             }
         }
         if !if_exists {
-            for table in &targets {
-                if schema_provider
-                    .table(table)
-                    .await
-                    .map_err(|error| PgWireError::ApiError(Box::new(error)))?
-                    .is_none()
-                {
+            for target in &targets {
+                let exists = match target {
+                    DropTarget::Temp(table) => {
+                        temp.as_ref().is_some_and(|temp| temp.exists(table))
+                    }
+                    DropTarget::Table(table) => schema_provider
+                        .table(table)
+                        .await
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?
+                        .is_some(),
+                };
+                if !exists {
                     return Err(user_error(
                         UNDEFINED_TABLE,
-                        format!("table \"{table}\" does not exist"),
+                        format!("table \"{}\" does not exist", target.name()),
                     ));
                 }
             }
         }
-        for table in &targets {
-            if schema_provider.table_exist(table) {
+        for target in &targets {
+            if let DropTarget::Table(table) = target
+                && schema_provider.table_exist(table)
+            {
                 crate::acl::require_table_ddl(context, &self.database, table)?;
             }
         }
-        for table in &targets {
-            let dropped = schema_provider
-                .deregister_table(table)
-                .map_err(|error| PgWireError::ApiError(Box::new(error)))?
-                .is_some();
-            if !dropped && !if_exists {
-                return Err(user_error(
-                    UNDEFINED_TABLE,
-                    format!("table \"{table}\" does not exist"),
-                ));
+        for target in targets {
+            match target {
+                DropTarget::Temp(table) => {
+                    let dropped =
+                        temp.as_ref().and_then(|temp| temp.remove(&table)).is_some();
+                    if !dropped && !if_exists {
+                        return Err(user_error(
+                            UNDEFINED_TABLE,
+                            format!("table \"{table}\" does not exist"),
+                        ));
+                    }
+                }
+                DropTarget::Table(table) => {
+                    let dropped = schema_provider
+                        .deregister_table(&table)
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?
+                        .is_some();
+                    if !dropped && !if_exists {
+                        return Err(user_error(
+                            UNDEFINED_TABLE,
+                            format!("table \"{table}\" does not exist"),
+                        ));
+                    }
+                }
             }
         }
         Ok(Response::Execution(Tag::new("DROP TABLE")))
@@ -441,24 +876,84 @@ impl DdlStatementHook {
         context: &SessionContext,
         transaction: &crate::transaction::SharedTransaction,
     ) -> PgWireResult<Response> {
-        struct DropTarget {
+        struct StagedDrop {
             table: String,
             table_info: lakesoul_metadata_proto::entity::TableInfo,
             pending_create: bool,
         }
 
         let schema_provider = self.public_schema(context)?;
-        let mut targets: Vec<DropTarget> = Vec::with_capacity(names.len());
+        let temp = crate::temp_table::temp_catalog(context);
+        let mut table_targets: Vec<StagedDrop> = Vec::with_capacity(names.len());
+        let mut temp_targets: Vec<String> = Vec::new();
         for name in names {
-            let table = self.target(name)?;
-            if targets.iter().any(|target| target.table == table) {
-                continue;
+            match self.drop_target(name, context)? {
+                DropTarget::Temp(table) => {
+                    if !temp_targets.contains(&table) {
+                        temp_targets.push(table);
+                    }
+                }
+                DropTarget::Table(table) => {
+                    if table_targets.iter().any(|target| target.table == table) {
+                        continue;
+                    }
+                    let provider = schema_provider
+                        .table(&table)
+                        .await
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+                    let Some(provider) = provider else {
+                        if if_exists {
+                            continue;
+                        }
+                        return Err(user_error(
+                            UNDEFINED_TABLE,
+                            format!("table \"{table}\" does not exist"),
+                        ));
+                    };
+                    let (pending_create, alter_expected) = {
+                        let block = transaction.lock();
+                        match block.as_ref() {
+                            Some(state) => (
+                                state.ddl.creates.contains_key(&table),
+                                state
+                                    .ddl
+                                    .alters
+                                    .get(&table)
+                                    .map(|alter| alter.expected.clone()),
+                            ),
+                            None => (false, None),
+                        }
+                    };
+                    if !pending_create {
+                        crate::acl::require_table_ddl(context, &self.database, &table)?;
+                    }
+                    let provider_any: &dyn std::any::Any = provider.as_ref();
+                    let Some(provider) =
+                        provider_any.downcast_ref::<LakeSoulTableProvider>()
+                    else {
+                        return Err(feature_not_supported(format!(
+                            "DROP TABLE on \"{table}\" is not supported: it is a \
+                             foreign table, whose definition belongs to its \
+                             remote server"
+                        )));
+                    };
+                    let effective = provider.table_info().as_ref().clone();
+                    let table_info = alter_expected.unwrap_or(effective);
+                    table_targets.push(StagedDrop {
+                        table,
+                        table_info,
+                        pending_create,
+                    });
+                }
             }
-            let provider = schema_provider
-                .table(&table)
-                .await
-                .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
-            let Some(provider) = provider else {
+        }
+
+        // Resolve temp tables before taking the block lock: a missing temp
+        // table reports the PostgreSQL error unless IF EXISTS was given.
+        let mut dropped_temp = Vec::with_capacity(temp_targets.len());
+        for table in temp_targets {
+            let Some(provider) = temp.as_ref().and_then(|temp| temp.remove(&table))
+            else {
                 if if_exists {
                     continue;
                 }
@@ -467,38 +962,7 @@ impl DdlStatementHook {
                     format!("table \"{table}\" does not exist"),
                 ));
             };
-            let (pending_create, alter_expected) = {
-                let block = transaction.lock();
-                match block.as_ref() {
-                    Some(state) => (
-                        state.ddl.creates.contains_key(&table),
-                        state
-                            .ddl
-                            .alters
-                            .get(&table)
-                            .map(|alter| alter.expected.clone()),
-                    ),
-                    None => (false, None),
-                }
-            };
-            if !pending_create {
-                crate::acl::require_table_ddl(context, &self.database, &table)?;
-            }
-            let provider_any: &dyn std::any::Any = provider.as_ref();
-            let Some(provider) = provider_any.downcast_ref::<LakeSoulTableProvider>()
-            else {
-                return Err(feature_not_supported(format!(
-                    "DROP TABLE on \"{table}\" is not supported: it is a foreign \
-                     table, whose definition belongs to its remote server"
-                )));
-            };
-            let effective = provider.table_info().as_ref().clone();
-            let table_info = alter_expected.unwrap_or(effective);
-            targets.push(DropTarget {
-                table,
-                table_info,
-                pending_create,
-            });
+            dropped_temp.push(provider);
         }
 
         let mut block = transaction.lock();
@@ -508,7 +972,8 @@ impl DdlStatementHook {
                 "the transaction block ended while DROP TABLE was running".to_string(),
             ));
         };
-        for target in targets {
+        state.temp_dropped.extend(dropped_temp);
+        for target in table_targets {
             if target.pending_create {
                 state.ddl.creates.remove(&target.table);
                 state.ddl.alters.remove(&target.table);
@@ -799,6 +1264,25 @@ impl DdlStatementHook {
         let Statement::CreateTable(create) = statement else {
             return Ok(());
         };
+        if create.temporary {
+            reject_unsupported_temp_create(create)?;
+            self.target(&create.name)?;
+            self.public_schema(session_context)?;
+            return Ok(());
+        }
+        if create.query.is_some() {
+            reject_unsupported_ctas(create)?;
+            self.target(&create.name)?;
+            self.public_schema(session_context)?;
+            if self.warehouse.is_none() {
+                return Err(feature_not_supported(
+                    "CREATE TABLE AS needs a configured warehouse: start the server \
+                     with --warehouse-prefix so table data has a location"
+                        .to_string(),
+                ));
+            }
+            return Ok(());
+        }
         reject_unsupported_create(create)?;
         let table = self.target(&create.name)?;
         let (schema, primary_key) = build_schema(&create.columns, &create.constraints)?;
@@ -870,6 +1354,29 @@ impl DdlStatementHook {
                     Err(error) => Err(error),
                 }
             }
+            Statement::CreateTable(create) if create.temporary => {
+                self.create_temp_table(create, session_context, block.as_ref())
+                    .await
+            }
+            Statement::CreateTable(create) if create.query.is_some() => match &block {
+                Some(transaction) => {
+                    self.create_table_as_staged(
+                        create,
+                        session_context,
+                        transaction,
+                        client.transaction_status(),
+                    )
+                    .await
+                }
+                None => {
+                    self.create_table_as(
+                        create,
+                        session_context,
+                        client.transaction_status(),
+                    )
+                    .await
+                }
+            },
             Statement::CreateTable(create) => match &block {
                 Some(transaction) => {
                     self.create_table_staged(create, session_context, transaction)
@@ -1119,7 +1626,64 @@ fn validate_name(name: &str) -> PgWireResult<()> {
 /// Refuse the `CREATE TABLE` clauses whose PostgreSQL behaviour LakeSoul
 /// cannot honour, before touching metadata.
 fn reject_unsupported_create(create: &CreateTable) -> PgWireResult<()> {
-    if create.query.is_some() {
+    reject_unsupported_create_shape(create, false, false)
+}
+
+/// Refuse `CREATE TABLE AS` clauses that are outside the supported CTAS
+/// subset. `CREATE TABLE AS` itself is accepted; constraints, partitioning
+/// and the other table-only clauses are not.
+fn reject_unsupported_ctas(create: &CreateTable) -> PgWireResult<()> {
+    reject_unsupported_create_shape(create, true, false)?;
+    if !create.constraints.is_empty() {
+        return Err(feature_not_supported(
+            "CREATE TABLE AS does not accept table constraints".to_string(),
+        ));
+    }
+    if !matches!(create.hive_distribution, HiveDistributionStyle::NONE) {
+        return Err(feature_not_supported(
+            "CREATE TABLE AS does not accept PARTITIONED BY".to_string(),
+        ));
+    }
+    if !create.columns.is_empty() {
+        for column in &create.columns {
+            if !column.options.is_empty() {
+                return Err(feature_not_supported(format!(
+                    "column options on CTAS column \"{}\" are not supported",
+                    column.name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse temporary-table clauses that are not part of the CTAS/temp subset.
+fn reject_unsupported_temp_create(create: &CreateTable) -> PgWireResult<()> {
+    reject_unsupported_create_shape(create, true, true)?;
+    if !create.constraints.is_empty() {
+        return Err(feature_not_supported(
+            "temporary tables do not accept constraints".to_string(),
+        ));
+    }
+    if !matches!(create.hive_distribution, HiveDistributionStyle::NONE) {
+        return Err(feature_not_supported(
+            "temporary tables do not accept PARTITIONED BY".to_string(),
+        ));
+    }
+    if !matches!(create.table_options, CreateTableOptions::None) {
+        return Err(feature_not_supported(
+            "temporary tables do not accept WITH options".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn reject_unsupported_create_shape(
+    create: &CreateTable,
+    allow_query: bool,
+    allow_temporary: bool,
+) -> PgWireResult<()> {
+    if create.query.is_some() && !allow_query {
         return Err(feature_not_supported(
             "CREATE TABLE AS is not supported: create the table first, then \
              insert rows"
@@ -1128,7 +1692,10 @@ fn reject_unsupported_create(create: &CreateTable) -> PgWireResult<()> {
     }
     for (flag, clause) in [
         (create.or_replace, "CREATE OR REPLACE TABLE"),
-        (create.temporary, "CREATE TEMPORARY TABLE"),
+        (
+            create.temporary && !allow_temporary,
+            "CREATE TEMPORARY TABLE",
+        ),
         (create.external, "CREATE EXTERNAL TABLE"),
         (create.like.is_some(), "CREATE TABLE ... LIKE"),
         (create.clone.is_some(), "CREATE TABLE ... CLONE"),

@@ -21,6 +21,8 @@ The adapter lives in
 ## Supported workflow
 
 - `dbt seed`, `dbt run`, `dbt test`, `dbt docs generate`
+- `dbt test --store-failures`
+- dbt unit tests (`CREATE TEMP TABLE AS`)
 - `materialized='table'`
 - `incremental` with `append`, `merge`, `delete+insert` and the default
   strategy when `unique_key` is simple
@@ -34,10 +36,9 @@ Not supported yet:
 - custom schemas
 - enforced contracts
 - comments, grants and indexes
-- temporary tables and `ALTER TABLE ... RENAME`
+- `ALTER TABLE ... RENAME`
 - incremental `microbatch`, custom strategies and predicates
 - expressions in `unique_key`
-- `store_failures`
 
 Unsupported features raise a compiler or database error; they are not silently
 changed into different semantics.
@@ -88,6 +89,12 @@ folding would change them.
 dbt wraps them in one transaction, so a failed build rolls the drop/create/insert
 back and keeps the previous table. A table model must not reference its own
 target (`{{ this }}`), because the target is dropped before the insert.
+
+`dbt test --store-failures` and unit tests use `CREATE TABLE AS`; unit tests use
+`CREATE TEMP TABLE AS`. The endpoint supports both in `public`. Temporary tables
+are session-local Parquet relations: only CTAS, SELECT and DROP are supported,
+so dbt's test fixtures work but `INSERT`/`UPDATE`/`DELETE` against a temp table
+do not.
 
 `incremental` with a simple `unique_key` creates the target with a primary key
 and uses `INSERT ... ON CONFLICT DO UPDATE`. LakeSoul rejects that statement

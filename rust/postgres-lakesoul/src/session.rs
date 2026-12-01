@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -309,6 +310,8 @@ pub struct PgSessionFactory {
     /// Object-store prefix new tables are created under; `CREATE TABLE`
     /// refuses to run without one.
     warehouse: Option<String>,
+    /// Root directory for session-local temporary tables.
+    temp_dir: PathBuf,
     /// `fs.s3a.*` options from the server's CLI/environment.  Index DDL and
     /// the background runner build stores outside a connection's
     /// `SessionContext`, so they need these explicitly.
@@ -370,6 +373,14 @@ impl PgSessionFactory {
                 include_synthetic_postgres_database: false,
             },
             warehouse: args.warehouse_prefix.clone(),
+            temp_dir: {
+                let temp_dir = std::env::temp_dir().join("lakesoul-pg");
+                crate::temp_table::sweep_stale_session_dirs(
+                    &temp_dir,
+                    Duration::from_secs(7 * 24 * 60 * 60),
+                );
+                temp_dir
+            },
             object_store_options: SecretMap::from_map(args.s3_options()),
             subscriptions: None,
             federation: None,
@@ -484,6 +495,16 @@ impl PgSessionFactory {
     /// The object-store prefix new tables are created under.
     pub fn warehouse(&self) -> Option<&str> {
         self.warehouse.as_deref()
+    }
+
+    /// Root directory for session-local temporary tables.
+    pub fn with_temp_dir(mut self, temp_dir: impl Into<PathBuf>) -> Self {
+        self.temp_dir = temp_dir.into();
+        crate::temp_table::sweep_stale_session_dirs(
+            &self.temp_dir,
+            Duration::from_secs(7 * 24 * 60 * 60),
+        );
+        self
     }
 
     /// `fs.s3a.*` options from the server's CLI/environment.
@@ -665,6 +686,16 @@ impl PgSessionFactory {
         config.set_extension(Arc::new(
             lakesoul_datafusion::write_mode::LakeSoulDeferredCommit::new(),
         ));
+        let temp_tables = Arc::new(
+            crate::temp_table::TempTableCatalog::new(
+                self.temp_dir
+                    .join(format!("session-{}", uuid::Uuid::new_v4())),
+            )
+            .map_err(|error| report!("creating temporary table directory: {error}"))?,
+        );
+        config.set_extension(Arc::new(crate::temp_table::PgTempTables(Arc::clone(
+            &temp_tables,
+        ))));
         let mut builder =
             SessionStateBuilder::new_from_existing(state).with_config(config);
         if let Some(policy) = &policy {
@@ -702,6 +733,7 @@ impl PgSessionFactory {
             acl.clone(),
             Arc::clone(&parameters),
             Arc::clone(&transaction),
+            Arc::clone(&temp_tables),
         );
         let catalog_list: Arc<PgDatabaseCatalogList> =
             Arc::new(PgDatabaseCatalogList::new(

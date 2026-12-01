@@ -39,6 +39,9 @@ mod ddl_contract;
 #[path = "contracts/delete_truncate_contract.rs"]
 mod delete_truncate_contract;
 
+#[path = "contracts/temp_table_contract.rs"]
+mod temp_table_contract;
+
 #[path = "contracts/detached_query_contract.rs"]
 mod detached_query_contract;
 

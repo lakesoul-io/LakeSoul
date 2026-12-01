@@ -19,7 +19,12 @@
     from pg_catalog.pg_attribute a
     join pg_catalog.pg_class c on c.oid = a.attrelid
     join pg_catalog.pg_namespace n on n.oid = c.relnamespace
-    where lower(n.nspname) = lower('{{ relation.schema }}')
+    where
+      {% if relation.schema %}
+        lower(n.nspname) = lower('{{ relation.schema }}')
+      {% else %}
+        (n.nspname = 'pg_temp' or n.nspname like 'pg_temp_%')
+      {% endif %}
       and c.relname = '{{ relation.identifier }}'
       and a.attnum > 0
       and not a.attisdropped

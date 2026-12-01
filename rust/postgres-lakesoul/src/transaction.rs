@@ -123,6 +123,12 @@ pub(crate) struct TransactionState {
     /// The transactional session settings at `BEGIN` and the session values
     /// that `SET LOCAL` overrides hide.
     pub settings: BlockSettings,
+    /// Temporary tables created in this block; removed by ROLLBACK. The id
+    /// distinguishes a table created after an older one of the same name was
+    /// dropped in the same block.
+    pub temp_created: Vec<(String, uuid::Uuid)>,
+    /// Temporary tables dropped in this block; restored by ROLLBACK.
+    pub temp_dropped: Vec<Arc<crate::temp_table::TempTableProvider>>,
 }
 
 /// One `SAVEPOINT` marker.
@@ -153,6 +159,8 @@ impl TransactionState {
             staged_files: 0,
             staged_bytes: 0,
             settings,
+            temp_created: Vec::new(),
+            temp_dropped: Vec::new(),
         }
     }
 
@@ -488,6 +496,33 @@ async fn rollback_metadata(
         && let Err(error) = transaction.rollback().await
     {
         warn!(%error, "metadata transaction rollback failed; connection discarded");
+    }
+}
+
+/// Undo the block's session-local temporary-table changes.
+///
+/// Created tables are removed (dropping the provider deletes its directory);
+/// dropped tables are put back. Savepoint-level temp rollback is not
+/// implemented yet: a `ROLLBACK TO SAVEPOINT` leaves temp tables created after
+/// the savepoint in place, and they are cleaned up with the connection.
+fn rollback_temp_tables(
+    session: &PgSession,
+    created: &[(String, uuid::Uuid)],
+    dropped: &[Arc<crate::temp_table::TempTableProvider>],
+) {
+    let Some(temp) = crate::temp_table::temp_catalog(&session.context) else {
+        return;
+    };
+    for (name, _) in created {
+        temp.remove(name);
+    }
+    for provider in dropped {
+        // A table created after an older table of the same name was dropped
+        // in this block never existed before the block: do not resurrect it.
+        if created.iter().any(|(_, id)| *id == provider.id()) {
+            continue;
+        }
+        temp.restore(Arc::clone(provider));
     }
 }
 
@@ -1042,6 +1077,8 @@ impl LakeSoulTransactionHook {
                     ddl,
                     metadata,
                     settings,
+                    temp_created,
+                    temp_dropped,
                     ..
                 } = state;
                 let has_ddl = !ddl.is_empty();
@@ -1064,6 +1101,7 @@ impl LakeSoulTransactionHook {
                     );
                     rollback_metadata(&metadata).await;
                     staged.discard().await;
+                    rollback_temp_tables(&session.session, &temp_created, &temp_dropped);
                     crate::transaction_settings::report(client, changed?).await?;
                     return Ok(Some(Response::TransactionEnd(Tag::new("ROLLBACK"))));
                 }
@@ -1164,6 +1202,11 @@ impl LakeSoulTransactionHook {
                     );
                     rollback_metadata(&state.metadata).await;
                     staged.discard().await;
+                    rollback_temp_tables(
+                        &session.session,
+                        &state.temp_created,
+                        &state.temp_dropped,
+                    );
                     crate::transaction_settings::report(client, changed?).await?;
                 }
                 Ok(Some(Response::TransactionEnd(Tag::new("ROLLBACK"))))

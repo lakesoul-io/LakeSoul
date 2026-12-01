@@ -55,10 +55,6 @@ const REFUSALS: &[Refusal] = &[
              WHEN MATCHED THEN DELETE",
     },
     Refusal {
-        id: "create-table-as",
-        sql: "CREATE TABLE items_shadow AS SELECT id, val, label FROM items",
-    },
-    Refusal {
         id: "drop-view",
         sql: "DROP VIEW items",
     },

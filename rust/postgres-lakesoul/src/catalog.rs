@@ -54,14 +54,25 @@ pub const PUBLIC_SCHEMA: &str = "public";
 #[derive(Debug)]
 pub struct PgLakeSoulCatalog {
     public_schema: Arc<PgPublicSchema>,
+    temp_schema: Arc<crate::temp_table::PgTempSchema>,
     virtual_schemas: RwLock<BTreeMap<String, Arc<dyn SchemaProvider>>>,
 }
 
 impl PgLakeSoulCatalog {
-    pub fn new(public_schema: Arc<PgPublicSchema>) -> Self {
+    pub fn new(
+        public_schema: Arc<PgPublicSchema>,
+        temp_schema: Arc<crate::temp_table::PgTempSchema>,
+    ) -> Self {
+        let mut virtual_schemas: BTreeMap<String, Arc<dyn SchemaProvider>> =
+            BTreeMap::new();
+        virtual_schemas.insert(
+            crate::temp_table::TEMP_SCHEMA.to_string(),
+            Arc::clone(&temp_schema) as Arc<dyn SchemaProvider>,
+        );
         Self {
             public_schema,
-            virtual_schemas: RwLock::new(BTreeMap::new()),
+            temp_schema,
+            virtual_schemas: RwLock::new(virtual_schemas),
         }
     }
 }
@@ -89,6 +100,8 @@ pub struct PgPublicSchema {
     parameters: Arc<PgParameters>,
     /// Pending DDL of the connection's open transaction block.
     transaction: crate::transaction::SharedTransaction,
+    /// Session-local temporary tables; unqualified names shadow `public`.
+    temp_tables: Arc<crate::temp_table::TempTableCatalog>,
 }
 
 impl std::fmt::Debug for PgPublicSchema {
@@ -104,6 +117,7 @@ impl std::fmt::Debug for PgPublicSchema {
 }
 
 impl PgPublicSchema {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         local: Arc<LakeSoulNamespace>,
         federation: Option<Arc<FederationRuntime>>,
@@ -113,6 +127,7 @@ impl PgPublicSchema {
         acl: Option<Arc<AclEntry>>,
         parameters: Arc<PgParameters>,
         transaction: crate::transaction::SharedTransaction,
+        temp_tables: Arc<crate::temp_table::TempTableCatalog>,
     ) -> Self {
         Self {
             local,
@@ -123,6 +138,7 @@ impl PgPublicSchema {
             acl,
             parameters,
             transaction,
+            temp_tables,
         }
     }
 
@@ -235,6 +251,9 @@ impl SchemaProvider for PgPublicSchema {
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        if let Some(temp) = self.temp_tables.get(name) {
+            return Ok(Some(temp as Arc<dyn TableProvider>));
+        }
         if let Some(pending) = self.pending(name) {
             return Ok(pending);
         }
@@ -350,8 +369,15 @@ impl SchemaProvider for PgPublicSchema {
 
 impl CatalogProvider for PgLakeSoulCatalog {
     fn schema_names(&self) -> Vec<String> {
-        let mut names: Vec<String> =
-            self.virtual_schemas.read().keys().cloned().collect();
+        let mut names: Vec<String> = self
+            .virtual_schemas
+            .read()
+            .keys()
+            .filter(|name| {
+                *name != crate::temp_table::TEMP_SCHEMA || self.temp_schema.has_tables()
+            })
+            .cloned()
+            .collect();
         names.push(PUBLIC_SCHEMA.to_string());
         names
     }
@@ -523,6 +549,12 @@ pub fn pg_lakesoul_catalog(
     namespace: &str,
     snapshot: Arc<CatalogSnapshot>,
 ) -> Arc<PgLakeSoulCatalog> {
+    let temp = Arc::new(
+        crate::temp_table::TempTableCatalog::new(
+            std::env::temp_dir().join("lakesoul-pg"),
+        )
+        .expect("temporary table directory"),
+    );
     pg_lakesoul_catalog_with_federation(
         client,
         provider_options,
@@ -534,9 +566,11 @@ pub fn pg_lakesoul_catalog(
         None,
         Arc::new(PgParameters::default()),
         crate::transaction::shared(),
+        temp,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn pg_lakesoul_catalog_with_federation(
     client: MetaDataClientRef,
     provider_options: LakeSoulProviderOptions,
@@ -548,6 +582,7 @@ pub fn pg_lakesoul_catalog_with_federation(
     acl: Option<Arc<AclEntry>>,
     parameters: Arc<PgParameters>,
     transaction: crate::transaction::SharedTransaction,
+    temp_tables: Arc<crate::temp_table::TempTableCatalog>,
 ) -> Arc<PgLakeSoulCatalog> {
     let local = Arc::new(LakeSoulNamespace::with_snapshot(
         client,
@@ -564,8 +599,12 @@ pub fn pg_lakesoul_catalog_with_federation(
         acl,
         parameters,
         transaction,
+        Arc::clone(&temp_tables),
     ));
-    Arc::new(PgLakeSoulCatalog::new(public_schema))
+    Arc::new(PgLakeSoulCatalog::new(
+        public_schema,
+        Arc::new(crate::temp_table::PgTempSchema::new(temp_tables)),
+    ))
 }
 
 #[cfg(test)]

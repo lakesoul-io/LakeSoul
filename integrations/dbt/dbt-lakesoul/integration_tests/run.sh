@@ -48,6 +48,7 @@ cd "${SCRIPT_DIR}"
 dbt seed --no-version-check
 dbt run --no-version-check
 dbt test --no-version-check
+dbt test --no-version-check --select dbt_it_table_unit
 dbt docs generate --no-version-check
 # A second run exercises the incremental upsert autocommit path.
 dbt run --no-version-check
