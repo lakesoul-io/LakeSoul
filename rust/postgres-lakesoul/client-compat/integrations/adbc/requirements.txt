@@ -1,4 +1,4 @@
 # Pinned ADBC PostgreSQL driver baseline.
 adbc-driver-postgresql==1.13.0
-pyarrow>=14,<22
+pyarrow>=19,<22
 psycopg2-binary>=2.9,<3
