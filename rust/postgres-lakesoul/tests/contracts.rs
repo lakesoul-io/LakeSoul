@@ -45,6 +45,9 @@ mod temp_table_contract;
 #[path = "contracts/detached_query_contract.rs"]
 mod detached_query_contract;
 
+#[path = "contracts/harness_cleanup_contract.rs"]
+mod harness_cleanup_contract;
+
 #[path = "contracts/index_ddl_contract.rs"]
 mod index_ddl_contract;
 

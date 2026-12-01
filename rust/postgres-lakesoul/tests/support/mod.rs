@@ -998,6 +998,20 @@ impl StartupState {
             }
         }
 
+        // One metadata connection serves the namespace checks and the
+        // reference schema drop. Without it no namespace can be verified, so
+        // each one is kept (see `reclaim_namespace`).
+        let metadata =
+            match connect_pg(&self.reference_config, "sql_compat_cleanup").await {
+                Ok(connection) => Some(connection),
+                Err(error) => {
+                    outcome
+                        .errors
+                        .push(format!("connect reference cleanup client: {error:#}"));
+                    None
+                }
+            };
+
         let mut namespaces = std::mem::take(&mut self.extra_namespaces);
         if self.namespace_created {
             namespaces.push((
@@ -1011,55 +1025,13 @@ impl StartupState {
                 .push("metadata namespaces were not created".to_string());
         }
         for (namespace, tables) in namespaces {
-            let mut tables = tables;
-            // Tables a suite created through the server under test are not in
-            // the fixture bookkeeping; enumerate the namespace so they cannot
-            // outlive the run.
-            match self.metadata_table_names(&namespace).await {
-                Ok(remaining) => tables.extend(remaining),
-                Err(error) => outcome
-                    .errors
-                    .push(format!("list metadata tables for {namespace}: {error:#}")),
-            }
-            tables.sort();
-            tables.dedup();
-            let meta = Arc::clone(&self.meta);
-            for table in tables {
-                let meta = Arc::clone(&meta);
-                let namespace = namespace.clone();
-                let table_for_log = table.clone();
-                match bounded(CLEANUP_TIMEOUT, "drop metadata table", async {
-                    meta.drop_table(&table, &namespace)
-                        .await
-                        .map_err(|error| format!("{error:?}"))
-                })
-                .await
-                {
-                    Ok(()) => outcome.resources.push(format!(
-                        "metadata table {namespace}.{table_for_log} dropped"
-                    )),
-                    Err(error) => outcome.errors.push(format!(
-                        "drop metadata table {namespace}.{table_for_log}: {error:#}"
-                    )),
-                }
-            }
-            let meta = Arc::clone(&self.meta);
-            let namespace_for_delete = namespace;
-            let namespace_for_log = namespace_for_delete.clone();
-            match bounded(CLEANUP_TIMEOUT, "delete metadata namespace", async move {
-                meta.delete_namespace_by_namespace(&namespace_for_delete)
-                    .await
-                    .map_err(|error| format!("{error:?}"))
-            })
-            .await
-            {
-                Ok(()) => outcome
-                    .resources
-                    .push(format!("metadata namespace {namespace_for_log} deleted")),
-                Err(error) => outcome.errors.push(format!(
-                    "delete metadata namespace {namespace_for_log}: {error:#}"
-                )),
-            }
+            self.reclaim_namespace(
+                metadata.as_ref().map(|(client, _)| client),
+                namespace,
+                tables,
+                &mut outcome,
+            )
+            .await;
         }
 
         // Index deletion is best-effort inside drop_table. A leftover shard
@@ -1084,10 +1056,9 @@ impl StartupState {
                 .push(format!("verify vector index cleanup: {error:#}")),
         }
 
-        let reference_config = self.reference_config.clone();
         let reference_schema = self.reference_schema.clone();
-        match connect_pg(&reference_config, "sql_compat_cleanup").await {
-            Ok((client, task)) => {
+        match metadata {
+            Some((client, task)) => {
                 let sql = format!("DROP SCHEMA IF EXISTS \"{reference_schema}\" CASCADE");
                 match bounded(CLEANUP_TIMEOUT, "drop reference schema", async {
                     client
@@ -1112,9 +1083,9 @@ impl StartupState {
                 )
                 .await;
             }
-            Err(error) => outcome
-                .errors
-                .push(format!("connect reference cleanup client: {error:#}")),
+            None => outcome.errors.push(format!(
+                "reference schema {reference_schema} not dropped: no cleanup connection"
+            )),
         }
 
         if let Some(temp_dir) = self.temp_dir.take() {
@@ -1131,6 +1102,109 @@ impl StartupState {
         }
 
         outcome
+    }
+
+    /// Drop every table of `namespace`, then delete the namespace row only if
+    /// every step succeeded and no row of its tables remains.
+    ///
+    /// Otherwise the namespace is kept and the run fails. Deleting it would
+    /// leave rows whose `table_namespace` names a namespace that no longer
+    /// exists, which anything that lists namespaces then misses. A table whose
+    /// `table_info` row is already gone gets no drop attempt (the listing
+    /// reads `table_info`), so only the residue count catches its name, path,
+    /// partition and commit rows.
+    async fn reclaim_namespace(
+        &self,
+        metadata: Option<&Client>,
+        namespace: String,
+        mut tables: Vec<String>,
+        outcome: &mut CleanupOutcome,
+    ) {
+        let mut reclaimed = metadata.is_some();
+        let mut table_ids = Vec::new();
+        if let Some(client) = metadata {
+            match state::namespace_table_ids(client, &namespace).await {
+                Ok(ids) => table_ids = ids,
+                Err(error) => {
+                    reclaimed = false;
+                    outcome.errors.push(format!(
+                        "list metadata table ids for {namespace}: {error:#}"
+                    ));
+                }
+            }
+            match state::namespace_table_names(client, &namespace).await {
+                Ok(remaining) => tables.extend(remaining),
+                Err(error) => {
+                    reclaimed = false;
+                    outcome
+                        .errors
+                        .push(format!("list metadata tables for {namespace}: {error:#}"));
+                }
+            }
+        }
+        tables.sort();
+        tables.dedup();
+        for table in tables {
+            let meta = Arc::clone(&self.meta);
+            match bounded(CLEANUP_TIMEOUT, "drop metadata table", async {
+                meta.drop_table(&table, &namespace)
+                    .await
+                    .map_err(|error| format!("{error:?}"))
+            })
+            .await
+            {
+                Ok(()) => outcome
+                    .resources
+                    .push(format!("metadata table {namespace}.{table} dropped")),
+                Err(error) => {
+                    reclaimed = false;
+                    outcome.errors.push(format!(
+                        "drop metadata table {namespace}.{table}: {error:#}"
+                    ));
+                }
+            }
+        }
+        if let Some(client) = metadata {
+            match state::namespace_residue(client, &namespace, &table_ids).await {
+                Ok(residue) if residue.is_empty() => outcome.resources.push(format!(
+                    "metadata rows of {namespace} and its {} table ids=0",
+                    table_ids.len()
+                )),
+                Ok(residue) => {
+                    reclaimed = false;
+                    outcome
+                        .errors
+                        .push(format!("metadata rows remain for {namespace}: {residue}"));
+                }
+                Err(error) => {
+                    reclaimed = false;
+                    outcome.errors.push(format!(
+                        "count metadata residue for {namespace}: {error:#}"
+                    ));
+                }
+            }
+        }
+        if !reclaimed {
+            outcome.errors.push(format!(
+                "metadata namespace {namespace} kept: its tables were not all dropped and verified"
+            ));
+            return;
+        }
+        let meta = Arc::clone(&self.meta);
+        match bounded(CLEANUP_TIMEOUT, "delete metadata namespace", async {
+            meta.delete_namespace_by_namespace(&namespace)
+                .await
+                .map_err(|error| format!("{error:?}"))
+        })
+        .await
+        {
+            Ok(()) => outcome
+                .resources
+                .push(format!("metadata namespace {namespace} deleted")),
+            Err(error) => outcome
+                .errors
+                .push(format!("delete metadata namespace {namespace}: {error:#}")),
+        }
     }
 }
 
