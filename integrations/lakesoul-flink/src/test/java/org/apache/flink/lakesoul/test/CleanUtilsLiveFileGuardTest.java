@@ -318,7 +318,10 @@ public class CleanUtilsLiveFileGuardTest {
     @Test
     public void tableWithoutVectorIndexSkipsRetirementFences() throws Exception {
         try (PreparedStatement ps =
-                connection.prepareStatement("delete from table_info where table_id = ?")) {
+                connection.prepareStatement(
+                        "update table_info set properties ="
+                                + " (properties::jsonb - 'vector_index_columns')::json"
+                                + " where table_id = ?")) {
             ps.setString(1, tableId);
             ps.executeUpdate();
         }
