@@ -51,7 +51,7 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::TableProvider;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{DFSchema, ParamValues, ScalarValue};
+use datafusion::common::{Column, DFSchema, ParamValues, ScalarValue};
 use datafusion::datasource::{DefaultTableSource, MemTable};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::ExprSchemable;
@@ -310,10 +310,10 @@ impl QueryHook for InsertStatementHook {
                     } else {
                         logical_plan.clone()
                     };
+                    let write_plan = bind_insert(write_plan, params)?;
                     let returning = execute_returning(
                         &target,
                         &write_plan,
-                        Some(params),
                         &current_result_format(client),
                         session_context,
                     )
@@ -322,7 +322,7 @@ impl QueryHook for InsertStatementHook {
                         write_mode(session_context)?.set(mode);
                     }
                     let (rows, tag) =
-                        execute_bound(&write_plan, params, session_context).await?;
+                        execute_insert_plan(write_plan, session_context).await?;
                     match returning {
                         Some((fields, batches)) => {
                             returning_response(fields, batches, rows)
@@ -1720,31 +1720,61 @@ async fn execute_write(
     // Evaluate RETURNING before the write so a failing returning expression
     // cannot leave a committed insert without its response rows.
     let returning =
-        execute_returning(&target, &write_plan, None, format, session_context).await?;
+        execute_returning(&target, &write_plan, format, session_context).await?;
     if let TargetKind::LakeSoul(mode) = target.kind {
         write_mode(session_context)?.set(mode);
     }
-    let dataframe = session_context
-        .execute_logical_plan(write_plan)
-        .await
-        .map_err(insert_error)?;
-    let batches = dataframe.collect().await.map_err(insert_error)?;
-    Ok((
-        rows_affected(&batches)?,
-        Tag::new("INSERT").with_oid(0),
-        returning,
-    ))
+    let (rows, tag) = execute_insert_plan(write_plan, session_context).await?;
+    Ok((rows, tag, returning))
 }
 
-async fn execute_bound(
-    logical_plan: &LogicalPlan,
-    params: &ParamValues,
-    session_context: &SessionContext,
-) -> PgWireResult<(usize, Tag)> {
-    let plan = logical_plan
-        .clone()
+fn bind_insert(plan: LogicalPlan, params: &ParamValues) -> PgWireResult<LogicalPlan> {
+    let plan = plan
         .replace_params_with_values(params)
         .map_err(insert_error)?;
+    let LogicalPlan::Dml(mut dml) = plan else {
+        return Err(internal("the INSERT plan is not a DML node"));
+    };
+
+    // Binding can re-infer VALUES types from the wire values. Reapply the
+    // target assignments after binding, when those types are known. The SQL
+    // planner has already ordered the DML input columns by target position.
+    let target = dml.target.schema();
+    let source = dml.input.schema();
+    if source
+        .fields()
+        .iter()
+        .zip(target.fields())
+        .all(|(input, output)| input.data_type() == output.data_type())
+    {
+        return Ok(LogicalPlan::Dml(dml));
+    }
+
+    let assignments = source
+        .iter()
+        .zip(target.fields())
+        .map(|(input, output)| {
+            let column = DfExpr::Column(Column::from(input));
+            if input.1.data_type() == output.data_type() {
+                Ok(column)
+            } else {
+                Ok(column
+                    .cast_to(output.data_type(), source)?
+                    .alias(output.name()))
+            }
+        })
+        .collect::<datafusion::common::Result<Vec<_>>>()
+        .map_err(insert_error)?;
+    dml.input = Arc::new(LogicalPlan::Projection(
+        Projection::try_new(assignments, dml.input).map_err(insert_error)?,
+    ));
+    Ok(LogicalPlan::Dml(dml))
+}
+
+async fn execute_insert_plan(
+    plan: LogicalPlan,
+    session_context: &SessionContext,
+) -> PgWireResult<(usize, Tag)> {
     let dataframe = session_context
         .execute_logical_plan(plan)
         .await
@@ -1877,7 +1907,6 @@ pub(crate) fn current_result_format(client: &(impl ClientInfo + ?Sized)) -> Form
 async fn execute_returning(
     target: &Target,
     write_plan: &LogicalPlan,
-    params: Option<&ParamValues>,
     format: &Format,
     session_context: &SessionContext,
 ) -> PgWireResult<Option<ReturnedRows>> {
@@ -1891,7 +1920,7 @@ async fn execute_returning(
         dml.input.as_ref(),
         &dml.target.schema(),
         spec,
-        params,
+        None,
         format,
         session_context,
     )

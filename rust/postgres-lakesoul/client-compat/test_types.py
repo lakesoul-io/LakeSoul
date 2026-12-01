@@ -237,6 +237,16 @@ def test_array_types_and_metadata(driver, connector, table_factory):
             assert one(cursor, f"SELECT v FROM {table} WHERE id = 2") == (["abcd"],)
 
 
+def test_integer_array_parameter_without_element_metadata(connector, table_factory):
+    table = table_factory("id bigint primary key, i integer[]", "client_integer_array")
+    with closing(connector("psycopg3")) as connection:
+        with connection.cursor() as cursor:
+            # psycopg3 binds these small values as smallint[].
+            cursor.execute(f"INSERT INTO {table} VALUES (%s, %s)", (1, [1, 2]))
+            assert one(cursor, f"SELECT i FROM {table} WHERE id = 1") == ([1, 2],)
+            assert description(cursor) == [("i", 1007)]  # integer[] OID
+
+
 def test_over_long_array_element_is_refused(connector, table_factory):
     table = table_factory("id bigint primary key, v varchar(4)[]", "client_array_len")
     with closing(connector("psycopg3")) as connection:

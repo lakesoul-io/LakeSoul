@@ -13,7 +13,7 @@
 //! lost the metadata.
 //!
 //! [`cast_values_to_declared_types`] therefore gives the `Values` node physical
-//! (metadata-free) column types and puts a projection above it that casts list
+//! (metadata-free) column types and puts a projection above it that casts the
 //! columns back to the declared types. A projection evaluates arrays directly,
 //! so the cast's target field — metadata included — reaches the batch. The
 //! projection keeps the original column names, so the insert planner's
@@ -111,17 +111,14 @@ fn cast_values(mut values: Values) -> Result<Transformed<LogicalPlan>> {
                 Some(qualifier) => Column::new(Some(qualifier.clone()), source.name()),
                 None => Column::new_unqualified(source.name()),
             });
-            let expression = if has_list_metadata(field.data_type()) {
-                let target = if field.is_nullable() {
-                    Arc::clone(field)
-                } else {
-                    Arc::new(field.as_ref().clone().with_nullable(true))
-                };
-                Expr::Cast(Cast::new_from_field(Box::new(column), target))
+            // Bound parameters can differ from the declared type even in
+            // columns whose list metadata did not need stripping.
+            let target = if field.is_nullable() {
+                Arc::clone(field)
             } else {
-                column
+                Arc::new(field.as_ref().clone().with_nullable(true))
             };
-            expression.alias(field.name())
+            Expr::Cast(Cast::new_from_field(Box::new(column), target)).alias(field.name())
         })
         .collect::<Vec<_>>();
     LogicalPlanBuilder::from(LogicalPlan::Values(values))
