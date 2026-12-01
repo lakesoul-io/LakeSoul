@@ -234,6 +234,7 @@ async fn update_scenarios(h: &Harness) -> Result<()> {
     update_from_merges_a_source(h).await?;
     late_failures_publish_nothing(h).await?;
     cdc_update_writes_tombstone_and_new_row(h).await?;
+    cdc_update_evaluates_where_once(h).await?;
     refused_updates_change_nothing(h).await?;
     batch_with_leading_read_never_runs_the_update(h).await?;
     prepared_update_after_drop_and_recreate(h).await?;
@@ -1433,6 +1434,79 @@ async fn update_from_merges_a_source(h: &Harness) -> Result<()> {
         ensure_connection_usable(h, "unsupported UPDATE ... FROM shape").await?;
     }
     eprintln!("PASS case=update-from snapshot-merge=ok staged=ok shapes=refused");
+    Ok(())
+}
+
+/// A CDC UPDATE evaluates `WHERE` once per row, even when the predicate is
+/// volatile or its subquery is non-deterministic. If the tombstone and the
+/// new row were selected separately, a key could get a tombstone without its
+/// new row and vanish (seen as 151 of 200 rows left for `random() < 0.5`).
+async fn cdc_update_evaluates_where_once(h: &Harness) -> Result<()> {
+    const TABLE: &str = "update_cdc_volatile";
+    h.lake
+        .batch_execute(&format!(
+            "CREATE TABLE {TABLE} (id BIGINT PRIMARY KEY, op TEXT, val BIGINT) \
+             WITH (use_cdc = true, lakesoul_cdc_change_column = 'op')"
+        ))
+        .await?;
+    h.lake
+        .batch_execute(&format!(
+            "INSERT INTO {TABLE} SELECT i AS id, 'insert' AS op, 0 AS val \
+             FROM generate_series(1, 200) AS t(i)"
+        ))
+        .await?;
+    for (case, sql, simple) in [
+        (
+            "volatile-predicate",
+            format!("UPDATE {TABLE} SET val = val + 1 WHERE random() < 0.5"),
+            false,
+        ),
+        (
+            "non-deterministic-subquery",
+            format!(
+                "UPDATE {TABLE} SET val = val + 1 \
+                 WHERE id IN (SELECT id FROM {TABLE} ORDER BY random() LIMIT 50)"
+            ),
+            true,
+        ),
+    ] {
+        let tag = if simple {
+            simple_tag_rows(&h.lake, &sql).await?
+        } else {
+            h.lake
+                .execute(&sql, &[])
+                .await
+                .with_context(|| sql.clone())?
+        };
+        let row = h
+            .lake
+            .query_one(
+                &format!(
+                    "SELECT count(*), count(*) FILTER (WHERE val = 1), \
+                     count(*) FILTER (WHERE val NOT IN (0, 1)), \
+                     count(*) FILTER (WHERE op <> 'insert') FROM {TABLE}"
+                ),
+                &[],
+            )
+            .await?;
+        let (visible, changed, other, markers): (i64, i64, i64, i64) =
+            (row.get(0), row.get(1), row.get(2), row.get(3));
+        ensure_eq(&format!("{case}: visible rows"), visible, 200)?;
+        ensure_eq(
+            &format!("{case}: tag against changed rows"),
+            tag as i64,
+            changed,
+        )?;
+        ensure_eq(&format!("{case}: rows changed twice or wrongly"), other, 0)?;
+        ensure_eq(&format!("{case}: non-insert markers"), markers, 0)?;
+        if case == "non-deterministic-subquery" {
+            ensure_eq(&format!("{case}: rows chosen by LIMIT"), changed, 50)?;
+        }
+        h.lake
+            .batch_execute(&format!("UPDATE {TABLE} SET val = 0 WHERE val <> 0"))
+            .await?;
+        eprintln!("PASS case=cdc-update-where-once-{case} changed={changed}");
+    }
     Ok(())
 }
 

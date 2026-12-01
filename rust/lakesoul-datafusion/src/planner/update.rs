@@ -13,9 +13,10 @@
 //!
 //! On a CDC table the plan instead writes two versions per matched row: the
 //! old key with a `delete` change marker first, then the new row with an
-//! `insert` marker. A hidden sort token keeps that order inside one key, and
-//! both versions are published in one commit under the same strict version
-//! check as any `UPDATE`. `RETURNING` still reads only the new-row projection,
+//! `insert` marker. Both come from one scan that evaluates `WHERE` once per
+//! row and is then expanded into the pair; a hidden version column keeps that
+//! order inside one key. Both versions are published in one commit under the
+//! same strict version check as any `UPDATE`. `RETURNING` still reads only the new-row projection,
 //! and [`PlannedUpdate::matched_rows`] turns the written-row count back into
 //! the matched-row count.
 //!
@@ -40,16 +41,15 @@ use datafusion::execution::SessionState;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::logical_expr::{
     Expr as DfExpr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Projection,
-    TableSource,
+    TableSource, cast, ident, lit, when,
 };
 use datafusion::prelude::SessionContext;
 use datafusion::sql::parser::Statement as DfStatement;
 use datafusion::sql::sqlparser::ast::helpers::attached_token::AttachedToken;
 use datafusion::sql::sqlparser::ast::{
     AssignmentTarget, CastKind, DataType as SqlDataType, Expr, GroupByExpr, Ident,
-    ObjectName, OrderBy, OrderByKind, Query, Select, SelectFlavor, SelectItem, SetExpr,
-    SetOperator, SetQuantifier, Statement, TableFactor, TableWithJoins, TimezoneInfo,
-    Update, Value, ValueWithSpan,
+    ObjectName, Query, Select, SelectFlavor, SelectItem, SetExpr, Statement, TableFactor,
+    TableWithJoins, TimezoneInfo, Update, Value, ValueWithSpan,
 };
 use lakesoul_metadata_proto::entity::PartitionInfo;
 use rootcause::compat::boxed_error::IntoBoxedError;
@@ -482,47 +482,16 @@ pub async fn plan_update(
 
     let new_query = full_row_query(update, &schema, &assigned);
     // On a CDC table the logical row is written twice: the old key first with
-    // a `delete` marker, then the new row with an `insert` marker. The hidden
-    // order token sorts the pair inside one key; it is projected away before
-    // the write, so the table schema is unchanged.
+    // a `delete` marker, then the new row with an `insert` marker. Both
+    // versions come from one scan that evaluates `WHERE` once per row
+    // (`cdc_pair_query`), which `cdc_versions` then expands into the two
+    // rows. Two separate scans could disagree on a volatile or
+    // non-deterministic predicate, leaving a tombstone without its new row.
     let (write_query, returning_query) = match &cdc_column {
-        Some(change) => {
-            let tombstone = full_row_query(update, &schema, &BTreeMap::new());
-            let tombstone = with_cdc_marker(tombstone, change, "delete", Some("0"));
-            let insert = with_cdc_marker(new_query.clone(), change, "insert", Some("1"));
-            let SetExpr::Select(tombstone) = *tombstone.body else {
-                unreachable!("with_cdc_marker keeps a SELECT body")
-            };
-            let SetExpr::Select(insert) = *insert.body else {
-                unreachable!("with_cdc_marker keeps a SELECT body")
-            };
-            let mut order_by = primary_keys
-                .iter()
-                .map(|key| Ident::with_quote('"', key.clone()).into())
-                .collect::<Vec<_>>();
-            order_by.push(Ident::new(CDC_ORDER_COLUMN).into());
-            let union = Query {
-                with: None,
-                body: Box::new(SetExpr::SetOperation {
-                    left: Box::new(SetExpr::Select(tombstone)),
-                    op: SetOperator::Union,
-                    set_quantifier: SetQuantifier::All,
-                    right: Box::new(SetExpr::Select(insert)),
-                }),
-                order_by: Some(OrderBy {
-                    kind: OrderByKind::Expressions(order_by),
-                    interpolate: None,
-                }),
-                limit_clause: None,
-                fetch: None,
-                locks: Vec::new(),
-                for_clause: None,
-                settings: None,
-                format_clause: None,
-                pipe_operators: Vec::new(),
-            };
-            (union, with_cdc_marker(new_query, change, "insert", None))
-        }
+        Some(change) => (
+            cdc_pair_query(update, &schema, &assigned),
+            with_cdc_marker(new_query, change, "insert"),
+        ),
         None => (new_query.clone(), new_query),
     };
     // Plan the new-row query before wrapping it in the insert DML, then
@@ -547,6 +516,12 @@ pub async fn plan_update(
             Box::new(write_query),
         ))))
         .await?;
+    let write_plan = match &cdc_column {
+        Some(change) => {
+            cdc_versions(write_plan, &schema, &assigned, change, &primary_keys)?
+        }
+        None => write_plan,
+    };
     let write_plan = session.state().optimize(&write_plan)?;
     let source_schema = returning_plan.schema().clone();
     for (index, value) in &assigned {
@@ -688,10 +663,11 @@ pub async fn plan_update_sql(
 /// characters an unquoted identifier cannot express (or be named like
 /// `rowKinds`). Quoting preserves the exact stored spelling instead of letting
 /// the parser re-fold or mis-parse it.
-/// A placeholder inside a `UNION ALL` branch has no type until bind time,
-/// which makes the union's column types ambiguous to the optimizer. Give it
-/// the target column's SQL type in the projected expression; the enclosing
-/// DML projection still applies the final assignment cast.
+/// A bare placeholder has no type until bind time, which leaves the
+/// projected column's type (and a CDC update's old/new `CASE`) ambiguous to
+/// the optimizer. Give it the target column's SQL type in the projected
+/// expression; the enclosing DML projection still applies the final
+/// assignment cast.
 fn typed_assignment(value: Expr, field: &Field) -> Expr {
     let is_placeholder = matches!(
         &value,
@@ -792,19 +768,113 @@ fn full_row_query(
     }
 }
 
-/// Hidden source-order column for the tombstone + new-row union. It is
-/// projected away before the write, so it never reaches the table schema.
+/// Hidden version column of a CDC update's write plan: 0 for the tombstone, 1
+/// for the new row. It orders the pair inside one key and is projected away
+/// before the write, so it never reaches the table schema.
 const CDC_ORDER_COLUMN: &str = "__lakesoul_cdc_write_order";
 
-/// Force a CDC change marker on a full-row query and optionally append a
-/// stable sort token. The marker replaces the projection item for the change
-/// column; every other value comes from the same pinned live-row scan.
-fn with_cdc_marker(
-    mut query: Query,
-    change_column: &str,
-    marker: &str,
-    order_token: Option<&str>,
+/// Name of column `index`'s old value in [`cdc_pair_query`].
+fn cdc_old_column(index: usize) -> String {
+    format!("__lakesoul_cdc_old_{index}")
+}
+
+/// Name of assigned column `index`'s new value in [`cdc_pair_query`].
+fn cdc_new_column(index: usize) -> String {
+    format!("__lakesoul_cdc_new_{index}")
+}
+
+/// `SELECT <old values>, <new values> FROM <target> [WHERE ...]` for a CDC
+/// update: one scan that feeds both versions of every matched row, so `WHERE`
+/// and any subquery in it are evaluated once per row. Every column is
+/// projected as its old value, and an assigned column also as its new value.
+fn cdc_pair_query(
+    update: &Update,
+    schema: &arrow::datatypes::Schema,
+    assigned: &BTreeMap<usize, Expr>,
 ) -> Query {
+    let mut projection = Vec::with_capacity(schema.fields().len() + assigned.len());
+    for (index, field) in schema.fields().iter().enumerate() {
+        projection.push(SelectItem::ExprWithAlias {
+            expr: Expr::Identifier(Ident::with_quote('"', field.name())),
+            alias: Ident::with_quote('"', cdc_old_column(index)),
+        });
+        if let Some(value) = assigned.get(&index) {
+            projection.push(SelectItem::ExprWithAlias {
+                expr: typed_assignment(value.clone(), field),
+                alias: Ident::with_quote('"', cdc_new_column(index)),
+            });
+        }
+    }
+    let mut query = full_row_query(update, schema, assigned);
+    if let SetExpr::Select(select) = query.body.as_mut() {
+        select.projection = projection;
+    }
+    query
+}
+
+/// Expand each row of [`cdc_pair_query`] into its two CDC versions.
+///
+/// A two-row `VALUES` (0 = tombstone, 1 = new row) is the left side of a
+/// cross join, which the join buffers, so the scan on the right streams
+/// through. The tombstone takes every old value and the new row the assigned
+/// new values, cast to the column type like the DML projection casts a
+/// non-CDC update's new values; the change column gets the version's marker.
+/// The rows are sorted by key and then version, so each key's tombstone
+/// precedes its new row.
+fn cdc_versions(
+    pairs: LogicalPlan,
+    schema: &arrow::datatypes::Schema,
+    assigned: &BTreeMap<usize, Expr>,
+    change_column: &str,
+    primary_keys: &[String],
+) -> Result<LogicalPlan, DataFusionError> {
+    let versions = LogicalPlanBuilder::values(vec![vec![lit(0i64)], vec![lit(1i64)]])?
+        .project(vec![ident("column1").alias(CDC_ORDER_COLUMN)])?
+        .build()?;
+    let tombstone = ident(CDC_ORDER_COLUMN).eq(lit(0i64));
+    let mut columns = Vec::with_capacity(schema.fields().len() + 1);
+    for (index, field) in schema.fields().iter().enumerate() {
+        let old = ident(cdc_old_column(index));
+        let value = if field.name() == change_column {
+            cast(
+                when(tombstone.clone(), lit("delete")).otherwise(lit("insert"))?,
+                field.data_type().clone(),
+            )
+        } else if assigned.contains_key(&index) {
+            when(tombstone.clone(), cast(old, field.data_type().clone())).otherwise(
+                cast(ident(cdc_new_column(index)), field.data_type().clone()),
+            )?
+        } else {
+            old
+        };
+        columns.push(value.alias(field.name()));
+    }
+    columns.push(ident(CDC_ORDER_COLUMN));
+    let mut order = Vec::with_capacity(primary_keys.len() + 1);
+    for key in primary_keys {
+        let field = schema
+            .fields()
+            .iter()
+            .find(|field| field.name().eq_ignore_ascii_case(key))
+            .ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "primary key column \"{key}\" is not in the schema"
+                ))
+            })?;
+        order.push(ident(field.name()).sort(true, false));
+    }
+    order.push(ident(CDC_ORDER_COLUMN).sort(true, false));
+    LogicalPlanBuilder::from(versions)
+        .cross_join(pairs)?
+        .project(columns)?
+        .sort(order)?
+        .build()
+}
+
+/// Force a CDC change marker on a full-row query. The marker replaces the
+/// projection item for the change column; every other value comes from the
+/// same pinned live-row scan.
+fn with_cdc_marker(mut query: Query, change_column: &str, marker: &str) -> Query {
     if let SetExpr::Select(select) = query.body.as_mut() {
         for item in select.projection.iter_mut() {
             if let SelectItem::ExprWithAlias { expr, alias } = item
@@ -816,17 +886,6 @@ fn with_cdc_marker(
                 });
             }
         }
-    }
-    if let Some(token) = order_token
-        && let SetExpr::Select(select) = query.body.as_mut()
-    {
-        select.projection.push(SelectItem::ExprWithAlias {
-            expr: Expr::Value(ValueWithSpan {
-                value: Value::Number(token.to_string(), false),
-                span: datafusion::sql::sqlparser::tokenizer::Span::empty(),
-            }),
-            alias: Ident::new(CDC_ORDER_COLUMN),
-        });
     }
     query
 }
