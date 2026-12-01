@@ -76,6 +76,11 @@ on:
       - "main"
       - "release/**"
   workflow_dispatch:
+    inputs:
+      flink_lookup_repro:
+        description: "Run only the Flink lookup join with DELETE test"
+        type: boolean
+        default: false
 
 defaults:
   run:
@@ -142,6 +147,7 @@ jobs:
           path: ./rust/target/x86_64-unknown-linux-gnu/test-fast/liblakesoul_metadata_c.so
 
   spark-test-1:
+    if: ${{ !inputs.flink_lookup_repro }}
     runs-on: ubuntu-24.04
     needs: [build-rust-linux-x86_64]
 
@@ -210,6 +216,7 @@ jobs:
           if-no-files-found: error
 
   spark-test-2:
+    if: ${{ !inputs.flink_lookup_repro }}
     runs-on: ubuntu-24.04
     needs: [build-rust-linux-x86_64]
 
@@ -277,6 +284,7 @@ jobs:
           if-no-files-found: error
 
   spark-test-gluten:
+    if: ${{ !inputs.flink_lookup_repro }}
     runs-on: ubuntu-24.04
     needs: [build-rust-linux-x86_64]
 
@@ -349,6 +357,7 @@ jobs:
           if-no-files-found: error
 
   spark-test-rbac:
+    if: ${{ !inputs.flink_lookup_repro }}
     runs-on: ubuntu-24.04
     needs: [build-rust-linux-x86_64]
 
@@ -427,6 +436,7 @@ jobs:
           if-no-files-found: error
 
   flink-test-sink-fail:
+    if: ${{ !inputs.flink_lookup_repro }}
     runs-on: ubuntu-24.04
     needs: [build-rust-linux-x86_64]
 
@@ -495,6 +505,7 @@ jobs:
           if-no-files-found: error
 
   flink-test-source-fail:
+    if: ${{ !inputs.flink_lookup_repro }}
     runs-on: ubuntu-24.04
     needs: [build-rust-linux-x86_64]
 
@@ -564,6 +575,7 @@ jobs:
 
   flink-test-1:
     runs-on: ubuntu-24.04
+    timeout-minutes: 35
     needs: [build-rust-linux-x86_64]
 
     services:
@@ -612,10 +624,33 @@ jobs:
           name: lakesoul-nativeio-x86_64-unknown-linux-gnu-maven-test
           path: ./rust/target/release/
       - name: Build with Maven
+        env:
+          FLINK_LOOKUP_REPRO: ${{ inputs.flink_lookup_repro }}
         run: |
           export RUST_LOG=info
           export LAKESOUL_IO_USE_V2_MERGE=true
-          MAVEN_OPTS="-Xmx5g" mvn -B clean test -pl :lakesoul-flink-1.20_2.12 -am -Pcross-build --file pom.xml -Dtest='!LakeSoulRBACTest,!LakeSoulSinkFailTest,!LakeSoulSourceFailTest,!FlinkTimeTest' -Dsurefire.failIfNoSpecifiedTests=false
+          test_filter='!LakeSoulRBACTest,!LakeSoulSinkFailTest,!LakeSoulSourceFailTest,!FlinkTimeTest'
+          extra_args=()
+          if [[ "$FLINK_LOOKUP_REPRO" == true ]]; then
+            test_filter='LakeSoulLookupJoinCase#testLookupJoinWithDelete'
+            extra_args=(-Dmaven.build.cache.enabled=false -Dsurefire.timeout=60)
+          fi
+
+          test_tmp="$RUNNER_TEMP/flink-test-1"
+          mkdir -p "$test_tmp"
+          # Bound the Maven step separately so a hang still leaves time to upload its inputs.
+          MAVEN_OPTS="-Xmx5g" timeout --kill-after=15s 25m mvn -B clean test \
+            -pl :lakesoul-flink-1.20_2.12 -am -Pcross-build --file pom.xml \
+            "-Dtest=$test_filter" -Dsurefire.failIfNoSpecifiedTests=false \
+            "-Djava.io.tmpdir=$test_tmp" "${extra_args[@]}"
+      - name: Save failed Flink lookup join inputs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: flink-lookup-vortex-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/flink-test-1/delete_test_table/
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Generate Report Site
         if: always()
         run: |
@@ -631,6 +666,7 @@ jobs:
           if-no-files-found: error
 
   flink-test-rbac:
+    if: ${{ !inputs.flink_lookup_repro }}
     runs-on: ubuntu-24.04
     needs: [build-rust-linux-x86_64]
 
