@@ -75,6 +75,7 @@ mod transaction_settings;
 mod truncate;
 mod update;
 mod user;
+mod view_catalog;
 use rootcause::Report;
 
 pub type Result<T, E = Report> = std::result::Result<T, E>;

@@ -102,6 +102,8 @@ pub struct PgPublicSchema {
     transaction: crate::transaction::SharedTransaction,
     /// Session-local temporary tables; unqualified names shadow `public`.
     temp_tables: Arc<crate::temp_table::TempTableCatalog>,
+    /// Persistent PostgreSQL views stored in `pg.views`.
+    view_catalog: Arc<crate::view_catalog::ViewCatalog>,
 }
 
 impl std::fmt::Debug for PgPublicSchema {
@@ -128,6 +130,7 @@ impl PgPublicSchema {
         parameters: Arc<PgParameters>,
         transaction: crate::transaction::SharedTransaction,
         temp_tables: Arc<crate::temp_table::TempTableCatalog>,
+        view_catalog: Arc<crate::view_catalog::ViewCatalog>,
     ) -> Self {
         Self {
             local,
@@ -139,6 +142,7 @@ impl PgPublicSchema {
             parameters,
             transaction,
             temp_tables,
+            view_catalog,
         }
     }
 
@@ -178,6 +182,16 @@ impl PgPublicSchema {
             return Some(Some(table));
         }
         state.catalog.is_hidden(name).then_some(None)
+    }
+
+    /// The block's pending view or hidden marker for `name`, if any.
+    fn pending_view(&self, name: &str) -> Option<Option<Arc<dyn TableProvider>>> {
+        let transaction = self.transaction.lock();
+        let state = transaction.as_ref()?;
+        if let Some(view) = state.catalog.view(name) {
+            return Some(Some(view));
+        }
+        state.catalog.is_view_hidden(name).then_some(None)
     }
 
     #[cfg(test)]
@@ -243,11 +257,20 @@ impl SchemaProvider for PgPublicSchema {
                 }
             }
         }
+        names.extend(self.view_catalog.names());
         let transaction = self.transaction.lock();
-        match transaction.as_ref() {
-            Some(state) => state.catalog.table_names(names),
+        let mut names = match transaction.as_ref() {
+            Some(state) => {
+                let mut names = state.catalog.table_names(names);
+                names.extend(state.catalog.view_names());
+                names.retain(|name| !state.catalog.is_view_hidden(name));
+                names
+            }
             None => names,
-        }
+        };
+        names.sort();
+        names.dedup();
+        names
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
@@ -256,6 +279,12 @@ impl SchemaProvider for PgPublicSchema {
         }
         if let Some(pending) = self.pending(name) {
             return Ok(pending);
+        }
+        if let Some(pending) = self.pending_view(name) {
+            return Ok(pending);
+        }
+        if let Some(view) = self.view_catalog.table(name) {
+            return Ok(Some(view));
         }
         if let Some(acl) = &self.acl
             && !acl.view().table_is_visible(self.local.namespace(), name)
@@ -307,14 +336,24 @@ impl SchemaProvider for PgPublicSchema {
             }
         }
         let table = self.local.table(name).await?;
-        Ok(table
+        if let Some(table) = table
             .filter(|table| self.visible_provider(table))
-            .map(|table| self.pin_session_read(table)))
+            .map(|table| self.pin_session_read(table))
+        {
+            return Ok(Some(table));
+        }
+        self.view_catalog.ensure_loaded(name).await
     }
 
     fn table_exist(&self, name: &str) -> bool {
         if let Some(pending) = self.pending(name) {
             return pending.is_some();
+        }
+        if let Some(pending) = self.pending_view(name) {
+            return pending.is_some();
+        }
+        if self.view_catalog.exists(name) {
+            return true;
         }
         if let Some(federation) = &self.federation
             && federation.is_foreign(&self.database, name)
@@ -555,6 +594,10 @@ pub fn pg_lakesoul_catalog(
         )
         .expect("temporary table directory"),
     );
+    let view_catalog = Arc::new(crate::view_catalog::ViewCatalog::new(
+        Arc::clone(&client),
+        namespace.to_string(),
+    ));
     pg_lakesoul_catalog_with_federation(
         client,
         provider_options,
@@ -567,6 +610,7 @@ pub fn pg_lakesoul_catalog(
         Arc::new(PgParameters::default()),
         crate::transaction::shared(),
         temp,
+        view_catalog,
     )
 }
 
@@ -583,6 +627,7 @@ pub fn pg_lakesoul_catalog_with_federation(
     parameters: Arc<PgParameters>,
     transaction: crate::transaction::SharedTransaction,
     temp_tables: Arc<crate::temp_table::TempTableCatalog>,
+    view_catalog: Arc<crate::view_catalog::ViewCatalog>,
 ) -> Arc<PgLakeSoulCatalog> {
     let local = Arc::new(LakeSoulNamespace::with_snapshot(
         client,
@@ -600,6 +645,7 @@ pub fn pg_lakesoul_catalog_with_federation(
         parameters,
         transaction,
         Arc::clone(&temp_tables),
+        Arc::clone(&view_catalog),
     ));
     Arc::new(PgLakeSoulCatalog::new(
         public_schema,

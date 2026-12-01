@@ -9,11 +9,17 @@
   {% call statement('list_relations_without_caching', fetch_result=True, auto_begin=False) -%}
     select
       '{{ schema_relation.database }}' as database,
-      tablename as name,
-      schemaname as schema,
-      'table' as type
-    from pg_tables
-    where lower(schemaname) = lower('{{ schema_relation.schema }}')
+      c.relname as name,
+      n.nspname as schema,
+      case c.relkind
+        when 'v' then 'view'
+        when 'm' then 'materialized_view'
+        else 'table'
+      end as type
+    from pg_catalog.pg_class c
+    join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+    where lower(n.nspname) = lower('{{ schema_relation.schema }}')
+      and c.relkind in ('r', 'p', 'v', 'm', 'f')
   {% endcall %}
   {{ return(load_result('list_relations_without_caching').table) }}
 {% endmacro %}
@@ -29,7 +35,7 @@
       '{{ database }}' as table_database,
       n.nspname as table_schema,
       c.relname as table_name,
-      'BASE TABLE' as table_type,
+      case when c.relkind = 'v' then 'VIEW' else 'BASE TABLE' end as table_type,
       null as table_comment,
       a.attname as column_name,
       a.attnum as column_index,

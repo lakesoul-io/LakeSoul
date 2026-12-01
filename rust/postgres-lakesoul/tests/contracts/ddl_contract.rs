@@ -734,7 +734,6 @@ async fn refusal_matrix_creates_nothing(h: &Harness) -> Result<()> {
             "ALTER TABLE ddl_orders DROP COLUMN status",
             "0A000",
         ),
-        ("ddl_drop_view", "DROP VIEW ddl_view", "0A000"),
         (
             "ddl_drop_missing_schema",
             "DROP TABLE nosuchschema.ddl_drop_missing",

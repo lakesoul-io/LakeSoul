@@ -25,14 +25,15 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use datafusion::catalog::SchemaProvider;
 use datafusion::common::{Constraints, TableReference, ToDFSchema};
 use datafusion::dataframe::DataFrame;
+use datafusion::datasource::ViewTable;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
-    AlterTable, ColumnDef, ColumnOption, ConstraintCharacteristics, CreateTable,
-    CreateTableOptions, DataType as SqlDataType, ExactNumberInfo, Expr,
-    HiveDistributionStyle, Ident, IndexColumn, IndexOption, IndexType, ObjectName,
-    ObjectType, Query, SqlOption, Statement, TableConstraint, TimezoneInfo,
-    UnaryOperator, Value,
+    AlterTable, AlterTableOperation, ColumnDef, ColumnOption, ConstraintCharacteristics,
+    CreateTable, CreateTableOptions, CreateView, DataType as SqlDataType,
+    ExactNumberInfo, Expr, HiveDistributionStyle, Ident, IndexColumn, IndexOption,
+    IndexType, ObjectName, ObjectType, Query, RenameTableNameKind, SqlOption, Statement,
+    TableConstraint, TimezoneInfo, UnaryOperator, Value,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -45,21 +46,26 @@ use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire;
 use datafusion_postgres::pgwire::api::portal::Format;
 use lakesoul_common::schema_evolution::column_names_collide;
+use lakesoul_common::ser::arrow_java::schema_to_metadata_parts;
 use lakesoul_datafusion::catalog::{CatalogSnapshot, LakeSoulProviderOptions};
 use lakesoul_datafusion::datasource::table_provider::{
     CREATOR_OPTION, DOMAIN_OPTION, LakeSoulTableProvider,
 };
-use lakesoul_metadata::{LakeSoulMetaDataError, MetaDataClientRef};
+use lakesoul_metadata::{
+    LakeSoulMetaDataError, MetaDataClientRef, MetadataChangeSet, PgViewChange, PgViewInfo,
+};
 use lakesoul_metadata_proto::entity::Namespace;
 use pgwire::api::ClientInfo;
 use pgwire::api::results::{Response, Tag};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::response::TransactionStatus;
 use tokio_postgres::error::SqlState;
+use uuid::Uuid;
 
 use crate::catalog::{PUBLIC_SCHEMA, PgDatabaseCatalogList};
 use crate::server::ConnectionSession;
 use crate::session_settings::{SessionSettingsHook, settings_generation};
+use crate::view_catalog::{ViewCatalog, view_catalog, view_schema};
 
 const FEATURE_NOT_SUPPORTED: &str = "0A000";
 const UNDEFINED_TABLE: &str = "42P01";
@@ -71,6 +77,7 @@ const INVALID_TABLE_DEFINITION: &str = "42P16";
 const SYNTAX_ERROR: &str = "42601";
 const INVALID_SCHEMA_NAME: &str = "3F000";
 const INVALID_PARAMETER_VALUE: &str = "22023";
+const WRONG_OBJECT_TYPE: &str = "42809";
 const INTERNAL_ERROR: &str = "XX000";
 
 /// The hash bucket count every table starts with when `WITH
@@ -300,6 +307,7 @@ impl DdlStatementHook {
         reject_unsupported_create(create)?;
         crate::acl::require_namespace_write(context, &self.database)?;
         let table = self.target(&create.name)?;
+        self.ensure_no_view(&table, context)?;
         let (schema, primary_key) = build_schema(&create.columns, &create.constraints)?;
         let primary_keys = primary_key_names(&schema, primary_key.as_deref());
         let partition_cols = partition_columns(&create.hive_distribution, &schema)?;
@@ -527,6 +535,7 @@ impl DdlStatementHook {
         reject_unsupported_ctas(create)?;
         crate::acl::require_namespace_write(context, &self.database)?;
         let table = self.target(&create.name)?;
+        self.ensure_no_view(&table, context)?;
         if crate::temp_table::temp_catalog(context)
             .is_some_and(|temp| temp.exists(&table))
         {
@@ -600,6 +609,16 @@ impl DdlStatementHook {
             if create.if_not_exists {
                 return Ok(Response::Execution(Tag::new("SELECT")));
             }
+            return Err(user_error(
+                DUPLICATE_TABLE,
+                format!("relation \"{table}\" already exists"),
+            ));
+        }
+        if transaction
+            .lock()
+            .as_ref()
+            .is_some_and(|state| state.catalog.view_info(&table).is_some())
+        {
             return Err(user_error(
                 DUPLICATE_TABLE,
                 format!("relation \"{table}\" already exists"),
@@ -729,6 +748,440 @@ impl DdlStatementHook {
         Ok(Response::Execution(Tag::new("CREATE TABLE")))
     }
 
+    fn views(&self, context: &SessionContext) -> PgWireResult<Arc<ViewCatalog>> {
+        view_catalog(context).ok_or_else(|| {
+            user_error(
+                INTERNAL_ERROR,
+                "the connection has no PostgreSQL view catalog".to_string(),
+            )
+        })
+    }
+
+    /// A persistent view and a table share one PostgreSQL namespace.
+    fn ensure_no_view(&self, table: &str, context: &SessionContext) -> PgWireResult<()> {
+        if self.views(context)?.exists(table) {
+            return Err(user_error(
+                DUPLICATE_TABLE,
+                format!("relation \"{table}\" already exists"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Normalize a view's output names. A `CREATE VIEW v (a, b)` column list
+    /// renames the SELECT output; otherwise identifiers are folded the way
+    /// table columns are.
+    fn view_output_schema(
+        &self,
+        create: &CreateView,
+        schema: &Schema,
+    ) -> PgWireResult<Schema> {
+        if !create.columns.is_empty() && create.columns.len() != schema.fields().len() {
+            return Err(user_error(
+                SYNTAX_ERROR,
+                format!(
+                    "CREATE VIEW specifies {} column names but the query returns \
+                     {} columns",
+                    create.columns.len(),
+                    schema.fields().len()
+                ),
+            ));
+        }
+        let mut names = Vec::with_capacity(schema.fields().len());
+        for (index, field) in schema.fields().iter().enumerate() {
+            let ident = match create.columns.get(index) {
+                Some(column) => {
+                    if column.data_type.is_some() || column.options.is_some() {
+                        return Err(feature_not_supported(format!(
+                            "view column \"{}\" with a data type or column options \
+                             is not supported",
+                            column.name
+                        )));
+                    }
+                    &column.name
+                }
+                None => &Ident::new(field.name()),
+            };
+            let name = normalize_column_ident(ident)?;
+            if let Some(existing) = names
+                .iter()
+                .find(|existing: &&String| column_names_collide(existing, &name))
+            {
+                return Err(user_error(
+                    DUPLICATE_COLUMN,
+                    format!(
+                        "column \"{name}\" collides with column \"{existing}\" in \
+                         the view output"
+                    ),
+                ));
+            }
+            names.push(name);
+        }
+        let fields = schema
+            .fields()
+            .iter()
+            .zip(names)
+            .map(|(field, name)| {
+                Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_name(name)
+                        .with_metadata(field.metadata().clone()),
+                )
+            })
+            .collect::<Vec<_>>();
+        Ok(Schema::new_with_metadata(fields, schema.metadata().clone()))
+    }
+
+    fn reject_unsupported_view(create: &CreateView) -> PgWireResult<()> {
+        for (flag, clause) in [
+            (create.or_alter, "CREATE OR ALTER VIEW"),
+            (create.materialized, "CREATE MATERIALIZED VIEW"),
+            (create.temporary, "CREATE TEMPORARY VIEW"),
+            (create.secure, "CREATE SECURE VIEW"),
+            (create.with_no_schema_binding, "WITH NO SCHEMA BINDING"),
+            (create.copy_grants, "COPY GRANTS"),
+        ] {
+            if flag {
+                return Err(feature_not_supported(format!("{clause} is not supported")));
+            }
+        }
+        if !matches!(create.options, CreateTableOptions::None)
+            || !create.cluster_by.is_empty()
+            || create.comment.is_some()
+            || create.params.is_some()
+            || create.to.is_some()
+        {
+            return Err(feature_not_supported(
+                "view options, clustering, comments and parameters are not supported"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn view_schemas_compatible(old: &Schema, new: &Schema) -> bool {
+        new.fields().len() >= old.fields().len()
+            && old.fields().iter().zip(new.fields()).all(|(old, new)| {
+                old.name() == new.name() && old.data_type() == new.data_type()
+            })
+    }
+
+    async fn commit_view_changes(&self, views: Vec<PgViewChange>) -> PgWireResult<()> {
+        let changes = MetadataChangeSet {
+            views,
+            ..Default::default()
+        };
+        self.client
+            .commit_metadata_transaction(changes)
+            .await
+            .map_err(|error| match &error {
+                LakeSoulMetaDataError::PostgresError(pg)
+                    if pg.code() == Some(&SqlState::UNIQUE_VIOLATION) =>
+                {
+                    user_error(
+                        DUPLICATE_TABLE,
+                        "a relation with this name already exists".to_string(),
+                    )
+                }
+                other => {
+                    user_error("XX000", format!("publishing a view failed: {other}"))
+                }
+            })?;
+        Ok(())
+    }
+
+    async fn create_view(
+        &self,
+        create: &CreateView,
+        context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+    ) -> PgWireResult<Response> {
+        Self::reject_unsupported_view(create)?;
+        crate::acl::require_namespace_write(context, &self.database)?;
+        let table = self.target(&create.name)?;
+        let catalog = self.views(context)?;
+        let schema_provider = self.public_schema(context)?;
+        let (pending_view, pending_hidden) =
+            transaction.map_or((None, false), |transaction| {
+                transaction.lock().as_ref().map_or((None, false), |state| {
+                    (
+                        state.catalog.view_info(&table),
+                        state.catalog.is_view_hidden(&table),
+                    )
+                })
+            });
+        let existing = if pending_hidden {
+            None
+        } else {
+            catalog.info(&table).or(pending_view)
+        };
+        if schema_provider.table_exist(&table) && existing.is_none() {
+            return Err(user_error(
+                DUPLICATE_TABLE,
+                format!("relation \"{table}\" already exists"),
+            ));
+        }
+        if existing.is_some() {
+            if create.if_not_exists {
+                return Ok(Response::Execution(Tag::new("CREATE VIEW")));
+            }
+            if !create.or_replace {
+                return Err(user_error(
+                    DUPLICATE_TABLE,
+                    format!("relation \"{table}\" already exists"),
+                ));
+            }
+        }
+
+        let definition = create.query.to_string();
+        let plan = context
+            .state()
+            .create_logical_plan(&definition)
+            .await
+            .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+        let data = DataFrame::new(context.state(), plan);
+        let schema = self.view_output_schema(create, data.schema().as_arrow())?;
+        let original: Vec<String> = data
+            .schema()
+            .as_arrow()
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect();
+        let mut data = data;
+        for (index, old) in original.iter().enumerate() {
+            let new = schema.field(index).name();
+            if old != new {
+                data = data
+                    .with_column_renamed(old, new)
+                    .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+            }
+        }
+        let provider: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(
+            ViewTable::new(data.logical_plan().clone(), Some(definition.clone())),
+        );
+        if let Some(existing) = &existing
+            && let Some(old_schema) = view_schema(existing)
+            && !Self::view_schemas_compatible(&old_schema, &schema)
+        {
+            return Err(user_error(
+                INVALID_TABLE_DEFINITION,
+                format!(
+                    "CREATE OR REPLACE VIEW \"{table}\" changes the output \
+                     column names or types; drop the view first"
+                ),
+            ));
+        }
+        let (table_schema, ipc, hash) = schema_to_metadata_parts(&schema);
+        let info = PgViewInfo {
+            view_id: existing
+                .as_ref()
+                .map(|view| view.view_id.clone())
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            view_namespace: self.database.clone(),
+            view_schema: PUBLIC_SCHEMA.to_string(),
+            view_name: table.clone(),
+            definition,
+            table_schema,
+            table_schema_arrow_ipc: ipc,
+            table_schema_arrow_ipc_json_hash: hash,
+            domain: self.domain.clone().unwrap_or_else(|| "public".to_string()),
+            creator: self.user.clone(),
+        };
+        let change = if existing.is_some() {
+            PgViewChange::Replace(info.clone())
+        } else {
+            PgViewChange::Create(info.clone())
+        };
+        if let Some(transaction) = transaction {
+            let mut block = transaction.lock();
+            let Some(state) = block.as_mut() else {
+                return Err(user_error(
+                    INTERNAL_ERROR,
+                    "the transaction block ended while CREATE VIEW was running"
+                        .to_string(),
+                ));
+            };
+            state.ddl.views.push(change);
+            state.catalog.register_view(table.clone(), provider, info);
+        } else {
+            self.commit_view_changes(vec![change]).await?;
+            catalog
+                .install(info)
+                .await
+                .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+        }
+        Ok(Response::Execution(Tag::new("CREATE VIEW")))
+    }
+
+    async fn drop_view(
+        &self,
+        if_exists: bool,
+        names: &[ObjectName],
+        context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+    ) -> PgWireResult<Response> {
+        let catalog = self.views(context)?;
+        let schema_provider = self.public_schema(context)?;
+        let mut targets: Vec<(String, PgViewInfo)> = Vec::new();
+        for name in names {
+            let table = self.target(name)?;
+            if targets.iter().any(|(existing, _)| existing == &table) {
+                continue;
+            }
+            let (pending, hidden) = transaction.map_or((None, false), |transaction| {
+                transaction.lock().as_ref().map_or((None, false), |state| {
+                    (
+                        state.catalog.view_info(&table),
+                        state.catalog.is_view_hidden(&table),
+                    )
+                })
+            });
+            let info = if hidden {
+                None
+            } else {
+                catalog.info(&table).or(pending)
+            };
+            let Some(info) = info else {
+                if schema_provider.table_exist(&table) {
+                    return Err(user_error(
+                        WRONG_OBJECT_TYPE,
+                        format!("\"{table}\" is not a view"),
+                    ));
+                }
+                if if_exists {
+                    continue;
+                }
+                return Err(user_error(
+                    UNDEFINED_TABLE,
+                    format!("view \"{table}\" does not exist"),
+                ));
+            };
+            targets.push((table, info));
+        }
+        if let Some(transaction) = transaction {
+            let mut block = transaction.lock();
+            let Some(state) = block.as_mut() else {
+                return Err(user_error(
+                    INTERNAL_ERROR,
+                    "the transaction block ended while DROP VIEW was running".to_string(),
+                ));
+            };
+            for (table, info) in &targets {
+                state.ddl.views.push(PgViewChange::Drop {
+                    view_id: info.view_id.clone(),
+                });
+                state.catalog.hide_view(table.clone());
+            }
+        } else {
+            self.commit_view_changes(
+                targets
+                    .iter()
+                    .map(|(_, info)| PgViewChange::Drop {
+                        view_id: info.view_id.clone(),
+                    })
+                    .collect(),
+            )
+            .await?;
+            for (table, _) in &targets {
+                catalog.remove(table);
+            }
+        }
+        Ok(Response::Execution(Tag::new("DROP VIEW")))
+    }
+
+    /// Rename a view through `ALTER TABLE <view> RENAME TO <new>`. Returns
+    /// `None` when the target is not a view, so the ordinary `ALTER TABLE`
+    /// path can report its own refusal.
+    async fn rename_view(
+        &self,
+        alter: &AlterTable,
+        context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+    ) -> PgWireResult<Option<Response>> {
+        let [AlterTableOperation::RenameTable { table_name }] =
+            alter.operations.as_slice()
+        else {
+            return Ok(None);
+        };
+        let table = self.target(&alter.name)?;
+        let catalog = self.views(context)?;
+        let pending = transaction.and_then(|transaction| {
+            transaction
+                .lock()
+                .as_ref()
+                .and_then(|state| state.catalog.view_info(&table))
+        });
+        let Some(info) = catalog.info(&table).or(pending) else {
+            return Ok(None);
+        };
+        let new_name = match table_name {
+            RenameTableNameKind::As(name) | RenameTableNameKind::To(name) => name,
+        };
+        let new_table = self.target(new_name)?;
+        if new_table == table {
+            return Ok(Some(Response::Execution(Tag::new("ALTER TABLE"))));
+        }
+        let schema_provider = self.public_schema(context)?;
+        let (pending_new, new_hidden) =
+            transaction.map_or((None, false), |transaction| {
+                transaction.lock().as_ref().map_or((None, false), |state| {
+                    (
+                        state.catalog.view_info(&new_table),
+                        state.catalog.is_view_hidden(&new_table),
+                    )
+                })
+            });
+        if schema_provider.table_exist(&new_table)
+            || (catalog.exists(&new_table) && !new_hidden)
+            || pending_new.is_some()
+        {
+            return Err(user_error(
+                DUPLICATE_TABLE,
+                format!("relation \"{new_table}\" already exists"),
+            ));
+        }
+        if let Some(transaction) = transaction {
+            let mut block = transaction.lock();
+            let Some(state) = block.as_mut() else {
+                return Err(user_error(
+                    INTERNAL_ERROR,
+                    "the transaction block ended while RENAME VIEW was running"
+                        .to_string(),
+                ));
+            };
+            let provider = catalog
+                .table(&table)
+                .or_else(|| state.catalog.view(&table))
+                .ok_or_else(|| {
+                    user_error(
+                        INTERNAL_ERROR,
+                        format!("the provider of view \"{table}\" is missing"),
+                    )
+                })?;
+            let mut info = info;
+            info.view_name = new_table.clone();
+            state.ddl.views.push(PgViewChange::Rename {
+                view_id: info.view_id.clone(),
+                new_name: new_table.clone(),
+            });
+            state.catalog.hide_view(table.clone());
+            state
+                .catalog
+                .register_view(new_table.clone(), provider, info);
+        } else {
+            self.commit_view_changes(vec![PgViewChange::Rename {
+                view_id: info.view_id,
+                new_name: new_table.clone(),
+            }])
+            .await?;
+            catalog.rename(&table, &new_table);
+        }
+        Ok(Some(Response::Execution(Tag::new("ALTER TABLE"))))
+    }
+
     async fn create_table(
         &self,
         create: &CreateTable,
@@ -769,6 +1222,16 @@ impl DdlStatementHook {
             ));
         }
         let table_info = provider.table_info().as_ref().clone();
+        if transaction
+            .lock()
+            .as_ref()
+            .is_some_and(|state| state.catalog.view_info(&table).is_some())
+        {
+            return Err(user_error(
+                DUPLICATE_TABLE,
+                format!("relation \"{table}\" already exists"),
+            ));
+        }
         let provider: Arc<dyn datafusion::catalog::TableProvider> =
             Arc::new(provider.mark_pending_definition());
         let mut block = transaction.lock();
@@ -803,6 +1266,14 @@ impl DdlStatementHook {
         let mut targets: Vec<DropTarget> = Vec::with_capacity(names.len());
         for name in names {
             let target = self.drop_target(name, context)?;
+            if let DropTarget::Table(table) = &target
+                && self.views(context)?.exists(table)
+            {
+                return Err(user_error(
+                    WRONG_OBJECT_TYPE,
+                    format!("\"{table}\" is not a table"),
+                ));
+            }
             let duplicate = targets.iter().any(|existing| match (existing, &target) {
                 (DropTarget::Temp(a), DropTarget::Temp(b))
                 | (DropTarget::Table(a), DropTarget::Table(b)) => a == b,
@@ -896,6 +1367,16 @@ impl DdlStatementHook {
                 DropTarget::Table(table) => {
                     if table_targets.iter().any(|target| target.table == table) {
                         continue;
+                    }
+                    let pending_view = transaction
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|state| state.catalog.view_info(&table).is_some());
+                    if self.views(context)?.exists(&table) || pending_view {
+                        return Err(user_error(
+                            WRONG_OBJECT_TYPE,
+                            format!("\"{table}\" is not a table"),
+                        ));
                     }
                     let provider = schema_provider
                         .table(&table)
@@ -1256,9 +1737,34 @@ impl DdlStatementHook {
             return Ok(());
         }
         if let Statement::AlterTable(alter) = statement {
+            if matches!(
+                alter.operations.as_slice(),
+                [AlterTableOperation::RenameTable { .. }]
+            ) {
+                self.target(&alter.name)?;
+                self.public_schema(session_context)?;
+                return Ok(());
+            }
             crate::alter::validate_alter(alter)?;
             self.target(&alter.name)?;
             self.public_schema(session_context)?;
+            return Ok(());
+        }
+        if let Statement::CreateView(create) = statement {
+            Self::reject_unsupported_view(create)?;
+            self.target(&create.name)?;
+            self.public_schema(session_context)?;
+            return Ok(());
+        }
+        if let Statement::Drop {
+            object_type: ObjectType::View,
+            names,
+            ..
+        } = statement
+        {
+            for name in names {
+                self.target(name)?;
+            }
             return Ok(());
         }
         let Statement::CreateTable(create) = statement else {
@@ -1285,6 +1791,7 @@ impl DdlStatementHook {
         }
         reject_unsupported_create(create)?;
         let table = self.target(&create.name)?;
+        self.ensure_no_view(&table, session_context)?;
         let (schema, primary_key) = build_schema(&create.columns, &create.constraints)?;
         let primary_keys = primary_key_names(&schema, primary_key.as_deref());
         partition_columns(&create.hive_distribution, &schema)?;
@@ -1354,6 +1861,19 @@ impl DdlStatementHook {
                     Err(error) => Err(error),
                 }
             }
+            Statement::CreateView(create) => {
+                self.create_view(create, session_context, block.as_ref())
+                    .await
+            }
+            Statement::Drop {
+                object_type: ObjectType::View,
+                if_exists,
+                names,
+                ..
+            } => {
+                self.drop_view(*if_exists, names, session_context, block.as_ref())
+                    .await
+            }
             Statement::CreateTable(create) if create.temporary => {
                 self.create_temp_table(create, session_context, block.as_ref())
                     .await
@@ -1401,13 +1921,27 @@ impl DdlStatementHook {
                 }
                 None => self.drop_table(*if_exists, names, session_context).await,
             },
-            Statement::AlterTable(alter) => match &block {
-                Some(transaction) => {
-                    self.alter_table_staged(alter, session_context, client, transaction)
-                        .await
+            Statement::AlterTable(alter) => {
+                match self
+                    .rename_view(alter, session_context, block.as_ref())
+                    .await
+                {
+                    Ok(Some(response)) => Ok(response),
+                    Ok(None) => match &block {
+                        Some(transaction) => {
+                            self.alter_table_staged(
+                                alter,
+                                session_context,
+                                client,
+                                transaction,
+                            )
+                            .await
+                        }
+                        None => self.alter_table(alter, session_context, client).await,
+                    },
+                    Err(error) => Err(error),
                 }
-                None => self.alter_table(alter, session_context, client).await,
-            },
+            }
             _ => return None,
         };
         // A successful CREATE/DROP/ALTER changes the catalog objects the
@@ -1445,9 +1979,10 @@ pub(crate) fn is_ddl(statement: &Statement) -> bool {
         Statement::CreateDatabase { .. }
             | Statement::CreateTable(_)
             | Statement::CreateIndex(_)
+            | Statement::CreateView(_)
             | Statement::AlterTable(_)
             | Statement::Drop {
-                object_type: ObjectType::Table,
+                object_type: ObjectType::Table | ObjectType::View,
                 ..
             }
     )
@@ -1459,10 +1994,15 @@ fn ddl_verb(statement: &Statement) -> Option<&'static str> {
     match statement {
         Statement::CreateDatabase { .. } => Some("CREATE DATABASE"),
         Statement::CreateTable(_) => Some("CREATE TABLE"),
+        Statement::CreateView(_) => Some("CREATE VIEW"),
         Statement::Drop {
             object_type: ObjectType::Table,
             ..
         } => Some("DROP TABLE"),
+        Statement::Drop {
+            object_type: ObjectType::View,
+            ..
+        } => Some("DROP VIEW"),
         Statement::AlterTable(_) => Some("ALTER TABLE"),
         _ => None,
     }

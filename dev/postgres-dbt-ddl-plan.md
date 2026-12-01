@@ -26,9 +26,11 @@ materializations from server support.
 ## Implementation status
 
 - PR1 (permanent CTAS, Parquet-backed temporary tables and `pg_temp`, adapter
-  temp-column reflection, store-failures/unit-test support): implemented in
+  temp-column reflection, store-failures/unit-test support): merged in
   [#1413](https://github.com/lakesoul-io/LakeSoul/pull/1413).
-- PR2 (views) and PR3 (snapshots, `UPDATE ... FROM`) are not implemented yet.
+- PR2 (views, view rename, `pg.views`, adapter view materialization): implemented
+  on `feature/pg-views`; PR pending.
+- PR3 (snapshots, `UPDATE ... FROM`) is not implemented yet.
 
 ## Target dbt features
 
@@ -49,7 +51,7 @@ adapter error.
 ## Views: `pg.views`
 
 Views are persistent metadata rows, not LakeSoul tables. Add
-`script/metadata-migrations/V4000003__pg_views.sql` and mirror it in
+`script/metadata-migrations/V4000004__pg_views.sql` and mirror it in
 `script/meta_init.sql`:
 
 ```sql
@@ -241,4 +243,4 @@ LakeSoul's `ALTER COLUMN TYPE` supports lossless widening.
 - Temp tables use local disk; capacity and stale-directory cleanup are
   operational concerns.
 - `sql_header` with test/snapshot CTAS is not supported.
-- Existing deployments must apply the `V4000003` migration.
+- Existing deployments must apply the `V4000004` migration.

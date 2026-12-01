@@ -23,7 +23,7 @@ The adapter lives in
 - `dbt seed`, `dbt run`, `dbt test`, `dbt docs generate`
 - `dbt test --store-failures`
 - dbt unit tests (`CREATE TEMP TABLE AS`)
-- `materialized='table'`
+- `materialized='table'` and `materialized='view'`
 - `incremental` with `append`, `merge`, `delete+insert` and the default
   strategy when `unique_key` is simple
 - `on_schema_change`: `ignore`, `fail`, `append_new_columns`
@@ -32,11 +32,11 @@ The adapter lives in
 
 Not supported yet:
 
-- views, materialized views and snapshots
+- materialized views and snapshots
 - custom schemas
 - enforced contracts
 - comments, grants and indexes
-- `ALTER TABLE ... RENAME`
+- table rename (`ALTER TABLE <table> RENAME`); view rename is supported
 - incremental `microbatch`, custom strategies and predicates
 - expressions in `unique_key`
 
@@ -89,6 +89,9 @@ folding would change them.
 dbt wraps them in one transaction, so a failed build rolls the drop/create/insert
 back and keeps the previous table. A table model must not reference its own
 target (`{{ this }}`), because the target is dropped before the insert.
+
+View models use `CREATE VIEW`; the adapter lists them through `pg_class`, so
+dbt can recreate and rename them on each run.
 
 `dbt test --store-failures` and unit tests use `CREATE TABLE AS`; unit tests use
 `CREATE TEMP TABLE AS`. The endpoint supports both in `public`. Temporary tables

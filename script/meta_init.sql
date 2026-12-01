@@ -859,3 +859,27 @@ cross join lateral (
            (state_table.version_value->>'version')::bigint as version
 ) version_value
 where e.status = 'pending';
+
+-- ---------------------------------------------------------------------------
+-- PostgreSQL front-end views
+-- ---------------------------------------------------------------------------
+-- Views are metadata-only objects resolved by the PostgreSQL wire endpoint;
+-- they are not LakeSoul tables and do not appear in Spark/Flink catalogs.
+create schema if not exists pg;
+
+create table if not exists pg.views
+(
+    view_id                           text primary key,
+    view_namespace                    text not null references namespace (namespace) on delete cascade,
+    view_schema                       text not null default 'public',
+    view_name                         text not null,
+    definition                        text not null,
+    table_schema                      text not null,
+    table_schema_arrow_ipc            bytea,
+    table_schema_arrow_ipc_json_hash  text,
+    domain                            text not null default 'public',
+    creator                           text not null,
+    created_at                        timestamptz not null default now(),
+    updated_at                        timestamptz not null default now(),
+    constraint pg_views_relation_key unique (view_namespace, view_schema, view_name)
+);

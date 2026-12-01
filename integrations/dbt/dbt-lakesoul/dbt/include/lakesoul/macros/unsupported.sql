@@ -25,11 +25,24 @@
 
 
 {% macro lakesoul__rename_relation(from_relation, to_relation) %}
-  {{ exceptions.raise_compiler_error(
-    "LakeSoul dbt adapter does not support ALTER TABLE ... RENAME. "
-    "The built-in materializations avoid rename; do not call rename_relation "
-    "from this adapter."
-  ) }}
+  {% if from_relation.type == 'table' %}
+    {{ exceptions.raise_compiler_error(
+      "LakeSoul dbt adapter does not support ALTER TABLE ... RENAME for tables. "
+      "Drop and recreate the table instead."
+    ) }}
+  {% else %}
+    {% call statement('rename_relation') -%}
+      alter table {{ from_relation }} rename to {{ to_relation.identifier }}
+    {%- endcall %}
+  {% endif %}
+{% endmacro %}
+
+
+{% macro lakesoul__create_view_as(relation, sql) %}
+  {%- do lakesoul_assert_no_contract() -%}
+  create view {{ relation }} as (
+    {{ adapter.strip_trailing_semicolon(sql) }}
+  )
 {% endmacro %}
 
 

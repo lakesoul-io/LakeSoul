@@ -5,8 +5,8 @@ A thin dbt adapter for LakeSoul's PostgreSQL wire endpoint.
 LakeSoul speaks the PostgreSQL protocol but implements a deliberately smaller
 SQL surface than PostgreSQL. This adapter keeps that boundary explicit: it
 generates SQL that LakeSoul can execute today and fails early with an actionable
-error for PostgreSQL features LakeSoul does not model (views, renames,
-`MERGE`, user schemas, comments, btree indexes).
+error for PostgreSQL features LakeSoul does not model (materialized views,
+snapshots, table renames, `MERGE`, user schemas, comments, btree indexes).
 
 The adapter is built on `dbt-postgres` (it is not a fork) and is tested against
 dbt-core 1.10, 1.11 and 1.12.
@@ -34,7 +34,7 @@ First usable version. Supported:
 
 Explicitly not supported yet:
 
-- `materialized='view'`, `materialized='materialized_view'`
+- `materialized='materialized_view'`
 - snapshots
 - dbt clone
 - custom schemas (everything is `public`)
@@ -42,7 +42,7 @@ Explicitly not supported yet:
 - `persist_docs` / `COMMENT ON`
 - grants
 - btree or unique indexes
-- `ALTER TABLE ... RENAME`
+- table rename (`ALTER TABLE <table> RENAME`); view rename is supported
 - incremental `microbatch`, custom strategies, predicates
 - expressions or multi-part names in `unique_key`
 - source freshness (`get_relation_last_modified`)
@@ -129,6 +129,14 @@ the target is dropped before the insert is executed. Incremental models can use
 is ignored, matching dbt's table semantics; use an incremental model when a
 primary key is needed.
 
+### view
+
+`materialized='view'` creates a PostgreSQL view over the compiled SELECT. Views
+are metadata-only objects stored in `pg.views`; they are not LakeSoul tables,
+so other engines do not list them as empty tables. The adapter lists relations
+through `pg_class`, which lets dbt recreate and rename a view on each run.
+Materialized views are still unsupported.
+
 ### seed
 
 Seeds are always rebuilt: the adapter drops the seed table, creates it with the
@@ -204,8 +212,8 @@ The endpoint's `information_schema.columns` reports Arrow physical type names
 `pg_catalog.format_type` instead, so `dbt docs generate` shows PostgreSQL types
 and schema-change detection sees stable names.
 
-Because LakeSoul has no views, indexes or comments, the catalog query returns
-tables only, with empty comments and no index metadata.
+The catalog query also lists PostgreSQL views through `pg_class`; index and
+comment metadata remain empty.
 
 ## Transactions
 

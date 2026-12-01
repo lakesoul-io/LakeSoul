@@ -316,9 +316,9 @@ async fn merge_across_commits(h: &Harness) -> Result<()> {
 async fn server_error_and_recovery(h: &Harness) -> Result<()> {
     // No writes to fixtures: a still-unsupported DDL is rejected before
     // execution. Full no-side-effect/write-policy coverage belongs to phase two.
-    let sql = "CREATE VIEW items_view AS SELECT 1";
+    let sql = "CREATE MATERIALIZED VIEW items_view AS SELECT 1";
     let error = h.lake.simple_query(sql).await.err()
-        .context("case=server-sqlstate SQL=CREATE VIEW items_view AS SELECT 1 protocol=simple-text expected rejection, actual success")?;
+        .context("case=server-sqlstate SQL=CREATE MATERIALIZED VIEW items_view AS SELECT 1 protocol=simple-text expected rejection, actual success")?;
     let db = error.as_db_error().context("case=server-sqlstate protocol=simple-text expected server ErrorResponse, not client rejection")?;
     ensure!(
         db.code().code() == "0A000",
