@@ -566,3 +566,153 @@ async fn policy_can_use_current_user_and_current_setting() -> Result<()> {
     })
     .await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_compat_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("catalog");
+
+            let alice =
+                connect_as(h, "rls-cat-alice", &namespace, "alice", &alice_token).await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("INSERT INTO {table} VALUES (1, 1), (2, 2)"))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY only_one ON {table} FOR SELECT USING (val = 1)"
+                ))
+                .await?;
+
+            let bob = connect_as(h, "rls-cat-bob", &namespace, "bob", &bob_token).await?;
+            let row = bob
+                .query_one(
+                    "SELECT relrowsecurity, relforcerowsecurity \
+                     FROM pg_catalog.pg_class WHERE relname = $1",
+                    &[&table],
+                )
+                .await
+                .context("pg_class RLS flags")?;
+            ensure!(row.get::<_, bool>(0), "relrowsecurity should be true");
+            ensure!(
+                !row.get::<_, bool>(1),
+                "relforcerowsecurity should be false before FORCE"
+            );
+
+            let row = bob
+                .query_one(
+                    "SELECT policyname, permissive, cmd, qual \
+                     FROM pg_catalog.pg_policies WHERE tablename = $1",
+                    &[&table],
+                )
+                .await
+                .context("pg_policies row")?;
+            ensure!(row.get::<_, String>(0) == "only_one");
+            ensure!(row.get::<_, String>(1) == "PERMISSIVE");
+            ensure!(row.get::<_, String>(2) == "SELECT");
+            ensure!(row.get::<_, String>(3) == "val = 1");
+
+            let row = bob
+                .query_one(
+                    "SELECT polname, polcmd, polpermissive \
+                     FROM pg_catalog.pg_policy WHERE polname = 'only_one'",
+                    &[],
+                )
+                .await
+                .context("pg_policy row")?;
+            ensure!(row.get::<_, String>(0) == "only_one");
+            ensure!(row.get::<_, String>(1) == "r");
+            ensure!(row.get::<_, bool>(2));
+            let qual: String = bob
+                .query_one(
+                    "SELECT pg_get_expr(polqual, 0) FROM pg_catalog.pg_policy \
+                     WHERE polname = 'only_one'",
+                    &[],
+                )
+                .await?
+                .get(0);
+            ensure!(qual == "val = 1", "pg_get_expr should pass policy text");
+
+            let row = bob
+                .query_one(
+                    "SELECT has_table_privilege($1, 'SELECT'), \
+                            has_column_privilege($1, 'val', 'SELECT'), \
+                            has_any_column_privilege($1, 'SELECT')",
+                    &[&table],
+                )
+                .await
+                .context("has_*_privilege")?;
+            ensure!(row.get::<_, bool>(0), "table SELECT should be granted");
+            ensure!(row.get::<_, bool>(1), "column SELECT should be granted");
+            ensure!(row.get::<_, bool>(2), "any-column SELECT should be granted");
+
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} FORCE ROW LEVEL SECURITY"))
+                .await?;
+            let row = alice
+                .query_one(
+                    "SELECT relforcerowsecurity FROM pg_catalog.pg_class \
+                     WHERE relname = $1",
+                    &[&table],
+                )
+                .await?;
+            ensure!(
+                row.get::<_, bool>(0),
+                "relforcerowsecurity should be true after FORCE"
+            );
+
+            // A column-only user: table-level SELECT is false, the granted
+            // column is true, the other column is false.
+            let columns = unique("catalog_cols");
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {columns} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("REVOKE ALL ON {columns} FROM PUBLIC"))
+                .await?;
+            alice
+                .batch_execute(&format!("GRANT SELECT (val) ON {columns} TO bob"))
+                .await?;
+            // Refresh bob's ACL view after the out-of-band-equivalent grant
+            // sequence above; a new connection refreshes the shared entry.
+            let bob2 =
+                connect_as(h, "rls-cat-bob-2", &namespace, "bob", &bob_token).await?;
+            let row = bob2
+                .query_one(
+                    "SELECT has_table_privilege($1, 'SELECT'), \
+                            has_column_privilege($1, 'val', 'SELECT'), \
+                            has_column_privilege($1, 'id', 'SELECT'), \
+                            has_any_column_privilege($1, 'SELECT')",
+                    &[&columns],
+                )
+                .await?;
+            ensure!(
+                !row.get::<_, bool>(0),
+                "table-level SELECT must be false for a column-only grant"
+            );
+            ensure!(row.get::<_, bool>(1), "granted column SELECT");
+            ensure!(!row.get::<_, bool>(2), "denied column SELECT");
+            ensure!(row.get::<_, bool>(3), "any-column SELECT");
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            alice
+                .batch_execute(&format!("DROP TABLE {columns}"))
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}

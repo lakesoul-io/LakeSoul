@@ -525,19 +525,35 @@ RLS 与其它 `ALTER TABLE` 动作不能混在一条语句里；policy/RLS DDL �
 - Spark/Flink/Python 直连引擎内部不做行/列裁剪；这要求对象存储访问必须经过
   S3 proxy，否则受限表可被绕过。
 
-### 10.6 明确限制
+### 10.6 Catalog 兼容
+
+catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-catalog` fork：
+
+- 一个 per-connection `RelationPlanner` 在 `pg_catalog.pg_class` 的 scan 上方
+  加 projection，把 `relrowsecurity` / `relforcerowsecurity` 替换为读取当前
+  session ACL view 的 UDF；其它 `pg_class` 列保持 stock catalog 的值。
+- 同一个 planner 提供虚拟表 `pg_policy` 和 `pg_policies`：策略来自 ACL view，
+  只列出当前用户可见的表；`polqual`/`polwithcheck` 以文本保存，
+  `pg_get_expr` 覆盖为文本 passthrough。
+- `has_table_privilege` / `has_any_column_privilege` / `has_column_privilege`
+  覆盖 stock UDF：表级授权看 `ro/rw`，列级授权看用户列 grant；
+  `has_*` 的 user 参数只接受当前 session user，其它用户返回 false。
+- 非 `--rbac` 会话仍返回 stock 的“完全访问”语义；`--rbac` 下按 ACL view 解析，
+  与查询规划器使用同一份 5s TTL 的视图。
+- psql `\d` 的 `pg_policy` 查询仍在 fork 的兼容 blacklist 中，psql 不显示
+  Policies 行；`SELECT * FROM pg_policies` / `pg_policy` 可用。
+- `information_schema.column_privileges` 暂未实现。
+
+### 10.7 明确限制
 
 - 第一版不支持策略表达式中的子查询、聚合、窗口、volatile 函数。
 - `UPDATE ... RETURNING` / `INSERT ... RETURNING` 在 RLS 表上拒绝（返回
   `0A000`）；`INSERT ... RETURNING` 在只有列级 SELECT 授权的表上也拒绝。
   `DELETE ... RETURNING` 可用。
 - 受限表上的 `INSERT ... ON CONFLICT DO UPDATE` 拒绝。
-- `pg_policies` / `pg_class.relrowsecurity` / `has_*_privilege` /
-  `information_schema.column_privileges` 的 catalog 兼容面尚未实现
-  （需要 pinned `datafusion-pg-catalog` fork 改动）。
 - Flight SQL 尚未接入；规则已在 pg-wire 侧独立，可迁移复用。
 
-### 10.7 部署与测试
+### 10.8 部署与测试
 
 - 升级时先执行 metadata 迁移（`meta_init.sql` 或
   `script/metadata-migrations/V4000001__release_4_1_0.sql`），再重跑
@@ -547,3 +563,5 @@ RLS 与其它 `ALTER TABLE` 动作不能混在一条语句里；policy/RLS DDL �
   SELECT/INSERT/UPDATE、UPDATE/DELETE 策略、COPY FROM、prepared plan
   在 `ALTER POLICY` 后重规划。
 - `lakesoul-metadata/src/rbac.rs` 的单测覆盖 S3 proxy 对 RLS 表的直连拒绝。
+- `rls_contract::catalog_compat_contract` 覆盖 `pg_class` RLS 标志、
+  `pg_policies` / `pg_policy`、`pg_get_expr` 以及三个 `has_*` 函数。

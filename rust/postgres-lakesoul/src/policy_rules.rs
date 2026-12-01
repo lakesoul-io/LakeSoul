@@ -150,6 +150,8 @@ pub(crate) struct PolicySession {
     pub(crate) acl: Arc<AclEntry>,
     pub(crate) user: String,
     pub(crate) domains: Vec<String>,
+    /// The LakeSoul namespace this connection maps to `public`.
+    pub(crate) database: String,
     row_security: AtomicU8,
     context: Mutex<PolicyContext>,
     session_context: Mutex<Weak<SessionContext>>,
@@ -175,11 +177,13 @@ impl PolicySession {
         acl: Arc<AclEntry>,
         user: String,
         domains: Vec<String>,
+        database: String,
     ) -> Arc<Self> {
         Arc::new(Self {
             acl,
             user,
             domains,
+            database,
             // 0 = on, 1 = off; matches the PostgreSQL GUC's default.
             row_security: AtomicU8::new(0),
             context: Mutex::new(PolicyContext::default()),

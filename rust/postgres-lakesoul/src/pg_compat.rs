@@ -130,8 +130,9 @@ pub fn register_pg_catalog_shims(
     ))));
     context.register_udf(ScalarUDF::from(PgSetConfig::new(
         Arc::clone(parameters),
-        policy,
+        policy.clone(),
     )));
+    crate::catalog_compat::register_udfs(context, policy);
     // Replaces DataFusion's strftime-based `to_char`: PostgreSQL patterns
     // (`YYYY-MM-DD`) are not chrono patterns, and the old function silently
     // returned the pattern text for them. `register_udf` alone leaves the

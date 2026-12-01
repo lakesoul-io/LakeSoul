@@ -546,6 +546,7 @@ impl PgSessionFactory {
                 Arc::clone(acl),
                 identity.user.clone(),
                 token_domain.clone().into_iter().collect(),
+                identity.database.clone(),
             )
         });
         // Namespace visibility is snapshotted once per connection; the sync
@@ -680,6 +681,11 @@ impl PgSessionFactory {
             builder = builder.with_optimizer_rule(Arc::new(
                 crate::policy_rules::ColumnPrivilegeRule::new(Arc::clone(policy)),
             ));
+            let mut planners = builder.relation_planners().take().unwrap_or_default();
+            planners.push(Arc::new(crate::catalog_compat::PgCatalogAclPlanner::new(
+                Arc::clone(policy),
+            )));
+            builder = builder.with_relation_planners(planners);
         }
         let state = builder.build();
         // Created before the catalog: the catalog pins local table scans to

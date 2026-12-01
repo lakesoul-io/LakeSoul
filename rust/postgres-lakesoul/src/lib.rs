@@ -37,6 +37,7 @@ mod async_util;
 mod auth;
 mod cancel;
 mod catalog;
+mod catalog_compat;
 mod copy_in;
 mod copy_out;
 mod cursor;
