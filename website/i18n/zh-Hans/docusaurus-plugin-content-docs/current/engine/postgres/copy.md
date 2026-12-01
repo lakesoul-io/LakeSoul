@@ -89,6 +89,10 @@ binary 导出使用相同的 `PGCOPY` 头和 trailer。每行一个 `CopyData`�
   使用。
 - 行会在内存中缓冲到 `CopyDone`，因为一条语句必须对应一次 commit。超大导入请
   拆成多条 `COPY` 语句。
+- 开启 `--rbac` 时，`COPY` 与等价的 `SELECT` / `INSERT` 一样执行行策略和列级
+  权限：`COPY ... FROM` 应用 `INSERT` 列检查和 `WITH CHECK` 策略，
+  `COPY ... TO` 应用 `SELECT` 列检查和 `USING` 策略。见
+  [行级安全与列级权限](row-level-security.md)。
 
 ## 导出：COPY TO STDOUT
 

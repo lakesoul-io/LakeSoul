@@ -46,6 +46,10 @@ SET day = EXCLUDED.day,
 
 范围分区表不支持 `ON CONFLICT`：LakeSoul 的唯一键是分区本地的。
 
+受行级安全约束的表上，两种 `ON CONFLICT` 形式都会以 `0A000` 拒绝，
+`INSERT ... RETURNING` 同样拒绝；只有列级 `SELECT` 权限的用户也不能使用
+`INSERT ... RETURNING`。见[行级安全与列级权限](row-level-security.md)。
+
 ## 从查询插入
 
 ```sql

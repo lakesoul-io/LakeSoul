@@ -1,0 +1,325 @@
+---
+sidebar_position: 10
+sidebar_label: 行级安全
+---
+
+# 行级安全与列级权限
+
+<!--
+SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+
+SPDX-License-Identifier: Apache-2.0
+-->
+
+`postgres-lakesoul` 在[认证与权限](authentication.md)介绍的域隔离和表级 ACL 之上，
+实现了 PostgreSQL 的行级安全（RLS）和列级权限。
+
+- **行策略（row policy）** 决定一条语句能看到或写入哪些行。策略按表存储，
+  多个策略按 `OR`（permissive）和 `AND`（restrictive）组合。
+- **列级权限（column privilege）** 在用户已经能看到的表上，进一步限制其能对哪些列
+  执行哪些命令。
+
+这两个功能都需要客户端身份，因此服务必须用 `--jwt-auth --rbac` 启动。没有
+`--rbac` 时，`GRANT` / `REVOKE` 和 `CREATE POLICY` 会以 `0A000` 拒绝，所有可见表
+保持完全可访问。
+
+## 前提
+
+1. 用 `--rbac` 启动服务；见[认证与权限](authentication.md)。
+2. 执行增加 `table_rls`、`row_policy`、`table_column_acl` 的 metadata 迁移
+   （`script/meta_init.sql`；已有 4.x 数据库使用
+   `script/metadata-migrations/V4000001__release_4_1_0.sql`）。
+3. 重新执行 `script/meta_rbac_init.sql`，安装 metadata 侧的策略和直连访问辅助函数。
+
+存量表默认 RLS 关闭，也没有列级授权；在 owner 或空间管理员显式开启 RLS 或授权列
+之前，行为不变。
+
+## 行级安全
+
+### 开启与强制
+
+```sql
+ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE documents FORCE ROW LEVEL SECURITY;
+ALTER TABLE documents NO FORCE ROW LEVEL SECURITY;
+ALTER TABLE documents DISABLE ROW LEVEL SECURITY;
+```
+
+只有表 owner 或表所在域的空间管理员可以执行这些语句。语句立即提交，并且与其他
+DDL 一样不能在显式事务块内执行。
+
+| 主体 | 是否受策略约束 |
+| --- | --- |
+| 表 owner | 否，除非表设置了 `FORCE` |
+| 空间管理员 | 永远不受约束，相当于超级用户 |
+| 其他能看到该表的用户 | 是 |
+
+`FORCE` 让 owner 也受策略约束；空间管理员仍然绕过。
+
+### 策略
+
+```sql
+CREATE POLICY tenant_rows ON documents
+  FOR ALL
+  TO alice, "team_b.bob"
+  USING (tenant = 'team_a')
+  WITH CHECK (tenant = 'team_a');
+
+CREATE POLICY own_rows ON documents
+  FOR SELECT
+  USING (owner = current_user);
+
+CREATE POLICY no_archived ON documents
+  AS RESTRICTIVE
+  FOR SELECT
+  USING (archived = false);
+```
+
+接受的语法与 PostgreSQL 一致：
+
+```text
+CREATE POLICY name ON table
+  [ AS PERMISSIVE | AS RESTRICTIVE ]
+  [ FOR ALL | SELECT | INSERT | UPDATE | DELETE ]
+  [ TO role [, ...] ]
+  [ USING ( expression ) ]
+  [ WITH CHECK ( expression ) ]
+```
+
+- 默认是 `PERMISSIVE` 和 `FOR ALL`。
+- `TO` 接受表所在域的用户名、跨域时用带引号的 `"domain.user"` 标识符，以及
+  `PUBLIC`。默认 `TO PUBLIC` 表示所有能看到该表的用户。
+- `ALTER POLICY name ON table [RENAME TO ...] [TO ...] [USING (...)]
+  [WITH CHECK (...)]` 和 `DROP POLICY [IF EXISTS] name ON table` 的行为相同。
+  策略 DDL 需要 `--rbac`，且不能在事务块内执行。
+
+策略求值遵循 PostgreSQL：
+
+| 规则 | 效果 |
+| --- | --- |
+| 至少有一条匹配的 permissive 策略 | 行必须满足所有 permissive 策略的 `OR` |
+| 没有匹配的 permissive 策略 | 所有行都不通过，表拒绝该命令的全部行 |
+| restrictive 策略 | 在 permissive 结果之上追加 `AND` 条件 |
+| 省略 `WITH CHECK` | 回退到 `USING`；两者都省略时为 `true` |
+
+### 各语句的检查
+
+| 语句 | 读取行的 `USING` 策略 | 校验新行的 `WITH CHECK` 策略 |
+| --- | --- | --- |
+| `SELECT` | `SELECT` + `ALL` | — |
+| `INSERT` / `COPY ... FROM` | — | `INSERT` + `ALL` |
+| `UPDATE` | `UPDATE` + `ALL`；语句读取目标表时（`WHERE`、`RETURNING`，或读取旧行的赋值）还应用 `SELECT` | `UPDATE` + `ALL` |
+| `DELETE` | `DELETE` + `ALL`；有 `WHERE` 或 `RETURNING` 时还应用 `SELECT` | — |
+
+受 RLS 约束的表上，`ON CONFLICT` 以 `0A000` 拒绝，`INSERT ... RETURNING` 同样拒绝
+（返回的行可能暴露插入检查未覆盖的列）。`DELETE ... RETURNING` 允许，并经过
+`SELECT` 策略。
+
+### 策略表达式
+
+策略表达式是作用于本表列和函数的布尔 SQL 表达式：
+
+```sql
+USING (tenant = current_setting('lakesoul.current_domain'))
+USING (owner = current_user AND deleted_at IS NULL)
+```
+
+可以使用 `current_user` / `session_user` 和
+`current_setting('lakesoul.current_domain')`。表达式按连接的当前身份求值，而不是按
+表 owner 求值。
+
+第一版只接受标量表达式。创建或修改策略时，以下内容会被拒绝：
+
+- 子查询（`EXISTS`、`IN (SELECT ...)`、标量子查询）
+- 聚合、窗口函数和 grouping sets
+- 集合返回函数和 lambda
+- volatile 函数
+- 参数和引用其他表
+
+### `row_security`
+
+支持 PostgreSQL 的会话级 GUC：
+
+```sql
+SET row_security = on;
+SET row_security = off;
+RESET row_security;
+```
+
+- `on`（默认）正常求值策略。
+- 只有当前语句不会应用任何策略时，`off` 才被允许，例如调用者是表 owner 且表没有
+  `FORCE`。如果确实有策略要应用，语句会以 `42501` 拒绝，而不是悄悄返回未过滤的
+  行，与 PostgreSQL 一致。
+- 不接受 `force`；`FORCE` 是表属性。`SET LOCAL` 与其他 `SET LOCAL` 一样被拒绝。
+
+`row_security` 只控制 RLS；表级和列级权限始终执行。
+
+### 计划与 ACL 刷新
+
+策略属于连接的 5 秒 ACL 视图。其他连接创建、修改或删除策略后，本连接上的 prepared
+statement 会在执行前重新 plan；旧计划不能继续返回新策略已经隐藏的行。执行策略变更
+的连接立即生效。
+
+## 列级权限
+
+列级授权叠加在表级 `ro` / `rw` 授权之上：
+
+```sql
+GRANT SELECT (id, tenant), UPDATE (tenant) ON documents TO bob;
+REVOKE UPDATE (tenant) ON documents FROM bob;
+
+GRANT INSERT (id, tenant, body) ON documents TO alice;
+```
+
+接受 `GRANT SELECT (column)`、`GRANT INSERT (column)` 和
+`GRANT UPDATE (column)`；PostgreSQL 中 `DELETE` 和 `TRUNCATE` 没有列级形式，
+带列清单时会被拒绝。`WITH GRANT OPTION`、`GRANTED BY`、`AS GRANTOR` 和
+`CURRENT GRANTS` 会被拒绝。
+
+某列某命令的最终权限为：
+
+| 表级授权 | 列级授权 | 生效结果 |
+| --- | --- | --- |
+| `rw` | — | 所有列、所有命令 |
+| `ro` | — | 所有列的 `SELECT` |
+| `ro` + 显式列授权 | 指定列 | 表级默认权限，加上指定列对应命令的权限 |
+| 无表级授权 | `SELECT (a)`、`INSERT (b)` 等 | 只有指定列和命令 |
+
+同域用户对其他用户的表有隐式 `ro`。显式列授权，或带列的域级
+`GRANT ... TO PUBLIC`，会**替换**这个隐式默认值：执行
+`GRANT SELECT (body) ON documents TO PUBLIC` 后，同域用户只能读 `body`，除非他们
+另外持有表级授权。
+
+权限检查基于语句实际引用的列：
+
+| 语句 | 检查的列 |
+| --- | --- |
+| `SELECT` | 投影、`WHERE`、`JOIN`、`ORDER BY`、`GROUP BY`——scan 读取的每一列。`SELECT count(*)` 只需要某种读权限 |
+| `UPDATE` | 赋值列需要 `UPDATE`；`WHERE`、`RETURNING` 或赋值表达式读取的列需要 `SELECT` |
+| `INSERT` / `COPY ... FROM` | 目标列需要 `INSERT` |
+| `DELETE` | `WHERE` / `RETURNING` 读取的列需要 `SELECT`；没有列级 `DELETE` |
+| `TRUNCATE` | 表级 `rw`；只有列级授权不够 |
+
+列权限不足时返回 `42501`，并带上列名：
+
+```text
+ERROR:  permission denied for table documents (column "body")
+```
+
+用户只有列级 `SELECT` 权限时，`INSERT ... RETURNING` 会被拒绝，因为返回的是完整
+逻辑行。
+
+## Catalog 兼容
+
+连接的 catalog 反映它自己的 ACL 视图：
+
+| 对象 | 支持情况 |
+| --- | --- |
+| `pg_class.relrowsecurity` / `relforcerowsecurity` | 返回该表当前的 RLS 标志 |
+| `pg_policy` | 每条策略一行：`polname`、`polrelid`（`pg_class` 的 OID）、`polcmd`、`polpermissive`、`polroles`、`polqual`、`polwithcheck` |
+| `pg_policies` | 文本视图（`schemaname`、`tablename`、`policyname`、`permissive`、`roles`、`cmd`、`qual`、`with_check`） |
+| `pg_get_expr(polqual, polrelid)` | 返回保存的策略文本 |
+| `has_table_privilege` / `has_any_column_privilege` / `has_column_privilege` | 按当前会话的表级和列级授权求值 |
+| `information_schema.column_privileges` | 当前用户持有的每个列级权限一行 |
+
+`psql \d <table>` 会显示策略：
+
+```text
+Table "public.documents"
+ Column |  Type  | Collation | Nullable | Default
+--------+--------+-----------+----------+---------
+ id     | bigint |           | not null |
+ tenant | text   |           |          |
+ body   | text   |           |          |
+Policies:
+    POLICY "tenant_rows" FOR ALL
+      USING (tenant = 'team_a')
+      WITH CHECK (tenant = 'team_a')
+```
+
+`information_schema.column_privileges` 会把表级授权展开到关系的每一列，并列出显式
+列授权。本实现中 `grantee` 是当前会话用户，`grantor` 是建表者（未知时用当前用户），
+`is_grantable` 恒为 `NO`。
+
+`pg_policy.polroles` 和 `pg_policies.roles` 以文本返回，不是 PostgreSQL 的
+`oid[]` / `name[]`。本引擎的 `pg_class` 没有 `relacl` 列，因此暂不支持 `psql \dp`。
+
+## 直连文件访问
+
+RLS 和列过滤由 SQL 引擎执行。直接用 Spark、Flink、Python 或普通 S3 客户端读取表的
+Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
+
+- 让对象存储流量经过 LakeSoul S3 proxy。它会拒绝直接访问受 RLS 约束或只有列级授权
+  的表，返回 `PERMISSION_DENIED`，提示客户端走 SQL 网关。
+- owner（未 `FORCE` 时）和空间管理员仍然可以直连读取文件。
+
+如果 bucket 前没有 S3 proxy，持有对象存储凭据的用户可以读到受限表的全部行和列。
+
+## 限制
+
+- RLS 和列级权限需要 `--rbac`。catalog 视图（`pg_policy`、`pg_policies`、
+  `information_schema.column_privileges`）也只在该模式下安装；未开启时
+  `pg_policies` 和 `column_privileges` 不存在，`pg_policy` 是 stock 空表。
+- 策略 DDL 和列级授权只适用于 LakeSoul 表。foreign table 和视图仍遵循
+  federation / 表 owner 规则，不能在这里配置策略或列级授权。
+- 一条 `ALTER TABLE` 中不能把 `ENABLE ROW LEVEL SECURITY` 与其他 ALTER 动作混用。
+- 受 RLS 约束的表上拒绝 `INSERT ... RETURNING` 和 `UPDATE ... RETURNING`；
+  只有列级 `SELECT` 权限时也拒绝 `INSERT ... RETURNING`。
+- 受 RLS 约束的表上拒绝 `INSERT ... ON CONFLICT`（`DO NOTHING` 和 `DO UPDATE`
+  两种形式）。
+- 策略表达式不能包含子查询、聚合、窗口函数、集合返回函数或 volatile 函数。
+- 策略表达式读取的列也会计入列级权限。用户只有列级授权时，必须对适用的策略引用的
+  所有列都有 `SELECT`，否则即使语句没有直接写该列也会被拒绝。
+- 不接受 `row_security = force`；请使用 `ALTER TABLE ... FORCE ROW LEVEL SECURITY`。
+- 未实现角色成员和 `SET ROLE`：连接以 token 中的用户身份执行，域也来自 token。
+- 未实现 `ALTER TABLE ... OWNER TO`、`ALTER USER` 和 `DROP USER`。
+- 未提供 `information_schema.table_privileges`、`role_table_grants` 和
+  `role_column_grants`。`column_privileges` 由虚拟表提供，不会出现在
+  `information_schema.tables` 的列表中。
+- `has_table_privilege`、`has_any_column_privilege` 和
+  `has_column_privilege` 只对当前会话用户作答；显式传入其他用户返回 `false`。
+  `has_schema_privilege` 和 `has_database_privilege` 仍返回 stock 的恒 true。
+- `pg_class.relacl` / `pg_attribute.attacl` 未填充，`psql \dp` 不显示授权。
+- Flight SQL 尚未应用这些规则；pg-wire 是唯一强制执行规则的 SQL 入口。对象存储仍需
+  由 S3 proxy 保护。
+
+## 示例
+
+```sql
+-- 以 owner 身份，在 --rbac 连接中执行。
+CREATE TABLE documents (
+  id bigint NOT NULL PRIMARY KEY,
+  tenant text NOT NULL,
+  owner text NOT NULL,
+  archived boolean NOT NULL,
+  body text
+);
+
+ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_rows ON documents
+  FOR ALL USING (tenant = 'team_a')
+  WITH CHECK (tenant = 'team_a');
+
+CREATE POLICY no_archived ON documents
+  AS RESTRICTIVE FOR SELECT
+  USING (archived = false);
+
+-- bob 可以读主键、tenant 和策略用到的列，可以更新 tenant，其他列不可读写。
+GRANT SELECT (id, tenant, archived), UPDATE (tenant) ON documents TO bob;
+```
+
+以 `bob` 身份：
+
+```sql
+SELECT id, tenant FROM documents;   -- 允许，并按策略过滤
+SELECT body FROM documents;         -- 42501，列 "body"
+UPDATE documents SET tenant = 'team_a' WHERE id = 1;  -- 允许
+INSERT INTO documents (id, tenant) VALUES (2, 'team_a'); -- 42501，INSERT 需要列级授权
+```
+
+## 下一步
+
+- [认证与权限](authentication.md)
+- [工作空间与 RBAC](../../operations/workspace-and-rbac.md)
+- [兼容性](compatibility.md)

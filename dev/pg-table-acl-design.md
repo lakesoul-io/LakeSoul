@@ -555,10 +555,13 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
 - `UPDATE ... RETURNING` / `INSERT ... RETURNING` 在 RLS 表上拒绝（返回
   `0A000`）；`INSERT ... RETURNING` 在只有列级 SELECT 授权的表上也拒绝。
   `DELETE ... RETURNING` 可用。
-- 受限表上的 `INSERT ... ON CONFLICT DO UPDATE` 拒绝。
+- 受限表上的 `INSERT ... ON CONFLICT` 两种形式（`DO NOTHING` / `DO UPDATE`）
+  都拒绝；PostgreSQL 只限制 `DO UPDATE`，这是更严格的实现。
+- 策略表达式读取的列也计入列级 SELECT 检查：只有列级授权的用户必须对策略
+  引用的列也有 SELECT，否则即使没有直接查询该列也会被拒绝。
 - catalog 虚拟表只在 `--rbac` 会话安装：非 `--rbac` 会话没有 ACL 数据，
-  `pg_policy` 仍是 stock 的空表，`information_schema.column_privileges`
-  不存在。
+  `pg_policy` 仍是 stock 的空表，`pg_policies` /
+  `information_schema.column_privileges` 不存在。
 - `information_schema.column_privileges` 只反映当前 session user 的有效权限，
   不展开 role membership；`is_grantable` 恒为 `NO`。该表也不在
   `information_schema.tables` 的列举中（DataFusion 的 info schema 列表是固定

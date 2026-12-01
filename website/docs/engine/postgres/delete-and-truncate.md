@@ -49,6 +49,11 @@ commit.
 `DELETE ... RETURNING` returns the deleted rows. The result is collected before
 the metadata commit and is subject to the server's result limits.
 
+With `--rbac`, `DELETE` applies the table's `DELETE` row policies and, when the
+statement has a `WHERE` or `RETURNING`, its `SELECT` policies. Columns read by
+the predicate need column-level `SELECT`; `DELETE` itself has no column form.
+See [Row-level security and column privileges](row-level-security.md).
+
 ### Boundaries
 
 - `DELETE ... USING`, `ORDER BY`, `LIMIT` and multi-table deletes are refused
@@ -82,6 +87,8 @@ removed by GC after the retention window.
 - `ONLY`, `CASCADE` and `RESTART IDENTITY` are accepted as no-ops (`NOTICE` is
   not emitted): LakeSoul has no inheritance, foreign keys or sequences.
 - A missing table is `42P01` unless `IF EXISTS` is given.
+- With `--rbac`, `TRUNCATE` requires table-level write access; a column-only
+  grant is not enough. Row policies do not apply, matching PostgreSQL.
 
 `TRUNCATE` is refused inside an explicit transaction block in Phase 1, for the
 same reason as a rewrite `DELETE`.

@@ -194,7 +194,7 @@ REVOKE ALL ON t FROM bob;
 - grantee 名字按原样保存。RBAC 部署还维护 `lakesoul_user` / `domain_user` 全局用户目录，供 `CREATE USER` 和 token 校验使用；仍然可以先授权、后建用户。
 - `ON ALL TABLES IN SCHEMA public` 只覆盖当前 database（即当前 namespace）中的表。
 - `GRANT` / `REVOKE` 立即提交，和 DDL 一样不支持在事务块内执行。当前连接立即生效；其他连接和 S3 proxy 在 5 秒 ACL 缓存内生效。ACL 视图刷新后如果可见权限发生变化，连接上的 prepared statement 会在执行前重新 plan，避免 revoke 后旧 plan 继续读表。
-- 角色成员、列级权限、`WITH GRANT OPTION`、group ACL，以及 `information_schema` / `psql \dp` 反射暂不支持。
+- 角色成员、`WITH GRANT OPTION`、group ACL，以及 `psql \dp` 反射暂不支持。列级权限和行级安全已经支持，见[行级安全与列级权限](row-level-security.md)。
 
 ## 创建用户
 

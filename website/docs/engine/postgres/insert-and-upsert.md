@@ -59,6 +59,11 @@ change produces `40001` and the statement should be retried on a fresh snapshot.
 `ON CONFLICT` is not supported on a range-partitioned table: LakeSoul unique keys
 are partition-local.
 
+On a table subject to row-level security, `ON CONFLICT` is refused with `0A000`
+in both forms, and so is `INSERT ... RETURNING`. A user with only column-level
+`SELECT` access also cannot use `INSERT ... RETURNING`. See
+[Row-level security and column privileges](row-level-security.md).
+
 ## Insert from a query
 
 ```sql
