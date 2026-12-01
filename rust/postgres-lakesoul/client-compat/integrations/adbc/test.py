@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import json
 import os
 import uuid
 
@@ -28,6 +29,7 @@ APPEND_TABLE = "adbc_append"
 REPLACE_TABLE = "adbc_replace"
 CREATE_APPEND_TABLE = "adbc_create_append"
 ROLLBACK_TABLE = "adbc_rollback"
+ARRAY_TABLE = "adbc_array_types"
 
 TABLES = [
     READ_TABLE,
@@ -36,6 +38,7 @@ TABLES = [
     REPLACE_TABLE,
     CREATE_APPEND_TABLE,
     ROLLBACK_TABLE,
+    ARRAY_TABLE,
 ]
 READ_DDL = f"""
 CREATE TABLE {READ_TABLE} (
@@ -103,6 +106,43 @@ def arrow_table() -> pa.Table:
             ),
         }
     )
+
+
+def array_table() -> pa.Table:
+    return pa.table(
+        {
+            "id": pa.array([1, 2], pa.int64()),
+            "tags": pa.array([["x", None, "z"], []], pa.list_(pa.string())),
+            "nums": pa.array([[1, 2, 3], None], pa.list_(pa.int64())),
+            "amounts": pa.array(
+                [[decimal.Decimal("1.25"), None], []],
+                pa.list_(pa.decimal128(10, 2)),
+            ),
+            "uids": pa.ListArray.from_arrays(
+                pa.array([0, 2, 2], pa.int32()),
+                pa.array(
+                    [
+                        uuid.UUID("550e8400-e29b-41d4-a716-446655440000").bytes,
+                        None,
+                    ],
+                    pa.uuid(),
+                ),
+            ),
+            "docs": pa.ListArray.from_arrays(
+                pa.array([0, 2, 2], pa.int32()),
+                pa.array([json.dumps({"a": 1}), None], pa.json_()),
+            ),
+        }
+    )
+
+
+def find_table(objects, table_name):
+    for catalog in objects:
+        for schema in catalog["catalog_db_schemas"] or []:
+            for table in schema["db_schema_tables"] or []:
+                if table["table_name"] == table_name:
+                    return table
+    raise AssertionError(f"{table_name} missing from {objects}")
 
 
 drop_tables()
@@ -200,6 +240,99 @@ with adbc_driver_postgresql.dbapi.connect(DSN) as connection:
         connection.rollback()
         assert scalar(f"SELECT count(*) FROM {ROLLBACK_TABLE}") == 0
 
+        # Binary arrays, uuid and jsonb elements reuse the scalar decoders.
+        cursor.execute(
+            f"""
+            CREATE TABLE {ARRAY_TABLE} (
+                id BIGINT NOT NULL PRIMARY KEY,
+                tags TEXT[],
+                nums BIGINT[],
+                amounts NUMERIC(10,2)[],
+                uids UUID[],
+                docs JSONB[]
+            )
+            """
+        )
+        connection.commit()
+        cursor.adbc_ingest(ARRAY_TABLE, array_table(), mode="append")
+        connection.commit()
+        assert rows(
+            f"SELECT id, tags, nums, amounts, docs FROM {ARRAY_TABLE} ORDER BY id"
+        ) == [
+            (
+                1,
+                ["x", None, "z"],
+                [1, 2, 3],
+                [decimal.Decimal("1.25"), None],
+                [{"a": 1}, None],
+            ),
+            (2, [], None, [], []),
+        ]
+        cursor.execute(f"SELECT uids, docs FROM {ARRAY_TABLE} ORDER BY id")
+        arrays = cursor.fetch_arrow_table()
+        assert arrays["uids"].to_pylist() == [
+            [uuid.UUID("550e8400-e29b-41d4-a716-446655440000"), None],
+            [],
+        ], arrays["uids"]
+        assert arrays["docs"].to_pylist() == [['{"a":1}', None], []], arrays["docs"]
+
+        # Catalog metadata: tables, columns, primary-key constraints and
+        # statistics all come from the ADBC catalog queries.
+        objects = (
+            connection.adbc_get_objects(
+                depth="columns",
+                db_schema_filter="public",
+                table_name_filter=ARRAY_TABLE,
+            )
+            .read_all()
+            .to_pylist()
+        )
+        table = find_table(objects, ARRAY_TABLE)
+        assert [column["column_name"] for column in table["table_columns"]] == [
+            "id",
+            "tags",
+            "nums",
+            "amounts",
+            "uids",
+            "docs",
+        ], table["table_columns"]
+        assert table["table_constraints"] == [
+            {
+                "constraint_name": f"{ARRAY_TABLE}_pkey",
+                "constraint_type": "PRIMARY KEY",
+                "constraint_column_names": ["id"],
+                "constraint_column_usage": None,
+            }
+        ], table["table_constraints"]
+
+        schema = connection.adbc_get_table_schema(ARRAY_TABLE)
+        assert schema.field("id").type == pa.int64()
+        assert schema.field("tags").type == pa.list_(pa.string())
+        assert schema.field("uids").type == pa.list_(pa.uuid())
+        assert schema.field("docs").type == pa.list_(pa.json_())
+
+        statistics = (
+            connection.adbc_get_statistics(
+                db_schema_filter="public", table_name_filter=ARRAY_TABLE
+            )
+            .read_all()
+            .to_pylist()
+        )
+        assert statistics[0]["catalog_db_schemas"][0]["db_schema_statistics"] == [], (
+            statistics
+        )
+        assert "table" in connection.adbc_get_table_types()
+
+# `use_copy=false` reads through the extended binary result instead of COPY.
+with adbc_driver_postgresql.dbapi.connect(
+    DSN, db_kwargs={"adbc.postgresql.use_copy": "false"}
+) as connection:
+    with connection.cursor() as cursor:
+        cursor.execute(f"SELECT id, name FROM {READ_TABLE} ORDER BY id")
+        fallback = cursor.fetch_arrow_table()
+        assert fallback["name"].to_pylist() == ["one", None], fallback
+
 print(
-    "PASS case=adbc-postgres read=copy-binary write=ingest modes=create,append,replace,create_append"
+    "PASS case=adbc-postgres read=copy-binary,extended write=ingest "
+    "arrays=ok metadata=ok modes=create,append,replace,create_append"
 )

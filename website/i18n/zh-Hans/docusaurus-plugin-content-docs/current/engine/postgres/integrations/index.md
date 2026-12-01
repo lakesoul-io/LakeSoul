@@ -29,7 +29,7 @@ SPDX-License-Identifier: Apache-2.0
 | [dlt](dlt.md) | `INSERT` 与 CSV `COPY`；append/replace | Limited：需要单语句 DDL 设置；merge 阻塞 |
 | [Apache SeaTunnel](seatunnel.md) | JDBC 批量 INSERT、`INSERT ... ON CONFLICT` upsert | Certified：真实本地引擎，append/upsert |
 | [Flink JDBC](flink-jdbc.md) | JDBC INSERT、`INSERT ... ON CONFLICT` upsert/delete | Certified：真实 connector，append/upsert/delete |
-| [ADBC](adbc.md) | binary `COPY (query) TO STDOUT` 与 `adbc_ingest` binary `COPY FROM STDIN` | Certified：读 + flat scalar ingest；数组写入/metadata 待补 |
+| [ADBC](adbc.md) | binary `COPY (query) TO STDOUT` 与 `adbc_ingest` binary `COPY FROM STDIN` | Certified：读/写 flat scalar 和数组；catalog metadata |
 
 语言驱动基线是另一套：psycopg2、psycopg3、SQLAlchemy、pgjdbc 和 pgvector 见
 [`client-compat`](https://github.com/lakesoul-io/LakeSoul/tree/main/rust/postgres-lakesoul/client-compat)。

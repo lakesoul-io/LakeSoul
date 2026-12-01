@@ -14,7 +14,7 @@ against a disposable server.
 | `dlt` | `INSERT` and `COPY` load jobs; `write_disposition="append"` / `"replace"` | real pipeline; merge is not claimed |
 | `seatunnel` | generated `INSERT` and `INSERT ... ON CONFLICT ... DO UPDATE` | real local Zeta engine, append/upsert |
 | `flink-jdbc` | Flink JDBC `INSERT`, `ON CONFLICT` upsert and `DELETE` | real connector, append/upsert/delete |
-| `adbc` | ADBC binary `COPY (query) TO STDOUT` and `adbc_ingest` `COPY FROM STDIN` | real Python driver; flat scalar read/write, arrays read |
+| `adbc` | ADBC binary `COPY (query) TO STDOUT` and `adbc_ingest` `COPY FROM STDIN` | real Python driver; flat scalar and array read/write, catalog metadata |
 
 `dlt` merge/upsert is deliberately outside this baseline. dlt generates
 `MERGE INTO` and stages rows in temporary/staging tables; the wire front end
