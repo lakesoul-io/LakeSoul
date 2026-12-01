@@ -630,22 +630,7 @@ pub async fn execute_delete(
     let mut deleted = 0u64;
     let mut files = NewFilesGuard::new(Arc::clone(&task_ctx));
 
-    if predicate.is_none() {
-        // No WHERE: every visible row matches, so no partition predicate is
-        // evaluated and every active partition becomes a delete-only commit.
-        deleted = count_rows(&state, &scan_input, &task_ctx).await?;
-        if deleted == 0 {
-            return Ok(0);
-        }
-        for (partition, active) in &partitions {
-            if active.is_empty() {
-                continue;
-            }
-            commits.push(update_commit(&table_info, partition, active, Vec::new()));
-            rows.push((partition.partition_desc.clone(), 0));
-        }
-    } else {
-        let predicate = predicate.expect("checked above");
+    if let Some(predicate) = predicate {
         let key_fields = key_fields(&schema, &primary_keys)?;
 
         let partitions = Arc::new(partitions);
@@ -767,6 +752,20 @@ pub async fn execute_delete(
             deleted += matched_rows;
             commits.push(update_commit(&table_info, partition, active, adds));
             rows.push((partition.partition_desc.clone(), survivor_rows));
+        }
+    } else {
+        // No WHERE: every visible row matches, so no partition predicate is
+        // evaluated and every active partition becomes a delete-only commit.
+        deleted = count_rows(&state, &scan_input, &task_ctx).await?;
+        if deleted == 0 {
+            return Ok(0);
+        }
+        for (partition, active) in &partitions {
+            if active.is_empty() {
+                continue;
+            }
+            commits.push(update_commit(&table_info, partition, active, Vec::new()));
+            rows.push((partition.partition_desc.clone(), 0));
         }
     }
 
