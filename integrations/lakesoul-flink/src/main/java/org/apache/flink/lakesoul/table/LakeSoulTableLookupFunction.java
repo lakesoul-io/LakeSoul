@@ -57,6 +57,11 @@ public class LakeSoulTableLookupFunction<P> extends TableFunction<RowData> {
     // timestamp when cache expires
     private transient long nextLoadTime;
 
+    // Consecutive failed cache loads across eval() calls. Must not be local to
+    // checkCacheReload(): each eval() resets a local counter, so a permanently
+    // broken table (e.g. a corrupt CDC column) would retry forever.
+    private transient int numRetry;
+
     public LakeSoulTableLookupFunction(
             TableId tableId,
             PartitionFetcher<P> partitionFetcher,
@@ -86,6 +91,7 @@ public class LakeSoulTableLookupFunction<P> extends TableFunction<RowData> {
         super.open(context);
         cache = new HashMap<>();
         nextLoadTime = -1L;
+        numRetry = 0;
         fetcherContext.open();
     }
 
@@ -117,7 +123,6 @@ public class LakeSoulTableLookupFunction<P> extends TableFunction<RowData> {
                     cacheMaxSize,
                     reloadInterval);
         }
-        int numRetry = 0;
         // load data from lakesoul to cache
         while (true) {
             cache.clear();
@@ -144,6 +149,7 @@ public class LakeSoulTableLookupFunction<P> extends TableFunction<RowData> {
                 }
                 partitionReader.close();
                 nextLoadTime = System.currentTimeMillis() + reloadInterval.toMillis();
+                numRetry = 0;
                 LOG.info(
                         "Loaded {} row(s) into lookup join cache for {}, next load time {}",
                         count,

@@ -166,6 +166,7 @@ jobs:
           # Maps tcp port 5432 on service container to the host
           - 5432:5432
 
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - name: Set up JDK 11
@@ -234,6 +235,7 @@ jobs:
           # Maps tcp port 5432 on service container to the host
           - 5432:5432
 
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - name: Set up JDK 11
@@ -301,6 +303,7 @@ jobs:
           # Maps tcp port 5432 on service container to the host
           - 5432:5432
 
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - name: Set up JDK 11
@@ -373,6 +376,7 @@ jobs:
           # Maps tcp port 5432 on service container to the host
           - 5432:5432
 
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - name: Set up JDK 11
@@ -451,6 +455,7 @@ jobs:
           # Maps tcp port 5432 on service container to the host
           - 5432:5432
 
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - name: Set up JDK 11
@@ -519,6 +524,7 @@ jobs:
           # Maps tcp port 5432 on service container to the host
           - 5432:5432
 
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - name: Set up JDK 11
@@ -587,6 +593,7 @@ jobs:
           # Maps tcp port 5432 on service container to the host
           - 5432:5432
 
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - name: Set up JDK 11
@@ -655,6 +662,7 @@ jobs:
           # Maps tcp port 5432 on service container to the host
           - 5432:5432
 
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - name: Set up JDK 11
