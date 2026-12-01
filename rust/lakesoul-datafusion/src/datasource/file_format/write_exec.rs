@@ -69,8 +69,8 @@ use rand::distr::SampleString;
 use rootcause::compat::boxed_error::IntoBoxedError;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
-use tracing::Instrument;
 use tracing::instrument::WithSubscriber;
+use tracing::{Instrument, warn};
 
 use super::insert_only::{InsertOnly, remove_files};
 use crate::Result;
@@ -1703,6 +1703,13 @@ enum CommitGuard {
     },
 }
 
+fn context_uses_atomic_append(guard: &Option<CommitGuard>) -> bool {
+    matches!(guard, Some(CommitGuard::Streamed { context, .. }) if context
+        .session_config()
+        .get_extension::<crate::write_mode::AtomicAppendPublication>()
+        .is_some())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_commit(
     client: MetaDataClientRef,
@@ -1875,115 +1882,117 @@ async fn wait_for_commit(
         .any(|(files, _)| !files.is_empty())
     {
         // A statement that wrote no files publishes nothing, so it must not
-        // require the table in the metadata store either: the resolved
-        // table id below only exists to publish those files.
-        // One publication transaction for every range partition: a failure
-        // leaves the statement invisible instead of publishing a prefix.
-        // The attempted files are removed when publication fails: they are
-        // not referenced by any committed version.
-        // Publication may fail ambiguously (a dropped connection during
-        // COMMIT). These ids let the failure path ask the metadata store
-        // whether this statement did become visible before deleting files.
-        let mut publication_table: Option<String> = None;
-        let mut publication_ids: Vec<(String, String)> = Vec::new();
-        let publication: DFResult<()> = async {
-            let timestamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|error| DataFusionError::Execution(error.to_string()))?
-                .as_millis() as i64;
-            let table_id = original_table.table_id.clone();
-            publication_table = Some(table_id.clone());
-            let mut commits =
-                Vec::with_capacity(partitioned_file_path_and_row_count.len());
-            for (partition_desc, (files, _)) in partitioned_file_path_and_row_count.iter()
-            {
-                if files.is_empty() {
-                    continue;
-                }
-                let (high, low) = uuid::Uuid::new_v4().as_u64_pair();
-                publication_ids.push((
-                    partition_desc.clone(),
-                    uuid::Uuid::from_u64_pair(high, low).to_string(),
-                ));
-                commits.push(DataCommitInfo {
-                    table_id: table_id.clone(),
-                    partition_desc: partition_desc.clone(),
-                    file_ops: files
-                        .iter()
-                        .map(|file| DataFileOp {
-                            file_op: FileOp::Add as i32,
-                            path: file.path.clone(),
-                            size: file.size,
-                            file_exist_cols: file.file_exist_cols.clone(),
-                        })
-                        .collect(),
-                    commit_op: CommitOp::AppendCommit as i32,
-                    timestamp,
-                    commit_id: Some(Uuid { high, low }),
-                    committed: false,
-                    ..Default::default()
-                });
+        // require the table in the metadata store either: the table id below
+        // only exists to publish those files.
+        //
+        // Only frontends that opt in use the atomic append protocol. Native
+        // callers retain their existing metadata commit contract.
+        let atomic = primary_keys.is_empty() && context_uses_atomic_append(&commit_guard);
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| DataFusionError::Execution(error.to_string()))?
+            .as_millis() as i64;
+        let table_id = original_table.table_id.clone();
+        let mut commits = Vec::with_capacity(partitioned_file_path_and_row_count.len());
+        for (partition_desc, (files, _)) in partitioned_file_path_and_row_count.iter() {
+            if files.is_empty() {
+                continue;
             }
-            if !commits.is_empty() {
-                client
-                    .commit_data_commit_infos(commits)
-                    .await
-                    .map_err(metadata_error)?;
-                debug!(
-                    "table: {} insert success at {:?}",
-                    &table_name,
-                    std::time::SystemTime::now()
-                )
-            }
-            Ok(())
+            let (high, low) = uuid::Uuid::new_v4().as_u64_pair();
+            commits.push(DataCommitInfo {
+                table_id: table_id.clone(),
+                partition_desc: partition_desc.clone(),
+                file_ops: files
+                    .iter()
+                    .map(|file| DataFileOp {
+                        file_op: FileOp::Add as i32,
+                        path: file.path.clone(),
+                        size: file.size,
+                        file_exist_cols: file.file_exist_cols.clone(),
+                    })
+                    .collect(),
+                commit_op: CommitOp::AppendCommit as i32,
+                timestamp,
+                commit_id: Some(Uuid { high, low }),
+                committed: atomic,
+                ..Default::default()
+            });
         }
-        .await;
-        if let Err(error) = publication {
-            if let Some(CommitGuard::Streamed {
-                context,
-                attempted_files,
-            }) = &commit_guard
-            {
-                // Delete only when the metadata store confirms this
-                // statement is not visible. A failed lookup is treated as
-                // "may be visible": orphan files are recoverable, a deleted
-                // committed file is not.
-                let mut may_be_visible = false;
-                if let Some(table_id) = &publication_table {
-                    let primary = client.primary_only().await;
-                    for (partition_desc, commit_id) in &publication_ids {
-                        match primary
-                            .get_single_data_commit_info(
-                                table_id,
-                                partition_desc,
-                                commit_id,
-                            )
-                            .await
-                        {
-                            Ok(Some(info)) if info.committed => {
-                                may_be_visible = true;
-                                break;
-                            }
-                            Ok(_) => {}
-                            Err(_) => {
-                                may_be_visible = true;
-                                break;
-                            }
+        let (publication, remove_on_error) = if atomic {
+            let result = client.commit_append(&original_table, commits).await;
+            let aborted = matches!(&result, Err(error) if !matches!(error,
+                LakeSoulMetaDataError::InsertCommitOutcomeUnknown(_)));
+            (result.map(|_| ()), aborted)
+        } else {
+            // Keep the old staging/publication and visibility check for
+            // callers that have not opted into atomic append.
+            let ids: Vec<_> = commits
+                .iter()
+                .map(|commit| {
+                    let id = commit.commit_id.expect("commit id assigned above");
+                    (
+                        commit.partition_desc.clone(),
+                        uuid::Uuid::from_u64_pair(id.high, id.low).to_string(),
+                    )
+                })
+                .collect();
+            let result = client.commit_data_commit_infos(commits).await;
+            let mut aborted = result.is_err();
+            if aborted && matches!(&commit_guard, Some(CommitGuard::Streamed { .. })) {
+                let primary = client.primary_only().await;
+                for (partition, id) in &ids {
+                    match primary
+                        .get_single_data_commit_info(&table_id, partition, id)
+                        .await
+                    {
+                        Ok(Some(info)) if info.committed => {
+                            aborted = false;
+                            break;
                         }
+                        Err(_) => {
+                            aborted = false;
+                            break;
+                        }
+                        _ => {}
                     }
                 }
-                if !may_be_visible {
+            }
+            (result.map(|_| ()), aborted)
+        };
+        if let Err(error) = publication {
+            if remove_on_error {
+                if let Some(CommitGuard::Streamed {
+                    context,
+                    attempted_files,
+                }) = &commit_guard
+                {
                     let files = attempted_files.lock().await;
                     if let Err(cleanup) = remove_files(context, &files).await {
-                        return Err(rootcause::report!(DataFusionError::Execution(
-                            format!("{error}; {cleanup}")
-                        ))
-                        .into());
+                        if !atomic {
+                            return Err(rootcause::report!(DataFusionError::Execution(
+                                format!("{error}; {cleanup}")
+                            ))
+                            .into());
+                        }
+                        // Keep the original typed publication conflict for the
+                        // client. Retrying deletion durably is separate work.
+                        warn!(table = %table_name, %error, %cleanup, "failed to clean rejected append files");
                     }
                 }
+            } else if atomic {
+                warn!(
+                    table = %table_name,
+                    %error,
+                    "append commit outcome is unknown; retaining its files"
+                );
             }
             return Err(error.into());
         }
+        debug!(
+            "table: {} append published at {:?}",
+            &table_name,
+            std::time::SystemTime::now()
+        );
     }
     debug!(
         elapsed_ms = commit_started.elapsed().as_secs_f64() * 1000.0,

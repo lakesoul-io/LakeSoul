@@ -2062,11 +2062,22 @@ pub(crate) fn insert_error(error: DataFusionError) -> PgWireError {
         {
             return user_error("23502", violation.to_string());
         }
-        if let Some(
-            error @ lakesoul_metadata::error::LakeSoulMetaDataError::CommitConflict(_),
-        ) = current.downcast_ref::<lakesoul_metadata::error::LakeSoulMetaDataError>()
-        {
-            return user_error("40001", error.to_string());
+        use lakesoul_metadata::error::LakeSoulMetaDataError;
+        match current.downcast_ref::<LakeSoulMetaDataError>() {
+            Some(error @ LakeSoulMetaDataError::CommitConflict(_)) => {
+                return user_error("40001", error.to_string());
+            }
+            Some(error @ LakeSoulMetaDataError::PostgresError(source)) => {
+                if let Some(code) = source.code()
+                    && matches!(code.code(), "40001" | "40P01")
+                {
+                    return user_error(code.code(), error.to_string());
+                }
+            }
+            Some(error @ LakeSoulMetaDataError::InsertCommitOutcomeUnknown(_)) => {
+                return user_error("40003", error.to_string());
+            }
+            _ => {}
         }
         source = current.source();
     }

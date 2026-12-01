@@ -623,6 +623,9 @@ impl PgSessionFactory {
                     .map(|access| access.domain().to_string()),
             }));
         }
+        config.set_extension(Arc::new(
+            lakesoul_datafusion::write_mode::AtomicAppendPublication,
+        ));
         // How the next statement treats a key that is already present. The
         // INSERT hook sets it before every write; the sink reads it while
         // planning, so `ON CONFLICT DO NOTHING` drops rows instead of failing.
