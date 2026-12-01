@@ -162,8 +162,8 @@ RESET row_security;
   example because the caller owns the table and the table is not `FORCE`. When a
   policy *would* apply, the statement is refused with `42501` instead of
   silently returning unfiltered rows, matching PostgreSQL.
-- `force` is not accepted; `FORCE` is a table property. `SET LOCAL` is refused
-  like every other `SET LOCAL`.
+- `force` is not accepted; `FORCE` is a table property. `SET LOCAL
+  row_security` is refused; use `SET row_security`.
 
 `row_security` only controls RLS. Table-level and column-level privileges are
 always enforced.

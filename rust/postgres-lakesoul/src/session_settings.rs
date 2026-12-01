@@ -457,7 +457,12 @@ impl SessionSettingsHook {
                 match scope {
                     None | Some(ContextModifier::Session) => {}
                     Some(ContextModifier::Local) => {
-                        return Some(Err(set_local_error()));
+                        return Some(Err(feature_not_supported(
+                            "SET LOCAL row_security is not supported: row \
+                             security is a connection-local setting; use SET \
+                             row_security"
+                                .to_string(),
+                        )));
                     }
                     Some(ContextModifier::Global) => {
                         return Some(Err(feature_not_supported(

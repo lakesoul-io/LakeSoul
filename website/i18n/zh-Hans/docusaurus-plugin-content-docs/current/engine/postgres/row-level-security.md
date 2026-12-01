@@ -151,7 +151,8 @@ RESET row_security;
 - 只有当前语句不会应用任何策略时，`off` 才被允许，例如调用者是表 owner 且表没有
   `FORCE`。如果确实有策略要应用，语句会以 `42501` 拒绝，而不是悄悄返回未过滤的
   行，与 PostgreSQL 一致。
-- 不接受 `force`；`FORCE` 是表属性。`SET LOCAL` 与其他 `SET LOCAL` 一样被拒绝。
+- 不接受 `force`；`FORCE` 是表属性。`SET LOCAL row_security` 会被拒绝；请使用
+  `SET row_security`。
 
 `row_security` 只控制 RLS；表级和列级权限始终执行。
 
