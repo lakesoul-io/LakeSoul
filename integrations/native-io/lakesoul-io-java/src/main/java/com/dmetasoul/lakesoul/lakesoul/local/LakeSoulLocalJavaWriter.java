@@ -424,6 +424,31 @@ public class LakeSoulLocalJavaWriter implements AutoCloseable {
         public Object visit(ArrowType.Duration duration) {
             return null;
         }
+
+        @Override
+        public Object visit(ArrowType.Utf8View utf8View) {
+            return null;
+        }
+
+        @Override
+        public Object visit(ArrowType.BinaryView binaryView) {
+            return null;
+        }
+
+        @Override
+        public Object visit(ArrowType.ListView listView) {
+            return null;
+        }
+
+        @Override
+        public Object visit(ArrowType.LargeListView largeListView) {
+            return null;
+        }
+
+        @Override
+        public Object visit(ArrowType.RunEndEncoded runEndEncoded) {
+            return null;
+        }
     }
 
     public static void main(String[] args) throws Exception {
