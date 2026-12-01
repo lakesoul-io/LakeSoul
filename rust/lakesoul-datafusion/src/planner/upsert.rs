@@ -2040,7 +2040,7 @@ fn normalize_qualifier_str(ident: &Ident) -> Option<String> {
 }
 
 /// A generated column name that cannot collide with a user column.
-fn hidden_column(schema: &Schema, base: &str) -> String {
+pub(crate) fn hidden_column(schema: &Schema, base: &str) -> String {
     let mut name = base.to_string();
     while schema
         .fields()

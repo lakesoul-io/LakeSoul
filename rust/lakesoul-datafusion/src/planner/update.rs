@@ -124,6 +124,11 @@ impl PlannedUpdate {
     /// and a new row for every matched row, both selected by the same `WHERE`
     /// on the same snapshot, so its count is exactly twice the matched rows.
     pub fn matched_rows(&self, written: u64) -> u64 {
+        debug_assert_eq!(
+            written % self.versions_per_row,
+            0,
+            "a CDC update wrote a tombstone without its new row"
+        );
         written / self.versions_per_row
     }
 
@@ -510,6 +515,15 @@ pub async fn plan_update(
         && plan_contains_subquery(&returning_plan))
     .then(|| RuntimeSubqueryGuard::install(session));
     let returning_plan = session.state().optimize(&returning_plan)?;
+    // Check every assignment against the new-row plan before the write plan
+    // is built: a CDC write plan casts the new values itself, so an
+    // optimizer that folds a failing cast must not turn a PostgreSQL
+    // assignment error into an internal one.
+    let source_schema = returning_plan.schema().clone();
+    for (index, value) in &assigned {
+        let field = schema.field(*index);
+        check_assignment(value, field, source_schema.field(*index).data_type())?;
+    }
     let write_plan = session
         .state()
         .statement_to_plan(DfStatement::Statement(Box::new(Statement::Query(
@@ -523,11 +537,6 @@ pub async fn plan_update(
         None => write_plan,
     };
     let write_plan = session.state().optimize(&write_plan)?;
-    let source_schema = returning_plan.schema().clone();
-    for (index, value) in &assigned {
-        let field = schema.field(*index);
-        check_assignment(value, field, source_schema.field(*index).data_type())?;
-    }
 
     let projection_schema: datafusion::common::DFSchemaRef =
         Arc::new(datafusion::common::DFSchema::try_from_qualified_schema(
@@ -768,9 +777,10 @@ fn full_row_query(
     }
 }
 
-/// Hidden version column of a CDC update's write plan: 0 for the tombstone, 1
-/// for the new row. It orders the pair inside one key and is projected away
-/// before the write, so it never reaches the table schema.
+/// Base name of the hidden version column of a CDC update's write plan: 0 for
+/// the tombstone, 1 for the new row. It orders the pair inside one key and is
+/// projected away before the write, so it never reaches the table schema.
+/// [`cdc_versions`] extends it when a table column already has this name.
 const CDC_ORDER_COLUMN: &str = "__lakesoul_cdc_write_order";
 
 /// Name of column `index`'s old value in [`cdc_pair_query`].
@@ -816,9 +826,10 @@ fn cdc_pair_query(
 ///
 /// A two-row `VALUES` (0 = tombstone, 1 = new row) is the left side of a
 /// cross join, which the join buffers, so the scan on the right streams
-/// through. The tombstone takes every old value and the new row the assigned
-/// new values, cast to the column type like the DML projection casts a
-/// non-CDC update's new values; the change column gets the version's marker.
+/// through. The tombstone takes every old value (already of the column type)
+/// and the new row the assigned new values, cast to the column type like the
+/// DML projection casts a non-CDC update's new values; the change column gets
+/// the version's marker.
 /// The rows are sorted by key and then version, so each key's tombstone
 /// precedes its new row.
 fn cdc_versions(
@@ -828,10 +839,13 @@ fn cdc_versions(
     change_column: &str,
     primary_keys: &[String],
 ) -> Result<LogicalPlan, DataFusionError> {
+    // The version column is projected next to every table column, so its
+    // name must not match one of them.
+    let order_column = crate::planner::upsert::hidden_column(schema, CDC_ORDER_COLUMN);
     let versions = LogicalPlanBuilder::values(vec![vec![lit(0i64)], vec![lit(1i64)]])?
-        .project(vec![ident("column1").alias(CDC_ORDER_COLUMN)])?
+        .project(vec![ident("column1").alias(&order_column)])?
         .build()?;
-    let tombstone = ident(CDC_ORDER_COLUMN).eq(lit(0i64));
+    let tombstone = ident(&order_column).eq(lit(0i64));
     let mut columns = Vec::with_capacity(schema.fields().len() + 1);
     for (index, field) in schema.fields().iter().enumerate() {
         let old = ident(cdc_old_column(index));
@@ -841,15 +855,16 @@ fn cdc_versions(
                 field.data_type().clone(),
             )
         } else if assigned.contains_key(&index) {
-            when(tombstone.clone(), cast(old, field.data_type().clone())).otherwise(
-                cast(ident(cdc_new_column(index)), field.data_type().clone()),
-            )?
+            when(tombstone.clone(), old).otherwise(cast(
+                ident(cdc_new_column(index)),
+                field.data_type().clone(),
+            ))?
         } else {
             old
         };
         columns.push(value.alias(field.name()));
     }
-    columns.push(ident(CDC_ORDER_COLUMN));
+    columns.push(ident(&order_column));
     let mut order = Vec::with_capacity(primary_keys.len() + 1);
     for key in primary_keys {
         let field = schema
@@ -863,7 +878,7 @@ fn cdc_versions(
             })?;
         order.push(ident(field.name()).sort(true, false));
     }
-    order.push(ident(CDC_ORDER_COLUMN).sort(true, false));
+    order.push(ident(&order_column).sort(true, false));
     LogicalPlanBuilder::from(versions)
         .cross_join(pairs)?
         .project(columns)?

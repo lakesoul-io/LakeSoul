@@ -235,6 +235,8 @@ async fn update_scenarios(h: &Harness) -> Result<()> {
     late_failures_publish_nothing(h).await?;
     cdc_update_writes_tombstone_and_new_row(h).await?;
     cdc_update_evaluates_where_once(h).await?;
+    cdc_update_failures_publish_nothing(h).await?;
+    cdc_update_column_named_like_the_version_column(h).await?;
     refused_updates_change_nothing(h).await?;
     batch_with_leading_read_never_runs_the_update(h).await?;
     prepared_update_after_drop_and_recreate(h).await?;
@@ -1507,6 +1509,133 @@ async fn cdc_update_evaluates_where_once(h: &Harness) -> Result<()> {
             .await?;
         eprintln!("PASS case=cdc-update-where-once-{case} changed={changed}");
     }
+    Ok(())
+}
+
+/// A CDC UPDATE rejects bad assignments with the same SQLSTATEs as an UPDATE
+/// of a plain PostgreSQL table, and publishes nothing. The CDC plan casts new
+/// values inside its write plan, so a constant that cannot convert must be
+/// caught by the assignment check before that plan is optimized, not end up
+/// as an internal error.
+async fn cdc_update_failures_publish_nothing(h: &Harness) -> Result<()> {
+    const TABLE: &str = "update_cdc_types";
+    let projection = "SELECT id, op, n, label FROM update_cdc_types ORDER BY id";
+    create_mirrored_table(
+        h,
+        "CREATE TABLE update_cdc_types (\
+           id BIGINT NOT NULL, op TEXT, n BIGINT NOT NULL, label TEXT, PRIMARY KEY (id)) \
+         WITH (use_cdc = true, lakesoul_cdc_change_column = 'op')",
+        "CREATE TABLE update_cdc_types (\
+           id BIGINT NOT NULL, op TEXT, n BIGINT NOT NULL, label TEXT, PRIMARY KEY (id))",
+        "INSERT INTO update_cdc_types (id, op, n, label) VALUES \
+         (1, 'insert', 10, '1'), (2, 'insert', 20, 'not-a-number'), (3, 'insert', 30, '3')",
+    )
+    .await?;
+    let table_id = table_id(h, TABLE).await?;
+    let seed_commits = committed_commits(h, &table_id).await?;
+    let seed_files = h.table_file_bytes(TABLE).await?;
+    let relation = compare::simple(&h.lake, projection).await?;
+
+    for (sql, expected, case) in [
+        (
+            "UPDATE update_cdc_types SET n = 'not-a-number' WHERE id = 1",
+            INVALID_TEXT_REPRESENTATION,
+            "CDC literal that does not convert",
+        ),
+        (
+            "UPDATE update_cdc_types SET n = ARRAY[1, 2] WHERE id = 1",
+            DATATYPE_MISMATCH,
+            "CDC array assigned to a scalar column",
+        ),
+        (
+            "UPDATE update_cdc_types SET n = label WHERE id = 1",
+            DATATYPE_MISMATCH,
+            "CDC assignment type mismatch",
+        ),
+        (
+            // Row 1 converts, row 2 does not: a runtime cast failure.
+            "UPDATE update_cdc_types SET n = CAST(label AS BIGINT) WHERE id <= 2",
+            INVALID_TEXT_REPRESENTATION,
+            "CDC late cast failure on the second row",
+        ),
+        (
+            "UPDATE update_cdc_types SET n = NULL WHERE id = 1",
+            NOT_NULL_VIOLATION,
+            "CDC NOT NULL violation",
+        ),
+    ] {
+        for protocol in Protocol::BOTH {
+            let lake = rejection(&h.lake, sql, protocol).await?;
+            let reference = rejection(&h.reference, sql, protocol).await?;
+            ensure_rejection(lake, reference, expected, case, protocol.label())?;
+        }
+        ensure_eq(
+            &format!("{case}: committed data records"),
+            committed_commits(h, &table_id).await?,
+            seed_commits,
+        )?;
+        let files = h.table_file_bytes(TABLE).await?;
+        ensure!(
+            files == seed_files,
+            "{case}: a failed statement must not add or rewrite files \
+             ({} before, {} after)",
+            seed_files.len(),
+            files.len()
+        );
+        let unchanged = compare::simple(&h.lake, projection).await?;
+        compare::compare(&unchanged, &relation, true)
+            .with_context(|| format!("{case}: rows must be unchanged"))?;
+        ensure_connection_usable(h, case).await?;
+    }
+    eprintln!(
+        "PASS case=cdc-update-failures sqlstates={INVALID_TEXT_REPRESENTATION},\
+         {DATATYPE_MISMATCH},{NOT_NULL_VIOLATION} rows=unchanged files=unchanged"
+    );
+    Ok(())
+}
+
+/// The CDC write plan projects a hidden version column next to every table
+/// column; a table column with the hidden column's base name must not
+/// collide with it.
+async fn cdc_update_column_named_like_the_version_column(h: &Harness) -> Result<()> {
+    h.lake
+        .batch_execute(
+            "CREATE TABLE update_cdc_hidden (\
+             id BIGINT PRIMARY KEY, op TEXT, __lakesoul_cdc_write_order BIGINT) \
+             WITH (use_cdc = true, lakesoul_cdc_change_column = 'op')",
+        )
+        .await?;
+    h.lake
+        .batch_execute(
+            "INSERT INTO update_cdc_hidden VALUES (1, 'insert', 7), (2, 'insert', 8)",
+        )
+        .await?;
+    let rows = h
+        .lake
+        .execute(
+            "UPDATE update_cdc_hidden \
+             SET __lakesoul_cdc_write_order = __lakesoul_cdc_write_order + 10 WHERE id = 1",
+            &[],
+        )
+        .await
+        .context("CDC UPDATE of a column named like the hidden version column")?;
+    ensure_eq("CDC UPDATE tag with the colliding column", rows, 1)?;
+    let values = h
+        .lake
+        .query(
+            "SELECT id, op, __lakesoul_cdc_write_order FROM update_cdc_hidden ORDER BY id",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|row| (row.get::<_, i64>(0), row.get::<_, String>(1), row.get::<_, i64>(2)))
+        .collect::<Vec<_>>();
+    ensure_eq(
+        "CDC UPDATE rows with the colliding column",
+        values,
+        vec![(1, "insert".to_string(), 17), (2, "insert".to_string(), 8)],
+    )?;
+    eprintln!("PASS case=cdc-update-hidden-column-collision");
     Ok(())
 }
 
