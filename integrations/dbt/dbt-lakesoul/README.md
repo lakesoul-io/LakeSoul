@@ -5,8 +5,8 @@ A thin dbt adapter for LakeSoul's PostgreSQL wire endpoint.
 LakeSoul speaks the PostgreSQL protocol but implements a deliberately smaller
 SQL surface than PostgreSQL. This adapter keeps that boundary explicit: it
 generates SQL that LakeSoul can execute today and fails early with an actionable
-error for PostgreSQL features LakeSoul does not model (views, temp tables,
-renames, `MERGE`, user schemas, comments, btree indexes).
+error for PostgreSQL features LakeSoul does not model (views, renames,
+`MERGE`, user schemas, comments, btree indexes).
 
 The adapter is built on `dbt-postgres` (it is not a fork) and is tested against
 dbt-core 1.10, 1.11 and 1.12.
@@ -23,6 +23,7 @@ First usable version. Supported:
 - `dbt run` with `materialized='table'`
 - `dbt test` (generic and singular)
 - `dbt docs generate` for tables
+- `dbt test --store-failures` and dbt unit tests
 - `dbt compile`, `dbt parse`, `dbt show`, `dbt debug`
 - `incremental` with:
   - `incremental_strategy='append'`
@@ -41,11 +42,9 @@ Explicitly not supported yet:
 - `persist_docs` / `COMMENT ON`
 - grants
 - btree or unique indexes
-- temporary tables
 - `ALTER TABLE ... RENAME`
 - incremental `microbatch`, custom strategies, predicates
 - expressions or multi-part names in `unique_key`
-- `store_failures` and unit tests that need `CREATE TABLE AS`/temp tables
 - source freshness (`get_relation_last_modified`)
 
 These fail with a clear compiler or database error; they are not silently
@@ -109,7 +108,11 @@ All relations live in `public`.
 
 ### table
 
-The adapter builds an explicit table instead of `CREATE TABLE AS`:
+`dbt test --store-failures` and unit tests use `CREATE TABLE AS`; unit tests use
+`CREATE TEMP TABLE AS`. The endpoint accepts both in `public`; temporary tables
+are session-local Parquet relations and support CTAS, SELECT and DROP only.
+
+Table models build an explicit table instead of `CREATE TABLE AS`:
 
 1. infer columns with `select * from (<model>) ... limit 0`
 2. `drop table if exists` when the target already exists

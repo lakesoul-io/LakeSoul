@@ -658,16 +658,6 @@ async fn cdc_options_reach_properties(h: &Harness) -> Result<()> {
 async fn refusal_matrix_creates_nothing(h: &Harness) -> Result<()> {
     let cases: &[(&str, &str, &str)] = &[
         (
-            "ddl_ctas",
-            "CREATE TABLE ddl_ctas AS SELECT id FROM items",
-            "0A000",
-        ),
-        (
-            "ddl_temp",
-            "CREATE TEMPORARY TABLE ddl_temp (id INT)",
-            "0A000",
-        ),
-        (
             "ddl_replace",
             "CREATE OR REPLACE TABLE ddl_replace (id INT)",
             "0A000",
@@ -943,7 +933,6 @@ async fn extended_protocol_creates_and_drops(h: &Harness) -> Result<()> {
 
     // The clauses analyzable from the AST are refused at Parse...
     for sql in [
-        "CREATE TABLE ddl_ext_ctas AS SELECT id FROM items",
         "CREATE TABLE ddl_ext_bad (id INET)",
         "CREATE TABLE ddl_ext_old_bucket_option (id BIGINT PRIMARY KEY) \
          WITH (hashbucketnum = 8)",

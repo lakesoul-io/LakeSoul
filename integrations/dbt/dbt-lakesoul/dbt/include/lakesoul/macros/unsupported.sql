@@ -34,12 +34,10 @@
 
 
 {% macro lakesoul__create_table_as(temporary, relation, sql) %}
-  {{ exceptions.raise_compiler_error(
-    "LakeSoul dbt adapter does not use CREATE TABLE AS; dbt features that "
-    ~ "require it (store_failures, unit tests that need a temp table) are not "
-    ~ "supported yet. The adapter builds an explicit CREATE TABLE + INSERT "
-    ~ "for models and seeds."
-  ) }}
+  {%- do lakesoul_assert_no_contract() -%}
+  create {% if temporary %}temporary {% endif %}table {{ relation }} as (
+    {{ adapter.strip_trailing_semicolon(sql) }}
+  )
 {% endmacro %}
 
 

@@ -21,6 +21,8 @@ Adapter 代码位于
 ## 支持的工作流
 
 - `dbt seed`、`dbt run`、`dbt test`、`dbt docs generate`
+- `dbt test --store-failures`
+- dbt unit tests（`CREATE TEMP TABLE AS`）
 - `materialized='table'`
 - `incremental` 的 `append`、`merge`、`delete+insert`，以及带简单
   `unique_key` 的默认策略
@@ -34,10 +36,9 @@ Adapter 代码位于
 - 自定义 schema
 - contract
 - comment、grant 和 index
-- 临时表、`ALTER TABLE ... RENAME`
+- `ALTER TABLE ... RENAME`
 - incremental `microbatch`、自定义策略和 predicates
 - `unique_key` 中使用表达式
-- `store_failures`
 - source freshness
 
 不支持的配置会抛出明确的编译错误或数据库错误，不会静默改变语义。

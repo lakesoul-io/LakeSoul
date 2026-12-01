@@ -11,7 +11,7 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-PostgreSQL 前端支持 `CREATE TABLE` 和 `DROP TABLE`。表通过 LakeSoul catalog 创建；`CREATE TABLE` 需要服务端配置 warehouse 位置（`--warehouse-prefix`）。
+PostgreSQL 前端支持 `CREATE TABLE`、`CREATE TABLE AS`、会话级临时表和 `DROP TABLE`。持久表通过 LakeSoul catalog 创建；`CREATE TABLE` 和 `CREATE TABLE AS` 需要服务端配置 warehouse 位置（`--warehouse-prefix`）。
 
 ## CREATE TABLE
 
@@ -30,6 +30,38 @@ CREATE TABLE orders (
 - `WITH (...)` 配置表，见下面的选项。
 
 `PARTITIONED BY` 是 LakeSoul/Hive 形式：它引用已有列。PostgreSQL 的 `PARTITION BY` 子句不被接受。
+
+## CREATE TABLE AS
+
+```sql
+CREATE TABLE orders_copy AS
+SELECT id, day, amount FROM orders WHERE day >= DATE '2026-01-01';
+```
+
+目标表的 schema 由 SELECT 推断。可以用列名列表重命名输出列：
+
+```sql
+CREATE TABLE t (id, label) AS SELECT order_id, region FROM orders;
+```
+
+CTAS 不创建主键。在 `BEGIN` 块内，表定义和数据都会暂存，由 `COMMIT` 一起发布；
+回滚则都不留下。块外先建表再插入，插入失败时会尽力删除新表。推断出的类型
+如果不在 `CREATE TABLE` 支持的类型集合内，会以 `0A000` 拒绝。
+
+## 临时表
+
+`CREATE TEMP TABLE` 创建会话级临时表：
+
+- 位于 `pg_temp` schema，未限定名会遮蔽 `public` 中的同名表；
+- 不写 LakeSoul metadata，其他会话和其他引擎看不到；
+- 数据以 Parquet 文件存放在服务端临时目录（`--temp-dir` 或
+  `LAKESOUL_PG_TEMP_DIR`）；
+- 被 `DROP TABLE`、断开连接或创建它的事务回滚时删除。
+
+当前支持 `CREATE TEMP TABLE [AS SELECT]`、`SELECT` 和 `DROP TABLE`。
+临时表上的 `INSERT`、`UPDATE`、`DELETE`、`TRUNCATE` 在本版本返回 `0A000`。
+`CREATE TEMP TABLE AS` 可以使用列名列表；`CREATE TEMP TABLE name (columns...)`
+创建空表。
 
 ## 表选项
 
@@ -100,11 +132,13 @@ DROP TABLE orders;
 
 前端会拒绝以下子句，而不是静默忽略：
 
-- `CREATE TABLE AS`、`CREATE TEMPORARY TABLE`、`CREATE EXTERNAL TABLE`、`CREATE OR REPLACE TABLE`
+- `CREATE EXTERNAL TABLE`、`CREATE OR REPLACE TABLE`
 - `LIKE`、`CLONE`、`INHERITS`、`PARTITION OF`、`FOR VALUES`
 - `UNIQUE`、`CHECK`、`FOREIGN KEY` 约束，以及列默认值
 - `STORED AS` / `LOCATION`（改用 `WITH (file_format = ...)` 和服务端 warehouse）
 - 受支持形式之外的 `PRIMARY KEY` 子句
+- 临时表上的 `INSERT`、`UPDATE`、`DELETE`、`TRUNCATE`
+- `CREATE MATERIALIZED VIEW`
 
 每次拒绝都返回 SQLSTATE `0A000`，消息里会指出具体子句。
 索引相关的拒绝形式见[向量与文本索引 DDL](index-ddl.md#被拒绝的形式)。

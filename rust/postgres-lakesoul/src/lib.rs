@@ -68,6 +68,7 @@ mod session;
 mod session_settings;
 mod snapshot;
 mod subscribe;
+mod temp_table;
 mod time_travel;
 mod transaction;
 mod transaction_settings;
@@ -223,6 +224,12 @@ struct Cli {
     /// temporary directory.
     #[clap(long, env = "LAKESOUL_PG_SUBSCRIPTION_LOG_DIR")]
     subscription_log_dir: Option<PathBuf>,
+
+    /// Root directory for session-local temporary tables. Defaults to a
+    /// `lakesoul-pg` directory under the system temporary directory. Each
+    /// connection gets its own subdirectory, removed when it disconnects.
+    #[clap(long, env = "LAKESOUL_PG_TEMP_DIR")]
+    temp_dir: Option<PathBuf>,
 
     /// Do not start the wire server's subscription supervisor or resume
     /// subscriptions. `CREATE`/`ALTER`/`DROP SUBSCRIPTION` are refused.
@@ -684,6 +691,11 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
     .with_federation(federation)
     .with_auth(auth)
     .with_ivm_default(cli.ivm_default)
+    .with_temp_dir(
+        cli.temp_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("lakesoul-pg")),
+    )
     .with_cluster_domain(cli.rbac_domain.clone());
     info!(
         version = lakesoul_build_info::VERSION,

@@ -10,9 +10,10 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-The PostgreSQL front end supports `CREATE TABLE` and `DROP TABLE`. The table is
-created through the LakeSoul catalog; `CREATE TABLE` needs a warehouse location
-configured on the server (`--warehouse-prefix`).
+The PostgreSQL front end supports `CREATE TABLE`, `CREATE TABLE AS`,
+session-local temporary tables and `DROP TABLE`. Persistent tables are created
+through the LakeSoul catalog; `CREATE TABLE` and `CREATE TABLE AS` need a
+warehouse location configured on the server (`--warehouse-prefix`).
 
 ## CREATE TABLE
 
@@ -35,6 +36,43 @@ CREATE TABLE orders (
 
 `PARTITIONED BY` is the LakeSoul/Hive form: it names existing columns. PostgreSQL's
 `PARTITION BY` clause is not accepted.
+
+## CREATE TABLE AS
+
+```sql
+CREATE TABLE orders_copy AS
+SELECT id, day, amount FROM orders WHERE day >= DATE '2026-01-01';
+```
+
+The target schema is inferred from the SELECT. A column list may rename the
+output columns:
+
+```sql
+CREATE TABLE t (id, label) AS SELECT order_id, region FROM orders;
+```
+
+CTAS does not create a primary key. Inside a `BEGIN` block the table definition
+and the rows are staged and published by `COMMIT`; a rollback leaves neither.
+Outside a block the table is created first and filled by the following insert;
+a failed insert removes the new table on a best-effort basis. Inferred types
+outside the `CREATE TABLE` type set are refused with `0A000`.
+
+## Temporary tables
+
+`CREATE TEMP TABLE` creates a session-local relation. Temporary tables:
+
+- live in the `pg_temp` schema and shadow unqualified names in `public`;
+- do not write LakeSoul metadata, so other sessions and other engines cannot
+  see them;
+- store data as Parquet files under the server's temp directory
+  (`--temp-dir` or `LAKESOUL_PG_TEMP_DIR`);
+- are removed by `DROP TABLE`, by disconnecting, and by rolling back the block
+  that created them.
+
+The supported statements are `CREATE TEMP TABLE [AS SELECT]`, `SELECT` and
+`DROP TABLE`. `INSERT`, `UPDATE`, `DELETE` and `TRUNCATE` on a temporary table
+return `0A000` in this version. `CREATE TEMP TABLE AS` may use a column list;
+`CREATE TEMP TABLE name (columns...)` creates an empty table.
 
 ## Table options
 
@@ -109,13 +147,14 @@ data files follow the normal cleanup policy.
 
 The front end refuses, rather than silently ignoring:
 
-- `CREATE TABLE AS`, `CREATE TEMPORARY TABLE`, `CREATE EXTERNAL TABLE`,
-  `CREATE OR REPLACE TABLE`
+- `CREATE EXTERNAL TABLE`, `CREATE OR REPLACE TABLE`
 - `LIKE`, `CLONE`, `INHERITS`, `PARTITION OF`, `FOR VALUES`
 - `UNIQUE`, `CHECK` and `FOREIGN KEY` constraints, and column defaults
 - `STORED AS` / `LOCATION` (use `WITH (file_format = ...)` and the server
   warehouse instead)
 - `PRIMARY KEY` as a clause outside the supported column/table constraint forms
+- `INSERT`, `UPDATE`, `DELETE` and `TRUNCATE` on temporary tables
+- `CREATE MATERIALIZED VIEW`
 
 Each refusal returns SQLSTATE `0A000` with a message naming the clause.
 Index-specific refusals are listed in
