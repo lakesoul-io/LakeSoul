@@ -2,15 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#[path = "../support/pg_commit_proxy.rs"]
-mod pg_commit_proxy;
-
 use anyhow::{Context, Result, ensure};
 use lakesoul_metadata::{PRIMARY_URL_ENV_KEY, PRIMARY_URL_PROP_KEY, pg_config_from_env};
 use tokio_postgres::{Client, Config};
 
+use crate::pg_commit_proxy::{CommitReplyDropper, PARTITION_INFO_FAULTS};
 use crate::support::{self, Harness};
-use pg_commit_proxy::CommitReplyDropper;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn append_publication_contract() -> Result<()> {
@@ -72,6 +69,8 @@ async fn rollback_with_independent_peer(h: &Harness) -> Result<()> {
     gate.query_one("SELECT pg_advisory_lock($1)", &[&key])
         .await?;
     let fault = format!("append_abort_{pid}");
+    // The writer holds its first partition insert while the gate is closed.
+    let faults = PARTITION_INFO_FAULTS.lock().await;
     h.reference
         .batch_execute(&format!(
             "
@@ -125,6 +124,7 @@ async fn rollback_with_independent_peer(h: &Harness) -> Result<()> {
         None
     };
     h.reference.batch_execute(&format!("DROP TRIGGER {fault} ON public.partition_info; DROP FUNCTION public.{fault}();")).await?;
+    drop(faults);
     let in_flight = result?;
     let error = failed.unwrap().expect_err("injected write must fail");
     ensure!(
@@ -164,6 +164,7 @@ async fn retries_at_metadata_commit(h: &Harness) -> Result<()> {
         .await?
         .get(0);
     let fault = format!("append_retry_{pid}");
+    let faults = PARTITION_INFO_FAULTS.lock().await;
     h.reference.batch_execute(&format!("
         CREATE SEQUENCE public.{fault};
         CREATE FUNCTION public.{fault}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
@@ -193,6 +194,7 @@ async fn retries_at_metadata_commit(h: &Harness) -> Result<()> {
         .await?
         .get(0);
     h.reference.batch_execute(&format!("DROP TRIGGER {fault} ON public.partition_info; DROP FUNCTION public.{fault}(); DROP SEQUENCE public.{fault};")).await?;
+    drop(faults);
     ensure!(first.context("definite COMMIT serialization failure must be retried")? == 1);
     let error = second.expect_err("the deadlock retries must be exhausted");
     ensure!(

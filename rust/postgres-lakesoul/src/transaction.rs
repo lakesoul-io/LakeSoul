@@ -33,7 +33,7 @@
 //!   ends every `SET LOCAL` override.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -72,12 +72,18 @@ const FEATURE_NOT_SUPPORTED: &str = "0A000";
 const ACTIVE_SQL_TRANSACTION: &str = "25001";
 /// `serialization_failure`: the block lost a race and must be retried.
 const SERIALIZATION_FAILURE: &str = "40001";
-/// `internal_error`: the block's outcome is unknown.
+/// `statement_completion_unknown`: the block may or may not be published.
+const STATEMENT_COMPLETION_UNKNOWN: &str = "40003";
+/// `internal_error`: the block definitely did not publish, and not because of
+/// a race.
 const INTERNAL_ERROR: &str = "XX000";
 /// `no_active_sql_transaction`: a savepoint command outside a block.
 const NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
 /// `invalid_savepoint_specification`: the named savepoint does not exist.
 const INVALID_SAVEPOINT_SPECIFICATION: &str = "3B001";
+/// How long a `COMMIT` with an unknown outcome waits for the catalog reload of
+/// its DDL before answering (see `reload_after_unknown_ddl`).
+const UNKNOWN_DDL_RELOAD_WAIT: Duration = Duration::from_secs(1);
 
 /// Isolation a block runs under.
 ///
@@ -702,6 +708,8 @@ impl LakeSoulTransactionHook {
                             LakeSoulMetaDataError::InsertCommitOutcomeUnknown(_)
                         ) {
                             StagedFiles::delete(&context, &writes).await;
+                        } else if !ddl.is_empty() {
+                            Self::reload_after_unknown_ddl(session, ddl).await;
                         }
                         Err(error)
                     }
@@ -709,6 +717,32 @@ impl LakeSoulTransactionHook {
             }
             .boxed(),
         )
+    }
+
+    /// Reloads the catalog for a block whose DDL may have been published.
+    ///
+    /// `40003` tells the client to check for the block's changes before it
+    /// retries. Without a reload this coordinator keeps listing the catalog
+    /// from before the `COMMIT` until its next background refresh, so a
+    /// published `CREATE TABLE` would look aborted and invite a replay. The
+    /// reload reads the metadata as it now is, so it is right whichever way
+    /// the `COMMIT` went. A healthy metadata server answers in milliseconds,
+    /// and the client's next statement sees the reloaded view; when it does
+    /// not answer within [`UNKNOWN_DDL_RELOAD_WAIT`] (likely the reason the
+    /// reply was lost), the reload carries on in the background rather than
+    /// holding the answer for the pool timeout.
+    async fn reload_after_unknown_ddl(session: Arc<PgSession>, ddl: DdlChanges) {
+        let reload = tokio::spawn(async move { session.refresh_after_ddl(&ddl).await });
+        match tokio::time::timeout(UNKNOWN_DDL_RELOAD_WAIT, reload).await {
+            Ok(Ok(())) => {}
+            Ok(Err(join)) => {
+                warn!(%join, "the catalog reload after an unknown COMMIT failed");
+            }
+            Err(_) => warn!(
+                "the catalog reload after an unknown COMMIT outlived its wait; \
+                 it continues in the background"
+            ),
+        }
     }
 
     /// Builds the indexes of every table the block published.
@@ -1083,7 +1117,9 @@ impl LakeSoulTransactionHook {
                             session.settings.bump();
                         }
                         abort_settings(client)?;
-                        Err(user_error(INTERNAL_ERROR, format!("COMMIT failed: {join}")))
+                        Err(unknown_outcome(format!(
+                            "the publication task failed: {join}"
+                        )))
                     }
                 };
                 crate::transaction_settings::report(client, changed).await?;
@@ -1268,9 +1304,27 @@ pub(crate) fn commit_error(error: LakeSoulMetaDataError) -> PgWireError {
             .map(|code| code.code())
             .filter(|code| matches!(*code, "40001" | "40P01" | "55P03" | "57014"))
             .unwrap_or(INTERNAL_ERROR),
+        // The metadata `COMMIT` was sent but its answer never arrived, so the
+        // block may already be visible. A client that read this as a rollback
+        // and replayed the block would publish it twice.
+        LakeSoulMetaDataError::InsertCommitOutcomeUnknown(cause) => {
+            return unknown_outcome(cause.to_string());
+        }
         _ => INTERNAL_ERROR,
     };
     user_error(sqlstate, error.to_string())
+}
+
+/// `40003` for a `COMMIT` that may have published the block; its files are
+/// kept, and the client has to look before it retries.
+fn unknown_outcome(cause: String) -> PgWireError {
+    user_error(
+        STATEMENT_COMPLETION_UNKNOWN,
+        format!(
+            "COMMIT outcome is unknown: the transaction may have been published \
+             and its files are kept; check for its changes before retrying: {cause}"
+        ),
+    )
 }
 
 fn user_error(sqlstate: &str, message: String) -> PgWireError {

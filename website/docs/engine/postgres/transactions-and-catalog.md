@@ -38,6 +38,10 @@ transaction. `ROLLBACK` deletes the staged files.
 - A failed transaction returns `25P02` for subsequent statements until
   `ROLLBACK` or a successful `ROLLBACK TO SAVEPOINT`. `COMMIT` inside a failed
   block ends the transaction as a rollback, matching PostgreSQL.
+- `COMMIT` returning `40003` means the transaction may already be published.
+  Check for its changes before retrying; do not treat this error as a rollback.
+  If a block with DDL loses its commit reply, the coordinator starts a catalog
+  reload, which may still be running when the error arrives.
 - A write or table DDL in a multi-statement simple-query batch is still
   refused: those statements are not run in one transaction yet. Split them
   into separate messages or use an explicit block.

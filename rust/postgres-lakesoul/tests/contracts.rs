@@ -11,6 +11,10 @@
 
 mod support;
 
+/// Metadata fault proxy shared by the publication contracts.
+#[path = "support/pg_commit_proxy.rs"]
+mod pg_commit_proxy;
+
 #[path = "contracts/acl_contract.rs"]
 mod acl_contract;
 
@@ -22,6 +26,9 @@ mod bi_contract;
 
 #[path = "contracts/catalog_contract.rs"]
 mod catalog_contract;
+
+#[path = "contracts/commit_outcome_contract.rs"]
+mod commit_outcome_contract;
 
 #[path = "contracts/copy_contract.rs"]
 mod copy_contract;
