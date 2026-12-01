@@ -28,8 +28,8 @@ materializations from server support.
 - PR1 (permanent CTAS, Parquet-backed temporary tables and `pg_temp`, adapter
   temp-column reflection, store-failures/unit-test support): merged in
   [#1413](https://github.com/lakesoul-io/LakeSoul/pull/1413).
-- PR2 (views, view rename, `pg.views`, adapter view materialization): implemented
-  on `feature/pg-views`; PR pending.
+- PR2 (views, view rename, `pg.views`, adapter view materialization): open in
+  [#1414](https://github.com/lakesoul-io/LakeSoul/pull/1414).
 - PR3 (snapshots, `UPDATE ... FROM`) is not implemented yet.
 
 ## Target dbt features
