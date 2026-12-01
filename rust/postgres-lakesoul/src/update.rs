@@ -22,9 +22,9 @@
 //! the statement fail with `40001` instead of silently rebasing it.
 //!
 //! On a CDC table the same statement writes two versions per matched row in
-//! one merge commit: a tombstone for the old key and a new row with an
-//! `insert` change marker. That path rebases over compatible commits like a
-//! full-row upsert. `UPDATE ... FROM` is accepted only in the single-source
+//! one commit, under the same exact version comparison: a tombstone for the
+//! old key and a new row with an `insert` change marker. The `UPDATE N` tag
+//! still counts matched rows. `UPDATE ... FROM` is accepted only in the single-source
 //! equality shape dbt snapshot merges emit; [`crate::update_from`] rewrites it
 //! into a correlated assignment and an `EXISTS` before planning. Other
 //! `UPDATE ... FROM` shapes, tables without a primary key, `appendOnly` tables,
@@ -335,7 +335,8 @@ async fn execute(
         .await
         .map_err(update_error)?;
     let batches = dataframe.collect().await.map_err(update_error)?;
-    let rows = rows_affected(&batches)?;
+    // The sink counts row versions; a CDC update writes two per matched row.
+    let rows = planned.matched_rows(rows_affected(&batches)? as u64) as usize;
     match returning {
         Some((fields, batches)) => {
             returning_response_tagged(fields, batches, format!("UPDATE {rows}"))

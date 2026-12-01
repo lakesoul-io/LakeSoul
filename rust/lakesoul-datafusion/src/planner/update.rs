@@ -14,8 +14,10 @@
 //! On a CDC table the plan instead writes two versions per matched row: the
 //! old key with a `delete` change marker first, then the new row with an
 //! `insert` marker. A hidden sort token keeps that order inside one key, and
-//! the pair is published as one rebaseable merge commit. `RETURNING` still
-//! reads only the new-row projection.
+//! both versions are published in one commit under the same strict version
+//! check as any `UPDATE`. `RETURNING` still reads only the new-row projection,
+//! and [`PlannedUpdate::matched_rows`] turns the written-row count back into
+//! the matched-row count.
 //!
 //! All assignment expressions are evaluated against the same scanned row, so
 //! `SET a = b, b = a` swaps values, while `WHERE` runs before the projection.
@@ -103,6 +105,9 @@ pub struct PlannedUpdate {
     /// same values so the response cannot diverge from the committed rows.
     returning_input: Option<Arc<LogicalPlan>>,
     returning_schema: Option<SchemaRef>,
+    /// Row versions the write produces per matched row: 2 on a CDC table
+    /// (tombstone and new row), 1 otherwise.
+    versions_per_row: u64,
     _snapshot_guard: Option<LakeSoulSnapshotGuard>,
     _subquery_guard: Option<RuntimeSubqueryGuard>,
 }
@@ -111,6 +116,15 @@ impl PlannedUpdate {
     /// The plan to execute.
     pub fn plan(&self) -> &LogicalPlan {
         &self.plan
+    }
+
+    /// The `UPDATE N` count for a plan whose write reported `written` rows.
+    ///
+    /// The write sink counts row versions. A CDC update writes a tombstone
+    /// and a new row for every matched row, both selected by the same `WHERE`
+    /// on the same snapshot, so its count is exactly twice the matched rows.
+    pub fn matched_rows(&self, written: u64) -> u64 {
+        written / self.versions_per_row
     }
 
     /// The plan and target schema a `RETURNING` projection should read.
@@ -615,14 +629,13 @@ pub async fn plan_update(
             table_name: identity.table_name.clone(),
             table_info: Arc::new(authoritative.clone()),
             partitions: Arc::clone(&captured),
-            // A CDC update only appends two row versions (tombstone + new
-            // row), so like a full-row upsert it stays correct when the
-            // commit rebases over a compatible peer.
-            commit_kind: if cdc {
-                crate::write_mode::FixedSnapshotCommitKind::Merge
-            } else {
-                crate::write_mode::FixedSnapshotCommitKind::Strict
-            },
+            // Strict on CDC tables too. The tombstone and the new row were
+            // computed from this snapshot: the `WHERE`, the `SET` expressions
+            // and every unassigned column read the old row. Rebasing them
+            // over a peer's commit to the same key would drop the peer's
+            // change or bring back a key it deleted, so any version move is a
+            // `40001` conflict and the client retries the statement.
+            commit_kind: crate::write_mode::FixedSnapshotCommitKind::Strict,
         });
         snapshot = Some(captured);
         snapshot_guard = Some(installed);
@@ -634,6 +647,7 @@ pub async fn plan_update(
         snapshot,
         returning_input,
         returning_schema: wants_returning.then(|| schema.clone()),
+        versions_per_row: if cdc { 2 } else { 1 },
         _snapshot_guard: snapshot_guard,
         _subquery_guard: subquery_guard,
     })

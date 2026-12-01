@@ -2,18 +2,23 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Same-key races against rebaseable (`MergeCommit`) publications.
+//! Same-key races between two writers on one partition.
 //!
 //! Writer A runs on the harness coordinator and is held before its first
 //! `partition_info` insert: its snapshot is captured and its files are
-//! written, but it has not claimed a partition version. Writer B then runs a statement on the
-//! same key through an independent peer coordinator and commits. A is
-//! released afterwards. Each case lists the outcomes PostgreSQL READ
-//! COMMITTED allows (A re-reads the row, or A fails with `40001`); a result
-//! that equals no serial order of the two successful statements is a defect.
+//! written, but it has not claimed a partition version. Writer B then runs a
+//! statement on the same key through an independent peer coordinator and
+//! commits. A is released afterwards. Each case lists the outcomes PostgreSQL
+//! READ COMMITTED allows (A re-reads the row, or A fails with `40001`); a
+//! result that equals no serial order of the two statements, or a count that
+//! differs from PostgreSQL's, fails the case.
 //!
-//! The plain-table `UPDATE` and the sparse upsert are controls: strict CAS
-//! and partial-file merge, respectively, are expected to pass.
+//! CDC `UPDATE`/`DELETE` once published rebaseable merge commits, which let
+//! A's rows computed from a stale snapshot land on top of B's: a lost
+//! increment, a lost column, a deleted key made visible again, and a delete
+//! of a row that no longer matched. They now publish with strict CAS like the
+//! plain-table `UPDATE`. The sparse upsert does not read the old row, so it
+//! still rebases, and both of its writes must land.
 
 use anyhow::{Context, Result, anyhow, ensure};
 use tokio_postgres::Client;
@@ -165,7 +170,6 @@ fn cases() -> Vec<Case> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "known defect: CDC UPDATE/DELETE merge commits rebase over same-key peers"]
 async fn cdc_rebase_same_key_races() -> Result<()> {
     support::run_suite(|h| Box::pin(async move { run(h).await })).await
 }
