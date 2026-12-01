@@ -495,8 +495,8 @@ async fn execute_upsert_plan(
     let dataframe = session_context
         .execute_logical_plan(plan)
         .await
-        .map_err(upsert_exec_error)?;
-    let batches = dataframe.collect().await.map_err(upsert_exec_error)?;
+        .map_err(runtime_error)?;
+    let batches = dataframe.collect().await.map_err(runtime_error)?;
     Ok((rows_affected(&batches)?, Tag::new("INSERT").with_oid(0)))
 }
 
@@ -563,9 +563,12 @@ fn upsert_plan_error(error: UpsertPlanError) -> PgWireError {
     }
 }
 
-/// Map execution failures of the upsert plan. Runtime casts are PostgreSQL
-/// `22P02` even though the plan may raise them from a worker stage.
-fn upsert_exec_error(error: DataFusionError) -> PgWireError {
+/// Map an execution failure of a write's plans: the write itself, or the
+/// `RETURNING` evaluation that runs before it and evaluates the same `SET`
+/// and `WHERE` expressions. A runtime cast is PostgreSQL's `22P02` and a
+/// division by zero `22012`; everything else keeps the INSERT write mapping,
+/// which also decodes the typed violations a sink reports from a worker.
+pub(crate) fn runtime_error(error: DataFusionError) -> PgWireError {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
     while let Some(current) = source {
         if let Some(arrow) =
@@ -2013,12 +2016,14 @@ pub(crate) async fn returning_rows_from(
     // logical-type metadata), so build the wire schema from the target table
     // schema instead of the optimized dataframe schema.
     let schema = returning_schema_from(target_schema, spec)?;
+    // RETURNING runs before the write and evaluates the same expressions, so
+    // a runtime failure here must carry the SQLSTATE the write would report.
     let dataframe = session_context
         .execute_logical_plan(plan)
         .await
-        .map_err(insert_error)?;
+        .map_err(runtime_error)?;
     let fields = Arc::new(arrow_schema_to_pg_fields(&schema, format, None)?);
-    let batches = dataframe.collect().await.map_err(insert_error)?;
+    let batches = dataframe.collect().await.map_err(runtime_error)?;
     Ok((fields, batches))
 }
 

@@ -57,6 +57,8 @@ const NOT_NULL_VIOLATION: &str = "23502";
 const INVALID_TEXT_REPRESENTATION: &str = "22P02";
 /// SQLSTATE for an expression whose type cannot be assigned to the column.
 const DATATYPE_MISMATCH: &str = "42804";
+/// SQLSTATE for an integer division by zero.
+const DIVISION_BY_ZERO: &str = "22012";
 /// SQLSTATE for a malformed command (including a missing conflict target).
 const SYNTAX_ERROR: &str = "42601";
 /// SQLSTATE for a stale prepared target.
@@ -118,6 +120,7 @@ async fn upsert_scenarios(h: &Harness) -> Result<()> {
     legacy_full_row_and_plain_insert_regressions(h).await?;
     returning_merged_rows(h).await?;
     returning_reports_committed_rows(h).await?;
+    returning_errors_and_unrepeatable_sources(h).await?;
     refused_upserts_change_nothing(h).await?;
     Ok(())
 }
@@ -2270,6 +2273,112 @@ async fn returning_reports_committed_rows(h: &Harness) -> Result<()> {
         divergences.is_empty(),
         "upsert RETURNING diverges from PostgreSQL:\n{}",
         divergences.join("\n")
+    );
+    Ok(())
+}
+
+/// `RETURNING` is evaluated before the write, so a runtime failure in `SET` or
+/// the conflict `WHERE` must carry the SQLSTATE the write reports without
+/// `RETURNING`. A source whose second evaluation could read differently is
+/// refused with `RETURNING`: one that reads a table (another table is outside
+/// the fixed snapshot, and an unordered `LIMIT` may pick other rows) or holds
+/// a set-comparison subquery. Without `RETURNING` the same source still runs.
+async fn returning_errors_and_unrepeatable_sources(h: &Harness) -> Result<()> {
+    const DDL: &str =
+        "CREATE TABLE {t} (id BIGINT NOT NULL PRIMARY KEY, a BIGINT, label TEXT)";
+    const SEED: &str = "INSERT INTO {t} VALUES (1, 10, 'not-a-number'), (2, 20, '2')";
+    for protocol in Protocol::BOTH {
+        for (base, sql, expected) in [
+            (
+                "div_zero",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = 100 / ({t}.a - 10)",
+                DIVISION_BY_ZERO,
+            ),
+            (
+                "returning_div_zero",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = 100 / ({t}.a - 10) RETURNING a",
+                DIVISION_BY_ZERO,
+            ),
+            (
+                "returning_where_div_zero",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a \
+                 WHERE 100 / ({t}.a - 10) > 0 RETURNING a",
+                DIVISION_BY_ZERO,
+            ),
+            (
+                "returning_bad_cast",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = CAST({t}.label AS BIGINT) RETURNING a",
+                INVALID_TEXT_REPRESENTATION,
+            ),
+        ] {
+            run_error_case(h, protocol, base, DDL, SEED, sql, expected).await?;
+        }
+    }
+
+    let table = "upsert_returning_sources";
+    let other = "upsert_returning_other";
+    create_mirrored_table(
+        h,
+        &render(DDL, table),
+        &render(DDL, table),
+        &render(SEED, table),
+    )
+    .await?;
+    create_mirrored_table(
+        h,
+        &render(DDL, other),
+        &render(DDL, other),
+        &format!("INSERT INTO {other} VALUES (2, 200, 'x'), (3, 300, 'y')"),
+    )
+    .await?;
+    let other_source = "INSERT INTO {t} (id, a) SELECT id, a FROM {o} \
+                        ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a";
+    let sources = [
+        ("other-table", format!("{other_source} RETURNING a")),
+        (
+            "unordered-limit",
+            "INSERT INTO {t} (id, a) SELECT id, a + 1 FROM {t} LIMIT 1 \
+             ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING a"
+                .to_string(),
+        ),
+        (
+            "set-comparison",
+            "INSERT INTO {t} (id, a) SELECT 1, 5 WHERE 200 = ANY (SELECT a FROM {o}) \
+             ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING a"
+                .to_string(),
+        ),
+    ];
+    for protocol in Protocol::BOTH {
+        for (base, sql) in &sources {
+            reject_lake_only(
+                h,
+                protocol,
+                &render(sql, table).replace("{o}", other),
+                FEATURE_NOT_SUPPORTED,
+                &format!("returning-source-{base}"),
+            )
+            .await?;
+        }
+    }
+    let sql = render(other_source, table).replace("{o}", other);
+    ensure_eq(
+        "table source without RETURNING: row count",
+        simple_tag_rows(&h.lake, &sql).await?,
+        simple_tag_rows(&h.reference, &sql).await?,
+    )?;
+    ensure_relation_parity(
+        h,
+        &format!("SELECT * FROM {table} ORDER BY id"),
+        "table source without RETURNING",
+    )
+    .await?;
+    eprintln!(
+        "PASS case=returning-errors sqlstates={DIVISION_BY_ZERO},{INVALID_TEXT_REPRESENTATION} \
+         unrepeatable-sources=0A000 without-returning=parity"
     );
     Ok(())
 }

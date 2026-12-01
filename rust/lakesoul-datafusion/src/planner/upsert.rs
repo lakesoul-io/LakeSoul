@@ -478,16 +478,26 @@ async fn plan_upsert_impl(
         .map_err(UpsertPlanError::DataFusion)?;
     let incoming_schema = incoming.schema().clone();
     // RETURNING is evaluated by a second plan over the same fixed snapshot
-    // rather than by running the custom UpsertNode twice, so every expression
-    // it repeats must give the same value both times.
+    // rather than by running the custom UpsertNode twice, so the source it
+    // repeats must produce the same rows both times. The fixed snapshot pins
+    // only the target, and even a scan of the target can return rows in
+    // another order (an unordered `LIMIT` would pick other rows), so a source
+    // that reads any table is refused along with non-immutable functions and
+    // subqueries.
     let wants_returning = insert.returning.is_some();
-    if wants_returning
-        && incoming
+    if wants_returning {
+        if incoming.exists(|node| Ok(matches!(node, LogicalPlan::TableScan(_))))? {
+            return Err(UpsertPlanError::Unsupported(
+                RETURNING_TABLE_SOURCE.to_string(),
+            ));
+        }
+        if incoming
             .exists(|node| Ok(node.expressions().iter().any(repeats_differently)))?
-    {
-        return Err(UpsertPlanError::Unsupported(
-            RETURNING_REEVALUATION.to_string(),
-        ));
+        {
+            return Err(UpsertPlanError::Unsupported(
+                RETURNING_REEVALUATION.to_string(),
+            ));
+        }
     }
     // The legacy full-row EXCLUDED form (CDC and custom merge tables) writes
     // the proposed row itself, so RETURNING reads it in source order. The
@@ -711,8 +721,11 @@ async fn plan_upsert_impl(
         // row, and only when the conflict `WHERE` holds; a skipped key
         // returns nothing. The predicate and assignments sit in the matched
         // branch of a CASE, so like the executor they are evaluated only for
-        // matched rows. A repeated key fails the statement with `21000`
-        // before RETURNING is sent.
+        // matched rows. This plan runs before the write and does not track
+        // which keys the command already modified: a repeated key is left to
+        // the write's `21000`, unless a runtime error in `SET` or `WHERE` for
+        // that repeated row fails this plan first, in which case that error
+        // is reported instead. Nothing is published or returned either way.
         if wants_returning {
             if repeats_differently(&where_expr)
                 || assignments.iter().flatten().any(repeats_differently)
@@ -2014,6 +2027,9 @@ fn sparse_write(
     Some(SparseWrite { columns, rebase })
 }
 
+/// The refusal for a RETURNING over a source that reads a table.
+const RETURNING_TABLE_SOURCE: &str = "RETURNING and a source that reads a table";
+
 /// The refusal for a RETURNING whose second evaluation could differ.
 const RETURNING_REEVALUATION: &str = "RETURNING and a volatile or stable function or a \
      subquery in its source, SET or WHERE";
@@ -2028,7 +2044,10 @@ fn repeats_differently(expr: &Expr) -> bool {
             Expr::ScalarFunction(function) => {
                 function.func.signature().volatility != Volatility::Immutable
             }
-            Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery(_) => true,
+            Expr::ScalarSubquery(_)
+            | Expr::Exists(_)
+            | Expr::InSubquery(_)
+            | Expr::SetComparison(_) => true,
             _ => false,
         })
     })

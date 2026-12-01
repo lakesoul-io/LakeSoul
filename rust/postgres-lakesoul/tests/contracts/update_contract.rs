@@ -73,6 +73,8 @@ const NOT_NULL_VIOLATION: &str = "23502";
 const INVALID_TEXT_REPRESENTATION: &str = "22P02";
 /// SQLSTATE for an expression whose type cannot be assigned to the column.
 const DATATYPE_MISMATCH: &str = "42804";
+/// SQLSTATE for an integer division by zero.
+const DIVISION_BY_ZERO: &str = "22012";
 /// SQLSTATE for duplicate assignment targets in a `SET` list.
 const SYNTAX_ERROR: &str = "42601";
 /// SQLSTATE for a prepared `UPDATE` whose pinned target `table_id` is no
@@ -1020,6 +1022,24 @@ async fn late_failures_publish_nothing(h: &Harness) -> Result<()> {
             DATATYPE_MISMATCH,
             "assignment type mismatch",
         ),
+        (
+            // Row 1 divides, row 2 divides by zero.
+            "UPDATE update_types SET n = 100 / (n - 20) WHERE id <= 2",
+            DIVISION_BY_ZERO,
+            "late division by zero on the second row",
+        ),
+        (
+            // RETURNING is evaluated before the write and must report the
+            // same SQLSTATE as the write itself would.
+            "UPDATE update_types SET n = CAST(label AS BIGINT) WHERE id <= 2 RETURNING n",
+            INVALID_TEXT_REPRESENTATION,
+            "late cast failure with RETURNING",
+        ),
+        (
+            "UPDATE update_types SET n = 100 / (n - 20) WHERE id <= 2 RETURNING id, n",
+            DIVISION_BY_ZERO,
+            "late division by zero with RETURNING",
+        ),
     ] {
         let before = h.authoritative_snapshot().await?;
         for protocol in Protocol::BOTH {
@@ -1052,8 +1072,8 @@ async fn late_failures_publish_nothing(h: &Harness) -> Result<()> {
 
     eprintln!(
         "PASS case=update-late-failure sqlstates={NOT_NULL_VIOLATION},\
-         {INVALID_TEXT_REPRESENTATION},{DATATYPE_MISMATCH} rows=unchanged \
-         metadata=unchanged files=unchanged"
+         {INVALID_TEXT_REPRESENTATION},{DATATYPE_MISMATCH},{DIVISION_BY_ZERO} \
+         returning=same rows=unchanged metadata=unchanged files=unchanged"
     );
     Ok(())
 }
