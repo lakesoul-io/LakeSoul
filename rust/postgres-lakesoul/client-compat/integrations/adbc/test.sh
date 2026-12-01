@@ -4,7 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Run the real ADBC PostgreSQL driver. The test covers the default binary
-# COPY read path, binary COPY ingest modes, and transaction rollback.
+# COPY read path, binary COPY ingest modes, arrays/uuid/jsonb ingest, catalog
+# metadata, transaction rollback and the extended-result read fallback.
 set -euo pipefail
 
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -14,8 +15,8 @@ export ADBC_PG_DSN="postgresql://$PGUSER:$PGPASSWORD@$PGHOST:$PGPORT/$PGDATABASE
 
 cleanup() {
   psql -q -c 'DROP TABLE IF EXISTS "adbc_read_types", "adbc_created", \
-    "adbc_append", "adbc_replace", "adbc_create_append", "adbc_rollback"' \
-    >/dev/null 2>&1 || true
+    "adbc_append", "adbc_replace", "adbc_create_append", "adbc_rollback", \
+    "adbc_array_types"' >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 

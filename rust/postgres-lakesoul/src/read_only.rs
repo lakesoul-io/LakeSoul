@@ -139,6 +139,10 @@ pub(crate) fn statement_hooks_with(
         // ADBC's type resolver compares regproc columns to 0; the catalog
         // stores them as text names, so rewrite that predicate only.
         Arc::new(crate::pg_compat::AdbcTypeResolverHook) as Arc<dyn QueryHook>,
+        // ADBC's catalog listing binds a text array literal, and its
+        // constraint/statistics queries use catalog columns LakeSoul keeps
+        // differently. Answer those shapes from the table provider.
+        Arc::new(crate::pg_compat::AdbcMetadataHook) as Arc<dyn QueryHook>,
         // psql 18's publication probe has two unaliased NULL projections,
         // which DataFusion refuses; LakeSoul has no publications.
         Arc::new(crate::pg_compat::PgPublicationHook) as Arc<dyn QueryHook>,

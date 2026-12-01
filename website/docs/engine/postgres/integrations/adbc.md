@@ -19,10 +19,12 @@ results by default:
 - **transaction**: ADBC opens a transaction before a statement and publishes it
   on `commit()`
 
-The front end supports this path for flat scalar columns and one-dimensional
-arrays on read. Binary export uses the same Arrow encoder as the PostgreSQL
-result path, so `uuid`, `jsonb`, `money`, `numeric`, dates/timestamps and arrays
-keep their PostgreSQL representation.
+The front end supports binary COPY in both directions for flat scalar columns
+and one-dimensional arrays. Binary export uses the same Arrow encoder as the
+PostgreSQL result path, so `uuid`, `jsonb`, `money`, `numeric`, dates/timestamps
+and arrays keep their PostgreSQL representation. Catalog metadata
+(`adbc_get_objects`, `adbc_get_table_schema`, `adbc_get_statistics`) is
+answered from `pg_catalog` and the table provider.
 
 ## Connection
 
@@ -56,7 +58,7 @@ trailer. An empty result is a header plus trailer.
 | Default binary `COPY` | Certified |
 | Flat scalar, `numeric`, `uuid`, `jsonb`, date/time/timestamp | Certified |
 | One-dimensional arrays | Certified |
-| `use_copy=disabled` (binary extended-result fallback) | Not in the baseline |
+| `use_copy=disabled` (binary extended-result fallback) | Certified |
 
 ## Write
 
@@ -75,7 +77,10 @@ connection.commit()
 
 `adbc_ingest` modes `create`, `append`, `replace` and `create_append` are
 certified for flat scalar columns. ADBC appends inside a transaction, so
-`connection.commit()` publishes the rows.
+`connection.commit()` publishes the rows. Arrays, `uuid` and `jsonb` ingest is
+certified with `mode="append"` to a pre-created table; ADBC sends PostgreSQL's
+binary array layout and the server decodes each element with the scalar rules
+(including the `jsonb` version byte).
 
 ADBC creates a table from the Arrow schema. Arrow `Decimal` maps to an
 unbounded PostgreSQL `numeric`; LakeSoul currently rejects `NUMERIC` without a
@@ -87,8 +92,10 @@ decimal data, or wait for the DDL policy decision.
 | `mode="create"` / `"create_append"` / `"replace"` | Certified for flat scalar |
 | `mode="append"` to an existing flat table | Certified |
 | Decimal append to `NUMERIC(p,s)` | Certified |
-| Arrays, `uuid`, `jsonb` ingest | Not in the baseline |
-| `adbc_get_objects` / `get_statistics` | Not in the baseline |
+| Array append (`text[]`, `bigint[]`, `numeric[]`, `uuid[]`, `jsonb[]`) | Certified, one-dimensional |
+| `adbc_get_objects` | Certified: catalogs/schemas/tables/columns/primary keys |
+| `adbc_get_table_schema` | Certified |
+| `adbc_get_statistics` | Empty stream: LakeSoul has no `ANALYZE` |
 
 ## Verified baseline
 
@@ -96,8 +103,11 @@ decimal data, or wait for the DDL policy decision.
 - Read with the default binary COPY path: flat scalars, `numeric`, `uuid`,
   `jsonb`, one-dimensional arrays, NULLs, empty results and a parameterized
   query.
-- Write: `adbc_ingest` create/append/replace/create_append, decimal append and
-  transaction rollback.
+- Write: `adbc_ingest` create/append/replace/create_append, decimal append,
+  array/`uuid`/`jsonb` append and transaction rollback.
+- Metadata: `adbc_get_objects` (including the primary-key constraint),
+  `adbc_get_table_schema`, `adbc_get_statistics` and `adbc_get_table_types`.
+- Read fallback: `use_copy=false` through the extended binary result.
 - Test:
   [`client-compat/integrations/adbc/test.sh`](https://github.com/lakesoul-io/LakeSoul/blob/main/rust/postgres-lakesoul/client-compat/integrations/adbc/test.sh)
 - CI job: `client-compat` / `integration-compat`.
@@ -110,4 +120,6 @@ decimal data, or wait for the DDL policy decision.
 | `Failed to execute COPY ... missing end-of-data marker` | Older server build required the optional binary trailer; current server accepts `CopyDone` at a complete row boundary. |
 | `Column ... does not exist in target table` | ADBC append resolves `"schema" . "table"`; the current `parse_ident` shim trims that whitespace. |
 | `numeric` DDL error on `mode="create"` | Arrow Decimal becomes unbounded `numeric`; pre-create `NUMERIC(p,s)` and use append. |
-| Arrays fail on ingest | Binary array import is not implemented yet; arrays are read-only in this baseline. |
+| Array of `jsonb` fails on ingest | The Arrow field must use the canonical `arrow.json` extension (`pa.json_()`); a plain string list is not tagged as JSON. |
+| Multidimensional array is rejected | LakeSoul stores one-dimensional Arrow lists; PostgreSQL arrays with `ndim > 1` or a lower bound other than 1 return `0A000`. |
+| `adbc_get_statistics` returns no rows | LakeSoul does not implement `ANALYZE`/`pg_stats`; the call succeeds with an empty statistics list. |

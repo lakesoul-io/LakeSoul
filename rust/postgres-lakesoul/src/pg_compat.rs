@@ -38,7 +38,7 @@ use std::sync::LazyLock;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike};
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Int32Array, Int64Array,
-    LargeStringArray, StringArray, StringBuilder, StringViewArray,
+    LargeStringArray, ListArray, StringArray, StringBuilder, StringViewArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray,
 };
@@ -104,6 +104,9 @@ pub fn register_pg_catalog_shims(
     context.register_udf(ScalarUDF::from(PgVersion));
     context.register_udf(ScalarUDF::from(PgIsInRecovery));
     context.register_udf(ScalarUDF::from(PgGetSerialSequence));
+    context.register_udf(ScalarUDF::from(PgMyTempSchema));
+    context.register_udf(ScalarUDF::from(PgColDescription));
+    context.register_udf(ScalarUDF::from(PgArrayContainsText));
     context.register_udf(ScalarUDF::from(PgVisibility("pg_type_is_visible")));
     context.register_udf(ScalarUDF::from(PgVisibility("pg_function_is_visible")));
     // The upstream parse_ident does not ignore whitespace around an
@@ -848,6 +851,257 @@ impl ScalarUDFImpl for PgGetSerialSequence {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
+struct PgMyTempSchema;
+
+impl ScalarUDFImpl for PgMyTempSchema {
+    fn name(&self) -> &str {
+        "pg_my_temp_schema"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: LazyLock<Signature> =
+            LazyLock::new(|| Signature::exact(vec![], Volatility::Stable));
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Int32)
+    }
+
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        // LakeSoul has no temporary schemas, so the current temp schema is
+        // always the invalid oid. ADBC's catalog listing uses this predicate.
+        Ok(ColumnarValue::Scalar(ScalarValue::Int32(Some(0))))
+    }
+}
+
+/// `col_description(oid, integer)`: LakeSoul has no `COMMENT ON` storage yet,
+/// so every column comment is NULL. JDBC/ADBC metadata drivers select it while
+/// listing columns.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PgColDescription;
+
+impl ScalarUDFImpl for PgColDescription {
+    fn name(&self) -> &str {
+        "col_description"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: LazyLock<Signature> = LazyLock::new(|| {
+            Signature::exact(vec![DataType::Int32, DataType::Int32], Volatility::Stable)
+        });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))
+    }
+}
+
+/// `pg_array_contains_text(array, element)`: membership for ADBC's catalog
+/// table-type filter.
+///
+/// The driver binds `{"r","v",...}` either as text or as a binary
+/// `list<text>`. DataFusion's own `array_contains` desugaring does not match
+/// a parameter list against the `relkind` column in this query, so the
+/// compatibility rewrite calls this UDF instead. Text input is parsed with
+/// the same PostgreSQL array-literal parser as binary `COPY`.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PgArrayContainsText;
+
+fn text_array_type() -> DataType {
+    DataType::List(Arc::new(Field::new("item", DataType::Utf8, true)))
+}
+
+/// pgwire decodes a text-form `list<text>` parameter by splitting the
+/// PostgreSQL array literal without removing element quotes, so a bound
+/// `{"r","v"}` arrives as `"\"r\""`. Unquote the whole set only when every
+/// non-NULL element is quoted; a genuine value keeps its quotes otherwise.
+fn unquote_array_elements(mut values: Vec<Option<String>>) -> Vec<Option<String>> {
+    let every_quoted = values
+        .iter()
+        .flatten()
+        .all(|value| value.len() >= 2 && value.starts_with('"') && value.ends_with('"'));
+    if !every_quoted {
+        return values;
+    }
+    for value in values.iter_mut().flatten() {
+        let inner = &value[1..value.len() - 1];
+        let mut unescaped = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(character) = chars.next() {
+            if character == '\\' {
+                if let Some(next) = chars.next() {
+                    unescaped.push(next);
+                }
+            } else {
+                unescaped.push(character);
+            }
+        }
+        *value = unescaped;
+    }
+    values
+}
+
+fn array_text_values(
+    column: &ColumnarValue,
+    ty: &str,
+) -> DFResult<Option<Vec<Option<String>>>> {
+    match column {
+        ColumnarValue::Scalar(ScalarValue::List(array)) => {
+            let values = array.value(0);
+            let strings = values.as_any().downcast_ref::<StringArray>().ok_or_else(
+                || {
+                    DataFusionError::Execution(format!(
+                        "pg_array_contains_text expects list<text> for the {ty} argument"
+                    ))
+                },
+            )?;
+            Ok(Some(unquote_array_elements(
+                strings
+                    .iter()
+                    .map(|value| value.map(str::to_string))
+                    .collect(),
+            )))
+        }
+        ColumnarValue::Scalar(ScalarValue::Utf8(Some(text))) => Ok(Some(
+            crate::copy_in::parse_array_text(text).map_err(|message| {
+                DataFusionError::Execution(format!(
+                    "invalid PostgreSQL array literal: {message}"
+                ))
+            })?,
+        )),
+        ColumnarValue::Scalar(ScalarValue::Utf8(None))
+        | ColumnarValue::Scalar(ScalarValue::Null) => Ok(None),
+        _ => Err(DataFusionError::Execution(format!(
+            "pg_array_contains_text expects text or list<text> for the {ty} argument"
+        ))),
+    }
+}
+
+fn element_text_values(
+    column: &ColumnarValue,
+    rows: usize,
+) -> DFResult<Vec<Option<String>>> {
+    match column {
+        ColumnarValue::Scalar(ScalarValue::Utf8(value)) => Ok(vec![value.clone(); rows]),
+        ColumnarValue::Scalar(ScalarValue::Null) => Ok(vec![None; rows]),
+        ColumnarValue::Array(array) => {
+            let strings =
+                array
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| {
+                        DataFusionError::Execution(
+                            "pg_array_contains_text expects a text element".to_string(),
+                        )
+                    })?;
+            Ok(strings
+                .iter()
+                .map(|value| value.map(str::to_string))
+                .collect())
+        }
+        _ => Err(DataFusionError::Execution(
+            "pg_array_contains_text expects a text element".to_string(),
+        )),
+    }
+}
+
+impl ScalarUDFImpl for PgArrayContainsText {
+    fn name(&self) -> &str {
+        "pg_array_contains_text"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: LazyLock<Signature> = LazyLock::new(|| {
+            Signature::one_of(
+                vec![
+                    TypeSignature::Exact(vec![text_array_type(), DataType::Utf8]),
+                    TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8]),
+                ],
+                Volatility::Immutable,
+            )
+        });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let rows = args.number_rows;
+        let mut args = args.args.into_iter();
+        let Some(array) = args.next() else {
+            return Err(DataFusionError::Execution(
+                "pg_array_contains_text expects two arguments".to_string(),
+            ));
+        };
+        let Some(element) = args.next() else {
+            return Err(DataFusionError::Execution(
+                "pg_array_contains_text expects two arguments".to_string(),
+            ));
+        };
+        let elements = element_text_values(&element, rows)?;
+        let both_scalar = matches!(array, ColumnarValue::Scalar(_))
+            && matches!(element, ColumnarValue::Scalar(_));
+        let sets: Vec<Option<Vec<Option<String>>>> = match &array {
+            ColumnarValue::Array(array) if array.data_type() == &text_array_type() => {
+                let list =
+                    array.as_any().downcast_ref::<ListArray>().ok_or_else(|| {
+                        DataFusionError::Execution(
+                            "pg_array_contains_text expects list<text>".to_string(),
+                        )
+                    })?;
+                (0..list.len())
+                    .map(|row| {
+                        if list.is_null(row) {
+                            None
+                        } else {
+                            let values = list.value(row);
+                            let strings = values
+                                .as_any()
+                                .downcast_ref::<StringArray>()
+                                .expect("list<text> elements are text");
+                            Some(unquote_array_elements(
+                                strings
+                                    .iter()
+                                    .map(|value| value.map(str::to_string))
+                                    .collect(),
+                            ))
+                        }
+                    })
+                    .collect()
+            }
+            _ => {
+                let set = array_text_values(&array, "array")?;
+                vec![set; rows]
+            }
+        };
+        let matches = sets
+            .iter()
+            .zip(elements.iter())
+            .map(|(set, element)| match (set, element) {
+                (Some(set), Some(element)) => {
+                    Some(set.iter().any(|value| value.as_deref() == Some(element)))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if both_scalar {
+            let value = matches.first().copied().flatten();
+            Ok(ColumnarValue::Scalar(ScalarValue::Boolean(value)))
+        } else {
+            Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(matches))))
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
 struct PgVisibility(&'static str);
 
 impl ScalarUDFImpl for PgVisibility {
@@ -1320,11 +1574,11 @@ impl QueryHook for AdbcTypeResolverHook {
             let sql = adbc_type_resolver_sql(statement)?;
             Some(
                 async move {
-                    session_context
+                    let dataframe = session_context
                         .sql(&sql)
                         .await
-                        .map(|dataframe| dataframe.logical_plan().clone())
-                        .map_err(|error| PgWireError::ApiError(Box::new(error)))
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+                    Ok(dataframe.logical_plan().clone())
                 }
                 .await,
             )
@@ -1340,6 +1594,274 @@ impl QueryHook for AdbcTypeResolverHook {
         _client: &'a mut dyn HookClient,
     ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
         Box::pin(async move { None })
+    }
+}
+
+/// ADBC catalog listing and metadata.
+///
+/// The driver's `GetObjects` queries use three shapes the pinned planner
+/// cannot run as written:
+///
+/// - table listing compares `relkind` with a text array bound as `$2`;
+///   [`PgArrayContainsText`] performs that membership check directly so the
+///   parameter list and the column compare as text;
+/// - constraints unnests `pg_constraint.conkey`, but LakeSoul stores it as
+///   text and has no user rows there; answer primary keys from the table
+///   provider instead;
+/// - statistics join `pg_stats`, which LakeSoul does not expose because there
+///   is no `ANALYZE`; an empty stream is the honest result.
+///
+/// `get_table_schema` is an ordinary `pg_attribute`/`pg_type` query and needs
+/// no hook.
+pub struct AdbcMetadataHook;
+
+enum AdbcCatalogQuery {
+    Sql(String),
+    Constraints,
+    Statistics,
+}
+
+const ADBC_STATISTICS_EMPTY_SQL: &str = "SELECT CAST(NULL AS TEXT) AS tablename, \
+     CAST(NULL AS TEXT) AS attname, CAST(NULL AS DOUBLE) AS null_frac, \
+     CAST(NULL AS DOUBLE) AS avg_width, CAST(NULL AS DOUBLE) AS n_distinct, \
+     CAST(NULL AS DOUBLE) AS reltuples WHERE false";
+
+const ADBC_CONSTRAINTS_EMPTY_SQL: &str = "SELECT CAST(NULL AS TEXT) AS conname, \
+     CAST(NULL AS TEXT) AS contype, CAST(NULL AS TEXT) AS colnames, \
+     CAST(NULL AS TEXT) AS fschema, CAST(NULL AS TEXT) AS ftable, \
+     CAST(NULL AS TEXT) AS fcolnames WHERE false";
+
+/// Rewrite `array_contains($n, col)` to `pg_array_contains_text($n, col)` in
+/// ADBC's table listing. Only the catalog query is touched; a user query keeps
+/// its own array semantics.
+fn rewrite_adbc_array_contains(sql: &str) -> Option<String> {
+    let lower = sql.to_ascii_lowercase();
+    if !lower.contains("pg_catalog.pg_class") || !lower.contains("relkind") {
+        return None;
+    }
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut rest = 0;
+    let mut changed = false;
+    while let Some(found) = lower[rest..].find("array_contains($") {
+        let start = rest + found;
+        let open = start + "array_contains(".len();
+        let Some(close_offset) = sql[open..].find(')') else {
+            break;
+        };
+        let close = open + close_offset;
+        let inner = &sql[open..close];
+        let Some((parameter, element)) = inner.split_once(',') else {
+            rest = close + 1;
+            continue;
+        };
+        let parameter = parameter.trim();
+        if parameter.len() < 2 || !parameter[1..].chars().all(|ch| ch.is_ascii_digit()) {
+            rest = close + 1;
+            continue;
+        }
+        out.push_str(&sql[rest..start]);
+        out.push_str("pg_array_contains_text(");
+        out.push_str(parameter);
+        out.push(',');
+        out.push_str(element);
+        out.push(')');
+        rest = close + 1;
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&sql[rest..]);
+    Some(out)
+}
+
+fn adbc_catalog_query(statement: &Statement) -> Option<AdbcCatalogQuery> {
+    if !matches!(statement, Statement::Query(_)) {
+        return None;
+    }
+    let sql = statement.to_string();
+    let lower = sql.to_ascii_lowercase();
+    if lower.contains("pg_stats")
+        && lower.contains("null_frac")
+        && lower.contains("reltuples")
+    {
+        return Some(AdbcCatalogQuery::Statistics);
+    }
+    if lower.contains("fk_unnest")
+        && lower.contains("other_constraints")
+        && lower.contains("pg_constraint")
+    {
+        return Some(AdbcCatalogQuery::Constraints);
+    }
+    if lower.contains("col_description")
+        && lower.contains("pg_catalog.pg_attribute")
+        && lower.contains("attr.attnum")
+        && !lower.contains("order by")
+    {
+        // The driver lists columns without an ORDER BY; PostgreSQL returns
+        // them in physical order, which clients present as ordinal position.
+        return Some(AdbcCatalogQuery::Sql(format!(
+            "{sql} ORDER BY attr.attrelid, attr.attnum"
+        )));
+    }
+    rewrite_adbc_array_contains(&sql).map(AdbcCatalogQuery::Sql)
+}
+
+fn adbc_constraints_request(
+    statement: &Statement,
+    params: &datafusion::common::ParamValues,
+) -> Option<PrimaryKeyRequest> {
+    let sql = statement.to_string().to_ascii_lowercase();
+    let schema = parameter_text(params, &placeholder_after(&sql, "nsp.nspname = ")?)?;
+    let table = parameter_text(params, &placeholder_after(&sql, "cls.relname = ")?)?;
+    Some(PrimaryKeyRequest { schema, table })
+}
+
+fn pg_text_array_literal(values: &[String]) -> String {
+    let items = values
+        .iter()
+        .map(|value| {
+            // PostgreSQL only needs quotes for empty values, separators,
+            // whitespace, backslashes or a bare NULL. ADBC's text-array
+            // parser keeps the quotes of a quoted element, so plain
+            // identifiers round-trip as the column names themselves.
+            let needs_quotes = value.is_empty()
+                || value.eq_ignore_ascii_case("NULL")
+                || value.chars().any(|ch| {
+                    ch.is_whitespace() || matches!(ch, ',' | '{' | '}' | '"' | '\\')
+                });
+            if needs_quotes {
+                format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                value.clone()
+            }
+        })
+        .collect::<Vec<_>>();
+    format!("{{{}}}", items.join(","))
+}
+
+async fn adbc_constraints_sql(
+    request: &PrimaryKeyRequest,
+    session_context: &SessionContext,
+) -> DFResult<String> {
+    let table_ref = TableReference::from(format!("{}.{}", request.schema, request.table));
+    let Ok(provider) = session_context.table_provider(table_ref).await else {
+        return Ok(ADBC_CONSTRAINTS_EMPTY_SQL.to_string());
+    };
+    let provider_any: &dyn std::any::Any = provider.as_ref();
+    let Some(provider) = provider_any.downcast_ref::<LakeSoulTableProvider>() else {
+        return Ok(ADBC_CONSTRAINTS_EMPTY_SQL.to_string());
+    };
+    let primary_keys = provider.primary_key_columns();
+    if primary_keys.is_empty() {
+        return Ok(ADBC_CONSTRAINTS_EMPTY_SQL.to_string());
+    }
+    let conname = format!("{}_pkey", request.table).replace('\'', "''");
+    let colnames = pg_text_array_literal(primary_keys).replace('\'', "''");
+    Ok(format!(
+        "SELECT '{conname}' AS conname, 'PRIMARY KEY' AS contype, \
+         '{colnames}' AS colnames, CAST(NULL AS TEXT) AS fschema, \
+         CAST(NULL AS TEXT) AS ftable, CAST(NULL AS TEXT) AS fcolnames"
+    ))
+}
+
+async fn adbc_metadata_sql(query: &AdbcCatalogQuery) -> DFResult<String> {
+    match query {
+        AdbcCatalogQuery::Sql(sql) => Ok(sql.clone()),
+        AdbcCatalogQuery::Constraints => Ok(ADBC_CONSTRAINTS_EMPTY_SQL.to_string()),
+        AdbcCatalogQuery::Statistics => Ok(ADBC_STATISTICS_EMPTY_SQL.to_string()),
+    }
+}
+
+impl QueryHook for AdbcMetadataHook {
+    fn handle_simple_query<'a>(
+        &'a self,
+        statement: &'a Statement,
+        session_context: &'a SessionContext,
+        client: &'a mut dyn HookClient,
+    ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
+        Box::pin(async move {
+            let query = adbc_catalog_query(statement)?;
+            Some(
+                async move {
+                    let sql = adbc_metadata_sql(&query)
+                        .await
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+                    let dataframe = session_context
+                        .sql(&sql)
+                        .await
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+                    let options =
+                        Arc::new(FormatOptions::from_client_metadata(client.metadata()));
+                    let response =
+                        encode_dataframe(dataframe, &Format::UnifiedText, Some(options))
+                            .await?;
+                    Ok(Response::Query(response))
+                }
+                .await,
+            )
+        })
+    }
+
+    fn handle_extended_parse_query<'a>(
+        &'a self,
+        statement: &'a Statement,
+        session_context: &'a SessionContext,
+        _client: &'a (dyn ClientInfo + Send + Sync),
+    ) -> futures::future::BoxFuture<'a, Option<PgWireResult<LogicalPlan>>> {
+        Box::pin(async move {
+            let query = adbc_catalog_query(statement)?;
+            Some(
+                async move {
+                    let sql = adbc_metadata_sql(&query)
+                        .await
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+                    let dataframe = session_context
+                        .sql(&sql)
+                        .await
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+                    Ok(dataframe.logical_plan().clone())
+                }
+                .await,
+            )
+        })
+    }
+
+    fn handle_extended_query<'a>(
+        &'a self,
+        statement: &'a Statement,
+        _logical_plan: &'a LogicalPlan,
+        params: &'a datafusion::common::ParamValues,
+        session_context: &'a SessionContext,
+        client: &'a mut dyn HookClient,
+    ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
+        Box::pin(async move {
+            if !matches!(
+                adbc_catalog_query(statement),
+                Some(AdbcCatalogQuery::Constraints)
+            ) {
+                return None;
+            }
+            let request = adbc_constraints_request(statement, params)?;
+            Some(
+                async move {
+                    let sql = adbc_constraints_sql(&request, session_context)
+                        .await
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+                    let dataframe = session_context
+                        .sql(&sql)
+                        .await
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+                    let options =
+                        Arc::new(FormatOptions::from_client_metadata(client.metadata()));
+                    let response =
+                        encode_dataframe(dataframe, &Format::UnifiedText, Some(options))
+                            .await?;
+                    Ok(Response::Query(response))
+                }
+                .await,
+            )
+        })
     }
 }
 
@@ -1387,11 +1909,11 @@ impl QueryHook for JdbcPrimaryKeysHook {
                 async move {
                     let sql =
                         sql.map_err(|error| PgWireError::ApiError(Box::new(error)))?;
-                    session_context
+                    let dataframe = session_context
                         .sql(&sql)
                         .await
-                        .map(|dataframe| dataframe.logical_plan().clone())
-                        .map_err(|error| PgWireError::ApiError(Box::new(error)))
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+                    Ok(dataframe.logical_plan().clone())
                 }
                 .await,
             )
@@ -1676,11 +2198,11 @@ impl QueryHook for SqlAlchemyCatalogHook {
                     let sql = sqlalchemy_catalog_sql(&query, session_context)
                         .await
                         .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
-                    session_context
+                    let dataframe = session_context
                         .sql(&sql)
                         .await
-                        .map(|dataframe| dataframe.logical_plan().clone())
-                        .map_err(|error| PgWireError::ApiError(Box::new(error)))
+                        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+                    Ok(dataframe.logical_plan().clone())
                 }
                 .await,
             )
@@ -1987,6 +2509,30 @@ mod tests {
             rewritten.to_ascii_lowercase().contains("case when"),
             "{rewritten}"
         );
+    }
+
+    #[test]
+    fn rewrites_adbc_catalog_table_filter() {
+        let sql = "SELECT c.relname FROM pg_catalog.pg_class c \
+                   LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                   WHERE n.nspname = $1 AND array_contains($2, c.relkind)";
+        let rewritten = rewrite_adbc_array_contains(sql).expect("catalog table filter");
+        assert!(
+            rewritten.contains("pg_array_contains_text($2, c.relkind)"),
+            "{rewritten}"
+        );
+        // A user query keeps its own array semantics.
+        assert!(rewrite_adbc_array_contains("SELECT array_contains($1, x)").is_none());
+    }
+
+    #[test]
+    fn adbc_constraint_arrays_quote_only_when_needed() {
+        assert_eq!(
+            pg_text_array_literal(&["id".to_string(), "name".to_string()]),
+            "{id,name}"
+        );
+        assert_eq!(pg_text_array_literal(&["a,b".to_string()]), "{\"a,b\"}");
+        assert_eq!(pg_text_array_literal(&["NULL".to_string()]), "{\"NULL\"}");
     }
 
     #[test]

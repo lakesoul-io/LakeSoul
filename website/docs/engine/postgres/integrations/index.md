@@ -32,7 +32,7 @@ generates, the certification level, and the version that was tested.
 | [dlt](dlt.md) | `INSERT` and CSV `COPY`; append and replace | Limited: requires one-statement DDL setting; merge is blocked |
 | [Apache SeaTunnel](seatunnel.md) | JDBC batch insert, `INSERT ... ON CONFLICT` upsert | Certified: real local engine, append/upsert |
 | [Flink JDBC](flink-jdbc.md) | JDBC insert and `INSERT ... ON CONFLICT` upsert/delete | Certified: real connector, append/upsert/delete |
-| [ADBC](adbc.md) | binary `COPY (query) TO STDOUT` and `adbc_ingest` binary `COPY FROM STDIN` | Certified: read + ingest flat scalar; array write/metadata pending |
+| [ADBC](adbc.md) | binary `COPY (query) TO STDOUT` and `adbc_ingest` binary `COPY FROM STDIN` | Certified: read/write flat scalar and arrays; catalog metadata |
 
 The language-driver baseline is separate: see
 [`client-compat`](https://github.com/lakesoul-io/LakeSoul/tree/main/rust/postgres-lakesoul/client-compat)

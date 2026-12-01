@@ -57,8 +57,9 @@ flags 为 0、扩展长度为 0），随后每行一个 `int16` 字段数，每�
 任意一段都可以跨 `CopyData` 帧拆分。支持的 binary 值类型为核心标量：
 `boolean`、`smallint`、`integer`、`bigint`、`real`、`double precision`、
 `numeric`、`text`/`varchar`/`char`、`bytea`、`uuid`、`money`、`date`、`time`、
-`timestamp`、`timestamptz`、`json` 和 `jsonb`。binary 数组和 pgvector 值在导入
-方向以 `0A000` 拒绝。
+`timestamp`、`timestamptz`、`json` 和 `jsonb`，以及这些类型的一维数组。元素使用
+与标量相同的 binary 布局（包括 `jsonb` 的 version 字节）；多维数组和 pgvector
+值以 `0A000` 拒绝。
 
 binary 导出使用相同的 `PGCOPY` 头和 trailer。每行一个 `CopyData`；空结果是一个
 头和 `-1` trailer。Arrow 编码器覆盖相同的标量类型以及一维数组、`uuid`、
@@ -111,7 +112,7 @@ COPY (SELECT id, amount FROM orders WHERE amount > 0 ORDER BY id)
 以下形式会显式拒绝，而不是近似执行：
 
 - `COPY ... TO` 文件或程序，以及 `COPY ... FROM` 文件或程序
-- 导入使用 binary 数组或 vector 值
+- 导入使用 vector 值，以及多维 binary 数组
 - `FORMAT binary` 与 TEXT/CSV 专用选项（`DELIMITER`、`NULL`、`HEADER`、
   `QUOTE`、`ESCAPE`）组合
 - `FREEZE`、`FORCE_QUOTE`、`FORCE_NOT_NULL`

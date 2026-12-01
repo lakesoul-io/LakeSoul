@@ -45,6 +45,7 @@ async fn copy_scenarios(h: &Harness) -> Result<()> {
     csv_force_null(h).await?;
     binary_round_trip(h).await?;
     binary_export_round_trip(h).await?;
+    binary_array_round_trip(h).await?;
     binary_stream_errors(h).await?;
     custom_options(h).await?;
     whole_table_and_omitted_columns(h).await?;
@@ -435,6 +436,175 @@ async fn binary_export_round_trip(h: &Harness) -> Result<()> {
     );
 
     eprintln!("PASS case=copy-binary-export table=query empty=header rows=2");
+    Ok(())
+}
+
+/// PostgreSQL binary arrays round-trip through the PGCOPY stream. ADBC's
+/// `adbc_ingest` writes this layout for `list<...>` columns; each element is
+/// decoded with the same semantic rules as a scalar field, including UUID,
+/// JSONB and numeric metadata.
+async fn binary_array_round_trip(h: &Harness) -> Result<()> {
+    let ddl = "CREATE TABLE copy_array_{name} (\
+               id BIGINT NOT NULL PRIMARY KEY, tags TEXT[], nums BIGINT[], \
+               amounts NUMERIC(10,2)[], uids UUID[], docs JSONB[], \
+               flags BOOLEAN[], scores DOUBLE PRECISION[], days DATE[], \
+               stamps TIMESTAMPTZ[])";
+    h.lake
+        .batch_execute(&ddl.replace("{name}", "source"))
+        .await
+        .context("create copy_array_source")?;
+    h.lake
+        .batch_execute(&ddl.replace("{name}", "target"))
+        .await
+        .context("create copy_array_target")?;
+    h.lake
+        .batch_execute(
+            "INSERT INTO copy_array_source \
+               (id, tags, nums, amounts, uids, docs, flags, scores, days, \
+                stamps) \
+             VALUES \
+               (1, ARRAY['x', NULL, 'z'], ARRAY[1,2,3], \
+                ARRAY[1.25, NULL]::NUMERIC(10,2)[], \
+                ARRAY['550e8400-e29b-41d4-a716-446655440000']::UUID[], \
+                ARRAY['{\"a\": 1}'::JSONB, NULL], \
+                ARRAY[true, NULL, false], ARRAY[1.5, NULL]::DOUBLE PRECISION[], \
+                ARRAY[DATE '2024-01-02', NULL], \
+                ARRAY[TIMESTAMPTZ '2024-01-02 03:04:05+00']), \
+               (2, ARRAY[]::TEXT[], NULL, ARRAY[]::NUMERIC(10,2)[], \
+                ARRAY[]::UUID[], ARRAY[]::JSONB[], ARRAY[]::BOOLEAN[], \
+                ARRAY[]::DOUBLE PRECISION[], ARRAY[]::DATE[], \
+                ARRAY[]::TIMESTAMPTZ[])",
+        )
+        .await
+        .context("insert copy_array_source")?;
+
+    let bytes = copy_out_bytes(
+        &h.lake,
+        "COPY copy_array_source TO STDOUT WITH (FORMAT binary)",
+    )
+    .await?;
+    let mut sink = pin!(
+        h.lake
+            .copy_in("COPY copy_array_target FROM STDIN WITH (FORMAT binary)")
+            .await
+            .context("start binary array import")?
+    );
+    sink.send(Bytes::from(bytes))
+        .await
+        .context("send binary array stream")?;
+    ensure_eq!(sink.finish().await?, 2, "binary array row count");
+
+    let row = h
+        .lake
+        .query_one(
+            "SELECT tags, nums, amounts, uids, docs[1]::text, docs[2] IS NULL, \
+                    flags, scores, days, stamps \
+             FROM copy_array_target WHERE id = 1",
+            &[],
+        )
+        .await?;
+    assert_eq!(
+        row.get::<_, Vec<Option<String>>>(0),
+        vec![Some("x".to_string()), None, Some("z".to_string())],
+        "text array"
+    );
+    assert_eq!(
+        row.get::<_, Vec<Option<i64>>>(1),
+        vec![Some(1), Some(2), Some(3)],
+        "bigint array"
+    );
+    assert_eq!(
+        row.get::<_, Vec<Option<rust_decimal::Decimal>>>(2),
+        vec![Some(rust_decimal::Decimal::new(125, 2)), None],
+        "numeric array"
+    );
+    assert_eq!(
+        row.get::<_, Vec<Option<uuid::Uuid>>>(3),
+        vec![Some(uuid::Uuid::parse_str(
+            "550e8400-e29b-41d4-a716-446655440000"
+        )?)],
+        "uuid array"
+    );
+    assert_eq!(row.get::<_, String>(4), r#"{"a":1}"#, "jsonb array element");
+    assert_eq!(row.get::<_, bool>(5), true, "jsonb array NULL element");
+    assert_eq!(
+        row.get::<_, Vec<Option<bool>>>(6),
+        vec![Some(true), None, Some(false)],
+        "boolean array"
+    );
+    assert_eq!(
+        row.get::<_, Vec<Option<f64>>>(7),
+        vec![Some(1.5), None],
+        "double array"
+    );
+    assert_eq!(
+        row.get::<_, Vec<Option<chrono::NaiveDate>>>(8),
+        vec![
+            Some(chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap()),
+            None
+        ],
+        "date array"
+    );
+    assert_eq!(
+        row.get::<_, Vec<Option<chrono::DateTime<chrono::Utc>>>>(9),
+        vec![Some(
+            chrono::DateTime::parse_from_rfc3339("2024-01-02T03:04:05Z")?
+                .with_timezone(&chrono::Utc)
+        )],
+        "timestamptz array"
+    );
+
+    let row = h
+        .lake
+        .query_one(
+            "SELECT tags, nums, amounts, uids, docs[1] IS NULL, flags, \
+                    scores, days, stamps \
+             FROM copy_array_target WHERE id = 2",
+            &[],
+        )
+        .await?;
+    assert_eq!(
+        row.get::<_, Vec<Option<String>>>(0),
+        Vec::<Option<String>>::new(),
+        "empty text array"
+    );
+    assert_eq!(
+        row.get::<_, Option<Vec<Option<i64>>>>(1),
+        None,
+        "NULL bigint array"
+    );
+    assert_eq!(
+        row.get::<_, Vec<Option<rust_decimal::Decimal>>>(2),
+        Vec::<Option<rust_decimal::Decimal>>::new(),
+        "empty numeric array"
+    );
+    assert_eq!(
+        row.get::<_, Vec<Option<uuid::Uuid>>>(3),
+        Vec::<Option<uuid::Uuid>>::new(),
+        "empty uuid array"
+    );
+    assert_eq!(row.get::<_, bool>(4), true, "empty jsonb array");
+    assert!(
+        row.get::<_, Vec<Option<bool>>>(5).is_empty(),
+        "empty boolean array"
+    );
+    assert!(
+        row.get::<_, Vec<Option<f64>>>(6).is_empty(),
+        "empty double array"
+    );
+    assert!(
+        row.get::<_, Vec<Option<chrono::NaiveDate>>>(7).is_empty(),
+        "empty date array"
+    );
+    assert!(
+        row.get::<_, Vec<Option<chrono::DateTime<chrono::Utc>>>>(8)
+            .is_empty(),
+        "empty timestamptz array"
+    );
+
+    eprintln!(
+        "PASS case=copy-binary-arrays text=numeric=uuid=jsonb bool=double=date=timestamptz nulls=ok"
+    );
     Ok(())
 }
 

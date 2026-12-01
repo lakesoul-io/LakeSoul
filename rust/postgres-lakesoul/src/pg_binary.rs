@@ -10,15 +10,21 @@
 //! big-endian integers, IEEE floats, a length-prefixed base-10000 numeric,
 //! days/microseconds relative to 2000-01-01, and a version byte for `jsonb`.
 //!
-//! Arrays and pgvector values are deliberately out of scope here; they are
-//! rejected with `0A000` rather than silently mis-decoded.
+//! One-dimensional arrays use PostgreSQL's binary array layout and decode
+//! each element recursively with the same scalar rules. Multidimensional
+//! arrays and pgvector values are rejected with `0A000` rather than silently
+//! mis-decoded.
 
+use std::sync::Arc;
+
+use datafusion::arrow::array::{Array, ListArray};
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::ScalarValue;
 use datafusion_postgres::pgwire::error::PgWireResult;
 
 use crate::copy_in::{
-    CopyColumn, apply_json_kind, invalid_input, parse_decimal, parse_decimal_i256,
+    BAD_COPY_FORMAT, CopyColumn, apply_json_kind, invalid_input, parse_decimal,
+    parse_decimal_i256,
 };
 use crate::ddl::feature_not_supported;
 use crate::insert::user_error;
@@ -265,10 +271,133 @@ fn decode(column: &CopyColumn, raw: &[u8]) -> PgWireResult<ScalarValue> {
                 *scale,
             ))
         }
+        DataType::List(_) | DataType::LargeList(_) => decode_binary_array(column, raw),
         other => Err(feature_not_supported(format!(
             "binary COPY into column \"{}\" of type {other} is not supported",
             column.name
         ))),
+    }
+}
+
+/// Decode PostgreSQL's binary array layout:
+///
+/// ```text
+/// ndim:int32 flags:int32 element_oid:uint32
+/// dim_length:int32 lower_bound:int32          -- once per dimension
+/// (length:int32 payload) * element_count       -- -1 length is SQL NULL
+/// ```
+///
+/// `COPY` binary fields carry no OID, so the target column's Arrow type (and
+/// its semantic metadata) drives the element decoder. Only one-dimensional
+/// arrays with the default lower bound 1 exist in Arrow; anything else is a
+/// deliberate `0A000` instead of silently dropping the bound or flattening
+/// dimensions.
+fn decode_binary_array(column: &CopyColumn, raw: &[u8]) -> PgWireResult<ScalarValue> {
+    let element = column.element.as_deref().ok_or_else(|| {
+        datafusion_postgres::pgwire::error::PgWireError::ApiError(Box::new(
+            datafusion::error::DataFusionError::Internal(format!(
+                "COPY column \"{}\" has no list element",
+                column.name
+            )),
+        ))
+    })?;
+    if raw.len() < 12 {
+        return Err(invalid_input("array", &column.name, raw));
+    }
+    let dimensions = i32::from_be_bytes(raw[0..4].try_into().expect("four bytes"));
+    // flags and the element OID are only advisory here: element decoding uses
+    // the target column type, exactly like a scalar binary field.
+    let _flags = i32::from_be_bytes(raw[4..8].try_into().expect("four bytes"));
+    let _element_oid = u32::from_be_bytes(raw[8..12].try_into().expect("four bytes"));
+    if dimensions == 0 {
+        if raw.len() != 12 {
+            return Err(invalid_input("array", &column.name, raw));
+        }
+        return Ok(array_scalar(column, &[], &element.data_type));
+    }
+    if dimensions != 1 {
+        return Err(feature_not_supported(format!(
+            "binary COPY of multidimensional arrays into column \"{}\" is not supported",
+            column.name
+        )));
+    }
+    if raw.len() < 20 {
+        return Err(invalid_input("array", &column.name, raw));
+    }
+    let count = i32::from_be_bytes(raw[12..16].try_into().expect("four bytes"));
+    let lower_bound = i32::from_be_bytes(raw[16..20].try_into().expect("four bytes"));
+    if count < 0 {
+        return Err(invalid_input("array", &column.name, raw));
+    }
+    if lower_bound != 1 {
+        return Err(feature_not_supported(format!(
+            "binary COPY of an array with lower bound {lower_bound} into column \"{}\" is not supported",
+            column.name
+        )));
+    }
+    let mut offset: usize = 20;
+    let mut values = Vec::with_capacity(count as usize);
+    for index in 0..count as usize {
+        let length_end = offset.checked_add(4).filter(|end| *end <= raw.len());
+        let Some(length_end) = length_end else {
+            return Err(invalid_input("array", &column.name, raw));
+        };
+        let length = i32::from_be_bytes(
+            raw[offset..length_end]
+                .try_into()
+                .expect("four-byte field length"),
+        );
+        offset = length_end;
+        if length == -1 {
+            let value = ScalarValue::try_from(&element.data_type).map_err(|error| {
+                feature_not_supported(format!(
+                    "binary COPY into column \"{}\" element {index} of type {} is not supported: {error}",
+                    column.name, element.data_type
+                ))
+            })?;
+            values.push(value);
+            continue;
+        }
+        if length < 0 {
+            return Err(invalid_input("array", &column.name, raw));
+        }
+        let length = length as usize;
+        let end = offset.checked_add(length).filter(|end| *end <= raw.len());
+        let Some(end) = end else {
+            return Err(invalid_input("array", &column.name, raw));
+        };
+        values.push(decode(element, &raw[offset..end])?);
+        offset = end;
+    }
+    if offset != raw.len() {
+        return Err(user_error(
+            BAD_COPY_FORMAT,
+            format!(
+                "trailing data in binary array for column \"{}\"",
+                column.name
+            ),
+        ));
+    }
+    Ok(array_scalar(column, &values, &element.data_type))
+}
+
+/// Build a one-row list with the target column's element field, so the
+/// element metadata (`pg.type`, `pg.typmod`) survives the final cast to the
+/// table schema. `new_list_nullable` creates a plain `item` field.
+fn array_scalar(
+    column: &CopyColumn,
+    values: &[ScalarValue],
+    element_type: &DataType,
+) -> ScalarValue {
+    let list = ScalarValue::new_list_nullable(values, element_type);
+    match &column.data_type {
+        DataType::List(field) => ScalarValue::List(Arc::new(ListArray::new(
+            Arc::new((**field).clone()),
+            list.offsets().clone(),
+            list.values().clone(),
+            list.nulls().cloned(),
+        ))),
+        _ => ScalarValue::List(list),
     }
 }
 
@@ -482,13 +611,101 @@ mod tests {
         assert!(decode_binary_value(&doc, &raw[1..]).is_err());
     }
 
-    #[test]
-    fn arrays_are_rejected() {
-        let list = column(DataType::List(Arc::new(Field::new(
+    fn array_column(element: CopyColumn) -> CopyColumn {
+        let data_type = DataType::List(Arc::new(Field::new(
             "item",
-            DataType::Int32,
+            element.data_type.clone(),
             true,
-        ))));
-        assert!(decode_binary_value(&list, &[]).is_err());
+        )));
+        CopyColumn {
+            name: "c".to_string(),
+            data_type,
+            json_kind: None,
+            pg_type: None,
+            typmod: None,
+            element: Some(Box::new(element)),
+        }
+    }
+
+    fn array_raw(elements: &[Option<&[u8]>]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1i32.to_be_bytes());
+        let flags = i32::from(elements.iter().any(Option::is_none) as u8);
+        raw.extend_from_slice(&flags.to_be_bytes());
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        raw.extend_from_slice(&(elements.len() as i32).to_be_bytes());
+        raw.extend_from_slice(&1i32.to_be_bytes());
+        for element in elements {
+            match element {
+                None => raw.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(payload) => {
+                    raw.extend_from_slice(&(payload.len() as i32).to_be_bytes());
+                    raw.extend_from_slice(payload);
+                }
+            }
+        }
+        raw
+    }
+
+    #[test]
+    fn binary_arrays_decode_elements_and_nulls() {
+        let list = array_column(column(DataType::Int32));
+        let one = 1i32.to_be_bytes();
+        let minus_two = (-2i32).to_be_bytes();
+        let raw = array_raw(&[Some(&one), None, Some(&minus_two)]);
+        let expected = ScalarValue::List(ScalarValue::new_list_nullable(
+            &[
+                ScalarValue::Int32(Some(1)),
+                ScalarValue::Int32(None),
+                ScalarValue::Int32(Some(-2)),
+            ],
+            &DataType::Int32,
+        ));
+        assert_eq!(decode_binary_value(&list, &raw).unwrap(), expected);
+
+        let empty = [0u8; 12];
+        assert_eq!(
+            decode_binary_value(&list, &empty).unwrap(),
+            ScalarValue::List(ScalarValue::new_list_nullable(&[], &DataType::Int32))
+        );
+    }
+
+    #[test]
+    fn binary_arrays_reuse_the_scalar_semantic_decoders() {
+        let mut uuid = column(DataType::Utf8);
+        uuid.pg_type = Some("uuid".to_string());
+        let list = array_column(uuid);
+        let id = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        let raw = array_raw(&[Some(id.as_bytes())]);
+        let decoded = decode_binary_value(&list, &raw).unwrap();
+        assert_eq!(
+            decoded,
+            ScalarValue::List(ScalarValue::new_list_nullable(
+                &[ScalarValue::Utf8(Some(id.hyphenated().to_string()))],
+                &DataType::Utf8,
+            ))
+        );
+    }
+
+    #[test]
+    fn binary_arrays_refuse_multidim_bounds_and_trailing_bytes() {
+        let list = array_column(column(DataType::Int32));
+        let mut multidim = Vec::new();
+        multidim.extend_from_slice(&2i32.to_be_bytes());
+        multidim.extend_from_slice(&0i32.to_be_bytes());
+        multidim.extend_from_slice(&0u32.to_be_bytes());
+        assert!(decode_binary_value(&list, &multidim).is_err());
+
+        let mut lower = array_raw(&[]);
+        lower[16..20].copy_from_slice(&0i32.to_be_bytes());
+        assert!(decode_binary_value(&list, &lower).is_err());
+
+        let mut trailing = array_raw(&[]);
+        trailing.push(0);
+        let error = decode_binary_value(&list, &trailing).unwrap_err();
+        assert!(
+            error.to_string().contains("trailing data"),
+            "unexpected error: {error}"
+        );
     }
 }
