@@ -18,25 +18,27 @@
 
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use chrono::{DateTime, NaiveDate, Utc};
 use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array,
     Date64Array, Decimal128Array, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
+    Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, ListArray, StringArray,
     StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
 };
-use datafusion::arrow::datatypes::{DataType, Field, SchemaRef, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DFSchema, ParamValues, TableReference};
 use datafusion::prelude::{DataFrame, SessionContext};
 use datafusion::sql::sqlparser::ast::{
     CopySource, CopyTarget, Ident, ObjectName, Query, Statement, TableObject,
 };
-use datafusion_postgres::arrow_pg::datatypes::arrow_schema_to_pg_fields;
-use datafusion_postgres::arrow_pg::encoder::encode_value;
+use datafusion_postgres::arrow_pg::datatypes::{
+    PG_VECTOR_TYPE_OID, arrow_schema_to_pg_fields, is_pg_vector_field,
+};
+use datafusion_postgres::arrow_pg::encoder::{Encoder, encode_value};
 use datafusion_postgres::pgwire::api::ClientInfo;
 use datafusion_postgres::pgwire::api::portal::Format;
 use datafusion_postgres::pgwire::api::results::{
@@ -44,7 +46,9 @@ use datafusion_postgres::pgwire::api::results::{
 };
 use datafusion_postgres::pgwire::error::{PgWireError, PgWireResult};
 use datafusion_postgres::pgwire::messages::copy::CopyData;
+use datafusion_postgres::pgwire::types::ToSqlText;
 use futures::stream::{self, StreamExt};
+use tokio_postgres::types::{IsNull, ToSql};
 
 use crate::copy_in::{CopyFormat, CopyOptions, parse_options};
 use crate::ddl::{feature_not_supported, normalize_column_ident};
@@ -369,9 +373,148 @@ fn encode_binary_row(
         )))
     })?;
     for (index, field) in batch.schema().fields().iter().enumerate() {
-        encode_value(encoder, batch.column(index), row, field, &fields[index])?;
+        if let DataType::List(inner) = field.data_type()
+            && !is_pg_vector_field(field)
+            && fields[index].datatype().oid() != PG_VECTOR_TYPE_OID
+        {
+            encode_binary_list(encoder, batch.column(index), row, inner)?;
+        } else {
+            encode_value(encoder, batch.column(index), row, field, &fields[index])?;
+        }
     }
     Ok(encoder.take_copy())
+}
+
+/// Raw binary payload for an element field. `CopyEncoder` owns the row
+/// framing; this encoder only collects the element's `ToSql` bytes so the
+/// list payload can add its own length prefix.
+#[derive(Default)]
+struct ElementEncoder {
+    buffer: BytesMut,
+    is_null: bool,
+}
+
+impl Encoder for ElementEncoder {
+    type Item = ();
+
+    fn encode_field<T>(&mut self, value: &T, pg_field: &FieldInfo) -> PgWireResult<()>
+    where
+        T: ToSql + ToSqlText + Sized,
+    {
+        let is_null = value
+            .to_sql(pg_field.datatype(), &mut self.buffer)
+            .map_err(PgWireError::ApiError)?;
+        self.is_null = matches!(is_null, IsNull::Yes);
+        Ok(())
+    }
+
+    fn take_row(&mut self) {}
+}
+
+/// A complete PostgreSQL binary array payload. `CopyEncoder` wraps it in the
+/// field's int32 length when the row is written.
+#[derive(Debug)]
+struct BinaryArrayPayload(Bytes);
+
+impl ToSql for BinaryArrayPayload {
+    fn to_sql(
+        &self,
+        _ty: &tokio_postgres::types::Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        out.put_slice(&self.0);
+        Ok(IsNull::No)
+    }
+
+    fn accepts(_ty: &tokio_postgres::types::Type) -> bool {
+        true
+    }
+
+    fn to_sql_checked(
+        &self,
+        ty: &tokio_postgres::types::Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        self.to_sql(ty, out)
+    }
+}
+
+impl ToSqlText for BinaryArrayPayload {
+    fn to_sql_text(
+        &self,
+        _ty: &tokio_postgres::types::Type,
+        _out: &mut BytesMut,
+        _format_options: &datafusion_postgres::pgwire::types::format::FormatOptions,
+    ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        Err("binary array payload has no text encoding".into())
+    }
+}
+
+/// Encode a one-dimensional PostgreSQL binary array. The generic Arrow list
+/// path writes JSONB elements as plain text, but PostgreSQL's binary `jsonb`
+/// format requires the one-byte version prefix; encoding each element with
+/// its own `FieldInfo` keeps every semantic type (JSONB, UUID, numeric,
+/// money) consistent with the scalar result path.
+fn encode_binary_list(
+    encoder: &mut CopyEncoder,
+    array: &ArrayRef,
+    row: usize,
+    inner: &Field,
+) -> PgWireResult<()> {
+    if array.is_null(row) {
+        return encoder.encode_field(&None::<&[u8]>);
+    }
+    let list = array.as_any().downcast_ref::<ListArray>().ok_or_else(|| {
+        PgWireError::ApiError(Box::new(datafusion::error::DataFusionError::Internal(
+            "binary COPY list column is not a ListArray".to_string(),
+        )))
+    })?;
+    let values = list.value(row);
+    let element_pg = element_field_info(inner)?;
+    let mut body = BytesMut::new();
+    let mut has_null = false;
+    for index in 0..values.len() {
+        let mut element = ElementEncoder::default();
+        encode_value(&mut element, &values, index, inner, &element_pg)?;
+        if element.is_null {
+            has_null = true;
+            body.extend_from_slice(&(-1i32).to_be_bytes());
+            continue;
+        }
+        let length = i32::try_from(element.buffer.len()).map_err(|_| {
+            user_error(
+                "54000",
+                format!(
+                    "binary array element for column \"{}\" is too large",
+                    inner.name()
+                ),
+            )
+        })?;
+        body.extend_from_slice(&length.to_be_bytes());
+        body.extend_from_slice(&element.buffer);
+    }
+    let mut payload = BytesMut::new();
+    if values.is_empty() {
+        // PostgreSQL encodes an empty array as ndim = 0, with no dimension
+        // headers. The element OID still follows the flags.
+        payload.put_i32(0);
+        payload.put_i32(0);
+        payload.put_u32(element_pg.datatype().oid());
+    } else {
+        payload.put_i32(1);
+        payload.put_i32(i32::from(has_null));
+        payload.put_u32(element_pg.datatype().oid());
+        payload.put_i32(values.len() as i32);
+        payload.put_i32(1);
+        payload.put_slice(&body);
+    }
+    encoder.encode_field(&BinaryArrayPayload(payload.freeze()))
+}
+
+fn element_field_info(inner: &Field) -> PgWireResult<FieldInfo> {
+    let schema = Schema::new(vec![inner.clone()]);
+    let mut fields = arrow_schema_to_pg_fields(&schema, &Format::UnifiedBinary, None)?;
+    Ok(fields.remove(0))
 }
 
 fn encode_header(schema: &SchemaRef, options: &CopyOptions) -> Bytes {

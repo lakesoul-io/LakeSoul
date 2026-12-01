@@ -46,7 +46,7 @@ LakeSoul 是 **PostgreSQL-native，不是 drop-in 的 PostgreSQL**。wire protoc
 
 - `CREATE TABLE AS`、`CREATE TEMP TABLE`、`DELETE ... USING`
 - `COPY ... TO` 文件或程序、`COPY ... FROM` 文件或程序、导入的
-  binary 数组/vector 值，以及 [COPY](copy.md) 中列出的选项
+  多维 binary 数组/vector 值，以及 [COPY](copy.md) 中列出的选项
 - 多语句 simple-query batch 内的写入、`COPY` 和表 DDL；显式事务块内的
   `CREATE INDEX`、`REINDEX`、IVM 维护、订阅、非 CDC `DELETE` 重写和 `TRUNCATE`
 - 无主键表、append-only 表上的 `UPDATE`，`UPDATE ... FROM`，以及更新主键、

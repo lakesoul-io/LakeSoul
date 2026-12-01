@@ -63,8 +63,10 @@ field count and one `int32` length plus payload per field, ending with an
 split across `CopyData` frames. The supported binary value types are the core
 scalars: `boolean`, `smallint`, `integer`, `bigint`, `real`, `double
 precision`, `numeric`, `text`/`varchar`/`char`, `bytea`, `uuid`, `money`,
-`date`, `time`, `timestamp`, `timestamptz`, `json` and `jsonb`. Binary arrays
-and pgvector values are refused on import with `0A000`.
+`date`, `time`, `timestamp`, `timestamptz`, `json` and `jsonb`, plus
+one-dimensional arrays of those types. Elements use the same binary layout as
+the scalar types (including the `jsonb` version byte); multidimensional
+arrays and pgvector values are refused with `0A000`.
 
 Binary export uses the same `PGCOPY` header and trailer. Each row is one
 `CopyData` message; an empty result is a header plus the `-1` trailer. The
@@ -122,7 +124,7 @@ joins. A table copy without `ORDER BY` has no guaranteed row order.
 These are refused explicitly instead of being approximated:
 
 - `COPY ... TO` a file or program, and `COPY ... FROM` a file or program
-- binary arrays and pgvector values on import
+- pgvector values on import, and multidimensional binary arrays
 - text/CSV-only options (`DELIMITER`, `NULL`, `HEADER`, `QUOTE`, `ESCAPE`)
   combined with `FORMAT binary`
 - `FREEZE`, `FORCE_QUOTE`, `FORCE_NOT_NULL`

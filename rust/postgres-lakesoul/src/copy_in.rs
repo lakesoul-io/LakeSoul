@@ -15,7 +15,8 @@
 //! Binary COPY follows PostgreSQL's `PGCOPY` framing: a header, then a
 //! two-byte field count and a length-prefixed value per field, ending with a
 //! `-1` field count. The export direction lives in [`crate::copy_out`] and
-//! shares [`CopyOptions`] with this module; binary export is still refused.
+//! shares [`CopyOptions`] with this module; binary export lives in
+//! [`crate::copy_out`].
 //! `COPY ... FROM` a file or program is also refused: this endpoint only
 //! speaks stdio.
 //!
@@ -69,7 +70,7 @@ use crate::server::{LakeSoulQueryRouter, connection_session, run_under_limit};
 /// cannot parse.
 const INVALID_TEXT: &str = "22P02";
 /// `22P04 bad_copy_file_format` for a malformed COPY stream or row.
-const BAD_COPY_FORMAT: &str = "22P04";
+pub(crate) const BAD_COPY_FORMAT: &str = "22P04";
 /// `22007 invalid_datetime_format` for a date/time value that does not parse.
 const INVALID_DATETIME: &str = "22007";
 /// `22003 numeric_value_out_of_range` for a numeric that does not fit.
@@ -1843,7 +1844,7 @@ pub(crate) fn parse_decimal_i256(
 /// Parse PostgreSQL's one-dimensional array text form. Quoted elements may
 /// contain commas, braces and backslash escapes; an unquoted `NULL` is a null
 /// element.
-fn parse_array_text(text: &str) -> Result<Vec<Option<String>>, String> {
+pub(crate) fn parse_array_text(text: &str) -> Result<Vec<Option<String>>, String> {
     let text = text.trim();
     if text == "{}" {
         return Ok(Vec::new());

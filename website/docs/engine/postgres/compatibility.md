@@ -47,8 +47,8 @@ These return SQLSTATE `0A000` rather than being silently ignored:
 
 - `CREATE TABLE AS`, `CREATE TEMP TABLE`, `DELETE ... USING`
 - `COPY ... TO` a file or program, `COPY ... FROM` a file or program,
-  binary arrays/vector values on import, and the COPY options listed in
-  [COPY](copy.md)
+  multidimensional binary arrays/vector values on import, and the COPY options
+  listed in [COPY](copy.md)
 - Writes, `COPY` and table DDL inside a multi-statement simple-query batch;
   `CREATE INDEX`, `REINDEX`, IVM maintenance, subscriptions, a non-CDC `DELETE`
   rewrite and `TRUNCATE` inside an explicit transaction block
