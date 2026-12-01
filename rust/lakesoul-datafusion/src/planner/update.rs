@@ -157,14 +157,14 @@ impl fmt::Debug for PlannedUpdate {
 ///
 /// The setting is connection-local and a connection runs one statement at a
 /// time, so restoring it on drop cannot race another statement.
-struct RuntimeSubqueryGuard {
+pub(crate) struct RuntimeSubqueryGuard {
     state: Arc<parking_lot::RwLock<SessionState>>,
     previous: bool,
 }
 
 impl RuntimeSubqueryGuard {
     /// Enables runtime scalar subqueries for the current session state.
-    fn install(session: &SessionContext) -> Self {
+    pub(crate) fn install(session: &SessionContext) -> Self {
         let state = session.state_ref();
         let previous = state
             .read()

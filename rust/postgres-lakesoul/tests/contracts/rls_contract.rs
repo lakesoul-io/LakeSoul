@@ -361,12 +361,15 @@ async fn row_policy_update_and_delete() -> Result<()> {
                     == "42501",
                 "UPDATE WITH CHECK must reject the new row"
             );
-            // DELETE sees only the policy rows; id=2 is invisible.
-            bob.batch_execute(&format!("DELETE FROM {table} WHERE id = 2"))
+            // Check the command tag and the owner's view: bob's count alone
+            // cannot distinguish a hidden row from a deleted one.
+            let deleted = bob
+                .execute(&format!("DELETE FROM {table} WHERE id = 2"), &[])
                 .await?;
+            ensure!(deleted == 0, "DELETE must not match the invisible row");
             ensure!(
-                count(&bob, &table).await? == 1,
-                "DELETE should not remove an invisible row"
+                count(&alice, &table).await? == 2,
+                "DELETE must leave the invisible row in the published table"
             );
 
             alice.batch_execute(&format!("DROP TABLE {table}")).await?;

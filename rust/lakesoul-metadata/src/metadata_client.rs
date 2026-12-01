@@ -456,7 +456,6 @@ async fn commit_data_commits_in_transaction(
         domains.push(locked.get::<_, String>(0));
     }
 
-    let commit_op = CommitOp::AppendCommit.as_str_name();
     let mut commit_ids = Vec::new();
     for (commit, domain) in commits.iter().zip(&domains) {
         let table_id = &commit.table_info.table_id;
@@ -499,12 +498,31 @@ async fn commit_data_commits_in_transaction(
             let mut snapshot = current
                 .map(|row| row.get::<_, Vec<uuid::Uuid>>(1))
                 .unwrap_or_default();
+            let mut partition_op = CommitOp::AppendCommit;
             let mut staged_ids = Vec::with_capacity(staged.len());
             for data_commit in &staged {
+                let op = CommitOp::try_from(data_commit.commit_op).map_err(|_| {
+                    LakeSoulMetaDataError::Internal(format!(
+                        "unknown staged commit operation {} for {table_id}/{partition_desc}",
+                        data_commit.commit_op
+                    ))
+                })?;
+                let op = if op == CommitOp::UpdateCommit {
+                    if commit.expected.is_none() {
+                        return Err(LakeSoulMetaDataError::Internal(format!(
+                            "rewrite of {table_id}/{partition_desc} requires an expected version"
+                        )));
+                    }
+                    snapshot.clear();
+                    partition_op = CommitOp::UpdateCommit;
+                    CommitOp::UpdateCommit
+                } else {
+                    CommitOp::AppendCommit
+                };
                 let commit_id = data_commit.commit_id.expect("checked above");
                 let commit_id = uuid::Uuid::from_u64_pair(commit_id.high, commit_id.low);
                 snapshot.push(commit_id);
-                staged_ids.push(commit_id);
+                staged_ids.push((commit_id, op));
             }
             if let Err(error) = transaction
                 .execute(
@@ -513,7 +531,7 @@ async fn commit_data_commits_in_transaction(
                         table_id,
                         &partition_desc,
                         &next_version,
-                        &commit_op,
+                        &partition_op.as_str_name(),
                         &snapshot,
                         &"",
                         domain,
@@ -537,7 +555,7 @@ async fn commit_data_commits_in_transaction(
                 }
                 return Err(error.into());
             }
-            for (data_commit, commit_id) in staged.iter().zip(staged_ids) {
+            for (data_commit, (commit_id, op)) in staged.iter().zip(staged_ids) {
                 let file_ops = data_commit
                     .file_ops
                     .iter()
@@ -551,7 +569,7 @@ async fn commit_data_commits_in_transaction(
                             &partition_desc,
                             &commit_id,
                             &file_ops,
-                            &commit_op,
+                            &op.as_str_name(),
                             &data_commit.timestamp,
                             domain,
                         ],
@@ -600,6 +618,8 @@ pub struct TransactionTableCommit {
     pub table_info: TableInfo,
     /// The staged commits to publish, in statement order. Each one carries its
     /// own partition, commit id and file operations.
+    /// A rewrite uses `UpdateCommit`, replaces the partition snapshot, and
+    /// retains any later appends in the same block.
     pub data_commits: Vec<DataCommitInfo>,
     /// The partition versions the statements were validated against.
     ///

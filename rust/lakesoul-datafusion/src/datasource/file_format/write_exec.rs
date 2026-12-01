@@ -79,16 +79,16 @@ use crate::lakesoul_table::helpers::create_io_config_builder_from_table_info;
 
 /// One file of a statement, as the commit node records it in `file_ops`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CommittedFile {
+pub(crate) struct CommittedFile {
     /// Absolute path of the written file.
-    path: String,
+    pub(crate) path: String,
     /// Bytes written, from the writer's own object metadata.
-    size: i64,
+    pub(crate) size: i64,
     /// Stored columns, comma-separated: `DataFileOp::file_exist_cols`.
-    file_exist_cols: String,
+    pub(crate) file_exist_cols: String,
 }
 
-type PartitionedFile = HashMap<String, (Vec<CommittedFile>, u64)>;
+pub(crate) type PartitionedFile = HashMap<String, (Vec<CommittedFile>, u64)>;
 
 /// How a write statement publishes its files against the partition versions
 /// it read.
@@ -262,7 +262,7 @@ fn violation_report(error: &DataFusionError) -> Option<DFResult<RecordBatch>> {
 
 /// Accumulates one report batch into the commit node's partition map and
 /// returns the number of rows it reported.
-fn collect_reports(
+pub(crate) fn collect_reports(
     batch: &RecordBatch,
     partitioned: &mut PartitionedFile,
 ) -> DFResult<u64> {

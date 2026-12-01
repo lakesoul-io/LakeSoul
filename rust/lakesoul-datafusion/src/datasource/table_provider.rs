@@ -53,7 +53,7 @@ use lakesoul_metadata::error::LakeSoulMetaDataError;
 use lakesoul_metadata::transfusion::DataFileInfo;
 use lakesoul_metadata::utils::qualify_path;
 use lakesoul_metadata_proto::entity::{
-    CommitOp, DataCommitInfo, PartitionInfo, TableInfo,
+    CommitOp, DataCommitInfo, FileOp, PartitionInfo, TableInfo,
 };
 use rootcause::compat::boxed_error::IntoBoxedError;
 use rootcause::prelude::ResultExt;
@@ -393,7 +393,7 @@ impl LakeSoulTableProvider {
         Ok(Arc::new(infos))
     }
 
-    async fn lock_transaction_table(&self) -> DFResult<()> {
+    pub(crate) async fn lock_transaction_table(&self) -> DFResult<()> {
         if let Some(sink) = self
             .deferred_commit
             .as_ref()
@@ -509,7 +509,12 @@ impl LakeSoulTableProvider {
     /// this function never asks the metadata client for a newer version and
     /// never opens the object store. Results stay in partition order so file
     /// version order and mixed-format order are deterministic.
-    async fn list_partition_file_infos_for_scan(
+    ///
+    /// The connection's open transaction block is laid over the result: its
+    /// staged adds and deletes are applied in statement order, so a statement
+    /// that scans a table it (or an earlier statement of the block) rewrote
+    /// reads the rows the rewrite left visible.
+    pub(crate) async fn list_partition_file_infos_for_scan(
         &self,
         ctx: &SessionState,
         partition_filters: &[Expr],
@@ -602,9 +607,10 @@ impl LakeSoulTableProvider {
         });
         // Read-your-writes: the block's own staged files are not published, so
         // its later statements would otherwise read (and validate keys
-        // against) the state from before its own writes. They belong at the
-        // end of their partition's file list: merge-on-read treats later
-        // versions as the live rows.
+        // against) the state from before its own writes. Adds belong at the
+        // end of their partition's file list (merge-on-read treats later
+        // versions as the live rows), and a rewrite's dels retire the paths it
+        // replaced before its adds are read.
         if let Some(sink) = crate::write_mode::LakeSoulDeferredCommit::from_session(ctx) {
             let staged = sink.staged_commits(self.table_id());
             if !staged.is_empty() {
@@ -2552,6 +2558,86 @@ impl TableProvider for LakeSoulTableProvider {
         TableType::Base
     }
 
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> DFResult<Vec<TableProviderFilterPushDown>> {
+        let verdicts = filters
+            .iter()
+            .map(|filter| {
+                filter_pushdown_verdict(
+                    self.pushdown_filters,
+                    &self.primary_keys,
+                    &self.range_partitions,
+                    filter,
+                )
+            })
+            .collect::<Vec<_>>();
+        trace!(
+            filter_count = filters.len(),
+            ?filters,
+            ?verdicts,
+            "evaluated filter pushdown"
+        );
+        Ok(verdicts)
+    }
+
+    #[instrument(
+        name = "table_insert_plan",
+        level = "info",
+        skip_all,
+        fields(
+            table_id = %self.table_id(),
+            table_name = %self._table_name(),
+            insert_op = ?insert_op,
+        ),
+        err
+    )]
+    // The async wrapper is needed to coerce the inner future to 'async_trait.
+    #[allow(clippy::redundant_async_block)]
+    fn insert_into<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        state: &'life1 dyn Session,
+        input: Arc<dyn ExecutionPlan>,
+        insert_op: InsertOp,
+    ) -> futures::future::BoxFuture<'async_trait, DFResult<Arc<dyn ExecutionPlan>>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let state = state.as_any().downcast_ref::<SessionState>().unwrap();
+        // Sink related option, apart from format
+        let config = FileSinkConfig {
+            original_url: "".to_string(),
+            object_store_url: self.table_paths()[0].object_store(),
+            table_paths: self.table_paths().clone(),
+            file_group: FileGroup::new(vec![]),
+            output_schema: self.schema(),
+            table_partition_cols: self.options().table_partition_cols.clone(),
+            insert_op,
+            keep_partition_by_columns: false,
+            // The table's own format decides the sink's file extension; the
+            // LakeSoul sink writes one file per input partition itself.
+            // Actually, we don't need to set `file_extension` here, as the
+            // LakeSoul sink will set it to the table's format extension.
+            file_extension: self.options().format.get_ext(),
+            file_output_mode: FileOutputMode::Automatic,
+        };
+
+        let _unsorted: Vec<Vec<Expr>> = vec![];
+        // todo: fix this
+        let order_requirements = None;
+
+        let future = self.options().format.create_writer_physical_plan(
+            input,
+            state,
+            config,
+            order_requirements,
+        );
+        Box::pin(async move { future.await })
+    }
+
     #[instrument(
         name = "table_scan",
         level = "info",
@@ -2572,8 +2658,36 @@ impl TableProvider for LakeSoulTableProvider {
         filters: &[Expr], // TODO
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        self.scan_inner(session_state, projection, filters, limit, None)
+            .await
+    }
+}
+
+impl LakeSoulTableProvider {
+    /// Scan exactly the files already listed for this partition, including
+    /// transaction-local changes. Do not re-list or prune them by SQL values.
+    pub(crate) async fn scan_fixed_partition(
+        &self,
+        session: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        partition: &(PartitionInfo, Vec<DataFileInfo>),
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        self.scan_inner(session, projection, &[], None, Some(partition))
+            .await
+    }
+
+    async fn scan_inner(
+        &self,
+        session_state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+        fixed_partition: Option<&(PartitionInfo, Vec<DataFileInfo>)>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let scan_started = Instant::now();
-        self.lock_transaction_table().await?;
+        if fixed_partition.is_none() {
+            self.lock_transaction_table().await?;
+        }
         let session_state = session_state
             .as_any()
             .downcast_ref::<SessionState>()
@@ -2586,7 +2700,8 @@ impl TableProvider for LakeSoulTableProvider {
         // The vector/text indexes describe the latest files; a pinned read
         // view must not use them, or it could return rows that only exist in
         // a newer version.  The scan then falls back to merge-on-read.
-        let index_pushdown_allowed = self.read_snapshot.is_none()
+        let index_pushdown_allowed = fixed_partition.is_none()
+            && self.read_snapshot.is_none()
             && crate::write_mode::LakeSoulFixedSnapshot::from_session(session_state)
                 .is_none();
         let vector_search = if index_pushdown_allowed {
@@ -2674,7 +2789,9 @@ impl TableProvider for LakeSoulTableProvider {
         // key) let the scan fetch only the matching rows (vortex only); the
         // optimizer keeps re-applying the filter above the scan, so a
         // superset candidate set is safe.
-        let key_constraint = {
+        let key_constraint = if classified.pk_candidates.is_empty() {
+            None
+        } else {
             let fields = self
                 .primary_keys
                 .iter()
@@ -2707,18 +2824,24 @@ impl TableProvider for LakeSoulTableProvider {
         // range or list request is issued, and the provider builds descriptors
         // rather than per-file scan plans.
         let list_started = Instant::now();
-        let fixed_snapshot = self.scan_snapshot(session_state)?;
-        let partition_file_infos = self
-            .list_partition_file_infos_for_scan(
-                session_state,
-                &classified.partition_pruning,
-                fixed_snapshot,
-            )
-            .await
-            .map_err(|report| match report.downcast_report::<DataFusionError>() {
-                Ok(report) => report.into_current_context(),
-                Err(report) => DataFusionError::External(report.into_boxed_error()),
-            })?;
+        let listed;
+        let partition_file_infos = if let Some(partition) = fixed_partition {
+            std::slice::from_ref(partition)
+        } else {
+            let fixed_snapshot = self.scan_snapshot(session_state)?;
+            listed = self
+                .list_partition_file_infos_for_scan(
+                    session_state,
+                    &classified.partition_pruning,
+                    fixed_snapshot,
+                )
+                .await
+                .map_err(|report| match report.downcast_report::<DataFusionError>() {
+                    Ok(report) => report.into_current_context(),
+                    Err(report) => DataFusionError::External(report.into_boxed_error()),
+                })?;
+            listed.as_slice()
+        };
         let list_ms = list_started.elapsed().as_secs_f64() * 1000.0;
 
         if partition_file_infos
@@ -2797,7 +2920,7 @@ impl TableProvider for LakeSoulTableProvider {
         // in the order the selected snapshot produced them, and each unit keeps
         // every version of its own keys together.
         let mut partition_units = Vec::<Vec<ScanWorkUnit>>::new();
-        for (partition, files) in &partition_file_infos {
+        for (partition, files) in partition_file_infos {
             let units = self.lazy_work_units_for_partition(partition, files)?;
             if !units.is_empty() {
                 partition_units.push(units);
@@ -2990,86 +3113,6 @@ impl TableProvider for LakeSoulTableProvider {
         );
         result
     }
-
-    fn supports_filters_pushdown(
-        &self,
-        filters: &[&Expr],
-    ) -> DFResult<Vec<TableProviderFilterPushDown>> {
-        let verdicts = filters
-            .iter()
-            .map(|filter| {
-                filter_pushdown_verdict(
-                    self.pushdown_filters,
-                    &self.primary_keys,
-                    &self.range_partitions,
-                    filter,
-                )
-            })
-            .collect::<Vec<_>>();
-        trace!(
-            filter_count = filters.len(),
-            ?filters,
-            ?verdicts,
-            "evaluated filter pushdown"
-        );
-        Ok(verdicts)
-    }
-
-    #[instrument(
-        name = "table_insert_plan",
-        level = "info",
-        skip_all,
-        fields(
-            table_id = %self.table_id(),
-            table_name = %self._table_name(),
-            insert_op = ?insert_op,
-        ),
-        err
-    )]
-    // The async wrapper is needed to coerce the inner future to 'async_trait.
-    #[allow(clippy::redundant_async_block)]
-    fn insert_into<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        state: &'life1 dyn Session,
-        input: Arc<dyn ExecutionPlan>,
-        insert_op: InsertOp,
-    ) -> futures::future::BoxFuture<'async_trait, DFResult<Arc<dyn ExecutionPlan>>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        let state = state.as_any().downcast_ref::<SessionState>().unwrap();
-        // Sink related option, apart from format
-        let config = FileSinkConfig {
-            original_url: "".to_string(),
-            object_store_url: self.table_paths()[0].object_store(),
-            table_paths: self.table_paths().clone(),
-            file_group: FileGroup::new(vec![]),
-            output_schema: self.schema(),
-            table_partition_cols: self.options().table_partition_cols.clone(),
-            insert_op,
-            keep_partition_by_columns: false,
-            // The table's own format decides the sink's file extension; the
-            // LakeSoul sink writes one file per input partition itself.
-            // Actually, we don't need to set `file_extension` here, as the
-            // LakeSoul sink will set it to the table's format extension.
-            file_extension: self.options().format.get_ext(),
-            file_output_mode: FileOutputMode::Automatic,
-        };
-
-        let _unsorted: Vec<Vec<Expr>> = vec![];
-        // todo: fix this
-        let order_requirements = None;
-
-        let future = self.options().format.create_writer_physical_plan(
-            input,
-            state,
-            config,
-            order_requirements,
-        );
-        Box::pin(async move { future.await })
-    }
 }
 
 /// True for list-of-numbers types accepted by the vector index.
@@ -3129,13 +3172,19 @@ fn is_vector_type(data_type: &DataType) -> bool {
     }
 }
 
-/// Appends a transaction block's staged files to the partitions a scan will
+/// Applies a transaction block's staged files to the partitions a scan will
 /// read.
 ///
 /// The staged commits are not published, so a scan that lists the published
-/// snapshot misses them. Each commit goes after the files its partition
-/// already has: merge-on-read reads later versions as the live rows, so the
-/// block's own writes win over the rows they replace.
+/// snapshot misses them. A commit's file operations are applied in order, and
+/// the commits themselves in statement order:
+///
+/// * an `add` goes after the files its partition already has: merge-on-read
+///   reads later versions as the live rows, so the block's own write wins over
+///   the rows it replaces;
+/// * a `del` removes that path from the partition. It names a file an earlier
+///   statement of the block (or the published snapshot) listed, never one a
+///   later statement added, so a rewrite hides exactly what it replaced.
 fn overlay_staged_files(
     listed: &mut Vec<(PartitionInfo, Vec<DataFileInfo>)>,
     staged: Vec<DataCommitInfo>,
@@ -3144,28 +3193,23 @@ fn overlay_staged_files(
         if commit.file_ops.is_empty() {
             continue;
         }
-        let files = commit
-            .file_ops
+        let index = match listed
             .iter()
-            .map(|file| DataFileInfo {
-                partition_desc: commit.partition_desc.clone(),
-                path: file.path.clone(),
-                file_op: "add".to_string(),
-                size: file.size,
-                modification_time: commit.timestamp,
-                file_exist_cols: file.file_exist_cols.clone(),
-                ..Default::default()
-            })
-            .collect::<Vec<_>>();
-        match listed
-            .iter_mut()
-            .find(|(info, _)| info.partition_desc == commit.partition_desc)
+            .position(|(info, _)| info.partition_desc == commit.partition_desc)
         {
-            Some((_, existing)) => existing.extend(files),
+            Some(index) => index,
             None => {
                 // A partition the block created: no published version
                 // describes it yet, so the staged files are all the scan
-                // reads.
+                // reads. A commit that only deletes names files of a
+                // partition the scan did not ask for.
+                if !commit
+                    .file_ops
+                    .iter()
+                    .any(|file| file.file_op() == FileOp::Add)
+                {
+                    continue;
+                }
                 listed.push((
                     PartitionInfo {
                         table_id: commit.table_id.clone(),
@@ -3176,8 +3220,38 @@ fn overlay_staged_files(
                         snapshot: commit.commit_id.into_iter().collect(),
                         ..Default::default()
                     },
-                    files,
+                    Vec::new(),
                 ));
+                listed.len() - 1
+            }
+        };
+        let files = &mut listed[index].1;
+        let removed: HashMap<&str, usize> = commit
+            .file_ops
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| file.file_op() == FileOp::Del)
+            .map(|(index, file)| (file.path.as_str(), index))
+            .collect();
+        if !removed.is_empty() {
+            files.retain(|active| !removed.contains_key(active.path.as_str()));
+        }
+        for (index, file) in commit.file_ops.iter().enumerate() {
+            match file.file_op() {
+                FileOp::Del => {}
+                FileOp::Add
+                    if removed
+                        .get(file.path.as_str())
+                        .is_some_and(|&del| del > index) => {}
+                FileOp::Add => files.push(DataFileInfo {
+                    partition_desc: commit.partition_desc.clone(),
+                    path: file.path.clone(),
+                    file_op: "add".to_string(),
+                    size: file.size,
+                    modification_time: commit.timestamp,
+                    file_exist_cols: file.file_exist_cols.clone(),
+                    ..Default::default()
+                }),
             }
         }
     }

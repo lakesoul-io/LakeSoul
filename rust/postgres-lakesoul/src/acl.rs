@@ -412,15 +412,17 @@ pub(crate) async fn require_table_update(
 }
 
 /// Require table-level DELETE and SELECT on the columns the WHERE/RETURNING
-/// clauses read.
+/// clauses read. Return the effective access so the caller can choose an
+/// execution path that enforces row policies.
+/// `None` means RBAC is not enabled.
 pub(crate) async fn require_table_delete(
     session: &SessionContext,
     namespace: &str,
     table: &str,
     read: &[String],
-) -> PgWireResult<()> {
+) -> PgWireResult<Option<TableAccess>> {
     let Some(acl) = pg_acl(session) else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(access) = resolve_access(session, namespace, table).await? else {
         return Err(invisible(table));
@@ -436,7 +438,7 @@ pub(crate) async fn require_table_delete(
             ));
         }
     }
-    Ok(())
+    Ok(Some(access))
 }
 
 /// Require that the user may create a table in `namespace`.

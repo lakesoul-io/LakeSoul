@@ -30,9 +30,10 @@ transaction. `ROLLBACK` deletes the staged files.
   `ROLLBACK TO SAVEPOINT` discards the changes after it and recovers a failed
   transaction.
 - `CREATE INDEX`, `REINDEX`, `TRUNCATE`, IVM maintenance, subscriptions, users
-  and grants inside a block are still refused with `0A000`. A non-CDC `DELETE`
-  rewrite is also refused. `COPY ... FROM STDIN` is a write: it is staged in
-  the block and published by `COMMIT`.
+  and grants inside a block are still refused with `0A000`. Non-CDC `DELETE`
+  is supported inside a block only on ordinary primary-key tables, without
+  `RETURNING` or applicable row policies. `COPY ... FROM STDIN` is staged
+  in the block and published by `COMMIT`.
 - `REPEATABLE READ`, `SERIALIZABLE` and their `SET` forms are refused with
   `0A000`.
 - A failed transaction returns `25P02` for subsequent statements until
