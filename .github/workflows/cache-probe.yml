@@ -61,6 +61,6 @@ jobs:
           echo "cargo exit=$?"
           echo "== dirty units =="
           grep -E '^[[:space:]]+Dirty ' /tmp/fingerprint.log | head -50
-echo "dirty count: $(grep -cE '^[[:space:]]+Dirty ' /tmp/fingerprint.log)"
+          echo "dirty count: $(grep -cE '^[[:space:]]+Dirty ' /tmp/fingerprint.log)"
           echo "== first compile lines =="
           grep 'Compiling' /tmp/fingerprint.log | head -10
