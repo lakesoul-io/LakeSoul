@@ -833,7 +833,7 @@ fn normalize_current_timestamp(expression: &str) -> String {
 ///   longer reads it, and the planner prunes the column.
 /// * `SPLIT(s, d)` is Flink's split; DataFusion's nested function is
 ///   `string_to_array`.
-pub(crate) fn normalize_flink_sql(sql: &str) -> String {
+pub fn normalize_flink_sql(sql: &str) -> String {
     fn skip_ws(bytes: &[u8], mut index: usize) -> usize {
         while index < bytes.len() && bytes[index].is_ascii_whitespace() {
             index += 1;

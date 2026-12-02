@@ -623,12 +623,15 @@ async fn authorize_statement(
     let Some(source) = &insert.source else {
         return Ok(());
     };
-    let sql = source.to_string();
-    let plan = session_context
-        .state()
-        .create_logical_plan(&sql)
-        .await
-        .map_err(|error| user_error("42601", format!("plan `{sql}`: {error}")))?;
+    // Match the normalization the executor applies before planning, so a
+    // shape it can plan is also inspected here.
+    let sql = lakesoul_ivm::sql::normalize_flink_sql(&source.to_string());
+    let Ok(plan) = session_context.state().create_logical_plan(&sql).await else {
+        // The executor plans the same statement next and reports the original
+        // error through the server's SQLSTATE classifier; there is no plan to
+        // inspect for row policies.
+        return Ok(());
+    };
     let mut tables: Vec<Arc<TableInfo>> = Vec::new();
     let _ = plan.apply(|node| {
         if let LogicalPlan::TableScan(scan) = node
