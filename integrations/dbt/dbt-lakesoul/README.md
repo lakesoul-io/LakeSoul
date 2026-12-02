@@ -6,7 +6,9 @@ LakeSoul speaks the PostgreSQL protocol but implements a deliberately smaller
 SQL surface than PostgreSQL. This adapter keeps that boundary explicit: it
 generates SQL that LakeSoul can execute today and fails early with an actionable
 error for PostgreSQL features LakeSoul does not model (materialized views,
-table renames, `MERGE`, user schemas, comments, btree indexes).
+table renames, `MERGE`, comments, btree indexes). PostgreSQL schemas are
+supported: `public` is the shared Spark/Flink layer, and custom schemas stay
+inside the PostgreSQL endpoint.
 
 The adapter is built on `dbt-postgres` (it is not a fork) and is tested against
 dbt-core 1.10, 1.11 and 1.12.
@@ -27,6 +29,7 @@ First usable version. Supported:
 - `dbt run` with `materialized='view'`
 - `dbt snapshot` with the `timestamp` and `check` strategies
 - `dbt compile`, `dbt parse`, `dbt show`, `dbt debug`
+- custom PostgreSQL schemas, including empty-schema creation before models
 - `incremental` with:
   - `incremental_strategy='append'`
   - `incremental_strategy='merge'` and the default strategy with a simple
@@ -38,7 +41,7 @@ Explicitly not supported yet:
 
 - `materialized='materialized_view'`
 - dbt clone
-- custom schemas (everything is `public`)
+- `search_path`-dependent unqualified SQL (use schema-qualified relations)
 - enforced model contracts
 - `persist_docs` / `COMMENT ON`
 - grants
@@ -81,10 +84,11 @@ your_project:
 ```
 
 - `database`/`dbname` is the LakeSoul namespace, not a PostgreSQL database.
-- `schema` must be `public`.
+- `schema` is the target PostgreSQL schema. `public` is the shared layer;
+  any other name is a PostgreSQL-only schema inside the same namespace.
 - The profile `role` option is not supported; use the endpoint's user/JWT
   authentication.
-- Relation names are rendered as `public.<name>` in the connected namespace;
+- Relation names are rendered as `<schema>.<name>` in the connected namespace;
   the database component is not part of a LakeSoul relation name.
 - Model-level `database` configs must match the profile database; a different
   namespace is rejected. Sources must also point at the profile database; the
@@ -95,22 +99,30 @@ your_project:
   adapter; if a model or seed name is a SQL reserved word, enable identifier
   quoting in the profile or rename it.
 
-## Schema
+## Schemas
 
-All relations live in `public`.
+`public` is the shared layer visible to Spark/Flink. Any other schema is
+PostgreSQL-only: its tables use `table_info.pg_schema` and are deliberately
+absent from `table_name_id`, so other engines cannot see them.
 
-- A non-`public` target schema is rejected while loading the profile.
-- A custom model schema (`{{ config(schema='analytics') }}`) is rejected during
-  compilation by `generate_schema_name`.
-- `create_schema` / `drop_schema` are no-ops for `public` and errors otherwise.
-- dbt's internal `dbt_test__audit` schema is mapped to `public` so tests work.
+- The profile `schema` is the default target schema.
+- `{{ config(schema='analytics') }}` follows dbt's default naming convention:
+  `<target schema>_analytics`. Override `generate_schema_name` in the project
+  to use the custom name alone.
+- `create_schema`, `list_schemas` and `check_schema_exists` use the server's
+  schema registry, so an empty schema is visible to every thread's connection.
+- `drop_schema` drops an empty schema; a non-empty schema must be emptied first
+  (`DROP SCHEMA CASCADE` is not implemented).
+- Keep model and source names schema-qualified. `search_path` is not
+  implemented by the endpoint, and the ACL model is still namespace/table
+  based, so custom schemas are a layering feature rather than an RBAC boundary.
 
 ## Materializations
 
 ### table
 
 `dbt test --store-failures` and unit tests use `CREATE TABLE AS`; unit tests use
-`CREATE TEMP TABLE AS`. The endpoint accepts both in `public`; temporary tables
+`CREATE TEMP TABLE AS`. The endpoint accepts both in the target schema; temporary tables
 are session-local Parquet relations and support CTAS, SELECT and DROP only.
 
 Table models build an explicit table instead of `CREATE TABLE AS`:

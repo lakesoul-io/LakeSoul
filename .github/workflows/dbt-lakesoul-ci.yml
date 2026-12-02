@@ -105,3 +105,15 @@ jobs:
           # snapshot targets use; that path is covered against a real server.
           LAKESOUL_DBT_SNAPSHOTS: "0"
         run: ./run.sh
+
+      - name: Integration tests (custom schema)
+        working-directory: integrations/dbt/dbt-lakesoul/integration_tests
+        env:
+          LAKESOUL_DBT_HOST: 127.0.0.1
+          LAKESOUL_DBT_PORT: "5432"
+          LAKESOUL_DBT_DATABASE: dbt_lakesoul_test
+          LAKESOUL_DBT_USER: lakesoul_test
+          LAKESOUL_DBT_PASSWORD: lakesoul_test
+          LAKESOUL_DBT_SCHEMA: marts
+          LAKESOUL_DBT_SNAPSHOTS: "0"
+        run: ./run.sh
