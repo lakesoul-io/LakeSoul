@@ -93,7 +93,12 @@ jobs:
       - name: Build the all-in-one image
         run: |
           set -euo pipefail
-          nix build .#all-in-one-image -o result --print-build-logs
+          log="${RUNNER_TEMP}/nix-build.log"
+          if ! nix build .#all-in-one-image -o result >"${log}" 2>&1; then
+            echo "nix build failed; last 200 lines:" >&2
+            tail -n 200 "${log}" >&2
+            exit 1
+          fi
           ./result | docker load
           docker image inspect lakesoul-all-in-one:dev >/dev/null
 

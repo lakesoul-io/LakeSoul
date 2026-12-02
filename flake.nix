@@ -343,6 +343,12 @@
           "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
           "LANG=C.UTF-8"
         ];
+        Labels = {
+          "org.opencontainers.image.source" = "https://github.com/lakesoul-io/LakeSoul";
+          "org.opencontainers.image.title" = "LakeSoul all-in-one";
+          "org.opencontainers.image.description" = "LakeSoul with PostgreSQL metadata, a worker and the PostgreSQL wire endpoint";
+          "org.opencontainers.image.licenses" = "Apache-2.0";
+        };
         ExposedPorts = {
           "5433/tcp" = {};
           "19090/tcp" = {};
@@ -388,6 +394,12 @@
           "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
           "LANG=C.UTF-8"
         ];
+        Labels = {
+          "org.opencontainers.image.source" = "https://github.com/lakesoul-io/LakeSoul";
+          "org.opencontainers.image.title" = "LakeSoul PostgreSQL endpoint";
+          "org.opencontainers.image.description" = "LakeSoul PostgreSQL wire endpoint";
+          "org.opencontainers.image.licenses" = "Apache-2.0";
+        };
         ExposedPorts = {
           "5433/tcp" = {};
         };
