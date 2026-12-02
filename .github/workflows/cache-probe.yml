@@ -32,18 +32,34 @@ jobs:
           workspaces: ". -> rust/target"
           shared-key: "gnu217-testfast"
           save-if: false
-      - name: Inspect restored target
+      - uses: actions/setup-java@v5
+        with:
+          java-version: "11"
+          distribution: "temurin"
+      - uses: ./.github/actions/setup-protoc
+      - uses: ./.github/actions/setup-flatc
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+          use-cache: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@0.18.3
+      - name: Fingerprint reasons
         run: |
-          echo "== target size"
-          du -sh rust/target || true
-          echo "== third-party packages in build/"
-          for p in aws-lc-sys pyo3-build-config pyo3-ffi datafusion-common datafusion-physical-plan vortex-array vortex-datafusion parquet tonic reqwest object_store; do
-            printf '%-24s ' "$p"
-            if find rust/target -maxdepth 5 -type d -name "$p" | grep -q .; then echo present; else echo MISSING; fi
-          done
-          echo "== sample build dirs"
-          ls rust/target/x86_64-unknown-linux-gnu/test-fast/build 2>/dev/null | head -20 || true
-          echo "== workspace crates still in build/"
-          ls rust/target/x86_64-unknown-linux-gnu/test-fast/build 2>/dev/null | grep '^lakesoul' | head -20 || true
-          echo "== out dir count"
-          find rust/target -type d -name out 2>/dev/null | wc -l
+          unset HADOOP_HOME HDFS_LIB_DIR
+          sudo ln -sfn "$JAVA_HOME" /opt/lakesoul-jdk
+          export JAVA_HOME=/opt/lakesoul-jdk
+          export CARGO_LOG=cargo::core::compiler::fingerprint=info
+          set +e
+          timeout 240 cargo zigbuild --profile test-fast --target x86_64-unknown-linux-gnu.2.17 \
+            --package lakesoul-io-c --package lakesoul-metadata-c \
+            --package lakesoul-console --package lakesoul-python \
+            --package lakesoul-datafusion \
+            --features lakesoul-io-c/hdfs,lakesoul-python/ci-unify,lakesoul-datafusion/ci \
+            --all-targets > /tmp/fingerprint.log 2>&1
+          echo "cargo exit=$?"
+          echo "== dirty units =="
+          grep 'fingerprint dirty' /tmp/fingerprint.log | head -40
+          echo "== first compile lines =="
+          grep 'Compiling' /tmp/fingerprint.log | head -10
