@@ -43,6 +43,21 @@ SPDX-License-Identifier: Apache-2.0
 
 如果历史缺失，运行会失败；下一次运行会从当前源表状态重建。
 
+## 权限（`--rbac`）
+
+以 `--rbac` 启动的服务器同样支持增量维护。运行权限按执行语句的连接检查：
+
+- 目标表必须对连接可见，且用户拥有表级写权限；否则运行以 `42501` 失败（目标不在用户
+  的 domain 内时为 `42P01`）；
+- 每个源都通过连接的 catalog 解析，和普通 `SELECT` 一样。用户 domain 之外、或没有
+  ACL 授权的表对连接不可见；撤权会在下一次运行时生效；
+- 源表或目标表启用了对当前连接生效的行级安全（RLS）时会拒绝执行（`0A000`）。
+  增量维护通过 runtime 直接读写表数据，不经过策略机制，无法计算
+  `USING` / `WITH CHECK`，因此不会绕过策略。
+
+基于外部表的视图仍遵循
+[外部表作为维表](external-tables.md#凭据与身份)中的 definer-rights 规则。
+
 ## 限制
 
 | 限制 | 行为 |
@@ -51,6 +66,7 @@ SPDX-License-Identifier: Apache-2.0
 | **只支持 `INSERT ... SELECT`** | `INSERT ... VALUES` 始终是普通插入 |
 | **增量维护要求源表有主键** | 仅追加的 append-only 源可走 Tier-2 全量重算；带删除标记的 append-only 源不在维护范围内 |
 | **目标表必须有主键** | 目标需要主键、`rowKinds` 和 `use_cdc = true` |
+| **行级安全** | `--rbac` 下拒绝启用了对当前连接生效的 RLS 的源表和目标表（`0A000`）；维护过程会绕过行策略 |
 | **分布式执行** | 可以做分布式刷新，但每个 worker 都必须启用 IVM，并使用相同的协议版本 |
 | **支持的形状** | 列表之外的形状报告 `unsupported incremental view shape`，不写入任何内容 |
 

@@ -772,6 +772,14 @@ that the next refresh replays (or whose state merge it re-executes), so
 rows or state on the retry.  Materialize a source column or another stable
 expression instead.
 
+Under the PostgreSQL front end's `--rbac`, a maintenance statement is
+authorized as its connection: the target needs table-level write access, and
+every source is resolved through the connection's catalog like a normal query,
+so a revoked grant takes effect on the next run.  Row-level security on a
+source or target is rejected with `0A000`: the refresh reads and writes the
+tables through the runtime, outside the policy machinery, so it cannot
+evaluate `USING` / `WITH CHECK`.
+
 The following shapes are **not maintained incrementally**.  By default a
 statement of such a shape still defines the view: the executor recomputes it
 on every refresh (Tier-2, see

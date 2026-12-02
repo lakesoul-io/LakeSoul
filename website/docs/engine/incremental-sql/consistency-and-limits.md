@@ -60,6 +60,26 @@ they do not honor cursors.
 If history is missing, the run fails; the next run rebuilds from the current
 source state.
 
+## Permissions (`--rbac`)
+
+Incremental maintenance is available on a server started with `--rbac`. A run
+is checked as the connection that executes the statement:
+
+- the target must be visible to the connection and the user must hold table
+  write access; otherwise the run fails with `42501` (or `42P01` when the table
+  is outside the user's domains);
+- every source is resolved through the connection's catalog, like an ordinary
+  `SELECT`. A table outside the user's domains, or one without an ACL grant, is
+  invisible, and revoking access is picked up by the next run;
+- row-level security that applies to the connection is refused on sources and
+  targets. Maintenance reads and writes table data through the runtime, outside
+  the policy machinery, so it cannot evaluate `USING` / `WITH CHECK`; a
+  statement over such a table fails with `0A000` instead of bypassing the
+  policies.
+
+A view over a foreign table keeps the definer-rights rules described in
+[External tables as dimensions](external-tables.md#credentials-and-identity).
+
 ## Limits
 
 | Limit | Behaviour |
@@ -68,6 +88,7 @@ source state.
 | **`INSERT ... SELECT` only** | `INSERT ... VALUES` is always a normal insert |
 | **Keyed sources for incremental maintenance** | An insert-only append-only source can be recomputed through Tier-2 fallback; delete-bearing append-only sources are not maintained |
 | **Keyed target** | The target needs a primary key, `rowKinds`, and `use_cdc = true` |
+| **Row-level security** | Sources and targets with RLS that applies to the connection are refused under `--rbac` (`0A000`); maintenance bypasses row policies |
 | **Distributed execution** | The IVM entry can run with distributed workers; every worker must be built with the IVM feature and the same protocol generation. The coordinator resolves source windows and commits the files workers write. |
 | **Supported shapes** | A shape outside the list reports `unsupported incremental view shape` and writes nothing |
 

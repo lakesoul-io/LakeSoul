@@ -7,6 +7,10 @@
 use crate::support;
 
 use anyhow::{Context, Result, ensure};
+use tokio_postgres::Client;
+use tokio_postgres::error::SqlState;
+
+use crate::support::{Harness, RBAC_TEAM_A};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ivm_insert_select_bootstraps_and_refreshes() -> Result<()> {
@@ -672,6 +676,180 @@ async fn ivm_external_file_dimension_is_read_at_refresh_time() -> Result<()> {
         })
     })
     .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ivm_under_rbac_uses_the_connection_permissions() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            let alice =
+                connect_as(h, "ivm-rbac-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            let bob =
+                connect_as(h, "ivm-rbac-bob", &namespace, "bob", &bob_token).await?;
+
+            alice
+                .batch_execute(
+                    "CREATE TABLE ivm_orders (\
+                       id BIGINT NOT NULL PRIMARY KEY, val BIGINT)",
+                )
+                .await
+                .context("ivm-rbac: create the source")?;
+            alice
+                .batch_execute("INSERT INTO ivm_orders VALUES (1, 10), (2, 20)")
+                .await?;
+            alice
+                .batch_execute(
+                    "CREATE TABLE ivm_totals (\
+                       id BIGINT NOT NULL PRIMARY KEY, val BIGINT, \
+                       \"rowKinds\" TEXT NOT NULL) \
+                     WITH (use_cdc = true, \
+                       lakesoul_cdc_change_column = 'rowKinds', \
+                       hash_bucket_num = 1)",
+                )
+                .await
+                .context("ivm-rbac: create the team A target")?;
+            alice.batch_execute("SET lakesoul.ivm.enabled = on").await?;
+            alice
+                .execute("INSERT INTO ivm_totals SELECT id, val FROM ivm_orders", &[])
+                .await
+                .context("ivm-rbac: bootstrap")?;
+            ensure_eq(
+                "bootstrap rows",
+                read_totals(&alice).await?,
+                vec![(1, Some(10)), (2, Some(20))],
+            )?;
+
+            // A same-domain user can read the view target but holds no write
+            // grant: only the target owner may run the maintenance statement.
+            bob.batch_execute("SET lakesoul.ivm.enabled = on").await?;
+            let error = bob
+                .execute("INSERT INTO ivm_totals SELECT id, val FROM ivm_orders", &[])
+                .await
+                .expect_err("a read-only user must not maintain the view");
+            ensure_eq(
+                "read-only target state",
+                error.code(),
+                Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+            )?;
+
+            // The owner's update is picked up by the next run.
+            alice
+                .batch_execute("UPDATE ivm_orders SET val = 11 WHERE id = 1")
+                .await?;
+            alice
+                .execute("INSERT INTO ivm_totals SELECT id, val FROM ivm_orders", &[])
+                .await?;
+            ensure_eq(
+                "incremental rows",
+                read_totals(&alice).await?,
+                vec![(1, Some(11)), (2, Some(20))],
+            )?;
+
+            // Row-level security is refused on either side: maintenance reads
+            // and writes table data outside the policy machinery.
+            alice
+                .batch_execute(
+                    "CREATE TABLE ivm_secret (\
+                       id BIGINT NOT NULL PRIMARY KEY, tenant TEXT NOT NULL, \
+                       val BIGINT)",
+                )
+                .await
+                .context("ivm-rbac: create the RLS source")?;
+            alice
+                .batch_execute("INSERT INTO ivm_secret VALUES (1, 'A', 10), (2, 'B', 20)")
+                .await?;
+            alice
+                .batch_execute("ALTER TABLE ivm_secret ENABLE ROW LEVEL SECURITY")
+                .await?;
+            alice
+                .batch_execute("ALTER TABLE ivm_secret FORCE ROW LEVEL SECURITY")
+                .await?;
+            alice
+                .batch_execute(
+                    "CREATE POLICY only_a ON ivm_secret FOR SELECT \
+                     USING (tenant = 'A')",
+                )
+                .await
+                .context("ivm-rbac: create the row policy")?;
+            alice
+                .batch_execute(
+                    "CREATE TABLE ivm_secret_totals (\
+                       id BIGINT NOT NULL PRIMARY KEY, val BIGINT, \
+                       \"rowKinds\" TEXT NOT NULL) \
+                     WITH (use_cdc = true, \
+                       lakesoul_cdc_change_column = 'rowKinds', \
+                       hash_bucket_num = 1)",
+                )
+                .await
+                .context("ivm-rbac: create the RLS target")?;
+            let error = alice
+                .execute(
+                    "INSERT INTO ivm_secret_totals SELECT id, val FROM ivm_secret",
+                    &[],
+                )
+                .await
+                .expect_err("a row-policy source must be refused");
+            ensure!(
+                format!("{error:?}").contains("row-level security"),
+                "unexpected RLS source error: {error:?}"
+            );
+            ensure_eq(
+                "RLS source state",
+                error.code(),
+                Some(&SqlState::FEATURE_NOT_SUPPORTED),
+            )?;
+
+            alice
+                .batch_execute("ALTER TABLE ivm_totals ENABLE ROW LEVEL SECURITY")
+                .await?;
+            alice
+                .batch_execute("ALTER TABLE ivm_totals FORCE ROW LEVEL SECURITY")
+                .await?;
+            let error = alice
+                .execute("INSERT INTO ivm_totals SELECT id, val FROM ivm_orders", &[])
+                .await
+                .expect_err("a row-policy target must be refused");
+            ensure!(
+                format!("{error:?}").contains("target has row-level security"),
+                "unexpected RLS target error: {error:?}"
+            );
+            ensure_eq(
+                "RLS target state",
+                error.code(),
+                Some(&SqlState::FEATURE_NOT_SUPPORTED),
+            )?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+async fn connect_as(
+    h: &Harness,
+    label: &str,
+    database: &str,
+    user: &str,
+    token: &str,
+) -> Result<Client> {
+    h.ensure_token_user(token).await?;
+    let config = h.lake_config_as(database, user, Some(token));
+    h.connect_attempt(&config)
+        .await?
+        .with_context(|| format!("{label}: connect as {user}"))
+}
+
+async fn read_totals(client: &Client) -> Result<Vec<(i64, Option<i64>)>> {
+    let rows = client
+        .query("SELECT id, val FROM ivm_totals ORDER BY id", &[])
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| (row.get::<_, i64>(0), row.get::<_, Option<i64>>(1)))
+        .collect())
 }
 
 /// The latest metadata version of one target partition.

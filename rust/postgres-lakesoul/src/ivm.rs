@@ -17,8 +17,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Constraints, DFSchema, ParamValues};
-use datafusion::datasource::provider_as_source;
+use datafusion::datasource::{provider_as_source, source_as_provider};
 use datafusion::logical_expr::dml::{DmlStatement, InsertOp, WriteOp};
 use datafusion::logical_expr::{EmptyRelation, LogicalPlan, TableSource, TableType};
 use datafusion::prelude::SessionContext;
@@ -31,8 +32,10 @@ use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire::api::ClientInfo;
 use datafusion_postgres::pgwire::api::results::{Response, Tag};
 use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use lakesoul_datafusion::datasource::table_provider::LakeSoulTableProvider;
 use lakesoul_ivm::{IvmMetadata, IvmRuntime, IvmRuntimeConfig, IvmSqlExecutor};
 use lakesoul_metadata::MetaDataClientRef;
+use lakesoul_metadata_proto::entity::TableInfo;
 use rootcause::Report;
 
 use crate::federation::ForeignTableDefinition;
@@ -458,9 +461,12 @@ impl IvmInsertHook {
         session_context: &SessionContext,
         client: &mut dyn HookClient,
     ) -> PgWireResult<Response> {
-        refuse_ivm_under_domain_enforcement(client)?;
         let (status, database) = request_context(client)?;
         reject_transaction_strict(status, "INSERT")?;
+        let Some(insert) = extract(statement) else {
+            return Err(internal("the statement is not an INSERT"));
+        };
+        authorize_statement(insert, session_context, &database).await?;
         let session = client
             .session_extensions()
             .get::<ConnectionSession>()
@@ -554,7 +560,6 @@ impl QueryHook for IvmInsertHook {
             }
             Some(
                 async {
-                    refuse_ivm_under_domain_enforcement(client)?;
                     validate_statement(insert)?;
                     let (status, database) = request_context(client)?;
                     reject_transaction_strict(status, "INSERT")?;
@@ -583,15 +588,88 @@ impl QueryHook for IvmInsertHook {
     }
 }
 
-/// IVM maintenance can refresh on sessions of the IVM runtime's own, which
-/// carry no connection's domain filter, so it is refused under `--rbac`.
-fn refuse_ivm_under_domain_enforcement<C: ClientInfo + ?Sized>(
-    client: &C,
+/// Check what an IVM statement may touch under domain enforcement (`--rbac`).
+///
+/// Without RBAC every check is a no-op.  With it, the target must be visible
+/// to the connection and the user must hold write access to it; the source
+/// query is planned as the connection, so every source is resolved through the
+/// same catalog rules as an ordinary `SELECT`.  Row-level security is refused:
+/// maintenance reads and writes the tables through the IVM runtime, outside
+/// the policy machinery, so it cannot evaluate `USING`/`WITH CHECK` on either
+/// side.
+async fn authorize_statement(
+    insert: &datafusion::sql::sqlparser::ast::Insert,
+    session_context: &SessionContext,
+    database: &str,
 ) -> PgWireResult<()> {
-    crate::auth::refuse_under_domain_enforcement(
-        client,
-        "IVM-maintained INSERT ... SELECT",
-    )
+    let Some(acl) = crate::acl::pg_acl(session_context) else {
+        return Ok(());
+    };
+    let (target_ref, target_name) = target_reference(&insert.table, database)?;
+    let table_name = target_ref.table().to_string();
+    crate::acl::require_table_write(session_context, database, &table_name).await?;
+    if let Ok(provider) = session_context.table_provider(target_ref).await
+        && let Some(lakesoul) = provider.downcast_ref::<LakeSoulTableProvider>()
+    {
+        let info = lakesoul.table_info();
+        if table_subject_to_rls(&acl, &info).await {
+            return Err(feature_not_supported(format!(
+                "IVM cannot maintain `{target_name}`: the target has row-level \
+                 security enabled, and maintenance writes bypass row policies"
+            )));
+        }
+    }
+
+    let Some(source) = &insert.source else {
+        return Ok(());
+    };
+    let sql = source.to_string();
+    let plan = session_context
+        .state()
+        .create_logical_plan(&sql)
+        .await
+        .map_err(|error| user_error("42601", format!("plan `{sql}`: {error}")))?;
+    let mut tables: Vec<Arc<TableInfo>> = Vec::new();
+    let _ = plan.apply(|node| {
+        if let LogicalPlan::TableScan(scan) = node
+            && let Ok(provider) = source_as_provider(&scan.source)
+            && let Some(lakesoul) = provider.downcast_ref::<LakeSoulTableProvider>()
+        {
+            tables.push(lakesoul.table_info());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    for info in tables {
+        if table_subject_to_rls(&acl, &info).await {
+            return Err(feature_not_supported(format!(
+                "IVM cannot read `{}.{}` as a source: the table has row-level \
+                 security enabled, and maintenance reads bypass row policies",
+                info.table_namespace, info.table_name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether row policies apply to the connection on this table.
+///
+/// The flags are read live rather than from the five-second ACL view: an
+/// `ALTER TABLE ... ENABLE/FORCE ROW LEVEL SECURITY` must be seen by the very
+/// next maintenance statement, or the view could write rows outside a policy
+/// that was just turned on.
+async fn table_subject_to_rls(acl: &crate::acl::PgAclSession, info: &TableInfo) -> bool {
+    let access = acl
+        .acl
+        .live_table_access(&info.table_namespace, &info.table_name)
+        .await
+        .ok()
+        .flatten()
+        .or_else(|| {
+            acl.acl
+                .view()
+                .effective_table_access(&info.table_namespace, &info.table_name)
+        });
+    access.is_some_and(|access| access.is_visible() && access.subject_to_rls())
 }
 
 fn feature_not_supported(message: String) -> PgWireError {
