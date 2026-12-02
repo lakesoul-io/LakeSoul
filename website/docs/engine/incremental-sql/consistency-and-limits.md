@@ -60,7 +60,7 @@ they do not honor cursors.
 If history is missing, the run fails; the next run rebuilds from the current
 source state.
 
-## Permissions (`--rbac`)
+## Permissions under RBAC
 
 Incremental maintenance is available on a server started with `--rbac`. A run
 is checked as the connection that executes the statement:

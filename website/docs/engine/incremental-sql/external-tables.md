@@ -106,7 +106,7 @@ refreshes fail. Row-level security does not apply to foreign tables.
 ## Permissions
 
 An incremental view over a foreign table follows the same permission rules as
-any other incremental view; see [Permissions](consistency-and-limits.md#permissions-rbac).
+any other incremental view; see [Permissions](consistency-and-limits.md#permissions-under-rbac).
 The foreign table itself is resolved by the definition creator, not by the
 connection that runs the maintenance statement.
 

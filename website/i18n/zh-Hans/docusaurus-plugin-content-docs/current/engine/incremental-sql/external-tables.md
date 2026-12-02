@@ -92,7 +92,7 @@ CREATE TABLE enriched_orders (
 
 ## 权限
 
-外部表增量视图与其他增量视图遵循相同的权限规则，见[权限](consistency-and-limits.md#权限-rbac)。
+外部表增量视图与其他增量视图遵循相同的权限规则，见[权限](consistency-and-limits.md#rbac-下的权限)。
 外部表本身由定义者解析，而不是由执行维护语句的连接解析。
 
 ## 限制
