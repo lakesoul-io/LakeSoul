@@ -14,16 +14,25 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 单容器体验
 
-如果只需要本地端点，仓库还提供单容器镜像，内含 PostgreSQL 元数据库、一个分布式
+发布流程会把单容器镜像推送到 GHCR，内含 PostgreSQL 元数据库、一个分布式
 worker 和 coordinator：
 
 ```bash
-nix build .#all-in-one-image
-./result | docker load
-docker compose -f docker/lakesoul-all-in-one/compose.yaml up -d
+docker run -d --name lakesoul-all-in-one \
+  --restart unless-stopped \
+  -p 127.0.0.1:5433:5433 \
+  -v "$PWD/warehouse:/warehouse" \
+  -v "$PWD/pgdata:/var/lib/postgresql/data" \
+  ghcr.io/lakesoul-io/lakesoul-all-in-one:latest
+
+psql "postgresql://lakesoul:lakesoul@127.0.0.1:5433/default"
 ```
 
-warehouse 是 `./warehouse`，元数据目录是 `./pgdata`。配置和注意事项见
+warehouse 是 `./warehouse`，元数据目录是 `./pgdata`。需要把 spill/临时文件放到
+容器外时，加上 `-v "$PWD/scratch:/var/scratch"`；在 ARM 主机上，给命令加上
+`--platform linux/amd64`。要固定版本时，把 `:latest` 换成具体版本 tag。
+如果 GHCR 包是私有的，先执行 `docker login ghcr.io`。
+配置和注意事项见
 [`docker/lakesoul-all-in-one`](https://github.com/lakesoul-io/LakeSoul/tree/main/docker/lakesoul-all-in-one)。
 后面的内容是手动部署方式。
 

@@ -17,7 +17,35 @@ JWT authentication and RBAC are off by default. IVM is always installed and
 new connections start with `lakesoul.ivm.enabled = on`. This is a local,
 single-trusted-node shape; do not publish port 5433 on an untrusted network.
 
-## Build
+## Run
+
+The release workflow publishes the image to GHCR as
+`ghcr.io/lakesoul-io/lakesoul-all-in-one:<version>` and moves `:latest` on
+release tags. Start the published image with:
+
+```bash
+docker run -d --name lakesoul-all-in-one \
+  --restart unless-stopped \
+  -p 127.0.0.1:5433:5433 \
+  -v "$PWD/warehouse:/warehouse" \
+  -v "$PWD/pgdata:/var/lib/postgresql/data" \
+  ghcr.io/lakesoul-io/lakesoul-all-in-one:latest
+
+psql "postgresql://lakesoul:lakesoul@127.0.0.1:5433/default"
+```
+
+The bind mounts keep table data in `./warehouse` and metadata in `./pgdata`.
+Add `-v "$PWD/scratch:/var/scratch"` if you want spill and temporary files
+outside the container. On ARM hosts, add `--platform linux/amd64` to the
+command. If the GHCR package is private, run `docker login ghcr.io` first.
+`docker rm -f lakesoul-all-in-one` removes the container; the bind mounts
+remain.
+
+The first start runs `initdb` and applies `script/meta_init.sql`. Later starts
+reuse the data directory; apply metadata migrations when upgrading from an
+older LakeSoul release instead of deleting it.
+
+## Build locally (optional)
 
 The image is built by the repository flake, so it reuses the Rust dependency
 cache and includes the Nix closure of PostgreSQL and the binaries:
@@ -27,43 +55,9 @@ nix build .#all-in-one-image
 ./result | docker load
 ```
 
-The image is `lakesoul-all-in-one:dev`.
-
-## Run
-
-```bash
-docker compose -f docker/lakesoul-all-in-one/compose.yaml up -d
-psql "postgresql://lakesoul:lakesoul@127.0.0.1:5433/default"
-```
-
-The compose file bind-mounts, relative to the directory where you run it:
-
-| Host path | Container path | Purpose |
-| --- | --- | --- |
-| `${PWD}/warehouse` | `/warehouse` | table data (`file:///warehouse`) |
-| `${PWD}/pgdata` | `/var/lib/postgresql/data` | metadata PostgreSQL |
-| `${PWD}/scratch` | `/var/scratch` | spill and temp files |
-
-`docker compose down` keeps the bind mounts. Delete the directories to start
-from scratch.
-
-The equivalent `docker run`:
-
-```bash
-docker run -d --name lakesoul-all-in-one \
-  --restart unless-stopped \
-  -p 127.0.0.1:5433:5433 \
-  -e POSTGRES_PASSWORD=lakesoul \
-  -e WORKER_MEMORY_LIMIT=4Gi \
-  -v "$PWD/warehouse:/warehouse" \
-  -v "$PWD/pgdata:/var/lib/postgresql/data" \
-  -v "$PWD/scratch:/var/scratch" \
-  lakesoul-all-in-one:dev
-```
-
-The first start runs `initdb` and applies `script/meta_init.sql`. Later starts
-reuse the data directory; apply metadata migrations when upgrading from an
-older LakeSoul release instead of deleting it.
+The local image is `lakesoul-all-in-one:dev`; pass it to the same `docker run`
+command. The release workflow builds this flake output, retags it with the Rust
+workspace version, and pushes it to GHCR.
 
 ## Configuration
 
@@ -89,14 +83,15 @@ older LakeSoul release instead of deleting it.
 The worker and coordinator are separate processes, but Docker only limits the
 whole container. `WORKER_MEMORY_LIMIT` is a DataFusion execution budget, not a
 cgroup limit. For hard per-worker isolation, run the worker as its own service
-(compose split) or use the Kubernetes chart.
+(a split deployment) or use the Kubernetes chart.
 
 The container runs every process as `nobody` (65534) after the entrypoint has
 chowned the bind mounts.
 
-The container healthcheck runs `pg_isready` against the PG wire port. Query
-execution still needs the worker; the entrypoint exits the container if the
-PG, worker or coordinator process dies, and the restart policy starts it again.
+The entrypoint waits for PostgreSQL and the worker before starting the
+coordinator, and exits the container if any of the three processes dies; the
+restart policy then starts a clean supervisor. For an external readiness probe,
+use `pg_isready -h 127.0.0.1 -p 5433`.
 
 ## Verify
 

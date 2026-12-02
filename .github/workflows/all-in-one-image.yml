@@ -1,0 +1,110 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: All-in-One Image
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: all-in-one-image-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-and-push:
+    name: Build and push to GHCR
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the revision
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Read the Rust workspace version
+        id: version
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          text = Path("Cargo.toml").read_text()
+          match = re.search(
+              r"^\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"",
+              text,
+              re.MULTILINE,
+          )
+          if match is None:
+              raise SystemExit("Cargo.toml has no workspace.package version")
+          print(match.group(1))
+          PY
+          )"
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Unsupported Cargo.toml workspace version: ${VERSION}" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "v${VERSION}" != "${GITHUB_REF_NAME}" ]]; then
+            echo "Cargo.toml version ${VERSION} does not match release tag ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/lakesoul-all-in-one"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "image=${IMAGE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31.11.0
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build the all-in-one image
+        run: |
+          set -euo pipefail
+          nix build .#all-in-one-image -o result --print-build-logs
+          ./result | docker load
+          docker image inspect lakesoul-all-in-one:dev >/dev/null
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag and push
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          IMAGE: ${{ steps.version.outputs.image }}
+        run: |
+          set -euo pipefail
+          docker tag lakesoul-all-in-one:dev "${IMAGE}:${VERSION}"
+          docker push "${IMAGE}:${VERSION}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            docker tag lakesoul-all-in-one:dev "${IMAGE}:latest"
+            docker push "${IMAGE}:latest"
+          fi
+
+      - name: Write the summary
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          IMAGE: ${{ steps.version.outputs.image }}
+        run: |
+          {
+            echo "### LakeSoul all-in-one image"
+            echo
+            echo "- \`${IMAGE}:${VERSION}\`"
+            if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+              echo "- \`${IMAGE}:latest\`"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
