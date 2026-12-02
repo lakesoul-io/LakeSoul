@@ -51,6 +51,12 @@ jobs:
           sudo ln -sfn "$JAVA_HOME" /opt/lakesoul-jdk
           export JAVA_HOME=/opt/lakesoul-jdk
           export CARGO_LOG=cargo::core::compiler::fingerprint=debug
+          B=rust/target/x86_64-unknown-linux-gnu/test-fast/build
+          echo "== before hash dirs"
+          for p in aws-lc-sys pyo3-build-config datafusion-common lakesoul-datafusion; do
+            echo "-- $p"; ls -1 "$B/$p" 2>/dev/null | head -5
+            find "$B/$p" -maxdepth 3 -name '*.rlib' 2>/dev/null | head -2
+          done
           set +e
           timeout 120 cargo zigbuild -v --profile test-fast --target x86_64-unknown-linux-gnu.2.17 \
             --package lakesoul-io-c --package lakesoul-metadata-c \
@@ -62,5 +68,9 @@ jobs:
           echo "== dirty units =="
           grep -E '^[[:space:]]+Dirty ' /tmp/fingerprint.log | head -50
           echo "dirty count: $(grep -cE '^[[:space:]]+Dirty ' /tmp/fingerprint.log)"
+          echo "== after hash dirs"
+          for p in aws-lc-sys pyo3-build-config datafusion-common lakesoul-datafusion; do
+            echo "-- $p"; ls -1 "$B/$p" 2>/dev/null | head -5
+          done
           echo "== first compile lines =="
           grep 'Compiling' /tmp/fingerprint.log | head -10
