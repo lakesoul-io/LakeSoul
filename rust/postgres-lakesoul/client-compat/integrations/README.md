@@ -11,15 +11,15 @@ against a disposable server.
 | Tool | Write path | Status |
 | --- | --- | --- |
 | `vector` | `INSERT ... SELECT * FROM jsonb_populate_recordset(NULL::t, $1)` | real binary, append |
-| `dlt` | `INSERT` and `COPY` load jobs; `write_disposition="append"` / `"replace"` | real pipeline; merge is not claimed |
+| `dlt` | `INSERT` and `COPY` load jobs; `write_disposition="append"` / `"replace"`; custom dataset schemas | real pipeline; merge is not claimed |
 | `seatunnel` | generated `INSERT` and `INSERT ... ON CONFLICT ... DO UPDATE` | real local Zeta engine, append/upsert |
 | `flink-jdbc` | Flink JDBC `INSERT`, `ON CONFLICT` upsert and `DELETE` | real connector, append/upsert/delete |
 | `adbc` | ADBC binary `COPY (query) TO STDOUT` and `adbc_ingest` `COPY FROM STDIN` | real Python driver; flat scalar and array read/write, catalog metadata |
 
-`dlt` merge/upsert is deliberately outside this baseline. dlt generates
-`MERGE INTO` and stages rows in temporary/staging tables; the wire front end
-does not implement `MERGE`, `CREATE TEMPORARY TABLE ... AS`, or the staging
-schema/table setup yet. The page documents that boundary rather than hiding it.
+`dlt` merge/upsert is deliberately outside this baseline because the wire front
+end does not implement `MERGE` yet. Custom dataset schemas and temporary/staging
+tables are supported; the page documents the remaining boundary rather than
+hiding it.
 
 ## Run
 

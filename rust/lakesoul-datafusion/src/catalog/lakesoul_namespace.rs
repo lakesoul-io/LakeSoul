@@ -349,6 +349,7 @@ impl LakeSoulNamespace {
             })
             .map_err(df_external_err)?;
             self.note_schema_table(&name, None, false);
+            self.snapshot.refresh_after_write();
             return Ok(provider);
         }
         let client = self.metadata_client.clone();
@@ -416,7 +417,15 @@ impl SchemaProvider for LakeSoulNamespace {
             &self.namespace
         );
         if self.pg_schema != PUBLIC_PG_SCHEMA {
-            return self.schema_tables.lock().unwrap().iter().cloned().collect();
+            // The local set carries this connection's just-created tables;
+            // the shared snapshot carries tables created by peers.
+            let mut names: BTreeSet<String> = self
+                .snapshot
+                .schema_tables(&self.namespace, &self.pg_schema)
+                .into_iter()
+                .collect();
+            names.extend(self.schema_tables.lock().unwrap().iter().cloned());
+            return names.into_iter().collect();
         }
         // Answered from the catalog snapshot: this trait method is synchronous
         // and BI clients call it concurrently, so it must not block on a
@@ -606,6 +615,7 @@ impl SchemaProvider for LakeSoulNamespace {
             self.snapshot.refresh_after_write();
         } else if created {
             self.note_schema_table(&noted_name, Some(&noted_domain), true);
+            self.snapshot.refresh_after_write();
         }
         Ok(existed.then(|| Arc::clone(&table)))
     }
@@ -623,7 +633,11 @@ impl SchemaProvider for LakeSoulNamespace {
         );
         info!("table_exist: {:?} {:?}", name, &self.namespace);
         if self.pg_schema != PUBLIC_PG_SCHEMA {
-            return self.schema_tables.lock().unwrap().contains(name);
+            return self.snapshot.is_schema_table_exists(
+                &self.namespace,
+                &self.pg_schema,
+                name,
+            ) || self.schema_tables.lock().unwrap().contains(name);
         }
         // Answered from the snapshot; see `table_names`.
         self.snapshot.ensure_loaded();

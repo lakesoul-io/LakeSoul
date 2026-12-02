@@ -11,6 +11,7 @@
 //! schema and write the same-named public table.
 
 use std::pin::pin;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
@@ -28,6 +29,88 @@ macro_rules! ensure_eq {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn schema_contract() -> Result<()> {
     support::run_suite(|h| Box::pin(async move { scenarios(h).await })).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_registry_contract() -> Result<()> {
+    support::run_suite(|h| Box::pin(async move { registry_scenarios(h).await })).await
+}
+
+/// An empty schema is visible to connections opened after CREATE SCHEMA, and
+/// a long-lived connection discovers a peer-created schema through the
+/// refreshed snapshot.
+async fn registry_scenarios(h: &Harness) -> Result<()> {
+    // This connection is opened before either schema exists.
+    command(h, "CREATE SCHEMA registry_schema").await?;
+    let peer = h.connect_lake().await?;
+    ensure_eq!(
+        scalar(
+            &peer,
+            "SELECT count(*) FROM pg_namespace \
+             WHERE nspname = 'registry_schema'"
+        )
+        .await?,
+        1,
+        "a new connection must see the empty registered schema"
+    );
+
+    command_client(&peer, "CREATE TABLE registry_schema.t (id INT PRIMARY KEY)").await?;
+    command_client(&peer, "INSERT INTO registry_schema.t VALUES (1)").await?;
+    ensure_eq!(
+        scalar(&h.lake, "SELECT count(*) FROM registry_schema.t").await?,
+        1,
+        "the original connection reads the peer-created table"
+    );
+    ensure_eq!(
+        scalar(
+            &h.lake,
+            "SELECT count(*) FROM information_schema.tables \
+             WHERE table_schema = 'registry_schema' AND table_name = 't'"
+        )
+        .await?,
+        1,
+        "the shared snapshot lists a peer-created table"
+    );
+
+    // The original connection does not know this schema yet; the shared
+    // snapshot refreshes it within the catalog interval.
+    command_client(&peer, "CREATE SCHEMA registry_late").await?;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    command_client(&h.lake, "CREATE TABLE registry_late.a (id INT)").await?;
+    command_client(&h.lake, "INSERT INTO registry_late.a VALUES (2)").await?;
+    ensure_eq!(
+        scalar(&h.lake, "SELECT count(*) FROM registry_late.a").await?,
+        1,
+        "the long-lived connection can use the discovered schema"
+    );
+    ensure_eq!(
+        scalar(
+            &h.lake,
+            "SELECT count(*) FROM information_schema.schemata \
+             WHERE schema_name IN ('registry_schema', 'registry_late')"
+        )
+        .await?,
+        2,
+        "the refreshed snapshot exposes both schemas"
+    );
+
+    command_client(&peer, "DROP TABLE registry_schema.t").await?;
+    command_client(&h.lake, "DROP TABLE registry_late.a").await?;
+    command_client(&h.lake, "DROP SCHEMA registry_schema").await?;
+    command_client(&h.lake, "DROP SCHEMA registry_late").await?;
+
+    let fresh = h.connect_lake().await?;
+    ensure_eq!(
+        scalar(
+            &fresh,
+            "SELECT count(*) FROM pg_namespace \
+             WHERE nspname IN ('registry_schema', 'registry_late')"
+        )
+        .await?,
+        0,
+        "dropped schemas must not be seeded into a new connection"
+    );
+    Ok(())
 }
 
 async fn scenarios(h: &Harness) -> Result<()> {
@@ -266,7 +349,11 @@ async fn schema_qualified_reads(h: &Harness) -> Result<()> {
 }
 
 async fn command(h: &Harness, sql: &str) -> Result<()> {
-    h.lake
+    command_client(&h.lake, sql).await
+}
+
+async fn command_client(client: &tokio_postgres::Client, sql: &str) -> Result<()> {
+    client
         .simple_query(sql)
         .await
         .with_context(|| format!("SQL={sql} expected success"))?;

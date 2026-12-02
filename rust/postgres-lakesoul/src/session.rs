@@ -772,6 +772,26 @@ impl PgSessionFactory {
                 "could not load PostgreSQL schemas; custom schemas start empty"
             ),
         }
+        match self.meta_client.list_pg_schemas(&identity.database).await {
+            Ok(schemas) => {
+                for schema in schemas {
+                    if schema == crate::catalog::PUBLIC_SCHEMA {
+                        continue;
+                    }
+                    schema_seeds.entry(schema.clone()).or_insert_with(|| {
+                        crate::catalog::PgSchemaSeed {
+                            name: schema,
+                            ..Default::default()
+                        }
+                    });
+                }
+            }
+            Err(error) => tracing::warn!(
+                database = %identity.database,
+                %error,
+                "could not load registered PostgreSQL schemas; empty schemas start hidden"
+            ),
+        }
         if let Ok(views) = self.meta_client.list_pg_views(&identity.database).await {
             for view in views {
                 if view.view_schema == crate::catalog::PUBLIC_SCHEMA {

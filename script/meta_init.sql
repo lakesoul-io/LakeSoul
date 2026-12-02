@@ -886,3 +886,14 @@ create table if not exists pg.views
     updated_at                        timestamptz not null default now(),
     constraint pg_views_relation_key unique (view_namespace, view_schema, view_name)
 );
+
+-- PostgreSQL-only schema registry. A schema is visible to every connection as
+-- soon as it is created, even before its first table or view exists. `public`
+-- is implicit and is not stored here.
+create table if not exists pg.schemas
+(
+    schema_namespace text not null references namespace (namespace) on delete cascade,
+    schema_name      text not null,
+    created_at       timestamptz not null default now(),
+    primary key (schema_namespace, schema_name)
+);

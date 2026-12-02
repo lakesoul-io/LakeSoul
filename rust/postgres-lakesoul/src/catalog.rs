@@ -527,6 +527,13 @@ impl CatalogProvider for PgLakeSoulCatalog {
             .collect();
         names.push(PUBLIC_SCHEMA.to_string());
         names.extend(self.custom_schemas.read().keys().cloned());
+        // A schema registered after this connection started becomes visible
+        // through the shared snapshot; `schema()` lazily materializes it.
+        for schema in self.factory.snapshot.schemas(&self.factory.namespace) {
+            if !names.contains(&schema) {
+                names.push(schema);
+            }
+        }
         names
     }
 
@@ -536,6 +543,13 @@ impl CatalogProvider for PgLakeSoulCatalog {
         }
         if let Some(schema) = self.custom_schemas.read().get(name) {
             return Some(Arc::clone(schema) as Arc<dyn SchemaProvider>);
+        }
+        if self
+            .factory
+            .snapshot
+            .has_schema(&self.factory.namespace, name)
+        {
+            return Some(self.register_pg_schema(name) as Arc<dyn SchemaProvider>);
         }
         self.virtual_schemas
             .read()

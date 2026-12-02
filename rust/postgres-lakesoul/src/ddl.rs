@@ -1355,6 +1355,16 @@ impl DdlStatementHook {
         if name == PUBLIC_SCHEMA {
             return Ok(Response::Execution(Tag::new("CREATE SCHEMA")));
         }
+        crate::acl::require_namespace_write(context, &self.database)?;
+        self.client
+            .create_pg_schema_if_not_exists(&self.database, &name)
+            .await
+            .map_err(|error| {
+                user_error(
+                    INTERNAL_ERROR,
+                    format!("creating schema \"{name}\": {error}"),
+                )
+            })?;
         let catalog = context
             .state()
             .catalog_list()
@@ -1375,6 +1385,9 @@ impl DdlStatementHook {
                 )
             })?
             .register_pg_schema(&name);
+        if let Err(error) = self.catalog_snapshot.refresh().await {
+            tracing::warn!(%error, "catalog refresh after CREATE SCHEMA failed");
+        }
         Ok(Response::Execution(Tag::new("CREATE SCHEMA")))
     }
 
@@ -1416,7 +1429,7 @@ impl DdlStatementHook {
                     "cannot drop the public schema".to_string(),
                 ));
             }
-            let Some(provider) = catalog.schema(schema) else {
+            let Some(_provider) = catalog.schema(schema) else {
                 if if_exists {
                     continue;
                 }
@@ -1425,8 +1438,32 @@ impl DdlStatementHook {
                     format!("schema \"{schema}\" does not exist"),
                 ));
             };
-            let has_views = !self.views(context)?.names(schema).is_empty();
-            if !provider.table_names().is_empty() || has_views {
+            // The local provider listing is a snapshot; emptiness must be
+            // decided from live metadata so a peer's table or view cannot be
+            // orphaned by a DROP SCHEMA.
+            let tables = self
+                .client
+                .list_table_infos_by_schema(&self.database, schema)
+                .await
+                .map_err(|error| {
+                    user_error(
+                        INTERNAL_ERROR,
+                        format!("reading schema \"{schema}\" tables: {error}"),
+                    )
+                })?;
+            let has_views = self
+                .client
+                .list_pg_views(&self.database)
+                .await
+                .map_err(|error| {
+                    user_error(
+                        INTERNAL_ERROR,
+                        format!("reading schema \"{schema}\" views: {error}"),
+                    )
+                })?
+                .iter()
+                .any(|view| view.view_schema == *schema);
+            if !tables.is_empty() || has_views {
                 return Err(user_error(
                     DEPENDENT_OBJECTS,
                     format!(
@@ -1434,7 +1471,19 @@ impl DdlStatementHook {
                     ),
                 ));
             }
+            self.client
+                .delete_pg_schema(&self.database, schema)
+                .await
+                .map_err(|error| {
+                    user_error(
+                        INTERNAL_ERROR,
+                        format!("dropping schema \"{schema}\": {error}"),
+                    )
+                })?;
             catalog.deregister_pg_schema(schema);
+        }
+        if let Err(error) = self.catalog_snapshot.refresh().await {
+            tracing::warn!(%error, "catalog refresh after DROP SCHEMA failed");
         }
         Ok(Response::Execution(Tag::new("DROP SCHEMA")))
     }

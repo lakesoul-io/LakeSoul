@@ -11,28 +11,66 @@ SPDX-License-Identifier: Apache-2.0
 This plan covers the PostgreSQL wire-endpoint features the dbt adapter needs
 after its first usable version. It is deliberately limited to:
 
-- dbt workflows only; dlt, `MERGE`, multi-schema and `information_schema`
-  type rewriting are out of scope for this phase;
-- the `public` schema only;
+- dbt and dlt append/replace workflows; `MERGE` and `information_schema`
+  type rewriting remain out of scope for this phase;
+- PostgreSQL schemas inside one LakeSoul namespace: `public` is the shared
+  Spark/Flink layer, non-public schemas are PG-only;
 - no materialized views;
 - views stored in a dedicated metadata table (`pg.views`);
 - temporary tables backed by local Parquet files and a session-local
   `pg_temp` schema.
 
-The dbt adapter remains thin: it keeps the public-only policy and its custom
-incremental upsert materialization, and gets the remaining dbt
-materializations from server support.
+The dbt adapter remains thin: it supports the shared `public` layer and
+PostgreSQL-only custom schemas, keeps its custom incremental upsert
+materialization, and gets the remaining dbt materializations from server
+support.
 
 ## Implementation status
 
 - PR1 (permanent CTAS, Parquet-backed temporary tables and `pg_temp`, adapter
   temp-column reflection, store-failures/unit-test support): merged in
   [#1413](https://github.com/lakesoul-io/LakeSoul/pull/1413).
-- PR2 (views, view rename, `pg.views`, adapter view materialization): open in
+- PR2 (views, view rename, `pg.views`, adapter view materialization): merged in
   [#1414](https://github.com/lakesoul-io/LakeSoul/pull/1414).
 - PR3 (snapshot target primary key, `UPDATE ... FROM`, `alter_column_type`,
-  snapshot integration test): implemented on `feature/pg-snapshots`; PR pending.
-- PR4 (optional server-backed CI, remaining adapter refinements) remains.
+  snapshot integration test): merged in
+  [#1417](https://github.com/lakesoul-io/LakeSoul/pull/1417).
+- PR4 (PostgreSQL schema support: `pg_schema`, schema registry, custom-schema
+  DDL/DML, dbt adapter custom schemas): in progress on
+  `feature/pg-schema-catalog`.
+- PR5 (optional server-backed CI, remaining adapter refinements) remains.
+
+## PostgreSQL schemas
+
+Schemas live inside one LakeSoul namespace and are PG-only:
+
+```
+PostgreSQL:   database (LakeSoul namespace) -> schema (PG-only) -> table
+Spark/Flink:  catalog (LakeSoul)            -> database (namespace) -> table
+```
+
+- `table_info.pg_schema` (default `public`) makes `(namespace, schema, name)`
+  the PostgreSQL identity. Non-public tables deliberately have no
+  `table_name_id` row, so Spark/Flink keep their three-level catalog and only
+  see `public`.
+- `pg.schemas` is the registry of PostgreSQL-only schema names. It makes an
+  empty schema visible to every connection (dbt creates schemas before models)
+  and lets a long-lived connection discover a peer-created schema through the
+  refreshed catalog snapshot.
+- `CREATE SCHEMA` / `DROP SCHEMA` are supported; `public` is implicit and
+  cannot be dropped. `DROP SCHEMA CASCADE` is not implemented yet.
+- DML keeps the resolved schema: the physical planner re-reads the target by
+  `(namespace, pg_schema, name)`, and CTAS builds a qualified INSERT target.
+- The catalog snapshot also carries `(schema, table)` names, so
+  `pg_class`/`information_schema` listings see tables created by peers.
+- dbt adapter: `generate_schema_name`, `create_schema`, `list_schemas` and
+  `check_schema_exists` support custom schemas. The default naming convention
+  is dbt's `<target schema>_<custom schema>`.
+- Limits: `search_path` is not implemented (names must be schema-qualified);
+  the ACL view is still keyed by `(namespace, table_name)`, so schema support
+  should not be treated as an RBAC boundary; `DROP SCHEMA CASCADE` and
+  transactional `CREATE/DROP SCHEMA` are follow-ups.
+
 
 ## Target dbt features
 
@@ -234,13 +272,20 @@ LakeSoul's `ALTER COLUMN TYPE` supports lossless widening.
 | --- | --- | --- |
 | PR1 | permanent CTAS, Parquet temp tables + `pg_temp`, temp column reflection, `store_failures` / unit tests | `dbt test --store-failures` and unit tests pass |
 | PR2 | `pg.views` migration, view DDL/catalog/transaction, adapter view materialization and catalog | two consecutive `dbt run`s with views; `docs generate` shows views |
-| PR3 | snapshot CTAS primary key, `UPDATE ... FROM` rewrite, `alter_column_type`, snapshot integration test | snapshot runs twice with correct history; implemented on `feature/pg-snapshots` |
-| PR4 | optional server-backed dbt CI and remaining adapter refinements | adapter CI runs the integration project against `postgres-lakesoul` |
+| PR3 | snapshot CTAS primary key, `UPDATE ... FROM` rewrite, `alter_column_type`, snapshot integration test | snapshot runs twice with correct history; merged in #1417 |
+| PR4 | `pg_schema`, schema registry, custom-schema DDL/DML, adapter custom schemas | `dbt` integration passes with a non-public target schema and 2 threads |
+| PR5 | optional server-backed dbt CI and remaining adapter refinements | adapter CI runs the integration project against `postgres-lakesoul` |
 
 ## Boundaries
 
-- No multi-schema, `CREATE SCHEMA`, or cross-namespace models.
+- No cross-namespace models; one database per connection.
+- Non-public schemas are PG-only and invisible to Spark/Flink.
+- `search_path` is not implemented; names must be schema-qualified.
+- ACLs are still resolved by `(namespace, table_name)`; schema support is not
+  an RBAC boundary.
 - No materialized views.
+- `DROP SCHEMA CASCADE` is not implemented; a non-empty schema must be emptied
+  first.
 - No table rename; table/view materialization switches fail clearly.
 - View ACL is namespace-level; base-table ACLs still apply at scan time.
 - `pg_views` stays empty; dbt uses `pg_class`.

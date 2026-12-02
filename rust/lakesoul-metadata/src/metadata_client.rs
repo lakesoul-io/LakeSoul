@@ -3580,6 +3580,92 @@ impl MetaDataClient {
             .map(|wrapper| wrapper.namespace)
     }
 
+    /// The PostgreSQL schemas registered for a LakeSoul namespace.
+    ///
+    /// The registry is PG-only: it lets an empty schema survive a reconnect
+    /// and lets a new connection see a schema before its first table exists.
+    /// A database that predates the registry migration reports no schemas
+    /// instead of failing every catalog refresh.
+    pub async fn list_pg_schemas(&self, namespace: &str) -> Result<Vec<String>> {
+        let pool = self.pooled_client();
+        let pool = pool.lock().await.clone();
+        let rows = match pool
+            .query(
+                "select schema_name from pg.schemas \
+                 where schema_namespace = $1::TEXT order by schema_name",
+                QueryType::RW,
+                &[&namespace],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(LakeSoulMetaDataError::PostgresError(error))
+                if error.code()
+                    == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    /// The names of the tables in non-public PostgreSQL schemas of a
+    /// namespace, used only by the PG front end's snapshot listings.
+    pub async fn list_pg_schema_tables(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let pool = self.pooled_client();
+        let pool = pool.lock().await.clone();
+        let rows = pool
+            .query(
+                "select pg_schema, table_name from table_info \
+                 where table_namespace = $1::TEXT and pg_schema <> 'public' \
+                 order by pg_schema, table_name",
+                QueryType::RW,
+                &[&namespace],
+            )
+            .await?;
+        Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+    }
+
+    /// Register a PostgreSQL schema. Returns `true` when this call created
+    /// the row, and `false` when it already existed.
+    pub async fn create_pg_schema_if_not_exists(
+        &self,
+        namespace: &str,
+        schema: &str,
+    ) -> Result<bool> {
+        let pool = self.pooled_client();
+        let pool = pool.lock().await.clone();
+        let created = pool
+            .execute(
+                "insert into pg.schemas (schema_namespace, schema_name) \
+                 values ($1::TEXT, $2::TEXT) on conflict do nothing",
+                QueryType::RW,
+                &[&namespace, &schema],
+            )
+            .await?;
+        Ok(created > 0)
+    }
+
+    /// Remove a PostgreSQL schema registration. Returns `true` when a row was
+    /// removed.
+    pub async fn delete_pg_schema(&self, namespace: &str, schema: &str) -> Result<bool> {
+        let pool = self.pooled_client();
+        let pool = pool.lock().await.clone();
+        let deleted = pool
+            .execute(
+                "delete from pg.schemas \
+                 where schema_namespace = $1::TEXT and schema_name = $2::TEXT",
+                QueryType::RW,
+                &[&namespace, &schema],
+            )
+            .await?;
+        Ok(deleted > 0)
+    }
+
     pub async fn get_namespace_by_namespace(
         &self,
         namespace: &str,
