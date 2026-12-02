@@ -55,12 +55,81 @@ pub const PUBLIC_SCHEMA: &str = "public";
 pub struct PgLakeSoulCatalog {
     public_schema: Arc<PgPublicSchema>,
     temp_schema: Arc<crate::temp_table::PgTempSchema>,
+    /// PG-only custom schemas; `public` stays in `public_schema`.
+    custom_schemas: RwLock<BTreeMap<String, Arc<PgPublicSchema>>>,
+    factory: Arc<PgSchemaFactory>,
     virtual_schemas: RwLock<BTreeMap<String, Arc<dyn SchemaProvider>>>,
+}
+
+/// Everything a new custom-schema provider needs. The schemas are created at
+/// session start from `table_info` and registered dynamically by
+/// `CREATE SCHEMA` / the first table created in a schema.
+#[derive(Clone)]
+pub struct PgSchemaFactory {
+    client: MetaDataClientRef,
+    provider_options: LakeSoulProviderOptions,
+    namespace: String,
+    user: String,
+    access: Option<DomainAccess>,
+    acl: Option<Arc<AclEntry>>,
+    parameters: Arc<PgParameters>,
+    transaction: crate::transaction::SharedTransaction,
+    temp_tables: Arc<crate::temp_table::TempTableCatalog>,
+    view_catalog: Arc<crate::view_catalog::ViewCatalog>,
+    snapshot: Arc<CatalogSnapshot>,
+}
+
+impl std::fmt::Debug for PgSchemaFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgSchemaFactory{...}").finish()
+    }
+}
+
+impl PgSchemaFactory {
+    pub fn build(
+        &self,
+        schema: &str,
+        tables: impl IntoIterator<Item = String>,
+        domains: impl IntoIterator<Item = (String, String)>,
+    ) -> Arc<PgPublicSchema> {
+        let local = Arc::new(LakeSoulNamespace::with_pg_schema(
+            Arc::clone(&self.client),
+            self.provider_options.clone(),
+            &self.namespace,
+            schema,
+            Arc::clone(&self.snapshot),
+            tables,
+            domains,
+        ));
+        Arc::new(PgPublicSchema::new(
+            schema,
+            local,
+            None,
+            &self.namespace,
+            &self.user,
+            self.access.clone(),
+            self.acl.clone(),
+            Arc::clone(&self.parameters),
+            self.transaction.clone(),
+            Arc::clone(&self.temp_tables),
+            Arc::clone(&self.view_catalog),
+        ))
+    }
+}
+
+/// One non-public schema loaded from metadata at connection start.
+#[derive(Debug, Clone, Default)]
+pub struct PgSchemaSeed {
+    pub name: String,
+    pub tables: Vec<String>,
+    pub domains: Vec<(String, String)>,
 }
 
 impl PgLakeSoulCatalog {
     pub fn new(
         public_schema: Arc<PgPublicSchema>,
+        factory: Arc<PgSchemaFactory>,
+        custom_schemas: Vec<(String, Arc<PgPublicSchema>)>,
         temp_schema: Arc<crate::temp_table::PgTempSchema>,
     ) -> Self {
         let mut virtual_schemas: BTreeMap<String, Arc<dyn SchemaProvider>> =
@@ -72,8 +141,24 @@ impl PgLakeSoulCatalog {
         Self {
             public_schema,
             temp_schema,
+            custom_schemas: RwLock::new(custom_schemas.into_iter().collect()),
+            factory,
             virtual_schemas: RwLock::new(virtual_schemas),
         }
+    }
+
+    /// Register an empty custom schema, creating its provider on first use.
+    pub fn register_pg_schema(&self, name: &str) -> Arc<PgPublicSchema> {
+        let mut schemas = self.custom_schemas.write();
+        Arc::clone(
+            schemas
+                .entry(name.to_string())
+                .or_insert_with(|| self.factory.build(name, [], [])),
+        )
+    }
+
+    pub fn deregister_pg_schema(&self, name: &str) -> Option<Arc<PgPublicSchema>> {
+        self.custom_schemas.write().remove(name)
     }
 }
 
@@ -89,6 +174,9 @@ impl PgLakeSoulCatalog {
 /// after the next refresh, while queries resolve it at once. Foreign tables
 /// keep their own per-user rules.
 pub struct PgPublicSchema {
+    /// PostgreSQL schema this provider resolves. `public` keeps the shared
+    /// namespace snapshot; a custom schema is PG-only.
+    schema: String,
     local: Arc<LakeSoulNamespace>,
     federation: Option<Arc<FederationRuntime>>,
     database: String,
@@ -121,6 +209,7 @@ impl std::fmt::Debug for PgPublicSchema {
 impl PgPublicSchema {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        schema: &str,
         local: Arc<LakeSoulNamespace>,
         federation: Option<Arc<FederationRuntime>>,
         database: &str,
@@ -133,6 +222,7 @@ impl PgPublicSchema {
         view_catalog: Arc<crate::view_catalog::ViewCatalog>,
     ) -> Self {
         Self {
+            schema: schema.to_string(),
             local,
             federation,
             database: database.to_string(),
@@ -174,24 +264,31 @@ impl PgPublicSchema {
         )
     }
 
+    /// A pending-catalog key that keeps `public.foo` and `marts.foo` apart.
+    fn pending_key(&self, name: &str) -> String {
+        crate::ddl_transaction::pending_key(&self.schema, name)
+    }
+
     /// The block's pending provider or hidden marker for `name`, if any.
     fn pending(&self, name: &str) -> Option<Option<Arc<dyn TableProvider>>> {
         let transaction = self.transaction.lock();
         let state = transaction.as_ref()?;
-        if let Some(table) = state.catalog.table(name) {
+        let key = self.pending_key(name);
+        if let Some(table) = state.catalog.table(&key) {
             return Some(Some(table));
         }
-        state.catalog.is_hidden(name).then_some(None)
+        state.catalog.is_hidden(&key).then_some(None)
     }
 
     /// The block's pending view or hidden marker for `name`, if any.
     fn pending_view(&self, name: &str) -> Option<Option<Arc<dyn TableProvider>>> {
         let transaction = self.transaction.lock();
         let state = transaction.as_ref()?;
-        if let Some(view) = state.catalog.view(name) {
+        let key = self.pending_key(name);
+        if let Some(view) = state.catalog.view(&key) {
             return Some(Some(view));
         }
-        state.catalog.is_view_hidden(name).then_some(None)
+        state.catalog.is_view_hidden(&key).then_some(None)
     }
 
     #[cfg(test)]
@@ -210,8 +307,7 @@ impl PgPublicSchema {
             return true;
         };
         self.local
-            .snapshot()
-            .table_domain(self.local.namespace(), table)
+            .table_domain(table)
             .is_some_and(|domain| access.allows(&domain))
     }
 
@@ -257,13 +353,20 @@ impl SchemaProvider for PgPublicSchema {
                 }
             }
         }
-        names.extend(self.view_catalog.names());
+        names.extend(self.view_catalog.names(&self.schema));
         let transaction = self.transaction.lock();
         let mut names = match transaction.as_ref() {
             Some(state) => {
-                let mut names = state.catalog.table_names(names);
-                names.extend(state.catalog.view_names());
-                names.retain(|name| !state.catalog.is_view_hidden(name));
+                let mut names = state.catalog.table_names(&self.schema, names);
+                names.extend(state.catalog.view_names(&self.schema));
+                let prefix = if self.schema == PUBLIC_SCHEMA {
+                    String::new()
+                } else {
+                    format!("{}.", self.schema)
+                };
+                names.retain(|name| {
+                    !state.catalog.is_view_hidden(&format!("{prefix}{name}"))
+                });
                 names
             }
             None => names,
@@ -274,7 +377,9 @@ impl SchemaProvider for PgPublicSchema {
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
-        if let Some(temp) = self.temp_tables.get(name) {
+        if self.schema == PUBLIC_SCHEMA
+            && let Some(temp) = self.temp_tables.get(name)
+        {
             return Ok(Some(temp as Arc<dyn TableProvider>));
         }
         if let Some(pending) = self.pending(name) {
@@ -283,10 +388,11 @@ impl SchemaProvider for PgPublicSchema {
         if let Some(pending) = self.pending_view(name) {
             return Ok(pending);
         }
-        if let Some(view) = self.view_catalog.table(name) {
+        if let Some(view) = self.view_catalog.table(&self.schema, name) {
             return Ok(Some(view));
         }
-        if let Some(acl) = &self.acl
+        if self.schema == PUBLIC_SCHEMA
+            && let Some(acl) = &self.acl
             && !acl.view().table_is_visible(self.local.namespace(), name)
         {
             // A table created by another engine after this session's last ACL
@@ -305,7 +411,8 @@ impl SchemaProvider for PgPublicSchema {
                 return Ok(table.map(|table| self.pin_session_read(table)));
             }
         }
-        if let Some(federation) = &self.federation
+        if self.schema == PUBLIC_SCHEMA
+            && let Some(federation) = &self.federation
             && federation.is_foreign(&self.database, name)
         {
             if let Some(acl) = &self.acl
@@ -342,7 +449,7 @@ impl SchemaProvider for PgPublicSchema {
         {
             return Ok(Some(table));
         }
-        self.view_catalog.ensure_loaded(name).await
+        self.view_catalog.ensure_loaded(&self.schema, name).await
     }
 
     fn table_exist(&self, name: &str) -> bool {
@@ -352,10 +459,11 @@ impl SchemaProvider for PgPublicSchema {
         if let Some(pending) = self.pending_view(name) {
             return pending.is_some();
         }
-        if self.view_catalog.exists(name) {
+        if self.view_catalog.exists(&self.schema, name) {
             return true;
         }
-        if let Some(federation) = &self.federation
+        if self.schema == PUBLIC_SCHEMA
+            && let Some(federation) = &self.federation
             && federation.is_foreign(&self.database, name)
         {
             return self.acl.as_ref().is_none_or(|acl| {
@@ -418,12 +526,16 @@ impl CatalogProvider for PgLakeSoulCatalog {
             .cloned()
             .collect();
         names.push(PUBLIC_SCHEMA.to_string());
+        names.extend(self.custom_schemas.read().keys().cloned());
         names
     }
 
     fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
         if name == PUBLIC_SCHEMA {
             return Some(Arc::clone(&self.public_schema) as Arc<dyn SchemaProvider>);
+        }
+        if let Some(schema) = self.custom_schemas.read().get(name) {
+            return Some(Arc::clone(schema) as Arc<dyn SchemaProvider>);
         }
         self.virtual_schemas
             .read()
@@ -611,6 +723,7 @@ pub fn pg_lakesoul_catalog(
         crate::transaction::shared(),
         temp,
         view_catalog,
+        Vec::new(),
     )
 }
 
@@ -628,7 +741,21 @@ pub fn pg_lakesoul_catalog_with_federation(
     transaction: crate::transaction::SharedTransaction,
     temp_tables: Arc<crate::temp_table::TempTableCatalog>,
     view_catalog: Arc<crate::view_catalog::ViewCatalog>,
+    custom_schemas: Vec<PgSchemaSeed>,
 ) -> Arc<PgLakeSoulCatalog> {
+    let factory = Arc::new(PgSchemaFactory {
+        client: Arc::clone(&client),
+        provider_options: provider_options.clone(),
+        namespace: namespace.to_string(),
+        user: user.to_string(),
+        access: access.clone(),
+        acl: acl.clone(),
+        parameters: Arc::clone(&parameters),
+        transaction: transaction.clone(),
+        temp_tables: Arc::clone(&temp_tables),
+        view_catalog: Arc::clone(&view_catalog),
+        snapshot: Arc::clone(&snapshot),
+    });
     let local = Arc::new(LakeSoulNamespace::with_snapshot(
         client,
         provider_options,
@@ -636,6 +763,7 @@ pub fn pg_lakesoul_catalog_with_federation(
         snapshot,
     ));
     let public_schema = Arc::new(PgPublicSchema::new(
+        PUBLIC_SCHEMA,
         local,
         federation,
         namespace,
@@ -647,8 +775,17 @@ pub fn pg_lakesoul_catalog_with_federation(
         Arc::clone(&temp_tables),
         Arc::clone(&view_catalog),
     ));
+    let custom = custom_schemas
+        .into_iter()
+        .map(|seed| {
+            let provider = factory.build(&seed.name, seed.tables, seed.domains);
+            (seed.name, provider)
+        })
+        .collect();
     Arc::new(PgLakeSoulCatalog::new(
         public_schema,
+        factory,
+        custom,
         Arc::new(crate::temp_table::PgTempSchema::new(temp_tables)),
     ))
 }

@@ -721,14 +721,13 @@ async fn refusal_matrix_creates_nothing(h: &Harness) -> Result<()> {
         (
             "ddl_three_part",
             "CREATE TABLE other.public.ddl_three_part (id INT)",
-            "0A000",
+            "3D000",
         ),
         (
             "ddl_missing_schema",
             "CREATE TABLE nosuchschema.ddl_missing_schema (id INT)",
             "3F000",
         ),
-        ("ddl_create_schema", "CREATE SCHEMA ddl_schema", "0A000"),
         (
             "ddl_alter",
             "ALTER TABLE ddl_orders DROP COLUMN status",

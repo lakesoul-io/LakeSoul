@@ -1165,6 +1165,46 @@ impl StartupState {
             }
         }
         if let Some(client) = metadata {
+            match state::namespace_custom_tables(client, &namespace).await {
+                Ok(rows) => {
+                    for (table_id, table_path) in rows {
+                        let meta = Arc::clone(&self.meta);
+                        let table_id_for_log = table_id.clone();
+                        match bounded(
+                            CLEANUP_TIMEOUT,
+                            "drop custom-schema table",
+                            async move {
+                                meta.delete_table_by_table_id_cascade(
+                                    &table_id,
+                                    &table_path,
+                                )
+                                .await
+                                .map_err(|error| format!("{error:?}"))
+                            },
+                        )
+                        .await
+                        {
+                            Ok(()) => outcome.resources.push(format!(
+                                "custom-schema table {namespace}.{table_id_for_log} dropped"
+                            )),
+                            Err(error) => {
+                                reclaimed = false;
+                                outcome.errors.push(format!(
+                                    "drop custom-schema table {namespace}.{table_id_for_log}: {error:#}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    reclaimed = false;
+                    outcome.errors.push(format!(
+                        "list custom-schema tables for {namespace}: {error:#}"
+                    ));
+                }
+            }
+        }
+        if let Some(client) = metadata {
             match state::namespace_residue(client, &namespace, &table_ids).await {
                 Ok(residue) if residue.is_empty() => outcome.resources.push(format!(
                     "metadata rows of {namespace} and its {} table ids=0",

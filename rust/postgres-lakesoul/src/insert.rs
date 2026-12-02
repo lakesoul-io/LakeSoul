@@ -95,7 +95,6 @@ use lakesoul_datafusion::write_mode::{
 };
 use tokio_postgres::error::SqlState;
 
-use crate::catalog::PUBLIC_SCHEMA;
 use crate::ddl::{feature_not_supported, normalize_column_ident, normalize_ident};
 use crate::pg_error::{
     classify_error, metadata_retry_sqlstate, sqlstate_error, user_error,
@@ -107,7 +106,6 @@ const UNDEFINED_TABLE: &str = "42P01";
 /// SQLSTATE `undefined_column`.
 const UNDEFINED_COLUMN: &str = "42703";
 /// SQLSTATE `invalid_schema_name`.
-const INVALID_SCHEMA_NAME: &str = "3F000";
 /// SQLSTATE `invalid_catalog_name`.
 const INVALID_CATALOG_NAME: &str = "3D000";
 /// SQLSTATE `invalid_column_reference` (no unique constraint for the target).
@@ -723,6 +721,7 @@ async fn prepare(
     // directly, so both are refused there (see the branches below).
     reject_unsupported(insert)?;
     let (table_ref, table_name) = target_reference(&insert.table, database)?;
+    ensure_target_schema(session_context, database, &table_ref)?;
     let provider = session_context
         .table_provider(table_ref.clone())
         .await
@@ -1399,6 +1398,19 @@ fn table_name(insert: &Insert) -> String {
 
 /// The table reference PostgreSQL's catalog resolves, and the name a client
 /// wrote (for messages).
+/// Check that a write target's schema is visible before resolving its table.
+/// A catalog miss is PostgreSQL `3F000`, not `42P01` for the relation.
+pub(crate) fn ensure_target_schema(
+    session_context: &SessionContext,
+    database: &str,
+    table_ref: &datafusion::common::TableReference,
+) -> PgWireResult<()> {
+    if let Some(schema) = table_ref.schema() {
+        crate::ddl::schema_for(session_context, database, schema)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn target_reference(
     table: &TableObject,
     database: &str,
@@ -1424,14 +1436,9 @@ pub(crate) fn target_reference(
     match parts.as_slice() {
         [table] => Ok((TableReference::bare(table.clone()), written)),
         [schema, table] => {
-            if schema != PUBLIC_SCHEMA {
-                return Err(user_error(
-                    INVALID_SCHEMA_NAME,
-                    format!("schema \"{schema}\" does not exist"),
-                ));
-            }
+            crate::ddl::validate_schema_name(schema)?;
             Ok((
-                TableReference::partial(PUBLIC_SCHEMA, table.clone()),
+                TableReference::partial(schema.clone(), table.clone()),
                 written,
             ))
         }
@@ -1445,14 +1452,9 @@ pub(crate) fn target_reference(
                     ),
                 ));
             }
-            if schema != PUBLIC_SCHEMA {
-                return Err(user_error(
-                    INVALID_SCHEMA_NAME,
-                    format!("schema \"{schema}\" does not exist"),
-                ));
-            }
+            crate::ddl::validate_schema_name(schema)?;
             Ok((
-                TableReference::full(database, PUBLIC_SCHEMA, table.clone()),
+                TableReference::full(database, schema.clone(), table.clone()),
                 written,
             ))
         }
@@ -1578,6 +1580,7 @@ pub(crate) async fn execute_copy_write(
 ) -> PgWireResult<usize> {
     let (table_ref, table_name) =
         target_reference(&TableObject::TableName(table.clone()), database)?;
+    ensure_target_schema(session_context, database, &table_ref)?;
     let provider = session_context
         .table_provider(table_ref.clone())
         .await

@@ -409,9 +409,10 @@ impl IndexStatementHook {
     ) -> PgWireResult<Response> {
         validate_create_index_shape(create)?;
         let table = target_table(&self.database, &create.table_name)?;
-        let schema_provider = crate::ddl::public_schema_for(context, &self.database)?;
+        let schema_provider =
+            crate::ddl::schema_for(context, &self.database, &table.schema)?;
         let Some(provider) = schema_provider
-            .table(&table)
+            .table(table.bare())
             .await
             .map_err(|error| PgWireError::ApiError(Box::new(error)))?
         else {
@@ -427,11 +428,11 @@ impl IndexStatementHook {
                  table, whose definition belongs to its remote server"
             )));
         };
-        crate::acl::require_table_ddl(context, &self.database, &table)?;
+        crate::acl::require_table_ddl(context, &self.database, table.bare())?;
         let table_info = provider
             .primary_table_info()
             .await
-            .map_err(|error| crate::alter::publish_error(&table, error))?;
+            .map_err(|error| crate::alter::publish_error(table.bare(), error))?;
         if is_ivm_managed(&table_info.properties) {
             return Err(feature_not_supported(format!(
                 "CREATE INDEX on \"{table}\" is not supported: incremental view \
@@ -489,7 +490,7 @@ impl IndexStatementHook {
                 let config = vector_config(&spec)?;
                 declare_vector_index(
                     self.client.as_ref(),
-                    &table,
+                    table.bare(),
                     &self.database,
                     vec![config],
                 )
@@ -505,7 +506,7 @@ impl IndexStatementHook {
                 let config = text_config(&spec)?;
                 declare_text_index(
                     self.client.as_ref(),
-                    &table,
+                    table.bare(),
                     &self.database,
                     vec![config],
                 )
@@ -523,7 +524,7 @@ impl IndexStatementHook {
             if spec.kind == IndexKind::Vector {
                 lakesoul_datafusion::vector_index::mark_vector_index_available(
                     self.client.as_ref(),
-                    &table,
+                    table.bare(),
                     &self.database,
                     false,
                 )
@@ -545,7 +546,7 @@ impl IndexStatementHook {
             return Ok(Response::Execution(Tag::new("CREATE INDEX")));
         }
 
-        let table_name = table.clone();
+        let table_name = table.bare().to_string();
         let namespace = self.database.clone();
         let object_store_options = self.object_store_options.clone();
         let client_ref = Arc::clone(&self.client);
@@ -571,7 +572,7 @@ impl IndexStatementHook {
                     let _ =
                         lakesoul_datafusion::vector_index::mark_vector_index_available(
                             self.client.as_ref(),
-                            &table,
+                            table.bare(),
                             &self.database,
                             false,
                         )
@@ -604,17 +605,18 @@ impl IndexStatementHook {
     ) -> PgWireResult<Response> {
         let table = parse_reindex(original)?;
         let table = target_table(&self.database, &table)?;
-        let schema_provider = crate::ddl::public_schema_for(context, &self.database)?;
-        if !schema_provider.table_exist(&table) {
+        let schema_provider =
+            crate::ddl::schema_for(context, &self.database, &table.schema)?;
+        if !schema_provider.table_exist(table.bare()) {
             return Err(user_error(
                 UNDEFINED_TABLE,
                 format!("relation \"{table}\" does not exist"),
             ));
         }
-        crate::acl::require_table_ddl(context, &self.database, &table)?;
+        crate::acl::require_table_ddl(context, &self.database, table.bare())?;
         let report = rebuild_in_background(
             Arc::clone(&self.client),
-            table.clone(),
+            table.bare().to_string(),
             self.database.clone(),
             RebuildKind::All,
             self.object_store_options.clone(),

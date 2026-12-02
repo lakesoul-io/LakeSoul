@@ -216,6 +216,7 @@ async fn prepare_with(
 ) -> PgWireResult<PlannedUpdate> {
     let (table_ref, table_name) =
         target_reference(&table_object(&update.table)?, database)?;
+    crate::insert::ensure_target_schema(session_context, database, &table_ref)?;
     let provider = session_context
         .table_provider(table_ref.clone())
         .await

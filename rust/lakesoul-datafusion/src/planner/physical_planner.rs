@@ -203,14 +203,20 @@ impl PhysicalPlanner for LakeSoulPhysicalPlanner {
                 // latest published definition at Execute, as PostgreSQL
                 // replans it. A transaction block's pending definition is the
                 // exception: its provider is authoritative until COMMIT.
+                let source_info = source_provider.table_info();
                 let table_info = if source_provider.is_pending_definition() {
-                    source_provider.table_info()
+                    source_info
                 } else {
-                    let namespace = source_provider.table_info().table_namespace.clone();
+                    let namespace = source_info.table_namespace.clone();
+                    // `table_name` keeps the SQL spelling. Resolve the
+                    // published row by the schema the catalog actually picked:
+                    // a bare name is `public`, while `marts.t` must not fall
+                    // back to the same-named public table.
+                    let schema = lakesoul_metadata::pg_schema_of(source_info.as_ref());
                     let name = table_name.table();
                     match source_provider
                         .metadata_client()
-                        .get_table_info_by_table_name(name, &namespace)
+                        .get_table_info_by_schema_and_table_name(name, &namespace, schema)
                         .await
                     {
                         Ok(Some(info)) => Arc::new(info),

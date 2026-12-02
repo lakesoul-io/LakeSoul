@@ -224,10 +224,16 @@ impl StagedWriteSink for BlockSink {
                     "transaction ended before table access".to_owned(),
                 )
             })?;
+            // Block DDL is keyed by schema-qualified name; the provider's
+            // table_info only carries the bare name.
+            let key = crate::ddl_transaction::pending_key(
+                lakesoul_metadata::pg_schema_of(table),
+                &table.table_name,
+            );
             if state
                 .ddl
                 .creates
-                .get(&table.table_name)
+                .get(&key)
                 .is_some_and(|create| create.table_info.table_id == table.table_id)
             {
                 // This table has no published metadata row yet.
@@ -236,7 +242,7 @@ impl StagedWriteSink for BlockSink {
             let original = state
                 .ddl
                 .alters
-                .get(&table.table_name)
+                .get(&key)
                 .filter(|alter| &alter.final_info == table)
                 .map(|alter| alter.expected.clone());
             (
@@ -611,14 +617,18 @@ impl LakeSoulTransactionHook {
 
         let mut plans: Vec<TablePlan> = Vec::new();
         for write in &published_writes {
+            let key = crate::ddl_transaction::pending_key(
+                lakesoul_metadata::pg_schema_of(&write.table_info),
+                &write.table_info.table_name,
+            );
             let effective = ddl
                 .creates
-                .get(&write.table_info.table_name)
+                .get(&key)
                 .filter(|create| create.table_info.table_id == write.table_info.table_id)
                 .map(|create| create.table_info.clone())
                 .or_else(|| {
                     ddl.alters
-                        .get(&write.table_info.table_name)
+                        .get(&key)
                         .filter(|alter| {
                             alter.final_info.table_id == write.table_info.table_id
                         })

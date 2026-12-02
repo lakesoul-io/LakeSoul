@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
-use datafusion::catalog::SchemaProvider;
+use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::common::{Constraints, TableReference, ToDFSchema};
 use datafusion::dataframe::DataFrame;
 use datafusion::datasource::ViewTable;
@@ -32,8 +32,8 @@ use datafusion::sql::sqlparser::ast::{
     AlterTable, AlterTableOperation, ColumnDef, ColumnOption, ConstraintCharacteristics,
     CreateTable, CreateTableOptions, CreateView, DataType as SqlDataType,
     ExactNumberInfo, Expr, HiveDistributionStyle, Ident, IndexColumn, IndexOption,
-    IndexType, ObjectName, ObjectType, Query, RenameTableNameKind, SqlOption, Statement,
-    TableConstraint, TimezoneInfo, UnaryOperator, Value,
+    IndexType, ObjectName, ObjectType, Query, RenameTableNameKind, SchemaName, SqlOption,
+    Statement, TableConstraint, TimezoneInfo, UnaryOperator, Value,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -77,6 +77,8 @@ const DUPLICATE_COLUMN: &str = "42701";
 const INVALID_TABLE_DEFINITION: &str = "42P16";
 const SYNTAX_ERROR: &str = "42601";
 const INVALID_SCHEMA_NAME: &str = "3F000";
+const INVALID_CATALOG_NAME: &str = "3D000";
+const DEPENDENT_OBJECTS: &str = "2BP01";
 const INVALID_PARAMETER_VALUE: &str = "22023";
 const WRONG_OBJECT_TYPE: &str = "42809";
 const INTERNAL_ERROR: &str = "XX000";
@@ -105,6 +107,15 @@ pub(crate) fn public_schema_for(
     context: &SessionContext,
     database: &str,
 ) -> PgWireResult<Arc<dyn SchemaProvider>> {
+    schema_for(context, database, PUBLIC_SCHEMA)
+}
+
+/// Resolve one PG schema provider of the connection's database.
+pub(crate) fn schema_for(
+    context: &SessionContext,
+    database: &str,
+    schema: &str,
+) -> PgWireResult<Arc<dyn SchemaProvider>> {
     let catalog = context
         .state()
         .catalog_list()
@@ -115,40 +126,122 @@ pub(crate) fn public_schema_for(
                 format!("database \"{database}\" does not exist"),
             )
         })?;
-    catalog.schema(PUBLIC_SCHEMA).ok_or_else(|| {
-        user_error(INVALID_SCHEMA_NAME, "schema \"public\" does not exist")
+    catalog.schema(schema).ok_or_else(|| {
+        user_error(
+            INVALID_SCHEMA_NAME,
+            format!("schema \"{schema}\" does not exist"),
+        )
     })
 }
 
-/// Resolve a PG object name to a table in the connection's `public` schema.
-pub(crate) fn target_table(_database: &str, name: &ObjectName) -> PgWireResult<String> {
-    let parts = name_parts(name)?;
-    match parts.as_slice() {
-        [table] => Ok(table.clone()),
-        [schema, table] if schema == PUBLIC_SCHEMA => Ok(table.clone()),
-        [schema, _] => Err(user_error(
-            INVALID_SCHEMA_NAME,
-            format!("schema \"{schema}\" does not exist"),
-        )),
-        _ => Err(feature_not_supported(
-            "cross-database CREATE/DROP/ALTER TABLE is not supported: a \
-             connection addresses exactly one database"
-                .to_string(),
-        )),
+/// One PostgreSQL relation name: the schema and the table.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct PgName {
+    pub schema: String,
+    pub table: String,
+}
+
+impl PgName {
+    pub(crate) fn new(schema: impl Into<String>, table: impl Into<String>) -> Self {
+        Self {
+            schema: schema.into(),
+            table: table.into(),
+        }
     }
+
+    /// The name a Spark/Flink/metadata lookup uses for a public table. A
+    /// custom schema is PG-only and is resolved separately.
+    pub(crate) fn bare(&self) -> &str {
+        &self.table
+    }
+
+    /// Canonical key for the block overlay and DDL change maps.
+    pub(crate) fn qualified(&self) -> String {
+        format!("{}.{}", self.schema, self.table)
+    }
+}
+
+impl std::fmt::Display for PgName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.schema == PUBLIC_SCHEMA {
+            f.write_str(&self.table)
+        } else {
+            write!(f, "{}.{}", self.schema, self.table)
+        }
+    }
+}
+
+/// Resolve a PG object name inside the connection's database. Unqualified
+/// names select `public` until the session sets `search_path`; two-part names
+/// select a schema; three-part names must name the connection's database.
+pub(crate) fn target_table(database: &str, name: &ObjectName) -> PgWireResult<PgName> {
+    let parts = name_parts(name)?;
+    let (schema, table) = match parts.as_slice() {
+        [table] => return Ok(PgName::new(PUBLIC_SCHEMA, table.clone())),
+        [schema, table] => (schema, table),
+        [catalog, schema, table] => {
+            if catalog != database {
+                return Err(user_error(
+                    INVALID_CATALOG_NAME,
+                    format!(
+                        "cross-database reference \"{catalog}\": this connection \
+                         uses database \"{database}\""
+                    ),
+                ));
+            }
+            (schema, table)
+        }
+        _ => {
+            return Err(feature_not_supported(
+                "cross-database CREATE/DROP/ALTER TABLE is not supported: a \
+                 connection addresses exactly one database"
+                    .to_string(),
+            ));
+        }
+    };
+    validate_schema_name(schema)?;
+    Ok(PgName::new(schema.clone(), table.clone()))
+}
+
+/// The single identifier of a `CREATE SCHEMA` name.
+fn simple_schema_name(name: &SchemaName) -> PgWireResult<String> {
+    let SchemaName::Simple(name) = name else {
+        return Err(feature_not_supported(
+            "CREATE SCHEMA AUTHORIZATION is not supported".to_string(),
+        ));
+    };
+    let parts = name_parts(name)?;
+    let [schema] = parts.as_slice() else {
+        return Err(feature_not_supported(
+            "CREATE SCHEMA accepts one schema name".to_string(),
+        ));
+    };
+    validate_schema_name(schema)?;
+    Ok(schema.clone())
+}
+
+/// Reject names that cannot be a PostgreSQL schema in this front end.
+pub(crate) fn validate_schema_name(schema: &str) -> PgWireResult<()> {
+    if schema.is_empty() || schema == "pg_catalog" || schema == "information_schema" {
+        return Err(user_error(
+            INVALID_SCHEMA_NAME,
+            format!("schema \"{schema}\" is reserved"),
+        ));
+    }
+    validate_name(schema)
 }
 
 /// A table name resolved for `DROP TABLE`: a session temp table or a
 /// persistent `public` table.
 enum DropTarget {
     Temp(String),
-    Table(String),
+    Table(PgName),
 }
 
 impl DropTarget {
     fn name(&self) -> &str {
         match self {
-            Self::Temp(name) | Self::Table(name) => name,
+            Self::Temp(name) | Self::Table(PgName { table: name, .. }) => name,
         }
     }
 }
@@ -232,13 +325,12 @@ impl DdlStatementHook {
         Ok(Response::Execution(Tag::new("CREATE DATABASE")))
     }
 
-    /// `public` of the connection's own database: the only schema DDL can
-    /// target, matching the catalog layer's one-database/one-namespace view.
-    fn public_schema(
+    fn schema_provider(
         &self,
         context: &SessionContext,
+        schema: &str,
     ) -> PgWireResult<Arc<dyn SchemaProvider>> {
-        public_schema_for(context, &self.database)
+        schema_for(context, &self.database, schema)
     }
 
     /// Table name from a PG object name.
@@ -246,7 +338,7 @@ impl DdlStatementHook {
     /// One part is `public.<name>`; two parts must name the `public` schema;
     /// three parts would address another database, which this server refuses
     /// like the query path does.
-    fn target(&self, name: &ObjectName) -> PgWireResult<String> {
+    fn target(&self, name: &ObjectName) -> PgWireResult<PgName> {
         target_table(&self.database, name)
     }
 
@@ -266,19 +358,19 @@ impl DdlStatementHook {
                 if temp.as_ref().is_some_and(|temp| temp.exists(table)) {
                     Ok(DropTarget::Temp(table.clone()))
                 } else {
-                    Ok(DropTarget::Table(table.clone()))
+                    Ok(DropTarget::Table(PgName::new(PUBLIC_SCHEMA, table.clone())))
                 }
             }
             [schema, table] if schema == crate::temp_table::TEMP_SCHEMA => {
                 Ok(DropTarget::Temp(table.clone()))
             }
-            [schema, table] if schema == PUBLIC_SCHEMA => {
-                Ok(DropTarget::Table(table.clone()))
+            [schema, table] => {
+                validate_schema_name(schema)?;
+                Ok(DropTarget::Table(PgName::new(
+                    schema.clone(),
+                    table.clone(),
+                )))
             }
-            [schema, _] => Err(user_error(
-                INVALID_SCHEMA_NAME,
-                format!("schema \"{schema}\" does not exist"),
-            )),
             _ => Err(feature_not_supported(
                 "cross-database DROP TABLE is not supported: a connection \
                  addresses exactly one database"
@@ -287,16 +379,33 @@ impl DdlStatementHook {
         }
     }
 
-    fn table_location(&self, warehouse: &str, table: &str) -> PgWireResult<String> {
-        // The database and the table become path segments; validation keeps
-        // them from adding segments of their own.
+    fn table_location(
+        &self,
+        warehouse: &str,
+        schema: &str,
+        table: &str,
+    ) -> PgWireResult<String> {
+        // The database, schema and table become path segments; validation
+        // keeps them from adding segments of their own. `public` keeps the
+        // legacy path so existing tables are not moved.
         validate_name(&self.database)?;
-        Ok(format!(
-            "{}/{}/{}",
-            warehouse.trim_end_matches('/'),
-            self.database,
-            table
-        ))
+        validate_schema_name(schema)?;
+        if schema == PUBLIC_SCHEMA {
+            Ok(format!(
+                "{}/{}/{}",
+                warehouse.trim_end_matches('/'),
+                self.database,
+                table
+            ))
+        } else {
+            Ok(format!(
+                "{}/{}/{}/{}",
+                warehouse.trim_end_matches('/'),
+                self.database,
+                schema,
+                table
+            ))
+        }
     }
 
     /// Validate and build a new table without publishing it.
@@ -304,7 +413,7 @@ impl DdlStatementHook {
         &self,
         create: &CreateTable,
         context: &SessionContext,
-    ) -> PgWireResult<(String, LakeSoulTableProvider)> {
+    ) -> PgWireResult<(PgName, LakeSoulTableProvider)> {
         reject_unsupported_create(create)?;
         crate::acl::require_namespace_write(context, &self.database)?;
         let table = self.target(&create.name)?;
@@ -314,12 +423,12 @@ impl DdlStatementHook {
         let partition_cols = partition_columns(&create.hive_distribution, &schema)?;
         let mut options = table_options(&create.table_options)?;
         crate::index_ddl::normalize_and_validate_index_options(
-            &table,
+            table.bare(),
             &mut options,
             &schema,
             &primary_keys,
         )?;
-        check_create_options(&table, &options)?;
+        check_create_options(table.bare(), &options)?;
         let provider = self
             .prepare_table(
                 &table,
@@ -340,7 +449,7 @@ impl DdlStatementHook {
     #[allow(clippy::too_many_arguments)]
     async fn prepare_table(
         &self,
-        table: &str,
+        table: &PgName,
         schema: &Schema,
         primary_key: Option<&[usize]>,
         partition_cols: Vec<String>,
@@ -357,12 +466,12 @@ impl DdlStatementHook {
         })?;
         let primary_keys = primary_key_names(schema, primary_key);
         crate::index_ddl::normalize_and_validate_index_options(
-            table,
+            table.bare(),
             &mut options,
             schema,
             &primary_keys,
         )?;
-        check_create_options(table, &options)?;
+        check_create_options(table.bare(), &options)?;
 
         let mut location_options = options;
         location_options
@@ -379,6 +488,9 @@ impl DdlStatementHook {
             location_options.insert(DOMAIN_OPTION.to_string(), domain.clone());
         }
         location_options.insert(CREATOR_OPTION.to_string(), self.user.clone());
+        // The provider reads this reserved option into `TableInfo.pg_schema`.
+        location_options.insert("pg_schema".to_string(), table.schema.clone());
+        location_options.insert("lakesoul_namespace".to_string(), self.database.clone());
 
         let mut constraints = Constraints::default();
         if let Some(indices) = primary_key {
@@ -395,8 +507,12 @@ impl DdlStatementHook {
             ),
             // The provider reads the namespace from the schema part of the
             // name; registration below uses the bare table name in `public`.
-            name: TableReference::partial(self.database.clone(), table.to_string()),
-            locations: vec![self.table_location(warehouse, table)?],
+            name: TableReference::partial(table.schema.clone(), table.table.clone()),
+            locations: vec![self.table_location(
+                warehouse,
+                &table.schema,
+                &table.table,
+            )?],
             file_type: "LAKESOUL".to_string(),
             table_partition_cols: partition_cols,
             if_not_exists,
@@ -418,7 +534,10 @@ impl DdlStatementHook {
         )
         .await
         .map_err(|error| {
-            user_error("XX000", format!("creating table \"{table}\": {error}"))
+            user_error(
+                "XX000",
+                format!("creating table \"{}\": {error}", table.table),
+            )
         })
     }
 
@@ -508,16 +627,19 @@ impl DdlStatementHook {
         Ok(Schema::new_with_metadata(fields, schema.metadata().clone()))
     }
 
-    /// Run `INSERT INTO <table> <query>` through the ordinary insert path.
+    /// Run `INSERT INTO <schema>.<table> <query>` through the ordinary
+    /// insert path. The schema is kept: a bare target would re-resolve through
+    /// the session's default schema and could write the same-named public
+    /// table instead of the CTAS target.
     async fn insert_query(
         &self,
-        table: &str,
+        table: &PgName,
         query: &Query,
         context: &SessionContext,
         status: TransactionStatus,
     ) -> PgWireResult<Response> {
-        let quoted = table.replace('"', "\"\"");
-        let sql = format!("INSERT INTO \"{quoted}\" {query}");
+        let target = TableReference::partial(table.schema.clone(), table.table.clone());
+        let sql = format!("INSERT INTO {} {query}", target.to_quoted_string());
         let statements = Parser::parse_sql(&PostgreSqlDialect {}, &sql)
             .map_err(|error| user_error(SYNTAX_ERROR, error.to_string()))?;
         let Some(Statement::Insert(insert)) = statements.into_iter().next() else {
@@ -541,17 +663,20 @@ impl DdlStatementHook {
         &self,
         create: &CreateTable,
         context: &SessionContext,
-    ) -> PgWireResult<(String, LakeSoulTableProvider, DataFrame)> {
+    ) -> PgWireResult<(PgName, LakeSoulTableProvider, DataFrame)> {
         reject_unsupported_ctas(create)?;
         crate::acl::require_namespace_write(context, &self.database)?;
         let table = self.target(&create.name)?;
         self.ensure_no_view(&table, context)?;
         if crate::temp_table::temp_catalog(context)
-            .is_some_and(|temp| temp.exists(&table))
+            .is_some_and(|temp| temp.exists(&table.table))
         {
             return Err(user_error(
                 DUPLICATE_TABLE,
-                format!("relation \"{table}\" already exists as a temporary table"),
+                format!(
+                    "relation \"{}\" already exists as a temporary table",
+                    table.table
+                ),
             ));
         }
         let data = self.query_dataframe(create, context).await?;
@@ -579,10 +704,10 @@ impl DdlStatementHook {
         status: TransactionStatus,
     ) -> PgWireResult<Response> {
         let (table, provider, _data) = self.prepare_create_as(create, context).await?;
-        let schema_provider = self.public_schema(context)?;
+        let schema_provider = self.schema_provider(context, &table.schema)?;
         let provider: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(provider);
         let existed = schema_provider
-            .register_table(table.clone(), provider)
+            .register_table(table.bare().to_string(), provider)
             .map_err(|error| PgWireError::ApiError(Box::new(error)))?
             .is_some();
         if existed {
@@ -601,7 +726,7 @@ impl DdlStatementHook {
             // PostgreSQL's CTAS is atomic. Outside a block there is no staged
             // metadata to roll back, so remove the target on a best-effort
             // basis.
-            let _ = schema_provider.deregister_table(&table);
+            let _ = schema_provider.deregister_table(table.bare());
             return Err(error);
         }
         Ok(Response::Execution(Tag::new("SELECT")))
@@ -615,8 +740,8 @@ impl DdlStatementHook {
         status: TransactionStatus,
     ) -> PgWireResult<Response> {
         let (table, provider, _data) = self.prepare_create_as(create, context).await?;
-        let schema_provider = self.public_schema(context)?;
-        if schema_provider.table_exist(&table) {
+        let schema_provider = self.schema_provider(context, &table.schema)?;
+        if schema_provider.table_exist(table.bare()) {
             if create.if_not_exists {
                 return Ok(Response::Execution(Tag::new("SELECT")));
             }
@@ -628,7 +753,7 @@ impl DdlStatementHook {
         if transaction
             .lock()
             .as_ref()
-            .is_some_and(|state| state.catalog.view_info(&table).is_some())
+            .is_some_and(|state| state.catalog.view_info(&table.qualified()).is_some())
         {
             return Err(user_error(
                 DUPLICATE_TABLE,
@@ -647,8 +772,8 @@ impl DdlStatementHook {
                         .to_string(),
                 ));
             };
-            if state.ddl.creates.contains_key(&table)
-                || state.catalog.table(&table).is_some()
+            let key = table.qualified();
+            if state.ddl.creates.contains_key(&key) || state.catalog.table(&key).is_some()
             {
                 if create.if_not_exists {
                     return Ok(Response::Execution(Tag::new("SELECT")));
@@ -659,11 +784,11 @@ impl DdlStatementHook {
                 ));
             }
             state.ddl.creates.insert(
-                table.clone(),
+                key.clone(),
                 crate::ddl_transaction::PendingCreate { table_info },
             );
-            state.catalog.register(table.clone(), pending_provider);
-            state.pending_acl.created.insert(table.clone());
+            state.catalog.register(key.clone(), pending_provider);
+            state.pending_acl.created.insert(key);
         }
         let query = create.query.as_ref().ok_or_else(|| {
             user_error(INTERNAL_ERROR, "CTAS without a query".to_string())
@@ -769,8 +894,12 @@ impl DdlStatementHook {
     }
 
     /// A persistent view and a table share one PostgreSQL namespace.
-    fn ensure_no_view(&self, table: &str, context: &SessionContext) -> PgWireResult<()> {
-        if self.views(context)?.exists(table) {
+    fn ensure_no_view(
+        &self,
+        table: &PgName,
+        context: &SessionContext,
+    ) -> PgWireResult<()> {
+        if self.views(context)?.exists(&table.schema, &table.table) {
             return Err(user_error(
                 DUPLICATE_TABLE,
                 format!("relation \"{table}\" already exists"),
@@ -922,22 +1051,23 @@ impl DdlStatementHook {
         crate::acl::require_namespace_write(context, &self.database)?;
         let table = self.target(&create.name)?;
         let catalog = self.views(context)?;
-        let schema_provider = self.public_schema(context)?;
+        let schema_provider = self.schema_provider(context, &table.schema)?;
+        let key = table.qualified();
         let (pending_view, pending_hidden) =
             transaction.map_or((None, false), |transaction| {
                 transaction.lock().as_ref().map_or((None, false), |state| {
                     (
-                        state.catalog.view_info(&table),
-                        state.catalog.is_view_hidden(&table),
+                        state.catalog.view_info(&key),
+                        state.catalog.is_view_hidden(&key),
                     )
                 })
             });
         let existing = if pending_hidden {
             None
         } else {
-            catalog.info(&table).or(pending_view)
+            catalog.info(&table.schema, &table.table).or(pending_view)
         };
-        if schema_provider.table_exist(&table) && existing.is_none() {
+        if schema_provider.table_exist(table.bare()) && existing.is_none() {
             return Err(user_error(
                 DUPLICATE_TABLE,
                 format!("relation \"{table}\" already exists"),
@@ -1001,8 +1131,8 @@ impl DdlStatementHook {
                 .map(|view| view.view_id.clone())
                 .unwrap_or_else(|| Uuid::new_v4().to_string()),
             view_namespace: self.database.clone(),
-            view_schema: PUBLIC_SCHEMA.to_string(),
-            view_name: table.clone(),
+            view_schema: table.schema.clone(),
+            view_name: table.table.clone(),
             definition,
             table_schema,
             table_schema_arrow_ipc: ipc,
@@ -1025,7 +1155,7 @@ impl DdlStatementHook {
                 ));
             };
             state.ddl.views.push(change);
-            state.catalog.register_view(table.clone(), provider, info);
+            state.catalog.register_view(key, provider, info);
         } else {
             self.commit_view_changes(vec![change]).await?;
             catalog
@@ -1044,28 +1174,31 @@ impl DdlStatementHook {
         transaction: Option<&crate::transaction::SharedTransaction>,
     ) -> PgWireResult<Response> {
         let catalog = self.views(context)?;
-        let schema_provider = self.public_schema(context)?;
-        let mut targets: Vec<(String, PgViewInfo)> = Vec::new();
+        let mut targets: Vec<(PgName, PgViewInfo)> = Vec::new();
         for name in names {
             let table = self.target(name)?;
             if targets.iter().any(|(existing, _)| existing == &table) {
                 continue;
             }
+            let key = table.qualified();
             let (pending, hidden) = transaction.map_or((None, false), |transaction| {
                 transaction.lock().as_ref().map_or((None, false), |state| {
                     (
-                        state.catalog.view_info(&table),
-                        state.catalog.is_view_hidden(&table),
+                        state.catalog.view_info(&key),
+                        state.catalog.is_view_hidden(&key),
                     )
                 })
             });
             let info = if hidden {
                 None
             } else {
-                catalog.info(&table).or(pending)
+                catalog.info(&table.schema, &table.table).or(pending)
             };
             let Some(info) = info else {
-                if schema_provider.table_exist(&table) {
+                if self
+                    .schema_provider(context, &table.schema)?
+                    .table_exist(table.bare())
+                {
                     return Err(user_error(
                         WRONG_OBJECT_TYPE,
                         format!("\"{table}\" is not a view"),
@@ -1093,7 +1226,7 @@ impl DdlStatementHook {
                 state.ddl.views.push(PgViewChange::Drop {
                     view_id: info.view_id.clone(),
                 });
-                state.catalog.hide_view(table.clone());
+                state.catalog.hide_view(table.qualified());
             }
         } else {
             self.commit_view_changes(
@@ -1106,7 +1239,7 @@ impl DdlStatementHook {
             )
             .await?;
             for (table, _) in &targets {
-                catalog.remove(table);
+                catalog.remove(&table.schema, &table.table);
             }
         }
         Ok(Response::Execution(Tag::new("DROP VIEW")))
@@ -1128,34 +1261,47 @@ impl DdlStatementHook {
         };
         let table = self.target(&alter.name)?;
         let catalog = self.views(context)?;
+        let key = table.qualified();
         let pending = transaction.and_then(|transaction| {
             transaction
                 .lock()
                 .as_ref()
-                .and_then(|state| state.catalog.view_info(&table))
+                .and_then(|state| state.catalog.view_info(&key))
         });
-        let Some(info) = catalog.info(&table).or(pending) else {
+        let Some(info) = catalog.info(&table.schema, &table.table).or(pending) else {
             return Ok(None);
         };
         let new_name = match table_name {
             RenameTableNameKind::As(name) | RenameTableNameKind::To(name) => name,
         };
-        let new_table = self.target(new_name)?;
+        let new_table_name = new_name
+            .0
+            .last()
+            .and_then(|part| part.as_ident())
+            .ok_or_else(|| {
+                user_error(
+                    INVALID_TABLE_DEFINITION,
+                    "invalid rename target".to_string(),
+                )
+            })?;
+        let new_table =
+            PgName::new(table.schema.clone(), normalize_ident(new_table_name)?);
         if new_table == table {
             return Ok(Some(Response::Execution(Tag::new("ALTER TABLE"))));
         }
-        let schema_provider = self.public_schema(context)?;
+        let schema_provider = self.schema_provider(context, &table.schema)?;
+        let new_key = new_table.qualified();
         let (pending_new, new_hidden) =
             transaction.map_or((None, false), |transaction| {
                 transaction.lock().as_ref().map_or((None, false), |state| {
                     (
-                        state.catalog.view_info(&new_table),
-                        state.catalog.is_view_hidden(&new_table),
+                        state.catalog.view_info(&new_key),
+                        state.catalog.is_view_hidden(&new_key),
                     )
                 })
             });
-        if schema_provider.table_exist(&new_table)
-            || (catalog.exists(&new_table) && !new_hidden)
+        if schema_provider.table_exist(new_table.bare())
+            || (catalog.exists(&new_table.schema, &new_table.table) && !new_hidden)
             || pending_new.is_some()
         {
             return Err(user_error(
@@ -1173,8 +1319,8 @@ impl DdlStatementHook {
                 ));
             };
             let provider = catalog
-                .table(&table)
-                .or_else(|| state.catalog.view(&table))
+                .table(&table.schema, &table.table)
+                .or_else(|| state.catalog.view(&key))
                 .ok_or_else(|| {
                     user_error(
                         INTERNAL_ERROR,
@@ -1182,24 +1328,115 @@ impl DdlStatementHook {
                     )
                 })?;
             let mut info = info;
-            info.view_name = new_table.clone();
+            info.view_name = new_table.table.clone();
             state.ddl.views.push(PgViewChange::Rename {
                 view_id: info.view_id.clone(),
-                new_name: new_table.clone(),
+                new_name: new_table.table.clone(),
             });
-            state.catalog.hide_view(table.clone());
-            state
-                .catalog
-                .register_view(new_table.clone(), provider, info);
+            state.catalog.hide_view(key);
+            state.catalog.register_view(new_key, provider, info);
         } else {
             self.commit_view_changes(vec![PgViewChange::Rename {
                 view_id: info.view_id,
-                new_name: new_table.clone(),
+                new_name: new_table.table.clone(),
             }])
             .await?;
-            catalog.rename(&table, &new_table);
+            catalog.rename(&table.schema, &table.table, &new_table.table);
         }
         Ok(Some(Response::Execution(Tag::new("ALTER TABLE"))))
+    }
+
+    async fn create_schema(
+        &self,
+        schema_name: &SchemaName,
+        context: &SessionContext,
+    ) -> PgWireResult<Response> {
+        let name = simple_schema_name(schema_name)?;
+        if name == PUBLIC_SCHEMA {
+            return Ok(Response::Execution(Tag::new("CREATE SCHEMA")));
+        }
+        let catalog = context
+            .state()
+            .catalog_list()
+            .catalog(&self.database)
+            .ok_or_else(|| {
+                user_error(
+                    UNDEFINED_TABLE,
+                    format!("database \"{}\" does not exist", self.database),
+                )
+            })?;
+        catalog
+            .as_ref()
+            .downcast_ref::<crate::catalog::PgLakeSoulCatalog>()
+            .ok_or_else(|| {
+                user_error(
+                    INTERNAL_ERROR,
+                    "the connection catalog is not a LakeSoul catalog".to_string(),
+                )
+            })?
+            .register_pg_schema(&name);
+        Ok(Response::Execution(Tag::new("CREATE SCHEMA")))
+    }
+
+    async fn drop_schema(
+        &self,
+        if_exists: bool,
+        names: &[ObjectName],
+        context: &SessionContext,
+    ) -> PgWireResult<Response> {
+        let catalog = context
+            .state()
+            .catalog_list()
+            .catalog(&self.database)
+            .ok_or_else(|| {
+                user_error(
+                    UNDEFINED_TABLE,
+                    format!("database \"{}\" does not exist", self.database),
+                )
+            })?;
+        let catalog = catalog
+            .as_ref()
+            .downcast_ref::<crate::catalog::PgLakeSoulCatalog>()
+            .ok_or_else(|| {
+                user_error(
+                    INTERNAL_ERROR,
+                    "the connection catalog is not a LakeSoul catalog".to_string(),
+                )
+            })?;
+        for name in names {
+            let parts = name_parts(name)?;
+            let [schema] = parts.as_slice() else {
+                return Err(feature_not_supported(
+                    "DROP SCHEMA accepts one schema name".to_string(),
+                ));
+            };
+            validate_schema_name(schema)?;
+            if schema == PUBLIC_SCHEMA {
+                return Err(feature_not_supported(
+                    "cannot drop the public schema".to_string(),
+                ));
+            }
+            let Some(provider) = catalog.schema(schema) else {
+                if if_exists {
+                    continue;
+                }
+                return Err(user_error(
+                    INVALID_SCHEMA_NAME,
+                    format!("schema \"{schema}\" does not exist"),
+                ));
+            };
+            let has_views = !self.views(context)?.names(schema).is_empty();
+            if !provider.table_names().is_empty() || has_views {
+                return Err(user_error(
+                    DEPENDENT_OBJECTS,
+                    format!(
+                        "cannot drop schema \"{schema}\" because other objects depend on it"
+                    ),
+                ));
+            }
+            catalog.deregister_pg_schema(schema);
+        }
+        Ok(Response::Execution(Tag::new("DROP SCHEMA")))
     }
 
     async fn create_table(
@@ -1209,9 +1446,9 @@ impl DdlStatementHook {
     ) -> PgWireResult<Response> {
         let (table, provider) = self.prepare_create(create, context).await?;
         let provider: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(provider);
-        let schema_provider = self.public_schema(context)?;
+        let schema_provider = self.schema_provider(context, &table.schema)?;
         let existed = schema_provider
-            .register_table(table.clone(), provider)
+            .register_table(table.bare().to_string(), provider)
             .map_err(|error| PgWireError::ApiError(Box::new(error)))?
             .is_some();
         if existed && !create.if_not_exists {
@@ -1231,8 +1468,9 @@ impl DdlStatementHook {
         transaction: &crate::transaction::SharedTransaction,
     ) -> PgWireResult<Response> {
         let (table, provider) = self.prepare_create(create, context).await?;
-        let schema_provider = self.public_schema(context)?;
-        if schema_provider.table_exist(&table) {
+        let schema_provider = self.schema_provider(context, &table.schema)?;
+        let key = table.qualified();
+        if schema_provider.table_exist(table.bare()) {
             if create.if_not_exists {
                 return Ok(Response::Execution(Tag::new("CREATE TABLE")));
             }
@@ -1245,7 +1483,7 @@ impl DdlStatementHook {
         if transaction
             .lock()
             .as_ref()
-            .is_some_and(|state| state.catalog.view_info(&table).is_some())
+            .is_some_and(|state| state.catalog.view_info(&key).is_some())
         {
             return Err(user_error(
                 DUPLICATE_TABLE,
@@ -1264,11 +1502,11 @@ impl DdlStatementHook {
         // `DROP t; CREATE t` keeps the drop and creates a new table with a
         // new table id; the old table's staged writes stay discarded.
         state.ddl.creates.insert(
-            table.clone(),
+            key.clone(),
             crate::ddl_transaction::PendingCreate { table_info },
         );
-        state.catalog.register(table.clone(), provider);
-        state.pending_acl.created.insert(table.clone());
+        state.catalog.register(key.clone(), provider);
+        state.pending_acl.created.insert(key);
         Ok(Response::Execution(Tag::new("CREATE TABLE")))
     }
 
@@ -1278,7 +1516,6 @@ impl DdlStatementHook {
         names: &[ObjectName],
         context: &SessionContext,
     ) -> PgWireResult<Response> {
-        let schema_provider = self.public_schema(context)?;
         let temp = crate::temp_table::temp_catalog(context);
         // Resolve every name before the first deletion: PostgreSQL leaves the
         // named tables alone when a later name in the same statement fails,
@@ -1287,7 +1524,7 @@ impl DdlStatementHook {
         for name in names {
             let target = self.drop_target(name, context)?;
             if let DropTarget::Table(table) = &target
-                && self.views(context)?.exists(table)
+                && self.views(context)?.exists(&table.schema, &table.table)
             {
                 return Err(user_error(
                     WRONG_OBJECT_TYPE,
@@ -1295,8 +1532,8 @@ impl DdlStatementHook {
                 ));
             }
             let duplicate = targets.iter().any(|existing| match (existing, &target) {
-                (DropTarget::Temp(a), DropTarget::Temp(b))
-                | (DropTarget::Table(a), DropTarget::Table(b)) => a == b,
+                (DropTarget::Temp(a), DropTarget::Temp(b)) => a == b,
+                (DropTarget::Table(a), DropTarget::Table(b)) => a == b,
                 _ => false,
             });
             if !duplicate {
@@ -1309,8 +1546,9 @@ impl DdlStatementHook {
                     DropTarget::Temp(table) => {
                         temp.as_ref().is_some_and(|temp| temp.exists(table))
                     }
-                    DropTarget::Table(table) => schema_provider
-                        .table(table)
+                    DropTarget::Table(table) => self
+                        .schema_provider(context, &table.schema)?
+                        .table(table.bare())
                         .await
                         .map_err(|error| PgWireError::ApiError(Box::new(error)))?
                         .is_some(),
@@ -1325,9 +1563,11 @@ impl DdlStatementHook {
         }
         for target in &targets {
             if let DropTarget::Table(table) = target
-                && schema_provider.table_exist(table)
+                && self
+                    .schema_provider(context, &table.schema)?
+                    .table_exist(table.bare())
             {
-                crate::acl::require_table_ddl(context, &self.database, table)?;
+                crate::acl::require_table_ddl(context, &self.database, table.bare())?;
             }
         }
         for target in targets {
@@ -1343,8 +1583,9 @@ impl DdlStatementHook {
                     }
                 }
                 DropTarget::Table(table) => {
-                    let dropped = schema_provider
-                        .deregister_table(&table)
+                    let dropped = self
+                        .schema_provider(context, &table.schema)?
+                        .deregister_table(table.bare())
                         .map_err(|error| PgWireError::ApiError(Box::new(error)))?
                         .is_some();
                     if !dropped && !if_exists {
@@ -1368,12 +1609,11 @@ impl DdlStatementHook {
         transaction: &crate::transaction::SharedTransaction,
     ) -> PgWireResult<Response> {
         struct StagedDrop {
-            table: String,
+            table: PgName,
             table_info: lakesoul_metadata_proto::entity::TableInfo,
             pending_create: bool,
         }
 
-        let schema_provider = self.public_schema(context)?;
         let temp = crate::temp_table::temp_catalog(context);
         let mut table_targets: Vec<StagedDrop> = Vec::with_capacity(names.len());
         let mut temp_targets: Vec<String> = Vec::new();
@@ -1388,18 +1628,22 @@ impl DdlStatementHook {
                     if table_targets.iter().any(|target| target.table == table) {
                         continue;
                     }
+                    let key = table.qualified();
                     let pending_view = transaction
                         .lock()
                         .as_ref()
-                        .is_some_and(|state| state.catalog.view_info(&table).is_some());
-                    if self.views(context)?.exists(&table) || pending_view {
+                        .is_some_and(|state| state.catalog.view_info(&key).is_some());
+                    if self.views(context)?.exists(&table.schema, &table.table)
+                        || pending_view
+                    {
                         return Err(user_error(
                             WRONG_OBJECT_TYPE,
                             format!("\"{table}\" is not a table"),
                         ));
                     }
-                    let provider = schema_provider
-                        .table(&table)
+                    let provider = self
+                        .schema_provider(context, &table.schema)?
+                        .table(table.bare())
                         .await
                         .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
                     let Some(provider) = provider else {
@@ -1415,18 +1659,22 @@ impl DdlStatementHook {
                         let block = transaction.lock();
                         match block.as_ref() {
                             Some(state) => (
-                                state.ddl.creates.contains_key(&table),
+                                state.ddl.creates.contains_key(&key),
                                 state
                                     .ddl
                                     .alters
-                                    .get(&table)
+                                    .get(&key)
                                     .map(|alter| alter.expected.clone()),
                             ),
                             None => (false, None),
                         }
                     };
                     if !pending_create {
-                        crate::acl::require_table_ddl(context, &self.database, &table)?;
+                        crate::acl::require_table_ddl(
+                            context,
+                            &self.database,
+                            table.bare(),
+                        )?;
                     }
                     let provider_any: &dyn std::any::Any = provider.as_ref();
                     let Some(provider) =
@@ -1475,24 +1723,22 @@ impl DdlStatementHook {
         };
         state.temp_dropped.extend(dropped_temp);
         for target in table_targets {
+            let key = target.table.qualified();
             if target.pending_create {
-                state.ddl.creates.remove(&target.table);
-                state.ddl.alters.remove(&target.table);
+                state.ddl.creates.remove(&key);
+                state.ddl.alters.remove(&key);
                 state.ddl.discarded.insert(target.table_info.table_id);
-                state.catalog.remove(&target.table);
-                state.pending_acl.created.remove(&target.table);
+                state.catalog.remove(&key);
+                state.pending_acl.created.remove(&key);
             } else {
-                state.ddl.alters.remove(&target.table);
+                state.ddl.alters.remove(&key);
                 state
                     .ddl
                     .discarded
                     .insert(target.table_info.table_id.clone());
-                state
-                    .ddl
-                    .drops
-                    .insert(target.table.clone(), target.table_info);
-                state.catalog.hide(target.table.clone());
-                state.pending_acl.created.remove(&target.table);
+                state.ddl.drops.insert(key.clone(), target.table_info);
+                state.catalog.hide(key.clone());
+                state.pending_acl.created.remove(&key);
             }
         }
         Ok(Response::Execution(Tag::new("DROP TABLE")))
@@ -1526,9 +1772,10 @@ impl DdlStatementHook {
     ) -> PgWireResult<Response> {
         let actions = crate::alter::validate_alter(alter)?;
         let table = self.target(&alter.name)?;
-        let schema_provider = self.public_schema(context)?;
+        let key = table.qualified();
+        let schema_provider = self.schema_provider(context, &table.schema)?;
         let Some(provider) = schema_provider
-            .table(&table)
+            .table(table.bare())
             .await
             .map_err(|error| PgWireError::ApiError(Box::new(error)))?
         else {
@@ -1549,14 +1796,14 @@ impl DdlStatementHook {
             let block = transaction.lock();
             match block.as_ref() {
                 Some(state) => (
-                    state.ddl.creates.contains_key(&table),
-                    state.ddl.table_info(&table),
+                    state.ddl.creates.contains_key(&key),
+                    state.ddl.table_info(&key),
                 ),
                 None => (false, None),
             }
         };
         if !pending_create {
-            crate::acl::require_table_ddl(context, &self.database, &table)?;
+            crate::acl::require_table_ddl(context, &self.database, table.bare())?;
         }
         let provider_any: &dyn std::any::Any = provider.as_ref();
         let Some(provider) = provider_any.downcast_ref::<LakeSoulTableProvider>() else {
@@ -1570,7 +1817,7 @@ impl DdlStatementHook {
             None => provider
                 .primary_table_info()
                 .await
-                .map_err(|error| crate::alter::publish_error(&table, error))?,
+                .map_err(|error| crate::alter::publish_error(table.bare(), error))?,
         };
         if !pending_create
             && let Some(subscription) =
@@ -1582,7 +1829,8 @@ impl DdlStatementHook {
                  from its source schema"
             )));
         }
-        let (update, notices) = crate::alter::plan_alter(&table, &current, &actions)?;
+        let (update, notices) =
+            crate::alter::plan_alter(table.bare(), &current, &actions)?;
         let applied = !update.is_empty();
         if applied {
             let final_info = crate::ddl_transaction::apply_update(&current, &update);
@@ -1606,14 +1854,14 @@ impl DdlStatementHook {
                         .to_string(),
                 ));
             };
-            if let Some(create) = state.ddl.creates.get_mut(&table) {
+            if let Some(create) = state.ddl.creates.get_mut(&key) {
                 create.table_info = final_info;
-            } else if let Some(alter) = state.ddl.alters.get_mut(&table) {
+            } else if let Some(alter) = state.ddl.alters.get_mut(&key) {
                 crate::ddl_transaction::merge_update(&mut alter.update, update);
                 alter.final_info = final_info;
             } else {
                 state.ddl.alters.insert(
-                    table.clone(),
+                    key.clone(),
                     crate::ddl_transaction::PendingAlter {
                         expected: current,
                         update,
@@ -1621,7 +1869,7 @@ impl DdlStatementHook {
                     },
                 );
             }
-            state.catalog.register(table.clone(), Arc::new(rebuilt));
+            state.catalog.register(key, Arc::new(rebuilt));
         }
         for message in notices {
             crate::alter::notice(client, message).await?;
@@ -1641,9 +1889,9 @@ impl DdlStatementHook {
     ) -> PgWireResult<bool> {
         let actions = crate::alter::validate_alter(alter)?;
         let table = self.target(&alter.name)?;
-        let schema_provider = self.public_schema(context)?;
+        let schema_provider = self.schema_provider(context, &table.schema)?;
         let Some(provider) = schema_provider
-            .table(&table)
+            .table(table.bare())
             .await
             .map_err(|error| PgWireError::ApiError(Box::new(error)))?
         else {
@@ -1667,14 +1915,14 @@ impl DdlStatementHook {
                  whose definition belongs to its remote server"
             )));
         };
-        crate::acl::require_table_ddl(context, &self.database, &table)?;
+        crate::acl::require_table_ddl(context, &self.database, table.bare())?;
         // The definition the change is validated against, read from the
         // primary: the publication below requires the stored row to still be
         // exactly this one.
         let table_info = provider
             .primary_table_info()
             .await
-            .map_err(|error| crate::alter::publish_error(&table, error))?;
+            .map_err(|error| crate::alter::publish_error(table.bare(), error))?;
         if let Some(subscription) =
             crate::alter::subscription_of(&self.client, &table_info.table_id).await?
         {
@@ -1684,13 +1932,14 @@ impl DdlStatementHook {
                  from its source schema"
             )));
         }
-        let (update, notices) = crate::alter::plan_alter(&table, &table_info, &actions)?;
+        let (update, notices) =
+            crate::alter::plan_alter(table.bare(), &table_info, &actions)?;
         let applied = !update.is_empty();
         if applied {
             self.client
                 .alter_table_definition(&table_info, &update)
                 .await
-                .map_err(|error| crate::alter::publish_error(&table, error))?;
+                .map_err(|error| crate::alter::publish_error(table.bare(), error))?;
         }
         for message in notices {
             crate::alter::notice(client, message).await?;
@@ -1756,24 +2005,58 @@ impl DdlStatementHook {
             database_options(statement)?;
             return Ok(());
         }
+        if let Statement::CreateSchema {
+            schema_name,
+            with,
+            options,
+            ..
+        } = statement
+        {
+            simple_schema_name(schema_name)?;
+            if with.is_some()
+                || options.as_ref().is_some_and(|options| !options.is_empty())
+            {
+                return Err(feature_not_supported(
+                    "CREATE SCHEMA options are not supported".to_string(),
+                ));
+            }
+            return Ok(());
+        }
+        if let Statement::Drop {
+            object_type: ObjectType::Schema,
+            names,
+            ..
+        } = statement
+        {
+            for name in names {
+                let parts = name_parts(name)?;
+                let [schema] = parts.as_slice() else {
+                    return Err(feature_not_supported(
+                        "DROP SCHEMA accepts one schema name".to_string(),
+                    ));
+                };
+                validate_schema_name(schema)?;
+            }
+            return Ok(());
+        }
         if let Statement::AlterTable(alter) = statement {
             if matches!(
                 alter.operations.as_slice(),
                 [AlterTableOperation::RenameTable { .. }]
             ) {
-                self.target(&alter.name)?;
-                self.public_schema(session_context)?;
+                let table = self.target(&alter.name)?;
+                self.schema_provider(session_context, &table.schema)?;
                 return Ok(());
             }
             crate::alter::validate_alter(alter)?;
-            self.target(&alter.name)?;
-            self.public_schema(session_context)?;
+            let table = self.target(&alter.name)?;
+            self.schema_provider(session_context, &table.schema)?;
             return Ok(());
         }
         if let Statement::CreateView(create) = statement {
             Self::reject_unsupported_view(create)?;
-            self.target(&create.name)?;
-            self.public_schema(session_context)?;
+            let table = self.target(&create.name)?;
+            self.schema_provider(session_context, &table.schema)?;
             return Ok(());
         }
         if let Statement::Drop {
@@ -1792,14 +2075,19 @@ impl DdlStatementHook {
         };
         if create.temporary {
             reject_unsupported_temp_create(create)?;
-            self.target(&create.name)?;
-            self.public_schema(session_context)?;
+            let table = self.target(&create.name)?;
+            if table.schema != PUBLIC_SCHEMA {
+                return Err(feature_not_supported(
+                    "temporary tables live only in pg_temp".to_string(),
+                ));
+            }
+            self.schema_provider(session_context, &table.schema)?;
             return Ok(());
         }
         if create.query.is_some() {
             reject_unsupported_ctas(create)?;
-            self.target(&create.name)?;
-            self.public_schema(session_context)?;
+            let table = self.target(&create.name)?;
+            self.schema_provider(session_context, &table.schema)?;
             if self.warehouse.is_none() {
                 return Err(feature_not_supported(
                     "CREATE TABLE AS needs a configured warehouse: start the server \
@@ -1817,12 +2105,12 @@ impl DdlStatementHook {
         partition_columns(&create.hive_distribution, &schema)?;
         let mut options = table_options(&create.table_options)?;
         crate::index_ddl::normalize_and_validate_index_options(
-            &table,
+            table.bare(),
             &mut options,
             &schema,
             &primary_keys,
         )?;
-        check_create_options(&table, &options)?;
+        check_create_options(table.bare(), &options)?;
         if self.warehouse.is_none() {
             return Err(feature_not_supported(
                 "CREATE TABLE needs a configured warehouse: start the server \
@@ -1832,7 +2120,7 @@ impl DdlStatementHook {
         }
         // The catalog is checked here too: a missing database or schema is a
         // Parse-time error in PostgreSQL.
-        self.public_schema(session_context)?;
+        self.schema_provider(session_context, &table.schema)?;
         Ok(())
     }
 
@@ -1881,6 +2169,15 @@ impl DdlStatementHook {
                     Err(error) => Err(error),
                 }
             }
+            Statement::CreateSchema { schema_name, .. } => {
+                self.create_schema(schema_name, session_context).await
+            }
+            Statement::Drop {
+                object_type: ObjectType::Schema,
+                if_exists,
+                names,
+                ..
+            } => self.drop_schema(*if_exists, names, session_context).await,
             Statement::CreateView(create) => {
                 self.create_view(create, session_context, block.as_ref())
                     .await
@@ -1997,12 +2294,13 @@ pub(crate) fn is_ddl(statement: &Statement) -> bool {
     matches!(
         statement,
         Statement::CreateDatabase { .. }
+            | Statement::CreateSchema { .. }
             | Statement::CreateTable(_)
             | Statement::CreateIndex(_)
             | Statement::CreateView(_)
             | Statement::AlterTable(_)
             | Statement::Drop {
-                object_type: ObjectType::Table | ObjectType::View,
+                object_type: ObjectType::Table | ObjectType::View | ObjectType::Schema,
                 ..
             }
     )
@@ -2013,6 +2311,7 @@ pub(crate) fn is_ddl(statement: &Statement) -> bool {
 fn ddl_verb(statement: &Statement) -> Option<&'static str> {
     match statement {
         Statement::CreateDatabase { .. } => Some("CREATE DATABASE"),
+        Statement::CreateSchema { .. } => Some("CREATE SCHEMA"),
         Statement::CreateTable(_) => Some("CREATE TABLE"),
         Statement::CreateView(_) => Some("CREATE VIEW"),
         Statement::Drop {
@@ -2023,6 +2322,10 @@ fn ddl_verb(statement: &Statement) -> Option<&'static str> {
             object_type: ObjectType::View,
             ..
         } => Some("DROP VIEW"),
+        Statement::Drop {
+            object_type: ObjectType::Schema,
+            ..
+        } => Some("DROP SCHEMA"),
         Statement::AlterTable(_) => Some("ALTER TABLE"),
         _ => None,
     }

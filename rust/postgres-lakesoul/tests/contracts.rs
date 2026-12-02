@@ -66,6 +66,9 @@ mod rls_contract;
 #[path = "contracts/read_snapshot_contract.rs"]
 mod read_snapshot_contract;
 
+#[path = "contracts/schema_contract.rs"]
+mod schema_contract;
+
 #[path = "contracts/session_contract.rs"]
 mod session_contract;
 

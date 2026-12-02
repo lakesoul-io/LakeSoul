@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -247,13 +247,23 @@ impl PgSession {
         &self,
         ddl: &crate::ddl_transaction::DdlChanges,
     ) {
-        for name in ddl
+        for key in ddl
             .creates
             .keys()
             .chain(ddl.alters.keys())
             .chain(ddl.drops.keys())
         {
-            lakesoul_datafusion::catalog::invalidate_table(&self.identity.database, name);
+            // The metadata provider cache is keyed by the public table name;
+            // custom schemas have no cache entry of their own.
+            let (schema, name) = key
+                .split_once('.')
+                .map_or(("public", key.as_str()), |(schema, name)| (schema, name));
+            if schema == "public" {
+                lakesoul_datafusion::catalog::invalidate_table(
+                    &self.identity.database,
+                    name,
+                );
+            }
         }
         self.catalog_snapshot.refresh_after_write();
         if let Err(error) = self.refresh_acl_now().await {
@@ -729,6 +739,52 @@ impl PgSessionFactory {
         // Created before the catalog: the catalog pins local table scans to
         // `lakesoul.read.time_travel`, which lives in this map.
         let parameters = Arc::new(PgParameters::new(&identity, settings));
+        // PG-only schemas live in `table_info` and are absent from
+        // `table_name_id`; seed their providers before the catalog is built.
+        let mut schema_seeds: BTreeMap<String, crate::catalog::PgSchemaSeed> =
+            BTreeMap::new();
+        match self
+            .meta_client
+            .list_table_infos_by_namespace(&identity.database)
+            .await
+        {
+            Ok(tables) => {
+                for table in tables {
+                    let schema = lakesoul_metadata::pg_schema_of(&table);
+                    if schema == crate::catalog::PUBLIC_SCHEMA {
+                        continue;
+                    }
+                    let seed =
+                        schema_seeds.entry(schema.to_string()).or_insert_with(|| {
+                            crate::catalog::PgSchemaSeed {
+                                name: schema.to_string(),
+                                ..Default::default()
+                            }
+                        });
+                    seed.tables.push(table.table_name.clone());
+                    seed.domains
+                        .push((table.table_name.clone(), table.domain.clone()));
+                }
+            }
+            Err(error) => tracing::warn!(
+                database = %identity.database,
+                %error,
+                "could not load PostgreSQL schemas; custom schemas start empty"
+            ),
+        }
+        if let Ok(views) = self.meta_client.list_pg_views(&identity.database).await {
+            for view in views {
+                if view.view_schema == crate::catalog::PUBLIC_SCHEMA {
+                    continue;
+                }
+                schema_seeds
+                    .entry(view.view_schema.clone())
+                    .or_insert_with(|| crate::catalog::PgSchemaSeed {
+                        name: view.view_schema.clone(),
+                        ..Default::default()
+                    });
+            }
+        }
         let catalog = pg_lakesoul_catalog_with_federation(
             Arc::clone(&self.meta_client),
             LakeSoulProviderOptions::from_session(&state),
@@ -742,6 +798,7 @@ impl PgSessionFactory {
             Arc::clone(&transaction),
             Arc::clone(&temp_tables),
             Arc::clone(&view_catalog),
+            schema_seeds.into_values().collect(),
         );
         let catalog_list: Arc<PgDatabaseCatalogList> =
             Arc::new(PgDatabaseCatalogList::new(
