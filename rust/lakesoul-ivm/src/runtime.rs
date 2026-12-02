@@ -47,6 +47,7 @@ use crate::provider::IvmTableProvider;
 pub use crate::table::{IVM_EPOCH_COLUMN, IVM_ROW_KINDS_COLUMN};
 pub const IVM_GROUP_ROW_COLUMN: &str = "__ivm_group_row";
 pub const IVM_ROW_COUNT_COLUMN: &str = "__ivm_row_count";
+use crate::external::{ExternalSourceResolver, ExternalSourceSpec};
 use crate::table::{
     IvmTable, IvmTableOptions, PartitionFiles, create_ivm_table, internal_file_format,
     parse_partition_values,
@@ -55,6 +56,7 @@ use crate::table::{
 mod aggregates;
 mod chain;
 mod cleanup;
+pub(crate) mod external_join;
 mod fallback;
 pub(crate) mod join_state;
 mod joins;
@@ -83,6 +85,7 @@ mod windows;
 pub use self::aggregates::*;
 pub use self::chain::*;
 pub use self::cleanup::{DropViewOptions, DropViewReport};
+pub use self::external_join::*;
 pub use self::fallback::*;
 pub use self::joins::*;
 pub use self::lookup_chain::*;
@@ -1217,6 +1220,52 @@ pub enum ViewSpec {
         /// The materialized view table id.
         mv_table_id: String,
     },
+    /// A keyed LakeSoul source joined to an external right side: `fact LEFT
+    /// JOIN external_dim`, where the right side is a foreign/external-file
+    /// table with no LakeSoul metadata, no partition versions and no
+    /// changelog.
+    ///
+    /// The view refreshes only when its keyed left source changes; each
+    /// refresh reads the external table's current content for the affected
+    /// join keys.  A change in the external content does not retract or
+    /// update existing output rows; a rebuild re-reads it.  When the external
+    /// source declares a unique key equal to the join keys, the output is
+    /// keyed by the left row alone; otherwise the MV materializes a per-match
+    /// row identity column and the target's primary key must include it.
+    ExternalJoin {
+        /// The view id.
+        view_id: String,
+        /// The keyed left source table id (the fact side).
+        left_table_id: String,
+        /// The external right side.
+        external: ExternalSourceSpec,
+        /// The materialized view table id, keyed by the left primary keys.
+        output_table_id: String,
+        /// The left equi-join keys; the output key columns.
+        join_keys: Vec<String>,
+        /// The external equi-join keys, parallel to `join_keys`; empty means
+        /// the keys share their names with the left side.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        right_keys: Vec<String>,
+        /// The rendered key expressions, aligned with `join_keys`; an empty
+        /// entry means that key is a plain column of that side.
+        #[serde(default, skip_serializing_if = "JoinKeyExprs::is_empty")]
+        key_exprs: JoinKeyExprs,
+        /// The output columns; each carries the payload of one side.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        output_columns: Vec<JoinOutputColumn>,
+        /// An optional filter the contributing left rows must satisfy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        left_filter: Option<String>,
+        /// An optional filter the referenced external rows must satisfy; a
+        /// left row whose match is filtered out keeps NULLs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        right_filter: Option<String>,
+        /// Whether the external source's declared unique key equals the join
+        /// keys, so the output is keyed by the left row alone.
+        #[serde(default)]
+        unique: bool,
+    },
     /// A projection sink from an internal maintenance state to a user target
     /// table.  The source is the keyed maintenance MV; the sink writes the
     /// user target by the target primary key.
@@ -1302,6 +1351,7 @@ impl ViewSpec {
             | ViewSpec::MultiAgg { view_id, .. }
             | ViewSpec::LookupJoin { view_id, .. }
             | ViewSpec::MultiLookupJoin { view_id, .. }
+            | ViewSpec::ExternalJoin { view_id, .. }
             | ViewSpec::LeftJoin { view_id, .. }
             | ViewSpec::FullJoin { view_id, .. }
             | ViewSpec::CrossJoin { view_id, .. }
@@ -1357,6 +1407,9 @@ impl ViewSpec {
             | ViewSpec::LookupJoin {
                 output_table_id, ..
             }
+            | ViewSpec::ExternalJoin {
+                output_table_id, ..
+            }
             | ViewSpec::LeftJoin {
                 output_table_id, ..
             }
@@ -1371,7 +1424,7 @@ impl ViewSpec {
 
     /// The source table ids the view reads, for refreshing cascading views in
     /// dependency order.
-    pub fn source_table_ids(&self) -> Vec<&str> {
+    pub fn source_table_ids(&self) -> Vec<String> {
         let mut ids = Vec::new();
         match self {
             ViewSpec::SumCount {
@@ -1425,28 +1478,36 @@ impl ViewSpec {
             | ViewSpec::Sink {
                 source_table_id, ..
             } => {
-                ids.push(source_table_id.as_str());
+                ids.push(source_table_id.clone());
             }
             ViewSpec::MultiAgg {
                 source_table_id,
                 having_lookup,
                 ..
             } => {
-                ids.push(source_table_id.as_str());
+                ids.push(source_table_id.clone());
                 if let Some(lookup) = having_lookup {
-                    ids.push(lookup.table_id.as_str());
+                    ids.push(lookup.table_id.clone());
                 }
             }
             ViewSpec::Fallback { tables, .. } => {
-                ids.extend(tables.iter().map(String::as_str));
+                ids.extend(tables.iter().cloned());
+            }
+            ViewSpec::ExternalJoin {
+                left_table_id,
+                external,
+                ..
+            } => {
+                ids.push(left_table_id.clone());
+                ids.push(external.table_id());
             }
             ViewSpec::MultiLookupJoin {
                 left_table_id,
                 rights,
                 ..
             } => {
-                ids.push(left_table_id.as_str());
-                ids.extend(rights.iter().map(|right| right.table_id.as_str()));
+                ids.push(left_table_id.clone());
+                ids.extend(rights.iter().map(|right| right.table_id.clone()));
             }
             ViewSpec::Join {
                 left_table_id,
@@ -1483,21 +1544,30 @@ impl ViewSpec {
                 right_table_id,
                 ..
             } => {
-                ids.push(left_table_id.as_str());
-                ids.push(right_table_id.as_str());
+                ids.push(left_table_id.clone());
+                ids.push(right_table_id.clone());
             }
             ViewSpec::MultiJoin { sources, .. } => {
-                ids.extend(sources.iter().map(|source| source.table_id.as_str()));
+                ids.extend(sources.iter().map(|source| source.table_id.clone()));
             }
             ViewSpec::UnionAll { sources, .. }
             | ViewSpec::UnionDistinct { sources, .. } => {
-                ids.extend(sources.iter().map(|source| source.table_id.as_str()));
+                ids.extend(sources.iter().map(|source| source.table_id.clone()));
             }
             ViewSpec::LookupChain { sources, .. } => {
-                ids.extend(sources.iter().map(|source| source.table_id.as_str()));
+                ids.extend(sources.iter().map(|source| source.table_id.clone()));
             }
         }
         ids
+    }
+
+    /// The external (non-LakeSoul) sources a view reads, for inventories and
+    /// executor guards.
+    pub fn external_sources(&self) -> Vec<&ExternalSourceSpec> {
+        match self {
+            ViewSpec::ExternalJoin { external, .. } => vec![external],
+            _ => Vec::new(),
+        }
     }
 
     /// Patch the identity of a derived spec: the analysis of a derived source
@@ -1516,6 +1586,11 @@ impl ViewSpec {
                 ..
             }
             | ViewSpec::LookupJoin {
+                view_id: id,
+                output_table_id: mv,
+                ..
+            }
+            | ViewSpec::ExternalJoin {
                 view_id: id,
                 output_table_id: mv,
                 ..
@@ -1742,6 +1817,7 @@ impl ViewSpec {
             ViewSpec::MultiAgg { .. } => "multi_agg",
             ViewSpec::LookupJoin { .. } => "lookup_join",
             ViewSpec::MultiLookupJoin { .. } => "multi_lookup_join",
+            ViewSpec::ExternalJoin { .. } => "external_join",
             ViewSpec::LeftJoin { .. } => "left_join",
             ViewSpec::FullJoin { .. } => "full_join",
             ViewSpec::CrossJoin { .. } => "cross_join",
@@ -1853,6 +1929,7 @@ enum SpecView {
     MultiAgg(MultiAggView),
     LookupJoin(LookupJoinView),
     MultiLookupJoin(MultiLookupJoinView),
+    ExternalJoin(ExternalJoinView),
     LeftJoin(LeftJoinView),
     FullJoin(FullJoinView),
     CrossJoin(CrossJoinView),
@@ -2512,6 +2589,12 @@ tokio::task_local! {
     /// truncate+append path so their incremental consumers see an append
     /// commit (a compaction/update commit is not a changelog event).
     pub(crate) static ATOMIC_TARGET: String;
+    /// The external-source resolver the running statement carries.  Set by
+    /// the SQL executor around its own execution, so the refresh/rebuild
+    /// calls it makes resolve external sources through the statement's
+    /// resolver instead of the process-wide config; an embedder that installs
+    /// the resolver process-wide does not need the override.
+    pub(crate) static EXECUTOR_EXTERNAL_SOURCE: Arc<dyn ExternalSourceResolver>;
 }
 
 impl TargetWrite {
@@ -5095,6 +5178,31 @@ impl IvmRuntime {
                     output_columns: output_columns.clone(),
                 })
             }
+            ViewSpec::ExternalJoin {
+                view_id,
+                left_table_id,
+                external,
+                output_table_id,
+                join_keys,
+                right_keys,
+                key_exprs,
+                output_columns,
+                left_filter,
+                right_filter,
+                unique,
+            } => SpecView::ExternalJoin(ExternalJoinView {
+                view_id: view_id.clone(),
+                left: self.open_table_by_id(left_table_id).await?,
+                external: external.clone(),
+                output: self.open_table_by_id(output_table_id).await?,
+                join_keys: join_keys.clone(),
+                right_keys: right_keys.clone(),
+                key_exprs: key_exprs.clone(),
+                output_columns: output_columns.clone(),
+                left_filter: left_filter.clone(),
+                right_filter: right_filter.clone(),
+                unique: *unique,
+            }),
             ViewSpec::LeftJoin {
                 view_id,
                 left_table_id,
@@ -5731,7 +5839,7 @@ impl IvmRuntime {
             return Ok(());
         }
         for table_id in spec.source_table_ids() {
-            let Some(value) = self.metadata.get_view_spec(table_id).await? else {
+            let Some(value) = self.metadata.get_view_spec(&table_id).await? else {
                 continue;
             };
             let upstream: ViewSpec = serde_json::from_value(value)?;
@@ -5768,7 +5876,7 @@ impl IvmRuntime {
         let mut saw_partition = false;
         let mut lag = 0i64;
         for source_id in spec.source_table_ids() {
-            let partitions = match self.client.get_all_partition_info(source_id).await {
+            let partitions = match self.client.get_all_partition_info(&source_id).await {
                 Ok(partitions) => partitions,
                 Err(_) => continue,
             };
@@ -5910,6 +6018,9 @@ impl IvmRuntime {
                             Ok(SpecView::MultiLookupJoin(view)) => {
                                 self.refresh_multi_lookup_join(&view).await
                             }
+                            Ok(SpecView::ExternalJoin(view)) => {
+                                self.refresh_external_join(&view).await
+                            }
                             Ok(SpecView::LeftJoin(view)) => {
                                 self.refresh_left_join(&view).await
                             }
@@ -6042,6 +6153,9 @@ impl IvmRuntime {
                     }
                     Ok(SpecView::MultiLookupJoin(view)) => {
                         self.rebuild_multi_lookup_join(&view).await
+                    }
+                    Ok(SpecView::ExternalJoin(view)) => {
+                        self.rebuild_external_join(&view).await
                     }
                     Ok(SpecView::LeftJoin(view)) => self.rebuild_left_join(&view).await,
                     Ok(SpecView::FullJoin(view)) => self.rebuild_full_join(&view).await,

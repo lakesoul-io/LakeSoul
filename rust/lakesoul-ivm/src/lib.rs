@@ -112,6 +112,7 @@ pub mod config;
 pub mod distributed;
 pub mod error;
 pub mod executor;
+pub mod external;
 pub mod inventory;
 pub mod metadata;
 mod observability;
@@ -123,6 +124,10 @@ pub mod table;
 pub use config::{IvmOptions, IvmRuntimeConfig, StateIndexMode};
 pub use error::Result;
 pub use executor::{IvmExecution, IvmExecutionAction, IvmSqlExecutor};
+pub use external::{
+    ExternalSourceResolver, ExternalSourceSpec, IVM_EXT_ID_COLUMN,
+    NoExternalSourceResolver,
+};
 pub use inventory::{
     InventoryOptions, InventoryTotals, RoleTotal, SourceRef, StateInventory,
     TableFootprint, ViewInventory,

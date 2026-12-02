@@ -619,7 +619,7 @@ fn wide_output_fields(
 
 /// The fields of a wide join output, with the nullability of either side
 /// forced (outer joins pad the missing side).
-fn wide_output_fields_with(
+pub(crate) fn wide_output_fields_with(
     left_schema: &Schema,
     right_schema: &Schema,
     output_columns: &[JoinOutputColumn],
@@ -2897,7 +2897,7 @@ fn validate_join_view(view: &JoinView) -> Result<()> {
 /// The join key columns of one side: a plain column (`name`, or the aligned
 /// `right_keys` entry) or the rendered key expression, aliased so the pair
 /// join can use it (`__right_<key>` on the right side).
-fn join_side_key_columns(
+pub(crate) fn join_side_key_columns(
     context: &SessionContext,
     schema: &DFSchema,
     join_keys: &[String],
@@ -3032,7 +3032,7 @@ fn state_payload_columns(state: Option<&IvmTable>, source: &IvmTable) -> Vec<Str
     }
 }
 
-fn with_computed_keys(
+pub(crate) fn with_computed_keys(
     context: &SessionContext,
     frame: DataFrame,
     exprs: &[String],
@@ -3268,7 +3268,7 @@ fn keyed_semi_join(
 /// A row identity of an internal view may contain NULL (a NULL group key), so
 /// a plain equality join would keep the stale side-state row alongside its
 /// new version.  Identity comparison is null-safe by definition.
-fn null_safe_identity_join(
+pub(crate) fn null_safe_identity_join(
     context: &SessionContext,
     left: DataFrame,
     right: DataFrame,

@@ -367,7 +367,11 @@ impl IvmRuntime {
                 // dependency graph; it is still removable by its own id.
                 continue;
             };
-            if !spec.source_table_ids().contains(&target_table_id) {
+            if !spec
+                .source_table_ids()
+                .iter()
+                .any(|id| id == target_table_id)
+            {
                 continue;
             }
             let target_is_derived = match self.open_table_by_id(spec.mv_table_id()).await

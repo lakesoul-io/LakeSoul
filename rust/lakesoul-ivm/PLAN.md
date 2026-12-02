@@ -4512,3 +4512,31 @@ keyed state table 可供后续 lookup/merge 节点读取。
 
 下一步仍是 join-key side state：PK=(join_key,row_id)、bucket=join_key 前缀，然后把
 `IvmKeyedStateLookupExec` / `IvmStateMergeExec` 扩展为多列 key + row-replace 模式。
+
+### 10.184 External join（外部维表，fact LEFT JOIN 外部源）
+
+外部表（ADBC foreign table / external file）没有 LakeSoul 元数据、分区版本和
+changelog。SQL 形态 `fact LEFT JOIN external_dim ON f.k = d.k` 以新的
+`ViewSpec::ExternalJoin` 维护，语义是 **processing-time lookup join**：
+
+- 刷新只由 keyed 事实源驱动：`affected` 来自原始窗口 delta（含 delete 墓碑，
+  保证被删事实行的 pairs 也被收回），`left_now` 是变更键的当前行；
+- 每次刷新按受影响 join key 探测外部表当前内容（key filter 下推，键数超过
+  `EXTERNAL_JOIN_MAX_KEY_FILTERS = 4096` 或键全 NULL 时退回全量 scan + join；
+  空键集直接空帧），用现有 wide 投影 join 后 delete+insert 写 MV；
+- 外部内容变化不触发刷新、不回撤已有行；需要纠正时 rebuild（全量事实 + 全量
+  外部 scan）；
+- 声明 unique key 且等于 join key 时输出按事实主键键控；否则 MV 增加
+  `__ivm_ext_id`（全行长前缀编码，unmatched 行为 `n...n`），目标表主键必须
+  包含它（schema/PK 都校验，mismatch 直接拒绝而不是走 sink）；
+- 分析器约束：外部源只能作为两源 LEFT JOIN 的右侧（右侧 key 必须是普通列），
+  其他位置（行视图、聚合根、derived step、inner/right/full、chain、fallback）
+  一律硬错误，不走 Tier-2；
+- 解析：`ExternalSourceSpec`（database/name/schema/unique_keys/kind/fingerprint）
+  + `ExternalSourceResolver`（describe/provider）由 embedder 安装在
+  `IvmRuntimeConfig`；外部表优先于同名 LakeSoul 表解析（与 endpoint catalog 一致），
+  spec 不含凭证，provider 在刷新时再解析；本地 refresh session 执行外部 scan。
+
+测试：`tests/ivm_contracts/external_join.rs`（fake resolver：unique 维表的
+bootstrap/事实增删改/dim-only no-op/rebuild 纠正、非唯一维表的 1:N 身份键、
+错误目标键拒绝、非 LEFT JOIN/根源拒绝）。

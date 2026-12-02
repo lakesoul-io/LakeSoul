@@ -37,6 +37,8 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 
 use crate::error::Result;
+use crate::external::ExternalSourceResolver;
+use crate::external::ExternalSourceSpec;
 use crate::metadata::StateRole;
 use crate::runtime::{
     ChainPolicy, IVM_AVG_COLUMN, IVM_COUNT_COLUMN, IVM_EPOCH_COLUMN,
@@ -1126,6 +1128,11 @@ pub struct IvmSqlExecutor {
     /// Namespace used for a one-part table name and for PostgreSQL's
     /// `public` schema.  The Rust API leaves it unset (`default`).
     default_namespace: Option<String>,
+    /// The resolver this executor's statements use for foreign/external
+    /// tables, overriding the process-wide config.  It scopes the refresh and
+    /// rebuild calls the statement makes, so tests and embedders that drive
+    /// one executor are immune to a later config install.
+    external_source_resolver: Option<Arc<dyn ExternalSourceResolver>>,
 }
 
 impl IvmSqlExecutor {
@@ -1142,7 +1149,19 @@ impl IvmSqlExecutor {
             session: None,
             refresh_upstream: false,
             default_namespace: None,
+            external_source_resolver: None,
         }
+    }
+
+    /// Set the resolver this executor's statements use for foreign/external
+    /// tables; it overrides the process-wide config for the statement and for
+    /// every refresh/rebuild the statement triggers.
+    pub fn with_external_source_resolver(
+        mut self,
+        resolver: Arc<dyn ExternalSourceResolver>,
+    ) -> Self {
+        self.external_source_resolver = Some(resolver);
+        self
     }
 
     /// Resolve unqualified names and PostgreSQL's `public` schema against
@@ -1186,7 +1205,7 @@ impl IvmSqlExecutor {
     /// each caller's state machine (and pushes its layout to rustc's query
     /// depth limit).
     pub fn execute<'a>(&'a self, sql: &'a str) -> BoxFuture<'a, Result<IvmExecution>> {
-        async move {
+        let future = async move {
             let started = std::time::Instant::now();
             let result = self.execute_inner(sql).await;
             let action = match &result {
@@ -1195,8 +1214,16 @@ impl IvmSqlExecutor {
             };
             crate::observability::record_statement(action, started.elapsed());
             result
+        };
+        // Scope the statement's resolver over everything it triggers, so a
+        // later config install cannot change which external sources its
+        // refresh and rebuild calls see.
+        match self.external_source_resolver.clone() {
+            Some(resolver) => crate::runtime::EXECUTOR_EXTERNAL_SOURCE
+                .scope(resolver, future)
+                .boxed(),
+            None => future.boxed(),
         }
-        .boxed()
     }
 
     async fn execute_inner(&self, sql: &str) -> Result<IvmExecution> {
@@ -1254,18 +1281,42 @@ impl IvmSqlExecutor {
         let select_sql = source.to_string();
 
         // Open every relation the SELECT references and, without a caller
-        // session, register it in an internal one.
+        // session, register it in an internal one.  A foreign/external table
+        // shadows a same-named LakeSoul table (the endpoint's catalog does
+        // the same), so the external resolver is asked first.
         let mut relations = Vec::new();
         let _ = source.visit(&mut RelationCollector::new(&mut relations));
         let session = self.session.clone().unwrap_or_default();
         let mut tables = HashMap::new();
+        let mut external_sources: HashMap<String, ExternalSourceSpec> = HashMap::new();
         for relation in relations {
             let (namespace, name) =
                 split_object_name(&relation, self.default_namespace.as_deref())?;
-            let table = self.runtime.open_table(&name, &namespace).await?;
+            let external = crate::external::resolver()
+                .describe(&namespace, &name)
+                .await?
+                .map(|spec| -> Result<ExternalSourceSpec> {
+                    crate::external::validate_unique_keys(&spec)?;
+                    Ok(spec)
+                })
+                .transpose()?;
+            let table = if let Some(spec) = external {
+                external_sources.insert(spec.table_id(), spec.clone());
+                spec.ivm_table()
+            } else {
+                self.runtime.open_table(&name, &namespace).await?
+            };
             if self.session.is_none() {
                 let provider: Arc<dyn TableProvider> =
-                    Arc::new(self.runtime.table_provider(&table));
+                    if external_sources.contains_key(&table.table_id) {
+                        let spec = external_sources
+                            .get(&table.table_id)
+                            .cloned()
+                            .expect("external source");
+                        crate::external::resolver().provider(&spec).await?
+                    } else {
+                        Arc::new(self.runtime.table_provider(&table))
+                    };
                 let _ = session.register_table(name.as_str(), provider.clone());
                 let _ = session.register_table(relation.to_string().as_str(), provider);
             }
@@ -1316,6 +1367,7 @@ impl IvmSqlExecutor {
             mv_table_id: mv.table_id.clone(),
             state_table_id: Some(STATE_PLACEHOLDER.to_string()),
             derived: false,
+            external_sources: external_sources.clone(),
         };
         // Compound sources the statement reads are materialized as derived
         // views (internal keyed MVs) before the outer analysis succeeds; the
@@ -1337,10 +1389,36 @@ impl IvmSqlExecutor {
             .await;
         let (probe, fallback, expected, plan) = match analyzed {
             Ok((probe, rewritten)) => {
+                // Every external source the statement reads must be maintained
+                // by the probe itself; an external source has no changelog, so
+                // a derived step or another shape cannot refresh it.
+                if !external_sources.is_empty() {
+                    let mut consumed = probe
+                        .external_sources()
+                        .into_iter()
+                        .map(|source| source.table_id())
+                        .collect::<Vec<_>>();
+                    consumed.sort();
+                    let mut declared =
+                        external_sources.keys().cloned().collect::<Vec<_>>();
+                    declared.sort();
+                    if consumed != declared {
+                        return Err(rootcause::report!(
+                            "an external table is only supported as the right \
+                             side of a LEFT JOIN maintained directly; a derived \
+                             step, a view source or a fallback source cannot \
+                             refresh it"
+                        ));
+                    }
+                }
                 let expected = expected_mv_schema(&probe, &tables)?;
                 (probe, false, expected, rewritten)
             }
-            Err(error) if unsupported_shape(&error) && mv.allow_fallback => {
+            Err(error)
+                if unsupported_shape(&error)
+                    && mv.allow_fallback
+                    && external_sources.is_empty() =>
+            {
                 // Tier-2: the analyzer does not maintain the shape, so the
                 // statement is recomputed in full on every refresh.  The
                 // derived steps a failed analysis materialized are not part
@@ -1378,6 +1456,33 @@ impl IvmSqlExecutor {
         // written directly.  Materialize the maintenance state and project it
         // through a sink instead.
         let needs_sink = target_needs_sink(&mv, &expected);
+        if needs_sink && matches!(probe, ViewSpec::ExternalJoin { .. }) {
+            // The target must be the maintenance state itself: an external
+            // join's non-unique output is keyed by the per-match identity
+            // column, which a projection sink would collapse on the target.
+            let keys = match &probe {
+                ViewSpec::ExternalJoin {
+                    left_table_id,
+                    unique,
+                    ..
+                } => {
+                    let mut keys =
+                        find_table(&tables, left_table_id)?.primary_keys.clone();
+                    if !unique {
+                        keys.push(crate::external::IVM_EXT_ID_COLUMN.to_string());
+                    }
+                    keys
+                }
+                _ => Vec::new(),
+            };
+            return Err(rootcause::report!(
+                "target table `{}` does not match the view schema of this \
+                 statement: create it with the view's columns and primary key \
+                 {:?} (an external join writes its maintenance state directly)",
+                mv.table_name,
+                keys
+            ));
+        }
         if needs_sink && fallback {
             // Report why the shape is not maintained before a target schema
             // problem masks it; the fallback cannot run on a mismatched target.
@@ -1434,6 +1539,33 @@ impl IvmSqlExecutor {
                 "target table `{}` does not match the view schema of this statement{reason}",
                 mv.table_name
             ));
+        }
+        // The external join's output rows are keyed by the fact row (plus the
+        // per-match identity column when the join is not unique); the target
+        // must carry exactly that key, or the delete markers would merge the
+        // wrong rows.
+        if let ViewSpec::ExternalJoin {
+            left_table_id,
+            unique,
+            ..
+        } = &probe
+        {
+            let mut keys = find_table(&tables, left_table_id)?.primary_keys.clone();
+            if !unique
+                && !keys
+                    .iter()
+                    .any(|key| key == crate::external::IVM_EXT_ID_COLUMN)
+            {
+                keys.push(crate::external::IVM_EXT_ID_COLUMN.to_string());
+            }
+            if !same_key_set(&mv.primary_keys, &keys) {
+                return Err(rootcause::report!(
+                    "target table `{}` must be keyed by {:?}: the external join \
+                     rewrites the pairs of each affected fact row",
+                    mv.table_name,
+                    keys
+                ));
+            }
         }
         // A range-partitioned MV must carry its partition columns in the
         // primary key: merge-on-read runs within a partition, so a key that
@@ -1683,6 +1815,7 @@ impl IvmSqlExecutor {
             mv_table_id: target.table_id.clone(),
             state_table_id: Some(STATE_PLACEHOLDER.to_string()),
             derived: true,
+            external_sources: HashMap::new(),
         };
         let (state_spec, _) = self
             .analyze_with_derived(
@@ -2433,7 +2566,13 @@ impl IvmSqlExecutor {
                         None => {
                             let (table, view_id, mapping) = self
                                 .materialize_derived(
-                                    &source, target, tables, steps, deferred, caches,
+                                    &source,
+                                    target,
+                                    tables,
+                                    steps,
+                                    deferred,
+                                    caches,
+                                    &request.external_sources,
                                 )
                                 .await?;
                             caches.derived.insert(
@@ -2469,6 +2608,7 @@ impl IvmSqlExecutor {
 
     /// Materialize the subplan of a derived source as a registered view (with
     /// its own internal MV table) and return the table and view id.
+    #[allow(clippy::too_many_arguments)]
     async fn materialize_derived(
         &self,
         subplan: &LogicalPlan,
@@ -2477,13 +2617,19 @@ impl IvmSqlExecutor {
         steps: &mut Vec<String>,
         deferred: &mut Vec<String>,
         caches: &mut DerivedCaches,
+        external_sources: &HashMap<String, ExternalSourceSpec>,
     ) -> Result<(IvmTable, String, Vec<(String, String)>)> {
         derived_step_supported(subplan)?;
+        // An external source keeps its identity inside a derived step's
+        // analysis: it is rejected there with the same message the outer
+        // analysis would give, because it has no changelog and could not feed
+        // a derived view's refresh either.
         let request = AnalyzeRequest {
             view_id: DERIVED_PLACEHOLDER.to_string(),
             mv_table_id: DERIVED_PLACEHOLDER.to_string(),
             state_table_id: Some(STATE_PLACEHOLDER.to_string()),
             derived: true,
+            external_sources: external_sources.clone(),
         };
         // The subplan may itself need derived views; they are materialized
         // first and take the lower step indices.
@@ -4095,6 +4241,26 @@ fn expected_mv_schema(
                 schemas.push(find_table(tables, &source.table_id)?.schema.clone());
             }
             lookup_chain_mv_schema_for(&schemas, steps, output_columns)?
+        }
+        ViewSpec::ExternalJoin {
+            left_table_id,
+            external,
+            join_keys,
+            key_exprs,
+            output_columns,
+            unique,
+            ..
+        } => {
+            let left = find_table(tables, left_table_id)?;
+            crate::runtime::external_join_view_schema_for(
+                &left.schema,
+                &external.schema,
+                &left.primary_keys,
+                join_keys,
+                key_exprs,
+                output_columns,
+                *unique,
+            )?
         }
         ViewSpec::LeftAggregate {
             left_table_id,

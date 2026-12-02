@@ -54,6 +54,9 @@ mod derived_views;
 #[path = "ivm_contracts/distinct_agg_refresh.rs"]
 mod distinct_agg_refresh;
 
+#[path = "ivm_contracts/external_join.rs"]
+mod external_join;
+
 #[cfg(feature = "distributed")]
 #[path = "ivm_contracts/distributed_sink.rs"]
 mod distributed_sink;

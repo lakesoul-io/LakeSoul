@@ -85,11 +85,7 @@ impl ViewGraph {
                 continue;
             };
             let spec: ViewSpec = serde_json::from_value(value)?;
-            let sources = spec
-                .source_table_ids()
-                .into_iter()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
+            let sources = spec.source_table_ids();
             queue.extend(sources.iter().cloned());
             edges.insert(view_id.clone(), sources);
             specs.insert(view_id, spec);
@@ -105,12 +101,7 @@ impl ViewGraph {
         dependency_levels(&self.order, |view_id| {
             self.specs
                 .get(view_id)
-                .map(|spec| {
-                    spec.source_table_ids()
-                        .into_iter()
-                        .map(str::to_string)
-                        .collect()
-                })
+                .map(|spec| spec.source_table_ids())
                 .unwrap_or_default()
         })
     }
