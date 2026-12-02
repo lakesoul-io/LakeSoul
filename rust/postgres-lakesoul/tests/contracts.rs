@@ -27,6 +27,9 @@ mod bi_contract;
 #[path = "contracts/catalog_contract.rs"]
 mod catalog_contract;
 
+#[path = "contracts/cdc_rebase_race.rs"]
+mod cdc_rebase_race;
+
 #[path = "contracts/commit_outcome_contract.rs"]
 mod commit_outcome_contract;
 
