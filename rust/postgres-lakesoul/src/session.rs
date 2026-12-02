@@ -696,6 +696,13 @@ impl PgSessionFactory {
         config.set_extension(Arc::new(crate::temp_table::PgTempTables(Arc::clone(
             &temp_tables,
         ))));
+        let view_catalog = Arc::new(crate::view_catalog::ViewCatalog::new(
+            Arc::clone(&self.meta_client),
+            identity.database.clone(),
+        ));
+        config.set_extension(Arc::new(crate::view_catalog::PgViewCatalog(Arc::clone(
+            &view_catalog,
+        ))));
         let mut builder =
             SessionStateBuilder::new_from_existing(state).with_config(config);
         if let Some(policy) = &policy {
@@ -734,6 +741,7 @@ impl PgSessionFactory {
             Arc::clone(&parameters),
             Arc::clone(&transaction),
             Arc::clone(&temp_tables),
+            Arc::clone(&view_catalog),
         );
         let catalog_list: Arc<PgDatabaseCatalogList> =
             Arc::new(PgDatabaseCatalogList::new(
@@ -776,6 +784,10 @@ impl PgSessionFactory {
             .map_err(|error| report!("pgvector parameter planner: {error}"))?;
         datafusion_postgres::pgvector::install(&context)
             .map_err(|error| report!("pgvector install: {error}"))?;
+        view_catalog.attach_context(&context);
+        if let Err(error) = view_catalog.load_all().await {
+            tracing::warn!(%error, "loading PostgreSQL views failed");
+        }
         if let Some(jobs) = &self.jobs {
             crate::jobs::register_control_stubs(&context);
             context.register_udtf(

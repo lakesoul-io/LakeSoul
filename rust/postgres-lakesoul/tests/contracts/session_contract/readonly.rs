@@ -54,10 +54,6 @@ const REFUSALS: &[Refusal] = &[
         sql: "MERGE INTO items USING items AS source ON items.id = source.id \
              WHEN MATCHED THEN DELETE",
     },
-    Refusal {
-        id: "drop-view",
-        sql: "DROP VIEW items",
-    },
 ];
 
 async fn refused_writes_and_ddl(h: &Harness) -> Result<()> {

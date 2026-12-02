@@ -23,7 +23,7 @@ Adapter 代码位于
 - `dbt seed`、`dbt run`、`dbt test`、`dbt docs generate`
 - `dbt test --store-failures`
 - dbt unit tests（`CREATE TEMP TABLE AS`）
-- `materialized='table'`
+- `materialized='table'` 和 `materialized='view'`
 - `incremental` 的 `append`、`merge`、`delete+insert`，以及带简单
   `unique_key` 的默认策略
 - `on_schema_change`：`ignore`、`fail`、`append_new_columns`
@@ -32,11 +32,11 @@ Adapter 代码位于
 
 暂不支持：
 
-- view、materialized view 和 snapshot
+- materialized view 和 snapshot
 - 自定义 schema
 - contract
 - comment、grant 和 index
-- `ALTER TABLE ... RENAME`
+- 表 rename（`ALTER TABLE <table> RENAME`）；视图 rename 已支持
 - incremental `microbatch`、自定义策略和 predicates
 - `unique_key` 中使用表达式
 - source freshness
@@ -90,6 +90,14 @@ dbt 会把这几步放在同一个事务中，因此构建失败时会回滚 dro
 保留旧表。table 模型不能引用自己的目标表（`{{ this }}`），因为目标表在 insert
 之前已经被删除。
 
+view 模型使用 `CREATE VIEW`；adapter 通过 `pg_class` 列出视图，因此 dbt 每次运行
+都可以重建和重命名它们。
+
+`dbt test --store-failures` 和 unit tests 使用 `CREATE TABLE AS`；unit tests 使用
+`CREATE TEMP TABLE AS`。endpoint 在 `public` 下支持这两种语句。临时表是会话级
+Parquet 表，只支持 CTAS、SELECT 和 DROP，因此 dbt 的测试 fixture 可用，但对
+临时表的 `INSERT`/`UPDATE`/`DELETE` 不支持。
+
 带简单 `unique_key` 的 `incremental` 会在建表时创建主键，并使用
 `INSERT ... ON CONFLICT DO UPDATE`。LakeSoul 拒绝在显式事务中执行该语句，
 因此 adapter 会先提交待处理的 schema 变更，再在事务外执行 upsert。upsert 失败
@@ -120,8 +128,7 @@ LakeSoul 的 `information_schema.columns` 描述的是 Arrow 物理类型
 `pg_catalog.format_type`，因此 `dbt docs generate` 展示的是 PostgreSQL 类型，
 schema change 检测也能看到稳定的类型名。
 
-LakeSoul 没有 view、index 和 comment，所以 catalog 只返回表，comment 和 index
-元数据为空。
+catalog 也通过 `pg_class` 列出视图；index 和 comment 元数据仍为空。
 
 ## 试用
 

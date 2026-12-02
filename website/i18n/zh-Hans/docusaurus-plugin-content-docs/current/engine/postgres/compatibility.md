@@ -27,7 +27,7 @@ LakeSoul 是 **PostgreSQL-native，不是 drop-in 的 PostgreSQL**。wire protoc
 | 领域 | 语句 |
 | --- | --- |
 | 查询 | 带 join、聚合、窗口、CTE、`UNION`/`INTERSECT`/`EXCEPT`、子查询的 `SELECT` |
-| DDL | `CREATE TABLE`、`CREATE TABLE AS`、会话级 `CREATE TEMP TABLE [AS]`、`DROP TABLE`、`ALTER TABLE` schema evolution（加列/加宽列、`SET`/`RESET` 支持的选项）、向量/文本索引的 `CREATE INDEX`、`REINDEX TABLE`、主键、`PARTITIONED BY`、`WITH (...)` |
+| DDL | `CREATE TABLE`、`CREATE TABLE AS`、会话级 `CREATE TEMP TABLE [AS]`、`CREATE [OR REPLACE] VIEW`、`DROP TABLE`/`DROP VIEW`、视图 rename、`ALTER TABLE` schema evolution（加列/加宽列、`SET`/`RESET` 支持的选项）、向量/文本索引的 `CREATE INDEX`、`REINDEX TABLE`、主键、`PARTITIONED BY`、`WITH (...)` |
 | 写入 | `INSERT ... VALUES` 与 `INSERT ... SELECT`（均支持 `RETURNING *`/列引用）、`COPY ... FROM STDIN`（TEXT、CSV 和 binary）和 `COPY ... TO STDOUT`（TEXT、CSV 和 binary）、主键表上的 `UPDATE`（CDC 写 tombstone 加新行）、`DELETE`（CDC tombstone、分区清空或分区重写）和 `TRUNCATE`（含 `PARTITION (...)`）、`ON CONFLICT DO NOTHING`、通用 `ON CONFLICT ... DO UPDATE`（部分列、表达式和 conflict `WHERE`） |
 | 安全 | 行级安全（`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`）、`CREATE`/`ALTER`/`DROP POLICY`、列级 `GRANT`/`REVOKE`、`pg_policy`/`pg_policies`、`pg_class.relacl`、`information_schema.table_privileges`/`column_privileges` 和 `has_*_privilege` 函数；需要 `--rbac` |
 | 订阅 | `CREATE SUBSCRIPTION`、`ALTER SUBSCRIPTION ... ENABLE/DISABLE`、`DROP SUBSCRIPTION`，把源 PostgreSQL 逻辑复制到 LakeSoul CDC 表 |

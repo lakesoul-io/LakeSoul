@@ -641,6 +641,34 @@ pub struct TableAlteration {
     pub update: TableDefinitionUpdate,
 }
 
+/// One PostgreSQL view definition stored in `pg.views`.
+#[derive(Debug, Clone)]
+pub struct PgViewInfo {
+    pub view_id: String,
+    pub view_namespace: String,
+    pub view_schema: String,
+    pub view_name: String,
+    pub definition: String,
+    pub table_schema: String,
+    pub table_schema_arrow_ipc: Vec<u8>,
+    pub table_schema_arrow_ipc_json_hash: String,
+    pub domain: String,
+    pub creator: String,
+}
+
+/// One view change applied inside the metadata transaction.
+#[derive(Debug, Clone)]
+pub enum PgViewChange {
+    /// Create a new view, or a view definition that did not exist before.
+    Create(PgViewInfo),
+    /// Replace the definition and schema of an existing view.
+    Replace(PgViewInfo),
+    /// Rename a view, preserving its definition and schema.
+    Rename { view_id: String, new_name: String },
+    /// Drop a view by id.
+    Drop { view_id: String },
+}
+
 /// Everything one PostgreSQL transaction block publishes at `COMMIT`.
 ///
 /// Can be applied on a fresh connection or on a client transaction's
@@ -655,6 +683,8 @@ pub struct MetadataChangeSet {
     pub drops: Vec<TableInfo>,
     /// Staged data commits, already grouped per table.
     pub data: Vec<TransactionTableCommit>,
+    /// View DDL staged in the block, in statement order.
+    pub views: Vec<PgViewChange>,
 }
 
 impl MetadataChangeSet {
@@ -663,6 +693,7 @@ impl MetadataChangeSet {
             && self.alters.is_empty()
             && self.drops.is_empty()
             && self.data.is_empty()
+            && self.views.is_empty()
     }
 }
 
@@ -2915,6 +2946,43 @@ impl MetaDataClient {
         .await
     }
 
+    /// Load the PostgreSQL views stored for one namespace.
+    ///
+    /// Views are metadata-only objects owned by the PostgreSQL front end; they
+    /// are deliberately separate from `table_info` so Spark/Flink catalogs do
+    /// not list them as empty tables.
+    pub async fn list_pg_views(&self, namespace: &str) -> Result<Vec<PgViewInfo>> {
+        let pool = self.client.lock().await.clone();
+        let rows = pool
+            .query(
+                "select view_id, view_namespace, view_schema, view_name, \
+                 definition, table_schema, \
+                 coalesce(table_schema_arrow_ipc, ''::bytea), \
+                 coalesce(table_schema_arrow_ipc_json_hash, ''), \
+                 domain, creator \
+                 from pg.views where view_namespace = $1::TEXT \
+                 order by created_at, view_name",
+                QueryType::RO,
+                &[&namespace],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| PgViewInfo {
+                view_id: row.get(0),
+                view_namespace: row.get(1),
+                view_schema: row.get(2),
+                view_name: row.get(3),
+                definition: row.get(4),
+                table_schema: row.get(5),
+                table_schema_arrow_ipc: row.get(6),
+                table_schema_arrow_ipc_json_hash: row.get(7),
+                domain: row.get(8),
+                creator: row.get(9),
+            })
+            .collect())
+    }
+
     /// Publish staged table DDL and data commits in one PostgreSQL transaction.
     pub async fn commit_metadata_transaction(
         &self,
@@ -2941,6 +3009,7 @@ impl MetaDataClient {
             alters,
             drops,
             mut data,
+            views,
         } = changes;
         validate_and_sort_data_commits(&mut data)?;
         validate_metadata_changes(&creates, &alters, &drops, &data)?;
@@ -2987,7 +3056,91 @@ impl MetaDataClient {
         for alter in &alters {
             apply_table_definition(transaction, &alter.expected, &alter.update).await?;
         }
-        commit_data_commits_in_transaction(transaction, &data, false).await
+        let commit_ids =
+            commit_data_commits_in_transaction(transaction, &data, false).await?;
+        Self::apply_pg_view_changes(transaction, &views).await?;
+        Ok(commit_ids)
+    }
+
+    /// Apply view DDL inside the metadata transaction.
+    async fn apply_pg_view_changes(
+        transaction: &(impl tokio_postgres::GenericClient + Sync),
+        views: &[PgViewChange],
+    ) -> Result<()> {
+        for change in views {
+            match change {
+                PgViewChange::Create(view) | PgViewChange::Replace(view) => {
+                    let ipc = view.table_schema_arrow_ipc.as_slice();
+                    let updated = transaction
+                        .execute(
+                            "insert into pg.views (
+                           view_id, view_namespace, view_schema, view_name,
+                           definition, table_schema, table_schema_arrow_ipc,
+                           table_schema_arrow_ipc_json_hash, domain, creator
+                         ) values (
+                           $1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT,
+                           $5::TEXT, $6::TEXT, $7::BYTEA,
+                           $8::TEXT, $9::TEXT, $10::TEXT
+                         )
+                         on conflict (view_id) do update set
+                           definition = excluded.definition,
+                           table_schema = excluded.table_schema,
+                           table_schema_arrow_ipc = excluded.table_schema_arrow_ipc,
+                           table_schema_arrow_ipc_json_hash =
+                             excluded.table_schema_arrow_ipc_json_hash,
+                           domain = excluded.domain,
+                           updated_at = now()",
+                            &[
+                                &view.view_id,
+                                &view.view_namespace,
+                                &view.view_schema,
+                                &view.view_name,
+                                &view.definition,
+                                &view.table_schema,
+                                &ipc,
+                                &view.table_schema_arrow_ipc_json_hash,
+                                &view.domain,
+                                &view.creator,
+                            ],
+                        )
+                        .await?;
+                    if updated == 0 {
+                        return Err(LakeSoulMetaDataError::NotFound(format!(
+                            "view {} could not be written",
+                            view.view_name
+                        )));
+                    }
+                }
+                PgViewChange::Rename { view_id, new_name } => {
+                    let updated = transaction
+                    .execute(
+                        "update pg.views set view_name = $2::TEXT, updated_at = now() \
+                         where view_id = $1::TEXT",
+                        &[view_id, new_name],
+                    )
+                    .await?;
+                    if updated == 0 {
+                        return Err(LakeSoulMetaDataError::NotFound(format!(
+                            "view {view_id} no longer exists"
+                        )));
+                    }
+                }
+                PgViewChange::Drop { view_id } => {
+                    let deleted = transaction
+                        .execute(
+                            "delete from pg.views where view_id = $1::TEXT",
+                            &[view_id],
+                        )
+                        .await?;
+                    if deleted == 0 {
+                        return Err(LakeSoulMetaDataError::NotFound(format!(
+                            "view {view_id} no longer exists"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Publish an unconditional append atomically, validating the table

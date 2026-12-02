@@ -551,9 +551,11 @@ impl ReadOnlyStatementGuard {
             Statement::Truncate { .. } => true,
             // DDL is claimed by `DdlStatementHook`, which refuses the
             // unsupported clauses itself.
-            Statement::CreateTable(_) | Statement::CreateDatabase { .. } => true,
+            Statement::CreateTable(_)
+            | Statement::CreateView(_)
+            | Statement::CreateDatabase { .. } => true,
             Statement::Drop { object_type, .. } => {
-                matches!(object_type, ObjectType::Table)
+                matches!(object_type, ObjectType::Table | ObjectType::View)
             }
             Statement::Discard { object_type } => {
                 matches!(object_type, DiscardObject::ALL)
@@ -736,7 +738,6 @@ mod tests {
         "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1",
         "COPY t TO STDOUT",
         "COPY t FROM STDIN",
-        "CREATE VIEW v AS SELECT 1",
         "CREATE SCHEMA s",
         "ALTER TABLE t ADD COLUMN b INT",
         "GRANT SELECT ON t TO u",
@@ -820,7 +821,8 @@ mod tests {
             ("CREATE TABLE t AS SELECT 1", true),
             ("DROP TABLE t", true),
             ("DROP TABLE IF EXISTS t", true),
-            ("DROP VIEW v", false),
+            ("DROP VIEW v", true),
+            ("CREATE VIEW v AS SELECT 1", true),
             ("DROP INDEX i", false),
             ("ALTER TABLE t ADD COLUMN b INT", false),
             ("CREATE SCHEMA s", false),

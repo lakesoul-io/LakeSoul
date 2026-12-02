@@ -11,7 +11,7 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-PostgreSQL 前端支持 `CREATE TABLE`、`CREATE TABLE AS`、会话级临时表和 `DROP TABLE`。持久表通过 LakeSoul catalog 创建；`CREATE TABLE` 和 `CREATE TABLE AS` 需要服务端配置 warehouse 位置（`--warehouse-prefix`）。
+PostgreSQL 前端支持 `CREATE TABLE`、`CREATE TABLE AS`、会话级临时表、`CREATE VIEW` 和 `DROP TABLE`/`DROP VIEW`。持久表通过 LakeSoul catalog 创建；`CREATE TABLE` 和 `CREATE TABLE AS` 需要服务端配置 warehouse 位置（`--warehouse-prefix`）。
 
 ## CREATE TABLE
 
@@ -119,6 +119,27 @@ pgvector 的 `vector(n)` / `vector` 列类型和向量字面量形式见
 `vector(n)` 列、`vector_index_columns`、`text_index_columns`、`CREATE INDEX`、
 `REINDEX TABLE` 和 deferred 索引维护统一见
 [向量与文本索引 DDL](index-ddl.md)。
+
+## 视图
+
+```sql
+CREATE VIEW high_orders AS
+SELECT id, amount FROM orders WHERE amount > 1000;
+
+CREATE OR REPLACE VIEW high_orders AS
+SELECT id, amount FROM orders WHERE amount > 100;
+
+ALTER TABLE high_orders RENAME TO large_orders;
+DROP VIEW large_orders;
+```
+
+视图是元数据对象，存放在 `pg.views`，不是 LakeSoul 表，因此其他引擎不会把它们
+看成空表。视图可以查询表，也可以查询其他视图。`CREATE VIEW` 支持可选的输出列名
+列表，并在当前事务块内生效；`CREATE OR REPLACE VIEW` 要求输出列兼容。
+`ALTER TABLE <view> RENAME TO` 对视图可用；表 rename 仍不支持。
+
+对视图执行 `DROP TABLE`、对表执行 `DROP VIEW` 返回 SQLSTATE `42809`。
+删除基表不会级联删除依赖视图；删除源表前请先删除或重建视图。
 
 ## DROP TABLE
 

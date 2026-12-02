@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use datafusion::datasource::TableProvider;
 use lakesoul_metadata::{
-    MetadataChangeSet, TableAlteration, TableDefinitionUpdate, TransactionTableCommit,
+    MetadataChangeSet, PgViewChange, PgViewInfo, TableAlteration, TableDefinitionUpdate,
+    TransactionTableCommit,
 };
 use lakesoul_metadata_proto::entity::TableInfo;
 
@@ -29,6 +30,12 @@ pub(crate) struct PendingCatalog {
     pub(crate) tables: BTreeMap<String, Arc<dyn TableProvider>>,
     /// Tables hidden because the block dropped them.
     pub(crate) hidden: HashSet<String>,
+    /// Views created or replaced in the block.
+    pub(crate) views: BTreeMap<String, Arc<dyn TableProvider>>,
+    /// Definitions of the views in `views`, for later RENAME/DROP in the block.
+    pub(crate) view_infos: BTreeMap<String, PgViewInfo>,
+    /// Views hidden because the block dropped them.
+    pub(crate) hidden_views: HashSet<String>,
 }
 
 impl PendingCatalog {
@@ -53,6 +60,39 @@ impl PendingCatalog {
     pub(crate) fn remove(&mut self, name: &str) {
         self.tables.remove(name);
         self.hidden.remove(name);
+    }
+
+    pub(crate) fn view(&self, name: &str) -> Option<Arc<dyn TableProvider>> {
+        self.views.get(name).cloned()
+    }
+
+    pub(crate) fn is_view_hidden(&self, name: &str) -> bool {
+        self.hidden_views.contains(name)
+    }
+
+    pub(crate) fn register_view(
+        &mut self,
+        name: String,
+        provider: Arc<dyn TableProvider>,
+        info: PgViewInfo,
+    ) {
+        self.hidden_views.remove(&name);
+        self.views.insert(name.clone(), provider);
+        self.view_infos.insert(name, info);
+    }
+
+    pub(crate) fn view_info(&self, name: &str) -> Option<PgViewInfo> {
+        self.view_infos.get(name).cloned()
+    }
+
+    pub(crate) fn hide_view(&mut self, name: String) {
+        self.views.remove(&name);
+        self.view_infos.remove(&name);
+        self.hidden_views.insert(name);
+    }
+
+    pub(crate) fn view_names(&self) -> Vec<String> {
+        self.views.keys().cloned().collect()
     }
 
     /// Merge the overlay into a published table-name listing.
@@ -96,6 +136,8 @@ pub(crate) struct DdlChanges {
     /// Table ids whose staged data must never be published (dropped tables,
     /// or tables created and dropped again).
     pub(crate) discarded: HashSet<String>,
+    /// View changes in statement order.
+    pub(crate) views: Vec<PgViewChange>,
 }
 
 impl DdlChanges {
@@ -119,6 +161,7 @@ impl DdlChanges {
                 .collect(),
             drops: self.drops.values().cloned().collect(),
             data,
+            views: self.views.clone(),
         }
     }
 
@@ -133,7 +176,10 @@ impl DdlChanges {
 
     /// Whether the block staged no table DDL.
     pub(crate) fn is_empty(&self) -> bool {
-        self.creates.is_empty() && self.alters.is_empty() && self.drops.is_empty()
+        self.creates.is_empty()
+            && self.alters.is_empty()
+            && self.drops.is_empty()
+            && self.views.is_empty()
     }
 
     pub(crate) fn is_dropped_id(&self, table_id: &str) -> bool {

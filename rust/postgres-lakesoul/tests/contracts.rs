@@ -96,6 +96,9 @@ mod type_contract;
 #[path = "contracts/update_contract.rs"]
 mod update_contract;
 
+#[path = "contracts/view_contract.rs"]
+mod view_contract;
+
 #[path = "contracts/upsert_contract.rs"]
 mod upsert_contract;
 

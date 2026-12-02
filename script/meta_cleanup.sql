@@ -2,6 +2,7 @@
 --
 -- SPDX-License-Identifier: Apache-2.0
 
+delete from pg.views;
 delete from namespace;
 insert into namespace(namespace, properties, comment) values ('default', '{}', '');
 delete from data_commit_info;

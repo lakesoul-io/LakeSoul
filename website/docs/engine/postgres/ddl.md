@@ -11,7 +11,7 @@ SPDX-License-Identifier: Apache-2.0
 -->
 
 The PostgreSQL front end supports `CREATE TABLE`, `CREATE TABLE AS`,
-session-local temporary tables and `DROP TABLE`. Persistent tables are created
+session-local temporary tables, `CREATE VIEW` and `DROP TABLE`/`DROP VIEW`. Persistent tables are created
 through the LakeSoul catalog; `CREATE TABLE` and `CREATE TABLE AS` need a
 warehouse location configured on the server (`--warehouse-prefix`).
 
@@ -133,6 +133,30 @@ query-side type behaviour.
 `vector(n)` columns, `vector_index_columns`, `text_index_columns`,
 `CREATE INDEX`, `REINDEX TABLE` and deferred index maintenance are documented
 in [Vector and text index DDL](index-ddl.md).
+
+## Views
+
+```sql
+CREATE VIEW high_orders AS
+SELECT id, amount FROM orders WHERE amount > 1000;
+
+CREATE OR REPLACE VIEW high_orders AS
+SELECT id, amount FROM orders WHERE amount > 100;
+
+ALTER TABLE high_orders RENAME TO large_orders;
+DROP VIEW large_orders;
+```
+
+Views are metadata-only objects stored in `pg.views`; they are not LakeSoul
+tables, so other engines do not see them as empty tables. A view can select
+from tables and from other views. `CREATE VIEW` accepts an optional output
+column list and runs in the current transaction block; `CREATE OR REPLACE
+VIEW` requires compatible output columns. `ALTER TABLE <view> RENAME TO` is
+supported for views; table rename is still refused.
+
+`DROP TABLE` on a view and `DROP VIEW` on a table report SQLSTATE `42809`.
+Dropping a base table does not cascade to dependent views; recreate or drop the
+view before dropping its source.
 
 ## DROP TABLE
 

@@ -22,6 +22,16 @@ models:
           - not_null
           - unique
 
+  - name: dbt_it_view
+    columns:
+      - name: country_code
+        tests:
+          - not_null
+          - unique
+      - name: population
+        tests:
+          - not_null
+
   - name: dbt_it_upsert
     columns:
       - name: country_code

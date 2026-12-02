@@ -49,9 +49,9 @@ psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$fresh_db" -f script/meta_init.sq
 schema_query="
 select table_name || '|' || column_name || '|' || data_type || '|' || is_nullable
 from information_schema.columns
-where table_schema in ('public', 'subscription', 'federation', 'job', 'ivm')
+where table_schema in ('public', 'subscription', 'federation', 'job', 'ivm', 'pg')
 order by table_schema, table_name, column_name;
-select c.relname || '|replica_identity|' || c.relreplident
+select c.relname || '|replica_identity|' || c.relreplident::text
 from pg_class c join pg_namespace n on n.oid = c.relnamespace
 where n.nspname = 'public' and c.relkind = 'r'
 order by c.relname;

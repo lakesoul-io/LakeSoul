@@ -1082,6 +1082,7 @@ impl LakeSoulTransactionHook {
                     ..
                 } = state;
                 let has_ddl = !ddl.is_empty();
+                let has_views = !ddl.views.is_empty();
                 // The files stay owned until the publication's outcome is
                 // known. The publication itself runs detached: a cancelled
                 // `COMMIT` must not delete files it may have published.
@@ -1153,6 +1154,14 @@ impl LakeSoulTransactionHook {
                             &session.session.context,
                         )
                         .await;
+                        if has_views
+                            && let Some(catalog) = crate::view_catalog::view_catalog(
+                                &session.session.context,
+                            )
+                            && let Err(error) = catalog.load_all().await
+                        {
+                            warn!(%error, "reloading views after COMMIT failed");
+                        }
                         if has_ddl {
                             session.settings.bump();
                         }
