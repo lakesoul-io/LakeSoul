@@ -37,8 +37,10 @@
 //! Refusals cover the tables LakeSoul cannot update — CDC tables (identified
 //! by their effective properties: `use_cdc = true` or a declared change
 //! column), append-only tables and tables without a primary key — plus
-//! primary-key/partition-column changes, `UPDATE ... FROM`, data-modifying
-//! CTEs, `MERGE`, transaction blocks and multi-statement simple-query batches.
+//! primary-key/partition-column changes, data-modifying CTEs, `MERGE`,
+//! transaction blocks and multi-statement simple-query batches. The dbt
+//! snapshot merge shape of `UPDATE ... FROM` is supported and covered
+//! separately; other shapes of it stay refused.
 //! `UPDATE ... RETURNING` is covered separately and reports the new rows.
 //!
 //! A table with a custom (non-default) merge operator has no wire-reachable
@@ -201,6 +203,7 @@ async fn update_scenarios(h: &Harness) -> Result<()> {
     hash_buckets_and_range_partitions(h).await?;
     prepared_update_rebinds_and_reads_new_commits(h).await?;
     subquery_assignments_and_quoted_columns(h).await?;
+    update_from_merges_a_source(h).await?;
     late_failures_publish_nothing(h).await?;
     cdc_update_writes_tombstone_and_new_row(h).await?;
     refused_updates_change_nothing(h).await?;
@@ -1235,6 +1238,141 @@ async fn cdc_update_writes_tombstone_and_new_row(h: &Harness) -> Result<()> {
     Ok(())
 }
 
+/// dbt's snapshot merge is `UPDATE target SET ... FROM staging`: one source
+/// value feeds the assignment and the source filter selects the target rows.
+/// The staging table is a session-local temp relation created inside a
+/// transaction block, exactly as dbt builds it.
+async fn update_from_merges_a_source(h: &Harness) -> Result<()> {
+    for protocol in Protocol::BOTH {
+        let label = protocol.label();
+        let target = format!("update_from_target_{label}");
+        let source = format!("update_from_source_{label}");
+        let target_ddl = format!(
+            "CREATE TABLE {target} (id BIGINT PRIMARY KEY, valid_to TEXT, label TEXT)"
+        );
+        let source_ddl =
+            format!("CREATE TABLE {source} (id BIGINT, valid_to TEXT, change_type TEXT)");
+        create_mirrored_table(
+            h,
+            &target_ddl,
+            &target_ddl,
+            &format!(
+                "INSERT INTO {target} VALUES \
+                 (1, NULL, 'one'), (2, NULL, 'two'), \
+                 (3, 'closed', 'three'), (4, NULL, 'four')"
+            ),
+        )
+        .await?;
+        create_mirrored_table(
+            h,
+            &source_ddl,
+            &source_ddl,
+            &format!(
+                "INSERT INTO {source} VALUES \
+                 (1, '2024-01-02', 'update'), (2, '2024-01-02', 'delete'), \
+                 (3, '2024-01-02', 'update'), (4, '2024-01-02', 'insert')"
+            ),
+        )
+        .await?;
+
+        let sql = format!(
+            "UPDATE {target} SET valid_to = DBT_INTERNAL_SOURCE.valid_to \
+             FROM {source} AS DBT_INTERNAL_SOURCE \
+             WHERE DBT_INTERNAL_SOURCE.id::text = {target}.id::text \
+               AND DBT_INTERNAL_SOURCE.change_type::text IN \
+                   ('update'::text, 'delete'::text) \
+               AND {target}.valid_to IS NULL"
+        );
+        ensure_update_parity(h, &sql, 2, protocol, "UPDATE ... FROM snapshot merge")
+            .await?;
+        ensure_relation_parity(
+            h,
+            &format!("SELECT id, valid_to, label FROM {target} ORDER BY id"),
+            "UPDATE ... FROM snapshot result",
+        )
+        .await?;
+
+        // The same merge with the source read from a temp table created in a
+        // block, the way dbt stages a snapshot run.
+        let staged_target = format!("update_from_staged_{label}");
+        let staged_ddl = format!(
+            "CREATE TABLE {staged_target} (\
+             id BIGINT PRIMARY KEY, valid_to TEXT, label TEXT)"
+        );
+        create_mirrored_table(
+            h,
+            &staged_ddl,
+            &staged_ddl,
+            &format!(
+                "INSERT INTO {staged_target} VALUES \
+                 (1, NULL, 'one'), (2, NULL, 'two'), (3, 'closed', 'three')"
+            ),
+        )
+        .await?;
+        let staged_sql = format!(
+            "UPDATE {staged_target} SET valid_to = DBT_INTERNAL_SOURCE.valid_to \
+             FROM update_from_staging AS DBT_INTERNAL_SOURCE \
+             WHERE DBT_INTERNAL_SOURCE.id::text = {staged_target}.id::text \
+               AND DBT_INTERNAL_SOURCE.change_type::text IN \
+                   ('update'::text, 'delete'::text) \
+               AND {staged_target}.valid_to IS NULL"
+        );
+        for client in [&h.lake, &h.reference] {
+            client.batch_execute("BEGIN").await?;
+            client
+                .batch_execute(&format!(
+                    "CREATE TEMP TABLE update_from_staging AS \
+                     SELECT id, valid_to, change_type FROM {source}"
+                ))
+                .await?;
+            client.batch_execute(&staged_sql).await?;
+            client.batch_execute("COMMIT").await?;
+            client
+                .batch_execute("DROP TABLE update_from_staging")
+                .await?;
+        }
+        ensure_relation_parity(
+            h,
+            &format!("SELECT id, valid_to, label FROM {staged_target} ORDER BY id"),
+            "UPDATE ... FROM staged snapshot result",
+        )
+        .await?;
+
+        // Shapes the read-modify-write rewrite cannot express stay refused
+        // instead of silently losing PostgreSQL semantics.
+        for unsupported in [
+            format!(
+                "UPDATE {target} SET valid_to = s.valid_to \
+                 FROM {source} s, {source} s2 \
+                 WHERE s.id = {target}.id AND s2.id = {target}.id"
+            ),
+            format!(
+                "UPDATE {target} SET valid_to = s.valid_to \
+                 FROM {source} s JOIN {source} s2 ON s.id = s2.id \
+                 WHERE s.id = {target}.id"
+            ),
+            format!(
+                "UPDATE {target} SET valid_to = 'x' FROM {source} s \
+                 WHERE {target}.id = 1"
+            ),
+            format!(
+                "UPDATE {target} SET valid_to = s.valid_to FROM {source} s \
+                 WHERE s.id = {target}.id RETURNING id"
+            ),
+        ] {
+            let actual = rejection(&h.lake, &unsupported, protocol).await?;
+            ensure_eq(
+                &format!("case=update-from-shape SQL={unsupported}"),
+                actual.as_deref(),
+                Some(FEATURE_NOT_SUPPORTED),
+            )?;
+        }
+        ensure_connection_usable(h, "unsupported UPDATE ... FROM shape").await?;
+    }
+    eprintln!("PASS case=update-from snapshot-merge=ok staged=ok shapes=refused");
+    Ok(())
+}
+
 async fn refused_updates_change_nothing(h: &Harness) -> Result<()> {
     // CDC configuration is two distinct effective shapes: an explicit change
     // column, and `use_cdc = true` resolving the declared default column.
@@ -1314,12 +1452,6 @@ async fn refused_updates_change_nothing(h: &Harness) -> Result<()> {
             "UPDATE update_ranges SET part = 2 WHERE part = 0 AND id = 1",
             FEATURE_NOT_SUPPORTED,
             "range partition column change",
-        ),
-        (
-            "UPDATE update_counters SET n = s.a FROM update_swap s \
-             WHERE update_counters.id = s.id",
-            FEATURE_NOT_SUPPORTED,
-            "UPDATE FROM",
         ),
         (
             "UPDATE update_counters SET n = 1, n = 2 WHERE id = 1",

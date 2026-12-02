@@ -22,6 +22,10 @@ PASSWORD="${LAKESOUL_DBT_PASSWORD:-lakesoul_test}"
 DATABASE="${LAKESOUL_DBT_DATABASE:-default}"
 SCHEMA="${LAKESOUL_DBT_SCHEMA:-public}"
 THREADS="${LAKESOUL_DBT_THREADS:-2}"
+# Snapshot targets are created with the LakeSoul CTAS `primary_key` option,
+# which plain PostgreSQL rejects. Set to 0 when running the adapter's SQL
+# against PostgreSQL.
+SNAPSHOTS="${LAKESOUL_DBT_SNAPSHOTS:-1}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROFILE_DIR="$(mktemp -d)"
@@ -47,7 +51,18 @@ export DBT_PROFILES_DIR="${PROFILE_DIR}"
 cd "${SCRIPT_DIR}"
 dbt seed --no-version-check
 dbt run --no-version-check
-dbt test --no-version-check
+# Snapshot twice with changed source data: the first run creates the target
+# with a CTAS primary key, the second closes the old version and inserts the
+# new one through UPDATE ... FROM the staging temp table.
+SNAPSHOT_TEST_EXCLUDE=""
+if [ "${SNAPSHOTS}" = "1" ]; then
+  dbt snapshot --no-version-check
+  dbt run --no-version-check --select dbt_it_snapshot_source --vars '{population_offset: 100}'
+  dbt snapshot --no-version-check
+else
+  SNAPSHOT_TEST_EXCLUDE="--exclude dbt_it_snapshot_history"
+fi
+dbt test --no-version-check ${SNAPSHOT_TEST_EXCLUDE}
 dbt test --no-version-check --select dbt_it_table_unit
 dbt docs generate --no-version-check
 # A second run exercises the incremental upsert autocommit path.

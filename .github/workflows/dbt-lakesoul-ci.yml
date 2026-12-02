@@ -101,4 +101,7 @@ jobs:
           LAKESOUL_DBT_DATABASE: dbt_lakesoul_test
           LAKESOUL_DBT_USER: lakesoul_test
           LAKESOUL_DBT_PASSWORD: lakesoul_test
+          # Plain PostgreSQL rejects the LakeSoul CTAS `primary_key` option
+          # snapshot targets use; that path is covered against a real server.
+          LAKESOUL_DBT_SNAPSHOTS: "0"
         run: ./run.sh

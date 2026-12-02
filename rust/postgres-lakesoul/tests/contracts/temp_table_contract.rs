@@ -105,6 +105,62 @@ async fn overview(h: &Harness) -> Result<()> {
     );
     command(h, "DROP TABLE ctas_tx").await?;
 
+    // dbt snapshots create their target with `WITH (primary_key = ...)`:
+    // the option names the key column, which becomes a stored primary key.
+    command(
+        h,
+        "CREATE TABLE ctas_snapshot \
+         WITH (primary_key = 'dbt_scd_id') AS \
+         SELECT i AS id, CAST(i AS TEXT) AS dbt_scd_id, \
+                CAST(NULL AS TEXT) AS dbt_valid_to \
+         FROM generate_series(1, 3) AS t(i)",
+    )
+    .await?;
+    ensure!(
+        error_code(
+            h,
+            "INSERT INTO ctas_snapshot (id, dbt_scd_id) VALUES (9, NULL)",
+        )
+        .await?
+            == "23502",
+        "the primary_key option must make the key column non-nullable"
+    );
+    command(
+        h,
+        "UPDATE ctas_snapshot SET dbt_valid_to = '2024-01-02' WHERE id = 1",
+    )
+    .await?;
+    ensure!(
+        scalar(
+            h,
+            "SELECT count(*) FROM ctas_snapshot WHERE dbt_valid_to IS NOT NULL",
+        )
+        .await?
+            == 1,
+        "a table created with primary_key must accept an UPDATE"
+    );
+    command(h, "DROP TABLE ctas_snapshot").await?;
+    ensure!(
+        error_code(
+            h,
+            "CREATE TABLE ctas_unknown_key \
+             WITH (primary_key = 'nope') AS SELECT 1 AS id",
+        )
+        .await?
+            == "42703",
+        "primary_key must name a CTAS output column"
+    );
+    ensure!(
+        error_code(
+            h,
+            "CREATE TABLE ctas_two_keys \
+             WITH (primary_key = 'id, other') AS SELECT 1 AS id, 2 AS other",
+        )
+        .await?
+            == "22023",
+        "primary_key accepts exactly one column"
+    );
+
     // Temp CTAS: data is read from the session's Parquet directory, the
     // relation is listed under pg_temp, and DROP removes it.
     command(

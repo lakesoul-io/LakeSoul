@@ -51,8 +51,23 @@ output columns:
 CREATE TABLE t (id, label) AS SELECT order_id, region FROM orders;
 ```
 
-CTAS does not create a primary key. Inside a `BEGIN` block the table definition
-and the rows are staged and published by `COMMIT`; a rollback leaves neither.
+CTAS has no table-constraint syntax for a primary key. The LakeSoul extension
+`WITH (primary_key = 'column')` names one output column as the key; the column
+is marked `NOT NULL` and the table is built as a keyed LakeSoul table:
+
+```sql
+CREATE TABLE snapshots
+  WITH (primary_key = 'dbt_scd_id') AS
+SELECT id, md5(id::text) AS dbt_scd_id, valid_to FROM source;
+```
+
+`primary_key` is accepted by `CREATE TABLE AS` only; a plain `CREATE TABLE`
+declares `PRIMARY KEY` on the column or as a table constraint instead. Query
+output that uses Arrow view types (`Utf8View` and friends) is stored as the
+normalized type, so a primary-key column is hashable.
+
+Inside a `BEGIN` block the table definition and the rows are staged and
+published by `COMMIT`; a rollback leaves neither.
 Outside a block the table is created first and filled by the following insert;
 a failed insert removes the new table on a best-effort basis. Inferred types
 outside the `CREATE TABLE` type set are refused with `0A000`.
@@ -83,6 +98,7 @@ return `0A000` in this version. `CREATE TEMP TABLE AS` may use a column list;
 | `append_only` | `true`, `false` | Append-only table; no primary-key merge |
 | `use_cdc` | `true`, `false` | CDC table with a change column; required for deletes and incremental SQL targets |
 | `lakesoul_cdc_change_column` | column name | Change column for CDC; defaults to `rowKinds` |
+| `primary_key` | column name | `CREATE TABLE AS` only: one output column becomes the primary key |
 
 An unknown option is rejected with `0A000` rather than ignored.
 

@@ -43,6 +43,7 @@ async fn transaction_block_contract() -> Result<()> {
             a_block_reads_its_own_writes(h).await?;
             a_duplicate_of_a_staged_key_is_refused(h).await?;
             an_update_inside_a_block_is_staged(h).await?;
+            a_write_batch_inside_a_block_is_staged(h).await?;
             an_empty_write_does_not_block_the_commit(h).await?;
             a_lost_commit_race_is_a_serialization_failure(h).await?;
             a_peer_commit_between_statements_is_a_serialization_failure(h).await?;
@@ -690,6 +691,53 @@ async fn an_update_inside_a_block_is_staged(h: &Harness) -> Result<()> {
         .get(0);
     assert_eq!(published, "new", "COMMIT publishes the update");
     eprintln!("sql-compat case=staged-update outcome=visible-after-commit");
+    Ok(())
+}
+
+/// PostgreSQL's implicit batch transaction is what the no-block guard
+/// protects; inside an explicit block the staged writes make the same message
+/// atomic. dbt's snapshot merge sends its UPDATE and INSERT that way.
+async fn a_write_batch_inside_a_block_is_staged(h: &Harness) -> Result<()> {
+    h.lake
+        .execute(
+            "INSERT INTO pk_items (id, val, label) VALUES (7207, 10, 'old')",
+            &[],
+        )
+        .await
+        .context("publish the row to update")?;
+    let lake = h.connect_lake().await?;
+    lake.batch_execute("BEGIN").await.context("BEGIN")?;
+    lake.batch_execute(
+        "UPDATE pk_items SET label = 'batched' WHERE id = 7207; \
+         INSERT INTO items (id, val, label) VALUES (7206, 20, 'batched')",
+    )
+    .await
+    .context("UPDATE + INSERT in one simple-query message inside a block")?;
+    let inside: String = lake
+        .query_one("SELECT label FROM pk_items WHERE id = 7207", &[])
+        .await?
+        .get(0);
+    assert_eq!(inside, "batched", "the block reads its own update");
+    let inserted: i64 = lake
+        .query_one("SELECT count(*) FROM items WHERE id = 7206", &[])
+        .await?
+        .get(0);
+    assert_eq!(inserted, 1, "the block reads its own insert");
+    lake.batch_execute("ROLLBACK").await.context("ROLLBACK")?;
+
+    let peer: String = h
+        .lake
+        .query_one("SELECT label FROM pk_items WHERE id = 7207", &[])
+        .await?
+        .get(0);
+    assert_eq!(peer, "old", "ROLLBACK discards the batched update");
+    let inserted: i64 = h
+        .lake
+        .query_one("SELECT count(*) FROM items WHERE id = 7206", &[])
+        .await?
+        .get(0);
+    assert_eq!(inserted, 0, "ROLLBACK discards the batched insert");
+    eprintln!("sql-compat case=write-batch-block outcome=rollback-discards-both");
     Ok(())
 }
 

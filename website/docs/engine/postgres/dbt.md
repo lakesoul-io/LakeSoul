@@ -24,6 +24,7 @@ The adapter lives in
 - `dbt test --store-failures`
 - dbt unit tests (`CREATE TEMP TABLE AS`)
 - `materialized='table'` and `materialized='view'`
+- `dbt snapshot` with the `timestamp` and `check` strategies
 - `incremental` with `append`, `merge`, `delete+insert` and the default
   strategy when `unique_key` is simple
 - `on_schema_change`: `ignore`, `fail`, `append_new_columns`
@@ -32,7 +33,7 @@ The adapter lives in
 
 Not supported yet:
 
-- materialized views and snapshots
+- materialized views
 - custom schemas
 - enforced contracts
 - comments, grants and indexes
@@ -108,6 +109,22 @@ schema changes already committed during the same run are kept.
 `delete+insert` is implemented as an upsert. The model must then produce every
 target column; otherwise the adapter fails instead of silently keeping old
 values. Use `merge` for partial column lists.
+
+### snapshots
+
+`dbt snapshot` creates its target with
+`create table ... with (primary_key = '<dbt_scd_id>') as ...`, so the first run
+produces a keyed LakeSoul table; the key column follows
+`snapshot_table_column_names`. Later runs stage the new rows in a temporary
+table and merge with dbt's `UPDATE ... FROM` plus `INSERT ... SELECT`. The
+endpoint rewrites the single-source equality update into a correlated
+assignment and an `EXISTS`, so the staging table must hold at most one row per
+`dbt_scd_id` (dbt writes exactly that).
+
+When dbt widens a target column, the adapter uses `ALTER TABLE ... ALTER COLUMN
+... TYPE` instead of the default drop/rename flow. A snapshot target created
+before this support existed has no primary key; run `dbt snapshot
+--full-refresh` once to rebuild it.
 
 ## Types
 

@@ -30,7 +30,9 @@ materializations from server support.
   [#1413](https://github.com/lakesoul-io/LakeSoul/pull/1413).
 - PR2 (views, view rename, `pg.views`, adapter view materialization): open in
   [#1414](https://github.com/lakesoul-io/LakeSoul/pull/1414).
-- PR3 (snapshots, `UPDATE ... FROM`) is not implemented yet.
+- PR3 (snapshot target primary key, `UPDATE ... FROM`, `alter_column_type`,
+  snapshot integration test): implemented on `feature/pg-snapshots`; PR pending.
+- PR4 (optional server-backed CI, remaining adapter refinements) remains.
 
 ## Target dbt features
 
@@ -38,10 +40,10 @@ materializations from server support.
 | --- | --- | --- | --- |
 | `table` (adapter) | `CREATE TABLE` + `INSERT ... SELECT` + `DROP` | yes | none |
 | `seed`, `incremental` (adapter) | `CREATE TABLE`, `INSERT`, `ON CONFLICT DO UPDATE`, `ADD COLUMN` | yes | none |
-| `view` | `CREATE VIEW`, `ALTER TABLE ... RENAME`, `DROP VIEW` | no | views + view rename |
-| `snapshot` | `CREATE TABLE AS`, `CREATE TEMP TABLE AS`, `UPDATE ... FROM` | partial | CTAS, temp tables, `UPDATE ... FROM` |
-| `dbt test --store-failures` | `CREATE TABLE AS` or `CREATE VIEW` | no | CTAS / views |
-| `dbt unit tests` | `CREATE TEMP TABLE AS` + temp column reflection | no | temp tables |
+| `view` | `CREATE VIEW`, `ALTER TABLE ... RENAME`, `DROP VIEW` | yes | none |
+| `snapshot` | `CREATE TABLE AS`, `CREATE TEMP TABLE AS`, `UPDATE ... FROM` | yes | none |
+| `dbt test --store-failures` | `CREATE TABLE AS` or `CREATE VIEW` | yes | none |
+| `dbt unit tests` | `CREATE TEMP TABLE AS` + temp column reflection | yes | none |
 | `dbt docs generate` | `pg_class` / `pg_attribute` | yes | views in the catalog |
 
 `ALTER TABLE ... RENAME` for **tables** remains out of scope. dbt
@@ -208,9 +210,11 @@ conditions. The server rewrites this restricted shape before planning:
   target predicates;
 - reject shapes that do not match this pattern with `0A000`.
 
-A spike must confirm that the update planner handles correlated scalar
-subqueries. If it does not, the fallback is a join-based update or an adapter
-snapshot rebuild.
+The planner accepts a correlated scalar subquery only when it is aggregated
+(or its inner relation proves uniqueness, which a temp staging table cannot).
+The rewrite therefore assigns `max(<source value>)`: dbt stages one row per
+`dbt_scd_id`, so the aggregate sees exactly that value. The assignment and the
+`EXISTS` share the join conditions; the source filter runs in both.
 
 ### Column widening
 
@@ -230,8 +234,8 @@ LakeSoul's `ALTER COLUMN TYPE` supports lossless widening.
 | --- | --- | --- |
 | PR1 | permanent CTAS, Parquet temp tables + `pg_temp`, temp column reflection, `store_failures` / unit tests | `dbt test --store-failures` and unit tests pass |
 | PR2 | `pg.views` migration, view DDL/catalog/transaction, adapter view materialization and catalog | two consecutive `dbt run`s with views; `docs generate` shows views |
-| PR3 | snapshot CTAS primary key, `UPDATE ... FROM` rewrite, `alter_column_type`, snapshot integration test | snapshot runs twice with correct history |
-| PR4 | adapter cleanup, English/Chinese docs, integration project, optional server-backed CI | docs build; full dbt project passes |
+| PR3 | snapshot CTAS primary key, `UPDATE ... FROM` rewrite, `alter_column_type`, snapshot integration test | snapshot runs twice with correct history; implemented on `feature/pg-snapshots` |
+| PR4 | optional server-backed dbt CI and remaining adapter refinements | adapter CI runs the integration project against `postgres-lakesoul` |
 
 ## Boundaries
 

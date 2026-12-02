@@ -24,11 +24,14 @@
 //! On a CDC table the same statement writes two versions per matched row in
 //! one merge commit: a tombstone for the old key and a new row with an
 //! `insert` change marker. That path rebases over compatible commits like a
-//! full-row upsert. Refused with `0A000`: tables without a primary key,
-//! `appendOnly` tables, tables with a non-overwrite merge operator, assignments
-//! to a primary-key, range-partition or CDC change column, `UPDATE ... FROM`,
-//! and a multi-statement simple-query batch. Inside a transaction block an
-//! `UPDATE` is staged and published by `COMMIT`. `UPDATE ... RETURNING`
+//! full-row upsert. `UPDATE ... FROM` is accepted only in the single-source
+//! equality shape dbt snapshot merges emit; [`crate::update_from`] rewrites it
+//! into a correlated assignment and an `EXISTS` before planning. Other
+//! `UPDATE ... FROM` shapes, tables without a primary key, `appendOnly` tables,
+//! tables with a non-overwrite merge operator, assignments to a primary-key,
+//! range-partition or CDC change column, and a multi-statement simple-query
+//! batch outside an explicit block are refused with `0A000`. Inside a
+//! transaction block an `UPDATE` is staged and published by `COMMIT`. `UPDATE ... RETURNING`
 //! returns the new rows projected from the same read-modify-write plan the
 //! sink commits (columns and `*`, not expressions); changing a key is still
 //! refused because it would leave the old row behind without a delete path.
@@ -253,6 +256,7 @@ async fn prepare_with(
         });
     }
     let mut rewritten = update.clone();
+    crate::update_from::rewrite(&mut rewritten)?;
     rewrite_update_literals(&mut rewritten, &schema);
     let mut planned = plan_update(session_context, &rewritten, table_ref, mode)
         .await

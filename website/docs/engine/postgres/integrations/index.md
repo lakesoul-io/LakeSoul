@@ -48,8 +48,8 @@ for psycopg2, psycopg3, SQLAlchemy, pgjdbc and pgvector.
 | Embulk | Limited target | `insert_direct` uses COPY; merge modes need intermediate tables and CTEs |
 | Airbyte destination-postgres | Planned | 3.x Direct Load needs a connector-level SQL check |
 | Apache NiFi | Planned | `PutDatabaseRecord` over JDBC; Docker test is heavy |
-| Meltano target-postgres | Blocked | Temporary tables, data-modifying CTEs and `xmax` |
-| dbt-postgres | Blocked | Table models use `CREATE TABLE AS`; views and incremental models need unsupported DDL |
+| Meltano target-postgres | Blocked | Data-modifying CTEs and `xmax` |
+| dbt-postgres | Blocked | Generic table rebuilds use `CREATE TABLE AS` plus `ALTER TABLE ... RENAME`; use the [dbt-lakesoul adapter](../dbt.md) instead |
 
 ## Running the baselines
 
@@ -69,7 +69,10 @@ pinned in
 
 ## What is deliberately not claimed
 
-`MERGE INTO`, `CREATE TABLE AS`, `CREATE TEMP TABLE`, `CREATE VIEW`, data-modifying
-CTEs, `UPDATE ... FROM`, and `DELETE ... USING` are refused by the front end.
-Tools whose normal load path depends on them are marked Blocked instead of being
-silently certified through a different code path.
+`MERGE INTO`, data-modifying CTEs, `DELETE ... USING`, and `UPDATE ... FROM`
+shapes other than the single-source equality merge are refused by the front
+end. `CREATE TABLE AS`, temporary tables and views are supported, but a tool
+that rebuilds tables through them still needs a path the adapter generates
+deliberately; tools whose normal load path depends on a refused statement are
+marked Blocked instead of being silently certified through a different code
+path. The [dbt-lakesoul adapter](../dbt.md) is the supported dbt entry point.

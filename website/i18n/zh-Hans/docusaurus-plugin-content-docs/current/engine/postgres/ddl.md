@@ -44,8 +44,21 @@ SELECT id, day, amount FROM orders WHERE day >= DATE '2026-01-01';
 CREATE TABLE t (id, label) AS SELECT order_id, region FROM orders;
 ```
 
-CTAS 不创建主键。在 `BEGIN` 块内，表定义和数据都会暂存，由 `COMMIT` 一起发布；
-回滚则都不留下。块外先建表再插入，插入失败时会尽力删除新表。推断出的类型
+CTAS 没有声明主键的表约束语法。LakeSoul 扩展
+`WITH (primary_key = 'column')` 指定一个输出列作为主键，该列会被标记为
+`NOT NULL`，目标表按带主键的 LakeSoul 表创建：
+
+```sql
+CREATE TABLE snapshots
+  WITH (primary_key = 'dbt_scd_id') AS
+SELECT id, md5(id::text) AS dbt_scd_id, valid_to FROM source;
+```
+
+`primary_key` 只被 `CREATE TABLE AS` 接受；普通 `CREATE TABLE` 应在列上或表约束中
+声明 `PRIMARY KEY`。查询输出中的 Arrow view 类型（`Utf8View` 等）会按归一化类型
+存储，因此主键列可以被哈希。
+
+在 `BEGIN` 块内，表定义和数据都会暂存，由 `COMMIT` 一起发布；回滚则都不留下。块外先建表再插入，插入失败时会尽力删除新表。推断出的类型
 如果不在 `CREATE TABLE` 支持的类型集合内，会以 `0A000` 拒绝。
 
 ## 临时表
@@ -72,6 +85,7 @@ CTAS 不创建主键。在 `BEGIN` 块内，表定义和数据都会暂存，由
 | `append_only` | `true`、`false` | Append-only 表，不做主键合并 |
 | `use_cdc` | `true`、`false` | CDC 表，带变更列；删除和增量 SQL 目标需要它 |
 | `lakesoul_cdc_change_column` | 列名 | CDC 变更列；默认 `rowKinds` |
+| `primary_key` | 列名 | 仅 `CREATE TABLE AS`：把一个输出列作为主键 |
 
 未知选项会以 `0A000` 拒绝，而不是被忽略。
 
