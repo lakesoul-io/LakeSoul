@@ -25,6 +25,7 @@ pub mod federation;
 pub mod index;
 pub mod index_maintenance;
 pub mod lakesoul_table;
+pub mod partition_cleanup;
 pub mod pg_assignment;
 pub mod pg_insert_analysis;
 pub mod pg_plan;
