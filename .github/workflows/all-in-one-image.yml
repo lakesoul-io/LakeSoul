@@ -1,0 +1,147 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: All-in-One Image
+
+# Daily schedules and manual dispatches on non-release refs build development
+# images. Release branches and release tags build versioned images.
+on:
+  push:
+    branches:
+      - "release/**"
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  schedule:
+    # Daily development image from the default branch (UTC).
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: all-in-one-image-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-and-push:
+    name: Build and push to GHCR
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out the revision
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Read the Rust workspace version
+        id: version
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          text = Path("Cargo.toml").read_text()
+          match = re.search(
+              r"^\[workspace\.package\][\s\S]*?^version\s*=\s*\"([^\"]+)\"",
+              text,
+              re.MULTILINE,
+          )
+          if match is None:
+              raise SystemExit("Cargo.toml has no workspace.package version")
+          print(match.group(1))
+          PY
+          )"
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Unsupported Cargo.toml workspace version: ${VERSION}" >&2
+            exit 1
+          fi
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          RELEASE=false
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RELEASE=true
+          elif [[ "${GITHUB_REF_TYPE}" == "branch" && "${GITHUB_REF_NAME}" == release/* ]]; then
+            RELEASE=true
+          fi
+          if [[ "${RELEASE}" == "true" ]]; then
+            if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Release builds require a final X.Y.Z version, got ${VERSION}" >&2
+              exit 1
+            fi
+            if [[ "${GITHUB_REF_TYPE}" == "tag" && "v${VERSION}" != "${GITHUB_REF_NAME}" ]]; then
+              echo "Cargo.toml version ${VERSION} does not match release tag ${GITHUB_REF_NAME}" >&2
+              exit 1
+            fi
+          fi
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/lakesoul-all-in-one"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "short_sha=${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "release=${RELEASE}" >> "${GITHUB_OUTPUT}"
+          echo "image=${IMAGE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31.11.0
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build the all-in-one image
+        run: |
+          set -euo pipefail
+          nix build .#all-in-one-image -o result --print-build-logs
+          ./result | docker load
+          docker image inspect lakesoul-all-in-one:dev >/dev/null
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag and push
+        id: publish
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SHORT_SHA: ${{ steps.version.outputs.short_sha }}
+          RELEASE: ${{ steps.version.outputs.release }}
+          IMAGE: ${{ steps.version.outputs.image }}
+        run: |
+          set -euo pipefail
+          if [[ "${RELEASE}" == "true" ]]; then
+            TAGS=("${VERSION}" "latest")
+          else
+            TAGS=("dev-${SHORT_SHA}" "dev-latest")
+          fi
+          for tag in "${TAGS[@]}"; do
+            docker tag lakesoul-all-in-one:dev "${IMAGE}:${tag}"
+            docker push "${IMAGE}:${tag}"
+          done
+          printf 'tags=%s\n' "${TAGS[*]}" >> "${GITHUB_OUTPUT}"
+
+      - name: Write the summary
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SHORT_SHA: ${{ steps.version.outputs.short_sha }}
+          RELEASE: ${{ steps.version.outputs.release }}
+          IMAGE: ${{ steps.version.outputs.image }}
+          TAGS: ${{ steps.publish.outputs.tags }}
+        run: |
+          {
+            echo "### LakeSoul all-in-one image"
+            echo
+            if [[ "${RELEASE}" == "true" ]]; then
+              echo "Release image for \`${VERSION}\`."
+            else
+              echo "Development image from \`${SHORT_SHA}\`."
+            fi
+            echo
+            for tag in ${TAGS}; do
+              echo "- \`${IMAGE}:${tag}\`"
+            done
+          } >> "${GITHUB_STEP_SUMMARY}"

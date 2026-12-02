@@ -2,16 +2,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 #
-# One container, one command:
-#
-#   docker compose -f docker/lakesoul-all-in-one/compose.yaml up -d
+# Optional compose wrapper for the single-container image. The documented quick
+# start uses `docker run`; see README.md.
 #
 # The default warehouse is ${PWD}/warehouse and the metadata PostgreSQL data
 # directory is ${PWD}/pgdata. Both are bind mounts, so `docker compose down`
 # keeps the data.
 services:
   lakesoul:
-    image: lakesoul-all-in-one:dev
+    image: ghcr.io/lakesoul-io/lakesoul-all-in-one:latest
     container_name: lakesoul-all-in-one
     restart: unless-stopped
     stop_grace_period: 30s

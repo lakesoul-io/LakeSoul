@@ -235,24 +235,25 @@ for the full model.
 
 ## Quick Start
 
-### Option A — the PostgreSQL endpoint
+### Option A — the all-in-one PostgreSQL endpoint
 
 ```bash
-# 1. Metadata database
-docker run -d --name lakesoul-pg -p 5432:5432 \
-  -e POSTGRES_USER=lakesoul_test -e POSTGRES_PASSWORD=lakesoul_test \
-  -e POSTGRES_DB=lakesoul_test postgres:18
-docker cp script/meta_init.sql lakesoul-pg:/
-docker exec -i lakesoul-pg sh -c \
-  "PGPASSWORD=lakesoul_test psql -U lakesoul_test -f meta_init.sql"
+docker run -d --name lakesoul-all-in-one \
+  --restart unless-stopped \
+  -p 127.0.0.1:5433:5433 \
+  -v "$PWD/warehouse:/warehouse" \
+  -v "$PWD/pgdata:/var/lib/postgresql/data" \
+  ghcr.io/lakesoul-io/lakesoul-all-in-one:latest
 
-# 2. The PostgreSQL endpoint: database "default" is the LakeSoul namespace
-cargo run -p postgres-lakesoul -- --port 5433 \
-  --warehouse-prefix file:///tmp/lakesoul/warehouse
-
-# 3. Connect with any PostgreSQL client
-psql "postgresql://lakesoul_test:lakesoul_test@127.0.0.1:5433/default"
+psql "postgresql://lakesoul:lakesoul@127.0.0.1:5433/default"
 ```
+
+The container includes PostgreSQL metadata, one distributed worker and the
+PostgreSQL wire endpoint. The warehouse is `./warehouse` and the metadata data
+directory is `./pgdata`. Replace `:latest` with a version tag to pin a release,
+or use `:dev-latest` / `:dev-<short-sha>` for development images. See the
+[quick start](https://lakesoul-io.github.io/docs/get-started/quickstart-postgres)
+for object storage configuration and the full setup.
 
 ```sql
 CREATE TABLE t (id bigint primary key, v text);
@@ -266,15 +267,10 @@ SELECT * FROM t;
 pip install lakesoul
 ```
 
-```python
-from lakesoul import LakeSoulCatalog
-
-catalog = LakeSoulCatalog.from_env()
-print(catalog.scan("t").to_arrow_table().num_rows)
-```
-
-See the [documentation](https://lakesoul-io.github.io/docs/get-started/quickstart-postgres) for object
-storage configuration and the full local setup.
+The Python SDK reads LakeSoul metadata directly, rather than through the PG
+wire endpoint. See the
+[Python quick start](https://lakesoul-io.github.io/docs/get-started/quickstart-python)
+for the metadata connection.
 
 ## How it compares
 

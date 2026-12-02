@@ -141,15 +141,22 @@ Agent 不需要五套系统。它需要一个它已经会用的协议，一张�
 ## 快速开始
 
 ```bash
-# PG 端点：先按 Quick Start 构建 all-in-one 镜像
-nix build .#all-in-one-image
-./result | docker load
-docker compose -f docker/lakesoul-all-in-one/compose.yaml up -d
+# PG 端点：直接拉取 all-in-one 镜像
+docker run -d --name lakesoul-all-in-one \
+  --restart unless-stopped \
+  -p 127.0.0.1:5433:5433 \
+  -v "$PWD/warehouse:/warehouse" \
+  -v "$PWD/pgdata:/var/lib/postgresql/data" \
+  ghcr.io/lakesoul-io/lakesoul-all-in-one:latest
+
 psql "postgresql://lakesoul:lakesoul@127.0.0.1:5433/default"
 
 # Python SDK：直读同一张表
 pip install lakesoul
 ```
+
+镜像内含 PostgreSQL 元数据库、worker 和端点；`./warehouse` 和 `./pgdata`
+分别持久化表数据和元数据。
 
 - Quick Start: https://lakesoul-io.github.io/docs/get-started/quickstart-postgres
 - Time travel: https://lakesoul-io.github.io/docs/engine/postgres/time-travel
