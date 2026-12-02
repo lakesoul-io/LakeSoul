@@ -24,12 +24,14 @@ use datafusion_postgres::QueryHook;
 use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire::api::ClientInfo;
 use datafusion_postgres::pgwire::api::results::{Response, Tag};
-use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use datafusion_postgres::pgwire::error::{PgWireError, PgWireResult};
 use datafusion_postgres::pgwire::messages::response::TransactionStatus;
 use futures::FutureExt;
 use lakesoul_datafusion::session::parse_memory_limit;
 use lakesoul_metadata::MetaDataClientRef;
 use rootcause::report;
+
+use crate::pg_error::user_error;
 
 use super::mysql::SnapshotLocking;
 use super::mysql::catalog::{
@@ -1474,14 +1476,6 @@ fn feature_not_supported(message: String) -> PgWireError {
 
 fn syntax_error(message: impl Into<String>) -> PgWireError {
     user_error("42601", message)
-}
-
-fn user_error(code: &str, message: impl Into<String>) -> PgWireError {
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        "ERROR".to_string(),
-        code.to_string(),
-        message.into(),
-    )))
 }
 
 fn internal(error: rootcause::Report) -> PgWireError {

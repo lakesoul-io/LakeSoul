@@ -25,7 +25,8 @@ use datafusion_postgres::pgwire::error::{PgWireError, PgWireResult};
 use lakesoul_metadata::{LakeSoulMetaDataError, MetaDataClientRef};
 
 use crate::acl::{INSUFFICIENT_PRIVILEGE, pg_acl};
-use crate::ddl::{feature_not_supported, name_parts, reject_in_transaction, user_error};
+use crate::ddl::{feature_not_supported, name_parts, reject_in_transaction};
+use crate::pg_error::user_error;
 use crate::session_settings::SessionSettingsHook;
 
 /// Rewrite PostgreSQL `CREATE USER` before sqlparser sees it.

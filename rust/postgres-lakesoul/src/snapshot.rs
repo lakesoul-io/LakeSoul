@@ -31,12 +31,13 @@ use datafusion_postgres::pgwire;
 use lakesoul_metadata::MetaDataClientRef;
 use pgwire::api::ClientInfo;
 use pgwire::api::results::{Response, Tag};
-use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::PgWireBackendMessage;
 use pgwire::messages::response::NoticeResponse;
 
 use crate::async_util::wait_on_runtime;
 use crate::ddl::reject_in_transaction;
+use crate::pg_error::user_error;
 use crate::session_settings::SessionSettingsHook;
 
 const SENTINEL_FUNCTION: &str = "lakesoul_snapshot_ddl";
@@ -584,14 +585,6 @@ fn syntax_error(message: impl Into<String>) -> PgWireError {
 
 fn feature_not_supported(message: impl Into<String>) -> PgWireError {
     user_error("0A000", message)
-}
-
-fn user_error(code: &str, message: impl Into<String>) -> PgWireError {
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        "ERROR".to_string(),
-        code.to_string(),
-        message.into(),
-    )))
 }
 
 fn metadata_error(error: lakesoul_metadata::LakeSoulMetaDataError) -> PgWireError {

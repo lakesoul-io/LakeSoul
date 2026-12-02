@@ -37,6 +37,7 @@ use rootcause::Report;
 use crate::insert::{
     extract, reject_transaction_strict, request_context, target_reference,
 };
+use crate::pg_error::user_error;
 use crate::server::ConnectionSession;
 use crate::session_settings::{
     SessionSettingsHook, settings_generation, show_response, text_column_plan,
@@ -478,14 +479,6 @@ fn feature_not_supported(message: String) -> PgWireError {
     PgWireError::UserError(Box::new(ErrorInfo::new(
         "ERROR".to_string(),
         FEATURE_NOT_SUPPORTED.to_string(),
-        message,
-    )))
-}
-
-fn user_error(code: &str, message: String) -> PgWireError {
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        "ERROR".to_string(),
-        code.to_string(),
         message,
     )))
 }

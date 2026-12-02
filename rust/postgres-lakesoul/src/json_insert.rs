@@ -31,7 +31,7 @@ use datafusion_postgres::pgwire::error::PgWireResult;
 use datafusion_postgres::pgwire::messages::response::TransactionStatus;
 use serde_json::Value as JsonValue;
 
-use crate::ddl::user_error;
+use crate::pg_error::user_error;
 
 /// SQLSTATE `invalid_text_representation`.
 const INVALID_TEXT_REPRESENTATION: &str = "22P02";

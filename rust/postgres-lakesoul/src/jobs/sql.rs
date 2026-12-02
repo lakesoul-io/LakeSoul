@@ -23,12 +23,13 @@ use datafusion_postgres::QueryHook;
 use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire::api::ClientInfo;
 use datafusion_postgres::pgwire::api::results::Response;
-use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use datafusion_postgres::pgwire::error::{PgWireError, PgWireResult};
 use uuid::Uuid;
 
 use crate::jobs::{
     CancelOutcome, JobError, JobOwner, JobService, JobSettings, SubmitRequest,
 };
+use crate::pg_error::user_error;
 use crate::server::connection_session;
 use crate::session_settings::show_response;
 
@@ -410,14 +411,6 @@ fn parse_query_id(raw: &str) -> PgWireResult<Uuid> {
 
 fn job_error(error: JobError) -> PgWireError {
     user_error(&error.sqlstate, error.message)
-}
-
-fn user_error(code: &str, message: String) -> PgWireError {
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        "ERROR".to_string(),
-        code.to_string(),
-        message,
-    )))
 }
 
 /// The arguments of one call, by position or by name.

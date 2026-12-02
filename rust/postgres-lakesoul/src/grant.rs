@@ -42,8 +42,8 @@ use crate::acl::{INSUFFICIENT_PRIVILEGE, PgAclSession, UNDEFINED_TABLE, pg_acl};
 use crate::catalog::PUBLIC_SCHEMA;
 use crate::ddl::{
     feature_not_supported, name_parts, normalize_column_ident, reject_in_transaction,
-    user_error,
 };
+use crate::pg_error::user_error;
 use crate::server::ConnectionSession;
 use crate::session_settings::SessionSettingsHook;
 

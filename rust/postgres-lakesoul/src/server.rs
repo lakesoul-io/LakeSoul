@@ -17,7 +17,6 @@ use crate::auth::DomainAccess;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::error::DataFusionError;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::scalar_subquery::ScalarSubqueryCardinalityError;
 use datafusion::prelude::SessionContext;
@@ -57,6 +56,7 @@ use pgwire::messages::simplequery::Query;
 use pgwire::messages::startup::{Authentication, BackendKeyData, ParameterStatus};
 use pgwire::messages::{PgWireBackendMessage, PgWireFrontendMessage};
 use rootcause::Report;
+use tokio_postgres::error::SqlState;
 use tracing::{debug, info, warn};
 
 use crate::cancel::{
@@ -64,6 +64,7 @@ use crate::cancel::{
     QueryCancellation, guard_response, statement_timeout, with_cancellation,
 };
 use crate::limits::{ConnectionPermit, ServerLimits, StatementOutcome};
+use crate::pg_error::{classify_error, metadata_sqlstate, sqlstate_error};
 use crate::read_only::{rejected_startup_isolation, statement_hooks_with};
 use crate::session::{PgSession, PgSessionFactory, SessionIdentity, SessionSettings};
 use crate::session_settings::{
@@ -241,109 +242,53 @@ where
     Ok(())
 }
 
-/// PostgreSQL `cardinality_violation`.
-fn cardinality_violation_error() -> PgWireError {
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        "ERROR".to_string(),
-        "21000".to_string(),
-        "more than one row returned by a subquery used as an expression".to_string(),
-    )))
-}
-
-/// Maps execution errors that have a PostgreSQL SQLSTATE equivalent.
-///
-/// The match is on the typed error emitted by `ScalarSubqueryExec`, not on
-/// error text, so unrelated execution failures keep the generic `XX000`
-/// mapping.
+/// Maps typed execution failures before falling back to legacy catalog errors.
 fn map_statement_error(error: PgWireError) -> PgWireError {
     let PgWireError::ApiError(source) = &error else {
         return error;
     };
-    // Native repartition/write operators may add rootcause wrappers between
-    // DataFusion errors. Follow the typed source chain, not only DataFusion's
-    // Context/SharedResult variants or the displayed error text.
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(source.as_ref());
-    while let Some(cause) = current {
-        if cause.is::<ScalarSubqueryCardinalityError>()
-            || cause
-                .downcast_ref::<DataFusionError>()
-                .is_some_and(|error| {
-                    matches!(
-                        error.find_root(),
-                        DataFusionError::External(inner)
-                            if inner.is::<ScalarSubqueryCardinalityError>()
-                    )
-                })
+    match classify_error(source.as_ref(), |cause| {
+        if cause
+            .downcast_ref::<ScalarSubqueryCardinalityError>()
+            .is_some()
         {
-            return cardinality_violation_error();
+            return Some(sqlstate_error(
+                &SqlState::CARDINALITY_VIOLATION,
+                "more than one row returned by a subquery used as an expression",
+            ));
         }
-        if let Some(acl) = cause
-            .downcast_ref::<crate::policy_rules::AclError>()
-            .or_else(
-                || match cause.downcast_ref::<DataFusionError>()?.find_root() {
-                    DataFusionError::External(inner) => {
-                        inner.downcast_ref::<crate::policy_rules::AclError>()
-                    }
-                    _ => None,
-                },
-            )
-        {
-            return acl.to_pg_error();
+        if let Some(acl) = cause.downcast_ref::<crate::policy_rules::AclError>() {
+            return Some(acl.to_pg_error());
         }
-        let metadata = cause
-            .downcast_ref::<lakesoul_metadata::LakeSoulMetaDataError>()
-            .or_else(
-                || match cause.downcast_ref::<DataFusionError>()?.find_root() {
-                    DataFusionError::External(inner) => inner.downcast_ref(),
-                    _ => None,
-                },
-            );
-        if let Some(metadata) = metadata {
-            use lakesoul_metadata::LakeSoulMetaDataError;
+        use lakesoul_metadata::LakeSoulMetaDataError;
+        if let Some(metadata) = cause.downcast_ref::<LakeSoulMetaDataError>() {
             let code = match metadata {
-                LakeSoulMetaDataError::NotFound(_) => Some("42P01"),
+                LakeSoulMetaDataError::NotFound(_) => Some(SqlState::UNDEFINED_TABLE),
                 LakeSoulMetaDataError::CommitConflict(_)
-                | LakeSoulMetaDataError::InsertConflict { .. } => Some("40001"),
+                | LakeSoulMetaDataError::InsertConflict { .. } => {
+                    Some(SqlState::T_R_SERIALIZATION_FAILURE)
+                }
                 LakeSoulMetaDataError::PostgresError(error) => {
-                    error.code().map(|code| code.code()).filter(|code| {
-                        matches!(*code, "40001" | "40P01" | "55P03" | "57014")
-                    })
+                    metadata_sqlstate(error).cloned()
                 }
                 _ => None,
             };
             if let Some(code) = code {
-                return crate::insert::user_error(code, metadata.to_string());
+                return Some(sqlstate_error(&code, metadata.to_string()));
             }
         }
-        if let Some(incompatible) = incompatible_column_type(cause) {
-            return incompatible_file_type_error(incompatible);
-        }
-        if let Some(missing) = missing_table_error(cause) {
-            return missing;
-        }
-        current = cause.source();
+        cause
+            .downcast_ref::<lakesoul_io::file_format::IncompatibleColumnType>()
+            .map(|error| sqlstate_error(&SqlState::DATATYPE_MISMATCH, error.to_string()))
+    }) {
+        Ok(Some(mapped)) => return mapped,
+        Err(_) => return error,
+        Ok(None) => {}
     }
-    error
-}
-
-/// The typed schema-merge failure, also when DataFusion wrapped it in
-/// variants whose `source()` does not lead to it.
-fn incompatible_column_type<'a>(
-    cause: &'a (dyn std::error::Error + 'static),
-) -> Option<&'a lakesoul_io::file_format::IncompatibleColumnType> {
-    if let Some(typed) = cause.downcast_ref() {
-        return Some(typed);
-    }
-    match cause.downcast_ref::<DataFusionError>()?.find_root() {
-        DataFusionError::ArrowError(arrow, _) => match arrow.as_ref() {
-            datafusion::arrow::error::ArrowError::ExternalError(inner) => {
-                inner.downcast_ref()
-            }
-            _ => None,
-        },
-        DataFusionError::External(inner) => inner.downcast_ref(),
-        _ => None,
-    }
+    let source: &dyn std::error::Error = source.as_ref();
+    std::iter::successors(Some(source), |cause| cause.source())
+        .find_map(missing_table_error)
+        .unwrap_or(error)
 }
 
 /// DataFusion reports a catalog miss as a planning error. PostgreSQL reports
@@ -371,24 +316,10 @@ fn missing_table_error(cause: &(dyn std::error::Error + 'static)) -> Option<PgWi
         .filter(|name| !name.is_empty())
         .unwrap_or("?");
     let table = relation.rsplit('.').next().unwrap_or(relation);
-    Some(PgWireError::UserError(Box::new(ErrorInfo::new(
-        "ERROR".to_string(),
-        "42P01".to_string(),
+    Some(sqlstate_error(
+        &SqlState::UNDEFINED_TABLE,
         format!("relation \"{table}\" does not exist"),
-    ))))
-}
-
-/// PostgreSQL `datatype_mismatch`: the table's data files disagree on a column
-/// type no reader can reconcile (written by an engine with a looser schema
-/// evolution rule than LakeSoul's), so every scan of it fails.
-fn incompatible_file_type_error(
-    incompatible: &lakesoul_io::file_format::IncompatibleColumnType,
-) -> PgWireError {
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        "ERROR".to_string(),
-        "42804".to_string(),
-        incompatible.to_string(),
-    )))
+    ))
 }
 
 impl LakeSoulQueryRouter {
@@ -1391,8 +1322,8 @@ impl LakeSoulQueryRouter {
             .refresh_acl_if_stale()
             .await
             .map_err(|error| {
-                crate::ddl::user_error(
-                    "XX000",
+                sqlstate_error(
+                    &SqlState::INTERNAL_ERROR,
                     format!("refreshing table ACLs failed: {error}"),
                 )
             })?;

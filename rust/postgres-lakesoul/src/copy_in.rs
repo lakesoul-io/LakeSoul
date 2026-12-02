@@ -62,8 +62,9 @@ use parking_lot::Mutex;
 
 use crate::cancel::statement_timeout;
 use crate::ddl::{feature_not_supported, normalize_column_ident};
-use crate::insert::{check_write_target, request_context, target_reference, user_error};
+use crate::insert::{check_write_target, request_context, target_reference};
 use crate::limits::StatementOutcome;
+use crate::pg_error::user_error;
 use crate::server::{LakeSoulQueryRouter, connection_session, run_under_limit};
 
 /// `22P02 invalid_text_representation` for a column value the target type
