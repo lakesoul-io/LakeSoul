@@ -141,15 +141,22 @@ Thin entry: agents connect over PostgreSQL without learning a new API. Thick eng
 ## Quick start
 
 ```bash
-# PostgreSQL endpoint: build the all-in-one image first (see Quick Start)
-nix build .#all-in-one-image
-./result | docker load
-docker compose -f docker/lakesoul-all-in-one/compose.yaml up -d
+# PostgreSQL endpoint: pull the all-in-one image
+docker run -d --name lakesoul-all-in-one \
+  --restart unless-stopped \
+  -p 127.0.0.1:5433:5433 \
+  -v "$PWD/warehouse:/warehouse" \
+  -v "$PWD/pgdata:/var/lib/postgresql/data" \
+  ghcr.io/lakesoul-io/lakesoul-all-in-one:latest
+
 psql "postgresql://lakesoul:lakesoul@127.0.0.1:5433/default"
 
 # Python SDK: read the same tables directly
 pip install lakesoul
 ```
+
+The image includes PostgreSQL metadata, the worker and the endpoint; `./warehouse`
+and `./pgdata` persist table data and metadata.
 
 - Quick Start: https://lakesoul-io.github.io/docs/get-started/quickstart-postgres
 - Time travel: https://lakesoul-io.github.io/docs/engine/postgres/time-travel
