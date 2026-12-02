@@ -57,31 +57,17 @@ use lakesoul_metadata_proto::entity::{CommitOp, FileOp};
 use pgwire::api::ClientInfo;
 use pgwire::api::results::{Response, Tag};
 use pgwire::api::store::PortalStore;
-use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::response::TransactionStatus;
+use tokio_postgres::error::SqlState;
 use tracing::{debug, warn};
 
 use crate::ddl_transaction::{DdlChanges, PendingAcl, PendingCatalog};
+use crate::pg_error::{metadata_sqlstate, sqlstate_error};
 use crate::server::ConnectionSession;
 use crate::session::PgSession;
 use crate::transaction_settings::{BlockSettings, SettingsMark, TimeZoneState};
 
-/// SQLSTATE for statements this front end does not implement.
-const FEATURE_NOT_SUPPORTED: &str = "0A000";
-/// `active_sql_transaction`, what PostgreSQL reports for `DISCARD ALL` inside a
-/// transaction block.
-const ACTIVE_SQL_TRANSACTION: &str = "25001";
-/// `serialization_failure`: the block lost a race and must be retried.
-const SERIALIZATION_FAILURE: &str = "40001";
-/// `statement_completion_unknown`: the block may or may not be published.
-const STATEMENT_COMPLETION_UNKNOWN: &str = "40003";
-/// `internal_error`: the block definitely did not publish, and not because of
-/// a race.
-const INTERNAL_ERROR: &str = "XX000";
-/// `no_active_sql_transaction`: a savepoint command outside a block.
-const NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
-/// `invalid_savepoint_specification`: the named savepoint does not exist.
-const INVALID_SAVEPOINT_SPECIFICATION: &str = "3B001";
 /// How long a `COMMIT` with an unknown outcome waits for the catalog reload of
 /// its DDL before answering (see `reload_after_unknown_ddl`).
 const UNKNOWN_DDL_RELOAD_WAIT: Duration = Duration::from_secs(1);
@@ -1222,9 +1208,9 @@ impl LakeSoulTransactionHook {
             }
             Statement::Discard {
                 object_type: DiscardObject::ALL,
-            } if is_open(&session, client.transaction_status()) => Err(user_error(
-                ACTIVE_SQL_TRANSACTION,
-                "DISCARD ALL cannot run inside a transaction block".to_string(),
+            } if is_open(&session, client.transaction_status()) => Err(sqlstate_error(
+                &SqlState::ACTIVE_SQL_TRANSACTION,
+                "DISCARD ALL cannot run inside a transaction block",
             )),
             _ => Ok(None),
         }
@@ -1308,16 +1294,16 @@ fn savepoint_name(name: &datafusion::sql::sqlparser::ast::Ident) -> String {
 
 /// PostgreSQL's error for a savepoint command outside a transaction block.
 fn no_active_transaction(statement: &str) -> PgWireError {
-    user_error(
-        NO_ACTIVE_SQL_TRANSACTION,
+    sqlstate_error(
+        &SqlState::NO_ACTIVE_SQL_TRANSACTION,
         format!("{statement} can only be used in transaction blocks"),
     )
 }
 
 /// PostgreSQL's error for `RELEASE`/`ROLLBACK TO` naming an unknown savepoint.
 fn savepoint_not_found(name: &str) -> PgWireError {
-    user_error(
-        INVALID_SAVEPOINT_SPECIFICATION,
+    sqlstate_error(
+        &SqlState::S_E_INVALID_SPECIFICATION,
         format!("savepoint \"{name}\" does not exist"),
     )
 }
@@ -1354,8 +1340,8 @@ async fn lock_plan_tables(
 
 /// A statement this front end refuses inside a block.
 fn unsupported(statement: &str) -> PgWireError {
-    user_error(
-        FEATURE_NOT_SUPPORTED,
+    sqlstate_error(
+        &SqlState::FEATURE_NOT_SUPPORTED,
         format!("{statement} is not supported in a LakeSoul transaction block"),
     )
 }
@@ -1368,41 +1354,31 @@ pub(crate) fn commit_error(error: LakeSoulMetaDataError) -> PgWireError {
         // retries the transaction.
         LakeSoulMetaDataError::CommitConflict(_)
         | LakeSoulMetaDataError::InsertConflict { .. }
-        | LakeSoulMetaDataError::NotFound(_) => SERIALIZATION_FAILURE,
-        LakeSoulMetaDataError::PostgresError(error) => error
-            .code()
-            .map(|code| code.code())
-            .filter(|code| matches!(*code, "40001" | "40P01" | "55P03" | "57014"))
-            .unwrap_or(INTERNAL_ERROR),
+        | LakeSoulMetaDataError::NotFound(_) => SqlState::T_R_SERIALIZATION_FAILURE,
+        LakeSoulMetaDataError::PostgresError(error) => metadata_sqlstate(error)
+            .cloned()
+            .unwrap_or(SqlState::INTERNAL_ERROR),
         // The metadata `COMMIT` was sent but its answer never arrived, so the
         // block may already be visible. A client that read this as a rollback
         // and replayed the block would publish it twice.
         LakeSoulMetaDataError::InsertCommitOutcomeUnknown(cause) => {
             return unknown_outcome(cause.to_string());
         }
-        _ => INTERNAL_ERROR,
+        _ => SqlState::INTERNAL_ERROR,
     };
-    user_error(sqlstate, error.to_string())
+    sqlstate_error(&sqlstate, error.to_string())
 }
 
 /// `40003` for a `COMMIT` that may have published the block; its files are
 /// kept, and the client has to look before it retries.
 fn unknown_outcome(cause: String) -> PgWireError {
-    user_error(
-        STATEMENT_COMPLETION_UNKNOWN,
+    sqlstate_error(
+        &SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN,
         format!(
             "COMMIT outcome is unknown: the transaction may have been published \
              and its files are kept; check for its changes before retrying: {cause}"
         ),
     )
-}
-
-fn user_error(sqlstate: &str, message: String) -> PgWireError {
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        "ERROR".to_string(),
-        sqlstate.to_string(),
-        message,
-    )))
 }
 
 #[cfg(test)]

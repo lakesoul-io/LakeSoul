@@ -58,8 +58,9 @@ use lakesoul_datafusion::planner::update::{
 use crate::insert::{
     ReturnedRows, ReturningSpec, carry_parameter_types, current_result_format,
     insert_error, request_context, returning_projection_from, returning_response_tagged,
-    returning_rows_from, rows_affected, target_reference, user_error,
+    returning_rows_from, rows_affected, target_reference,
 };
+use crate::pg_error::user_error;
 
 /// SQLSTATE `undefined_table` (a prepared statement's target identity is gone).
 const UNDEFINED_TABLE: &str = "42P01";

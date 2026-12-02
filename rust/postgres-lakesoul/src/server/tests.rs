@@ -3964,6 +3964,7 @@ fn incompatible_file_types_map_to_datatype_mismatch() {
     use datafusion::arrow::error::ArrowError;
     use datafusion::error::DataFusionError;
     use lakesoul_io::file_format::IncompatibleColumnType;
+    use rootcause::compat::boxed_error::IntoBoxedError;
 
     let incompatible = || IncompatibleColumnType {
         column: "qty".to_string(),
@@ -3983,6 +3984,14 @@ fn incompatible_file_types_map_to_datatype_mismatch() {
             )),
         ),
         DataFusionError::External(Box::new(incompatible())),
+        DataFusionError::Shared(Arc::new(DataFusionError::ArrowError(
+            Box::new(ArrowError::ExternalError(
+                rootcause::report!(incompatible())
+                    .context("merging file schemas")
+                    .into_boxed_error(),
+            )),
+            None,
+        ))),
     ];
     for error in wrapped {
         let display = error.to_string();
@@ -4001,6 +4010,118 @@ fn incompatible_file_types_map_to_datatype_mismatch() {
     );
     assert!(matches!(
         super::map_statement_error(PgWireError::ApiError(Box::new(other))),
+        PgWireError::ApiError(_)
+    ));
+}
+
+#[test]
+fn report_wrapped_cardinality_does_not_guess_between_multiple_causes() {
+    use datafusion::error::DataFusionError;
+    use datafusion::physical_plan::scalar_subquery::ScalarSubqueryCardinalityError;
+    use pgwire::error::PgWireError;
+    use rootcause::compat::{ReportAsError, boxed_error::IntoBoxedError};
+    use rootcause::report;
+    use rootcause::report_collection::ReportCollection;
+
+    let map = |error| {
+        super::map_statement_error(PgWireError::ApiError(Box::new(
+            DataFusionError::External(error),
+        )))
+    };
+    let nested = Box::new(ReportAsError::from(rootcause::Report::new(
+        DataFusionError::External(Box::new(ScalarSubqueryCardinalityError)),
+    )));
+    let known = report!(ScalarSubqueryCardinalityError).context("evaluating subquery");
+    for error in [known.into_boxed_error(), nested] {
+        match map(error) {
+            PgWireError::UserError(info) => assert_eq!(info.code, "21000"),
+            other => panic!("expected a cardinality violation, got {other:?}"),
+        }
+    }
+
+    let failures: ReportCollection = [
+        report!(ScalarSubqueryCardinalityError)
+            .into_dynamic()
+            .into_cloneable(),
+        report!(std::io::Error::other("table 'x' not found"))
+            .into_dynamic()
+            .into_cloneable(),
+    ]
+    .into_iter()
+    .collect();
+    let unknown = failures.context("parallel tasks failed").into_boxed_error();
+    assert!(matches!(map(unknown), PgWireError::ApiError(_)));
+    let missing = Box::new(DataFusionError::Plan("table 'x' not found".to_string()));
+    match map(missing) {
+        PgWireError::UserError(info) => assert_eq!(info.code, "42P01"),
+        other => panic!("expected a missing relation, got {other:?}"),
+    }
+}
+
+#[test]
+fn report_wrapped_write_errors_keep_conflict_and_unknown_outcome_distinct() {
+    use datafusion::error::DataFusionError;
+    use lakesoul_datafusion::write_mode::WriteConflict;
+    use lakesoul_metadata::LakeSoulMetaDataError;
+    use pgwire::error::PgWireError;
+    use rootcause::compat::{ReportAsError, boxed_error::IntoBoxedError};
+    use rootcause::report;
+
+    let conflict: Box<dyn std::error::Error + Send + Sync> =
+        Box::new(ReportAsError::from(
+            report!(WriteConflict {
+                detail: "partition advanced".to_string()
+            })
+            .attach("validating the snapshot"),
+        ));
+    let connection_error = "port=not-a-port"
+        .parse::<tokio_postgres::Config>()
+        .expect_err("an invalid port is a client-side error");
+    let unknown = report!(LakeSoulMetaDataError::InsertCommitOutcomeUnknown(
+        connection_error
+    ))
+    .context("publishing file references")
+    .into_boxed_error();
+    for (error, expected) in [(conflict, "40001"), (unknown, "40003")] {
+        match crate::insert::insert_error(DataFusionError::External(error)) {
+            PgWireError::UserError(info) => assert_eq!(info.code, expected),
+            other => panic!("expected SQLSTATE {expected}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn insert_recovers_remote_sqlstate_but_not_from_a_report_collection() {
+    use datafusion::error::DataFusionError;
+    use lakesoul_datafusion::write_mode::{EncodedViolation, WriteViolation};
+    use pgwire::error::PgWireError;
+    use rootcause::compat::boxed_error::IntoBoxedError;
+    use rootcause::report;
+    use rootcause::report_collection::ReportCollection;
+
+    let encoded = EncodedViolation::new(WriteViolation::NotNull {
+        column: "qty".to_string(),
+    });
+    let flattened = DataFusionError::Execution(encoded.to_string());
+    match crate::insert::insert_error(flattened) {
+        PgWireError::UserError(info) => assert_eq!(info.code, "23502"),
+        other => panic!("expected worker SQLSTATE 23502, got {other:?}"),
+    }
+    let failures: ReportCollection = [
+        report!(encoded).into_dynamic().into_cloneable(),
+        report!(std::io::Error::other("write failed"))
+            .into_dynamic()
+            .into_cloneable(),
+    ]
+    .into_iter()
+    .collect();
+    let error = DataFusionError::External(
+        failures
+            .context("parallel writes failed")
+            .into_boxed_error(),
+    );
+    assert!(matches!(
+        crate::insert::insert_error(error),
         PgWireError::ApiError(_)
     ));
 }

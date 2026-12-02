@@ -53,7 +53,8 @@ use lakesoul_metadata_proto::entity::TableInfo;
 use parking_lot::Mutex;
 
 use crate::acl::AclEntry;
-use crate::ddl::{feature_not_supported, normalize_column_ident, user_error};
+use crate::ddl::{feature_not_supported, normalize_column_ident};
+use crate::pg_error::user_error;
 
 /// A row/column access denial raised while planning.
 #[derive(Debug)]

@@ -41,8 +41,8 @@ use rootcause::compat::boxed_error::IntoBoxedError;
 
 use crate::insert::{
     insert_error, reject_transaction_strict, request_context, target_reference,
-    user_error,
 };
+use crate::pg_error::user_error;
 use crate::server::ConnectionSession;
 
 const UNDEFINED_TABLE: &str = "42P01";

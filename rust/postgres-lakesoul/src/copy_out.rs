@@ -52,7 +52,8 @@ use tokio_postgres::types::{IsNull, ToSql};
 
 use crate::copy_in::{CopyFormat, CopyOptions, parse_options};
 use crate::ddl::{feature_not_supported, normalize_column_ident};
-use crate::insert::{request_context, target_reference, user_error};
+use crate::insert::{request_context, target_reference};
+use crate::pg_error::user_error;
 
 const UNDEFINED_TABLE: &str = "42P01";
 const UNDEFINED_COLUMN: &str = "42703";

@@ -28,7 +28,7 @@ use pgwire::api::results::Response;
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::ddl::user_error;
+use crate::pg_error::user_error;
 use crate::server::ConnectionSession;
 
 pub(crate) const UNDEFINED_TABLE: &str = "42P01";

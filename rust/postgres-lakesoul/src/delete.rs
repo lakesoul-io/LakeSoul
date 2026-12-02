@@ -59,8 +59,9 @@ use lakesoul_metadata_proto::entity::{DataCommitInfo, FileOp, PartitionInfo};
 
 use crate::insert::{
     current_result_format, insert_error, reject_transaction, reject_transaction_strict,
-    request_context, target_reference, user_error,
+    request_context, target_reference,
 };
+use crate::pg_error::user_error;
 use crate::server::ConnectionSession;
 
 const UNDEFINED_TABLE: &str = "42P01";

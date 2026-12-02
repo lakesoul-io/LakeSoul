@@ -59,7 +59,8 @@ use pgwire::api::results::{Response, Tag};
 use pgwire::error::{PgWireError, PgWireResult};
 
 use crate::Result as CrateResult;
-use crate::ddl::{normalize_column_ident, target_table, user_error};
+use crate::ddl::{normalize_column_ident, target_table};
+use crate::pg_error::user_error;
 
 const FEATURE_NOT_SUPPORTED: &str = "0A000";
 const UNDEFINED_TABLE: &str = "42P01";

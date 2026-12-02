@@ -77,7 +77,7 @@ use datafusion_postgres::pgwire::api::portal::Format;
 use datafusion_postgres::pgwire::api::results::{
     FieldInfo, QueryResponse, Response, Tag,
 };
-use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use datafusion_postgres::pgwire::error::{PgWireError, PgWireResult};
 use datafusion_postgres::pgwire::messages::response::{
     CommandComplete, TransactionStatus,
 };
@@ -93,9 +93,13 @@ use lakesoul_datafusion::planner::upsert::{
 use lakesoul_datafusion::write_mode::{
     ConflictMode, LakeSoulWriteMode, WriteConflict, WriteViolation,
 };
+use tokio_postgres::error::SqlState;
 
 use crate::catalog::PUBLIC_SCHEMA;
 use crate::ddl::{feature_not_supported, normalize_column_ident, normalize_ident};
+use crate::pg_error::{
+    classify_error, metadata_retry_sqlstate, sqlstate_error, user_error,
+};
 use crate::server::{ConnectionSession, ResultFormatCell};
 
 /// SQLSTATE `undefined_table`.
@@ -2093,37 +2097,48 @@ pub(crate) fn rows_affected(
 /// Map a write violation to its PostgreSQL SQLSTATE; other errors keep the
 /// server's generic internal error, like every other DataFusion failure.
 pub(crate) fn insert_error(error: DataFusionError) -> PgWireError {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
-    while let Some(current) = source {
-        if let Some(violation) = current.downcast_ref::<WriteViolation>() {
-            return user_error(violation.sqlstate(), violation.to_string());
+    use lakesoul_metadata::LakeSoulMetaDataError;
+
+    match classify_error(&error, |cause| {
+        if let Some(violation) = cause.downcast_ref::<WriteViolation>() {
+            return Some(sqlstate_error(
+                &SqlState::from_code(violation.sqlstate()),
+                violation.to_string(),
+            ));
         }
-        if let Some(conflict) = current.downcast_ref::<WriteConflict>() {
-            return user_error(conflict.sqlstate(), conflict.to_string());
+        if let Some(conflict) = cause.downcast_ref::<WriteConflict>() {
+            return Some(sqlstate_error(
+                &SqlState::from_code(conflict.sqlstate()),
+                conflict.to_string(),
+            ));
         }
         if let Some(violation) =
-            current.downcast_ref::<lakesoul_datafusion::write_mode::NotNullViolation>()
+            cause.downcast_ref::<lakesoul_datafusion::write_mode::NotNullViolation>()
         {
-            return user_error("23502", violation.to_string());
+            return Some(sqlstate_error(
+                &SqlState::NOT_NULL_VIOLATION,
+                violation.to_string(),
+            ));
         }
-        use lakesoul_metadata::error::LakeSoulMetaDataError;
-        match current.downcast_ref::<LakeSoulMetaDataError>() {
-            Some(error @ LakeSoulMetaDataError::CommitConflict(_)) => {
-                return user_error("40001", error.to_string());
+        let metadata = cause.downcast_ref::<LakeSoulMetaDataError>()?;
+        let code = match metadata {
+            LakeSoulMetaDataError::CommitConflict(_) => {
+                SqlState::T_R_SERIALIZATION_FAILURE
             }
-            Some(error @ LakeSoulMetaDataError::PostgresError(source)) => {
-                if let Some(code) = source.code()
-                    && matches!(code.code(), "40001" | "40P01")
-                {
-                    return user_error(code.code(), error.to_string());
-                }
+            LakeSoulMetaDataError::PostgresError(source) => source
+                .code()
+                .filter(|code| metadata_retry_sqlstate(code))?
+                .clone(),
+            LakeSoulMetaDataError::InsertCommitOutcomeUnknown(_) => {
+                SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN
             }
-            Some(error @ LakeSoulMetaDataError::InsertCommitOutcomeUnknown(_)) => {
-                return user_error("40003", error.to_string());
-            }
-            _ => {}
-        }
-        source = current.source();
+            _ => return None,
+        };
+        Some(sqlstate_error(&code, metadata.to_string()))
+    }) {
+        Ok(Some(mapped)) => return mapped,
+        Err(_) => return PgWireError::ApiError(Box::new(error)),
+        Ok(None) => {}
     }
     // A distributed stage re-encodes an error as text, so the typed cause is
     // gone. The encoder tags its message with the SQLSTATE marker.
@@ -2136,18 +2151,6 @@ pub(crate) fn insert_error(error: DataFusionError) -> PgWireError {
     PgWireError::ApiError(Box::new(error))
 }
 
-pub(crate) fn user_error(code: &str, message: String) -> PgWireError {
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        "ERROR".to_string(),
-        code.to_string(),
-        message,
-    )))
-}
-
 fn internal(message: &str) -> PgWireError {
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        "ERROR".to_string(),
-        "XX000".to_string(),
-        message.to_string(),
-    )))
+    sqlstate_error(&SqlState::INTERNAL_ERROR, message)
 }

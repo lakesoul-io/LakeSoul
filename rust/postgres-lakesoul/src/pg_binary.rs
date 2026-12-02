@@ -27,7 +27,7 @@ use crate::copy_in::{
     parse_decimal_i256,
 };
 use crate::ddl::feature_not_supported;
-use crate::insert::user_error;
+use crate::pg_error::user_error;
 
 /// Days between 1970-01-01 and 2000-01-01, the epoch PostgreSQL uses for
 /// binary `date` and `timestamp` values.

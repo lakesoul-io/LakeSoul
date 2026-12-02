@@ -44,8 +44,8 @@ use lakesoul_metadata::{LakeSoulMetaDataError, MetaDataClientRef};
 use crate::acl::{INSUFFICIENT_PRIVILEGE, UNDEFINED_TABLE, pg_acl};
 use crate::ddl::{
     feature_not_supported, normalize_ident, reject_in_transaction, target_table,
-    user_error,
 };
+use crate::pg_error::user_error;
 use crate::server::ConnectionSession;
 use crate::session_settings::SessionSettingsHook;
 

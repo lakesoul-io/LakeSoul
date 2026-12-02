@@ -57,12 +57,13 @@ use lakesoul_metadata::{
 use lakesoul_metadata_proto::entity::Namespace;
 use pgwire::api::ClientInfo;
 use pgwire::api::results::{Response, Tag};
-use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::response::TransactionStatus;
 use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 use crate::catalog::{PUBLIC_SCHEMA, PgDatabaseCatalogList};
+use crate::pg_error::user_error;
 use crate::server::ConnectionSession;
 use crate::session_settings::{SessionSettingsHook, settings_generation};
 use crate::view_catalog::{ViewCatalog, view_catalog, view_schema};
@@ -3191,14 +3192,6 @@ fn literal_string(value: &Expr) -> PgWireResult<String> {
             "table option value {other} is not a string or number literal"
         ))),
     }
-}
-
-pub(crate) fn user_error(code: &str, message: impl Into<String>) -> PgWireError {
-    PgWireError::UserError(Box::new(ErrorInfo::new(
-        "ERROR".to_string(),
-        code.to_string(),
-        message.into(),
-    )))
 }
 
 pub(crate) fn feature_not_supported(message: String) -> PgWireError {

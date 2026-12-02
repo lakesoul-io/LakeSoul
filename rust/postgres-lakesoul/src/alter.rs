@@ -60,8 +60,9 @@ use pgwire::messages::response::NoticeResponse;
 
 use crate::ddl::{
     PG_JSON_KEY, feature_not_supported, normalize_column_ident, pg_json_kind,
-    table_option, user_error,
+    table_option,
 };
+use crate::pg_error::user_error;
 
 const UNDEFINED_COLUMN: &str = "42703";
 const DUPLICATE_COLUMN: &str = "42701";
