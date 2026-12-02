@@ -651,6 +651,7 @@ pub async fn create_ivm_table(
             ),
             domain: "public".to_string(),
             creator: String::new(),
+            pg_schema: String::new(),
         })
         .await?;
 
