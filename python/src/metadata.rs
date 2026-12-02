@@ -340,5 +340,6 @@ fn build_table_info(
         partitions,
         domain,
         creator: String::new(),
+        pg_schema: "public".to_string(),
     })
 }

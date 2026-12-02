@@ -887,6 +887,7 @@ mod tests {
             partitions: ";".to_string(),
             domain: domain.to_string(),
             creator: creator.to_string(),
+            pg_schema: "public".to_string(),
         };
         meta_data_client.create_table(ti).await?;
         let table = LakeSoulTable::for_namespace_and_name(
