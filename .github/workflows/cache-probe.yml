@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: Cache probe
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/cache-probe.yml"
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: ". -> rust/target"
+          shared-key: "gnu217-testfast"
+          save-if: false
+      - name: Inspect restored target
+        run: |
+          echo "== target size"
+          du -sh rust/target || true
+          echo "== third-party packages in build/"
+          for p in aws-lc-sys pyo3-build-config pyo3-ffi datafusion-common datafusion-physical-plan vortex-array vortex-datafusion parquet tonic reqwest object_store; do
+            printf '%-24s ' "$p"
+            if find rust/target -maxdepth 5 -type d -name "$p" | grep -q .; then echo present; else echo MISSING; fi
+          done
+          echo "== sample build dirs"
+          ls rust/target/x86_64-unknown-linux-gnu/test-fast/build 2>/dev/null | head -20 || true
+          echo "== workspace crates still in build/"
+          ls rust/target/x86_64-unknown-linux-gnu/test-fast/build 2>/dev/null | grep '^lakesoul' | head -20 || true
+          echo "== out dir count"
+          find rust/target -type d -name out 2>/dev/null | wc -l
