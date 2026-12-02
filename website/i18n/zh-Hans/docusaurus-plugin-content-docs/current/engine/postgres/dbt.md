@@ -24,6 +24,7 @@ Adapter 代码位于
 - `dbt test --store-failures`
 - dbt unit tests（`CREATE TEMP TABLE AS`）
 - `materialized='table'` 和 `materialized='view'`
+- `dbt snapshot`，支持 `timestamp` 和 `check` 两种 strategy
 - `incremental` 的 `append`、`merge`、`delete+insert`，以及带简单
   `unique_key` 的默认策略
 - `on_schema_change`：`ignore`、`fail`、`append_new_columns`
@@ -32,7 +33,7 @@ Adapter 代码位于
 
 暂不支持：
 
-- materialized view 和 snapshot
+- materialized view
 - 自定义 schema
 - contract
 - comment、grant 和 index
@@ -97,6 +98,19 @@ view 模型使用 `CREATE VIEW`；adapter 通过 `pg_class` 列出视图，因�
 `CREATE TEMP TABLE AS`。endpoint 在 `public` 下支持这两种语句。临时表是会话级
 Parquet 表，只支持 CTAS、SELECT 和 DROP，因此 dbt 的测试 fixture 可用，但对
 临时表的 `INSERT`/`UPDATE`/`DELETE` 不支持。
+
+### snapshot
+
+`dbt snapshot` 第一次运行时用
+`create table ... with (primary_key = '<dbt_scd_id>') as ...` 创建带主键的
+LakeSoul 目标表；主键列名遵循 `snapshot_table_column_names`。之后的运行把新数据
+写入临时表，并通过 dbt 的 `UPDATE ... FROM` 加 `INSERT ... SELECT` 合并。endpoint
+会把这种单源等值 update 重写为相关赋值加 `EXISTS`，因此 staging 表对每个
+`dbt_scd_id` 最多只能有一行（dbt 正是这样生成的）。
+
+当 dbt 需要加宽目标列时，adapter 使用 `ALTER TABLE ... ALTER COLUMN ... TYPE`，
+而不是默认的删列/改名流程。在此功能之前创建的 snapshot 目标表没有主键，请先执行
+一次 `dbt snapshot --full-refresh` 重建。
 
 带简单 `unique_key` 的 `incremental` 会在建表时创建主键，并使用
 `INSERT ... ON CONFLICT DO UPDATE`。LakeSoul 拒绝在显式事务中执行该语句，

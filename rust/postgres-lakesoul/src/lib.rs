@@ -74,6 +74,7 @@ mod transaction;
 mod transaction_settings;
 mod truncate;
 mod update;
+mod update_from;
 mod user;
 mod view_catalog;
 use rootcause::Report;

@@ -44,8 +44,8 @@ SPDX-License-Identifier: Apache-2.0
 | Embulk | Limited 目标 | `insert_direct` 走 COPY；merge 模式需要中间表和 CTE |
 | Airbyte destination-postgres | Planned | 3.x Direct Load 需要 connector 级 SQL 验证 |
 | Apache NiFi | Planned | `PutDatabaseRecord` over JDBC；Docker 测试较重 |
-| Meltano target-postgres | Blocked | 临时表、数据修改 CTE 和 `xmax` |
-| dbt-postgres | Blocked | table 模型用 `CREATE TABLE AS`；view 和 incremental 需要不支持的 DDL |
+| Meltano target-postgres | Blocked | 数据修改 CTE 和 `xmax` |
+| dbt-postgres | Blocked | 通用 table 重建依赖 `CREATE TABLE AS` 加 `ALTER TABLE ... RENAME`；请改用 [dbt-lakesoul adapter](../dbt.md) |
 
 ## 运行基线
 
@@ -62,4 +62,4 @@ runner 会启动自己的 server，使用 `--require-tls`、临时 warehouse 和
 
 ## 明确不承诺的范围
 
-前端当前拒绝 `MERGE INTO`、`CREATE TABLE AS`、`CREATE TEMP TABLE`、`CREATE VIEW`、数据修改 CTE、`UPDATE ... FROM` 和 `DELETE ... USING`。依赖这些能力的工具标记为 Blocked，不会通过改写后的路径偷偷认证。
+前端当前拒绝 `MERGE INTO`、数据修改 CTE、`DELETE ... USING`，以及单源等值合并以外的 `UPDATE ... FROM` 形态。`CREATE TABLE AS`、临时表和 view 已支持，但依赖它们做整表重建的工具仍需要明确支持的路径；依赖被拒绝语句的工具标记为 Blocked，不会通过改写后的路径偷偷认证。[dbt-lakesoul adapter](../dbt.md) 是受支持的 dbt 入口。

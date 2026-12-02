@@ -6,7 +6,7 @@ LakeSoul speaks the PostgreSQL protocol but implements a deliberately smaller
 SQL surface than PostgreSQL. This adapter keeps that boundary explicit: it
 generates SQL that LakeSoul can execute today and fails early with an actionable
 error for PostgreSQL features LakeSoul does not model (materialized views,
-snapshots, table renames, `MERGE`, user schemas, comments, btree indexes).
+table renames, `MERGE`, user schemas, comments, btree indexes).
 
 The adapter is built on `dbt-postgres` (it is not a fork) and is tested against
 dbt-core 1.10, 1.11 and 1.12.
@@ -24,6 +24,8 @@ First usable version. Supported:
 - `dbt test` (generic and singular)
 - `dbt docs generate` for tables
 - `dbt test --store-failures` and dbt unit tests
+- `dbt run` with `materialized='view'`
+- `dbt snapshot` with the `timestamp` and `check` strategies
 - `dbt compile`, `dbt parse`, `dbt show`, `dbt debug`
 - `incremental` with:
   - `incremental_strategy='append'`
@@ -35,7 +37,6 @@ First usable version. Supported:
 Explicitly not supported yet:
 
 - `materialized='materialized_view'`
-- snapshots
 - dbt clone
 - custom schemas (everything is `public`)
 - enforced model contracts
@@ -136,6 +137,25 @@ are metadata-only objects stored in `pg.views`; they are not LakeSoul tables,
 so other engines do not list them as empty tables. The adapter lists relations
 through `pg_class`, which lets dbt recreate and rename a view on each run.
 Materialized views are still unsupported.
+
+### snapshot
+
+`dbt snapshot` creates its target with
+`create table ... with (primary_key = '<dbt_scd_id>') as ...`, which gives the
+first run a keyed LakeSoul table; the key column follows
+`snapshot_table_column_names`. Later runs stage the new rows in a temporary
+table and merge them with dbt's `UPDATE ... FROM` and `INSERT ... SELECT`.
+
+- The endpoint rewrites the single-source equality update into a correlated
+  assignment plus `EXISTS`, so the staging table must hold at most one row per
+  `dbt_scd_id`. dbt writes exactly that; duplicate staging keys would pick one
+  value instead of failing.
+- `timestamp` and `check` strategies, `hard_deletes='ignore'` and
+  `dbt_valid_to_current` use the standard dbt-postgres merge.
+- Column widening calls `ALTER TABLE ... ALTER COLUMN ... TYPE ...` instead of
+  the default drop/rename flow.
+- A target created before snapshot support has no primary key. Run
+  `dbt snapshot --full-refresh` once to rebuild it.
 
 ### seed
 
@@ -252,8 +272,11 @@ LAKESOUL_DBT_PASSWORD=lakesoul_test \
 ./run.sh
 ```
 
-`run.sh` executes `dbt seed`, `dbt run`, `dbt test`, `dbt docs generate` and a
-second `dbt run` to exercise the incremental upsert autocommit path.
+`run.sh` executes `dbt seed`, `dbt run`, two `dbt snapshot` runs with changed
+source data, `dbt test`, `dbt docs generate` and a second `dbt run` to exercise
+the incremental upsert autocommit path.
 
 The same project also runs against regular PostgreSQL, which is useful for
-macro changes that do not touch LakeSoul-specific SQL.
+macro changes that do not touch LakeSoul-specific SQL. Set
+`LAKESOUL_DBT_SNAPSHOTS=0` there: snapshot targets are created with the
+LakeSoul CTAS `primary_key` option, which PostgreSQL rejects.

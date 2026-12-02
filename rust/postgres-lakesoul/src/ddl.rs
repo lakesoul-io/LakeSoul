@@ -486,11 +486,20 @@ impl DdlStatementHook {
             .iter()
             .zip(names)
             .map(|(field, name)| {
+                // A CTAS target is a stored table, not a query: view types
+                // (`Utf8View` and friends) are an execution detail and the
+                // LakeSoul writer, including primary-key hashing, expects the
+                // normalized Arrow type.
                 Arc::new(
                     field
                         .as_ref()
                         .clone()
                         .with_name(name)
+                        .with_data_type(
+                            lakesoul_io::helpers::transform::normalize_data_type_for_java(
+                                field.data_type(),
+                            ),
+                        )
                         .with_metadata(field.metadata().clone()),
                 )
             })
@@ -546,12 +555,13 @@ impl DdlStatementHook {
         }
         let data = self.query_dataframe(create, context).await?;
         let schema = self.query_schema(create, data.schema().as_arrow())?;
-        let options = table_options(&create.table_options)?;
+        let mut options = table_options(&create.table_options)?;
+        let (schema, primary_key) = ctas_primary_key(schema, &mut options)?;
         let provider = self
             .prepare_table(
                 &table,
                 &schema,
-                None,
+                primary_key.as_deref(),
                 Vec::new(),
                 options,
                 create.if_not_exists,
@@ -822,11 +832,20 @@ impl DdlStatementHook {
             .iter()
             .zip(names)
             .map(|(field, name)| {
+                // A CTAS target is a stored table, not a query: view types
+                // (`Utf8View` and friends) are an execution detail and the
+                // LakeSoul writer, including primary-key hashing, expects the
+                // normalized Arrow type.
                 Arc::new(
                     field
                         .as_ref()
                         .clone()
                         .with_name(name)
+                        .with_data_type(
+                            lakesoul_io::helpers::transform::normalize_data_type_for_java(
+                                field.data_type(),
+                            ),
+                        )
                         .with_metadata(field.metadata().clone()),
                 )
             })
@@ -2169,6 +2188,51 @@ fn reject_unsupported_create(create: &CreateTable) -> PgWireResult<()> {
     reject_unsupported_create_shape(create, false, false)
 }
 
+/// Resolve and consume CTAS's `WITH (primary_key = 'column')` extension.
+///
+/// A CTAS cannot declare a table constraint, so the LakeSoul extension names
+/// the key column as an option instead. The column is marked non-nullable the
+/// way `PRIMARY KEY` marks a declared column, and the option is removed before
+/// the remaining options reach the provider as table properties.
+fn ctas_primary_key(
+    schema: Schema,
+    options: &mut HashMap<String, String>,
+) -> PgWireResult<(Schema, Option<Vec<usize>>)> {
+    let Some(value) = options.remove("primary_key") else {
+        return Ok((schema, None));
+    };
+    let name = value.trim().to_ascii_lowercase();
+    if name.is_empty() || name.contains(',') {
+        return Err(feature_not_supported(
+            "table option \"primary_key\" accepts exactly one column name".to_string(),
+        ));
+    }
+    validate_name(&name)?;
+    let index = schema.index_of(&name).map_err(|_| {
+        user_error(
+            UNDEFINED_COLUMN,
+            format!("column \"{name}\" named in primary_key does not exist"),
+        )
+    })?;
+    if matches!(
+        schema.field(index).data_type(),
+        DataType::List(_) | DataType::LargeList(_) | DataType::FixedSizeList(_, _)
+    ) {
+        return Err(feature_not_supported(format!(
+            "column \"{name}\" cannot be a primary key: array columns are not \
+             supported as LakeSoul keys"
+        )));
+    }
+    let mut fields = schema
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect::<Vec<_>>();
+    fields[index] = fields[index].clone().with_nullable(false);
+    let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
+    Ok((schema, Some(vec![index])))
+}
+
 /// Refuse `CREATE TABLE AS` clauses that are outside the supported CTAS
 /// subset. `CREATE TABLE AS` itself is accepted; constraints, partitioning
 /// and the other table-only clauses are not.
@@ -2815,6 +2879,13 @@ fn check_create_options(
                 "table option \"{name}\" is set from the connection identity, not SQL"
             )));
         }
+        if name == "primary_key" {
+            return Err(feature_not_supported(
+                "table option \"primary_key\" is only supported by \
+                 CREATE TABLE AS; declare PRIMARY KEY on a CREATE TABLE"
+                    .to_string(),
+            ));
+        }
         crate::alter::check_option_takes_effect(table, name, |key| {
             options.get(key).map(String::as_str)
         })?;
@@ -2954,6 +3025,21 @@ pub(crate) fn table_option(entry: &SqlOption) -> PgWireResult<(String, String)> 
             validate_name(&folded)?;
             folded
         }
+        "primary_key" => {
+            // Only `CREATE TABLE AS` consumes this option; the value is the
+            // one output column that becomes the key. Folded like a column
+            // name and resolved against the query schema later.
+            let folded = value.trim().to_ascii_lowercase();
+            if folded.is_empty() || folded.contains(',') {
+                return Err(user_error(
+                    INVALID_PARAMETER_VALUE,
+                    "value for option \"primary_key\" must name exactly one column"
+                        .to_string(),
+                ));
+            }
+            validate_name(&folded)?;
+            folded
+        }
         "index_maintenance" => {
             let normalized = value.to_ascii_lowercase();
             if !matches!(normalized.as_str(), "inline" | "deferred") {
@@ -3015,9 +3101,10 @@ pub(crate) fn table_option(entry: &SqlOption) -> PgWireResult<(String, String)> 
             return Err(feature_not_supported(format!(
                 "table option \"{other}\" is not supported (expects \
                      hash_bucket_num, file_format, append_only, use_cdc, \
-                     lakesoul_cdc_change_column, index_maintenance, \
-                     vector_index_columns, text_index_columns, \
-                     vortex_row_block_size, vortex_data_block_target_bytes)"
+                     lakesoul_cdc_change_column, primary_key, \
+                     index_maintenance, vector_index_columns, \
+                     text_index_columns, vortex_row_block_size, \
+                     vortex_data_block_target_bytes)"
             )));
         }
     };

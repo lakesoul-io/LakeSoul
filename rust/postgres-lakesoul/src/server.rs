@@ -500,8 +500,13 @@ impl LakeSoulQueryRouter {
                 crate::transaction_settings::set_local_time_zone_positions(&statements);
             for (index, statement) in statements.into_iter().enumerate() {
                 // Refuse at the first write, after streaming any earlier reads.
+                // Inside an explicit block every write is staged, so the
+                // block's COMMIT/ROLLBACK keeps the batch atomic the way
+                // PostgreSQL's implicit transaction would; dbt's snapshot
+                // merge sends its UPDATE and INSERT as one message there.
                 if let Some((position, verb)) = refused_write
                     && position == index
+                    && !crate::transaction::is_open(&state, client.transaction_status())
                 {
                     transaction_status = transaction_status.to_error_state();
                     return Err(crate::ddl::feature_not_supported(format!(
