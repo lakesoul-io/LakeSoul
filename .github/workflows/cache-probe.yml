@@ -13,6 +13,10 @@ permissions:
   actions: read
   contents: read
 
+env:
+  RUSTFLAGS: "-Awarnings"
+  CARGO_INCREMENTAL: "0"
+
 jobs:
   probe:
     runs-on: ubuntu-24.04
