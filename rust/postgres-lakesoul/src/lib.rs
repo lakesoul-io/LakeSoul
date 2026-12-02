@@ -660,6 +660,10 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
             federation::FederationRuntime::new(&meta_client).await?,
         ))
     };
+    // The IVM service resolves foreign tables through the same registry; a
+    // background refresh has no connection, so it re-opens them with the
+    // definition creator's rights.
+    let ivm_federation = federation.clone();
     if cli.rbac && !cli.jwt_auth {
         // clap enforces this for the flags; checked again so no other way
         // of setting them can turn domain enforcement on without tokens.
@@ -769,6 +773,11 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
         config = config.with_session_factory(Arc::new(IvmRefreshSessionFactory::new(
             session_factory.refresh_session_factory(),
         )));
+    }
+    if let Some(federation) = ivm_federation {
+        config = config.with_external_source_resolver(Arc::new(
+            crate::ivm::PgExternalSourceResolver::new(federation),
+        ));
     }
     let service = IvmService::new(Arc::clone(&meta_client), config).await?;
     let session_factory = session_factory.with_ivm(Arc::new(service));

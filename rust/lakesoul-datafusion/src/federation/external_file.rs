@@ -84,6 +84,9 @@ const KNOWN_TABLE_OPTIONS: &[&str] = &[
     "newlines_in_values",
     "json_array",
     "newline_delimited",
+    // A read-side uniqueness declaration for incremental views that join the
+    // table as a dimension.  It does not change the listing options.
+    "primary_key",
 ];
 
 /// S3 connection settings stored on a foreign server.

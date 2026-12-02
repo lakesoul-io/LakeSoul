@@ -14,6 +14,7 @@
 //! one atomic target version through `commit_compaction`; they never truncate
 //! the target first.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion::common::{Constraints, DFSchema, ParamValues};
@@ -34,6 +35,7 @@ use lakesoul_ivm::{IvmMetadata, IvmRuntime, IvmRuntimeConfig, IvmSqlExecutor};
 use lakesoul_metadata::MetaDataClientRef;
 use rootcause::Report;
 
+use crate::federation::ForeignTableDefinition;
 use crate::insert::{
     extract, reject_transaction_strict, request_context, target_reference,
 };
@@ -83,6 +85,123 @@ impl IvmService {
 
     pub fn runtime(&self) -> Arc<IvmRuntime> {
         Arc::clone(&self.runtime)
+    }
+}
+
+/// Resolves the endpoint's foreign tables for incremental views.
+///
+/// A view may join a foreign or external-file table as the right side of a
+/// `LEFT JOIN`.  `describe` reads the declared schema and the optional
+/// `primary_key` option; `provider` re-opens the table at refresh time with
+/// the definition creator's rights (a background refresh has no session
+/// user).  Credentials stay in the federation metadata and never enter the
+/// persisted view spec.
+pub(crate) struct PgExternalSourceResolver {
+    federation: Arc<crate::federation::FederationRuntime>,
+}
+
+impl std::fmt::Debug for PgExternalSourceResolver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PgExternalSourceResolver")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PgExternalSourceResolver {
+    pub(crate) fn new(federation: Arc<crate::federation::FederationRuntime>) -> Self {
+        Self { federation }
+    }
+
+    /// The declared unique key of a foreign table: the `primary_key` option
+    /// shared with the write conflict target (external files accept it as a
+    /// read-side uniqueness declaration too).
+    fn declared_primary_key(options: &BTreeMap<String, String>) -> Vec<String> {
+        options
+            .get("primary_key")
+            .or_else(|| options.get("conflict_columns"))
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|column| !column.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A stable, credential-free description of the remote object: pointing
+    /// the foreign table at different data changes the view definition.
+    fn fingerprint(table: &ForeignTableDefinition, kind: &str) -> String {
+        if kind == "external_file" {
+            format!(
+                "{}|{}",
+                table.options.get("path").cloned().unwrap_or_default(),
+                table.options.get("format").cloned().unwrap_or_default(),
+            )
+        } else {
+            format!(
+                "{}|{}.{}",
+                table.server, table.remote_schema, table.remote_table
+            )
+        }
+    }
+}
+
+impl lakesoul_ivm::ExternalSourceResolver for PgExternalSourceResolver {
+    fn describe<'a>(
+        &'a self,
+        namespace: &'a str,
+        name: &'a str,
+    ) -> futures::future::BoxFuture<
+        'a,
+        lakesoul_ivm::Result<Option<lakesoul_ivm::ExternalSourceSpec>>,
+    > {
+        Box::pin(async move {
+            let Some(table) = self.federation.foreign_table(namespace, name) else {
+                return Ok(None);
+            };
+            let kind = self
+                .federation
+                .server_backend(&table.server)
+                .map(|backend| backend.name().to_string())
+                .unwrap_or_default();
+            let fingerprint = Self::fingerprint(&table, &kind);
+            Ok(Some(lakesoul_ivm::ExternalSourceSpec {
+                database: namespace.to_string(),
+                name: name.to_string(),
+                schema: Arc::clone(&table.schema),
+                unique_keys: Self::declared_primary_key(&table.options),
+                kind,
+                fingerprint,
+            }))
+        })
+    }
+
+    fn provider<'a>(
+        &'a self,
+        source: &'a lakesoul_ivm::ExternalSourceSpec,
+    ) -> futures::future::BoxFuture<
+        'a,
+        lakesoul_ivm::Result<Arc<dyn datafusion::catalog::TableProvider>>,
+    > {
+        Box::pin(async move {
+            self.federation
+                .provider_for_refresh(&source.database, &source.name)
+                .map_err(|error| {
+                    rootcause::report!(
+                        "open external table {}: {error:?}",
+                        source.display_name()
+                    )
+                })?
+                .ok_or_else(|| {
+                    rootcause::report!(
+                        "external table {} is no longer defined",
+                        source.display_name()
+                    )
+                })
+        })
     }
 }
 

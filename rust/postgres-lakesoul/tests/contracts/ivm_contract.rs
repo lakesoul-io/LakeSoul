@@ -310,6 +310,370 @@ async fn ivm_partitioned_target_coexists_with_batch_partitions() -> Result<()> {
     .await
 }
 
+/// A foreign table takes part in an incremental view as a dimension: the
+/// view refreshes only when its keyed fact source changes, reads the external
+/// content at refresh time, and never retracts rows because the external
+/// content changed.  Both shapes are covered: an undeclared key materializes
+/// the per-match identity column, and `OPTIONS (primary_key ...)` keeps the
+/// output keyed by the fact row alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ivm_external_file_dimension_is_read_at_refresh_time() -> Result<()> {
+    support::run_ivm_suite(|h| {
+        Box::pin(async move {
+            let endpoint = std::env::var("LAKESOUL_TEST_S3_ENDPOINT")
+                .unwrap_or_else(|_| "http://127.0.0.1:9000".to_string());
+            let bucket = std::env::var("LAKESOUL_TEST_S3_BUCKET")
+                .unwrap_or_else(|_| "lakesoul-test-bucket".to_string());
+            let access_key = std::env::var("LAKESOUL_TEST_S3_ACCESS_KEY")
+                .unwrap_or_else(|_| "rustfsadmin".to_string());
+            let secret_key = std::env::var("LAKESOUL_TEST_S3_SECRET_KEY")
+                .unwrap_or_else(|_| "rustfsadmin".to_string());
+            let prefix = format!("{}/ivm-ext", h.lake_namespace);
+            let dim_path = format!("s3://{bucket}/{prefix}/dim/");
+            let dim_unique_path = format!("s3://{bucket}/{prefix}/dim-unique/");
+            // Federation servers are cluster-wide, so the suite names its
+            // own and drops them at the end.
+            let server = format!("ivm_ext_src_{}", h.lake_namespace);
+
+            h.lake
+                .batch_execute("CREATE EXTENSION IF NOT EXISTS external_file_wrapper")
+                .await
+                .context("create external_file_wrapper extension")?;
+            h.lake
+                .batch_execute(&format!(
+                    "CREATE SERVER {server} FOREIGN DATA WRAPPER \
+                     external_file_wrapper OPTIONS (endpoint '{endpoint}', \
+                     access_key_id '{access_key}', \
+                     secret_access_key '{secret_key}', \
+                     virtual_host_style 'false')"
+                ))
+                .await
+                .context("create external file server")?;
+            h.lake
+                .batch_execute(&format!(
+                    "CREATE FOREIGN TABLE ivm_ext_dim (k BIGINT, name TEXT) \
+                     SERVER {server} \
+                     OPTIONS (path '{dim_path}', format 'parquet')"
+                ))
+                .await
+                .context("create external dimension")?;
+            h.lake
+                .batch_execute(&format!(
+                    "CREATE FOREIGN TABLE ivm_ext_dim_unique (k BIGINT, name TEXT) \
+                     SERVER {server} \
+                     OPTIONS (path '{dim_unique_path}', format 'parquet', \
+                     primary_key 'k')"
+                ))
+                .await
+                .context("create unique external dimension")?;
+            h.lake
+                .execute(
+                    "INSERT INTO ivm_ext_dim VALUES (1, 'alpha'), (2, 'beta')",
+                    &[],
+                )
+                .await
+                .context("write external dimension")?;
+            h.lake
+                .execute(
+                    "INSERT INTO ivm_ext_dim_unique VALUES (1, 'alpha'), (2, 'beta')",
+                    &[],
+                )
+                .await
+                .context("write unique external dimension")?;
+
+            h.lake
+                .batch_execute(
+                    "CREATE TABLE ext_fact (k BIGINT NOT NULL, v TEXT, \
+                     PRIMARY KEY (k))",
+                )
+                .await
+                .context("create fact table")?;
+            h.lake
+                .batch_execute(
+                    "CREATE TABLE ext_mv (k BIGINT NOT NULL, v TEXT, name TEXT, \
+                     __ivm_ext_id TEXT NOT NULL, \"rowKinds\" TEXT NOT NULL, \
+                     __ivm_epoch BIGINT NOT NULL, \
+                     PRIMARY KEY (k, __ivm_ext_id))",
+                )
+                .await
+                .context("create non-unique target")?;
+            h.lake
+                .batch_execute(
+                    "CREATE TABLE ext_mv_unique (k BIGINT NOT NULL, v TEXT, \
+                     name TEXT, \"rowKinds\" TEXT NOT NULL, \
+                     __ivm_epoch BIGINT NOT NULL, PRIMARY KEY (k))",
+                )
+                .await
+                .context("create unique target")?;
+            h.lake
+                .execute("INSERT INTO ext_fact VALUES (1, 'v1'), (2, 'v2')", &[])
+                .await
+                .context("seed fact rows")?;
+            h.lake
+                .batch_execute("SET lakesoul.ivm.enabled = on")
+                .await?;
+
+            let non_unique = "INSERT INTO ext_mv \
+                 SELECT f.k, f.v, d.name FROM ext_fact f \
+                 LEFT JOIN ivm_ext_dim d ON f.k = d.k";
+            let unique = "INSERT INTO ext_mv_unique \
+                 SELECT f.k, f.v, d.name FROM ext_fact f \
+                 LEFT JOIN ivm_ext_dim_unique d ON f.k = d.k";
+            h.lake.execute(non_unique, &[]).await?;
+            h.lake.execute(unique, &[]).await?;
+            let rows = h
+                .lake
+                .query("SELECT k, v, name FROM ext_mv ORDER BY k, name", &[])
+                .await?;
+            ensure_eq(
+                "bootstrap rows",
+                rows.iter()
+                    .map(|row| {
+                        (
+                            row.get::<_, i64>(0),
+                            row.get::<_, String>(1),
+                            row.get::<_, String>(2),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                vec![
+                    (1, "v1".to_string(), "alpha".to_string()),
+                    (2, "v2".to_string(), "beta".to_string()),
+                ],
+            )?;
+            let rows = h
+                .lake
+                .query("SELECT k, v, name FROM ext_mv_unique ORDER BY k", &[])
+                .await?;
+            ensure_eq(
+                "unique bootstrap rows",
+                rows.iter()
+                    .map(|row| {
+                        (
+                            row.get::<_, i64>(0),
+                            row.get::<_, String>(1),
+                            row.get::<_, String>(2),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                vec![
+                    (1, "v1".to_string(), "alpha".to_string()),
+                    (2, "v2".to_string(), "beta".to_string()),
+                ],
+            )?;
+
+            // An external-only change does not trigger a refresh: the same
+            // statement sees no source window and leaves the rows alone.
+            h.lake
+                .execute("INSERT INTO ivm_ext_dim VALUES (1, 'beta')", &[])
+                .await?;
+            let dim_rows = h
+                .lake
+                .query("SELECT k, name FROM ivm_ext_dim ORDER BY k, name", &[])
+                .await?;
+            ensure_eq(
+                "external dimension content",
+                dim_rows
+                    .iter()
+                    .map(|row| (row.get::<_, i64>(0), row.get::<_, String>(1)))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (1, "alpha".to_string()),
+                    (1, "beta".to_string()),
+                    (2, "beta".to_string()),
+                ],
+            )?;
+            h.lake.execute(non_unique, &[]).await?;
+            let rows = h
+                .lake
+                .query("SELECT k, v, name FROM ext_mv ORDER BY k, name", &[])
+                .await?;
+            ensure_eq(
+                "external-only change rows",
+                rows.iter()
+                    .map(|row| {
+                        (
+                            row.get::<_, i64>(0),
+                            row.get::<_, String>(1),
+                            row.get::<_, String>(2),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                vec![
+                    (1, "v1".to_string(), "alpha".to_string()),
+                    (2, "v2".to_string(), "beta".to_string()),
+                ],
+            )?;
+
+            // A fact change re-reads the external content for that key: the
+            // old pair is retracted and every current match is inserted.
+            h.lake
+                .execute(
+                    "INSERT INTO ext_fact VALUES (1, 'v1b') \
+                     ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
+                    &[],
+                )
+                .await?;
+            h.lake.execute(non_unique, &[]).await?;
+            let debug_rows = h
+                .lake
+                .query(
+                    "SELECT k, v, name, __ivm_ext_id, __ivm_epoch FROM ext_mv \
+                     ORDER BY k, name",
+                    &[],
+                )
+                .await?;
+            eprintln!(
+                "DEBUG ext_mv rows: {:?}",
+                debug_rows
+                    .iter()
+                    .map(|row| (
+                        row.get::<_, i64>(0),
+                        row.get::<_, String>(1),
+                        row.get::<_, String>(2),
+                        row.get::<_, String>(3),
+                        row.get::<_, i64>(4),
+                    ))
+                    .collect::<Vec<_>>()
+            );
+            let rows = h
+                .lake
+                .query("SELECT k, v, name FROM ext_mv ORDER BY k, name", &[])
+                .await?;
+            ensure_eq(
+                "re-read external matches",
+                rows.iter()
+                    .map(|row| {
+                        (
+                            row.get::<_, i64>(0),
+                            row.get::<_, String>(1),
+                            row.get::<_, String>(2),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                vec![
+                    (1, "v1b".to_string(), "alpha".to_string()),
+                    (1, "v1b".to_string(), "beta".to_string()),
+                    (2, "v2".to_string(), "beta".to_string()),
+                ],
+            )?;
+
+            // A deleted fact row retracts every pair it contributed.
+            h.lake
+                .execute("DELETE FROM ext_fact WHERE k = 1", &[])
+                .await?;
+            h.lake.execute(non_unique, &[]).await?;
+            let rows = h
+                .lake
+                .query("SELECT k, v, name FROM ext_mv ORDER BY k, name", &[])
+                .await?;
+            ensure_eq(
+                "retracted pairs",
+                rows.iter()
+                    .map(|row| {
+                        (
+                            row.get::<_, i64>(0),
+                            row.get::<_, String>(1),
+                            row.get::<_, String>(2),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                vec![(2, "v2".to_string(), "beta".to_string())],
+            )?;
+
+            // A changed definition rebuilds the view and reconciles every row
+            // against the current external content.
+            h.lake
+                .execute("INSERT INTO ext_fact VALUES (1, 'v1c')", &[])
+                .await?;
+            h.lake
+                .execute(
+                    "INSERT INTO ext_mv \
+                     SELECT f.k, f.v, d.name FROM ext_fact f \
+                     LEFT JOIN ivm_ext_dim d ON f.k = d.k WHERE f.k > 0",
+                    &[],
+                )
+                .await?;
+            let rows = h
+                .lake
+                .query("SELECT k, v, name FROM ext_mv ORDER BY k, name", &[])
+                .await?;
+            ensure_eq(
+                "rebuilt rows",
+                rows.iter()
+                    .map(|row| {
+                        (
+                            row.get::<_, i64>(0),
+                            row.get::<_, String>(1),
+                            row.get::<_, String>(2),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                vec![
+                    (1, "v1c".to_string(), "alpha".to_string()),
+                    (1, "v1c".to_string(), "beta".to_string()),
+                    (2, "v2".to_string(), "beta".to_string()),
+                ],
+            )?;
+
+            // The unique declaration keeps the output keyed by the fact row:
+            // a fact update re-reads its single match in place.
+            h.lake
+                .execute(
+                    "INSERT INTO ext_fact VALUES (1, 'v1d') \
+                     ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v",
+                    &[],
+                )
+                .await?;
+            h.lake.execute(unique, &[]).await?;
+            let rows = h
+                .lake
+                .query("SELECT k, v, name FROM ext_mv_unique ORDER BY k", &[])
+                .await?;
+            ensure_eq(
+                "unique refreshed rows",
+                rows.iter()
+                    .map(|row| {
+                        (
+                            row.get::<_, i64>(0),
+                            row.get::<_, String>(1),
+                            row.get::<_, String>(2),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                vec![
+                    (1, "v1d".to_string(), "alpha".to_string()),
+                    (2, "v2".to_string(), "beta".to_string()),
+                ],
+            )?;
+
+            // The external table cannot be a view source on its own.
+            let error = h
+                .lake
+                .execute("INSERT INTO ext_mv SELECT k, name FROM ivm_ext_dim", &[])
+                .await
+                .expect_err("an external table alone is not maintainable");
+            ensure!(
+                format!("{error:?}").contains("right side of a LEFT JOIN"),
+                "unexpected external-source error: {error:?}"
+            );
+            // Foreign-data DDL cannot share a simple-query message.
+            for statement in [
+                "DROP FOREIGN TABLE ivm_ext_dim".to_string(),
+                "DROP FOREIGN TABLE ivm_ext_dim_unique".to_string(),
+                format!("DROP SERVER {server} CASCADE"),
+            ] {
+                h.lake
+                    .batch_execute(&statement)
+                    .await
+                    .context("drop external dimension objects")?;
+            }
+            Ok(())
+        })
+    })
+    .await
+}
+
 /// The latest metadata version of one target partition.
 async fn partition_version(
     h: &support::Harness,
