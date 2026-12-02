@@ -483,20 +483,12 @@ async fn plan_upsert_impl(
     // that reads any table is refused along with non-immutable functions and
     // subqueries.
     let wants_returning = insert.returning.is_some();
-    if wants_returning {
-        match crate::pg_plan::unrepeatable_returning_source(&incoming) {
-            Some(crate::pg_plan::UnrepeatableSource::ReadsTable) => {
-                return Err(UpsertPlanError::Unsupported(
-                    RETURNING_TABLE_SOURCE.to_string(),
-                ));
-            }
-            Some(crate::pg_plan::UnrepeatableSource::Reevaluates) => {
-                return Err(UpsertPlanError::Unsupported(
-                    RETURNING_REEVALUATION.to_string(),
-                ));
-            }
-            None => {}
-        }
+    if wants_returning
+        && let Some(source) = crate::pg_plan::unrepeatable_returning_source(&incoming)
+    {
+        return Err(UpsertPlanError::Unsupported(format!(
+            "RETURNING and {source}"
+        )));
     }
     // The legacy full-row EXCLUDED form (CDC and custom merge tables) writes
     // the proposed row itself, so RETURNING reads it in source order. The
@@ -2029,12 +2021,11 @@ fn sparse_write(
     Some(SparseWrite { columns, rebase })
 }
 
-/// The refusal for a RETURNING over a source that reads a table.
-const RETURNING_TABLE_SOURCE: &str = "RETURNING and a source that reads a table";
-
-/// The refusal for a RETURNING whose second evaluation could differ.
-const RETURNING_REEVALUATION: &str = "RETURNING and a volatile or stable function or a \
-     subquery in its source, SET or WHERE";
+/// The refusal for a RETURNING whose `SET` or conflict `WHERE` could
+/// evaluate differently the second time. The source's own refusals come
+/// from [`crate::pg_plan::UnrepeatableSource`].
+const RETURNING_REEVALUATION: &str =
+    "RETURNING and a volatile or stable function or a subquery in SET or WHERE";
 
 fn table_is_append_only(table_info: &lakesoul_metadata_proto::entity::TableInfo) -> bool {
     serde_json::from_str::<crate::catalog::LakeSoulTableProperty>(&table_info.properties)

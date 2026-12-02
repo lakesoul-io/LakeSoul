@@ -52,6 +52,19 @@ pub enum UnrepeatableSource {
     Reevaluates,
 }
 
+/// The cause, worded to complete a refusal such as "INSERT ... RETURNING with
+/// {cause} is not supported", so every write that refuses it says the same.
+impl std::fmt::Display for UnrepeatableSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ReadsTable => "a source that reads a table",
+            Self::Reevaluates => {
+                "a volatile or stable function or a subquery in its source"
+            }
+        })
+    }
+}
+
 /// Whether `source`, the input of a write, could produce other rows when it
 /// is evaluated again for `RETURNING`.
 pub fn unrepeatable_returning_source(source: &LogicalPlan) -> Option<UnrepeatableSource> {
@@ -217,4 +230,46 @@ fn physical_field(field: &Field) -> Field {
         physical_data_type(field.data_type()),
         field.is_nullable(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::prelude::SessionContext;
+
+    use super::UnrepeatableSource::{ReadsTable, Reevaluates};
+    use super::*;
+
+    #[tokio::test]
+    async fn returning_sources_are_classified_and_worded() {
+        let ctx = SessionContext::new();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)])),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        ctx.register_batch("t", batch).unwrap();
+        for (sql, expected) in [
+            ("SELECT 1, 'a'", None),
+            ("SELECT CAST(2 AS INTEGER) + 1", None),
+            ("SELECT x FROM t", Some(ReadsTable)),
+            ("SELECT x + 1 FROM t LIMIT 1", Some(ReadsTable)),
+            ("SELECT random()", Some(Reevaluates)),
+            ("SELECT now()", Some(Reevaluates)),
+            ("SELECT (SELECT max(x) FROM t)", Some(Reevaluates)),
+            ("SELECT 1 WHERE EXISTS (SELECT 1 FROM t)", Some(Reevaluates)),
+        ] {
+            // The unoptimized plan, as the write paths classify it.
+            let plan = ctx.state().create_logical_plan(sql).await.unwrap();
+            assert_eq!(unrepeatable_returning_source(&plan), expected, "{sql}");
+        }
+        // Each write completes its own refusal with these words.
+        assert_eq!(ReadsTable.to_string(), "a source that reads a table");
+        assert_eq!(
+            Reevaluates.to_string(),
+            "a volatile or stable function or a subquery in its source"
+        );
+    }
 }

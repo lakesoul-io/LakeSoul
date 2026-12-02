@@ -1535,27 +1535,12 @@ async fn plan_target(
     // without a fixed snapshot, so it must produce the rows the write will.
     if target.returning.is_some()
         && let LogicalPlan::Dml(dml) = &plan
+        && let Some(source) =
+            lakesoul_datafusion::pg_plan::unrepeatable_returning_source(&dml.input)
     {
-        use lakesoul_datafusion::pg_plan::{
-            UnrepeatableSource, unrepeatable_returning_source,
-        };
-        match unrepeatable_returning_source(&dml.input) {
-            Some(UnrepeatableSource::ReadsTable) => {
-                return Err(feature_not_supported(
-                    "INSERT ... RETURNING with a source that reads a table is not \
-                     supported"
-                        .to_string(),
-                ));
-            }
-            Some(UnrepeatableSource::Reevaluates) => {
-                return Err(feature_not_supported(
-                    "INSERT ... RETURNING with a volatile or stable function or a \
-                     subquery in its source is not supported"
-                        .to_string(),
-                ));
-            }
-            None => {}
-        }
+        return Err(feature_not_supported(format!(
+            "INSERT ... RETURNING with {source} is not supported"
+        )));
     }
     Ok(plan)
 }
