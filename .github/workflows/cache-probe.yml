@@ -50,15 +50,22 @@ jobs:
           unset HADOOP_HOME HDFS_LIB_DIR
           sudo ln -sfn "$JAVA_HOME" /opt/lakesoul-jdk
           export JAVA_HOME=/opt/lakesoul-jdk
-          export CARGO_LOG=cargo::core::compiler::fingerprint=debug
-          B=rust/target/x86_64-unknown-linux-gnu/test-fast/build
-          echo "== aws-lc-sys dirs"
-          for d in "$B"/aws-lc-sys/*; do echo "--- $d"; ls -la "$d" | head -8; done
-          echo "== pyo3-build-config anywhere"
-          find rust/target -maxdepth 6 -type d -name pyo3-build-config 2>/dev/null
-          echo "== datafusion-common dir"
-          ls -la "$B"/datafusion-common/* 2>/dev/null | head -12
-          echo "== fingerprint dirs under build (count)"
-          find "$B" -maxdepth 3 -type d -name fingerprint 2>/dev/null | wc -l
-          echo "== build pkg count"
-          ls -1 "$B" | wc -l
+          # Replicate the consistency job's Python 3.9 environment.
+          export pythonLocation=/opt/hostedtoolcache/Python/3.9.25/x64
+          export PKG_CONFIG_PATH="$pythonLocation/lib/pkgconfig"
+          export LD_LIBRARY_PATH="$pythonLocation/lib"
+          export Python_ROOT_DIR="$pythonLocation"
+          export Python2_ROOT_DIR="$pythonLocation"
+          export Python3_ROOT_DIR="$pythonLocation"
+          export PATH="$pythonLocation/bin:$PATH"
+          python3 --version || true
+          set +e
+          timeout 120 cargo zigbuild -v --profile test-fast --target x86_64-unknown-linux-gnu.2.17 \
+            --package lakesoul-io-c --package lakesoul-metadata-c \
+            --package lakesoul-console --package lakesoul-python \
+            --package lakesoul-datafusion \
+            --features lakesoul-io-c/hdfs,lakesoul-python/ci-unify,lakesoul-datafusion/ci \
+            --all-targets > /tmp/fingerprint.log 2>&1
+          echo "cargo exit=$?"
+          echo "== first compile lines =="
+          grep 'Compiling' /tmp/fingerprint.log | head -15
