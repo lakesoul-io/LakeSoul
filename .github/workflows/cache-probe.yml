@@ -18,6 +18,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: 737330606da2b56fd75dbdcc7f149e6aa9107d7e
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
