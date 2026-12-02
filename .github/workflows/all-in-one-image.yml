@@ -4,13 +4,11 @@
 
 name: All-in-One Image
 
-# Main pushes and the daily schedule build development images. Release
-# branches and release tags build versioned images. Manual dispatches are
-# classified by the selected ref.
+# Daily schedules and manual dispatches on non-release refs build development
+# images. Release branches and release tags build versioned images.
 on:
   push:
     branches:
-      - "main"
       - "release/**"
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"

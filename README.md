@@ -251,8 +251,7 @@ psql "postgresql://lakesoul:lakesoul@127.0.0.1:5433/default"
 The container includes PostgreSQL metadata, one distributed worker and the
 PostgreSQL wire endpoint. The warehouse is `./warehouse` and the metadata data
 directory is `./pgdata`. Replace `:latest` with a version tag to pin a release,
-or use `:dev-latest` / `:dev-<short-sha>` for development images. If the GHCR
-package is private, run `docker login ghcr.io` first. See the
+or use `:dev-latest` / `:dev-<short-sha>` for development images. See the
 [quick start](https://lakesoul-io.github.io/docs/get-started/quickstart-postgres)
 for object storage configuration and the full setup.
 

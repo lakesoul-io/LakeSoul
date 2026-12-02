@@ -38,27 +38,12 @@ The bind mounts keep table data in `./warehouse` and metadata in `./pgdata`.
 Add `-v "$PWD/scratch:/var/scratch"` if you want spill and temporary files
 outside the container. On ARM hosts, add `--platform linux/amd64` to the
 command. Development builds are published as `:dev-<short-sha>` and
-`:dev-latest`; release builds use the Rust version and `:latest`. If the GHCR
-package is private, run `docker login ghcr.io` first. `docker rm -f
+`:dev-latest`; release builds use the Rust version and `:latest`. `docker rm -f
 lakesoul-all-in-one` removes the container; the bind mounts remain.
 
 The first start runs `initdb` and applies `script/meta_init.sql`. Later starts
 reuse the data directory; apply metadata migrations when upgrading from an
 older LakeSoul release instead of deleting it.
-
-## Build locally (optional)
-
-The image is built by the repository flake, so it reuses the Rust dependency
-cache and includes the Nix closure of PostgreSQL and the binaries:
-
-```bash
-nix build .#all-in-one-image
-./result | docker load
-```
-
-The local image is `lakesoul-all-in-one:dev`; pass it to the same `docker run`
-command. The release workflow builds this flake output, retags it with the Rust
-workspace version, and pushes it to GHCR.
 
 ## Configuration
 

@@ -260,6 +260,15 @@
         LAKESOUL_GIT_COMMIT = gitCommit;
       });
 
+    # The PG wire endpoint on its own, for `ghcr.io/<owner>/lakesoul`.
+    postgresLakesoul = craneLib.buildPackage (lakesoulCraneArgs
+      // {
+        pname = "postgres-lakesoul";
+        cargoExtraArgs = "--locked -p postgres-lakesoul --bin postgres-lakesoul";
+        cargoArtifacts = lakesoulDeps;
+        LAKESOUL_GIT_COMMIT = gitCommit;
+      });
+
     lakesoulImage = pkgs.dockerTools.streamLayeredImage {
       name = "lakesoul-k8s";
       # Development stage: one moving tag, pulled with `imagePullPolicy:
@@ -341,6 +350,50 @@
       };
     };
 
+    # PostgreSQL wire endpoint only: connects to an external metadata
+    # PostgreSQL and a warehouse prefix supplied at runtime.
+    postgresLakesoulImage = pkgs.dockerTools.streamLayeredImage {
+      name = "lakesoul";
+      tag = "dev";
+      contents = [
+        postgresLakesoul
+        pkgs.bash
+        pkgs.coreutils
+        pkgs.util-linux
+        pkgs.cacert
+        pkgs.dockerTools.fakeNss
+      ];
+      extraCommands = ''
+        mkdir -p app var/scratch var/log/lakesoul
+        chmod 1777 var/scratch
+        cp ${./docker/postgres-lakesoul/entrypoint.sh} app/entrypoint.sh
+        chmod +x app/entrypoint.sh
+        ln -s ${postgresLakesoul}/bin/postgres-lakesoul app/postgres-lakesoul
+      '';
+      config = {
+        # The entrypoint starts as root so it can chown bind mounts, then
+        # drops the endpoint to nobody (65534) from fakeNss.
+        User = "0:0";
+        WorkingDir = "/app";
+        Entrypoint = ["/app/entrypoint.sh"];
+        Env = [
+          "PATH=${
+            pkgs.lib.makeBinPath [
+              pkgs.bash
+              pkgs.coreutils
+              pkgs.util-linux
+            ]
+          }"
+          "TMPDIR=/var/scratch"
+          "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
+          "LANG=C.UTF-8"
+        ];
+        ExposedPorts = {
+          "5433/tcp" = {};
+        };
+      };
+    };
+
     # Benchmark runner image (`rust/postgres-lakesoul/benchmark`): the console
     # loads TPC-H data (the PG endpoint is read-only), python3 runs the
     # stdlib-only driver, busybox runs the resource sampler sidecar.
@@ -411,6 +464,8 @@
       image = lakesoulImage;
       # `nix build .#all-in-one-image && ./result | docker load`
       all-in-one-image = allInOneImage;
+      # `nix build .#postgres-lakesoul-image && ./result | docker load`
+      postgres-lakesoul-image = postgresLakesoulImage;
       # `nix build .#bench-image && ./result | docker load`
       bench-image = benchImage;
     };

@@ -12,11 +12,13 @@ SPDX-License-Identifier: Apache-2.0
 
 This page starts the LakeSoul engine, exposes it over the PostgreSQL wire
 protocol, and runs a first `CREATE TABLE` / `INSERT` / `SELECT` from `psql`.
+There are two paths: a one-container quick start, and a manual deployment with
+separate metadata and endpoint containers.
 
-## One-container evaluation
+## One-container quick start
 
-The release workflow publishes a single-container image to GHCR. It contains
-PostgreSQL metadata, one distributed worker and the coordinator:
+The all-in-one image contains PostgreSQL metadata, one distributed worker and
+the coordinator:
 
 ```bash
 docker run -d --name lakesoul-all-in-one \
@@ -33,27 +35,35 @@ The warehouse is `./warehouse` and the metadata data directory is `./pgdata`.
 Add `-v "$PWD/scratch:/var/scratch"` if you want spill and temporary files
 outside the container. On ARM hosts, add `--platform linux/amd64` to the
 command. Replace `:latest` with a version tag to pin a release, or use
-`:dev-latest` / `:dev-<short-sha>` for development images. If the GHCR package
-is private, run `docker login ghcr.io` first. See
+`:dev-latest` / `:dev-<short-sha>` for development images. See
 [`docker/lakesoul-all-in-one`](https://github.com/lakesoul-io/LakeSoul/tree/main/docker/lakesoul-all-in-one)
-for configuration and caveats. The rest of this page describes the manual
-setup.
+for configuration and caveats.
 
-## Prerequisites
+## Manual deployment
 
-- A PostgreSQL 14+ database for LakeSoul metadata. The quick start uses Docker.
-- A Rust toolchain and the native build dependencies (`protoc`, Clang, `flatc`).
-  See [Development environment](../development/environment.md) if `cargo build`
-  fails.
+The manual path runs the metadata PostgreSQL and the endpoint as separate
+containers.
+
+### Prerequisites
+
+- Docker with the `docker` CLI.
 - `psql` on the machine where you connect.
+- A checkout of this repository for `script/meta_init.sql`.
+- Optional: credentials for an S3-compatible object store.
 
-## 1. Start the metadata database
+### 1. Start the metadata database
+
+Create a Docker network once (skip this if it already exists):
+
+```bash
+docker network create lakesoul
+```
 
 LakeSoul stores table and commit metadata in PostgreSQL. This database is **not**
 the endpoint users connect to; it is the metadata store.
 
 ```bash
-docker run -d --name lakesoul-pg -p 5432:5432 \
+docker run -d --name lakesoul-pg --network lakesoul -p 5432:5432 \
   -e POSTGRES_USER=lakesoul_test \
   -e POSTGRES_PASSWORD=lakesoul_test \
   -e POSTGRES_DB=lakesoul_test \
@@ -65,32 +75,34 @@ docker exec -i lakesoul-pg sh -c \
 ```
 
 The schema creates the `default` namespace. If you already have a PostgreSQL
-instance, run `script/meta_init.sql` against it instead.
+instance, run `script/meta_init.sql` against it and point the endpoint's
+`LAKESOUL_PG_URL` at that database instead.
 
-## 2. Start the endpoint
+### 2. Start the endpoint
 
-From the repository root:
-
-```bash
-cargo run -p postgres-lakesoul -- --port 5433 \
-  --warehouse-prefix file:///tmp/lakesoul/warehouse
-```
-
-The endpoint listens on `127.0.0.1:5433` and uses the default metadata
-connection (`lakesoul_test` / `lakesoul_test` on `127.0.0.1:5432`). Override it
-with environment variables when your metadata database is elsewhere:
+The `ghcr.io/lakesoul-io/lakesoul` image contains only `postgres-lakesoul`. It
+connects to the metadata database and executes locally unless workers are
+configured.
 
 ```bash
-export LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtype=unspecified'
-export LAKESOUL_PG_USERNAME=lakesoul_test
-export LAKESOUL_PG_PASSWORD=lakesoul_test
+docker run -d --name lakesoul-endpoint --network lakesoul \
+  -p 127.0.0.1:5433:5433 \
+  -e LAKESOUL_PG_URL='jdbc:postgresql://lakesoul-pg:5432/lakesoul_test?stringtype=unspecified' \
+  -e LAKESOUL_PG_USERNAME=lakesoul_test \
+  -e LAKESOUL_PG_PASSWORD=lakesoul_test \
+  -v "$PWD/warehouse:/warehouse" \
+  ghcr.io/lakesoul-io/lakesoul:latest \
+  --bind 0.0.0.0 --port 5433 --warehouse-prefix file:///warehouse
 ```
 
-`--warehouse-prefix` is required for `CREATE TABLE`: it is the location new
-table data is written to. It can be a local path (`file:///...`) or an object
-store prefix (`s3://bucket/warehouse`).
+The endpoint is published at `127.0.0.1:5433`; the warehouse is
+`./warehouse`. Override the `LAKESOUL_PG_*` variables when your metadata
+database is elsewhere. `--warehouse-prefix` is required for `CREATE TABLE`: it
+is the location new table data is written to, either a local path
+(`file:///...`) or an object store prefix (`s3://bucket/warehouse`). Use
+`:dev-latest` instead of `:latest` for the daily development image.
 
-## 3. Connect
+### 3. Connect
 
 In PostgreSQL, a database maps to a LakeSoul namespace. The quick start uses the
 `default` namespace created by `meta_init.sql`:
@@ -101,7 +113,7 @@ psql "postgresql://lakesoul_test:lakesoul_test@127.0.0.1:5433/default"
 
 Any PostgreSQL client works: `psql`, JDBC, `pgx`, DBeaver, or a BI tool.
 
-## 4. Create, insert, query
+### 4. Create, insert, query
 
 ```sql
 CREATE TABLE orders (
@@ -124,7 +136,7 @@ rejected.
 
 `psql \d orders` works, and so do `pg_catalog` queries.
 
-## 5. Next steps
+### 5. Next steps
 
 - [DDL](../engine/postgres/ddl.md) — table options, types, partitioning and the
   clauses LakeSoul refuses.
@@ -137,28 +149,38 @@ rejected.
 - [Vector search](../engine/vector-search/quickstart.md) — pgvector-compatible SQL over
   lake-resident ANN indexes.
 
-## Object storage
+### Object storage
 
 Pass object store credentials when the warehouse prefix is on S3 or an
-S3-compatible store:
+S3-compatible store. Replace the endpoint container from step 2:
 
 ```bash
-cargo run -p postgres-lakesoul -- --port 5433 \
+docker rm -f lakesoul-endpoint
+docker run -d --name lakesoul-endpoint --network lakesoul \
+  --add-host=host.docker.internal:host-gateway \
+  -p 127.0.0.1:5433:5433 \
+  -e LAKESOUL_PG_URL='jdbc:postgresql://lakesoul-pg:5432/lakesoul_test?stringtype=unspecified' \
+  -e LAKESOUL_PG_USERNAME=lakesoul_test \
+  -e LAKESOUL_PG_PASSWORD=lakesoul_test \
+  ghcr.io/lakesoul-io/lakesoul:latest \
+  --bind 0.0.0.0 --port 5433 \
   --warehouse-prefix s3://lakesoul-test-bucket/warehouse \
-  --endpoint http://127.0.0.1:9000 \
+  --endpoint http://host.docker.internal:9000 \
   --s3-bucket lakesoul-test-bucket \
   --s3-access-key rustfsadmin \
   --s3-secret-key rustfsadmin
 ```
 
-Add `--s3-virtual-host-style` for stores that require virtual-hosted requests.
+Use the object store's service name instead of `host.docker.internal` when it
+runs on the same Docker network. Add `--s3-virtual-host-style` for stores that
+require virtual-hosted requests.
 
-## Troubleshooting
+### Troubleshooting
 
 - **`FATAL: database ... does not exist`** — connect to an existing namespace.
   The quick start uses `default`; create additional namespaces with the
   management API or the Python catalog.
-- **`CREATE TABLE needs a configured warehouse`** — start the server with
-  `--warehouse-prefix`.
-- **Connection refused** — check `--bind` and `--port`; the default bind address
-  is `127.0.0.1`.
+- **`CREATE TABLE needs a configured warehouse`** — pass `--warehouse-prefix`
+  to the endpoint container.
+- **Connection refused** — check the port mapping, the `--bind`/`--port`
+  arguments, and `docker logs lakesoul-endpoint`.
