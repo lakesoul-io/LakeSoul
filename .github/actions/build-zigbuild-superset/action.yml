@@ -20,6 +20,17 @@ runs:
         # point it at a stable JDK path. Every caller must run the same steps
         # so the cached artifacts are byte-for-byte reusable across jobs.
         unset HADOOP_HOME HDFS_LIB_DIR
+        # The gnu217 cache is shared by jobs that set up Python before this
+        # action (compatibility, consistency, CDC, python-ci) and by jobs that
+        # do not (maven). Build scripts hash these variables, so the same Rust
+        # inputs produced different fingerprints and every consumer rebuilt
+        # the datafusion/vortex/pyo3 graph while the cache key stayed the
+        # same. Unset them so the build is independent of the caller's Python
+        # environment; callers still set Python up for their later steps.
+        unset PKG_CONFIG_PATH LD_LIBRARY_PATH \
+          pythonLocation Python_ROOT_DIR Python2_ROOT_DIR Python3_ROOT_DIR \
+          PYTHONPATH PYTHONHOME PYO3_PYTHON PYO3_CROSS PYO3_CROSS_LIB_DIR \
+          PYTHON_SYS_EXECUTABLE VIRTUAL_ENV CONDA_PREFIX
         sudo ln -sfn "$JAVA_HOME" /opt/lakesoul-jdk
         export JAVA_HOME=/opt/lakesoul-jdk
         cargo zigbuild --profile test-fast --target x86_64-unknown-linux-gnu.2.17 \
