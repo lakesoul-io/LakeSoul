@@ -34,6 +34,7 @@ async fn create_table(
             partitions: ";".to_string(),
             domain: domain.to_string(),
             creator: creator.to_string(),
+            pg_schema: "public".to_string(),
         })
         .await
         .unwrap();

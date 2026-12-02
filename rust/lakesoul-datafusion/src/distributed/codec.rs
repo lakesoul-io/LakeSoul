@@ -2187,6 +2187,7 @@ mod tests {
         Arc::new(TableInfo {
             table_id: "write-codec-table".to_string(),
             table_namespace: "default".to_string(),
+            pg_schema: "public".to_string(),
             table_name: "write_codec".to_string(),
             table_path: "file:///tmp/write-codec/".to_string(),
             table_schema: r#"{"fields":[{"name":"id","nullable":false,"type":{"name":"int","isSigned":true,"bitWidth":32}}]}"#.to_string(),

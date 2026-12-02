@@ -499,6 +499,8 @@ mod tests {
                 "sales".to_string(),
                 vec!["Orders".to_string(), "items".to_string()],
             )]),
+            schemas: HashMap::new(),
+            schema_tables: HashMap::new(),
             table_domains: HashMap::from([(
                 "sales".to_string(),
                 HashMap::from([

@@ -182,6 +182,7 @@ fn commit_exec(
         input,
         Arc::new(TableInfo {
             table_namespace: "default".to_string(),
+            pg_schema: "public".to_string(),
             table_name: table_name.to_string(),
             properties: "{}".to_string(),
             ..Default::default()
