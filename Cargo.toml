@@ -95,6 +95,11 @@ datafusion-substrait = { version = "55" }
 # LakeSoul fork branch: Range shuffle support for IVM bucket co-location.
 datafusion-distributed = { git = "https://github.com/lakesoul-io/datafusion-distributed.git", branch = "lakesoul-ivm-range-shuffle" }
 datafusion-proto = { version = "55" }
+# One fork revision for every PG-wire consumer. Keep the features here so the
+# endpoint and the compatibility visitor cannot drift onto different revisions.
+datafusion-postgres = { git = "https://github.com/meta-soul/datafusion-postgres.git", rev = "ed66c013834b98d0d9ce84cc270b33efa926f6b8", features = [
+  "pgvector",
+] }
 # arrow
 arrow = { version = "59", features = ["prettyprint"] }
 arrow-schema = { version = "59", features = ["serde"] }
@@ -103,7 +108,6 @@ arrow-buffer = { version = "59" }
 arrow-cast = { version = "59" }
 arrow-arith = { version = "59" }
 arrow-ipc = { version = "59" }
-arrow-flight = { version = "59", features = ["flight-sql-experimental"] }
 arrow-pyarrow = { version = "59" }
 parquet = { version = "59", default-features = true, features = [
   "async",
@@ -131,7 +135,11 @@ http = "1"
 axum = "0.8"
 toml = "0.9"
 metrics = "0.24"
-metrics-exporter-prometheus = "0.16"
+# The scrape endpoint is plain HTTP. The default `push-gateway` feature pulls
+# hyper-rustls with aws-lc-rs for a path we do not use.
+metrics-exporter-prometheus = { version = "0.16", default-features = false, features = [
+  "http-listener",
+] }
 # cache
 cached = { version = "0.54.0", features = ["async_tokio_rt_multi_thread"] }
 # cli
@@ -173,7 +181,12 @@ tempfile = "3.3.0"
 thiserror = "1.0"
 anyhow = "1"
 rootcause = "0.13"
-reqwest = "0.13"
+# object_store already uses reqwest 0.12; staying on that version keeps one
+# HTTP/TLS stack. 0.13 defaults to aws-lc-rs, 0.12's native-roots feature is
+# ring-backed.
+reqwest = { version = "0.12", default-features = false, features = [
+  "rustls-tls-native-roots",
+] }
 # sync
 parking_lot = "0.12"
 # memory allocator: only executables own `#[global_allocator]` (see

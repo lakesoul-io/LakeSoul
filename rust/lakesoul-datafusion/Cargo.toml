@@ -34,7 +34,6 @@ arrow = { workspace = true }
 arrow-cast = { workspace = true }
 arrow-arith = { workspace = true }
 arrow-ipc = { workspace = true }
-arrow-flight = { workspace = true }
 parquet = { workspace = true }
 object_store = { workspace = true }
 # vortex (scan codec for distributed execution)

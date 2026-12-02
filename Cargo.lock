@@ -444,24 +444,6 @@ dependencies = [
 [[package]]
 name = "arrow-pg"
 version = "0.15.0"
-source = "git+https://github.com/meta-soul/datafusion-postgres.git?rev=6193a47498954aa7ee270ed6f673a94fa68c6220#6193a47498954aa7ee270ed6f673a94fa68c6220"
-dependencies = [
- "arrow-schema",
- "bytes",
- "chrono",
- "datafusion",
- "futures",
- "pg_interval",
- "pgwire",
- "postgres-types",
- "rust_decimal",
- "serde_json",
- "uuid",
-]
-
-[[package]]
-name = "arrow-pg"
-version = "0.15.0"
 source = "git+https://github.com/meta-soul/datafusion-postgres.git?rev=ed66c013834b98d0d9ce84cc270b33efa926f6b8#ed66c013834b98d0d9ce84cc270b33efa926f6b8"
 dependencies = [
  "arrow-schema",
@@ -3022,39 +3004,15 @@ dependencies = [
 [[package]]
 name = "datafusion-pg-catalog"
 version = "0.18.3"
-source = "git+https://github.com/meta-soul/datafusion-postgres.git?rev=6193a47498954aa7ee270ed6f673a94fa68c6220#6193a47498954aa7ee270ed6f673a94fa68c6220"
-dependencies = [
- "arrow-pg 0.15.0 (git+https://github.com/meta-soul/datafusion-postgres.git?rev=6193a47498954aa7ee270ed6f673a94fa68c6220)",
- "async-trait",
- "datafusion",
- "futures",
- "log",
- "postgres-types",
- "tokio",
-]
-
-[[package]]
-name = "datafusion-pg-catalog"
-version = "0.18.3"
 source = "git+https://github.com/meta-soul/datafusion-postgres.git?rev=ed66c013834b98d0d9ce84cc270b33efa926f6b8#ed66c013834b98d0d9ce84cc270b33efa926f6b8"
 dependencies = [
- "arrow-pg 0.15.0 (git+https://github.com/meta-soul/datafusion-postgres.git?rev=ed66c013834b98d0d9ce84cc270b33efa926f6b8)",
+ "arrow-pg",
  "async-trait",
  "datafusion",
  "futures",
  "log",
  "postgres-types",
  "tokio",
-]
-
-[[package]]
-name = "datafusion-pg-functions"
-version = "0.1.0"
-source = "git+https://github.com/meta-soul/datafusion-postgres.git?rev=6193a47498954aa7ee270ed6f673a94fa68c6220#6193a47498954aa7ee270ed6f673a94fa68c6220"
-dependencies = [
- "datafusion",
- "libm",
- "rand 0.10.3",
 ]
 
 [[package]]
@@ -3184,40 +3142,15 @@ dependencies = [
 [[package]]
 name = "datafusion-postgres"
 version = "0.18.0"
-source = "git+https://github.com/meta-soul/datafusion-postgres.git?rev=6193a47498954aa7ee270ed6f673a94fa68c6220#6193a47498954aa7ee270ed6f673a94fa68c6220"
-dependencies = [
- "arrow-pg 0.15.0 (git+https://github.com/meta-soul/datafusion-postgres.git?rev=6193a47498954aa7ee270ed6f673a94fa68c6220)",
- "async-trait",
- "bytes",
- "chrono",
- "datafusion",
- "datafusion-pg-catalog 0.18.3 (git+https://github.com/meta-soul/datafusion-postgres.git?rev=6193a47498954aa7ee270ed6f673a94fa68c6220)",
- "datafusion-pg-functions 0.1.0 (git+https://github.com/meta-soul/datafusion-postgres.git?rev=6193a47498954aa7ee270ed6f673a94fa68c6220)",
- "futures",
- "getset",
- "log",
- "pgwire",
- "postgres-types",
- "rust_decimal",
- "rustls-pemfile",
- "rustls-pki-types",
- "socket2",
- "tokio",
- "tokio-rustls",
-]
-
-[[package]]
-name = "datafusion-postgres"
-version = "0.18.0"
 source = "git+https://github.com/meta-soul/datafusion-postgres.git?rev=ed66c013834b98d0d9ce84cc270b33efa926f6b8#ed66c013834b98d0d9ce84cc270b33efa926f6b8"
 dependencies = [
- "arrow-pg 0.15.0 (git+https://github.com/meta-soul/datafusion-postgres.git?rev=ed66c013834b98d0d9ce84cc270b33efa926f6b8)",
+ "arrow-pg",
  "async-trait",
  "bytes",
  "chrono",
  "datafusion",
- "datafusion-pg-catalog 0.18.3 (git+https://github.com/meta-soul/datafusion-postgres.git?rev=ed66c013834b98d0d9ce84cc270b33efa926f6b8)",
- "datafusion-pg-functions 0.1.0 (git+https://github.com/meta-soul/datafusion-postgres.git?rev=ed66c013834b98d0d9ce84cc270b33efa926f6b8)",
+ "datafusion-pg-catalog",
+ "datafusion-pg-functions",
  "futures",
  "getset",
  "log",
@@ -4906,11 +4839,9 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2",
- "system-configuration",
  "tokio",
  "tower-service",
  "tracing",
- "windows-registry 0.6.1",
 ]
 
 [[package]]
@@ -5420,7 +5351,6 @@ dependencies = [
  "arrow",
  "arrow-arith",
  "arrow-cast",
- "arrow-flight",
  "arrow-ipc",
  "async-trait",
  "bytes",
@@ -5459,7 +5389,7 @@ dependencies = [
  "r2d2",
  "r2d2_adbc",
  "rand 0.9.5",
- "reqwest 0.13.5",
+ "reqwest",
  "rootcause",
  "serde",
  "serde_json",
@@ -5837,7 +5767,7 @@ dependencies = [
  "quick-xml 0.38.4",
  "rand 0.9.5",
  "regex",
- "reqwest 0.13.5",
+ "reqwest",
  "ring",
  "rootcause",
  "serde",
@@ -6480,7 +6410,6 @@ dependencies = [
  "base64 0.22.1",
  "http-body-util",
  "hyper",
- "hyper-rustls",
  "hyper-util",
  "indexmap 2.14.2",
  "ipnet",
@@ -7103,7 +7032,7 @@ dependencies = [
  "percent-encoding",
  "quick-xml 0.39.4",
  "rand 0.10.3",
- "reqwest 0.12.28",
+ "reqwest",
  "ring",
  "serde",
  "serde_json",
@@ -8151,7 +8080,7 @@ dependencies = [
  "chrono",
  "clap",
  "datafusion",
- "datafusion-postgres 0.18.0 (git+https://github.com/meta-soul/datafusion-postgres.git?rev=ed66c013834b98d0d9ce84cc270b33efa926f6b8)",
+ "datafusion-postgres",
  "encoding_rs",
  "futures",
  "jsonwebtoken",
@@ -8200,7 +8129,7 @@ name = "postgres-pgcompat-visitors"
 version = "4.1.0-dev.0"
 dependencies = [
  "datafusion",
- "datafusion-postgres 0.18.0 (git+https://github.com/meta-soul/datafusion-postgres.git?rev=6193a47498954aa7ee270ed6f673a94fa68c6220)",
+ "datafusion-postgres",
 ]
 
 [[package]]
@@ -8775,7 +8704,6 @@ version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
- "aws-lc-rs",
  "bytes",
  "getrandom 0.4.3",
  "lru-slab",
@@ -9163,46 +9091,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "reqwest"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
-dependencies = [
- "base64 0.23.1",
- "bytes",
- "encoding_rs",
- "futures-core",
- "h2",
- "http 1.5.0",
- "http-body 1.1.0",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "js-sys",
- "log",
- "mime",
- "percent-encoding",
- "pin-project-lite",
- "quinn",
- "rustls",
- "rustls-pki-types",
- "rustls-platform-verifier",
- "serde",
- "serde_json",
- "sync_wrapper",
- "tokio",
- "tokio-rustls",
- "tower 0.5.3",
- "tower-http 0.6.11",
- "tower-service",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
 name = "resolv-conf"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9439,33 +9327,6 @@ dependencies = [
  "web-time",
  "zeroize",
 ]
-
-[[package]]
-name = "rustls-platform-verifier"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1167586491e2b18b8bfbb293e8180ec17c201c4f076d7cb3070ca964e7598f98"
-dependencies = [
- "core-foundation 0.10.1",
- "core-foundation-sys",
- "jni",
- "log",
- "once_cell",
- "rustls",
- "rustls-native-certs 0.8.5",
- "rustls-platform-verifier-android",
- "rustls-webpki",
- "security-framework 3.7.0",
- "security-framework-sys",
- "webpki-root-certs",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "rustls-platform-verifier-android"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
 
 [[package]]
 name = "rustls-webpki"
@@ -12246,15 +12107,6 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "webpki-root-certs"
-version = "1.0.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e49d0e65abc00c142e8f9428da991da9f1a250c39be97459901eb12b9b49f62a"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]
