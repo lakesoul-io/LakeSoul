@@ -11,8 +11,8 @@ use datafusion::arrow::util::display::array_value_to_string;
 use tokio_postgres::{Client, Config, NoTls};
 
 use super::{
-    Harness, OPERATION_TIMEOUT, StartupState, bounded, configure_session, connect_pg,
-    lake_config, management_execute,
+    Harness, OPERATION_TIMEOUT, bounded, configure_session, connect_pg, lake_config,
+    management_execute,
 };
 
 impl Harness {
@@ -432,28 +432,114 @@ impl Harness {
     }
 }
 
-impl StartupState {
-    /// Table names the metadata database still lists for `namespace`.
-    ///
-    /// Cleanup drops the tables the fixture created, but a suite can also
-    /// create (or fail to drop) tables through the server under test. Those
-    /// are not in the fixture bookkeeping, so the namespace is enumerated in
-    /// metadata instead of trusting the recorded list to be complete.
-    pub async fn metadata_table_names(&self, namespace: &str) -> Result<Vec<String>> {
-        let (client, task) =
-            connect_pg(&self.reference_config, "sql_compat_cleanup").await?;
-        self.connections.lock().push(task);
-        let rows = bounded(
-            OPERATION_TIMEOUT,
-            "list metadata tables",
-            client.query(
-                "SELECT table_name FROM public.table_info WHERE table_namespace = $1 ORDER BY table_name",
-                &[&namespace],
-            ),
-        )
-        .await?;
-        Ok(rows.iter().map(|row| row.get(0)).collect())
+/// Table names the metadata database still lists for `namespace`.
+///
+/// Cleanup drops the tables the fixture created, but a suite can also
+/// create (or fail to drop) tables through the server under test. Those
+/// are not in the fixture bookkeeping, so the namespace is enumerated in
+/// metadata instead of trusting the recorded list to be complete.
+pub(super) async fn namespace_table_names(
+    client: &Client,
+    namespace: &str,
+) -> Result<Vec<String>> {
+    let rows = bounded(
+        OPERATION_TIMEOUT,
+        "list metadata tables",
+        client.query(
+            "SELECT table_name FROM public.table_info WHERE table_namespace = $1 ORDER BY table_name",
+            &[&namespace],
+        ),
+    )
+    .await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// Every table id that a `table_info`, `table_name_id` or `table_path_id` row
+/// of `namespace` names.
+///
+/// Read before cleanup drops anything: once those rows are gone, partition
+/// and commit rows can only be found by these ids. A table whose `table_info`
+/// row is already missing is still found through its name or path row.
+pub(super) async fn namespace_table_ids(
+    client: &Client,
+    namespace: &str,
+) -> Result<Vec<String>> {
+    let rows = bounded(
+        OPERATION_TIMEOUT,
+        "list metadata table ids",
+        client.query(
+            "SELECT table_id FROM (
+                 SELECT table_id FROM public.table_info WHERE table_namespace = $1
+                 UNION SELECT table_id FROM public.table_name_id WHERE table_namespace = $1
+                 UNION SELECT table_id FROM public.table_path_id WHERE table_namespace = $1
+             ) ids WHERE table_id IS NOT NULL ORDER BY table_id",
+            &[&namespace],
+        ),
+    )
+    .await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// Rows left in the five tables a table drop clears, counted by namespace
+/// and by the ids [`namespace_table_ids`] read before the drops.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct NamespaceResidue {
+    table_info: i64,
+    table_name_id: i64,
+    table_path_id: i64,
+    partition_info: i64,
+    data_commit_info: i64,
+}
+
+impl NamespaceResidue {
+    pub(super) fn is_empty(&self) -> bool {
+        *self == Self::default()
     }
+}
+
+impl std::fmt::Display for NamespaceResidue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "table_info={} table_name_id={} table_path_id={} partition_info={} data_commit_info={}",
+            self.table_info,
+            self.table_name_id,
+            self.table_path_id,
+            self.partition_info,
+            self.data_commit_info
+        )
+    }
+}
+
+pub(super) async fn namespace_residue(
+    client: &Client,
+    namespace: &str,
+    table_ids: &[String],
+) -> Result<NamespaceResidue> {
+    let row = bounded(
+        OPERATION_TIMEOUT,
+        "count metadata residue",
+        client.query_one(
+            "SELECT
+                 (SELECT count(*) FROM public.table_info
+                  WHERE table_namespace = $1 OR table_id = ANY($2)),
+                 (SELECT count(*) FROM public.table_name_id
+                  WHERE table_namespace = $1 OR table_id = ANY($2)),
+                 (SELECT count(*) FROM public.table_path_id
+                  WHERE table_namespace = $1 OR table_id = ANY($2)),
+                 (SELECT count(*) FROM public.partition_info WHERE table_id = ANY($2)),
+                 (SELECT count(*) FROM public.data_commit_info WHERE table_id = ANY($2))",
+            &[&namespace, &table_ids],
+        ),
+    )
+    .await?;
+    Ok(NamespaceResidue {
+        table_info: row.try_get(0)?,
+        table_name_id: row.try_get(1)?,
+        table_path_id: row.try_get(2)?,
+        partition_info: row.try_get(3)?,
+        data_commit_info: row.try_get(4)?,
+    })
 }
 
 fn snapshot_files(
