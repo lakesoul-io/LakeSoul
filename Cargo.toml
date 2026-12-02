@@ -68,6 +68,14 @@ inherits = "release"
 debug = "line-tables-only"
 opt-level = 2
 
+# Binary-only profile: the C/JNI shared libraries are built with the release
+# profile and must keep unwinding, while the two executables can abort on panic.
+# Symbols stay in the executables so panic backtraces keep function names;
+# stripping is deliberately left to a separate debug-artifact workflow.
+[profile.binary]
+inherits = "release"
+panic = "abort"
+
 [profile.test-fast]
 inherits = "test"
 # Use a slightly better optimization level for ci-tests
