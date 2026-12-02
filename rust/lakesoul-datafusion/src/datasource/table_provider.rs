@@ -1303,6 +1303,7 @@ impl LakeSoulTableProvider {
                 .cloned()
                 .unwrap_or_else(|| "public".to_string()),
             creator: cmd.options.get(CREATOR_OPTION).cloned().unwrap_or_default(),
+            pg_schema: String::new(),
         });
         // The object-store options captured on the session (`fs.s3a.*`, …)
         // must reach the table's io config: stores built outside the session

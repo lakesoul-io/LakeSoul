@@ -275,20 +275,26 @@ async fn insert_table_atomic_in_transaction(
 ) -> Result<()> {
     let sql = "with inserted_name as (
             insert into table_name_id(table_id, table_name, table_namespace, domain)
-            values($1::TEXT, $2::TEXT, $9::TEXT, $10::TEXT)
+            select $1::TEXT, $2::TEXT, $9::TEXT, $10::TEXT
+            where coalesce(nullif($12::TEXT, ''), 'public') = 'public'
             returning table_id
         ), inserted_path as (
             insert into table_path_id(table_id, table_path, table_namespace, domain)
             select $1::TEXT, $3::TEXT, $9::TEXT, $10::TEXT from inserted_name
+            union all
+            select $1::TEXT, $3::TEXT, $9::TEXT, $10::TEXT
+            where coalesce(nullif($12::TEXT, ''), 'public') <> 'public'
             returning table_id
         )
         insert into table_info(
             table_id, table_name, table_path, table_schema,
             table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash,
-            properties, partitions, table_namespace, domain, creator)
+            properties, partitions, table_namespace, domain, creator,
+            pg_schema)
         select $1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT, $5::BYTEA, $6::TEXT,
                $7::JSON, $8::TEXT, $9::TEXT, $10::TEXT,
-               coalesce(nullif($11::TEXT, ''), current_user)
+               coalesce(nullif($11::TEXT, ''), current_user),
+               coalesce(nullif($12::TEXT, ''), 'public')
         from inserted_path";
     let properties: serde_json::Value = serde_json::from_str(&table.properties)?;
     let table_schema_arrow_ipc: Option<&[u8]> =
@@ -312,6 +318,7 @@ async fn insert_table_atomic_in_transaction(
                 &table.table_namespace,
                 &table.domain,
                 &table.creator,
+                &table.pg_schema,
             ],
         )
         .await
@@ -3648,6 +3655,65 @@ impl MetaDataClient {
         }
     }
 
+    /// Every table of a namespace, across PostgreSQL schemas. PostgreSQL
+    /// resolution uses this because non-public tables have no
+    /// `table_name_id` row; other engines keep using the public-only
+    /// namespace methods above.
+    pub async fn list_table_infos_by_namespace(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<TableInfo>> {
+        match self
+            .execute_query(
+                DaoType::ListTableInfoByNamespace as i32,
+                namespace.to_string(),
+            )
+            .await
+        {
+            Ok(wrapper) => Ok(wrapper.table_info),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The tables of one PostgreSQL schema.
+    pub async fn list_table_infos_by_schema(
+        &self,
+        namespace: &str,
+        schema: &str,
+    ) -> Result<Vec<TableInfo>> {
+        match self
+            .execute_query(
+                DaoType::ListTableInfoByNamespaceAndSchema as i32,
+                [namespace, schema].join(PARAM_DELIM),
+            )
+            .await
+        {
+            Ok(wrapper) => Ok(wrapper.table_info),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Resolve one table by its PostgreSQL schema and name. `public` keeps
+    /// using the shared `table_name_id` path; a custom schema has only the
+    /// `table_info` row, by design.
+    pub async fn get_table_info_by_schema_and_table_name(
+        &self,
+        table_name: &str,
+        namespace: &str,
+        schema: &str,
+    ) -> Result<Option<TableInfo>> {
+        if schema == crate::PUBLIC_PG_SCHEMA {
+            return self
+                .get_table_info_by_table_name(table_name, namespace)
+                .await;
+        }
+        Ok(self
+            .list_table_infos_by_schema(namespace, schema)
+            .await?
+            .into_iter()
+            .find(|table| table.table_name.eq_ignore_ascii_case(table_name)))
+    }
+
     pub async fn get_table_info_by_table_path(
         &self,
         table_path: &str,
@@ -3703,7 +3769,7 @@ impl MetaDataClient {
             .query_opt(
                 "select table_id, table_name, table_path, table_schema, \
                     table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash, \
-                    properties, partitions, table_namespace, domain, creator \
+                    properties, partitions, table_namespace, domain, creator, pg_schema \
              from table_info where table_id = $1",
                 &[&table_id],
             )
@@ -3726,6 +3792,11 @@ impl MetaDataClient {
             table_namespace: row.get(8),
             domain: row.get(9),
             creator: row.get::<_, Option<String>>(10).unwrap_or_default(),
+            pg_schema: row
+                .get::<_, Option<String>>(11)
+                .filter(|schema| !schema.is_empty())
+                .filter(|schema| schema != crate::PUBLIC_PG_SCHEMA)
+                .unwrap_or_default(),
         };
         let rows = tx.query(
             "select distinct on (partition_desc) table_id, partition_desc, version, \

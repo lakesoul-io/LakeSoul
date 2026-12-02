@@ -133,6 +133,20 @@ impl DataFileOp {
     }
 }
 
+/// The default PostgreSQL schema, shared with Spark/Flink through
+/// `table_name_id`. Non-public schemas exist only in `table_info`.
+pub const PUBLIC_PG_SCHEMA: &str = "public";
+
+/// The PostgreSQL schema a table belongs to; an empty proto field means the
+/// default `public`.
+pub fn pg_schema_of(table: &lakesoul_metadata_proto::entity::TableInfo) -> &str {
+    if table.pg_schema.is_empty() {
+        PUBLIC_PG_SCHEMA
+    } else {
+        &table.pg_schema
+    }
+}
+
 /// The coded type for the Data Access Object.
 ///
 /// The discriminants are the wire codes used by the JNI clients and must stay
@@ -248,6 +262,12 @@ pub enum DaoType {
     /// a new snapshot. `CreateSnapshot` always freezes the latest versions;
     /// this variant takes `(table_id, description, as_of_ms)`.
     CreateSnapshotAsOf = DAO_TYPE_QUERY_LIST_OFFSET + 26,
+    /// List every `table_info` row of a namespace. PostgreSQL schema
+    /// resolution needs non-public tables, which deliberately have no
+    /// `table_name_id` row; reserved for the Rust runtime.
+    ListTableInfoByNamespace = DAO_TYPE_QUERY_LIST_OFFSET + 27,
+    /// List the `table_info` rows of one PostgreSQL schema.
+    ListTableInfoByNamespaceAndSchema = DAO_TYPE_QUERY_LIST_OFFSET + 28,
 
     // ==== Coded Insert One ====
     /// The coded type for the Data Access Object for insert namespace.
@@ -428,21 +448,32 @@ async fn get_prepared_statement<'a>(
 
         // Select TableInfo
         DaoType::SelectTableInfoByTableId =>
-                    "select table_id, table_name, table_path, table_schema, table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash, properties, partitions, table_namespace, domain, creator
+                    "select table_id, table_name, table_path, table_schema, table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash, properties, partitions, table_namespace, domain, creator, pg_schema
                     from table_info
                     where table_id = $1::TEXT",
                 DaoType::SelectTableInfoByTableNameAndNameSpace =>
-                    "select table_id, table_name, table_path, table_schema, table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash, properties, partitions, table_namespace, domain, creator
+                    "select table_id, table_name, table_path, table_schema, table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash, properties, partitions, table_namespace, domain, creator, pg_schema
                     from table_info
-                    where table_name = $1::TEXT and table_namespace=$2::TEXT",
+                    where table_name = $1::TEXT and table_namespace=$2::TEXT
+                      and pg_schema = 'public'",
                 DaoType::SelectTableInfoByTablePath =>
-                    "select table_id, table_name, table_path, table_schema, table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash, properties, partitions, table_namespace, domain, creator
+                    "select table_id, table_name, table_path, table_schema, table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash, properties, partitions, table_namespace, domain, creator, pg_schema
                     from table_info
                     where table_path = $1::TEXT",
                 DaoType::SelectTableInfoByIdAndTablePath =>
-                    "select table_id, table_name, table_path, table_schema, table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash, properties, partitions, table_namespace, domain, creator
+                    "select table_id, table_name, table_path, table_schema, table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash, properties, partitions, table_namespace, domain, creator, pg_schema
                     from table_info
                     where table_id = $1::TEXT and table_path=$2::TEXT",
+                DaoType::ListTableInfoByNamespace =>
+                    "select table_id, table_name, table_path, table_schema, table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash, properties, partitions, table_namespace, domain, creator, pg_schema
+                    from table_info
+                    where table_namespace = $1::TEXT
+                    order by pg_schema, table_name",
+                DaoType::ListTableInfoByNamespaceAndSchema =>
+                    "select table_id, table_name, table_path, table_schema, table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash, properties, partitions, table_namespace, domain, creator, pg_schema
+                    from table_info
+                    where table_namespace = $1::TEXT and pg_schema = $2::TEXT
+                    order by table_name",
 
         // Select PartitionInfo
         DaoType::SelectPartitionVersionByTableIdAndDescAndVersion =>
@@ -712,9 +743,11 @@ async fn get_prepared_statement<'a>(
                 partitions,
                 table_namespace,
                 domain,
-                creator)
+                creator,
+                pg_schema)
             values($1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT, $5::BYTEA, $6::TEXT, $7::JSON, $8::TEXT, $9::TEXT, $10::TEXT,
-                   coalesce(nullif($11::TEXT, ''), current_user))",
+                   coalesce(nullif($11::TEXT, ''), current_user),
+                   coalesce(nullif($12::TEXT, ''), 'public'))",
         DaoType::InsertTableNameId =>
             "insert into table_name_id(
                 table_id,
@@ -732,39 +765,51 @@ async fn get_prepared_statement<'a>(
         DaoType::InsertTableAtomic =>
             "with inserted_name as (
                 insert into table_name_id(table_id, table_name, table_namespace, domain)
-                values($1::TEXT, $2::TEXT, $9::TEXT, $10::TEXT)
+                select $1::TEXT, $2::TEXT, $9::TEXT, $10::TEXT
+                where coalesce(nullif($12::TEXT, ''), 'public') = 'public'
                 returning table_id
             ), inserted_path as (
                 insert into table_path_id(table_id, table_path, table_namespace, domain)
                 select $1::TEXT, $3::TEXT, $9::TEXT, $10::TEXT from inserted_name
+                union all
+                select $1::TEXT, $3::TEXT, $9::TEXT, $10::TEXT
+                where coalesce(nullif($12::TEXT, ''), 'public') <> 'public'
                 returning table_id
             )
             insert into table_info(
                 table_id, table_name, table_path, table_schema,
                 table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash,
-                properties, partitions, table_namespace, domain, creator)
+                properties, partitions, table_namespace, domain, creator,
+                pg_schema)
             select $1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT, $5::BYTEA, $6::TEXT,
                    $7::JSON, $8::TEXT, $9::TEXT, $10::TEXT,
-                   coalesce(nullif($11::TEXT, ''), current_user)
+                   coalesce(nullif($11::TEXT, ''), current_user),
+                   coalesce(nullif($12::TEXT, ''), 'public')
             from inserted_path",
         DaoType::InsertTableIfNotExistsAtomic =>
             "with inserted_name as (
                 insert into table_name_id(table_id, table_name, table_namespace, domain)
-                values($1::TEXT, $2::TEXT, $9::TEXT, $10::TEXT)
+                select $1::TEXT, $2::TEXT, $9::TEXT, $10::TEXT
+                where coalesce(nullif($12::TEXT, ''), 'public') = 'public'
                 on conflict (table_name, table_namespace) do nothing
                 returning table_id
             ), inserted_path as (
                 insert into table_path_id(table_id, table_path, table_namespace, domain)
                 select $1::TEXT, $3::TEXT, $9::TEXT, $10::TEXT from inserted_name
+                union all
+                select $1::TEXT, $3::TEXT, $9::TEXT, $10::TEXT
+                where coalesce(nullif($12::TEXT, ''), 'public') <> 'public'
                 returning table_id
             )
             insert into table_info(
                 table_id, table_name, table_path, table_schema,
                 table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash,
-                properties, partitions, table_namespace, domain, creator)
+                properties, partitions, table_namespace, domain, creator,
+                pg_schema)
             select $1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT, $5::BYTEA, $6::TEXT,
                    $7::JSON, $8::TEXT, $9::TEXT, $10::TEXT,
-                   coalesce(nullif($11::TEXT, ''), current_user)
+                   coalesce(nullif($11::TEXT, ''), current_user),
+                   coalesce(nullif($12::TEXT, ''), 'public')
             from inserted_path",
         DaoType::InsertPartitionInfo =>
             "insert into partition_info(
@@ -974,8 +1019,17 @@ pub async fn execute_query(
                 Err(e) => return Err(LakeSoulMetaDataError::from(e)),
             }
         }
-        DaoType::ListTableNameByNamespace if params.len() == 1 => {
+        DaoType::ListTableNameByNamespace | DaoType::ListTableInfoByNamespace
+            if params.len() == 1 =>
+        {
             let result = conn.query(&statement, &[&params[0]]).await;
+            match result {
+                Ok(rows) => rows,
+                Err(e) => return Err(LakeSoulMetaDataError::from(e)),
+            }
+        }
+        DaoType::ListTableInfoByNamespaceAndSchema if params.len() == 2 => {
+            let result = conn.query(&statement, &[&params[0], &params[1]]).await;
             match result {
                 Ok(rows) => rows,
                 Err(e) => return Err(LakeSoulMetaDataError::from(e)),
@@ -1320,7 +1374,9 @@ pub async fn execute_query(
         DaoType::SelectTableInfoByTableId
         | DaoType::SelectTableInfoByTableNameAndNameSpace
         | DaoType::SelectTableInfoByTablePath
-        | DaoType::SelectTableInfoByIdAndTablePath => ResultType::TableInfo,
+        | DaoType::SelectTableInfoByIdAndTablePath
+        | DaoType::ListTableInfoByNamespace
+        | DaoType::ListTableInfoByNamespaceAndSchema => ResultType::TableInfo,
 
         DaoType::SelectTablePathIdByTablePath | DaoType::ListAllTablePath => {
             ResultType::TablePathId
@@ -1460,6 +1516,11 @@ pub async fn execute_query(
                     table_namespace: row.get(8),
                     domain: row.get(9),
                     creator: row.get::<_, Option<String>>(10).unwrap_or_default(),
+                    pg_schema: row
+                        .get::<_, Option<String>>(11)
+                        .filter(|schema| !schema.is_empty())
+                        .filter(|schema| schema != crate::PUBLIC_PG_SCHEMA)
+                        .unwrap_or_default(),
                 })
                 .collect();
             entity::JniWrapper {
@@ -1691,6 +1752,7 @@ pub async fn execute_insert(
                         &table_info.table_namespace,
                         &table_info.domain,
                         &table_info.creator,
+                        &table_info.pg_schema,
                     ],
                 )
                 .await
@@ -2526,6 +2588,7 @@ mod tests {
             partitions: "".to_owned(),
             domain: "public".to_owned(),
             creator: String::new(),
+            pg_schema: String::new(),
         };
         println!("{:?}", table_info);
         println!("{:?}", table_info.encode_to_vec());

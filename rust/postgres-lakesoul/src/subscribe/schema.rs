@@ -239,6 +239,7 @@ async fn ensure_target_with_retries(
         table_path,
         domain: "public".to_string(),
         creator: String::new(),
+        pg_schema: String::new(),
     };
 
     let created = meta
@@ -922,6 +923,7 @@ mod tests {
             partitions: ";id".to_string(),
             domain: "public".to_string(),
             creator: String::new(),
+            pg_schema: String::new(),
         };
         meta.create_table(created.clone()).await.unwrap();
         let info = meta

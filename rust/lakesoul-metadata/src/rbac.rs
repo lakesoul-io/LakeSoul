@@ -140,6 +140,7 @@ mod tests {
             partitions: "id;range".to_string(),
             domain: domain.to_string(),
             creator: String::new(),
+            pg_schema: String::new(),
         };
         meta_data_client.create_table(ti).await?;
         Ok(table_id)
