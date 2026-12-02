@@ -61,6 +61,7 @@ SPDX-License-Identifier: Apache-2.0
 | `CROSS JOIN` | 两侧都是主键表 |
 | `LEFT`、`RIGHT`、`FULL` 外等值 join | 未匹配的身份可为 NULL |
 | `IS NOT DISTINCT FROM` join 键 | 普通列支持 NULL 匹配 NULL |
+| `事实表 LEFT JOIN <外部表> d ON f.k = d.k` | 外部表作为 processing-time 维表，见[外部表作为维表](external-tables.md) |
 
 ## 集合运算
 
@@ -87,5 +88,6 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 下一步
 
+- [外部表作为维表](external-tables.md)
 - [一致性与限制](consistency-and-limits.md)
 - [上手](getting-started.md)
