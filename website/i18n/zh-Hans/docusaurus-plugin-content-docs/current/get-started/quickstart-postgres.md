@@ -71,10 +71,18 @@ schema 会创建 `default` namespace。如果你已经有 PostgreSQL，直接对
 
 ### 2. 启动端点
 
-`ghcr.io/lakesoul-io/lakesoul` 镜像里只有 `postgres-lakesoul`。它连接元数据库，默认在本地执行；配置 worker 后可以走分布式执行。
+先创建本地 warehouse 目录：
+
+```bash
+mkdir -p warehouse
+```
+
+`ghcr.io/lakesoul-io/lakesoul` 镜像里有 `postgres-lakesoul` 和
+`lakesoul-worker`。默认启动端点；没有配置 worker 时在本地执行。
 
 ```bash
 docker run -d --name lakesoul-endpoint --network lakesoul \
+  --user "$(id -u):$(id -g)" \
   -p 127.0.0.1:5433:5433 \
   -e LAKESOUL_PG_URL='jdbc:postgresql://lakesoul-pg:5432/lakesoul_test?stringtype=unspecified' \
   -e LAKESOUL_PG_USERNAME=lakesoul_test \
@@ -84,7 +92,14 @@ docker run -d --name lakesoul-endpoint --network lakesoul \
   --bind 0.0.0.0 --port 5433 --warehouse-prefix file:///warehouse
 ```
 
-端点发布在 `127.0.0.1:5433`，warehouse 是 `./warehouse`。元数据库在别处时，覆盖 `LAKESOUL_PG_*` 环境变量。`CREATE TABLE` 需要 `--warehouse-prefix`：它是新表数据的写入位置，可以是本地路径（`file:///...`），也可以是对象存储前缀（`s3://bucket/warehouse`）。日常开发镜像可以把 `:latest` 换成 `:dev-latest`。
+端点发布在 `127.0.0.1:5433`，本地 warehouse 是 `./warehouse`。命令用宿主机
+UID 运行，保证 bind mount 可写；Kubernetes 里同一个镜像以 `65534` 运行。
+元数据库在别处时，覆盖 `LAKESOUL_PG_*` 环境变量。`CREATE TABLE` 需要
+`--warehouse-prefix`：它是新表数据的写入位置，可以是本地路径（`file:///...`），
+也可以是对象存储前缀（`s3://bucket/warehouse`）。需要分布式执行时，用
+`--entrypoint /app/lakesoul-worker`、相同的 `--user` 和 warehouse volume 启动
+worker，然后给端点加上 `--distributed-workers http://lakesoul-worker:50051`。
+日常开发镜像可以把 `:latest` 换成 `:dev-latest`。
 
 ### 3. 连接
 

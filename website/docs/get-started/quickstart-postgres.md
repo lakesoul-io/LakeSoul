@@ -80,12 +80,19 @@ instance, run `script/meta_init.sql` against it and point the endpoint's
 
 ### 2. Start the endpoint
 
-The `ghcr.io/lakesoul-io/lakesoul` image contains only `postgres-lakesoul`. It
-connects to the metadata database and executes locally unless workers are
-configured.
+Create the local warehouse directory first:
+
+```bash
+mkdir -p warehouse
+```
+
+The `ghcr.io/lakesoul-io/lakesoul` image contains `postgres-lakesoul` and
+`lakesoul-worker`. It starts the endpoint by default and executes locally
+unless workers are configured.
 
 ```bash
 docker run -d --name lakesoul-endpoint --network lakesoul \
+  --user "$(id -u):$(id -g)" \
   -p 127.0.0.1:5433:5433 \
   -e LAKESOUL_PG_URL='jdbc:postgresql://lakesoul-pg:5432/lakesoul_test?stringtype=unspecified' \
   -e LAKESOUL_PG_USERNAME=lakesoul_test \
@@ -95,12 +102,17 @@ docker run -d --name lakesoul-endpoint --network lakesoul \
   --bind 0.0.0.0 --port 5433 --warehouse-prefix file:///warehouse
 ```
 
-The endpoint is published at `127.0.0.1:5433`; the warehouse is
-`./warehouse`. Override the `LAKESOUL_PG_*` variables when your metadata
-database is elsewhere. `--warehouse-prefix` is required for `CREATE TABLE`: it
-is the location new table data is written to, either a local path
-(`file:///...`) or an object store prefix (`s3://bucket/warehouse`). Use
-`:dev-latest` instead of `:latest` for the daily development image.
+The endpoint is published at `127.0.0.1:5433`; the local warehouse is
+`./warehouse`. The command runs as your host user so the bind mount is
+writable; Kubernetes runs the same image as `65534`. Override the
+`LAKESOUL_PG_*` variables when your metadata database is elsewhere.
+`--warehouse-prefix` is required for `CREATE TABLE`: it is the location new
+table data is written to, either a local path (`file:///...`) or an object store
+prefix (`s3://bucket/warehouse`). For distributed execution, start the worker
+binary with `--entrypoint /app/lakesoul-worker` and the same `--user` and
+warehouse volume, then restart the endpoint with `--distributed-workers
+http://lakesoul-worker:50051`. Use `:dev-latest` instead of `:latest` for the
+daily development image.
 
 ### 3. Connect
 

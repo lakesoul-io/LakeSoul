@@ -52,7 +52,7 @@ use datafusion::sql::sqlparser::tokenizer::Span;
 use datafusion_postgres::pgwire::error::PgWireResult;
 
 use crate::ddl::feature_not_supported;
-use crate::insert::user_error;
+use crate::pg_error::user_error;
 
 /// One side of a conjunct, as seen by the source/target split.
 const SOURCE: u8 = 1;

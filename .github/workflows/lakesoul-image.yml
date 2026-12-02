@@ -93,9 +93,14 @@ jobs:
       - name: Build the endpoint image
         run: |
           set -euo pipefail
-          nix build .#postgres-lakesoul-image -o result --print-build-logs
+          log="${RUNNER_TEMP}/nix-build.log"
+          if ! nix build .#image -o result >"${log}" 2>&1; then
+            echo "nix build failed; last 200 lines:" >&2
+            tail -n 200 "${log}" >&2
+            exit 1
+          fi
           ./result | docker load
-          docker image inspect lakesoul:dev >/dev/null
+          docker image inspect lakesoul-k8s:dev >/dev/null
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -119,7 +124,7 @@ jobs:
             TAGS=("dev-${SHORT_SHA}" "dev-latest")
           fi
           for tag in "${TAGS[@]}"; do
-            docker tag lakesoul:dev "${IMAGE}:${tag}"
+            docker tag lakesoul-k8s:dev "${IMAGE}:${tag}"
             docker push "${IMAGE}:${tag}"
           done
           printf 'tags=%s\n' "${TAGS[*]}" >> "${GITHUB_OUTPUT}"

@@ -260,15 +260,6 @@
         LAKESOUL_GIT_COMMIT = gitCommit;
       });
 
-    # The PG wire endpoint on its own, for `ghcr.io/<owner>/lakesoul`.
-    postgresLakesoul = craneLib.buildPackage (lakesoulCraneArgs
-      // {
-        pname = "postgres-lakesoul";
-        cargoExtraArgs = "--locked -p postgres-lakesoul --bin postgres-lakesoul";
-        cargoArtifacts = lakesoulDeps;
-        LAKESOUL_GIT_COMMIT = gitCommit;
-      });
-
     lakesoulImage = pkgs.dockerTools.streamLayeredImage {
       name = "lakesoul-k8s";
       # Development stage: one moving tag, pulled with `imagePullPolicy:
@@ -281,7 +272,7 @@
       ];
       # The k8s manifests run `/app/postgres-lakesoul` / `/app/lakesoul-worker`.
       extraCommands = ''
-        mkdir -p app var/scratch tmp
+        mkdir -p app var/scratch tmp warehouse var/log/lakesoul
         chmod 1777 var/scratch tmp
         ln -s ${lakesoulBins}/bin/postgres-lakesoul app/postgres-lakesoul
         ln -s ${lakesoulBins}/bin/lakesoul-worker app/lakesoul-worker
@@ -290,10 +281,19 @@
         # `nobody` from fakeNss.
         User = "65534:65534";
         WorkingDir = "/app";
+        # `docker run` starts the endpoint by default; the k8s manifests set
+        # an explicit command for the coordinator and the worker.
+        Entrypoint = ["/app/postgres-lakesoul"];
         Env = [
           "TMPDIR=/var/scratch"
           "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
         ];
+        Labels = {
+          "org.opencontainers.image.source" = "https://github.com/lakesoul-io/LakeSoul";
+          "org.opencontainers.image.title" = "LakeSoul PostgreSQL endpoint and worker";
+          "org.opencontainers.image.description" = "LakeSoul PostgreSQL wire endpoint and lakesoul-worker";
+          "org.opencontainers.image.licenses" = "Apache-2.0";
+        };
       };
     };
 
@@ -343,53 +343,15 @@
           "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
           "LANG=C.UTF-8"
         ];
+        Labels = {
+          "org.opencontainers.image.source" = "https://github.com/lakesoul-io/LakeSoul";
+          "org.opencontainers.image.title" = "LakeSoul all-in-one";
+          "org.opencontainers.image.description" = "LakeSoul with PostgreSQL metadata, a worker and the PostgreSQL wire endpoint";
+          "org.opencontainers.image.licenses" = "Apache-2.0";
+        };
         ExposedPorts = {
           "5433/tcp" = {};
           "19090/tcp" = {};
-        };
-      };
-    };
-
-    # PostgreSQL wire endpoint only: connects to an external metadata
-    # PostgreSQL and a warehouse prefix supplied at runtime.
-    postgresLakesoulImage = pkgs.dockerTools.streamLayeredImage {
-      name = "lakesoul";
-      tag = "dev";
-      contents = [
-        postgresLakesoul
-        pkgs.bash
-        pkgs.coreutils
-        pkgs.util-linux
-        pkgs.cacert
-        pkgs.dockerTools.fakeNss
-      ];
-      extraCommands = ''
-        mkdir -p app var/scratch var/log/lakesoul
-        chmod 1777 var/scratch
-        cp ${./docker/postgres-lakesoul/entrypoint.sh} app/entrypoint.sh
-        chmod +x app/entrypoint.sh
-        ln -s ${postgresLakesoul}/bin/postgres-lakesoul app/postgres-lakesoul
-      '';
-      config = {
-        # The entrypoint starts as root so it can chown bind mounts, then
-        # drops the endpoint to nobody (65534) from fakeNss.
-        User = "0:0";
-        WorkingDir = "/app";
-        Entrypoint = ["/app/entrypoint.sh"];
-        Env = [
-          "PATH=${
-            pkgs.lib.makeBinPath [
-              pkgs.bash
-              pkgs.coreutils
-              pkgs.util-linux
-            ]
-          }"
-          "TMPDIR=/var/scratch"
-          "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
-          "LANG=C.UTF-8"
-        ];
-        ExposedPorts = {
-          "5433/tcp" = {};
         };
       };
     };
@@ -464,8 +426,6 @@
       image = lakesoulImage;
       # `nix build .#all-in-one-image && ./result | docker load`
       all-in-one-image = allInOneImage;
-      # `nix build .#postgres-lakesoul-image && ./result | docker load`
-      postgres-lakesoul-image = postgresLakesoulImage;
       # `nix build .#bench-image && ./result | docker load`
       bench-image = benchImage;
     };
