@@ -30,8 +30,9 @@ psql "postgresql://lakesoul:lakesoul@127.0.0.1:5433/default"
 
 warehouse 是 `./warehouse`，元数据目录是 `./pgdata`。需要把 spill/临时文件放到
 容器外时，加上 `-v "$PWD/scratch:/var/scratch"`；在 ARM 主机上，给命令加上
-`--platform linux/amd64`。要固定版本时，把 `:latest` 换成具体版本 tag。
-如果 GHCR 包是私有的，先执行 `docker login ghcr.io`。
+`--platform linux/amd64`。要固定版本时，把 `:latest` 换成具体版本 tag；开发
+镜像使用 `:dev-latest` / `:dev-<short-sha>`。如果 GHCR 包是私有的，先执行
+`docker login ghcr.io`。
 配置和注意事项见
 [`docker/lakesoul-all-in-one`](https://github.com/lakesoul-io/LakeSoul/tree/main/docker/lakesoul-all-in-one)。
 后面的内容是手动部署方式。

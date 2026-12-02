@@ -37,9 +37,10 @@ psql "postgresql://lakesoul:lakesoul@127.0.0.1:5433/default"
 The bind mounts keep table data in `./warehouse` and metadata in `./pgdata`.
 Add `-v "$PWD/scratch:/var/scratch"` if you want spill and temporary files
 outside the container. On ARM hosts, add `--platform linux/amd64` to the
-command. If the GHCR package is private, run `docker login ghcr.io` first.
-`docker rm -f lakesoul-all-in-one` removes the container; the bind mounts
-remain.
+command. Development builds are published as `:dev-<short-sha>` and
+`:dev-latest`; release builds use the Rust version and `:latest`. If the GHCR
+package is private, run `docker login ghcr.io` first. `docker rm -f
+lakesoul-all-in-one` removes the container; the bind mounts remain.
 
 The first start runs `initdb` and applies `script/meta_init.sql`. Later starts
 reuse the data directory; apply metadata migrations when upgrading from an

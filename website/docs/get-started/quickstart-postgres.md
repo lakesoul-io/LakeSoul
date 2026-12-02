@@ -32,8 +32,9 @@ psql "postgresql://lakesoul:lakesoul@127.0.0.1:5433/default"
 The warehouse is `./warehouse` and the metadata data directory is `./pgdata`.
 Add `-v "$PWD/scratch:/var/scratch"` if you want spill and temporary files
 outside the container. On ARM hosts, add `--platform linux/amd64` to the
-command. Replace `:latest` with a version tag to pin a release. If the GHCR
-package is private, run `docker login ghcr.io` first. See
+command. Replace `:latest` with a version tag to pin a release, or use
+`:dev-latest` / `:dev-<short-sha>` for development images. If the GHCR package
+is private, run `docker login ghcr.io` first. See
 [`docker/lakesoul-all-in-one`](https://github.com/lakesoul-io/LakeSoul/tree/main/docker/lakesoul-all-in-one)
 for configuration and caveats. The rest of this page describes the manual
 setup.
