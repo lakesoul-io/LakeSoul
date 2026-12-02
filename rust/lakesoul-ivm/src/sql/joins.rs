@@ -148,6 +148,24 @@ pub(super) fn analyze_join(
             )),
         };
     }
+    // An external source participates only as the right side of a two-source
+    // `LEFT JOIN`; every other shape is a hard error, because an external
+    // table has no changelog and could not even be maintained by a Tier-2
+    // fallback (a refresh cannot open it).
+    if !request.external_sources.is_empty() {
+        if join_tree_has_multiple_sources(join) {
+            return Err(external_shape_error(
+                "an external table is only supported as the right side of a \
+                 two-source LEFT JOIN; split the join chain into views",
+            ));
+        }
+        if join.on.is_empty() && join.join_type == JoinType::Inner {
+            return Err(external_shape_error(
+                "an external table is only supported as the right side of a \
+                 LEFT JOIN with equality keys",
+            ));
+        }
+    }
     // Three or more joined tables flatten into one chain: an outer step is a
     // left-deep lookup chain, anything else an inner chain.  A computed
     // select list over the chain is materialized as a derived join first; the
@@ -187,6 +205,14 @@ pub(super) fn analyze_join(
         (left_input.alias.as_deref(), right_input.alias.as_deref());
     let left_filter = left_input.filter.clone();
     let right_filter = right_input.filter.clone();
+    // An external table can only be the right side of a `LEFT JOIN`.
+    let left_external = request.external_sources.contains_key(&left.table_id);
+    let right_external = request.external_sources.contains_key(&right.table_id);
+    if left_external || (right_external && join.join_type != JoinType::Left) {
+        return Err(external_shape_error(
+            "an external table is only supported as the right side of a LEFT JOIN",
+        ));
+    }
 
     // The equality keys as (left, right) name pairs; differently named keys
     // are supported by the lookup join.  A key that is not a plain column is
@@ -512,6 +538,22 @@ pub(super) fn analyze_join(
         JoinType::Left => {
             if !conditions.is_empty() {
                 return Err(unsupported("left join with non-equality conditions"));
+            }
+            if right_external {
+                return analyze_external_join(
+                    join,
+                    projection,
+                    left,
+                    right,
+                    left_alias,
+                    right_alias,
+                    join_keys,
+                    right_keys,
+                    &key_exprs,
+                    left_filter,
+                    right_filter,
+                    request,
+                );
             }
             if let Some(projection) = projection
                 && keys_are_primary(right, &right_keys, &key_exprs.right)
@@ -1860,6 +1902,100 @@ fn analyze_cross_join(
 /// An outer join that keeps every row of `left`: a lookup join when the right
 /// side is keyed by the join keys (at most one match per left row), otherwise
 /// a pair-keyed left join over two keyed sources.
+/// An external-source shape rejection: a hard error (no `UnsupportedShape`
+/// attachment), because a Tier-2 fallback could not maintain it either — a
+/// refresh has no LakeSoul table to open for an external source.
+pub(super) fn external_shape_error(what: impl std::fmt::Display) -> rootcause::Report {
+    rootcause::report!("{what}")
+}
+
+/// Analyze `fact LEFT JOIN external_dim` into an [`ViewSpec::ExternalJoin`].
+///
+/// The external side is read at refresh time; it needs no key, no declared
+/// primary key and no changelog.  A declared unique key equal to the join
+/// keys keys the output by the fact row alone; otherwise the output
+/// materializes a per-match identity column.
+#[allow(clippy::too_many_arguments)]
+fn analyze_external_join(
+    _join: &Join,
+    projection: Option<&Projection>,
+    left: &IvmTable,
+    right: &IvmTable,
+    left_alias: Option<&str>,
+    right_alias: Option<&str>,
+    join_keys: Vec<String>,
+    right_keys: Vec<String>,
+    key_exprs: &JoinKeyExprs,
+    left_filter: Option<String>,
+    right_filter: Option<String>,
+    request: &AnalyzeRequest,
+) -> Result<ViewSpec> {
+    let external = request
+        .external_sources
+        .get(&right.table_id)
+        .cloned()
+        .ok_or_else(|| {
+            external_shape_error(format!(
+                "external table {} is not an external source of this statement",
+                right.table_name
+            ))
+        })?;
+    if !key_exprs.right.iter().all(|expr| expr.is_empty()) {
+        return Err(external_shape_error(
+            "an external join's right keys must be plain columns of the external table",
+        ));
+    }
+    let payloads = match projection {
+        Some(projection) => join_payloads(
+            Some(projection),
+            left_alias,
+            right_alias,
+            left,
+            right,
+            &join_keys,
+            &right_keys,
+        )?,
+        None => join_payloads_from_fields(
+            &_join.schema,
+            left_alias,
+            right_alias,
+            left,
+            right,
+            &join_keys,
+            &right_keys,
+        )?,
+    };
+    let mut payloads = payloads;
+    // The left primary keys are materialized by the layout itself; selecting
+    // one does not widen the payloads.
+    payloads.drop_carried_left(&left.primary_keys);
+    check_wide_output_names(&payloads.output_columns, &join_keys)?;
+    let right_keys = if join_keys == right_keys {
+        Vec::new()
+    } else {
+        right_keys
+    };
+    let effective = if right_keys.is_empty() {
+        &join_keys
+    } else {
+        &right_keys
+    };
+    let unique = external.unique_for(effective);
+    Ok(ViewSpec::ExternalJoin {
+        view_id: request.view_id.clone(),
+        left_table_id: left.table_id.clone(),
+        external,
+        output_table_id: request.mv_table_id.clone(),
+        join_keys,
+        right_keys,
+        key_exprs: key_exprs.clone(),
+        output_columns: payloads.output_columns,
+        left_filter,
+        right_filter,
+        unique,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Whether the join keys are exactly the table's primary key, so one row
 /// matches at most one joined row.

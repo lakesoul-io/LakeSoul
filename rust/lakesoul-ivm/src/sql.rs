@@ -71,6 +71,10 @@ pub struct AnalyzeRequest {
     /// the consuming operator does not select them; a user statement keeps
     /// them an explicit part of the output contract.
     pub derived: bool,
+    /// The external (foreign/external-file) sources the statement reads,
+    /// keyed by their synthetic table id.  An external source can only be the
+    /// right side of a `LEFT JOIN`; every other use is rejected.
+    pub external_sources: HashMap<String, crate::external::ExternalSourceSpec>,
 }
 impl AnalyzeRequest {
     fn state_table(&self) -> Result<String> {
@@ -131,8 +135,13 @@ pub fn analyze_select(
     let plan = &plan;
     // Incremental views need keyed sources: the refresh folds the changelog
     // through merge-on-read and retracts by key.  Append-only sources (with or
-    // without a change column) are rejected explicitly.
+    // without a change column) are rejected explicitly.  An external source
+    // has no changelog at all; it may only be a `LEFT JOIN` right side, which
+    // the join analyzers enforce, so the keyed contract does not apply.
     for table in tables.values() {
+        if request.external_sources.contains_key(&table.table_id) {
+            continue;
+        }
         if table.primary_keys.is_empty() {
             return Err(unsupported(format!(
                 "source table {} has no primary key: incremental views need \

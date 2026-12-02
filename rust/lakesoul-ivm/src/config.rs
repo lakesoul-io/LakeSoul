@@ -24,6 +24,8 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use lakesoul_io::config::LakeSoulIOConfig;
 use lakesoul_io::file_format::PhysicalFormat;
 
+use crate::external::ExternalSourceResolver;
+
 /// Where a key-filtered state read may use the row-level primary-key index.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StateIndexMode {
@@ -162,6 +164,10 @@ pub struct IvmRuntimeConfig {
     pub options: IvmOptions,
     /// Optional isolated-session factory used to inherit a distributed planner.
     pub session_factory: Option<Arc<dyn IvmSessionFactory>>,
+    /// Resolves foreign/external tables (FDW, external files) for views that
+    /// read them.  `None` rejects statements whose relations cannot be opened
+    /// as LakeSoul tables.
+    pub external_source_resolver: Option<Arc<dyn ExternalSourceResolver>>,
 }
 
 impl IvmRuntimeConfig {
@@ -173,6 +179,7 @@ impl IvmRuntimeConfig {
             object_store_options: HashMap::new(),
             options: IvmOptions::default(),
             session_factory: None,
+            external_source_resolver: None,
         }
     }
 
@@ -190,6 +197,7 @@ impl IvmRuntimeConfig {
             object_store_options,
             options: IvmOptions::default(),
             session_factory: None,
+            external_source_resolver: None,
         }
     }
 
@@ -202,6 +210,15 @@ impl IvmRuntimeConfig {
     /// Install the factory that creates isolated refresh sessions.
     pub fn with_session_factory(mut self, factory: Arc<dyn IvmSessionFactory>) -> Self {
         self.session_factory = Some(factory);
+        self
+    }
+
+    /// Install the resolver that opens foreign/external tables.
+    pub fn with_external_source_resolver(
+        mut self,
+        resolver: Arc<dyn ExternalSourceResolver>,
+    ) -> Self {
+        self.external_source_resolver = Some(resolver);
         self
     }
 }
@@ -268,6 +285,11 @@ pub(crate) fn session() -> (SessionConfig, Arc<RuntimeEnv>) {
 /// The optional isolated-session factory installed by the embedder.
 pub(crate) fn session_factory() -> Option<Arc<dyn IvmSessionFactory>> {
     read_config().session_factory
+}
+
+/// The resolver that opens foreign/external tables, installed by the embedder.
+pub(crate) fn external_source_resolver() -> Option<Arc<dyn ExternalSourceResolver>> {
+    read_config().external_source_resolver
 }
 
 /// The installed behaviour options.

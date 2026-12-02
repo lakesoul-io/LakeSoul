@@ -553,13 +553,13 @@ impl IvmRuntime {
             };
             let mut view_sources = Vec::new();
             for source in spec.source_table_ids() {
-                match self.load_inventory_view_spec(source).await? {
+                match self.load_inventory_view_spec(&source).await? {
                     Some(_) => {
-                        view_sources.push(source.to_string());
-                        queue.push(source.to_string());
+                        view_sources.push(source.clone());
+                        queue.push(source.clone());
                     }
                     None => {
-                        base_sources.insert(source.to_string());
+                        base_sources.insert(source.clone());
                     }
                 }
             }
@@ -618,8 +618,8 @@ impl IvmRuntime {
 
         let mut sources = Vec::with_capacity(spec.source_table_ids().len());
         for source_id in spec.source_table_ids() {
-            let is_view = specs.contains_key(source_id);
-            let table_name = if let Some(source_spec) = specs.get(source_id) {
+            let is_view = specs.contains_key(&source_id);
+            let table_name = if let Some(source_spec) = specs.get(&source_id) {
                 match self.open_table_by_id(source_spec.mv_table_id()).await {
                     Ok(table) => table.table_name,
                     Err(error) => {
@@ -630,14 +630,21 @@ impl IvmRuntime {
                     }
                 }
             } else {
-                match self.open_table_by_id(source_id).await {
-                    Ok(table) => table.table_name,
-                    Err(error) => {
-                        warnings.push(format!(
-                            "view {view_id}: base source {source_id} is missing: {error}"
-                        ));
-                        source_id.to_string()
-                    }
+                let external = spec
+                    .external_sources()
+                    .into_iter()
+                    .find(|source| source.table_id() == source_id);
+                match external {
+                    Some(external) => external.display_name(),
+                    None => match self.open_table_by_id(&source_id).await {
+                        Ok(table) => table.table_name,
+                        Err(error) => {
+                            warnings.push(format!(
+                                "view {view_id}: base source {source_id} is missing: {error}"
+                            ));
+                            source_id.to_string()
+                        }
+                    },
                 }
             };
             sources.push(SourceRef {
