@@ -841,7 +841,7 @@ fn cdc_versions(
 ) -> Result<LogicalPlan, DataFusionError> {
     // The version column is projected next to every table column, so its
     // name must not match one of them.
-    let order_column = crate::planner::upsert::hidden_column(schema, CDC_ORDER_COLUMN);
+    let order_column = crate::planner::schema::hidden_column(schema, CDC_ORDER_COLUMN);
     let versions = LogicalPlanBuilder::values(vec![vec![lit(0i64)], vec![lit(1i64)]])?
         .project(vec![ident("column1").alias(&order_column)])?
         .build()?;

@@ -59,6 +59,7 @@ use crate::datasource::table_provider::LakeSoulTableProvider;
 use crate::datasource::upsert_exec::{UpsertMode, UpsertNode};
 use crate::pg_assignment::{self, AssignmentError};
 use crate::pg_insert_analysis::{self, InsertAnalysisError};
+use crate::planner::schema::hidden_column;
 use crate::write_mode::{
     FixedSnapshot, LakeSoulFixedSnapshot, LakeSoulSnapshotGuard, UpdateUnsupported,
 };
@@ -2037,17 +2038,4 @@ fn normalize_qualifier(ident: &Ident) -> Result<String, UpsertPlanError> {
 
 fn normalize_qualifier_str(ident: &Ident) -> Option<String> {
     normalize_qualifier(ident).ok()
-}
-
-/// A generated column name that cannot collide with a user column.
-pub(crate) fn hidden_column(schema: &Schema, base: &str) -> String {
-    let mut name = base.to_string();
-    while schema
-        .fields()
-        .iter()
-        .any(|field| field.name().eq_ignore_ascii_case(&name))
-    {
-        name.push('_');
-    }
-    name
 }

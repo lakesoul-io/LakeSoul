@@ -8,6 +8,7 @@ pub mod delete;
 pub mod fold_vector_literals;
 mod physical_planner;
 pub mod query_planner;
+mod schema;
 pub mod text_score_rule;
 pub mod text_search_rule;
 pub mod update;

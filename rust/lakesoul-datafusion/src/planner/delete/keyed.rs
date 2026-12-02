@@ -400,7 +400,7 @@ pub async fn plan_delete_with_provider(
     let schema = provider.schema();
     let primary_keys = provider.primary_key_columns().to_vec();
 
-    let marker = internal_column(&schema, MATCHED_COLUMN);
+    let marker = crate::planner::schema::hidden_column(&schema, MATCHED_COLUMN);
     let analysis_query =
         analysis_query(&table, &schema, &marker, delete.selection.as_ref());
     let analysis_plan = match session
@@ -635,7 +635,8 @@ pub async fn execute_delete(
 
         let partitions = Arc::new(partitions);
         let mut matched = if has_membership_subquery(&analysis_input)? {
-            let partition_column = internal_column(&schema, PARTITION_COLUMN);
+            let partition_column =
+                crate::planner::schema::hidden_column(&schema, PARTITION_COLUMN);
             let mut tagged_schema = SchemaBuilder::from(schema.as_ref());
             tagged_schema.push(Field::new(&partition_column, DataType::UInt64, false));
             let source = Arc::new(DefaultTableSource::new(Arc::new(DeleteTarget {
@@ -1541,14 +1542,6 @@ fn query_with_target(
         format_clause: None,
         pipe_operators: Vec::new(),
     }
-}
-
-fn internal_column(schema: &Schema, name: &str) -> String {
-    let mut marker = name.to_string();
-    while schema.column_with_name(&marker).is_some() {
-        marker.push('_');
-    }
-    marker
 }
 
 fn literal_true(expression: &Expr) -> bool {
