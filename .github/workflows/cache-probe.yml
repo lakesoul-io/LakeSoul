@@ -52,25 +52,13 @@ jobs:
           export JAVA_HOME=/opt/lakesoul-jdk
           export CARGO_LOG=cargo::core::compiler::fingerprint=debug
           B=rust/target/x86_64-unknown-linux-gnu/test-fast/build
-          echo "== before hash dirs"
-          for p in aws-lc-sys pyo3-build-config datafusion-common lakesoul-datafusion; do
-            echo "-- $p"; ls -1 "$B/$p" 2>/dev/null | head -5
-            find "$B/$p" -maxdepth 3 -name '*.rlib' 2>/dev/null | head -2
-          done
-          set +e
-          timeout 120 cargo zigbuild -v --profile test-fast --target x86_64-unknown-linux-gnu.2.17 \
-            --package lakesoul-io-c --package lakesoul-metadata-c \
-            --package lakesoul-console --package lakesoul-python \
-            --package lakesoul-datafusion \
-            --features lakesoul-io-c/hdfs,lakesoul-python/ci-unify,lakesoul-datafusion/ci \
-            --all-targets > /tmp/fingerprint.log 2>&1
-          echo "cargo exit=$?"
-          echo "== dirty units =="
-          grep -E '^[[:space:]]+Dirty ' /tmp/fingerprint.log | head -50
-          echo "dirty count: $(grep -cE '^[[:space:]]+Dirty ' /tmp/fingerprint.log)"
-          echo "== after hash dirs"
-          for p in aws-lc-sys pyo3-build-config datafusion-common lakesoul-datafusion; do
-            echo "-- $p"; ls -1 "$B/$p" 2>/dev/null | head -5
-          done
-          echo "== first compile lines =="
-          grep 'Compiling' /tmp/fingerprint.log | head -10
+          echo "== aws-lc-sys dirs"
+          for d in "$B"/aws-lc-sys/*; do echo "--- $d"; ls -la "$d" | head -8; done
+          echo "== pyo3-build-config anywhere"
+          find rust/target -maxdepth 6 -type d -name pyo3-build-config 2>/dev/null
+          echo "== datafusion-common dir"
+          ls -la "$B"/datafusion-common/* 2>/dev/null | head -12
+          echo "== fingerprint dirs under build (count)"
+          find "$B" -maxdepth 3 -type d -name fingerprint 2>/dev/null | wc -l
+          echo "== build pkg count"
+          ls -1 "$B" | wc -l
