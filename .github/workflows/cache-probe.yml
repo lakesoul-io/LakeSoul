@@ -50,9 +50,9 @@ jobs:
           unset HADOOP_HOME HDFS_LIB_DIR
           sudo ln -sfn "$JAVA_HOME" /opt/lakesoul-jdk
           export JAVA_HOME=/opt/lakesoul-jdk
-          export CARGO_LOG=cargo::core::compiler::fingerprint=info
+          export CARGO_LOG=cargo::core::compiler::fingerprint=debug
           set +e
-          timeout 240 cargo zigbuild --profile test-fast --target x86_64-unknown-linux-gnu.2.17 \
+          timeout 120 cargo zigbuild --profile test-fast --target x86_64-unknown-linux-gnu.2.17 \
             --package lakesoul-io-c --package lakesoul-metadata-c \
             --package lakesoul-console --package lakesoul-python \
             --package lakesoul-datafusion \
@@ -60,6 +60,6 @@ jobs:
             --all-targets > /tmp/fingerprint.log 2>&1
           echo "cargo exit=$?"
           echo "== dirty units =="
-          grep 'fingerprint dirty' /tmp/fingerprint.log | head -40
+          grep -iE 'dirty' /tmp/fingerprint.log | head -40
           echo "== first compile lines =="
           grep 'Compiling' /tmp/fingerprint.log | head -10
