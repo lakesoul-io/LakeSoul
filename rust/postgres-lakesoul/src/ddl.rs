@@ -1628,6 +1628,11 @@ impl DdlStatementHook {
         context: &SessionContext,
         transaction: Option<&crate::transaction::SharedTransaction>,
     ) -> PgWireResult<Response> {
+        // A schema is a namespace object; dropping one is DDL on the
+        // database, not a read. `pg.schemas` has no per-schema owner yet, so
+        // namespace write is the strongest check available (the creator/admin
+        // refinement belongs to the schema-ACL work).
+        crate::acl::require_namespace_write(context, &self.database)?;
         let catalog = context
             .state()
             .catalog_list()

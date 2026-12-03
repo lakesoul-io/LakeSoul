@@ -370,8 +370,13 @@ S3 proxy 对表路径的访问增加 ACL 检查：
 - 跨 domain ro 允许读，拒绝写。
 - `public` / `lake-public` 表直接允许读写。
 - 非表路径保持现有行为：读拒绝，写/列目录放行。
+- `CopyObject` 的 `x-amz-copy-source` 单独按读权限检查；source 可以是表目录
+  下的文件，按对象路径前缀解析到所属表。
+- List 只允许落在能读的表目录，或租户自己的 scratch/checkpoint/files 前缀；
+  bucket 根、namespace 根不再放行。
 - ACL 查询通过 `lakesoul_table_privilege_by_path(path, user)` 或 Rust
-  `AclView` 完成；缓存要有短 TTL 或显式失效。
+  `AclView` 完成；缓存要有短 TTL 或显式失效。路径比较使用对象 key，
+  `s3://` / `s3a://` / `file:///` 同一对象不会因 scheme 不同而绕过。
 
 ## 7. 迁移
 
@@ -588,6 +593,12 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   和 index control plane 表已启用 RLS，按 `lakesoul_table_privilege` 过滤；
   `pg.views` / `pg.schemas` 按 namespace 权限过滤。pg-wire 服务以表 owner
   连接，不受这些策略限制。
+- `discard_compressed_file_info` 按 `table_path` 的 ACL 过滤读写；写还要求
+  `file_path` 位于该表目录下，防止租户把其他表的文件塞进清理队列。
+- `table_acl` / `namespace_acl` 的读策略按表/namespace 可见性过滤，
+  `domain_admin` 只显示本域和 public 域；避免普通 metadata 角色跨域枚举授权。
+- `CREATE SCHEMA` / `DROP SCHEMA` 都要求 namespace 写权限；schema 级别的
+  creator/owner 仍属于后续工作。
 - service-only schema 也启用 RLS：`federation.servers` / `foreign_tables`
   按 domain（public 对象所有人可读），`user_mappings` 只对本人或空间管理员，
   `job.queries` 只对提交者和该 domain 的空间管理员；`ivm.*` 要求对 MV 目标表

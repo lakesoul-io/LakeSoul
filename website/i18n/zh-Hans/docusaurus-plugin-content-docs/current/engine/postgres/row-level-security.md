@@ -263,11 +263,17 @@ Policies:
 `lakesoul_table_privilege` 返回 `ro` 或 `rw` 时可见，写入要求 `rw`；读者仍可
 获取和释放 index read lease。PostgreSQL 前端对象 `pg.views` 和 `pg.schemas`
 按 namespace 权限过滤，直连客户端只能看到自己有读权限的 namespace 下的视图和
-schema。pg-wire 服务以 metadata 表 owner 连接，不受这些策略限制。service-only
-schema 也在覆盖范围内：federation server 和 foreign table 按 domain 过滤（public
-对象所有人可读），user mapping 只对本人或空间管理员可见，detached job 只对提交者
-和该 domain 的空间管理员可见，IVM 内部表要求对物化视图目标表有写权限，订阅则要求
-调用者能写它的全部目标表。
+schema。pg-wire 服务以 metadata 表 owner 连接，不受这些策略限制。压缩清理队列
+（`discard_compressed_file_info`）也按路径所属表过滤：只有能读该表的人能看到队列行，
+只有能写该表的人才能把文件加入队列，且文件必须位于该表目录下。授权目录本身也不是
+跨域可枚举的：`table_acl` / `namespace_acl` 只显示调用者能看到的表和 namespace，
+`domain_admin` 只显示调用者自己的域和 public 域。service-only schema 也在覆盖范围内：
+federation server 和 foreign table 按 domain 过滤（public 对象所有人可读），user
+mapping 只对本人或空间管理员可见，detached job 只对提交者和该 domain 的空间管理员
+可见，IVM 内部表要求对物化视图目标表有写权限，订阅则要求调用者能写它的全部目标表。
+
+路径检查比较的是对象 key，而不是 URL 字面量，因此 `s3://`、`s3a://`、`file:///`
+指向同一对象时会命中同一条表 ACL；尾斜杠或分区子目录也不能绕过检查。
 
 ## 直连文件访问
 
@@ -276,6 +282,9 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
 
 - 让对象存储流量经过 LakeSoul S3 proxy。它会拒绝直接访问受 RLS 约束或只有列级授权
   的表，返回 `PERMISSION_DENIED`，提示客户端走 SQL 网关。
+- proxy 还会检查 `CopyObject` 的 source 是否有读权限；List 请求必须位于调用者能读的
+  表目录下，或位于租户自己的 scratch/checkpoint/files 前缀下；bucket 根或 namespace
+  根目录的 List 会被拒绝。
 - owner（未 `FORCE` 时）和空间管理员仍然可以直连读取文件，**但前提是他们在表所在的
   domain 中操作**。跨域 owner 或空间管理员只是普通的被授权读者，仍然受 RLS 约束。
 
@@ -299,6 +308,9 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
   federation / 表 owner 规则，不能在这里配置策略或列级授权。
 - 只有视图的创建者或视图所在域的空间管理员可以替换、删除或重命名视图；同域的
   普通读者不能接管其他用户的视图。
+- PostgreSQL schema 还没有独立的 owner。`CREATE SCHEMA` / `DROP SCHEMA` 要求
+  namespace 写权限，因此只读用户不能删除空 schema；但 namespace writer 仍然可以
+  修改其他用户的 schema。
 - 一条 `ALTER TABLE` 中不能把 `ENABLE ROW LEVEL SECURITY` 与其他 ALTER 动作混用。
 - 受 RLS 约束的表上拒绝 `INSERT ... RETURNING` 和 `UPDATE ... RETURNING`；
   只有列级 `SELECT` 权限时也拒绝 `INSERT ... RETURNING`。

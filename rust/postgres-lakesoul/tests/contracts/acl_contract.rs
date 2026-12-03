@@ -2021,6 +2021,146 @@ async fn external_file_cannot_read_restricted_table_path() -> Result<()> {
     .await
 }
 
+/// A path ACL must match the same object even when the caller spells the
+/// storage scheme differently (`s3://` versus `s3a://`). Otherwise the S3
+/// proxy and external-file checks would miss the table and fail open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn path_acl_ignores_storage_scheme() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("scheme_acl");
+            let server = unique("scheme_server");
+            let foreign = unique("scheme_foreign");
+            let stored_path = format!("s3a://lakesoul-test-bucket/scheme/{table}/");
+            let requested_path = format!("s3://lakesoul-test-bucket/scheme/{table}/");
+
+            let alice =
+                connect_as(h, "scheme-acl-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY)"
+                ))
+                .await?;
+            let info = h
+                .meta()
+                .get_table_info_by_table_name(&table, &namespace)
+                .await?
+                .context("scheme-acl: table metadata missing")?;
+            let pool = h.meta().pooled_client();
+            let pool = pool.lock().await.clone();
+            pool.execute(
+                "UPDATE public.table_info SET table_path = $1 WHERE table_id = $2",
+                lakesoul_metadata::QueryType::RW,
+                &[&stored_path, &info.table_id],
+            )
+            .await?;
+            pool.execute(
+                "UPDATE public.table_path_id SET table_path = $1 WHERE table_id = $2",
+                lakesoul_metadata::QueryType::RW,
+                &[&stored_path, &info.table_id],
+            )
+            .await?;
+
+            let privilege: Option<String> = pool
+                .query_opt(
+                    "SELECT lakesoul_table_privilege_by_path($1, $2, $3)",
+                    lakesoul_metadata::QueryType::RO,
+                    &[&requested_path, &"bob", &RBAC_TEAM_A],
+                )
+                .await?
+                .and_then(|row| row.get(0));
+            ensure!(
+                privilege.as_deref() == Some("ro"),
+                "scheme-insensitive path privilege expected ro, got {privilege:?}"
+            );
+            let nested = format!("{requested_path}part=1/file.parquet");
+            let nested_privilege: Option<String> = pool
+                .query_opt(
+                    "SELECT lakesoul_table_privilege_by_prefix($1, $2, $3)",
+                    lakesoul_metadata::QueryType::RO,
+                    &[&nested, &"bob", &RBAC_TEAM_A],
+                )
+                .await?
+                .and_then(|row| row.get(0));
+            ensure!(
+                nested_privilege.as_deref() == Some("ro"),
+                "a file below the table must resolve to the table, got {nested_privilege:?}"
+            );
+            let root_privilege: Option<String> = pool
+                .query_opt(
+                    "SELECT lakesoul_table_privilege_by_prefix(
+                         's3://lakesoul-test-bucket/', $1, $2
+                     )",
+                    lakesoul_metadata::QueryType::RO,
+                    &[&"bob", &RBAC_TEAM_A],
+                )
+                .await?
+                .and_then(|row| row.get(0));
+            ensure!(
+                root_privilege.is_none(),
+                "a bucket root must not inherit a table ACL, got {root_privilege:?}"
+            );
+            let restricted: Option<bool> = pool
+                .query_opt(
+                    "SELECT lakesoul_direct_access_restricted_by_path($1, $2, $3)",
+                    lakesoul_metadata::QueryType::RO,
+                    &[&requested_path, &"bob", &RBAC_TEAM_A],
+                )
+                .await?
+                .and_then(|row| row.get(0));
+            ensure!(
+                restricted == Some(false),
+                "a readable table must not be restricted, got {restricted:?}"
+            );
+
+            alice
+                .batch_execute(&format!("REVOKE ALL ON {table} FROM bob"))
+                .await?;
+            let privilege: Option<String> = pool
+                .query_opt(
+                    "SELECT lakesoul_table_privilege_by_path($1, $2, $3)",
+                    lakesoul_metadata::QueryType::RO,
+                    &[&requested_path, &"bob", &RBAC_TEAM_A],
+                )
+                .await?
+                .and_then(|row| row.get(0));
+            ensure!(
+                privilege.as_deref() == Some("none"),
+                "scheme-insensitive path privilege expected none, got {privilege:?}"
+            );
+
+            let bob =
+                connect_as(h, "scheme-acl-bob", &namespace, "bob", &bob_token).await?;
+            bob.batch_execute(&format!(
+                "CREATE SERVER {server} FOREIGN DATA WRAPPER external_file_wrapper"
+            ))
+            .await?;
+            let error = bob
+                .batch_execute(&format!(
+                    "CREATE FOREIGN TABLE {foreign} (id BIGINT) SERVER {server} \
+                     OPTIONS (path '{requested_path}', format 'csv')"
+                ))
+                .await
+                .expect_err("the storage scheme must not bypass the table ACL");
+            ensure!(
+                error
+                    .as_db_error()
+                    .is_some_and(|db| db.message().contains("permission denied")),
+                "unexpected external-file error: {error}"
+            );
+
+            bob.batch_execute(&format!("DROP SERVER {server}")).await?;
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
 /// A foreign table created before a table becomes restricted must stop
 /// resolving once RLS is enabled; the check cannot only live in CREATE.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2249,6 +2389,72 @@ async fn schema_qualified_acl_contract() -> Result<()> {
                 .await?;
             alice
                 .batch_execute(&format!("ALTER TABLE {custom} DROP TAG schema_tag"))
+                .await?;
+
+            // DROP SCHEMA is namespace DDL: a read-only namespace user must
+            // not remove an empty schema created by someone else. Use the
+            // team-A namespace (the base namespace is public and therefore
+            // always writable) and pin bob to an explicit ro namespace grant.
+            let team_a_namespace = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            let empty_schema = format!("acl_drop_{}", uuid::Uuid::new_v4().simple());
+            let team_a_alice = connect_as(
+                h,
+                "schema-drop-alice",
+                &team_a_namespace,
+                "alice",
+                &alice_token,
+            )
+            .await?;
+            team_a_alice
+                .batch_execute(&format!("CREATE SCHEMA {empty_schema}"))
+                .await?;
+            let pool = h.meta().pooled_client();
+            let pool = pool.lock().await.clone();
+            pool.execute(
+                "insert into namespace_acl(
+                     namespace, grantee_domain, grantee_kind, grantee,
+                     privilege, granted_by
+                 ) values ($1, $2, 'user', $3, 'ro', $4)
+                 on conflict (namespace, grantee_domain, grantee_kind, grantee)
+                 do update set privilege = 'ro'",
+                lakesoul_metadata::QueryType::RW,
+                &[&team_a_namespace, &RBAC_TEAM_A, &"bob", &"alice"],
+            )
+            .await?;
+            let privilege: Option<String> = pool
+                .query_opt(
+                    "select lakesoul_namespace_privilege_for_domains(
+                         $1, $2, ARRAY[$3]::TEXT[]
+                     )",
+                    lakesoul_metadata::QueryType::RO,
+                    &[&team_a_namespace, &"bob", &RBAC_TEAM_A],
+                )
+                .await?
+                .and_then(|row| row.get(0));
+            ensure!(
+                privilege.as_deref() == Some("ro"),
+                "explicit namespace_acl ro grant did not apply: {privilege:?}"
+            );
+            // Connect after the grant so this connection's ACL view includes
+            // the explicit ro row.
+            let team_a_bob =
+                connect_as(h, "schema-drop-bob", &team_a_namespace, "bob", &bob_token)
+                    .await?;
+            ensure!(
+                sqlstate(&team_a_bob, &format!("DROP SCHEMA {empty_schema}")).await?
+                    == "42501",
+                "a read-only namespace user must not drop a schema"
+            );
+            pool.execute(
+                "delete from namespace_acl
+                 where namespace = $1 and grantee_kind = 'user'
+                   and grantee_domain = $2 and grantee = $3",
+                lakesoul_metadata::QueryType::RW,
+                &[&team_a_namespace, &RBAC_TEAM_A, &"bob"],
+            )
+            .await?;
+            team_a_alice
+                .batch_execute(&format!("DROP SCHEMA {empty_schema}"))
                 .await?;
 
             alice.batch_execute(&format!("DROP TABLE {custom}")).await?;

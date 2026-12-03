@@ -227,12 +227,13 @@ impl S3ProxyHandle {
                 debug!("Parsed table path {:?}", path);
                 if match self.common_prefix {
                     Some(ref prefix) => {
-                        (!path.starts_with(prefix))
-                            || path.starts_with(
-                                format!("{}/{}/{}", prefix, self.group, self.user)
-                                    .as_str(),
-                            )
-                            || path.starts_with(format!("{}/files", prefix).as_str())
+                        // Do not wave through paths outside the managed
+                        // prefix: a bucket or parent-directory list must go
+                        // through the ACL/prefix checks below. Scratch paths
+                        // are still allowed under the tenant's own prefixes.
+                        path.starts_with(
+                            format!("{}/{}/{}", prefix, self.group, self.user).as_str(),
+                        ) || path.starts_with(format!("{}/files", prefix).as_str())
                     }
                     None => {
                         path.starts_with(
@@ -253,6 +254,81 @@ impl S3ProxyHandle {
                         path
                     );
                     return Ok(());
+                }
+                // A CopyObject reads the source object with the destination
+                // request's credentials. The destination path is checked
+                // below; the source path needs its own read check, otherwise
+                // a writer could copy another table's object into a table it
+                // can read.
+                if let Some(source) = headers.headers.get("x-amz-copy-source") {
+                    let source = source
+                        .to_str()
+                        .map_err(|_| anyhow!("copy source header is not valid UTF-8"))?;
+                    let source_path = copy_source_path(source, &ctx.bucket)?;
+                    // Unlike the destination path, the source may name a
+                    // subdirectory or file inside a table. Resolve the table
+                    // directory containing it, then apply the same RLS/column
+                    // direct-access fence as the S3 object path check.
+                    match client
+                        .table_privilege_by_prefix(
+                            source_path.as_str(),
+                            self.user.as_str(),
+                            self.group.as_str(),
+                        )
+                        .await
+                    {
+                        Ok(Some(privilege)) if privilege.can_read() => {
+                            match client
+                                .direct_access_restricted_by_path(
+                                    source_path.as_str(),
+                                    self.user.as_str(),
+                                    self.group.as_str(),
+                                )
+                                .await
+                            {
+                                Ok(Some(true)) => {
+                                    return Err(anyhow!(
+                                        "Copy source path {source_path} is restricted"
+                                    ));
+                                }
+                                Ok(_) => {}
+                                Err(error) => {
+                                    error!(
+                                        "Copy source path {} could not be checked: {error}",
+                                        source_path
+                                    );
+                                    return Err(anyhow::Error::from(error));
+                                }
+                            }
+                        }
+                        Ok(Some(_)) => {
+                            return Err(anyhow!(
+                                "Copy source path {source_path} is not readable"
+                            ));
+                        }
+                        Ok(None) => {
+                            // Non-table scratch sources are allowed only
+                            // under the tenant's own prefixes.
+                            if !allowed_list_prefix(
+                                source_path.as_str(),
+                                &ctx.bucket,
+                                self.group.as_str(),
+                                self.user.as_str(),
+                                &self.common_prefix,
+                            ) {
+                                return Err(anyhow!(
+                                    "Copy source path {source_path} is not accessible"
+                                ));
+                            }
+                        }
+                        Err(error) => {
+                            error!(
+                                "Copy source path {} is not allowed to read",
+                                source_path
+                            );
+                            return Err(anyhow::Error::from(error));
+                        }
+                    }
                 }
                 let need_write = !matches!(headers.method, Method::GET | Method::HEAD);
                 match verify_permission_by_table_path(
@@ -282,7 +358,87 @@ impl S3ProxyHandle {
                                 ));
                             }
                             _ => {
-                                // for List/Put/UploadPart/Delete
+                                // List requests must stay inside the tenant's
+                                // own prefixes. Without this a root or
+                                // namespace list would enumerate every
+                                // object in the bucket.
+                                if headers.method == Method::GET {
+                                    // A list may address a table subdirectory
+                                    // that is not an exact table path. Resolve
+                                    // the containing table directory; a
+                                    // bucket or namespace root does not
+                                    // resolve and stays subject to the tenant
+                                    // prefix check below.
+                                    match client
+                                        .table_privilege_by_prefix(
+                                            path.as_str(),
+                                            self.user.as_str(),
+                                            self.group.as_str(),
+                                        )
+                                        .await
+                                    {
+                                        Ok(Some(privilege)) if privilege.can_read() => {
+                                            match client
+                                                .direct_access_restricted_by_path(
+                                                    path.as_str(),
+                                                    self.user.as_str(),
+                                                    self.group.as_str(),
+                                                )
+                                                .await
+                                            {
+                                                Ok(Some(true)) => {
+                                                    error!(
+                                                        "List path {} is restricted",
+                                                        path
+                                                    );
+                                                    return Err(anyhow!(
+                                                        "List path {path} is not accessible"
+                                                    ));
+                                                }
+                                                Ok(_) => {}
+                                                Err(error) => {
+                                                    error!(
+                                                        "List path {} could not be checked: {error}",
+                                                        path
+                                                    );
+                                                    return Err(anyhow::Error::from(
+                                                        error,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        Ok(Some(_)) => {
+                                            error!("List path {} is not readable", path);
+                                            return Err(anyhow!(
+                                                "List path {path} is not accessible"
+                                            ));
+                                        }
+                                        Ok(None) => {
+                                            if !allowed_list_prefix(
+                                                path.as_str(),
+                                                &ctx.bucket,
+                                                self.group.as_str(),
+                                                self.user.as_str(),
+                                                &self.common_prefix,
+                                            ) {
+                                                error!(
+                                                    "List path {} is outside the tenant prefixes",
+                                                    path
+                                                );
+                                                return Err(anyhow!(
+                                                    "List path {path} is not accessible"
+                                                ));
+                                            }
+                                        }
+                                        Err(error) => {
+                                            error!(
+                                                "List path {} could not be checked: {error}",
+                                                path
+                                            );
+                                            return Err(anyhow::Error::from(error));
+                                        }
+                                    }
+                                }
                                 info!(
                                     "Path {} is not a table but is allowed to modify",
                                     path
@@ -731,6 +887,55 @@ fn parse_table_path(uri: &Uri, bucket: &str) -> String {
     }
 }
 
+/// Whether a list (or a non-table copy source) stays inside a prefix the
+/// tenant owns. Table prefixes are checked against the ACL separately; this
+/// only covers scratch, checkpoint and files directories.
+fn allowed_list_prefix(
+    path: &str,
+    bucket: &str,
+    group: &str,
+    user: &str,
+    common_prefix: &Option<String>,
+) -> bool {
+    (match common_prefix {
+        Some(prefix) => {
+            path.starts_with(format!("{prefix}/{group}/{user}").as_str())
+                || path.starts_with(format!("{prefix}/files").as_str())
+        }
+        None => {
+            path.starts_with(format!("s3://{bucket}/{group}/{user}").as_str())
+                || path.starts_with(format!("s3://{bucket}/files").as_str())
+        }
+    }) || {
+        starts_with_any(
+            path,
+            bucket,
+            group,
+            &["savepoint", "checkpoint", "resource-manager", "files"],
+            common_prefix,
+        )
+    }
+}
+
+/// Turn an `x-amz-copy-source` header (`/bucket/key`, optionally
+/// percent-encoded and with a query string) into the path form the ACL
+/// resolver uses. A cross-bucket copy is refused: this proxy serves one
+/// bucket and its metadata paths are bucket-qualified.
+fn copy_source_path(source: &str, bucket: &str) -> anyhow::Result<String> {
+    let path = source.split('?').next().unwrap_or(source);
+    let decoded = path.replace("%2F", "/").replace("%2f", "/");
+    let trimmed = decoded.trim_start_matches('/');
+    let (source_bucket, key) = trimmed
+        .split_once('/')
+        .ok_or_else(|| anyhow!("copy source {source:?} has no object key"))?;
+    if source_bucket != bucket {
+        return Err(anyhow!(
+            "cross-bucket copy from {source_bucket:?} to {bucket:?} is not supported"
+        ));
+    }
+    Ok(format!("s3://{bucket}/{key}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1153,5 +1358,59 @@ mod tests {
             return Err(err);
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_allowed_list_prefix() {
+        let prefix = Some("s3://bucket/warehouse".to_string());
+        assert!(allowed_list_prefix(
+            "s3://bucket/warehouse/team_a/alice",
+            "bucket",
+            "team_a",
+            "alice",
+            &prefix
+        ));
+        assert!(allowed_list_prefix(
+            "s3://bucket/warehouse/files",
+            "bucket",
+            "team_a",
+            "alice",
+            &prefix
+        ));
+        assert!(!allowed_list_prefix(
+            "s3://bucket/warehouse/team_b/bob",
+            "bucket",
+            "team_a",
+            "alice",
+            &prefix
+        ));
+        assert!(!allowed_list_prefix(
+            "s3://bucket/",
+            "bucket",
+            "team_a",
+            "alice",
+            &prefix
+        ));
+    }
+
+    #[test]
+    fn test_copy_source_path() {
+        assert_eq!(
+            copy_source_path("/bucket/warehouse/table/file.parquet", "bucket")
+                .expect("same-bucket source"),
+            "s3://bucket/warehouse/table/file.parquet"
+        );
+        assert_eq!(
+            copy_source_path(
+                "/bucket/warehouse/table%2Ffile.parquet?versionId=1",
+                "bucket"
+            )
+            .expect("decoded source"),
+            "s3://bucket/warehouse/table/file.parquet"
+        );
+        assert!(
+            copy_source_path("/other/table/file.parquet", "bucket").is_err(),
+            "a cross-bucket copy must be refused"
+        );
     }
 }
