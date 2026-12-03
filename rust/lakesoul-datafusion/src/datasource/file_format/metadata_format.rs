@@ -405,6 +405,7 @@ mod tests {
     fn table_info(properties: &str) -> Arc<TableInfo> {
         Arc::new(TableInfo {
             table_namespace: "default".to_string(),
+            pg_schema: "public".to_string(),
             table_name: "format_metadata".to_string(),
             properties: properties.to_string(),
             ..Default::default()

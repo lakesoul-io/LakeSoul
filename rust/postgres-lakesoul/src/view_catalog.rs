@@ -32,7 +32,7 @@ pub struct ViewCatalog {
     client: MetaDataClientRef,
     namespace: String,
     context: RwLock<Weak<SessionContext>>,
-    views: RwLock<BTreeMap<String, ViewEntry>>,
+    views: RwLock<BTreeMap<(String, String), ViewEntry>>,
 }
 
 impl std::fmt::Debug for ViewCatalog {
@@ -59,27 +59,33 @@ impl ViewCatalog {
         *self.context.write() = Arc::downgrade(context);
     }
 
-    pub fn table(&self, name: &str) -> Option<Arc<dyn TableProvider>> {
+    pub fn table(&self, schema: &str, name: &str) -> Option<Arc<dyn TableProvider>> {
         self.views
             .read()
-            .get(name)
+            .get(&(schema.to_string(), name.to_string()))
             .map(|entry| Arc::clone(&entry.provider))
     }
 
-    pub fn info(&self, name: &str) -> Option<PgViewInfo> {
-        self.views.read().get(name).map(|entry| entry.info.clone())
+    pub fn info(&self, schema: &str, name: &str) -> Option<PgViewInfo> {
+        self.views
+            .read()
+            .get(&(schema.to_string(), name.to_string()))
+            .map(|entry| entry.info.clone())
     }
 
-    pub fn names(&self) -> Vec<String> {
-        self.views.read().keys().cloned().collect()
+    pub fn names(&self, schema: &str) -> Vec<String> {
+        self.views
+            .read()
+            .keys()
+            .filter(|(view_schema, _)| view_schema == schema)
+            .map(|(_, name)| name.clone())
+            .collect()
     }
 
-    pub fn exists(&self, name: &str) -> bool {
-        self.views.read().contains_key(name)
-    }
-
-    fn visible(&self, info: &PgViewInfo) -> bool {
-        info.view_schema == "public"
+    pub fn exists(&self, schema: &str, name: &str) -> bool {
+        self.views
+            .read()
+            .contains_key(&(schema.to_string(), name.to_string()))
     }
 
     /// Plan a stored definition into a DataFusion view.
@@ -130,7 +136,7 @@ impl ViewCatalog {
     pub async fn install(&self, info: PgViewInfo) -> Result<Arc<dyn TableProvider>> {
         let provider = self.provider_for(&info).await?;
         self.views.write().insert(
-            info.view_name.clone(),
+            (info.view_schema.clone(), info.view_name.clone()),
             ViewEntry {
                 info,
                 provider: Arc::clone(&provider),
@@ -147,24 +153,21 @@ impl ViewCatalog {
             .list_pg_views(&self.namespace)
             .await
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        let names: BTreeSet<String> = views
+        let keys: BTreeSet<(String, String)> = views
             .iter()
-            .filter(|view| self.visible(view))
-            .map(|view| view.view_name.clone())
+            .map(|view| (view.view_schema.clone(), view.view_name.clone()))
             .collect();
-        let mut pending: Vec<PgViewInfo> = views
-            .into_iter()
-            .filter(|view| self.visible(view))
-            .collect();
+        let mut pending: Vec<PgViewInfo> = views.into_iter().collect();
         loop {
             let mut failed = Vec::new();
             let mut progressed = false;
             for info in pending {
                 match self.provider_for(&info).await {
                     Ok(provider) => {
-                        self.views
-                            .write()
-                            .insert(info.view_name.clone(), ViewEntry { info, provider });
+                        self.views.write().insert(
+                            (info.view_schema.clone(), info.view_name.clone()),
+                            ViewEntry { info, provider },
+                        );
                         progressed = true;
                     }
                     Err(error) => failed.push((info, error)),
@@ -187,34 +190,35 @@ impl ViewCatalog {
         }
         // Drop entries that no longer exist in metadata (or are no longer
         // visible to this connection).
-        self.views.write().retain(|name, _| names.contains(name));
+        self.views.write().retain(|key, _| keys.contains(key));
         Ok(())
     }
 
     /// Resolve a view name that was not loaded at connection start.
     pub async fn ensure_loaded(
         &self,
+        schema: &str,
         name: &str,
     ) -> Result<Option<Arc<dyn TableProvider>>> {
-        if let Some(table) = self.table(name) {
+        if let Some(table) = self.table(schema, name) {
             return Ok(Some(table));
         }
         self.load_all().await?;
-        Ok(self.table(name))
+        Ok(self.table(schema, name))
     }
 
-    pub fn remove(&self, name: &str) -> Option<Arc<dyn TableProvider>> {
+    pub fn remove(&self, schema: &str, name: &str) -> Option<Arc<dyn TableProvider>> {
         self.views
             .write()
-            .remove(name)
+            .remove(&(schema.to_string(), name.to_string()))
             .map(|entry| Arc::clone(&entry.provider))
     }
 
-    pub fn rename(&self, old: &str, new: &str) {
+    pub fn rename(&self, schema: &str, old: &str, new: &str) {
         let mut views = self.views.write();
-        if let Some(mut entry) = views.remove(old) {
+        if let Some(mut entry) = views.remove(&(schema.to_string(), old.to_string())) {
             entry.info.view_name = new.to_string();
-            views.insert(new.to_string(), entry);
+            views.insert((schema.to_string(), new.to_string()), entry);
         }
     }
 }

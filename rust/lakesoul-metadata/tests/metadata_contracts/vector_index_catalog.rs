@@ -336,6 +336,7 @@ async fn drop_table_cleans_index_rows() -> Result<()> {
             partitions: String::new(),
             domain: "public".to_string(),
             creator: String::new(),
+            pg_schema: "public".to_string(),
         })
         .await?;
 

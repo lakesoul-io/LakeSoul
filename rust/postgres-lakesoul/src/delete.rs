@@ -221,6 +221,7 @@ async fn plan_with(
     status: TransactionStatus,
 ) -> PgWireResult<DeletePlan> {
     let (table_ref, table_name) = target_reference(&table_object(delete)?, database)?;
+    crate::insert::ensure_target_schema(session_context, database, &table_ref)?;
     let provider = resolve_delete_provider(session_context, delete, &table_ref)
         .await
         .map_err(plan_error)?;

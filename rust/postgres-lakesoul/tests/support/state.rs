@@ -446,12 +446,32 @@ pub(super) async fn namespace_table_names(
         OPERATION_TIMEOUT,
         "list metadata tables",
         client.query(
-            "SELECT table_name FROM public.table_info WHERE table_namespace = $1 ORDER BY table_name",
+            "SELECT table_name FROM public.table_info WHERE table_namespace = $1 AND pg_schema = 'public' ORDER BY table_name",
             &[&namespace],
         ),
     )
     .await?;
     Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// Tables in PostgreSQL-only schemas, which the public drop-by-name path
+/// cannot address. Cleanup removes them by table id before deleting the
+/// namespace.
+pub(super) async fn namespace_custom_tables(
+    client: &Client,
+    namespace: &str,
+) -> Result<Vec<(String, String)>> {
+    let rows = bounded(
+        OPERATION_TIMEOUT,
+        "list custom-schema tables",
+        client.query(
+            "SELECT table_id, table_path FROM public.table_info \
+             WHERE table_namespace = $1 AND pg_schema <> 'public'",
+            &[&namespace],
+        ),
+    )
+    .await?;
+    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
 }
 
 /// Every table id that a `table_info`, `table_name_id` or `table_path_id` row

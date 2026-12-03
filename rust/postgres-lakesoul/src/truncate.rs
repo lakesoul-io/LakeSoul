@@ -164,6 +164,7 @@ async fn prepare_table(
 ) -> PgWireResult<Option<TruncateTarget>> {
     let (table_ref, table_name) =
         target_reference(&TableObject::TableName(target.name.clone()), database)?;
+    crate::insert::ensure_target_schema(session_context, database, &table_ref)?;
     let provider = match session_context.table_provider(table_ref).await {
         Ok(provider) => provider,
         Err(error) if truncate.if_exists && is_table_not_found(&error) => {

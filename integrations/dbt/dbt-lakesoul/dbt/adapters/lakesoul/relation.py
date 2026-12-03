@@ -16,12 +16,13 @@ _IDENTIFIER_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 
 @dataclass(frozen=True, eq=False, repr=False)
 class LakesoulRelation(PostgresRelation):
-    """A relation that lives in the ``public`` schema of one namespace.
+    """A relation that lives in one PostgreSQL schema of one namespace.
 
     The database is the LakeSoul namespace for the connection and is omitted
     from a relation in that namespace. A relation that names another namespace
     keeps the database component so the endpoint rejects it instead of silently
-    reading the connected namespace.
+    reading the connected namespace. ``public`` is the shared LakeSoul layer;
+    other schemas are PostgreSQL-only.
     """
 
     include_policy: Policy = field(
@@ -40,11 +41,8 @@ class LakesoulRelation(PostgresRelation):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.schema is not None and self.schema.lower() != "public":
-            raise DbtRuntimeError(
-                'LakeSoul dbt adapter only supports schema "public"; got '
-                f"schema {self.schema!r}"
-            )
+        if self.schema is not None and not self.schema.strip():
+            raise DbtRuntimeError("LakeSoul dbt adapter requires a schema name")
         if self.identifier is not None and not _IDENTIFIER_RE.match(self.identifier):
             raise DbtRuntimeError(
                 "LakeSoul dbt adapter only supports lowercase, unquoted relation "

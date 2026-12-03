@@ -125,6 +125,34 @@ impl LakeSoulTable {
         }
     }
 
+    /// Resolve a table by PostgreSQL schema and name. Non-public schemas keep
+    /// their rows only in `table_info` (there is no `table_name_id` row), so
+    /// the lookup must carry the schema.
+    pub async fn for_namespace_schema_and_name(
+        namespace: &str,
+        schema: &str,
+        table_name: &str,
+        client: Option<MetaDataClientRef>,
+    ) -> Result<Self, Report<LakeSoulMetaDataError>> {
+        let client = match client {
+            Some(client) => client,
+            None => Arc::new(MetaDataClient::from_env().await?),
+        };
+        let table_info = client
+            .get_table_info_by_schema_and_table_name(table_name, namespace, schema)
+            .await?;
+        if let Some(table_info) = table_info {
+            Self::try_new_with_client_and_table_info(client, table_info)
+                .await
+                .map_err(|e| report!(LakeSoulMetaDataError::Internal(e.to_string())))
+        } else {
+            Err(report!(LakeSoulMetaDataError::NotFound(format!(
+                "Table '{}' in '{}.{}' not found",
+                table_name, namespace, schema
+            ))))
+        }
+    }
+
     /// Create a new LakeSoulTable from a MetaDataClient and TableInfo.
     pub async fn try_new_with_client_and_table_info(
         client: MetaDataClientRef,

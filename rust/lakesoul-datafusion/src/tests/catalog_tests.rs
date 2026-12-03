@@ -108,6 +108,7 @@ fn random_tables(
                 partitions: ";range,hash".to_string(),
                 domain: np.domain.clone(),
                 creator: String::new(),
+                pg_schema: "public".to_string(),
             })
         }
         ret.push((np, v));
@@ -842,6 +843,7 @@ fn vortex_write_layout_properties_reach_the_io_config() {
             .create_table(TableInfo {
                 table_id: format!("table_{table_name}"),
                 table_namespace: "default".to_string(),
+                pg_schema: "public".to_string(),
                 table_name: table_name.to_string(),
                 table_path,
                 table_schema,

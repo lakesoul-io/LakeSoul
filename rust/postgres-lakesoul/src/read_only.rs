@@ -552,10 +552,14 @@ impl ReadOnlyStatementGuard {
             // DDL is claimed by `DdlStatementHook`, which refuses the
             // unsupported clauses itself.
             Statement::CreateTable(_)
+            | Statement::CreateSchema { .. }
             | Statement::CreateView(_)
             | Statement::CreateDatabase { .. } => true,
             Statement::Drop { object_type, .. } => {
-                matches!(object_type, ObjectType::Table | ObjectType::View)
+                matches!(
+                    object_type,
+                    ObjectType::Table | ObjectType::View | ObjectType::Schema
+                )
             }
             Statement::Discard { object_type } => {
                 matches!(object_type, DiscardObject::ALL)
@@ -738,7 +742,6 @@ mod tests {
         "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1",
         "COPY t TO STDOUT",
         "COPY t FROM STDIN",
-        "CREATE SCHEMA s",
         "ALTER TABLE t ADD COLUMN b INT",
         "GRANT SELECT ON t TO u",
         "REVOKE SELECT ON t FROM u",
@@ -825,7 +828,7 @@ mod tests {
             ("CREATE VIEW v AS SELECT 1", true),
             ("DROP INDEX i", false),
             ("ALTER TABLE t ADD COLUMN b INT", false),
-            ("CREATE SCHEMA s", false),
+            ("CREATE SCHEMA s", true),
         ] {
             let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
                 .unwrap_or_else(|error| panic!("{sql}: {error}"));

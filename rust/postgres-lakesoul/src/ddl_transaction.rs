@@ -19,6 +19,13 @@ use lakesoul_metadata::{
 };
 use lakesoul_metadata_proto::entity::TableInfo;
 
+/// Key of a table or view in the block overlay. Both components are kept:
+/// `public.foo` and `marts.foo` are different relations even though the
+/// published metadata lookup for `public` is namespace+name only.
+pub(crate) fn pending_key(schema: &str, name: &str) -> String {
+    format!("{schema}.{name}")
+}
+
 /// The session-local view of unpublished DDL.
 ///
 /// `PgPublicSchema` consults this before the published metadata view; the
@@ -91,16 +98,31 @@ impl PendingCatalog {
         self.hidden_views.insert(name);
     }
 
-    pub(crate) fn view_names(&self) -> Vec<String> {
-        self.views.keys().cloned().collect()
+    pub(crate) fn view_names(&self, schema: &str) -> Vec<String> {
+        let prefix = format!("{schema}.");
+        let mut names: Vec<String> = self
+            .views
+            .keys()
+            .filter_map(|key| key.strip_prefix(&prefix).map(str::to_string))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
     }
 
     /// Merge the overlay into a published table-name listing.
-    pub(crate) fn table_names(&self, mut published: Vec<String>) -> Vec<String> {
-        published.retain(|name| !self.hidden.contains(name));
-        for name in self.tables.keys() {
-            if !published.contains(name) {
-                published.push(name.clone());
+    pub(crate) fn table_names(
+        &self,
+        schema: &str,
+        mut published: Vec<String>,
+    ) -> Vec<String> {
+        let prefix = format!("{schema}.");
+        published.retain(|name| !self.hidden.contains(&pending_key(schema, name)));
+        for key in self.tables.keys() {
+            if let Some(name) = key.strip_prefix(&prefix)
+                && !published.iter().any(|existing| existing == name)
+            {
+                published.push(name.to_string());
             }
         }
         published

@@ -28,9 +28,9 @@ def test_schema_is_normalized_to_public():
     assert credentials.type == "lakesoul"
 
 
-def test_non_public_schema_is_rejected():
-    with pytest.raises(DbtRuntimeError, match="only supports schema"):
-        _credentials(schema="analytics")
+def test_custom_schema_is_kept():
+    credentials = _credentials(schema="analytics")
+    assert credentials.schema == "analytics"
 
 
 def test_missing_database_is_rejected():
@@ -59,13 +59,14 @@ def test_relation_keeps_another_namespace(monkeypatch):
     assert relation.render() == "other.public.orders"
 
 
-def test_relation_rejects_non_public_schema():
-    with pytest.raises(DbtRuntimeError, match="only supports schema"):
-        LakesoulRelation.create(
-            database="default",
-            schema="analytics",
-            identifier="orders",
-        )
+def test_relation_renders_custom_schema():
+    relation = LakesoulRelation.create(
+        database="default",
+        schema="analytics",
+        identifier="orders",
+        quote_policy={"database": False, "schema": False, "identifier": False},
+    )
+    assert relation.render() == "analytics.orders"
 
 
 def test_relation_rejects_unquoted_identifier():

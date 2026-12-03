@@ -201,6 +201,7 @@ async fn rebuild_table_identity(
             table_schema_arrow_ipc: schema_ipc,
             table_schema_arrow_ipc_json_hash: schema_ipc_hash,
             table_namespace: "default".to_string(),
+            pg_schema: "public".to_string(),
             properties: serde_json::to_string(&LakeSoulTableProperty {
                 hash_bucket_num: Some(String::from("4")),
                 file_format: Some(String::from("parquet")),

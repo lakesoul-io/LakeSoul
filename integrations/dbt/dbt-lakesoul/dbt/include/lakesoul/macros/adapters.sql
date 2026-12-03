@@ -3,15 +3,13 @@
    SPDX-License-Identifier: Apache-2.0 #}
 
 {% macro lakesoul__generate_schema_name(custom_schema_name, node) -%}
-  {%- set normalized = custom_schema_name | trim | lower if custom_schema_name is not none else none -%}
-  {%- if normalized is not none and normalized not in ['public', 'dbt_test__audit'] -%}
-    {{ exceptions.raise_compiler_error(
-      "LakeSoul dbt adapter only supports schema \"public\"; got custom schema "
-      ~ custom_schema_name ~ ". Remove custom schema configs and keep the target "
-      ~ "schema set to public."
-    ) }}
+  {%- set default_schema = target.schema -%}
+  {%- if custom_schema_name is none -%}
+    {{ return(default_schema) }}
+  {%- else -%}
+    {#- dbt's default convention: <target schema>_<custom schema>. #}
+    {{ return(default_schema ~ '_' ~ (custom_schema_name | trim)) }}
   {%- endif -%}
-  {{ return('public') }}
 {%- endmacro %}
 
 
@@ -29,21 +27,23 @@
 
 
 {% macro lakesoul__create_schema(relation) -%}
-  {%- if relation.schema is not none and relation.schema | lower != 'public' -%}
-    {{ exceptions.raise_compiler_error(
-      "LakeSoul dbt adapter only supports schema \"public\"; cannot create schema "
-      ~ relation.schema ~ "."
-    ) }}
+  {%- if relation.database -%}
+    {{ adapter.verify_database(relation.database) }}
   {%- endif -%}
+  {%- call statement('create_schema') -%}
+    create schema if not exists {{ relation.without_identifier().include(database=False) }}
+  {%- endcall -%}
 {%- endmacro %}
 
 
 {% macro lakesoul__drop_schema(relation) -%}
-  {%- if relation.schema is not none and relation.schema | lower != 'public' -%}
-    {{ exceptions.raise_compiler_error(
-      "LakeSoul dbt adapter only supports schema \"public\"; cannot drop schema "
-      ~ relation.schema ~ "."
-    ) }}
+  {%- if relation.database -%}
+    {{ adapter.verify_database(relation.database) }}
+  {%- endif -%}
+  {%- if relation.schema is none or relation.schema | lower != 'public' -%}
+    {%- call statement('drop_schema') -%}
+      drop schema if exists {{ relation.without_identifier().include(database=False) }}
+    {%- endcall -%}
   {%- endif -%}
 {%- endmacro %}
 
@@ -53,20 +53,24 @@
     {{ adapter.verify_database(database) }}
   {%- endif -%}
   {% call statement('list_schemas', fetch_result=True, auto_begin=False) %}
-    select 'public' as schema_name
+    select nspname as schema_name
+    from pg_catalog.pg_namespace
+    where nspname not in ('pg_catalog', 'information_schema', 'pg_temp')
+      and nspname not like 'pg_toast%'
+    order by nspname
   {% endcall %}
   {{ return(load_result('list_schemas').table) }}
 {%- endmacro %}
 
 
 {% macro lakesoul__check_schema_exists(information_schema, schema) -%}
-  {%- if schema | lower != 'public' -%}
-    {{ exceptions.raise_compiler_error(
-      "LakeSoul dbt adapter only supports schema \"public\"; got schema " ~ schema ~ "."
-    ) }}
+  {%- if information_schema.database -%}
+    {{ adapter.verify_database(information_schema.database) }}
   {%- endif -%}
   {% call statement('check_schema_exists', fetch_result=True, auto_begin=False) %}
-    select 1 as count
+    select count(*) as count
+    from pg_catalog.pg_namespace
+    where nspname = '{{ schema }}'
   {% endcall %}
   {{ return(load_result('check_schema_exists').table) }}
 {%- endmacro %}

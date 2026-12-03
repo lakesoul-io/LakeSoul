@@ -347,7 +347,7 @@ impl PolicyStatementHook {
     }
 
     fn table_name(&self, name: &ObjectName) -> PgWireResult<String> {
-        target_table(&self.database, name)
+        Ok(target_table(&self.database, name)?.bare().to_string())
     }
 
     async fn table_id(

@@ -37,6 +37,7 @@ async fn create_table(
             partitions: ";".to_string(),
             domain: domain.to_string(),
             creator: creator.to_string(),
+            pg_schema: "public".to_string(),
         })
         .await
         .unwrap();
@@ -190,6 +191,7 @@ async fn create_table_in(
             partitions: ";".to_string(),
             domain: domain.to_string(),
             creator: creator.to_string(),
+            pg_schema: "public".to_string(),
         })
         .await
         .unwrap();
@@ -215,6 +217,7 @@ async fn path_resolution_matches_table_resolution() {
             partitions: ";".to_string(),
             domain: "team_a".to_string(),
             creator: "alice".to_string(),
+            pg_schema: "public".to_string(),
         })
         .await
         .unwrap();

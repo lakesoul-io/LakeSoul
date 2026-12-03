@@ -65,6 +65,10 @@ const MISS_REFRESH_GAP: Duration = Duration::from_secs(1);
 pub struct CatalogView {
     namespaces: Vec<String>,
     tables: HashMap<String, Vec<String>>,
+    /// Namespace → PostgreSQL schemas from the PG-only schema registry.
+    schemas: HashMap<String, Vec<String>>,
+    /// Namespace → PostgreSQL schema → table names.
+    schema_tables: HashMap<String, HashMap<String, Vec<String>>>,
     /// Namespace → ASCII-lower-cased table name → the table's RBAC domain,
     /// from the same `table_name_id` rows as `tables`.
     table_domains: HashMap<String, HashMap<String, String>>,
@@ -90,6 +94,38 @@ impl CatalogView {
     /// part of this view.
     pub fn tables(&self, namespace: &str) -> Option<&[String]> {
         self.tables.get(namespace).map(Vec::as_slice)
+    }
+
+    /// PostgreSQL schemas registered for `namespace` as of the last refresh.
+    pub fn schemas(&self, namespace: &str) -> &[String] {
+        self.schemas.get(namespace).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `schema` is registered for `namespace` in this view.
+    pub fn has_schema(&self, namespace: &str, schema: &str) -> bool {
+        self.schemas(namespace)
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(schema))
+    }
+
+    /// Table names of one PostgreSQL schema in `namespace`.
+    pub fn schema_tables(&self, namespace: &str, schema: &str) -> &[String] {
+        self.schema_tables
+            .get(namespace)
+            .and_then(|schemas| schemas.get(schema))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether `table` is listed in one PostgreSQL schema.
+    pub fn is_schema_table_exists(
+        &self,
+        namespace: &str,
+        schema: &str,
+        table: &str,
+    ) -> bool {
+        self.schema_tables(namespace, schema)
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(table))
     }
 
     /// When this view was last fully refreshed, `None` while it has never been
@@ -181,6 +217,33 @@ impl CatalogSnapshot {
             .to_vec()
     }
 
+    /// PostgreSQL schemas of `namespace` as of the last refresh.
+    pub fn schemas(&self, namespace: &str) -> Vec<String> {
+        self.view.read().schemas(namespace).to_vec()
+    }
+
+    /// Whether `schema` is registered for `namespace` in the view.
+    pub fn has_schema(&self, namespace: &str, schema: &str) -> bool {
+        self.view.read().has_schema(namespace, schema)
+    }
+
+    /// Table names of one PostgreSQL schema as of the last refresh.
+    pub fn schema_tables(&self, namespace: &str, schema: &str) -> Vec<String> {
+        self.view.read().schema_tables(namespace, schema).to_vec()
+    }
+
+    /// Whether `table` exists in one PostgreSQL schema in the view.
+    pub fn is_schema_table_exists(
+        &self,
+        namespace: &str,
+        schema: &str,
+        table: &str,
+    ) -> bool {
+        self.view
+            .read()
+            .is_schema_table_exists(namespace, schema, table)
+    }
+
     /// Whether `namespace` exists in the view.
     pub fn has_namespace(&self, namespace: &str) -> bool {
         self.view.read().tables.contains_key(namespace)
@@ -241,12 +304,27 @@ impl CatalogSnapshot {
     async fn fetch_and_publish(&self) -> Result<()> {
         let namespaces = self.client.get_all_namespace().await?;
         let mut tables = HashMap::with_capacity(namespaces.len());
+        let mut schemas = HashMap::with_capacity(namespaces.len());
+        let mut schema_tables = HashMap::with_capacity(namespaces.len());
         let mut table_domains = HashMap::with_capacity(namespaces.len());
         for namespace in &namespaces {
             let ids = self
                 .client
                 .get_all_table_name_id_by_namespace(&namespace.namespace)
                 .await?;
+            schemas.insert(
+                namespace.namespace.clone(),
+                self.client.list_pg_schemas(&namespace.namespace).await?,
+            );
+            let mut by_schema: HashMap<String, Vec<String>> = HashMap::new();
+            for (schema, table) in self
+                .client
+                .list_pg_schema_tables(&namespace.namespace)
+                .await?
+            {
+                by_schema.entry(schema).or_default().push(table);
+            }
+            schema_tables.insert(namespace.namespace.clone(), by_schema);
             table_domains.insert(
                 namespace.namespace.clone(),
                 ids.iter()
@@ -261,6 +339,8 @@ impl CatalogSnapshot {
         *self.view.write() = CatalogView {
             namespaces: namespaces.into_iter().map(|np| np.namespace).collect(),
             tables,
+            schemas,
+            schema_tables,
             table_domains,
             refreshed_at: Some(Instant::now()),
         };
@@ -419,6 +499,8 @@ mod tests {
                 "sales".to_string(),
                 vec!["Orders".to_string(), "items".to_string()],
             )]),
+            schemas: HashMap::new(),
+            schema_tables: HashMap::new(),
             table_domains: HashMap::from([(
                 "sales".to_string(),
                 HashMap::from([

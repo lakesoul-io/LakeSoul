@@ -1241,7 +1241,12 @@ impl LakeSoulTableProvider {
 
         let table_info = Arc::new(TableInfo {
             table_id: format!("table_{}", uuid::Uuid::new_v4()),
-            table_namespace: cmd.name.schema().unwrap_or("default").to_string(),
+            table_namespace: cmd
+                .options
+                .get("lakesoul_namespace")
+                .cloned()
+                .or_else(|| cmd.name.schema().map(str::to_string))
+                .unwrap_or_else(|| "default".to_string()),
             table_name: case_fold_table_name(cmd.name.table()),
             table_schema,
             table_schema_arrow_ipc,
@@ -1303,6 +1308,7 @@ impl LakeSoulTableProvider {
                 .cloned()
                 .unwrap_or_else(|| "public".to_string()),
             creator: cmd.options.get(CREATOR_OPTION).cloned().unwrap_or_default(),
+            pg_schema: cmd.options.get("pg_schema").cloned().unwrap_or_default(),
         });
         // The object-store options captured on the session (`fs.s3a.*`, …)
         // must reach the table's io config: stores built outside the session

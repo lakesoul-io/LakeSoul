@@ -410,6 +410,7 @@ async fn ensure_target(
         table_path,
         domain: "public".to_string(),
         creator: String::new(),
+        pg_schema: String::new(),
     };
 
     let created = meta

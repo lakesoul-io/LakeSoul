@@ -327,6 +327,7 @@ async fn create_table_inner(
             table_schema_arrow_ipc,
             table_schema_arrow_ipc_json_hash,
             table_namespace: "default".to_string(),
+            pg_schema: "public".to_string(),
             properties: serde_json::to_string(&LakeSoulTableProperty {
                 hash_bucket_num: Some(
                     config
@@ -427,6 +428,7 @@ pub(crate) async fn create_partitioned_vector_table(
             table_schema_arrow_ipc,
             table_schema_arrow_ipc_json_hash,
             table_namespace: "default".to_string(),
+            pg_schema: "public".to_string(),
             properties: serde_json::to_string(&LakeSoulTableProperty {
                 hash_bucket_num: Some(String::from("1")),
                 vector_index_columns,
@@ -483,6 +485,7 @@ pub(crate) async fn create_cdc_vector_table(
             table_schema_arrow_ipc,
             table_schema_arrow_ipc_json_hash,
             table_namespace: "default".to_string(),
+            pg_schema: "public".to_string(),
             properties: serde_json::to_string(&LakeSoulTableProperty {
                 hash_bucket_num: Some(String::from("1")),
                 cdc_change_column: Some(String::from("op")),
@@ -561,6 +564,7 @@ async fn create_cdc_table_inner(
             table_schema_arrow_ipc,
             table_schema_arrow_ipc_json_hash,
             table_namespace: "default".to_string(),
+            pg_schema: "public".to_string(),
             properties: serde_json::to_string(&LakeSoulTableProperty {
                 hash_bucket_num: Some(String::from("4")),
                 cdc_change_column: Some(String::from("op")),

@@ -42,6 +42,10 @@ message TableInfo {
   string domain = 9;
   //  Logical owner of the table (the client user for PG wire sessions).
   string creator = 12;
+  //  PostgreSQL schema of the table. Empty means 'public'. Schemas are a
+  //  PostgreSQL-only grouping: non-public tables are absent from
+  //  table_name_id, so Spark/Flink keep their catalog.database.table view.
+  string pg_schema = 13;
 }
 
 //  Version information for specific table range partitions

@@ -34,11 +34,14 @@ create table if not exists table_info
     partitions      text,
     domain          text default 'public',
     creator         text default current_user,
+    pg_schema       text not null default 'public',
     primary key (table_id)
 );
 ALTER TABLE table_info ADD COLUMN IF NOT EXISTS table_schema_arrow_ipc bytea;
 ALTER TABLE table_info ADD COLUMN IF NOT EXISTS table_schema_arrow_ipc_json_hash text;
+ALTER TABLE table_info ADD COLUMN IF NOT EXISTS pg_schema text not null default 'public';
 CREATE INDEX CONCURRENTLY IF NOT EXISTS table_info_name_index ON table_info (table_namespace, table_name);
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS table_info_schema_name_index ON table_info (table_namespace, pg_schema, table_name) WHERE table_name <> '';
 CREATE INDEX CONCURRENTLY IF NOT EXISTS table_info_path_index ON table_info (table_path);
 
 create table if not exists table_name_id
@@ -882,4 +885,15 @@ create table if not exists pg.views
     created_at                        timestamptz not null default now(),
     updated_at                        timestamptz not null default now(),
     constraint pg_views_relation_key unique (view_namespace, view_schema, view_name)
+);
+
+-- PostgreSQL-only schema registry. A schema is visible to every connection as
+-- soon as it is created, even before its first table or view exists. `public`
+-- is implicit and is not stored here.
+create table if not exists pg.schemas
+(
+    schema_namespace text not null references namespace (namespace) on delete cascade,
+    schema_name      text not null,
+    created_at       timestamptz not null default now(),
+    primary key (schema_namespace, schema_name)
 );

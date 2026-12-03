@@ -286,6 +286,7 @@ where
     let (_status, database) = request_context(client)?;
     let (table_ref, written) =
         target_reference(&TableObject::TableName(table_name.clone()), &database)?;
+    crate::insert::ensure_target_schema(session_context, &database, &table_ref)?;
     let provider = session_context
         .table_provider(table_ref.clone())
         .await

@@ -25,19 +25,20 @@ class LakesoulCredentials(PostgresCredentials):
                 "LakeSoul dbt adapter requires a database name. "
                 "It is the LakeSoul namespace served by the connection."
             )
-        if self.schema is None or self.schema.strip().lower() != "public":
+        if self.schema is None or not self.schema.strip():
             raise DbtRuntimeError(
-                'LakeSoul dbt adapter only supports schema "public"; got '
-                f"schema {self.schema!r}. Set the target schema to public and "
-                "remove custom schema configs."
+                'LakeSoul dbt adapter requires a target schema. Use "public" '
+                "for the shared layer or a PostgreSQL-only schema name."
             )
         if self.role:
             raise DbtRuntimeError(
                 "LakeSoul dbt adapter does not support the profile 'role' "
                 "option yet. Use the endpoint's user/JWT authentication instead."
             )
-        # Keep the canonical spelling even if the profile used "PUBLIC".
-        self.schema = "public"
+        schema = self.schema.strip()
+        # Keep the canonical spelling of the shared layer; custom schema names
+        # are PostgreSQL identifiers and may be case-sensitive when quoted.
+        self.schema = "public" if schema.lower() == "public" else schema
 
     @property
     def type(self) -> str:

@@ -651,6 +651,7 @@ pub async fn create_ivm_table(
             ),
             domain: "public".to_string(),
             creator: String::new(),
+            pg_schema: String::new(),
         })
         .await?;
 
@@ -2787,6 +2788,7 @@ mod epoch_column_tests {
             partitions: ";id".to_string(),
             domain: "public".to_string(),
             creator: String::new(),
+            pg_schema: "public".to_string(),
         };
         client.create_table(info.clone()).await.unwrap();
         client

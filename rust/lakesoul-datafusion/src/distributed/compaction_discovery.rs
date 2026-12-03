@@ -367,6 +367,7 @@ impl CompactionCoordinator {
                     partitions: r.text("partitions")?,
                     domain: r.text("domain")?,
                     creator: r.text("creator")?,
+                    pg_schema: String::new(),
                 });
             }
         }
