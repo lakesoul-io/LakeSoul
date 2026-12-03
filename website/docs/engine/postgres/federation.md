@@ -230,6 +230,9 @@ own batches; there is no global transaction across tasks.
   explicit cast or a compatible declared column.
 - A query reads each foreign table through its own remote connection; two
   foreign tables in one query do not share a remote transaction snapshot.
+- An incremental view may read a foreign table only as the right side of a
+  `LEFT JOIN`; see [External tables as dimensions](../incremental-sql/external-tables.md).
+  The external content is read at refresh time and is never versioned.
 
 ## External files on S3 (`external_file_wrapper`)
 
@@ -371,3 +374,19 @@ same-bucket credential limitation described above apply to writes as well.
 The target must use an unpartitioned directory; Hive-style partition columns are
 not written. An INSERT does not create a LakeSoul commit, so there is no
 snapshot, time travel or atomic visibility across the appended files.
+
+## Incremental views
+
+A foreign table can be the dimension side of an incremental view:
+
+```sql
+INSERT INTO enriched_orders
+SELECT o.id, o.amount, c.segment
+FROM orders o
+LEFT JOIN remote_customers c ON o.customer_id = c.id;
+```
+
+The accepted shape, processing-time lookup semantics, target keying and
+credentials are documented in
+[External tables as dimensions](../incremental-sql/external-tables.md); this
+page covers the foreign-table DDL itself.

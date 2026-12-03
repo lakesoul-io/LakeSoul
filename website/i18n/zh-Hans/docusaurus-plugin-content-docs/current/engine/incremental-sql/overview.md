@@ -56,4 +56,5 @@ LakeSoul 不引入 `CREATE MATERIALIZED VIEW`，也不引入物化视图、流�
 
 - [上手](getting-started.md)
 - [支持的查询](supported-queries.md)
+- [外部表作为维表](external-tables.md)
 - [一致性与限制](consistency-and-limits.md)

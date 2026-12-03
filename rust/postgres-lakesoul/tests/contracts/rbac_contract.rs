@@ -16,8 +16,9 @@
 //! neither listed nor connectable, other domains' tables are `42P01` to every
 //! statement and absent from the catalogs, new tables are created in the
 //! creator's domain, detached jobs keep their submitter's domain, and the
-//! paths that cannot apply the filter (subscriptions, IVM maintenance) are
-//! refused with `42501`.
+//! paths that cannot apply the filter (subscriptions) are refused with
+//! `42501`. IVM maintenance is authorized as its connection; its own
+//! contracts are in `ivm_contract.rs`.
 
 use crate::support;
 
@@ -139,7 +140,7 @@ async fn rbac_domain_enforcement_contract() -> Result<()> {
             extended_protocol_hides_too(&alice, &bob).await?;
             detached_jobs_keep_the_domain(&alice, &bob).await?;
             jobs_are_confined_to_the_domain(h, &alice).await?;
-            unfiltered_paths_are_refused(&alice).await?;
+            subscriptions_are_refused(&alice).await?;
             cross_process_creation(h, &alice, &bob).await?;
             stale_drop_cannot_reach_a_replacement(h, &alice, &bob).await?;
 
@@ -465,28 +466,16 @@ async fn jobs_are_confined_to_the_domain(h: &Harness, alice: &Client) -> Result<
     Ok(())
 }
 
-/// Subscriptions and IVM maintenance cannot apply the filter, so they are
-/// refused outright.
-async fn unfiltered_paths_are_refused(alice: &Client) -> Result<()> {
+/// A subscription writes through the metadata client, past the connection's
+/// domain filter, so it is refused outright.
+async fn subscriptions_are_refused(alice: &Client) -> Result<()> {
     expect_sqlstate(
         alice,
         "rbac-subscription-refused",
         "DROP SUBSCRIPTION IF EXISTS rbac_no_such_subscription",
         &SqlState::INSUFFICIENT_PRIVILEGE,
     )
-    .await?;
-    alice.batch_execute("SET lakesoul.ivm.enabled = on").await?;
-    let refused = expect_sqlstate(
-        alice,
-        "rbac-ivm-refused",
-        &format!("INSERT INTO {OWNED} SELECT id + 10, val FROM {OWNED}"),
-        &SqlState::INSUFFICIENT_PRIVILEGE,
-    )
-    .await;
-    alice
-        .batch_execute("SET lakesoul.ivm.enabled = off")
-        .await?;
-    refused
+    .await
 }
 
 /// A table another engine creates in team A is resolved for alice at once,

@@ -66,6 +66,7 @@ Ties at the boundary are broken by the source primary keys.
 | `CROSS JOIN` | Both sides keyed |
 | `LEFT`, `RIGHT`, `FULL` outer equi-joins | Unmatched identities are nullable |
 | `IS NOT DISTINCT FROM` join keys | Matches NULL with NULL for plain columns |
+| `fact LEFT JOIN <foreign table> d ON f.k = d.k` | An external table as a processing-time dimension; see [External tables as dimensions](external-tables.md) |
 
 ## Set operations
 
@@ -95,5 +96,6 @@ Ties at the boundary are broken by the source primary keys.
 
 ## Next
 
+- [External tables as dimensions](external-tables.md)
 - [Consistency and limits](consistency-and-limits.md)
 - [Getting started](getting-started.md)

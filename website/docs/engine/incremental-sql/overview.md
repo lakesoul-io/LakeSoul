@@ -78,4 +78,5 @@ belongs to the external orchestrator.
 
 - [Getting started](getting-started.md)
 - [Supported queries](supported-queries.md)
+- [External tables as dimensions](external-tables.md)
 - [Consistency and limits](consistency-and-limits.md)

@@ -1478,9 +1478,12 @@ impl IvmSqlExecutor {
             return Err(rootcause::report!(
                 "target table `{}` does not match the view schema of this \
                  statement: create it with the view's columns and primary key \
-                 {:?} (an external join writes its maintenance state directly)",
+                 {:?} (an external join writes its maintenance state directly); \
+                 expected {}, found {}",
                 mv.table_name,
-                keys
+                keys,
+                schema_fields_summary(&expected),
+                schema_fields_summary(&mv.schema)
             ));
         }
         if needs_sink && fallback {
@@ -1493,8 +1496,11 @@ impl IvmSqlExecutor {
                 _ => String::new(),
             };
             return Err(rootcause::report!(
-                "target table `{}` does not match the view schema of this statement{reason}",
-                mv.table_name
+                "target table `{}` does not match the view schema of this statement{reason}: \
+                 expected {}, found {}",
+                mv.table_name,
+                schema_fields_summary(&expected),
+                schema_fields_summary(&mv.schema)
             ));
         }
         // Validate the target's IVM bookkeeping after the statement analysis:
@@ -4968,6 +4974,23 @@ fn target_needs_sink(target: &IvmTable, expected: &Schema) -> bool {
             .range_partition_columns
             .iter()
             .all(|column| target.primary_keys.contains(column))
+}
+
+/// One line per field, for schema-mismatch errors.
+fn schema_fields_summary(schema: &Schema) -> String {
+    schema
+        .fields()
+        .iter()
+        .map(|field| {
+            format!(
+                "{}:{}{}",
+                field.name(),
+                field.data_type(),
+                if field.is_nullable() { "?" } else { "" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn schema_matches(actual: &Schema, expected: &Schema) -> bool {

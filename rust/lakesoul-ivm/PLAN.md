@@ -4540,3 +4540,39 @@ changelog。SQL 形态 `fact LEFT JOIN external_dim ON f.k = d.k` 以新的
 测试：`tests/ivm_contracts/external_join.rs`（fake resolver：unique 维表的
 bootstrap/事实增删改/dim-only no-op/rebuild 纠正、非唯一维表的 1:N 身份键、
 错误目标键拒绝、非 LEFT JOIN/根源拒绝）。
+
+PG 前端接线与集成测试（同一功能的后续 PR）：
+
+- `IvmService` 启动时安装 `PgExternalSourceResolver`（`federation` 注册表 + 定义者
+  权限 `provider_for_refresh`，`PUBLIC` mapping 兜底）；spec 只含 database/本地名/
+  schema/unique_keys/kind/指纹，不含凭证。`--no-federation` 时无 resolver。
+- `external_file_wrapper` 的 foreign table 允许 `OPTIONS (primary_key '...')`（读侧
+  唯一性声明，不进入 listing 选项）。
+- **坑**：DataFusion 默认给每个 `RuntimeEnv` 建 1 MiB 的 list-files 缓存；IVM 刷新
+  会话复用共享 RuntimeEnv，bootstrap 的 listing 会缓存住，之后新增的外部文件不可见。
+  修复：`external::external_scan_frame` 在每次读外部源前清掉会话的 list-files 缓存
+  （刷新会话为 IVM 专用，清空安全），外部内容始终在刷新时重新列出。
+- PG 契约测试 `contracts/ivm_contract.rs::ivm_external_file_dimension_is_read_at_refresh_time`：
+  真实 server + RustFS，`CREATE EXTENSION external_file_wrapper` / server / foreign
+  table，通过 `INSERT INTO <foreign table>` 写维表数据，覆盖 bootstrap、外部变化
+  no-op、事实变化重读（含非唯一 1:N 身份列）、事实删除、定义变化 rebuild、唯一
+  `primary_key` 形状、外部表单独作源的拒绝；测试结束清理 server/foreign table。
+  本地需要 RustFS（`rustfs/rustfs:1.0.4`，bucket `lakesoul-test-bucket`，可经
+  `LAKESOUL_TEST_S3_*` 覆盖）。
+
+RBAC（同一 PR 的前端接线）：
+
+- `--rbac` 下允许 IVM 维护。语句按**执行连接**授权：目标必须可见且有表级写权限
+  （`require_table_write`）；源查询在连接的 catalog 中规划，源表按 domain/ACL 解析，
+  撤权在下一次运行生效。
+- 源表或目标表启用 RLS（`ENABLE` 且对调用者生效，即 owner 上 `FORCE`）时拒绝
+  （`0A000`）：维护通过 runtime 直接读写表，不经过 `RowPolicyRule`，无法计算
+  `USING`/`WITH CHECK`。RLS 标志用 `AclEntry::live_table_access` 读取，避免 5 秒
+  ACL 缓存让刚开启的策略漏过下一次刷新。
+- 源表检查在 `ivm.rs` 中规划一次 SELECT 并遍历 `TableScan`，可覆盖视图/子查询展开；
+  不安装 executor 级 hook。
+- 集成测试 `contracts/ivm_contract.rs::ivm_under_rbac_uses_the_connection_permissions`：
+  team A 的 alice 建 fact/target 并 bootstrap、增量刷新；同 domain 只读的 bob 维护被
+  42501 拒绝；RLS 源和 RLS 目标分别被 `0A000` 拒绝。
+- 外部表文档移到 IVM 文档 `website/docs/engine/incremental-sql/external-tables.md`
+  （中英文），federation 页只保留入口链接。

@@ -158,6 +158,7 @@ coordinator 使用 server 上保存的 dialect 生成远端 SQL；worker 只执�
 - 暂不支持 `ALTER SERVER`、`ALTER FOREIGN TABLE`、`GRANT` 和 FDW catalog view。
 - foreign table 声明的 schema 就是类型契约。源库中无法用端点的 Arrow/PostgreSQL 类型表示的类型，需要显式 cast 或声明兼容列。
 - 同一个查询中的多张 foreign table 使用各自连接，不共享远端事务快照。
+- 增量视图只能把外部表作为 `LEFT JOIN` 的右侧使用（见[外部表作为维表](../incremental-sql/external-tables.md)）；外部内容在刷新时读取，不提供版本。
 
 ## S3 外部文件（`external_file_wrapper`）
 
@@ -284,3 +285,18 @@ S3 store 配置，worker 在执行时注册 object store。凭据进入 plan 的
 
 目标必须是非分区目录；不写 Hive-style partition 列。INSERT 不会产生
 LakeSoul commit，因此没有 snapshot、time travel，也没有跨文件的原子可见性。
+
+## 增量视图
+
+外部表可以作为增量视图的维表：
+
+```sql
+INSERT INTO enriched_orders
+SELECT o.id, o.amount, c.segment
+FROM orders o
+LEFT JOIN remote_customers c ON o.customer_id = c.id;
+```
+
+支持的形态、processing-time lookup 语义、目标表键和凭据规则见
+[外部表作为维表](../incremental-sql/external-tables.md)；本页只介绍
+foreign table 的 DDL。

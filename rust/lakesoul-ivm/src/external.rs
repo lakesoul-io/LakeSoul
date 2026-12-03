@@ -193,10 +193,21 @@ pub fn external_row_identity_expr(columns: &[String]) -> Result<Expr> {
 /// The scan runs in `context`, which must be the local refresh session: the
 /// provider carries its own connection/store settings and the coordinator is
 /// the only place where the resolver is guaranteed to be installed.
+///
+/// DataFusion caches a `ListingTable`'s file list in the session runtime env
+/// (enabled by default, 1 MiB).  A refresh session's runtime env is shared by
+/// every refresh of the process, so a cached listing from an earlier refresh
+/// would hide files added since — and the whole point of an external source is
+/// that its content is read at refresh time.  The refresh session is
+/// IVM-dedicated, so dropping its listing cache before the scan is safe; the
+/// external content is listed again instead of served from a stale snapshot.
 pub(crate) fn external_scan_frame(
     context: &SessionContext,
     provider: Arc<dyn TableProvider>,
 ) -> Result<DataFrame> {
+    if let Some(cache) = context.runtime_env().cache_manager.get_list_files_cache() {
+        cache.clear();
+    }
     Ok(context.read_table(provider)?)
 }
 

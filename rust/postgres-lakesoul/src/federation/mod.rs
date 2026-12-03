@@ -26,9 +26,11 @@ use parking_lot::RwLock;
 use rootcause::bail;
 
 use crate::Result;
+pub(crate) use metadata::ForeignTableDefinition;
+
 use metadata::{
-    FederationData, FederationMetadata, ForeignTableDefinition, ServerBackend,
-    ServerDefinition, UserMappingDefinition,
+    FederationData, FederationMetadata, ServerBackend, ServerDefinition,
+    UserMappingDefinition,
 };
 
 /// Connection-scoped federation identity, installed on the DataFusion config.
@@ -154,6 +156,36 @@ impl FederationRuntime {
             .servers
             .get(name)
             .map(|server| server.backend)
+    }
+
+    /// One foreign table definition by its endpoint database and local name.
+    pub fn foreign_table(
+        &self,
+        database: &str,
+        name: &str,
+    ) -> Option<ForeignTableDefinition> {
+        self.state
+            .read()
+            .data
+            .tables
+            .get(&(database.to_string(), "public".to_string(), name.to_string()))
+            .cloned()
+    }
+
+    /// Open a foreign table for a background refresh, which has no session
+    /// user: the definition's creator acts in the table's own domain, and the
+    /// `PUBLIC` mapping applies when the creator has none.  This is
+    /// definer-rights access; callers must already have refused RBAC
+    /// enforcement (the IVM entry does).
+    pub fn provider_for_refresh(
+        &self,
+        database: &str,
+        name: &str,
+    ) -> Result<Option<Arc<dyn TableProvider>>> {
+        let Some(table) = self.foreign_table(database, name) else {
+            return Ok(None);
+        };
+        self.provider(database, &table.creator, name, Some(&table.domain), None)
     }
 
     /// Foreign table names visible to one connection. `acl == None` keeps the
