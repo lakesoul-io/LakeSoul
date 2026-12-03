@@ -51,5 +51,11 @@ python3 script/metadata_migrate.py migrate \
 ```
 
 Use `status` to list applied and pending versions and `check` to verify that
-the schema is current. All metadata changes after the 4.0.0 release are kept in
-`script/metadata-migrations/V4000001__release_4_1_0.sql`.
+the schema is current. Migrations live in `script/metadata-migrations/` and are
+applied in version order.
+
+PostgreSQL custom-schema support needs two migrations: apply
+`V4000005__pg_schemas.sql` first, then `V4000006__pg_schema_registry.sql`.
+`V4000006` backfills its registry from the `pg_schema` column that `V4000005`
+adds, so the order matters. Fresh deployments already have both objects from
+`script/meta_init.sql`.

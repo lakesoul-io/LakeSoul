@@ -14,8 +14,8 @@ The adapter is built on `dbt-postgres` (it is not a fork) and is tested against
 dbt-core 1.10, 1.11 and 1.12.
 
 It requires a LakeSoul server with transactional DDL (`BEGIN`/`COMMIT` staging
-`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`); table and seed materializations
-build inside one dbt transaction.
+`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE SCHEMA`, `DROP SCHEMA`);
+table and seed materializations build inside one dbt transaction.
 
 ## Status
 

@@ -29,7 +29,7 @@ generates, the certification level, and the version that was tested.
 | Tool | Write path | Status |
 | --- | --- | --- |
 | [vector.dev](vector.md) | `INSERT ... SELECT * FROM jsonb_populate_recordset(NULL::t, $1)` | Certified: real binary, append |
-| [dlt](dlt.md) | `INSERT` and CSV `COPY`; append and replace | Limited: requires one-statement DDL setting; merge is blocked |
+| [dlt](dlt.md) | `INSERT` and CSV `COPY`; append and replace, including custom dataset schemas | Limited: requires one-statement DDL setting; merge is blocked |
 | [Apache SeaTunnel](seatunnel.md) | JDBC batch insert, `INSERT ... ON CONFLICT` upsert | Certified: real local engine, append/upsert |
 | [Flink JDBC](flink-jdbc.md) | JDBC insert and `INSERT ... ON CONFLICT` upsert/delete | Certified: real connector, append/upsert/delete |
 | [ADBC](adbc.md) | binary `COPY (query) TO STDOUT` and `adbc_ingest` binary `COPY FROM STDIN` | Certified: read/write flat scalar and arrays; catalog metadata |

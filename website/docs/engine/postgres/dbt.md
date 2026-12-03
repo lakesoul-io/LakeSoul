@@ -28,13 +28,13 @@ The adapter lives in
 - `incremental` with `append`, `merge`, `delete+insert` and the default
   strategy when `unique_key` is simple
 - `on_schema_change`: `ignore`, `fail`, `append_new_columns`
+- custom PostgreSQL schemas, including empty-schema creation before models
 - `--full-refresh`
 - `dbt compile`, `dbt parse`, `dbt show`, `dbt debug`
 
 Not supported yet:
 
 - materialized views
-- custom schemas
 - enforced contracts
 - comments, grants and indexes
 - table rename (`ALTER TABLE <table> RENAME`); view rename is supported
@@ -71,12 +71,31 @@ your_project:
 ```
 
 `dbname`/`database` is the LakeSoul namespace, not a PostgreSQL database.
-`schema` must be `public`; a custom schema is rejected while dbt compiles.
-Relations render as `public.<name>`.
+`schema` is the target PostgreSQL schema. `public` is the shared Spark/Flink
+layer; any other name is a PostgreSQL-only schema inside the same namespace.
+Relations render as `<schema>.<name>`.
 
 Model, seed and column identifiers must be lowercase letters, digits and
 underscores. LakeSoul folds unquoted identifiers and rejects quoted names whose
 folding would change them.
+
+## Schemas
+
+`public` is the shared layer visible to Spark/Flink. Any other schema is
+PostgreSQL-only: its tables use `table_info.pg_schema` and are deliberately
+absent from `table_name_id`, so other engines cannot see them.
+
+- `{{ config(schema='analytics') }}` follows dbt's default naming convention:
+  `<target schema>_analytics`. Override `generate_schema_name` in the project
+  to use the custom name alone.
+- `create_schema`, `list_schemas` and `check_schema_exists` use the server's
+  schema registry, so an empty schema is visible to every thread's connection.
+- `drop_schema` drops an empty schema; a non-empty schema must be emptied first
+  (`DROP SCHEMA CASCADE` is not implemented).
+- Keep model and source names schema-qualified. `search_path` is accepted by
+  the endpoint but does not resolve unqualified names.
+- The ACL model is still namespace/table based, so custom schemas are a
+  layering feature rather than an RBAC boundary yet.
 
 ## How models are built
 
@@ -95,10 +114,10 @@ View models use `CREATE VIEW`; the adapter lists them through `pg_class`, so
 dbt can recreate and rename them on each run.
 
 `dbt test --store-failures` and unit tests use `CREATE TABLE AS`; unit tests use
-`CREATE TEMP TABLE AS`. The endpoint supports both in `public`. Temporary tables
-are session-local Parquet relations: only CTAS, SELECT and DROP are supported,
-so dbt's test fixtures work but `INSERT`/`UPDATE`/`DELETE` against a temp table
-do not.
+`CREATE TEMP TABLE AS`. Store-failures tables use the relation's target schema;
+unit-test fixtures use `pg_temp`. Temporary tables are session-local Parquet
+relations: only CTAS, SELECT and DROP are supported, so dbt's test fixtures
+work but `INSERT`/`UPDATE`/`DELETE` against a temp table do not.
 
 `incremental` with a simple `unique_key` creates the target with a primary key
 and uses `INSERT ... ON CONFLICT DO UPDATE`. LakeSoul rejects that statement

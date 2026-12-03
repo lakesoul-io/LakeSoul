@@ -68,6 +68,8 @@ pub enum LakeSoulMetaDataError {
     NotFound(String),
     #[error("Already exists: {0}")]
     AlreadyExists(String),
+    #[error("Dependent objects still exist: {0}")]
+    DependentObjects(String),
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
     #[error("Metadata commit conflict: {0}")]

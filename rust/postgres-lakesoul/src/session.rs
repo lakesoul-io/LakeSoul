@@ -304,6 +304,21 @@ impl PgSession {
                 );
             }
         }
+        if let Some(catalog) = self
+            .context
+            .state()
+            .catalog_list()
+            .catalog(&self.identity.database)
+            && let Some(catalog) = catalog
+                .as_ref()
+                .downcast_ref::<crate::catalog::PgLakeSoulCatalog>()
+        {
+            for (schema, change) in &ddl.schemas {
+                if matches!(change, crate::ddl_transaction::SchemaChange::Drop { .. }) {
+                    catalog.deregister_pg_schema(schema);
+                }
+            }
+        }
         self.catalog_snapshot.refresh_after_write();
         if let Err(error) = self.refresh_acl_now().await {
             tracing::warn!(%error, "refreshing ACLs after table DDL failed");

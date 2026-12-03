@@ -52,7 +52,8 @@ use lakesoul_datafusion::datasource::table_provider::{
     CREATOR_OPTION, DOMAIN_OPTION, LakeSoulTableProvider,
 };
 use lakesoul_metadata::{
-    LakeSoulMetaDataError, MetaDataClientRef, MetadataChangeSet, PgViewChange, PgViewInfo,
+    LakeSoulMetaDataError, MetaDataClientRef, MetadataChangeSet, PgSchemaChange,
+    PgViewChange, PgViewInfo,
 };
 use lakesoul_metadata_proto::entity::Namespace;
 use pgwire::api::ClientInfo;
@@ -72,6 +73,7 @@ const FEATURE_NOT_SUPPORTED: &str = "0A000";
 const UNDEFINED_TABLE: &str = "42P01";
 const UNDEFINED_COLUMN: &str = "42703";
 const DUPLICATE_TABLE: &str = "42P07";
+const DUPLICATE_SCHEMA: &str = "42P06";
 const DUPLICATE_DATABASE: &str = "42P04";
 const DUPLICATE_COLUMN: &str = "42701";
 const INVALID_TABLE_DEFINITION: &str = "42P16";
@@ -1348,23 +1350,13 @@ impl DdlStatementHook {
 
     async fn create_schema(
         &self,
+        if_not_exists: bool,
         schema_name: &SchemaName,
         context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
     ) -> PgWireResult<Response> {
         let name = simple_schema_name(schema_name)?;
-        if name == PUBLIC_SCHEMA {
-            return Ok(Response::Execution(Tag::new("CREATE SCHEMA")));
-        }
         crate::acl::require_namespace_write(context, &self.database)?;
-        self.client
-            .create_pg_schema_if_not_exists(&self.database, &name)
-            .await
-            .map_err(|error| {
-                user_error(
-                    INTERNAL_ERROR,
-                    format!("creating schema \"{name}\": {error}"),
-                )
-            })?;
         let catalog = context
             .state()
             .catalog_list()
@@ -1375,7 +1367,7 @@ impl DdlStatementHook {
                     format!("database \"{}\" does not exist", self.database),
                 )
             })?;
-        catalog
+        let catalog = catalog
             .as_ref()
             .downcast_ref::<crate::catalog::PgLakeSoulCatalog>()
             .ok_or_else(|| {
@@ -1383,10 +1375,86 @@ impl DdlStatementHook {
                     INTERNAL_ERROR,
                     "the connection catalog is not a LakeSoul catalog".to_string(),
                 )
-            })?
-            .register_pg_schema(&name);
-        if let Err(error) = self.catalog_snapshot.refresh().await {
-            tracing::warn!(%error, "catalog refresh after CREATE SCHEMA failed");
+            })?;
+
+        // `public`, virtual schemas and an already staged create all resolve
+        // here. A live registry read covers a peer's create that happened
+        // after this connection's last snapshot refresh.
+        if catalog.schema(&name).is_some() {
+            if if_not_exists {
+                return Ok(Response::Execution(Tag::new("CREATE SCHEMA")));
+            }
+            return Err(user_error(
+                DUPLICATE_SCHEMA,
+                format!("schema \"{name}\" already exists"),
+            ));
+        }
+
+        if let Some(transaction) = transaction {
+            // A schema dropped earlier in this block is gone for the block even
+            // though its registry row is still present until COMMIT.
+            let pending_drop = {
+                let block = transaction.lock();
+                block
+                    .as_ref()
+                    .is_some_and(|state| state.catalog.is_schema_hidden(&name))
+            };
+            let registered = if pending_drop {
+                false
+            } else {
+                self.client
+                    .list_pg_schemas(&self.database)
+                    .await
+                    .map_err(|error| {
+                        user_error(INTERNAL_ERROR, format!("reading schemas: {error}"))
+                    })?
+                    .iter()
+                    .any(|schema| schema == &name)
+            };
+            if registered {
+                if if_not_exists {
+                    catalog.register_pg_schema(&name);
+                    return Ok(Response::Execution(Tag::new("CREATE SCHEMA")));
+                }
+                return Err(user_error(
+                    DUPLICATE_SCHEMA,
+                    format!("schema \"{name}\" already exists"),
+                ));
+            }
+            let provider = catalog.build_pg_schema(&name);
+            let mut block = transaction.lock();
+            let Some(state) = block.as_mut() else {
+                return Err(user_error(
+                    INTERNAL_ERROR,
+                    "the transaction block ended while CREATE SCHEMA was running"
+                        .to_string(),
+                ));
+            };
+            state
+                .catalog
+                .register_schema(name.clone(), provider as Arc<dyn SchemaProvider>);
+            state.ddl.record_schema_create(&name, if_not_exists);
+        } else {
+            let created = self
+                .client
+                .create_pg_schema_if_not_exists(&self.database, &name)
+                .await
+                .map_err(|error| {
+                    user_error(
+                        INTERNAL_ERROR,
+                        format!("creating schema \"{name}\": {error}"),
+                    )
+                })?;
+            if !created && !if_not_exists {
+                return Err(user_error(
+                    DUPLICATE_SCHEMA,
+                    format!("schema \"{name}\" already exists"),
+                ));
+            }
+            catalog.register_pg_schema(&name);
+            if let Err(error) = self.catalog_snapshot.refresh().await {
+                tracing::warn!(%error, "catalog refresh after CREATE SCHEMA failed");
+            }
         }
         Ok(Response::Execution(Tag::new("CREATE SCHEMA")))
     }
@@ -1396,6 +1464,7 @@ impl DdlStatementHook {
         if_exists: bool,
         names: &[ObjectName],
         context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
     ) -> PgWireResult<Response> {
         let catalog = context
             .state()
@@ -1416,6 +1485,11 @@ impl DdlStatementHook {
                     "the connection catalog is not a LakeSoul catalog".to_string(),
                 )
             })?;
+
+        // Resolve and check every name before changing anything, matching
+        // PostgreSQL's statement atomicity for `DROP SCHEMA a, b`.
+        let mut targets = Vec::with_capacity(names.len());
+        let mut live_schemas: Option<Vec<String>> = None;
         for name in names {
             let parts = name_parts(name)?;
             let [schema] = parts.as_slice() else {
@@ -1429,7 +1503,37 @@ impl DdlStatementHook {
                     "cannot drop the public schema".to_string(),
                 ));
             }
-            let Some(_provider) = catalog.schema(schema) else {
+            let pending_drop = transaction.is_some_and(|transaction| {
+                let block = transaction.lock();
+                block
+                    .as_ref()
+                    .is_some_and(|state| state.catalog.is_schema_hidden(schema))
+            });
+            let exists = if catalog.schema(schema).is_some() {
+                true
+            } else if pending_drop {
+                // Already dropped earlier in this block; the registry row is
+                // still present until COMMIT.
+                false
+            } else {
+                // A peer may have registered an empty schema after this
+                // connection's last snapshot refresh.
+                if live_schemas.is_none() {
+                    live_schemas =
+                        Some(self.client.list_pg_schemas(&self.database).await.map_err(
+                            |error| {
+                                user_error(
+                                    INTERNAL_ERROR,
+                                    format!("reading schemas: {error}"),
+                                )
+                            },
+                        )?);
+                }
+                live_schemas
+                    .as_ref()
+                    .is_some_and(|schemas| schemas.iter().any(|name| name == schema))
+            };
+            if !exists {
                 if if_exists {
                     continue;
                 }
@@ -1437,33 +1541,21 @@ impl DdlStatementHook {
                     INVALID_SCHEMA_NAME,
                     format!("schema \"{schema}\" does not exist"),
                 ));
-            };
+            }
             // The local provider listing is a snapshot; emptiness must be
-            // decided from live metadata so a peer's table or view cannot be
-            // orphaned by a DROP SCHEMA.
-            let tables = self
-                .client
-                .list_table_infos_by_schema(&self.database, schema)
+            // decided from live metadata plus this block's staged table and
+            // view changes, so neither a peer's object nor a table created
+            // earlier in the block is orphaned.
+            if self
+                .schema_has_objects(schema, transaction)
                 .await
                 .map_err(|error| {
                     user_error(
                         INTERNAL_ERROR,
-                        format!("reading schema \"{schema}\" tables: {error}"),
-                    )
-                })?;
-            let has_views = self
-                .client
-                .list_pg_views(&self.database)
-                .await
-                .map_err(|error| {
-                    user_error(
-                        INTERNAL_ERROR,
-                        format!("reading schema \"{schema}\" views: {error}"),
+                        format!("reading schema \"{schema}\": {error}"),
                     )
                 })?
-                .iter()
-                .any(|view| view.view_schema == *schema);
-            if !tables.is_empty() || has_views {
+            {
                 return Err(user_error(
                     DEPENDENT_OBJECTS,
                     format!(
@@ -1471,21 +1563,89 @@ impl DdlStatementHook {
                     ),
                 ));
             }
-            self.client
-                .delete_pg_schema(&self.database, schema)
-                .await
-                .map_err(|error| {
-                    user_error(
-                        INTERNAL_ERROR,
-                        format!("dropping schema \"{schema}\": {error}"),
-                    )
-                })?;
-            catalog.deregister_pg_schema(schema);
+            targets.push(schema.to_string());
         }
-        if let Err(error) = self.catalog_snapshot.refresh().await {
-            tracing::warn!(%error, "catalog refresh after DROP SCHEMA failed");
+        if targets.is_empty() {
+            return Ok(Response::Execution(Tag::new("DROP SCHEMA")));
+        }
+
+        if let Some(transaction) = transaction {
+            let mut block = transaction.lock();
+            let Some(state) = block.as_mut() else {
+                return Err(user_error(
+                    INTERNAL_ERROR,
+                    "the transaction block ended while DROP SCHEMA was running"
+                        .to_string(),
+                ));
+            };
+            for schema in targets {
+                state.catalog.hide_schema(schema.clone());
+                state.ddl.record_schema_drop(&schema, if_exists);
+            }
+        } else {
+            let changes = MetadataChangeSet {
+                schemas: targets
+                    .iter()
+                    .map(|schema| PgSchemaChange::Drop {
+                        namespace: self.database.clone(),
+                        schema: schema.clone(),
+                        if_exists,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            self.client
+                .commit_metadata_transaction(changes)
+                .await
+                .map_err(|error| match &error {
+                    LakeSoulMetaDataError::DependentObjects(_) => {
+                        user_error(DEPENDENT_OBJECTS, error.to_string())
+                    }
+                    LakeSoulMetaDataError::NotFound(_) => {
+                        user_error(INVALID_SCHEMA_NAME, error.to_string())
+                    }
+                    _ => user_error(INTERNAL_ERROR, format!("dropping schemas: {error}")),
+                })?;
+            for schema in &targets {
+                catalog.deregister_pg_schema(schema);
+            }
+            if let Err(error) = self.catalog_snapshot.refresh().await {
+                tracing::warn!(%error, "catalog refresh after DROP SCHEMA failed");
+            }
         }
         Ok(Response::Execution(Tag::new("DROP SCHEMA")))
+    }
+
+    /// Whether a schema still owns a table or view, including objects this
+    /// block created or dropped but has not published yet.
+    async fn schema_has_objects(
+        &self,
+        schema: &str,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+    ) -> Result<bool, LakeSoulMetaDataError> {
+        let mut tables: Vec<String> = self
+            .client
+            .list_table_infos_by_schema(&self.database, schema)
+            .await?
+            .into_iter()
+            .map(|table| table.table_name)
+            .collect();
+        let mut views: Vec<String> = self
+            .client
+            .list_pg_views(&self.database)
+            .await?
+            .into_iter()
+            .filter(|view| view.view_schema == schema)
+            .map(|view| view.view_name)
+            .collect();
+        if let Some(transaction) = transaction {
+            let block = transaction.lock();
+            if let Some(state) = block.as_ref() {
+                tables = state.catalog.table_names(schema, tables);
+                views = state.catalog.merge_view_names(schema, views);
+            }
+        }
+        Ok(!tables.is_empty() || !views.is_empty())
     }
 
     async fn create_table(
@@ -2218,15 +2378,28 @@ impl DdlStatementHook {
                     Err(error) => Err(error),
                 }
             }
-            Statement::CreateSchema { schema_name, .. } => {
-                self.create_schema(schema_name, session_context).await
+            Statement::CreateSchema {
+                schema_name,
+                if_not_exists,
+                ..
+            } => {
+                self.create_schema(
+                    *if_not_exists,
+                    schema_name,
+                    session_context,
+                    block.as_ref(),
+                )
+                .await
             }
             Statement::Drop {
                 object_type: ObjectType::Schema,
                 if_exists,
                 names,
                 ..
-            } => self.drop_schema(*if_exists, names, session_context).await,
+            } => {
+                self.drop_schema(*if_exists, names, session_context, block.as_ref())
+                    .await
+            }
             Statement::CreateView(create) => {
                 self.create_view(create, session_context, block.as_ref())
                     .await

@@ -20,13 +20,16 @@ transaction. `ROLLBACK` deletes the staged files.
 
 - `BEGIN` / `COMMIT` / `ROLLBACK` are accepted. Reads inside a block see the
   published snapshot plus that block's staged writes.
-- `CREATE TABLE`, `DROP TABLE` and `ALTER TABLE` are staged in a block and
-  published by `COMMIT` in the same metadata transaction as the block's data
-  writes. A peer sees nothing before the commit, and `ROLLBACK` leaves no table
-  or file behind. A `CREATE TABLE` is immediately usable by later statements
-  of the same block.
+- `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE SCHEMA` and
+  `DROP SCHEMA` are staged in a block and published by `COMMIT` in the same
+  metadata transaction as the block's data writes. A peer sees nothing before
+  the commit, and `ROLLBACK` leaves no table, schema or file behind. A
+  `CREATE TABLE` is immediately usable by later statements of the same block,
+  including a schema created earlier in that block. `DROP SCHEMA` accepts only
+  empty schemas and checks the block's pending tables and views as well as
+  published metadata.
 - `SAVEPOINT`, `RELEASE SAVEPOINT` and `ROLLBACK TO SAVEPOINT` are supported.
-  A savepoint captures the block's staged data and table DDL;
+  A savepoint captures the block's staged data, table DDL and schema DDL;
   `ROLLBACK TO SAVEPOINT` discards the changes after it and recovers a failed
   transaction.
 - `CREATE INDEX`, `REINDEX`, `TRUNCATE`, IVM maintenance, subscriptions, users
@@ -55,7 +58,10 @@ transaction. `ROLLBACK` deletes the staged files.
 A PostgreSQL **database** maps to exactly one LakeSoul **namespace**. Inside a
 connection:
 
-- User tables live in the `public` schema.
+- The `public` schema is the shared Spark/Flink layer.
+- Other PostgreSQL schemas are PostgreSQL-only groupings inside the same
+  namespace. Their tables and views are visible through this endpoint but not
+  through Spark, Flink or the S3 path, which keep using `public`.
 - `current_database()` reports the namespace name.
 - `pg_catalog` and `information_schema` expose the tables, columns and types
   visible in that namespace.
@@ -67,8 +73,9 @@ Connecting to a database that is not a LakeSoul namespace fails at startup with
 `FATAL XX000`. The quick start uses the `default` namespace created by
 `script/meta_init.sql`.
 
-`search_path` does not bypass the database boundary; schemas other than `public`
-are not a second namespace.
+`search_path` is accepted as a session setting but does not resolve unqualified
+relation names yet; use schema-qualified names. It also does not bypass the
+database boundary, because a PostgreSQL schema is not a second namespace.
 
 ## Session settings
 
@@ -78,7 +85,7 @@ The endpoint accepts and applies:
 | --- | --- |
 | `SET TIME ZONE` / `SET timezone` | Session time zone for timestamp rendering and parsing |
 | `SET statement_timeout` | Per-statement budget |
-| `SET search_path` | Accepted; does not cross the database boundary |
+| `SET search_path` | Accepted; does not resolve unqualified relation names or cross the database boundary |
 | `SET ivfflat.probes` | ANN probe count for vector scans |
 | `RESET ALL` / `DISCARD ALL` | Restore the connection defaults |
 

@@ -36,6 +36,11 @@ async fn schema_registry_contract() -> Result<()> {
     support::run_suite(|h| Box::pin(async move { registry_scenarios(h).await })).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_transaction_contract() -> Result<()> {
+    support::run_suite(|h| Box::pin(async move { transaction_scenarios(h).await })).await
+}
+
 /// An empty schema is visible to connections opened after CREATE SCHEMA, and
 /// a long-lived connection discovers a peer-created schema through the
 /// refreshed snapshot.
@@ -111,6 +116,324 @@ async fn registry_scenarios(h: &Harness) -> Result<()> {
         "dropped schemas must not be seeded into a new connection"
     );
     Ok(())
+}
+
+/// `CREATE SCHEMA` and `DROP SCHEMA` follow the block's lifecycle: a
+/// rollback leaves no schema, a savepoint discards later schema DDL, and a
+/// commit publishes the schema together with its tables and views.
+async fn transaction_scenarios(h: &Harness) -> Result<()> {
+    let result = async {
+        command(h, "CREATE SCHEMA txn_kept").await?;
+
+        // CREATE SCHEMA and its table disappear with ROLLBACK.
+        command(h, "BEGIN").await?;
+        command(h, "CREATE SCHEMA txn_rollback").await?;
+        command(h, "CREATE TABLE txn_rollback.t (id INT PRIMARY KEY)").await?;
+        command(h, "INSERT INTO txn_rollback.t VALUES (1)").await?;
+        let isolation_peer = h.connect_lake().await?;
+        ensure_eq!(
+            scalar(
+                &isolation_peer,
+                "SELECT count(*) FROM pg_namespace WHERE nspname = 'txn_rollback'"
+            )
+            .await?,
+            0,
+            "another connection must not see an uncommitted schema"
+        );
+        ensure_eq!(
+            scalar(
+                &isolation_peer,
+                "SELECT count(*) FROM information_schema.tables \
+                 WHERE table_schema = 'txn_rollback' AND table_name = 't'"
+            )
+            .await?,
+            0,
+            "another connection must not see an uncommitted schema table"
+        );
+        command(h, "ROLLBACK").await?;
+        ensure_eq!(
+            scalar(
+                &h.lake,
+                "SELECT count(*) FROM pg_namespace WHERE nspname = 'txn_rollback'"
+            )
+            .await?,
+            0,
+            "a rolled-back CREATE SCHEMA must leave no schema"
+        );
+        expect_sqlstate(
+            h,
+            "CREATE TABLE txn_rollback.t (id INT)",
+            "3F000",
+            "the rolled-back schema must not resolve",
+        )
+        .await?;
+        ensure_eq!(
+            scalar(
+                &h.lake,
+                "SELECT count(*) FROM pg_namespace WHERE nspname = 'txn_kept'"
+            )
+            .await?,
+            1,
+            "the rollback must not touch an earlier schema"
+        );
+
+        // DROP + CREATE of the same published schema is a net no-op, and a
+        // table can be created in it before COMMIT.
+        command(h, "BEGIN").await?;
+        command(h, "DROP SCHEMA txn_kept").await?;
+        command(h, "CREATE SCHEMA txn_kept").await?;
+        command(h, "CREATE TABLE txn_kept.t (id INT)").await?;
+        command(h, "COMMIT").await?;
+        ensure_eq!(
+            scalar(&h.lake, "SELECT count(*) FROM txn_kept.t").await?,
+            0,
+            "DROP + CREATE SCHEMA must keep the schema published"
+        );
+
+        // ROLLBACK TO SAVEPOINT discards a schema and a table created after it.
+        command(h, "BEGIN").await?;
+        command(h, "SAVEPOINT before_schema").await?;
+        command(h, "CREATE SCHEMA txn_savepoint").await?;
+        command(h, "CREATE TABLE txn_savepoint.t (id INT PRIMARY KEY)").await?;
+        command(h, "ROLLBACK TO SAVEPOINT before_schema").await?;
+        command(h, "COMMIT").await?;
+        ensure_eq!(
+            scalar(
+                &h.lake,
+                "SELECT count(*) FROM pg_namespace WHERE nspname = 'txn_savepoint'"
+            )
+            .await?,
+            0,
+            "ROLLBACK TO SAVEPOINT must discard a schema created after it"
+        );
+
+        // A committed schema and its rows are visible to a new connection.
+        command(h, "BEGIN").await?;
+        command(h, "CREATE SCHEMA txn_commit").await?;
+        command(h, "CREATE TABLE txn_commit.t (id INT PRIMARY KEY)").await?;
+        command(h, "INSERT INTO txn_commit.t VALUES (7)").await?;
+        command(h, "CREATE VIEW txn_commit.v AS SELECT 1 AS x").await?;
+        command(h, "COMMIT").await?;
+        let peer = h.connect_lake().await?;
+        ensure_eq!(
+            scalar(
+                &peer,
+                "SELECT count(*) FROM pg_namespace WHERE nspname = 'txn_commit'"
+            )
+            .await?,
+            1,
+            "a committed schema must be visible to a new connection"
+        );
+        ensure_eq!(
+            scalar(&peer, "SELECT count(*) FROM txn_commit.t").await?,
+            1,
+            "a table created with the schema in one block must be committed"
+        );
+        ensure_eq!(
+            scalar(&peer, "SELECT count(*) FROM txn_commit.v").await?,
+            1,
+            "a view created with the schema in one block must be committed"
+        );
+
+        // Duplicate names follow PostgreSQL's CREATE SCHEMA rules.
+        expect_sqlstate(
+            h,
+            "CREATE SCHEMA txn_commit",
+            "42P06",
+            "a duplicate CREATE SCHEMA must be rejected",
+        )
+        .await?;
+        command(h, "CREATE SCHEMA IF NOT EXISTS txn_commit").await?;
+        command(h, "BEGIN").await?;
+        expect_sqlstate(
+            h,
+            "CREATE SCHEMA txn_commit",
+            "42P06",
+            "a duplicate CREATE SCHEMA inside a block must be rejected",
+        )
+        .await?;
+        command(h, "ROLLBACK").await?;
+        command(h, "BEGIN").await?;
+        command(h, "CREATE SCHEMA IF NOT EXISTS txn_commit").await?;
+        command(h, "COMMIT").await?;
+        expect_sqlstate(
+            h,
+            "CREATE SCHEMA public",
+            "42P06",
+            "the public schema must not be recreated",
+        )
+        .await?;
+        command(h, "CREATE SCHEMA IF NOT EXISTS public").await?;
+
+        // A table created earlier in the block blocks DROP SCHEMA.
+        command(h, "BEGIN").await?;
+        command(h, "CREATE SCHEMA txn_pending").await?;
+        command(h, "CREATE TABLE txn_pending.t (id INT)").await?;
+        expect_sqlstate(
+            h,
+            "DROP SCHEMA txn_pending",
+            "2BP01",
+            "a pending table must block DROP SCHEMA",
+        )
+        .await?;
+        command(h, "ROLLBACK").await?;
+
+        // A table dropped earlier in the block no longer blocks the drop.
+        command(h, "CREATE SCHEMA txn_drop").await?;
+        command(h, "CREATE TABLE txn_drop.t (id INT)").await?;
+        command(h, "BEGIN").await?;
+        command(h, "DROP TABLE txn_drop.t").await?;
+        command(h, "DROP SCHEMA txn_drop").await?;
+        command(h, "COMMIT").await?;
+        ensure_eq!(
+            scalar(
+                &h.lake,
+                "SELECT count(*) FROM pg_namespace WHERE nspname = 'txn_drop'"
+            )
+            .await?,
+            0,
+            "DROP SCHEMA must succeed after the last table is dropped in the block"
+        );
+
+        // The same applies to a view dropped in the block.
+        command(h, "CREATE SCHEMA txn_view").await?;
+        command(h, "CREATE VIEW txn_view.v AS SELECT 1 AS x").await?;
+        command(h, "BEGIN").await?;
+        command(h, "DROP VIEW txn_view.v").await?;
+        command(h, "DROP SCHEMA txn_view").await?;
+        command(h, "COMMIT").await?;
+        ensure_eq!(
+            scalar(
+                &h.lake,
+                "SELECT count(*) FROM pg_namespace WHERE nspname = 'txn_view'"
+            )
+            .await?,
+            0,
+            "DROP SCHEMA must succeed after the last view is dropped in the block"
+        );
+
+        // DROP SCHEMA of several names is atomic: a non-empty one rejects all.
+        command(h, "CREATE SCHEMA txn_multi_a").await?;
+        command(h, "CREATE SCHEMA txn_multi_b").await?;
+        command(h, "CREATE TABLE txn_multi_b.t (id INT)").await?;
+        expect_sqlstate(
+            h,
+            "DROP SCHEMA txn_multi_a, txn_multi_b",
+            "2BP01",
+            "a non-empty schema must reject the whole DROP SCHEMA statement",
+        )
+        .await?;
+        ensure_eq!(
+            scalar(
+                &h.lake,
+                "SELECT count(*) FROM pg_namespace \
+                 WHERE nspname IN ('txn_multi_a', 'txn_multi_b')"
+            )
+            .await?,
+            2,
+            "a failed multi-name DROP SCHEMA must not drop an earlier name"
+        );
+        command(h, "DROP TABLE txn_multi_b.t").await?;
+        command(h, "DROP SCHEMA txn_multi_a, txn_multi_b").await?;
+
+        // A schema dropped earlier in the block is gone for later statements.
+        command(h, "CREATE SCHEMA txn_double").await?;
+        command(h, "BEGIN").await?;
+        command(h, "DROP SCHEMA txn_double").await?;
+        expect_sqlstate(
+            h,
+            "DROP SCHEMA txn_double",
+            "3F000",
+            "a schema dropped earlier in the block must not exist",
+        )
+        .await?;
+        command(h, "ROLLBACK").await?;
+        ensure_eq!(
+            scalar(
+                &h.lake,
+                "SELECT count(*) FROM pg_namespace WHERE nspname = 'txn_double'"
+            )
+            .await?,
+            1,
+            "ROLLBACK must restore the schema after a failed block"
+        );
+
+        // DROP SCHEMA itself rolls back.
+        command(h, "CREATE SCHEMA txn_drop_rb").await?;
+        command(h, "BEGIN").await?;
+        command(h, "DROP SCHEMA txn_drop_rb").await?;
+        command(h, "ROLLBACK").await?;
+        ensure_eq!(
+            scalar(
+                &h.lake,
+                "SELECT count(*) FROM pg_namespace WHERE nspname = 'txn_drop_rb'"
+            )
+            .await?,
+            1,
+            "a rolled-back DROP SCHEMA must restore the schema"
+        );
+
+        // IF EXISTS tolerates a missing schema; without it the name errors.
+        command(h, "DROP SCHEMA IF EXISTS txn_missing").await?;
+        expect_sqlstate(
+            h,
+            "DROP SCHEMA txn_missing",
+            "3F000",
+            "a missing schema must be reported",
+        )
+        .await?;
+
+        // Local visibility inside the block: create, write and read in one go.
+        command(h, "BEGIN").await?;
+        command(h, "CREATE SCHEMA txn_local").await?;
+        command(h, "CREATE TABLE txn_local.t (id INT PRIMARY KEY)").await?;
+        command(h, "INSERT INTO txn_local.t VALUES (11)").await?;
+        ensure_eq!(
+            scalar(&h.lake, "SELECT count(*) FROM txn_local.t").await?,
+            1,
+            "later statements in the block must see the staged schema"
+        );
+        command(h, "ROLLBACK").await?;
+
+        Ok(())
+    }
+    .await;
+    cleanup_transaction_schemas(h).await;
+    result
+}
+
+async fn cleanup_transaction_schemas(h: &Harness) {
+    let Ok(client) = h.connect_lake().await else {
+        return;
+    };
+    for (schema, table, view) in [
+        ("txn_kept", Some("t"), None),
+        ("txn_rollback", Some("t"), None),
+        ("txn_savepoint", Some("t"), None),
+        ("txn_commit", Some("t"), Some("v")),
+        ("txn_pending", Some("t"), None),
+        ("txn_drop", Some("t"), None),
+        ("txn_view", None, Some("v")),
+        ("txn_multi_a", None, None),
+        ("txn_multi_b", Some("t"), None),
+        ("txn_double", None, None),
+        ("txn_drop_rb", None, None),
+        ("txn_local", Some("t"), None),
+    ] {
+        if let Some(table) = table {
+            let _ = client
+                .simple_query(&format!("DROP TABLE IF EXISTS {schema}.{table}"))
+                .await;
+        }
+        if let Some(view) = view {
+            let _ = client
+                .simple_query(&format!("DROP VIEW IF EXISTS {schema}.{view}"))
+                .await;
+        }
+        let _ = client
+            .simple_query(&format!("DROP SCHEMA IF EXISTS {schema}"))
+            .await;
+    }
 }
 
 async fn scenarios(h: &Harness) -> Result<()> {
@@ -357,6 +680,21 @@ async fn command_client(client: &tokio_postgres::Client, sql: &str) -> Result<()
         .simple_query(sql)
         .await
         .with_context(|| format!("SQL={sql} expected success"))?;
+    Ok(())
+}
+
+async fn expect_sqlstate(
+    h: &Harness,
+    sql: &str,
+    expected: &str,
+    context: &str,
+) -> Result<()> {
+    let error = h.lake.simple_query(sql).await.expect_err(context);
+    let actual = error
+        .code()
+        .map(tokio_postgres::error::SqlState::code)
+        .unwrap_or("<none>");
+    ensure_eq!(actual, expected, "{context}: SQL={sql}");
     Ok(())
 }
 
