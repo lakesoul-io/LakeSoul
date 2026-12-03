@@ -587,6 +587,11 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   和 index control plane 表已启用 RLS，按 `lakesoul_table_privilege` 过滤；
   `pg.views` / `pg.schemas` 按 namespace 权限过滤。pg-wire 服务以表 owner
   连接，不受这些策略限制。
+- service-only schema 也启用 RLS：`federation.servers` / `foreign_tables`
+  按 domain（public 对象所有人可读），`user_mappings` 只对本人或空间管理员，
+  `job.queries` 只对提交者和该 domain 的空间管理员；`ivm.*` 要求对 MV 目标表
+  有 `rw`（通过 `ivm.states` 的 `mv` 行映射），`subscription.*` 要求对订阅的
+  全部目标表有 `rw`。这些 schema 默认不授予普通角色，RLS 是额外防线。
 - Flight SQL 尚未接入；规则已在 pg-wire 侧独立，可迁移复用。
 
 ### 10.8 部署与测试

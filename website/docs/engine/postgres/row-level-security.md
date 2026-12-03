@@ -285,7 +285,13 @@ only while `lakesoul_table_privilege` returns `ro` or `rw`, and writes require
 front-end rows in `pg.views` and `pg.schemas` follow the namespace privilege,
 so a direct client sees only the views and schemas of namespaces it can read.
 The pg-wire service connects as the metadata table owner and is not limited by
-these policies.
+these policies. The service-only schemas are covered as well: federation
+servers and foreign tables follow their domain (public objects are readable by
+everyone), user mappings are visible only to their own user or a space
+administrator, detached jobs are private to their submitter and to space
+administrators of the job's domain, IVM internals require write access to the
+materialized view's target table, and a subscription is visible only while the
+caller can write every target table.
 
 ## Direct file access
 

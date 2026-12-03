@@ -263,7 +263,11 @@ Policies:
 `lakesoul_table_privilege` 返回 `ro` 或 `rw` 时可见，写入要求 `rw`；读者仍可
 获取和释放 index read lease。PostgreSQL 前端对象 `pg.views` 和 `pg.schemas`
 按 namespace 权限过滤，直连客户端只能看到自己有读权限的 namespace 下的视图和
-schema。pg-wire 服务以 metadata 表 owner 连接，不受这些策略限制。
+schema。pg-wire 服务以 metadata 表 owner 连接，不受这些策略限制。service-only
+schema 也在覆盖范围内：federation server 和 foreign table 按 domain 过滤（public
+对象所有人可读），user mapping 只对本人或空间管理员可见，detached job 只对提交者
+和该 domain 的空间管理员可见，IVM 内部表要求对物化视图目标表有写权限，订阅则要求
+调用者能写它的全部目标表。
 
 ## 直连文件访问
 
