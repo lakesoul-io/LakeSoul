@@ -229,6 +229,10 @@
       # `.cargo/config.toml` points target-dir at rust/target; crane's
       # artifact hooks expect the default.
       CARGO_TARGET_DIR = "target";
+      # Binaries abort on panic and keep symbols for readable backtraces. The
+      # release profile stays unwinding for the C/JNI shared libraries
+      # (lakesoul-io-c, lakesoul-metadata-c).
+      CARGO_PROFILE = "binary";
       cargoExtraArgs = "--locked -p lakesoul-worker --bin lakesoul-worker -p postgres-lakesoul --bin postgres-lakesoul";
       nativeBuildInputs = with pkgs; [
         protobuf

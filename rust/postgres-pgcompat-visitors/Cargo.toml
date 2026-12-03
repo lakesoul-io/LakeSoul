@@ -15,6 +15,4 @@ workspace = true
 
 [dependencies]
 datafusion.workspace = true
-datafusion-postgres = { git = "https://github.com/meta-soul/datafusion-postgres.git", rev = "6193a47498954aa7ee270ed6f673a94fa68c6220", features = [
-  "pgvector",
-] }
+datafusion-postgres.workspace = true

@@ -24,6 +24,8 @@ lakesoul-ivm = { path = "../lakesoul-ivm" }
 lakesoul-observability = { path = "../lakesoul-observability" }
 postgres-pgcompat-visitors = { path = "../postgres-pgcompat-visitors" }
 # Keep the exact pin: minor releases have changed public APIs before.
+# Its rustls-tls feature hardcodes aws-lc-rs; this is the only aws-lc-rs user
+# in the workspace. The worker and the HTTP clients use ring.
 pg_walstream = "=0.10.0"
 # Native MySQL logical subscription. The binlog feature exposes
 # `Conn::get_binlog_stream`; `mysql_common` parses the row events.
@@ -36,9 +38,7 @@ mysql_common = { version = "0.37", default-features = false, features = [
 ] }
 encoding_rs = "0.8"
 url.workspace = true
-datafusion-postgres = { git = "https://github.com/meta-soul/datafusion-postgres.git", rev = "ed66c013834b98d0d9ce84cc270b33efa926f6b8", features = [
-  "pgvector",
-] }
+datafusion-postgres.workspace = true
 datafusion.workspace = true
 metrics.workspace = true
 object_store.workspace = true
