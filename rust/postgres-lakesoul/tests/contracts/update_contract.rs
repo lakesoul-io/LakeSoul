@@ -110,57 +110,15 @@ async fn cdc_update_concurrent_commits_conflict_and_retry() -> Result<()> {
                 )
                 .await
                 .context("INSERT update_cdc_race")?;
-            let clients =
-                futures::future::try_join_all((0..12).map(|_| h.connect_lake()))
-                    .await
-                    .context("connect twelve CDC update clients")?;
-            // Each round runs every pending key concurrently. A conflict
-            // means another statement of the round published first, so each
-            // round has a winner and twelve rounds always suffice.
-            let mut pending = (1..=12i64).collect::<Vec<_>>();
-            let mut conflicts = 0;
-            for round in 1..=12 {
-                if pending.is_empty() {
-                    break;
-                }
-                let results = futures::future::join_all(pending.iter().map(|&id| {
-                    let client = &clients[(id - 1) as usize];
-                    async move {
-                        let value = 100 + id;
-                        let result = client
-                            .execute(
-                                "UPDATE update_cdc_race SET val = $2 WHERE id = $1",
-                                &[&id, &value],
-                            )
-                            .await;
-                        (id, result)
-                    }
-                }))
-                .await;
-                let mut retry = Vec::new();
-                for (id, result) in results {
-                    match result {
-                        Ok(rows) => ensure_eq(&format!("CDC UPDATE count of key {id}"), rows, 1)?,
-                        Err(error)
-                            if error.code()
-                                == Some(&tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE) =>
-                        {
-                            retry.push(id)
-                        }
-                        Err(error) => {
-                            return Err(error)
-                                .with_context(|| format!("CDC UPDATE of key {id} in round {round}"));
-                        }
-                    }
-                }
-                ensure!(
-                    retry.len() < pending.len(),
-                    "round {round} had no winner: {retry:?}"
-                );
-                conflicts += retry.len();
-                pending = retry;
-            }
-            ensure!(pending.is_empty(), "keys never updated: {pending:?}");
+            let keys = (1..=12i64).collect::<Vec<_>>();
+            let conflicts = h
+                .commit_keys_retrying_conflicts(
+                    "CDC UPDATE",
+                    "UPDATE update_cdc_race SET val = $2 WHERE id = $1",
+                    &keys,
+                    |id| vec![id, 100 + id],
+                )
+                .await?;
             let rows = h
                 .lake
                 .query("SELECT id, val FROM update_cdc_race ORDER BY id", &[])
@@ -172,7 +130,9 @@ async fn cdc_update_concurrent_commits_conflict_and_retry() -> Result<()> {
                 .map(|id| (id, if id == 0 { 0 } else { 100 + id }))
                 .collect::<Vec<_>>();
             ensure_eq("CDC UPDATE rows after retries", rows, expected)?;
-            eprintln!("PASS case=cdc-update-conflict-retry concurrent=12 conflicts={conflicts}");
+            eprintln!(
+                "PASS case=cdc-update-conflict-retry concurrent=12 conflicts={conflicts}"
+            );
             Ok(())
         })
     })

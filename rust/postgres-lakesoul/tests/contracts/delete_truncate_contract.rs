@@ -38,59 +38,23 @@ async fn cdc_delete_concurrent_commits_conflict_and_retry() -> Result<()> {
                 )
                 .await
                 .context("INSERT del_cdc_race")?;
-            let clients =
-                futures::future::try_join_all((0..12).map(|_| h.connect_lake()))
-                    .await
-                    .context("connect twelve CDC delete clients")?;
-            // Each round runs every pending key concurrently. A conflict
-            // means another statement of the round published first, so each
-            // round has a winner and twelve rounds always suffice.
-            let mut pending = (1..=12i64).collect::<Vec<_>>();
-            let mut conflicts = 0;
-            for round in 1..=12 {
-                if pending.is_empty() {
-                    break;
-                }
-                let results = futures::future::join_all(pending.iter().map(|&id| {
-                    let client = &clients[(id - 1) as usize];
-                    async move {
-                        let result = client
-                            .execute("DELETE FROM del_cdc_race WHERE id = $1", &[&id])
-                            .await;
-                        (id, result)
-                    }
-                }))
-                .await;
-                let mut retry = Vec::new();
-                for (id, result) in results {
-                    match result {
-                        Ok(rows) => ensure!(rows == 1, "CDC DELETE of key {id} reported {rows}"),
-                        Err(error)
-                            if error.code()
-                                == Some(&tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE) =>
-                        {
-                            retry.push(id)
-                        }
-                        Err(error) => {
-                            return Err(error)
-                                .with_context(|| format!("CDC DELETE of key {id} in round {round}"));
-                        }
-                    }
-                }
-                ensure!(
-                    retry.len() < pending.len(),
-                    "round {round} had no winner: {retry:?}"
-                );
-                conflicts += retry.len();
-                pending = retry;
-            }
-            ensure!(pending.is_empty(), "keys never deleted: {pending:?}");
+            let keys = (1..=12i64).collect::<Vec<_>>();
+            let conflicts = h
+                .commit_keys_retrying_conflicts(
+                    "CDC DELETE",
+                    "DELETE FROM del_cdc_race WHERE id = $1",
+                    &keys,
+                    |id| vec![id],
+                )
+                .await?;
             ensure!(
                 scalar(h, "SELECT count(*) FROM del_cdc_race").await? == 1
                     && scalar(h, "SELECT id FROM del_cdc_race").await? == 0,
                 "only the untouched key 0 must remain visible"
             );
-            eprintln!("PASS case=cdc-delete-conflict-retry concurrent=12 conflicts={conflicts}");
+            eprintln!(
+                "PASS case=cdc-delete-conflict-retry concurrent=12 conflicts={conflicts}"
+            );
             Ok(())
         })
     })

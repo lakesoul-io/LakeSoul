@@ -29,6 +29,7 @@ mod catalog;
 pub mod compare;
 mod observed;
 mod peer;
+mod retry;
 mod state;
 mod storage;
 pub mod tpch;
