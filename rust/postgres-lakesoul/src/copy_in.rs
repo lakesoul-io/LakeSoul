@@ -423,6 +423,11 @@ where
     let (table_ref, table_name) =
         target_reference(&TableObject::TableName(request.table.clone()), &database)?;
     crate::insert::ensure_target_schema(session_context, &database, &table_ref)?;
+    let pg_schema = table_ref
+        .schema()
+        .unwrap_or(lakesoul_metadata::PUBLIC_PG_SCHEMA)
+        .to_string();
+    let table_bare = table_ref.table().to_string();
     let provider = session_context
         .table_provider(table_ref)
         .await
@@ -456,7 +461,8 @@ where
         crate::acl::require_table_insert(
             session_context,
             &database,
-            &table_name,
+            &pg_schema,
+            &table_bare,
             &columns,
         )
         .await?;

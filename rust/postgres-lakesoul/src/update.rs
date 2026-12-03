@@ -216,6 +216,11 @@ async fn prepare_with(
 ) -> PgWireResult<PlannedUpdate> {
     let (table_ref, table_name) =
         target_reference(&table_object(&update.table)?, database)?;
+    let pg_schema = table_ref
+        .schema()
+        .unwrap_or(lakesoul_metadata::PUBLIC_PG_SCHEMA)
+        .to_string();
+    let table_bare = table_ref.table().to_string();
     crate::insert::ensure_target_schema(session_context, database, &table_ref)?;
     let provider = session_context
         .table_provider(table_ref.clone())
@@ -243,7 +248,8 @@ async fn prepare_with(
     crate::acl::require_table_update(
         session_context,
         database,
-        &table_name,
+        &pg_schema,
+        &table_bare,
         &assigned,
         &read,
     )
@@ -274,6 +280,7 @@ async fn prepare_with(
     planned.plan = crate::policy_rules::guard_update_check(
         session_context,
         database,
+        &pg_schema,
         &table_name,
         &schema,
         update,

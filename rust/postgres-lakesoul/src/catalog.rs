@@ -309,7 +309,11 @@ impl PgPublicSchema {
     /// snapshot does not know.
     fn visible_in_snapshot(&self, table: &str) -> bool {
         if let Some(acl) = &self.acl {
-            return acl.view().table_is_visible(self.local.namespace(), table);
+            return acl.view().table_is_visible_in_schema(
+                self.local.namespace(),
+                &self.schema,
+                table,
+            );
         }
         let Some(access) = &self.access else {
             return true;
@@ -325,8 +329,11 @@ impl PgPublicSchema {
             return table.downcast_ref::<LakeSoulTableProvider>().is_some_and(
                 |provider| {
                     let info = provider.table_info();
-                    acl.view()
-                        .table_is_visible(&info.table_namespace, &info.table_name)
+                    acl.view().table_is_visible_in_schema(
+                        &info.table_namespace,
+                        lakesoul_metadata::pg_schema_of(&info),
+                        &info.table_name,
+                    )
                 },
             );
         }
@@ -401,13 +408,17 @@ impl SchemaProvider for PgPublicSchema {
         }
         if self.schema == PUBLIC_SCHEMA
             && let Some(acl) = &self.acl
-            && !acl.view().table_is_visible(self.local.namespace(), name)
+            && !acl.view().table_is_visible_in_schema(
+                self.local.namespace(),
+                &self.schema,
+                name,
+            )
         {
             // A table created by another engine after this session's last ACL
             // refresh is not in the view yet. Resolve that one table live
             // before reporting it missing; no full metadata scan is needed.
             let live = acl
-                .live_table_access(self.local.namespace(), name)
+                .live_table_access_in_schema(self.local.namespace(), &self.schema, name)
                 .await
                 .map_err(|error| {
                     datafusion::error::DataFusionError::External(Box::new(error))
@@ -520,14 +531,22 @@ impl SchemaProvider for PgPublicSchema {
     fn deregister_table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
         if let Some(acl) = self.acl.clone() {
             let view = acl.view();
-            if !view.table_is_visible(self.local.namespace(), name) {
+            if !view.table_is_visible_in_schema(
+                self.local.namespace(),
+                &self.schema,
+                name,
+            ) {
                 return Ok(None);
             }
             return self.local.deregister_table_if(name, move |table_info| {
-                view.table_access(&table_info.table_namespace, &table_info.table_name)
-                    .is_some_and(|access| {
-                        access.table_id == table_info.table_id && access.can_ddl()
-                    })
+                view.table_access_in_schema(
+                    &table_info.table_namespace,
+                    lakesoul_metadata::pg_schema_of(table_info),
+                    &table_info.table_name,
+                )
+                .is_some_and(|access| {
+                    access.table_id == table_info.table_id && access.can_ddl()
+                })
             });
         }
         let Some(access) = self.access.clone() else {

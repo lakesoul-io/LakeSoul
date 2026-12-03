@@ -164,6 +164,11 @@ async fn prepare_table(
 ) -> PgWireResult<Option<TruncateTarget>> {
     let (table_ref, table_name) =
         target_reference(&TableObject::TableName(target.name.clone()), database)?;
+    let pg_schema = table_ref
+        .schema()
+        .unwrap_or(lakesoul_metadata::PUBLIC_PG_SCHEMA)
+        .to_string();
+    let table_bare = table_ref.table().to_string();
     crate::insert::ensure_target_schema(session_context, database, &table_ref)?;
     let provider = match session_context.table_provider(table_ref).await {
         Ok(provider) => provider,
@@ -185,7 +190,8 @@ async fn prepare_table(
                 "TRUNCATE is not supported on \"{table_name}\": not a LakeSoul table"
             ))
         })?;
-    crate::acl::require_table_write(session_context, database, &table_name).await?;
+    crate::acl::require_table_write(session_context, database, &pg_schema, &table_bare)
+        .await?;
 
     let table_info = provider.primary_table_info().await.map_err(|error| {
         user_error(

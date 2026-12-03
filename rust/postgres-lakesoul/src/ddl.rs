@@ -1776,7 +1776,12 @@ impl DdlStatementHook {
                     .schema_provider(context, &table.schema)?
                     .table_exist(table.bare())
             {
-                crate::acl::require_table_ddl(context, &self.database, table.bare())?;
+                crate::acl::require_table_ddl(
+                    context,
+                    &self.database,
+                    &table.schema,
+                    table.bare(),
+                )?;
             }
         }
         for target in targets {
@@ -1882,6 +1887,7 @@ impl DdlStatementHook {
                         crate::acl::require_table_ddl(
                             context,
                             &self.database,
+                            &table.schema,
                             table.bare(),
                         )?;
                     }
@@ -2012,7 +2018,12 @@ impl DdlStatementHook {
             }
         };
         if !pending_create {
-            crate::acl::require_table_ddl(context, &self.database, table.bare())?;
+            crate::acl::require_table_ddl(
+                context,
+                &self.database,
+                &table.schema,
+                table.bare(),
+            )?;
         }
         let provider_any: &dyn std::any::Any = provider.as_ref();
         let Some(provider) = provider_any.downcast_ref::<LakeSoulTableProvider>() else {
@@ -2124,7 +2135,12 @@ impl DdlStatementHook {
                  whose definition belongs to its remote server"
             )));
         };
-        crate::acl::require_table_ddl(context, &self.database, table.bare())?;
+        crate::acl::require_table_ddl(
+            context,
+            &self.database,
+            &table.schema,
+            table.bare(),
+        )?;
         // The definition the change is validated against, read from the
         // primary: the publication below requires the stored row to still be
         // exactly this one.

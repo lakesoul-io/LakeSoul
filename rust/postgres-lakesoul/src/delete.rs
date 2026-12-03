@@ -221,14 +221,24 @@ async fn plan_with(
     status: TransactionStatus,
 ) -> PgWireResult<DeletePlan> {
     let (table_ref, table_name) = target_reference(&table_object(delete)?, database)?;
+    let pg_schema = table_ref
+        .schema()
+        .unwrap_or(lakesoul_metadata::PUBLIC_PG_SCHEMA)
+        .to_string();
+    let table_bare = table_ref.table().to_string();
     crate::insert::ensure_target_schema(session_context, database, &table_ref)?;
     let provider = resolve_delete_provider(session_context, delete, &table_ref)
         .await
         .map_err(plan_error)?;
     let read = crate::policy_rules::delete_read_columns(delete, &provider.schema());
-    let access =
-        crate::acl::require_table_delete(session_context, database, &table_name, &read)
-            .await?;
+    let access = crate::acl::require_table_delete(
+        session_context,
+        database,
+        &pg_schema,
+        &table_bare,
+        &read,
+    )
+    .await?;
     // Fixed-file target scans do not run through the row-policy analyzer.
     let needs_row_policy = access.is_some_and(|access| access.subject_to_rls());
     let table: &dyn std::any::Any = provider.as_ref();

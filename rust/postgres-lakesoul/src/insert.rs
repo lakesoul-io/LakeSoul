@@ -368,7 +368,12 @@ pub(crate) async fn prepare_upsert(
     mode: UpsertSnapshotMode,
 ) -> PgWireResult<lakesoul_datafusion::planner::upsert::PlannedUpsert> {
     let (table_ref, table_name) = target_reference(&insert.table, database)?;
-    crate::acl::require_table_write(session_context, database, &table_name).await?;
+    let pg_schema = table_ref
+        .schema()
+        .unwrap_or(lakesoul_metadata::PUBLIC_PG_SCHEMA);
+    let table_bare = table_ref.table().to_string();
+    crate::acl::require_table_write(session_context, database, pg_schema, &table_bare)
+        .await?;
     let mut rewritten = insert.clone();
     if let Ok(provider) = session_context.table_provider(table_ref.clone()).await {
         rewrite_target_literals(&mut rewritten, &provider.schema())?;
@@ -750,10 +755,15 @@ async fn prepare(
             .into_iter()
             .filter(|column| schema.index_of(column).is_ok())
             .collect();
+        let pg_schema = table_ref
+            .schema()
+            .unwrap_or(lakesoul_metadata::PUBLIC_PG_SCHEMA);
+        let table_bare = table_ref.table().to_string();
         crate::acl::require_table_insert(
             session_context,
             database,
-            &table_name,
+            pg_schema,
+            &table_bare,
             &columns,
         )
         .await?;

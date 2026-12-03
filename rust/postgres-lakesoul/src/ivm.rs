@@ -607,7 +607,11 @@ async fn authorize_statement(
     };
     let (target_ref, target_name) = target_reference(&insert.table, database)?;
     let table_name = target_ref.table().to_string();
-    crate::acl::require_table_write(session_context, database, &table_name).await?;
+    let pg_schema = target_ref
+        .schema()
+        .unwrap_or(lakesoul_metadata::PUBLIC_PG_SCHEMA);
+    crate::acl::require_table_write(session_context, database, pg_schema, &table_name)
+        .await?;
     if let Ok(provider) = session_context.table_provider(target_ref).await
         && let Some(lakesoul) = provider.downcast_ref::<LakeSoulTableProvider>()
     {
@@ -661,16 +665,19 @@ async fn authorize_statement(
 /// next maintenance statement, or the view could write rows outside a policy
 /// that was just turned on.
 async fn table_subject_to_rls(acl: &crate::acl::PgAclSession, info: &TableInfo) -> bool {
+    let schema = lakesoul_metadata::pg_schema_of(info);
     let access = acl
         .acl
-        .live_table_access(&info.table_namespace, &info.table_name)
+        .live_table_access_in_schema(&info.table_namespace, schema, &info.table_name)
         .await
         .ok()
         .flatten()
         .or_else(|| {
-            acl.acl
-                .view()
-                .effective_table_access(&info.table_namespace, &info.table_name)
+            acl.acl.view().effective_table_access_in_schema(
+                &info.table_namespace,
+                schema,
+                &info.table_name,
+            )
         });
     access.is_some_and(|access| access.is_visible() && access.subject_to_rls())
 }

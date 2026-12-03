@@ -332,3 +332,64 @@ async fn index_udfs_require_table_ownership() -> Result<()> {
     })
     .await
 }
+
+/// The index UDF authorization must resolve `schema.table`, not strip the
+/// schema and look for a public table. A read-only user targeting a
+/// custom-schema table must get `permission denied`, not `not found`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_index_udf_authorization() -> Result<()> {
+    use crate::support::RBAC_TEAM_A;
+
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let schema = format!("idx_marts_{}", uuid::Uuid::new_v4().simple());
+            let table = format!("idx_same_{}", uuid::Uuid::new_v4().simple());
+            let custom = format!("{schema}.{table}");
+
+            let alice = h
+                .connect_attempt(&h.lake_config_as(
+                    &namespace,
+                    "alice",
+                    Some(&alice_token),
+                ))
+                .await??;
+            alice
+                .batch_execute(&format!("CREATE SCHEMA {schema}"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {custom} (\
+                       id BIGINT NOT NULL PRIMARY KEY,\
+                       embedding vector(4))"
+                ))
+                .await?;
+
+            let bob = h
+                .connect_attempt(&h.lake_config_as(&namespace, "bob", Some(&bob_token)))
+                .await??;
+            let error = bob
+                .query_one(
+                    &format!("SELECT lakesoul_rebuild_index('{custom}', 'all')"),
+                    &[],
+                )
+                .await
+                .expect_err("a read-only user must not rebuild another table's indexes");
+            ensure!(
+                error
+                    .as_db_error()
+                    .is_some_and(|db| db.message().contains("permission denied")),
+                "schema lost before authorization: {error}"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {custom}")).await?;
+            alice
+                .batch_execute(&format!("DROP SCHEMA {schema}"))
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}

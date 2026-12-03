@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
-    Action, Grant, GrantObjects, Grantee, GranteeName, GranteesType, Ident, ObjectName,
+    Action, Grant, GrantObjects, Grantee, GranteeName, GranteesType, Ident,
     ObjectNamePart, Privileges, Revoke, Statement,
 };
 use datafusion_postgres::QueryHook;
@@ -39,9 +39,9 @@ use pgwire::error::{PgWireError, PgWireResult};
 use pgwire::messages::response::TransactionStatus;
 
 use crate::acl::{INSUFFICIENT_PRIVILEGE, PgAclSession, UNDEFINED_TABLE, pg_acl};
-use crate::catalog::PUBLIC_SCHEMA;
 use crate::ddl::{
-    feature_not_supported, name_parts, normalize_column_ident, reject_in_transaction,
+    PgName, feature_not_supported, name_parts, normalize_column_ident,
+    reject_in_transaction, target_table,
 };
 use crate::pg_error::user_error;
 use crate::server::ConnectionSession;
@@ -72,10 +72,10 @@ enum ColumnSpec {
 /// Tables a statement applies to.
 #[derive(Debug, Clone)]
 enum Target {
-    Tables(Vec<String>),
-    /// `ALL TABLES IN SCHEMA public`, resolved from the namespace's table
-    /// list when the statement executes.
-    AllTables,
+    Tables(Vec<PgName>),
+    /// `ALL TABLES IN SCHEMA ...`, resolved from the namespace's table list
+    /// when the statement executes.
+    AllTablesInSchema(Vec<String>),
 }
 
 /// A grantee as written in SQL, before the table's domain is known.
@@ -181,11 +181,18 @@ impl AclStatementHook {
                     "GRANT requires a domain on the connection".to_string(),
                 )
             })?;
+        if let Target::AllTablesInSchema(schemas) = &parsed.target {
+            for schema in schemas {
+                crate::ddl::schema_for(session_context, &self.namespace, schema)?;
+            }
+        }
         let tables = match &parsed.target {
             Target::Tables(names) => {
                 self.resolve_named(&acl, names, &session_domain).await?
             }
-            Target::AllTables => self.resolve_all(&acl, &session_domain).await?,
+            Target::AllTablesInSchema(schemas) => {
+                self.resolve_all(&acl, schemas, &session_domain).await?
+            }
         };
         let changes = build_changes(&parsed, &tables, &self.user)?;
         self.client
@@ -214,49 +221,84 @@ impl AclStatementHook {
     async fn resolve_named(
         &self,
         acl: &PgAclSession,
-        names: &[String],
+        names: &[PgName],
         session_domain: &str,
     ) -> PgWireResult<Vec<TableAccess>> {
         let mut tables = Vec::with_capacity(names.len());
         for name in names {
             let access = self.table_access(acl, name).await?;
-            tables.push(require_manageable(access, name, session_domain)?);
+            tables.push(require_manageable(
+                access,
+                &name.to_string(),
+                session_domain,
+            )?);
         }
         Ok(tables)
     }
 
-    /// Resolve `ALL TABLES IN SCHEMA public` from the namespace's table list,
-    /// not from the grantor's view: a domain administrator must be able to
-    /// grant on every table in the namespace, and a table they cannot see must
-    /// fail the statement rather than be silently skipped.
+    /// Resolve `ALL TABLES IN SCHEMA ...` from the namespace's table list, not
+    /// from the grantor's view: a domain administrator must be able to grant
+    /// on every table in the selected schemas, and a table they cannot see
+    /// must fail the statement rather than be silently skipped.
     async fn resolve_all(
         &self,
         acl: &PgAclSession,
+        schemas: &[String],
         session_domain: &str,
     ) -> PgWireResult<Vec<TableAccess>> {
-        let table_names = self
-            .client
-            .get_all_table_name_id_by_namespace(&self.namespace)
-            .await
-            .map_err(acl_write_error)?;
-        let mut tables = Vec::with_capacity(table_names.len());
-        for table in table_names {
-            if is_open_domain(&table.domain) {
-                // public/lake-public tables take no ACL; they are already open.
-                continue;
+        let mut tables = Vec::new();
+        for schema in schemas {
+            if *schema == lakesoul_metadata::PUBLIC_PG_SCHEMA {
+                let table_names = self
+                    .client
+                    .get_all_table_name_id_by_namespace(&self.namespace)
+                    .await
+                    .map_err(acl_write_error)?;
+                for table in table_names {
+                    if is_open_domain(&table.domain) {
+                        // public/lake-public tables take no ACL; they are
+                        // already open.
+                        continue;
+                    }
+                    let name = PgName::new(schema.clone(), table.table_name.clone());
+                    let access = self.table_access(acl, &name).await?;
+                    if access.as_ref().is_some_and(|access| access.is_public()) {
+                        // A legacy table_name_id row can carry an empty/old
+                        // domain while table_info already says public. The
+                        // resolved access is the authoritative answer.
+                        continue;
+                    }
+                    tables.push(require_manageable(
+                        access,
+                        &name.to_string(),
+                        session_domain,
+                    )?);
+                }
+            } else {
+                let infos = self
+                    .client
+                    .list_table_infos_by_schema(&self.namespace, schema)
+                    .await
+                    .map_err(acl_write_error)?;
+                for info in infos {
+                    if info.table_name.is_empty()
+                        || is_open_domain(&info.domain)
+                        || lakesoul_metadata::acl::ivm_internal(&info.properties)
+                    {
+                        continue;
+                    }
+                    let name = PgName::new(schema.clone(), info.table_name);
+                    let access = self.table_access(acl, &name).await?;
+                    if access.as_ref().is_some_and(|access| access.is_public()) {
+                        continue;
+                    }
+                    tables.push(require_manageable(
+                        access,
+                        &name.to_string(),
+                        session_domain,
+                    )?);
+                }
             }
-            let access = self.table_access(acl, &table.table_name).await?;
-            if access.as_ref().is_some_and(|access| access.is_public()) {
-                // A legacy table_name_id row can carry an empty/old domain
-                // while table_info already says public. The resolved access is
-                // the authoritative answer.
-                continue;
-            }
-            tables.push(require_manageable(
-                access,
-                &table.table_name,
-                session_domain,
-            )?);
         }
         Ok(tables)
     }
@@ -266,17 +308,20 @@ impl AclStatementHook {
     async fn table_access(
         &self,
         acl: &PgAclSession,
-        name: &str,
+        name: &PgName,
     ) -> PgWireResult<Option<TableAccess>> {
         let view = acl.acl.view();
-        if let Some(access) = view.effective_table_access(&self.namespace, name)
-            && access.privilege.can_read()
+        if let Some(access) = view.effective_table_access_in_schema(
+            &self.namespace,
+            &name.schema,
+            name.bare(),
+        ) && access.privilege.can_read()
         {
             return Ok(Some(access));
         }
         let Some(mut live) = acl
             .acl
-            .live_table_access(&self.namespace, name)
+            .live_table_access_in_schema(&self.namespace, &name.schema, name.bare())
             .await
             .map_err(acl_write_error)?
         else {
@@ -297,7 +342,7 @@ impl QueryHook for AclStatementHook {
         client: &'a mut dyn HookClient,
     ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
         Box::pin(async move {
-            let parsed = match parse_acl(statement)? {
+            let parsed = match parse_acl(statement, &self.namespace)? {
                 Ok(parsed) => parsed,
                 Err(error) => return Some(Err(error)),
             };
@@ -314,7 +359,7 @@ impl QueryHook for AclStatementHook {
         Box::pin(async move {
             // Only syntax and session-level checks run at Parse. Table lookup and
             // authorization happen at Execute, like a normal PostgreSQL statement.
-            let parsed = match parse_acl(statement)? {
+            let parsed = match parse_acl(statement, &self.namespace)? {
                 Ok(parsed) => parsed,
                 Err(error) => return Some(Err(error)),
             };
@@ -336,7 +381,7 @@ impl QueryHook for AclStatementHook {
         client: &'a mut dyn HookClient,
     ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
         Box::pin(async move {
-            let parsed = match parse_acl(statement)? {
+            let parsed = match parse_acl(statement, &self.namespace)? {
                 Ok(parsed) => parsed,
                 Err(error) => return Some(Err(error)),
             };
@@ -358,15 +403,15 @@ fn validate_statement(
     reject_in_transaction(transaction_status, verb)
 }
 
-fn parse_acl(statement: &Statement) -> Option<PgWireResult<ParsedAcl>> {
+fn parse_acl(statement: &Statement, database: &str) -> Option<PgWireResult<ParsedAcl>> {
     match statement {
-        Statement::Grant(grant) => Some(parse_grant(grant)),
-        Statement::Revoke(revoke) => Some(parse_revoke(revoke)),
+        Statement::Grant(grant) => Some(parse_grant(grant, database)),
+        Statement::Revoke(revoke) => Some(parse_revoke(revoke, database)),
         _ => None,
     }
 }
 
-fn parse_grant(grant: &Grant) -> PgWireResult<ParsedAcl> {
+fn parse_grant(grant: &Grant, database: &str) -> PgWireResult<ParsedAcl> {
     if grant.with_grant_option {
         return Err(feature_not_supported(
             "WITH GRANT OPTION is not supported: ACLs have no grant chains".to_string(),
@@ -385,12 +430,12 @@ fn parse_grant(grant: &Grant) -> PgWireResult<ParsedAcl> {
         grant: true,
         table,
         columns,
-        target: parse_targets(grant.objects.as_ref())?,
+        target: parse_targets(grant.objects.as_ref(), database)?,
         grantees: parse_grantees(&grant.grantees)?,
     })
 }
 
-fn parse_revoke(revoke: &Revoke) -> PgWireResult<ParsedAcl> {
+fn parse_revoke(revoke: &Revoke, database: &str) -> PgWireResult<ParsedAcl> {
     if revoke.granted_by.is_some() {
         return Err(feature_not_supported(
             "GRANTED BY is not supported".to_string(),
@@ -403,7 +448,7 @@ fn parse_revoke(revoke: &Revoke) -> PgWireResult<ParsedAcl> {
         grant: false,
         table,
         columns,
-        target: parse_targets(revoke.objects.as_ref())?,
+        target: parse_targets(revoke.objects.as_ref(), database)?,
         grantees: parse_grantees(&revoke.grantees)?,
     })
 }
@@ -539,11 +584,11 @@ fn unsupported_privilege(action: &Action) -> PgWireError {
     ))
 }
 
-fn parse_targets(objects: Option<&GrantObjects>) -> PgWireResult<Target> {
+fn parse_targets(objects: Option<&GrantObjects>, database: &str) -> PgWireResult<Target> {
     let Some(objects) = objects else {
         return Err(feature_not_supported(
             "GRANT/REVOKE requires ON <table> or \
-             ON ALL TABLES IN SCHEMA public"
+             ON ALL TABLES IN SCHEMA <schema>"
                 .to_string(),
         ));
     };
@@ -552,8 +597,8 @@ fn parse_targets(objects: Option<&GrantObjects>) -> PgWireResult<Target> {
             let mut tables = Vec::new();
             let mut seen = HashSet::with_capacity(names.len());
             for name in names {
-                let table = table_name(name)?;
-                if seen.insert(table.clone()) {
+                let table = target_table(database, name)?;
+                if seen.insert(table.qualified()) {
                     tables.push(table);
                 }
             }
@@ -565,14 +610,14 @@ fn parse_targets(objects: Option<&GrantObjects>) -> PgWireResult<Target> {
             Ok(Target::Tables(tables))
         }
         GrantObjects::AllTablesInSchema { schemas } => {
+            let mut parsed = Vec::with_capacity(schemas.len());
             for schema in schemas {
                 match name_parts(schema)?.as_slice() {
-                    [schema] if schema == PUBLIC_SCHEMA => {}
                     [schema] => {
-                        return Err(user_error(
-                            "3F000",
-                            format!("schema \"{schema}\" does not exist"),
-                        ));
+                        crate::ddl::validate_schema_name(schema)?;
+                        if !parsed.iter().any(|existing| existing == schema) {
+                            parsed.push(schema.clone());
+                        }
                     }
                     _ => {
                         return Err(feature_not_supported(
@@ -581,25 +626,10 @@ fn parse_targets(objects: Option<&GrantObjects>) -> PgWireResult<Target> {
                     }
                 }
             }
-            Ok(Target::AllTables)
+            Ok(Target::AllTablesInSchema(parsed))
         }
         _ => Err(feature_not_supported(
-            "only tables and ALL TABLES IN SCHEMA public are supported".to_string(),
-        )),
-    }
-}
-
-fn table_name(name: &ObjectName) -> PgWireResult<String> {
-    let parts = name_parts(name)?;
-    match parts.as_slice() {
-        [table] => Ok(table.clone()),
-        [schema, table] if schema == PUBLIC_SCHEMA => Ok(table.clone()),
-        [schema, _] => Err(user_error(
-            "3F000",
-            format!("schema \"{schema}\" does not exist"),
-        )),
-        _ => Err(feature_not_supported(
-            "cross-database GRANT/REVOKE is not supported".to_string(),
+            "only tables and ALL TABLES IN SCHEMA <schema> are supported".to_string(),
         )),
     }
 }
@@ -851,16 +881,26 @@ mod tests {
             .expect("one statement")
     }
 
+    fn parse_acl_test(sql: &str) -> Option<PgWireResult<ParsedAcl>> {
+        parse_acl(&parse(sql), "default")
+    }
+
     #[test]
     fn parses_the_supported_table_subset() {
-        let parsed = parse_acl(&parse("GRANT SELECT ON t TO bob"))
+        let parsed = parse_acl_test("GRANT SELECT ON t TO bob")
             .expect("grant")
             .expect("valid");
         assert!(matches!(
             parsed.table,
             Some(AclAction::Grant(Privilege::Read))
         ));
-        assert!(matches!(parsed.target, Target::Tables(ref names) if names == &["t"]));
+        assert!(matches!(
+            parsed.target,
+            Target::Tables(ref names)
+                if names.len() == 1
+                    && names[0].schema == "public"
+                    && names[0].table == "t"
+        ));
         assert_eq!(
             parsed.grantees,
             vec![GranteeSpec::User {
@@ -869,11 +909,10 @@ mod tests {
             }]
         );
 
-        let parsed = parse_acl(&parse(
-            "GRANT ALL PRIVILEGES ON public.t TO team_b.carol, PUBLIC",
-        ))
-        .expect("grant")
-        .expect("valid");
+        let parsed =
+            parse_acl_test("GRANT ALL PRIVILEGES ON public.t TO team_b.carol, PUBLIC")
+                .expect("grant")
+                .expect("valid");
         assert!(matches!(
             parsed.table,
             Some(AclAction::Grant(Privilege::Write))
@@ -889,21 +928,40 @@ mod tests {
             ]
         );
 
-        let parsed =
-            parse_acl(&parse("GRANT SELECT ON ALL TABLES IN SCHEMA public TO bob"))
-                .expect("grant")
-                .expect("valid");
-        assert!(matches!(parsed.target, Target::AllTables));
+        let parsed = parse_acl_test("GRANT SELECT ON ALL TABLES IN SCHEMA public TO bob")
+            .expect("grant")
+            .expect("valid");
+        assert!(matches!(
+            parsed.target,
+            Target::AllTablesInSchema(ref schemas)
+                if schemas == &["public".to_string()]
+        ));
+
+        let parsed = parse_acl_test("GRANT SELECT ON marts.t TO bob")
+            .expect("grant")
+            .expect("valid");
+        assert!(matches!(
+            parsed.target,
+            Target::Tables(ref names)
+                if names.len() == 1
+                    && names[0].schema == "marts"
+                    && names[0].table == "t"
+        ));
+
+        let parsed = parse_acl_test("GRANT SELECT ON ALL TABLES IN SCHEMA marts TO bob")
+            .expect("grant")
+            .expect("valid");
+        assert!(matches!(
+            parsed.target,
+            Target::AllTablesInSchema(ref schemas)
+                if schemas == &["marts".to_string()]
+        ));
     }
 
     #[test]
     fn collapses_revoke_privileges() {
-        let revoke = |sql: &str| {
-            parse_acl(&parse(sql))
-                .expect("revoke")
-                .expect("valid")
-                .table
-        };
+        let revoke =
+            |sql: &str| parse_acl_test(sql).expect("revoke").expect("valid").table;
         assert!(matches!(
             revoke("REVOKE ALL ON t FROM bob"),
             Some(AclAction::Revoke(AclRevokeScope::All))
@@ -924,11 +982,10 @@ mod tests {
 
     #[test]
     fn parses_column_privileges() {
-        let parsed = parse_acl(&parse(
-            "GRANT SELECT (id, status), UPDATE (status) ON t TO bob",
-        ))
-        .expect("grant")
-        .expect("valid");
+        let parsed =
+            parse_acl_test("GRANT SELECT (id, status), UPDATE (status) ON t TO bob")
+                .expect("grant")
+                .expect("valid");
         assert!(parsed.table.is_none());
         assert_eq!(parsed.columns.len(), 2);
         assert!(matches!(
@@ -946,7 +1003,7 @@ mod tests {
             } if columns == &["status".to_string()]
         ));
 
-        let parsed = parse_acl(&parse("REVOKE SELECT (status) ON t FROM bob"))
+        let parsed = parse_acl_test("REVOKE SELECT (status) ON t FROM bob")
             .expect("revoke")
             .expect("valid");
         assert!(parsed.table.is_none());
@@ -968,7 +1025,9 @@ mod tests {
             "GRANT SELECT ON DATABASE db TO bob",
         ] {
             let statement = parse(sql);
-            let error = parse_acl(&statement).expect("claimed").expect_err(sql);
+            let error = parse_acl(&statement, "default")
+                .expect("claimed")
+                .expect_err(sql);
             assert!(
                 matches!(error, PgWireError::UserError(_)),
                 "{sql}: {error:?}"
@@ -989,7 +1048,7 @@ mod tests {
 
     #[test]
     fn folds_unquoted_and_preserves_quoted_grantees() {
-        let parsed = parse_acl(&parse("GRANT SELECT ON t TO Bob, \"Carol\""))
+        let parsed = parse_acl_test("GRANT SELECT ON t TO Bob, \"Carol\"")
             .expect("grant")
             .expect("valid");
         assert_eq!(
