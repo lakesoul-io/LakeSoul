@@ -57,6 +57,9 @@ struct LeaseSettings {
 pub struct SubscriptionSupervisor {
     meta: MetaDataClientRef,
     program: PathBuf,
+    /// Arguments between the executable and `--subscribe`; the merged
+    /// `lakesoul` binary uses `["subscribe"]`, the standalone binary none.
+    program_args: Vec<std::ffi::OsString>,
     log_dir: PathBuf,
     children: Arc<Mutex<HashMap<String, ChildState>>>,
     mode: SubscriptionMode,
@@ -75,10 +78,12 @@ impl SubscriptionSupervisor {
         program: PathBuf,
         log_dir: PathBuf,
         mode: SubscriptionMode,
+        program_args: Vec<std::ffi::OsString>,
     ) -> Self {
         Self {
             meta,
             program,
+            program_args,
             log_dir,
             children: Arc::new(Mutex::new(HashMap::new())),
             mode,
@@ -96,9 +101,15 @@ impl SubscriptionSupervisor {
         log_dir: PathBuf,
         owner: String,
         ttl: Duration,
+        program_args: Vec<std::ffi::OsString>,
     ) -> Self {
-        let mut supervisor =
-            Self::with_mode(meta, program, log_dir, SubscriptionMode::Local);
+        let mut supervisor = Self::with_mode(
+            meta,
+            program,
+            log_dir,
+            SubscriptionMode::Local,
+            program_args,
+        );
         supervisor.lease = Some(LeaseSettings { owner, ttl });
         supervisor
     }
@@ -173,6 +184,7 @@ impl SubscriptionSupervisor {
 
         let mut command = tokio::process::Command::new(&self.program);
         command
+            .args(&self.program_args)
             .arg("--subscribe")
             .arg("--subscription-id")
             .arg(subscription_id)
@@ -788,6 +800,7 @@ mod tests {
             PathBuf::new(),
             PathBuf::new(),
             SubscriptionMode::External,
+            Vec::new(),
         );
 
         let runner_metadata = metadata.clone();
@@ -822,6 +835,7 @@ mod tests {
             PathBuf::new(),
             PathBuf::new(),
             SubscriptionMode::External,
+            Vec::new(),
         );
 
         let runner_metadata = metadata.clone();

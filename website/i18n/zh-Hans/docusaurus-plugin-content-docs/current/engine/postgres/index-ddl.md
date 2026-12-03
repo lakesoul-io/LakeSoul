@@ -119,7 +119,7 @@ SELECT lakesoul_rebuild_index('docs', 'all');  -- all | vector | text
 设置 `index_maintenance = 'deferred'` 后，写入只提交数据文件。索引由独立进程
 构建：
 
-- `postgres-lakesoul --index-maintenance-executor local` 会拉起并监督一个
+- `lakesoul pg_endpoint --index-maintenance-executor local` 会拉起并监督一个
   `--index-maintenance-runner` 子进程；all-in-one 默认使用这个模式。
 - `--index-maintenance-executor external` 交给独立 Deployment；Helm 的
   `indexMaintenance.mode=runner` 使用这种形态，`coordinator` 使用本地子进程，

@@ -26,7 +26,7 @@ spec:
         - name: lakesoul-worker
           image: lakesoul-k8s:dev
           imagePullPolicy: Always
-          command: ["/app/lakesoul-worker"]
+          command: ["/app/lakesoul", "worker"]
           args: []
           envFrom:
             - configMapRef:

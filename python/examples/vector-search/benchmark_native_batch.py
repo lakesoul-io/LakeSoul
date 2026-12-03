@@ -1146,8 +1146,10 @@ def owned_server(config: dict[str, Any], env: dict[str, str], log_dir: Path):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", config["port"]))
     opts = options(config)
-    command = [
-        config["pg_binary"],
+    command = [config["pg_binary"]]
+    if Path(config["pg_binary"]).name == "lakesoul":
+        command.append("pg_endpoint")
+    command += [
         "--bind",
         "127.0.0.1",
         "-p",
@@ -1302,7 +1304,7 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--extension", type=Path, default=REPO / "python/src/lakesoul/_lib.abi3.so"
     )
     parser.add_argument(
-        "--pg-binary", type=Path, default=REPO / "rust/target/release/postgres-lakesoul"
+        "--pg-binary", type=Path, default=REPO / "rust/target/release/lakesoul"
     )
     parser.add_argument(
         "--build-note", default="unknown; identify by SHA256; runner does not compile"

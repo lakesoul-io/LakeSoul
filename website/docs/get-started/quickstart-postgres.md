@@ -109,9 +109,9 @@ writable; Kubernetes runs the same image as `65534`. Override the
 `--warehouse-prefix` is required for `CREATE TABLE`: it is the location new
 table data is written to, either a local path (`file:///...`) or an object store
 prefix (`s3://bucket/warehouse`). For distributed execution, start the worker
-binary with `--entrypoint /app/lakesoul-worker` and the same `--user` and
-warehouse volume, then restart the endpoint with `--distributed-workers
-http://lakesoul-worker:50051`. Use `:dev-latest` instead of `:latest` for the
+role with `--entrypoint /app/lakesoul` and pass `worker ...` as the container
+command, with the same `--user` and warehouse volume, then restart the
+endpoint with `--distributed-workers http://lakesoul-worker:50051`. Use `:dev-latest` instead of `:latest` for the
 daily development image.
 
 ### 3. Connect

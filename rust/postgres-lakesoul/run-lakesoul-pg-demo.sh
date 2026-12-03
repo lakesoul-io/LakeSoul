@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Demo launcher: postgres-lakesoul with OTLP traces exported to Tempo and logs
+# Demo launcher: lakesoul pg_endpoint with OTLP traces exported to Tempo and logs
 # written where the observability stack's Alloy can read them.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,7 +16,7 @@ export OTEL_SERVICE_NAME=postgres-lakesoul
 LOG_DIR="${LAKESOUL_LOG_DIR:-/tmp/lakesoul/logs}"
 
 mkdir -p "$LOG_DIR"
-exec rust/target/debug/postgres-lakesoul -p 6543 --metrics-addr 0.0.0.0:19090 \
+exec rust/target/debug/lakesoul pg_endpoint -p 6543 --metrics-addr 0.0.0.0:19090 \
   --worker-threads 8 \
   --warehouse-prefix 's3://lakesoul-test-bucket' \
   --endpoint 'http://localhost:9000' \

@@ -41,7 +41,7 @@ spec:
         - name: lakesoul-worker
           image: {{ include "lakesoul-pg.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/app/lakesoul-worker"]
+          command: ["/app/lakesoul", "worker"]
           args:
             - --worker-threads
             - {{ .Values.worker.threads | quote }}

@@ -18,7 +18,7 @@ SPDX-License-Identifier: Apache-2.0
 ## 启动
 
 ```bash
-cargo run -p postgres-lakesoul -- --port 5433 \
+cargo run -p lakesoul -- pg_endpoint --port 5433 \
   --warehouse-prefix file:///tmp/lakesoul/warehouse
 ```
 

@@ -2,11 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Process memory allocator. The executable owns `#[global_allocator]`;
-//! LakeSoul libraries never install one. The default `jemalloc` feature uses
-//! jemalloc with its built-in defaults: no heap profiling, no decay tuning
-//! (`MALLOC_CONF` still applies at startup). `--no-default-features` builds
-//! with the system allocator.
+//! Process memory allocator. The final executable enables the `jemalloc`
+//! feature; libraries leave it off, so a shared library such as
+//! `liblakesoul_io_c` never installs a global allocator. The default
+//! `jemalloc` feature uses jemalloc with its built-in defaults: no heap
+//! profiling, no decay tuning (`MALLOC_CONF` still applies at startup).
 //!
 //! Keep the jemalloc crates out of shared libraries: the workspace enables
 //! `unprefixed_malloc_on_supported_platforms`, so any binary that links
@@ -18,7 +18,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 /// Logs which allocator serves this process, as reported by the allocator.
 #[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
-pub(crate) fn log_active() {
+pub fn log_active() {
     match jemalloc::identity() {
         Ok(id) => tracing::info!(
             allocator = "jemalloc",
@@ -41,8 +41,7 @@ pub(crate) fn log_active() {
 /// sampler. MIBs are resolved once; each call refreshes jemalloc's
 /// statistics epoch first.
 #[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
-pub(crate) fn stats_reader()
--> impl FnMut() -> Option<lakesoul_observability::AllocatorStats> + Send + 'static {
+pub fn stats_reader() -> impl FnMut() -> Option<crate::AllocatorStats> + Send + 'static {
     let mibs = jemalloc::StatsMibs::new()
         .inspect_err(|e| tracing::warn!(error = %e, "jemalloc statistics unavailable"))
         .ok();
@@ -57,14 +56,13 @@ pub(crate) fn stats_reader()
 }
 
 #[cfg(not(all(feature = "jemalloc", not(target_env = "msvc"))))]
-pub(crate) fn log_active() {
+pub fn log_active() {
     tracing::info!(allocator = "system", "memory allocator");
 }
 
 /// The system allocator reports no statistics.
 #[cfg(not(all(feature = "jemalloc", not(target_env = "msvc"))))]
-pub(crate) fn stats_reader()
--> impl FnMut() -> Option<lakesoul_observability::AllocatorStats> + Send + 'static {
+pub fn stats_reader() -> impl FnMut() -> Option<crate::AllocatorStats> + Send + 'static {
     || None
 }
 
@@ -124,9 +122,9 @@ mod jemalloc {
             })
         }
 
-        pub(super) fn read(&self) -> Result<lakesoul_observability::AllocatorStats> {
+        pub(super) fn read(&self) -> Result<crate::AllocatorStats> {
             self.epoch.advance()?;
-            Ok(lakesoul_observability::AllocatorStats {
+            Ok(crate::AllocatorStats {
                 allocated: self.allocated.read()? as u64,
                 active: self.active.read()? as u64,
                 resident: self.resident.read()? as u64,

@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "lakesoul"
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+readme.workspace = true
+version.workspace = true
+publish = false
+
+[[bin]]
+name = "lakesoul"
+path = "src/main.rs"
+
+[dependencies]
+lakesoul-build-info = { path = "../lakesoul-build-info" }
+lakesoul-observability = { path = "../lakesoul-observability" }
+lakesoul-worker = { path = "../lakesoul-worker" }
+postgres-lakesoul = { path = "../postgres-lakesoul", default-features = false }
+clap.workspace = true
+
+[features]
+default = ["jemalloc"]
+# Install jemalloc as the process allocator. The endpoint and worker libraries
+# never install one themselves.
+jemalloc = ["lakesoul-observability/jemalloc"]
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

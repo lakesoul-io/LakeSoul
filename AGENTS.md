@@ -23,6 +23,9 @@ LakeSoul/
 │   ├── lakesoul-io/             # Native IO: Arrow/DataFusion/Parquet read-merge-write
 │   ├── lakesoul-io-c/           # C FFI shim over lakesoul-io (for Java JNI)
 │   ├── lakesoul-datafusion/     # DataFusion SQL integration 
+│   ├── lakesoul/                # One `lakesoul` executable: pg_endpoint, worker, subscribe
+│   ├── postgres-lakesoul/       # PG wire endpoint library
+│   ├── lakesoul-worker/         # Distributed worker library
 │   ├── lakesoul-flight/         # Arrow Flight server (workspace-disabled, WIP)
 │   ├── lakesoul-s3-proxy/       # S3 proxy (workspace-disabled, WIP)
 │   └── lakesoul-console/        # CLI console (workspace-disabled, WIP)

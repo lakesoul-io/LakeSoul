@@ -9,6 +9,9 @@ on:
     paths:
       - ".github/workflows/pg-client-compat.yml"
       - "rust/postgres-lakesoul/**"
+      - "rust/lakesoul/**"
+      - "rust/lakesoul-worker/**"
+      - "rust/lakesoul-observability/**"
       - "rust/lakesoul-datafusion/**"
       - "rust/lakesoul-console/**"
       - "rust/lakesoul-metadata/**"
@@ -24,6 +27,9 @@ on:
     paths:
       - ".github/workflows/pg-client-compat.yml"
       - "rust/postgres-lakesoul/**"
+      - "rust/lakesoul/**"
+      - "rust/lakesoul-worker/**"
+      - "rust/lakesoul-observability/**"
       - "rust/lakesoul-datafusion/**"
       - "rust/lakesoul-console/**"
       - "rust/lakesoul-metadata/**"
@@ -103,21 +109,21 @@ jobs:
       - name: Init metadata PostgreSQL
         run: ./script/meta_init_for_local_test.sh -j 1
       # Share rust-ci's test cache: rust-ci already builds and tests
-      # postgres-lakesoul with the same test-fast profile and RUSTFLAGS.
+      # lakesoul with the same test-fast profile and RUSTFLAGS.
       # Only main's rust-ci job updates this cache.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: ". -> rust/target"
           shared-key: "host-testfast"
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build postgres-lakesoul and lakesoul-console
-        run: cargo build --profile test-fast -p postgres-lakesoul -p lakesoul-console
+      - name: Build lakesoul and lakesoul-console
+        run: cargo build --profile test-fast -p lakesoul --bin lakesoul -p lakesoul-console
       - name: Run psycopg, pgjdbc and pgvector baselines
         env:
-          POSTGRES_LAKESOUL_BIN: rust/target/test-fast/postgres-lakesoul
+          POSTGRES_LAKESOUL_BIN: rust/target/test-fast/lakesoul
         run: ./rust/postgres-lakesoul/client-compat/run.sh
       - name: Run data integration baselines
         env:
-          POSTGRES_LAKESOUL_BIN: rust/target/test-fast/postgres-lakesoul
+          POSTGRES_LAKESOUL_BIN: rust/target/test-fast/lakesoul
           TOOLS: vector,dlt,seatunnel,flink-jdbc,adbc
         run: ./rust/postgres-lakesoul/client-compat/integrations/run.sh

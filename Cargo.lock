@@ -5303,6 +5303,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lakesoul"
+version = "4.1.0-dev.0"
+dependencies = [
+ "clap",
+ "lakesoul-build-info",
+ "lakesoul-observability",
+ "lakesoul-worker",
+ "postgres-lakesoul",
+ "tempfile",
+]
+
+[[package]]
 name = "lakesoul-build-info"
 version = "4.1.0-dev.0"
 
@@ -5695,6 +5707,8 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
+ "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
  "tokio",
  "tracing",
  "tracing-opentelemetry",
@@ -5839,8 +5853,6 @@ dependencies = [
  "lakesoul-common",
  "lakesoul-datafusion",
  "lakesoul-observability",
- "tikv-jemalloc-ctl",
- "tikv-jemallocator",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -8115,8 +8127,6 @@ dependencies = [
  "sqllogictest",
  "tempfile",
  "thiserror 1.0.69",
- "tikv-jemalloc-ctl",
- "tikv-jemallocator",
  "tokio",
  "tokio-postgres",
  "tracing",

@@ -55,11 +55,11 @@ IVM 总是安装；`--ivm-default` 只改变每个连接 `lakesoul.ivm.enabled` 
 连接仍可用 `SET` 覆盖。
 
 `--subscription-executor external` 使 `CREATE/DROP/ALTER SUBSCRIPTION` 变成
-metadata 控制面操作；必须另外运行 `postgres-lakesoul --subscription-runner`，
+metadata 控制面操作；必须另外运行 `lakesoul pg_endpoint --subscription-runner`，
 详见[PostgreSQL 订阅](subscription.md)。
 
 `--index-maintenance-executor local` 会启动一个
-`postgres-lakesoul --index-maintenance-runner` 子进程，并在退出后按退避重启。
+`lakesoul pg_endpoint --index-maintenance-runner` 子进程，并在退出后按退避重启。
 该进程为 `index_maintenance = 'deferred'` 的表构建 pending 索引；`external`
 把它交给独立 Deployment（Helm 的 `indexMaintenance.mode: runner`）。
 runner 会在 `maintenance.lease` 中持有租约，同一时间只有一个 runner 工作。
@@ -92,7 +92,7 @@ PostgreSQL cancel 请求会被处理：取消查询会停止执行并释放 work
 ## 分布式执行
 
 ```bash
-cargo run -p postgres-lakesoul -- --port 5433 \
+cargo run -p lakesoul -- pg_endpoint --port 5433 \
   --warehouse-prefix s3://bucket/warehouse \
   --distributed-workers http://127.0.0.1:50051,http://127.0.0.1:50052
 ```

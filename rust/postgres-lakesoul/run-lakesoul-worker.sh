@@ -26,7 +26,7 @@ export OTEL_SERVICE_NAME=lakesoul-worker
 export OTEL_RESOURCE_ATTRIBUTES="service.instance.id=worker-${N}"
 export RUST_LOG=info
 
-exec rust/target/debug/lakesoul-worker \
+exec rust/target/debug/lakesoul worker \
   --bind 127.0.0.1 \
   --port "$PORT" \
   --metrics-addr "127.0.0.1:${METRICS_PORT}" \

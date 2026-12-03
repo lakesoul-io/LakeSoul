@@ -50,7 +50,7 @@ export LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtyp
 export LAKESOUL_PG_USERNAME=lakesoul_test
 export LAKESOUL_PG_PASSWORD=lakesoul_test
 
-postgres-lakesoul --bind 0.0.0.0 --port 5432 \
+lakesoul pg_endpoint --bind 0.0.0.0 --port 5432 \
   --warehouse-prefix file:///data/lakesoul/warehouse
 ```
 

@@ -151,10 +151,11 @@
     };
 
     #
-    # Container image: postgres-lakesoul (coordinator) + lakesoul-worker
+    # Container image: one `lakesoul` executable with `pg_endpoint` and
+    # `worker` subcommands.
     #
-    # `/app/<bin>`, TMPDIR=/var/scratch, non-root; the binaries keep their Nix
-    # glibc closure, so they run unchanged in the image.
+    # `/app/lakesoul`, TMPDIR=/var/scratch, non-root; the binary keeps its Nix
+    # glibc closure, so it runs unchanged in the image.
 
     # Channel from rust-toolchain.toml, minimal profile: the build needs
     # neither rustfmt/clippy nor rust-analyzer.
@@ -233,7 +234,7 @@
       # release profile stays unwinding for the C/JNI shared libraries
       # (lakesoul-io-c, lakesoul-metadata-c).
       CARGO_PROFILE = "binary";
-      cargoExtraArgs = "--locked -p lakesoul-worker --bin lakesoul-worker -p postgres-lakesoul --bin postgres-lakesoul";
+      cargoExtraArgs = "--locked -p lakesoul --bin lakesoul";
       nativeBuildInputs = with pkgs; [
         protobuf
         # vortex's build script generates FlatBuffers bindings with flatc.
@@ -274,12 +275,15 @@
         pkgs.cacert
         pkgs.dockerTools.fakeNss
       ];
-      # The k8s manifests run `/app/postgres-lakesoul` / `/app/lakesoul-worker`.
+      # One executable, roles selected by subcommand. The old names remain
+      # symlinks so existing manifests and process managers keep working; the
+      # binary also dispatches on argv[0].
       extraCommands = ''
         mkdir -p app var/scratch tmp warehouse var/log/lakesoul
         chmod 1777 var/scratch tmp
-        ln -s ${lakesoulBins}/bin/postgres-lakesoul app/postgres-lakesoul
-        ln -s ${lakesoulBins}/bin/lakesoul-worker app/lakesoul-worker
+        ln -s ${lakesoulBins}/bin/lakesoul app/lakesoul
+        ln -s ${lakesoulBins}/bin/lakesoul app/postgres-lakesoul
+        ln -s ${lakesoulBins}/bin/lakesoul app/lakesoul-worker
       '';
       config = {
         # `nobody` from fakeNss.
@@ -287,7 +291,7 @@
         WorkingDir = "/app";
         # `docker run` starts the endpoint by default; the k8s manifests set
         # an explicit command for the coordinator and the worker.
-        Entrypoint = ["/app/postgres-lakesoul"];
+        Entrypoint = ["/app/lakesoul" "pg_endpoint"];
         Env = [
           "TMPDIR=/var/scratch"
           "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
@@ -295,7 +299,7 @@
         Labels = {
           "org.opencontainers.image.source" = "https://github.com/lakesoul-io/LakeSoul";
           "org.opencontainers.image.title" = "LakeSoul PostgreSQL endpoint and worker";
-          "org.opencontainers.image.description" = "LakeSoul PostgreSQL wire endpoint and lakesoul-worker";
+          "org.opencontainers.image.description" = "LakeSoul PostgreSQL wire endpoint and distributed worker";
           "org.opencontainers.image.licenses" = "Apache-2.0";
         };
       };
@@ -324,8 +328,9 @@
         cp ${./docker/lakesoul-all-in-one/entrypoint.sh} app/entrypoint.sh
         chmod +x app/entrypoint.sh
         cp ${./script/meta_init.sql} app/meta_init.sql
-        ln -s ${lakesoulBins}/bin/postgres-lakesoul app/postgres-lakesoul
-        ln -s ${lakesoulBins}/bin/lakesoul-worker app/lakesoul-worker
+        ln -s ${lakesoulBins}/bin/lakesoul app/lakesoul
+        ln -s ${lakesoulBins}/bin/lakesoul app/postgres-lakesoul
+        ln -s ${lakesoulBins}/bin/lakesoul app/lakesoul-worker
       '';
       config = {
         # The entrypoint starts as root so it can chown bind mounts, then

@@ -57,7 +57,7 @@ The metadata PostgreSQL must use the repository schema. Build the server and
 run the selected tools:
 
 ```sh
-cargo build --profile test-fast -p postgres-lakesoul
+cargo build --profile test-fast -p lakesoul --bin lakesoul
 TOOLS=vector,dlt,seatunnel,flink-jdbc,adbc \
   ./rust/postgres-lakesoul/client-compat/integrations/run.sh
 ```

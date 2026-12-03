@@ -68,8 +68,9 @@ admission control when a worker serves multiple tasks.
 
 ## Lifecycle
 
-1. Images build from this repository; a single image carries both binaries
-   (`/app/postgres-lakesoul`, `/app/lakesoul-worker`). During development the
+1. Images build from this repository; a single image carries one `lakesoul`
+   binary whose `pg_endpoint` and `worker` subcommands select the role
+   (`/app/lakesoul pg_endpoint`, `/app/lakesoul worker`). During development the
    manifests use one moving tag, `lakesoul-k8s:dev`, with
    `imagePullPolicy: Always`. Build it with the root `flake.nix` (crane +
    `dockerTools.streamLayeredImage`):
@@ -78,7 +79,7 @@ admission control when a worker serves multiple tasks.
    nix build .#image && ./result | docker load
    ```
 
-   `nix build .#lakesoul` builds only the two binaries. Rust is the
+   `nix build .#lakesoul` builds only the `lakesoul` binary. Rust is the
    `rust-toolchain.toml` channel as resolved by the `rust-overlay` revision
    in `flake.lock` (nixpkgs' rustc is too old for the workspace).
    Dependencies are a separate derivation, rebuilt only when manifests,
@@ -265,7 +266,7 @@ NetworkPolicy any Pod in the cluster can reach them.
 
 ## Configuration reference (env; priority: CLI > env > default)
 
-Coordinator (`/app/postgres-lakesoul`):
+Coordinator (`/app/lakesoul pg_endpoint`):
 `LAKESOUL_PG_BIND` (default `127.0.0.1`; set `0.0.0.0` in the YAML),
 `LAKESOUL_PG_PORT` (5432), `LAKESOUL_PG_METRICS_ADDR`,
 `LAKESOUL_PG_MAX_CONNECTIONS/QUERIES_PER_USER/RESULT_ROWS/RESULT_BYTES`,
@@ -283,12 +284,12 @@ Downward API),
 `LAKESOUL_DISTRIBUTED_BYTES_PER_PARTITION`.
 Metadata DB variables (`LAKESOUL_PG_URL/USERNAME/PASSWORD`) are unchanged.
 
-Memory allocator: `postgres-lakesoul` and `lakesoul-worker` (and
-`lakesoul-console`) run on jemalloc 5.3 with its built-in defaults, including
-for C `malloc` (default Cargo feature `jemalloc`, each crate's
-`src/allocator.rs`); heap profiling is not compiled in. The JNI and Python
-libraries keep the system (glibc) allocator. Both server binaries log their
-allocator at startup:
+Memory allocator: `lakesoul` (both roles) and `lakesoul-console` run on
+jemalloc 5.3 with its built-in defaults, including for C `malloc` (default
+Cargo feature `jemalloc` on the final executables, implemented once in
+`lakesoul-observability/src/allocator.rs`); heap profiling is not compiled in.
+The JNI and Python libraries keep the system (glibc) allocator. Both roles
+log their allocator at startup:
 `memory allocator allocator="jemalloc" version=… config_prof=false … dirty_decay_ms=10000 muzzy_decay_ms=0`;
 `allocator="system"` means a `--no-default-features` build. `MALLOC_CONF`
 (jemalloc syntax) is read once at startup. The ConfigMap sets
@@ -337,9 +338,9 @@ series, and non-Linux builds no `lakesoul_process_*` series.
 | `DATAFUSION_EXECUTION_BATCH_SIZE` | `8192` | Rows per execution batch for coordinator and console sessions; `SET datafusion.execution.batch_size` overrides it per session. Batches buffered outside the execution budget (spill merges, IO) scale with it, so a smaller value lowers RSS above `LAKESOUL_MEMORY_LIMIT` (SF10 q09 at a 1Gi budget, glibc malloc: 2.2 GiB peak at 8192, 0.76 GiB at 2048), though not for every query. Workers ignore it, see below. |
 | `DATAFUSION_EXECUTION_TARGET_PARTITIONS` | `1` | Partitions per single-node coordinator and console session: with `LAKESOUL_DISTRIBUTED_DISCOVERY=none`, or in the console without workers. `SET datafusion.execution.target_partitions` overrides it per session. Distributed sessions ignore it and always plan with 4, for the coordinator's own stages too. |
 
-Worker (`/app/lakesoul-worker`): `LAKESOUL_WORKER_BIND` (0.0.0.0),
+Worker (`/app/lakesoul worker`): `LAKESOUL_WORKER_BIND` (0.0.0.0),
 `LAKESOUL_WORKER_PORT` (50051), `LAKESOUL_WORKER_METRICS_ADDR`,
-`LAKESOUL_WORKER_THREADS`, plus the same warehouse/S3 variables; both binaries
+`LAKESOUL_WORKER_THREADS`, plus the same warehouse/S3 variables; both roles
 share the `CoreArgs` CLI (`--warehouse-prefix`, `--endpoint`, …).
 
 | Worker execution memory | Default | Meaning |

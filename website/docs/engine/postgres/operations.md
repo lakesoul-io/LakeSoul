@@ -56,11 +56,11 @@ per-session `lakesoul.ivm.enabled` switch; `SET` still overrides it.
 
 `--subscription-executor external` makes `CREATE/DROP/ALTER SUBSCRIPTION`
 control-plane operations in metadata. A separate process must run
-`postgres-lakesoul --subscription-runner`; see
+`lakesoul pg_endpoint --subscription-runner`; see
 [PostgreSQL subscriptions](subscription.md).
 
 `--index-maintenance-executor local` starts one child
-`postgres-lakesoul --index-maintenance-runner` and restarts it with backoff.
+`lakesoul pg_endpoint --index-maintenance-runner` and restarts it with backoff.
 The child builds pending indexes for tables with
 `index_maintenance = 'deferred'`; `external` leaves that process to a separate
 Deployment (the Helm chart's `indexMaintenance.mode: runner`). Runners take a
@@ -108,7 +108,7 @@ configuration provides an endpoint.
 ## Distributed execution
 
 ```bash
-cargo run -p postgres-lakesoul -- --port 5433 \
+cargo run -p lakesoul -- pg_endpoint --port 5433 \
   --warehouse-prefix s3://bucket/warehouse \
   --distributed-workers http://127.0.0.1:50051,http://127.0.0.1:50052
 ```

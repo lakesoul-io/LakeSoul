@@ -200,7 +200,7 @@ docker exec -i lakesoul-pg sh -c \
   "PGPASSWORD=lakesoul_test psql -U lakesoul_test -f meta_init.sql"
 
 # 2. PostgreSQL 端点：database "default" 即 LakeSoul namespace
-cargo run -p postgres-lakesoul -- --port 5433 \
+cargo run -p lakesoul -- pg_endpoint --port 5433 \
   --warehouse-prefix file:///tmp/lakesoul/warehouse
 
 # 3. 用任意 PostgreSQL 客户端连接

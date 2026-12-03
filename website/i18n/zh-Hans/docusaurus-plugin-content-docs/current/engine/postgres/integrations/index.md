@@ -52,7 +52,7 @@ SPDX-License-Identifier: Apache-2.0
 metadata PostgreSQL 需要先初始化仓库 schema。构建 server 后运行：
 
 ```sh
-cargo build --profile test-fast -p postgres-lakesoul
+cargo build --profile test-fast -p lakesoul --bin lakesoul
 TOOLS=vector,dlt,seatunnel,flink-jdbc,adbc \
   ./rust/postgres-lakesoul/client-compat/integrations/run.sh
 ```

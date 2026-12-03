@@ -8,12 +8,12 @@
 # /proc/<pid>/root, i.e. from the target container's own mount namespace.
 # One JSON object per line on stdout (collected with `kubectl logs`).
 #
-#   SAMPLER_TARGET    process name to watch (postgres-lakesoul | lakesoul-worker)
+#   SAMPLER_TARGET    process name to watch (lakesoul)
 #   SAMPLER_INTERVAL  seconds between samples (default 1)
 set -u
 TARGET="${SAMPLER_TARGET:?}"
 INTERVAL="${SAMPLER_INTERVAL:-1}"
-# The kernel truncates comm to 15 bytes (`postgres-lakeso`).
+# The kernel truncates comm to 15 bytes; `lakesoul` fits.
 COMM=$(printf '%.15s' "$TARGET")
 
 find_pid() {
