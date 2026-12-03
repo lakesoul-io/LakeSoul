@@ -22,7 +22,9 @@
 //! its file also carried an INSERT-listed column it did not assign: on a
 //! matched key that column held the snapshot's old value, and on a key the
 //! peer had just inserted it held the INSERT value, so the rebased file
-//! reverted the peer's change. Such an upsert now keeps strict CAS.
+//! reverted the peer's change. Such an upsert now keeps strict CAS, as does
+//! a sparse upsert with `RETURNING`, whose unwritten columns come from the
+//! snapshot.
 
 use anyhow::{Context, Result, anyhow, ensure};
 use tokio_postgres::Client;
@@ -125,6 +127,26 @@ fn cases() -> Vec<Case> {
                     && o.rows == [row(&[1, 1, 7]), row(&[2, 0, 0])]
             },
             expectation: "both INSERT 0 1 with (1,1,7)",
+        },
+        Case {
+            name: "sparse-upsert-returning-fresh-key",
+            table: "race_sparse_returning",
+            ddl: "(id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
+            seed: "INSERT INTO race_sparse_returning VALUES (2, 0, 0)",
+            a: "INSERT INTO race_sparse_returning (id, a) VALUES (1, 1) \
+                ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING id, a, b",
+            b: "INSERT INTO race_sparse_returning VALUES (1, 5, 7)",
+            read: "SELECT id, a, b FROM race_sparse_returning ORDER BY id",
+            // RETURNING was computed from A's snapshot (b NULL for a fresh
+            // key); rebased over B's row it would report (1, 1, NULL) while
+            // the table holds (1, 1, 7), which no serial order returns. The
+            // count alone cannot show the returned row, so require strict CAS.
+            allowed: |o| {
+                applied(&o.b)
+                    && failed(&o.a, "40001")
+                    && o.rows == [row(&[1, 5, 7]), row(&[2, 0, 0])]
+            },
+            expectation: "A 40001 with (5,7): RETURNING keeps strict CAS",
         },
         Case {
             name: "sparse-upsert-listed-unassigned-column",

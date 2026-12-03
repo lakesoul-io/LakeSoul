@@ -818,7 +818,7 @@ def test_insert_returning(driver, connector, table_factory):
 
 
 def test_returning_from_select_and_update(driver, connector, table_factory):
-    """INSERT ... SELECT and UPDATE return the new rows to real drivers."""
+    """Table-backed RETURNING is refused; repeatable SELECT and UPDATE return rows."""
     table = table_factory(
         "id bigint primary key, name text, n integer", "client_returning_select"
     )
@@ -829,11 +829,26 @@ def test_returning_from_select_and_update(driver, connector, table_factory):
                 f"INSERT INTO {source} (id, name, n) VALUES (%s, %s, %s), (%s, %s, %s)",
                 (1, "a", 10, 2, None, None),
             )
+            insert_from_table = (
+                f"INSERT INTO {table} (id, name, n) SELECT id, name, n FROM {source}"
+            )
+            with pytest.raises(Exception) as caught:
+                cursor.execute(f"{insert_from_table} RETURNING id, name, n")
+            assert sqlstate(caught.value) == "0A000"
+            cursor.execute(f"SELECT count(*) FROM {table}")
+            assert rows(cursor) == [(0,)]
+
             cursor.execute(
                 f"INSERT INTO {table} (id, name, n) "
-                f"SELECT id, name, n FROM {source} RETURNING id, name, n"
+                "SELECT %s::bigint AS id, %s::text AS name, %s::integer AS n "
+                "RETURNING id, name, n",
+                (3, None, None),
             )
-            assert rows(cursor) == [(1, "a", 10), (2, None, None)]
+            assert rows(cursor) == [(3, None, None)]
+
+            cursor.execute(insert_from_table)
+            cursor.execute(f"SELECT id, name, n FROM {table} ORDER BY id")
+            assert rows(cursor) == [(1, "a", 10), (2, None, None), (3, None, None)]
 
             cursor.execute(
                 f"UPDATE {table} SET n = %s WHERE id = %s RETURNING id, n, name",

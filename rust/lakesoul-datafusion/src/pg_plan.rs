@@ -22,6 +22,10 @@
 //! `INSERT ... VALUES` also inherits its top-level nullability from the
 //! destination. Allow NULLs in the source batch so the sink can enforce the
 //! destination's NOT NULL constraints and report the actual target column.
+//!
+//! [`unrepeatable_returning_source`] decides whether a write source may be
+//! evaluated a second time for `RETURNING`: the returned rows come from that
+//! second evaluation, so it must produce the rows the write consumed.
 
 use std::sync::Arc;
 
@@ -30,7 +34,69 @@ use datafusion::common::Column;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, Result, TableReference};
 use datafusion::logical_expr::logical_plan::builder::LogicalPlanBuilder;
-use datafusion::logical_expr::{Cast, Expr, ExprSchemable, LogicalPlan, Union, Values};
+use datafusion::logical_expr::{
+    Cast, Expr, ExprSchemable, LogicalPlan, Union, Values, Volatility,
+};
+
+/// Why a write source cannot be evaluated again for `RETURNING` with the
+/// same result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnrepeatableSource {
+    /// It reads a table. A plain INSERT pins no snapshot and an upsert pins
+    /// only its target, so another commit can land between the two reads;
+    /// even a pinned scan can return rows in another order, which changes
+    /// what an unordered `LIMIT` or `DISTINCT ON` picks.
+    ReadsTable,
+    /// It calls a function that is not immutable (`random()`, and `now()`,
+    /// whose second evaluation sees a later time) or holds a subquery.
+    Reevaluates,
+}
+
+/// The cause, worded to complete a refusal such as "INSERT ... RETURNING with
+/// {cause} is not supported", so every write that refuses it says the same.
+impl std::fmt::Display for UnrepeatableSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ReadsTable => "a source that reads a table",
+            Self::Reevaluates => {
+                "a volatile or stable function or a subquery in its source"
+            }
+        })
+    }
+}
+
+/// Whether `source`, the input of a write, could produce other rows when it
+/// is evaluated again for `RETURNING`.
+pub fn unrepeatable_returning_source(source: &LogicalPlan) -> Option<UnrepeatableSource> {
+    let reads_table = source
+        .exists(|node| Ok(matches!(node, LogicalPlan::TableScan(_))))
+        .expect("the visitor never fails");
+    if reads_table {
+        return Some(UnrepeatableSource::ReadsTable);
+    }
+    let reevaluates = source
+        .exists(|node| Ok(node.expressions().iter().any(reevaluates_differently)))
+        .expect("the visitor never fails");
+    reevaluates.then_some(UnrepeatableSource::Reevaluates)
+}
+
+/// Whether evaluating `expr` again could give a different value: it calls a
+/// function that is not immutable or holds a subquery.
+pub fn reevaluates_differently(expr: &Expr) -> bool {
+    expr.exists(|node| {
+        Ok(match node {
+            Expr::ScalarFunction(function) => {
+                function.func.signature().volatility != Volatility::Immutable
+            }
+            Expr::ScalarSubquery(_)
+            | Expr::Exists(_)
+            | Expr::InSubquery(_)
+            | Expr::SetComparison(_) => true,
+            _ => false,
+        })
+    })
+    .expect("the visitor never fails")
+}
 
 /// Normalize `Values` sources before Arrow builds their batches.
 pub fn cast_values_to_declared_types(plan: LogicalPlan) -> Result<LogicalPlan> {
@@ -164,4 +230,46 @@ fn physical_field(field: &Field) -> Field {
         physical_data_type(field.data_type()),
         field.is_nullable(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::datatypes::Schema;
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::prelude::SessionContext;
+
+    use super::UnrepeatableSource::{ReadsTable, Reevaluates};
+    use super::*;
+
+    #[tokio::test]
+    async fn returning_sources_are_classified_and_worded() {
+        let ctx = SessionContext::new();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)])),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        ctx.register_batch("t", batch).unwrap();
+        for (sql, expected) in [
+            ("SELECT 1, 'a'", None),
+            ("SELECT CAST(2 AS INTEGER) + 1", None),
+            ("SELECT x FROM t", Some(ReadsTable)),
+            ("SELECT x + 1 FROM t LIMIT 1", Some(ReadsTable)),
+            ("SELECT random()", Some(Reevaluates)),
+            ("SELECT now()", Some(Reevaluates)),
+            ("SELECT (SELECT max(x) FROM t)", Some(Reevaluates)),
+            ("SELECT 1 WHERE EXISTS (SELECT 1 FROM t)", Some(Reevaluates)),
+        ] {
+            // The unoptimized plan, as the write paths classify it.
+            let plan = ctx.state().create_logical_plan(sql).await.unwrap();
+            assert_eq!(unrepeatable_returning_source(&plan), expected, "{sql}");
+        }
+        // Each write completes its own refusal with these words.
+        assert_eq!(ReadsTable.to_string(), "a source that reads a table");
+        assert_eq!(
+            Reevaluates.to_string(),
+            "a volatile or stable function or a subquery in its source"
+        );
+    }
 }

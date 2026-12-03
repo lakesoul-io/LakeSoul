@@ -41,10 +41,12 @@ The suite asserts **explicit refusal** for currently unsupported paths:
 Named cursors are forward-only and non-holdable. `WITH HOLD`, `SCROLL`, binary
 cursors and backward fetches are explicitly refused instead of being silently
 downgraded. `INSERT ... RETURNING` covers `INSERT ... VALUES`,
-`INSERT ... SELECT` and the JSON-batch shape, including full-row `ON CONFLICT
-DO UPDATE`; `UPDATE ... RETURNING` covers the new rows. `*` column references
-and aliases are supported; expressions and `ON CONFLICT DO NOTHING RETURNING`
-remain explicit `0A000` gaps.
+`INSERT ... SELECT` with repeatable inputs (such as literals or parameters),
+and the JSON-batch shape, including full-row `ON CONFLICT DO UPDATE`.
+An `INSERT ... SELECT` that reads a table returns `0A000` with `RETURNING`;
+without `RETURNING`, it still inserts rows. `UPDATE ... RETURNING` covers the
+new rows. `*`, column references and aliases are supported. `RETURNING`
+expressions and `ON CONFLICT DO NOTHING RETURNING` return `0A000`.
 
 If one of these starts working, the test fails and the compatibility contract
 must be updated rather than silently widening the claim.
@@ -104,7 +106,7 @@ recorded gap. The tests already cover:
   column list, one-commit atomicity, transaction rollback, driver-side
   encoders (`copy_from`, `write_row`, `CopyManager.copyIn`/`copyOut`), psql
   `\copy TO` and CopyFail aborts;
-- `INSERT ... VALUES ... RETURNING`, `INSERT ... SELECT ... RETURNING` and
+- `INSERT ... VALUES ... RETURNING`, table-free `INSERT ... SELECT ... RETURNING` and
   `UPDATE ... RETURNING` for `*`, column references and aliases, including SQLAlchemy Core;
 - SQLAlchemy reflection of columns and primary keys through the `psycopg2` dialect;
 - pgjdbc `DatabaseMetaData.getTables`/`getColumns`/`getPrimaryKeys`, `setFetchSize`, and UPSERT;

@@ -13,9 +13,11 @@
 //! planned by [`lakesoul_datafusion::planner::upsert`]; this module only
 //! routes it there.
 //!
-//! `INSERT ... VALUES ... RETURNING` is projected from the write's input
-//! plan, so the returned rows are the values the sink consumed. `RETURNING`
-//! over `INSERT ... SELECT`, `ON CONFLICT` and `UPDATE` is still refused.
+//! `INSERT ... RETURNING` evaluates the write's input plan a second time,
+//! before the write, and projects the returned rows from it. That is only
+//! sound when the source produces the same rows twice, so a source that reads
+//! a table or calls a non-immutable function is refused; `VALUES` of literals
+//! and parameters, and a `SELECT` of them, qualify.
 //!
 //! `COPY ... FROM STDIN` uses the same write path through
 //! [`execute_copy_write`]: it plans the `Dml` node directly from the decoded
@@ -409,7 +411,7 @@ fn upsert_returning_spec(
     ReturningSpec::new(items, target_schema).map(Some)
 }
 
-/// Parse-time RETURNING plan for a full-row `DO UPDATE` upsert.
+/// Parse-time RETURNING plan for a `DO UPDATE` upsert.
 pub(crate) fn upsert_returning_plan(
     insert: &Insert,
     planned: &lakesoul_datafusion::planner::upsert::PlannedUpsert,
@@ -424,9 +426,10 @@ pub(crate) fn upsert_returning_plan(
     carry_parameter_types(&planned.plan, projection).map(Some)
 }
 
-/// Evaluate an upsert's RETURNING rows from the merged new-row plan. Because
-/// the PG wire form only permits `col = EXCLUDED.col` assignments, that plan
-/// is exactly the source row for both fresh inserts and conflicts.
+/// Evaluate an upsert's RETURNING rows from the planner's RETURNING input: the
+/// conflict action applied to the same fixed snapshot the write reads, so a
+/// fresh key returns its proposed row, an updated key its new row, and a key
+/// the conflict `WHERE` skips nothing.
 pub(crate) async fn upsert_returning_rows(
     insert: &Insert,
     planned: &lakesoul_datafusion::planner::upsert::PlannedUpsert,
@@ -499,8 +502,8 @@ async fn execute_upsert_plan(
     let dataframe = session_context
         .execute_logical_plan(plan)
         .await
-        .map_err(upsert_exec_error)?;
-    let batches = dataframe.collect().await.map_err(upsert_exec_error)?;
+        .map_err(runtime_error)?;
+    let batches = dataframe.collect().await.map_err(runtime_error)?;
     Ok((rows_affected(&batches)?, Tag::new("INSERT").with_oid(0)))
 }
 
@@ -567,9 +570,12 @@ fn upsert_plan_error(error: UpsertPlanError) -> PgWireError {
     }
 }
 
-/// Map execution failures of the upsert plan. Runtime casts are PostgreSQL
-/// `22P02` even though the plan may raise them from a worker stage.
-fn upsert_exec_error(error: DataFusionError) -> PgWireError {
+/// Map an execution failure of a write's plans: the write itself, or the
+/// `RETURNING` evaluation that runs before it and evaluates the same `SET`
+/// and `WHERE` expressions. A runtime cast is PostgreSQL's `22P02` and a
+/// division by zero `22012`; everything else keeps the INSERT write mapping,
+/// which also decodes the typed violations a sink reports from a worker.
+pub(crate) fn runtime_error(error: DataFusionError) -> PgWireError {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
     while let Some(current) = source {
         if let Some(arrow) =
@@ -1299,10 +1305,10 @@ fn reject_unsupported(insert: &Insert) -> PgWireResult<()> {
                 "INSERT ... RETURNING needs a source".to_string(),
             ));
         };
-        // A SELECT source is re-evaluated for RETURNING from the write's
-        // input plan. Table scans and parameters are deterministic; a volatile
-        // source function would be evaluated twice, so keep the same boundary
-        // VALUES uses and refuse it.
+        // RETURNING evaluates the source a second time. `VALUES` rows are
+        // limited to literals and parameters here; every source is also
+        // checked on its plan in `plan_target`, which refuses one that reads
+        // a table or calls a non-immutable function.
         if let SetExpr::Values(values) = source.body.as_ref() {
             for row in &values.rows {
                 for expr in &row.content {
@@ -1527,14 +1533,26 @@ async fn plan_target(
 ) -> PgWireResult<LogicalPlan> {
     // The namespace is resolved by the catalog while planning, so the
     // statement's own spelling is kept.
-    session_context
+    let plan = session_context
         .state()
         .statement_to_plan(DfStatement::Statement(Box::new(Statement::Insert(
             target.statement.clone(),
         ))))
         .await
         .and_then(lakesoul_datafusion::pg_plan::cast_values_to_declared_types)
-        .map_err(|error| PgWireError::ApiError(Box::new(error)))
+        .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+    // RETURNING evaluates the source a second time, before the write and
+    // without a fixed snapshot, so it must produce the rows the write will.
+    if target.returning.is_some()
+        && let LogicalPlan::Dml(dml) = &plan
+        && let Some(source) =
+            lakesoul_datafusion::pg_plan::unrepeatable_returning_source(&dml.input)
+    {
+        return Err(feature_not_supported(format!(
+            "INSERT ... RETURNING with {source} is not supported"
+        )));
+    }
+    Ok(plan)
 }
 
 fn write_mode(session_context: &SessionContext) -> PgWireResult<Arc<LakeSoulWriteMode>> {
@@ -2022,12 +2040,14 @@ pub(crate) async fn returning_rows_from(
     // logical-type metadata), so build the wire schema from the target table
     // schema instead of the optimized dataframe schema.
     let schema = returning_schema_from(target_schema, spec)?;
+    // RETURNING runs before the write and evaluates the same expressions, so
+    // a runtime failure here must carry the SQLSTATE the write would report.
     let dataframe = session_context
         .execute_logical_plan(plan)
         .await
-        .map_err(insert_error)?;
+        .map_err(runtime_error)?;
     let fields = Arc::new(arrow_schema_to_pg_fields(&schema, format, None)?);
-    let batches = dataframe.collect().await.map_err(insert_error)?;
+    let batches = dataframe.collect().await.map_err(runtime_error)?;
     Ok((fields, batches))
 }
 

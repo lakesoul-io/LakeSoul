@@ -57,6 +57,8 @@ const NOT_NULL_VIOLATION: &str = "23502";
 const INVALID_TEXT_REPRESENTATION: &str = "22P02";
 /// SQLSTATE for an expression whose type cannot be assigned to the column.
 const DATATYPE_MISMATCH: &str = "42804";
+/// SQLSTATE for an integer division by zero.
+const DIVISION_BY_ZERO: &str = "22012";
 /// SQLSTATE for a malformed command (including a missing conflict target).
 const SYNTAX_ERROR: &str = "42601";
 /// SQLSTATE for a stale prepared target.
@@ -117,6 +119,8 @@ async fn upsert_scenarios(h: &Harness) -> Result<()> {
     empty_and_all_skipped_change_nothing(h).await?;
     legacy_full_row_and_plain_insert_regressions(h).await?;
     returning_merged_rows(h).await?;
+    returning_reports_committed_rows(h).await?;
+    returning_errors_and_unrepeatable_sources(h).await?;
     refused_upserts_change_nothing(h).await?;
     Ok(())
 }
@@ -2120,6 +2124,262 @@ async fn returning_merged_rows(h: &Harness) -> Result<()> {
     )
     .await?;
     eprintln!("PASS case=upsert-returning simple=rows extended=star parity=ok");
+    Ok(())
+}
+
+/// `RETURNING` reports the row the conflict action produced, as PostgreSQL
+/// does: an INSERT-listed but unassigned column keeps its old value on a
+/// conflict and its INSERT value on a fresh key, an old-value assignment
+/// returns the computed value, a key the conflict `WHERE` skips is not
+/// returned, and rows come back in source order. A volatile source, assignment
+/// or conflict `WHERE` would be evaluated a second time for `RETURNING`, so
+/// it is refused rather than reporting values that were not written.
+async fn returning_reports_committed_rows(h: &Harness) -> Result<()> {
+    const DDL: &str = "CREATE TABLE {t} (id BIGINT NOT NULL PRIMARY KEY, a BIGINT, b BIGINT, label TEXT)";
+    const SEED: &str = "INSERT INTO {t} VALUES (1, 10, 20, 'one'), (2, 30, 40, 'two')";
+    let cases = [
+        (
+            "listed",
+            "INSERT INTO {t} (id, a, b) VALUES (3, 300, 888), (1, 100, 999) \
+             ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING id, a, b, label",
+        ),
+        (
+            "old_value",
+            "INSERT INTO {t} (id, a) VALUES (1, 5), (3, 7) \
+             ON CONFLICT (id) DO UPDATE SET a = {t}.a + EXCLUDED.a RETURNING *",
+        ),
+        (
+            "where_skips",
+            "INSERT INTO {t} (id, a) VALUES (1, 5), (2, 6), (3, 7) \
+             ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a WHERE {t}.a > 15 \
+             RETURNING id, a, b",
+        ),
+        (
+            "aliased",
+            "INSERT INTO {t} AS cur (id, a, b) VALUES (4, 8, 9), (2, 5, 6) \
+             ON CONFLICT (id) DO UPDATE SET b = cur.a + EXCLUDED.b, \
+             label = cur.label || '!' RETURNING label, b, id",
+        ),
+        (
+            "sparse",
+            "INSERT INTO {t} (id, a) VALUES (5, 60), (1, 50) \
+             ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING *",
+        ),
+    ];
+    // Every case runs on its own table, so a divergence is recorded and the
+    // remaining cases still run.
+    let mut divergences = Vec::new();
+    for protocol in Protocol::BOTH {
+        for (base, sql) in cases {
+            let table = table_name(&format!("returning_{base}"), protocol);
+            create_mirrored_table(
+                h,
+                &render(DDL, &table),
+                &render(DDL, &table),
+                &render(SEED, &table),
+            )
+            .await?;
+            let sql = render(sql, &table);
+            let context = format!("returning-{base}/{}", protocol.label());
+            let reference = compare::simple(&h.reference, &sql)
+                .await
+                .with_context(|| format!("{context}: PostgreSQL {sql}"))?;
+            let outcome = async {
+                let lake = match protocol {
+                    Protocol::Simple => compare::simple(&h.lake, &sql).await,
+                    Protocol::Extended => compare::query_binary(&h.lake, &sql).await,
+                }
+                .with_context(|| format!("{context}: LakeSoul {sql}"))?;
+                ensure_eq(&format!("{context}: names"), &lake.names, &reference.names)?;
+                compare::compare_rows(&lake.rows, &reference.rows, true).with_context(
+                    || {
+                        format!(
+                            "{context}: RETURNING rows (PostgreSQL {:?}, LakeSoul {:?})",
+                            reference.rows, lake.rows
+                        )
+                    },
+                )?;
+                ensure_relation_parity(
+                    h,
+                    &format!("SELECT * FROM {table} ORDER BY id"),
+                    &context,
+                )
+                .await?;
+                Ok::<_, anyhow::Error>(lake.rows.len())
+            }
+            .await;
+            match outcome {
+                Ok(rows) => eprintln!(
+                    "PASS case=returning-{base} protocol={} rows={rows}",
+                    protocol.label()
+                ),
+                Err(error) => {
+                    eprintln!("DIVERGES {error:#}");
+                    divergences.push(format!("{error:#}"));
+                }
+            }
+        }
+    }
+
+    let table = "upsert_returning_volatile";
+    create_mirrored_table(
+        h,
+        &render(DDL, table),
+        &render(DDL, table),
+        &render(SEED, table),
+    )
+    .await?;
+    for protocol in Protocol::BOTH {
+        for (base, sql) in [
+            (
+                "source",
+                "INSERT INTO {t} (id, a) VALUES (1, (random() * 1000)::BIGINT) \
+                 ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING a",
+            ),
+            (
+                "assignment",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = (random() * 1000)::BIGINT RETURNING a",
+            ),
+            (
+                "where",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a WHERE random() < 0.5 \
+                 RETURNING a",
+            ),
+        ] {
+            let context = format!("returning-volatile-{base}");
+            match reject_lake_only(
+                h,
+                protocol,
+                &render(sql, table),
+                FEATURE_NOT_SUPPORTED,
+                &context,
+            )
+            .await
+            {
+                Ok(()) => eprintln!(
+                    "PASS case={context} protocol={} refused=0A000 snapshot=unchanged",
+                    protocol.label()
+                ),
+                Err(error) => {
+                    eprintln!("DIVERGES {error:#}");
+                    divergences.push(format!("{error:#}"));
+                }
+            }
+        }
+    }
+    ensure!(
+        divergences.is_empty(),
+        "upsert RETURNING diverges from PostgreSQL:\n{}",
+        divergences.join("\n")
+    );
+    Ok(())
+}
+
+/// `RETURNING` is evaluated before the write, so a runtime failure in `SET` or
+/// the conflict `WHERE` must carry the SQLSTATE the write reports without
+/// `RETURNING`. A source whose second evaluation could read differently is
+/// refused with `RETURNING`: one that reads a table (another table is outside
+/// the fixed snapshot, and an unordered `LIMIT` may pick other rows) or holds
+/// a set-comparison subquery. Without `RETURNING` the same source still runs.
+async fn returning_errors_and_unrepeatable_sources(h: &Harness) -> Result<()> {
+    const DDL: &str =
+        "CREATE TABLE {t} (id BIGINT NOT NULL PRIMARY KEY, a BIGINT, label TEXT)";
+    const SEED: &str = "INSERT INTO {t} VALUES (1, 10, 'not-a-number'), (2, 20, '2')";
+    for protocol in Protocol::BOTH {
+        for (base, sql, expected) in [
+            (
+                "div_zero",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = 100 / ({t}.a - 10)",
+                DIVISION_BY_ZERO,
+            ),
+            (
+                "returning_div_zero",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = 100 / ({t}.a - 10) RETURNING a",
+                DIVISION_BY_ZERO,
+            ),
+            (
+                "returning_where_div_zero",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a \
+                 WHERE 100 / ({t}.a - 10) > 0 RETURNING a",
+                DIVISION_BY_ZERO,
+            ),
+            (
+                "returning_bad_cast",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = CAST({t}.label AS BIGINT) RETURNING a",
+                INVALID_TEXT_REPRESENTATION,
+            ),
+        ] {
+            run_error_case(h, protocol, base, DDL, SEED, sql, expected).await?;
+        }
+    }
+
+    let table = "upsert_returning_sources";
+    let other = "upsert_returning_other";
+    create_mirrored_table(
+        h,
+        &render(DDL, table),
+        &render(DDL, table),
+        &render(SEED, table),
+    )
+    .await?;
+    create_mirrored_table(
+        h,
+        &render(DDL, other),
+        &render(DDL, other),
+        &format!("INSERT INTO {other} VALUES (2, 200, 'x'), (3, 300, 'y')"),
+    )
+    .await?;
+    let other_source = "INSERT INTO {t} (id, a) SELECT id, a FROM {o} \
+                        ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a";
+    let sources = [
+        ("other-table", format!("{other_source} RETURNING a")),
+        (
+            "unordered-limit",
+            "INSERT INTO {t} (id, a) SELECT id, a + 1 FROM {t} LIMIT 1 \
+             ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING a"
+                .to_string(),
+        ),
+        (
+            "set-comparison",
+            "INSERT INTO {t} (id, a) SELECT 1, 5 WHERE 200 = ANY (SELECT a FROM {o}) \
+             ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a RETURNING a"
+                .to_string(),
+        ),
+    ];
+    for protocol in Protocol::BOTH {
+        for (base, sql) in &sources {
+            reject_lake_only(
+                h,
+                protocol,
+                &render(sql, table).replace("{o}", other),
+                FEATURE_NOT_SUPPORTED,
+                &format!("returning-source-{base}"),
+            )
+            .await?;
+        }
+    }
+    let sql = render(other_source, table).replace("{o}", other);
+    ensure_eq(
+        "table source without RETURNING: row count",
+        simple_tag_rows(&h.lake, &sql).await?,
+        simple_tag_rows(&h.reference, &sql).await?,
+    )?;
+    ensure_relation_parity(
+        h,
+        &format!("SELECT * FROM {table} ORDER BY id"),
+        "table source without RETURNING",
+    )
+    .await?;
+    eprintln!(
+        "PASS case=returning-errors sqlstates={DIVISION_BY_ZERO},{INVALID_TEXT_REPRESENTATION} \
+         unrepeatable-sources=0A000 without-returning=parity"
+    );
     Ok(())
 }
 

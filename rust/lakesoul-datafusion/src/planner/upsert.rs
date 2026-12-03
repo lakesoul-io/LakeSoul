@@ -41,7 +41,7 @@ use datafusion::common::{Column, DFSchema, DFSchemaRef, ScalarValue, TableRefere
 use datafusion::datasource::{DefaultTableSource, source_as_provider};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder, TableSource,
+    Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder, TableSource, when,
 };
 use datafusion::prelude::SessionContext;
 use datafusion::sql::parser::Statement as DfStatement;
@@ -475,11 +475,24 @@ async fn plan_upsert_impl(
         .build()
         .map_err(UpsertPlanError::DataFusion)?;
     let incoming_schema = incoming.schema().clone();
-    // RETURNING reads the proposed source rows, not the UpsertNode output:
-    // the wire path only accepts full-row `col = EXCLUDED.col` assignments,
-    // so the merged row is exactly the incoming row. Projecting the source
-    // also avoids executing the custom UpsertNode a second time.
+    // RETURNING is evaluated by a second plan over the same fixed snapshot
+    // rather than by running the custom UpsertNode twice, so the source it
+    // repeats must produce the same rows both times. The fixed snapshot pins
+    // only the target, and even a scan of the target can return rows in
+    // another order (an unordered `LIMIT` would pick other rows), so a source
+    // that reads any table is refused along with non-immutable functions and
+    // subqueries.
     let wants_returning = insert.returning.is_some();
+    if wants_returning
+        && let Some(source) = crate::pg_plan::unrepeatable_returning_source(&incoming)
+    {
+        return Err(UpsertPlanError::Unsupported(format!(
+            "RETURNING and {source}"
+        )));
+    }
+    // The legacy full-row EXCLUDED form (CDC and custom merge tables) writes
+    // the proposed row itself, so RETURNING reads it in source order. The
+    // general path replaces this with the conflict action's result below.
     let mut returning_input = if wants_returning {
         let projections = schema
             .fields()
@@ -494,6 +507,14 @@ async fn plan_upsert_impl(
             })
             .collect::<Vec<_>>();
         let projected = LogicalPlanBuilder::from(incoming.clone())
+            .sort(vec![
+                Expr::Column(Column::new(
+                    Some(excluded_ref.clone()),
+                    order_column.clone(),
+                ))
+                .sort(true, true),
+            ])
+            .map_err(UpsertPlanError::DataFusion)?
             .project(projections)
             .map_err(UpsertPlanError::DataFusion)?
             .build()
@@ -654,34 +675,6 @@ async fn plan_upsert_impl(
             .build()
             .map_err(UpsertPlanError::DataFusion)?;
 
-        // A sparse write omits columns the conflict action did not assign.
-        // `RETURNING` still has to describe the full logical row, so read the
-        // written columns from the proposed source and the rest from the old
-        // row (NULL for a new key). This is the same paired snapshot the
-        // executor reads; the UpsertNode itself is never run twice.
-        if wants_returning && sparse.is_some() {
-            let projections = schema
-                .fields()
-                .iter()
-                .enumerate()
-                .map(|(index, field)| {
-                    let relation = if output_columns.contains(&index) {
-                        excluded_ref.clone()
-                    } else {
-                        target_ref.clone()
-                    };
-                    Expr::Column(Column::new(Some(relation), field.name().clone()))
-                        .alias(field.name())
-                })
-                .collect::<Vec<_>>();
-            let projected = LogicalPlanBuilder::from(paired.clone())
-                .project(projections)
-                .map_err(UpsertPlanError::DataFusion)?
-                .build()
-                .map_err(UpsertPlanError::DataFusion)?;
-            returning_input = Some(Arc::new(projected));
-        }
-
         let where_expr = match &conflict.action {
             OnConflictAction::DoUpdate(update) => match &update.selection {
                 Some(selection) => {
@@ -711,6 +704,69 @@ async fn plan_upsert_impl(
                 None => None,
             };
             assignments.push(assignment);
+        }
+
+        // RETURNING reports the row the UpsertNode produces for each proposed
+        // row, rebuilt from the same paired snapshot: a fresh key returns the
+        // proposed row; a matched key returns its assignments over the old
+        // row, and only when the conflict `WHERE` holds; a skipped key
+        // returns nothing. The predicate and assignments sit in the matched
+        // branch of a CASE, so like the executor they are evaluated only for
+        // matched rows. This plan runs before the write and does not track
+        // which keys the command already modified: a repeated key is left to
+        // the write's `21000`, unless a runtime error in `SET` or `WHERE` for
+        // that repeated row fails this plan first, in which case that error
+        // is reported instead. Nothing is published or returned either way.
+        if wants_returning {
+            if crate::pg_plan::reevaluates_differently(&where_expr)
+                || assignments
+                    .iter()
+                    .flatten()
+                    .any(crate::pg_plan::reevaluates_differently)
+            {
+                return Err(UpsertPlanError::Unsupported(
+                    RETURNING_REEVALUATION.to_string(),
+                ));
+            }
+            let matched = Expr::Column(Column::new(
+                Some(internal_ref.clone()),
+                marker_column.clone(),
+            ));
+            let produced = when(matched.clone(), where_expr.clone().is_true())
+                .otherwise(lit_bool(true))?;
+            let projections = schema
+                .fields()
+                .iter()
+                .zip(&assignments)
+                .map(|(field, assignment)| {
+                    let proposed = Expr::Column(Column::new(
+                        Some(excluded_ref.clone()),
+                        field.name().clone(),
+                    ));
+                    let on_conflict = assignment.clone().unwrap_or_else(|| {
+                        Expr::Column(Column::new(
+                            Some(target_ref.clone()),
+                            field.name().clone(),
+                        ))
+                    });
+                    Ok(when(matched.clone(), on_conflict)
+                        .otherwise(proposed)?
+                        .cast_to(field.data_type(), paired.schema().as_ref())?
+                        .alias(field.name()))
+                })
+                .collect::<Result<Vec<_>, DataFusionError>>()?;
+            let projected = LogicalPlanBuilder::from(paired.clone())
+                .filter(produced)?
+                .sort(vec![
+                    Expr::Column(Column::new(
+                        Some(internal_ref.clone()),
+                        order_column.clone(),
+                    ))
+                    .sort(true, true),
+                ])?
+                .project(projections)?
+                .build()?;
+            returning_input = Some(Arc::new(projected));
         }
 
         let mut sort = Vec::with_capacity(primary_keys.len() + 1);
@@ -853,7 +909,13 @@ async fn plan_upsert_impl(
             // an INSERT value the conflict action would not write). Those
             // keep strict CAS and let the client retry on a new snapshot
             // rather than overwrite the peer's change.
-            commit_kind: if legacy || sparse.as_ref().is_some_and(|sparse| sparse.rebase)
+            // RETURNING of a sparse upsert reports unwritten columns from the
+            // snapshot, which a rebase would make stale (a key a peer
+            // inserted meanwhile returns NULLs the table never holds), so it
+            // keeps strict CAS too.
+            commit_kind: if legacy
+                || (!wants_returning
+                    && sparse.as_ref().is_some_and(|sparse| sparse.rebase))
             {
                 crate::write_mode::FixedSnapshotCommitKind::Merge
             } else {
@@ -1958,6 +2020,12 @@ fn sparse_write(
         .collect::<Option<Vec<_>>>()?;
     Some(SparseWrite { columns, rebase })
 }
+
+/// The refusal for a RETURNING whose `SET` or conflict `WHERE` could
+/// evaluate differently the second time. The source's own refusals come
+/// from [`crate::pg_plan::UnrepeatableSource`].
+const RETURNING_REEVALUATION: &str =
+    "RETURNING and a volatile or stable function or a subquery in SET or WHERE";
 
 fn table_is_append_only(table_info: &lakesoul_metadata_proto::entity::TableInfo) -> bool {
     serde_json::from_str::<crate::catalog::LakeSoulTableProperty>(&table_info.properties)

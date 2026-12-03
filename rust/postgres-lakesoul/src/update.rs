@@ -58,7 +58,7 @@ use lakesoul_datafusion::planner::update::{
 use crate::insert::{
     ReturnedRows, ReturningSpec, carry_parameter_types, current_result_format,
     insert_error, request_context, returning_projection_from, returning_response_tagged,
-    returning_rows_from, rows_affected, target_reference,
+    returning_rows_from, rows_affected, runtime_error, target_reference,
 };
 use crate::pg_error::user_error;
 
@@ -348,8 +348,8 @@ async fn execute(
     let dataframe = session_context
         .execute_logical_plan(plan)
         .await
-        .map_err(update_error)?;
-    let batches = dataframe.collect().await.map_err(update_error)?;
+        .map_err(runtime_error)?;
+    let batches = dataframe.collect().await.map_err(runtime_error)?;
     // The sink counts row versions; a CDC update writes two per matched row.
     let rows = planned.matched_rows(rows_affected(&batches)? as u64) as usize;
     match returning {
@@ -362,26 +362,6 @@ async fn execute(
             Tag::new("UPDATE").with_rows(rows),
         )),
     }
-}
-
-/// Map execution failures: a value that failed to convert at runtime is
-/// PostgreSQL's `22P02`, everything else keeps the INSERT write mapping.
-fn update_error(error: datafusion::error::DataFusionError) -> PgWireError {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
-    while let Some(current) = source {
-        if let Some(arrow) =
-            current.downcast_ref::<datafusion::arrow::error::ArrowError>()
-            && matches!(
-                arrow,
-                datafusion::arrow::error::ArrowError::CastError(_)
-                    | datafusion::arrow::error::ArrowError::ParseError(_)
-            )
-        {
-            return user_error("22P02", arrow.to_string());
-        }
-        source = current.source();
-    }
-    insert_error(error)
 }
 
 fn plan_error(error: UpdatePlanError) -> PgWireError {
