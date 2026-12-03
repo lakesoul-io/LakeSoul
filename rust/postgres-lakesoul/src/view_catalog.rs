@@ -194,6 +194,39 @@ impl ViewCatalog {
         Ok(())
     }
 
+    /// Re-read one view's metadata row before a DDL decision. Another
+    /// connection may have replaced, renamed, dropped it or transferred its
+    /// ownership since this catalog was loaded; the definition and schema are
+    /// unchanged by an ownership transfer, so only the stored info is
+    /// refreshed here. A missing row also removes a stale local entry.
+    pub async fn refresh_info(&self, schema: &str, name: &str) -> Option<PgViewInfo> {
+        let views = match self.client.list_pg_views(&self.namespace).await {
+            Ok(views) => views,
+            Err(error) => {
+                tracing::warn!(%error, "re-reading view metadata failed; using the cached row");
+                return self.info(schema, name);
+            }
+        };
+        let mut entries = self.views.write();
+        match views
+            .into_iter()
+            .find(|view| view.view_schema == schema && view.view_name == name)
+        {
+            Some(info) => {
+                if let Some(entry) =
+                    entries.get_mut(&(schema.to_string(), name.to_string()))
+                {
+                    entry.info = info.clone();
+                }
+                Some(info)
+            }
+            None => {
+                entries.remove(&(schema.to_string(), name.to_string()));
+                None
+            }
+        }
+    }
+
     /// Resolve a view name that was not loaded at connection start.
     pub async fn ensure_loaded(
         &self,
@@ -219,6 +252,16 @@ impl ViewCatalog {
         if let Some(mut entry) = views.remove(&(schema.to_string(), old.to_string())) {
             entry.info.view_name = new.to_string();
             views.insert((schema.to_string(), new.to_string()), entry);
+        }
+    }
+
+    pub fn set_creator(&self, schema: &str, name: &str, creator: &str) {
+        if let Some(entry) = self
+            .views
+            .write()
+            .get_mut(&(schema.to_string(), name.to_string()))
+        {
+            entry.info.creator = creator.to_string();
         }
     }
 }

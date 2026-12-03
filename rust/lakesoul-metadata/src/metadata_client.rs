@@ -672,6 +672,8 @@ pub enum PgViewChange {
     Replace(PgViewInfo),
     /// Rename a view, preserving its definition and schema.
     Rename { view_id: String, new_name: String },
+    /// Transfer view ownership without touching its definition.
+    SetOwner { view_id: String, creator: String },
     /// Drop a view by id.
     Drop { view_id: String },
 }
@@ -3245,6 +3247,20 @@ impl MetaDataClient {
                         )));
                     }
                 }
+                PgViewChange::SetOwner { view_id, creator } => {
+                    let updated = transaction
+                        .execute(
+                            "update pg.views set creator = $2::TEXT, \
+                             updated_at = now() where view_id = $1::TEXT",
+                            &[view_id, creator],
+                        )
+                        .await?;
+                    if updated == 0 {
+                        return Err(LakeSoulMetaDataError::NotFound(format!(
+                            "view {view_id} no longer exists"
+                        )));
+                    }
+                }
                 PgViewChange::Drop { view_id } => {
                     let deleted = transaction
                         .execute(
@@ -5108,6 +5124,47 @@ impl MetaDataClient {
         // Dropping the transaction on an error rolls it back.
         apply_table_definition(&transaction, expected, update).await?;
         transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Transfer a table's logical owner.
+    ///
+    /// The update is conditional on the expected current creator, so a
+    /// concurrent owner change is a [`LakeSoulMetaDataError::CommitConflict`]
+    /// instead of silently overwriting the new owner. Only `table_info`
+    /// carries the creator; name/path/partition rows are keyed by table id.
+    pub async fn alter_table_owner(
+        &self,
+        table_id: &str,
+        expected_creator: &str,
+        new_creator: &str,
+    ) -> Result<()> {
+        let guard = self.client.lock().await.clone();
+        let connection = guard.get(QueryType::RW).await?;
+        let updated = connection
+            .execute(
+                "update table_info set creator = $3::TEXT \
+                 where table_id = $1::TEXT and creator = $2::TEXT",
+                &[&table_id, &expected_creator, &new_creator],
+            )
+            .await?;
+        if updated == 0 {
+            let exists: bool = connection
+                .query_one(
+                    "select exists(select 1 from table_info where table_id = $1::TEXT)",
+                    &[&table_id],
+                )
+                .await?
+                .get(0);
+            if !exists {
+                return Err(LakeSoulMetaDataError::NotFound(format!(
+                    "table {table_id} no longer exists"
+                )));
+            }
+            return Err(LakeSoulMetaDataError::CommitConflict(
+                "the table owner changed concurrently; retry the statement".to_string(),
+            ));
+        }
         Ok(())
     }
 

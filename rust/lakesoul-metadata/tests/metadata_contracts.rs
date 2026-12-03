@@ -34,6 +34,9 @@ mod list_tables_filter;
 #[path = "metadata_contracts/partition_as_of.rs"]
 mod partition_as_of;
 
+#[path = "metadata_contracts/rls_metadata.rs"]
+mod rls_metadata;
+
 #[path = "metadata_contracts/table_changelog.rs"]
 mod table_changelog;
 

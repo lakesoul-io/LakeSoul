@@ -358,7 +358,8 @@ federation server 和 foreign table 与普通表使用相同的 domain 默认规
   memory table。
 - `information_schema`/`pg_class` 列表由 ACL 过滤；相关契约测试已补充。
 - `pg_roles` 仍由进程内目录提供，`CREATE USER` 后不保证立即完整反射真实 PG
-  role；后续用目录加载/同步完善。
+  role；后续用目录加载/同步完善。连接用户首次连接时会登记到该目录，
+  `psql \du` 通过重写 `memberof` 列可用，但该列为空（角色成员关系未实现）。
 
 ## 6. S3 proxy
 
@@ -577,6 +578,21 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   列表是固定集合），直接查询可用。
 - `pg_class.relacl` 只显示当前用户的一条，不展开其他角色；`pg_attribute.attacl`
   未填充，`\dp` 的列权限和策略列为空。
+- 视图的替换、删除和重命名要求视图创建者或视图所在域的空间管理员；同域普通
+  读者即使能写 namespace，也不能接管其他用户的视图。
+- `ALTER TABLE ... OWNER TO` 支持表和视图；要求当前 owner 或空间管理员执行，
+  新 owner 必须是对象所在域的启用用户（`domain_user`），public 域和旧的无
+  `domain_user` 目录部署不额外校验。表和视图分别写 `table_info.creator` /
+  `pg.views.creator`，旧的 owner 下一条语句起失去 DDL 权限。
+- metadata 侧的 `table_snapshot` / `snapshot_commit` / `table_snapshot_tag`
+  和 index control plane 表已启用 RLS，按 `lakesoul_table_privilege` 过滤；
+  `pg.views` / `pg.schemas` 按 namespace 权限过滤。pg-wire 服务以表 owner
+  连接，不受这些策略限制。
+- service-only schema 也启用 RLS：`federation.servers` / `foreign_tables`
+  按 domain（public 对象所有人可读），`user_mappings` 只对本人或空间管理员，
+  `job.queries` 只对提交者和该 domain 的空间管理员；`ivm.*` 要求对 MV 目标表
+  有 `rw`（通过 `ivm.states` 的 `mv` 行映射），`subscription.*` 要求对订阅的
+  全部目标表有 `rw`。这些 schema 默认不授予普通角色，RLS 是额外防线。
 - Flight SQL 尚未接入；规则已在 pg-wire 侧独立，可迁移复用。
 
 ### 10.8 部署与测试

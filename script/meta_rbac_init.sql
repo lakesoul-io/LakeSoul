@@ -351,6 +351,53 @@ AS $$
     ), false);
 $$;
 
+-- Index shard prefixes are derived from a table path in the object store:
+-- `{table}/{_vector_index|_text_index}/{column}/{partition}/{bucket}`. The
+-- scheme (and, for S3, the bucket) is stripped because the store already
+-- knows it. Normalize both sides the same way to map a shard back to its
+-- table without a separate table_id column.
+CREATE OR REPLACE FUNCTION lakesoul_normalized_path(p_path TEXT)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT ltrim(
+        regexp_replace(
+            coalesce(p_path, ''), '^[A-Za-z0-9+.-]+://([^/]+/)?', ''
+        ),
+        '/'
+    );
+$$;
+
+CREATE OR REPLACE FUNCTION lakesoul_index_prefix_table_id(p_prefix TEXT)
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+    WITH base AS (
+        SELECT lakesoul_normalized_path(
+            CASE
+                WHEN strpos(p_prefix, '/_vector_index/') > 0
+                    THEN left(p_prefix, strpos(p_prefix, '/_vector_index/') - 1)
+                WHEN strpos(p_prefix, '/_text_index/') > 0
+                    THEN left(p_prefix, strpos(p_prefix, '/_text_index/') - 1)
+                ELSE p_prefix
+            END
+        ) AS path
+    )
+    SELECT p.table_id
+    FROM table_path_id p
+    CROSS JOIN base
+    WHERE lakesoul_normalized_path(p.table_path) = base.path
+    LIMIT 1;
+$$;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS table_path_id_normalized_path_index
+    ON table_path_id (lakesoul_normalized_path(table_path));
+
 CREATE OR REPLACE FUNCTION lakesoul_table_privilege(p_table_id TEXT, p_user TEXT)
 RETURNS TEXT
 LANGUAGE sql
@@ -397,6 +444,51 @@ AS $$
     );
 $$;
 
+-- IVM internals belong to the materialized-view table they maintain. The
+-- runtime stores that table in `ivm.states` under role `mv`; its ACL follows
+-- the target table the view was created for.
+CREATE OR REPLACE FUNCTION lakesoul_ivm_view_privilege(
+    p_view_id TEXT, p_user TEXT
+)
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+    SELECT lakesoul_table_privilege(s.table_id, p_user)
+    FROM ivm.states s
+    WHERE s.view_id = p_view_id AND s.role = 'mv'
+    LIMIT 1;
+$$;
+
+-- Subscriptions are managed by whoever owns every target table. A
+-- subscription with no targets (being created) is not visible to tenants.
+CREATE OR REPLACE FUNCTION lakesoul_subscription_privilege(
+    p_subscription_id TEXT, p_user TEXT
+)
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+    SELECT CASE
+        WHEN NOT EXISTS (
+            SELECT 1 FROM subscription.tables
+            WHERE subscription_id = p_subscription_id
+        ) THEN 'none'
+        WHEN EXISTS (
+            SELECT 1 FROM subscription.tables
+            WHERE subscription_id = p_subscription_id
+              AND coalesce(
+                      lakesoul_table_privilege(target_table_id, p_user), 'none'
+                  ) <> 'rw'
+        ) THEN 'none'
+        ELSE 'rw'
+    END;
+$$;
+
 -- ---------------------------------------------------------------------------
 -- Row-level security
 -- ---------------------------------------------------------------------------
@@ -412,6 +504,41 @@ ALTER TABLE domain_admin ENABLE ROW LEVEL SECURITY;
 ALTER TABLE table_rls ENABLE ROW LEVEL SECURITY;
 ALTER TABLE row_policy ENABLE ROW LEVEL SECURITY;
 ALTER TABLE table_column_acl ENABLE ROW LEVEL SECURITY;
+-- Time-travel and index metadata are written by services but readable by
+-- direct metadata clients. They follow the table they describe, so a tenant
+-- role cannot enumerate another domain's snapshots or index shards.
+ALTER TABLE table_snapshot ENABLE ROW LEVEL SECURITY;
+ALTER TABLE snapshot_commit ENABLE ROW LEVEL SECURITY;
+ALTER TABLE table_snapshot_tag ENABLE ROW LEVEL SECURITY;
+ALTER TABLE index_shard ENABLE ROW LEVEL SECURITY;
+ALTER TABLE index_commit ENABLE ROW LEVEL SECURITY;
+ALTER TABLE index_lease ENABLE ROW LEVEL SECURITY;
+ALTER TABLE index_read_lease ENABLE ROW LEVEL SECURITY;
+ALTER TABLE index_drop ENABLE ROW LEVEL SECURITY;
+-- PostgreSQL front-end objects. The pg-wire service account owns these
+-- tables and bypasses RLS; a direct metadata client sees only the views and
+-- schemas of namespaces it can read.
+ALTER TABLE pg.views ENABLE ROW LEVEL SECURITY;
+ALTER TABLE pg.schemas ENABLE ROW LEVEL SECURITY;
+-- Service-owned schemas. They carry connection strings (federation,
+-- subscription), job SQL/results and IVM state, so a tenant role that is
+-- granted one of these tables still sees only its own domain's rows.
+ALTER TABLE federation.servers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE federation.foreign_tables ENABLE ROW LEVEL SECURITY;
+ALTER TABLE federation.user_mappings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE job.queries ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ivm.views ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ivm.cursors ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ivm.epochs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ivm.states ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ivm.consumers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ivm.view_commits ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ivm.view_locks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ivm.view_partitions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE subscription.subscriptions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE subscription.tables ENABLE ROW LEVEL SECURITY;
+ALTER TABLE subscription.progress ENABLE ROW LEVEL SECURITY;
+ALTER TABLE subscription.mysql_state ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS read_policy ON namespace;
 DROP POLICY IF EXISTS update_policy ON namespace;
@@ -467,6 +594,44 @@ DROP POLICY IF EXISTS row_policy_read_acl ON row_policy;
 DROP POLICY IF EXISTS row_policy_write_acl ON row_policy;
 DROP POLICY IF EXISTS table_column_acl_read_acl ON table_column_acl;
 DROP POLICY IF EXISTS table_column_acl_write_acl ON table_column_acl;
+DROP POLICY IF EXISTS table_snapshot_read_acl ON table_snapshot;
+DROP POLICY IF EXISTS table_snapshot_write_acl ON table_snapshot;
+DROP POLICY IF EXISTS snapshot_commit_read_acl ON snapshot_commit;
+DROP POLICY IF EXISTS snapshot_commit_write_acl ON snapshot_commit;
+DROP POLICY IF EXISTS table_snapshot_tag_read_acl ON table_snapshot_tag;
+DROP POLICY IF EXISTS table_snapshot_tag_write_acl ON table_snapshot_tag;
+DROP POLICY IF EXISTS index_shard_read_acl ON index_shard;
+DROP POLICY IF EXISTS index_shard_write_acl ON index_shard;
+DROP POLICY IF EXISTS index_commit_read_acl ON index_commit;
+DROP POLICY IF EXISTS index_commit_write_acl ON index_commit;
+DROP POLICY IF EXISTS index_lease_read_acl ON index_lease;
+DROP POLICY IF EXISTS index_lease_write_acl ON index_lease;
+DROP POLICY IF EXISTS index_read_lease_read_acl ON index_read_lease;
+DROP POLICY IF EXISTS index_read_lease_write_acl ON index_read_lease;
+DROP POLICY IF EXISTS index_drop_read_acl ON index_drop;
+DROP POLICY IF EXISTS index_drop_write_acl ON index_drop;
+DROP POLICY IF EXISTS pg_views_read_acl ON pg.views;
+DROP POLICY IF EXISTS pg_views_write_acl ON pg.views;
+DROP POLICY IF EXISTS pg_schemas_read_acl ON pg.schemas;
+DROP POLICY IF EXISTS pg_schemas_write_acl ON pg.schemas;
+DROP POLICY IF EXISTS federation_servers_read_acl ON federation.servers;
+DROP POLICY IF EXISTS federation_servers_write_acl ON federation.servers;
+DROP POLICY IF EXISTS federation_foreign_tables_read_acl ON federation.foreign_tables;
+DROP POLICY IF EXISTS federation_foreign_tables_write_acl ON federation.foreign_tables;
+DROP POLICY IF EXISTS federation_user_mappings_access_acl ON federation.user_mappings;
+DROP POLICY IF EXISTS job_queries_access_acl ON job.queries;
+DROP POLICY IF EXISTS ivm_views_access_acl ON ivm.views;
+DROP POLICY IF EXISTS ivm_cursors_access_acl ON ivm.cursors;
+DROP POLICY IF EXISTS ivm_epochs_access_acl ON ivm.epochs;
+DROP POLICY IF EXISTS ivm_states_access_acl ON ivm.states;
+DROP POLICY IF EXISTS ivm_consumers_access_acl ON ivm.consumers;
+DROP POLICY IF EXISTS ivm_view_commits_access_acl ON ivm.view_commits;
+DROP POLICY IF EXISTS ivm_view_locks_access_acl ON ivm.view_locks;
+DROP POLICY IF EXISTS ivm_view_partitions_access_acl ON ivm.view_partitions;
+DROP POLICY IF EXISTS subscription_subscriptions_access_acl ON subscription.subscriptions;
+DROP POLICY IF EXISTS subscription_tables_access_acl ON subscription.tables;
+DROP POLICY IF EXISTS subscription_progress_access_acl ON subscription.progress;
+DROP POLICY IF EXISTS subscription_mysql_state_access_acl ON subscription.mysql_state;
 
 -- namespace
 CREATE POLICY namespace_read_acl ON namespace FOR SELECT
@@ -581,6 +746,243 @@ CREATE POLICY table_column_acl_read_acl ON table_column_acl FOR SELECT
 CREATE POLICY table_column_acl_write_acl ON table_column_acl FOR ALL
     USING (lakesoul_can_manage_table(table_id, current_user))
     WITH CHECK (lakesoul_can_manage_table(table_id, current_user));
+
+-- Snapshots and tags follow the table they pin.
+CREATE POLICY table_snapshot_read_acl ON table_snapshot FOR SELECT
+    USING (lakesoul_table_privilege(table_id, current_user) <> 'none');
+CREATE POLICY table_snapshot_write_acl ON table_snapshot FOR ALL
+    USING (lakesoul_table_privilege(table_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_table_privilege(table_id, current_user) = 'rw');
+CREATE POLICY snapshot_commit_read_acl ON snapshot_commit FOR SELECT
+    USING (lakesoul_table_privilege(table_id, current_user) <> 'none');
+CREATE POLICY snapshot_commit_write_acl ON snapshot_commit FOR ALL
+    USING (lakesoul_table_privilege(table_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_table_privilege(table_id, current_user) = 'rw');
+CREATE POLICY table_snapshot_tag_read_acl ON table_snapshot_tag FOR SELECT
+    USING (lakesoul_table_privilege(table_id, current_user) <> 'none');
+CREATE POLICY table_snapshot_tag_write_acl ON table_snapshot_tag FOR ALL
+    USING (lakesoul_table_privilege(table_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_table_privilege(table_id, current_user) = 'rw');
+
+-- Index shards are keyed by their object-store prefix. Resolve the owning
+-- table from that prefix; a missing table (dropped, or an unparseable
+-- fallback prefix) fails closed.
+CREATE POLICY index_shard_read_acl ON index_shard FOR SELECT
+    USING (lakesoul_table_privilege(
+               lakesoul_index_prefix_table_id(index_prefix), current_user
+           ) <> 'none');
+CREATE POLICY index_shard_write_acl ON index_shard FOR ALL
+    USING (lakesoul_table_privilege(
+               lakesoul_index_prefix_table_id(index_prefix), current_user
+           ) = 'rw')
+    WITH CHECK (lakesoul_table_privilege(
+                    lakesoul_index_prefix_table_id(index_prefix), current_user
+                ) = 'rw');
+CREATE POLICY index_commit_read_acl ON index_commit FOR SELECT
+    USING (EXISTS (
+        SELECT 1 FROM index_shard s
+        WHERE s.shard_id = index_commit.shard_id
+          AND lakesoul_table_privilege(
+                  lakesoul_index_prefix_table_id(s.index_prefix), current_user
+              ) <> 'none'
+    ));
+CREATE POLICY index_commit_write_acl ON index_commit FOR ALL
+    USING (EXISTS (
+        SELECT 1 FROM index_shard s
+        WHERE s.shard_id = index_commit.shard_id
+          AND lakesoul_table_privilege(
+                  lakesoul_index_prefix_table_id(s.index_prefix), current_user
+              ) = 'rw'
+    ))
+    WITH CHECK (EXISTS (
+        SELECT 1 FROM index_shard s
+        WHERE s.shard_id = index_commit.shard_id
+          AND lakesoul_table_privilege(
+                  lakesoul_index_prefix_table_id(s.index_prefix), current_user
+              ) = 'rw'
+    ));
+CREATE POLICY index_lease_read_acl ON index_lease FOR SELECT
+    USING (EXISTS (
+        SELECT 1 FROM index_shard s
+        WHERE s.shard_id = index_lease.shard_id
+          AND lakesoul_table_privilege(
+                  lakesoul_index_prefix_table_id(s.index_prefix), current_user
+              ) <> 'none'
+    ));
+CREATE POLICY index_lease_write_acl ON index_lease FOR ALL
+    USING (EXISTS (
+        SELECT 1 FROM index_shard s
+        WHERE s.shard_id = index_lease.shard_id
+          AND lakesoul_table_privilege(
+                  lakesoul_index_prefix_table_id(s.index_prefix), current_user
+              ) = 'rw'
+    ))
+    WITH CHECK (EXISTS (
+        SELECT 1 FROM index_shard s
+        WHERE s.shard_id = index_lease.shard_id
+          AND lakesoul_table_privilege(
+                  lakesoul_index_prefix_table_id(s.index_prefix), current_user
+              ) = 'rw'
+    ));
+CREATE POLICY index_read_lease_read_acl ON index_read_lease FOR SELECT
+    USING (lakesoul_table_privilege(
+               lakesoul_index_prefix_table_id(index_prefix), current_user
+           ) <> 'none');
+-- Read leases are taken by readers, not only writers: a read-only user
+-- performing an index search must be able to register and release one.
+CREATE POLICY index_read_lease_write_acl ON index_read_lease FOR ALL
+    USING (lakesoul_table_privilege(
+               lakesoul_index_prefix_table_id(index_prefix), current_user
+           ) <> 'none')
+    WITH CHECK (lakesoul_table_privilege(
+                    lakesoul_index_prefix_table_id(index_prefix), current_user
+                ) <> 'none');
+CREATE POLICY index_drop_read_acl ON index_drop FOR SELECT
+    USING (lakesoul_table_privilege(
+               lakesoul_index_prefix_table_id(index_prefix), current_user
+           ) <> 'none');
+CREATE POLICY index_drop_write_acl ON index_drop FOR ALL
+    USING (lakesoul_table_privilege(
+               lakesoul_index_prefix_table_id(index_prefix), current_user
+           ) = 'rw')
+    WITH CHECK (lakesoul_table_privilege(
+                    lakesoul_index_prefix_table_id(index_prefix), current_user
+                ) = 'rw');
+
+-- PostgreSQL-only views and schemas follow their namespace.
+CREATE POLICY pg_views_read_acl ON pg.views FOR SELECT
+    USING (lakesoul_namespace_privilege(view_namespace, current_user) <> 'none');
+CREATE POLICY pg_views_write_acl ON pg.views FOR ALL
+    USING (lakesoul_namespace_privilege(view_namespace, current_user) = 'rw'
+           AND (creator = current_user
+                OR lakesoul_is_domain_admin(domain, current_user)))
+    WITH CHECK (lakesoul_namespace_privilege(view_namespace, current_user) = 'rw'
+                AND (creator = current_user
+                     OR lakesoul_is_domain_admin(domain, current_user)));
+CREATE POLICY pg_schemas_read_acl ON pg.schemas FOR SELECT
+    USING (lakesoul_namespace_privilege(schema_namespace, current_user) <> 'none');
+CREATE POLICY pg_schemas_write_acl ON pg.schemas FOR ALL
+    USING (lakesoul_namespace_privilege(schema_namespace, current_user) = 'rw')
+    WITH CHECK (lakesoul_namespace_privilege(schema_namespace, current_user) = 'rw');
+
+-- Federation servers and foreign tables follow their domain. Public objects
+-- are readable by every domain; writes stay with the creator or a space
+-- administrator.
+CREATE POLICY federation_servers_read_acl ON federation.servers FOR SELECT
+    USING (domain IN ('public', 'lake-public')
+           OR domain = ANY (lakesoul_current_domains(current_user)));
+CREATE POLICY federation_servers_write_acl ON federation.servers FOR ALL
+    USING (
+        (domain IN ('public', 'lake-public')
+         OR domain = ANY (lakesoul_current_domains(current_user)))
+        AND (creator = current_user
+             OR lakesoul_is_domain_admin(domain, current_user))
+    )
+    WITH CHECK (
+        (domain IN ('public', 'lake-public')
+         OR domain = ANY (lakesoul_current_domains(current_user)))
+        AND (creator = current_user
+             OR lakesoul_is_domain_admin(domain, current_user))
+    );
+CREATE POLICY federation_foreign_tables_read_acl ON federation.foreign_tables FOR SELECT
+    USING (domain IN ('public', 'lake-public')
+           OR domain = ANY (lakesoul_current_domains(current_user)));
+CREATE POLICY federation_foreign_tables_write_acl ON federation.foreign_tables FOR ALL
+    USING (
+        (domain IN ('public', 'lake-public')
+         OR domain = ANY (lakesoul_current_domains(current_user)))
+        AND (creator = current_user
+             OR lakesoul_is_domain_admin(domain, current_user))
+    )
+    WITH CHECK (
+        (domain IN ('public', 'lake-public')
+         OR domain = ANY (lakesoul_current_domains(current_user)))
+        AND (creator = current_user
+             OR lakesoul_is_domain_admin(domain, current_user))
+    );
+
+-- A user mapping holds credentials. Only its own user (or a space
+-- administrator of the server's domain) may see or change it.
+CREATE POLICY federation_user_mappings_access_acl ON federation.user_mappings FOR ALL
+    USING (EXISTS (
+        SELECT 1 FROM federation.servers s
+        WHERE s.server_name = federation.user_mappings.server_name
+          AND (s.domain IN ('public', 'lake-public')
+               OR s.domain = ANY (lakesoul_current_domains(current_user)))
+          AND (federation.user_mappings.pg_user = current_user
+               OR lakesoul_is_domain_admin(s.domain, current_user))
+    ))
+    WITH CHECK (EXISTS (
+        SELECT 1 FROM federation.servers s
+        WHERE s.server_name = federation.user_mappings.server_name
+          AND (s.domain IN ('public', 'lake-public')
+               OR s.domain = ANY (lakesoul_current_domains(current_user)))
+          AND (federation.user_mappings.pg_user = current_user
+               OR lakesoul_is_domain_admin(s.domain, current_user))
+    ));
+
+-- Detached jobs are private to their submitter and to space administrators
+-- of the job's domain.
+CREATE POLICY job_queries_access_acl ON job.queries FOR ALL
+    USING (
+        (user_name = current_user
+         AND (domain = ''
+              OR domain = ANY (lakesoul_current_domains(current_user))))
+        OR (domain <> '' AND lakesoul_is_domain_admin(domain, current_user))
+    )
+    WITH CHECK (
+        (user_name = current_user
+         AND (domain = ''
+              OR domain = ANY (lakesoul_current_domains(current_user))))
+        OR (domain <> '' AND lakesoul_is_domain_admin(domain, current_user))
+    );
+
+-- IVM state is internal to the view's target table. Only a user who can
+-- write the target (its owner or a granted writer) may see the view's
+-- cursors, epochs and state bindings.
+CREATE POLICY ivm_views_access_acl ON ivm.views FOR ALL
+    USING (lakesoul_ivm_view_privilege(view_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_ivm_view_privilege(view_id, current_user) = 'rw');
+CREATE POLICY ivm_cursors_access_acl ON ivm.cursors FOR ALL
+    USING (lakesoul_ivm_view_privilege(view_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_ivm_view_privilege(view_id, current_user) = 'rw');
+CREATE POLICY ivm_epochs_access_acl ON ivm.epochs FOR ALL
+    USING (lakesoul_ivm_view_privilege(view_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_ivm_view_privilege(view_id, current_user) = 'rw');
+CREATE POLICY ivm_states_access_acl ON ivm.states FOR ALL
+    USING (lakesoul_table_privilege(table_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_table_privilege(table_id, current_user) = 'rw');
+CREATE POLICY ivm_consumers_access_acl ON ivm.consumers FOR ALL
+    USING (lakesoul_ivm_view_privilege(view_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_ivm_view_privilege(view_id, current_user) = 'rw');
+CREATE POLICY ivm_view_commits_access_acl ON ivm.view_commits FOR ALL
+    USING (lakesoul_ivm_view_privilege(view_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_ivm_view_privilege(view_id, current_user) = 'rw');
+CREATE POLICY ivm_view_locks_access_acl ON ivm.view_locks FOR ALL
+    USING (lakesoul_ivm_view_privilege(view_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_ivm_view_privilege(view_id, current_user) = 'rw');
+CREATE POLICY ivm_view_partitions_access_acl ON ivm.view_partitions FOR ALL
+    USING (lakesoul_ivm_view_privilege(view_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_ivm_view_privilege(view_id, current_user) = 'rw');
+
+-- A subscription is visible when its owner can write every target table.
+-- The per-target rows stay visible for the targets the user can write.
+CREATE POLICY subscription_tables_access_acl ON subscription.tables FOR ALL
+    USING (coalesce(
+               lakesoul_table_privilege(target_table_id, current_user), 'none'
+           ) = 'rw')
+    WITH CHECK (coalesce(
+                    lakesoul_table_privilege(target_table_id, current_user), 'none'
+                ) = 'rw');
+CREATE POLICY subscription_subscriptions_access_acl ON subscription.subscriptions FOR ALL
+    USING (lakesoul_subscription_privilege(subscription_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_subscription_privilege(subscription_id, current_user) = 'rw');
+CREATE POLICY subscription_progress_access_acl ON subscription.progress FOR ALL
+    USING (lakesoul_subscription_privilege(subscription_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_subscription_privilege(subscription_id, current_user) = 'rw');
+CREATE POLICY subscription_mysql_state_access_acl ON subscription.mysql_state FOR ALL
+    USING (lakesoul_subscription_privilege(subscription_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_subscription_privilege(subscription_id, current_user) = 'rw');
 
 -- create table if not exists casbin_rule
 -- (
@@ -733,6 +1135,13 @@ GRANT SELECT ON TABLE table_rls TO base_super_admin_role, base_admin_role, base_
 GRANT SELECT ON TABLE row_policy TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT SELECT ON TABLE table_column_acl TO base_super_admin_role, base_admin_role, base_user_role;
 
+-- PostgreSQL front-end views and schemas are metadata, not data. A direct
+-- client may read the rows its namespace ACL exposes; only the pg-wire
+-- service (the table owner) writes them.
+GRANT USAGE ON SCHEMA pg TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT SELECT ON TABLE pg.views TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT SELECT ON TABLE pg.schemas TO base_super_admin_role, base_admin_role, base_user_role;
+
 GRANT EXECUTE ON FUNCTION lakesoul_current_domains(TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_is_domain_admin(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege_for_domains(TEXT, TEXT, TEXT[]) TO base_super_admin_role, base_admin_role, base_user_role;
@@ -742,9 +1151,13 @@ GRANT EXECUTE ON FUNCTION lakesoul_table_privilege(TEXT, TEXT, TEXT) TO base_sup
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege_by_path(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege_by_path(TEXT, TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_direct_access_restricted_by_path(TEXT, TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT EXECUTE ON FUNCTION lakesoul_normalized_path(TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT EXECUTE ON FUNCTION lakesoul_index_prefix_table_id(TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_namespace_privilege(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_namespace_privilege_for_domains(TEXT, TEXT, TEXT[]) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_can_manage_table(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_can_manage_namespace(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT EXECUTE ON FUNCTION lakesoul_ivm_view_privilege(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT EXECUTE ON FUNCTION lakesoul_subscription_privilege(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 
 -- ACL tables and creator columns are part of the core metadata schema.

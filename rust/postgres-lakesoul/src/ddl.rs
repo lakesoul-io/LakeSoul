@@ -32,8 +32,8 @@ use datafusion::sql::sqlparser::ast::{
     AlterTable, AlterTableOperation, ColumnDef, ColumnOption, ConstraintCharacteristics,
     CreateTable, CreateTableOptions, CreateView, DataType as SqlDataType,
     ExactNumberInfo, Expr, HiveDistributionStyle, Ident, IndexColumn, IndexOption,
-    IndexType, ObjectName, ObjectType, Query, RenameTableNameKind, SchemaName, SqlOption,
-    Statement, TableConstraint, TimezoneInfo, UnaryOperator, Value,
+    IndexType, ObjectName, ObjectType, Owner, Query, RenameTableNameKind, SchemaName,
+    SqlOption, Statement, TableConstraint, TimezoneInfo, UnaryOperator, Value,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -895,6 +895,150 @@ impl DdlStatementHook {
         })
     }
 
+    /// Require ownership of an existing view for replace, drop and rename.
+    ///
+    /// Views follow the table DDL rule: the creator or a space administrator
+    /// of the view's domain owns it. A cross-domain session is an ordinary
+    /// reader even when the namespace is writable in the cluster's domain.
+    fn require_view_ownership(
+        &self,
+        info: &PgViewInfo,
+        context: &SessionContext,
+    ) -> PgWireResult<()> {
+        let Some(acl) = crate::acl::pg_acl(context) else {
+            return Ok(());
+        };
+        let write_domain = self.domain.as_deref().unwrap_or("public");
+        if info.domain == write_domain
+            && (info.creator == self.user || acl.acl.view().is_domain_admin(&info.domain))
+        {
+            return Ok(());
+        }
+        Err(user_error(
+            crate::acl::INSUFFICIENT_PRIVILEGE,
+            format!("must be owner of view \"{}\"", info.view_name),
+        ))
+    }
+
+    /// `ALTER TABLE ... OWNER TO`. Returns `None` for every other action so
+    /// the ordinary ALTER path keeps handling columns and options.
+    async fn change_owner(
+        &self,
+        alter: &AlterTable,
+        context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+    ) -> PgWireResult<Option<Response>> {
+        let [AlterTableOperation::OwnerTo { new_owner }] = alter.operations.as_slice()
+        else {
+            return Ok(None);
+        };
+        if transaction.is_some() {
+            return Err(feature_not_supported(
+                "ALTER TABLE ... OWNER TO is not supported inside a transaction block"
+                    .to_string(),
+            ));
+        }
+        let table = self.target(&alter.name)?;
+        let new_owner = match new_owner {
+            Owner::Ident(ident) => owner_ident(ident)?,
+            Owner::CurrentRole | Owner::CurrentUser | Owner::SessionUser => {
+                self.user.clone()
+            }
+        };
+
+        let catalog = self.views(context)?;
+        let view = catalog.refresh_info(&table.schema, &table.table).await;
+        if let Some(info) = view {
+            self.require_view_ownership(&info, context)?;
+            if new_owner == self.user {
+                return Ok(Some(Response::Execution(Tag::new("ALTER TABLE"))));
+            }
+            self.require_owner_target(&info.domain, &new_owner).await?;
+            self.commit_view_changes(vec![PgViewChange::SetOwner {
+                view_id: info.view_id,
+                creator: new_owner.clone(),
+            }])
+            .await?;
+            catalog.set_creator(&table.schema, &table.table, &new_owner);
+            return Ok(Some(Response::Execution(Tag::new("ALTER TABLE"))));
+        }
+
+        crate::acl::require_table_ddl(
+            context,
+            &self.database,
+            &table.schema,
+            table.bare(),
+        )?;
+        if new_owner == self.user {
+            return Ok(Some(Response::Execution(Tag::new("ALTER TABLE"))));
+        }
+        let info = self
+            .client
+            .get_table_info_by_schema_and_table_name(
+                table.bare(),
+                &self.database,
+                &table.schema,
+            )
+            .await
+            .map_err(|error| {
+                user_error("XX000", format!("reading table metadata: {error}"))
+            })?
+            .ok_or_else(|| {
+                user_error(
+                    UNDEFINED_TABLE,
+                    format!("relation \"{table}\" does not exist"),
+                )
+            })?;
+        self.require_owner_target(&info.domain, &new_owner).await?;
+        match self
+            .client
+            .alter_table_owner(&info.table_id, &info.creator, &new_owner)
+            .await
+        {
+            Ok(()) => Ok(Some(Response::Execution(Tag::new("ALTER TABLE")))),
+            Err(LakeSoulMetaDataError::CommitConflict(message)) => {
+                Err(user_error("40001", message))
+            }
+            Err(LakeSoulMetaDataError::NotFound(message)) => {
+                Err(user_error(UNDEFINED_TABLE, message))
+            }
+            Err(error) => Err(user_error(
+                "XX000",
+                format!("changing the table owner failed: {error}"),
+            )),
+        }
+    }
+
+    /// The new owner must be an enabled user of the object's domain. Public
+    /// domains and legacy directories without `domain_user` keep the old
+    /// behaviour.
+    async fn require_owner_target(&self, domain: &str, owner: &str) -> PgWireResult<()> {
+        if matches!(domain, "public" | "lake-public") {
+            return Ok(());
+        }
+        let directory = self.client.has_user_directory().await.map_err(|error| {
+            user_error("XX000", format!("reading the user directory: {error}"))
+        })?;
+        if !directory {
+            return Ok(());
+        }
+        let member =
+            self.client
+                .is_domain_user(domain, owner)
+                .await
+                .map_err(|error| {
+                    user_error("XX000", format!("reading the user directory: {error}"))
+                })?;
+        if member {
+            Ok(())
+        } else {
+            Err(user_error(
+                "42704",
+                format!("role \"{owner}\" does not exist"),
+            ))
+        }
+    }
+
     /// A persistent view and a table share one PostgreSQL namespace.
     fn ensure_no_view(
         &self,
@@ -1067,7 +1211,10 @@ impl DdlStatementHook {
         let existing = if pending_hidden {
             None
         } else {
-            catalog.info(&table.schema, &table.table).or(pending_view)
+            catalog
+                .refresh_info(&table.schema, &table.table)
+                .await
+                .or(pending_view)
         };
         if schema_provider.table_exist(table.bare()) && existing.is_none() {
             return Err(user_error(
@@ -1075,7 +1222,7 @@ impl DdlStatementHook {
                 format!("relation \"{table}\" already exists"),
             ));
         }
-        if existing.is_some() {
+        if let Some(existing) = &existing {
             if create.if_not_exists {
                 return Ok(Response::Execution(Tag::new("CREATE VIEW")));
             }
@@ -1085,6 +1232,7 @@ impl DdlStatementHook {
                     format!("relation \"{table}\" already exists"),
                 ));
             }
+            self.require_view_ownership(existing, context)?;
         }
 
         let definition = create.query.to_string();
@@ -1194,7 +1342,10 @@ impl DdlStatementHook {
             let info = if hidden {
                 None
             } else {
-                catalog.info(&table.schema, &table.table).or(pending)
+                catalog
+                    .refresh_info(&table.schema, &table.table)
+                    .await
+                    .or(pending)
             };
             let Some(info) = info else {
                 if self
@@ -1214,6 +1365,7 @@ impl DdlStatementHook {
                     format!("view \"{table}\" does not exist"),
                 ));
             };
+            self.require_view_ownership(&info, context)?;
             targets.push((table, info));
         }
         if let Some(transaction) = transaction {
@@ -1270,9 +1422,19 @@ impl DdlStatementHook {
                 .as_ref()
                 .and_then(|state| state.catalog.view_info(&key))
         });
-        let Some(info) = catalog.info(&table.schema, &table.table).or(pending) else {
+        let Some(info) = catalog
+            .refresh_info(&table.schema, &table.table)
+            .await
+            .or(pending)
+        else {
             return Ok(None);
         };
+        self.require_view_ownership(&info, context)?;
+        if transaction.is_some() && catalog.table(&table.schema, &table.table).is_none() {
+            // The view was created by another connection after this catalog
+            // loaded; a rename needs its provider to move the local entry.
+            let _ = catalog.load_all().await;
+        }
         let new_name = match table_name {
             RenameTableNameKind::As(name) | RenameTableNameKind::To(name) => name,
         };
@@ -2265,6 +2427,16 @@ impl DdlStatementHook {
             return Ok(());
         }
         if let Statement::AlterTable(alter) = statement {
+            if let [AlterTableOperation::OwnerTo { new_owner }] =
+                alter.operations.as_slice()
+            {
+                let table = self.target(&alter.name)?;
+                self.schema_provider(session_context, &table.schema)?;
+                if let Owner::Ident(ident) = new_owner {
+                    owner_ident(ident)?;
+                }
+                return Ok(());
+            }
             if matches!(
                 alter.operations.as_slice(),
                 [AlterTableOperation::RenameTable { .. }]
@@ -2478,21 +2650,30 @@ impl DdlStatementHook {
             },
             Statement::AlterTable(alter) => {
                 match self
-                    .rename_view(alter, session_context, block.as_ref())
+                    .change_owner(alter, session_context, block.as_ref())
                     .await
                 {
                     Ok(Some(response)) => Ok(response),
-                    Ok(None) => match &block {
-                        Some(transaction) => {
-                            self.alter_table_staged(
-                                alter,
-                                session_context,
-                                client,
-                                transaction,
-                            )
-                            .await
-                        }
-                        None => self.alter_table(alter, session_context, client).await,
+                    Ok(None) => match self
+                        .rename_view(alter, session_context, block.as_ref())
+                        .await
+                    {
+                        Ok(Some(response)) => Ok(response),
+                        Ok(None) => match &block {
+                            Some(transaction) => {
+                                self.alter_table_staged(
+                                    alter,
+                                    session_context,
+                                    client,
+                                    transaction,
+                                )
+                                .await
+                            }
+                            None => {
+                                self.alter_table(alter, session_context, client).await
+                            }
+                        },
+                        Err(error) => Err(error),
                     },
                     Err(error) => Err(error),
                 }
@@ -2613,6 +2794,21 @@ pub(crate) fn reject_in_transaction(
         "{verb} is not supported inside a transaction block: LakeSoul \
          metadata is committed immediately and cannot be rolled back"
     )))
+}
+
+/// PostgreSQL folds an unquoted owner name and preserves a quoted one. Unlike
+/// table names, directory user names are not restricted to the identifier
+/// charset, so this does not go through `normalize_ident`.
+fn owner_ident(ident: &Ident) -> PgWireResult<String> {
+    let value = if ident.quote_style.is_some() {
+        ident.value.clone()
+    } else {
+        ident.value.to_ascii_lowercase()
+    };
+    if value.is_empty() || value.contains('\0') {
+        return Err(user_error(SYNTAX_ERROR, "invalid owner name"));
+    }
+    Ok(value)
 }
 
 fn database_options(statement: &Statement) -> PgWireResult<(String, bool)> {

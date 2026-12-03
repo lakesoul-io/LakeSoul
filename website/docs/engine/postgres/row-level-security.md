@@ -274,6 +274,25 @@ column grants.
 `pg_policy.polroles` and `pg_policies.roles` are returned as text, not as
 PostgreSQL `oid[]` / `name[]` values.
 
+## Metadata tables
+
+A client that connects to the metadata database directly is subject to the
+same table ACL on the rows behind time travel and secondary indexes:
+`table_snapshot`, `snapshot_commit`, `table_snapshot_tag`, `index_shard`,
+`index_commit`, `index_lease`, `index_read_lease` and `index_drop` are visible
+only while `lakesoul_table_privilege` returns `ro` or `rw`, and writes require
+`rw`. A reader may still take and release an index read lease. The PostgreSQL
+front-end rows in `pg.views` and `pg.schemas` follow the namespace privilege,
+so a direct client sees only the views and schemas of namespaces it can read.
+The pg-wire service connects as the metadata table owner and is not limited by
+these policies. The service-only schemas are covered as well: federation
+servers and foreign tables follow their domain (public objects are readable by
+everyone), user mappings are visible only to their own user or a space
+administrator, detached jobs are private to their submitter and to space
+administrators of the job's domain, IVM internals require write access to the
+materialized view's target table, and a subscription is visible only while the
+caller can write every target table.
+
 ## Direct file access
 
 RLS and column filtering are enforced by the SQL engine. A client that reads
@@ -296,6 +315,10 @@ a parent directory containing it is refused.
 View plans are rebuilt when the connection's ACL version changes. Enabling RLS
 or altering a policy after a view was first loaded therefore takes effect on
 the next statement; a long-lived connection does not keep the old predicate.
+Only a view's creator or a space administrator of its domain may replace, drop
+or rename it. `ALTER TABLE ... OWNER TO` transfers a table or view to another
+enabled user of its domain; the current owner or a space administrator performs
+the transfer.
 
 ## Limitations
 
@@ -307,6 +330,9 @@ the next statement; a long-lived connection does not keep the old predicate.
 - Policy DDL and column grants only apply to LakeSoul tables. Foreign tables
   and views keep the federation / table-owner rules and cannot carry a policy
   or a column grant here.
+- A view may be replaced, dropped or renamed only by its creator or a space
+  administrator of the view's domain; another reader in the same domain cannot
+  take over someone else's view.
 - `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` cannot be combined with other
   `ALTER TABLE` actions in one statement.
 - `INSERT ... RETURNING` and `UPDATE ... RETURNING` are refused on a table
@@ -320,7 +346,7 @@ the next statement; a long-lived connection does not keep the old predicate.
   SECURITY`.
 - Role membership and `SET ROLE` are not implemented: a connection acts as the
   user in its token, with the domains the token carries.
-- `ALTER TABLE ... OWNER TO`, `ALTER USER` and `DROP USER` are not implemented.
+- `ALTER USER` and `DROP USER` are not implemented.
 - `information_schema.role_table_grants` and `role_column_grants` are not
   provided. `table_privileges` and `column_privileges` are answered by virtual
   tables and are not listed in `information_schema.tables`.

@@ -121,8 +121,9 @@ parameterized writes including `bytea`, `COPY ... FROM STDIN` (TEXT, CSV and
 binary) and `COPY ... TO STDOUT` (TEXT, CSV and binary through psycopg2,
 psycopg3 and pgjdbc `CopyManager`), batches, UPSERT,
 transactions, duplicate-key recovery, catalog discovery (`SHOW`, `pg_settings`,
-`pg_roles`, psql `\dt`/`\l`/`\dn`), SQLAlchemy reflection, forward-only named
-cursors, fetch-size cursors and Metabase-style startup statements.
+`pg_roles`, psql `\d`/`\dt`/`\du`/`\l`/`\dn`), SQLAlchemy reflection,
+forward-only named cursors, fetch-size cursors and Metabase-style startup
+statements.
 
 The current baseline passes the core Python and JDBC workflows, including psql
 `\d`, `bytea` round-trips and SQLAlchemy reflection through the `psycopg2`
@@ -134,8 +135,9 @@ uses `OPERATOR(pg_catalog.=)` syntax this parser does not accept). Numeric
 `to_char` patterns are not
 implemented and fail explicitly; selecting `current_user` and `session_user`
 in one projection is still limited by the compatibility parser's
-`current_user -> session_user` rewrite, and `psql \du` still needs
-`ARRAY(subquery)` support. SQLAlchemy's
+`current_user -> session_user` rewrite. `psql \du` works; its `memberof`
+column is blank because role membership is not part of the ACL model yet.
+SQLAlchemy's
 `psycopg3` dialect is not part of the baseline yet; its reflection now uses
 the supported `SAVEPOINT` path, but other reflection queries remain gaps. See
 the README in that directory for exact versions and the status of each gap.
