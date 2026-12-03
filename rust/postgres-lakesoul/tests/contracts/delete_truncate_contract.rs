@@ -14,11 +14,12 @@ async fn delete_and_truncate_contract() -> Result<()> {
     support::run_suite(|h| Box::pin(async move { scenarios(h).await })).await
 }
 
-/// The rewrite path with two real Flight workers and local fallback disabled.
-/// CDC tombstones are merge commits, so concurrent deletes of distinct keys
-/// rebase on the partition head instead of reporting `40001`.
+/// CDC tombstones publish with the same strict version check as every other
+/// DELETE: concurrent deletes of distinct keys in one partition either succeed
+/// or get `40001`, and retrying the conflicted statements converges.
+/// (`cdc_rebase_race` proves the same-key interleavings exactly.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cdc_delete_rebases_concurrent_commits() -> Result<()> {
+async fn cdc_delete_concurrent_commits_conflict_and_retry() -> Result<()> {
     support::run_suite(|h| {
         Box::pin(async move {
             h.lake
@@ -41,30 +42,62 @@ async fn cdc_delete_rebases_concurrent_commits() -> Result<()> {
                 futures::future::try_join_all((0..12).map(|_| h.connect_lake()))
                     .await
                     .context("connect twelve CDC delete clients")?;
-            let mut tasks = Vec::new();
-            for (index, client) in clients.iter().enumerate() {
-                let id = (index + 1) as i64;
-                tasks.push(async move {
-                    client
-                        .execute("DELETE FROM del_cdc_race WHERE id = $1", &[&id])
-                        .await
-                        .map(|_| ())
-                });
+            // Each round runs every pending key concurrently. A conflict
+            // means another statement of the round published first, so each
+            // round has a winner and twelve rounds always suffice.
+            let mut pending = (1..=12i64).collect::<Vec<_>>();
+            let mut conflicts = 0;
+            for round in 1..=12 {
+                if pending.is_empty() {
+                    break;
+                }
+                let results = futures::future::join_all(pending.iter().map(|&id| {
+                    let client = &clients[(id - 1) as usize];
+                    async move {
+                        let result = client
+                            .execute("DELETE FROM del_cdc_race WHERE id = $1", &[&id])
+                            .await;
+                        (id, result)
+                    }
+                }))
+                .await;
+                let mut retry = Vec::new();
+                for (id, result) in results {
+                    match result {
+                        Ok(rows) => ensure!(rows == 1, "CDC DELETE of key {id} reported {rows}"),
+                        Err(error)
+                            if error.code()
+                                == Some(&tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE) =>
+                        {
+                            retry.push(id)
+                        }
+                        Err(error) => {
+                            return Err(error)
+                                .with_context(|| format!("CDC DELETE of key {id} in round {round}"));
+                        }
+                    }
+                }
+                ensure!(
+                    retry.len() < pending.len(),
+                    "round {round} had no winner: {retry:?}"
+                );
+                conflicts += retry.len();
+                pending = retry;
             }
-            for result in futures::future::join_all(tasks).await {
-                result.with_context(|| "concurrent CDC delete rebased on the head")?;
-            }
+            ensure!(pending.is_empty(), "keys never deleted: {pending:?}");
             ensure!(
-                scalar(h, "SELECT count(*) FROM del_cdc_race").await? == 1,
-                "only the untouched key must remain visible"
+                scalar(h, "SELECT count(*) FROM del_cdc_race").await? == 1
+                    && scalar(h, "SELECT id FROM del_cdc_race").await? == 0,
+                "only the untouched key 0 must remain visible"
             );
-            eprintln!("PASS case=cdc-delete-rebase concurrent=12");
+            eprintln!("PASS case=cdc-delete-conflict-retry concurrent=12 conflicts={conflicts}");
             Ok(())
         })
     })
     .await
 }
 
+/// The rewrite path with two real Flight workers and local fallback disabled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn distributed_delete_contract() -> Result<()> {
     support::run_distributed_insert_suite(|h| {

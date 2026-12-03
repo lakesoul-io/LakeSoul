@@ -86,10 +86,12 @@ const TYPES: &str = "update_types";
 const CDC_EMPTY: &str = "update_cdc_empty";
 const REBUILD: &str = "update_rebuild_target";
 
-/// CDC UPDATE writes two row versions but publishes one merge commit, so
-/// concurrent updates of distinct keys rebase instead of reporting `40001`.
+/// CDC UPDATE publishes with the same strict version check as any UPDATE:
+/// concurrent updates of distinct keys in one partition either succeed or get
+/// `40001`, and retrying the conflicted statements converges on every new
+/// value. (`cdc_rebase_race` proves the same-key interleavings exactly.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cdc_update_rebases_concurrent_commits() -> Result<()> {
+async fn cdc_update_concurrent_commits_conflict_and_retry() -> Result<()> {
     support::run_suite(|h| {
         Box::pin(async move {
             h.lake
@@ -112,39 +114,65 @@ async fn cdc_update_rebases_concurrent_commits() -> Result<()> {
                 futures::future::try_join_all((0..12).map(|_| h.connect_lake()))
                     .await
                     .context("connect twelve CDC update clients")?;
-            let mut tasks = Vec::new();
-            for (index, client) in clients.iter().enumerate() {
-                let id = (index + 1) as i64;
-                let value = 100 + id;
-                tasks.push(async move {
-                    client
-                        .execute(
-                            "UPDATE update_cdc_race SET val = $2 WHERE id = $1",
-                            &[&id, &value],
-                        )
-                        .await
-                        .map(|_| ())
-                });
+            // Each round runs every pending key concurrently. A conflict
+            // means another statement of the round published first, so each
+            // round has a winner and twelve rounds always suffice.
+            let mut pending = (1..=12i64).collect::<Vec<_>>();
+            let mut conflicts = 0;
+            for round in 1..=12 {
+                if pending.is_empty() {
+                    break;
+                }
+                let results = futures::future::join_all(pending.iter().map(|&id| {
+                    let client = &clients[(id - 1) as usize];
+                    async move {
+                        let value = 100 + id;
+                        let result = client
+                            .execute(
+                                "UPDATE update_cdc_race SET val = $2 WHERE id = $1",
+                                &[&id, &value],
+                            )
+                            .await;
+                        (id, result)
+                    }
+                }))
+                .await;
+                let mut retry = Vec::new();
+                for (id, result) in results {
+                    match result {
+                        Ok(rows) => ensure_eq(&format!("CDC UPDATE count of key {id}"), rows, 1)?,
+                        Err(error)
+                            if error.code()
+                                == Some(&tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE) =>
+                        {
+                            retry.push(id)
+                        }
+                        Err(error) => {
+                            return Err(error)
+                                .with_context(|| format!("CDC UPDATE of key {id} in round {round}"));
+                        }
+                    }
+                }
+                ensure!(
+                    retry.len() < pending.len(),
+                    "round {round} had no winner: {retry:?}"
+                );
+                conflicts += retry.len();
+                pending = retry;
             }
-            for result in futures::future::join_all(tasks).await {
-                result.with_context(|| "concurrent CDC update rebased on the head")?;
-            }
-            for index in 1..=12 {
-                let value: i64 = h
-                    .lake
-                    .query_one(
-                        &format!("SELECT val FROM update_cdc_race WHERE id = {index}"),
-                        &[],
-                    )
-                    .await?
-                    .get(0);
-                ensure_eq(
-                    &format!("CDC update rebased key {index}"),
-                    value,
-                    100 + index,
-                )?;
-            }
-            eprintln!("PASS case=cdc-update-rebase concurrent=12");
+            ensure!(pending.is_empty(), "keys never updated: {pending:?}");
+            let rows = h
+                .lake
+                .query("SELECT id, val FROM update_cdc_race ORDER BY id", &[])
+                .await?
+                .iter()
+                .map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1)))
+                .collect::<Vec<_>>();
+            let expected = (0..=12i64)
+                .map(|id| (id, if id == 0 { 0 } else { 100 + id }))
+                .collect::<Vec<_>>();
+            ensure_eq("CDC UPDATE rows after retries", rows, expected)?;
+            eprintln!("PASS case=cdc-update-conflict-retry concurrent=12 conflicts={conflicts}");
             Ok(())
         })
     })
@@ -206,6 +234,9 @@ async fn update_scenarios(h: &Harness) -> Result<()> {
     update_from_merges_a_source(h).await?;
     late_failures_publish_nothing(h).await?;
     cdc_update_writes_tombstone_and_new_row(h).await?;
+    cdc_update_evaluates_where_once(h).await?;
+    cdc_update_failures_publish_nothing(h).await?;
+    cdc_update_column_named_like_the_version_column(h).await?;
     refused_updates_change_nothing(h).await?;
     batch_with_leading_read_never_runs_the_update(h).await?;
     prepared_update_after_drop_and_recreate(h).await?;
@@ -1160,7 +1191,8 @@ async fn returning_reports_new_rows(h: &Harness) -> Result<()> {
 }
 
 /// A CDC UPDATE is a tombstone for the old key plus a new row version, in one
-/// rebaseable merge commit. The change column is reserved for those markers.
+/// commit. The change column is reserved for those markers, and the tag counts
+/// matched rows, not the two versions written for each.
 async fn cdc_update_writes_tombstone_and_new_row(h: &Harness) -> Result<()> {
     for (table, change_column, ddl) in [
         (
@@ -1233,6 +1265,40 @@ async fn cdc_update_writes_tombstone_and_new_row(h: &Harness) -> Result<()> {
         let rows = h.lake.query(&prepared, &[&42i64, &1i64]).await?;
         ensure_eq("CDC prepared UPDATE row count", rows.len(), 1)?;
         ensure_eq("CDC prepared UPDATE value", rows[0].get::<_, i64>(2), 42)?;
+        // The tag on each path: extended, simple, and simple with RETURNING
+        // (built separately from the returned rows).
+        let both = h
+            .lake
+            .execute(
+                &format!("UPDATE {table} SET val = val + 1 WHERE id IN (1, 2)"),
+                &[],
+            )
+            .await?;
+        ensure_eq("CDC UPDATE extended tag for two keys", both, 2)?;
+        let simple = simple_tag_rows(
+            &h.lake,
+            &format!("UPDATE {table} SET val = val + 1 WHERE id = 1"),
+        )
+        .await?;
+        ensure_eq("CDC UPDATE simple tag", simple, 1)?;
+        let returning = simple_tag_rows(
+            &h.lake,
+            &format!("UPDATE {table} SET val = val + 1 WHERE id = 2 RETURNING val"),
+        )
+        .await?;
+        ensure_eq("CDC UPDATE RETURNING simple tag", returning, 1)?;
+        let rows = h
+            .lake
+            .query(&format!("SELECT id, val FROM {table} ORDER BY id"), &[])
+            .await?
+            .iter()
+            .map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1)))
+            .collect::<Vec<_>>();
+        ensure_eq(
+            "CDC UPDATE values after counted updates",
+            rows,
+            vec![(1, 44), (2, 22)],
+        )?;
         eprintln!("PASS case=cdc-update-markers table={table}");
     }
     Ok(())
@@ -1370,6 +1436,206 @@ async fn update_from_merges_a_source(h: &Harness) -> Result<()> {
         ensure_connection_usable(h, "unsupported UPDATE ... FROM shape").await?;
     }
     eprintln!("PASS case=update-from snapshot-merge=ok staged=ok shapes=refused");
+    Ok(())
+}
+
+/// A CDC UPDATE evaluates `WHERE` once per row, even when the predicate is
+/// volatile or its subquery is non-deterministic. If the tombstone and the
+/// new row were selected separately, a key could get a tombstone without its
+/// new row and vanish (seen as 151 of 200 rows left for `random() < 0.5`).
+async fn cdc_update_evaluates_where_once(h: &Harness) -> Result<()> {
+    const TABLE: &str = "update_cdc_volatile";
+    h.lake
+        .batch_execute(&format!(
+            "CREATE TABLE {TABLE} (id BIGINT PRIMARY KEY, op TEXT, val BIGINT) \
+             WITH (use_cdc = true, lakesoul_cdc_change_column = 'op')"
+        ))
+        .await?;
+    h.lake
+        .batch_execute(&format!(
+            "INSERT INTO {TABLE} SELECT i AS id, 'insert' AS op, 0 AS val \
+             FROM generate_series(1, 200) AS t(i)"
+        ))
+        .await?;
+    for (case, sql, simple) in [
+        (
+            "volatile-predicate",
+            format!("UPDATE {TABLE} SET val = val + 1 WHERE random() < 0.5"),
+            false,
+        ),
+        (
+            "non-deterministic-subquery",
+            format!(
+                "UPDATE {TABLE} SET val = val + 1 \
+                 WHERE id IN (SELECT id FROM {TABLE} ORDER BY random() LIMIT 50)"
+            ),
+            true,
+        ),
+    ] {
+        let tag = if simple {
+            simple_tag_rows(&h.lake, &sql).await?
+        } else {
+            h.lake
+                .execute(&sql, &[])
+                .await
+                .with_context(|| sql.clone())?
+        };
+        let row = h
+            .lake
+            .query_one(
+                &format!(
+                    "SELECT count(*), count(*) FILTER (WHERE val = 1), \
+                     count(*) FILTER (WHERE val NOT IN (0, 1)), \
+                     count(*) FILTER (WHERE op <> 'insert') FROM {TABLE}"
+                ),
+                &[],
+            )
+            .await?;
+        let (visible, changed, other, markers): (i64, i64, i64, i64) =
+            (row.get(0), row.get(1), row.get(2), row.get(3));
+        ensure_eq(&format!("{case}: visible rows"), visible, 200)?;
+        ensure_eq(
+            &format!("{case}: tag against changed rows"),
+            tag as i64,
+            changed,
+        )?;
+        ensure_eq(&format!("{case}: rows changed twice or wrongly"), other, 0)?;
+        ensure_eq(&format!("{case}: non-insert markers"), markers, 0)?;
+        if case == "non-deterministic-subquery" {
+            ensure_eq(&format!("{case}: rows chosen by LIMIT"), changed, 50)?;
+        }
+        h.lake
+            .batch_execute(&format!("UPDATE {TABLE} SET val = 0 WHERE val <> 0"))
+            .await?;
+        eprintln!("PASS case=cdc-update-where-once-{case} changed={changed}");
+    }
+    Ok(())
+}
+
+/// A CDC UPDATE rejects bad assignments with the same SQLSTATEs as an UPDATE
+/// of a plain PostgreSQL table, and publishes nothing. The CDC plan casts new
+/// values inside its write plan, so a constant that cannot convert must be
+/// caught by the assignment check before that plan is optimized, not end up
+/// as an internal error.
+async fn cdc_update_failures_publish_nothing(h: &Harness) -> Result<()> {
+    const TABLE: &str = "update_cdc_types";
+    let projection = "SELECT id, op, n, label FROM update_cdc_types ORDER BY id";
+    create_mirrored_table(
+        h,
+        "CREATE TABLE update_cdc_types (\
+           id BIGINT NOT NULL, op TEXT, n BIGINT NOT NULL, label TEXT, PRIMARY KEY (id)) \
+         WITH (use_cdc = true, lakesoul_cdc_change_column = 'op')",
+        "CREATE TABLE update_cdc_types (\
+           id BIGINT NOT NULL, op TEXT, n BIGINT NOT NULL, label TEXT, PRIMARY KEY (id))",
+        "INSERT INTO update_cdc_types (id, op, n, label) VALUES \
+         (1, 'insert', 10, '1'), (2, 'insert', 20, 'not-a-number'), (3, 'insert', 30, '3')",
+    )
+    .await?;
+    let table_id = table_id(h, TABLE).await?;
+    let seed_commits = committed_commits(h, &table_id).await?;
+    let seed_files = h.table_file_bytes(TABLE).await?;
+    let relation = compare::simple(&h.lake, projection).await?;
+
+    for (sql, expected, case) in [
+        (
+            "UPDATE update_cdc_types SET n = 'not-a-number' WHERE id = 1",
+            INVALID_TEXT_REPRESENTATION,
+            "CDC literal that does not convert",
+        ),
+        (
+            "UPDATE update_cdc_types SET n = ARRAY[1, 2] WHERE id = 1",
+            DATATYPE_MISMATCH,
+            "CDC array assigned to a scalar column",
+        ),
+        (
+            "UPDATE update_cdc_types SET n = label WHERE id = 1",
+            DATATYPE_MISMATCH,
+            "CDC assignment type mismatch",
+        ),
+        (
+            // Row 1 converts, row 2 does not: a runtime cast failure.
+            "UPDATE update_cdc_types SET n = CAST(label AS BIGINT) WHERE id <= 2",
+            INVALID_TEXT_REPRESENTATION,
+            "CDC late cast failure on the second row",
+        ),
+        (
+            "UPDATE update_cdc_types SET n = NULL WHERE id = 1",
+            NOT_NULL_VIOLATION,
+            "CDC NOT NULL violation",
+        ),
+    ] {
+        for protocol in Protocol::BOTH {
+            let lake = rejection(&h.lake, sql, protocol).await?;
+            let reference = rejection(&h.reference, sql, protocol).await?;
+            ensure_rejection(lake, reference, expected, case, protocol.label())?;
+        }
+        ensure_eq(
+            &format!("{case}: committed data records"),
+            committed_commits(h, &table_id).await?,
+            seed_commits,
+        )?;
+        let files = h.table_file_bytes(TABLE).await?;
+        ensure!(
+            files == seed_files,
+            "{case}: a failed statement must not add or rewrite files \
+             ({} before, {} after)",
+            seed_files.len(),
+            files.len()
+        );
+        let unchanged = compare::simple(&h.lake, projection).await?;
+        compare::compare(&unchanged, &relation, true)
+            .with_context(|| format!("{case}: rows must be unchanged"))?;
+        ensure_connection_usable(h, case).await?;
+    }
+    eprintln!(
+        "PASS case=cdc-update-failures sqlstates={INVALID_TEXT_REPRESENTATION},\
+         {DATATYPE_MISMATCH},{NOT_NULL_VIOLATION} rows=unchanged files=unchanged"
+    );
+    Ok(())
+}
+
+/// The CDC write plan projects a hidden version column next to every table
+/// column; a table column with the hidden column's base name must not
+/// collide with it.
+async fn cdc_update_column_named_like_the_version_column(h: &Harness) -> Result<()> {
+    h.lake
+        .batch_execute(
+            "CREATE TABLE update_cdc_hidden (\
+             id BIGINT PRIMARY KEY, op TEXT, __lakesoul_cdc_write_order BIGINT) \
+             WITH (use_cdc = true, lakesoul_cdc_change_column = 'op')",
+        )
+        .await?;
+    h.lake
+        .batch_execute(
+            "INSERT INTO update_cdc_hidden VALUES (1, 'insert', 7), (2, 'insert', 8)",
+        )
+        .await?;
+    let rows = h
+        .lake
+        .execute(
+            "UPDATE update_cdc_hidden \
+             SET __lakesoul_cdc_write_order = __lakesoul_cdc_write_order + 10 WHERE id = 1",
+            &[],
+        )
+        .await
+        .context("CDC UPDATE of a column named like the hidden version column")?;
+    ensure_eq("CDC UPDATE tag with the colliding column", rows, 1)?;
+    let values = h
+        .lake
+        .query(
+            "SELECT id, op, __lakesoul_cdc_write_order FROM update_cdc_hidden ORDER BY id",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|row| (row.get::<_, i64>(0), row.get::<_, String>(1), row.get::<_, i64>(2)))
+        .collect::<Vec<_>>();
+    ensure_eq(
+        "CDC UPDATE rows with the colliding column",
+        values,
+        vec![(1, "insert".to_string(), 17), (2, "insert".to_string(), 8)],
+    )?;
+    eprintln!("PASS case=cdc-update-hidden-column-collision");
     Ok(())
 }
 
