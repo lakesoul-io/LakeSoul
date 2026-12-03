@@ -579,6 +579,10 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   未填充，`\dp` 的列权限和策略列为空。
 - 视图的替换、删除和重命名要求视图创建者或视图所在域的空间管理员；同域普通
   读者即使能写 namespace，也不能接管其他用户的视图。
+- `ALTER TABLE ... OWNER TO` 支持表和视图；要求当前 owner 或空间管理员执行，
+  新 owner 必须是对象所在域的启用用户（`domain_user`），public 域和旧的无
+  `domain_user` 目录部署不额外校验。表和视图分别写 `table_info.creator` /
+  `pg.views.creator`，旧的 owner 下一条语句起失去 DDL 权限。
 - metadata 侧的 `table_snapshot` / `snapshot_commit` / `table_snapshot_tag`
   和 index control plane 表已启用 RLS，按 `lakesoul_table_privilege` 过滤；
   `pg.views` / `pg.schemas` 按 namespace 权限过滤。pg-wire 服务以表 owner

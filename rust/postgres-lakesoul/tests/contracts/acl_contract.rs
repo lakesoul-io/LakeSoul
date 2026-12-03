@@ -1117,6 +1117,137 @@ async fn view_ddl_ownership_contract() -> Result<()> {
     .await
 }
 
+/// `ALTER TABLE ... OWNER TO` transfers the logical owner. Only the current
+/// owner or a space administrator may transfer, and the new owner must be an
+/// enabled user of the object's domain. Views follow the same rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alter_owner_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let carol_token = h.token("carol", RBAC_TEAM_B)?;
+            h.ensure_token_user(&carol_token).await?;
+            let namespace = h.namespace_of(RBAC_TEAM_A)?;
+            let alice = connect_as(h, "owner-alice", namespace, "alice", &alice_token)
+                .await?;
+            let bob = connect_as(h, "owner-bob", namespace, "bob", &bob_token)
+                .await?;
+            let table = unique("owner");
+            let view = unique("owner_view");
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await
+                .context("alter-owner: alice creates the table")?;
+            alice
+                .batch_execute(&format!("INSERT INTO {table} VALUES (1, 10)"))
+                .await
+                .context("alter-owner: alice fills the table")?;
+
+            // A same-domain non-owner cannot take the table.
+            let code = sqlstate(&bob, &format!("ALTER TABLE {table} OWNER TO bob"))
+                .await?;
+            ensure!(code == "42501", "non-owner transfer gave {code}");
+
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} OWNER TO bob"))
+                .await
+                .context("alter-owner: the owner transfers the table")?;
+            // The transfer is effective for the next statement on the old
+            // owner's connection.
+            let code = sqlstate(&alice, &format!("ALTER TABLE {table} OWNER TO alice"))
+                .await?;
+            ensure!(code == "42501", "old owner still transferred: {code}");
+            bob
+                .batch_execute(&format!("ALTER TABLE {table} OWNER TO alice"))
+                .await
+                .context("alter-owner: the new owner transfers it back")?;
+
+            // A user outside the table's domain cannot become its owner.
+            let code =
+                sqlstate(&alice, &format!("ALTER TABLE {table} OWNER TO carol")).await?;
+            ensure!(code == "42704", "cross-domain owner gave {code}, expected 42704");
+
+            // CURRENT_USER is a no-op and stays available to the owner.
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} OWNER TO CURRENT_USER"))
+                .await
+                .context("alter-owner: OWNER TO CURRENT_USER")?;
+
+            // A schema-qualified transfer must resolve the relation in its own
+            // schema. A same-named public table must not become the target.
+            let schema = format!("acl_owner_{}", uuid::Uuid::new_v4().simple());
+            let custom_table = unique("owner_custom");
+            let custom = format!("{schema}.{custom_table}");
+            alice
+                .batch_execute(&format!("CREATE SCHEMA {schema}"))
+                .await
+                .context("alter-owner: create the custom schema")?;
+            alice
+                .batch_execute(&format!("CREATE TABLE {custom} (id BIGINT)"))
+                .await
+                .context("alter-owner: create the custom table")?;
+            alice
+                .batch_execute(&format!("CREATE TABLE {custom_table} (id BIGINT)"))
+                .await
+                .context("alter-owner: create the public homonym")?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {custom} OWNER TO bob"))
+                .await
+                .context("alter-owner: transfer the custom table")?;
+            ensure!(
+                sqlstate(&alice, &format!("DROP TABLE {custom}")).await? == "42501",
+                "the old owner must lose the custom table"
+            );
+            bob.batch_execute(&format!("DROP TABLE {custom}"))
+                .await
+                .context("alter-owner: the new owner drops the custom table")?;
+            alice
+                .batch_execute(&format!("DROP TABLE {custom_table}"))
+                .await
+                .context("alter-owner: the public homonym keeps its owner")?;
+
+            // Views use the same ownership rule.
+            alice
+                .batch_execute(&format!(
+                    "CREATE VIEW {view} AS SELECT id, val FROM {table}"
+                ))
+                .await
+                .context("alter-owner: alice creates the view")?;
+            // Load the view into bob's catalog before transfer.
+            let count: i64 = bob
+                .query_one(&format!("SELECT count(*) FROM {view}"), &[])
+                .await
+                .context("alter-owner: bob reads the view")?
+                .get(0);
+            ensure!(count == 1, "bob saw {count} view rows, expected 1");
+            let code =
+                sqlstate(&bob, &format!("ALTER TABLE {view} OWNER TO bob")).await?;
+            ensure!(code == "42501", "non-owner view transfer gave {code}");
+            alice
+                .batch_execute(&format!("ALTER TABLE {view} OWNER TO bob"))
+                .await
+                .context("alter-owner: the owner transfers the view")?;
+            bob.batch_execute(&format!(
+                "CREATE OR REPLACE VIEW {view} AS SELECT id, val FROM {table} WHERE id = 1"
+            ))
+            .await
+            .context("alter-owner: the new view owner replaces it")?;
+            bob.batch_execute(&format!("DROP VIEW {view}"))
+                .await
+                .context("alter-owner: the new view owner drops it")?;
+            alice
+                .batch_execute(&format!("DROP TABLE {table}"))
+                .await
+                .context("alter-owner: drop the table")?;
+            Ok(())
+        })
+    })
+    .await
+}
+
 /// `CREATE USER` creates a real PG login role, grants the domain RBAC roles,
 /// and records the user in the directory used by token validation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

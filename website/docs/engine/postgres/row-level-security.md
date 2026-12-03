@@ -309,6 +309,10 @@ a parent directory containing it is refused.
 View plans are rebuilt when the connection's ACL version changes. Enabling RLS
 or altering a policy after a view was first loaded therefore takes effect on
 the next statement; a long-lived connection does not keep the old predicate.
+Only a view's creator or a space administrator of its domain may replace, drop
+or rename it. `ALTER TABLE ... OWNER TO` transfers a table or view to another
+enabled user of its domain; the current owner or a space administrator performs
+the transfer.
 
 ## Limitations
 
@@ -336,7 +340,7 @@ the next statement; a long-lived connection does not keep the old predicate.
   SECURITY`.
 - Role membership and `SET ROLE` are not implemented: a connection acts as the
   user in its token, with the domains the token carries.
-- `ALTER TABLE ... OWNER TO`, `ALTER USER` and `DROP USER` are not implemented.
+- `ALTER USER` and `DROP USER` are not implemented.
 - `information_schema.role_table_grants` and `role_column_grants` are not
   provided. `table_privileges` and `column_privileges` are answered by virtual
   tables and are not listed in `information_schema.tables`.

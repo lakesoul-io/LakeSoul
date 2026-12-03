@@ -281,6 +281,9 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
 
 视图计划会在连接的 ACL 版本变化时重建。因此视图首次加载后再开启 RLS 或修改策略，
 下一条语句就会生效；长连接不会继续使用旧谓词。
+只有视图的创建者或视图所在域的空间管理员可以替换、删除或重命名视图。
+`ALTER TABLE ... OWNER TO` 可以把表或视图转给同域的其他启用用户；当前 owner 或
+空间管理员可以执行转交。
 
 ## 限制
 
@@ -299,7 +302,7 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
 - 策略表达式不能包含子查询、聚合、窗口函数、集合返回函数或 volatile 函数。
 - 不接受 `row_security = force`；请使用 `ALTER TABLE ... FORCE ROW LEVEL SECURITY`。
 - 未实现角色成员和 `SET ROLE`：连接以 token 中的用户身份执行，域也来自 token。
-- 未实现 `ALTER TABLE ... OWNER TO`、`ALTER USER` 和 `DROP USER`。
+- 未实现 `ALTER USER` 和 `DROP USER`。
 - 未提供 `information_schema.role_table_grants` 和 `role_column_grants`。
   `table_privileges` 和 `column_privileges` 由虚拟表提供，不会出现在
   `information_schema.tables` 的列表中。

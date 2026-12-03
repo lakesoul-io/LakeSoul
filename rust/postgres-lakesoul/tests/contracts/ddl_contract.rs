@@ -2164,7 +2164,6 @@ async fn alter_refusal_matrix_changes_nothing(h: &Harness) -> Result<()> {
             "ALTER TABLE ddl_alter_refuse ADD CONSTRAINT c CHECK (qty > 0)",
             "0A000",
         ),
-        ("ALTER TABLE ddl_alter_refuse OWNER TO someone", "0A000"),
         // One refused action refuses the whole statement.
         (
             "ALTER TABLE ddl_alter_refuse ADD COLUMN ok_col INT, \
