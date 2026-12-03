@@ -117,7 +117,7 @@ jobs:
           shared-key: "host-testfast"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build lakesoul and lakesoul-console
-        run: cargo build --profile test-fast -p lakesoul --bin lakesoul -p lakesoul-console
+        run: cargo build --profile test-fast -p lakesoul -p lakesoul-console
       - name: Run psycopg, pgjdbc and pgvector baselines
         env:
           POSTGRES_LAKESOUL_BIN: rust/target/test-fast/lakesoul
