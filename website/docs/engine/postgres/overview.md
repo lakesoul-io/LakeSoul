@@ -11,13 +11,62 @@ SPDX-FileCopyrightText: 2023 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-`postgres-lakesoul` is the LakeSoul engine implementing the PostgreSQL wire
+`lakesoul pg_endpoint` is the LakeSoul engine implementing the PostgreSQL wire
 protocol. Point `psql`, JDBC, `pgx` or a BI tool at it and the statements execute
 in the lakehouse engine over object storage.
 
 This is not a PostgreSQL extension. There is no Postgres process executing the
 query, and no data is copied into Postgres heap tables. The metadata database is
 separate infrastructure.
+
+## The `lakesoul` executable
+
+`lakesoul` is the single LakeSoul executable. It contains the PostgreSQL wire
+endpoint, the distributed worker and the logical-replication subscriber, so a
+deployment image ships one binary instead of one binary per role. The roles
+share the object-store and metadata configuration but start independently.
+
+| Subcommand | Role | Replaces |
+| --- | --- | --- |
+| `lakesoul pg_endpoint` | PostgreSQL wire endpoint and query coordinator | `postgres-lakesoul` |
+| `lakesoul worker` | Distributed worker executing scan, shuffle and merge stages | `lakesoul-worker` |
+| `lakesoul subscribe` | One logical-replication subscriber process | `postgres-lakesoul --subscribe` |
+
+Build it from the repository root:
+
+```bash
+# Development build: rust/target/debug/lakesoul
+cargo build -p lakesoul --bin lakesoul
+
+# Shipped profile: rust/target/binary/lakesoul
+cargo build --profile binary -p lakesoul --bin lakesoul
+```
+
+The `binary` profile inherits `release` and sets `panic = "abort"`; it keeps
+symbols so panic backtraces still show function names. `nix build .#image`
+builds the same profile and places the executable at `/app/lakesoul` in the
+container image.
+
+Each role takes its own flags; run the subcommand with `--help` for the full
+list:
+
+```bash
+lakesoul pg_endpoint --help
+lakesoul worker --help
+lakesoul subscribe --help
+```
+
+The endpoint also keeps the supervisor-only modes as flags:
+`lakesoul pg_endpoint --subscription-runner` runs only the subscription
+reconciler, and `lakesoul pg_endpoint --index-maintenance-runner` runs only the
+deferred-index builder. In `local` mode the endpoint starts those children
+itself. `lakesoul subscribe` is normally started by the subscription supervisor;
+run it by hand only for debugging or with a custom supervisor.
+
+For compatibility, the image keeps `/app/postgres-lakesoul` and
+`/app/lakesoul-worker` as symlinks to `/app/lakesoul`, and the binary dispatches
+on the executable name. New manifests and commands should use the subcommands
+above.
 
 ## Start it
 

@@ -11,9 +11,43 @@ SPDX-FileCopyrightText: 2023 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-`postgres-lakesoul` 是实现了 PostgreSQL wire protocol 的 LakeSoul 引擎。把 `psql`、JDBC、`pgx` 或 BI 工具接到它上面，语句就在湖仓引擎里、在对象存储上执行。
+`lakesoul pg_endpoint` 是实现了 PostgreSQL wire protocol 的 LakeSoul 引擎。把 `psql`、JDBC、`pgx` 或 BI 工具接到它上面，语句就在湖仓引擎里、在对象存储上执行。
 
 它不是 PostgreSQL 扩展。没有 Postgres 进程执行查询，也没有数据被复制进 Postgres 堆表；元数据库是独立的基础设施。
+
+## `lakesoul` 可执行文件
+
+`lakesoul` 是 LakeSoul 唯一的可执行文件，包含 PostgreSQL wire 端点、分布式 worker 和逻辑复制订阅进程。部署镜像因此只包含一个二进制，而不是每个角色一个。三个角色共享对象存储和元数据配置，但各自独立启动。
+
+| 子命令 | 角色 | 替代 |
+| --- | --- | --- |
+| `lakesoul pg_endpoint` | PostgreSQL wire 端点和查询 coordinator | `postgres-lakesoul` |
+| `lakesoul worker` | 执行 scan、shuffle 和 merge 阶段的分布式 worker | `lakesoul-worker` |
+| `lakesoul subscribe` | 单个逻辑复制订阅进程 | `postgres-lakesoul --subscribe` |
+
+从仓库根目录构建：
+
+```bash
+# 开发构建：rust/target/debug/lakesoul
+cargo build -p lakesoul --bin lakesoul
+
+# 发布镜像使用的 profile：rust/target/binary/lakesoul
+cargo build --profile binary -p lakesoul --bin lakesoul
+```
+
+`binary` profile 继承 `release` 并设置 `panic = "abort"`，同时保留符号，panic backtrace 仍能看到函数名。`nix build .#image` 用同一 profile 构建镜像，可执行文件位于 `/app/lakesoul`。
+
+每个角色有自己的参数，完整列表用对应子命令的 `--help` 查看：
+
+```bash
+lakesoul pg_endpoint --help
+lakesoul worker --help
+lakesoul subscribe --help
+```
+
+端点还把只运行 supervisor 的模式保留为参数：`lakesoul pg_endpoint --subscription-runner` 只运行订阅 reconciler，`lakesoul pg_endpoint --index-maintenance-runner` 只运行 deferred 索引 builder。在 `local` 模式下，端点会自己启动这些子进程。`lakesoul subscribe` 通常由订阅 supervisor 拉起；只有调试或使用自定义 supervisor 时才需要手工启动。
+
+为了兼容旧部署，镜像保留 `/app/postgres-lakesoul` 和 `/app/lakesoul-worker` 指向 `/app/lakesoul` 的 symlink，二进制会根据可执行文件名分派。新的 manifest 和命令应使用上面的子命令。
 
 ## 启动
 

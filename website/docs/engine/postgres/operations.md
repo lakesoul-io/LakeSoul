@@ -12,6 +12,10 @@ SPDX-License-Identifier: Apache-2.0
 
 ## Server flags
 
+The flags below belong to `lakesoul pg_endpoint`. The binary, its `worker` and
+`subscribe` roles, and the build commands are introduced in
+[Overview](overview.md#the-lakesoul-executable).
+
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--bind` | `127.0.0.1` | Bind address (`LAKESOUL_PG_BIND`) |

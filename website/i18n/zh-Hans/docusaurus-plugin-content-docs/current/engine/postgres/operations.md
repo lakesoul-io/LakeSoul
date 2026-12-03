@@ -13,6 +13,9 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 服务参数
 
+下面的参数属于 `lakesoul pg_endpoint`。`lakesoul` 二进制、`worker`/`subscribe`
+角色和构建方式见[概览](overview.md)。
+
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
 | `--bind` | `127.0.0.1` | 绑定地址（`LAKESOUL_PG_BIND`） |
