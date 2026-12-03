@@ -34,5 +34,14 @@ tracing.workspace = true
 tracing-opentelemetry = "0.33.0"
 tracing-subscriber = { workspace = true }
 
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { workspace = true, optional = true }
+tikv-jemalloc-ctl = { workspace = true, optional = true }
+
+[features]
+# Installs jemalloc as the process allocator. Only final executables enable
+# this; shared libraries leave it off so they never replace the host's malloc.
+jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
+
 [lints]
 workspace = true

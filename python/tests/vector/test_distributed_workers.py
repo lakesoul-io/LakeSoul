@@ -7,10 +7,10 @@
 Skipped unless ``LAKESOUL_WORKER_URLS`` lists running ``lakesoul-worker``
 endpoints, for example::
 
-    cargo build --release -p lakesoul-datafusion --bin lakesoul-worker
-    LAKESOUL_PG_URL=... ./target/release/lakesoul-worker \\
+    cargo build --release -p lakesoul --bin lakesoul
+    LAKESOUL_PG_URL=... ./target/release/lakesoul worker \\
         --bind 127.0.0.1 --port 50061 --metrics-addr 127.0.0.1:19091 &
-    LAKESOUL_PG_URL=... ./target/release/lakesoul-worker \\
+    LAKESOUL_PG_URL=... ./target/release/lakesoul worker \\
         --bind 127.0.0.1 --port 50062 --metrics-addr 127.0.0.1:19092 &
 
     LAKESOUL_WORKER_URLS='grpc://127.0.0.1:50061,grpc://127.0.0.1:50062' \\

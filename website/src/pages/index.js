@@ -491,7 +491,7 @@ psql -h lakesoul.example.com \
             <h3 className={styles.quickTitle}>
               {t('homepage.quickstart.pg.title', 'PostgreSQL endpoint')}
             </h3>
-            <CodeBlock language="bash">{`cargo run -p postgres-lakesoul -- --port 5433 \\
+            <CodeBlock language="bash">{`cargo run -p lakesoul -- pg_endpoint --port 5433 \\
   --warehouse-prefix file:///tmp/lakesoul/warehouse
 
 psql -h 127.0.0.1 -p 5433 -U lakesoul_test -d default`}</CodeBlock>

@@ -71,7 +71,7 @@ worker-s3-1 level=log_level:
     OTEL_SERVICE_NAME=lakesoul-worker \
     OTEL_RESOURCE_ATTRIBUTES=service.instance.id=worker-1 \
     OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317 \
-    RUST_LOG={{ level }} cargo run --bin lakesoul-worker -- \
+    RUST_LOG={{ level }} cargo run -p lakesoul -- worker -- \
       --bind "127.0.0.1" \
       --port 50051 \
       --metrics-addr "127.0.0.1:19091" \
@@ -87,7 +87,7 @@ worker-s3-2 level=log_level:
     OTEL_SERVICE_NAME=lakesoul-worker \
     OTEL_RESOURCE_ATTRIBUTES=service.instance.id=worker-2 \
     OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317 \
-    RUST_LOG={{ level }} cargo run --bin lakesoul-worker -- \
+    RUST_LOG={{ level }} cargo run -p lakesoul -- worker -- \
       --bind "127.0.0.1" \
       --port 50052 \
       --metrics-addr "127.0.0.1:19092" \
@@ -169,7 +169,7 @@ clean-test-tables-s3: clean-meta
 
 pg:
     mkdir -p {{ log_dir }}
-    RUST_LOG=info cargo run -p postgres-lakesoul -- -p 6543 \
+    RUST_LOG=info cargo run -p lakesoul -- pg_endpoint -p 6543 \
      --warehouse-prefix "s3://lakesoul-test-bucket" \
      --endpoint "http://localhost:9000" \
      --s3-bucket "lakesoul-test-bucket" \

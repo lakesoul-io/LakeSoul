@@ -67,7 +67,7 @@ jobs:
         -p lakesoul-build-info -p lakesoul-metadata-proto -p lakesoul-metadata
         -p lakesoul-common -p lakesoul-io -p lakesoul-vector
         -p lakesoul-datafusion -p lakesoul-console -p lakesoul-worker
-        -p postgres-lakesoul -p lakesoul-ivm
+        -p postgres-lakesoul -p lakesoul-ivm -p lakesoul
         --features lakesoul-ivm/distributed,lakesoul-datafusion/ivm
     services:
       # Label used to access the service container

@@ -12,6 +12,12 @@ readme.workspace = true
 version.workspace = true
 publish = false
 
+# The standalone bin is the in-tree contract/test harness. Production images
+# build the merged `lakesoul` binary, which calls this crate's library.
+[[bin]]
+name = "postgres-lakesoul"
+path = "src/main.rs"
+
 [dependencies]
 lakesoul-build-info = { path = "../lakesoul-build-info" }
 lakesoul-common = { path = "../lakesoul-common" }
@@ -76,14 +82,11 @@ rustls = { version = "0.23", default-features = false, features = [
 ] }
 rustls-pemfile = "2"
 
-[target.'cfg(not(target_env = "msvc"))'.dependencies]
-tikv-jemallocator = { workspace = true, optional = true }
-tikv-jemalloc-ctl = { workspace = true, optional = true }
-
 [features]
 default = ["jemalloc"]
-# Process allocator (src/allocator.rs); disable for the system allocator.
-jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
+# Process allocator (lakesoul-observability/src/allocator.rs); disable for the
+# system allocator. The merged `lakesoul` binary enables the same feature.
+jemalloc = ["lakesoul-observability/jemalloc"]
 
 [dev-dependencies]
 anyhow.workspace = true

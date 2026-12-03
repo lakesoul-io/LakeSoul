@@ -12,6 +12,7 @@ use std::net::SocketAddr;
 use metrics::{describe_gauge, gauge};
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder};
 
+pub mod allocator;
 pub mod memory;
 pub mod tracing;
 

@@ -12,7 +12,7 @@ use lakesoul_datafusion::{
     session::{ExecutionMemoryArgs, LakeSoulSessionFactory, LakeSoulSessionOptions},
     tpch::register_tpch_udtfs,
 };
-use lakesoul_observability::MemorySamplingArgs;
+use lakesoul_observability::{MemorySamplingArgs, allocator};
 use rand::Rng;
 use rand::distr::Alphanumeric;
 use rootcause::Report;
@@ -24,7 +24,6 @@ use crate::print::{OutputFormat, Printer};
 
 type Result<T, E = Report> = std::result::Result<T, E>;
 
-mod allocator;
 mod exec;
 mod logo;
 mod print;

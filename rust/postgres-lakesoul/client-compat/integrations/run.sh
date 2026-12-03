@@ -3,21 +3,29 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Run the data-integration baselines against a disposable postgres-lakesoul
-# process. Each tool directory owns its configuration and assertions; this
-# runner only supplies a TLS server, a warehouse and the PG* environment.
+# Run the data-integration baselines against a disposable `lakesoul
+# pg_endpoint` process. Each tool directory owns its configuration and
+# assertions; this runner only supplies a TLS server, a warehouse and the PG*
+# environment.
 set -euo pipefail
 
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$DIR/../../.." && pwd)
-BIN=${POSTGRES_LAKESOUL_BIN:-"$ROOT/rust/target/test-fast/postgres-lakesoul"}
+BIN=${POSTGRES_LAKESOUL_BIN:-"$ROOT/rust/target/test-fast/lakesoul"}
 if [[ ! -x "$BIN" ]]; then
-  BIN="$ROOT/rust/target/debug/postgres-lakesoul"
+  BIN="$ROOT/rust/target/debug/lakesoul"
 fi
 if [[ ! -x "$BIN" ]]; then
-  echo "postgres-lakesoul binary not found; build it with:" >&2
-  echo "  cargo build --profile test-fast -p postgres-lakesoul" >&2
+  echo "lakesoul binary not found; build it with:" >&2
+  echo "  cargo build --profile test-fast -p lakesoul --bin lakesoul" >&2
   exit 1
+fi
+# The merged binary selects its role with a subcommand; set
+# POSTGRES_LAKESOUL_SUBCOMMAND= when pointing at the old standalone binary.
+BIN_SUBCOMMAND=${POSTGRES_LAKESOUL_SUBCOMMAND-pg_endpoint}
+BIN_ARGS=()
+if [[ -n "$BIN_SUBCOMMAND" ]]; then
+  BIN_ARGS=("$BIN_SUBCOMMAND")
 fi
 
 if ! command -v psql >/dev/null 2>&1; then
@@ -46,7 +54,7 @@ cleanup() {
   status=$?
   trap - EXIT
   if [[ $status -ne 0 && -f "$LOG" ]]; then
-    echo "---- postgres-lakesoul log (last 200 lines) ----" >&2
+    echo "---- lakesoul pg_endpoint log (last 200 lines) ----" >&2
     tail -200 "$LOG" >&2 || true
     echo "-----------------------------------------------" >&2
   fi
@@ -79,7 +87,7 @@ openssl req -new -x509 -key "$TLS_KEY" -out "$TLS_CERT" -days 2 \
 
 export PGSSLMODE=require
 
-"$BIN" \
+"$BIN" "${BIN_ARGS[@]}" \
   --bind "$HOST" \
   --port "$PORT" \
   --warehouse-prefix "file://$WAREHOUSE" \
@@ -103,7 +111,7 @@ for _ in $(seq 1 120); do
     break
   fi
   if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-    echo "postgres-lakesoul exited before becoming ready" >&2
+    echo "lakesoul pg_endpoint exited before becoming ready" >&2
     exit 1
   fi
   sleep 1

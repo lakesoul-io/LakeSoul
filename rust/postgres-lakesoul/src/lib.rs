@@ -3,12 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
+use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use datafusion_postgres::{
     ServerOptions, TcpKeepalive, auth::AuthManager, serve_with_handlers,
 };
@@ -20,7 +21,7 @@ use lakesoul_ivm::IvmRuntimeConfig;
 use lakesoul_metadata::MetaDataClient;
 use lakesoul_observability::{
     LogFormat, MemorySamplingArgs, PrometheusMetricsConfig, TracingConfig, TracingGuard,
-    init_tracing, install_prometheus_metrics, spawn_reload_on_sighup,
+    allocator, init_tracing, install_prometheus_metrics, spawn_reload_on_sighup,
 };
 use tokio::runtime::{self};
 use tracing::{info, warn};
@@ -31,7 +32,6 @@ use crate::server::LakeSoulHandlers;
 use crate::session::PgSessionFactory;
 
 mod acl;
-mod allocator;
 mod alter;
 mod async_util;
 mod auth;
@@ -81,6 +81,19 @@ mod view_catalog;
 use rootcause::Report;
 
 pub type Result<T, E = Report> = std::result::Result<T, E>;
+
+/// Subcommand prefix for a child process started from the same executable.
+///
+/// The standalone `postgres-lakesoul` binary leaves both vectors empty: a
+/// subscriber child is `postgres-lakesoul --subscribe ...`. The merged
+/// `lakesoul` binary sets `endpoint` to `["pg_endpoint"]` and `subscribe` to
+/// `["subscribe"]`, so its children are `lakesoul pg_endpoint
+/// --index-maintenance-runner ...` and `lakesoul subscribe ...`.
+#[derive(Clone, Debug, Default)]
+pub struct ChildCommands {
+    pub endpoint: Vec<OsString>,
+    pub subscribe: Vec<OsString>,
+}
 
 fn init_logger() -> Result<TracingGuard> {
     Ok(init_tracing(
@@ -366,6 +379,11 @@ struct Cli {
 
     #[command(subcommand)]
     command: Option<Command>,
+
+    /// Internal: subcommand prefix for supervisor children. Set by the
+    /// `lakesoul` dispatcher, never by a command-line user.
+    #[clap(skip)]
+    child_commands: ChildCommands,
 }
 
 #[derive(clap::Subcommand)]
@@ -447,6 +465,7 @@ async fn start_subscription_supervisor(
             program,
             log_dir.clone(),
             executor,
+            cli.child_commands.subscribe.clone(),
         ));
     info!(
         log_dir = %log_dir.display(),
@@ -623,6 +642,7 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
         return subscribe::subscription_runner::run(
             Arc::clone(&meta_client),
             program,
+            cli.child_commands.subscribe.clone(),
             cli.subscription_log_dir(),
             runner_id,
             std::time::Duration::from_millis(cli.runner_poll_ms),
@@ -850,6 +870,7 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
             );
             Some(index_runner::spawn_local_supervisor(
                 program,
+                cli.child_commands.endpoint.clone(),
                 std::time::Duration::from_millis(cli.index_maintenance_poll_ms),
                 std::time::Duration::from_millis(cli.index_lease_ttl_ms),
             ))
@@ -917,8 +938,63 @@ async fn shutdown_signal() {
     }
 }
 
+/// Parse and run the standalone `postgres-lakesoul` command line.
 pub fn run() -> Result<()> {
-    let cli = Cli::parse();
+    run_with_args(
+        "postgres-lakesoul",
+        std::env::args_os().skip(1),
+        ChildCommands::default(),
+    )
+}
+
+/// Parse and run the endpoint command line under `bin_name`.
+///
+/// `child_commands` tells the subscription supervisor and the deferred-index
+/// supervisor how to invoke this executable as a child. The standalone
+/// binary passes [`ChildCommands::default`]; the merged `lakesoul` binary
+/// passes its `pg_endpoint`/`subscribe` prefixes.
+pub fn run_with_args<I, T>(
+    bin_name: &str,
+    args: I,
+    child_commands: ChildCommands,
+) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let mut cli = parse_cli(bin_name, args, None);
+    cli.child_commands = child_commands;
+    run_cli(cli)
+}
+
+/// Parse and run only a logical-replication subscriber. The `subscribe`
+/// subcommand implies the `--subscribe` flag of the endpoint CLI.
+pub fn run_subscriber_with_args<I, T>(bin_name: &str, args: I) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let mut cli = parse_cli(bin_name, args, Some("Run a logical-replication subscriber"));
+    cli.subscribe.subscribe = true;
+    run_cli(cli)
+}
+
+fn parse_cli<I, T>(bin_name: &str, args: I, about: Option<&str>) -> Cli
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let argv =
+        std::iter::once(OsString::from(bin_name)).chain(args.into_iter().map(Into::into));
+    let mut command = Cli::command().name(bin_name.to_string());
+    if let Some(about) = about {
+        command = command.about(about.to_string());
+    }
+    let matches = command.get_matches_from(argv);
+    Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit())
+}
+
+fn run_cli(cli: Cli) -> Result<()> {
     if let Some(Command::Token(args)) = &cli.command {
         let rt = runtime::Builder::new_current_thread()
             .enable_all()

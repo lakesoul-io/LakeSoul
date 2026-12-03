@@ -30,6 +30,7 @@ const LEASE_TTL: Duration = Duration::from_secs(30);
 pub async fn run(
     meta: MetaDataClientRef,
     program: PathBuf,
+    program_args: Vec<std::ffi::OsString>,
     log_dir: PathBuf,
     runner_id: String,
     poll_interval: Duration,
@@ -40,6 +41,7 @@ pub async fn run(
         log_dir.clone(),
         runner_id.clone(),
         LEASE_TTL,
+        program_args,
     ));
     {
         let metadata = supervisor.metadata().await;

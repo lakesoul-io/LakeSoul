@@ -131,7 +131,7 @@ even though they are invoked as `SELECT` functions.
 With `index_maintenance = 'deferred'`, writes commit data files only. The index
 is built by a separate process:
 
-- `postgres-lakesoul --index-maintenance-executor local` starts and supervises
+- `lakesoul pg_endpoint --index-maintenance-executor local` starts and supervises
   one `--index-maintenance-runner` child. This is the all-in-one default.
 - `--index-maintenance-executor external` leaves it to a separate Deployment.
   The Helm chart's `indexMaintenance.mode=runner` uses this shape; `coordinator`

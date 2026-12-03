@@ -54,7 +54,7 @@ export OTEL_SERVICE_NAME=postgres-lakesoul   # metrics `service` label + trace r
 export RUST_LOG=info                         # filtered spans are not exported
 
 # e.g. the PostgreSQL wire server (see rust/justfile for the full recipe)
-cargo run -p postgres-lakesoul -- -p 6543 \
+cargo run -p lakesoul -- pg_endpoint -p 6543 \
   --warehouse-prefix "s3://lakesoul-test-bucket" \
   --endpoint "http://localhost:9000" \
   --s3-bucket "lakesoul-test-bucket" \
@@ -125,7 +125,7 @@ just worker-s3-1     # terminal 1
 just worker-s3-2     # terminal 2
 
 # coordinator: send stage tasks to both
-cargo run -p postgres-lakesoul -- -p 6543 \
+cargo run -p lakesoul -- pg_endpoint -p 6543 \
   --distributed-workers http://127.0.0.1:50051,http://127.0.0.1:50052 \
   --warehouse-prefix "s3://lakesoul-test-bucket" --endpoint "http://localhost:9000" \
   --s3-bucket "lakesoul-test-bucket" --s3-access-key "rustfsadmin" --s3-secret-key "rustfsadmin"
@@ -224,16 +224,16 @@ its log filter without a restart:
 ```sh
 export LAKESOUL_LOG_FILTER_FILE=/tmp/lakesoul-log-filter
 echo 'info' > "$LAKESOUL_LOG_FILTER_FILE"
-# ... start postgres-lakesoul / lakesoul-worker / lakesoul-flight ...
+# ... start `lakesoul pg_endpoint` / `lakesoul worker` / lakesoul-flight ...
 
 # turn SQL logging on, then off again
 echo 'info,lakesoul_sql=debug' > "$LAKESOUL_LOG_FILTER_FILE"
-kill -HUP "$(pgrep -f postgres-lakesoul | head -1)"
+kill -HUP "$(pgrep -f 'lakesoul pg_endpoint' | head -1)"
 # 17:11:09 INFO reloaded log filter after SIGHUP filter=info,lakesoul_sql=debug
 # 17:11:10 DEBUG executing SQL (simple query) query_id=2 sql=select 2;
 
 echo 'info' > "$LAKESOUL_LOG_FILTER_FILE"
-kill -HUP "$(pgrep -f postgres-lakesoul | head -1)"
+kill -HUP "$(pgrep -f 'lakesoul pg_endpoint' | head -1)"
 ```
 
 - The only reload source is `LAKESOUL_LOG_FILTER_FILE`. `RUST_LOG` sets the

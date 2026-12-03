@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Start a real postgres-lakesoul process and run the psycopg, pgjdbc and
+# Start a real `lakesoul pg_endpoint` process and run the psycopg, pgjdbc and
 # pgvector baselines against it. lakesoul-console creates the vector-index
 # fixture table. The metadata database and warehouse are disposable; set
 # LAKESOUL_PG_* for a local metadata PostgreSQL.
@@ -11,11 +11,18 @@ set -euo pipefail
 
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$DIR/../../.." && pwd)
-BIN=${POSTGRES_LAKESOUL_BIN:-"$ROOT/rust/target/debug/postgres-lakesoul"}
+BIN=${POSTGRES_LAKESOUL_BIN:-"$ROOT/rust/target/debug/lakesoul"}
+# The merged binary selects its role with a subcommand; set
+# POSTGRES_LAKESOUL_SUBCOMMAND= when pointing at the old standalone binary.
+BIN_SUBCOMMAND=${POSTGRES_LAKESOUL_SUBCOMMAND-pg_endpoint}
+BIN_ARGS=()
+if [[ -n "$BIN_SUBCOMMAND" ]]; then
+  BIN_ARGS=("$BIN_SUBCOMMAND")
+fi
 
 if [[ ! -x "$BIN" ]]; then
-  echo "postgres-lakesoul binary not found at $BIN; building it" >&2
-  (cd "$ROOT" && cargo -q build -p postgres-lakesoul)
+  echo "lakesoul binary not found at $BIN; building it" >&2
+  (cd "$ROOT" && cargo -q build -p lakesoul --bin lakesoul)
 fi
 
 if [[ -z "${CLIENT_COMPAT_PORT:-}" ]]; then
@@ -41,7 +48,7 @@ cleanup() {
   status=$?
   trap - EXIT
   if [[ $status -ne 0 && -f "$LOG" ]]; then
-    echo "---- postgres-lakesoul log (last 200 lines) ----" >&2
+    echo "---- lakesoul pg_endpoint log (last 200 lines) ----" >&2
     tail -200 "$LOG" >&2 || true
     echo "-----------------------------------------------" >&2
   fi
@@ -116,7 +123,7 @@ if ! "$CONSOLE_BIN" \
   exit 1
 fi
 
-"$BIN" \
+"$BIN" "${BIN_ARGS[@]}" \
   --bind "$HOST" \
   --port "$PORT" \
   --warehouse-prefix "file://$WAREHOUSE" \
@@ -140,7 +147,7 @@ for _ in $(seq 1 120); do
     break
   fi
   if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-    echo "postgres-lakesoul exited before becoming ready" >&2
+    echo "lakesoul pg_endpoint exited before becoming ready" >&2
     exit 1
   fi
   sleep 1

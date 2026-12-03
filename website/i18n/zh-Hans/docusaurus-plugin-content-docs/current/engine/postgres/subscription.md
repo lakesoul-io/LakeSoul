@@ -201,7 +201,7 @@ WITH (
 CLI 可以用重复的 `--table` 指定映射：
 
 ```bash
-postgres-lakesoul --subscribe \
+lakesoul subscribe \
   --source-url 'postgresql://user:pass@source:5432/app' \
   --publication app_pub \
   --slot app_all \
@@ -237,10 +237,10 @@ FROM subscription.tables;
 
 ```bash
 # Coordinator：只写期望状态，需要时等待 runner。
-postgres-lakesoul --subscription-executor external ...
+lakesoul pg_endpoint --subscription-executor external ...
 
 # 一个 runner 管理订阅子进程和租约。
-postgres-lakesoul --subscription-runner \
+lakesoul pg_endpoint --subscription-runner \
   --runner-id "$HOSTNAME" \
   --subscription-log-dir /var/log/lakesoul/subscriptions
 ```
@@ -285,7 +285,7 @@ DROP SUBSCRIPTION IF EXISTS users_from_app;
 3. 端点（本地模式）或独立 runner（外部模式）启动子进程：
 
    ```text
-   postgres-lakesoul --subscribe --subscription-id <name>
+   lakesoul subscribe --subscription-id <name>
    ```
 
 4. 对于 `auto` 和 `managed`，子进程用导出的快照打开 slot，按 CTID 把表切成多个范围，每个范围一个 COPY reader。所有 reader 导入同一个快照并按批次写文件，writer 共享一个有界内存池；全部完成后，在一致点用一次原子 LakeSoul commit 发布所有快照文件。读请求因此只会看到空表或完整快照。
@@ -305,7 +305,7 @@ DROP SUBSCRIPTION IF EXISTS users_from_app;
 需要手动运行时，也可以直接启动订阅进程：
 
 ```bash
-postgres-lakesoul --subscribe \
+lakesoul subscribe \
   --source-url 'postgresql://user:pass@source:5432/app' \
   --publication app_pub \
   --slot users_from_app \

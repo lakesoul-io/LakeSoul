@@ -48,7 +48,7 @@ spec:
         - name: index-maintenance-runner
           image: {{ include "lakesoul-pg.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/app/postgres-lakesoul"]
+          command: ["/app/lakesoul", "pg_endpoint"]
           args:
             - --index-maintenance-runner
             - --no-metrics

@@ -87,7 +87,7 @@ export LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtyp
 export LAKESOUL_PG_USERNAME=lakesoul_test
 export LAKESOUL_PG_PASSWORD=lakesoul_test
 
-cargo run -p postgres-lakesoul -- --port 5433 \
+cargo run -p lakesoul -- pg_endpoint --port 5433 \
   --warehouse-prefix s3://my-bucket/warehouse \
   --endpoint http://127.0.0.1:9000 \
   --s3-bucket my-bucket \

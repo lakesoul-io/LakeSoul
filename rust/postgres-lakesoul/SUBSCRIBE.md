@@ -6,7 +6,7 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-`postgres-lakesoul --subscribe` consumes a PostgreSQL publication and writes
+`lakesoul subscribe` consumes a PostgreSQL publication and writes
 the changes into a LakeSoul CDC table. It validates the
 WAL → Arrow → LakeSoul batch path and its replay semantics; it is not a complete
 PostgreSQL subscription implementation.
@@ -161,7 +161,7 @@ export LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtyp
 export LAKESOUL_PG_USERNAME=lakesoul_test
 export LAKESOUL_PG_PASSWORD=lakesoul_test
 
-postgres-lakesoul --subscribe \
+lakesoul subscribe \
   --source-url 'postgresql://lakesoul_test:lakesoul_test@127.0.0.1:5432/pg_source' \
   --publication lakesoul_pub \
   --slot lakesoul_slot \
@@ -185,7 +185,7 @@ Multi-table streaming uses repeated `--table` mappings. Managed snapshots are
 supported per table; all targets must be empty when the snapshot starts:
 
 ```bash
-postgres-lakesoul --subscribe \
+lakesoul subscribe \
   --source-url 'postgresql://lakesoul_test:lakesoul_test@127.0.0.1:5432/pg_source' \
   --publication lakesoul_pub \
   --slot lakesoul_multi \
@@ -262,7 +262,7 @@ validates every source, target, primary key, publication and source slot before
 writing metadata. It then starts a child process:
 
 ```text
-postgres-lakesoul --subscribe --subscription-id <name> --no-metrics
+lakesoul subscribe --subscription-id <name> --no-metrics
 ```
 
 The child loads the definition from the metadata PostgreSQL and runs the same

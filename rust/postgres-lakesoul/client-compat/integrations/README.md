@@ -27,7 +27,7 @@ The metadata PostgreSQL must be initialised with the repository schema. Build
 the server first:
 
 ```sh
-cargo build --profile test-fast -p postgres-lakesoul
+cargo build --profile test-fast -p lakesoul --bin lakesoul
 ./rust/postgres-lakesoul/client-compat/integrations/run.sh
 ```
 

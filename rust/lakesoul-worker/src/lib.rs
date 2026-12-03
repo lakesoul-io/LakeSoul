@@ -2,24 +2,20 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Standalone LakeSoul distributed worker.
+//! LakeSoul distributed worker.
 //!
-//! Usage:
-//!
-//! ```sh
-//! lakesoul-worker --bind 0.0.0.0 --port 50051 \
-//!     --warehouse-prefix s3://bucket/warehouse --endpoint http://s3:9000 ...
-//! ```
-//!
-//! Object-store flags match the coordinator CLI (`CoreArgs`): the worker and
-//! the coordinator must observe identical S3/HDFS/warehouse configuration so
-//! serialized stage plans resolve their object stores.
+//! The standalone entry point is `lakesoul worker`; `lakesoul-worker` was the
+//! separate binary before the two executables were merged. Object-store flags
+//! match the coordinator CLI (`CoreArgs`): the worker and the coordinator must
+//! observe identical S3/HDFS/warehouse configuration so serialized stage plans
+//! resolve their object stores.
 
+use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use lakesoul_common::misc::JiffTime;
 use lakesoul_datafusion::cli::{CoreArgs, IvmArgs};
 use lakesoul_datafusion::distributed::{
@@ -28,12 +24,10 @@ use lakesoul_datafusion::distributed::{
 };
 use lakesoul_datafusion::session::ExecutionMemoryArgs;
 use lakesoul_observability::{
-    LogFormat, MemorySamplingArgs, PrometheusMetricsConfig, TracingConfig, init_tracing,
-    install_prometheus_metrics, spawn_reload_on_sighup,
+    LogFormat, MemorySamplingArgs, PrometheusMetricsConfig, TracingConfig, allocator,
+    init_tracing, install_prometheus_metrics, spawn_reload_on_sighup,
 };
 use tracing::info;
-
-mod allocator;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -72,7 +66,30 @@ struct Args {
     memory_sampling: MemorySamplingArgs,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+/// Parse and run the standalone `lakesoul-worker` command line.
+pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_with_args("lakesoul-worker", std::env::args_os().skip(1))
+}
+
+/// Parse and run the worker command line under `bin_name`.
+pub fn run_with_args<I, T>(
+    bin_name: &str,
+    args: I,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let argv =
+        std::iter::once(OsString::from(bin_name)).chain(args.into_iter().map(Into::into));
+    let matches = Args::command()
+        .name(bin_name.to_string())
+        .get_matches_from(argv);
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    run_args(args)
+}
+
+fn run_args(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let Args {
         bind,
         port,
@@ -81,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         ivm_runtime,
         memory,
         memory_sampling,
-    } = Args::parse();
+    } = args;
 
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(core.worker_threads.max(2))

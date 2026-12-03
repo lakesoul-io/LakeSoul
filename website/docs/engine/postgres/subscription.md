@@ -251,7 +251,7 @@ Each table commits independently; there is no cross-table atomic commit.
 The CLI equivalent uses repeated `--table` mappings:
 
 ```bash
-postgres-lakesoul --subscribe \
+lakesoul subscribe \
   --source-url 'postgresql://user:pass@source:5432/app' \
   --publication app_pub \
   --slot app_all \
@@ -294,10 +294,10 @@ run the endpoint with an external executor and start a dedicated runner:
 
 ```bash
 # Coordinator: only write desired state and wait for the runner where needed.
-postgres-lakesoul --subscription-executor external ...
+lakesoul pg_endpoint --subscription-executor external ...
 
 # One runner owns subscriber children and their leases.
-postgres-lakesoul --subscription-runner \
+lakesoul pg_endpoint --subscription-runner \
   --runner-id "$HOSTNAME" \
   --subscription-log-dir /var/log/lakesoul/subscriptions
 ```
@@ -356,7 +356,7 @@ manually launched subscriber is not duplicated.
    child process:
 
    ```text
-   postgres-lakesoul --subscribe --subscription-id <name>
+   lakesoul subscribe --subscription-id <name>
    ```
 
 4. For `auto` and `managed`, the child opens the slot with an exported snapshot,
@@ -392,7 +392,7 @@ applied to the target as the source evolves.
 For manual operation, the same subscriber can be started directly:
 
 ```bash
-postgres-lakesoul --subscribe \
+lakesoul subscribe \
   --source-url 'postgresql://user:pass@source:5432/app' \
   --publication app_pub \
   --slot users_from_app \

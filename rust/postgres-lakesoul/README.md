@@ -268,14 +268,14 @@ INSERT INTO target ...;
 - IVM works together with distributed mode. The coordinator owns refresh orchestration, epochs, and commits; workers execute serializable scan/lookup/write stages, writing only staged files and never `ivm.epochs`. Example:
 
   ```sh
-  postgres-lakesoul \
+  lakesoul pg_endpoint \
     --discovery static \
     --distributed-workers http://worker-0:50051,http://worker-1:50051 \
     --distributed-target-partitions 8 \
     --ivm-view-parallelism 2 \
     --ivm-max-active-tasks 4
 
-  lakesoul-worker --bind 0.0.0.0 --port 50051 \
+  lakesoul worker --bind 0.0.0.0 --port 50051 \
     --ivm-view-parallelism 2 \
     --ivm-max-active-tasks 4
   ```

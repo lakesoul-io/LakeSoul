@@ -43,7 +43,7 @@ spec:
         - name: postgres-lakesoul
           image: {{ include "lakesoul-pg.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/app/postgres-lakesoul"]
+          command: ["/app/lakesoul", "pg_endpoint"]
           args:
             - --worker-threads
             - {{ .Values.coordinator.threads | quote }}

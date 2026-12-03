@@ -56,7 +56,7 @@ migrations. The default local test database is `lakesoul_test`.
 
 ```sh
 # Same profile CI uses; the runner needs both binaries
-cargo -q build --profile test-fast -p postgres-lakesoul -p lakesoul-console
+cargo -q build --profile test-fast -p lakesoul -p lakesoul-console
 ./rust/postgres-lakesoul/client-compat/run.sh
 ```
 

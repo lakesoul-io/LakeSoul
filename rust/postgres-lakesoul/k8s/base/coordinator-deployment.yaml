@@ -24,10 +24,10 @@ spec:
       serviceAccountName: lakesoul-coordinator
       containers:
         - name: postgres-lakesoul
-          # Single image, binary selected per Pod.
+          # Single image, role selected by subcommand per Pod.
           image: lakesoul-k8s:dev
           imagePullPolicy: Always
-          command: ["/app/postgres-lakesoul"]
+          command: ["/app/lakesoul", "pg_endpoint"]
           args: []
           # All configuration is environment; no secrets or URLs inlined in
           # args (`docker inspect`-style leak filters stay possible).

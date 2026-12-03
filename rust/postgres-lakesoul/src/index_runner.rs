@@ -176,6 +176,7 @@ impl LocalSupervisor {
 /// metadata/object-store environment.
 pub fn spawn_local_supervisor(
     program: PathBuf,
+    program_args: Vec<std::ffi::OsString>,
     poll_interval: Duration,
     lease_ttl: Duration,
 ) -> LocalSupervisor {
@@ -185,6 +186,7 @@ pub fn spawn_local_supervisor(
         loop {
             let mut command = Command::new(&program);
             command
+                .args(&program_args)
                 .arg("--index-maintenance-runner")
                 .arg("--no-metrics")
                 .arg("--index-maintenance-poll-ms")

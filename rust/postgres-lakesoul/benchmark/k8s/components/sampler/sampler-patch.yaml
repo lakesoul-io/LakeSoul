@@ -19,7 +19,7 @@ spec:
           command: ["/bin/sh", "/sampler/sampler.sh"]
           env:
             - name: SAMPLER_TARGET
-              value: postgres-lakesoul
+              value: lakesoul
             - name: SAMPLER_INTERVAL
               value: "1"
           securityContext:
@@ -60,7 +60,7 @@ spec:
           command: ["/bin/sh", "/sampler/sampler.sh"]
           env:
             - name: SAMPLER_TARGET
-              value: lakesoul-worker
+              value: lakesoul
             - name: SAMPLER_INTERVAL
               value: "1"
           securityContext:

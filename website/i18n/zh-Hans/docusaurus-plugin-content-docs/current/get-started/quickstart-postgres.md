@@ -97,8 +97,9 @@ UID 运行，保证 bind mount 可写；Kubernetes 里同一个镜像以 `65534`
 元数据库在别处时，覆盖 `LAKESOUL_PG_*` 环境变量。`CREATE TABLE` 需要
 `--warehouse-prefix`：它是新表数据的写入位置，可以是本地路径（`file:///...`），
 也可以是对象存储前缀（`s3://bucket/warehouse`）。需要分布式执行时，用
-`--entrypoint /app/lakesoul-worker`、相同的 `--user` 和 warehouse volume 启动
-worker，然后给端点加上 `--distributed-workers http://lakesoul-worker:50051`。
+`--entrypoint /app/lakesoul` 并把容器命令设为 `worker ...`，配合相同的
+`--user` 和 warehouse volume 启动 worker，然后给端点加上
+`--distributed-workers http://lakesoul-worker:50051`。
 日常开发镜像可以把 `:latest` 换成 `:dev-latest`。
 
 ### 3. 连接
