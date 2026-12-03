@@ -68,37 +68,3 @@ fn top_level_version_reports_the_build_identity() {
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stdout.contains("commit="), "{stdout}");
 }
-
-#[cfg(unix)]
-fn invoke_symlink(name: &str) -> (i32, String, String) {
-    use std::os::unix::fs::symlink;
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let link = dir.path().join(name);
-    symlink(env!("CARGO_BIN_EXE_lakesoul"), &link).expect("symlink");
-    let output = Command::new(&link)
-        .arg("--version")
-        .output()
-        .expect("run symlink");
-    (
-        output.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
-}
-
-#[cfg(unix)]
-#[test]
-fn old_endpoint_name_still_runs_the_endpoint() {
-    let (code, stdout, stderr) = invoke_symlink("postgres-lakesoul");
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert!(stdout.contains("commit="), "{stdout}");
-}
-
-#[cfg(unix)]
-#[test]
-fn old_worker_name_still_runs_the_worker() {
-    let (code, stdout, stderr) = invoke_symlink("lakesoul-worker");
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert!(stdout.contains("commit="), "{stdout}");
-}

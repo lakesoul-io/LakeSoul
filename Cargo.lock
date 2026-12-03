@@ -5311,7 +5311,6 @@ dependencies = [
  "lakesoul-observability",
  "lakesoul-worker",
  "postgres-lakesoul",
- "tempfile",
 ]
 
 [[package]]

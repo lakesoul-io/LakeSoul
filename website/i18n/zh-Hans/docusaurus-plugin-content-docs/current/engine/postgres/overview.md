@@ -19,11 +19,11 @@ SPDX-License-Identifier: Apache-2.0
 
 `lakesoul` 是 LakeSoul 唯一的可执行文件，包含 PostgreSQL wire 端点、分布式 worker 和逻辑复制订阅进程。部署镜像因此只包含一个二进制，而不是每个角色一个。三个角色共享对象存储和元数据配置，但各自独立启动。
 
-| 子命令 | 角色 | 替代 |
-| --- | --- | --- |
-| `lakesoul pg_endpoint` | PostgreSQL wire 端点和查询 coordinator | `postgres-lakesoul` |
-| `lakesoul worker` | 执行 scan、shuffle 和 merge 阶段的分布式 worker | `lakesoul-worker` |
-| `lakesoul subscribe` | 单个逻辑复制订阅进程 | `postgres-lakesoul --subscribe` |
+| 子命令 | 角色 |
+| --- | --- |
+| `lakesoul pg_endpoint` | PostgreSQL wire 端点和查询 coordinator |
+| `lakesoul worker` | 执行 scan、shuffle 和 merge 阶段的分布式 worker |
+| `lakesoul subscribe` | 单个逻辑复制订阅进程 |
 
 从仓库根目录构建：
 
@@ -46,8 +46,6 @@ lakesoul subscribe --help
 ```
 
 端点还把只运行 supervisor 的模式保留为参数：`lakesoul pg_endpoint --subscription-runner` 只运行订阅 reconciler，`lakesoul pg_endpoint --index-maintenance-runner` 只运行 deferred 索引 builder。在 `local` 模式下，端点会自己启动这些子进程。`lakesoul subscribe` 通常由订阅 supervisor 拉起；只有调试或使用自定义 supervisor 时才需要手工启动。
-
-为了兼容旧部署，镜像保留 `/app/postgres-lakesoul` 和 `/app/lakesoul-worker` 指向 `/app/lakesoul` 的 symlink，二进制会根据可执行文件名分派。新的 manifest 和命令应使用上面的子命令。
 
 ## 启动
 

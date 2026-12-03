@@ -275,15 +275,11 @@
         pkgs.cacert
         pkgs.dockerTools.fakeNss
       ];
-      # One executable, roles selected by subcommand. The old names remain
-      # symlinks so existing manifests and process managers keep working; the
-      # binary also dispatches on argv[0].
+      # One executable, roles selected by subcommand.
       extraCommands = ''
         mkdir -p app var/scratch tmp warehouse var/log/lakesoul
         chmod 1777 var/scratch tmp
         ln -s ${lakesoulBins}/bin/lakesoul app/lakesoul
-        ln -s ${lakesoulBins}/bin/lakesoul app/postgres-lakesoul
-        ln -s ${lakesoulBins}/bin/lakesoul app/lakesoul-worker
       '';
       config = {
         # `nobody` from fakeNss.
@@ -329,8 +325,6 @@
         chmod +x app/entrypoint.sh
         cp ${./script/meta_init.sql} app/meta_init.sql
         ln -s ${lakesoulBins}/bin/lakesoul app/lakesoul
-        ln -s ${lakesoulBins}/bin/lakesoul app/postgres-lakesoul
-        ln -s ${lakesoulBins}/bin/lakesoul app/lakesoul-worker
       '';
       config = {
         # The entrypoint starts as root so it can chown bind mounts, then

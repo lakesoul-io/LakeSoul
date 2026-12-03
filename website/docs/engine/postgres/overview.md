@@ -26,11 +26,11 @@ endpoint, the distributed worker and the logical-replication subscriber, so a
 deployment image ships one binary instead of one binary per role. The roles
 share the object-store and metadata configuration but start independently.
 
-| Subcommand | Role | Replaces |
-| --- | --- | --- |
-| `lakesoul pg_endpoint` | PostgreSQL wire endpoint and query coordinator | `postgres-lakesoul` |
-| `lakesoul worker` | Distributed worker executing scan, shuffle and merge stages | `lakesoul-worker` |
-| `lakesoul subscribe` | One logical-replication subscriber process | `postgres-lakesoul --subscribe` |
+| Subcommand | Role |
+| --- | --- |
+| `lakesoul pg_endpoint` | PostgreSQL wire endpoint and query coordinator |
+| `lakesoul worker` | Distributed worker executing scan, shuffle and merge stages |
+| `lakesoul subscribe` | One logical-replication subscriber process |
 
 Build it from the repository root:
 
@@ -62,11 +62,6 @@ reconciler, and `lakesoul pg_endpoint --index-maintenance-runner` runs only the
 deferred-index builder. In `local` mode the endpoint starts those children
 itself. `lakesoul subscribe` is normally started by the subscription supervisor;
 run it by hand only for debugging or with a custom supervisor.
-
-For compatibility, the image keeps `/app/postgres-lakesoul` and
-`/app/lakesoul-worker` as symlinks to `/app/lakesoul`, and the binary dispatches
-on the executable name. New manifests and commands should use the subcommands
-above.
 
 ## Start it
 

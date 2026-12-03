@@ -6,12 +6,9 @@
 //!
 //! `lakesoul pg_endpoint` is the PostgreSQL wire endpoint, `lakesoul worker`
 //! is the distributed worker and `lakesoul subscribe` is a logical-replication
-//! subscriber. The binary also answers to the old `postgres-lakesoul` and
-//! `lakesoul-worker` names when invoked through a symlink, so existing
-//! process managers keep working during an upgrade.
+//! subscriber.
 
-use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::ffi::OsString;
 
 use clap::{Args, Parser, Subcommand};
 use postgres_lakesoul::ChildCommands;
@@ -62,44 +59,6 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // Multi-call compatibility: `/app/postgres-lakesoul` and
-    // `/app/lakesoul-worker` are symlinks to this binary in the image.
-    if let Some(name) = invoked_name() {
-        let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
-        match name.as_str() {
-            "postgres-lakesoul" => {
-                // A supervisor child may carry the explicit role even under
-                // the old name, so the same binary works when current_exe()
-                // resolves a symlink or a copied file.
-                match args.first().and_then(|arg| arg.to_str()) {
-                    Some("pg_endpoint") => {
-                        args.remove(0);
-                    }
-                    Some("subscribe") => {
-                        args.remove(0);
-                        return run_subscriber("postgres-lakesoul subscribe", args);
-                    }
-                    _ => {}
-                }
-                return run_endpoint(
-                    "postgres-lakesoul",
-                    args,
-                    ChildCommands {
-                        endpoint: vec![OsString::from("pg_endpoint")],
-                        subscribe: vec![OsString::from("subscribe")],
-                    },
-                );
-            }
-            "lakesoul-worker" => {
-                if args.first().and_then(|arg| arg.to_str()) == Some("worker") {
-                    args.remove(0);
-                }
-                return lakesoul_worker::run_with_args("lakesoul-worker", args);
-            }
-            _ => {}
-        }
-    }
-
     match Cli::parse().command {
         Command::PgEndpoint(passthrough) => run_endpoint(
             "lakesoul pg_endpoint",
@@ -141,13 +100,4 @@ where
 {
     postgres_lakesoul::run_with_args(bin_name, args, child_commands)
         .map_err(|error| error.to_string().into())
-}
-
-/// The executable name this process was invoked as, without directories.
-fn invoked_name() -> Option<String> {
-    let arg0 = std::env::args_os().next()?;
-    Path::new(&arg0)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .map(str::to_owned)
 }

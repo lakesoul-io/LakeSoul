@@ -29,8 +29,5 @@ default = ["jemalloc"]
 # never install one themselves.
 jemalloc = ["lakesoul-observability/jemalloc"]
 
-[dev-dependencies]
-tempfile.workspace = true
-
 [lints]
 workspace = true
