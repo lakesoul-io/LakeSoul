@@ -25,8 +25,11 @@
 //!
 //! A `col = EXCLUDED.col` upsert with no conflict `WHERE` is sparse-safe: only
 //! the keys and written columns are emitted, and partial-file merge preserves
-//! the rest. That form rebases over compatible commits; an assignment reading
-//! the old row must keep strict CAS instead.
+//! the rest. When every written column is a key or an assignment, that form
+//! rebases over compatible commits. An INSERT-listed or `NOT NULL` column
+//! without an assignment carries the old row's value on a matched key (or the
+//! INSERT value on a fresh one), and an assignment reading the old row
+//! computes from it: both keep strict CAS instead.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -389,11 +392,11 @@ async fn plan_upsert_impl(
 
     let legacy = legacy_full_row_excluded(conflict, insert, &schema, &primary_keys);
     // A partial `col = EXCLUDED.col` upsert is sparse-safe when the INSERT
-    // supplies every key: no old row is read, so a compatible commit can be
-    // rebased underneath it without losing an update. Any expression that
-    // reads the old row stays on the general (strict CAS) path.
-    let sparse_present = (!legacy)
-        .then(|| sparse_safe_columns(conflict, insert, &schema, &primary_keys))
+    // supplies every key: no assignment reads the old row, so the file can
+    // omit unwritten columns. Any expression that reads the old row stays on
+    // the general (full-row, strict CAS) path.
+    let sparse = (!legacy)
+        .then(|| sparse_write(conflict, insert, &schema, &primary_keys))
         .flatten();
     let append_only = table_is_append_only(&authoritative);
     // `appendOnly` has no update semantics at all, including the legacy
@@ -499,8 +502,9 @@ async fn plan_upsert_impl(
     } else {
         None
     };
-    let output_columns = sparse_present
-        .clone()
+    let output_columns = sparse
+        .as_ref()
+        .map(|sparse| sparse.columns.clone())
         .unwrap_or_else(|| (0..schema.fields().len()).collect::<Vec<_>>());
     let new_indices = (0..schema.fields().len())
         .map(|index| {
@@ -521,7 +525,7 @@ async fn plan_upsert_impl(
     // A sparse upsert writes only the selected columns, so its output schema
     // is narrower than the table: the writer records exactly that column set
     // in `file_exist_cols` and partial-file merge keeps the rest.
-    let write_schema = if sparse_present.is_some() {
+    let write_schema = if sparse.is_some() {
         Arc::new(Schema::new_with_metadata(
             output_columns
                 .iter()
@@ -655,7 +659,7 @@ async fn plan_upsert_impl(
         // written columns from the proposed source and the rest from the old
         // row (NULL for a new key). This is the same paired snapshot the
         // executor reads; the UpsertNode itself is never run twice.
-        if wants_returning && sparse_present.is_some() {
+        if wants_returning && sparse.is_some() {
             let projections = schema
                 .fields()
                 .iter()
@@ -844,9 +848,13 @@ async fn plan_upsert_impl(
             // absent from the file and partial-file merge keeps their old
             // values. An assignment that reads the old row (e.g.
             // `v = t.v + EXCLUDED.v`) computed its new value from a stale row,
-            // so it must keep strict CAS and let the client retry on a new
-            // snapshot rather than lose the peer's increment.
-            commit_kind: if legacy || sparse_present.is_some() {
+            // and a sparse file that also carries an unassigned column holds
+            // that column's stale old value (or, for a key a peer inserted,
+            // an INSERT value the conflict action would not write). Those
+            // keep strict CAS and let the client retry on a new snapshot
+            // rather than overwrite the peer's change.
+            commit_kind: if legacy || sparse.as_ref().is_some_and(|sparse| sparse.rebase)
+            {
                 crate::write_mode::FixedSnapshotCommitKind::Merge
             } else {
                 crate::write_mode::FixedSnapshotCommitKind::Strict
@@ -1898,17 +1906,26 @@ fn legacy_full_row_excluded(
     assigned == expected
 }
 
-/// Table schema positions a sparse, old-row-independent upsert must write.
+/// The physical write of a sparse, old-row-independent upsert.
+struct SparseWrite {
+    /// Table schema positions present in the data file.
+    columns: Vec<usize>,
+    /// Whether the commit may rebase over compatible peers: every written
+    /// column is a key or an `EXCLUDED` assignment, so the file carries no
+    /// value taken from the captured snapshot.
+    rebase: bool,
+}
+
+/// What a sparse, old-row-independent upsert must write.
 ///
-/// The INSERT must supply every key so key values are real; only the assigned
-/// columns and the keys are written. Unlisted columns stay absent from the
-/// data file, so LakeSoul's partial-file merge preserves their old values.
-fn sparse_safe_columns(
+/// INSERT must supply every key. Columns absent from the file keep their
+/// old values during the partial-file merge.
+fn sparse_write(
     conflict: &OnConflict,
     insert: &datafusion::sql::sqlparser::ast::Insert,
     schema: &Schema,
     primary_keys: &[String],
-) -> Option<Vec<usize>> {
+) -> Option<SparseWrite> {
     let assigned = excluded_assignments(conflict)?;
     let inserted = inserted_columns(insert, schema)?;
     if primary_keys.iter().any(|key| !inserted.contains(key)) {
@@ -1916,11 +1933,11 @@ fn sparse_safe_columns(
     }
     // INSERT-listed columns are written for fresh keys; on a matched row the
     // executor takes the old value for any column without an assignment, so
-    // including them does not overwrite it. NOT NULL columns stay in the
-    // output so a fresh key is rejected by the executor's NOT NULL check
-    // rather than by a missing physical column.
+    // including them does not change the snapshot's row (but see `rebase`).
+    // NOT NULL columns stay in the output so a fresh key is rejected by the
+    // executor's NOT NULL check rather than by a missing physical column.
     let mut present = inserted;
-    present.extend(assigned);
+    present.extend(assigned.iter().cloned());
     present.extend(primary_keys.iter().cloned());
     present.extend(
         schema
@@ -1929,10 +1946,17 @@ fn sparse_safe_columns(
             .filter(|field| !field.is_nullable())
             .map(|field| field.name().clone()),
     );
-    present
+    // An unassigned column in the file holds the snapshot's old value for a
+    // matched key, or the INSERT value for a key a peer inserts meanwhile;
+    // rebasing it over the peer's change would revert that change.
+    let rebase = present
+        .iter()
+        .all(|column| assigned.contains(column) || primary_keys.contains(column));
+    let columns = present
         .iter()
         .map(|column| schema.index_of(column).ok())
-        .collect::<Option<Vec<_>>>()
+        .collect::<Option<Vec<_>>>()?;
+    Some(SparseWrite { columns, rebase })
 }
 
 fn table_is_append_only(table_info: &lakesoul_metadata_proto::entity::TableInfo) -> bool {

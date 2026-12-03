@@ -18,7 +18,11 @@
 //! increment, a lost column, a deleted key made visible again, and a delete
 //! of a row that no longer matched. They now publish with strict CAS like the
 //! plain-table `UPDATE`. The sparse upsert does not read the old row, so it
-//! still rebases, and both of its writes must land.
+//! still rebases, and both of its writes must land. It once rebased even when
+//! its file also carried an INSERT-listed column it did not assign: on a
+//! matched key that column held the snapshot's old value, and on a key the
+//! peer had just inserted it held the INSERT value, so the rebased file
+//! reverted the peer's change. Such an upsert now keeps strict CAS.
 
 use anyhow::{Context, Result, anyhow, ensure};
 use tokio_postgres::Client;
@@ -98,12 +102,59 @@ fn cases() -> Vec<Case> {
             b: "INSERT INTO race_sparse (id, b) VALUES (1, 2) \
                 ON CONFLICT (id) DO UPDATE SET b = EXCLUDED.b",
             read: "SELECT id, a, b FROM race_sparse ORDER BY id",
+            // The sparse upsert reads no old value, so it rebases: both
+            // writes land, and `40001` would mean it no longer does.
+            allowed: |o| applied(&o.b) && applied(&o.a) && o.rows == [row(&[1, 1, 2])],
+            expectation: "both INSERT 0 1 with (1,2)",
+        },
+        Case {
+            name: "control-sparse-upsert-fresh-key",
+            table: "race_sparse_fresh",
+            ddl: "(id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
+            seed: "INSERT INTO race_sparse_fresh VALUES (2, 0, 0)",
+            a: "INSERT INTO race_sparse_fresh (id, a) VALUES (1, 1) \
+                ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a",
+            b: "INSERT INTO race_sparse_fresh VALUES (1, 5, 7)",
+            read: "SELECT id, a, b FROM race_sparse_fresh ORDER BY id",
+            // A's snapshot has no key 1, but its file holds only the key and
+            // `a`, so rebased over B's row it updates `a` as PostgreSQL's
+            // conflict branch would and keeps B's `b`.
             allowed: |o| {
                 applied(&o.b)
-                    && ((failed(&o.a, "40001") && o.rows == [row(&[1, 0, 2])])
-                        || (applied(&o.a) && o.rows == [row(&[1, 1, 2])]))
+                    && applied(&o.a)
+                    && o.rows == [row(&[1, 1, 7]), row(&[2, 0, 0])]
             },
-            expectation: "A 40001 with (0,2), or both INSERT 0 1 with (1,2)",
+            expectation: "both INSERT 0 1 with (1,1,7)",
+        },
+        Case {
+            name: "sparse-upsert-listed-unassigned-column",
+            table: "race_sparse_listed",
+            ddl: "(id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
+            seed: "INSERT INTO race_sparse_listed VALUES (1, 0, 0)",
+            a: "INSERT INTO race_sparse_listed (id, a, b) VALUES (1, 1, 9) \
+                ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a",
+            b: "UPDATE race_sparse_listed SET b = 2 WHERE id = 1",
+            read: "SELECT id, a, b FROM race_sparse_listed ORDER BY id",
+            allowed: |o| {
+                applied(&o.b) && failed(&o.a, "40001") && o.rows == [row(&[1, 0, 2])]
+            },
+            expectation: "A 40001; B's (1,0,2) remains",
+        },
+        Case {
+            name: "sparse-upsert-fresh-key-listed-column",
+            table: "race_sparse_listed_fresh",
+            ddl: "(id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
+            seed: "INSERT INTO race_sparse_listed_fresh VALUES (2, 0, 0)",
+            a: "INSERT INTO race_sparse_listed_fresh (id, a, b) VALUES (1, 1, 9) \
+                ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a",
+            b: "INSERT INTO race_sparse_listed_fresh VALUES (1, 5, 7)",
+            read: "SELECT id, a, b FROM race_sparse_listed_fresh ORDER BY id",
+            allowed: |o| {
+                applied(&o.b)
+                    && failed(&o.a, "40001")
+                    && o.rows == [row(&[1, 5, 7]), row(&[2, 0, 0])]
+            },
+            expectation: "A 40001; B's (1,5,7) remains",
         },
         Case {
             name: "cdc-increment",
