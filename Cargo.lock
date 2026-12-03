@@ -5345,8 +5345,6 @@ dependencies = [
  "rootcause",
  "rustyline",
  "serde_json",
- "tikv-jemalloc-ctl",
- "tikv-jemallocator",
  "tokio",
  "tracing",
  "tracing-appender",
