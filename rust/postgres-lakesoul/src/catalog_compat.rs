@@ -595,7 +595,32 @@ impl ScalarUDFImpl for PgGetExprPassthrough {
 /// that constructor is unsupported too. Its access-privileges column is kept
 /// and the two array columns are answered as NULL.
 pub(crate) fn rewrite(sql: &str) -> Option<String> {
-    rewrite_policy_query(sql).or_else(|| rewrite_permissions_query(sql))
+    rewrite_policy_query(sql)
+        .or_else(|| rewrite_permissions_query(sql))
+        .or_else(|| rewrite_roles_query(sql))
+}
+
+/// psql `\du`: the membership column is an `ARRAY(SELECT ...)` over
+/// `pg_auth_members`, which DataFusion cannot plan. The role directory is not
+/// part of the ACL model yet, so answer the column as NULL and keep every
+/// other projection (including `rolvaliduntil` and `rolbypassrls`).
+fn rewrite_roles_query(sql: &str) -> Option<String> {
+    let lower = sql.to_ascii_lowercase();
+    if !lower.contains("array(select b.rolname")
+        || !lower.contains("pg_catalog.pg_auth_members m")
+        || !lower.contains("from pg_catalog.pg_roles r")
+    {
+        return None;
+    }
+    let start = lower.find("array(select")?;
+    let marker = "as memberof";
+    let end = lower[start..].find(marker)? + start;
+    let after = end + marker.len();
+    Some(format!(
+        "{}NULL::text AS memberof{}",
+        &sql[..start],
+        &sql[after..]
+    ))
 }
 
 fn rewrite_policy_query(sql: &str) -> Option<String> {
@@ -1503,6 +1528,30 @@ ORDER BY 1, 2;";
         assert!(rewritten.contains("AS \"Column privileges\""));
         assert!(rewritten.contains("LEFT JOIN pg_catalog.pg_namespace n"));
         assert!(rewritten.ends_with("ORDER BY 1, 2;"));
+    }
+
+    /// The role list psql sends for `\du`.
+    const PSQL_ROLES_QUERY: &str = "SELECT r.rolname, r.rolsuper, r.rolinherit,
+  r.rolcreaterole, r.rolcreatedb, r.rolcanlogin,
+  r.rolconnlimit, r.rolvaliduntil,
+  ARRAY(SELECT b.rolname
+        FROM pg_catalog.pg_auth_members m
+        JOIN pg_catalog.pg_roles b ON (m.roleid = b.oid)
+        WHERE m.member = r.oid) as memberof
+, r.rolreplication
+, r.rolbypassrls
+FROM pg_catalog.pg_roles r
+WHERE r.rolname !~ '^pg_'
+ORDER BY 1;";
+
+    #[test]
+    fn rewrites_the_psql_roles_query() {
+        let rewritten = rewrite(PSQL_ROLES_QUERY).expect("psql roles query");
+        assert!(!rewritten.to_ascii_lowercase().contains("array(select"));
+        assert!(rewritten.contains("NULL::text AS memberof"));
+        assert!(rewritten.contains(", r.rolreplication"));
+        assert!(rewritten.contains("WHERE r.rolname !~ '^pg_'"));
+        assert!(rewritten.ends_with("ORDER BY 1;"));
     }
 
     #[test]

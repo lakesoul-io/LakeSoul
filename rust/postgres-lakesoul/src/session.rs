@@ -606,6 +606,27 @@ impl PgSessionFactory {
                 identity.user
             );
         }
+        // `pg_roles` is the shared catalog for drivers and psql `\du`. A JWT
+        // user does not authenticate through `AuthManager`, so register its
+        // role the first time it connects; owner/member pseudo-roles are not
+        // login roles and stay out of the list.
+        if self.auth_manager.get_role(&identity.user).await.is_none() {
+            let _ = self
+                .auth_manager
+                .add_role(
+                    datafusion_postgres::datafusion_pg_catalog::pg_catalog::context::Role {
+                    name: identity.user.clone(),
+                    is_superuser: false,
+                    can_login: true,
+                    can_create_db: false,
+                    can_create_role: false,
+                    can_create_user: false,
+                    can_replication: false,
+                    grants: Vec::new(),
+                    inherited_roles: Vec::new(),
+                })
+                .await;
+        }
         let token_domain = identity
             .access
             .as_ref()

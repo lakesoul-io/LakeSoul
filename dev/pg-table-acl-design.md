@@ -358,7 +358,8 @@ federation server 和 foreign table 与普通表使用相同的 domain 默认规
   memory table。
 - `information_schema`/`pg_class` 列表由 ACL 过滤；相关契约测试已补充。
 - `pg_roles` 仍由进程内目录提供，`CREATE USER` 后不保证立即完整反射真实 PG
-  role；后续用目录加载/同步完善。
+  role；后续用目录加载/同步完善。连接用户首次连接时会登记到该目录，
+  `psql \du` 通过重写 `memberof` 列可用，但该列为空（角色成员关系未实现）。
 
 ## 6. S3 proxy
 

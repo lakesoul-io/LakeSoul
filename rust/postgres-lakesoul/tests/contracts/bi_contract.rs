@@ -27,6 +27,7 @@ async fn bi_metadata_contract() -> Result<()> {
     support::run_suite(|h| {
         Box::pin(async move {
             roles_and_session_identity(h).await?;
+            psql_roles_probe(h).await?;
             psql_publication_probe(h).await?;
             show_reports_postgres_values(h).await?;
             settings_are_readable_and_writable(h).await?;
@@ -71,6 +72,39 @@ async fn roles_and_session_identity(h: &Harness) -> Result<()> {
         "session_user reports the connection user"
     );
     eprintln!("PASS case=bi-roles roles={roles} user={current}");
+    Ok(())
+}
+
+/// psql `\du` sends an `ARRAY(SELECT ...)` membership column over
+/// `pg_auth_members`; the server rewrites that one projection so the rest of
+/// the role list runs on the pinned catalog.
+async fn psql_roles_probe(h: &Harness) -> Result<()> {
+    let sql = "SELECT r.rolname, r.rolsuper, r.rolinherit, \
+               r.rolcreaterole, r.rolcreatedb, r.rolcanlogin, \
+               r.rolconnlimit, r.rolvaliduntil, \
+               ARRAY(SELECT b.rolname \
+                     FROM pg_catalog.pg_auth_members m \
+                     JOIN pg_catalog.pg_roles b ON (m.roleid = b.oid) \
+                     WHERE m.member = r.oid) as memberof \
+               , r.rolreplication \
+               , r.rolbypassrls \
+               FROM pg_catalog.pg_roles r \
+               WHERE r.rolname !~ '^pg_' \
+               ORDER BY 1";
+    let statement = h.lake.prepare(sql).await.context("prepare psql \\du")?;
+    ensure_eq!(statement.columns().len(), 11, "psql \\du column count");
+    let rows = h
+        .lake
+        .query(&statement, &[])
+        .await
+        .context("execute psql \\du")?;
+    ensure!(!rows.is_empty(), "psql \\du must list at least one role");
+    let names: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
+    ensure!(
+        names.iter().any(|name| name == "sql_compat"),
+        "psql \\du must list the connected user: {names:?}"
+    );
+    eprintln!("PASS case=bi-psql-du roles={names:?}");
     Ok(())
 }
 
