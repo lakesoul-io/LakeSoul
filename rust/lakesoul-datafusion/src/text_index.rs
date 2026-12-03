@@ -11,6 +11,7 @@ use futures::future::LocalBoxFuture;
 use lakesoul_common::IndexKind;
 use lakesoul_common::misc::SecretMap;
 use lakesoul_metadata::index_catalog::{CommitMode, IndexCatalog, IndexCommitView};
+use lakesoul_metadata_proto::entity::TableInfo;
 use lakesoul_text::TextSplitEntry;
 use rootcause::{bail, report};
 use std::collections::{BTreeSet, HashMap};
@@ -142,16 +143,28 @@ pub async fn declare_text_index(
     namespace: &str,
     configs: Vec<TextIndexTableConfig>,
 ) -> Result<()> {
-    if configs.is_empty() {
-        bail!("at least one text index config is required");
-    }
-    let Some(mut table_info) = client
+    let Some(table_info) = client
         .get_table_info_by_table_name(table_name, namespace)
         .await?
     else {
         bail!("table '{namespace}.{table_name}' not found");
     };
+    declare_text_index_for_table(client, &table_info, configs).await
+}
+
+/// [`declare_text_index`] for a table the caller already resolved.
+pub async fn declare_text_index_for_table(
+    client: &lakesoul_metadata::MetaDataClient,
+    table_info: &TableInfo,
+    configs: Vec<TextIndexTableConfig>,
+) -> Result<()> {
+    if configs.is_empty() {
+        bail!("at least one text index config is required");
+    }
     let table_id = table_info.table_id.clone();
+    let namespace = table_info.table_namespace.clone();
+    let table_name = table_info.table_name.clone();
+    let mut table_info = table_info.clone();
     let mut declared = false;
     for _ in 0..3 {
         let properties = properties_with_text_configs(&table_info.properties, &configs)?;
@@ -179,7 +192,7 @@ pub async fn declare_text_index(
              text index; retry"
         );
     }
-    crate::catalog::metadata_cache::invalidate_table(namespace, table_name);
+    crate::catalog::metadata_cache::invalidate_table(&namespace, &table_name);
     Ok(())
 }
 
@@ -496,28 +509,49 @@ pub fn rebuild_text_index<'a>(
     primary_keys: &'a [String],
     object_store_options: SecretMap,
 ) -> LocalBoxFuture<'a, Result<usize>> {
-    let future: LocalBoxFuture<'a, Result<usize>> = Box::pin(rebuild_text_index_impl(
-        client,
-        table_name,
-        namespace,
-        primary_keys,
-        object_store_options,
-    ));
+    let future: LocalBoxFuture<'a, Result<usize>> = Box::pin(async move {
+        let Some(table_info) = client
+            .get_table_info_by_table_name(table_name, namespace)
+            .await?
+        else {
+            bail!("table '{namespace}.{table_name}' not found");
+        };
+        rebuild_text_index_for_table(
+            client,
+            &table_info,
+            primary_keys,
+            object_store_options,
+        )
+        .await
+    });
     future
 }
 
-async fn rebuild_text_index_impl(
+/// [`rebuild_text_index`] for a table the caller already resolved.
+pub fn rebuild_text_index_for_table<'a>(
+    client: &'a lakesoul_metadata::MetaDataClient,
+    table_info: &'a TableInfo,
+    primary_keys: &'a [String],
+    object_store_options: SecretMap,
+) -> LocalBoxFuture<'a, Result<usize>> {
+    let future: LocalBoxFuture<'a, Result<usize>> =
+        Box::pin(rebuild_text_index_for_table_impl(
+            client,
+            table_info.table_id.clone(),
+            primary_keys,
+            object_store_options,
+        ));
+    future
+}
+
+async fn rebuild_text_index_for_table_impl(
     client: &lakesoul_metadata::MetaDataClient,
-    table_name: &str,
-    namespace: &str,
+    table_id: String,
     primary_keys: &[String],
     object_store_options: SecretMap,
 ) -> Result<usize> {
-    let Some(table_info) = client
-        .get_table_info_by_table_name(table_name, namespace)
-        .await?
-    else {
-        bail!("table '{namespace}.{table_name}' not found");
+    let Some(table_info) = client.get_table_info_by_table_id(&table_id).await? else {
+        bail!("table '{table_id}' not found");
     };
     let configs = parse_text_index_from_table_properties(&table_info.properties)?;
     if configs.is_empty() {
@@ -527,7 +561,7 @@ async fn rebuild_text_index_impl(
         bail!("a text index requires a table with a primary key");
     };
     let all_active_files = client
-        .get_data_files_by_table_name(table_name, namespace)
+        .get_data_files_by_table_id(&table_info.table_id)
         .await?;
     let Some(first_file) = all_active_files.first() else {
         return Ok(0);

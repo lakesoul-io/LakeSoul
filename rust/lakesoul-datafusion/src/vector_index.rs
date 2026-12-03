@@ -85,26 +85,30 @@ pub fn vector_index_available(properties: &str) -> bool {
         .unwrap_or(true)
 }
 
-static UNAVAILABLE_TABLES: LazyLock<Mutex<HashSet<(String, String)>>> =
+/// Tables whose declaration exists but whose index is not usable yet.
+///
+/// Keyed by `table_id`: PostgreSQL custom schemas allow the same
+/// `(namespace, table_name)` in several schemas, so a name key would let
+/// `marts.t` mark `public.t` unavailable (or the other way round).
+static UNAVAILABLE_TABLES: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// Record whether a table's declared vector index is currently usable.
-pub fn set_vector_index_available(namespace: &str, table_name: &str, available: bool) {
+pub fn set_vector_index_available(table_id: &str, available: bool) {
     if let Ok(mut tables) = UNAVAILABLE_TABLES.lock() {
-        let key = (namespace.to_string(), table_name.to_string());
         if available {
-            tables.remove(&key);
+            tables.remove(table_id);
         } else {
-            tables.insert(key);
+            tables.insert(table_id.to_string());
         }
     }
 }
 
 /// Whether a table has a declaration but no usable index.
-pub fn is_vector_index_unavailable(namespace: &str, table_name: &str) -> bool {
+pub fn is_vector_index_unavailable(table_id: &str) -> bool {
     UNAVAILABLE_TABLES
         .lock()
-        .map(|tables| tables.contains(&(namespace.to_string(), table_name.to_string())))
+        .map(|tables| tables.contains(table_id))
         .unwrap_or(false)
 }
 
@@ -570,16 +574,31 @@ pub async fn declare_vector_index(
     namespace: &str,
     configs: Vec<VectorIndexTableConfig>,
 ) -> Result<()> {
-    if configs.is_empty() {
-        bail!("at least one vector index config is required");
-    }
-    let Some(mut table_info) = client
+    let Some(table_info) = client
         .get_table_info_by_table_name(table_name, namespace)
         .await?
     else {
         bail!("table '{namespace}.{table_name}' not found");
     };
+    declare_vector_index_for_table(client, &table_info, configs).await
+}
+
+/// [`declare_vector_index`] for a table the caller already resolved.
+///
+/// `table_id` is unique across PostgreSQL schemas, so `public.t` and
+/// `marts.t` cannot be confused even when both exist.
+pub async fn declare_vector_index_for_table(
+    client: &lakesoul_metadata::MetaDataClient,
+    table_info: &TableInfo,
+    configs: Vec<VectorIndexTableConfig>,
+) -> Result<()> {
+    if configs.is_empty() {
+        bail!("at least one vector index config is required");
+    }
     let table_id = table_info.table_id.clone();
+    let namespace = table_info.table_namespace.clone();
+    let table_name = table_info.table_name.clone();
+    let mut table_info = table_info.clone();
     let mut declared = false;
     for _ in 0..3 {
         let properties =
@@ -608,7 +627,7 @@ pub async fn declare_vector_index(
              vector index; retry"
         );
     }
-    crate::catalog::metadata_cache::invalidate_table(namespace, table_name);
+    crate::catalog::metadata_cache::invalidate_table(&namespace, &table_name);
     let catalog = client.vector_index_catalog();
     let columns: BTreeSet<&str> = configs
         .iter()
@@ -714,6 +733,22 @@ pub async fn drop_vector_index(
     else {
         bail!("table '{namespace}.{table_name}' not found");
     };
+    drop_vector_index_for_table(client, &table_info, object_store_options, options).await
+}
+
+/// [`drop_vector_index`] for a table the caller already resolved.
+pub async fn drop_vector_index_for_table(
+    client: &lakesoul_metadata::MetaDataClient,
+    table_info: &TableInfo,
+    object_store_options: &HashMap<String, String>,
+    options: DropVectorIndexOptions,
+) -> Result<DropVectorIndexReport> {
+    let Some(table_info) = client
+        .get_table_info_by_table_id(&table_info.table_id)
+        .await?
+    else {
+        bail!("table '{}' not found", table_info.table_id);
+    };
     let mut store_options = object_store_options.clone();
     if (table_info.table_path.starts_with("s3://")
         || table_info.table_path.starts_with("s3a://"))
@@ -743,6 +778,22 @@ pub async fn drop_vector_index_with_store(
         .await?
     else {
         bail!("table '{namespace}.{table_name}' not found");
+    };
+    drop_vector_index_with_store_for_table(client, store, &table_info, options).await
+}
+
+/// [`drop_vector_index_with_store`] for a table the caller already resolved.
+pub async fn drop_vector_index_with_store_for_table(
+    client: &lakesoul_metadata::MetaDataClient,
+    store: Arc<dyn ObjectStore>,
+    table_info: &TableInfo,
+    options: DropVectorIndexOptions,
+) -> Result<DropVectorIndexReport> {
+    let Some(table_info) = client
+        .get_table_info_by_table_id(&table_info.table_id)
+        .await?
+    else {
+        bail!("table '{}' not found", table_info.table_id);
     };
     drop_vector_index_inner(client, store, table_info, options).await
 }
@@ -892,11 +943,7 @@ async fn drop_vector_index_inner(
         }
         return Err(error);
     }
-    set_vector_index_available(
-        &table_info.table_namespace,
-        &table_info.table_name,
-        options.keep_declaration,
-    );
+    set_vector_index_available(&table_info.table_id, options.keep_declaration);
 
     crate::catalog::metadata_cache::invalidate_table(
         &table_info.table_namespace,
@@ -1344,28 +1391,49 @@ pub fn rebuild_vector_index<'a>(
     primary_keys: &'a [String],
     object_store_options: SecretMap,
 ) -> LocalBoxFuture<'a, Result<usize>> {
-    let future: LocalBoxFuture<'a, Result<usize>> = Box::pin(rebuild_vector_index_impl(
-        client,
-        table_name,
-        namespace,
-        primary_keys,
-        object_store_options,
-    ));
+    let future: LocalBoxFuture<'a, Result<usize>> = Box::pin(async move {
+        let Some(table_info) = client
+            .get_table_info_by_table_name(table_name, namespace)
+            .await?
+        else {
+            bail!("table '{namespace}.{table_name}' not found");
+        };
+        rebuild_vector_index_for_table(
+            client,
+            &table_info,
+            primary_keys,
+            object_store_options,
+        )
+        .await
+    });
     future
 }
 
-async fn rebuild_vector_index_impl(
+/// [`rebuild_vector_index`] for a table the caller already resolved.
+pub fn rebuild_vector_index_for_table<'a>(
+    client: &'a lakesoul_metadata::MetaDataClient,
+    table_info: &'a TableInfo,
+    primary_keys: &'a [String],
+    object_store_options: SecretMap,
+) -> LocalBoxFuture<'a, Result<usize>> {
+    let future: LocalBoxFuture<'a, Result<usize>> =
+        Box::pin(rebuild_vector_index_for_table_impl(
+            client,
+            table_info.table_id.clone(),
+            primary_keys,
+            object_store_options,
+        ));
+    future
+}
+
+async fn rebuild_vector_index_for_table_impl(
     client: &lakesoul_metadata::MetaDataClient,
-    table_name: &str,
-    namespace: &str,
+    table_id: String,
     primary_keys: &[String],
     object_store_options: SecretMap,
 ) -> Result<usize> {
-    let Some(table_info) = client
-        .get_table_info_by_table_name(table_name, namespace)
-        .await?
-    else {
-        bail!("table '{namespace}.{table_name}' not found");
+    let Some(table_info) = client.get_table_info_by_table_id(&table_id).await? else {
+        bail!("table '{table_id}' not found");
     };
     let properties_json = if table_info.properties.trim().is_empty() {
         "{}"
@@ -1379,12 +1447,12 @@ async fn rebuild_vector_index_impl(
     // A rebuild changes the index generation; bump the epoch so snapshot
     // caches keyed by the table epoch cannot serve the old generation.
     let _ = bump_vector_index_epoch_and_state(client, &table_info, Some(true)).await?;
-    set_vector_index_available(namespace, table_name, true);
+    set_vector_index_available(&table_info.table_id, true);
     if primary_keys.is_empty() {
         bail!("a vector index requires a table with a primary key");
     }
     let all_active_files = client
-        .get_data_files_by_table_name(table_name, namespace)
+        .get_data_files_by_table_id(&table_info.table_id)
         .await?;
     let Some(first_file) = all_active_files.first() else {
         return Ok(0);
@@ -1469,13 +1537,31 @@ pub async fn mark_vector_index_available(
     else {
         bail!("table '{namespace}.{table_name}' not found");
     };
+    mark_vector_index_available_for_table(client, &table_info, available).await
+}
+
+/// [`mark_vector_index_available`] for a table the caller already resolved.
+pub async fn mark_vector_index_available_for_table(
+    client: &lakesoul_metadata::MetaDataClient,
+    table_info: &TableInfo,
+    available: bool,
+) -> Result<()> {
+    let Some(table_info) = client
+        .get_table_info_by_table_id(&table_info.table_id)
+        .await?
+    else {
+        bail!("table '{}' not found", table_info.table_id);
+    };
     if vector_index_available(&table_info.properties) == available {
-        set_vector_index_available(namespace, table_name, available);
+        set_vector_index_available(&table_info.table_id, available);
         return Ok(());
     }
     bump_vector_index_epoch_and_state(client, &table_info, Some(available)).await?;
-    set_vector_index_available(namespace, table_name, available);
-    crate::catalog::metadata_cache::invalidate_table(namespace, table_name);
+    set_vector_index_available(&table_info.table_id, available);
+    crate::catalog::metadata_cache::invalidate_table(
+        &table_info.table_namespace,
+        &table_info.table_name,
+    );
     Ok(())
 }
 

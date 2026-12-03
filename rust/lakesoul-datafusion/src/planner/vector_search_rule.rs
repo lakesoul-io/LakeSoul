@@ -240,9 +240,20 @@ fn detect(
                 // A declaration can outlive its index (drop with
                 // keep_declaration=true).  Do not rewrite to an index-only
                 // plan until a rebuild/redeclare marks the index available.
-                let table_name = ts.table_name.table();
-                let namespace = ts.table_name.schema().unwrap_or("default");
-                if crate::vector_index::is_vector_index_unavailable(namespace, table_name)
+                // The availability cache is keyed by `table_id`: a PostgreSQL
+                // scan name is `schema.table`, not `namespace.table`, so the
+                // same name may exist in several schemas.
+                let table_id = datafusion::datasource::source_as_provider(&ts.source)
+                    .ok()
+                    .and_then(|provider| {
+                        let provider: &dyn std::any::Any = provider.as_ref();
+                        provider
+                            .downcast_ref::<LakeSoulTableProvider>()
+                            .map(|provider| provider.table_info().table_id.clone())
+                    });
+                if table_id
+                    .as_deref()
+                    .is_some_and(crate::vector_index::is_vector_index_unavailable)
                 {
                     return None;
                 }

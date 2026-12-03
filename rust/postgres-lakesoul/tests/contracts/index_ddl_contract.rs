@@ -393,3 +393,118 @@ async fn schema_index_udf_authorization() -> Result<()> {
     })
     .await
 }
+
+/// Index declaration, rebuild and the index UDFs must be scoped to the table
+/// the PostgreSQL catalog resolved, not to `(namespace, bare table name)`.
+/// `public.vt` and `marts.vt` are different tables even though the metadata
+/// name lookup cannot tell them apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_index_declaration_is_table_scoped() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            let suffix = uuid::Uuid::new_v4().simple().to_string();
+            let schema = format!("idx_marts_{suffix}");
+            let table = format!("vt_{suffix}");
+            let public = format!("public.{table}");
+            let custom = format!("{schema}.{table}");
+
+            h.lake
+                .batch_execute(&format!("CREATE SCHEMA {schema}"))
+                .await?;
+            for target in [&public, &custom] {
+                h.lake
+                    .batch_execute(&format!(
+                        "CREATE TABLE {target} (\
+                           id BIGINT NOT NULL PRIMARY KEY,\
+                           embedding vector(4))"
+                    ))
+                    .await?;
+            }
+
+            h.lake
+                .batch_execute(&format!(
+                    "CREATE INDEX {schema}_vec ON {custom} USING ivfflat (embedding)"
+                ))
+                .await?;
+
+            let public_info = h
+                .meta()
+                .get_table_info_by_schema_and_table_name(
+                    &table,
+                    &h.lake_namespace,
+                    "public",
+                )
+                .await?
+                .expect("public table");
+            let custom_info = h
+                .meta()
+                .get_table_info_by_schema_and_table_name(
+                    &table,
+                    &h.lake_namespace,
+                    &schema,
+                )
+                .await?
+                .expect("custom table");
+            ensure!(
+                custom_info.properties.contains("vector_index_columns"),
+                "CREATE INDEX must declare the custom-schema table: {}",
+                custom_info.properties
+            );
+            ensure!(
+                !public_info.properties.contains("vector_index_columns"),
+                "CREATE INDEX on {custom} must not touch {public}: {}",
+                public_info.properties
+            );
+
+            // REINDEX and the SQL UDF resolve the same identity.
+            h.lake
+                .batch_execute(&format!("REINDEX TABLE {custom}"))
+                .await?;
+            h.lake
+                .query_one(
+                    &format!("SELECT lakesoul_rebuild_index('{custom}', 'all')"),
+                    &[],
+                )
+                .await?;
+            // The drop UDF is also table-scoped; dry-run keeps the
+            // declaration while still resolving the custom table.
+            h.lake
+                .query_one(
+                    &format!(
+                        "SELECT lakesoul_drop_vector_index(\
+                           '{custom}', '{}', 'embedding', true, false, \
+                           0.0, true, true)",
+                        h.lake_namespace
+                    ),
+                    &[],
+                )
+                .await?;
+            let public_after = h
+                .meta()
+                .get_table_info_by_schema_and_table_name(
+                    &table,
+                    &h.lake_namespace,
+                    "public",
+                )
+                .await?
+                .expect("public table");
+            ensure!(
+                !public_after.properties.contains("vector_index_columns"),
+                "REINDEX/rebuild on {custom} must not declare {public}: {}",
+                public_after.properties
+            );
+
+            h.lake
+                .batch_execute(&format!("DROP TABLE {custom}"))
+                .await?;
+            h.lake
+                .batch_execute(&format!("DROP TABLE {public}"))
+                .await?;
+            h.lake
+                .batch_execute(&format!("DROP SCHEMA {schema}"))
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}

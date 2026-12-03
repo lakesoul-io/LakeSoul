@@ -119,13 +119,14 @@ async fn run_impl(
                         continue;
                     }
                 };
-                for (namespace, table) in candidates {
+                for (table_id, namespace, table) in candidates {
                     if heartbeat.as_ref().is_some_and(JoinHandle::is_finished) {
                         owns_lease = false;
                         break;
                     }
                     if let Err(error) = build_table(
                         Arc::clone(&meta),
+                        table_id.clone(),
                         table.clone(),
                         namespace.clone(),
                         object_store_options.clone(),
@@ -394,48 +395,62 @@ fn spawn_heartbeat(
 // Sweep
 // ---------------------------------------------------------------------------
 
-async fn deferred_tables(meta: &MetaDataClientRef) -> Result<Vec<(String, String)>> {
+async fn deferred_tables(
+    meta: &MetaDataClientRef,
+) -> Result<Vec<(String, String, String)>> {
     let pool = meta.pooled_client();
     let pool = pool.lock().await.clone();
     let rows = pool
         .query(
-            "select table_namespace, table_name \
+            "select table_id, table_namespace, table_name \
              from table_info \
              where properties ->> 'index_maintenance' = 'deferred' \
                and (properties ->> 'vector_index_columns' is not null \
                     or properties ->> 'text_index_columns' is not null) \
-             order by table_namespace, table_name",
+             order by table_namespace, pg_schema, table_name",
             QueryType::RO,
             &[],
         )
         .await
         .map_err(|error| rootcause::report!("list deferred-index tables: {error}"))?;
-    Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
+    Ok(rows
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect())
 }
 
 async fn build_table(
     meta: MetaDataClientRef,
+    table_id: String,
     table: String,
     namespace: String,
     object_store_options: SecretMap,
 ) -> Result<usize> {
     let started = std::time::Instant::now();
-    let task_table = table.clone();
-    let task_namespace = namespace.clone();
+    let task_table_id = table_id.clone();
     let built = tokio::task::spawn_blocking(move || -> Result<usize> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|error| rootcause::report!("create runtime: {error}"))?;
         let built = runtime
-            .block_on(
-                lakesoul_datafusion::index_maintenance::build_pending_indices_with_options(
+            .block_on(async move {
+                let Some(table_info) = meta
+                    .get_table_info_by_table_id(&task_table_id)
+                    .await
+                    .map_err(|error| {
+                        datafusion::error::DataFusionError::External(Box::new(error))
+                    })?
+                else {
+                    return Ok(0);
+                };
+                lakesoul_datafusion::index_maintenance::build_pending_indices_for_table_with_options(
                     meta,
-                    &task_table,
-                    &task_namespace,
+                    table_info,
                     object_store_options,
-                ),
-            )
+                )
+                .await
+            })
             .map_err(|error| rootcause::report!("{error}"))?;
         Ok(built)
     })

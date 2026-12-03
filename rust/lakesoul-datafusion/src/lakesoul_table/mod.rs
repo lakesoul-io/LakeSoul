@@ -472,10 +472,9 @@ impl LakeSoulTable {
     /// `rebuild_mode`/`max_delta_ratio`.  Returns the number of rebuilt
     /// shards.
     pub async fn rebuild_vector_index(&self) -> Result<usize> {
-        crate::vector_index::rebuild_vector_index(
+        crate::vector_index::rebuild_vector_index_for_table(
             &self.client,
-            self.table_name(),
-            self.table_namespace(),
+            &self.table_info,
             &self.primary_keys,
             SecretMap::new(),
         )
@@ -490,10 +489,9 @@ impl LakeSoulTable {
         &self,
         options: crate::vector_index::DropVectorIndexOptions,
     ) -> Result<crate::vector_index::DropVectorIndexReport> {
-        crate::vector_index::drop_vector_index(
+        crate::vector_index::drop_vector_index_for_table(
             &self.client,
-            self.table_name(),
-            self.table_namespace(),
+            &self.table_info,
             &HashMap::new(),
             options,
         )
@@ -519,10 +517,9 @@ impl LakeSoulTable {
     /// `rebuild_mode`/`max_delta_ratio`.  Returns the number of rebuilt
     /// shards.
     pub async fn rebuild_text_index(&self) -> Result<usize> {
-        crate::text_index::rebuild_text_index(
+        crate::text_index::rebuild_text_index_for_table(
             &self.client,
-            self.table_name(),
-            self.table_namespace(),
+            &self.table_info,
             &self.primary_keys,
             SecretMap::new(),
         )

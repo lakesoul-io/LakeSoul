@@ -43,17 +43,21 @@ use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire;
 use lakesoul_common::misc::SecretMap;
 use lakesoul_datafusion::datasource::table_provider::LakeSoulTableProvider;
-use lakesoul_datafusion::index_maintenance::build_pending_indices_with_options;
+use lakesoul_datafusion::index_maintenance::build_pending_indices_for_table_with_options;
 use lakesoul_datafusion::text_index::{
-    TextIndexTableConfig, declare_text_index, parse_text_index_columns,
-    text_index_columns_to_json, validate_text_index_configs,
+    TextIndexTableConfig, declare_text_index_for_table, parse_text_index_columns,
+    rebuild_text_index_for_table, text_index_columns_to_json,
+    validate_text_index_configs,
 };
 use lakesoul_datafusion::vector_index::{
     DropVectorIndexOptions, VECTOR_INDEX_COLUMNS_KEY, VectorIndexTableConfig,
-    declare_vector_index, drop_vector_index, parse_vector_index_columns,
-    rebuild_vector_index, validate_vector_index_configs, vector_index_columns_to_json,
+    declare_vector_index_for_table, drop_vector_index_for_table,
+    mark_vector_index_available_for_table, parse_vector_index_columns,
+    rebuild_vector_index_for_table, validate_vector_index_configs,
+    vector_index_columns_to_json,
 };
 use lakesoul_metadata::MetaDataClientRef;
+use lakesoul_metadata_proto::entity::TableInfo;
 use pgwire::api::ClientInfo;
 use pgwire::api::results::{Response, Tag};
 use pgwire::error::{PgWireError, PgWireResult};
@@ -232,32 +236,24 @@ pub(crate) struct RebuildReport {
 /// Rebuild the declared indexes of one table from all active data files.
 pub(crate) async fn rebuild_table_indexes(
     client: &lakesoul_metadata::MetaDataClient,
-    table: &str,
-    namespace: &str,
+    table_info: TableInfo,
     kind: RebuildKind,
     object_store_options: SecretMap,
 ) -> CrateResult<RebuildReport> {
-    let Some(table_info) = client
-        .get_table_info_by_table_name(table, namespace)
-        .await?
-    else {
-        return Err(rootcause::report!("table '{namespace}.{table}' not found"));
-    };
     let layout = lakesoul_common::schema_evolution::TableLayout::from_partitions(
         &table_info.partitions,
         None,
     );
     let primary_keys = layout.primary_keys;
     let mut report = RebuildReport {
-        table: table.to_string(),
-        namespace: namespace.to_string(),
+        table: table_info.table_name.clone(),
+        namespace: table_info.table_namespace.clone(),
         ..Default::default()
     };
     if kind.includes_vector() {
-        report.vector_shards = match rebuild_vector_index(
+        report.vector_shards = match rebuild_vector_index_for_table(
             client,
-            table,
-            namespace,
+            &table_info,
             &primary_keys,
             object_store_options.clone(),
         )
@@ -267,19 +263,16 @@ pub(crate) async fn rebuild_table_indexes(
             Err(error) => {
                 // A partial rebuild must not leave the planner on the
                 // index-only path.
-                let _ = lakesoul_datafusion::vector_index::mark_vector_index_available(
-                    client, table, namespace, false,
-                )
-                .await;
+                let _ = mark_vector_index_available_for_table(client, &table_info, false)
+                    .await;
                 return Err(error);
             }
         };
     }
     if kind.includes_text() {
-        report.text_shards = lakesoul_datafusion::text_index::rebuild_text_index(
+        report.text_shards = rebuild_text_index_for_table(
             client,
-            table,
-            namespace,
+            &table_info,
             &primary_keys,
             object_store_options,
         )
@@ -290,8 +283,7 @@ pub(crate) async fn rebuild_table_indexes(
 
 async fn rebuild_in_background(
     client: MetaDataClientRef,
-    table: String,
-    namespace: String,
+    table_info: TableInfo,
     kind: RebuildKind,
     object_store_options: SecretMap,
 ) -> PgWireResult<RebuildReport> {
@@ -302,8 +294,7 @@ async fn rebuild_in_background(
             .map_err(|error| rootcause::report!("create runtime: {error}"))?;
         runtime.block_on(rebuild_table_indexes(
             client.as_ref(),
-            &table,
-            &namespace,
+            table_info,
             kind,
             object_store_options,
         ))
@@ -493,10 +484,9 @@ impl IndexStatementHook {
         match spec.kind {
             IndexKind::Vector => {
                 let config = vector_config(&spec)?;
-                declare_vector_index(
+                declare_vector_index_for_table(
                     self.client.as_ref(),
-                    table.bare(),
-                    &self.database,
+                    &table_info,
                     vec![config],
                 )
                 .await
@@ -509,10 +499,9 @@ impl IndexStatementHook {
             }
             IndexKind::Text => {
                 let config = text_config(&spec)?;
-                declare_text_index(
+                declare_text_index_for_table(
                     self.client.as_ref(),
-                    table.bare(),
-                    &self.database,
+                    &table_info,
                     vec![config],
                 )
                 .await
@@ -527,10 +516,9 @@ impl IndexStatementHook {
 
         if deferred {
             if spec.kind == IndexKind::Vector {
-                lakesoul_datafusion::vector_index::mark_vector_index_available(
+                mark_vector_index_available_for_table(
                     self.client.as_ref(),
-                    table.bare(),
-                    &self.database,
+                    &table_info,
                     false,
                 )
                 .await
@@ -551,20 +539,18 @@ impl IndexStatementHook {
             return Ok(Response::Execution(Tag::new("CREATE INDEX")));
         }
 
-        let table_name = table.bare().to_string();
-        let namespace = self.database.clone();
         let object_store_options = self.object_store_options.clone();
         let client_ref = Arc::clone(&self.client);
+        let build_info = table_info.clone();
         let built = match run_index_build(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|error| rootcause::report!("create runtime: {error}"))?;
             runtime
-                .block_on(build_pending_indices_with_options(
+                .block_on(build_pending_indices_for_table_with_options(
                     client_ref,
-                    &table_name,
-                    &namespace,
+                    build_info,
                     object_store_options,
                 ))
                 .map_err(|error| rootcause::report!("{error}"))
@@ -574,14 +560,12 @@ impl IndexStatementHook {
             Ok(built) => built,
             Err(error) => {
                 if spec.kind == IndexKind::Vector {
-                    let _ =
-                        lakesoul_datafusion::vector_index::mark_vector_index_available(
-                            self.client.as_ref(),
-                            table.bare(),
-                            &self.database,
-                            false,
-                        )
-                        .await;
+                    let _ = mark_vector_index_available_for_table(
+                        self.client.as_ref(),
+                        &table_info,
+                        false,
+                    )
+                    .await;
                 }
                 return Err(user_error(
                     INTERNAL_ERROR,
@@ -612,22 +596,36 @@ impl IndexStatementHook {
         let table = target_table(&self.database, &table)?;
         let schema_provider =
             crate::ddl::schema_for(context, &self.database, &table.schema)?;
-        if !schema_provider.table_exist(table.bare()) {
+        let Some(provider) = schema_provider
+            .table(table.bare())
+            .await
+            .map_err(|error| PgWireError::ApiError(Box::new(error)))?
+        else {
             return Err(user_error(
                 UNDEFINED_TABLE,
                 format!("relation \"{table}\" does not exist"),
             ));
-        }
+        };
+        let provider_any: &dyn std::any::Any = provider.as_ref();
+        let Some(provider) = provider_any.downcast_ref::<LakeSoulTableProvider>() else {
+            return Err(feature_not_supported(format!(
+                "REINDEX on \"{table}\" is not supported: it is not a \
+                 LakeSoul table"
+            )));
+        };
         crate::acl::require_table_ddl(
             context,
             &self.database,
             &table.schema,
             table.bare(),
         )?;
+        let table_info = provider
+            .primary_table_info()
+            .await
+            .map_err(|error| crate::alter::publish_error(table.bare(), error))?;
         let report = rebuild_in_background(
             Arc::clone(&self.client),
-            table.bare().to_string(),
-            self.database.clone(),
+            table_info,
             RebuildKind::All,
             self.object_store_options.clone(),
         )
@@ -1455,14 +1453,19 @@ impl RebuildIndexUdf {
     }
 }
 
+/// Split a written `schema.table` name, defaulting to `public`.
+fn split_written_table(written: &str) -> (&str, &str) {
+    written
+        .rsplit_once('.')
+        .filter(|(schema, table)| !schema.is_empty() && !table.is_empty())
+        .unwrap_or((lakesoul_metadata::PUBLIC_PG_SCHEMA, written))
+}
+
 fn authorize_rebuild(
     policy: &crate::policy_rules::PolicySession,
     written: &str,
 ) -> datafusion::error::Result<()> {
-    let (schema, table) = written
-        .rsplit_once('.')
-        .filter(|(schema, table)| !schema.is_empty() && !table.is_empty())
-        .unwrap_or((lakesoul_metadata::PUBLIC_PG_SCHEMA, written));
+    let (schema, table) = split_written_table(written);
     let view = policy.acl.view();
     let Some(access) =
         view.effective_table_access_in_schema(&policy.database, schema, table)
@@ -1555,15 +1558,26 @@ impl ScalarUDFImpl for RebuildIndexUdf {
                 .enable_all()
                 .build()
                 .map_err(|error| DataFusionError::Execution(error.to_string()))?;
-            runtime
-                .block_on(rebuild_table_indexes(
+            runtime.block_on(async move {
+                let (schema, name) = split_written_table(&table);
+                let table_info = client
+                    .get_table_info_by_schema_and_table_name(name, &database, schema)
+                    .await
+                    .map_err(|error| DataFusionError::Execution(error.to_string()))?
+                    .ok_or_else(|| {
+                        DataFusionError::Execution(format!(
+                            "relation \"{table}\" does not exist"
+                        ))
+                    })?;
+                rebuild_table_indexes(
                     client.as_ref(),
-                    &table,
-                    &database,
+                    table_info,
                     kind,
                     SecretMap::from_map(options.into_iter().collect()),
-                ))
+                )
+                .await
                 .map_err(|error| DataFusionError::Execution(error.to_string()))
+            })
         })
         .join()
         .map_err(|error| {
@@ -1770,10 +1784,19 @@ impl ScalarUDFImpl for DropVectorIndexUdf {
                 .build()
                 .map_err(|error| DataFusionError::Execution(error.to_string()))?;
             runtime.block_on(async move {
-                drop_vector_index(
+                let (schema, name) = split_written_table(&table);
+                let table_info = client
+                    .get_table_info_by_schema_and_table_name(name, &namespace, schema)
+                    .await
+                    .map_err(|error| DataFusionError::Execution(error.to_string()))?
+                    .ok_or_else(|| {
+                        DataFusionError::Execution(format!(
+                            "relation \"{table}\" does not exist"
+                        ))
+                    })?;
+                drop_vector_index_for_table(
                     client.as_ref(),
-                    &table,
-                    &namespace,
+                    &table_info,
                     &object_store_options,
                     DropVectorIndexOptions {
                         columns: column.map(|column| vec![column]),

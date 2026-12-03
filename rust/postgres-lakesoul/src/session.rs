@@ -972,18 +972,17 @@ impl PgSessionFactory {
             self.object_store_options.clone(),
             policy.clone(),
         ));
-        if policy.is_some() {
-            // The base session installs the metadata-client-only UDF. Under
-            // --rbac replace it with the wrapper that authorizes the table
-            // like DDL before touching any index files.
-            context.deregister_udf("lakesoul_drop_vector_index");
-            context.register_udf(crate::index_ddl::drop_vector_index_udf(
-                Arc::clone(&self.meta_client),
-                identity.database.clone(),
-                self.object_store_options.clone(),
-                policy.clone(),
-            ));
-        }
+        // Replace the base session's metadata-client-only UDF with the
+        // endpoint wrapper unconditionally: it resolves `schema.table` through
+        // the catalog and, under --rbac, authorizes the table like DDL before
+        // touching any index files.
+        context.deregister_udf("lakesoul_drop_vector_index");
+        context.register_udf(crate::index_ddl::drop_vector_index_udf(
+            Arc::clone(&self.meta_client),
+            identity.database.clone(),
+            self.object_store_options.clone(),
+            policy.clone(),
+        ));
         // Register on the final frontend context, after catalog/default-schema
         // and expression-planner replacement. UDTFs resolve through this state.
         // The pinned-read function resolves tables through this context's
@@ -997,7 +996,6 @@ impl PgSessionFactory {
             Arc::new(crate::snapshot::TagsFunction::new(
                 &context,
                 Arc::clone(self.meta_client()),
-                identity.database.clone(),
             )),
         );
         lakesoul_datafusion::udf::vector_batch::register(&context);

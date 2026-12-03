@@ -46,7 +46,9 @@ namespace 内的 PostgreSQL-only 分组；Spark、Flink 和 S3 路径看不到�
 `CREATE SCHEMA` 和 `DROP SCHEMA` 参与显式事务块。`DROP SCHEMA` 只接受空
 schema，且未实现 `CASCADE`。ACL、GRANT 和行策略按
 `(namespace, schema, table)` 解析，因此同名的 public 与自定义 schema 表拥有
-独立的访问规则。
+独立的访问规则。索引声明、`REINDEX` 和索引维护按 catalog 解析到的表身份
+定位，`marts.t` 上的 vector/text 索引不会影响 `public.t`；
+`SHOW TAGS schema.table` 也会解析到同一张表。
 
 ## 拒绝
 

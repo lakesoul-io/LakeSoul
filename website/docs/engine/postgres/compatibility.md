@@ -48,7 +48,10 @@ the S3 path do not see their tables. `CREATE SCHEMA` and `DROP SCHEMA`
 participate in explicit transaction blocks. `DROP SCHEMA` accepts only empty
 schemas and does not implement `CASCADE`. ACLs, grants and row policies are
 resolved per `(namespace, schema, table)`, so same-named public and custom
-relations have independent access rules.
+relations have independent access rules. Index declarations, `REINDEX` and
+index maintenance use the table identity the catalog resolved, so a vector or
+text index on `marts.t` never touches `public.t`; `SHOW TAGS schema.table`
+resolves the same relation.
 
 ## Refused
 

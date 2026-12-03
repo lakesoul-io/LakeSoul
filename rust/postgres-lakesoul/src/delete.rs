@@ -611,8 +611,7 @@ async fn rebuild_indexes_after_delete(
     table_info: &lakesoul_metadata_proto::entity::TableInfo,
 ) {
     let client = Arc::clone(meta_client);
-    let table_name = table_info.table_name.clone();
-    let namespace = table_info.table_namespace.clone();
+    let table = table_info.clone();
     let result = tokio::task::spawn_blocking(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -621,10 +620,8 @@ async fn rebuild_indexes_after_delete(
                 datafusion::error::DataFusionError::Execution(error.to_string())
             })?;
         runtime.block_on(
-            lakesoul_datafusion::index_maintenance::build_pending_indices(
-                client,
-                &table_name,
-                &namespace,
+            lakesoul_datafusion::index_maintenance::build_pending_indices_for_table(
+                client, table,
             ),
         )
     })
@@ -691,9 +688,13 @@ async fn resolved_table_id(
     table_ref: &TableReference,
     database: &str,
 ) -> PgWireResult<Option<String>> {
+    let schema = table_ref
+        .schema()
+        .unwrap_or(lakesoul_metadata::PUBLIC_PG_SCHEMA);
     meta_client
-        .primary_table_id_by_name(table_ref.table(), database)
+        .get_table_info_by_schema_and_table_name(table_ref.table(), database, schema)
         .await
+        .map(|table| table.map(|table| table.table_id))
         .map_err(|error| {
             insert_error(datafusion::error::DataFusionError::External(Box::new(
                 error,

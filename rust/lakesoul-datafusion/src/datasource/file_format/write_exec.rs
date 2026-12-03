@@ -49,7 +49,6 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties,
     Partitioning, PlanProperties, SendableRecordBatchStream,
 };
-use datafusion_common::TableReference;
 use futures::StreamExt;
 use lakesoul_common::misc::SecretMap;
 use lakesoul_common::ser::arrow_java::schema_from_table_info_metadata;
@@ -2015,7 +2014,7 @@ async fn wait_for_commit(
             .collect();
     maintain_indexes(
         &client,
-        &table_name,
+        &original_table,
         &primary_keys,
         &object_store_options,
         &index_files,
@@ -2033,7 +2032,7 @@ async fn wait_for_commit(
 /// the published active-file set, not the caller's statement.
 pub async fn maintain_indexes(
     client: &MetaDataClientRef,
-    table_name: &str,
+    table_info: &TableInfo,
     primary_keys: &[String],
     object_store_options: &SecretMap,
     index_files: &HashMap<String, (Vec<String>, u64)>,
@@ -2041,37 +2040,31 @@ pub async fn maintain_indexes(
     // Auto-build / incrementally update the vector index from the newly
     // committed files, driven by the table's `vector_index_columns`
     // property (same semantics as the Python write path). Re-fetch the table
-    // info so properties changed after plan construction apply.
+    // info by id so properties changed after plan construction apply and a
+    // same-named table in another PostgreSQL schema can never be selected.
     // The native builder's future is not Send, so it is driven on the
     // blocking pool via the global runtime.
-    let table_ref = TableReference::from(table_name);
-    let namespace = table_ref.schema().unwrap_or("default").to_string();
-
-    let (configs, text_configs, deferred) = if let Some(fresh_info) = client
-        .get_table_info_by_table_name(table_ref.table(), &namespace)
+    let Some(fresh_info) = client
+        .get_table_info_by_table_id(&table_info.table_id)
         .await
         .map_err(|error| DataFusionError::External(Box::new(error)))?
-    {
-        let deferred = serde_json::from_str::<crate::catalog::LakeSoulTableProperty>(
-            &fresh_info.properties,
-        )
-        .ok()
-        .and_then(|properties| properties.index_maintenance)
-        .is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"));
-        (
-            crate::vector_index::parse_vector_index_from_table_properties(
-                &fresh_info.properties,
-            )
-            .map_err(|report| DataFusionError::External(report.into_boxed_error()))?,
-            crate::text_index::parse_text_index_from_table_properties(
-                &fresh_info.properties,
-            )
-            .map_err(|report| DataFusionError::External(report.into_boxed_error()))?,
-            deferred,
-        )
-    } else {
-        (Vec::new(), Vec::new(), false)
+    else {
+        return Ok(());
     };
+    let table_name = format!("{}.{}", fresh_info.table_namespace, fresh_info.table_name);
+    let deferred = serde_json::from_str::<crate::catalog::LakeSoulTableProperty>(
+        &fresh_info.properties,
+    )
+    .ok()
+    .and_then(|properties| properties.index_maintenance)
+    .is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"));
+    let configs = crate::vector_index::parse_vector_index_from_table_properties(
+        &fresh_info.properties,
+    )
+    .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
+    let text_configs =
+        crate::text_index::parse_text_index_from_table_properties(&fresh_info.properties)
+            .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
 
     // A deferred table commits data only; the embedder builds the pending
     // shards out of band from the recorded data-file coverage (see
@@ -2095,7 +2088,7 @@ pub async fn maintain_indexes(
     let active_files: Option<Vec<String>> = if wants_vector_rebuild || wants_text_rebuild
     {
         client
-            .get_data_files_by_table_name(table_ref.table(), &namespace)
+            .get_data_files_by_table_id(&fresh_info.table_id)
             .await
             .ok()
     } else {

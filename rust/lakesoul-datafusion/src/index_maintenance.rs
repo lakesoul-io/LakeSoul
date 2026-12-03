@@ -19,11 +19,11 @@ use lakesoul_common::IndexKind;
 use lakesoul_common::index::pending_shard_files;
 use lakesoul_common::misc::SecretMap;
 use lakesoul_metadata::MetaDataClientRef;
+use lakesoul_metadata_proto::entity::TableInfo;
 use lakesoul_text::TextSplitEntry;
 use rootcause::compat::boxed_error::IntoBoxedError;
 use tracing::{debug, warn};
 
-use crate::catalog::create_io_config_builder;
 use crate::index::build::group_files_by_shard;
 
 /// Build every index shard of `table_name` whose active data files are not
@@ -37,23 +37,22 @@ pub fn build_pending_indices<'a>(
     table_name: &'a str,
     namespace: &'a str,
 ) -> LocalBoxFuture<'a, Result<usize>> {
-    let future: LocalBoxFuture<'a, Result<usize>> =
-        Box::pin(build_pending_indices_impl(client, table_name, namespace));
+    let future: LocalBoxFuture<'a, Result<usize>> = Box::pin(async move {
+        let Some(table_info) = client
+            .get_table_info_by_table_name(table_name, namespace)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?
+        else {
+            return Ok(0);
+        };
+        build_pending_indices_for_table_with_options(
+            client,
+            table_info,
+            SecretMap::default(),
+        )
+        .await
+    });
     future
-}
-
-async fn build_pending_indices_impl(
-    client: MetaDataClientRef,
-    table_name: &str,
-    namespace: &str,
-) -> Result<usize> {
-    build_pending_indices_with_options(
-        client,
-        table_name,
-        namespace,
-        SecretMap::default(),
-    )
-    .await
 }
 
 /// [`build_pending_indices`] with the object-store options the caller's
@@ -66,29 +65,62 @@ pub fn build_pending_indices_with_options<'a>(
     namespace: &'a str,
     object_store_options: SecretMap,
 ) -> LocalBoxFuture<'a, Result<usize>> {
-    let future: LocalBoxFuture<'a, Result<usize>> =
-        Box::pin(build_pending_indices_with_options_impl(
+    let future: LocalBoxFuture<'a, Result<usize>> = Box::pin(async move {
+        let Some(table_info) = client
+            .get_table_info_by_table_name(table_name, namespace)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?
+        else {
+            return Ok(0);
+        };
+        build_pending_indices_for_table_with_options(
             client,
-            table_name,
-            namespace,
+            table_info,
             object_store_options,
-        ));
+        )
+        .await
+    });
     future
 }
 
-async fn build_pending_indices_with_options_impl(
+/// [`build_pending_indices`] for a table the caller already resolved.
+///
+/// Only `table_id` is used to re-read the published definition, so a
+/// same-named table in another PostgreSQL schema cannot be picked by
+/// accident.
+pub fn build_pending_indices_for_table(
     client: MetaDataClientRef,
-    table_name: &str,
-    namespace: &str,
+    table_info: TableInfo,
+) -> LocalBoxFuture<'static, Result<usize>> {
+    build_pending_indices_for_table_with_options(client, table_info, SecretMap::default())
+}
+
+/// [`build_pending_indices_for_table`] with explicit object-store options.
+pub fn build_pending_indices_for_table_with_options(
+    client: MetaDataClientRef,
+    table_info: TableInfo,
+    object_store_options: SecretMap,
+) -> LocalBoxFuture<'static, Result<usize>> {
+    let future: LocalBoxFuture<'static, Result<usize>> = Box::pin(async move {
+        let Some(table_info) = client
+            .get_table_info_by_table_id(&table_info.table_id)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?
+        else {
+            return Ok(0);
+        };
+        build_pending_indices_for_table_impl(client, table_info, object_store_options)
+            .await
+    });
+    future
+}
+
+async fn build_pending_indices_for_table_impl(
+    client: MetaDataClientRef,
+    table_info: TableInfo,
     object_store_options: SecretMap,
 ) -> Result<usize> {
-    let Some(table_info) = client
-        .get_table_info_by_table_name(table_name, namespace)
-        .await
-        .map_err(|error| DataFusionError::External(error.into()))?
-    else {
-        return Ok(0);
-    };
+    let table_name = table_info.table_name.clone();
     let text_configs =
         crate::text_index::parse_text_index_from_table_properties(&table_info.properties)
             .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
@@ -100,16 +132,13 @@ async fn build_pending_indices_with_options_impl(
         return Ok(0);
     }
 
-    let builder = create_io_config_builder(
-        client.clone(),
-        Some(table_name),
-        false,
-        namespace,
-        Default::default(),
-        object_store_options,
-    )
-    .await
-    .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
+    let builder =
+        crate::lakesoul_table::helpers::create_io_config_builder_from_table_info(
+            std::sync::Arc::new(table_info.clone()),
+            Default::default(),
+            object_store_options,
+        )
+        .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
     let io_config = builder.build();
     let Some(pk_column) = io_config.primary_keys_slice().first().cloned() else {
         debug!(table_name, "deferred index maintenance: no primary key");
@@ -118,7 +147,7 @@ async fn build_pending_indices_with_options_impl(
     let object_store_options = io_config.object_store_options().clone();
 
     let all_files = client
-        .get_data_files_by_table_name(table_name, namespace)
+        .get_data_files_by_table_id(&table_info.table_id)
         .await
         .map_err(|error| DataFusionError::External(error.into()))?;
     if all_files.is_empty() {
@@ -191,10 +220,9 @@ async fn build_pending_indices_with_options_impl(
             Err(report) => {
                 // The index is now stale or incomplete; keep queries on the
                 // exact ordered scan until a rebuild succeeds.
-                let _ = crate::vector_index::mark_vector_index_available(
+                let _ = crate::vector_index::mark_vector_index_available_for_table(
                     client.as_ref(),
-                    table_name,
-                    namespace,
+                    &table_info,
                     false,
                 )
                 .await;
@@ -207,10 +235,9 @@ async fn build_pending_indices_with_options_impl(
     // A deferred declaration starts unavailable; the pending shards are now
     // built (or already covered), so index-only ordering is safe again.
     if !vector_configs.is_empty() {
-        crate::vector_index::mark_vector_index_available(
+        crate::vector_index::mark_vector_index_available_for_table(
             client.as_ref(),
-            table_name,
-            namespace,
+            &table_info,
             true,
         )
         .await

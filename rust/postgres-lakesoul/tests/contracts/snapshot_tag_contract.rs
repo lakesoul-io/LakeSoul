@@ -232,3 +232,76 @@ async fn show_tags(h: &Harness) -> Result<Vec<Vec<String>>> {
         })
         .collect()
 }
+
+/// `SHOW TAGS schema.table` must resolve the same relation as the catalog.
+/// A bare name still follows `public`, and a same-named custom table keeps
+/// its own tag list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_qualified_show_tags() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            let suffix = uuid::Uuid::new_v4().simple().to_string();
+            let schema = format!("tags_marts_{suffix}");
+            let table = format!("tags_{suffix}");
+            let public = format!("public.{table}");
+            let custom = format!("{schema}.{table}");
+
+            h.lake
+                .batch_execute(&format!("CREATE SCHEMA {schema}"))
+                .await?;
+            for target in [&public, &custom] {
+                h.lake
+                    .batch_execute(&format!(
+                        "CREATE TABLE {target} (id BIGINT PRIMARY KEY, val BIGINT)"
+                    ))
+                    .await?;
+                h.lake
+                    .batch_execute(&format!("INSERT INTO {target} VALUES (1, 10)"))
+                    .await?;
+            }
+            h.lake
+                .batch_execute(&format!("ALTER TABLE {public} CREATE TAG pub_v1"))
+                .await?;
+            h.lake
+                .batch_execute(&format!("ALTER TABLE {custom} CREATE TAG marts_v1"))
+                .await?;
+
+            ensure!(
+                show_tags_named(h, &public).await? == vec!["pub_v1".to_string()],
+                "SHOW TAGS public.table must list the public tag"
+            );
+            ensure!(
+                show_tags_named(h, &custom).await? == vec!["marts_v1".to_string()],
+                "SHOW TAGS schema.table must list the custom tag"
+            );
+            ensure!(
+                show_tags_named(h, &table).await? == vec!["pub_v1".to_string()],
+                "SHOW TAGS bare table must resolve public"
+            );
+
+            h.lake
+                .batch_execute(&format!("DROP TABLE {custom}"))
+                .await?;
+            h.lake
+                .batch_execute(&format!("DROP TABLE {public}"))
+                .await?;
+            h.lake
+                .batch_execute(&format!("DROP SCHEMA {schema}"))
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+async fn show_tags_named(h: &Harness, table: &str) -> Result<Vec<String>> {
+    let sql = format!("SHOW TAGS {table}");
+    let rows = h
+        .lake
+        .query(&sql, &[])
+        .await
+        .with_context(|| format!("SQL={sql}"))?;
+    rows.into_iter()
+        .map(|row| row.try_get::<_, String>(0).context("read the tag column"))
+        .collect()
+}

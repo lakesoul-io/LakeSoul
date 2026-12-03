@@ -932,8 +932,7 @@ impl LakeSoulTableProvider {
             )
             .unwrap_or_default();
         crate::vector_index::set_vector_index_available(
-            &table_info.table_namespace,
-            &table_info.table_name,
+            &table_info.table_id,
             crate::vector_index::vector_index_available(&table_info.properties),
         );
         // A frontend may ask for its own marker on the vector columns (the
@@ -1344,8 +1343,7 @@ impl LakeSoulTableProvider {
             )
             .unwrap_or_default();
         crate::vector_index::set_vector_index_available(
-            &table_info.table_namespace,
-            &table_info.table_name,
+            &table_info.table_id,
             crate::vector_index::vector_index_available(&table_info.properties),
         );
         let text_index_configs =
