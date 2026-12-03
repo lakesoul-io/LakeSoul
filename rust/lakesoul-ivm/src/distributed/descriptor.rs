@@ -89,6 +89,8 @@ impl IvmTable {
             table_id: descriptor.table_id.clone(),
             table_name: descriptor.table_name.clone(),
             namespace: descriptor.namespace.clone(),
+            domain: "public".to_string(),
+            creator: String::new(),
             table_path: descriptor.table_path.clone(),
             schema: descriptor.schema.clone(),
             primary_keys: descriptor.primary_keys.clone(),
@@ -186,6 +188,8 @@ mod tests {
             table_id: "table-id".to_string(),
             table_name: "table".to_string(),
             namespace: "default".to_string(),
+            domain: "public".to_string(),
+            creator: String::new(),
             table_path: "file:///tmp/table".to_string(),
             schema: Arc::new(Schema::new(vec![
                 Field::new("k", DataType::Int64, false),

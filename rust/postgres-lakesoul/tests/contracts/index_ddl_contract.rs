@@ -262,3 +262,73 @@ async fn index_ddl_creates_and_rebuilds() -> Result<()> {
     })
     .await
 }
+
+/// `lakesoul_rebuild_index` and `lakesoul_drop_vector_index` are SELECT-shaped
+/// but mutate table metadata/files. A same-domain read-only user must not be
+/// able to invoke them on another user's table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_udfs_require_table_ownership() -> Result<()> {
+    use crate::support::RBAC_TEAM_A;
+
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = format!("index_acl_{}", uuid::Uuid::new_v4().simple());
+
+            let alice = h
+                .connect_attempt(&h.lake_config_as(
+                    &namespace,
+                    "alice",
+                    Some(&alice_token),
+                ))
+                .await??;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, \
+                     embedding vector(4))"
+                ))
+                .await?;
+            let bob = h
+                .connect_attempt(&h.lake_config_as(&namespace, "bob", Some(&bob_token)))
+                .await??;
+
+            let error = bob
+                .query_one(
+                    &format!("SELECT lakesoul_rebuild_index('{table}', 'all')"),
+                    &[],
+                )
+                .await
+                .expect_err("a read-only user must not rebuild another table's indexes");
+            ensure!(
+                error
+                    .as_db_error()
+                    .is_some_and(|db| db.message().contains("permission denied")),
+                "unexpected rebuild error: {error}"
+            );
+
+            let error = bob
+                .query_one(
+                    &format!(
+                        "SELECT lakesoul_drop_vector_index(\
+                           '{table}', '{namespace}', 'embedding', false, true, \
+                           0.0, true, true)"
+                    ),
+                    &[],
+                )
+                .await
+                .expect_err("a read-only user must not drop another table's index");
+            ensure!(
+                error
+                    .as_db_error()
+                    .is_some_and(|db| db.message().contains("permission denied")),
+                "unexpected drop-index error: {error}"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}

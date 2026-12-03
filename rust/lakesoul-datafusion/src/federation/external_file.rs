@@ -539,6 +539,11 @@ impl fmt::Debug for ExternalFileTableProvider {
 }
 
 impl ExternalFileTableProvider {
+    /// The S3 prefix or object this foreign table reads.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     pub fn try_new(
         table_name: String,
         options: &BTreeMap<String, String>,

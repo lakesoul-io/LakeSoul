@@ -374,6 +374,12 @@ pub(crate) async fn prepare_upsert(
         rewrite_target_literals(&mut rewritten, &provider.schema())?;
         let any: &dyn std::any::Any = provider.as_ref();
         if let Some(lakesoul) = any.downcast_ref::<LakeSoulTableProvider>() {
+            if crate::alter::is_ivm_table(lakesoul.table_info().as_ref()) {
+                return Err(crate::ddl::feature_not_supported(format!(
+                    "relation \"{table_name}\" is an IVM-internal table and \
+                     cannot be written by user SQL"
+                )));
+            }
             crate::policy_rules::reject_upsert_under_rls(
                 session_context,
                 &table_name,
@@ -733,6 +739,12 @@ async fn prepare(
         })?;
     let provider_any: &dyn std::any::Any = provider.as_ref();
     if let Some(provider) = provider_any.downcast_ref::<LakeSoulTableProvider>() {
+        if crate::alter::is_ivm_table(provider.table_info().as_ref()) {
+            return Err(crate::ddl::feature_not_supported(format!(
+                "relation \"{table_name}\" is an IVM-internal table and cannot \
+                 be written by user SQL"
+            )));
+        }
         let schema = provider.schema();
         let columns: Vec<String> = crate::policy_rules::insert_columns(insert, &schema)?
             .into_iter()

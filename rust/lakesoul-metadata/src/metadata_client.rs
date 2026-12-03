@@ -3574,6 +3574,27 @@ impl MetaDataClient {
         }
     }
 
+    /// Table names in `namespace` whose persisted properties mark them as
+    /// IVM-internal. The catalog hides these from user SQL; the pg-wire
+    /// session and the S3 proxy additionally fail closed for direct access.
+    pub async fn get_ivm_internal_table_names(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<String>> {
+        let pool = self.pooled_client();
+        let pool = pool.lock().await.clone();
+        let rows = pool
+            .query(
+                "select table_name from table_info \
+                 where table_namespace = $1::TEXT \
+                   and (coalesce(properties, '{}'::json) ->> 'lakesoul.ivm.internal') = 'true'",
+                QueryType::RO,
+                &[&namespace],
+            )
+            .await?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
     pub async fn get_all_namespace(&self) -> Result<Vec<Namespace>> {
         self.execute_query(DaoType::ListNamespaces as i32, String::new())
             .await

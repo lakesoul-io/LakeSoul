@@ -2127,6 +2127,8 @@ mod tests {
             table_id: "table_src".to_string(),
             table_name: "src".to_string(),
             namespace: "default".to_string(),
+            domain: "public".to_string(),
+            creator: String::new(),
             table_path: "file:///tmp/src".to_string(),
             schema: schema.clone(),
             range_partition_columns: Vec::new(),

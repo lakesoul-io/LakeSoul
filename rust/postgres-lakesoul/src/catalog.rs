@@ -439,6 +439,23 @@ impl SchemaProvider for PgPublicSchema {
                 )
                 .map_err(|error| DataFusionError::External(error.into()))?
             {
+                // An external-file foreign table bypasses the planner and the
+                // S3 proxy. A path that belongs to a restricted LakeSoul table
+                // must not be reachable through it, even if the foreign table
+                // predates the restriction.
+                if let Some(external) = table.downcast_ref::<
+                    lakesoul_datafusion::federation::external_file::ExternalFileTableProvider,
+                >() && let (Some(acl), Some(domain)) =
+                    (&self.acl, self.access.as_ref().map(DomainAccess::domain))
+                {
+                    let restricted = acl
+                        .direct_access_restricted_by_path(external.path(), domain)
+                        .await
+                        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                    if restricted == Some(true) {
+                        return Ok(None);
+                    }
+                }
                 return Ok(Some(table));
             }
         }

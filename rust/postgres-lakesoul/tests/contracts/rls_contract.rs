@@ -1071,3 +1071,119 @@ async fn catalog_compat_contract() -> Result<()> {
     })
     .await
 }
+
+/// A view caches the logical plan (and therefore the row predicate) when a
+/// connection first loads it. Enabling RLS or changing a policy afterwards
+/// must invalidate that plan; otherwise a long-lived connection keeps reading
+/// rows the new policy hides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn view_plan_reloads_after_rls_change() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("view_rls");
+            let view = unique("view_rls_v");
+
+            let alice =
+                connect_as(h, "view-rls-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("INSERT INTO {table} VALUES (1, 10), (2, 20)"))
+                .await?;
+            alice
+                .batch_execute(&format!("CREATE VIEW {view} AS SELECT id FROM {table}"))
+                .await?;
+
+            // Load the view plan before any policy exists.
+            let bob =
+                connect_as(h, "view-rls-bob", &namespace, "bob", &bob_token).await?;
+            ensure!(
+                count(&bob, &view).await? == 2,
+                "the pre-policy view must expose both rows"
+            );
+
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY only_one ON {table} FOR SELECT USING (id = 1)"
+                ))
+                .await?;
+
+            // A new connection refreshes the shared (user, domain) ACL entry,
+            // including its monotonic version. Bob's existing connection must
+            // notice that version and rebuild the cached view plan.
+            let bob2 =
+                connect_as(h, "view-rls-bob-2", &namespace, "bob", &bob_token).await?;
+            ensure!(
+                count(&bob, &view).await? == 1,
+                "the cached view plan kept the pre-policy rows"
+            );
+            ensure!(
+                count(&bob2, &view).await? == 1,
+                "a fresh connection must see the new policy"
+            );
+
+            alice.batch_execute(&format!("DROP VIEW {view}")).await?;
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// Snapshot tags are table-history writes: a same-domain read-only user must
+/// not be able to pin a snapshot or drop a tag (which can delete the snapshot).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_only_user_cannot_manage_tags() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("tag_acl");
+
+            let alice =
+                connect_as(h, "tag-acl-alice", &namespace, "alice", &alice_token).await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("INSERT INTO {table} VALUES (1)"))
+                .await?;
+
+            let bob = connect_as(h, "tag-acl-bob", &namespace, "bob", &bob_token).await?;
+            ensure!(
+                sqlstate(&bob, &format!("ALTER TABLE {table} CREATE TAG bob_tag"))
+                    .await?
+                    == "42501",
+                "a read-only user must not create a tag"
+            );
+            ensure!(
+                sqlstate(&bob, &format!("ALTER TABLE {table} DROP TAG bob_tag")).await?
+                    == "42501",
+                "a read-only user must not drop a tag"
+            );
+
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} CREATE TAG owner_tag"))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} DROP TAG owner_tag"))
+                .await?;
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}

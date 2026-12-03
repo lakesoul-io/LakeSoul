@@ -267,7 +267,7 @@ pub(crate) fn policy_session(context: &SessionContext) -> Option<Arc<PolicySessi
 fn fallback_access(policy: &PolicySession, info: &TableInfo) -> Option<TableAccess> {
     let same_domain = policy.domains.iter().any(|domain| domain == &info.domain);
     let owner = !info.creator.is_empty() && info.creator == policy.user && same_domain;
-    let admin = policy.acl.view().is_domain_admin(&info.domain);
+    let admin = same_domain && policy.acl.view().is_domain_admin(&info.domain);
     let privilege = if matches!(info.domain.as_str(), "public" | "lake-public")
         || (same_domain && (owner || admin))
     {
@@ -289,6 +289,7 @@ fn fallback_access(policy: &PolicySession, info: &TableInfo) -> Option<TableAcce
         owner,
         admin,
         privilege,
+        internal: lakesoul_metadata::acl::ivm_internal(&info.properties),
         rls_enabled: false,
         rls_forced: false,
         policies: Vec::new(),

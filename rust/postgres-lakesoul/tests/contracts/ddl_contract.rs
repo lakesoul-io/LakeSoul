@@ -2233,14 +2233,23 @@ async fn alter_owned_tables_are_refused(h: &Harness) -> Result<()> {
         .context("mark the table as IVM-owned")?;
     let before = definition(h, "ddl_alter_ivm").await?;
     let code = error_code(h, "ALTER TABLE ddl_alter_ivm ADD COLUMN n INT").await?;
+    // IVM-internal tables are hidden from user SQL, so the catalog reports
+    // the relation as missing rather than exposing an implementation table.
     ensure!(
-        code == "0A000",
-        "case={CONTRACT}: IVM table expected 0A000, actual {code}"
+        code == "42P01",
+        "case={CONTRACT}: IVM table expected 42P01, actual {code}"
     );
     ensure!(
         definition(h, "ddl_alter_ivm").await? == before,
         "case={CONTRACT}: refused IVM ALTER changed table_info"
     );
+    h.reference
+        .execute(
+            "UPDATE public.table_info              SET properties = properties::jsonb - 'lakesoul.ivm.internal'              WHERE table_namespace = $1 AND table_name = 'ddl_alter_ivm'",
+            &[&h.lake_namespace],
+        )
+        .await
+        .context("unmark the IVM-owned table")?;
     command(h, "DROP TABLE ddl_alter_ivm").await?;
 
     command(

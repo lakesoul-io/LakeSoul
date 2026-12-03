@@ -40,7 +40,7 @@
 //!
 //! [`LakeSoulSessionFactory`]: crate::session::LakeSoulSessionFactory
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -72,6 +72,9 @@ pub struct CatalogView {
     /// Namespace → ASCII-lower-cased table name → the table's RBAC domain,
     /// from the same `table_name_id` rows as `tables`.
     table_domains: HashMap<String, HashMap<String, String>>,
+    /// Namespace → IVM-internal table names. These are implementation state,
+    /// not user relations, and are hidden from every catalog listing.
+    internal_tables: HashMap<String, HashSet<String>>,
     refreshed_at: Option<Instant>,
 }
 
@@ -126,6 +129,15 @@ impl CatalogView {
         self.schema_tables(namespace, schema)
             .iter()
             .any(|name| name.eq_ignore_ascii_case(table))
+            && !self.is_internal_table(namespace, table)
+    }
+
+    /// Whether `table` is IVM-internal state that must not be exposed as a
+    /// user relation.
+    pub fn is_internal_table(&self, namespace: &str, table: &str) -> bool {
+        self.internal_tables
+            .get(namespace)
+            .is_some_and(|tables| tables.contains(&table.to_ascii_lowercase()))
     }
 
     /// When this view was last fully refreshed, `None` while it has never been
@@ -210,11 +222,18 @@ impl CatalogSnapshot {
     /// Table names of `namespace` as of the last refresh; empty when the
     /// namespace is unknown to the view.
     pub fn tables(&self, namespace: &str) -> Vec<String> {
-        self.view
-            .read()
-            .tables(namespace)
+        let view = self.view.read();
+        view.tables(namespace)
             .unwrap_or_default()
-            .to_vec()
+            .iter()
+            .filter(|table| !view.is_internal_table(namespace, table))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `table` is an IVM-internal table hidden from user SQL.
+    pub fn is_internal_table(&self, namespace: &str, table: &str) -> bool {
+        self.view.read().is_internal_table(namespace, table)
     }
 
     /// PostgreSQL schemas of `namespace` as of the last refresh.
@@ -229,7 +248,12 @@ impl CatalogSnapshot {
 
     /// Table names of one PostgreSQL schema as of the last refresh.
     pub fn schema_tables(&self, namespace: &str, schema: &str) -> Vec<String> {
-        self.view.read().schema_tables(namespace, schema).to_vec()
+        let view = self.view.read();
+        view.schema_tables(namespace, schema)
+            .iter()
+            .filter(|table| !view.is_internal_table(namespace, table))
+            .cloned()
+            .collect()
     }
 
     /// Whether `table` exists in one PostgreSQL schema in the view.
@@ -252,9 +276,10 @@ impl CatalogSnapshot {
     /// Whether `table` exists in `namespace` in the view (ASCII
     /// case-insensitive, like the metadata lookup it replaces).
     pub fn is_table_exists(&self, namespace: &str, table: &str) -> bool {
-        self.view.read().tables(namespace).is_some_and(|names| {
+        let view = self.view.read();
+        view.tables(namespace).is_some_and(|names| {
             names.iter().any(|name| name.eq_ignore_ascii_case(table))
-        })
+        }) && !view.is_internal_table(namespace, table)
     }
 
     /// The RBAC domain of `table` in `namespace` as of the last refresh, or
@@ -307,6 +332,7 @@ impl CatalogSnapshot {
         let mut schemas = HashMap::with_capacity(namespaces.len());
         let mut schema_tables = HashMap::with_capacity(namespaces.len());
         let mut table_domains = HashMap::with_capacity(namespaces.len());
+        let mut internal_tables = HashMap::with_capacity(namespaces.len());
         for namespace in &namespaces {
             let ids = self
                 .client
@@ -335,6 +361,15 @@ impl CatalogSnapshot {
                 namespace.namespace.clone(),
                 ids.into_iter().map(|id| id.table_name).collect(),
             );
+            internal_tables.insert(
+                namespace.namespace.clone(),
+                self.client
+                    .get_ivm_internal_table_names(&namespace.namespace)
+                    .await?
+                    .into_iter()
+                    .map(|name| name.to_ascii_lowercase())
+                    .collect(),
+            );
         }
         *self.view.write() = CatalogView {
             namespaces: namespaces.into_iter().map(|np| np.namespace).collect(),
@@ -342,6 +377,7 @@ impl CatalogSnapshot {
             schemas,
             schema_tables,
             table_domains,
+            internal_tables,
             refreshed_at: Some(Instant::now()),
         };
         Ok(())
@@ -508,6 +544,7 @@ mod tests {
                     ("items".to_string(), "public".to_string()),
                 ]),
             )]),
+            internal_tables: HashMap::new(),
             refreshed_at: None,
         };
         assert_eq!(view.table_domain("sales", "ORDERS"), Some("team_a"));

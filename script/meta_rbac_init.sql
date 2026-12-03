@@ -309,25 +309,43 @@ AS $$
         SELECT ti.table_id,
                ti.domain,
                coalesce(ti.creator, '') AS creator,
+               coalesce(ti.properties, '{}'::json) AS properties,
                lakesoul_effective_table_privilege_for_domains(
                    ti.table_id, p_user, ARRAY[p_domain]::TEXT[]
                ) AS privilege
         FROM table_path_id p
         JOIN table_info ti ON ti.table_id = p.table_id
+        -- A foreign table may point at the table root, a partition
+        -- subdirectory, or a parent directory. All three can expose the
+        -- restricted table's files, so compare on path boundaries.
         WHERE p.table_path = p_path
+           OR rtrim(p_path, '/') = p.table_path
+           OR rtrim(p_path, '/') LIKE p.table_path || '/%'
+           OR p.table_path LIKE rtrim(p_path, '/') || '/%'
     )
     SELECT coalesce((
-        SELECT CASE
+        SELECT bool_or(CASE
+            -- IVM state and derived-step tables carry intermediate rows and
+            -- aggregate state; they are never user-facing relations.
+            WHEN (t.properties ->> 'lakesoul.ivm.internal') = 'true'
+                THEN true
             WHEN coalesce(r.enabled, false)
                  AND NOT EXISTS (
                      SELECT 1 FROM domain_admin da
-                     WHERE da.domain = t.domain AND da.user_name = p_user
+                     WHERE da.domain = t.domain
+                       AND da.user_name = p_user
+                       AND t.domain = p_domain
                  )
-                 AND (t.creator <> p_user OR coalesce(r.forced, false))
+                 -- Ownership and admin rights are identities in the table's
+                 -- domain. A token acting in another domain is an ordinary
+                 -- granted reader and stays subject to row security.
+                 AND (t.creator <> p_user
+                      OR t.domain <> p_domain
+                      OR coalesce(r.forced, false))
                 THEN true
             WHEN t.privilege IS NULL OR t.privilege = 'none' THEN true
             ELSE false
-        END
+        END)
         FROM target t
         LEFT JOIN table_rls r ON r.table_id = t.table_id
     ), false);

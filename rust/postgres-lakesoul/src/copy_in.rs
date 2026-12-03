@@ -432,11 +432,13 @@ where
                 format!("relation \"{table_name}\" does not exist: {error}"),
             )
         })?;
-    if provider
-        .as_ref()
-        .downcast_ref::<LakeSoulTableProvider>()
-        .is_some()
-    {
+    if let Some(lakesoul) = provider.as_ref().downcast_ref::<LakeSoulTableProvider>() {
+        if crate::alter::is_ivm_table(lakesoul.table_info().as_ref()) {
+            return Err(feature_not_supported(format!(
+                "relation \"{table_name}\" is an IVM-internal table and cannot \
+                 be written by user SQL"
+            )));
+        }
         let schema = provider.schema();
         let columns: Vec<String> = if request.columns.is_empty() {
             schema

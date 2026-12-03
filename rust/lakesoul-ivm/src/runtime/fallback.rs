@@ -1038,6 +1038,8 @@ mod partition_scope_tests {
             table_id: format!("table_{name}"),
             table_name: name.to_string(),
             namespace: "default".to_string(),
+            domain: "public".to_string(),
+            creator: String::new(),
             table_path: format!("file:///tmp/{name}"),
             schema,
             primary_keys: vec!["k".to_string()],

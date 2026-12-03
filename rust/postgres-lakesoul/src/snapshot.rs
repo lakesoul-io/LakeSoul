@@ -376,6 +376,18 @@ impl SnapshotDdlHook {
             .map_err(|error| {
                 user_error("42P01", format!("table '{table}' is not visible: {error}"))
             })?;
+        match &action {
+            // Creating a tag pins a snapshot; it is a write to the table's
+            // history. Dropping one can delete the snapshot, so it follows the
+            // stricter DDL/owner rule.
+            Action::Create { .. } => {
+                crate::acl::require_table_write(session_context, &self.database, &table)
+                    .await?;
+            }
+            Action::Drop { .. } => {
+                crate::acl::require_table_ddl(session_context, &self.database, &table)?;
+            }
+        }
         let name_id = meta
             .get_table_name_id_by_table_name(&table, &self.database)
             .await

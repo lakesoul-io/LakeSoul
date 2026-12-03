@@ -226,6 +226,14 @@ async fn prepare_with(
                 format!("relation \"{table_name}\" does not exist: {error}"),
             )
         })?;
+    if let Some(lakesoul) = provider.as_ref().downcast_ref::<LakeSoulTableProvider>()
+        && crate::alter::is_ivm_table(lakesoul.table_info().as_ref())
+    {
+        return Err(crate::ddl::feature_not_supported(format!(
+            "relation \"{table_name}\" is an IVM-internal table and cannot be \
+             written by user SQL"
+        )));
+    }
     let schema = provider.schema();
     let assigned: Vec<String> = crate::policy_rules::assigned_columns(update)?
         .into_iter()

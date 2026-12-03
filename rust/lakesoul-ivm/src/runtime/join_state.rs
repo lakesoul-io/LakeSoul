@@ -755,6 +755,8 @@ mod tests {
             table_id: "t".to_string(),
             table_name: "t".to_string(),
             namespace: "default".to_string(),
+            domain: "public".to_string(),
+            creator: String::new(),
             table_path: "file:///tmp/t".to_string(),
             schema,
             primary_keys: vec!["id".to_string()],

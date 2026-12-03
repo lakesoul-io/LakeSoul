@@ -147,6 +147,9 @@ ALTER TABLE events DROP TAG `v1`;
   `DROP SNAPSHOT`/`DROP VERSION` statement (`0A000`). Tag DDL is refused inside
   an explicit transaction block, like other DDL.
 - RBAC/ACL visibility applies: a hidden table cannot be tagged or listed.
+  `CREATE TAG` requires table write access; `DROP TAG` requires the table
+  owner or a space administrator, because dropping a tag can delete the
+  snapshot it names.
 
 The same operations are available in Python:
 

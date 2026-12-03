@@ -500,6 +500,15 @@ impl SchemaProvider for LakeSoulNamespace {
                 return Ok(None);
             }
         };
+        // IVM state and derived-step tables are implementation details. They
+        // must not resolve as user relations even by their generated name.
+        if lakesoul_metadata::acl::ivm_internal(&table.table_info().properties) {
+            debug!(
+                "table {}.{} is IVM-internal and hidden from user SQL",
+                self.namespace, name
+            );
+            return Ok(None);
+        }
         if let Some(sink) = self
             .provider_options
             .deferred_commit

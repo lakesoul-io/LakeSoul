@@ -501,6 +501,9 @@ pub struct TableAccess {
     pub owner: bool,
     pub admin: bool,
     pub privilege: Privilege,
+    /// An IVM-internal table. Such a table is never a user-facing relation and
+    /// direct file access must be refused even when its domain is public.
+    pub internal: bool,
     pub rls_enabled: bool,
     pub rls_forced: bool,
     pub policies: Vec<RowPolicy>,
@@ -520,9 +523,9 @@ impl TableAccess {
 
     /// Visible when the table-level grant or at least one column grant makes
     /// the table reachable. A write-only column grant still needs the relation
-    /// to exist for `INSERT`.
+    /// to exist for `INSERT`. IVM-internal tables are never user relations.
     pub fn is_visible(&self) -> bool {
-        self.privilege != Privilege::None || !self.columns.is_empty()
+        !self.internal && (self.privilege != Privilege::None || !self.columns.is_empty())
     }
 
     /// Whether row policies apply to this user. The owner bypasses RLS unless
@@ -553,6 +556,12 @@ impl TableAccess {
     /// Whether direct file access would expose rows or columns this user may
     /// not read. The S3 proxy uses it to fail closed for restricted tables.
     pub fn restricted_for_direct_access(&self) -> bool {
+        if self.internal {
+            // IVM state and derived-step tables are not user relations. Their
+            // files carry intermediate rows and aggregate state, so no direct
+            // reader may bypass the SQL gateway for them.
+            return true;
+        }
         if self.subject_to_rls() {
             return true;
         }
@@ -579,6 +588,19 @@ impl NamespaceAccess {
 
 fn is_public_domain(domain: &str) -> bool {
     matches!(domain, "public" | "lake-public")
+}
+
+/// Whether a table's persisted properties mark it as an IVM-internal table.
+pub fn ivm_internal(properties: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(properties)
+        .ok()
+        .and_then(|properties| {
+            properties
+                .get("lakesoul.ivm.internal")
+                .and_then(|value| value.as_str())
+                .map(|value| value.eq_ignore_ascii_case("true"))
+        })
+        .unwrap_or(false)
 }
 
 /// SQL identifier subset accepted for domain/user names. PostgreSQL folds
@@ -690,7 +712,8 @@ impl AclView {
                                  and a.grantee_domain = ti.domain
                                  and ti.domain = any($2)))
                          order by case a.grantee_kind when 'user' then 0 else 1 end
-                         limit 1)
+                         limit 1),
+                        coalesce(ti.properties, '{}'::json)::text
                  from table_info ti",
                 &[&user, &domains],
             )
@@ -711,8 +734,13 @@ impl AclView {
             let acl = row
                 .get::<_, Option<String>>(6)
                 .map(|v| Privilege::parse(&v));
-            let owner = !creator.is_empty() && creator == user;
+            let properties: String = row.get(7);
             let same_domain = domains.iter().any(|candidate| candidate == &domain);
+            // Ownership and space-admin rights are identities in the object's
+            // own domain. A token acting in another domain gets only an
+            // explicit grant, never the creator/admin bypass.
+            let owner = same_domain && !creator.is_empty() && creator == user;
+            let admin = same_domain && admin;
             let privilege =
                 table_privilege(&domain, owner, admin, same_domain, acl, true);
             raw_acls.insert(table_id.clone(), (acl, same_domain));
@@ -727,6 +755,7 @@ impl AclView {
                     owner,
                     admin,
                     privilege,
+                    internal: ivm_internal(&properties),
                     rls_enabled: false,
                     rls_forced: false,
                     policies: Vec::new(),
@@ -936,7 +965,8 @@ impl AclView {
                                  and a.grantee_domain = ti.domain
                                  and ti.domain = any($3)))
                          order by case a.grantee_kind when 'user' then 0 else 1 end
-                         limit 1)
+                         limit 1),
+                        coalesce(ti.properties, '{}'::json)::text
                  from table_info ti
                  where ti.table_namespace = $2::TEXT
                    and lower(ti.table_name) = lower($4::TEXT)",
@@ -955,8 +985,10 @@ impl AclView {
         let acl = row
             .get::<_, Option<String>>(6)
             .map(|v| Privilege::parse(&v));
-        let owner = !creator.is_empty() && creator == user;
+        let properties: String = row.get(7);
         let same_domain = domains.iter().any(|candidate| candidate == &domain);
+        let owner = same_domain && !creator.is_empty() && creator == user;
+        let admin = same_domain && admin;
         let privilege = table_privilege(&domain, owner, admin, same_domain, acl, true);
         let mut access = TableAccess {
             table_id,
@@ -967,6 +999,7 @@ impl AclView {
             owner,
             admin,
             privilege,
+            internal: ivm_internal(&properties),
             rls_enabled: false,
             rls_forced: false,
             policies: Vec::new(),
@@ -1024,7 +1057,8 @@ impl AclView {
                                  and a.grantee_domain = ti.domain
                                  and ti.domain = any($3)))
                          order by case a.grantee_kind when 'user' then 0 else 1 end
-                         limit 1)
+                         limit 1),
+                        coalesce(ti.properties, '{}'::json)::text
                  from table_path_id p
                  join table_info ti on ti.table_id = p.table_id
                  where p.table_path = $2::TEXT",
@@ -1043,8 +1077,10 @@ impl AclView {
         let acl = row
             .get::<_, Option<String>>(6)
             .map(|v| Privilege::parse(&v));
-        let owner = !creator.is_empty() && creator == user;
+        let properties: String = row.get(7);
         let same_domain = domains.iter().any(|candidate| candidate == &domain);
+        let owner = same_domain && !creator.is_empty() && creator == user;
+        let admin = same_domain && admin;
         let privilege = table_privilege(&domain, owner, admin, same_domain, acl, true);
         let mut access = TableAccess {
             table_id,
@@ -1055,6 +1091,7 @@ impl AclView {
             owner,
             admin,
             privilege,
+            internal: ivm_internal(&properties),
             rls_enabled: false,
             rls_forced: false,
             policies: Vec::new(),

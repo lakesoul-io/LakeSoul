@@ -4162,6 +4162,8 @@ mod bucket_ownership_tests {
             table_id: "state".to_string(),
             table_name: "state".to_string(),
             namespace: "default".to_string(),
+            domain: "public".to_string(),
+            creator: String::new(),
             table_path: "file:///tmp/state".to_string(),
             schema: Arc::new(Schema::new(vec![
                 Field::new("k", DataType::Int64, false),

@@ -98,6 +98,36 @@ impl AclEntry {
             .await
     }
 
+    /// Whether a direct file read of `path` would bypass row or column
+    /// restrictions for the domain this connection acts in.
+    pub(crate) async fn direct_access_restricted_by_path(
+        &self,
+        path: &str,
+        domain: &str,
+    ) -> lakesoul_metadata::Result<Option<bool>> {
+        // A foreign table may name a directory with a trailing slash while
+        // `table_path_id` stores the root without one (or vice versa). Check
+        // both spellings and fail closed if either resolves to a restricted
+        // table.
+        let trimmed = path.trim_end_matches('/');
+        let mut found = None;
+        for candidate in [path, trimmed] {
+            if candidate.is_empty() {
+                continue;
+            }
+            match self
+                .client
+                .direct_access_restricted_by_path(candidate, &self.user, domain)
+                .await?
+            {
+                Some(true) => return Ok(Some(true)),
+                Some(false) => found = Some(false),
+                None => {}
+            }
+        }
+        Ok(found)
+    }
+
     fn is_fresh(&self) -> bool {
         self.refreshed_at
             .lock()
@@ -533,6 +563,7 @@ async fn refresh_for(client: &(impl ClientInfo + ?Sized)) -> PgWireResult<()> {
         // table after a revoke (or keep missing one after a grant).
         session.settings.bump();
     }
+    session.session.reload_views_if_acl_changed().await;
     Ok(())
 }
 
