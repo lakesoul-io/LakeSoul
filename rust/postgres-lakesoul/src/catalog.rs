@@ -147,13 +147,21 @@ impl PgLakeSoulCatalog {
         }
     }
 
+    /// Build a provider for a schema without publishing it in the catalog.
+    ///
+    /// A `CREATE SCHEMA` inside a block stages this provider in the
+    /// transaction overlay; only the commit makes the schema real.
+    pub fn build_pg_schema(&self, name: &str) -> Arc<PgPublicSchema> {
+        self.factory.build(name, [], [])
+    }
+
     /// Register an empty custom schema, creating its provider on first use.
     pub fn register_pg_schema(&self, name: &str) -> Arc<PgPublicSchema> {
         let mut schemas = self.custom_schemas.write();
         Arc::clone(
             schemas
                 .entry(name.to_string())
-                .or_insert_with(|| self.factory.build(name, [], [])),
+                .or_insert_with(|| self.build_pg_schema(name)),
         )
     }
 
@@ -534,12 +542,26 @@ impl CatalogProvider for PgLakeSoulCatalog {
                 names.push(schema);
             }
         }
+        if let Some(state) = self.factory.transaction.lock().as_ref() {
+            names = state.catalog.schema_names(names);
+        }
+        names.sort();
+        names.dedup();
         names
     }
 
     fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
         if name == PUBLIC_SCHEMA {
             return Some(Arc::clone(&self.public_schema) as Arc<dyn SchemaProvider>);
+        }
+        let pending = self
+            .factory
+            .transaction
+            .lock()
+            .as_ref()
+            .and_then(|state| state.catalog.schema(name));
+        if let Some(pending) = pending {
+            return pending;
         }
         if let Some(schema) = self.custom_schemas.read().get(name) {
             return Some(Arc::clone(schema) as Arc<dyn SchemaProvider>);

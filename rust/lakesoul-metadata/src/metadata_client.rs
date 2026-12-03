@@ -676,6 +676,26 @@ pub enum PgViewChange {
     Drop { view_id: String },
 }
 
+/// One PostgreSQL-only schema create or drop staged in a block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PgSchemaChange {
+    /// Register the schema. `if_not_exists` mirrors the SQL so a concurrent
+    /// create can remain a no-op instead of failing the commit.
+    Create {
+        namespace: String,
+        schema: String,
+        if_not_exists: bool,
+    },
+    /// Remove the schema registration after all contained tables and views
+    /// have been dropped. The metadata transaction re-checks emptiness so a
+    /// concurrent create cannot be orphaned.
+    Drop {
+        namespace: String,
+        schema: String,
+        if_exists: bool,
+    },
+}
+
 /// Everything one PostgreSQL transaction block publishes at `COMMIT`.
 ///
 /// Can be applied on a fresh connection or on a client transaction's
@@ -692,6 +712,8 @@ pub struct MetadataChangeSet {
     pub data: Vec<TransactionTableCommit>,
     /// View DDL staged in the block, in statement order.
     pub views: Vec<PgViewChange>,
+    /// PostgreSQL-only schema creates and drops staged in the block.
+    pub schemas: Vec<PgSchemaChange>,
 }
 
 impl MetadataChangeSet {
@@ -701,6 +723,7 @@ impl MetadataChangeSet {
             && self.drops.is_empty()
             && self.data.is_empty()
             && self.views.is_empty()
+            && self.schemas.is_empty()
     }
 }
 
@@ -3017,6 +3040,7 @@ impl MetaDataClient {
             drops,
             mut data,
             views,
+            schemas,
         } = changes;
         validate_and_sort_data_commits(&mut data)?;
         validate_metadata_changes(&creates, &alters, &drops, &data)?;
@@ -3053,6 +3077,9 @@ impl MetaDataClient {
             }
         }
 
+        // Register new schemas before the tables that live in them.
+        Self::apply_pg_schema_creates(transaction, &schemas).await?;
+
         // DROP first permits DROP and CREATE of the same name in one block.
         for table in &drops {
             delete_table_by_table_id_cascade_in_transaction(transaction, table).await?;
@@ -3066,7 +3093,93 @@ impl MetaDataClient {
         let commit_ids =
             commit_data_commits_in_transaction(transaction, &data, false).await?;
         Self::apply_pg_view_changes(transaction, &views).await?;
+        // Drop schemas only after the tables and views they contained are gone.
+        Self::apply_pg_schema_drops(transaction, &schemas).await?;
         Ok(commit_ids)
+    }
+
+    /// Register schemas inside the metadata transaction.
+    async fn apply_pg_schema_creates(
+        transaction: &(impl tokio_postgres::GenericClient + Sync),
+        schemas: &[PgSchemaChange],
+    ) -> Result<()> {
+        for change in schemas {
+            let PgSchemaChange::Create {
+                namespace,
+                schema,
+                if_not_exists,
+            } = change
+            else {
+                continue;
+            };
+            let inserted = transaction
+                .execute(
+                    "insert into pg.schemas (schema_namespace, schema_name) \
+                     values ($1::TEXT, $2::TEXT) on conflict do nothing",
+                    &[namespace, schema],
+                )
+                .await?;
+            if inserted == 0 && !*if_not_exists {
+                return Err(LakeSoulMetaDataError::AlreadyExists(format!(
+                    "schema \"{schema}\" already exists"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove schema registrations after checking that no table or view still
+    /// lives in them. The check runs inside the metadata transaction, under
+    /// the same snapshot that removes the rows.
+    async fn apply_pg_schema_drops(
+        transaction: &(impl tokio_postgres::GenericClient + Sync),
+        schemas: &[PgSchemaChange],
+    ) -> Result<()> {
+        for change in schemas {
+            let PgSchemaChange::Drop {
+                namespace,
+                schema,
+                if_exists,
+            } = change
+            else {
+                continue;
+            };
+            let has_table = transaction
+                .query_opt(
+                    "select 1 from table_info \
+                     where table_namespace = $1::TEXT and pg_schema = $2::TEXT \
+                       and table_name <> '' limit 1",
+                    &[namespace, schema],
+                )
+                .await?
+                .is_some();
+            let has_view = transaction
+                .query_opt(
+                    "select 1 from pg.views \
+                     where view_namespace = $1::TEXT and view_schema = $2::TEXT limit 1",
+                    &[namespace, schema],
+                )
+                .await?
+                .is_some();
+            if has_table || has_view {
+                return Err(LakeSoulMetaDataError::DependentObjects(format!(
+                    "cannot drop schema \"{schema}\" because other objects depend on it"
+                )));
+            }
+            let deleted = transaction
+                .execute(
+                    "delete from pg.schemas \
+                     where schema_namespace = $1::TEXT and schema_name = $2::TEXT",
+                    &[namespace, schema],
+                )
+                .await?;
+            if deleted == 0 && !*if_exists {
+                return Err(LakeSoulMetaDataError::NotFound(format!(
+                    "schema \"{schema}\" does not exist"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Apply view DDL inside the metadata transaction.

@@ -2,20 +2,21 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Deferred table DDL for PostgreSQL transaction blocks.
+//! Deferred table and schema DDL for PostgreSQL transaction blocks.
 //!
-//! A block does not write table metadata when the statement runs. It records
-//! the change here, keeps a session-local catalog overlay so later statements
-//! see the pending definition, and publishes everything with the block's data
+//! A block does not write metadata when the statement runs. It records the
+//! change here, keeps a session-local catalog overlay so later statements see
+//! the pending definition, and publishes everything with the block's data
 //! commits in one metadata transaction at `COMMIT`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use datafusion::catalog::SchemaProvider;
 use datafusion::datasource::TableProvider;
 use lakesoul_metadata::{
-    MetadataChangeSet, PgViewChange, PgViewInfo, TableAlteration, TableDefinitionUpdate,
-    TransactionTableCommit,
+    MetadataChangeSet, PgSchemaChange, PgViewChange, PgViewInfo, TableAlteration,
+    TableDefinitionUpdate, TransactionTableCommit,
 };
 use lakesoul_metadata_proto::entity::TableInfo;
 
@@ -43,6 +44,11 @@ pub(crate) struct PendingCatalog {
     pub(crate) view_infos: BTreeMap<String, PgViewInfo>,
     /// Views hidden because the block dropped them.
     pub(crate) hidden_views: HashSet<String>,
+    /// Custom schemas created in the block, or materialized for a later
+    /// statement of the block.
+    pub(crate) schemas: BTreeMap<String, Arc<dyn SchemaProvider>>,
+    /// Schemas hidden because the block dropped them.
+    pub(crate) hidden_schemas: HashSet<String>,
 }
 
 impl PendingCatalog {
@@ -110,6 +116,61 @@ impl PendingCatalog {
         names
     }
 
+    /// The block's pending schema provider, or `Some(None)` when the block
+    /// dropped the schema. `None` means the block has no opinion.
+    pub(crate) fn schema(&self, name: &str) -> Option<Option<Arc<dyn SchemaProvider>>> {
+        if let Some(schema) = self.schemas.get(name) {
+            return Some(Some(Arc::clone(schema)));
+        }
+        self.hidden_schemas.contains(name).then_some(None)
+    }
+
+    pub(crate) fn register_schema(
+        &mut self,
+        name: String,
+        provider: Arc<dyn SchemaProvider>,
+    ) {
+        self.hidden_schemas.remove(&name);
+        self.schemas.insert(name, provider);
+    }
+
+    pub(crate) fn hide_schema(&mut self, name: String) {
+        self.schemas.remove(&name);
+        self.hidden_schemas.insert(name);
+    }
+
+    pub(crate) fn is_schema_hidden(&self, name: &str) -> bool {
+        self.hidden_schemas.contains(name)
+    }
+
+    /// Merge the overlay into a published schema listing.
+    pub(crate) fn schema_names(&self, mut published: Vec<String>) -> Vec<String> {
+        published.retain(|name| !self.hidden_schemas.contains(name));
+        for name in self.schemas.keys() {
+            if !published.iter().any(|existing| existing == name) {
+                published.push(name.clone());
+            }
+        }
+        published
+    }
+
+    /// Merge the overlay into a published view-name listing.
+    pub(crate) fn merge_view_names(
+        &self,
+        schema: &str,
+        mut published: Vec<String>,
+    ) -> Vec<String> {
+        published.retain(|name| !self.hidden_views.contains(&pending_key(schema, name)));
+        for key in self.views.keys() {
+            if let Some(name) = key.strip_prefix(&format!("{schema}."))
+                && !published.iter().any(|existing| existing == name)
+            {
+                published.push(name.to_string());
+            }
+        }
+        published
+    }
+
     /// Merge the overlay into a published table-name listing.
     pub(crate) fn table_names(
         &self,
@@ -146,6 +207,13 @@ pub(crate) struct PendingAlter {
     pub(crate) final_info: TableInfo,
 }
 
+/// One net PostgreSQL schema change in a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SchemaChange {
+    Create { if_not_exists: bool },
+    Drop { if_exists: bool },
+}
+
 /// A normalized set of table DDL staged by one transaction block.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct DdlChanges {
@@ -160,11 +228,15 @@ pub(crate) struct DdlChanges {
     pub(crate) discarded: HashSet<String>,
     /// View changes in statement order.
     pub(crate) views: Vec<PgViewChange>,
+    /// Net schema creates and drops. `CREATE s; DROP s` and `DROP s;
+    /// CREATE s` cancel; only the published registry row matters.
+    pub(crate) schemas: BTreeMap<String, SchemaChange>,
 }
 
 impl DdlChanges {
     pub(crate) fn metadata_changeset(
         &self,
+        namespace: &str,
         data: Vec<TransactionTableCommit>,
     ) -> MetadataChangeSet {
         MetadataChangeSet {
@@ -184,6 +256,22 @@ impl DdlChanges {
             drops: self.drops.values().cloned().collect(),
             data,
             views: self.views.clone(),
+            schemas: self
+                .schemas
+                .iter()
+                .map(|(schema, change)| match change {
+                    SchemaChange::Create { if_not_exists } => PgSchemaChange::Create {
+                        namespace: namespace.to_string(),
+                        schema: schema.clone(),
+                        if_not_exists: *if_not_exists,
+                    },
+                    SchemaChange::Drop { if_exists } => PgSchemaChange::Drop {
+                        namespace: namespace.to_string(),
+                        schema: schema.clone(),
+                        if_exists: *if_exists,
+                    },
+                })
+                .collect(),
         }
     }
 
@@ -196,12 +284,43 @@ impl DdlChanges {
             .or_else(|| self.alters.get(name).map(|alter| alter.final_info.clone()))
     }
 
-    /// Whether the block staged no table DDL.
+    /// Record a net schema create, cancelling an earlier drop of the same
+    /// empty schema.
+    pub(crate) fn record_schema_create(&mut self, name: &str, if_not_exists: bool) {
+        match self.schemas.get(name).copied() {
+            Some(SchemaChange::Drop { .. }) => {
+                self.schemas.remove(name);
+            }
+            Some(SchemaChange::Create { .. }) => {}
+            None => {
+                self.schemas
+                    .insert(name.to_string(), SchemaChange::Create { if_not_exists });
+            }
+        }
+    }
+
+    /// Record a net schema drop, cancelling an earlier create of the same
+    /// schema in this block.
+    pub(crate) fn record_schema_drop(&mut self, name: &str, if_exists: bool) {
+        match self.schemas.get(name).copied() {
+            Some(SchemaChange::Create { .. }) => {
+                self.schemas.remove(name);
+            }
+            Some(SchemaChange::Drop { .. }) => {}
+            None => {
+                self.schemas
+                    .insert(name.to_string(), SchemaChange::Drop { if_exists });
+            }
+        }
+    }
+
+    /// Whether the block staged no table, view or schema DDL.
     pub(crate) fn is_empty(&self) -> bool {
         self.creates.is_empty()
             && self.alters.is_empty()
             && self.drops.is_empty()
             && self.views.is_empty()
+            && self.schemas.is_empty()
     }
 
     pub(crate) fn is_dropped_id(&self, table_id: &str) -> bool {

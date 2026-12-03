@@ -568,6 +568,7 @@ impl LakeSoulTransactionHook {
 
     /// Publishes every staged write and table DDL in one metadata transaction.
     async fn publish(
+        namespace: &str,
         writes: &[StagedWrite],
         ddl: &DdlChanges,
         client: &MetaDataClientRef,
@@ -706,7 +707,7 @@ impl LakeSoulTransactionHook {
                     .map(|_| plan.expected_info.into_values().collect()),
             })
             .collect();
-        let changes = ddl.metadata_changeset(tables);
+        let changes = ddl.metadata_changeset(namespace, tables);
         let transaction = metadata.lock().await.take();
         match transaction {
             Some(transaction) => transaction.commit(changes).await?,
@@ -733,9 +734,10 @@ impl LakeSoulTransactionHook {
         metadata: Arc<tokio::sync::Mutex<Option<lakesoul_metadata::MetadataTransaction>>>,
     ) -> tokio::task::JoinHandle<Result<Vec<StagedWrite>, LakeSoulMetaDataError>> {
         let (context, writes) = staged.into_parts();
+        let namespace = session.identity.database.clone();
         tokio::spawn(
             async move {
-                match Self::publish(&writes, &ddl, &client, &metadata).await {
+                match Self::publish(&namespace, &writes, &ddl, &client, &metadata).await {
                     Ok((published, discarded)) => {
                         if !discarded.is_empty() {
                             StagedFiles::delete(&context, &discarded).await;
@@ -1365,6 +1367,10 @@ pub(crate) fn commit_error(error: LakeSoulMetaDataError) -> PgWireError {
         LakeSoulMetaDataError::CommitConflict(_)
         | LakeSoulMetaDataError::InsertConflict { .. }
         | LakeSoulMetaDataError::NotFound(_) => SqlState::T_R_SERIALIZATION_FAILURE,
+        LakeSoulMetaDataError::AlreadyExists(_) => SqlState::DUPLICATE_SCHEMA,
+        LakeSoulMetaDataError::DependentObjects(_) => {
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST
+        }
         LakeSoulMetaDataError::PostgresError(error) => metadata_sqlstate(error)
             .cloned()
             .unwrap_or(SqlState::INTERNAL_ERROR),
