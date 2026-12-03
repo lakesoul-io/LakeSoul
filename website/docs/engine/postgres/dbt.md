@@ -94,8 +94,8 @@ absent from `table_name_id`, so other engines cannot see them.
   (`DROP SCHEMA CASCADE` is not implemented).
 - Keep model and source names schema-qualified. `search_path` is accepted by
   the endpoint but does not resolve unqualified names.
-- The ACL model is still namespace/table based, so custom schemas are a
-  layering feature rather than an RBAC boundary yet.
+- ACLs, grants and row policies are resolved per `(namespace, schema, table)`,
+  so `public.t` and `marts.t` have independent access rules.
 
 ## How models are built
 

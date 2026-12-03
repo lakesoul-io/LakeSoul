@@ -67,9 +67,9 @@ Spark/Flink:  catalog (LakeSoul)            -> database (namespace) -> table
   `check_schema_exists` support custom schemas. The default naming convention
   is dbt's `<target schema>_<custom schema>`.
 - Limits: `search_path` is not implemented (names must be schema-qualified);
-  the ACL view is still keyed by `(namespace, table_name)`, so schema support
-  should not be treated as an RBAC boundary; `DROP SCHEMA CASCADE` and
-  transactional `CREATE/DROP SCHEMA` are follow-ups.
+  `DROP SCHEMA CASCADE` is a follow-up. ACLs, grants and policies are keyed by
+  `(namespace, pg_schema, table_name)`, so same-named public and custom tables
+  have independent access rules.
 
 
 ## Target dbt features
@@ -281,8 +281,8 @@ LakeSoul's `ALTER COLUMN TYPE` supports lossless widening.
 - No cross-namespace models; one database per connection.
 - Non-public schemas are PG-only and invisible to Spark/Flink.
 - `search_path` is not implemented; names must be schema-qualified.
-- ACLs are still resolved by `(namespace, table_name)`; schema support is not
-  an RBAC boundary.
+- ACLs, grants and policies are resolved by `(namespace, pg_schema, table_name)`;
+  same-named public and custom relations are independent.
 - No materialized views.
 - `DROP SCHEMA CASCADE` is not implemented; a non-empty schema must be emptied
   first.

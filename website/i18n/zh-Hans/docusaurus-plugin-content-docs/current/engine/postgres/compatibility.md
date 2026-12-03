@@ -44,8 +44,9 @@ LakeSoul 是 **PostgreSQL-native，不是 drop-in 的 PostgreSQL**。wire protoc
 `public` 是 Spark/Flink 共享层。其他 PostgreSQL schema 是同一 LakeSoul
 namespace 内的 PostgreSQL-only 分组；Spark、Flink 和 S3 路径看不到其中的表。
 `CREATE SCHEMA` 和 `DROP SCHEMA` 参与显式事务块。`DROP SCHEMA` 只接受空
-schema，且未实现 `CASCADE`。ACL 模型目前仍按 namespace/table 解析，因此
-自定义 schema 暂时还不是 RBAC 边界。
+schema，且未实现 `CASCADE`。ACL、GRANT 和行策略按
+`(namespace, schema, table)` 解析，因此同名的 public 与自定义 schema 表拥有
+独立的访问规则。
 
 ## 拒绝
 

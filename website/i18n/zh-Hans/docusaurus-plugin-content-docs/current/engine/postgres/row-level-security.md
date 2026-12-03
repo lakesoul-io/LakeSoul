@@ -19,6 +19,9 @@ SPDX-License-Identifier: Apache-2.0
 - **列级权限（column privilege）** 在用户已经能看到的表上，进一步限制其能对哪些列
   执行哪些命令。
 
+表 ACL 和策略按 namespace、PostgreSQL schema 和表名共同定位。因此
+`public.t` 与 `marts.t` 拥有独立的 GRANT、策略和 `information_schema` 行。
+
 这两个功能都需要客户端身份，因此服务必须用 `--jwt-auth --rbac` 启动。没有
 `--rbac` 时，`GRANT` / `REVOKE` 和 `CREATE POLICY` 会以 `0A000` 拒绝，所有可见表
 保持完全可访问。

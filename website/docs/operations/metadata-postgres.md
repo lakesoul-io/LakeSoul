@@ -54,8 +54,8 @@ Use `status` to list applied and pending versions and `check` to verify that
 the schema is current. Migrations live in `script/metadata-migrations/` and are
 applied in version order.
 
-PostgreSQL custom-schema support needs two migrations: apply
-`V4000005__pg_schemas.sql` first, then `V4000006__pg_schema_registry.sql`.
-`V4000006` backfills its registry from the `pg_schema` column that `V4000005`
-adds, so the order matters. Fresh deployments already have both objects from
-`script/meta_init.sql`.
+4.1 has not shipped, so every post-4.0 metadata change is folded into
+`V4000001__release_4_1_0.sql`, including `table_info.pg_schema`, the
+PostgreSQL schema registry and `pg.views`. Fresh deployments get the same
+objects from `script/meta_init.sql`. After 4.1 ships, add new versioned files
+instead of editing `V4000001`.
