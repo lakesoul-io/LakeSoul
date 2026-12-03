@@ -26,7 +26,7 @@ SPDX-License-Identifier: Apache-2.0
 | 工具 | 写入路径 | 状态 |
 | --- | --- | --- |
 | [vector.dev](vector.md) | `INSERT ... SELECT * FROM jsonb_populate_recordset(NULL::t, $1)` | Certified：真实二进制，append |
-| [dlt](dlt.md) | `INSERT` 与 CSV `COPY`；append/replace | Limited：需要单语句 DDL 设置；merge 阻塞 |
+| [dlt](dlt.md) | `INSERT` 与 CSV `COPY`；append/replace，支持自定义 dataset schema | Limited：需要单语句 DDL 设置；merge 阻塞 |
 | [Apache SeaTunnel](seatunnel.md) | JDBC 批量 INSERT、`INSERT ... ON CONFLICT` upsert | Certified：真实本地引擎，append/upsert |
 | [Flink JDBC](flink-jdbc.md) | JDBC INSERT、`INSERT ... ON CONFLICT` upsert/delete | Certified：真实 connector，append/upsert/delete |
 | [ADBC](adbc.md) | binary `COPY (query) TO STDOUT` 与 `adbc_ingest` binary `COPY FROM STDIN` | Certified：读/写 flat scalar 和数组；catalog metadata |

@@ -28,13 +28,13 @@ Adapter 代码位于
 - `incremental` 的 `append`、`merge`、`delete+insert`，以及带简单
   `unique_key` 的默认策略
 - `on_schema_change`：`ignore`、`fail`、`append_new_columns`
+- 自定义 PostgreSQL schema，包括建模前创建空 schema
 - `--full-refresh`
 - `dbt compile`、`dbt parse`、`dbt show`、`dbt debug`
 
 暂不支持：
 
 - materialized view
-- 自定义 schema
 - contract
 - comment、grant 和 index
 - 表 rename（`ALTER TABLE <table> RENAME`）；视图 rename 已支持
@@ -71,12 +71,30 @@ your_project:
 ```
 
 `dbname`/`database` 是 LakeSoul namespace，不是 PostgreSQL 数据库。
-`schema` 必须是 `public`；自定义 schema 会在 dbt 编译阶段被拒绝。关系会渲染为
-`public.<name>`。
+`schema` 是目标 PostgreSQL schema。`public` 是 Spark/Flink 共享层；其他名称
+是同一 namespace 内的 PostgreSQL-only schema。关系会渲染为 `<schema>.<name>`。
 
 模型、seed 和列名必须是小写字母、数字和下划线。LakeSoul 会折叠未加引号的
 标识符，并拒绝折叠后会改变名称的引号标识符。adapter 总是给列名加引号；如果
 模型或 seed 名本身是 SQL 保留字，请在 profile 中启用标识符引号，或者改名。
+
+## Schema
+
+`public` 是对 Spark/Flink 可见的共享层。其他 schema 是 PostgreSQL-only：
+它们的表使用 `table_info.pg_schema`，并且有意不写入 `table_name_id`，因此其他
+引擎看不到这些表。
+
+- `{{ config(schema='analytics') }}` 遵循 dbt 默认命名约定：
+  `<target schema>_analytics`。如果只想使用自定义名称，在项目中覆盖
+  `generate_schema_name`。
+- `create_schema`、`list_schemas` 和 `check_schema_exists` 使用服务端的 schema
+  registry，因此空 schema 对每个线程的连接都可见。
+- `drop_schema` 只能删除空 schema；非空 schema 需要先清空
+  （未实现 `DROP SCHEMA CASCADE`）。
+- 模型和 source 名称请保持 schema-qualified。端点接受 `search_path`，但不会
+  用它解析未限定名称。
+- ACL 模型目前仍按 namespace/table 解析，因此自定义 schema 暂时是分层特性，
+  还不是 RBAC 边界。
 
 ## 模型如何构建
 
@@ -95,9 +113,10 @@ view 模型使用 `CREATE VIEW`；adapter 通过 `pg_class` 列出视图，因�
 都可以重建和重命名它们。
 
 `dbt test --store-failures` 和 unit tests 使用 `CREATE TABLE AS`；unit tests 使用
-`CREATE TEMP TABLE AS`。endpoint 在 `public` 下支持这两种语句。临时表是会话级
-Parquet 表，只支持 CTAS、SELECT 和 DROP，因此 dbt 的测试 fixture 可用，但对
-临时表的 `INSERT`/`UPDATE`/`DELETE` 不支持。
+`CREATE TEMP TABLE AS`。store-failures 表使用关系的目标 schema；unit-test
+fixture 使用 `pg_temp`。临时表是会话级 Parquet 表，只支持 CTAS、SELECT 和
+DROP，因此 dbt 的测试 fixture 可用，但对临时表的
+`INSERT`/`UPDATE`/`DELETE` 不支持。
 
 ### snapshot
 

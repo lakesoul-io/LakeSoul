@@ -50,5 +50,9 @@ python3 script/metadata_migrate.py migrate \
 ```
 
 `status` 可以查看已应用和待应用的版本，`check` 用于确认 schema 已是最新。
-4.0.0 之后的所有元数据变更都放在
-`script/metadata-migrations/V4000001__release_4_1_0.sql` 这一个文件中。
+迁移脚本位于 `script/metadata-migrations/`，按版本顺序应用。
+
+PostgreSQL 自定义 schema 支持需要两个迁移：先应用
+`V4000005__pg_schemas.sql`，再应用 `V4000006__pg_schema_registry.sql`。
+`V4000006` 会从 `V4000005` 新增的 `pg_schema` 列回填 registry，因此顺序不能
+颠倒。全新部署的 `script/meta_init.sql` 已经包含这两个对象。
