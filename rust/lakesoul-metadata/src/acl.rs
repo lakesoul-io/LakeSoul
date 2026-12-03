@@ -492,6 +492,36 @@ pub struct NamespaceAccess {
     pub privilege: Privilege,
 }
 
+/// One PostgreSQL schema's ownership and effective access.
+///
+/// `public` is implicit: it is synthesized from the namespace access and has
+/// no `pg.schemas` row. A custom schema is owned by its creator in the
+/// creator's domain; namespace readers may use it, but only the owner or a
+/// domain administrator may create objects in it or drop it.
+#[derive(Debug, Clone)]
+pub struct SchemaAccess {
+    pub namespace: String,
+    pub schema: String,
+    pub domain: String,
+    pub creator: String,
+    pub owner: bool,
+    pub admin: bool,
+    /// The session may see and use the schema (namespace read).
+    pub can_use: bool,
+    /// The session may create objects in the schema.
+    pub can_create: bool,
+}
+
+impl SchemaAccess {
+    pub fn is_public(&self) -> bool {
+        is_public_domain(&self.domain)
+    }
+
+    pub fn can_ddl(&self) -> bool {
+        self.can_create
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TableAccess {
     pub table_id: String,
@@ -624,6 +654,8 @@ fn valid_acl_name(value: &str) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct AclView {
     namespaces: HashMap<String, NamespaceAccess>,
+    /// PostgreSQL-only schemas, keyed by namespace and lower-cased name.
+    schemas: HashMap<(String, String), SchemaAccess>,
     /// PostgreSQL tables keyed by namespace, schema and lower-cased name.
     /// `public.t` and `marts.t` are distinct relations even though only the
     /// former has a `table_name_id` row.
@@ -702,6 +734,60 @@ impl AclView {
             .await?;
         let domain_admins: HashSet<String> =
             admin_rows.iter().map(|row| row.get(0)).collect();
+
+        let schema_rows = connection
+            .query(
+                "select s.schema_namespace, s.schema_name, coalesce(s.creator, ''),
+                        s.domain
+                 from pg.schemas s",
+                &[],
+            )
+            .await?;
+        let mut schemas = HashMap::with_capacity(schema_rows.len());
+        for row in &schema_rows {
+            let namespace: String = row.get(0);
+            let schema: String = row.get(1);
+            let Some(namespace_access) = namespaces.get(&namespace) else {
+                continue;
+            };
+            let stored_creator: String = row.get(2);
+            let stored_domain: String = row.get(3);
+            // A schema registered before ownership was recorded adopts the
+            // namespace owner/domain, so an upgrade cannot silently make every
+            // namespace writer its owner.
+            let creator = if stored_creator.is_empty() {
+                namespace_access.creator.clone()
+            } else {
+                stored_creator
+            };
+            let domain = if stored_domain.is_empty() {
+                namespace_access.domain.clone()
+            } else {
+                stored_domain
+            };
+            let same_domain = domains.iter().any(|candidate| candidate == &domain);
+            let owner = same_domain && !creator.is_empty() && creator == user;
+            let admin = domain_admins.contains(&domain);
+            let can_use = namespace_access.privilege.can_read();
+            let can_create = if is_public_domain(&domain) {
+                namespace_access.privilege.can_write()
+            } else {
+                same_domain && (owner || admin)
+            };
+            schemas.insert(
+                (namespace.clone(), schema.to_ascii_lowercase()),
+                SchemaAccess {
+                    namespace,
+                    schema,
+                    domain,
+                    creator,
+                    owner,
+                    admin,
+                    can_use,
+                    can_create,
+                },
+            );
+        }
 
         let table_rows = connection
             .query(
@@ -830,6 +916,7 @@ impl AclView {
 
         Ok(Self {
             namespaces,
+            schemas,
             tables,
             domain_admins,
         })
@@ -1156,6 +1243,34 @@ impl AclView {
             .get(namespace)
             .map(|access| access.privilege)
             .unwrap_or(Privilege::None)
+    }
+
+    /// Effective ownership/access of one PostgreSQL schema.
+    ///
+    /// `public` has no `pg.schemas` row; it inherits the namespace owner and
+    /// write privilege. A custom schema's `can_use` follows the current
+    /// namespace privilege (a cross-domain table grant can make an otherwise
+    /// invisible namespace readable after the schema map was built).
+    pub fn schema_access(&self, namespace: &str, schema: &str) -> Option<SchemaAccess> {
+        let namespace_access = self.namespaces.get(namespace)?;
+        if schema.eq_ignore_ascii_case(PUBLIC_PG_SCHEMA) {
+            return Some(SchemaAccess {
+                namespace: namespace.to_string(),
+                schema: PUBLIC_PG_SCHEMA.to_string(),
+                domain: namespace_access.domain.clone(),
+                creator: namespace_access.creator.clone(),
+                owner: namespace_access.owner,
+                admin: namespace_access.admin,
+                can_use: namespace_access.privilege.can_read(),
+                can_create: namespace_access.privilege.can_write(),
+            });
+        }
+        let mut access = self
+            .schemas
+            .get(&(namespace.to_string(), schema.to_ascii_lowercase()))?
+            .clone();
+        access.can_use = namespace_access.privilege.can_read();
+        Some(access)
     }
 
     pub fn table_access_in_schema(

@@ -967,8 +967,12 @@ CREATE POLICY pg_views_write_acl ON pg.views FOR ALL
 CREATE POLICY pg_schemas_read_acl ON pg.schemas FOR SELECT
     USING (lakesoul_namespace_privilege(schema_namespace, current_user) <> 'none');
 CREATE POLICY pg_schemas_write_acl ON pg.schemas FOR ALL
-    USING (lakesoul_namespace_privilege(schema_namespace, current_user) = 'rw')
-    WITH CHECK (lakesoul_namespace_privilege(schema_namespace, current_user) = 'rw');
+    USING (lakesoul_namespace_privilege(schema_namespace, current_user) = 'rw'
+           AND (creator = current_user
+                OR lakesoul_is_domain_admin(domain, current_user)))
+    WITH CHECK (lakesoul_namespace_privilege(schema_namespace, current_user) = 'rw'
+                AND (creator = current_user
+                     OR lakesoul_is_domain_admin(domain, current_user)));
 
 -- Federation servers and foreign tables follow their domain. Public objects
 -- are readable by every domain; writes stay with the creator or a space

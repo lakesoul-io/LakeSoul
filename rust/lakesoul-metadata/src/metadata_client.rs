@@ -686,6 +686,10 @@ pub enum PgSchemaChange {
     Create {
         namespace: String,
         schema: String,
+        /// Connection user that owns the schema.
+        creator: String,
+        /// Domain the creator belongs to; schema DDL is restricted to it.
+        domain: String,
         if_not_exists: bool,
     },
     /// Remove the schema registration after all contained tables and views
@@ -3109,6 +3113,8 @@ impl MetaDataClient {
             let PgSchemaChange::Create {
                 namespace,
                 schema,
+                creator,
+                domain,
                 if_not_exists,
             } = change
             else {
@@ -3116,9 +3122,11 @@ impl MetaDataClient {
             };
             let inserted = transaction
                 .execute(
-                    "insert into pg.schemas (schema_namespace, schema_name) \
-                     values ($1::TEXT, $2::TEXT) on conflict do nothing",
-                    &[namespace, schema],
+                    "insert into pg.schemas \
+                       (schema_namespace, schema_name, creator, domain) \
+                     values ($1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT) \
+                     on conflict do nothing",
+                    &[namespace, schema, creator, domain],
                 )
                 .await?;
             if inserted == 0 && !*if_not_exists {
@@ -3786,15 +3794,19 @@ impl MetaDataClient {
         &self,
         namespace: &str,
         schema: &str,
+        creator: &str,
+        domain: &str,
     ) -> Result<bool> {
         let pool = self.pooled_client();
         let pool = pool.lock().await.clone();
         let created = pool
             .execute(
-                "insert into pg.schemas (schema_namespace, schema_name) \
-                 values ($1::TEXT, $2::TEXT) on conflict do nothing",
+                "insert into pg.schemas \
+                   (schema_namespace, schema_name, creator, domain) \
+                 values ($1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT) \
+                 on conflict do nothing",
                 QueryType::RW,
-                &[&namespace, &schema],
+                &[&namespace, &schema, &creator, &domain],
             )
             .await?;
         Ok(created > 0)

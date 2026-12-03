@@ -54,5 +54,7 @@ python3 script/metadata_migrate.py migrate \
 
 4.1 尚未发布，因此 4.0 之后的所有元数据变更都合并到了
 `V4000001__release_4_1_0.sql`，包括 `table_info.pg_schema`、PostgreSQL
-schema registry 和 `pg.views`。全新部署的 `script/meta_init.sql` 会创建同样的
-对象。4.1 发布后请新增版本化迁移文件，不要再修改 `V4000001`。
+schema registry（`pg.schemas`，含每个 schema 的 `creator`/`domain`）和
+`pg.views`。升级时已有 schema 会继承 namespace 的 creator/domain。全新部署的
+`script/meta_init.sql` 会创建同样的对象。4.1 发布后请新增版本化迁移文件，
+不要再修改 `V4000001`。

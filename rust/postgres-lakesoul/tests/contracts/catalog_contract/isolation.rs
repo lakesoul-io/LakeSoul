@@ -248,22 +248,30 @@ async fn search_path_cannot_bypass_database(
         show_search_path(peer_client, "iso-search-path-peer-default").await?;
 
     // A path whose first entry is another namespace, then `public`. If the
-    // namespace were treated as a schema, `peer` rows would win here.
+    // namespace were treated as a schema, `peer` rows would win here. It is
+    // refused instead of being accepted as a silent no-op.
     let path = format!("{peer}, public");
-    scoped
-        .batch_execute(&format!("SET search_path = '{path}'"))
+    let error = scoped
+        .simple_query(&format!("SET search_path = '{path}'"))
         .await
-        .with_context(|| {
-            format!("case=iso-search-path SQL=SET search_path = '{path}' expected SET to be accepted")
-        })?;
+        .expect_err("a custom search_path must be refused");
+    ensure!(
+        error.as_db_error().is_some_and(
+            |db| db.code() == &tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED
+        ),
+        "case=iso-search-path SQL=SET search_path = '{path}' expected 0A000, got {error}"
+    );
 
-    // No silent positive no-op: the SET must actually be recorded and visible
-    // on this connection, even though it does not change resolution.
+    // The public-only path stays accepted, but does not change resolution.
+    scoped
+        .batch_execute("SET search_path = 'public, pg_catalog'")
+        .await
+        .context("case=iso-search-path SQL=SET search_path = 'public, pg_catalog'")?;
     let observed = show_search_path(&scoped, "iso-search-path-set").await?;
     ensure!(
-        observed == path,
-        "case=iso-search-path SQL=SET search_path = '{path}' expected SHOW search_path \
-         to report {path:?}, actual {observed:?}"
+        observed == "public, pg_catalog",
+        "case=iso-search-path expected SHOW search_path to report \
+         'public, pg_catalog', actual {observed:?}"
     );
 
     let columns = mapping_columns();

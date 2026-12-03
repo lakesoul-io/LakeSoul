@@ -53,6 +53,16 @@ index maintenance use the table identity the catalog resolved, so a vector or
 text index on `marts.t` never touches `public.t`; `SHOW TAGS schema.table`
 resolves the same relation.
 
+A custom schema records the creating user and domain. Namespace readers may
+use it, but only its owner or a domain administrator may create objects in it
+or drop it; `has_schema_privilege(schema, 'USAGE'|'CREATE')` reports that rule.
+`public` keeps the namespace-write rule. Explicit `GRANT`/`REVOKE ON SCHEMA`
+is not modeled. `DROP SCHEMA ... CASCADE`, `ALTER SCHEMA` and
+`COMMENT ON SCHEMA` are refused with `0A000`; empty the schema first.
+`SET search_path` / `SET SCHEMA` accepts only `public` and `pg_catalog`
+entries: unqualified names always resolve through `public`, so a custom path
+is refused instead of being accepted as a misleading no-op.
+
 ## Refused
 
 These return SQLSTATE `0A000` rather than being silently ignored:
@@ -83,6 +93,13 @@ These return SQLSTATE `0A000` rather than being silently ignored:
 - btree/hash/GiST/BRIN indexes, expression, multi-column and partial indexes
 - `DROP INDEX`, `REINDEX INDEX/SCHEMA/DATABASE` (use the per-column
   `lakesoul_drop_vector_index` function and `REINDEX TABLE`)
+- `CREATE SCHEMA AUTHORIZATION`, `DROP SCHEMA ... CASCADE`, `ALTER SCHEMA`
+  and `COMMENT ON SCHEMA`; empty the schema with `DROP TABLE`/`DROP VIEW`
+  first
+- `GRANT`/`REVOKE ... ON SCHEMA`; schema access follows its creator/domain and
+  the namespace privilege
+- `SET search_path` / `SET SCHEMA` to anything other than `public`/`pg_catalog`;
+  use schema-qualified names
 - `STORED AS` / `LOCATION` in DDL (use `WITH (file_format = ...)`)
 - PostgreSQL extensions, PL/pgSQL and `LISTEN`/`NOTIFY`
 

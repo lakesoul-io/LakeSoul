@@ -29,11 +29,12 @@ use datafusion::datasource::ViewTable;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
-    AlterTable, AlterTableOperation, ColumnDef, ColumnOption, ConstraintCharacteristics,
-    CreateTable, CreateTableOptions, CreateView, DataType as SqlDataType,
-    ExactNumberInfo, Expr, HiveDistributionStyle, Ident, IndexColumn, IndexOption,
-    IndexType, ObjectName, ObjectType, Owner, Query, RenameTableNameKind, SchemaName,
-    SqlOption, Statement, TableConstraint, TimezoneInfo, UnaryOperator, Value,
+    AlterTable, AlterTableOperation, ColumnDef, ColumnOption, CommentObject,
+    ConstraintCharacteristics, CreateTable, CreateTableOptions, CreateView,
+    DataType as SqlDataType, ExactNumberInfo, Expr, HiveDistributionStyle, Ident,
+    IndexColumn, IndexOption, IndexType, ObjectName, ObjectType, Owner, Query,
+    RenameTableNameKind, SchemaName, SqlOption, Statement, TableConstraint, TimezoneInfo,
+    UnaryOperator, Value,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -335,6 +336,28 @@ impl DdlStatementHook {
         schema_for(context, &self.database, schema)
     }
 
+    /// The user and domain a new schema belongs to.
+    ///
+    /// Under `--rbac` the token's group is the creator's domain; the server's
+    /// write domain is only a fallback for non-RBAC or pre-cluster sessions.
+    fn schema_owner(&self, context: &SessionContext) -> (String, String) {
+        let state = context.state();
+        let identity = state
+            .config()
+            .options()
+            .extensions
+            .get::<crate::session::PgIdentityConfig>();
+        let creator = identity
+            .map(|identity| identity.user.clone())
+            .filter(|user| !user.is_empty())
+            .unwrap_or_else(|| self.user.clone());
+        let domain = identity
+            .and_then(|identity| identity.domain.clone())
+            .or_else(|| self.domain.clone())
+            .unwrap_or_else(|| PUBLIC_SCHEMA.to_string());
+        (creator, domain)
+    }
+
     /// Table name from a PG object name.
     ///
     /// One part is `public.<name>`; two parts must name the `public` schema;
@@ -419,6 +442,7 @@ impl DdlStatementHook {
         reject_unsupported_create(create)?;
         crate::acl::require_namespace_write(context, &self.database)?;
         let table = self.target(&create.name)?;
+        crate::acl::require_schema_create(context, &self.database, &table.schema)?;
         self.ensure_no_view(&table, context)?;
         let (schema, primary_key) = build_schema(&create.columns, &create.constraints)?;
         let primary_keys = primary_key_names(&schema, primary_key.as_deref());
@@ -669,6 +693,7 @@ impl DdlStatementHook {
         reject_unsupported_ctas(create)?;
         crate::acl::require_namespace_write(context, &self.database)?;
         let table = self.target(&create.name)?;
+        crate::acl::require_schema_create(context, &self.database, &table.schema)?;
         self.ensure_no_view(&table, context)?;
         if crate::temp_table::temp_catalog(context)
             .is_some_and(|temp| temp.exists(&table.table))
@@ -1196,6 +1221,7 @@ impl DdlStatementHook {
         Self::reject_unsupported_view(create)?;
         crate::acl::require_namespace_write(context, &self.database)?;
         let table = self.target(&create.name)?;
+        crate::acl::require_schema_create(context, &self.database, &table.schema)?;
         let catalog = self.views(context)?;
         let schema_provider = self.schema_provider(context, &table.schema)?;
         let key = table.qualified();
@@ -1519,6 +1545,7 @@ impl DdlStatementHook {
     ) -> PgWireResult<Response> {
         let name = simple_schema_name(schema_name)?;
         crate::acl::require_namespace_write(context, &self.database)?;
+        let (creator, domain) = self.schema_owner(context);
         let catalog = context
             .state()
             .catalog_list()
@@ -1595,11 +1622,16 @@ impl DdlStatementHook {
             state
                 .catalog
                 .register_schema(name.clone(), provider as Arc<dyn SchemaProvider>);
-            state.ddl.record_schema_create(&name, if_not_exists);
+            state.ddl.record_schema_create(
+                &name,
+                if_not_exists,
+                creator.clone(),
+                domain.clone(),
+            );
         } else {
             let created = self
                 .client
-                .create_pg_schema_if_not_exists(&self.database, &name)
+                .create_pg_schema_if_not_exists(&self.database, &name, &creator, &domain)
                 .await
                 .map_err(|error| {
                     user_error(
@@ -1625,13 +1657,20 @@ impl DdlStatementHook {
         &self,
         if_exists: bool,
         names: &[ObjectName],
+        cascade: bool,
         context: &SessionContext,
         transaction: Option<&crate::transaction::SharedTransaction>,
     ) -> PgWireResult<Response> {
-        // A schema is a namespace object; dropping one is DDL on the
-        // database, not a read. `pg.schemas` has no per-schema owner yet, so
-        // namespace write is the strongest check available (the creator/admin
-        // refinement belongs to the schema-ACL work).
+        if cascade {
+            return Err(feature_not_supported(
+                "DROP SCHEMA ... CASCADE is not supported: drop the tables and \
+                 views in the schema first"
+                    .to_string(),
+            ));
+        }
+        // A schema is a namespace object; dropping one is DDL on the database,
+        // not a read. Namespace write is the upper bound; the per-schema
+        // owner/domain check runs below once the target is resolved.
         crate::acl::require_namespace_write(context, &self.database)?;
         let catalog = context
             .state()
@@ -1709,6 +1748,7 @@ impl DdlStatementHook {
                     format!("schema \"{schema}\" does not exist"),
                 ));
             }
+            crate::acl::require_schema_ddl(context, &self.database, schema)?;
             // The local provider listing is a snapshot; emptiness must be
             // decided from live metadata plus this block's staged table and
             // view changes, so neither a peer's object nor a table created
@@ -2397,6 +2437,20 @@ impl DdlStatementHook {
             database_options(statement)?;
             return Ok(());
         }
+        if matches!(
+            statement,
+            Statement::Comment {
+                object_type: CommentObject::Schema,
+                ..
+            } | Statement::AlterSchema(_)
+        ) {
+            return Err(feature_not_supported(
+                "ALTER SCHEMA and COMMENT ON SCHEMA are not supported: \
+                 schema comments and rename/owner changes have no LakeSoul \
+                 metadata representation"
+                    .to_string(),
+            ));
+        }
         if let Statement::CreateSchema {
             schema_name,
             with,
@@ -2417,9 +2471,17 @@ impl DdlStatementHook {
         if let Statement::Drop {
             object_type: ObjectType::Schema,
             names,
+            cascade,
             ..
         } = statement
         {
+            if *cascade {
+                return Err(feature_not_supported(
+                    "DROP SCHEMA ... CASCADE is not supported: drop the tables \
+                     and views in the schema first"
+                        .to_string(),
+                ));
+            }
             for name in names {
                 let parts = name_parts(name)?;
                 let [schema] = parts.as_slice() else {
@@ -2584,14 +2646,31 @@ impl DdlStatementHook {
                 )
                 .await
             }
+            Statement::Comment {
+                object_type: CommentObject::Schema,
+                ..
+            }
+            | Statement::AlterSchema(_) => Err(feature_not_supported(
+                "ALTER SCHEMA and COMMENT ON SCHEMA are not supported: \
+                 schema comments and rename/owner changes have no LakeSoul \
+                 metadata representation"
+                    .to_string(),
+            )),
             Statement::Drop {
                 object_type: ObjectType::Schema,
                 if_exists,
                 names,
+                cascade,
                 ..
             } => {
-                self.drop_schema(*if_exists, names, session_context, block.as_ref())
-                    .await
+                self.drop_schema(
+                    *if_exists,
+                    names,
+                    *cascade,
+                    session_context,
+                    block.as_ref(),
+                )
+                .await
             }
             Statement::CreateView(create) => {
                 self.create_view(create, session_context, block.as_ref())
@@ -2751,6 +2830,11 @@ fn ddl_verb(statement: &Statement) -> Option<&'static str> {
             ..
         } => Some("DROP SCHEMA"),
         Statement::AlterTable(_) => Some("ALTER TABLE"),
+        Statement::AlterSchema(_) => Some("ALTER SCHEMA"),
+        Statement::Comment {
+            object_type: CommentObject::Schema,
+            ..
+        } => Some("COMMENT ON SCHEMA"),
         _ => None,
     }
 }

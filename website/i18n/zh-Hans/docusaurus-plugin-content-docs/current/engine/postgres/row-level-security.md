@@ -308,9 +308,9 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
   federation / 表 owner 规则，不能在这里配置策略或列级授权。
 - 只有视图的创建者或视图所在域的空间管理员可以替换、删除或重命名视图；同域的
   普通读者不能接管其他用户的视图。
-- PostgreSQL schema 还没有独立的 owner。`CREATE SCHEMA` / `DROP SCHEMA` 要求
-  namespace 写权限，因此只读用户不能删除空 schema；但 namespace writer 仍然可以
-  修改其他用户的 schema。
+- `CREATE SCHEMA` 会在 `pg.schemas` 记录创建者与 domain。`DROP SCHEMA` 要求
+  namespace 写权限以及 schema 归属（或所属 domain 管理员）；在自定义 schema 中
+  创建对象也要求同样的归属。`public` 继续沿用 namespace 写权限。
 - 一条 `ALTER TABLE` 中不能把 `ENABLE ROW LEVEL SECURITY` 与其他 ALTER 动作混用。
 - 受 RLS 约束的表上拒绝 `INSERT ... RETURNING` 和 `UPDATE ... RETURNING`；
   只有列级 `SELECT` 权限时也拒绝 `INSERT ... RETURNING`。
@@ -324,7 +324,10 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
   `information_schema.tables` 的列表中。
 - `has_table_privilege`、`has_any_column_privilege` 和
   `has_column_privilege` 只对当前会话用户作答；显式传入其他用户返回 `false`。
-  `has_schema_privilege` 和 `has_database_privilege` 仍返回 stock 的恒 true。
+  `has_schema_privilege` 按 schema 归属判断：`USAGE` 要求 namespace 可读，
+  `CREATE` 要求 schema 的创建者或所属 domain 管理员（`public` 则沿用
+  namespace 写权限）。显式 `GRANT ON SCHEMA` 未建模。
+  `has_database_privilege` 仍返回 stock 的恒 true。
 - `pg_class.relacl` 只显示当前用户的表级条目，不显示其他角色的授权；
   `pg_attribute.attacl` 未填充。`psql \dp` 的列权限和策略两列为空。
 - Flight SQL 尚未应用这些规则；pg-wire 是唯一强制执行规则的 SQL 入口。对象存储仍需

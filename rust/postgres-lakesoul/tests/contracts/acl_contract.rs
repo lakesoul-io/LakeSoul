@@ -2467,3 +2467,90 @@ async fn schema_qualified_acl_contract() -> Result<()> {
     })
     .await
 }
+
+/// A custom schema is owned by its creator's domain: namespace readers may
+/// use it, but only the owner (or a domain administrator) may create objects
+/// in it or drop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_ownership_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let schema = unique("owned_schema");
+            let table = format!("{schema}.t");
+
+            let alice =
+                connect_as(h, "schema-owner-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            let bob =
+                connect_as(h, "schema-owner-bob", &namespace, "bob", &bob_token).await?;
+
+            alice
+                .batch_execute(&format!("CREATE SCHEMA {schema}"))
+                .await?;
+            // Let the peer connection refresh its ACL view.
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            bob.simple_query("SELECT 1").await?;
+
+            let alice_privileges = alice
+                .query_one(
+                    &format!(
+                        "SELECT has_schema_privilege('{schema}', 'USAGE'), \
+                                has_schema_privilege('{schema}', 'CREATE')"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                alice_privileges.get::<_, bool>(0) && alice_privileges.get::<_, bool>(1),
+                "the schema creator must hold USAGE and CREATE"
+            );
+
+            let bob_privileges = bob
+                .query_one(
+                    &format!(
+                        "SELECT has_schema_privilege('{schema}', 'USAGE'), \
+                                has_schema_privilege('{schema}', 'CREATE')"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                bob_privileges.get::<_, bool>(0),
+                "a same-domain reader must hold USAGE"
+            );
+            ensure!(
+                !bob_privileges.get::<_, bool>(1),
+                "a same-domain reader must not hold CREATE"
+            );
+
+            ensure!(
+                sqlstate(&bob, &format!("CREATE TABLE {schema}.bob_t (id INT)")).await?
+                    == "42501",
+                "a non-owner must not create a table in another user's schema"
+            );
+            ensure!(
+                sqlstate(&bob, &format!("DROP SCHEMA {schema}")).await? == "42501",
+                "a non-owner must not drop another user's schema"
+            );
+            ensure!(
+                sqlstate(&alice, &format!("GRANT USAGE ON SCHEMA {schema} TO bob"))
+                    .await?
+                    == "0A000",
+                "explicit schema grants are not modeled"
+            );
+
+            alice
+                .batch_execute(&format!("CREATE TABLE {table} (id INT)"))
+                .await?;
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            alice
+                .batch_execute(&format!("DROP SCHEMA {schema}"))
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}

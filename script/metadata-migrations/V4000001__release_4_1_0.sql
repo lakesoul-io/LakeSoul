@@ -915,19 +915,39 @@ create table if not exists pg.schemas
 (
     schema_namespace text not null references namespace (namespace) on delete cascade,
     schema_name      text not null,
+    creator          text not null default '',
+    domain           text not null default 'public',
     created_at       timestamptz not null default now(),
     primary key (schema_namespace, schema_name)
 );
 
+-- Existing deployments predate schema ownership. Keep the default for
+-- `public`-domain namespaces and adopt the namespace creator/domain for the
+-- others, so an old schema is owned by the namespace owner rather than by
+-- every writer.
+alter table pg.schemas
+    add column if not exists creator text not null default '',
+    add column if not exists domain text not null default 'public';
+
+update pg.schemas s
+set creator = coalesce(nullif(s.creator, ''), n.creator, ''),
+    domain = case
+                 when s.domain = '' or s.domain = 'public' then n.domain
+                 else s.domain
+             end
+from namespace n
+where n.namespace = s.schema_namespace
+  and (s.creator = '' or s.domain = '' or s.domain = 'public');
+
 -- Backfill schemas that already own a table or view. `public` is implicit and
--- stays out of the registry.
-insert into pg.schemas (schema_namespace, schema_name)
-select distinct ti.table_namespace, ti.pg_schema
+-- stays out of the registry. New rows adopt the namespace owner/domain.
+insert into pg.schemas (schema_namespace, schema_name, creator, domain)
+select distinct ti.table_namespace, ti.pg_schema, coalesce(n.creator, ''), n.domain
 from table_info ti
 join namespace n on n.namespace = ti.table_namespace
 where ti.pg_schema <> 'public'
 union
-select distinct v.view_namespace, v.view_schema
+select distinct v.view_namespace, v.view_schema, coalesce(n.creator, ''), n.domain
 from pg.views v
 join namespace n on n.namespace = v.view_namespace
 where v.view_schema <> 'public'

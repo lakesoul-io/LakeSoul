@@ -71,7 +71,7 @@ use datafusion::logical_expr::{EmptyRelation, LogicalPlan};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::sqlparser::ast::{
     ContextModifier, DiscardObject, Expr, Ident, ObjectName, Reset, ResetStatement, Set,
-    Statement,
+    Statement, Value,
 };
 use datafusion_postgres::QueryHook;
 use datafusion_postgres::hooks::HookClient;
@@ -493,6 +493,32 @@ impl SessionSettingsHook {
                     .eq_ignore_ascii_case(TIME_TRAVEL_PARAMETER) =>
             {
                 Some(assign_time_travel(scope, values, client))
+            }
+            Set::SingleAssignment {
+                hivevar: false,
+                variable,
+                values,
+                ..
+            } if {
+                let name = normalized_parameter(variable);
+                name.eq_ignore_ascii_case("search_path")
+                    || name.eq_ignore_ascii_case("schema")
+            } =>
+            {
+                // Resolution is schema-qualified only. Accepting a custom
+                // search_path while still resolving unqualified names through
+                // `public` silently writes the wrong table; keep the common
+                // public/pg_catalog path working and refuse anything else.
+                if public_search_path(values) {
+                    None
+                } else {
+                    Some(Err(feature_not_supported(
+                        "SET search_path to a custom schema is not supported: \
+                         use schema-qualified names (only public and \
+                         pg_catalog are accepted)"
+                            .to_string(),
+                    )))
+                }
             }
             Set::SingleAssignment {
                 scope,
@@ -1234,6 +1260,49 @@ fn feature_not_supported(message: String) -> PgWireError {
     )))
 }
 
+/// Whether a search path only selects schemas this endpoint resolves.
+///
+/// `$user` is accepted because PostgreSQL's built-in default contains it; it
+/// is not materialized here and unqualified names still resolve through
+/// `public`.
+pub(crate) fn is_public_search_path(paths: &[String]) -> bool {
+    let mut seen = false;
+    for path in paths {
+        for part in path.split(',') {
+            let part = part.trim().trim_matches('"').to_ascii_lowercase();
+            if part.is_empty() {
+                continue;
+            }
+            seen = true;
+            if !matches!(part.as_str(), "public" | "pg_catalog" | "$user") {
+                return false;
+            }
+        }
+    }
+    seen
+}
+
+/// Evaluate the VALUES of `SET search_path` / `SET SCHEMA`.
+fn public_search_path(values: &[Expr]) -> bool {
+    let mut paths = Vec::with_capacity(values.len());
+    for value in values {
+        match value {
+            Expr::Identifier(ident) => paths.push(ident.value.clone()),
+            Expr::Value(value) => match &value.value {
+                Value::SingleQuotedString(value)
+                | Value::EscapedStringLiteral(value)
+                | Value::UnicodeStringLiteral(value) => paths.push(value.clone()),
+                Value::Placeholder(value) if value.eq_ignore_ascii_case("DEFAULT") => {
+                    return true;
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    is_public_search_path(&paths)
+}
+
 /// Rewrite a single-statement `RESET TIME ZONE` into `RESET timezone`.
 ///
 /// sqlparser's `RESET` parser reads one object name, so the PostgreSQL
@@ -1257,6 +1326,33 @@ pub(crate) fn rewrite_reset_time_zone(sql: &str) -> Option<String> {
     is_reset.then(|| "RESET timezone".to_string())
 }
 
+/// Rewrite `SET SCHEMA <value>` into `SET search_path = <value>`.
+///
+/// sqlparser's `SET` parser expects `name = value` or `name TO value` and
+/// rejects PostgreSQL's `SET SCHEMA 'name'` form. The rewrite is exact: the
+/// whole input must be that one statement.
+pub(crate) fn rewrite_set_schema(sql: &str) -> Option<String> {
+    let body = sql.trim().trim_end_matches(';').trim_end();
+    if !body
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("set"))
+    {
+        return None;
+    }
+    let rest = body[3..].trim_start();
+    if !rest
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("schema"))
+    {
+        return None;
+    }
+    let value = rest[6..].trim_start();
+    if value.is_empty() || value.contains(';') {
+        return None;
+    }
+    Some(format!("SET search_path = {value}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1268,6 +1364,25 @@ mod tests {
             PgWireError::UserError(info) => Some(info.code.as_str()),
             _ => None,
         }
+    }
+
+    #[test]
+    fn set_schema_rewrite_is_exact() {
+        assert_eq!(
+            rewrite_set_schema("SET SCHEMA 'public'").as_deref(),
+            Some("SET search_path = 'public'")
+        );
+        assert_eq!(
+            rewrite_set_schema("  set schema \"marts\" ; ").as_deref(),
+            Some("SET search_path = \"marts\"")
+        );
+        assert_eq!(
+            rewrite_set_schema("SET SCHEMA DEFAULT"),
+            Some("SET search_path = DEFAULT".into())
+        );
+        assert_eq!(rewrite_set_schema("SET SCHEMA 'a'; SELECT 1"), None);
+        assert_eq!(rewrite_set_schema("SELECT 'SET SCHEMA'"), None);
+        assert_eq!(rewrite_set_schema("SET search_path = 'public'"), None);
     }
 
     #[test]

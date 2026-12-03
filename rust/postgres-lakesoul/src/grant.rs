@@ -425,6 +425,14 @@ fn parse_grant(grant: &Grant, database: &str) -> PgWireResult<ParsedAcl> {
             "AS GRANTOR, GRANTED BY and CURRENT GRANTS are not supported".to_string(),
         ));
     }
+    if matches!(grant.objects.as_ref(), Some(GrantObjects::Schemas(_))) {
+        return Err(feature_not_supported(
+            "GRANT/REVOKE ON SCHEMA is not supported: schema access follows \
+             its creator/domain and the namespace privilege; grant table \
+             privileges instead"
+                .to_string(),
+        ));
+    }
     let (table, columns) = grant_parts(&grant.privileges)?;
     Ok(ParsedAcl {
         grant: true,
@@ -443,6 +451,14 @@ fn parse_revoke(revoke: &Revoke, database: &str) -> PgWireResult<ParsedAcl> {
     }
     // CASCADE/RESTRICT is accepted as a no-op: there are no dependent grants
     // to cascade to in the LakeSoul ACL model.
+    if matches!(revoke.objects.as_ref(), Some(GrantObjects::Schemas(_))) {
+        return Err(feature_not_supported(
+            "GRANT/REVOKE ON SCHEMA is not supported: schema access follows \
+             its creator/domain and the namespace privilege; grant table \
+             privileges instead"
+                .to_string(),
+        ));
+    }
     let (table, columns) = revoke_parts(&revoke.privileges)?;
     Ok(ParsedAcl {
         grant: false,

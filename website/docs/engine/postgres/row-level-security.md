@@ -346,9 +346,10 @@ the transfer.
 - A view may be replaced, dropped or renamed only by its creator or a space
   administrator of the view's domain; another reader in the same domain cannot
   take over someone else's view.
-- A PostgreSQL schema has no per-schema owner yet. `CREATE SCHEMA` and
-  `DROP SCHEMA` require namespace write, so a read-only user cannot remove an
-  empty schema, but a namespace writer can still modify another user's schema.
+- `CREATE SCHEMA` records the creator and domain in `pg.schemas`. `DROP SCHEMA`
+  requires namespace write plus schema ownership (or a domain administrator);
+  creating objects in a custom schema requires the same ownership. `public`
+  keeps the namespace-write rule.
 - `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` cannot be combined with other
   `ALTER TABLE` actions in one statement.
 - `INSERT ... RETURNING` and `UPDATE ... RETURNING` are refused on a table
@@ -368,8 +369,11 @@ the transfer.
   tables and are not listed in `information_schema.tables`.
 - `has_table_privilege`, `has_any_column_privilege` and `has_column_privilege`
   only answer for the session user; an explicit other-user argument returns
-  `false`. `has_schema_privilege` and `has_database_privilege` still return the
-  stock always-true answer.
+  `false`. `has_schema_privilege` follows schema ownership: `USAGE` requires
+  namespace read, `CREATE` requires the schema owner or a domain
+  administrator (for `public`, namespace write). Explicit `GRANT ON SCHEMA`
+  is not modeled. `has_database_privilege` still returns the stock
+  always-true answer.
 - `pg_class.relacl` shows only the session user's table-level entry, not every
   role's grant, and `pg_attribute.attacl` is not populated. `psql \dp` therefore
   leaves its column and policy columns blank.
