@@ -577,6 +577,12 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   列表是固定集合），直接查询可用。
 - `pg_class.relacl` 只显示当前用户的一条，不展开其他角色；`pg_attribute.attacl`
   未填充，`\dp` 的列权限和策略列为空。
+- 视图的替换、删除和重命名要求视图创建者或视图所在域的空间管理员；同域普通
+  读者即使能写 namespace，也不能接管其他用户的视图。
+- metadata 侧的 `table_snapshot` / `snapshot_commit` / `table_snapshot_tag`
+  和 index control plane 表已启用 RLS，按 `lakesoul_table_privilege` 过滤；
+  `pg.views` / `pg.schemas` 按 namespace 权限过滤。pg-wire 服务以表 owner
+  连接，不受这些策略限制。
 - Flight SQL 尚未接入；规则已在 pg-wire 侧独立，可迁移复用。
 
 ### 10.8 部署与测试

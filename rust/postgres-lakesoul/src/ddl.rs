@@ -895,6 +895,31 @@ impl DdlStatementHook {
         })
     }
 
+    /// Require ownership of an existing view for replace, drop and rename.
+    ///
+    /// Views follow the table DDL rule: the creator or a space administrator
+    /// of the view's domain owns it. A cross-domain session is an ordinary
+    /// reader even when the namespace is writable in the cluster's domain.
+    fn require_view_ownership(
+        &self,
+        info: &PgViewInfo,
+        context: &SessionContext,
+    ) -> PgWireResult<()> {
+        let Some(acl) = crate::acl::pg_acl(context) else {
+            return Ok(());
+        };
+        let write_domain = self.domain.as_deref().unwrap_or("public");
+        if info.domain == write_domain
+            && (info.creator == self.user || acl.acl.view().is_domain_admin(&info.domain))
+        {
+            return Ok(());
+        }
+        Err(user_error(
+            crate::acl::INSUFFICIENT_PRIVILEGE,
+            format!("must be owner of view \"{}\"", info.view_name),
+        ))
+    }
+
     /// A persistent view and a table share one PostgreSQL namespace.
     fn ensure_no_view(
         &self,
@@ -1075,7 +1100,7 @@ impl DdlStatementHook {
                 format!("relation \"{table}\" already exists"),
             ));
         }
-        if existing.is_some() {
+        if let Some(existing) = &existing {
             if create.if_not_exists {
                 return Ok(Response::Execution(Tag::new("CREATE VIEW")));
             }
@@ -1085,6 +1110,7 @@ impl DdlStatementHook {
                     format!("relation \"{table}\" already exists"),
                 ));
             }
+            self.require_view_ownership(existing, context)?;
         }
 
         let definition = create.query.to_string();
@@ -1214,6 +1240,7 @@ impl DdlStatementHook {
                     format!("view \"{table}\" does not exist"),
                 ));
             };
+            self.require_view_ownership(&info, context)?;
             targets.push((table, info));
         }
         if let Some(transaction) = transaction {
@@ -1273,6 +1300,7 @@ impl DdlStatementHook {
         let Some(info) = catalog.info(&table.schema, &table.table).or(pending) else {
             return Ok(None);
         };
+        self.require_view_ownership(&info, context)?;
         let new_name = match table_name {
             RenameTableNameKind::As(name) | RenameTableNameKind::To(name) => name,
         };

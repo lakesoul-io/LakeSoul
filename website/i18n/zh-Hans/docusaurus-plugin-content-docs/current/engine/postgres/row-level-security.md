@@ -255,6 +255,16 @@ Policies:
 `pg_policy.polroles` 和 `pg_policies.roles` 以文本返回，不是 PostgreSQL 的
 `oid[]` / `name[]`。
 
+## Metadata 表
+
+直接连接 metadata 数据库的客户端同样受表 ACL 约束：`table_snapshot`、
+`snapshot_commit`、`table_snapshot_tag`、`index_shard`、`index_commit`、
+`index_lease`、`index_read_lease` 和 `index_drop` 只在
+`lakesoul_table_privilege` 返回 `ro` 或 `rw` 时可见，写入要求 `rw`；读者仍可
+获取和释放 index read lease。PostgreSQL 前端对象 `pg.views` 和 `pg.schemas`
+按 namespace 权限过滤，直连客户端只能看到自己有读权限的 namespace 下的视图和
+schema。pg-wire 服务以 metadata 表 owner 连接，不受这些策略限制。
+
 ## 直连文件访问
 
 RLS 和列过滤由 SQL 引擎执行。直接用 Spark、Flink、Python 或普通 S3 客户端读取表的
@@ -280,6 +290,8 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
   `relacl` 恒为 NULL。
 - 策略 DDL 和列级授权只适用于 LakeSoul 表。foreign table 和视图仍遵循
   federation / 表 owner 规则，不能在这里配置策略或列级授权。
+- 只有视图的创建者或视图所在域的空间管理员可以替换、删除或重命名视图；同域的
+  普通读者不能接管其他用户的视图。
 - 一条 `ALTER TABLE` 中不能把 `ENABLE ROW LEVEL SECURITY` 与其他 ALTER 动作混用。
 - 受 RLS 约束的表上拒绝 `INSERT ... RETURNING` 和 `UPDATE ... RETURNING`；
   只有列级 `SELECT` 权限时也拒绝 `INSERT ... RETURNING`。

@@ -1024,6 +1024,99 @@ async fn peer_refresh_invalidates_another_connections_prepared_plan() -> Result<
     .await
 }
 
+/// Views follow the table DDL rule: only the creator or a space administrator
+/// may replace, drop or rename a view. Another reader in the same domain is
+/// refused even though the namespace itself is writable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn view_ddl_ownership_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.namespace_of(RBAC_TEAM_A)?;
+            let alice =
+                connect_as(h, "view-acl-alice", namespace, "alice", &alice_token).await?;
+            let bob = connect_as(h, "view-acl-bob", namespace, "bob", &bob_token).await?;
+            let table = unique("view_base");
+            let view = unique("view_owned");
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await
+                .context("view-acl: alice creates the base table")?;
+            alice
+                .batch_execute(&format!("INSERT INTO {table} VALUES (1, 10), (2, 20)"))
+                .await
+                .context("view-acl: alice fills the base table")?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE VIEW {view} AS SELECT id, val FROM {table}"
+                ))
+                .await
+                .context("view-acl: alice creates the view")?;
+
+            // A same-domain reader can query the view but does not own it.
+            let count: i64 = bob
+                .query_one(&format!("SELECT count(*) FROM {view}"), &[])
+                .await
+                .context("view-acl: bob reads the view")?
+                .get(0);
+            ensure!(count == 2, "bob saw {count} view rows, expected 2");
+
+            for (sql, label) in [
+                (
+                    format!(
+                        "CREATE OR REPLACE VIEW {view} AS \
+                         SELECT id, val FROM {table} WHERE id = 2"
+                    ),
+                    "replace",
+                ),
+                (format!("DROP VIEW {view}"), "drop"),
+                (
+                    format!("ALTER TABLE {view} RENAME TO {view}_stolen"),
+                    "rename",
+                ),
+            ] {
+                let code = sqlstate(&bob, &sql).await?;
+                ensure!(
+                    code == "42501",
+                    "view {label} by a non-owner gave {code}, expected 42501"
+                );
+            }
+            let count: i64 = bob
+                .query_one(&format!("SELECT count(*) FROM {view}"), &[])
+                .await
+                .context("view-acl: the view survives refused DDL")?
+                .get(0);
+            ensure!(count == 2, "the refused DDL changed the view: {count} rows");
+
+            // The creator keeps the table DDL rights.
+            alice
+                .batch_execute(&format!(
+                    "CREATE OR REPLACE VIEW {view} AS \
+                     SELECT id, val FROM {table} WHERE id = 1"
+                ))
+                .await
+                .context("view-acl: the creator replaces the view")?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {view} RENAME TO {view}_renamed"))
+                .await
+                .context("view-acl: the creator renames the view")?;
+            alice
+                .batch_execute(&format!("DROP VIEW {view}_renamed"))
+                .await
+                .context("view-acl: the creator drops the view")?;
+            alice
+                .batch_execute(&format!("DROP TABLE {table}"))
+                .await
+                .context("view-acl: drop the base table")?;
+            Ok(())
+        })
+    })
+    .await
+}
+
 /// `CREATE USER` creates a real PG login role, grants the domain RBAC roles,
 /// and records the user in the directory used by token validation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

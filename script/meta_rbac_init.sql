@@ -351,6 +351,53 @@ AS $$
     ), false);
 $$;
 
+-- Index shard prefixes are derived from a table path in the object store:
+-- `{table}/{_vector_index|_text_index}/{column}/{partition}/{bucket}`. The
+-- scheme (and, for S3, the bucket) is stripped because the store already
+-- knows it. Normalize both sides the same way to map a shard back to its
+-- table without a separate table_id column.
+CREATE OR REPLACE FUNCTION lakesoul_normalized_path(p_path TEXT)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT ltrim(
+        regexp_replace(
+            coalesce(p_path, ''), '^[A-Za-z0-9+.-]+://([^/]+/)?', ''
+        ),
+        '/'
+    );
+$$;
+
+CREATE OR REPLACE FUNCTION lakesoul_index_prefix_table_id(p_prefix TEXT)
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+    WITH base AS (
+        SELECT lakesoul_normalized_path(
+            CASE
+                WHEN strpos(p_prefix, '/_vector_index/') > 0
+                    THEN left(p_prefix, strpos(p_prefix, '/_vector_index/') - 1)
+                WHEN strpos(p_prefix, '/_text_index/') > 0
+                    THEN left(p_prefix, strpos(p_prefix, '/_text_index/') - 1)
+                ELSE p_prefix
+            END
+        ) AS path
+    )
+    SELECT p.table_id
+    FROM table_path_id p
+    CROSS JOIN base
+    WHERE lakesoul_normalized_path(p.table_path) = base.path
+    LIMIT 1;
+$$;
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS table_path_id_normalized_path_index
+    ON table_path_id (lakesoul_normalized_path(table_path));
+
 CREATE OR REPLACE FUNCTION lakesoul_table_privilege(p_table_id TEXT, p_user TEXT)
 RETURNS TEXT
 LANGUAGE sql
@@ -412,6 +459,22 @@ ALTER TABLE domain_admin ENABLE ROW LEVEL SECURITY;
 ALTER TABLE table_rls ENABLE ROW LEVEL SECURITY;
 ALTER TABLE row_policy ENABLE ROW LEVEL SECURITY;
 ALTER TABLE table_column_acl ENABLE ROW LEVEL SECURITY;
+-- Time-travel and index metadata are written by services but readable by
+-- direct metadata clients. They follow the table they describe, so a tenant
+-- role cannot enumerate another domain's snapshots or index shards.
+ALTER TABLE table_snapshot ENABLE ROW LEVEL SECURITY;
+ALTER TABLE snapshot_commit ENABLE ROW LEVEL SECURITY;
+ALTER TABLE table_snapshot_tag ENABLE ROW LEVEL SECURITY;
+ALTER TABLE index_shard ENABLE ROW LEVEL SECURITY;
+ALTER TABLE index_commit ENABLE ROW LEVEL SECURITY;
+ALTER TABLE index_lease ENABLE ROW LEVEL SECURITY;
+ALTER TABLE index_read_lease ENABLE ROW LEVEL SECURITY;
+ALTER TABLE index_drop ENABLE ROW LEVEL SECURITY;
+-- PostgreSQL front-end objects. The pg-wire service account owns these
+-- tables and bypasses RLS; a direct metadata client sees only the views and
+-- schemas of namespaces it can read.
+ALTER TABLE pg.views ENABLE ROW LEVEL SECURITY;
+ALTER TABLE pg.schemas ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS read_policy ON namespace;
 DROP POLICY IF EXISTS update_policy ON namespace;
@@ -467,6 +530,26 @@ DROP POLICY IF EXISTS row_policy_read_acl ON row_policy;
 DROP POLICY IF EXISTS row_policy_write_acl ON row_policy;
 DROP POLICY IF EXISTS table_column_acl_read_acl ON table_column_acl;
 DROP POLICY IF EXISTS table_column_acl_write_acl ON table_column_acl;
+DROP POLICY IF EXISTS table_snapshot_read_acl ON table_snapshot;
+DROP POLICY IF EXISTS table_snapshot_write_acl ON table_snapshot;
+DROP POLICY IF EXISTS snapshot_commit_read_acl ON snapshot_commit;
+DROP POLICY IF EXISTS snapshot_commit_write_acl ON snapshot_commit;
+DROP POLICY IF EXISTS table_snapshot_tag_read_acl ON table_snapshot_tag;
+DROP POLICY IF EXISTS table_snapshot_tag_write_acl ON table_snapshot_tag;
+DROP POLICY IF EXISTS index_shard_read_acl ON index_shard;
+DROP POLICY IF EXISTS index_shard_write_acl ON index_shard;
+DROP POLICY IF EXISTS index_commit_read_acl ON index_commit;
+DROP POLICY IF EXISTS index_commit_write_acl ON index_commit;
+DROP POLICY IF EXISTS index_lease_read_acl ON index_lease;
+DROP POLICY IF EXISTS index_lease_write_acl ON index_lease;
+DROP POLICY IF EXISTS index_read_lease_read_acl ON index_read_lease;
+DROP POLICY IF EXISTS index_read_lease_write_acl ON index_read_lease;
+DROP POLICY IF EXISTS index_drop_read_acl ON index_drop;
+DROP POLICY IF EXISTS index_drop_write_acl ON index_drop;
+DROP POLICY IF EXISTS pg_views_read_acl ON pg.views;
+DROP POLICY IF EXISTS pg_views_write_acl ON pg.views;
+DROP POLICY IF EXISTS pg_schemas_read_acl ON pg.schemas;
+DROP POLICY IF EXISTS pg_schemas_write_acl ON pg.schemas;
 
 -- namespace
 CREATE POLICY namespace_read_acl ON namespace FOR SELECT
@@ -581,6 +664,124 @@ CREATE POLICY table_column_acl_read_acl ON table_column_acl FOR SELECT
 CREATE POLICY table_column_acl_write_acl ON table_column_acl FOR ALL
     USING (lakesoul_can_manage_table(table_id, current_user))
     WITH CHECK (lakesoul_can_manage_table(table_id, current_user));
+
+-- Snapshots and tags follow the table they pin.
+CREATE POLICY table_snapshot_read_acl ON table_snapshot FOR SELECT
+    USING (lakesoul_table_privilege(table_id, current_user) <> 'none');
+CREATE POLICY table_snapshot_write_acl ON table_snapshot FOR ALL
+    USING (lakesoul_table_privilege(table_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_table_privilege(table_id, current_user) = 'rw');
+CREATE POLICY snapshot_commit_read_acl ON snapshot_commit FOR SELECT
+    USING (lakesoul_table_privilege(table_id, current_user) <> 'none');
+CREATE POLICY snapshot_commit_write_acl ON snapshot_commit FOR ALL
+    USING (lakesoul_table_privilege(table_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_table_privilege(table_id, current_user) = 'rw');
+CREATE POLICY table_snapshot_tag_read_acl ON table_snapshot_tag FOR SELECT
+    USING (lakesoul_table_privilege(table_id, current_user) <> 'none');
+CREATE POLICY table_snapshot_tag_write_acl ON table_snapshot_tag FOR ALL
+    USING (lakesoul_table_privilege(table_id, current_user) = 'rw')
+    WITH CHECK (lakesoul_table_privilege(table_id, current_user) = 'rw');
+
+-- Index shards are keyed by their object-store prefix. Resolve the owning
+-- table from that prefix; a missing table (dropped, or an unparseable
+-- fallback prefix) fails closed.
+CREATE POLICY index_shard_read_acl ON index_shard FOR SELECT
+    USING (lakesoul_table_privilege(
+               lakesoul_index_prefix_table_id(index_prefix), current_user
+           ) <> 'none');
+CREATE POLICY index_shard_write_acl ON index_shard FOR ALL
+    USING (lakesoul_table_privilege(
+               lakesoul_index_prefix_table_id(index_prefix), current_user
+           ) = 'rw')
+    WITH CHECK (lakesoul_table_privilege(
+                    lakesoul_index_prefix_table_id(index_prefix), current_user
+                ) = 'rw');
+CREATE POLICY index_commit_read_acl ON index_commit FOR SELECT
+    USING (EXISTS (
+        SELECT 1 FROM index_shard s
+        WHERE s.shard_id = index_commit.shard_id
+          AND lakesoul_table_privilege(
+                  lakesoul_index_prefix_table_id(s.index_prefix), current_user
+              ) <> 'none'
+    ));
+CREATE POLICY index_commit_write_acl ON index_commit FOR ALL
+    USING (EXISTS (
+        SELECT 1 FROM index_shard s
+        WHERE s.shard_id = index_commit.shard_id
+          AND lakesoul_table_privilege(
+                  lakesoul_index_prefix_table_id(s.index_prefix), current_user
+              ) = 'rw'
+    ))
+    WITH CHECK (EXISTS (
+        SELECT 1 FROM index_shard s
+        WHERE s.shard_id = index_commit.shard_id
+          AND lakesoul_table_privilege(
+                  lakesoul_index_prefix_table_id(s.index_prefix), current_user
+              ) = 'rw'
+    ));
+CREATE POLICY index_lease_read_acl ON index_lease FOR SELECT
+    USING (EXISTS (
+        SELECT 1 FROM index_shard s
+        WHERE s.shard_id = index_lease.shard_id
+          AND lakesoul_table_privilege(
+                  lakesoul_index_prefix_table_id(s.index_prefix), current_user
+              ) <> 'none'
+    ));
+CREATE POLICY index_lease_write_acl ON index_lease FOR ALL
+    USING (EXISTS (
+        SELECT 1 FROM index_shard s
+        WHERE s.shard_id = index_lease.shard_id
+          AND lakesoul_table_privilege(
+                  lakesoul_index_prefix_table_id(s.index_prefix), current_user
+              ) = 'rw'
+    ))
+    WITH CHECK (EXISTS (
+        SELECT 1 FROM index_shard s
+        WHERE s.shard_id = index_lease.shard_id
+          AND lakesoul_table_privilege(
+                  lakesoul_index_prefix_table_id(s.index_prefix), current_user
+              ) = 'rw'
+    ));
+CREATE POLICY index_read_lease_read_acl ON index_read_lease FOR SELECT
+    USING (lakesoul_table_privilege(
+               lakesoul_index_prefix_table_id(index_prefix), current_user
+           ) <> 'none');
+-- Read leases are taken by readers, not only writers: a read-only user
+-- performing an index search must be able to register and release one.
+CREATE POLICY index_read_lease_write_acl ON index_read_lease FOR ALL
+    USING (lakesoul_table_privilege(
+               lakesoul_index_prefix_table_id(index_prefix), current_user
+           ) <> 'none')
+    WITH CHECK (lakesoul_table_privilege(
+                    lakesoul_index_prefix_table_id(index_prefix), current_user
+                ) <> 'none');
+CREATE POLICY index_drop_read_acl ON index_drop FOR SELECT
+    USING (lakesoul_table_privilege(
+               lakesoul_index_prefix_table_id(index_prefix), current_user
+           ) <> 'none');
+CREATE POLICY index_drop_write_acl ON index_drop FOR ALL
+    USING (lakesoul_table_privilege(
+               lakesoul_index_prefix_table_id(index_prefix), current_user
+           ) = 'rw')
+    WITH CHECK (lakesoul_table_privilege(
+                    lakesoul_index_prefix_table_id(index_prefix), current_user
+                ) = 'rw');
+
+-- PostgreSQL-only views and schemas follow their namespace.
+CREATE POLICY pg_views_read_acl ON pg.views FOR SELECT
+    USING (lakesoul_namespace_privilege(view_namespace, current_user) <> 'none');
+CREATE POLICY pg_views_write_acl ON pg.views FOR ALL
+    USING (lakesoul_namespace_privilege(view_namespace, current_user) = 'rw'
+           AND (creator = current_user
+                OR lakesoul_is_domain_admin(domain, current_user)))
+    WITH CHECK (lakesoul_namespace_privilege(view_namespace, current_user) = 'rw'
+                AND (creator = current_user
+                     OR lakesoul_is_domain_admin(domain, current_user)));
+CREATE POLICY pg_schemas_read_acl ON pg.schemas FOR SELECT
+    USING (lakesoul_namespace_privilege(schema_namespace, current_user) <> 'none');
+CREATE POLICY pg_schemas_write_acl ON pg.schemas FOR ALL
+    USING (lakesoul_namespace_privilege(schema_namespace, current_user) = 'rw')
+    WITH CHECK (lakesoul_namespace_privilege(schema_namespace, current_user) = 'rw');
 
 -- create table if not exists casbin_rule
 -- (
@@ -733,6 +934,13 @@ GRANT SELECT ON TABLE table_rls TO base_super_admin_role, base_admin_role, base_
 GRANT SELECT ON TABLE row_policy TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT SELECT ON TABLE table_column_acl TO base_super_admin_role, base_admin_role, base_user_role;
 
+-- PostgreSQL front-end views and schemas are metadata, not data. A direct
+-- client may read the rows its namespace ACL exposes; only the pg-wire
+-- service (the table owner) writes them.
+GRANT USAGE ON SCHEMA pg TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT SELECT ON TABLE pg.views TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT SELECT ON TABLE pg.schemas TO base_super_admin_role, base_admin_role, base_user_role;
+
 GRANT EXECUTE ON FUNCTION lakesoul_current_domains(TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_is_domain_admin(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege_for_domains(TEXT, TEXT, TEXT[]) TO base_super_admin_role, base_admin_role, base_user_role;
@@ -742,6 +950,8 @@ GRANT EXECUTE ON FUNCTION lakesoul_table_privilege(TEXT, TEXT, TEXT) TO base_sup
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege_by_path(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege_by_path(TEXT, TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_direct_access_restricted_by_path(TEXT, TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT EXECUTE ON FUNCTION lakesoul_normalized_path(TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT EXECUTE ON FUNCTION lakesoul_index_prefix_table_id(TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_namespace_privilege(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_namespace_privilege_for_domains(TEXT, TEXT, TEXT[]) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_can_manage_table(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
