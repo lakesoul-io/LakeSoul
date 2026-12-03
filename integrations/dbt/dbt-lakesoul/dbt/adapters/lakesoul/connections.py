@@ -27,7 +27,7 @@ class LakesoulCredentials(PostgresCredentials):
             )
         if self.schema is None or not self.schema.strip():
             raise DbtRuntimeError(
-                "LakeSoul dbt adapter requires a target schema. Use \"public\" "
+                'LakeSoul dbt adapter requires a target schema. Use "public" '
                 "for the shared layer or a PostgreSQL-only schema name."
             )
         if self.role:

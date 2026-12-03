@@ -2690,6 +2690,7 @@ async fn create_sql_table(
             partitions: format!(";{}", PK_COLUMN),
             domain: "public".to_string(),
             creator: String::new(),
+            pg_schema: "public".to_string(),
         })
         .await
         .map_err(|e| format!("create table: {e}"))
