@@ -91,7 +91,7 @@ adapter error.
 ## Views: `pg.views`
 
 Views are persistent metadata rows, not LakeSoul tables. Add
-`script/metadata-migrations/V4000004__pg_views.sql` and mirror it in
+`script/metadata-migrations/V4000001__release_4_1_0.sql` and mirror it in
 `script/meta_init.sql`:
 
 ```sql
@@ -292,4 +292,4 @@ LakeSoul's `ALTER COLUMN TYPE` supports lossless widening.
 - Temp tables use local disk; capacity and stale-directory cleanup are
   operational concerns.
 - `sql_header` with test/snapshot CTAS is not supported.
-- Existing deployments must apply the `V4000004` migration.
+- Existing deployments must apply the `V4000001` migration.

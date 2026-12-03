@@ -122,7 +122,9 @@ SELECT lakesoul_rebuild_index('docs', 'all');  -- all | vector | text
 
 `REINDEX TABLE` rebuilds every declared index of the table from all active data
 files. `lakesoul_rebuild_index` is the SQL function form; its kind argument is
-`all`, `vector` or `text`.
+`all`, `vector` or `text`. Under `--rbac`, both `lakesoul_rebuild_index` and
+`lakesoul_drop_vector_index` require the table owner or a space administrator,
+even though they are invoked as `SELECT` functions.
 
 ## Deferred maintenance
 
@@ -145,7 +147,7 @@ scan keeps answering. Text search on a not-yet-built deferred declaration
 reports that the index is not built until the runner has built it.
 
 The lease table is created by `script/meta_init.sql` and the metadata migration
-`V4000002__index_maintenance_lease.sql`; run `script/metadata_migrate.py` when
+`V4000001__release_4_1_0.sql`; run `script/metadata_migrate.py` when
 upgrading an existing metadata database.
 
 ## Refused forms
