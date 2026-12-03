@@ -808,7 +808,7 @@ impl LakeSoulTransactionHook {
         /// Everything one table's maintenance needs, gathered over the
         /// block's statements.
         struct Target {
-            name: String,
+            table_info: lakesoul_metadata_proto::entity::TableInfo,
             primary_keys: Vec<String>,
             files: std::collections::HashMap<String, (Vec<String>, u64)>,
         }
@@ -828,11 +828,7 @@ impl LakeSoulTransactionHook {
                     targets.push((
                         write.table_info.table_id.clone(),
                         Target {
-                            name: format!(
-                                "{}.{}",
-                                write.table_info.table_namespace,
-                                write.table_info.table_name
-                            ),
+                            table_info: (*write.table_info).clone(),
                             primary_keys,
                             files: Default::default(),
                         },
@@ -873,10 +869,14 @@ impl LakeSoulTransactionHook {
         let object_store_options =
             LakeSoulProviderOptions::from_session(&context.state()).object_store_options;
         for (_, target) in targets {
+            let table = format!(
+                "{}.{}",
+                target.table_info.table_namespace, target.table_info.table_name
+            );
             if let Err(error) =
                 lakesoul_datafusion::datasource::file_format::maintain_indexes(
                     client,
-                    &target.name,
+                    &target.table_info,
                     &target.primary_keys,
                     &object_store_options,
                     &target.files,
@@ -884,7 +884,7 @@ impl LakeSoulTransactionHook {
                 .await
             {
                 warn!(
-                    table = %target.name,
+                    table = %table,
                     %error,
                     "index maintenance after COMMIT failed; the block is still committed"
                 );

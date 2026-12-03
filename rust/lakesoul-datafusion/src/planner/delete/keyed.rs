@@ -835,7 +835,7 @@ pub async fn execute_delete(
                     format!("{}.{}", table_info.table_namespace, table_info.table_name);
                 if let Err(error) = maintain_indexes(
                     &provider.client,
-                    &table_name,
+                    &table_info,
                     &primary_keys,
                     &object_store_options,
                     &index_files,

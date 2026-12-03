@@ -4140,21 +4140,30 @@ impl MetaDataClient {
             .get_table_info_by_table_name(table_name, namespace)
             .await?;
         if let Some(table_info) = table_info {
-            let partition_list = self
-                .get_all_partition_info(table_info.table_id.as_str())
-                .await?;
-            debug!(
-                "{} 's partition_list: {:?}",
-                table_info.table_id.as_str(),
-                partition_list
-            );
-            self.get_data_files_of_partitions(partition_list).await
+            self.get_data_files_by_table_id(table_info.table_id.as_str())
+                .await
         } else {
             Err(LakeSoulMetaDataError::NotFound(format!(
                 "Table '{}' not found",
                 table_name
             )))
         }
+    }
+
+    /// The active data files of one table, identified by its unique
+    /// `table_id`.
+    ///
+    /// PostgreSQL custom schemas make `(table_name, namespace)` ambiguous:
+    /// `public.t` and `marts.t` are different tables. Index maintenance and
+    /// rebuild paths carry the `TableInfo` they resolved from the catalog and
+    /// use this lookup instead of re-resolving by name.
+    pub async fn get_data_files_by_table_id(
+        &self,
+        table_id: &str,
+    ) -> Result<Vec<String>> {
+        let partition_list = self.get_all_partition_info(table_id).await?;
+        debug!("{} 's partition_list: {:?}", table_id, partition_list);
+        self.get_data_files_of_partitions(partition_list).await
     }
 
     pub async fn get_data_files_of_partitions(

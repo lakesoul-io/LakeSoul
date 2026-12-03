@@ -39,6 +39,7 @@ use crate::async_util::wait_on_runtime;
 use crate::ddl::reject_in_transaction;
 use crate::pg_error::user_error;
 use crate::session_settings::SessionSettingsHook;
+use lakesoul_datafusion::datasource::table_provider::LakeSoulTableProvider;
 
 const SENTINEL_FUNCTION: &str = "lakesoul_snapshot_ddl";
 pub(crate) const TAGS_FUNCTION: &str = "lakesoul_tags";
@@ -633,19 +634,13 @@ fn plan_error(error: DataFusionError) -> PgWireError {
 pub struct TagsFunction {
     context: Weak<SessionContext>,
     client: MetaDataClientRef,
-    database: String,
 }
 
 impl TagsFunction {
-    pub(crate) fn new(
-        context: &Arc<SessionContext>,
-        client: MetaDataClientRef,
-        database: String,
-    ) -> Self {
+    pub(crate) fn new(context: &Arc<SessionContext>, client: MetaDataClientRef) -> Self {
         Self {
             context: Arc::downgrade(context),
             client,
-            database,
         }
     }
 }
@@ -689,30 +684,32 @@ impl TableFunctionImpl for TagsFunction {
             .upgrade()
             .ok_or_else(|| DataFusionError::Plan("the session has been closed".into()))?;
         let client = Arc::clone(&self.client);
-        let database = self.database.clone();
         let (tags, snapshots) = wait_on_runtime(async move {
-            context
-                .table_provider(table.as_str())
-                .await
-                .map_err(|error| {
+            let provider =
+                context
+                    .table_provider(table.as_str())
+                    .await
+                    .map_err(|error| {
+                        DataFusionError::Plan(format!(
+                            "table '{table}' is not visible: {error}"
+                        ))
+                    })?;
+            let provider_any: &dyn std::any::Any = provider.as_ref();
+            let table_id = provider_any
+                .downcast_ref::<LakeSoulTableProvider>()
+                .map(|provider| provider.table_info().table_id.clone())
+                .ok_or_else(|| {
                     DataFusionError::Plan(format!(
-                        "table '{table}' is not visible: {error}"
+                        "table '{table}' is not a LakeSoul table"
                     ))
                 })?;
             let client = Arc::new(client.primary_only().await);
-            let name_id = client
-                .get_table_name_id_by_table_name(&table, &database)
-                .await
-                .map_err(|error| DataFusionError::External(Box::new(error)))?
-                .ok_or_else(|| {
-                    DataFusionError::Plan(format!("table '{table}' does not exist"))
-                })?;
             let tags = client
-                .list_tags(&name_id.table_id)
+                .list_tags(&table_id)
                 .await
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
             let snapshots = client
-                .list_snapshots(&name_id.table_id)
+                .list_snapshots(&table_id)
                 .await
                 .map_err(|error| DataFusionError::External(Box::new(error)))?;
             Ok((tags, snapshots))
