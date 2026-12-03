@@ -46,8 +46,9 @@ covered today.
 PostgreSQL-only groupings inside the same LakeSoul namespace; Spark, Flink and
 the S3 path do not see their tables. `CREATE SCHEMA` and `DROP SCHEMA`
 participate in explicit transaction blocks. `DROP SCHEMA` accepts only empty
-schemas and does not implement `CASCADE`. The ACL model is still
-namespace/table based, so custom schemas are not an RBAC boundary yet.
+schemas and does not implement `CASCADE`. ACLs, grants and row policies are
+resolved per `(namespace, schema, table)`, so same-named public and custom
+relations have independent access rules.
 
 ## Refused
 

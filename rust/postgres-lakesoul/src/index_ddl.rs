@@ -428,7 +428,12 @@ impl IndexStatementHook {
                  table, whose definition belongs to its remote server"
             )));
         };
-        crate::acl::require_table_ddl(context, &self.database, table.bare())?;
+        crate::acl::require_table_ddl(
+            context,
+            &self.database,
+            &table.schema,
+            table.bare(),
+        )?;
         let table_info = provider
             .primary_table_info()
             .await
@@ -613,7 +618,12 @@ impl IndexStatementHook {
                 format!("relation \"{table}\" does not exist"),
             ));
         }
-        crate::acl::require_table_ddl(context, &self.database, table.bare())?;
+        crate::acl::require_table_ddl(
+            context,
+            &self.database,
+            &table.schema,
+            table.bare(),
+        )?;
         let report = rebuild_in_background(
             Arc::clone(&self.client),
             table.bare().to_string(),
@@ -1447,24 +1457,29 @@ impl RebuildIndexUdf {
 
 fn authorize_rebuild(
     policy: &crate::policy_rules::PolicySession,
-    table: &str,
+    written: &str,
 ) -> datafusion::error::Result<()> {
-    let table = table.rsplit('.').next().unwrap_or(table);
+    let (schema, table) = written
+        .rsplit_once('.')
+        .filter(|(schema, table)| !schema.is_empty() && !table.is_empty())
+        .unwrap_or((lakesoul_metadata::PUBLIC_PG_SCHEMA, written));
     let view = policy.acl.view();
-    let Some(access) = view.effective_table_access(&policy.database, table) else {
+    let Some(access) =
+        view.effective_table_access_in_schema(&policy.database, schema, table)
+    else {
         return Err(datafusion::error::DataFusionError::Execution(format!(
-            "relation \"{table}\" does not exist"
+            "relation \"{written}\" does not exist"
         )));
     };
     if !access.is_visible() {
         return Err(datafusion::error::DataFusionError::Execution(format!(
-            "relation \"{table}\" does not exist"
+            "relation \"{written}\" does not exist"
         )));
     }
     if !access.can_ddl() || !policy.domains.iter().any(|domain| domain == &access.domain)
     {
         return Err(datafusion::error::DataFusionError::Execution(format!(
-            "permission denied: must be owner of table {table}"
+            "permission denied: must be owner of table {written}"
         )));
     }
     Ok(())

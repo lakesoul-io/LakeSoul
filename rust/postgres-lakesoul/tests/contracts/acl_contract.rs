@@ -1874,3 +1874,166 @@ async fn external_file_scan_is_refused_after_rls() -> Result<()> {
     })
     .await
 }
+
+/// ACLs are keyed by `(namespace, schema, table)`. A same-named public table
+/// and PostgreSQL-only table must not share a grant, a revoke or a catalog
+/// privilege row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_qualified_acl_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let schema = format!("acl_marts_{}", uuid::Uuid::new_v4().simple());
+            let table = unique("acl_same");
+            let custom = format!("{schema}.{table}");
+            let public = table.clone();
+
+            let alice =
+                connect_as(h, "schema-acl-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!("CREATE SCHEMA {schema}"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {public} (id BIGINT NOT NULL PRIMARY KEY, val TEXT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {custom} (id BIGINT NOT NULL PRIMARY KEY, val TEXT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("INSERT INTO {public} VALUES (1, 'public')"))
+                .await?;
+            alice
+                .batch_execute(&format!("INSERT INTO {custom} VALUES (2, 'custom')"))
+                .await?;
+
+            // Same-domain users are read-only by default on both relations.
+            let bob =
+                connect_as(h, "schema-acl-bob", &namespace, "bob", &bob_token).await?;
+            let rows: i64 = bob
+                .query_one(&format!("SELECT count(*) FROM {custom}"), &[])
+                .await?
+                .get(0);
+            ensure!(rows == 1, "bob must read the custom table by default");
+            ensure!(
+                sqlstate(&bob, &format!("INSERT INTO {custom} VALUES (3, 'denied')"))
+                    .await?
+                    == "42501",
+                "a read-only user must not write the custom table"
+            );
+            ensure!(
+                sqlstate(&bob, &format!("DROP TABLE {custom}")).await? == "42501",
+                "a read-only user must not drop the custom table"
+            );
+
+            // Revoke only the public name; the custom relation keeps its
+            // default privilege. If ACLs collapsed by name, this would hide
+            // both relations.
+            alice
+                .batch_execute(&format!("REVOKE ALL ON {public} FROM bob"))
+                .await?;
+            let bob =
+                connect_as(h, "schema-acl-bob-2", &namespace, "bob", &bob_token).await?;
+            let rows: i64 = bob
+                .query_one(&format!("SELECT count(*) FROM {custom}"), &[])
+                .await?
+                .get(0);
+            ensure!(
+                rows == 1,
+                "a revoke on public.{table} must not hide {custom}"
+            );
+            ensure!(
+                sqlstate(&bob, &format!("SELECT count(*) FROM {public}")).await?
+                    == "42P01",
+                "the revoked public table must stay hidden"
+            );
+
+            // A direct grant on the custom relation is resolved by schema.
+            alice
+                .batch_execute(&format!("GRANT SELECT ON {custom} TO bob"))
+                .await?;
+            let bob =
+                connect_as(h, "schema-acl-bob-3", &namespace, "bob", &bob_token).await?;
+            let row = bob
+                .query_one(
+                    &format!(
+                        "SELECT has_table_privilege('{custom}', 'SELECT'), \
+                                has_table_privilege('{public}', 'SELECT')"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(row.get::<_, bool>(0), "custom table privilege missing");
+            ensure!(!row.get::<_, bool>(1), "public table privilege leaked");
+
+            let rows: i64 = bob
+                .query_one(
+                    &format!(
+                        "SELECT count(*) FROM information_schema.table_privileges \
+                         WHERE table_schema = '{schema}' \
+                           AND table_name = '{table}' \
+                           AND privilege_type = 'SELECT'"
+                    ),
+                    &[],
+                )
+                .await?
+                .get(0);
+            ensure!(
+                rows == 1,
+                "information_schema.table_privileges must report schema {schema}"
+            );
+            let rows: i64 = bob
+                .query_one(
+                    &format!(
+                        "SELECT count(*) FROM information_schema.column_privileges \
+                         WHERE table_schema = '{schema}' \
+                           AND table_name = '{table}' \
+                           AND column_name = 'val' \
+                           AND privilege_type = 'SELECT'"
+                    ),
+                    &[],
+                )
+                .await?
+                .get(0);
+            ensure!(
+                rows >= 1,
+                "information_schema.column_privileges must report schema {schema}"
+            );
+
+            // ALL TABLES IN SCHEMA follows the selected schema, not public.
+            alice
+                .batch_execute(&format!(
+                    "GRANT SELECT ON ALL TABLES IN SCHEMA {schema} TO bob"
+                ))
+                .await?;
+            let bob =
+                connect_as(h, "schema-acl-bob-4", &namespace, "bob", &bob_token).await?;
+            let rows: i64 = bob
+                .query_one(&format!("SELECT count(*) FROM {custom}"), &[])
+                .await?
+                .get(0);
+            ensure!(rows == 1, "ALL TABLES IN SCHEMA must include {custom}");
+
+            alice
+                .batch_execute(&format!("ALTER TABLE {custom} CREATE TAG schema_tag"))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {custom} DROP TAG schema_tag"))
+                .await?;
+
+            alice.batch_execute(&format!("DROP TABLE {custom}")).await?;
+            alice.batch_execute(&format!("DROP TABLE {public}")).await?;
+            alice
+                .batch_execute(&format!("DROP SCHEMA {schema}"))
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}

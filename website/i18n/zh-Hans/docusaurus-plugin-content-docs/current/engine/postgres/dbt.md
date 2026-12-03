@@ -93,8 +93,8 @@ your_project:
   （未实现 `DROP SCHEMA CASCADE`）。
 - 模型和 source 名称请保持 schema-qualified。端点接受 `search_path`，但不会
   用它解析未限定名称。
-- ACL 模型目前仍按 namespace/table 解析，因此自定义 schema 暂时是分层特性，
-  还不是 RBAC 边界。
+- ACL、GRANT 和行策略按 `(namespace, schema, table)` 解析，因此 `public.t` 与
+  `marts.t` 拥有独立的访问规则。
 
 ## 模型如何构建
 

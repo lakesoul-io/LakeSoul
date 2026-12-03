@@ -89,13 +89,21 @@ impl AclEntry {
         self.version.load(Ordering::SeqCst)
     }
 
-    pub(crate) async fn live_table_access(
+    pub(crate) async fn live_table_access_in_schema(
         &self,
         namespace: &str,
+        schema: &str,
         table: &str,
     ) -> lakesoul_metadata::Result<Option<TableAccess>> {
-        AclView::load_table(&self.client, &self.user, &self.domains, namespace, table)
-            .await
+        AclView::load_table(
+            &self.client,
+            &self.user,
+            &self.domains,
+            namespace,
+            schema,
+            table,
+        )
+        .await
     }
 
     /// Whether a direct file read of `path` would bypass row or column
@@ -289,36 +297,37 @@ fn write_domain_allows(acl: &PgAclSession, access: &TableAccess) -> bool {
 /// visible read-only tables answer `42501`.
 /// Whether the open block created `table` and the connection may use it as its
 /// own before the metadata commit publishes it.
-fn pending_table_visible(session: &SessionContext, table: &str) -> bool {
+fn pending_table_visible(session: &SessionContext, schema: &str, table: &str) -> bool {
     let Some(acl) = pg_acl(session) else {
         return false;
     };
     let block = acl.transaction.lock();
     block
         .as_ref()
-        .is_some_and(|state| state.pending_acl.can_access(table))
+        .is_some_and(|state| state.pending_acl.can_access(schema, table))
 }
 
 pub(crate) async fn require_table_write(
     session: &SessionContext,
     namespace: &str,
+    schema: &str,
     table: &str,
 ) -> PgWireResult<()> {
-    if pending_table_visible(session, table) {
+    if pending_table_visible(session, schema, table) {
         return Ok(());
     }
     let Some(acl) = pg_acl(session) else {
         return Ok(());
     };
     let view = acl.acl.view();
-    let access = match view.effective_table_access(namespace, table) {
+    let access = match view.effective_table_access_in_schema(namespace, schema, table) {
         Some(access) if access.privilege.can_read() => access,
         _ => {
             // A table created by another engine (or a public table created
             // after the last refresh) may not be in the cached view yet.
             let Some(mut live) = acl
                 .acl
-                .live_table_access(namespace, table)
+                .live_table_access_in_schema(namespace, schema, table)
                 .await
                 .map_err(refresh_error)?
             else {
@@ -343,20 +352,21 @@ pub(crate) async fn require_table_write(
 async fn resolve_access(
     session: &SessionContext,
     namespace: &str,
+    schema: &str,
     table: &str,
 ) -> PgWireResult<Option<TableAccess>> {
     let Some(acl) = pg_acl(session) else {
         return Ok(None);
     };
     let view = acl.acl.view();
-    if let Some(access) = view.effective_table_access(namespace, table)
+    if let Some(access) = view.effective_table_access_in_schema(namespace, schema, table)
         && access.is_visible()
     {
         return Ok(Some(access));
     }
     let Some(mut live) = acl
         .acl
-        .live_table_access(namespace, table)
+        .live_table_access_in_schema(namespace, schema, table)
         .await
         .map_err(refresh_error)?
     else {
@@ -375,13 +385,14 @@ async fn resolve_access(
 pub(crate) async fn require_table_insert(
     session: &SessionContext,
     namespace: &str,
+    schema: &str,
     table: &str,
     columns: &[String],
 ) -> PgWireResult<()> {
     let Some(acl) = pg_acl(session) else {
         return Ok(());
     };
-    let Some(access) = resolve_access(session, namespace, table).await? else {
+    let Some(access) = resolve_access(session, namespace, schema, table).await? else {
         return Err(invisible(table));
     };
     if !write_domain_allows(&acl, &access) {
@@ -406,6 +417,7 @@ pub(crate) async fn require_table_insert(
 pub(crate) async fn require_table_update(
     session: &SessionContext,
     namespace: &str,
+    schema: &str,
     table: &str,
     assigned: &[String],
     read: &[String],
@@ -413,7 +425,7 @@ pub(crate) async fn require_table_update(
     let Some(acl) = pg_acl(session) else {
         return Ok(());
     };
-    let Some(access) = resolve_access(session, namespace, table).await? else {
+    let Some(access) = resolve_access(session, namespace, schema, table).await? else {
         return Err(invisible(table));
     };
     if !write_domain_allows(&acl, &access) {
@@ -448,13 +460,14 @@ pub(crate) async fn require_table_update(
 pub(crate) async fn require_table_delete(
     session: &SessionContext,
     namespace: &str,
+    schema: &str,
     table: &str,
     read: &[String],
 ) -> PgWireResult<Option<TableAccess>> {
     let Some(acl) = pg_acl(session) else {
         return Ok(None);
     };
-    let Some(access) = resolve_access(session, namespace, table).await? else {
+    let Some(access) = resolve_access(session, namespace, schema, table).await? else {
         return Err(invisible(table));
     };
     if !write_domain_allows(&acl, &access) || !access.privilege.can_write() {
@@ -510,16 +523,18 @@ pub(crate) fn require_namespace_write(
 pub(crate) fn require_table_ddl(
     session: &SessionContext,
     namespace: &str,
+    schema: &str,
     table: &str,
 ) -> PgWireResult<()> {
-    if pending_table_visible(session, table) {
+    if pending_table_visible(session, schema, table) {
         return Ok(());
     }
     let Some(acl) = pg_acl(session) else {
         return Ok(());
     };
     let view = acl.acl.view();
-    let Some(access) = view.effective_table_access(namespace, table) else {
+    let Some(access) = view.effective_table_access_in_schema(namespace, schema, table)
+    else {
         return Err(invisible(table));
     };
     if !access.privilege.can_read() {

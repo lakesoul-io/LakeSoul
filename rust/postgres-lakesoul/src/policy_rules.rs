@@ -283,6 +283,7 @@ fn fallback_access(policy: &PolicySession, info: &TableInfo) -> Option<TableAcce
     Some(TableAccess {
         table_id: info.table_id.clone(),
         namespace: info.table_namespace.clone(),
+        schema: lakesoul_metadata::pg_schema_of(info).to_string(),
         table: info.table_name.clone(),
         domain: info.domain.clone(),
         creator: info.creator.clone(),
@@ -383,7 +384,11 @@ impl RowPolicyRule {
         let info = lakesoul.table_info();
         let view = self.session.acl.view();
         let Some(access) = view
-            .effective_table_access(&info.table_namespace, &info.table_name)
+            .effective_table_access_in_schema(
+                &info.table_namespace,
+                lakesoul_metadata::pg_schema_of(&info),
+                &info.table_name,
+            )
             .or_else(|| fallback_access(&self.session, &info))
         else {
             return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
@@ -516,7 +521,11 @@ impl OptimizerRule for ColumnPrivilegeRule {
                 return Ok(Transformed::no(node));
             }
             let Some(access) = view
-                .effective_table_access(&info.table_namespace, &info.table_name)
+                .effective_table_access_in_schema(
+                    &info.table_namespace,
+                    lakesoul_metadata::pg_schema_of(&info),
+                    &info.table_name,
+                )
                 .or_else(|| fallback_access(&self.session, &info))
             else {
                 return Err(DataFusionError::External(Box::new(
@@ -798,9 +807,11 @@ pub(crate) async fn guard_insert(
     };
     let info = lakesoul.table_info();
     let view = policy.acl.view();
-    let Some(access) =
-        view.effective_table_access(&info.table_namespace, &info.table_name)
-    else {
+    let Some(access) = view.effective_table_access_in_schema(
+        &info.table_namespace,
+        lakesoul_metadata::pg_schema_of(&info),
+        &info.table_name,
+    ) else {
         return Ok(plan);
     };
     let schema = lakesoul.schema();
@@ -882,7 +893,11 @@ pub(crate) fn guard_insert_columns(
     let info = lakesoul.table_info();
     let view = policy.acl.view();
     let Some(access) = view
-        .effective_table_access(&info.table_namespace, &info.table_name)
+        .effective_table_access_in_schema(
+            &info.table_namespace,
+            lakesoul_metadata::pg_schema_of(&info),
+            &info.table_name,
+        )
         .or_else(|| fallback_access(&policy, &info))
     else {
         return Ok(plan);
@@ -929,7 +944,11 @@ pub(crate) fn reject_upsert_under_rls(
     let info = lakesoul.table_info();
     let view = policy.acl.view();
     let access = view
-        .effective_table_access(&info.table_namespace, &info.table_name)
+        .effective_table_access_in_schema(
+            &info.table_namespace,
+            lakesoul_metadata::pg_schema_of(&info),
+            &info.table_name,
+        )
         .or_else(|| fallback_access(&policy, &info));
     if access.is_some_and(|access| access.subject_to_rls()) {
         return Err(feature_not_supported(format!(
@@ -1088,6 +1107,7 @@ fn wrap_dml_assert(
 pub(crate) fn guard_update_check(
     context: &SessionContext,
     database: &str,
+    pg_schema: &str,
     table: &str,
     schema: &Schema,
     update: &Update,
@@ -1097,7 +1117,8 @@ pub(crate) fn guard_update_check(
         return Ok(plan);
     };
     let view = policy.acl.view();
-    let Some(access) = view.effective_table_access(database, table) else {
+    let Some(access) = view.effective_table_access_in_schema(database, pg_schema, table)
+    else {
         return Ok(plan);
     };
     if !access.subject_to_rls() {

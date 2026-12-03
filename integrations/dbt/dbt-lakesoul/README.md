@@ -114,8 +114,9 @@ absent from `table_name_id`, so other engines cannot see them.
 - `drop_schema` drops an empty schema; a non-empty schema must be emptied first
   (`DROP SCHEMA CASCADE` is not implemented).
 - Keep model and source names schema-qualified. `search_path` is not
-  implemented by the endpoint, and the ACL model is still namespace/table
-  based, so custom schemas are a layering feature rather than an RBAC boundary.
+  implemented by the endpoint. ACLs, grants and row policies are resolved per
+  `(namespace, schema, table)`, so same-named public and custom relations have
+  independent access rules.
 
 ## Materializations
 

@@ -25,6 +25,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
+use crate::PUBLIC_PG_SCHEMA;
 use crate::error::{LakeSoulMetaDataError, Result};
 use crate::metadata_client::MetaDataClient;
 use crate::pooled_client::QueryType;
@@ -495,6 +496,8 @@ pub struct NamespaceAccess {
 pub struct TableAccess {
     pub table_id: String,
     pub namespace: String,
+    /// PostgreSQL schema; `public` when the row predates `pg_schema`.
+    pub schema: String,
     pub table: String,
     pub domain: String,
     pub creator: String,
@@ -621,7 +624,10 @@ fn valid_acl_name(value: &str) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct AclView {
     namespaces: HashMap<String, NamespaceAccess>,
-    tables: HashMap<(String, String), TableAccess>,
+    /// PostgreSQL tables keyed by namespace, schema and lower-cased name.
+    /// `public.t` and `marts.t` are distinct relations even though only the
+    /// former has a `table_name_id` row.
+    tables: HashMap<(String, String, String), TableAccess>,
     /// Domains in which this user is a space administrator. Kept separately
     /// from the per-object `admin` flags so federation objects can use the same
     /// rule even when the domain has no LakeSoul table or namespace.
@@ -713,7 +719,8 @@ impl AclView {
                                  and ti.domain = any($2)))
                          order by case a.grantee_kind when 'user' then 0 else 1 end
                          limit 1),
-                        coalesce(ti.properties, '{}'::json)::text
+                        coalesce(ti.properties, '{}'::json)::text,
+                        coalesce(nullif(ti.pg_schema, ''), 'public')
                  from table_info ti",
                 &[&user, &domains],
             )
@@ -735,6 +742,7 @@ impl AclView {
                 .get::<_, Option<String>>(6)
                 .map(|v| Privilege::parse(&v));
             let properties: String = row.get(7);
+            let schema: String = row.get(8);
             let same_domain = domains.iter().any(|candidate| candidate == &domain);
             // Ownership and space-admin rights are identities in the object's
             // own domain. A token acting in another domain gets only an
@@ -745,10 +753,15 @@ impl AclView {
                 table_privilege(&domain, owner, admin, same_domain, acl, true);
             raw_acls.insert(table_id.clone(), (acl, same_domain));
             tables.insert(
-                (namespace.clone(), table.to_ascii_lowercase()),
+                (
+                    namespace.clone(),
+                    schema.to_ascii_lowercase(),
+                    table.to_ascii_lowercase(),
+                ),
                 TableAccess {
                     table_id,
                     namespace,
+                    schema,
                     table,
                     domain,
                     creator,
@@ -806,9 +819,10 @@ impl AclView {
             {
                 continue;
             }
-            let has_visible_table = tables.iter().any(|((table_namespace, _), table)| {
-                table_namespace == namespace && table.is_visible()
-            });
+            let has_visible_table =
+                tables.iter().any(|((table_namespace, _, _), table)| {
+                    table_namespace == namespace && table.is_visible()
+                });
             if has_visible_table {
                 access.privilege = Privilege::Read;
             }
@@ -945,6 +959,7 @@ impl AclView {
         user: &str,
         domains: &[String],
         namespace: &str,
+        schema: &str,
         table: &str,
     ) -> Result<Option<TableAccess>> {
         let pooled = client.pooled_client();
@@ -966,11 +981,14 @@ impl AclView {
                                  and ti.domain = any($3)))
                          order by case a.grantee_kind when 'user' then 0 else 1 end
                          limit 1),
-                        coalesce(ti.properties, '{}'::json)::text
+                        coalesce(ti.properties, '{}'::json)::text,
+                        coalesce(nullif(ti.pg_schema, ''), 'public')
                  from table_info ti
                  where ti.table_namespace = $2::TEXT
-                   and lower(ti.table_name) = lower($4::TEXT)",
-                &[&user, &namespace, &domains, &table],
+                   and lower(coalesce(nullif(ti.pg_schema, ''), 'public'))
+                       = lower($4::TEXT)
+                   and lower(ti.table_name) = lower($5::TEXT)",
+                &[&user, &namespace, &domains, &schema, &table],
             )
             .await?;
         let Some(row) = row else {
@@ -986,6 +1004,7 @@ impl AclView {
             .get::<_, Option<String>>(6)
             .map(|v| Privilege::parse(&v));
         let properties: String = row.get(7);
+        let schema: String = row.get(8);
         let same_domain = domains.iter().any(|candidate| candidate == &domain);
         let owner = same_domain && !creator.is_empty() && creator == user;
         let admin = same_domain && admin;
@@ -993,6 +1012,7 @@ impl AclView {
         let mut access = TableAccess {
             table_id,
             namespace,
+            schema,
             table,
             domain,
             creator,
@@ -1058,7 +1078,8 @@ impl AclView {
                                  and ti.domain = any($3)))
                          order by case a.grantee_kind when 'user' then 0 else 1 end
                          limit 1),
-                        coalesce(ti.properties, '{}'::json)::text
+                        coalesce(ti.properties, '{}'::json)::text,
+                        coalesce(nullif(ti.pg_schema, ''), 'public')
                  from table_path_id p
                  join table_info ti on ti.table_id = p.table_id
                  where p.table_path = $2::TEXT",
@@ -1078,6 +1099,7 @@ impl AclView {
             .get::<_, Option<String>>(6)
             .map(|v| Privilege::parse(&v));
         let properties: String = row.get(7);
+        let schema: String = row.get(8);
         let same_domain = domains.iter().any(|candidate| candidate == &domain);
         let owner = same_domain && !creator.is_empty() && creator == user;
         let admin = same_domain && admin;
@@ -1085,6 +1107,7 @@ impl AclView {
         let mut access = TableAccess {
             table_id,
             namespace,
+            schema,
             table,
             domain,
             creator,
@@ -1135,30 +1158,65 @@ impl AclView {
             .unwrap_or(Privilege::None)
     }
 
-    pub fn table_access(&self, namespace: &str, table: &str) -> Option<&TableAccess> {
-        self.tables
-            .get(&(namespace.to_string(), table.to_ascii_lowercase()))
+    pub fn table_access_in_schema(
+        &self,
+        namespace: &str,
+        schema: &str,
+        table: &str,
+    ) -> Option<&TableAccess> {
+        self.tables.get(&(
+            namespace.to_string(),
+            schema.to_ascii_lowercase(),
+            table.to_ascii_lowercase(),
+        ))
     }
 
-    pub fn table_privilege(&self, namespace: &str, table: &str) -> Privilege {
-        self.table_access(namespace, table)
+    /// Public-schema lookup kept for S3 paths and callers that predate custom
+    /// PostgreSQL schemas.
+    pub fn table_access(&self, namespace: &str, table: &str) -> Option<&TableAccess> {
+        self.table_access_in_schema(namespace, PUBLIC_PG_SCHEMA, table)
+    }
+
+    pub fn table_privilege_in_schema(
+        &self,
+        namespace: &str,
+        schema: &str,
+        table: &str,
+    ) -> Privilege {
+        self.table_access_in_schema(namespace, schema, table)
             .map(|access| access.privilege)
             .unwrap_or(Privilege::None)
     }
 
-    /// The privilege a statement actually gets: the namespace is an upper
-    /// bound, so a read-only namespace also makes its tables read-only.
-    pub fn effective_table_privilege(&self, namespace: &str, table: &str) -> Privilege {
-        self.namespace_privilege(namespace)
-            .min(self.table_privilege(namespace, table))
+    pub fn table_privilege(&self, namespace: &str, table: &str) -> Privilege {
+        self.table_privilege_in_schema(namespace, PUBLIC_PG_SCHEMA, table)
     }
 
-    pub fn effective_table_access(
+    /// The privilege a statement actually gets: the namespace is an upper
+    /// bound, so a read-only namespace also makes its tables read-only.
+    pub fn effective_table_privilege_in_schema(
         &self,
         namespace: &str,
+        schema: &str,
+        table: &str,
+    ) -> Privilege {
+        self.namespace_privilege(namespace)
+            .min(self.table_privilege_in_schema(namespace, schema, table))
+    }
+
+    pub fn effective_table_privilege(&self, namespace: &str, table: &str) -> Privilege {
+        self.effective_table_privilege_in_schema(namespace, PUBLIC_PG_SCHEMA, table)
+    }
+
+    pub fn effective_table_access_in_schema(
+        &self,
+        namespace: &str,
+        schema: &str,
         table: &str,
     ) -> Option<TableAccess> {
-        let mut access = self.table_access(namespace, table)?.clone();
+        let mut access = self
+            .table_access_in_schema(namespace, schema, table)?
+            .clone();
         let namespace_privilege = self.namespace_privilege(namespace);
         access.privilege = namespace_privilege.min(access.privilege);
         if !namespace_privilege.can_write() {
@@ -1167,12 +1225,29 @@ impl AclView {
         Some(access)
     }
 
-    pub fn table_is_visible(&self, namespace: &str, table: &str) -> bool {
+    pub fn effective_table_access(
+        &self,
+        namespace: &str,
+        table: &str,
+    ) -> Option<TableAccess> {
+        self.effective_table_access_in_schema(namespace, PUBLIC_PG_SCHEMA, table)
+    }
+
+    pub fn table_is_visible_in_schema(
+        &self,
+        namespace: &str,
+        schema: &str,
+        table: &str,
+    ) -> bool {
         if !self.namespace_privilege(namespace).can_read() {
             return false;
         }
-        self.table_access(namespace, table)
+        self.table_access_in_schema(namespace, schema, table)
             .is_some_and(TableAccess::is_visible)
+    }
+
+    pub fn table_is_visible(&self, namespace: &str, table: &str) -> bool {
+        self.table_is_visible_in_schema(namespace, PUBLIC_PG_SCHEMA, table)
     }
 
     pub fn visible_namespaces(&self) -> BTreeSet<String> {
@@ -1183,18 +1258,23 @@ impl AclView {
             .collect()
     }
 
-    pub fn table_names(&self, namespace: &str) -> Vec<String> {
+    pub fn table_names_in_schema(&self, namespace: &str, schema: &str) -> Vec<String> {
         let mut names: Vec<String> = self
             .tables
             .iter()
-            .filter(|((table_namespace, _), access)| {
+            .filter(|((table_namespace, table_schema, _), access)| {
                 table_namespace == namespace
-                    && self.table_is_visible(namespace, &access.table)
+                    && table_schema.eq_ignore_ascii_case(schema)
+                    && self.table_is_visible_in_schema(namespace, schema, &access.table)
             })
             .map(|(_, access)| access.table.clone())
             .collect();
         names.sort();
         names
+    }
+
+    pub fn table_names(&self, namespace: &str) -> Vec<String> {
+        self.table_names_in_schema(namespace, PUBLIC_PG_SCHEMA)
     }
 
     pub fn tables(&self) -> impl Iterator<Item = &TableAccess> {
@@ -1231,12 +1311,21 @@ impl AclView {
             .filter(|access| access.is_visible())
             .collect();
         tables.sort_by(|left, right| {
-            (left.namespace.as_str(), left.table.as_str())
-                .cmp(&(right.namespace.as_str(), right.table.as_str()))
+            (
+                left.namespace.as_str(),
+                left.schema.as_str(),
+                left.table.as_str(),
+            )
+                .cmp(&(
+                    right.namespace.as_str(),
+                    right.schema.as_str(),
+                    right.table.as_str(),
+                ))
         });
         for access in tables {
             access.table_id.hash(&mut hasher);
             access.namespace.hash(&mut hasher);
+            access.schema.hash(&mut hasher);
             access.table.hash(&mut hasher);
             access.domain.hash(&mut hasher);
             access.creator.hash(&mut hasher);
@@ -1619,8 +1708,9 @@ impl MetaDataClient {
             return Ok(None);
         };
         let view = AclView::load(self, user, &[domain.to_string()]).await?;
-        Ok(Some(view.effective_table_privilege(
+        Ok(Some(view.effective_table_privilege_in_schema(
             &access.namespace,
+            &access.schema,
             &access.table,
         )))
     }
@@ -1640,7 +1730,11 @@ impl MetaDataClient {
             return Ok(None);
         };
         let view = AclView::load(self, user, &[domain.to_string()]).await?;
-        Ok(view.effective_table_access(&access.namespace, &access.table))
+        Ok(view.effective_table_access_in_schema(
+            &access.namespace,
+            &access.schema,
+            &access.table,
+        ))
     }
 
     /// Whether a direct file read of the table at `path` would bypass row or
@@ -1727,26 +1821,33 @@ impl MetaDataClient {
         if let Some(privilege) = function_result {
             return Ok(privilege);
         }
-        let (namespace, table) = {
+        let (namespace, schema, table) = {
             let pooled = self.pooled_client();
             let locked = pooled.lock().await;
             let connection = locked.get(QueryType::RW).await?;
             let row = connection
                 .query_opt(
-                    "select table_namespace, table_name from table_info
-                     where table_id = $1::TEXT",
+                    "select table_namespace, table_name,
+                            coalesce(nullif(pg_schema, ''), 'public')
+                     from table_info where table_id = $1::TEXT",
                     &[&table_id],
                 )
                 .await?;
             let Some(row) = row else {
                 return Ok(None);
             };
-            (row.get::<_, String>(0), row.get::<_, String>(1))
+            (
+                row.get::<_, String>(0),
+                row.get::<_, String>(1),
+                row.get::<_, String>(2),
+            )
         };
         // Cap the table privilege at the namespace privilege, matching
         // `AclView::effective_table_privilege()` and the SQL effective resolver.
         let view = AclView::load(self, user, &[domain.to_string()]).await?;
-        Ok(Some(view.effective_table_privilege(&namespace, &table)))
+        Ok(Some(view.effective_table_privilege_in_schema(
+            &namespace, &schema, &table,
+        )))
     }
 
     /// Apply table ACL mutations atomically.

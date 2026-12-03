@@ -20,6 +20,10 @@ in [Authentication and permissions](authentication.md).
 - A **column privilege** narrows the commands a user may run on individual
   columns of a table that they can already see.
 
+Table ACLs and policies are keyed by namespace, PostgreSQL schema and table
+name. `public.t` and `marts.t` therefore have independent grants, policies and
+`information_schema` rows.
+
 Both features need a client identity, so the server must run with
 `--jwt-auth --rbac`. Without `--rbac`, `GRANT` / `REVOKE` and `CREATE POLICY`
 are refused with `0A000`, and every visible table stays fully accessible.

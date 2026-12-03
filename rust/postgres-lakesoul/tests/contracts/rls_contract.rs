@@ -1187,3 +1187,82 @@ async fn read_only_user_cannot_manage_tags() -> Result<()> {
     })
     .await
 }
+
+/// Row policies on a PostgreSQL-only schema must not leak to a same-named
+/// public table, and `pg_policies` must report the real schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_qualified_rls_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let schema = format!("rls_marts_{}", uuid::Uuid::new_v4().simple());
+            let table = unique("same");
+            let custom = format!("{schema}.{table}");
+            let public = table.clone();
+
+            let alice =
+                connect_as(h, "schema-rls-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!("CREATE SCHEMA {schema}"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {public} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {custom} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("INSERT INTO {public} VALUES (1, 1), (2, 2)"))
+                .await?;
+            alice
+                .batch_execute(&format!("INSERT INTO {custom} VALUES (1, 1), (2, 2)"))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {custom} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY only_one ON {custom} FOR SELECT USING (val = 1)"
+                ))
+                .await?;
+
+            let bob =
+                connect_as(h, "schema-rls-bob", &namespace, "bob", &bob_token).await?;
+            ensure!(
+                count(&bob, &custom).await? == 1,
+                "the custom-schema policy did not apply"
+            );
+            ensure!(
+                count(&bob, &public).await? == 2,
+                "the custom-schema policy leaked to public.{table}"
+            );
+
+            let policies: i64 = bob
+                .query_one(
+                    &format!(
+                        "SELECT count(*) FROM pg_catalog.pg_policies \
+                         WHERE schemaname = '{schema}' AND tablename = '{table}'"
+                    ),
+                    &[],
+                )
+                .await?
+                .get(0);
+            ensure!(policies == 1, "pg_policies must report the custom schema");
+
+            alice.batch_execute(&format!("DROP TABLE {custom}")).await?;
+            alice.batch_execute(&format!("DROP TABLE {public}")).await?;
+            alice
+                .batch_execute(&format!("DROP SCHEMA {schema}"))
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}

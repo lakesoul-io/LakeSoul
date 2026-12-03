@@ -167,7 +167,7 @@ impl PolicyStatementHook {
         context: &SessionContext,
         session_domain: &str,
     ) -> PgWireResult<String> {
-        let table = self.table_name(&policy.table_name)?;
+        let table = self.table(&policy.table_name)?;
         self.manageable(&table, context, session_domain).await?;
         let schema = self.table_schema(&table, context).await?;
         let policy_name = normalize_ident(&policy.name)?;
@@ -187,12 +187,12 @@ impl PolicyStatementHook {
         let using_expr = policy
             .using
             .as_ref()
-            .map(|expr| self.validate_expr(context, &table, &schema, expr))
+            .map(|expr| self.validate_expr(context, &table.to_string(), &schema, expr))
             .transpose()?;
         let check_expr = policy
             .with_check
             .as_ref()
-            .map(|expr| self.validate_expr(context, &table, &schema, expr))
+            .map(|expr| self.validate_expr(context, &table.to_string(), &schema, expr))
             .transpose()?;
 
         self.client
@@ -210,7 +210,7 @@ impl PolicyStatementHook {
             }])
             .await
             .map_err(policy_error)?;
-        Ok(table)
+        Ok(table.to_string())
     }
 
     async fn alter(
@@ -219,7 +219,7 @@ impl PolicyStatementHook {
         context: &SessionContext,
         session_domain: &str,
     ) -> PgWireResult<String> {
-        let table = self.table_name(&policy.table_name)?;
+        let table = self.table(&policy.table_name)?;
         self.manageable(&table, context, session_domain).await?;
         let schema = self.table_schema(&table, context).await?;
         let policy_name = normalize_ident(&policy.name)?;
@@ -239,12 +239,16 @@ impl PolicyStatementHook {
                     .transpose()?;
                 let using_expr = using
                     .as_ref()
-                    .map(|expr| self.validate_expr(context, &table, &schema, expr))
+                    .map(|expr| {
+                        self.validate_expr(context, &table.to_string(), &schema, expr)
+                    })
                     .transpose()?
                     .map(Some);
                 let check_expr = with_check
                     .as_ref()
-                    .map(|expr| self.validate_expr(context, &table, &schema, expr))
+                    .map(|expr| {
+                        self.validate_expr(context, &table.to_string(), &schema, expr)
+                    })
                     .transpose()?
                     .map(Some);
                 (None, roles, using_expr, check_expr)
@@ -262,7 +266,7 @@ impl PolicyStatementHook {
             }])
             .await
             .map_err(policy_error)?;
-        Ok(table)
+        Ok(table.to_string())
     }
 
     async fn drop_policy(
@@ -271,7 +275,7 @@ impl PolicyStatementHook {
         context: &SessionContext,
         session_domain: &str,
     ) -> PgWireResult<String> {
-        let table = self.table_name(&policy.table_name)?;
+        let table = self.table(&policy.table_name)?;
         self.manageable(&table, context, session_domain).await?;
         self.client
             .apply_policy_changes(&[PolicyChange::DropPolicy {
@@ -281,7 +285,7 @@ impl PolicyStatementHook {
             }])
             .await
             .map_err(policy_error)?;
-        Ok(table)
+        Ok(table.to_string())
     }
 
     async fn rls(
@@ -301,10 +305,10 @@ impl PolicyStatementHook {
                     .to_string(),
             ));
         }
-        let table = self.table_name(&alter.name)?;
+        let table = self.table(&alter.name)?;
         let Some(access) = self.table_access(&table, context).await? else {
             if alter.if_exists {
-                return Ok(table);
+                return Ok(table.to_string());
             }
             return Err(user_error(
                 UNDEFINED_TABLE,
@@ -313,7 +317,7 @@ impl PolicyStatementHook {
         };
         if !access.privilege.can_read() {
             if alter.if_exists {
-                return Ok(table);
+                return Ok(table.to_string());
             }
             return Err(user_error(
                 UNDEFINED_TABLE,
@@ -321,7 +325,7 @@ impl PolicyStatementHook {
             ));
         }
         let table_id = access.table_id.clone();
-        self.require_manageable(access, &table, session_domain)?;
+        self.require_manageable(access, &table.to_string(), session_domain)?;
 
         let mut enabled = None;
         let mut forced = None;
@@ -343,21 +347,22 @@ impl PolicyStatementHook {
             }])
             .await
             .map_err(policy_error)?;
-        Ok(table)
+        Ok(table.to_string())
     }
 
-    fn table_name(&self, name: &ObjectName) -> PgWireResult<String> {
-        Ok(target_table(&self.database, name)?.bare().to_string())
+    fn table(&self, name: &ObjectName) -> PgWireResult<crate::ddl::PgName> {
+        target_table(&self.database, name)
     }
 
     async fn table_id(
         &self,
-        table: &str,
+        table: &crate::ddl::PgName,
         context: &SessionContext,
     ) -> PgWireResult<String> {
-        let schema = crate::ddl::public_schema_for(context, &self.database)?;
-        let provider = schema
-            .table(table)
+        let schema_provider =
+            crate::ddl::schema_for(context, &self.database, &table.schema)?;
+        let provider = schema_provider
+            .table(table.bare())
             .await
             .map_err(|error| PgWireError::ApiError(Box::new(error)))?
             .ok_or_else(|| {
@@ -377,12 +382,13 @@ impl PolicyStatementHook {
 
     async fn table_schema(
         &self,
-        table: &str,
+        table: &crate::ddl::PgName,
         context: &SessionContext,
     ) -> PgWireResult<SchemaRef> {
-        let schema = crate::ddl::public_schema_for(context, &self.database)?;
-        let provider = schema
-            .table(table)
+        let schema_provider =
+            crate::ddl::schema_for(context, &self.database, &table.schema)?;
+        let provider = schema_provider
+            .table(table.bare())
             .await
             .map_err(|error| PgWireError::ApiError(Box::new(error)))?
             .ok_or_else(|| {
@@ -402,25 +408,29 @@ impl PolicyStatementHook {
 
     async fn table_access(
         &self,
-        table: &str,
+        table: &crate::ddl::PgName,
         context: &SessionContext,
     ) -> PgWireResult<Option<TableAccess>> {
         let Some(acl) = pg_acl(context) else {
             return Ok(None);
         };
         let view = acl.acl.view();
-        if let Some(access) = view.effective_table_access(&self.database, table) {
+        if let Some(access) = view.effective_table_access_in_schema(
+            &self.database,
+            &table.schema,
+            table.bare(),
+        ) {
             return Ok(Some(access));
         }
         acl.acl
-            .live_table_access(&self.database, table)
+            .live_table_access_in_schema(&self.database, &table.schema, table.bare())
             .await
             .map_err(policy_error)
     }
 
     async fn manageable(
         &self,
-        table: &str,
+        table: &crate::ddl::PgName,
         context: &SessionContext,
         session_domain: &str,
     ) -> PgWireResult<TableAccess> {
@@ -430,7 +440,7 @@ impl PolicyStatementHook {
                 format!("relation \"{table}\" does not exist"),
             ));
         };
-        self.require_manageable(access, table, session_domain)
+        self.require_manageable(access, &table.to_string(), session_domain)
     }
 
     fn require_manageable(

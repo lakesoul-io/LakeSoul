@@ -49,6 +49,15 @@ const PG_CATALOG: &str = "pg_catalog";
 const INFORMATION_SCHEMA: &str = "information_schema";
 const PUBLIC_SCHEMA: &str = "public";
 
+/// Split a possibly schema-qualified relation name. Unqualified names follow
+/// the same default as `search_path` in this endpoint: `public`.
+fn split_table_name(table: &str) -> (&str, &str) {
+    table
+        .rsplit_once('.')
+        .filter(|(schema, name)| !schema.is_empty() && !name.is_empty())
+        .unwrap_or((PUBLIC_SCHEMA, table))
+}
+
 /// Register the session-aware privilege UDFs. `register_udf` replaces the
 /// fork's same-named stubs.
 pub(crate) fn register_udfs(
@@ -160,18 +169,18 @@ impl ScalarUDFImpl for PgClassRls {
                 continue;
             }
             let value = match &self.policy {
-                Some(policy) => policy
-                    .acl
-                    .view()
-                    .table_access(&policy.database, names.value(index))
-                    .map(|access| {
-                        if self.forced {
-                            access.rls_forced
-                        } else {
-                            access.rls_enabled
-                        }
-                    })
-                    .unwrap_or(false),
+                Some(policy) => {
+                    let view = policy.acl.view();
+                    catalog_access(&view, &policy.database, names.value(index))
+                        .map(|access| {
+                            if self.forced {
+                                access.rls_forced
+                            } else {
+                                access.rls_enabled
+                            }
+                        })
+                        .unwrap_or(false)
+                }
                 None => false,
             };
             values.push(value);
@@ -358,9 +367,11 @@ impl PgPrivilege {
         if user.is_some_and(|user| user != policy.user) {
             return false;
         }
-        let table_name = table.rsplit('.').next().unwrap_or(table);
+        let (schema, table_name) = split_table_name(table);
         let view = policy.acl.view();
-        let Some(access) = view.table_access(&policy.database, table_name) else {
+        let Some(access) =
+            view.table_access_in_schema(&policy.database, schema, table_name)
+        else {
             return false;
         };
         let privilege = privilege.to_ascii_uppercase();
@@ -461,11 +472,11 @@ impl ScalarUDFImpl for PgClassRelacl {
         let mut builder = datafusion::arrow::array::StringBuilder::new();
         for index in 0..args.number_rows {
             let value = match (&self.policy, names.is_null(index)) {
-                (Some(policy), false) => policy
-                    .acl
-                    .view()
-                    .table_access(&policy.database, names.value(index))
-                    .and_then(|access| relacl_text(access, &policy.user)),
+                (Some(policy), false) => {
+                    let view = policy.acl.view();
+                    catalog_access(&view, &policy.database, names.value(index))
+                        .and_then(|access| relacl_text(access, &policy.user))
+                }
                 _ => None,
             };
             match value {
@@ -882,13 +893,36 @@ fn pg_class_plan(
         .build()
 }
 
+/// Resolve a bare `pg_class.relname` when the catalog function cannot carry a
+/// schema. Public wins; a name that exists only in one custom schema resolves
+/// to that table. Two same-named non-public tables remain ambiguous and are
+/// reported as absent rather than picking one arbitrarily.
+fn catalog_access<'a>(
+    view: &'a AclView,
+    database: &str,
+    table: &str,
+) -> Option<&'a TableAccess> {
+    if let Some(access) = view.table_access(database, table) {
+        return Some(access);
+    }
+    let mut matches = view.tables().filter(|access| {
+        access.namespace == database && access.table.eq_ignore_ascii_case(table)
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
 /// The tables this connection may see, in its own database only. The ACL view
 /// covers every namespace the user can reach; `pg_catalog` is per database.
 fn visible_access<'a>(policy: &PolicySession, view: &'a AclView) -> Vec<&'a TableAccess> {
     view.tables()
         .filter(|access| {
             access.namespace == policy.database
-                && view.table_is_visible(&policy.database, &access.table)
+                && view.table_is_visible_in_schema(
+                    &policy.database,
+                    &access.schema,
+                    &access.table,
+                )
         })
         .collect()
 }
@@ -1053,7 +1087,7 @@ fn policies_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
     let mut checks = Vec::new();
     for access in visible_access(policy, &view) {
         for row in &access.policies {
-            schemas.push(PUBLIC_SCHEMA.to_string());
+            schemas.push(access.schema.clone());
             tables.push(access.table.clone());
             names.push(row.name.clone());
             permissive.push(row.permissive);
@@ -1143,10 +1177,10 @@ async fn catalog_table(
 /// The column names of one table, as the session's catalog resolves it.
 async fn table_columns(
     state: &dyn Session,
+    schema_name: &str,
     table: &str,
 ) -> DFResult<Option<Vec<String>>> {
-    let schema_name = state.config_options().catalog.default_schema.clone();
-    let Some(provider) = catalog_table(state, &schema_name, table).await? else {
+    let Some(provider) = catalog_table(state, schema_name, table).await? else {
         return Ok(None);
     };
     Ok(Some(
@@ -1204,7 +1238,7 @@ async fn column_privileges_batch(
     state: &dyn Session,
 ) -> DFResult<RecordBatch> {
     let view = policy.acl.view();
-    let mut rows: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut rows: BTreeSet<(String, String, String, String)> = BTreeSet::new();
     for access in visible_access(policy, &view) {
         // PostgreSQL lists column-level SELECT/INSERT/UPDATE; table-level
         // rights cover every column, and explicit grants add their columns.
@@ -1216,11 +1250,13 @@ async fn column_privileges_batch(
             &[]
         };
         if !table_privileges.is_empty()
-            && let Some(columns) = table_columns(state, &access.table).await?
+            && let Some(columns) =
+                table_columns(state, &access.schema, &access.table).await?
         {
             for column in columns {
                 for privilege in table_privileges {
                     rows.insert((
+                        access.schema.clone(),
                         access.table.clone(),
                         column.clone(),
                         (*privilege).to_string(),
@@ -1236,6 +1272,7 @@ async fn column_privileges_batch(
             ] {
                 if granted {
                     rows.insert((
+                        access.schema.clone(),
                         access.table.clone(),
                         column.to_string(),
                         privilege.to_string(),
@@ -1253,16 +1290,16 @@ async fn column_privileges_batch(
     let mut columns = Vec::with_capacity(rows.len());
     let mut privileges = Vec::with_capacity(rows.len());
     let mut grantable = Vec::with_capacity(rows.len());
-    for (table, column, privilege) in rows {
+    for (schema, table, column, privilege) in rows {
         let grantor = view
-            .table_access(&policy.database, &table)
+            .table_access_in_schema(&policy.database, &schema, &table)
             .map(|access| access.creator.clone())
             .filter(|creator| !creator.is_empty())
             .unwrap_or_else(|| policy.user.clone());
         grantors.push(grantor);
         grantees.push(policy.user.clone());
         catalogs.push(policy.database.clone());
-        schemas.push(PUBLIC_SCHEMA.to_string());
+        schemas.push(schema);
         tables.push(table);
         columns.push(column);
         privileges.push(privilege);
@@ -1324,7 +1361,7 @@ impl TableProvider for AclTablePrivilegesTable {
 
 fn table_privileges_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
     let view = policy.acl.view();
-    let mut rows: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut rows: BTreeSet<(String, String, String)> = BTreeSet::new();
     for access in visible_access(policy, &view) {
         let privileges: &[&str] = if access.privilege.can_write() {
             &["DELETE", "INSERT", "SELECT", "TRUNCATE", "UPDATE"]
@@ -1334,7 +1371,11 @@ fn table_privileges_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
             &[]
         };
         for privilege in privileges {
-            rows.insert((access.table.clone(), (*privilege).to_string()));
+            rows.insert((
+                access.schema.clone(),
+                access.table.clone(),
+                (*privilege).to_string(),
+            ));
         }
     }
 
@@ -1345,16 +1386,16 @@ fn table_privileges_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
     let mut tables = Vec::with_capacity(rows.len());
     let mut privileges = Vec::with_capacity(rows.len());
     let mut grantable = Vec::with_capacity(rows.len());
-    for (table, privilege) in rows {
+    for (schema, table, privilege) in rows {
         let grantor = view
-            .table_access(&policy.database, &table)
+            .table_access_in_schema(&policy.database, &schema, &table)
             .map(|access| access.creator.clone())
             .filter(|creator| !creator.is_empty())
             .unwrap_or_else(|| policy.user.clone());
         grantors.push(grantor);
         grantees.push(policy.user.clone());
         catalogs.push(policy.database.clone());
-        schemas.push(PUBLIC_SCHEMA.to_string());
+        schemas.push(schema);
         tables.push(table);
         privileges.push(privilege);
         grantable.push("NO".to_string());

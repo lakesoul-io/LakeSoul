@@ -367,7 +367,7 @@ pub(crate) struct PendingAcl {
 }
 
 impl PendingAcl {
-    pub(crate) fn can_access(&self, name: &str) -> bool {
-        self.created.contains(name)
+    pub(crate) fn can_access(&self, schema: &str, name: &str) -> bool {
+        self.created.contains(&pending_key(schema, name))
     }
 }

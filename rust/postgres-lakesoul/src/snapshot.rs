@@ -370,33 +370,48 @@ impl SnapshotDdlHook {
 
         // Resolve through the session catalog first: RBAC/ACL visibility is
         // the same as for an ordinary scan, and foreign tables are refused.
-        session_context
+        let provider = session_context
             .table_provider(table.as_str())
             .await
             .map_err(|error| {
                 user_error("42P01", format!("table '{table}' is not visible: {error}"))
             })?;
+        let Some(lakesoul) = provider
+            .as_ref()
+            .downcast_ref::<lakesoul_datafusion::datasource::table_provider::LakeSoulTableProvider>()
+        else {
+            return Err(feature_not_supported(format!(
+                "snapshot tags on \"{table}\" are not supported: it is not a \
+                 LakeSoul table"
+            )));
+        };
+        let table_id = lakesoul.table_info().table_id.clone();
+        let (pg_schema, pg_table) = table.rsplit_once('.').map_or(
+            (lakesoul_metadata::PUBLIC_PG_SCHEMA, table.as_str()),
+            |(schema, table)| (schema, table),
+        );
         match &action {
             // Creating a tag pins a snapshot; it is a write to the table's
             // history. Dropping one can delete the snapshot, so it follows the
             // stricter DDL/owner rule.
             Action::Create { .. } => {
-                crate::acl::require_table_write(session_context, &self.database, &table)
-                    .await?;
+                crate::acl::require_table_write(
+                    session_context,
+                    &self.database,
+                    pg_schema,
+                    pg_table,
+                )
+                .await?;
             }
             Action::Drop { .. } => {
-                crate::acl::require_table_ddl(session_context, &self.database, &table)?;
+                crate::acl::require_table_ddl(
+                    session_context,
+                    &self.database,
+                    pg_schema,
+                    pg_table,
+                )?;
             }
         }
-        let name_id = meta
-            .get_table_name_id_by_table_name(&table, &self.database)
-            .await
-            .map_err(metadata_error)?
-            .ok_or_else(|| {
-                user_error("42P01", format!("table '{table}' does not exist"))
-            })?;
-        let table_id = name_id.table_id;
-
         match action {
             Action::Create { tag, source } => {
                 create_tag(&meta, &table_id, &tag, source).await?;
