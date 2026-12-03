@@ -18,6 +18,7 @@ pub struct DiscardCursor {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PathDecision {
+    WouldDelete,
     Protected(String),
     Deleted,
     Changed,
@@ -142,6 +143,7 @@ async fn assess_discard(
 async fn assess_readers(
     tx: &Transaction<'_>,
     candidates: &[&DiscardRow],
+    shadow: bool,
 ) -> Result<HashMap<String, String>> {
     let paths: Vec<_> = candidates.iter().map(|r| r.cursor.path.as_str()).collect();
     let owners: Option<Vec<_>> = candidates
@@ -151,15 +153,26 @@ async fn assess_readers(
             _ => None,
         })
         .collect();
-    tx.query_one("select pg_advisory_xact_lock(hashtextextended('lakesoul:data:retention',73409521))", &[]).await?;
-    tx.execute(
-        "delete from index_read_lease where expires_at <= clock_timestamp()",
-        &[],
-    )
-    .await?;
+    if !shadow {
+        tx.query_one("select pg_advisory_xact_lock(hashtextextended('lakesoul:data:retention',73409521))", &[]).await?;
+        tx.execute(
+            "delete from index_read_lease where expires_at <= clock_timestamp()",
+            &[],
+        )
+        .await?;
+    }
     // Use the same statement snapshot to classify paths and write their fences.
     // A pin committed since the discard probe must win over retirement.
-    let rows = tx.query("with wanted as (
+    let fences = if shadow {
+        ""
+    } else {
+        ", fences as (
+            insert into index_drop(kind,index_prefix,reason)
+            select 'data_file',canonical,'original data cleanup retirement fence'
+            from decisions where reason is null on conflict(kind,index_prefix) do nothing
+        )"
+    };
+    let rows = tx.query(&format!("with wanted as (
             select path, regexp_replace(regexp_replace(path,'^file:/+','/'),'^s3a://','s3://') as canonical
             from unnest($1::text[]) p(path)
         ), decisions as materialized (
@@ -173,12 +186,8 @@ async fn assess_readers(
                     regexp_replace(regexp_replace(f.path,'^file:/+','/'),'^s3a://','s3://') = w.canonical)
                     then 'pinned commit'
             end as reason from wanted w
-        ), fences as (
-            insert into index_drop(kind,index_prefix,reason)
-            select 'data_file',canonical,'original data cleanup retirement fence'
-            from decisions where reason is null on conflict(kind,index_prefix) do nothing
-        )
-        select path, reason from decisions where reason is not null",
+        ){fences}
+        select path, reason from decisions where reason is not null"),
         &[&paths, &owners]).await?;
     Ok(rows
         .into_iter()
@@ -229,17 +238,17 @@ async fn read_page(
     Ok((rows, more))
 }
 
-pub async fn clean_discard_batch<F, Fut>(
+async fn assess_page(
     db: &mut Client,
     cutoff_ms: i64,
     after: Option<&DiscardCursor>,
     limit: usize,
-    mut delete_eligible: F,
-) -> Result<DiscardPageResult>
-where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = std::result::Result<(), String>>,
-{
+    shadow: bool,
+) -> Result<(
+    Vec<DiscardRow>,
+    Option<DiscardCursor>,
+    HashMap<String, String>,
+)> {
     let fetch = i64::try_from(limit)
         .ok()
         .filter(|n| *n > 0)
@@ -254,13 +263,15 @@ where
     let tx = db
         .build_transaction()
         .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+        .read_only(shadow)
         .start()
         .await?;
     let (rows, more) = read_page(&tx, cutoff_ms, after, limit, fetch).await?;
     let next = rows.last().filter(|_| more).map(|r| r.cursor.clone());
-    let mut results = Vec::new();
+
     if rows.is_empty() {
-        return Ok(DiscardPageResult { next, results });
+        tx.commit().await?;
+        return Ok((rows, next, HashMap::new()));
     }
     let mut protected = assess_discard(&tx, &rows, cutoff_ms).await?;
     let vector_candidates: Vec<_> = rows
@@ -268,12 +279,55 @@ where
         .filter(|r| r.vector && !protected.contains_key(&r.cursor.path))
         .collect();
     if !vector_candidates.is_empty() {
-        protected.extend(assess_readers(&tx, &vector_candidates).await?);
+        protected.extend(assess_readers(&tx, &vector_candidates, shadow).await?);
     }
     // Fences and the expired-lease sweep must survive even when the later
     // delete or acknowledgement fails; the queue row is retried next sweep.
     tx.commit().await?;
 
+    Ok((rows, next, protected))
+}
+
+pub async fn preview_discard_batch(
+    db: &mut Client,
+    cutoff_ms: i64,
+    after: Option<&DiscardCursor>,
+    limit: usize,
+) -> Result<DiscardPageResult> {
+    let (rows, next, mut protected) =
+        assess_page(db, cutoff_ms, after, limit, true).await?;
+    Ok(DiscardPageResult {
+        next,
+        results: rows
+            .into_iter()
+            .map(|r| {
+                let path = r.cursor.path;
+                let decision = protected
+                    .remove(&path)
+                    .map_or(PathDecision::WouldDelete, PathDecision::Protected);
+                (path, decision)
+            })
+            .collect(),
+    })
+}
+
+pub async fn clean_discard_batch<F, Fut>(
+    db: &mut Client,
+    cutoff_ms: i64,
+    after: Option<&DiscardCursor>,
+    limit: usize,
+    mut delete_eligible: F,
+) -> Result<DiscardPageResult>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = std::result::Result<(), String>>,
+{
+    let (rows, next, mut protected) =
+        assess_page(db, cutoff_ms, after, limit, false).await?;
+    let mut results = Vec::new();
+    if rows.is_empty() {
+        return Ok(DiscardPageResult { next, results });
+    }
     // Phase 2: lock only the rows that passed the protection check, verify they
     // are still the same rows, then delete and acknowledge. This mirrors the
     // Flink deleteBatch shape: protect, fence, delete, acknowledge. The
@@ -371,6 +425,30 @@ mod tests {
             .iter()
             .map(|row| row.get(0))
             .collect())
+    }
+
+    #[tokio::test]
+    async fn shadow_reports_vector_leases_without_retiring_or_acknowledging() -> Result<()>
+    {
+        let mut db = fixture().await?;
+        db.batch_execute(r#"
+            update table_info set properties='{"vector_index_columns":["v"]}';
+            insert into discard_compressed_file_info values ('a','root',1),('b','root',1);
+            insert into index_read_lease values
+                (now()+interval '1 hour',array['a']), (now()-interval '1 hour',array['b']);
+        "#).await?;
+        let page = preview_discard_batch(&mut db, 10, None, 2).await?;
+        assert_eq!(
+            page.results,
+            vec![
+                ("a".into(), PathDecision::Protected("active reader".into())),
+                ("b".into(), PathDecision::WouldDelete),
+            ]
+        );
+        assert_eq!(remaining(&db).await?, ["a", "b"]);
+        let counts=db.query_one("select (select count(*) from index_read_lease),(select count(*) from index_drop)",&[]).await?;
+        assert_eq!((counts.get::<_, i64>(0), counts.get::<_, i64>(1)), (2, 0));
+        Ok(())
     }
 
     #[tokio::test]
