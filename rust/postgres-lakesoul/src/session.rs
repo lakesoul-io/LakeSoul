@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use datafusion::execution::SessionStateBuilder;
@@ -141,6 +142,10 @@ pub struct PgSession {
     catalog_snapshot: Arc<CatalogSnapshot>,
     /// The connection's ACL view; `None` when `--rbac` is off.
     acl: Option<Arc<AclEntry>>,
+    /// ACL version the connection's view plans were built under. A peer
+    /// connection or a policy DDL bumps the shared version; the next statement
+    /// reloads views so their cached row predicates cannot go stale.
+    view_acl_version: AtomicU64,
     /// Row-policy / column-privilege state; `None` when `--rbac` is off.
     policy: Option<Arc<crate::policy_rules::PolicySession>>,
     /// The connection-level database list, updated when the ACL view refreshes.
@@ -174,6 +179,7 @@ impl PgSession {
                 report!("invalid connection identity for distributed headers: {error}")
             })?;
         }
+        let view_acl_version = acl.as_ref().map(|acl| acl.version()).unwrap_or(0);
         Ok(Self {
             identity,
             context,
@@ -184,6 +190,7 @@ impl PgSession {
             distributed,
             catalog_snapshot,
             acl,
+            view_acl_version: AtomicU64::new(view_acl_version),
             policy,
             catalog_list,
             cluster_domain,
@@ -221,6 +228,7 @@ impl PgSession {
         };
         let changed = acl.refresh().await?;
         self.replace_visible_databases(acl.view().visible_namespaces());
+        self.reload_views_if_acl_changed().await;
         Ok(changed)
     }
 
@@ -235,7 +243,38 @@ impl PgSession {
         // this connection's catalog snapshot in step with the published view
         // even when the local `changed` flag is false.
         self.replace_visible_databases(acl.view().visible_namespaces());
+        self.reload_views_if_acl_changed().await;
         Ok(changed)
+    }
+
+    /// Reload view plans when the shared ACL version moved. `ViewTable` stores
+    /// the logical plan built at load time, including row predicates; without
+    /// this a long-lived connection would keep using a policy that has since
+    /// been enabled or changed.
+    pub(crate) async fn reload_views_if_acl_changed(&self) {
+        let Some(acl) = &self.acl else {
+            return;
+        };
+        let version = acl.version();
+        if self.view_acl_version.swap(version, Ordering::SeqCst) == version {
+            return;
+        }
+        self.reload_views().await;
+    }
+
+    async fn reload_views(&self) {
+        let Some(catalog) = crate::view_catalog::view_catalog(&self.context) else {
+            return;
+        };
+        if let Err(error) = catalog.load_all().await {
+            tracing::warn!(%error, "reloading view plans after an ACL change failed");
+        }
+        // Re-planning the views runs the row-policy analyzer and records the
+        // policy columns it touched. Those entries belong to the view plans,
+        // not to the user statement that triggered the reload.
+        if let Some(policy) = self.policy() {
+            policy.begin_statement();
+        }
     }
 
     /// Refresh the views a completed table DDL publication changed.
@@ -895,7 +934,20 @@ impl PgSessionFactory {
             Arc::clone(&self.meta_client),
             identity.database.clone(),
             self.object_store_options.clone(),
+            policy.clone(),
         ));
+        if policy.is_some() {
+            // The base session installs the metadata-client-only UDF. Under
+            // --rbac replace it with the wrapper that authorizes the table
+            // like DDL before touching any index files.
+            context.deregister_udf("lakesoul_drop_vector_index");
+            context.register_udf(crate::index_ddl::drop_vector_index_udf(
+                Arc::clone(&self.meta_client),
+                identity.database.clone(),
+                self.object_store_options.clone(),
+                policy.clone(),
+            ));
+        }
         // Register on the final frontend context, after catalog/default-schema
         // and expression-planner replacement. UDTFs resolve through this state.
         // The pinned-read function resolves tables through this context's

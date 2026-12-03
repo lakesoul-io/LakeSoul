@@ -95,6 +95,8 @@ ALTER TABLE events DROP TAG `v1`;
 - `DROP TAG` 删除 tag；当没有其他 tag 或样本 manifest 引用该 snapshot 时，一并删除 snapshot（unpin 其 commit 供正常 GC）。若被共享，则只删 tag 并返回 `NOTICE` 说明保留原因。
 - snapshot 版本不可变：刻意**不提供**独立的 `DROP SNAPSHOT` / `DROP VERSION` 语句（`0A000`）。tag DDL 和其他 DDL 一样，不允许在显式事务块中执行。
 - RBAC/ACL 可见性同样生效：不可见的表无法打 tag，也不会出现在列表里。
+  `CREATE TAG` 需要表写权限；`DROP TAG` 需要表 owner 或空间管理员，因为删除 tag
+  可能同时删除它引用的 snapshot。
 
 Python 提供相同操作：
 

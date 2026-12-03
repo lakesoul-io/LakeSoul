@@ -2259,6 +2259,26 @@ impl IvmSqlExecutor {
         }))
     }
 
+    /// The domain and logical creator an internal table inherits from the
+    /// user table it belongs to. Internal tables must never fall back to the
+    /// public domain: that would expose their state and derived rows to every
+    /// tenant.
+    async fn internal_identity(&self, target: &IvmTable) -> Result<(String, String)> {
+        let info = self
+            .runtime
+            .client()
+            .get_table_info_by_table_id(&target.table_id)
+            .await?
+            .ok_or_else(|| {
+                rootcause::report!(
+                    "target table {}.{} no longer exists",
+                    target.namespace,
+                    target.table_name
+                )
+            })?;
+        Ok((info.domain, info.creator))
+    }
+
     /// Create or reuse the hidden maintenance state table of a split view.
     async fn ensure_internal_state_table(
         &self,
@@ -2315,8 +2335,11 @@ impl IvmSqlExecutor {
                 .drop_table(&name, &target.namespace)
                 .await;
         }
+        let (domain, creator) = self.internal_identity(target).await?;
         let mut options = IvmTableOptions::new(name, path, expected)
             .with_namespace(target.namespace.clone())
+            .with_domain(domain)
+            .with_creator(creator)
             .with_primary_keys(primary_keys)
             .with_bucket_columns(bucket_columns)
             .with_file_format(internal_file_format());
@@ -2896,8 +2919,11 @@ impl IvmSqlExecutor {
                 .drop_table(&name, &target.namespace)
                 .await?;
         }
+        let (domain, creator) = self.internal_identity(target).await?;
         let mut options = IvmTableOptions::new(name, path, schema)
             .with_namespace(target.namespace.clone())
+            .with_domain(domain)
+            .with_creator(creator)
             .with_primary_keys(primary_keys)
             .with_bucket_columns(bucket_columns)
             .with_file_format(internal_file_format());
@@ -3334,8 +3360,11 @@ impl IvmSqlExecutor {
                 .await;
             let _ = self.runtime.client().drop_table(&name, &mv.namespace).await;
         }
+        let (domain, creator) = self.internal_identity(mv).await?;
         let mut options = IvmTableOptions::new(name, path, schema)
             .with_namespace(mv.namespace.clone())
+            .with_domain(domain)
+            .with_creator(creator)
             .with_primary_keys(keys)
             .with_bucket_columns(group_keys.to_vec())
             .with_range_partition_columns(range_partitions.to_vec())
@@ -3482,12 +3511,15 @@ impl IvmSqlExecutor {
                 // leave it in place for the same migration reason as above.
             }
             let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let (domain, creator) = self.internal_identity(mv).await?;
             let mut options = IvmTableOptions::new(
                 format!("{}__ivm_multi_agg_rows_{suffix}", mv.table_name),
                 format!("{}__ivm_multi_agg_rows_{suffix}", mv.table_path),
                 schema,
             )
             .with_namespace(mv.namespace.clone())
+            .with_domain(domain)
+            .with_creator(creator)
             .with_primary_keys(primary_keys)
             .with_bucket_columns(bucket_columns)
             .with_cdc_column(IVM_ROW_KINDS_COLUMN)
@@ -3562,12 +3594,15 @@ impl IvmSqlExecutor {
                     .await;
             }
             let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            let (domain, creator) = self.internal_identity(mv).await?;
             let mut options = IvmTableOptions::new(
                 format!("{}__ivm_state_{suffix}", mv.table_name),
                 format!("{}__ivm_state_{suffix}", mv.table_path),
                 schema,
             )
             .with_namespace(mv.namespace.clone())
+            .with_domain(domain)
+            .with_creator(creator)
             .with_primary_keys(vec![IVM_GROUP_ROW_COLUMN.to_string()])
             .with_bucket_columns(vec![IVM_GROUP_ROW_COLUMN.to_string()])
             .with_file_format(keyed_state_file_format());
@@ -3647,11 +3682,14 @@ impl IvmSqlExecutor {
         let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
         let mut primary_keys = group_keys.to_vec();
         primary_keys.push(IVM_VALUE_COLUMN.to_string());
+        let (domain, creator) = self.internal_identity(mv).await?;
         let mut options = IvmTableOptions::new(
             format!("{}__ivm_state_{suffix}", mv.table_name),
             format!("{}__ivm_state_{suffix}", mv.table_path),
             schema,
         )
+        .with_domain(domain)
+        .with_creator(creator)
         .with_primary_keys(primary_keys.clone())
         .with_bucket_columns(group_keys.to_vec())
         .with_file_format(keyed_state_file_format());
@@ -5226,6 +5264,8 @@ mod tests {
             table_id: "base".to_string(),
             table_name: "base".to_string(),
             namespace: "default".to_string(),
+            domain: "public".to_string(),
+            creator: String::new(),
             table_path: "file:///tmp/base".to_string(),
             schema,
             primary_keys: vec!["k".to_string()],

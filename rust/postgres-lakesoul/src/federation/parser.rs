@@ -271,8 +271,40 @@ impl FederationStatementHook {
                 if self.runtime.server_backend(&server)
                     == Some(ServerBackend::ExternalFile)
                 {
-                    ExternalFileSpec::parse(&options)
+                    let spec = ExternalFileSpec::parse(&options)
                         .map_err(|error| user_error("0A000", error.to_string()))?;
+                    // An external-file table reads object-store files directly,
+                    // past the SQL planner and the S3 proxy. Refuse a path that
+                    // belongs to a table whose rows or columns the caller may
+                    // not read directly.
+                    let domain = session_context
+                        .state()
+                        .config()
+                        .options()
+                        .extensions
+                        .get::<crate::session::PgIdentityConfig>()
+                        .and_then(|identity| identity.domain.clone())
+                        .or_else(|| self.session_domain.clone());
+                    if let (Some(domain), Some(acl)) =
+                        (domain, crate::acl::pg_acl(session_context))
+                    {
+                        let path = spec.url.to_string();
+                        let restricted = acl
+                            .acl
+                            .direct_access_restricted_by_path(&path, &domain)
+                            .await
+                            .map_err(|error| user_error("XX000", error.to_string()))?;
+                        if restricted == Some(true) {
+                            return Err(user_error(
+                                "42501",
+                                format!(
+                                    "permission denied: external-file path \
+                                     {path:?} belongs to a table with row-level \
+                                     security or column privileges"
+                                ),
+                            ));
+                        }
+                    }
                 }
                 let remote_schema = options
                     .get("schema_name")

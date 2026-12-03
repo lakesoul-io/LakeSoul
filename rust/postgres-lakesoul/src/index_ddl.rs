@@ -49,9 +49,9 @@ use lakesoul_datafusion::text_index::{
     text_index_columns_to_json, validate_text_index_configs,
 };
 use lakesoul_datafusion::vector_index::{
-    VECTOR_INDEX_COLUMNS_KEY, VectorIndexTableConfig, declare_vector_index,
-    parse_vector_index_columns, rebuild_vector_index, validate_vector_index_configs,
-    vector_index_columns_to_json,
+    DropVectorIndexOptions, VECTOR_INDEX_COLUMNS_KEY, VectorIndexTableConfig,
+    declare_vector_index, drop_vector_index, parse_vector_index_columns,
+    rebuild_vector_index, validate_vector_index_configs, vector_index_columns_to_json,
 };
 use lakesoul_metadata::MetaDataClientRef;
 use pgwire::api::ClientInfo;
@@ -1396,6 +1396,9 @@ struct RebuildIndexUdf {
     client: MetaDataClientRef,
     database: String,
     object_store_options: Vec<(String, String)>,
+    /// Present under `--rbac`; the UDF must authorize the table like DDL even
+    /// though it is invoked as a scalar SELECT.
+    policy: Option<Arc<crate::policy_rules::PolicySession>>,
 }
 
 // `ScalarUDFImpl` requires `Eq + Hash`, while the metadata client is shared
@@ -1424,6 +1427,7 @@ impl RebuildIndexUdf {
         client: MetaDataClientRef,
         database: String,
         object_store_options: SecretMap,
+        policy: Option<Arc<crate::policy_rules::PolicySession>>,
     ) -> Self {
         let mut options: Vec<(String, String)> =
             object_store_options.into_inner().into_iter().collect();
@@ -1436,8 +1440,34 @@ impl RebuildIndexUdf {
             client,
             database,
             object_store_options: options,
+            policy,
         }
     }
+}
+
+fn authorize_rebuild(
+    policy: &crate::policy_rules::PolicySession,
+    table: &str,
+) -> datafusion::error::Result<()> {
+    let table = table.rsplit('.').next().unwrap_or(table);
+    let view = policy.acl.view();
+    let Some(access) = view.effective_table_access(&policy.database, table) else {
+        return Err(datafusion::error::DataFusionError::Execution(format!(
+            "relation \"{table}\" does not exist"
+        )));
+    };
+    if !access.is_visible() {
+        return Err(datafusion::error::DataFusionError::Execution(format!(
+            "relation \"{table}\" does not exist"
+        )));
+    }
+    if !access.can_ddl() || !policy.domains.iter().any(|domain| domain == &access.domain)
+    {
+        return Err(datafusion::error::DataFusionError::Execution(format!(
+            "permission denied: must be owner of table {table}"
+        )));
+    }
+    Ok(())
 }
 
 fn scalar_string(
@@ -1487,6 +1517,9 @@ impl ScalarUDFImpl for RebuildIndexUdf {
                     "{REBUILD_INDEX_FUNCTION} table name must not be NULL"
                 ))
             })?;
+        if let Some(policy) = &self.policy {
+            authorize_rebuild(policy, &table)?;
+        }
         let kind = scalar_string(&args, 1)
             .map_err(|error| DataFusionError::Execution(error.to_string()))?
             .ok_or_else(|| {
@@ -1535,8 +1568,238 @@ pub fn rebuild_udf(
     client: MetaDataClientRef,
     database: String,
     object_store_options: SecretMap,
+    policy: Option<Arc<crate::policy_rules::PolicySession>>,
 ) -> ScalarUDF {
-    ScalarUDF::from(RebuildIndexUdf::new(client, database, object_store_options))
+    ScalarUDF::from(RebuildIndexUdf::new(
+        client,
+        database,
+        object_store_options,
+        policy,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// lakesoul_drop_vector_index UDF (RBAC-aware wrapper)
+// ---------------------------------------------------------------------------
+
+const DROP_VECTOR_INDEX_FUNCTION: &str = "lakesoul_drop_vector_index";
+
+#[derive(Debug)]
+struct DropVectorIndexUdf {
+    signature: Signature,
+    client: MetaDataClientRef,
+    database: String,
+    object_store_options: Vec<(String, String)>,
+    policy: Option<Arc<crate::policy_rules::PolicySession>>,
+}
+
+impl PartialEq for DropVectorIndexUdf {
+    fn eq(&self, other: &Self) -> bool {
+        self.signature == other.signature
+            && self.database == other.database
+            && self.object_store_options == other.object_store_options
+    }
+}
+
+impl Eq for DropVectorIndexUdf {}
+
+impl std::hash::Hash for DropVectorIndexUdf {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.signature.hash(state);
+        self.database.hash(state);
+        self.object_store_options.hash(state);
+    }
+}
+
+impl DropVectorIndexUdf {
+    fn new(
+        client: MetaDataClientRef,
+        database: String,
+        object_store_options: SecretMap,
+        policy: Option<Arc<crate::policy_rules::PolicySession>>,
+    ) -> Self {
+        let mut options: Vec<(String, String)> =
+            object_store_options.into_inner().into_iter().collect();
+        options.sort();
+        Self {
+            signature: Signature::exact(
+                vec![
+                    DataType::Utf8,
+                    DataType::Utf8,
+                    DataType::Utf8,
+                    DataType::Boolean,
+                    DataType::Boolean,
+                    DataType::Float64,
+                    DataType::Boolean,
+                    DataType::Boolean,
+                ],
+                Volatility::Volatile,
+            ),
+            client,
+            database,
+            object_store_options: options,
+            policy,
+        }
+    }
+}
+
+fn drop_bool(args: &ScalarFunctionArgs, index: usize) -> datafusion::error::Result<bool> {
+    match args.args.get(index) {
+        Some(ColumnarValue::Scalar(ScalarValue::Boolean(value))) => {
+            value.ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "{DROP_VECTOR_INDEX_FUNCTION} argument {} must not be NULL",
+                    index + 1
+                ))
+            })
+        }
+        _ => Err(DataFusionError::Execution(format!(
+            "{DROP_VECTOR_INDEX_FUNCTION} argument {} must be a boolean literal",
+            index + 1
+        ))),
+    }
+}
+
+fn drop_f64(args: &ScalarFunctionArgs, index: usize) -> datafusion::error::Result<f64> {
+    match args.args.get(index) {
+        Some(ColumnarValue::Scalar(ScalarValue::Float64(value))) => {
+            value.ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "{DROP_VECTOR_INDEX_FUNCTION} argument {} must not be NULL",
+                    index + 1
+                ))
+            })
+        }
+        _ => Err(DataFusionError::Execution(format!(
+            "{DROP_VECTOR_INDEX_FUNCTION} argument {} must be a float literal",
+            index + 1
+        ))),
+    }
+}
+
+impl ScalarUDFImpl for DropVectorIndexUdf {
+    fn name(&self) -> &str {
+        DROP_VECTOR_INDEX_FUNCTION
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(
+        &self,
+        _arg_types: &[DataType],
+    ) -> datafusion::error::Result<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> datafusion::error::Result<ColumnarValue> {
+        if args.number_rows == 0 {
+            return Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)));
+        }
+        let table = scalar_string(&args, 0)
+            .map_err(|error| DataFusionError::Execution(error.to_string()))?
+            .ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "{DROP_VECTOR_INDEX_FUNCTION} table name must not be NULL"
+                ))
+            })?;
+        let namespace = scalar_string(&args, 1)
+            .map_err(|error| DataFusionError::Execution(error.to_string()))?
+            .ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "{DROP_VECTOR_INDEX_FUNCTION} namespace must not be NULL"
+                ))
+            })?;
+        if namespace != self.database {
+            return Err(DataFusionError::Execution(format!(
+                "permission denied: {DROP_VECTOR_INDEX_FUNCTION} may only drop \
+                 an index in the current database"
+            )));
+        }
+        if let Some(policy) = &self.policy {
+            authorize_rebuild(policy, &table)?;
+        }
+        let column = scalar_string(&args, 2)
+            .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+        let keep_declaration = drop_bool(&args, 3)?;
+        let purge_files = drop_bool(&args, 4)?;
+        let grace = drop_f64(&args, 5)?;
+        let wait_for_cleanup = drop_bool(&args, 6)?;
+        let dry_run = drop_bool(&args, 7)?;
+        if !grace.is_finite() || grace < 0.0 {
+            return Err(DataFusionError::Execution(
+                "grace seconds must be a finite non-negative number".to_string(),
+            ));
+        }
+        if !dry_run {
+            let allowed = std::env::var("LAKESOUL_ALLOW_INDEX_DDL")
+                .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "TRUE"));
+            if !allowed {
+                return Err(DataFusionError::Execution(
+                    "index DDL is disabled; set LAKESOUL_ALLOW_INDEX_DDL=1 \
+                     to allow drop from SQL"
+                        .to_string(),
+                ));
+            }
+        }
+        let object_store_options: HashMap<String, String> =
+            self.object_store_options.iter().cloned().collect();
+        let client = Arc::clone(&self.client);
+        let report = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+            runtime.block_on(async move {
+                drop_vector_index(
+                    client.as_ref(),
+                    &table,
+                    &namespace,
+                    &object_store_options,
+                    DropVectorIndexOptions {
+                        columns: column.map(|column| vec![column]),
+                        keep_declaration,
+                        purge_files,
+                        dry_run,
+                        grace: std::time::Duration::from_secs_f64(grace),
+                        wait_for_cleanup,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|error| DataFusionError::Execution(error.to_string()))
+            })
+        })
+        .join()
+        .map_err(|error| {
+            DataFusionError::Execution(format!(
+                "drop vector index thread panicked: {error:?}"
+            ))
+        })??;
+        let json = serde_json::to_string(&report)
+            .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+        let array = StringArray::from(vec![json; args.number_rows]);
+        Ok(ColumnarValue::Array(Arc::new(array)))
+    }
+}
+
+/// The per-session RBAC-aware `lakesoul_drop_vector_index(...)` UDF.
+pub fn drop_vector_index_udf(
+    client: MetaDataClientRef,
+    database: String,
+    object_store_options: SecretMap,
+    policy: Option<Arc<crate::policy_rules::PolicySession>>,
+) -> ScalarUDF {
+    ScalarUDF::from(DropVectorIndexUdf::new(
+        client,
+        database,
+        object_store_options,
+        policy,
+    ))
 }
 
 // ---------------------------------------------------------------------------

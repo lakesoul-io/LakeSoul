@@ -247,6 +247,9 @@ worker 在执行前注册 object store，不需要在启动时加载 federation 
 
 当前限制：
 
+- 如果 path 指向受 RLS 约束或只有列级授权的 LakeSoul 表（包括其分区子目录或包含它的
+  父目录），会被拒绝。external file scan 绕过 SQL planner 和 S3 proxy，不要把需要
+  行/列级保护的数据通过它指向 LakeSoul warehouse。
 - 只支持 S3 / S3-compatible；不暴露本地文件和 HDFS。
 - 未实现 `IMPORT FOREIGN SCHEMA` 和 `ALTER FOREIGN TABLE`；使用显式列定义，
   修改 path/format 需要 drop 后重建。

@@ -54,6 +54,9 @@ SPDX-License-Identifier: Apache-2.0
 - 源表或目标表启用了对当前连接生效的行级安全（RLS）时会拒绝执行（`0A000`）。
   增量维护通过 runtime 直接读写表数据，不经过策略机制，无法计算
   `USING` / `WITH CHECK`，因此不会绕过策略。
+- 内部状态表和派生步骤表（`<target>__ivm_state`、`<target>__ivm_stepN`、
+  `<target>__partials`）对用户 SQL 和直接文件访问隐藏。它们继承目标表的
+  domain 和 creator；不要直接授权、查询或写入。
 
 基于外部表的视图仍遵循
 [外部表作为维表](external-tables.md#凭据与身份)中的 definer-rights 规则。

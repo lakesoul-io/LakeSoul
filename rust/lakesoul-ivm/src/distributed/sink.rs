@@ -803,6 +803,8 @@ mod tests {
             table_id: "target".to_string(),
             table_name: "target".to_string(),
             namespace: "default".to_string(),
+            domain: "public".to_string(),
+            creator: String::new(),
             table_path: "file:///tmp/target".to_string(),
             schema: Arc::new(Schema::new(vec![
                 Field::new("k", DataType::Int64, false),

@@ -1590,3 +1590,287 @@ async fn read_audit_contract() -> Result<()> {
     })
     .await
 }
+
+/// A cross-domain read grant makes the table visible, but it must not also
+/// carry the creator's or a space administrator's RLS bypass. Ownership and
+/// admin rights are identities in the table's domain; the granted token acts
+/// in another domain and is an ordinary subject user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_domain_owner_and_admin_stay_subject_to_rls() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_a_token = h.token("alice", RBAC_TEAM_A)?;
+            let alice_b_token = h.token("alice", RBAC_TEAM_B)?;
+            let admin = unique("rls_cross_admin");
+            let admin_b_token = h.token(&admin, RBAC_TEAM_B)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("rls_cross_owned");
+
+            let alice_a =
+                connect_as(h, "rls-cross-owner-a", &namespace, "alice", &alice_a_token)
+                    .await?;
+            alice_a
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice_a
+                .batch_execute(&format!("INSERT INTO {table} VALUES (1, 10), (2, 20)"))
+                .await?;
+            alice_a
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            alice_a
+                .batch_execute(&format!(
+                    "CREATE POLICY only_one ON {table} FOR SELECT USING (id = 1)"
+                ))
+                .await?;
+            let info = h
+                .meta()
+                .get_table_info_by_table_name(&table, &namespace)
+                .await?
+                .context("rls-cross: table metadata missing")?;
+
+            let reference = h.connect_reference().await?;
+            reference
+                .execute(
+                    "INSERT INTO public.domain_admin(domain, user_name)
+                     VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    &[&RBAC_TEAM_A, &admin],
+                )
+                .await?;
+
+            for (user, token, label) in [
+                ("alice", &alice_b_token, "rls-cross-owner-granted"),
+                (admin.as_str(), &admin_b_token, "rls-cross-admin-granted"),
+            ] {
+                h.meta()
+                    .grant_table_privilege(
+                        &info.table_id,
+                        RBAC_TEAM_B,
+                        user,
+                        lakesoul_metadata::acl::Privilege::Read,
+                        "alice",
+                    )
+                    .await?;
+                let client = connect_as(h, label, &namespace, user, token).await?;
+                let count: i64 = client
+                    .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                    .await?
+                    .get(0);
+                ensure!(
+                    count == 1,
+                    "{user} bypassed RLS through a cross-domain grant: saw {count} rows"
+                );
+            }
+
+            // The same identity rule applies to direct file access: the
+            // cross-domain owner/admin must not be allowed to read the files
+            // behind the RLS table just because they created or administer it.
+            let path = info.table_path.clone();
+            let pool = h.meta().pooled_client();
+            let pool = pool.lock().await.clone();
+            let restricted: Option<bool> = pool
+                .query_opt(
+                    "SELECT lakesoul_direct_access_restricted_by_path($1, $2, $3)",
+                    lakesoul_metadata::QueryType::RO,
+                    &[&path, &"alice", &RBAC_TEAM_B],
+                )
+                .await?
+                .and_then(|row| row.get(0));
+            ensure!(
+                restricted == Some(true),
+                "a cross-domain owner must be restricted for direct file access"
+            );
+
+            reference
+                .execute(
+                    "DELETE FROM public.domain_admin
+                     WHERE domain = $1 AND user_name = $2",
+                    &[&RBAC_TEAM_A, &admin],
+                )
+                .await?;
+            alice_a
+                .batch_execute(&format!("DROP TABLE {table}"))
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// An external-file foreign table reads object-store files directly, past the
+/// SQL planner and the S3 proxy. Creating one over a restricted LakeSoul
+/// table's path must fail even though the foreign table itself is in the
+/// caller's namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_file_cannot_read_restricted_table_path() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("fdw_restricted");
+            let server = unique("fdw_server");
+            let foreign = unique("fdw_foreign");
+            let restricted_path =
+                format!("s3://lakesoul-test-bucket/restricted/{table}/");
+
+            let alice =
+                connect_as(h, "fdw-acl-alice", &namespace, "alice", &alice_token).await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            let info = h
+                .meta()
+                .get_table_info_by_table_name(&table, &namespace)
+                .await?
+                .context("fdw-acl: table metadata missing")?;
+            let pool = h.meta().pooled_client();
+            let pool = pool.lock().await.clone();
+            pool.execute(
+                "UPDATE public.table_info SET table_path = $1 WHERE table_id = $2",
+                lakesoul_metadata::QueryType::RW,
+                &[&restricted_path, &info.table_id],
+            )
+            .await?;
+            pool.execute(
+                "UPDATE public.table_path_id SET table_path = $1 WHERE table_id = $2",
+                lakesoul_metadata::QueryType::RW,
+                &[&restricted_path, &info.table_id],
+            )
+            .await?;
+            let restricted: Option<bool> = pool
+                .query_opt(
+                    "SELECT lakesoul_direct_access_restricted_by_path($1, $2, $3)",
+                    lakesoul_metadata::QueryType::RO,
+                    &[&restricted_path, &"bob", &RBAC_TEAM_A],
+                )
+                .await?
+                .and_then(|row| row.get(0));
+            ensure!(
+                restricted == Some(true),
+                "the SQL direct-access helper must mark the path restricted, got {restricted:?}"
+            );
+
+            let bob = connect_as(h, "fdw-acl-bob", &namespace, "bob", &bob_token).await?;
+            bob.batch_execute(&format!(
+                "CREATE SERVER {server} FOREIGN DATA WRAPPER external_file_wrapper"
+            ))
+            .await?;
+            let backend: Option<String> = pool
+                .query_opt(
+                    "SELECT backend FROM federation.servers WHERE server_name = $1",
+                    lakesoul_metadata::QueryType::RO,
+                    &[&server],
+                )
+                .await?
+                .and_then(|row| row.get(0));
+            ensure!(
+                backend.as_deref() == Some("external_file"),
+                "unexpected federation backend: {backend:?}"
+            );
+            let error = bob
+                .batch_execute(&format!(
+                    "CREATE FOREIGN TABLE {foreign} (id BIGINT) SERVER {server} \
+                     OPTIONS (path '{restricted_path}', format 'csv')"
+                ))
+                .await
+                .expect_err("an external-file table must not point at a restricted path");
+            ensure!(
+                error
+                    .as_db_error()
+                    .is_some_and(|db| db.message().contains("permission denied")),
+                "unexpected external-file error: {error}"
+            );
+
+            bob.batch_execute(&format!("DROP SERVER {server}")).await?;
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// A foreign table created before a table becomes restricted must stop
+/// resolving once RLS is enabled; the check cannot only live in CREATE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_file_scan_is_refused_after_rls() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("fdw_scan");
+            let server = unique("fdw_scan_server");
+            let foreign = unique("fdw_scan_foreign");
+            let path = format!("s3://lakesoul-test-bucket/restricted/{table}/");
+
+            let alice =
+                connect_as(h, "fdw-scan-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY)"
+                ))
+                .await?;
+            let info = h
+                .meta()
+                .get_table_info_by_table_name(&table, &namespace)
+                .await?
+                .context("fdw-scan: table metadata missing")?;
+            let pool = h.meta().pooled_client();
+            let pool = pool.lock().await.clone();
+            pool.execute(
+                "UPDATE public.table_info SET table_path = $1 WHERE table_id = $2",
+                lakesoul_metadata::QueryType::RW,
+                &[&path, &info.table_id],
+            )
+            .await?;
+            pool.execute(
+                "UPDATE public.table_path_id SET table_path = $1 WHERE table_id = $2",
+                lakesoul_metadata::QueryType::RW,
+                &[&path, &info.table_id],
+            )
+            .await?;
+
+            let bob =
+                connect_as(h, "fdw-scan-bob", &namespace, "bob", &bob_token).await?;
+            bob.batch_execute(&format!(
+                "CREATE SERVER {server} FOREIGN DATA WRAPPER external_file_wrapper"
+            ))
+            .await?;
+            bob.batch_execute(&format!(
+                "CREATE FOREIGN TABLE {foreign} (id BIGINT) SERVER {server} \
+                 OPTIONS (path '{path}', format 'csv')"
+            ))
+            .await?;
+
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            let error = bob
+                .query_one(&format!("SELECT count(*) FROM {foreign}"), &[])
+                .await
+                .expect_err("the foreign table must stop resolving after RLS");
+            ensure!(
+                error
+                    .as_db_error()
+                    .is_some_and(|db| db.code().code() == "42P01"),
+                "unexpected scan error: {error}"
+            );
+
+            bob.batch_execute(&format!("DROP FOREIGN TABLE {foreign}"))
+                .await?;
+            bob.batch_execute(&format!("DROP SERVER {server}")).await?;
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}

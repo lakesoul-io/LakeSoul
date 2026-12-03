@@ -293,6 +293,10 @@ pub struct IvmTable {
     pub table_name: String,
     /// The namespace the table lives in.
     pub namespace: String,
+    /// The domain of the user table this internal table belongs to.
+    pub domain: String,
+    /// The logical creator of the user table this internal table belongs to.
+    pub creator: String,
     /// The table root path.
     pub table_path: String,
     /// The Arrow schema of the table.
@@ -420,6 +424,10 @@ pub struct IvmTableOptions {
     pub name: String,
     /// The namespace the table lives in.
     pub namespace: String,
+    /// The domain of the user table this internal table belongs to.
+    pub domain: String,
+    /// The logical creator of the user table this internal table belongs to.
+    pub creator: String,
     /// The table root path.
     pub table_path: String,
     /// The Arrow schema of the table.
@@ -457,6 +465,8 @@ impl IvmTableOptions {
         Self {
             name: name.into(),
             namespace: "default".to_string(),
+            domain: "public".to_string(),
+            creator: String::new(),
             table_path: table_path.into(),
             schema,
             primary_keys: Vec::new(),
@@ -468,6 +478,20 @@ impl IvmTableOptions {
             file_format: internal_file_format(),
             allow_fallback: true,
         }
+    }
+
+    /// Set the domain inherited from the user table this internal table
+    /// belongs to.
+    pub fn with_domain(mut self, domain: impl Into<String>) -> Self {
+        self.domain = domain.into();
+        self
+    }
+
+    /// Set the logical creator inherited from the user table this internal
+    /// table belongs to.
+    pub fn with_creator(mut self, creator: impl Into<String>) -> Self {
+        self.creator = creator.into();
+        self
     }
 
     /// Set the merge key.
@@ -649,8 +673,8 @@ pub async fn create_ivm_table(
                 options.range_partition_columns.join(","),
                 options.primary_keys.join(",")
             ),
-            domain: "public".to_string(),
-            creator: String::new(),
+            domain: options.domain.clone(),
+            creator: options.creator.clone(),
             pg_schema: String::new(),
         })
         .await?;
@@ -659,6 +683,8 @@ pub async fn create_ivm_table(
         table_id,
         table_name: options.name,
         namespace: options.namespace,
+        domain: options.domain,
+        creator: options.creator,
         table_path: options.table_path,
         schema: options.schema,
         primary_keys: options.primary_keys,
@@ -769,6 +795,8 @@ impl IvmTable {
             table_id: info.table_id.clone(),
             table_name: info.table_name.clone(),
             namespace: info.table_namespace.clone(),
+            domain: info.domain.clone(),
+            creator: info.creator.clone(),
             table_path: info.table_path.clone(),
             schema: Arc::new(schema),
             primary_keys,

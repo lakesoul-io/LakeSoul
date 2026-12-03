@@ -111,7 +111,8 @@ SELECT lakesoul_rebuild_index('docs', 'all');  -- all | vector | text
 
 `REINDEX TABLE` 会从所有 active 数据文件重建表上的全部索引。
 `lakesoul_rebuild_index` 是 SQL 函数形式，kind 参数为 `all`、`vector` 或
-`text`。
+`text`。在 `--rbac` 下，`lakesoul_rebuild_index` 和
+`lakesoul_drop_vector_index` 虽然以 `SELECT` 函数调用，也要求表 owner 或空间管理员。
 
 ## Deferred 维护
 
@@ -133,7 +134,7 @@ deferred 向量声明初始是不可用的。runner 构建完成前，planner �
 runner 完成构建。
 
 租约表由 `script/meta_init.sql` 和 metadata migration
-`V4000002__index_maintenance_lease.sql` 创建；升级已有 metadata 数据库时运行
+`V4000001__release_4_1_0.sql` 创建；升级已有 metadata 数据库时运行
 `script/metadata_migrate.py`。
 
 ## 被拒绝的形式

@@ -26,6 +26,8 @@ pub(crate) fn source_table(name: &str) -> IvmTable {
         table_id: format!("table_{name}"),
         table_name: name.to_string(),
         namespace: "default".to_string(),
+        domain: "public".to_string(),
+        creator: String::new(),
         table_path: format!("file:///tmp/{name}"),
         schema: schema(),
         range_partition_columns: Vec::new(),

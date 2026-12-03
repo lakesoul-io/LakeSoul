@@ -723,6 +723,50 @@ async fn ivm_under_rbac_uses_the_connection_permissions() -> Result<()> {
                 vec![(1, Some(10)), (2, Some(20))],
             )?;
 
+            // The maintenance state is an implementation detail. It must not
+            // resolve as a user relation, even for a same-domain reader.
+            let error = bob
+                .query_one("SELECT count(*) FROM ivm_totals__ivm_state", &[])
+                .await
+                .expect_err("an IVM state table must not be queryable");
+            ensure_eq(
+                "IVM state SELECT",
+                error.code(),
+                Some(&SqlState::UNDEFINED_TABLE),
+            )?;
+            let error = bob
+                .execute(
+                    "INSERT INTO ivm_totals__ivm_state \
+                     SELECT * FROM ivm_totals__ivm_state",
+                    &[],
+                )
+                .await
+                .expect_err("an IVM state table must not be writable");
+            ensure_eq(
+                "IVM state INSERT",
+                error.code(),
+                Some(&SqlState::UNDEFINED_TABLE),
+            )?;
+
+            // The state table is internal: direct file access must be
+            // refused even for a same-domain user.
+            let state = h
+                .meta()
+                .get_table_info_by_table_name("ivm_totals__ivm_state", &namespace)
+                .await?
+                .context("ivm-rbac: state table metadata")?;
+            let pool = h.meta().pooled_client();
+            let pool = pool.lock().await.clone();
+            let restricted: Option<bool> = pool
+                .query_opt(
+                    "SELECT lakesoul_direct_access_restricted_by_path($1, $2, $3)",
+                    lakesoul_metadata::QueryType::RO,
+                    &[&state.table_path, &"bob", &RBAC_TEAM_A],
+                )
+                .await?
+                .and_then(|row| row.get(0));
+            ensure_eq("IVM state direct access", restricted, Some(true))?;
+
             // A same-domain user can read the view target but holds no write
             // grant: only the target owner may run the maintenance statement.
             bob.batch_execute("SET lakesoul.ivm.enabled = on").await?;

@@ -332,6 +332,11 @@ set per bucket for now.
 
 Current limits:
 
+- A path that resolves to a LakeSoul table subject to RLS or column-only grants
+  is refused, including a partition subdirectory or a parent directory that
+  contains it. External-file scans bypass the SQL planner and the S3 proxy, so
+  never point one at the LakeSoul warehouse for data that must stay behind row
+  or column security.
 - S3 and S3-compatible stores only; local files and HDFS are not exposed.
 - `IMPORT FOREIGN SCHEMA` and `ALTER FOREIGN TABLE` are not implemented; use an
   explicit column list and drop/recreate to change the path or format.

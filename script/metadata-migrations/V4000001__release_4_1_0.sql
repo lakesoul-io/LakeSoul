@@ -16,6 +16,22 @@
 -- instead of creating V4000002. Start a new file only after 4.1.0 ships.
 
 -- ---------------------------------------------------------------------------
+-- PostgreSQL-only table schemas
+-- ---------------------------------------------------------------------------
+-- `public` is the shared layer visible to Spark/Flink through table_name_id.
+-- A non-public table exists only in table_info: it is deliberately absent from
+-- table_name_id so the three-level Spark/Flink catalog never sees it. The
+-- unique index makes (namespace, schema, name) the PostgreSQL name identity.
+alter table table_info
+    add column if not exists pg_schema text not null default 'public';
+
+-- Path-only Spark tables may omit table_name; uniqueness applies to named
+-- tables, while unnamed rows keep the pre-schema behavior.
+create unique index if not exists table_info_schema_name_index
+    on table_info (table_namespace, pg_schema, table_name)
+    where table_name <> '';
+
+-- ---------------------------------------------------------------------------
 -- Index control plane
 -- ---------------------------------------------------------------------------
 -- The index data (segments/splits) lives in object storage; these tables
@@ -103,6 +119,22 @@ alter table index_drop add column if not exists state text not null default 'tom
 alter table index_drop add column if not exists updated_at timestamptz not null default now();
 
 -- ---------------------------------------------------------------------------
+-- Deferred secondary-index maintenance
+-- ---------------------------------------------------------------------------
+-- A single row serializes the background builder across coordinators and an
+-- external Kubernetes runner. The lease expires, so a crashed runner cannot
+-- block maintenance forever.
+create schema if not exists maintenance;
+
+create table if not exists maintenance.lease
+(
+    name             text primary key,
+    owner            text,
+    lease_expires_at bigint,
+    updated_at       bigint not null
+);
+
+-- ---------------------------------------------------------------------------
 -- Table snapshots and tags
 -- ---------------------------------------------------------------------------
 -- A snapshot freezes the version and commit ids of every partition; a tag
@@ -153,6 +185,31 @@ create index if not exists data_commit_info_pinned_index
     on data_commit_info (table_id, pinned);
 create index if not exists partition_info_pinned_index
     on partition_info (table_id, pinned);
+
+-- Serialize commit staging with DROP through the foreign key check, which
+-- does not require the writer to pass the parent row's RLS UPDATE policy.
+-- The Rust cascade DROP deletes commit rows before the table row, while the
+-- Spark and Flink DROP paths delete table_info first, so the key cascades.
+-- Install the constraint before removing orphans left by earlier versions.
+do $$
+begin
+    if not exists (
+        select 1 from pg_constraint
+        where conrelid = 'data_commit_info'::regclass
+          and conname = 'data_commit_info_table_id_fkey'
+    ) then
+        alter table data_commit_info
+            add constraint data_commit_info_table_id_fkey
+            foreign key (table_id) references table_info (table_id)
+            on delete cascade not valid;
+    end if;
+end
+$$;
+
+delete from data_commit_info d
+where not exists (select 1 from table_info t where t.table_id = d.table_id);
+
+alter table data_commit_info validate constraint data_commit_info_table_id_fkey;
 
 -- ---------------------------------------------------------------------------
 -- PostgreSQL and MySQL logical-replication subscriptions
@@ -822,3 +879,56 @@ DROP TRIGGER IF EXISTS table_info_domain_immutable ON table_info;
 CREATE TRIGGER table_info_domain_immutable
     BEFORE UPDATE OF domain ON table_info
     FOR EACH ROW EXECUTE FUNCTION lakesoul_prevent_domain_change();
+
+-- ---------------------------------------------------------------------------
+-- PostgreSQL front-end views
+-- ---------------------------------------------------------------------------
+-- Views are metadata-only objects: the definition and the output schema are
+-- stored here and resolved by the PostgreSQL wire endpoint. They are not
+-- LakeSoul tables, so Spark/Flink do not list them as empty tables.
+create schema if not exists pg;
+
+create table if not exists pg.views
+(
+    view_id                           text primary key,
+    view_namespace                    text not null references namespace (namespace) on delete cascade,
+    view_schema                       text not null default 'public',
+    view_name                         text not null,
+    definition                        text not null,
+    table_schema                      text not null,
+    table_schema_arrow_ipc            bytea,
+    table_schema_arrow_ipc_json_hash  text,
+    domain                            text not null default 'public',
+    creator                           text not null,
+    created_at                        timestamptz not null default now(),
+    updated_at                        timestamptz not null default now(),
+    constraint pg_views_relation_key unique (view_namespace, view_schema, view_name)
+);
+
+-- Registry of PostgreSQL-only schemas.
+--
+-- A schema normally exists because it contains a table or view, but dbt and
+-- dlt create an empty schema first and may then use another connection. Store
+-- the name so every new connection sees the empty schema before its first
+-- object exists and so DROP SCHEMA can remove an empty schema.
+create table if not exists pg.schemas
+(
+    schema_namespace text not null references namespace (namespace) on delete cascade,
+    schema_name      text not null,
+    created_at       timestamptz not null default now(),
+    primary key (schema_namespace, schema_name)
+);
+
+-- Backfill schemas that already own a table or view. `public` is implicit and
+-- stays out of the registry.
+insert into pg.schemas (schema_namespace, schema_name)
+select distinct ti.table_namespace, ti.pg_schema
+from table_info ti
+join namespace n on n.namespace = ti.table_namespace
+where ti.pg_schema <> 'public'
+union
+select distinct v.view_namespace, v.view_schema
+from pg.views v
+join namespace n on n.namespace = v.view_namespace
+where v.view_schema <> 'public'
+on conflict do nothing;

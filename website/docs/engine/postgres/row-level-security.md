@@ -280,10 +280,18 @@ client bypasses both. For any deployment that uses these features:
   direct access to a table that is subject to RLS or has column-only grants
   (`PERMISSION_DENIED`, asking the client to use the SQL gateway).
 - The owner (before `FORCE`) and space administrators remain allowed to read
-  the files directly.
+  the files directly **while they act in the table's domain**. A cross-domain
+  owner or administrator is an ordinary granted reader and stays restricted.
 
 Without the proxy in front of the bucket, a user with object-store credentials
-can read every row and column of a restricted table.
+can read every row and column of a restricted table. Foreign tables over
+external S3 files are checked against the same rule when they are created and
+when they are resolved; a path that is the table root, a partition below it or
+a parent directory containing it is refused.
+
+View plans are rebuilt when the connection's ACL version changes. Enabling RLS
+or altering a policy after a view was first loaded therefore takes effect on
+the next statement; a long-lived connection does not keep the old predicate.
 
 ## Limitations
 

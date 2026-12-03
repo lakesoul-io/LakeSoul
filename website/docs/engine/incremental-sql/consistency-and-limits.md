@@ -76,6 +76,10 @@ is checked as the connection that executes the statement:
   the policy machinery, so it cannot evaluate `USING` / `WITH CHECK`; a
   statement over such a table fails with `0A000` instead of bypassing the
   policies.
+- the internal state and derived-step tables (`<target>__ivm_state`,
+  `<target>__ivm_stepN`, `<target>__partials`) are hidden from user SQL and
+  from direct file access. They inherit the target's domain and creator; do
+  not grant, query or write them directly.
 
 A view over a foreign table keeps the definer-rights rules described in
 [External tables as dimensions](external-tables.md#credentials-and-identity).

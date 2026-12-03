@@ -96,6 +96,8 @@ impl ExternalSourceSpec {
             table_id: self.table_id(),
             table_name: self.name.clone(),
             namespace: self.database.clone(),
+            domain: "public".to_string(),
+            creator: String::new(),
             table_path: String::new(),
             schema: self.schema.clone(),
             primary_keys: self.unique_keys.clone(),
