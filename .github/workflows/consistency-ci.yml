@@ -92,12 +92,23 @@ jobs:
           pip install pymysql cryptography jproperties --no-cache-dir
       - name: Install Protoc
         uses: ./.github/actions/setup-protoc
-      - uses: vemonet/setup-spark@v1
-        with:
-          spark-version: "3.5.8"
-          hadoop-version: "3"
-          spark-url: "https://mirrors.huaweicloud.com/apache/spark/spark-3.5.8/spark-3.5.8-bin-hadoop3.tgz"
-      - run: spark-submit --version
+      # Pull the Spark image while the Rust and Maven builds run. The image is
+      # used for the hash-consistency job, so a slow registry does not add to
+      # the critical path here.
+      - name: Prefetch Spark image
+        run: |
+          (
+            for attempt in 1 2 3; do
+              if docker pull -q swr.ap-southeast-3.myhuaweicloud.com/dmetasoul-repo/spark:3.5.8-py310-hadoop334; then
+                touch /tmp/spark-image-ready
+                exit 0
+              fi
+              echo "spark image pull failed (attempt $attempt), retrying"
+              sleep 10
+            done
+            touch /tmp/spark-image-failed
+          ) > /tmp/spark-image-pull.log 2>&1 &
+          echo "spark image prefetch started in background"
 
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -177,8 +188,31 @@ jobs:
           PGPASSWORD='lakesoul_test' psql -U lakesoul_test  -h 127.0.0.1 -p 5432 -d lakesoul_test -c "select * from data_commit_info;"
       - name: Hash-Consistency Verification task
         run: |
-          TPCH_DATA="$(realpath lakesoul/test_files/tpch/data)"
-          lakesoul_home="$(realpath script/ci/work-dir/lakesoul.properties)"
-          export TPCH_DATA
-          export lakesoul_home
-          spark-submit --driver-memory 4G --executor-memory 4G --conf spark.driver.memoryOverhead=1500m --conf spark.executor.memoryOverhead=1500m --jars "script/ci/work-dir/$SPARK_JAR_NAME" --class org.apache.spark.sql.lakesoul.benchmark.ConsistencyCI --master local[4] "script/ci/work-dir/$SPARK_TEST_JAR_NAME"
+          for i in $(seq 1 300); do
+            { [ -f /tmp/spark-image-ready ] || [ -f /tmp/spark-image-failed ]; } && break
+            sleep 2
+          done
+          if [ ! -f /tmp/spark-image-ready ]; then
+            cat /tmp/spark-image-pull.log 2>/dev/null || true
+            echo "Spark image pull did not finish"
+            exit 1
+          fi
+
+          # The Rust loader creates the `default` tables under the checkout's
+          # absolute path, so mount the workspace at the same path inside the
+          # container and run from there. Host networking keeps the PostgreSQL
+          # service reachable at the 127.0.0.1:5432 in lakesoul.properties.
+          workspace="$PWD"
+          docker run --rm -t --network host \
+            -v "${workspace}:${workspace}" \
+            -w "${workspace}" \
+            --env lakesoul_home="${workspace}/script/ci/work-dir/lakesoul.properties" \
+            --env TPCH_DATA="${workspace}/lakesoul/test_files/tpch/data" \
+            swr.ap-southeast-3.myhuaweicloud.com/dmetasoul-repo/spark:3.5.8-py310-hadoop334 \
+            spark-submit --driver-memory 4G --executor-memory 4G \
+              --conf spark.driver.memoryOverhead=1500m \
+              --conf spark.executor.memoryOverhead=1500m \
+              --jars "script/ci/work-dir/$SPARK_JAR_NAME" \
+              --class org.apache.spark.sql.lakesoul.benchmark.ConsistencyCI \
+              --master local[4] \
+              "script/ci/work-dir/$SPARK_TEST_JAR_NAME"
