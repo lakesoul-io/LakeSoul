@@ -45,6 +45,7 @@ futures = { workspace = true }
 async-trait = { workspace = true }
 # runtime
 tokio = { workspace = true }
+tokio-util = { workspace = true, features = ["rt"] }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
 # kubernetes worker discovery

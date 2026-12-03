@@ -22,6 +22,24 @@ impl DiscardCleaner {
         Self { source, runtime }
     }
 
+    pub async fn preview_discard_batch(
+        &self,
+        cutoff_ms: i64,
+        after: Option<&DiscardCursor>,
+        limit: usize,
+    ) -> Result<DiscardPageResult> {
+        let pool = self.source.pooled_client().lock().await.clone();
+        let mut db = pool
+            .get(QueryType::RW)
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        lakesoul_metadata::discard::preview_discard_batch(
+            &mut db, cutoff_ms, after, limit,
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))
+    }
+
     /// cutoff_ms is wall-clock now minus the retention interval. It applies
     /// to discard_compressed_file_info.timestamp and retained partition snapshots.
     /// A queued file can carry its original modification time. Polling this
