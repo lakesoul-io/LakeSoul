@@ -273,15 +273,21 @@ whole workspace's crates adds entries without helping these jobs, and entry
 sizes are comparable either way. Only `main` saves (`save-if`), PRs restore
 only. `shared-key` separates the streams that produce different artifacts:
 
-- `host-testfast`: host `test-fast` builds (`rust-ci` legacy/v2/ivm,
-  `pg-client-compat`, `tpch-compat`, `ivm-bench`). All `rust-ci` suites use one
-  `TEST_ARGS` (the same packages plus `-p lakesoul-ivm` and the IVM features),
-  so whichever suite saves first on `main` writes a complete cache. IVM
-  features are always enabled — production runs with them on.
+- `host-testfast-v2`: host `test-fast` builds (`rust-ci` legacy/v2/ivm,
+  `pg-client-compat`, `tpch-compat`, `ivm-bench`, `release-build`). All
+  `rust-ci` suites use one `TEST_ARGS` (the same packages plus
+  `-p lakesoul-ivm` and the IVM features), so whichever suite saves first on
+  `main` writes a complete cache. IVM features are always enabled — production
+  runs with them on. Only `rust-ci` saves this entry: every other consumer
+  restores it with `save-if: false`. Their cargo selections are not the rust-ci
+  superset, and saving from them replaces the shared entry with a target that
+  makes every rust-ci suite rebuild the dependency graph. The `-v2` suffix
+  retires the old `host-testfast` entry, which the smaller consumers had
+  written.
 - `host-clippy-testfast`: `rust-ci` clippy only. Clippy finishes first and must
-  not save into `host-testfast`: actions/cache will not overwrite an existing
-  key, so its clippy-only target directory would leave the test suites with a
-  cache that restores but still recompiles everything.
+  not save into `host-testfast-v2`: actions/cache will not overwrite an
+  existing key, so its clippy-only target directory would leave the test
+  suites with a cache that restores but still recompiles everything.
 - `gnu217-testfast`: `cargo zigbuild --profile test-fast --target
   x86_64-unknown-linux-gnu.2.17` builds (`maven-test`, `compatibility-ci`,
   `consistency-ci`, `compaction-clean-e2e`, `python-ci` and the CDC suites).

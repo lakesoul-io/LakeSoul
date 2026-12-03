@@ -77,8 +77,9 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: ". -> rust/target"
-          shared-key: "host-testfast"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: "host-testfast-v2"
+          # Restore-only: rust-ci owns this entry.
+          save-if: false
       - name: Install native requirements
         run: |
           sudo apt-get update
