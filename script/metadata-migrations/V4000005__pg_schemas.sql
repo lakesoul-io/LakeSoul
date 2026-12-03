@@ -11,5 +11,8 @@
 alter table table_info
     add column if not exists pg_schema text not null default 'public';
 
+-- Path-only Spark tables may omit table_name; uniqueness applies to named
+-- tables, while unnamed rows keep the pre-schema behavior.
 create unique index if not exists table_info_schema_name_index
-    on table_info (table_namespace, pg_schema, table_name);
+    on table_info (table_namespace, pg_schema, table_name)
+    where table_name <> '';

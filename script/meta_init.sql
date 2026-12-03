@@ -41,7 +41,7 @@ ALTER TABLE table_info ADD COLUMN IF NOT EXISTS table_schema_arrow_ipc bytea;
 ALTER TABLE table_info ADD COLUMN IF NOT EXISTS table_schema_arrow_ipc_json_hash text;
 ALTER TABLE table_info ADD COLUMN IF NOT EXISTS pg_schema text not null default 'public';
 CREATE INDEX CONCURRENTLY IF NOT EXISTS table_info_name_index ON table_info (table_namespace, table_name);
-CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS table_info_schema_name_index ON table_info (table_namespace, pg_schema, table_name);
+CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS table_info_schema_name_index ON table_info (table_namespace, pg_schema, table_name) WHERE table_name <> '';
 CREATE INDEX CONCURRENTLY IF NOT EXISTS table_info_path_index ON table_info (table_path);
 
 create table if not exists table_name_id
