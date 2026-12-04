@@ -104,6 +104,7 @@ coordinator 会跨 worker 计划；只有在设置 `--distributed-fallback-to-lo
 
 ## 下一步
 
+- [压缩与清理](compaction-and-cleanup.md)
 - [认证与权限](authentication.md)
 - [兼容性](compatibility.md)
 - [元数据存储](../../operations/metadata-postgres.md)

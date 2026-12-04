@@ -75,6 +75,7 @@ struct Version {
 }
 
 struct Commit {
+    retained_paths: BTreeSet<String>,
     paths: BTreeSet<String>,
     pinned: bool,
 }
@@ -237,7 +238,10 @@ async fn read_plan(
     for r in tx
         .query(
             "select commit_id, pinned, committed and file_ops is not null,
-        array(select distinct f.path from unnest(file_ops) f) from data_commit_info
+        array(select distinct f.path from unnest(file_ops) f),
+        array(select distinct f.path from unnest(file_ops) f
+              where f.file_op is distinct from 'del' or pinned is not false)
+        from data_commit_info
         where table_id=$1 and partition_desc=$2 and commit_id=any($3)",
             &[table_id, part, &ids],
         )
@@ -256,6 +260,7 @@ async fn read_plan(
         commits.insert(
             r.get::<_, Uuid>(0),
             Commit {
+                retained_paths: r.try_get::<_, Vec<String>>(4)?.into_iter().collect(),
                 pinned: r.get::<_, Option<bool>>(1).unwrap_or(true),
                 paths,
             },
@@ -275,7 +280,7 @@ async fn read_plan(
         .collect();
     let kept_paths: BTreeSet<_> = retained
         .iter()
-        .flat_map(|id| commits[id].paths.iter())
+        .flat_map(|id| commits[id].retained_paths.iter())
         .collect();
     // Leveled compaction already registers replaced paths. Only histories
     // before an old-format replacement (or UpdateCommit) need file cleanup.
@@ -551,7 +556,7 @@ mod tests {
               ('cleanup-test','p','00000000-0000-0000-0000-000000000001',
                 array[row('old','add',10,'')::public.data_file_op,row('shared','add',10,'')::public.data_file_op]),
               ('cleanup-test','p','00000000-0000-0000-0000-000000000002',
-                array[row('shared','add',10,'')::public.data_file_op,row('new','add',10,'')::public.data_file_op]);
+                array[row('shared','add',10,'')::public.data_file_op,row('new','add',10,'')::public.data_file_op,row('old','del',10,'')::public.data_file_op]);
             insert into partition_info(table_id,partition_desc,version,timestamp,snapshot,commit_op)
             select table_id, partition_desc, row_number() over(order by commit_id)::int, 1+(row_number() over(order by commit_id)),
                 array[commit_id], case when right(commit_id::text,1)='1' then 'AppendCommit' else 'UpdateCommit' end
