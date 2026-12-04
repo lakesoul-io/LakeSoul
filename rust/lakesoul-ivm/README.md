@@ -721,6 +721,15 @@ options from the serialized plan.
 `IvmRuntime::from_env()` remains as a test/example convenience and uses the
 default session, but production code should pass its own config.
 
+`from_session` also copies the scalar functions the session adds to
+DataFusion's built-ins into `scalar_functions`, and a refresh session built
+without a factory registers them. A view's stored expressions can call such
+functions: postgres-lakesoul, for one, plans integer `+`, `-`, `*` and unary
+`-` as `lakesoul_checked_*` calls. A process that refreshes views created
+elsewhere therefore builds its config from a session with the same functions,
+or fills in `scalar_functions`; with the `from_env()` defaults such a refresh
+fails with an unknown-function error instead of computing anything.
+
 | `IvmOptions` field | Default | Meaning |
 |---|---|---|
 | `max_active_tasks` | `None` (unbounded) | Concurrent keyed state streams per lookup plan |

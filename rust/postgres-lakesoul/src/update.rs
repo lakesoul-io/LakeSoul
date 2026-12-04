@@ -57,8 +57,8 @@ use lakesoul_datafusion::planner::update::{
 
 use crate::insert::{
     ReturnedRows, ReturningSpec, carry_parameter_types, current_result_format,
-    insert_error, request_context, returning_projection_from, returning_response_tagged,
-    returning_rows_from, rows_affected, runtime_error, target_reference,
+    request_context, returning_projection_from, returning_response_tagged,
+    returning_rows_from, rows_affected, target_reference, write_error,
 };
 use crate::pg_error::user_error;
 
@@ -348,8 +348,8 @@ async fn execute(
     let dataframe = session_context
         .execute_logical_plan(plan)
         .await
-        .map_err(runtime_error)?;
-    let batches = dataframe.collect().await.map_err(runtime_error)?;
+        .map_err(write_error)?;
+    let batches = dataframe.collect().await.map_err(write_error)?;
     // The sink counts row versions; a CDC update writes two per matched row.
     let rows = planned.matched_rows(rows_affected(&batches)? as u64) as usize;
     match returning {
@@ -387,7 +387,7 @@ async fn resolved_table_id(
         {
             return Ok(None);
         }
-        Err(error) => return Err(insert_error(error)),
+        Err(error) => return Err(write_error(error)),
     };
     let provider: &dyn std::any::Any = provider.as_ref();
     Ok(provider

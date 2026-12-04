@@ -59,6 +59,8 @@ const INVALID_TEXT_REPRESENTATION: &str = "22P02";
 const DATATYPE_MISMATCH: &str = "42804";
 /// SQLSTATE for an integer division by zero.
 const DIVISION_BY_ZERO: &str = "22012";
+/// SQLSTATE for a value outside the range of its target type.
+const NUMERIC_VALUE_OUT_OF_RANGE: &str = "22003";
 /// SQLSTATE for a malformed command (including a missing conflict target).
 const SYNTAX_ERROR: &str = "42601";
 /// SQLSTATE for a stale prepared target.
@@ -2314,6 +2316,31 @@ async fn returning_errors_and_unrepeatable_sources(h: &Harness) -> Result<()> {
                  ON CONFLICT (id) DO UPDATE SET a = CAST({t}.label AS BIGINT) RETURNING a",
                 INVALID_TEXT_REPRESENTATION,
             ),
+            (
+                "overflow",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = CAST({t}.a * 1000000000 AS INTEGER)",
+                NUMERIC_VALUE_OUT_OF_RANGE,
+            ),
+            (
+                "arithmetic_overflow",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = {t}.a * 1000000000000000000",
+                NUMERIC_VALUE_OUT_OF_RANGE,
+            ),
+            (
+                "returning_arithmetic_overflow",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = {t}.a * 1000000000000000000 RETURNING a",
+                NUMERIC_VALUE_OUT_OF_RANGE,
+            ),
+            (
+                "returning_overflow",
+                "INSERT INTO {t} (id, a) VALUES (1, 5) \
+                 ON CONFLICT (id) DO UPDATE SET a = CAST({t}.a * 1000000000 AS INTEGER) \
+                 RETURNING a",
+                NUMERIC_VALUE_OUT_OF_RANGE,
+            ),
         ] {
             run_error_case(h, protocol, base, DDL, SEED, sql, expected).await?;
         }
@@ -2377,7 +2404,8 @@ async fn returning_errors_and_unrepeatable_sources(h: &Harness) -> Result<()> {
     )
     .await?;
     eprintln!(
-        "PASS case=returning-errors sqlstates={DIVISION_BY_ZERO},{INVALID_TEXT_REPRESENTATION} \
+        "PASS case=returning-errors \
+         sqlstates={DIVISION_BY_ZERO},{INVALID_TEXT_REPRESENTATION},{NUMERIC_VALUE_OUT_OF_RANGE} \
          unrepeatable-sources=0A000 without-returning=parity"
     );
     Ok(())

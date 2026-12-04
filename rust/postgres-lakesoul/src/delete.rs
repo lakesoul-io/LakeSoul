@@ -58,8 +58,8 @@ use lakesoul_metadata::{LakeSoulMetaDataError, MetaDataClientRef};
 use lakesoul_metadata_proto::entity::{DataCommitInfo, FileOp, PartitionInfo};
 
 use crate::insert::{
-    current_result_format, insert_error, reject_transaction, reject_transaction_strict,
-    request_context, target_reference,
+    current_result_format, reject_transaction, reject_transaction_strict,
+    request_context, target_reference, write_error,
 };
 use crate::pg_error::user_error;
 use crate::server::ConnectionSession;
@@ -345,7 +345,7 @@ async fn execute(
                     {
                         return user_error(error.sqlstate(), error.to_string());
                     }
-                    insert_error(error)
+                    write_error(error)
                 })?;
             return Ok(Response::Execution(
                 Tag::new("DELETE").with_rows(deleted as usize),
@@ -355,8 +355,8 @@ async fn execute(
     let count = session_context
         .execute_logical_plan(bind(&planned.count, params)?)
         .await
-        .map_err(insert_error)?;
-    let count_batches = count.collect().await.map_err(insert_error)?;
+        .map_err(write_error)?;
+    let count_batches = count.collect().await.map_err(write_error)?;
     let deleted = count_rows(&count_batches)?;
 
     let returning = match &planned.returning {
@@ -364,7 +364,7 @@ async fn execute(
             let dataframe = session_context
                 .execute_logical_plan(bind(plan, params)?)
                 .await
-                .map_err(insert_error)?;
+                .map_err(write_error)?;
             let fields = Arc::new(
                 datafusion_postgres::arrow_pg::datatypes::arrow_schema_to_pg_fields(
                     dataframe.schema().as_arrow(),
@@ -372,7 +372,7 @@ async fn execute(
                     None,
                 )?,
             );
-            let batches = dataframe.collect().await.map_err(insert_error)?;
+            let batches = dataframe.collect().await.map_err(write_error)?;
             Some((fields, batches))
         }
         None => None,
@@ -390,8 +390,8 @@ async fn execute(
             let dataframe = session_context
                 .execute_logical_plan(bind(write, params)?)
                 .await
-                .map_err(insert_error)?;
-            dataframe.collect().await.map_err(insert_error)?;
+                .map_err(write_error)?;
+            dataframe.collect().await.map_err(write_error)?;
         }
         DeleteStrategy::Rewrite => {
             let writes = execute_rewrite(&planned, params, session_context).await?;
@@ -536,8 +536,8 @@ async fn execute_rewrite(
         let dataframe = session_context
             .execute_logical_plan(bind(write, params)?)
             .await
-            .map_err(insert_error)?;
-        dataframe.collect().await.map_err(insert_error)?;
+            .map_err(write_error)?;
+        dataframe.collect().await.map_err(write_error)?;
         Ok(())
     }
     .await;
@@ -672,7 +672,7 @@ fn commit_error(error: LakeSoulMetaDataError) -> PgWireError {
         LakeSoulMetaDataError::NotFound(_) => {
             user_error(UNDEFINED_TABLE, error.to_string())
         }
-        _ => insert_error(datafusion::error::DataFusionError::External(Box::new(
+        _ => write_error(datafusion::error::DataFusionError::External(Box::new(
             error,
         ))),
     }
@@ -696,7 +696,7 @@ async fn resolved_table_id(
         .await
         .map(|table| table.map(|table| table.table_id))
         .map_err(|error| {
-            insert_error(datafusion::error::DataFusionError::External(Box::new(
+            write_error(datafusion::error::DataFusionError::External(Box::new(
                 error,
             )))
         })

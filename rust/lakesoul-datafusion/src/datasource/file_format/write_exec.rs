@@ -188,54 +188,51 @@ pub(super) fn report_batch(reports: &[WriteFileReport]) -> DFResult<RecordBatch>
     )?)
 }
 
+/// The report row kind and detail that carry `violation` to the coordinator.
+fn report_payload(
+    violation: &crate::write_mode::WriteViolation,
+) -> (&'static str, String) {
+    use crate::write_mode::WriteViolation;
+    match violation {
+        WriteViolation::DuplicateKey { table } => ("duplicate_key", table.clone()),
+        WriteViolation::ExistingKey { table } => ("existing_key", table.clone()),
+        WriteViolation::NotNull { column } => ("not_null", column.clone()),
+        WriteViolation::DuplicateUpsertRow { table } => {
+            ("duplicate_upsert_row", table.clone())
+        }
+        WriteViolation::StagedLimit { what, limit } => {
+            ("staged_limit", format!("{what}\u{1f}{limit}"))
+        }
+        WriteViolation::InvalidText { message } => ("invalid_text", message.clone()),
+        WriteViolation::DivisionByZero { message } => {
+            ("division_by_zero", message.clone())
+        }
+        WriteViolation::NumericOutOfRange { message } => {
+            ("numeric_out_of_range", message.clone())
+        }
+    }
+}
+
 /// Flight errors lose Rust error types. Constraint failures travel as report
 /// rows instead, so the coordinator can retain the PostgreSQL SQLSTATE.
 fn violation_report(error: &DataFusionError) -> Option<DFResult<RecordBatch>> {
     use crate::write_mode::{NotNullViolation, WriteViolation};
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
-        let payload: Option<(&'static str, String)> = if let Some(violation) =
-            current.downcast_ref::<WriteViolation>()
-        {
-            Some(match violation {
-                WriteViolation::DuplicateKey { table } => {
-                    ("duplicate_key", table.clone())
-                }
-                WriteViolation::ExistingKey { table } => ("existing_key", table.clone()),
-                WriteViolation::NotNull { column } => ("not_null", column.clone()),
-                WriteViolation::DuplicateUpsertRow { table } => {
-                    ("duplicate_upsert_row", table.clone())
-                }
-                WriteViolation::StagedLimit { what, limit } => {
-                    ("staged_limit", format!("{what}\u{1f}{limit}"))
-                }
-                WriteViolation::InvalidText { message } => {
-                    ("invalid_text", message.clone())
-                }
-                WriteViolation::DivisionByZero { message } => {
-                    ("division_by_zero", message.clone())
-                }
-            })
-        } else if let Some(violation) = current.downcast_ref::<NotNullViolation>() {
-            Some(("not_null", violation.column.clone()))
-        } else {
-            // A value that failed to convert at run time is PostgreSQL's
-            // `22P02`. The concrete Arrow error does not survive the Flight
-            // boundary, so report it with the same typed channel as a
-            // writer violation.
-            current
-                .downcast_ref::<datafusion::arrow::error::ArrowError>()
-                .and_then(|error| match error {
-                    datafusion::arrow::error::ArrowError::CastError(_)
-                    | datafusion::arrow::error::ArrowError::ParseError(_) => {
-                        Some(("invalid_text", error.to_string()))
-                    }
-                    datafusion::arrow::error::ArrowError::DivideByZero => {
-                        Some(("division_by_zero", error.to_string()))
-                    }
-                    _ => None,
-                })
-        };
+        let payload: Option<(&'static str, String)> =
+            if let Some(violation) = current.downcast_ref::<WriteViolation>() {
+                Some(report_payload(violation))
+            } else if let Some(violation) = current.downcast_ref::<NotNullViolation>() {
+                Some(("not_null", violation.column.clone()))
+            } else {
+                // A runtime value failure (`22P02`, `22003`, `22012`) arrives as
+                // a plain Arrow error. It does not survive the Flight boundary,
+                // so report it with the same typed channel as a writer violation.
+                current
+                    .downcast_ref::<datafusion::arrow::error::ArrowError>()
+                    .and_then(WriteViolation::from_runtime_arrow)
+                    .map(|violation| report_payload(&violation))
+            };
         if let Some((kind, detail)) = payload {
             return Some(
                 RecordBatch::try_new(
@@ -328,6 +325,9 @@ pub(crate) fn collect_reports(
                 }
                 "invalid_text" => WriteViolation::InvalidText { message: detail },
                 "division_by_zero" => WriteViolation::DivisionByZero { message: detail },
+                "numeric_out_of_range" => {
+                    WriteViolation::NumericOutOfRange { message: detail }
+                }
                 kind => {
                     return Err(DataFusionError::Internal(format!(
                         "unknown write report violation {kind}"

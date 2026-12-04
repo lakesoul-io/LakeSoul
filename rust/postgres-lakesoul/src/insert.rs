@@ -502,8 +502,8 @@ async fn execute_upsert_plan(
     let dataframe = session_context
         .execute_logical_plan(plan)
         .await
-        .map_err(runtime_error)?;
-    let batches = dataframe.collect().await.map_err(runtime_error)?;
+        .map_err(write_error)?;
+    let batches = dataframe.collect().await.map_err(write_error)?;
     Ok((rows_affected(&batches)?, Tag::new("INSERT").with_oid(0)))
 }
 
@@ -554,7 +554,7 @@ async fn resolved_table_id(
             {
                 return Ok(None);
             }
-            return Err(insert_error(error));
+            return Err(write_error(error));
         }
     };
     let provider: &dyn std::any::Any = provider.as_ref();
@@ -568,33 +568,6 @@ fn upsert_plan_error(error: UpsertPlanError) -> PgWireError {
         UpsertPlanError::DataFusion(error) => PgWireError::ApiError(Box::new(error)),
         other => user_error(other.sqlstate(), other.to_string()),
     }
-}
-
-/// Map an execution failure of a write's plans: the write itself, or the
-/// `RETURNING` evaluation that runs before it and evaluates the same `SET`
-/// and `WHERE` expressions. A runtime cast is PostgreSQL's `22P02` and a
-/// division by zero `22012`; everything else keeps the INSERT write mapping,
-/// which also decodes the typed violations a sink reports from a worker.
-pub(crate) fn runtime_error(error: DataFusionError) -> PgWireError {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
-    while let Some(current) = source {
-        if let Some(arrow) =
-            current.downcast_ref::<datafusion::arrow::error::ArrowError>()
-        {
-            match arrow {
-                datafusion::arrow::error::ArrowError::CastError(_)
-                | datafusion::arrow::error::ArrowError::ParseError(_) => {
-                    return user_error("22P02", arrow.to_string());
-                }
-                datafusion::arrow::error::ArrowError::DivideByZero => {
-                    return user_error("22012", arrow.to_string());
-                }
-                _ => {}
-            }
-        }
-        source = current.source();
-    }
-    insert_error(error)
 }
 
 /// Everything the statement's execution depends on, resolved once.
@@ -1736,8 +1709,8 @@ pub(crate) async fn execute_copy_write(
     let dataframe = session_context
         .execute_logical_plan(plan)
         .await
-        .map_err(insert_error)?;
-    let batches = dataframe.collect().await.map_err(insert_error)?;
+        .map_err(write_error)?;
+    let batches = dataframe.collect().await.map_err(write_error)?;
     rows_affected(&batches)
 }
 
@@ -1822,7 +1795,7 @@ async fn execute_write(
 fn bind_insert(plan: LogicalPlan, params: &ParamValues) -> PgWireResult<LogicalPlan> {
     let plan = plan
         .replace_params_with_values(params)
-        .map_err(insert_error)?;
+        .map_err(write_error)?;
     let LogicalPlan::Dml(mut dml) = plan else {
         return Err(internal("the INSERT plan is not a DML node"));
     };
@@ -1855,9 +1828,9 @@ fn bind_insert(plan: LogicalPlan, params: &ParamValues) -> PgWireResult<LogicalP
             }
         })
         .collect::<datafusion::common::Result<Vec<_>>>()
-        .map_err(insert_error)?;
+        .map_err(write_error)?;
     dml.input = Arc::new(LogicalPlan::Projection(
-        Projection::try_new(assignments, dml.input).map_err(insert_error)?,
+        Projection::try_new(assignments, dml.input).map_err(write_error)?,
     ));
     Ok(LogicalPlan::Dml(dml))
 }
@@ -1869,8 +1842,8 @@ async fn execute_insert_plan(
     let dataframe = session_context
         .execute_logical_plan(plan)
         .await
-        .map_err(insert_error)?;
-    let batches = dataframe.collect().await.map_err(insert_error)?;
+        .map_err(write_error)?;
+    let batches = dataframe.collect().await.map_err(write_error)?;
     Ok((rows_affected(&batches)?, Tag::new("INSERT").with_oid(0)))
 }
 
@@ -2032,7 +2005,7 @@ pub(crate) async fn returning_rows_from(
     let plan = match params {
         Some(params) => plan
             .replace_params_with_values(params)
-            .map_err(insert_error)?,
+            .map_err(write_error)?,
         None => plan,
     };
     // RowDescription at Execute must be the schema Describe advertised at
@@ -2045,9 +2018,9 @@ pub(crate) async fn returning_rows_from(
     let dataframe = session_context
         .execute_logical_plan(plan)
         .await
-        .map_err(runtime_error)?;
+        .map_err(write_error)?;
     let fields = Arc::new(arrow_schema_to_pg_fields(&schema, format, None)?);
-    let batches = dataframe.collect().await.map_err(runtime_error)?;
+    let batches = dataframe.collect().await.map_err(write_error)?;
     Ok((fields, batches))
 }
 
@@ -2139,9 +2112,15 @@ pub(crate) fn rows_affected(
     Ok(rows)
 }
 
-/// Map a write violation to its PostgreSQL SQLSTATE; other errors keep the
-/// server's generic internal error, like every other DataFusion failure.
-pub(crate) fn insert_error(error: DataFusionError) -> PgWireError {
+/// Map a write's failure to its PostgreSQL SQLSTATE: a write violation, a
+/// commit conflict, or a runtime value failure (`22003` out of range, `22P02`
+/// invalid text, `22012` division by zero, the same classification the sink
+/// reports from a worker). It serves every plan of a write, including the
+/// `RETURNING` evaluation that runs before it and repeats its `SET` and
+/// `WHERE` expressions, and `VALUES` rows evaluated while the plan is built.
+/// Other errors keep the server's generic internal error, like every other
+/// DataFusion failure.
+pub(crate) fn write_error(error: DataFusionError) -> PgWireError {
     use lakesoul_metadata::LakeSoulMetaDataError;
 
     match classify_error(&error, |cause| {
@@ -2164,6 +2143,12 @@ pub(crate) fn insert_error(error: DataFusionError) -> PgWireError {
                 &SqlState::NOT_NULL_VIOLATION,
                 violation.to_string(),
             ));
+        }
+        if let Some(violation) = cause
+            .downcast_ref::<datafusion::arrow::error::ArrowError>()
+            .and_then(WriteViolation::from_runtime_arrow)
+        {
+            return Some(user_error(violation.sqlstate(), violation.to_string()));
         }
         let metadata = cause.downcast_ref::<LakeSoulMetaDataError>()?;
         let code = match metadata {

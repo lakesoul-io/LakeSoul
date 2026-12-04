@@ -3218,8 +3218,18 @@ pub(crate) fn refresh_session() -> SessionContext {
             }
         }
     }
-    let (config, runtime) = crate::config::session();
-    let context = SessionContext::new_with_config_rt(config, runtime);
+    template_session(crate::config::template())
+}
+
+/// A refresh session built from `config`'s template, for when no factory is
+/// installed or the factory fails.
+fn template_session(config: crate::config::IvmRuntimeConfig) -> SessionContext {
+    let context = SessionContext::new_with_config_rt(config.session, config.runtime);
+    // Stored expressions were planned in the embedder's session and may call
+    // its functions.
+    for udf in config.scalar_functions {
+        context.register_udf((*udf).clone());
+    }
     ensure_memory_default_catalog(&context);
     install_keyed_lookup_planner(context)
 }
@@ -7557,6 +7567,38 @@ mod type_encoding_tests {
         .unwrap();
         assert_eq!(fields[0].name(), "spec_name");
         assert_eq!(fields[0].data_type(), &DataType::Utf8);
+    }
+}
+
+#[cfg(test)]
+mod template_session_tests {
+    use arrow_array::Int64Array;
+
+    use super::*;
+    use crate::config::IvmRuntimeConfig;
+    use crate::config::tests::doubling_udf;
+
+    /// A view expression the embedder planned and IVM stored as SQL.
+    const STORED: &str = "SELECT ivm_test_double(21) AS doubled";
+
+    #[tokio::test]
+    async fn a_template_session_resolves_the_embedders_functions() {
+        let embedder = SessionContext::new();
+        embedder.register_udf(doubling_udf());
+        let session = template_session(IvmRuntimeConfig::from_session(&embedder));
+        let batches = session.sql(STORED).await.unwrap().collect().await.unwrap();
+        let doubled = batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(doubled.values(), &[42]);
+
+        // Without the embedder's functions the stored SQL does not plan.
+        let bare =
+            template_session(IvmRuntimeConfig::from_session(&SessionContext::new()));
+        let error = bare.sql(STORED).await.expect_err(STORED);
+        assert!(error.to_string().contains("ivm_test_double"), "{error}");
     }
 }
 

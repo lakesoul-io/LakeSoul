@@ -786,6 +786,7 @@ async fn assert_extended_error(
 
 async fn error_contracts(h: &Harness) -> Result<()> {
     invalid_conversion(h).await?;
+    integer_overflow(h).await?;
     scalar_subquery_multirow(h).await?;
     Ok(())
 }
@@ -823,6 +824,62 @@ async fn invalid_conversion(h: &Harness) -> Result<()> {
         .context("case=invalid-conversion first query after error")?;
     compare::compare_rows(&recovery.rows, &rows(&[&[Some("4")]]), true)?;
     eprintln!("PASS case=invalid-conversion lake=XX000 postgres=22P02 recovery=4");
+    Ok(())
+}
+
+/// Integer `+`, `-`, `*` and negation that overflow on row data: PostgreSQL
+/// rejects with `22003`. LakeSoul rejects too instead of returning a wrapped
+/// value; a `SELECT` surfaces the runtime failure as `XX000`, the boundary
+/// [`invalid_conversion`] records. The operands are row-dependent so nothing
+/// is folded at plan time, and explicit casts keep PostgreSQL's operand types
+/// (DataFusion types a bare integer literal as `BIGINT`).
+async fn integer_overflow(h: &Harness) -> Result<()> {
+    for (case, sql) in [
+        (
+            "bigint-add",
+            "SELECT CAST(id AS BIGINT) + CAST(9223372036854775807 AS BIGINT) AS bad FROM items",
+        ),
+        (
+            "bigint-sub",
+            "SELECT CAST(-9223372036854775807 AS BIGINT) - CAST(id AS BIGINT) - CAST(1 AS BIGINT) \
+             AS bad FROM items",
+        ),
+        (
+            "integer-mul",
+            "SELECT CAST(id AS INTEGER) * CAST(2147483647 AS INTEGER) AS bad FROM items",
+        ),
+        (
+            "integer-negate",
+            "SELECT -(CAST(-2147483647 AS INTEGER) - CAST(id AS INTEGER)) AS bad FROM items",
+        ),
+        (
+            "filter",
+            "SELECT count(*) AS n FROM items \
+             WHERE CAST(id AS BIGINT) * CAST(9223372036854775807 AS BIGINT) > 0",
+        ),
+    ] {
+        for mode in Mode::BOTH {
+            let lake = format!(
+                "case=integer-overflow-{case} SQL={sql} protocol={} expected LakeSoul rejection SQLSTATE=XX000 reference=22003",
+                mode.label()
+            );
+            let reference = format!(
+                "case=integer-overflow-{case} SQL={sql} protocol={} expected PostgreSQL rejection SQLSTATE=22003",
+                mode.label()
+            );
+            match mode {
+                Mode::Simple => {
+                    assert_simple_error(&h.lake, sql, "XX000", &lake).await?;
+                    assert_simple_error(&h.reference, sql, "22003", &reference).await?;
+                }
+                Mode::Extended => {
+                    assert_extended_error(&h.lake, sql, "XX000", &lake).await?;
+                    assert_extended_error(&h.reference, sql, "22003", &reference).await?;
+                }
+            }
+        }
+    }
+    eprintln!("PASS case=integer-overflow lake=XX000 postgres=22003 wrapped=none");
     Ok(())
 }
 

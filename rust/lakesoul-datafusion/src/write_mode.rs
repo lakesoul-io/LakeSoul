@@ -111,6 +111,8 @@ pub enum WriteViolation {
     InvalidText { message: String },
     /// An arithmetic expression divided by zero while executing.
     DivisionByZero { message: String },
+    /// A numeric value did not fit its target type while executing.
+    NumericOutOfRange { message: String },
 }
 
 impl WriteViolation {
@@ -123,8 +125,57 @@ impl WriteViolation {
             Self::StagedLimit { .. } => "54000",
             Self::InvalidText { .. } => "22P02",
             Self::DivisionByZero { .. } => "22012",
+            Self::NumericOutOfRange { .. } => "22003",
         }
     }
+
+    /// The violation a runtime Arrow failure stands for, when a PostgreSQL
+    /// client tells it apart: a numeric value outside its target type
+    /// (`22003`), a value that does not convert (`22P02`), or a division by
+    /// zero (`22012`). Arrow reports a narrowing overflow as a `CastError`
+    /// too, so the cast kernel's message separates the two cast failures.
+    pub fn from_runtime_arrow(error: &arrow::error::ArrowError) -> Option<Self> {
+        use arrow::error::ArrowError;
+        let message = error.to_string();
+        match error {
+            ArrowError::CastError(detail) if overflowing_cast(detail) => {
+                Some(Self::NumericOutOfRange { message })
+            }
+            ArrowError::ArithmeticOverflow(_) => {
+                Some(Self::NumericOutOfRange { message })
+            }
+            ArrowError::InvalidArgumentError(detail)
+                if decimal_precision_overflow(detail) =>
+            {
+                Some(Self::NumericOutOfRange { message })
+            }
+            ArrowError::CastError(_) | ArrowError::ParseError(_) => {
+                Some(Self::InvalidText { message })
+            }
+            ArrowError::DivideByZero => Some(Self::DivisionByZero { message }),
+            _ => None,
+        }
+    }
+}
+
+/// Whether an Arrow validation error says a decimal does not fit its
+/// precision (PostgreSQL's `numeric field overflow`).
+fn decimal_precision_overflow(detail: &str) -> bool {
+    (detail.contains(" is too large to store in a Decimal")
+        || detail.contains(" is too small to store in a Decimal"))
+        && detail.contains(" of precision ")
+}
+
+/// Whether an `arrow-cast` error describes a value that does not fit its
+/// target type (rather than one that does not convert at all): an integer or
+/// float narrowed out of range, or a decimal that overflows a rescale or an
+/// integer type. (A decimal that exceeds its precision is an
+/// `InvalidArgumentError`, see [`decimal_precision_overflow`].)
+fn overflowing_cast(detail: &str) -> bool {
+    detail.starts_with("Can't cast value ")
+        || detail.contains(". Overflowing on ")
+        || detail.contains("Value overflows for output scale")
+        || (detail.starts_with("value of ") && detail.contains(" is out of range "))
 }
 
 impl fmt::Display for WriteViolation {
@@ -158,6 +209,7 @@ impl fmt::Display for WriteViolation {
             ),
             Self::InvalidText { message } => f.write_str(message),
             Self::DivisionByZero { message } => f.write_str(message),
+            Self::NumericOutOfRange { message } => f.write_str(message),
         }
     }
 }
@@ -191,6 +243,7 @@ impl EncodedViolation {
             "23502" => Some("23502"),
             "22P02" => Some("22P02"),
             "22012" => Some("22012"),
+            "22003" => Some("22003"),
             _ => None,
         }
     }
@@ -628,4 +681,81 @@ pub async fn discard_staged_writes(
     }
     let context = session.task_ctx();
     crate::datasource::file_format::remove_files(&context, &paths).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{
+        ArrayRef, Decimal128Array, Float64Array, Int64Array, StringArray,
+    };
+    use arrow::compute::{CastOptions, cast_with_options};
+    use arrow::datatypes::DataType;
+
+    use super::WriteViolation;
+
+    /// The SQLSTATE a strict cast of `array` to `to` fails with. The overflow
+    /// split matches `arrow-cast` messages, so this runs the real kernel.
+    fn cast_sqlstate(array: ArrayRef, to: DataType) -> &'static str {
+        let options = CastOptions {
+            safe: false,
+            ..Default::default()
+        };
+        let error = cast_with_options(&array, &to, &options).expect_err("the cast fails");
+        WriteViolation::from_runtime_arrow(&error)
+            .unwrap_or_else(|| panic!("unclassified cast failure: {error:?}"))
+            .sqlstate()
+    }
+
+    #[test]
+    fn runtime_casts_separate_out_of_range_from_invalid_text() {
+        let big = Arc::new(Int64Array::from(vec![3_000_000_000])) as ArrayRef;
+        assert_eq!(cast_sqlstate(big, DataType::Int32), "22003");
+        let huge = Arc::new(Float64Array::from(vec![1e20])) as ArrayRef;
+        assert_eq!(cast_sqlstate(huge, DataType::Int64), "22003");
+        let decimal = Arc::new(
+            Decimal128Array::from(vec![123_456_789])
+                .with_precision_and_scale(12, 0)
+                .unwrap(),
+        ) as ArrayRef;
+        assert_eq!(
+            cast_sqlstate(Arc::clone(&decimal), DataType::Decimal128(5, 0)),
+            "22003"
+        );
+        assert_eq!(cast_sqlstate(decimal, DataType::Int8), "22003");
+        let text = Arc::new(StringArray::from(vec!["abc"])) as ArrayRef;
+        assert_eq!(cast_sqlstate(text, DataType::Int32), "22P02");
+    }
+
+    #[test]
+    fn decimal_precision_overflow_is_out_of_range() {
+        let negative = Arc::new(
+            Decimal128Array::from(vec![-123_456_789])
+                .with_precision_and_scale(12, 0)
+                .unwrap(),
+        ) as ArrayRef;
+        assert_eq!(cast_sqlstate(negative, DataType::Decimal128(5, 0)), "22003");
+        let scaled = Arc::new(
+            Decimal128Array::from(vec![12_345])
+                .with_precision_and_scale(5, 2)
+                .unwrap(),
+        ) as ArrayRef;
+        assert_eq!(cast_sqlstate(scaled, DataType::Decimal128(3, 2)), "22003");
+    }
+
+    #[test]
+    fn runtime_arithmetic_failures_keep_their_class() {
+        use arrow::error::ArrowError;
+        let sqlstate = |error: ArrowError| {
+            WriteViolation::from_runtime_arrow(&error)
+                .map(|violation| violation.sqlstate())
+        };
+        assert_eq!(sqlstate(ArrowError::DivideByZero), Some("22012"));
+        assert_eq!(
+            sqlstate(ArrowError::ArithmeticOverflow("1 + 1".into())),
+            Some("22003")
+        );
+        assert_eq!(sqlstate(ArrowError::ComputeError("other".into())), None);
+    }
 }
