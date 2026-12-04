@@ -34,7 +34,7 @@ object store as `postgres-lakesoul` and the workers; neither serves SQL.
   metadata database and `LAKESOUL_PG_SECONDARY_URL` at the mirror database.
   For a single-node test, both can point at one database that contains the
   `lakesoul_meta` tables.
-- Compaction needs at least one `lakesoul-worker`. The coordinator exits at
+- Compaction needs at least one worker (`lakesoul worker`). The coordinator exits at
   startup when worker discovery is not configured.
 
 ## Build the binaries
@@ -46,8 +46,8 @@ Run these commands from the repository root:
 cargo build --release -p lakesoul-datafusion --features ivm \
   --bin lakesoul-compaction --bin lakesoul-clean
 
-# Compaction worker (execution side)
-cargo build --release -p lakesoul-worker --bin lakesoul-worker
+# Compaction worker (execution side, unified binary)
+cargo build --release -p lakesoul --bin lakesoul
 ```
 
 The binaries are in `rust/target/release/`. Add that directory to `PATH` in every shell that starts a service:
@@ -56,9 +56,9 @@ The binaries are in `rust/target/release/`. Add that directory to `PATH` in ever
 export PATH="$PWD/rust/target/release:$PATH"
 ```
 
-- `lakesoul-compaction`: the compaction coordinator. It requires at least one discoverable `lakesoul-worker`, and must be built with the `ivm` feature.
+- `lakesoul-compaction`: the compaction coordinator. It requires at least one discoverable worker (`lakesoul worker`), and must be built with the `ivm` feature.
 - `lakesoul-clean`: the cleaner. It does not need a worker; to run only cleanup, build just `--bin lakesoul-clean` and skip the worker.
-- `lakesoul-worker`: the compaction execution side. It always enables IVM. Build it separately or reuse an existing deployment, but its protocol version must match the coordinator; otherwise the coordinator drops every worker.
+- `lakesoul worker`: the compaction execution side, provided by the unified `lakesoul` binary. It always enables IVM. Build or reuse the binary, but its protocol version must match the coordinator; otherwise the coordinator drops every worker.
 
 ## Compaction
 
@@ -66,7 +66,7 @@ Start one or more workers. They must see the source metadata database and the
 table data:
 
 ```bash
-lakesoul-worker \
+lakesoul worker \
   --bind 0.0.0.0 --port 50051 \
   --warehouse-prefix s3://bucket/warehouse \
   --endpoint http://s3:9000 \

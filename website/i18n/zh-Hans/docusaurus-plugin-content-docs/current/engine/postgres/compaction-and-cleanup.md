@@ -24,7 +24,7 @@ SPDX-License-Identifier: Apache-2.0
 - 设置 `LAKESOUL_PG_URL`、`LAKESOUL_PG_USERNAME`、`LAKESOUL_PG_PASSWORD` 指向元数据库；下面的示例省略了这些环境变量。
 - 配置对象存储：`--warehouse-prefix` 以及 S3 endpoint、bucket 和密钥。所有读写表文件的进程必须使用相同配置。
 - 压缩的候选来自 `lakesoul_meta` 命名空间下的元数据镜像。按 `script/metadata-mirror/README.md` 搭好镜像，把 `LAKESOUL_PG_URL` 指向源元数据库，把 `LAKESOUL_PG_SECONDARY_URL` 指向镜像库。单机测试时，如果同一个库里已有 `lakesoul_meta` 表，两处也可以指向同一个库。
-- 压缩至少需要一个 `lakesoul-worker`；没有配置 worker discovery 时，协调器启动会直接报错退出。
+- 压缩至少需要一个 worker（`lakesoul worker`）；没有配置 worker discovery 时，协调器启动会直接报错退出。
 
 ## 构建二进制
 
@@ -35,8 +35,8 @@ SPDX-License-Identifier: Apache-2.0
 cargo build --release -p lakesoul-datafusion --features ivm \
   --bin lakesoul-compaction --bin lakesoul-clean
 
-# 压缩 worker（执行端）
-cargo build --release -p lakesoul-worker --bin lakesoul-worker
+# 压缩 worker（执行端，统一二进制）
+cargo build --release -p lakesoul --bin lakesoul
 ```
 
 产物在 `rust/target/release/`。在每个启动服务的 shell 中加入 `PATH`：
@@ -45,16 +45,16 @@ cargo build --release -p lakesoul-worker --bin lakesoul-worker
 export PATH="$PWD/rust/target/release:$PATH"
 ```
 
-- `lakesoul-compaction`：压缩协调器，必须有至少一个可发现的 `lakesoul-worker`；构建时必须带 `ivm` feature。
+- `lakesoul-compaction`：压缩协调器，必须有至少一个可发现的 worker（`lakesoul worker`）；构建时必须带 `ivm` feature。
 - `lakesoul-clean`：清理器，不需要 worker；只跑清理时可以只构建 `--bin lakesoul-clean`，不必构建 worker。
-- `lakesoul-worker`：压缩执行端，固定启用 IVM；可以单独构建或复用已部署实例，但协议版本必须和协调器一致，否则协调器会丢弃所有 worker。
+- `lakesoul worker`：压缩执行端，由统一二进制 `lakesoul` 的 `worker` 子命令提供；固定启用 IVM；可以单独构建或复用已部署实例，但协议版本必须和协调器一致，否则协调器会丢弃所有 worker。
 
 ## 压缩
 
 首先启动一个或多个 worker。它们必须能访问源元数据库和表数据：
 
 ```bash
-lakesoul-worker \
+lakesoul worker \
   --bind 0.0.0.0 --port 50051 \
   --warehouse-prefix s3://bucket/warehouse \
   --endpoint http://s3:9000 \

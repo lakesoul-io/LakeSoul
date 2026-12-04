@@ -21,6 +21,9 @@ on:
       - "rust/lakesoul-observability/**"
       - "rust/lakesoul-vector/**"
       - "rust/lakesoul-worker/**"
+      - "rust/lakesoul/**"
+      - "rust/lakesoul-ivm/**"
+      - "rust/postgres-lakesoul/**"
       - "python/Cargo.toml"
       - "python/build.rs"
       - "python/src/**"
@@ -48,6 +51,9 @@ on:
       - "rust/lakesoul-observability/**"
       - "rust/lakesoul-vector/**"
       - "rust/lakesoul-worker/**"
+      - "rust/lakesoul/**"
+      - "rust/lakesoul-ivm/**"
+      - "rust/postgres-lakesoul/**"
       - "python/Cargo.toml"
       - "python/build.rs"
       - "python/src/**"
@@ -188,7 +194,7 @@ jobs:
           cargo build --profile test-fast -p lakesoul-datafusion \
             --features lakesoul-datafusion/ivm \
             --bin lakesoul-compaction --bin lakesoul-clean
-          cargo build --profile test-fast -p lakesoul-worker --bin lakesoul-worker
+          cargo build --profile test-fast -p lakesoul --bin lakesoul
           cargo build --profile test-fast -p lakesoul-python \
             --features lakesoul-python/ci-unify
 

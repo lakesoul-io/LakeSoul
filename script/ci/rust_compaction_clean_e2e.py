@@ -5,7 +5,7 @@
 """End-to-end test for the Rust compaction -> discard -> clean chain.
 
 The test builds a scratch table and a self-contained metadata mirror in the
-metadata database, runs ``lakesoul-worker`` and ``lakesoul-compaction`` until
+metadata database, runs ``lakesoul worker`` and ``lakesoul-compaction`` until
 the table is compacted, then runs ``lakesoul-clean`` and checks that the files
 retired by compaction are deleted while the table still reads.
 
@@ -47,7 +47,7 @@ SECRET_KEY = os.environ.get("RUSTFS_SECRET_KEY", "rustfsadmin")
 BUCKET = os.environ.get("LAKESOUL_TEST_S3_BUCKET", "lakesoul-test-bucket")
 
 WORKER_BIN = os.environ.get(
-    "LAKESOUL_WORKER_BIN", str(ROOT / "rust/target/test-fast/lakesoul-worker")
+    "LAKESOUL_WORKER_BIN", str(ROOT / "rust/target/test-fast/lakesoul")
 )
 COMPACTION_BIN = os.environ.get(
     "LAKESOUL_COMPACTION_BIN",
@@ -647,6 +647,7 @@ def run() -> None:
         worker, worker_log = start_process(
             [
                 WORKER_BIN,
+                "worker",
                 "--bind",
                 "127.0.0.1",
                 "--port",
