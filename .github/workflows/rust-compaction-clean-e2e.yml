@@ -1,0 +1,216 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: CI with Rust compaction cleanup e2e
+
+on:
+  push:
+    paths:
+      - ".github/workflows/rust-compaction-clean-e2e.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - "rust/lakesoul-build-info/**"
+      - "rust/lakesoul-common/**"
+      - "rust/lakesoul-datafusion/**"
+      - "rust/lakesoul-io/**"
+      - "rust/lakesoul-metadata/**"
+      - "rust/lakesoul-metadata-proto/**"
+      - "rust/lakesoul-observability/**"
+      - "rust/lakesoul-vector/**"
+      - "rust/lakesoul-worker/**"
+      - "python/Cargo.toml"
+      - "python/build.rs"
+      - "python/src/**"
+      - "script/ci/rust_compaction_clean_e2e.py"
+      - "script/ci/compaction_clean_e2e.py"
+      - "script/meta_init.sql"
+      - "script/meta_init_for_local_test.sh"
+      - "script/metadata_migrate.py"
+      - "script/metadata-migrations/**"
+    branches:
+      - "main"
+  pull_request:
+    paths:
+      - ".github/workflows/rust-compaction-clean-e2e.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - "rust/lakesoul-build-info/**"
+      - "rust/lakesoul-common/**"
+      - "rust/lakesoul-datafusion/**"
+      - "rust/lakesoul-io/**"
+      - "rust/lakesoul-metadata/**"
+      - "rust/lakesoul-metadata-proto/**"
+      - "rust/lakesoul-observability/**"
+      - "rust/lakesoul-vector/**"
+      - "rust/lakesoul-worker/**"
+      - "python/Cargo.toml"
+      - "python/build.rs"
+      - "python/src/**"
+      - "script/ci/rust_compaction_clean_e2e.py"
+      - "script/ci/compaction_clean_e2e.py"
+      - "script/meta_init.sql"
+      - "script/meta_init_for_local_test.sh"
+      - "script/metadata_migrate.py"
+      - "script/metadata-migrations/**"
+    branches:
+      - "main"
+      - "release/**"
+  workflow_dispatch:
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  # A newer pull request or release-branch push supersedes the previous run.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main')) && 'active' || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main') }}
+
+jobs:
+  rust-compaction-clean-e2e:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-Awarnings -C link-arg=-fuse-ld=lld"
+      LAKESOUL_PG_URL: "jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtype=unspecified"
+      LAKESOUL_PG_USERNAME: lakesoul_test
+      LAKESOUL_PG_PASSWORD: lakesoul_test
+      RUSTFS_ENDPOINT: "http://127.0.0.1:9000"
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfsadmin
+      LAKESOUL_TEST_S3_BUCKET: lakesoul-test-bucket
+    services:
+      postgres:
+        image: swr.ap-southeast-3.myhuaweicloud.com/dmetasoul-repo/postgres:18
+        env:
+          POSTGRES_PASSWORD: lakesoul_test
+          POSTGRES_USER: lakesoul_test
+          POSTGRES_DB: lakesoul_test
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+          --name lakesoul-test-pg
+        ports:
+          - 5432:5432
+      rustfs:
+        image: swr.ap-southeast-3.myhuaweicloud.com/dmetasoul-repo/rustfs:1.0.4
+        ports:
+          - "9000:9000"
+          - "9001:9001"
+        env:
+          RUSTFS_ACCESS_KEY: rustfsadmin
+          RUSTFS_SECRET_KEY: rustfsadmin
+          RUSTFS_CONSOLE_ENABLE: true
+
+    steps:
+      - name: Wait for RustFS
+        run: |
+          for _ in {1..60}; do
+            if curl -fsS http://127.0.0.1:9000/health \
+              && curl -fsS http://127.0.0.1:9001/rustfs/console/health; then
+              echo "RustFS is ready"
+              exit 0
+            fi
+
+            echo "Waiting for RustFS..."
+            sleep 2
+          done
+          echo "RustFS failed to become ready"
+          exit 1
+
+      - name: Setup RustFS bucket
+        run: |
+          docker run --rm --network host \
+            --entrypoint /bin/sh \
+            swr.ap-southeast-3.myhuaweicloud.com/dmetasoul-repo/rustfs/rc:v0.1.37 \
+            -c '
+              set -e
+
+              until rc alias set rustfs http://127.0.0.1:9000 rustfsadmin rustfsadmin; do
+                echo "RustFS is not ready yet, retrying in 2 seconds..."
+                sleep 2
+              done
+
+              echo "Create test bucket if not exists"
+              until rc mb rustfs/lakesoul-test-bucket --ignore-existing; do
+                echo "Bucket creation failed, retrying in 2 seconds..."
+                sleep 2
+              done
+
+              echo "RustFS Configuration Complete!"
+            '
+
+      - uses: actions/checkout@v5
+
+      - name: Install postgresql client
+        uses: ConorMacBride/install-package@v1
+        with:
+          apt: postgresql-client-16
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+
+      - uses: ./.github/actions/setup-flatc
+
+      - name: Install Protoc
+        uses: ./.github/actions/setup-protoc
+
+      - name: Install lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y lld
+          command -v ld.lld >/dev/null || sudo ln -s "$(command -v lld)" /usr/local/bin/ld.lld
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: ". -> rust/target"
+          shared-key: "host-testfast"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Init PG
+        run: |
+          ./script/meta_init_for_local_test.sh -j 1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Build Rust binaries and Python extension
+        run: |
+          cargo build --profile test-fast -p lakesoul-datafusion \
+            --features lakesoul-datafusion/ivm \
+            --bin lakesoul-compaction --bin lakesoul-clean
+          cargo build --profile test-fast -p lakesoul-worker --bin lakesoul-worker
+          cargo build --profile test-fast -p lakesoul-python \
+            --features lakesoul-python/ci-unify
+
+          PY_LIB="$(find rust/target/test-fast -maxdepth 1 -name 'liblakesoul_python.so' -print -quit)"
+          test -n "$PY_LIB"
+          cp "$PY_LIB" python/src/lakesoul/_lib.abi3.so
+
+      - name: Install Python dependencies
+        run: |
+          cd python
+          uv sync --no-install-project --python 3.11 --group dev
+
+      - name: Run Rust cleanup e2e
+        env:
+          E2E_ARTIFACT_DIR: ${{ runner.temp }}/rust-compaction-clean-e2e
+        run: |
+          PYTHONPATH="$PWD/python/src" python/.venv/bin/python script/ci/rust_compaction_clean_e2e.py
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-compaction-clean-e2e-logs
+          path: ${{ runner.temp }}/rust-compaction-clean-e2e
+          if-no-files-found: ignore

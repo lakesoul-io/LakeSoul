@@ -147,11 +147,11 @@ def _live_blob_state(
     return files, data_files, used_packs
 
 
-def _table(catalog: LakeSoulCatalog, name: str, schema: pa.Schema, **kwargs):
+def _table(catalog: LakeSoulCatalog, name: str, schema: pa.Schema, *, warehouse=WAREHOUSE, **kwargs):
     catalog.drop_table(name, if_exists=True)
     return catalog.create_table(
         name,
-        path=f"{WAREHOUSE}/{name}",
+        path=f"{warehouse}/{name}",
         schema=schema,
         properties=kwargs.pop("properties", None),
         **kwargs,
@@ -253,7 +253,8 @@ def scenario_tag(catalog: LakeSoulCatalog) -> None:
         catalog.drop_table(name, if_exists=True)
 
 
-def scenario_update_commit() -> None:
+def scenario_update_commit(*, execute_sql=_psql, warehouse=WAREHOUSE,
+                           wait_for_broadcast=True, history_age_ms=600_000) -> None:
     """The clean job must keep files re-added by an UpdateCommit.
 
     Spark builds an update commit from the current partition files: unchanged
@@ -267,7 +268,7 @@ def scenario_update_commit() -> None:
     the clean job.
     """
     name = f"e2e_update_{uuid4().hex[:8]}"
-    base = f"{WAREHOUSE}/{name}"
+    base = f"{warehouse}/{name}"
     table_id = f"table_{uuid4()}"
     filesystem = _s3()
     shared = f"{_s3_path(base)}/shared-{uuid4().hex}.parquet"
@@ -285,7 +286,7 @@ def scenario_update_commit() -> None:
     # Keep the superseded commit well past the clean job's default retention.
     # The test passes dataExpiredTime=0, but the extra margin keeps the fixture
     # deterministic if the launch parameter is not propagated.
-    old_commit_ms = now_ms - 600_000
+    old_commit_ms = now_ms - history_age_ms
 
     def file_ops(ops: list[tuple[str, str]]) -> str:
         values = ", ".join(
@@ -321,7 +322,7 @@ def scenario_update_commit() -> None:
     )
 
     try:
-        _psql(
+        execute_sql(
             "begin; "
             + insert_table
             + "; "
@@ -352,14 +353,15 @@ def scenario_update_commit() -> None:
         # compaction version is processed before the broadcast state arrives,
         # the clean job falls back to its (hourly) timer and the test times
         # out. The marker is logged by CompactionBroadcastProcessFunction.
-        marker = f"Received compaction state for {table_id}/-5: version=0"
-        _wait_for(
-            lambda: marker in _taskmanager_logs(),
-            "clean job to receive the update commit",
-            seconds=int(os.environ.get("LAKESOUL_E2E_UPDATE_WAIT", "180")),
-        )
+        if wait_for_broadcast:
+            marker = f"Received compaction state for {table_id}/-5: version=0"
+            _wait_for(
+                lambda: marker in _taskmanager_logs(),
+                "clean job to receive the update commit",
+                seconds=int(os.environ.get("LAKESOUL_E2E_UPDATE_WAIT", "180")),
+            )
 
-        _psql(
+        execute_sql(
             insert_partition(-1, "CompactionCommit", compaction_commit, old_commit_ms)
             + ";"
         )
@@ -379,21 +381,21 @@ def scenario_update_commit() -> None:
             "file of the update commit must not be deleted"
         )
         assert (
-            _psql(
+            execute_sql(
                 "select count(*) from data_commit_info where"
                 f" table_id = '{table_id}' and commit_id = '{compaction_commit}'"
             )
             == "0"
         ), "superseded commit metadata must be deleted"
         assert (
-            _psql(
+            execute_sql(
                 "select count(*) from data_commit_info where"
                 f" table_id = '{table_id}' and commit_id = '{update_commit}'"
             )
             == "1"
         ), "update commit metadata must stay"
         assert (
-            _psql(
+            execute_sql(
                 "select count(*) from partition_info where"
                 f" table_id = '{table_id}' and version = -1"
             )
@@ -401,7 +403,7 @@ def scenario_update_commit() -> None:
         ), "superseded partition version must be deleted"
         print(f"[update-commit] ok: {name}")
     finally:
-        _psql(
+        execute_sql(
             f"delete from data_commit_info where table_id = '{table_id}';"
             f" delete from partition_info where table_id = '{table_id}';"
             f" delete from table_info where table_id = '{table_id}';"
@@ -411,7 +413,7 @@ def scenario_update_commit() -> None:
                 filesystem.delete_file(path)
 
 
-def scenario_blob(catalog: LakeSoulCatalog) -> None:
+def scenario_blob(catalog: LakeSoulCatalog, *, warehouse=WAREHOUSE, rust_blob_check=None) -> None:
     name = f"e2e_blob_{uuid4().hex[:8]}"
     schema = pa.schema(
         [
@@ -423,6 +425,7 @@ def scenario_blob(catalog: LakeSoulCatalog) -> None:
         catalog,
         name,
         schema,
+        warehouse=warehouse,
         properties={
             "blob_columns": json.dumps({"payload": {"mode": "external"}}),
             "blob_vacuum_interval": "2",
@@ -443,14 +446,17 @@ def scenario_blob(catalog: LakeSoulCatalog) -> None:
             )
             time.sleep(0.5)
 
-        base = f"{WAREHOUSE}/{name}"
+        base = f"{warehouse}/{name}"
         before = _list_files(base)
         assert before, "expected data files after writing rounds"
 
-        _wait_for(
-            lambda: bool(before - _list_files(base)),
-            "blob table compaction and cleanup",
-        )
+        if rust_blob_check is None:
+            _wait_for(
+                lambda: bool(before - _list_files(base)),
+                "blob table compaction and cleanup",
+            )
+        else:
+            rust_blob_check(table, name, base, before)
 
         def settled() -> bool:
             state = _live_blob_state(filesystem, base)

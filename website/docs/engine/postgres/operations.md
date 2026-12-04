@@ -123,6 +123,7 @@ with `--discovery kubernetes --k8s-worker-service ... --k8s-namespace ...`.
 
 ## Next
 
+- [Compaction and cleanup](compaction-and-cleanup.md)
 - [Authentication and Permissions](authentication.md)
 - [Compatibility](compatibility.md)
 - [Metadata store](../../operations/metadata-postgres.md)
