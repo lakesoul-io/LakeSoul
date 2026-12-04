@@ -537,13 +537,19 @@ RLS 与其它 `ALTER TABLE` 动作不能混在一条语句里；policy/RLS DDL �
 catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-catalog` fork：
 
 - 一个 per-connection `RelationPlanner` 在 `pg_catalog.pg_class` 的 scan 上方
-  加 projection，把 `relrowsecurity` / `relforcerowsecurity` 替换为读取当前
-  session ACL view 的 UDF，并在末尾追加 stock 没有的 `relacl` 列（当前用户的
-  `{user=letters/grantor}` 文本）；其它 `pg_class` 列保持 stock catalog 的值。
+  join stock `pg_namespace`，把 `relrowsecurity` / `relforcerowsecurity` 替换为
+  按 `(nspname, relname)` 读取当前 session ACL view 的 UDF，并在末尾追加 stock
+  没有的 `relacl` 列（当前用户的 `{user=letters/grantor}` 文本）；其它
+  `pg_class` 列保持 stock catalog 的值。同名的 `public.t` 与 `marts.t` 因此
+  各自报告自己的 ACL/RLS。
 - 同一个 planner 提供虚拟表 `pg_policy` 和 `pg_policies`：策略来自 ACL view，
   只列出当前连接所在 database 中用户可见的表；`polqual`/`polwithcheck` 以文本
   保存，`pg_get_expr` 覆盖为文本 passthrough。`pg_policy.polrelid` 在 scan 时
-  从 stock `pg_class` 读取同一份 OID，因此可以和 `pg_class` join。
+  按 `(nspname, relname)` 从 stock `pg_class` 读取 OID，因此可以和 `pg_class`
+  join。
+- 独立安装的 views planner 把 DataFusion 的 `information_schema.views.definition`
+  投影成 PostgreSQL 标准的 `view_definition`，并补上只读 updatability 列；
+  `obj_description` 返回 NULL，使 psql `\dn+` / `\d+` 的 catalog 探测可用。
 - psql `\d` 的策略查询会在进入兼容 parser 之前被项目侧改写：去掉 fork
   blacklist 无法处理的 `array(SELECT ...)` 角色展开，并把 `polrelid` 的带引号
   OID 字面量改为整数。psql 因此能正常显示 `Policies:` 段

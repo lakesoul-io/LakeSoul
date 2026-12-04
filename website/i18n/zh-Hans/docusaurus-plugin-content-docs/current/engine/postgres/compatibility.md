@@ -48,7 +48,12 @@ schema，且未实现 `CASCADE`。ACL、GRANT 和行策略按
 `(namespace, schema, table)` 解析，因此同名的 public 与自定义 schema 表拥有
 独立的访问规则。索引声明、`REINDEX` 和索引维护按 catalog 解析到的表身份
 定位，`marts.t` 上的 vector/text 索引不会影响 `public.t`；
-`SHOW TAGS schema.table` 也会解析到同一张表。
+`SHOW TAGS schema.table` 也会解析到同一张表。`pg_class.relacl`/
+`relrowsecurity` 和 `pg_policy.polrelid` 按 `(nspname, relname)` 解析，同名的
+public 与自定义 schema 表各自报告 ACL/RLS 状态；`information_schema.views`
+使用 PostgreSQL 的 `view_definition` 列；`obj_description` 返回 NULL（未存储
+comment）。relation/schema 名不能包含 `.`（会让 `schema.table` key 产生歧义），
+以 `pg_` 开头的 schema 名保留。
 
 自定义 schema 会记录创建者与所属 domain。namespace 的读者可以使用该
 schema，但只有 owner 或所属 domain 的管理员可以在其中建对象或删除它；

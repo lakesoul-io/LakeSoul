@@ -233,7 +233,7 @@ impl PolicySession {
         *self.session_context.lock() = Arc::downgrade(context);
     }
 
-    fn session_context(&self) -> Option<Arc<SessionContext>> {
+    pub(crate) fn session_context(&self) -> Option<Arc<SessionContext>> {
         self.session_context.lock().upgrade()
     }
 

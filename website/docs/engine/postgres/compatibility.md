@@ -51,7 +51,13 @@ resolved per `(namespace, schema, table)`, so same-named public and custom
 relations have independent access rules. Index declarations, `REINDEX` and
 index maintenance use the table identity the catalog resolved, so a vector or
 text index on `marts.t` never touches `public.t`; `SHOW TAGS schema.table`
-resolves the same relation.
+resolves the same relation. `pg_class.relacl`/`relrowsecurity` and
+`pg_policy.polrelid` resolve by `(nspname, relname)`, so same-named public and
+custom tables report their own ACL/RLS state. `information_schema.views`
+exposes PostgreSQL's `view_definition`; `obj_description` returns NULL because
+comments are not stored. Relation and schema names may not contain `.` (it
+would make `schema.table` keys ambiguous), and schema names starting with `pg_`
+are reserved.
 
 A custom schema records the creating user and domain. Namespace readers may
 use it, but only its owner or a domain administrator may create objects in it

@@ -26,14 +26,14 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{Column, DFSchema, TableReference};
+use datafusion::common::{Column, DFSchema, ScalarValue, TableReference};
 use datafusion::datasource::{DefaultTableSource, MemTable};
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::logical_expr::planner::{
     PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning,
 };
 use datafusion::logical_expr::{
-    ColumnarValue, Expr as DfExpr, LogicalPlan, LogicalPlanBuilder, Projection,
+    ColumnarValue, Expr as DfExpr, JoinType, LogicalPlan, LogicalPlanBuilder, Projection,
     ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TableSource, TableType,
     TypeSignature, Volatility,
 };
@@ -92,6 +92,9 @@ pub(crate) fn register_udfs(
     context.register_udf(ScalarUDF::from(PgSchemaPrivilege::new(policy.clone())));
     context.register_udf(ScalarUDF::from(PgClassRelacl::new(policy)));
     context.register_udf(ScalarUDF::from(PgGetExprPassthrough));
+    // psql's `\dn+`/`\d+` read comments through `obj_description`; LakeSoul has
+    // no COMMENT storage, so answer NULL instead of failing the catalog query.
+    context.register_udf(ScalarUDF::from(PgObjDescription));
 }
 
 /// `pg_class.relrowsecurity` / `relforcerowsecurity` for the current session.
@@ -144,7 +147,7 @@ impl ScalarUDFImpl for PgClassRls {
     fn signature(&self) -> &Signature {
         static SIGNATURE: std::sync::LazyLock<Signature> =
             std::sync::LazyLock::new(|| {
-                Signature::exact(vec![DataType::Utf8], Volatility::Stable)
+                Signature::exact(vec![DataType::Utf8, DataType::Utf8], Volatility::Stable)
             });
         &SIGNATURE
     }
@@ -163,24 +166,39 @@ impl ScalarUDFImpl for PgClassRls {
                     "relation RLS check requires a text relation name".to_string(),
                 )
             })?;
+        let schemas = args.args[1].clone().into_array(args.number_rows)?;
+        let schemas =
+            schemas
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "relation RLS check requires a text schema name".to_string(),
+                    )
+                })?;
         let mut values = Vec::with_capacity(args.number_rows);
         for index in 0..args.number_rows {
-            if names.is_null(index) {
+            if names.is_null(index) || schemas.is_null(index) {
                 values.push(false);
                 continue;
             }
             let value = match &self.policy {
                 Some(policy) => {
                     let view = policy.acl.view();
-                    catalog_access(&view, &policy.database, names.value(index))
-                        .map(|access| {
-                            if self.forced {
-                                access.rls_forced
-                            } else {
-                                access.rls_enabled
-                            }
-                        })
-                        .unwrap_or(false)
+                    catalog_access(
+                        &view,
+                        &policy.database,
+                        schemas.value(index),
+                        names.value(index),
+                    )
+                    .map(|access| {
+                        if self.forced {
+                            access.rls_forced
+                        } else {
+                            access.rls_enabled
+                        }
+                    })
+                    .unwrap_or(false)
                 }
                 None => false,
             };
@@ -574,7 +592,7 @@ impl ScalarUDFImpl for PgClassRelacl {
     fn signature(&self) -> &Signature {
         static SIGNATURE: std::sync::LazyLock<Signature> =
             std::sync::LazyLock::new(|| {
-                Signature::exact(vec![DataType::Utf8], Volatility::Stable)
+                Signature::exact(vec![DataType::Utf8, DataType::Utf8], Volatility::Stable)
             });
         &SIGNATURE
     }
@@ -593,13 +611,29 @@ impl ScalarUDFImpl for PgClassRelacl {
                     "relation ACL lookup requires a text relation name".to_string(),
                 )
             })?;
+        let schemas = args.args[1].clone().into_array(args.number_rows)?;
+        let schemas =
+            schemas
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "relation ACL lookup requires a text schema name".to_string(),
+                    )
+                })?;
         let mut builder = datafusion::arrow::array::StringBuilder::new();
         for index in 0..args.number_rows {
-            let value = match (&self.policy, names.is_null(index)) {
-                (Some(policy), false) => {
+            let value = match (&self.policy, names.is_null(index), schemas.is_null(index))
+            {
+                (Some(policy), false, false) => {
                     let view = policy.acl.view();
-                    catalog_access(&view, &policy.database, names.value(index))
-                        .and_then(|access| relacl_text(access, &policy.user))
+                    catalog_access(
+                        &view,
+                        &policy.database,
+                        schemas.value(index),
+                        names.value(index),
+                    )
+                    .and_then(|access| relacl_text(access, &policy.user))
                 }
                 _ => None,
             };
@@ -628,6 +662,30 @@ fn relacl_text(access: &TableAccess, user: &str) -> Option<String> {
         &access.creator
     };
     Some(format!("{{{user}={letters}/{grantor}}}"))
+}
+
+/// `obj_description(oid[, catalog])`: comments are not stored, so NULL.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PgObjDescription;
+
+impl ScalarUDFImpl for PgObjDescription {
+    fn name(&self) -> &str {
+        "obj_description"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| Signature::variadic_any(Volatility::Stable));
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        Ok(ColumnarValue::Scalar(ScalarValue::Utf8(None)))
+    }
 }
 
 /// `pg_get_expr(text, oid)` over our text-form policy expressions.
@@ -722,6 +780,25 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
     rewrite_policy_query(sql)
         .or_else(|| rewrite_permissions_query(sql))
         .or_else(|| rewrite_roles_query(sql))
+        .or_else(|| rewrite_namespace_query(sql))
+}
+
+/// psql `\dn+`: the stock `pg_namespace.nspacl` is text, not an array, so
+/// `array_to_string(nspacl, ...)` cannot be planned. Keep the same projection
+/// and pass the text through; comments are answered by the
+/// `obj_description` stub.
+fn rewrite_namespace_query(sql: &str) -> Option<String> {
+    let lower = sql.to_ascii_lowercase();
+    if !lower.contains("obj_description(n.oid, 'pg_namespace')") {
+        return None;
+    }
+    let start = lower.find("array_to_string(n.nspacl")?;
+    let end = sql[start..].find(')')? + start;
+    let mut rewritten = String::with_capacity(sql.len());
+    rewritten.push_str(&sql[..start]);
+    rewritten.push_str("n.nspacl");
+    rewritten.push_str(&sql[end + 1..]);
+    Some(rewritten)
 }
 
 /// psql `\du`: the membership column is an `ARRAY(SELECT ...)` over
@@ -845,6 +922,47 @@ fn rewrite_policy_filter(tail: &str) -> String {
     out
 }
 
+/// Relation planner for PostgreSQL's standard `information_schema.views`
+/// columns, installed for every session (not only `--rbac`).
+#[derive(Debug)]
+pub(crate) struct PgCatalogViewsPlanner;
+
+impl RelationPlanner for PgCatalogViewsPlanner {
+    fn plan_relation(
+        &self,
+        relation: TableFactor,
+        context: &mut dyn RelationPlannerContext,
+    ) -> DFResult<RelationPlanning> {
+        let TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            ..
+        } = &relation
+        else {
+            return Ok(RelationPlanning::Original(Box::new(relation)));
+        };
+        let Some(parts) = object_parts(name) else {
+            return Ok(RelationPlanning::Original(Box::new(relation)));
+        };
+        if let [INFORMATION_SCHEMA, "views"] = parts.as_slice() {
+            let table_ref = TableReference::Partial {
+                schema: INFORMATION_SCHEMA.into(),
+                table: "views".into(),
+            };
+            let source = context
+                .context_provider()
+                .get_table_source(table_ref.clone())?;
+            let plan = information_schema_views_plan(source, table_ref)?;
+            return Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(
+                plan,
+                alias.clone(),
+            ))));
+        }
+        Ok(RelationPlanning::Original(Box::new(relation)))
+    }
+}
+
 /// Relation planner for the virtual RLS catalog tables.
 #[derive(Debug)]
 pub(crate) struct PgCatalogAclPlanner {
@@ -961,6 +1079,108 @@ fn virtual_table_plan(
         .build()
 }
 
+/// PostgreSQL's `information_schema.views` shape.
+///
+/// DataFusion's built-in view table exposes `definition` and omits the
+/// standard `view_definition` and updatability columns. Project the stock scan
+/// into the PostgreSQL column set; LakeSoul views are read-only, so the
+/// updatability fields are `NO` and the check option is `NONE`.
+fn information_schema_views_plan(
+    source: Arc<dyn TableSource>,
+    table_ref: TableReference,
+) -> DFResult<LogicalPlan> {
+    let scan = LogicalPlanBuilder::scan(table_ref.clone(), source, None)?.build()?;
+    let schema = scan.schema().clone();
+    let qualifier = schema
+        .iter()
+        .next()
+        .and_then(|(qualifier, _)| qualifier.cloned());
+    let mut expressions = Vec::with_capacity(schema.fields().len() + 6);
+    let mut fields: Vec<(Option<TableReference>, Arc<Field>)> = Vec::new();
+    for field in schema.fields() {
+        let name = field.name().as_str();
+        let output_name = if name == "definition" {
+            "view_definition"
+        } else {
+            name
+        };
+        expressions.push(
+            DfExpr::Column(Column::new(Some(table_ref.clone()), name)).alias(output_name),
+        );
+        fields.push((
+            qualifier.clone(),
+            Arc::new(Field::new(
+                output_name,
+                field.data_type().clone(),
+                field.is_nullable(),
+            )),
+        ));
+    }
+    for (name, value) in [
+        ("check_option", ScalarValue::Utf8(Some("NONE".to_string()))),
+        ("is_updatable", ScalarValue::Utf8(Some("NO".to_string()))),
+        (
+            "is_insertable_into",
+            ScalarValue::Utf8(Some("NO".to_string())),
+        ),
+        (
+            "is_trigger_updatable",
+            ScalarValue::Utf8(Some("NO".to_string())),
+        ),
+        (
+            "is_trigger_deletable",
+            ScalarValue::Utf8(Some("NO".to_string())),
+        ),
+        (
+            "is_trigger_insertable_into",
+            ScalarValue::Utf8(Some("NO".to_string())),
+        ),
+    ] {
+        expressions.push(DfExpr::Literal(value, None).alias(name));
+        fields.push((
+            qualifier.clone(),
+            Arc::new(Field::new(name, DataType::Utf8, false)),
+        ));
+    }
+    let out_schema = Arc::new(DFSchema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    )?);
+    let projection = LogicalPlan::Projection(Projection::try_new_with_schema(
+        expressions,
+        Arc::new(scan),
+        out_schema,
+    )?);
+    LogicalPlanBuilder::from(projection)
+        .alias(table_ref)?
+        .build()
+}
+
+/// The stock `pg_namespace` provider for the current session.
+///
+/// The SQL planner only preloads relations the query text names, so
+/// `ContextProvider::get_table_source` cannot fetch `pg_namespace` while
+/// rewriting a plain `pg_class` query. The catalog's dynamic table constructor
+/// is synchronous, so this future is ready and does not block a runtime.
+fn pg_namespace_source(policy: &Arc<PolicySession>) -> DFResult<Arc<dyn TableSource>> {
+    let context = policy.session_context().ok_or_else(|| {
+        DataFusionError::Plan("the session has been closed".to_string())
+    })?;
+    let state = context.state();
+    let catalog_name = state.config_options().catalog.default_catalog.clone();
+    let catalog = state.catalog_list().catalog(&catalog_name).ok_or_else(|| {
+        DataFusionError::Plan(format!("catalog \"{catalog_name}\" does not exist"))
+    })?;
+    let schema = catalog.schema(PG_CATALOG).ok_or_else(|| {
+        DataFusionError::Plan("schema \"pg_catalog\" does not exist".to_string())
+    })?;
+    let provider = futures::executor::block_on(schema.table("pg_namespace"))?
+        .ok_or_else(|| {
+            DataFusionError::Plan("relation \"pg_namespace\" does not exist".to_string())
+        })?;
+    Ok(Arc::new(DefaultTableSource::new(provider)))
+}
+
 /// Wrap the stock `pg_class` scan so the two RLS columns come from the
 /// connection's ACL view.
 fn pg_class_plan(
@@ -968,8 +1188,33 @@ fn pg_class_plan(
     table_ref: TableReference,
     policy: &Arc<PolicySession>,
 ) -> DFResult<LogicalPlan> {
-    let scan = LogicalPlanBuilder::scan(table_ref, source, None)?.build()?;
+    let scan = LogicalPlanBuilder::scan(table_ref.clone(), source, None)?.build()?;
     let schema = scan.schema().clone();
+    // `pg_class.relnamespace` is the namespace OID. Join the stock
+    // `pg_namespace` relation so ACL/RLS columns are resolved for the exact
+    // (schema, relname) pair; a bare relname is ambiguous when public.t and
+    // marts.t both exist.
+    let namespace_ref = TableReference::Partial {
+        schema: PG_CATALOG.into(),
+        table: "pg_namespace".into(),
+    };
+    let namespace_scan = LogicalPlanBuilder::scan(
+        namespace_ref.clone(),
+        pg_namespace_source(policy)?,
+        None,
+    )?
+    .build()?;
+    let joined = LogicalPlanBuilder::from(scan)
+        .join(
+            namespace_scan,
+            JoinType::Inner,
+            (
+                vec![Column::new(Some(table_ref.clone()), "relnamespace")],
+                vec![Column::new(Some(namespace_ref.clone()), "oid")],
+            ),
+            None,
+        )?
+        .build()?;
     let rls = Arc::new(ScalarUDF::from(PgClassRls::new(
         "lakesoul_pg_relrowsecurity",
         Some(Arc::clone(policy)),
@@ -983,24 +1228,26 @@ fn pg_class_plan(
     let relacl = Arc::new(ScalarUDF::from(PgClassRelacl::new(Some(Arc::clone(
         policy,
     )))));
+    let relname = || DfExpr::Column(Column::new(Some(table_ref.clone()), "relname"));
+    let nspname = || DfExpr::Column(Column::new(Some(namespace_ref.clone()), "nspname"));
     let mut expressions = Vec::with_capacity(schema.fields().len() + 1);
     for field in schema.fields() {
         let expression = match field.name().as_str() {
             "relrowsecurity" => DfExpr::ScalarFunction(
                 datafusion::logical_expr::expr::ScalarFunction::new_udf(
                     Arc::clone(&rls),
-                    vec![DfExpr::Column(Column::new_unqualified("relname"))],
+                    vec![relname(), nspname()],
                 ),
             )
             .alias("relrowsecurity"),
             "relforcerowsecurity" => DfExpr::ScalarFunction(
                 datafusion::logical_expr::expr::ScalarFunction::new_udf(
                     Arc::clone(&forced),
-                    vec![DfExpr::Column(Column::new_unqualified("relname"))],
+                    vec![relname(), nspname()],
                 ),
             )
             .alias("relforcerowsecurity"),
-            _ => DfExpr::Column(Column::new_unqualified(field.name())),
+            _ => DfExpr::Column(Column::new(Some(table_ref.clone()), field.name())),
         };
         expressions.push(expression);
     }
@@ -1013,7 +1260,7 @@ fn pg_class_plan(
     expressions.push(
         DfExpr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction::new_udf(
             Arc::clone(&relacl),
-            vec![DfExpr::Column(Column::new_unqualified("relname"))],
+            vec![relname(), nspname()],
         ))
         .alias("relacl"),
     );
@@ -1031,7 +1278,7 @@ fn pg_class_plan(
     )?);
     let projection = LogicalPlan::Projection(Projection::try_new_with_schema(
         expressions,
-        Arc::new(scan),
+        Arc::new(joined),
         out_schema,
     )?);
     LogicalPlanBuilder::from(projection)
@@ -1042,23 +1289,15 @@ fn pg_class_plan(
         .build()
 }
 
-/// Resolve a bare `pg_class.relname` when the catalog function cannot carry a
-/// schema. Public wins; a name that exists only in one custom schema resolves
-/// to that table. Two same-named non-public tables remain ambiguous and are
-/// reported as absent rather than picking one arbitrarily.
+/// Resolve one `pg_class` row to its table ACL by the exact (schema, name)
+/// pair the joined `pg_namespace.nspname` reports.
 fn catalog_access<'a>(
     view: &'a AclView,
     database: &str,
+    schema: &str,
     table: &str,
 ) -> Option<&'a TableAccess> {
-    if let Some(access) = view.table_access(database, table) {
-        return Some(access);
-    }
-    let mut matches = view.tables().filter(|access| {
-        access.namespace == database && access.table.eq_ignore_ascii_case(table)
-    });
-    let first = matches.next()?;
-    matches.next().is_none().then_some(first)
+    view.table_access_in_schema(database, schema, table)
 }
 
 /// The tables this connection may see, in its own database only. The ACL view
@@ -1198,7 +1437,10 @@ async fn policy_batch(
     let mut quals = Vec::new();
     let mut checks = Vec::new();
     for access in visible_access(policy, &view) {
-        let relid = oids.get(&access.table).copied().unwrap_or(0);
+        let relid = oids
+            .get(&(access.schema.clone(), access.table.clone()))
+            .copied()
+            .unwrap_or(0);
         for row in &access.policies {
             names.push(row.name.clone());
             relids.push(relid);
@@ -1277,22 +1519,38 @@ fn policies_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
 /// There is no public name-to-OID accessor in the pinned catalog; the OID
 /// cache is private. Scanning `pg_class` reads the same cache the client's
 /// earlier catalog query used, so the values agree.
-async fn relation_oids(state: &dyn Session) -> DFResult<HashMap<String, i32>> {
+async fn relation_oids(state: &dyn Session) -> DFResult<HashMap<(String, String), i32>> {
     let Some(provider) = catalog_table(state, PG_CATALOG, "pg_class").await? else {
         return Ok(HashMap::new());
     };
+    let Some(namespace_provider) =
+        catalog_table(state, PG_CATALOG, "pg_namespace").await?
+    else {
+        return Ok(HashMap::new());
+    };
     let table_schema = provider.schema();
-    let (Ok(oid_index), Ok(name_index)) = (
+    let (Ok(oid_index), Ok(name_index), Ok(namespace_index)) = (
         table_schema.index_of("oid"),
         table_schema.index_of("relname"),
+        table_schema.index_of("relnamespace"),
     ) else {
         return Ok(HashMap::new());
     };
-    let projection = vec![oid_index, name_index];
-    let plan = provider.scan(state, Some(&projection), &[], None).await?;
-    let batches = collect(plan, state.task_ctx()).await?;
-    let mut oids = HashMap::new();
-    for batch in batches {
+    let namespace_schema = namespace_provider.schema();
+    let (Ok(namespace_oid_index), Ok(namespace_name_index)) = (
+        namespace_schema.index_of("oid"),
+        namespace_schema.index_of("nspname"),
+    ) else {
+        return Ok(HashMap::new());
+    };
+
+    let namespace_projection = vec![namespace_oid_index, namespace_name_index];
+    let namespace_plan = namespace_provider
+        .scan(state, Some(&namespace_projection), &[], None)
+        .await?;
+    let namespace_batches = collect(namespace_plan, state.task_ctx()).await?;
+    let mut namespace_names = HashMap::new();
+    for batch in namespace_batches {
         let (Some(oid), Some(name)) = (
             batch.column(0).as_any().downcast_ref::<Int32Array>(),
             batch.column(1).as_any().downcast_ref::<StringArray>(),
@@ -1300,9 +1558,35 @@ async fn relation_oids(state: &dyn Session) -> DFResult<HashMap<String, i32>> {
             continue;
         };
         for index in 0..batch.num_rows() {
-            if !name.is_null(index) {
-                oids.insert(name.value(index).to_string(), oid.value(index));
+            if !oid.is_null(index) && !name.is_null(index) {
+                namespace_names.insert(oid.value(index), name.value(index).to_string());
             }
+        }
+    }
+
+    let projection = vec![oid_index, name_index, namespace_index];
+    let plan = provider.scan(state, Some(&projection), &[], None).await?;
+    let batches = collect(plan, state.task_ctx()).await?;
+    let mut oids = HashMap::new();
+    for batch in batches {
+        let (Some(oid), Some(name), Some(namespace)) = (
+            batch.column(0).as_any().downcast_ref::<Int32Array>(),
+            batch.column(1).as_any().downcast_ref::<StringArray>(),
+            batch.column(2).as_any().downcast_ref::<Int32Array>(),
+        ) else {
+            continue;
+        };
+        for index in 0..batch.num_rows() {
+            if oid.is_null(index) || name.is_null(index) || namespace.is_null(index) {
+                continue;
+            }
+            let Some(schema) = namespace_names.get(&namespace.value(index)) else {
+                continue;
+            };
+            oids.insert(
+                (schema.clone(), name.value(index).to_string()),
+                oid.value(index),
+            );
         }
     }
     Ok(oids)
@@ -1676,6 +1960,27 @@ ORDER BY 1;";
         assert!(rewritten.contains(", r.rolreplication"));
         assert!(rewritten.contains("WHERE r.rolname !~ '^pg_'"));
         assert!(rewritten.ends_with("ORDER BY 1;"));
+    }
+
+    /// psql `\dn+`.
+    const PSQL_NAMESPACE_QUERY: &str = "SELECT n.nspname AS \"Name\",
+  pg_catalog.pg_get_userbyid(n.nspowner) AS \"Owner\",
+  pg_catalog.array_to_string(n.nspacl, E'\\n') AS \"Access privileges\",
+  pg_catalog.obj_description(n.oid, 'pg_namespace') AS \"Description\"
+FROM pg_catalog.pg_namespace n
+WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+ORDER BY 1;";
+
+    #[test]
+    fn rewrites_the_psql_namespace_query() {
+        let rewritten = rewrite(PSQL_NAMESPACE_QUERY).expect("psql namespace query");
+        assert!(
+            !rewritten
+                .to_ascii_lowercase()
+                .contains("array_to_string(n.nspacl")
+        );
+        assert!(rewritten.contains("n.nspacl AS \"Access privileges\""));
+        assert!(rewritten.contains("obj_description(n.oid, 'pg_namespace')"));
     }
 
     #[test]

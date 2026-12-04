@@ -185,3 +185,38 @@ async fn views(h: &Harness) -> Result<()> {
 async fn view_lifecycle() -> Result<()> {
     support::run_suite(|h| Box::pin(async move { views(h).await })).await
 }
+
+/// `information_schema.views` uses PostgreSQL's `view_definition` column (the
+/// DataFusion stock table calls it `definition`) and exposes the standard
+/// read-only updatability fields.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn information_schema_views_contract() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            command(h, "CREATE VIEW info_schema_view AS SELECT 1 AS id").await?;
+            let row = h
+                .lake
+                .query_one(
+                    "SELECT table_schema, table_name, view_definition, \
+                            is_updatable, is_insertable_into \
+                     FROM information_schema.views \
+                     WHERE table_name = 'info_schema_view'",
+                    &[],
+                )
+                .await?;
+            ensure!(row.get::<_, String>(0) == "public");
+            ensure!(row.get::<_, String>(1) == "info_schema_view");
+            ensure!(
+                row.get::<_, String>(2)
+                    .to_ascii_lowercase()
+                    .contains("select"),
+                "view_definition must carry the view SQL"
+            );
+            ensure!(row.get::<_, String>(3) == "NO");
+            ensure!(row.get::<_, String>(4) == "NO");
+            command(h, "DROP VIEW info_schema_view").await?;
+            Ok(())
+        })
+    })
+    .await
+}

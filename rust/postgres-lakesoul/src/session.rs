@@ -790,6 +790,9 @@ impl PgSessionFactory {
         ))));
         let mut builder =
             SessionStateBuilder::new_from_existing(state).with_config(config);
+        let mut planners = builder.relation_planners().take().unwrap_or_default();
+        planners.push(Arc::new(crate::catalog_compat::PgCatalogViewsPlanner));
+        builder = builder.with_relation_planners(planners);
         if let Some(policy) = &policy {
             // The RLS rule must run before type coercion, so insert it at the
             // front of the existing analyzer list.

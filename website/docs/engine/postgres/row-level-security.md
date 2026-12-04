@@ -245,6 +245,10 @@ The connection's catalog reflects its own ACL view:
 | `information_schema.table_privileges` | One row per table-level privilege the session user holds |
 | `information_schema.column_privileges` | One row per column privilege the session user holds |
 
+`pg_class` ACL/RLS rows and `pg_policy.polrelid` are matched by
+`(nspname, relname)`: `public.t` and `marts.t` do not share ACL/RLS state even
+though they have the same relation name.
+
 `psql \d <table>` shows the policies:
 
 ```text
