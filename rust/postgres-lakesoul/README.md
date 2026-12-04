@@ -23,7 +23,7 @@ LAKESOUL_IO_USE_V2_MERGE=true cargo -q test -p postgres-lakesoul --test contract
 
 This requires a reachable, initialized, and migrated PostgreSQL, plus the repository's native build dependencies such as `protoc`, the Vortex `flatc`, and Clang/libclang; the TPC-H targets additionally require Python 3.11+ and use only the standard library. No separate PG wire service or hand-made fixtures are needed; these targets use a local warehouse, do not depend on S3/RustFS, and do not require pgvector in a reference PostgreSQL.
 
-The workspace pins `datafusion-physical-plan` and `datafusion-sql` to the same Git `rev` in the root `Cargo.toml` (`mag1c1an1/datafusion`, branch `feature/lakesoul-55.2`, based on upstream `55.2.0`). The physical-plan patch retains the repartition spill-pool deadlock fix and the `ScalarSubqueryCardinalityError` used for SQLSTATE `21000` mapping; the SQL patch preserves `INTERSECT ALL` and `EXCEPT ALL` multiplicities. The other DataFusion crates still come from crates.io to avoid incompatible type sets. When updating the pin, rerun the scalar-subquery, spill, and set-operation regressions.
+The workspace pins `datafusion-common`, `datafusion-expr`, `datafusion-physical-plan` and `datafusion-sql` to the same Git `rev` in the root `Cargo.toml` (`mag1c1an1/datafusion`, branch `feature/lakesoul-55.2`, based on upstream `55.2.0`). The physical-plan patch retains the repartition spill-pool deadlock fix and the `ScalarSubqueryCardinalityError` used for SQLSTATE `21000` mapping; the SQL patch preserves `INTERSECT ALL` and `EXCEPT ALL` multiplicities; the SQL, common and expr patches together merge `USING` / `NATURAL` join keys as PostgreSQL does. The other DataFusion crates still come from crates.io to avoid incompatible type sets. When updating the pin, rerun the scalar-subquery, spill, set-operation and join-key regressions.
 
 In addition to the existing legacy/v2 default member tests, CI explicitly runs:
 
@@ -128,18 +128,19 @@ commit `724edf9bde9d356724ad384a2e196edc3c9f80f7`. Original SQL, `.out`,
 record has original SQL/output line references. The first selection contains
 60 queries and 41 setup statements from `subselect.sql` and `join.sql`; SQL is
 unchanged and answers come from PostgreSQL's checked-in outputs. Of these,
-48 queries and all 41 setup statements enter `tests/slt/pg/upstream/` and the
-ordinary four protocol/execution runners. The second selection adds 22
-self-contained queries from `aggregates.sql` and `window.sql`: 18 run in the
-normal gate, including six `RANGE` frame queries near the `smallint`/`int`/`bigint`
-limits enabled by the `generate_series` alias fix. CI needs no source downloads.
+56 queries and all 41 setup statements enter `tests/slt/pg/upstream/` and the
+ordinary four protocol/execution runners, including eight `join.sql` queries
+enabled by the `USING` join fix. The second selection adds 22 self-contained
+queries from `aggregates.sql` and `window.sql`: 18 run in the normal gate,
+including six `RANGE` frame queries near the `smallint`/`int`/`bigint` limits
+enabled by the `generate_series` alias fix. CI needs no source downloads.
 
-The 16 incompatible queries across both batches keep strict PostgreSQL answers
-in `tests/known_defects/upstream/`. They cover USING ordering/binding, FULL JOIN
-merged keys, scalar UNION parsing, simple FLOAT formatting, the scale of an
-unconstrained `::numeric` cast, outer references in aggregate FILTER and sliding
-boolean aggregates. They are not counted as passing coverage. One named ignored
-test first validates the reference PostgreSQL answers, then checks
+The eight incompatible queries across both batches keep strict PostgreSQL
+answers in `tests/known_defects/upstream/`. They cover scalar UNION parsing,
+simple FLOAT formatting, the scale of an unconstrained `::numeric` cast, outer
+references in aggregate FILTER and sliding boolean aggregates. They are not
+counted as passing coverage. One named ignored test first validates the
+reference PostgreSQL answers, then checks
 every LakeSoul query in all four protocol/execution combinations and reports all
 failures; a fixture failure still stops that suite. Run it explicitly:
 
@@ -177,6 +178,27 @@ PostgreSQL's `generate_series`.
 
 An unconstrained `::numeric` cast still uses `Decimal(38, 10)`: `1::numeric`
 prints `1.0000000000` instead of PostgreSQL's `1`.
+
+`tests/slt/pg/join_using.slt` checks that a `USING` / `NATURAL` join outputs
+one merged column per key, as PostgreSQL does: the left key for `INNER` and
+`LEFT` joins, the right key for `RIGHT` joins and `COALESCE(left, right)` for
+`FULL` joins; `SELECT *` lists the merged keys first; an unqualified key in
+`WHERE`, `GROUP BY`, the select list and a correlated subquery is the merged
+one, a qualified key keeps its side's value, and a chained `FULL` join matches
+on the previous merged key. Upstream DataFusion 55 uses the left key for every
+join type (apache/datafusion#22881): right-only rows lost their key and
+`WHERE k = ...` after a `LEFT` or `FULL` join was ambiguous. The workspace
+patches `datafusion-sql`, `datafusion-common` and `datafusion-expr` to project
+the merged keys under a reserved `__using_join_<n>` qualifier that name
+resolution prefers; the unparser writes them back as plain `USING` SQL.
+An aliased join (`(a JOIN b USING (k)) AS j`) exposes the merged key and each
+side's other columns, and keys of different types merge to their common type.
+Known boundary: in `FROM (a JOIN b USING (k)), c` where `c` also has `k`, a
+bare `k` resolves to the merged key, where PostgreSQL reports it ambiguous.
+Explicit projections that repeat an output name (for example, `SELECT id, id`)
+still fail at planning with `XX000`, unlike PostgreSQL. Give the columns
+distinct aliases, including inside subqueries, set operations and
+`INSERT ... SELECT` sources.
 
 Local validation on 2026-11-16 used an isolated PostgreSQL 18.6 metadata
 instance: legacy/v2 each **4 passed / 1 ignored** in `sqllogic`, and each
