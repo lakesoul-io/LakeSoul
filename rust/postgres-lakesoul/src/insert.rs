@@ -1435,9 +1435,13 @@ pub(crate) fn target_reference(
     }
     use datafusion::common::TableReference;
     match parts.as_slice() {
-        [table] => Ok((TableReference::bare(table.clone()), written)),
+        [table] => {
+            crate::ddl::validate_relation_name(table)?;
+            Ok((TableReference::bare(table.clone()), written))
+        }
         [schema, table] => {
             crate::ddl::validate_schema_name(schema)?;
+            crate::ddl::validate_relation_name(table)?;
             Ok((
                 TableReference::partial(schema.clone(), table.clone()),
                 written,
@@ -1454,6 +1458,7 @@ pub(crate) fn target_reference(
                 ));
             }
             crate::ddl::validate_schema_name(schema)?;
+            crate::ddl::validate_relation_name(table)?;
             Ok((
                 TableReference::full(database, schema.clone(), table.clone()),
                 written,

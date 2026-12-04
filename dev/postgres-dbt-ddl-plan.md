@@ -67,6 +67,10 @@ Spark/Flink:  catalog (LakeSoul)            -> database (namespace) -> table
   `(namespace, pg_schema, name)`, and CTAS builds a qualified INSERT target.
 - The catalog snapshot also carries `(schema, table)` names, so
   `pg_class`/`information_schema` listings see tables created by peers.
+- `pg_class.relacl`/`relrowsecurity` and `pg_policy.polrelid` resolve by
+  `(nspname, relname)`; `information_schema.views` uses the PostgreSQL
+  `view_definition` column; `obj_description` returns NULL because comments
+  are not stored.
 - dbt adapter: `generate_schema_name`, `create_schema`, `list_schemas` and
   `check_schema_exists` support custom schemas. The default naming convention
   is dbt's `<target schema>_<custom schema>`.

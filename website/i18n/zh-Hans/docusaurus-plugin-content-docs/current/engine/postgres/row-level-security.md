@@ -229,6 +229,9 @@ ERROR:  permission denied for table documents (column "body")
 | `information_schema.table_privileges` | 当前用户持有的每个表级权限一行 |
 | `information_schema.column_privileges` | 当前用户持有的每个列级权限一行 |
 
+`pg_class` 的 ACL/RLS 行和 `pg_policy.polrelid` 按 `(nspname, relname)` 匹配：
+`public.t` 与 `marts.t` 即使同名也不会共享 ACL/RLS 状态。
+
 `psql \d <table>` 会显示策略：
 
 ```text

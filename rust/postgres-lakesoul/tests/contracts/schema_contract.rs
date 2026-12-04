@@ -761,6 +761,28 @@ async fn schema_ddl_refusals() -> Result<()> {
             .await?;
             command(h, "SET SCHEMA 'public'").await?;
             command(h, "SET search_path = 'public, pg_catalog'").await?;
+
+            expect_sqlstate(
+                h,
+                "CREATE TABLE public.\"a.b\" (id INT)",
+                "0A000",
+                "a dot in a relation name must be refused",
+            )
+            .await?;
+            expect_sqlstate(
+                h,
+                "CREATE SCHEMA \"a.b\"",
+                "0A000",
+                "a dot in a schema name must be refused",
+            )
+            .await?;
+            expect_sqlstate(
+                h,
+                "CREATE SCHEMA pg_user_schema",
+                "3F000",
+                "the pg_ schema prefix is reserved",
+            )
+            .await?;
             ensure_eq!(
                 scalar(
                     &h.lake,
@@ -775,6 +797,45 @@ async fn schema_ddl_refusals() -> Result<()> {
 
             command(h, &format!("DROP TABLE {schema}.t")).await?;
             command(h, &format!("DROP SCHEMA {schema}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// psql's `\dn+`/`\d+` probe comments through `obj_description`. LakeSoul has
+/// no COMMENT storage, so the function must answer NULL rather than failing
+/// the whole catalog query.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_comment_probe_is_null() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            let row = h
+                .lake
+                .query_one("SELECT obj_description(1, 'pg_namespace') IS NULL", &[])
+                .await?;
+            ensure!(
+                row.get::<_, bool>(0),
+                "obj_description must return NULL without comment storage"
+            );
+            // The exact psql `\dn+` catalog probe must plan and run.
+            let rows = h
+                .lake
+                .query(
+                    "SELECT n.nspname, pg_catalog.pg_get_userbyid(n.nspowner), \
+                            pg_catalog.array_to_string(n.nspacl, E'\\n'), \
+                            pg_catalog.obj_description(n.oid, 'pg_namespace') \
+                     FROM pg_catalog.pg_namespace n \
+                     WHERE n.nspname !~ '^pg_' \
+                       AND n.nspname <> 'information_schema' \
+                     ORDER BY 1",
+                    &[],
+                )
+                .await?;
+            ensure!(
+                rows.iter().any(|row| row.get::<_, String>(0) == "public"),
+                "psql \\dn+ query must list public"
+            );
             Ok(())
         })
     })

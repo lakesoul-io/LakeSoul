@@ -180,7 +180,10 @@ impl std::fmt::Display for PgName {
 pub(crate) fn target_table(database: &str, name: &ObjectName) -> PgWireResult<PgName> {
     let parts = name_parts(name)?;
     let (schema, table) = match parts.as_slice() {
-        [table] => return Ok(PgName::new(PUBLIC_SCHEMA, table.clone())),
+        [table] => {
+            validate_relation_name(table)?;
+            return Ok(PgName::new(PUBLIC_SCHEMA, table.clone()));
+        }
         [schema, table] => (schema, table),
         [catalog, schema, table] => {
             if catalog != database {
@@ -203,6 +206,7 @@ pub(crate) fn target_table(database: &str, name: &ObjectName) -> PgWireResult<Pg
         }
     };
     validate_schema_name(schema)?;
+    validate_relation_name(table)?;
     Ok(PgName::new(schema.clone(), table.clone()))
 }
 
@@ -225,13 +229,33 @@ fn simple_schema_name(name: &SchemaName) -> PgWireResult<String> {
 
 /// Reject names that cannot be a PostgreSQL schema in this front end.
 pub(crate) fn validate_schema_name(schema: &str) -> PgWireResult<()> {
-    if schema.is_empty() || schema == "pg_catalog" || schema == "information_schema" {
+    if schema.is_empty()
+        || schema == "pg_catalog"
+        || schema == "information_schema"
+        || schema.starts_with("pg_")
+    {
         return Err(user_error(
             INVALID_SCHEMA_NAME,
             format!("schema \"{schema}\" is reserved"),
         ));
     }
-    validate_name(schema)
+    validate_relation_name(schema)
+}
+
+/// Relation names become `schema.table` keys and path segments.
+///
+/// A dot in either part would make `schema.table` ambiguous for ACL keys,
+/// `SHOW TAGS`, index UDF arguments and `lakesoul_*` functions, so it is
+/// refused even though PostgreSQL allows a quoted dot.
+pub(crate) fn validate_relation_name(name: &str) -> PgWireResult<()> {
+    validate_name(name)?;
+    if name.contains('.') {
+        return Err(feature_not_supported(format!(
+            "name \"{name}\" contains '.', which LakeSoul cannot represent in \
+             schema-qualified relation names"
+        )));
+    }
+    Ok(())
 }
 
 /// A table name resolved for `DROP TABLE`: a session temp table or a
@@ -383,6 +407,7 @@ impl DdlStatementHook {
                 if temp.as_ref().is_some_and(|temp| temp.exists(table)) {
                     Ok(DropTarget::Temp(table.clone()))
                 } else {
+                    validate_relation_name(table)?;
                     Ok(DropTarget::Table(PgName::new(PUBLIC_SCHEMA, table.clone())))
                 }
             }
@@ -391,6 +416,7 @@ impl DdlStatementHook {
             }
             [schema, table] => {
                 validate_schema_name(schema)?;
+                validate_relation_name(table)?;
                 Ok(DropTarget::Table(PgName::new(
                     schema.clone(),
                     table.clone(),

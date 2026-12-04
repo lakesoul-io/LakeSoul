@@ -1266,3 +1266,125 @@ async fn schema_qualified_rls_contract() -> Result<()> {
     })
     .await
 }
+
+/// `pg_class.relacl`/`relrowsecurity` and `pg_policy.polrelid` must resolve the
+/// relation by (schema, relname). A bare relname lookup leaks the public
+/// namesake's ACL/RLS state and gives the policy the wrong OID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_catalog_acl_isolation_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let schema = unique("catalog_schema");
+            let table = unique("catalog_same");
+            let public = format!("public.{table}");
+            let custom = format!("{schema}.{table}");
+
+            let alice =
+                connect_as(h, "catalog-alice", &namespace, "alice", &alice_token).await?;
+            alice
+                .batch_execute(&format!("CREATE SCHEMA {schema}"))
+                .await?;
+            for target in [&public, &custom] {
+                alice
+                    .batch_execute(&format!(
+                        "CREATE TABLE {target} (id BIGINT NOT NULL PRIMARY KEY)"
+                    ))
+                    .await?;
+            }
+            alice
+                .batch_execute(&format!("GRANT SELECT ON {public} TO bob"))
+                .await?;
+            alice
+                .batch_execute(&format!("GRANT UPDATE ON {custom} TO bob"))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {custom} ENABLE ROW LEVEL SECURITY"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY own_rows ON {custom} USING (id > 0)"
+                ))
+                .await?;
+
+            let bob = connect_as(h, "catalog-bob", &namespace, "bob", &bob_token).await?;
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            bob.simple_query("SELECT 1").await?;
+
+            let rows = bob
+                .query(
+                    &format!(
+                        "SELECT n.nspname, c.relrowsecurity, c.relacl
+                         FROM pg_catalog.pg_class c
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                         WHERE c.relname = '{table}'
+                           AND n.nspname IN ('public', '{schema}')
+                         ORDER BY n.nspname"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                rows.len() == 2,
+                "expected public and custom rows, got {rows:?}"
+            );
+            ensure!(
+                rows[0].get::<_, String>(0) == "public",
+                "public row must come first"
+            );
+            ensure!(
+                !rows[0].get::<_, bool>(1),
+                "public.t must not inherit marts.t's RLS flag"
+            );
+            ensure!(
+                rows[0].get::<_, Option<String>>(2).as_deref() == Some("{bob=r/alice}"),
+                "public.t relacl: {:?}",
+                rows[0].get::<_, Option<String>>(2)
+            );
+            ensure!(
+                rows[1].get::<_, String>(0) == schema,
+                "custom row must be the second row"
+            );
+            ensure!(
+                rows[1].get::<_, bool>(1),
+                "marts.t must carry its own RLS flag"
+            );
+            ensure!(
+                rows[1].get::<_, Option<String>>(2).as_deref()
+                    == Some("{bob=arwdD/alice}"),
+                "marts.t relacl: {:?}",
+                rows[1].get::<_, Option<String>>(2)
+            );
+
+            let policy: i64 = bob
+                .query_one(
+                    &format!(
+                        "SELECT count(*)
+                         FROM pg_catalog.pg_policy p
+                         JOIN pg_catalog.pg_class c ON c.oid = p.polrelid
+                         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                         WHERE p.polname = 'own_rows'
+                           AND c.relname = '{table}'
+                           AND n.nspname = '{schema}'"
+                    ),
+                    &[],
+                )
+                .await?
+                .get(0);
+            ensure!(
+                policy == 1,
+                "pg_policy.polrelid must be the custom table's OID"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {custom}")).await?;
+            alice.batch_execute(&format!("DROP TABLE {public}")).await?;
+            alice
+                .batch_execute(&format!("DROP SCHEMA {schema}"))
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}
