@@ -122,6 +122,91 @@ async fn row_policy_contract() -> Result<()> {
     .await
 }
 
+/// `pg_class.relacl` lists every explicit table grant and `pg_attribute.attacl`
+/// lists the explicit column grants, not just the session user's entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relacl_and_attacl_reflect_explicit_grants() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("relacl");
+
+            let alice =
+                connect_as(h, "relacl-alice", &namespace, "alice", &alice_token).await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "GRANT SELECT ON {table} TO bob WITH GRANT OPTION"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("GRANT SELECT (val) ON {table} TO carol"))
+                .await?;
+
+            let relacl: Option<String> = alice
+                .query_one(
+                    "SELECT relacl FROM pg_catalog.pg_class WHERE relname = $1",
+                    &[&table],
+                )
+                .await?
+                .get(0);
+            ensure!(
+                relacl.as_deref() == Some("{alice=arwdD/alice,bob=r*/alice}"),
+                "owner relacl with explicit grants: {relacl:?}"
+            );
+            let attacl: Option<String> = alice
+                .query_one(
+                    "SELECT a.attacl FROM pg_catalog.pg_attribute a \
+                     JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+                     WHERE c.relname = $1 AND a.attname = 'val'",
+                    &[&table],
+                )
+                .await?
+                .get(0);
+            ensure!(
+                attacl.as_deref() == Some("{carol=r/alice}"),
+                "explicit column grant attacl: {attacl:?}"
+            );
+            let attacl: Option<String> = alice
+                .query_one(
+                    "SELECT a.attacl FROM pg_catalog.pg_attribute a \
+                     JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+                     WHERE c.relname = $1 AND a.attname = 'id'",
+                    &[&table],
+                )
+                .await?
+                .get(0);
+            ensure!(
+                attacl.is_none(),
+                "table-level grant must not populate attacl: {attacl:?}"
+            );
+
+            let bob = connect_as(h, "relacl-bob", &namespace, "bob", &bob_token).await?;
+            let relacl: Option<String> = bob
+                .query_one(
+                    "SELECT relacl FROM pg_catalog.pg_class WHERE relname = $1",
+                    &[&table],
+                )
+                .await?
+                .get(0);
+            ensure!(
+                relacl.as_deref() == Some("{bob=r*/alice}"),
+                "grantee relacl: {relacl:?}"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn policy_roles_and_with_check() -> Result<()> {
     support::run_rbac_suite(|h| {
@@ -815,6 +900,31 @@ async fn catalog_compat_contract() -> Result<()> {
             ensure!(row.get::<_, String>(0) == "only_one");
             ensure!(row.get::<_, String>(1) == "r");
             ensure!(row.get::<_, bool>(2));
+            let roles: Vec<i32> = bob
+                .query_one(
+                    "SELECT polroles FROM pg_catalog.pg_policy WHERE polname = 'only_one'",
+                    &[],
+                )
+                .await
+                .context("pg_policy polroles")?
+                .get(0);
+            ensure!(
+                roles == vec![0],
+                "PUBLIC polroles must be the zero OID: {roles:?}"
+            );
+            let roles: Vec<String> = bob
+                .query_one(
+                    "SELECT roles FROM pg_catalog.pg_policies \
+                     WHERE policyname = 'only_one'",
+                    &[],
+                )
+                .await
+                .context("pg_policies roles")?
+                .get(0);
+            ensure!(
+                roles == vec!["PUBLIC".to_string()],
+                "PUBLIC pg_policies roles: {roles:?}"
+            );
             let qual: String = bob
                 .query_one(
                     "SELECT pg_get_expr(polqual, 0) FROM pg_catalog.pg_policy \
@@ -937,6 +1047,36 @@ async fn catalog_compat_contract() -> Result<()> {
                 rows.len() == 1 && rows[0].get::<_, String>(0) == "SELECT",
                 "bob table privileges: {rows:?}"
             );
+            let rows = bob
+                .query(
+                    "SELECT privilege_type, with_hierarchy \
+                     FROM information_schema.role_table_grants \
+                     WHERE table_name = $1 ORDER BY privilege_type",
+                    &[&table],
+                )
+                .await
+                .context("bob role_table_grants")?;
+            ensure!(
+                rows.len() == 1
+                    && rows[0].get::<_, String>(0) == "SELECT"
+                    && rows[0].get::<_, String>(1) == "NO",
+                "bob role table grants: {rows:?}"
+            );
+            let rows = bob
+                .query(
+                    "SELECT column_name, privilege_type \
+                     FROM information_schema.role_column_grants \
+                     WHERE table_name = $1 ORDER BY column_name, privilege_type",
+                    &[&table],
+                )
+                .await
+                .context("bob role_column_grants")?;
+            ensure!(
+                rows.len() == 2
+                    && rows[0].get::<_, String>(1) == "SELECT"
+                    && rows[1].get::<_, String>(1) == "SELECT",
+                "bob role column grants: {rows:?}"
+            );
             let rows = alice
                 .query(
                     "SELECT privilege_type \
@@ -1038,6 +1178,34 @@ async fn catalog_compat_contract() -> Result<()> {
             );
             ensure!(rows[0].get::<_, String>(0) == "val");
             ensure!(rows[0].get::<_, String>(1) == "SELECT");
+
+            let attacl: Option<String> = bob2
+                .query_one(
+                    "SELECT a.attacl FROM pg_catalog.pg_attribute a \
+                     JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+                     WHERE c.relname = $1 AND a.attname = 'val'",
+                    &[&columns],
+                )
+                .await
+                .context("pg_attribute.attacl")?
+                .get(0);
+            ensure!(
+                attacl.as_deref() == Some("{bob=r/alice}"),
+                "column-only attacl: {attacl:?}"
+            );
+            let attacl: Option<String> = bob2
+                .query_one(
+                    "SELECT a.attacl FROM pg_catalog.pg_attribute a \
+                     JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
+                     WHERE c.relname = $1 AND a.attname = 'id'",
+                    &[&columns],
+                )
+                .await?
+                .get(0);
+            ensure!(
+                attacl.is_none(),
+                "ungranted column attacl: {attacl:?}"
+            );
 
             // A column-only grant has no table-level relacl or
             // table_privileges row.

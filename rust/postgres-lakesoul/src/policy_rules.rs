@@ -341,6 +341,8 @@ fn fallback_access(policy: &PolicySession, info: &TableInfo) -> Option<TableAcce
         rls_forced: false,
         policies: Vec::new(),
         columns: Default::default(),
+        table_grants: Vec::new(),
+        column_grants: Vec::new(),
     })
 }
 

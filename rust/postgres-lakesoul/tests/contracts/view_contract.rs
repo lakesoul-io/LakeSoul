@@ -81,6 +81,20 @@ async fn views(h: &Harness) -> Result<()> {
         scalar(h, "SELECT count(*) FROM view_items").await? == 1,
         "replaced view must return the new projection"
     );
+    command(
+        h,
+        "ALTER VIEW view_items AS SELECT id, label FROM items WHERE id >= 2",
+    )
+    .await?;
+    ensure!(
+        scalar(h, "SELECT count(*) FROM view_items").await? == 1,
+        "ALTER VIEW must replace the definition"
+    );
+    ensure!(
+        error_code(h, "ALTER VIEW view_items AS SELECT label, id FROM items").await?
+            == "42P16",
+        "ALTER VIEW must keep the output column names and types"
+    );
     command(h, "ALTER TABLE view_items RENAME TO view_items_renamed").await?;
     ensure!(
         scalar(h, "SELECT count(*) FROM view_items_renamed").await? == 1,

@@ -453,6 +453,12 @@ S3 proxy 对表路径的访问增加 ACL 检查：
   后缀、`is_grantable`、`relacl` 的 `*`、转授、禁止越权转授、`RESTRICT` 的
   `2BP01` 与 `CASCADE`；`acl_mutation.rs` 覆盖选项叠加、`REVOKE GRANT OPTION
   FOR` 保留权限、表/列级级联和跨 domain 列授权。
+- catalog 完整性：`rls_contract::catalog_compat_contract` 覆盖
+  `polroles oid[]`、`pg_policies.roles name[]`、`role_table_grants` /
+  `role_column_grants`、`pg_attribute.attacl`，以及
+  `relacl_and_attacl_reflect_explicit_grants` 覆盖多 grantee 的 `relacl`；
+  `acl_contract::role_acl_and_policy_contract` 覆盖 `applicable_roles` /
+  `enabled_roles`。`view_contract` 覆盖 `ALTER VIEW ... AS`。
 - 回归：现有 `rbac_contract`、`session_contract`、`sql_compat`、`copy_contract`
   等。测试 harness 的 out-of-band 表需要补 domain rw ACL，模拟旧表。
 - S3 proxy：单元测试 path ACL 读写判断；跨 domain ro 读通过、写 403。
@@ -573,7 +579,11 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   只列出当前连接所在 database 中用户可见的表；`polqual`/`polwithcheck` 以文本
   保存，`pg_get_expr` 覆盖为文本 passthrough。`pg_policy.polrelid` 在 scan 时
   按 `(nspname, relname)` 从 stock `pg_class` 读取 OID，因此可以和 `pg_class`
-  join。
+  join。`polroles` 是 `oid[]`（PUBLIC 为 0，真实 role 用其 OID，JWT-only 用户用
+  稳定的合成负 OID）；`pg_policies.roles` 是对应的 `name[]`。
+- `pg_attribute` 的 scan 上方 join stock `pg_class` / `pg_namespace`，把
+  `attacl` 替换为按 `(schema, table, column)` 读取显式列授权的文本；列上没有
+  显式授权时为 NULL。
 - 独立安装的 views planner 把 DataFusion 的 `information_schema.views.definition`
   投影成 PostgreSQL 标准的 `view_definition`，并补上只读 updatability 列；
   `obj_description` 返回 NULL，使 psql `\dn+` / `\d+` 的 catalog 探测可用。
@@ -583,15 +593,20 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   （FORCE 时显示 `Policies (forced row security enabled):`）。
 - psql `\dp` 的查询同样含 `ARRAY(SELECT ...)`；项目侧改写保留 relation、
   `relacl` 和过滤列，把 Column privileges / Policies 两列置空。psql 因此能
-  显示当前用户的 `Access privileges`（如 `{bob=r/alice}`）；显式 grant option
-  显示为 `{bob=r*/alice}`，owner/admin 的隐式权限不带 `*`。
+  显示所有显式表级授权（如 `{bob=r/alice}`）；显式 grant option 显示为
+  `{bob=r*/alice}`，owner/admin 的隐式权限不带 `*`。`pg_attribute.attacl`
+  已经填充显式列授权，但 `\dp` 的 Column privileges 列仍被改写抑制。
 - `information_schema.column_privileges` 由 planner 提供：表级 `ro/rw` 展开到
   表的所有列，显式列级 grant 覆盖对应列；`grantee` 为当前用户，`grantor`
   取表 creator（未知时用当前用户），`is_grantable` 按有效表/列 grant 的
   `WITH GRANT OPTION` 返回 `YES`/`NO`。
 - `information_schema.table_privileges` 提供表级 `ro/rw` 对应的
-  SELECT/INSERT/UPDATE/DELETE/TRUNCATE 行；只有列级 grant 的用户没有 table
-  级行，`is_grantable` 按对应权限的 grant option 返回。
+  SELECT/INSERT/UPDATE/DELETE/TRUNCATE 行（含 `with_hierarchy = NO`）；只有
+  列级 grant 的用户没有 table 级行，`is_grantable` 按对应权限的 grant option
+  返回。`role_table_grants` / `role_column_grants` 复用同一批行。
+- `information_schema.applicable_roles` 列出当前用户的直接 PostgreSQL 成员关系，
+  `enabled_roles` 列出当前 role 及其继承 role；JWT-only 用户没有 PG role 时，
+  只返回自身或为空。
 - `has_table_privilege` / `has_any_column_privilege` / `has_column_privilege`
   覆盖 stock UDF：表级授权看 `ro/rw`，列级授权看用户列 grant；
   `... WITH GRANT OPTION` 后缀要求对应的 grant option；
@@ -619,15 +634,16 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
 - catalog 虚拟表只在 `--rbac` 会话安装：非 `--rbac` 会话没有 ACL 数据，
   `pg_policy` 仍是 stock 的空表，`pg_policies` / `relacl` /
   `information_schema.table_privileges` / `column_privileges` 不存在或为空。
-- `information_schema.table_privileges` / `column_privileges` 只反映当前
-  session user 的有效权限，不展开 role membership；`is_grantable` 反映该
-  session user 的有效 grant option，但不区分多个 grantor。
-  两张表也不在 `information_schema.tables` 的列举中（DataFusion 的 info schema
+- `information_schema.table_privileges` / `column_privileges` / `role_*_grants`
+  只反映当前 session user 的有效权限，不展开 role membership；`is_grantable`
+  反映该 session user 的有效 grant option，但不区分多个 grantor。
+  这些视图也不在 `information_schema.tables` 的列举中（DataFusion 的 info schema
   列表是固定集合），直接查询可用。
-- `pg_class.relacl` 只显示当前用户的一条，不展开其他角色；`pg_attribute.attacl`
-  未填充，`\dp` 的列权限和策略列为空。
-- 视图的替换、删除和重命名要求视图创建者或视图所在域的空间管理员；同域普通
-  读者即使能写 namespace，也不能接管其他用户的视图。
+- `pg_class.relacl` / `pg_attribute.attacl` 展开显式授权；没有 PostgreSQL role
+  的 JWT-only 策略目标在 `polroles` 中使用合成负 OID，无法 join `pg_roles`。
+  `psql \dp` 的列权限和策略列仍为空。
+- 视图的替换、删除、重命名和 `ALTER VIEW ... AS` 要求视图创建者或视图所在域
+  的空间管理员；同域普通读者即使能写 namespace，也不能接管其他用户的视图。
 - `ALTER TABLE ... OWNER TO` 支持表和视图；要求当前 owner 或空间管理员执行，
   新 owner 必须是对象所在域的启用用户（`domain_user`），public 域和旧的无
   `domain_user` 目录部署不额外校验。表和视图分别写 `table_info.creator` /

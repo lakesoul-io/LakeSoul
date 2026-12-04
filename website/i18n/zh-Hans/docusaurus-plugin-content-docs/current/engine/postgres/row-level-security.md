@@ -221,13 +221,17 @@ ERROR:  permission denied for table documents (column "body")
 | 对象 | 支持情况 |
 | --- | --- |
 | `pg_class.relrowsecurity` / `relforcerowsecurity` | 返回该表当前的 RLS 标志 |
-| `pg_class.relacl` | 当前用户的表级授权，形如 `{user=letters/grantor}` 的 `aclitem[]` 文本；没有表级授权时为 NULL |
-| `pg_policy` | 每条策略一行：`polname`、`polrelid`（`pg_class` 的 OID）、`polcmd`、`polpermissive`、`polroles`、`polqual`、`polwithcheck` |
-| `pg_policies` | 文本视图（`schemaname`、`tablename`、`policyname`、`permissive`、`roles`、`cmd`、`qual`、`with_check`） |
+| `pg_class.relacl` | 所有显式表级授权，以及没有显式行时当前用户的隐式条目，形如 `aclitem[]` 文本 |
+| `pg_attribute.attacl` | 每列的显式列授权；没有列授权时为 NULL |
+| `pg_policy` | 每条策略一行：`polname`、`polrelid`（`pg_class` 的 OID）、`polcmd`、`polpermissive`、`polroles`（`oid[]`）、`polqual`、`polwithcheck` |
+| `pg_policies` | 文本视图（`schemaname`、`tablename`、`policyname`、`permissive`、`roles`（`name[]`）、`cmd`、`qual`、`with_check`） |
 | `pg_get_expr(polqual, polrelid)` | 返回保存的策略文本 |
 | `has_table_privilege` / `has_any_column_privilege` / `has_column_privilege` | 按当前会话的表级和列级授权求值 |
 | `information_schema.table_privileges` | 当前用户持有的每个表级权限一行 |
 | `information_schema.column_privileges` | 当前用户持有的每个列级权限一行 |
+| `information_schema.role_table_grants` / `role_column_grants` | 与 `table_privileges` / `column_privileges` 相同的行 |
+| `information_schema.applicable_roles` | 当前用户的直接 PostgreSQL 成员关系 |
+| `information_schema.enabled_roles` | 当前 role 及其继承的 role |
 
 `pg_class` 的 ACL/RLS 行和 `pg_policy.polrelid` 按 `(nspname, relname)` 匹配：
 `public.t` 与 `marts.t` 即使同名也不会共享 ACL/RLS 状态。
@@ -252,13 +256,15 @@ Policies:
 是当前会话用户，`grantor` 是建表者（未知时用当前用户），有效授权带
 `WITH GRANT OPTION` 时 `is_grantable` 为 `YES`（owner 和空间管理员始终持有该选项）。
 
-`psql \dp` 读取 `pg_class.relacl`，显示当前用户的条目，例如 `{bob=r/alice}`；
-grant option 会在权限字母后显示星号，例如 `{bob=r*/alice}`。
-它的 Column privileges 和 Policies 两列为空：策略用 `psql \d` 查看，列级授权用
-`information_schema.column_privileges` 查看。
+`psql \dp` 读取 `pg_class.relacl`，显示所有显式表级授权；没有适用显式行时
+回退到当前用户的隐式条目。例如 `{bob=r/alice}`；grant option 会在权限字母后
+显示星号，例如 `{bob=r*/alice}`。`pg_attribute.attacl` 包含显式列授权，但
+psql 的 Column privileges 列仍被兼容改写抑制，需要直接查询
+`pg_attribute.attacl`。
 
-`pg_policy.polroles` 和 `pg_policies.roles` 以文本返回，不是 PostgreSQL 的
-`oid[]` / `name[]`。
+`pg_policy.polroles` 是 `oid[]`（`PUBLIC` 为 OID 0）；没有 PostgreSQL role 的
+策略目标（仅 JWT 用户）使用稳定的合成负 OID。`pg_policies.roles` 以
+`name[]` 返回目标名。
 
 ## Metadata 表
 
@@ -329,8 +335,9 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
   用户，token 的 domain 集合也保持不变。`SET LOCAL ROLE` 和事务块内的 `SET ROLE`
   会被拒绝。
 - 未实现 `ALTER USER` 和 `DROP USER`。
-- 未提供 `information_schema.role_table_grants` 和 `role_column_grants`。
-  `table_privileges` 和 `column_privileges` 由虚拟表提供，不会出现在
+- `information_schema.role_table_grants` 和 `role_column_grants` 镜像当前用户的
+  表/列权限；`applicable_roles` 列出直接成员关系，`enabled_roles` 列出当前 role
+  及其继承的 role。这些权限视图是虚拟表，不会出现在
   `information_schema.tables` 的列表中。
 - `has_table_privilege`、`has_any_column_privilege` 和
   `has_column_privilege` 只对当前会话用户作答；显式传入其他用户返回 `false`。
@@ -338,8 +345,9 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
   `CREATE` 要求 schema 的创建者或所属 domain 管理员（`public` 则沿用
   namespace 写权限）。显式 `GRANT ON SCHEMA` 未建模。
   `has_database_privilege` 仍返回 stock 的恒 true。
-- `pg_class.relacl` 只显示当前用户的表级条目，不显示其他角色的授权；
-  `pg_attribute.attacl` 未填充。`psql \dp` 的列权限和策略两列为空。
+- `psql \dp` 仍抑制 Column privileges 和 Policies 两列，但可以直接查询
+  `pg_attribute.attacl` 和 `pg_policy`。没有 PostgreSQL role 的策略目标在
+  `polroles` 中表示为合成负 OID。
 - Flight SQL 尚未应用这些规则；pg-wire 是唯一强制执行规则的 SQL 入口。对象存储仍需
   由 S3 proxy 保护。
 

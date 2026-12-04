@@ -1729,6 +1729,41 @@ async fn role_acl_and_policy_contract() -> Result<()> {
                 current == carol && session == carol,
                 "role-acl: before SET ROLE current_user/session_user: {current}/{session}"
             );
+            let applicable = carol_private
+                .query(
+                    "SELECT role_name, is_grantable \
+                     FROM information_schema.applicable_roles ORDER BY role_name",
+                    &[],
+                )
+                .await
+                .context("role-acl: applicable_roles")?;
+            ensure!(
+                applicable
+                    .iter()
+                    .any(|row| row.get::<_, String>(0) == format!("{RBAC_TEAM_B}_users")),
+                "applicable_roles missing the domain membership: {applicable:?}"
+            );
+            ensure!(
+                applicable
+                    .iter()
+                    .all(|row| row.get::<_, String>(1) == "NO"),
+                "fixture memberships must not be grantable: {applicable:?}"
+            );
+            let enabled = carol_private
+                .query(
+                    "SELECT role_name FROM information_schema.enabled_roles \
+                     ORDER BY role_name",
+                    &[],
+                )
+                .await
+                .context("role-acl: enabled_roles")?;
+            ensure!(
+                enabled.iter().any(|row| row.get::<_, String>(0) == carol)
+                    && enabled.iter().any(|row| {
+                        row.get::<_, String>(0) == format!("{RBAC_TEAM_B}_users")
+                    }),
+                "enabled_roles missing the user or its role: {enabled:?}"
+            );
             carol_private
                 .batch_execute(&format!("SET ROLE {RBAC_TEAM_B}_users"))
                 .await
@@ -1786,6 +1821,39 @@ async fn role_acl_and_policy_contract() -> Result<()> {
                 ))
                 .await
                 .context("role-acl: create the role policy")?;
+            let role_oid: i32 = alice
+                .query_one(
+                    "SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1",
+                    &[&format!("{RBAC_TEAM_B}_users")],
+                )
+                .await?
+                .get(0);
+            let polroles: Vec<i32> = alice
+                .query_one(
+                    "SELECT polroles FROM pg_catalog.pg_policy \
+                     WHERE polname = 'role_rows'",
+                    &[],
+                )
+                .await
+                .context("role-acl: pg_policy polroles")?
+                .get(0);
+            ensure!(
+                polroles == vec![role_oid],
+                "role policy polroles: expected [{role_oid}], got {polroles:?}"
+            );
+            let policy_roles: Vec<String> = alice
+                .query_one(
+                    "SELECT roles FROM pg_catalog.pg_policies \
+                     WHERE policyname = 'role_rows'",
+                    &[],
+                )
+                .await
+                .context("role-acl: pg_policies roles")?
+                .get(0);
+            ensure!(
+                policy_roles == vec![format!("{RBAC_TEAM_B}_users")],
+                "role policy names: {policy_roles:?}"
+            );
             // A fresh connection loads the policy with its ACL view; another
             // session's five-second TTL is not part of this contract.
             let carol_client =

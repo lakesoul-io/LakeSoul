@@ -98,6 +98,14 @@ impl AclGranteeKind {
             Self::Domain => "domain",
         }
     }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "group" => Self::Group,
+            "domain" => Self::Domain,
+            _ => Self::User,
+        }
+    }
 }
 
 /// Command a row policy applies to.
@@ -639,6 +647,32 @@ impl SchemaAccess {
     }
 }
 
+/// One explicit table-level ACL row, kept for catalog reflection (`relacl`).
+#[derive(Debug, Clone)]
+pub struct TableGrant {
+    pub grantee_domain: String,
+    pub grantee_kind: AclGranteeKind,
+    pub grantee: String,
+    pub privilege: Privilege,
+    pub select_grant_option: bool,
+    pub write_grant_option: bool,
+    pub granted_by: String,
+    /// Whether this row applies to the user whose ACL view was loaded.
+    pub applies: bool,
+}
+
+/// One explicit column-level ACL row, kept for catalog reflection (`attacl`).
+#[derive(Debug, Clone)]
+pub struct ColumnGrant {
+    pub grantee_domain: String,
+    pub grantee_kind: AclGranteeKind,
+    pub grantee: String,
+    pub column: String,
+    pub privilege: ColumnPrivilegeKind,
+    pub grant_option: bool,
+    pub granted_by: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct TableAccess {
     pub table_id: String,
@@ -664,6 +698,10 @@ pub struct TableAccess {
     /// The column grants this user holds. Empty when the table-level grant
     /// already covers every column of every command.
     pub columns: ColumnPrivileges,
+    /// Every explicit table-level grant on this table, for `relacl`.
+    pub table_grants: Vec<TableGrant>,
+    /// Every explicit column-level grant on this table, for `attacl`.
+    pub column_grants: Vec<ColumnGrant>,
 }
 
 impl TableAccess {
@@ -1053,6 +1091,8 @@ impl AclView {
                     rls_forced: false,
                     policies: Vec::new(),
                     columns: ColumnPrivileges::default(),
+                    table_grants: Vec::new(),
+                    column_grants: Vec::new(),
                 },
             );
         }
@@ -1074,6 +1114,8 @@ impl AclView {
                 table.rls_forced = extra.rls_forced;
                 table.policies = extra.policies.clone();
                 table.columns = extra.columns.clone();
+                table.table_grants = extra.table_grants.clone();
+                table.column_grants = extra.column_grants.clone();
             }
             let raw = raw_acls
                 .get(&table.table_id)
@@ -1153,6 +1195,8 @@ struct TableExtras {
     rls_forced: bool,
     policies: Vec<RowPolicy>,
     columns: ColumnPrivileges,
+    table_grants: Vec<TableGrant>,
+    column_grants: Vec<ColumnGrant>,
 }
 
 async fn load_table_extras(
@@ -1261,6 +1305,77 @@ async fn load_table_extras(
         }
     }
 
+    let table_grant_rows = connection
+        .query(
+            "select table_id, grantee_domain, grantee_kind, grantee, privilege,
+                    select_grant_option, write_grant_option, granted_by,
+                    (grantee_kind <> 'group'
+                     or lakesoul_user_is_role($2, grantee))
+             from table_acl
+             where table_id = any($1)
+               and privilege <> 'none'",
+            &[&table_ids, &user],
+        )
+        .await?;
+    for row in &table_grant_rows {
+        let table_id: String = row.get(0);
+        let Some(extra) = extras.get_mut(&table_id) else {
+            continue;
+        };
+        let table_domain = table_domains
+            .get(&table_id)
+            .map(String::as_str)
+            .unwrap_or("");
+        let grantee_domain: String = row.get(1);
+        let grantee_kind = AclGranteeKind::parse(&row.get::<_, String>(2));
+        let grantee: String = row.get(3);
+        let same_domain = domains.iter().any(|domain| domain == table_domain);
+        let applies = match grantee_kind {
+            AclGranteeKind::User => {
+                domains.iter().any(|domain| domain == &grantee_domain) && grantee == user
+            }
+            AclGranteeKind::Domain => {
+                same_domain && grantee_domain == table_domain && grantee == "*"
+            }
+            AclGranteeKind::Group => row.get(8),
+        };
+        extra.table_grants.push(TableGrant {
+            grantee_domain,
+            grantee_kind,
+            grantee,
+            privilege: Privilege::parse(&row.get::<_, String>(4)),
+            select_grant_option: row.get(5),
+            write_grant_option: row.get(6),
+            granted_by: row.get(7),
+            applies,
+        });
+    }
+
+    let column_grant_rows = connection
+        .query(
+            "select table_id, grantee_domain, grantee_kind, grantee,
+                    column_name, privilege, grant_option, granted_by
+             from table_column_acl
+             where table_id = any($1)",
+            &[&table_ids],
+        )
+        .await?;
+    for row in &column_grant_rows {
+        let table_id: String = row.get(0);
+        let Some(extra) = extras.get_mut(&table_id) else {
+            continue;
+        };
+        extra.column_grants.push(ColumnGrant {
+            grantee_domain: row.get(1),
+            grantee_kind: AclGranteeKind::parse(&row.get::<_, String>(2)),
+            grantee: row.get(3),
+            column: row.get(4),
+            privilege: ColumnPrivilegeKind::parse(&row.get::<_, String>(5)),
+            grant_option: row.get(6),
+            granted_by: row.get(7),
+        });
+    }
+
     Ok(extras)
 }
 
@@ -1359,6 +1474,8 @@ impl AclView {
             rls_forced: false,
             policies: Vec::new(),
             columns: ColumnPrivileges::default(),
+            table_grants: Vec::new(),
+            column_grants: Vec::new(),
         };
         let table_domains =
             HashMap::from([(access.table_id.clone(), access.domain.clone())]);
@@ -1375,6 +1492,8 @@ impl AclView {
             access.rls_forced = extra.rls_forced;
             access.policies = extra.policies.clone();
             access.columns = extra.columns.clone();
+            access.table_grants = extra.table_grants.clone();
+            access.column_grants = extra.column_grants.clone();
         }
         access.privilege = table_privilege(
             &access.domain,
@@ -1485,6 +1604,8 @@ impl AclView {
             rls_forced: false,
             policies: Vec::new(),
             columns: ColumnPrivileges::default(),
+            table_grants: Vec::new(),
+            column_grants: Vec::new(),
         };
         let table_domains =
             HashMap::from([(access.table_id.clone(), access.domain.clone())]);
@@ -1501,6 +1622,8 @@ impl AclView {
             access.rls_forced = extra.rls_forced;
             access.policies = extra.policies.clone();
             access.columns = extra.columns.clone();
+            access.table_grants = extra.table_grants.clone();
+            access.column_grants = extra.column_grants.clone();
         }
         access.privilege = table_privilege(
             &access.domain,
