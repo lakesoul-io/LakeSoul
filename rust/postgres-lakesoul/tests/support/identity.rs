@@ -164,6 +164,24 @@ impl Harness {
         })
     }
 
+    /// Insert a `partition_info` row for `table_id`, standing in for one a
+    /// DROP cascade should have removed, so a self-test can prove a check
+    /// reports it. The insert fires metadata triggers, hence the connection
+    /// on the default search path.
+    pub async fn leave_partition_row(&self, table_id: &str) -> Result<()> {
+        self.connect_metadata()
+            .await?
+            .execute(
+                "INSERT INTO public.partition_info \
+                 (table_id, partition_desc, version, commit_op, snapshot) \
+                 VALUES ($1, '-5', 0, 'AppendCommit', '{}')",
+                &[&table_id],
+            )
+            .await
+            .with_context(|| format!("leave a partition row under {table_id}"))?;
+        Ok(())
+    }
+
     /// No metadata row names `identity` any more.
     pub async fn assert_dropped(&self, identity: &TableIdentity) -> Result<()> {
         let rows = self.identity_rows(identity).await?;

@@ -4,7 +4,8 @@
 
 use anyhow::{Context, Result};
 
-use super::{common, files_containing, support};
+use super::{common, support};
+use crate::support::{Outcome, Writer};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_rejects_integer_where_parameter() -> Result<()> {
@@ -273,47 +274,75 @@ async fn delete_items(
 async fn delete_version_conflict_keeps_the_old_files() -> Result<()> {
     support::run_suite(|h| {
         Box::pin(async move {
-            h.lake
-                .batch_execute(
-                    "CREATE TABLE delete_race (id BIGINT PRIMARY KEY, label TEXT)",
-                )
-                .await?;
-            h.lake
-                .execute(
-                    "INSERT INTO delete_race VALUES (1, 'delete_race_old'), (2, 'keep')",
-                    &[],
-                )
-                .await?;
-            let old = files_containing(&h.warehouse_dir, b"delete_race_old")?;
-            assert!(!old.is_empty(), "seed wrote at least one identifiable file");
-            let lake = h.connect_lake().await?;
-            lake.batch_execute("BEGIN").await?;
-            assert_eq!(
-                lake.execute("DELETE FROM delete_race WHERE id = 1", &[])
-                    .await?,
-                1
-            );
-            h.lake
-                .execute("INSERT INTO delete_race VALUES (3, 'peer')", &[])
-                .await?;
-            let error = lake
-                .batch_execute("COMMIT")
-                .await
-                .expect_err("stale DELETE");
-            common::ensure_sqlstate(&error, "40001", "DELETE loses its partition CAS")?;
-            assert_eq!(files_containing(&h.warehouse_dir, b"delete_race_old")?, old);
-            let ids = h
-                .lake
-                .query("SELECT id FROM delete_race ORDER BY id", &[])
-                .await?
-                .iter()
-                .map(|row| row.get::<_, i64>(0))
-                .collect::<Vec<_>>();
-            assert_eq!(ids, [1, 2, 3]);
-            Ok(())
+            for table in ["delete_race_local", "delete_race_peer"] {
+                h.lake
+                    .batch_execute(&format!(
+                        "CREATE TABLE {table} (id BIGINT PRIMARY KEY, label TEXT)"
+                    ))
+                    .await?;
+                h.lake
+                    .execute(
+                        &format!("INSERT INTO {table} VALUES (1, 'old'), (2, 'keep')"),
+                        &[],
+                    )
+                    .await?;
+            }
+            // The peer's INSERT comes from the block's coordinator, then from
+            // an independent one (started after its table exists).
+            delete_version_conflict(h, &h.lake, "delete_race_local").await?;
+            let peer = h.connect_peer_coordinator().await?;
+            delete_version_conflict(h, &peer, "delete_race_peer").await
         })
     })
     .await
+}
+
+/// A block's DELETE loses its partition CAS to a peer INSERT: `COMMIT` is
+/// `40001`, the block's staged file is gone, the seed's files keep their
+/// bytes and the peer's is published.
+async fn delete_version_conflict(
+    h: &support::Harness,
+    peer: &tokio_postgres::Client,
+    table: &str,
+) -> Result<()> {
+    let identity = h.table_identity(table).await?;
+    let baseline = h.table_baseline(&identity).await?;
+    let lake = h.connect_lake().await?;
+    lake.batch_execute("BEGIN").await?;
+    assert_eq!(
+        lake.execute(&format!("DELETE FROM {table} WHERE id = 1"), &[])
+            .await?,
+        1
+    );
+    let block_files = h.files_since(&baseline).await?;
+    assert!(
+        !block_files.is_empty(),
+        "the block staged its DELETE in a file"
+    );
+    peer.execute(&format!("INSERT INTO {table} VALUES (3, 'peer')"), &[])
+        .await?;
+    let peer_files = h.new_files(&baseline, &block_files).await?;
+    assert!(!peer_files.is_empty(), "the peer's INSERT wrote a file");
+    let commit = lake.batch_execute("COMMIT").await;
+    let error = commit.as_ref().expect_err("stale DELETE");
+    common::ensure_sqlstate(error, "40001", "DELETE loses its partition CAS")?;
+    h.reconcile(
+        &baseline,
+        &[
+            Writer::new("DELETE block", Outcome::of(&commit), block_files),
+            Writer::new("peer", Outcome::Committed, peer_files),
+        ],
+    )
+    .await?;
+    let ids = h
+        .lake
+        .query(&format!("SELECT id FROM {table} ORDER BY id"), &[])
+        .await?
+        .iter()
+        .map(|row| row.get::<_, i64>(0))
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [1, 2, 3]);
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

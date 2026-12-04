@@ -74,6 +74,20 @@ use uuid::Uuid;
 // while the first child has not bound it yet. Suite queries still run in parallel.
 static STARTUP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Held by every case that creates or drops a trigger on a shared metadata
+/// table such as `public.partition_info`, or that holds a writer's metadata
+/// statement, from the start of its window through its end.
+///
+/// Trigger DDL takes a table lock that PostgreSQL queues every later access
+/// behind: `CREATE TRIGGER` takes `SHARE ROW EXCLUSIVE` and `DROP TRIGGER`
+/// `ACCESS EXCLUSIVE`. A case whose writer is held (at a gate, or paused
+/// after its share lock on `table_info`) while the test waits on a peer would
+/// then never see that peer finish: the peer is queued behind another suite's
+/// trigger DDL, which waits for the held writer. PostgreSQL cannot detect that
+/// cycle through the test process, so it ends only in timeouts. Holding this
+/// lock keeps such windows apart within one test binary.
+pub static METADATA_FAULTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Upper bound for one connect or fixture-management operation.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound for the child process to answer protocol and fixture queries.
@@ -300,6 +314,23 @@ impl Harness {
         &self.state.management
     }
 
+    /// Record a fault trigger installed on a shared metadata table, so
+    /// teardown drops it if its case never does.
+    pub fn register_metadata_fault(&self, fault: &str, table: &'static str) {
+        self.state
+            .metadata_faults
+            .lock()
+            .push((fault.to_owned(), table));
+    }
+
+    /// Forget a fault trigger its case has dropped.
+    pub fn forget_metadata_fault(&self, fault: &str) {
+        self.state
+            .metadata_faults
+            .lock()
+            .retain(|(name, _)| name != fault);
+    }
+
     /// Metadata client used to create fixtures with exact schemas.
     pub fn meta(&self) -> &Arc<MetaDataClient> {
         &self.state.meta
@@ -353,6 +384,9 @@ struct StartupState {
     created_tables: Vec<String>,
     extra_namespaces: Vec<(String, Vec<String>)>,
     connections: parking_lot::Mutex<Vec<JoinHandle<()>>>,
+    /// `(trigger, table)` of every metadata fault trigger still installed, so
+    /// teardown can drop what a cancelled case left on the shared tables.
+    metadata_faults: parking_lot::Mutex<Vec<(String, &'static str)>>,
     /// `(namespace, table_id)` of every table the suite captured or
     /// snapshotted. A table dropped mid-run has no name or path row left to
     /// find its id by, so teardown checks these ids as well.
@@ -435,6 +469,7 @@ impl StartupState {
             extra_namespaces: Vec::new(),
             connections: parking_lot::Mutex::new(Vec::new()),
             table_ids: parking_lot::Mutex::default(),
+            metadata_faults: parking_lot::Mutex::default(),
         })
     }
 
@@ -1049,6 +1084,37 @@ impl StartupState {
                 &mut outcome,
             )
             .await;
+        }
+
+        // A fault trigger still installed means its case never reached its
+        // own removal (a timeout or a panic). It would keep firing on the
+        // shared metadata tables, so drop it, and fail the run.
+        let faults = std::mem::take(self.metadata_faults.get_mut());
+        if !faults.is_empty() {
+            let _serialized = METADATA_FAULTS.lock().await;
+            for (fault, table) in faults {
+                let Some((client, _)) = metadata.as_ref() else {
+                    outcome.errors.push(format!(
+                        "metadata fault {fault} on {table} left installed: no cleanup connection"
+                    ));
+                    continue;
+                };
+                let sql = format!(
+                    "DROP TRIGGER IF EXISTS {fault} ON public.{table}; \
+                     DROP FUNCTION IF EXISTS public.{fault}(); \
+                     DROP SEQUENCE IF EXISTS public.{fault};"
+                );
+                match bounded(CLEANUP_TIMEOUT, "drop metadata fault", client.batch_execute(&sql))
+                    .await
+                {
+                    Ok(()) => outcome.errors.push(format!(
+                        "metadata fault {fault} on {table} was still installed; dropped at teardown"
+                    )),
+                    Err(error) => outcome
+                        .errors
+                        .push(format!("drop metadata fault {fault} on {table}: {error:#}")),
+                }
+            }
         }
 
         // Index deletion is best-effort inside drop_table. A leftover shard of

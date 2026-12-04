@@ -16,14 +16,13 @@
 //! version race itself, so both of its writers commit.
 //!
 //! A is held at its partition insert, after it read the partition version, so
-//! a loss here is the next-version unique-key branch of the publication.
+//! a loss here is the next-version unique-key branch of the publication; the
+//! hold position fixes the branch, and the wire contract is SQLSTATE `40001`.
 
 use anyhow::Result;
 
 use crate::support;
-use crate::write_race::{
-    Case, Hold, applied, failed, lost_race, ok, retried, row, run_cases,
-};
+use crate::write_race::{Case, Hold, applied, failed, ok, retried, row, run_cases};
 
 const KEYED: &str = "(id BIGINT PRIMARY KEY, val BIGINT)";
 const APPEND: &str = "(id BIGINT, val BIGINT)";
@@ -43,7 +42,7 @@ fn cases() -> Vec<Case> {
             serializes_locally: false,
             allowed: |o| {
                 applied(&o.b)
-                    && (applied(&o.a) || (lost_race(&o.a) && retried(o, Ok(1))))
+                    && (applied(&o.a) || (failed(&o.a, "40001") && retried(o, Ok(1))))
                     && o.rows == [row(&[0, 0]), row(&[1, 1]), row(&[2, 2])]
             },
             expectation: "both INSERT 1, or A 40001 and INSERT 1 on retry; rows 0, 1, 2",
@@ -61,7 +60,7 @@ fn cases() -> Vec<Case> {
             serializes_locally: false,
             allowed: |o| {
                 applied(&o.b)
-                    && (applied(&o.a) || (lost_race(&o.a) && retried(o, Ok(1))))
+                    && (applied(&o.a) || (failed(&o.a, "40001") && retried(o, Ok(1))))
                     && o.rows == [row(&[1, 1]), row(&[2, 2])]
             },
             expectation: "both INSERT 1, or A 40001 and INSERT 1 on retry; rows 1, 2",
@@ -80,7 +79,7 @@ fn cases() -> Vec<Case> {
             allowed: |o| {
                 applied(&o.b)
                     && (failed(&o.a, "23505")
-                        || (lost_race(&o.a) && retried(o, Err("23505"))))
+                        || (failed(&o.a, "40001") && retried(o, Err("23505"))))
                     && o.rows == [row(&[0, 0]), row(&[1, 2])]
             },
             expectation: "A 23505, or A 40001 and 23505 on retry; B's row (1, 2)",
@@ -98,7 +97,7 @@ fn cases() -> Vec<Case> {
             serializes_locally: false,
             allowed: |o| {
                 applied(&o.b)
-                    && (o.a == ok(0) || (lost_race(&o.a) && retried(o, Ok(0))))
+                    && (o.a == ok(0) || (failed(&o.a, "40001") && retried(o, Ok(0))))
                     && o.rows == [row(&[0, 0]), row(&[1, 2])]
             },
             expectation: "A INSERT 0, or A 40001 and INSERT 0 on retry; B's row (1, 2)",
@@ -116,7 +115,7 @@ fn cases() -> Vec<Case> {
             serializes_locally: false,
             allowed: |o| {
                 applied(&o.b)
-                    && (applied(&o.a) || (lost_race(&o.a) && retried(o, Ok(1))))
+                    && (applied(&o.a) || (failed(&o.a, "40001") && retried(o, Ok(1))))
                     && o.rows == [row(&[0, 5]), row(&[1, 1])]
             },
             expectation: "both applied, or A 40001 and INSERT 1 on retry; rows (0, 5), (1, 1)",
@@ -187,4 +186,14 @@ fn cases() -> Vec<Case> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn insert_races() -> Result<()> {
     support::run_suite(|h| Box::pin(async move { run_cases(h, &cases()).await })).await
+}
+
+/// The same races with every write planned onto two real Flight workers: the
+/// workers write the files and the coordinator publishes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn distributed_insert_races() -> Result<()> {
+    support::run_distributed_insert_suite(|h| {
+        Box::pin(async move { run_cases(h, &cases()).await })
+    })
+    .await
 }

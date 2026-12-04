@@ -38,6 +38,8 @@ async fn cdc_delete_concurrent_commits_conflict_and_retry() -> Result<()> {
                 )
                 .await
                 .context("INSERT del_cdc_race")?;
+            let identity = h.table_identity("del_cdc_race").await?;
+            let baseline = h.table_baseline(&identity).await?;
             let keys = (1..=12i64).collect::<Vec<_>>();
             let conflicts = h
                 .commit_keys_retrying_conflicts(
@@ -52,6 +54,8 @@ async fn cdc_delete_concurrent_commits_conflict_and_retry() -> Result<()> {
                     && scalar(h, "SELECT id FROM del_cdc_race").await? == 0,
                 "only the untouched key 0 must remain visible"
             );
+            // No conflicted attempt left a file outside a committed commit.
+            h.reconcile(&baseline, &[]).await?;
             eprintln!(
                 "PASS case=cdc-delete-conflict-retry concurrent=12 conflicts={conflicts}"
             );

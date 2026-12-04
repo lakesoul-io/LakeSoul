@@ -11,9 +11,10 @@
 
 mod support;
 
-/// Metadata fault proxy shared by the publication contracts.
-#[path = "support/pg_commit_proxy.rs"]
-mod pg_commit_proxy;
+/// Metadata fault injection shared by the race and publication contracts: a
+/// proxy that holds or drops metadata traffic, and trigger gates.
+#[path = "support/metadata_faults.rs"]
+mod metadata_faults;
 
 /// Two-writer race runner shared by the race contracts.
 #[path = "support/write_race.rs"]
@@ -43,6 +44,9 @@ mod copy_contract;
 #[path = "contracts/ddl_contract.rs"]
 mod ddl_contract;
 
+#[path = "contracts/ddl_race_contract.rs"]
+mod ddl_race_contract;
+
 #[path = "contracts/delete_truncate_contract.rs"]
 mod delete_truncate_contract;
 
@@ -51,6 +55,9 @@ mod temp_table_contract;
 
 #[path = "contracts/detached_query_contract.rs"]
 mod detached_query_contract;
+
+#[path = "contracts/drop_race_contract.rs"]
+mod drop_race_contract;
 
 #[path = "contracts/dropped_identity_contract.rs"]
 mod dropped_identity_contract;

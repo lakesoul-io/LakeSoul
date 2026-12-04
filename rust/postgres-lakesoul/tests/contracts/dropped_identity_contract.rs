@@ -16,11 +16,6 @@ use lakesoul_metadata::index_catalog::normalize_index_prefix;
 
 use crate::support::{self, Harness, IdentityRows, TableIdentity};
 
-/// A partition row the cascade should have removed.
-const LEFTOVER_PARTITION: &str = "INSERT INTO public.partition_info \
-     (table_id, partition_desc, version, commit_op, snapshot) \
-     VALUES ($1, '-5', 0, 'AppendCommit', '{}')";
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropped_identity_contract() -> Result<()> {
     support::run_suite(|h| {
@@ -95,11 +90,7 @@ async fn leftover_partition_row(h: &Harness) -> Result<()> {
         .await
         .context("the DROP cascades")?;
 
-    h.connect_metadata()
-        .await?
-        .execute(LEFTOVER_PARTITION, &[&identity.table_id])
-        .await
-        .context("leave a partition row under the dropped id")?;
+    h.leave_partition_row(&identity.table_id).await?;
     let through_live: i64 = h
         .reference
         .query_one(

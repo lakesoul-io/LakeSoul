@@ -20,6 +20,7 @@ use anyhow::{Context, Result, bail, ensure};
 use lakesoul_metadata::{PRIMARY_URL_ENV_KEY, PRIMARY_URL_PROP_KEY, pg_config_from_env};
 use tokio_postgres::{Client, Config, NoTls};
 
+use crate::metadata_faults::WriterGate;
 use crate::support;
 
 const TABLE: &str = "cleanup_orphan";
@@ -101,16 +102,7 @@ async fn rows_of_a_dropped_table_keep_the_namespace() -> Result<()> {
                 .await
                 .context("the DROP itself cascades")?;
             // Stand in for a cascade that missed one row.
-            h.connect_metadata()
-                .await?
-                .execute(
-                    "INSERT INTO public.partition_info \
-                     (table_id, partition_desc, version, commit_op, snapshot) \
-                     VALUES ($1, '-5', 0, 'AppendCommit', '{}')",
-                    &[&identity.table_id],
-                )
-                .await
-                .context("leave a partition row under the dropped id")?;
+            h.leave_partition_row(&identity.table_id).await?;
             *record.lock().unwrap() = Some((h.lake_namespace.clone(), identity.table_id));
             Ok(())
         })
@@ -179,6 +171,56 @@ async fn rows_of_a_dropped_table_keep_the_namespace() -> Result<()> {
     let _ = driver.await;
     checked?;
     reclaimed
+}
+
+/// A fault trigger whose case never reached its removal (a timeout or a
+/// panic) is dropped at teardown, and the run fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gate_left_installed_is_dropped_at_teardown() -> Result<()> {
+    let recorded: Arc<Mutex<Option<String>>> = Arc::default();
+    let record = Arc::clone(&recorded);
+    eprintln!("harness self-test: the cleanup failure reported next is expected");
+    let result = support::run_suite(move |h| {
+        Box::pin(async move {
+            let identity = h.table_identity("pk_items").await?;
+            let gate = WriterGate::hold(h, &identity.table_id).await?;
+            *record.lock().unwrap() = Some(gate.name().to_owned());
+            // Leave without removing the gate, as a cancelled case would.
+            drop(gate);
+            Ok(())
+        })
+    })
+    .await;
+    let fault = recorded
+        .lock()
+        .unwrap()
+        .take()
+        .with_context(|| format!("the suite did not record its gate: {result:?}"))?;
+    let error = match result {
+        Ok(()) => bail!("teardown accepted the gate {fault} left installed"),
+        Err(error) => format!("{error:#}"),
+    };
+    ensure!(
+        error.contains(&format!(
+            "metadata fault {fault} on partition_info was still installed; dropped at teardown"
+        )),
+        "teardown did not report the gate {fault}: {error}"
+    );
+    let (client, driver) = connect_metadata().await?;
+    let left: i64 = client
+        .query_one(
+            "SELECT (SELECT count(*) FROM pg_trigger WHERE tgname = $1) \
+                  + (SELECT count(*) FROM pg_proc WHERE proname = $1) \
+                  + (SELECT count(*) FROM pg_class WHERE relname = $1)",
+            &[&fault],
+        )
+        .await?
+        .get(0);
+    drop(client);
+    let _ = driver.await;
+    ensure!(left == 0, "teardown left {left} objects of gate {fault}");
+    eprintln!("PASS case=cleanup-drops-leftover-gate");
+    Ok(())
 }
 
 async fn connect_metadata() -> Result<(Client, tokio::task::JoinHandle<()>)> {

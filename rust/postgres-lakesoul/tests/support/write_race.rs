@@ -13,33 +13,40 @@
 //! and the rows they must leave, and each writer's files and commits must
 //! match its outcome ([`Harness::reconcile`]).
 //!
-//! A is held at one of two points ([`Hold`]). At its first `partition_info`
-//! insert, it has already read the partition head, so a loss there is the
-//! next-version unique-key branch of the publication. At the metadata
-//! statement that reads the head, it holds only the table identity lock, so
-//! a loss there is the "version already moved" branch; A then runs on a
-//! coordinator whose metadata connections pass through a [`MetadataProxy`].
+//! A is held at one of two points ([`Hold`]), and the point decides which
+//! branch of the publication a loss takes. At its first `partition_info`
+//! insert, A has already read the partition head, so a loss there is the
+//! next-version unique-key branch. At the metadata statement that reads the
+//! head, A holds only the table identity lock, so a loss there is the
+//! "version already moved" branch; A then runs on a coordinator whose
+//! metadata connections pass through a [`MetadataProxy`]. The wire contract
+//! of both is SQLSTATE `40001`, which is what the cases check; the message
+//! is only logged.
 //!
 //! On one coordinator, two merge commits to the same partition do not race:
 //! `commit_data_inner` holds an in-process lock per partition while it
-//! publishes. A case whose writers both merge declares it, and there B must
-//! still be waiting while A is held; A is then released, and the outcome is
-//! that of A followed by B.
+//! publishes. A case whose writers both merge declares it. That lock has no
+//! outside signal, so the runner waits for B's files to appear while A is held
+//! (B has then reached its publication, whose first step is that lock), lets
+//! a short window pass in which an unserialized B would publish and fail the
+//! case, releases A, and requires B's commit to be published after A's.
 
-use std::collections::BTreeSet;
+use std::fmt;
 
 use anyhow::{Context, Result, anyhow, ensure};
-use lakesoul_metadata::{PRIMARY_URL_ENV_KEY, PRIMARY_URL_PROP_KEY, pg_config_from_env};
-use tokio_postgres::{Client, Config};
+use tokio_postgres::Client;
 
-use crate::pg_commit_proxy::{MetadataProxy, StatementHold, WriterGate};
+use crate::metadata_faults::{MetadataProxy, ProxiedPeer, StatementHold, WriterGate};
 use crate::support::{Harness, Outcome, Writer};
 
-/// How long B gets to show it does not finish while A is held, when the
-/// case says it waits for A. Finishing proves it does not wait; not finishing
-/// within this window is taken as waiting, and the outcome must then match
-/// A followed by B either way.
+/// After B's files exist, how long an unserialized B gets to publish while A
+/// is held, when the case says B waits for A. Publishing fails the case; the
+/// order of the two publications is checked afterwards either way.
 const WAIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Upper bound for B to write its files while A is held. Reaching it fails
+/// the case; it is never the evidence that B waits.
+const FILES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub type Rows = Vec<Vec<Option<i64>>>;
 
@@ -58,7 +65,7 @@ pub enum Hold {
 
 /// A held writer, by either mechanism.
 enum Held<'h> {
-    Gate(WriterGate<'h>),
+    Gate(Box<WriterGate<'h>>),
     Statement(StatementHold<'h>),
 }
 
@@ -82,7 +89,7 @@ impl Held<'_> {
 
     async fn remove(self) -> Result<()> {
         match self {
-            Self::Gate(gate) => gate.remove().await,
+            Self::Gate(gate) => (*gate).remove().await,
             Self::Statement(hold) => {
                 drop(hold);
                 Ok(())
@@ -91,19 +98,20 @@ impl Held<'_> {
     }
 }
 
-/// Where writer B runs.
+/// Where the second party of a race runs, relative to the first one.
 #[derive(Clone, Copy, Debug)]
 pub enum Peer {
     /// An independent coordinator with its own metadata client.
     Coordinator,
-    /// Another connection of A's coordinator.
+    /// Another connection of the first party's coordinator.
     Connection,
 }
 
 impl Peer {
-    const ALL: [Self; 2] = [Self::Coordinator, Self::Connection];
+    pub const ALL: [Self; 2] = [Self::Coordinator, Self::Connection];
 
-    fn suffix(self) -> &'static str {
+    /// Appended to a table name, so each run has a table of its own.
+    pub fn suffix(self) -> &'static str {
         match self {
             Self::Coordinator => "peer",
             Self::Connection => "local",
@@ -111,14 +119,59 @@ impl Peer {
     }
 }
 
+/// A statement's error as its client saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// The SQLSTATE, or `None` for an error without one (a lost connection).
+    pub code: Option<String>,
+    pub message: String,
+}
+
+impl From<&tokio_postgres::Error> for Failure {
+    fn from(error: &tokio_postgres::Error) -> Self {
+        match error.as_db_error() {
+            Some(db) => Self {
+                code: Some(db.code().code().to_owned()),
+                message: db.message().to_owned(),
+            },
+            None => Self {
+                code: None,
+                message: error.to_string(),
+            },
+        }
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}: {}",
+            self.code.as_deref().unwrap_or("client"),
+            self.message
+        )
+    }
+}
+
+/// A statement's row count, or how it failed.
+pub type Status = Result<u64, Failure>;
+
+/// `result` with its error kept as a [`Failure`].
+pub fn status(result: &Result<u64, tokio_postgres::Error>) -> Status {
+    result.as_ref().map(|n| *n).map_err(Failure::from)
+}
+
 #[derive(Debug)]
 pub struct Observed {
-    pub a: Result<u64, String>,
-    pub b: Result<u64, String>,
+    pub a: Status,
+    pub b: Status,
     /// A run again without the gate, when the case retries a `40001`.
-    pub retry: Option<Result<u64, String>>,
+    pub retry: Option<Status>,
     /// B waited for A instead of committing while A was held.
     pub b_waited: bool,
+    /// For a case that serializes locally: whether B's commit was published
+    /// after A's.
+    pub order: Option<Result<(), String>>,
     pub rows: Rows,
     /// `(partition, version, commit_op)` of the target, by its table id.
     pub versions: Vec<(String, i32, Option<String>)>,
@@ -147,35 +200,19 @@ pub struct Case {
     pub expectation: &'static str,
 }
 
-pub fn ok(n: u64) -> Result<u64, String> {
+pub fn ok(n: u64) -> Status {
     Ok(n)
 }
 
 /// Whether a statement matched and changed rows. The exact count is checked
 /// separately: every statement here matches one row, so PostgreSQL reports 1.
-pub fn applied(result: &Result<u64, String>) -> bool {
+pub fn applied(result: &Status) -> bool {
     matches!(result, Ok(n) if *n > 0)
 }
 
-/// Whether a statement failed with `code` (the message is kept for the log).
-pub fn failed(result: &Result<u64, String>, code: &str) -> bool {
-    matches!(result, Err(e) if e.split(':').next() == Some(code))
-}
-
-/// `40001` from the next-version unique-key branch.
-pub fn lost_race(result: &Result<u64, String>) -> bool {
-    failed(result, "40001")
-        && result
-            .as_ref()
-            .is_err_and(|e| e.contains("lost the partition version race"))
-}
-
-/// `40001` because the partition head moved past the writer's snapshot.
-pub fn version_moved(result: &Result<u64, String>) -> bool {
-    failed(result, "40001")
-        && result.as_ref().is_err_and(|e| {
-            e.contains("snapshot conflict") && e.contains("expected version")
-        })
+/// Whether a statement failed with SQLSTATE `code`.
+pub fn failed(result: &Status, code: &str) -> bool {
+    matches!(result, Err(failure) if failure.code.as_deref() == Some(code))
 }
 
 /// Whether the retry ran and returned `expected`, or failed with `code`.
@@ -225,14 +262,7 @@ pub async fn run_cases(h: &Harness, cases: &[Case]) -> Result<()> {
         .iter()
         .any(|case| matches!(case.hold, Hold::Statement(_)))
     {
-        let config: Config =
-            pg_config_from_env(PRIMARY_URL_PROP_KEY, PRIMARY_URL_ENV_KEY)?.parse()?;
-        let proxy = MetadataProxy::start(&config).await?;
-        let writer = h
-            .connect_peer_with_metadata(Some((proxy.addr, &config)))
-            .await?;
-        let other = h.connect_last_peer().await?;
-        Some((proxy, writer, other))
+        Some(ProxiedPeer::start(h).await?)
     } else {
         None
     };
@@ -249,11 +279,11 @@ pub async fn run_cases(h: &Harness, cases: &[Case]) -> Result<()> {
                 (Hold::PartitionInsert, Peer::Connection, _) => {
                     (&h.lake, &connection, None)
                 }
-                (Hold::Statement(_), Peer::Coordinator, Some((proxy, writer, _))) => {
-                    (writer, &h.lake, Some(proxy))
+                (Hold::Statement(_), Peer::Coordinator, Some(proxied)) => {
+                    (&proxied.writer, &h.lake, Some(&proxied.proxy))
                 }
-                (Hold::Statement(_), Peer::Connection, Some((proxy, writer, other))) => {
-                    (writer, other, Some(proxy))
+                (Hold::Statement(_), Peer::Connection, Some(proxied)) => {
+                    (&proxied.writer, &proxied.other, Some(&proxied.proxy))
                 }
                 (Hold::Statement(_), _, None) => {
                     unreachable!("started for statement holds")
@@ -268,6 +298,9 @@ pub async fn run_cases(h: &Harness, cases: &[Case]) -> Result<()> {
             }
             if let Err(files) = &observed.files {
                 problems.push(format!("files({files})"));
+            }
+            if let Some(Err(order)) = &observed.order {
+                problems.push(format!("order({order})"));
             }
             for (writer, result) in [
                 ("A", Some(&observed.a)),
@@ -335,12 +368,13 @@ async fn race(
     let baseline = h.table_baseline(&identity).await?;
     let mut gate = match case.hold {
         Hold::PartitionInsert => {
-            Held::Gate(WriterGate::hold(h, &identity.table_id).await?)
+            Held::Gate(Box::new(WriterGate::hold(h, &identity.table_id).await?))
         }
         Hold::Statement(text) => Held::Statement(
             proxy
                 .context("a statement hold needs the proxied coordinator")?
-                .hold_statement(text),
+                .hold_statement(text)
+                .await,
         ),
     };
 
@@ -354,6 +388,21 @@ async fn race(
         let a_files = h.files_since(&baseline).await?;
         ensure!(!a_files.is_empty(), "A was held before it wrote a file");
         if waits {
+            // B's files appearing is the signal that B reached its
+            // publication, whose first step takes the lock A holds.
+            let deadline = tokio::time::Instant::now() + FILES_TIMEOUT;
+            while h.new_files(&baseline, &a_files).await?.is_empty() {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "B never wrote its files while A was held"
+                );
+                tokio::select! {
+                    result = &mut b => anyhow::bail!(
+                        "B finished before it wrote a file: {result:?}"
+                    ),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+                }
+            }
             if let Ok(result) = tokio::time::timeout(WAIT_WINDOW, &mut b).await {
                 anyhow::bail!(
                     "B finished while A was held ({result:?}), but two merge commits \
@@ -413,12 +462,7 @@ async fn race(
         Some(result) => result,
         None => b.await,
     };
-    let b_files: BTreeSet<String> = h
-        .files_since(&baseline)
-        .await?
-        .difference(&a_files)
-        .cloned()
-        .collect();
+    let b_files = h.new_files(&baseline, &a_files).await?;
     let a = a.expect("A awaited after B");
     ensure!(
         b.is_err() || !b_files.is_empty(),
@@ -426,9 +470,27 @@ async fn race(
     );
 
     let mut writers = vec![
-        Writer::new("A", Outcome::of(&a), a_files.clone()),
-        Writer::new("B", Outcome::of(&b), b_files.clone()),
+        Writer::new("A", Outcome::of_rows(&a), a_files.clone()),
+        Writer::new("B", Outcome::of_rows(&b), b_files.clone()),
     ];
+    // A serialized B publishes after A.
+    let order = if waits {
+        Some(match (a_files.first(), b_files.first()) {
+            (Some(a_file), Some(b_file)) => {
+                let a_version = h.publication_version(&baseline, a_file).await?;
+                let b_version = h.publication_version(&baseline, b_file).await?;
+                match (a_version, b_version) {
+                    (Some(a_version), Some(b_version)) if a_version < b_version => Ok(()),
+                    versions => Err(format!(
+                        "B's commit must be published after A's, got versions {versions:?}"
+                    )),
+                }
+            }
+            _ => Err("both writers must have written files".to_owned()),
+        })
+    } else {
+        None
+    };
     let retry_conflict = a
         .as_ref()
         .err()
@@ -442,8 +504,8 @@ async fn race(
             .into_iter()
             .filter(|path| !a_files.contains(path) && !b_files.contains(path))
             .collect();
-        writers.push(Writer::new("A retry", Outcome::of(&result), written));
-        Some(result.map_err(describe))
+        writers.push(Writer::new("A retry", Outcome::of_rows(&result), written));
+        Some(status(&result))
     } else {
         None
     };
@@ -471,19 +533,13 @@ async fn race(
         .map(|r| (r.get(0), r.get(1), r.get(2)))
         .collect();
     Ok(Observed {
-        a: a.map_err(describe),
-        b: b.map_err(describe),
+        a: status(&a),
+        b: status(&b),
         retry,
         b_waited,
+        order,
         rows,
         versions,
         files,
     })
-}
-
-fn describe(error: tokio_postgres::Error) -> String {
-    match error.as_db_error() {
-        Some(db) => format!("{}: {}", db.code().code(), db.message()),
-        None => format!("client: {error}"),
-    }
 }

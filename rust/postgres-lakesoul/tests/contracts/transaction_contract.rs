@@ -15,7 +15,7 @@ use crate::support;
 
 use anyhow::{Context, Result};
 
-use crate::support::Harness;
+use crate::support::{Harness, IdentityRows, Outcome, Writer};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn transaction_block_contract() -> Result<()> {
@@ -43,7 +43,13 @@ async fn transaction_block_contract() -> Result<()> {
             an_update_inside_a_block_is_staged(h).await?;
             a_write_batch_inside_a_block_is_staged(h).await?;
             an_empty_write_does_not_block_the_commit(h).await?;
-            a_lost_commit_race_is_a_serialization_failure(h).await?;
+            // Two connections of one coordinator, then a losing block on an
+            // independent coordinator with its own metadata client.
+            let local = h.connect_lake().await?;
+            a_lost_commit_race_is_a_serialization_failure(h, &local, [7105, 7106])
+                .await?;
+            let peer = h.connect_peer_coordinator().await?;
+            a_lost_commit_race_is_a_serialization_failure(h, &peer, [7107, 7108]).await?;
             a_peer_commit_between_statements_is_a_serialization_failure(h).await?;
             Ok(())
         })
@@ -287,6 +293,23 @@ async fn concurrent_create_conflicts(h: &Harness) -> Result<()> {
         .await?
         .get(0);
     assert_eq!(count, 0, "the winning table is empty");
+    // One name row, owned by the winner; the loser's id was never published.
+    let names: i64 = h
+        .reference
+        .query_one(
+            "SELECT count(*) FROM public.table_name_id \
+             WHERE table_namespace = $1 AND table_name = 'tx_race'",
+            &[&h.lake_namespace],
+        )
+        .await?
+        .get(0);
+    assert_eq!(names, 1, "exactly one table owns the name");
+    let winner = h.table_identity("tx_race").await?;
+    let rows = h.identity_rows(&winner).await?;
+    anyhow::ensure!(
+        rows == IdentityRows::REGISTERED,
+        "the winner owns exactly its own rows: {rows}"
+    );
     eprintln!("sql-compat case=concurrent-create sqlstate=40001 outcome=ok");
     Ok(())
 }
@@ -765,10 +788,16 @@ async fn an_empty_write_does_not_block_the_commit(h: &Harness) -> Result<()> {
 
 /// Two blocks stage writes to the same partition; the first `COMMIT` wins and
 /// the second loses the version race with `40001`, keeps nothing, and leaves
-/// its connection usable.
-async fn a_lost_commit_race_is_a_serialization_failure(h: &Harness) -> Result<()> {
+/// its connection usable. The second block runs on `second`, a connection
+/// of the first block's coordinator or of an independent one.
+async fn a_lost_commit_race_is_a_serialization_failure(
+    h: &Harness,
+    second: &tokio_postgres::Client,
+    [winner_id, loser_id]: [i64; 2],
+) -> Result<()> {
+    let table = h.table_identity("pk_items").await?;
+    let baseline = h.table_baseline(&table).await?;
     let first = h.connect_lake().await?;
-    let second = h.connect_lake().await?;
     first
         .batch_execute("BEGIN")
         .await
@@ -781,48 +810,53 @@ async fn a_lost_commit_race_is_a_serialization_failure(h: &Harness) -> Result<()
     // first publication can succeed.
     first
         .execute(
-            "INSERT INTO pk_items (id, val, label) VALUES (7105, 11, 'winner')",
-            &[],
+            "INSERT INTO pk_items (id, val, label) VALUES ($1, 11, 'winner')",
+            &[&winner_id],
         )
         .await
         .context("the first block stages its row")?;
+    let winner_files = h.files_since(&baseline).await?;
     second
         .execute(
-            "INSERT INTO pk_items (id, val, label) VALUES (7106, 12, 'loser')",
-            &[],
+            "INSERT INTO pk_items (id, val, label) VALUES ($1, 12, 'loser')",
+            &[&loser_id],
         )
         .await
         .context("the second block stages its row")?;
-    // Both staged writes are already on disk; the loser's file carries its
-    // label, so its absence afterwards proves the failed COMMIT deleted it.
-    let staged_files = files_containing(&h.warehouse_dir, b"loser")?;
-    assert_eq!(staged_files.len(), 1, "the loser staged exactly one file");
+    // Both staged writes are already on disk, each block's file its own.
+    let loser_files = h.new_files(&baseline, &winner_files).await?;
+    assert_eq!(winner_files.len(), 1, "the winner staged exactly one file");
+    assert_eq!(loser_files.len(), 1, "the loser staged exactly one file");
 
     first
         .batch_execute("COMMIT")
         .await
         .context("the first COMMIT publishes")?;
 
-    let error = second
-        .batch_execute("COMMIT")
-        .await
+    let commit = second.batch_execute("COMMIT").await;
+    let error = commit
+        .as_ref()
         .err()
         .context("the second COMMIT must lose the partition version")?;
-    common::ensure_sqlstate(&error, "40001", "the losing COMMIT")?;
-    assert_eq!(
-        files_containing(&h.warehouse_dir, b"loser")?,
-        Vec::<std::path::PathBuf>::new(),
-        "the losing COMMIT deletes the files it would have published"
-    );
+    common::ensure_sqlstate(error, "40001", "the losing COMMIT")?;
+    // The winner's file is published; the losing COMMIT deleted its own.
+    h.reconcile(
+        &baseline,
+        &[
+            Writer::new("winner", Outcome::Committed, winner_files),
+            Writer::new("loser", Outcome::of(&commit), loser_files),
+        ],
+    )
+    .await?;
     let winner: i64 = h
         .lake
-        .query_one("SELECT count(*) FROM pk_items WHERE id = 7105", &[])
+        .query_one("SELECT count(*) FROM pk_items WHERE id = $1", &[&winner_id])
         .await?
         .get(0);
     assert_eq!(winner, 1, "the winning block is published");
     let visible: i64 = h
         .lake
-        .query_one("SELECT count(*) FROM pk_items WHERE id = 7106", &[])
+        .query_one("SELECT count(*) FROM pk_items WHERE id = $1", &[&loser_id])
         .await?
         .get(0);
     assert_eq!(visible, 0, "the losing block's row was never published");
@@ -835,39 +869,14 @@ async fn a_lost_commit_race_is_a_serialization_failure(h: &Harness) -> Result<()
     Ok(())
 }
 
-/// Every warehouse file whose bytes contain `needle`, sorted.
-fn files_containing(
-    directory: &std::path::Path,
-    needle: &[u8],
-) -> Result<Vec<std::path::PathBuf>> {
-    let mut found = Vec::new();
-    let mut pending = vec![directory.to_path_buf()];
-    while let Some(next) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&next) else {
-            continue;
-        };
-        for entry in entries {
-            let path = entry?.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if std::fs::read(&path)?
-                .windows(needle.len())
-                .any(|w| w == needle)
-            {
-                found.push(path);
-            }
-        }
-    }
-    found.sort();
-    Ok(found)
-}
-
 /// A peer commit between two statements of a block is not silently
 /// overwritten: the statements saw the same partition at different versions,
 /// so `COMMIT` answers `40001` and publishes neither.
 async fn a_peer_commit_between_statements_is_a_serialization_failure(
     h: &Harness,
 ) -> Result<()> {
+    let table = h.table_identity("pk_items").await?;
+    let baseline = h.table_baseline(&table).await?;
     let lake = h.connect_lake().await?;
     lake.batch_execute("BEGIN").await.context("BEGIN")?;
     lake.execute(
@@ -876,6 +885,7 @@ async fn a_peer_commit_between_statements_is_a_serialization_failure(
     )
     .await
     .context("the block stages its first row")?;
+    let mut block_files = h.files_since(&baseline).await?;
     // The peer publishes into the same (single-partition) table while the
     // block is open: the block's second statement now sees a newer version.
     h.lake
@@ -885,18 +895,34 @@ async fn a_peer_commit_between_statements_is_a_serialization_failure(
         )
         .await
         .context("the peer publishes")?;
+    let peer_files = h.new_files(&baseline, &block_files).await?;
     lake.execute(
         "INSERT INTO pk_items (id, val, label) VALUES (7303, 3, 'block')",
         &[],
     )
     .await
     .context("the block stages a second row")?;
-    let error = lake
-        .batch_execute("COMMIT")
-        .await
+    block_files.extend(
+        h.files_since(&baseline)
+            .await?
+            .into_iter()
+            .filter(|path| !peer_files.contains(path)),
+    );
+    let commit = lake.batch_execute("COMMIT").await;
+    let error = commit
+        .as_ref()
         .err()
         .context("the block must not publish over the peer's commit")?;
-    common::ensure_sqlstate(&error, "40001", "peer commit between statements")?;
+    common::ensure_sqlstate(error, "40001", "peer commit between statements")?;
+    // Neither of the block's statements left a file; the peer's is published.
+    h.reconcile(
+        &baseline,
+        &[
+            Writer::new("block", Outcome::of(&commit), block_files),
+            Writer::new("peer", Outcome::Committed, peer_files),
+        ],
+    )
+    .await?;
     let peer_row: i64 = h
         .lake
         .query_one("SELECT count(*) FROM pk_items WHERE id = 7302", &[])

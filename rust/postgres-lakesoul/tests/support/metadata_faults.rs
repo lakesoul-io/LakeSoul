@@ -2,10 +2,16 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Metadata fault helpers shared by the publication contracts: a plain TCP
-//! proxy that can withhold a real COMMIT's reply or hold one statement, the
-//! lock that serializes trigger faults on `public.partition_info`, and a gate
-//! that holds one writer at its `partition_info` insert.
+//! Faults injected into the metadata PostgreSQL, shared by the race and
+//! publication contracts.
+//!
+//! - [`MetadataProxy`] sits on one coordinator's metadata connections: it can
+//!   withhold a real `COMMIT`'s reply, or hold one statement's `Parse`.
+//!   [`ProxiedPeer`] starts a peer coordinator behind one.
+//! - [`WriterGate`] installs a trigger on a shared metadata table that holds
+//!   the first matching row change on an advisory lock.
+//!
+//! Both kinds of window are serialized by [`METADATA_FAULTS`].
 
 use std::io;
 use std::net::SocketAddr;
@@ -13,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, ensure};
+use lakesoul_metadata::{PRIMARY_URL_ENV_KEY, PRIMARY_URL_PROP_KEY, pg_config_from_env};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
@@ -20,34 +27,30 @@ use tokio_postgres::{Client, Config, config::Host};
 
 use crate::support::Harness;
 
-/// Held by every case that creates or drops a trigger on the shared
-/// `public.partition_info`, from its `CREATE` through its `DROP`.
-///
-/// Trigger DDL takes `SHARE ROW EXCLUSIVE` on the table, and PostgreSQL queues
-/// every later insert behind a waiting request. A case whose writer holds its
-/// partition insert while the test waits on an advisory gate (the gate opens
-/// only after a peer insert) would then never see that insert: the peer is
-/// queued behind another suite's trigger DDL, which waits for the gated writer.
-/// PostgreSQL cannot detect that cycle through the test process, so it ends
-/// only in statement timeouts. Holding this lock keeps such windows apart
-/// within the contracts binary.
-pub static PARTITION_INFO_FAULTS: tokio::sync::Mutex<()> =
-    tokio::sync::Mutex::const_new(());
+pub use crate::support::METADATA_FAULTS;
 
-/// Holds one writer at its `partition_info` insert of one table.
+/// `value` as an SQL string literal.
+fn literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Holds one writer at a metadata row change of one table.
 ///
-/// A BEFORE INSERT trigger makes the first matching insert wait for an
-/// advisory lock that the gate's own connection holds. The held writer has
-/// its snapshot and its files but has published no version, so the files it
-/// wrote can be listed and a peer can commit first; later inserts, such as
-/// the peer's, pass. The gate keeps [`PARTITION_INFO_FAULTS`] from creation
-/// until [`WriterGate::remove`], which every path must reach: the trigger is
-/// on the shared metadata table.
+/// A BEFORE trigger makes the first matching row change wait for an advisory
+/// lock that the gate's own connection holds. At a `partition_info` insert,
+/// the held writer has its snapshot and its files but has published no
+/// version, so the files it wrote can be listed and a peer can commit first;
+/// later inserts, such as the peer's, pass. At a `table_name_id` delete, a
+/// DROP is held after it locked the table's `table_info` row `FOR UPDATE`.
+/// The gate keeps [`METADATA_FAULTS`] from creation until
+/// [`WriterGate::remove`], which every path must reach: the trigger is on a
+/// shared metadata table.
 pub struct WriterGate<'h> {
     h: &'h Harness,
     connection: Client,
     pid: i32,
     fault: String,
+    table: &'static str,
     locked: bool,
     _faults: tokio::sync::MutexGuard<'static, ()>,
 }
@@ -55,7 +58,48 @@ pub struct WriterGate<'h> {
 impl<'h> WriterGate<'h> {
     /// Hold the first `partition_info` insert of `table_id`.
     pub async fn hold(h: &'h Harness, table_id: &str) -> Result<Self> {
-        Self::install(h, &format!("NEW.table_id = '{table_id}'"), "").await
+        Self::install(
+            h,
+            "partition_info",
+            "INSERT",
+            &format!("NEW.table_id = {}", literal(table_id)),
+            "",
+        )
+        .await
+    }
+
+    /// Hold a CREATE of `namespace.table` at its `table_info` insert, after it
+    /// inserted (but did not commit) the table's name and path rows.
+    pub async fn hold_create(
+        h: &'h Harness,
+        namespace: &str,
+        table: &str,
+    ) -> Result<Self> {
+        Self::install(
+            h,
+            "table_info",
+            "INSERT",
+            &format!(
+                "NEW.table_namespace = {} AND NEW.table_name = {}",
+                literal(namespace),
+                literal(table)
+            ),
+            "",
+        )
+        .await
+    }
+
+    /// Hold a DROP of `table_id` at its first cascade delete, after it
+    /// locked the table's `table_info` row `FOR UPDATE`.
+    pub async fn hold_drop(h: &'h Harness, table_id: &str) -> Result<Self> {
+        Self::install(
+            h,
+            "table_name_id",
+            "DELETE",
+            &format!("OLD.table_id = {}", literal(table_id)),
+            "",
+        )
+        .await
     }
 
     /// Hold the first insert of `table_id`'s `partition`, and fail it with
@@ -68,18 +112,28 @@ impl<'h> WriterGate<'h> {
     ) -> Result<Self> {
         Self::install(
             h,
+            "partition_info",
+            "INSERT",
             &format!(
-                "NEW.table_id = '{table_id}' AND NEW.partition_desc = '{partition}'"
+                "NEW.table_id = {} AND NEW.partition_desc = {}",
+                literal(table_id),
+                literal(partition)
             ),
-            &format!("RAISE EXCEPTION '{message}';"),
+            &format!("RAISE EXCEPTION USING MESSAGE = {};", literal(message)),
         )
         .await
     }
 
-    async fn install(h: &'h Harness, condition: &str, then: &str) -> Result<Self> {
+    async fn install(
+        h: &'h Harness,
+        table: &'static str,
+        event: &str,
+        condition: &str,
+        then: &str,
+    ) -> Result<Self> {
         // Trigger DDL on the shared table must not queue behind another
         // suite's held insert.
-        let faults = PARTITION_INFO_FAULTS.lock().await;
+        let faults = METADATA_FAULTS.lock().await;
         let connection = h.connect_reference().await?;
         let pid: i32 = connection
             .query_one("SELECT pg_backend_pid()", &[])
@@ -89,7 +143,11 @@ impl<'h> WriterGate<'h> {
         connection
             .query_one("SELECT pg_advisory_lock($1)", &[&key])
             .await?;
-        let fault = format!("writer_gate_{pid}");
+        // Unique even when a stale gate of a cancelled run still exists.
+        let fault = format!(
+            "writer_gate_{pid}_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
         // The first matching insert takes no version key before it waits, so
         // a peer's insert draws a later sequence value and passes.
         h.reference
@@ -103,25 +161,54 @@ impl<'h> WriterGate<'h> {
                         {then}
                     END IF;
                 END IF;
+                IF TG_OP = 'DELETE' THEN
+                    RETURN OLD;
+                END IF;
                 RETURN NEW;
             END $$;
-            CREATE TRIGGER {fault} BEFORE INSERT ON public.partition_info
+            CREATE TRIGGER {fault} BEFORE {event} ON public.{table}
                 FOR EACH ROW EXECUTE FUNCTION public.{fault}();"
             ))
             .await?;
+        h.register_metadata_fault(&fault, table);
         Ok(Self {
             h,
             connection,
             pid,
             fault,
+            table,
             locked: true,
             _faults: faults,
         })
     }
 
+    /// The trigger, function and sequence name of this gate.
+    pub fn name(&self) -> &str {
+        &self.fault
+    }
+
     /// Wait until a writer waits on this gate.
     pub async fn held(&self) -> Result<()> {
         self.h.wait_for_metadata_blocker(self.pid).await
+    }
+
+    /// The metadata backend waiting on this gate.
+    pub async fn held_backend(&self) -> Result<i32> {
+        let rows = self
+            .h
+            .reference
+            .query(
+                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+                &[&self.pid],
+            )
+            .await?;
+        ensure!(
+            rows.len() == 1,
+            "expected one backend held by gate {}, got {}",
+            self.pid,
+            rows.len()
+        );
+        Ok(rows[0].get(0))
     }
 
     /// Let the held writer continue.
@@ -136,17 +223,35 @@ impl<'h> WriterGate<'h> {
     }
 
     /// Release the writer if it is still held, and drop the trigger.
+    ///
+    /// The trigger is dropped even if the release fails: the gate's own
+    /// connection is closed first, which ends its session and its advisory
+    /// lock, so the held writer cannot keep the trigger DDL waiting. A drop
+    /// that fails leaves the gate registered for teardown.
     pub async fn remove(mut self) -> Result<()> {
-        self.release().await?;
-        self.h
+        let released = self.release().await;
+        let Self {
+            h,
+            connection,
+            fault,
+            table,
+            _faults,
+            ..
+        } = self;
+        drop(connection);
+        let dropped = h
             .reference
             .batch_execute(&format!(
-                "DROP TRIGGER {fault} ON public.partition_info; \
-                 DROP FUNCTION public.{fault}(); DROP SEQUENCE public.{fault};",
-                fault = self.fault
+                "DROP TRIGGER {fault} ON public.{table}; \
+                 DROP FUNCTION public.{fault}(); DROP SEQUENCE public.{fault};"
             ))
-            .await?;
-        Ok(())
+            .await;
+        if dropped.is_ok() {
+            h.forget_metadata_fault(&fault);
+        }
+        drop(_faults);
+        dropped?;
+        released
     }
 }
 
@@ -232,11 +337,19 @@ impl MetadataProxy {
 
     /// Hold the first `Parse` whose SQL contains `text` until the returned
     /// hold is released or dropped. Only the connection that sent it waits.
-    pub fn hold_statement(&self, text: &str) -> StatementHold<'_> {
+    ///
+    /// A held statement can keep metadata locks, such as a publication's
+    /// share lock on `table_info`, so the hold takes [`METADATA_FAULTS`]
+    /// for its whole window, like a [`WriterGate`].
+    pub async fn hold_statement(&self, text: &str) -> StatementHold<'_> {
+        let faults = METADATA_FAULTS.lock().await;
         self.faults.held.send_replace(false);
         self.faults.release.send_replace(false);
         *self.faults.hold.lock() = Some(text.as_bytes().to_vec());
-        StatementHold { proxy: self }
+        StatementHold {
+            proxy: self,
+            _faults: faults,
+        }
     }
 }
 
@@ -247,10 +360,35 @@ impl Drop for MetadataProxy {
     }
 }
 
+/// A peer coordinator whose metadata connections pass through a
+/// [`MetadataProxy`], with two connections to it.
+pub struct ProxiedPeer {
+    pub proxy: MetadataProxy,
+    /// The connection whose statements a test holds.
+    pub writer: Client,
+    /// Another connection of the same coordinator.
+    pub other: Client,
+}
+
+impl ProxiedPeer {
+    pub async fn start(h: &Harness) -> Result<Self> {
+        let config: Config =
+            pg_config_from_env(PRIMARY_URL_PROP_KEY, PRIMARY_URL_ENV_KEY)?.parse()?;
+        let proxy = MetadataProxy::start(&config).await?;
+        let (writer, other) = h.connect_peer_pair(Some((proxy.addr, &config))).await?;
+        Ok(Self {
+            proxy,
+            writer,
+            other,
+        })
+    }
+}
+
 /// A statement held by a [`MetadataProxy`]; dropping it releases the
 /// statement, or disarms the hold if nothing matched.
 pub struct StatementHold<'p> {
     proxy: &'p MetadataProxy,
+    _faults: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl StatementHold<'_> {
