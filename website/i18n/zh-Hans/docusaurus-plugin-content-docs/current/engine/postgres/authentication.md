@@ -198,9 +198,11 @@ REVOKE ALL ON t FROM bob;
   PostgreSQL catalog，带真实 OID，`psql \du` 会显示 `memberof`；`GRANT <role> TO
   <user>` / `REVOKE <role> FROM <user>` 会修改真实的 PostgreSQL 成员关系。域管理员
   可以管理 `<domain>` 和 `<domain>_users`。对非登录 role 的表/列授权会通过
-  `pg_has_role` 作用于其成员；`SET ROLE` 和 `WITH GRANT OPTION` 仍未实现。
-  `CREATE ROLE`（非登录 group role）尚未实现；GRANT 只接受 metadata PostgreSQL
-  catalog 中已存在的 role。列级权限和行级安全已经支持，包括
+  `pg_has_role` 作用于其成员。`SET ROLE` / `RESET ROLE` 会切换 `current_user`，
+  影响 ACL、策略和 catalog 可见性（仅 session 级，事务块内拒绝）；`session_user`
+  仍是 token 用户。`WITH GRANT OPTION` 仍未实现。`CREATE ROLE`（非登录 group role）
+  尚未实现；GRANT 和 `SET ROLE` 只接受 metadata PostgreSQL catalog 中已存在的
+  role。列级权限和行级安全已经支持，包括
   `psql \d` / `\dp`，见[行级安全与列级权限](row-level-security.md)。
 
 ## 创建用户

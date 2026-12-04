@@ -195,6 +195,9 @@ fn rewrite_special_statements(sql: &str) -> PgWireResult<String> {
     let sql = crate::user::rewrite_create_user(&sql).unwrap_or(sql);
     let sql = crate::grant::rewrite_role_grant(&sql).unwrap_or(sql);
     let sql = crate::session_settings::rewrite_set_schema(&sql).unwrap_or(sql);
+    // Keep `current_user` distinct from `session_user` after SET ROLE;
+    // the compatibility parser would otherwise rewrite it to session_user.
+    let sql = crate::pg_compat::rewrite_current_user(&sql).unwrap_or(sql);
     let sql = crate::subscribe::sql::rewrite(&sql)?.unwrap_or(sql);
     let sql = crate::snapshot::rewrite(&sql).unwrap_or(sql);
     // psql's `\d` policy query is replaced by the compatibility parser's

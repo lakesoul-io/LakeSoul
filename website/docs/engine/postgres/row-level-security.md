@@ -368,9 +368,10 @@ the transfer.
 - Role membership is visible through `pg_roles` / `pg_auth_members` (with real
   PostgreSQL OIDs and `\du` `memberof`), and a domain administrator can grant
   or revoke the domain's membership roles. A table, column or policy grant to
-  a non-login role applies to its members through `pg_has_role`. `SET ROLE` is
-  not implemented: a connection acts as the user in its token, with the
-  domains the token carries.
+  a non-login role applies to its members through `pg_has_role`. `SET ROLE` /
+  `RESET ROLE` switch `current_user` for ACL, policy and catalog checks;
+  `session_user` stays the token user and the token domains still apply.
+  `SET LOCAL ROLE` and `SET ROLE` inside a transaction block are refused.
 - `ALTER USER` and `DROP USER` are not implemented.
 - `information_schema.role_table_grants` and `role_column_grants` are not
   provided. `table_privileges` and `column_privileges` are answered by virtual

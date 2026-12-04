@@ -307,9 +307,10 @@ REVOKE { SELECT | INSERT | UPDATE | DELETE | TRUNCATE | ALL }
   PostgreSQL catalog，`GRANT role TO user` / `REVOKE role FROM user` 修改真实
   PostgreSQL 成员关系。对非登录 role 的表/列授权使用 `group` grantee，
   通过 `lakesoul_user_is_role`（即 `pg_has_role`）解析到成员；role policy 的
-  `TO role` 也按成员关系匹配。`SET ROLE`、`WITH GRANT OPTION`、`CREATE ROLE`
-  仍不做；列级权限见 10.6。ACL 变更当前连接立即生效，其他连接和 S3 proxy 在
-  5 秒 TTL 内生效。
+  `TO role` 也按成员关系匹配。`SET ROLE` / `RESET ROLE` 支持 session 级切换
+  effective user（事务块内拒绝）；`WITH GRANT OPTION`、`CREATE ROLE` 仍不做；
+  列级权限见 10.6。ACL 变更当前连接立即生效，其他连接和 S3 proxy 在 5 秒 TTL
+  内生效。
 - ACL 视图刷新后如果可见权限发生变化，连接会 bump prepared-plan generation；
   `Execute` 前重新 plan，避免 revoke 之后旧 plan 继续读表。
 - 列级权限、`information_schema.table_privileges` / `column_privileges`、
@@ -368,7 +369,8 @@ federation server 和 foreign table 与普通表使用相同的 domain 默认规
   `pg_auth_members` 从 metadata 的 PostgreSQL catalog 加载，带真实 OID，
   `memberof` 显示直接成员关系。`GRANT role TO user` / `REVOKE role FROM user`
   修改真实 PostgreSQL 成员关系；非登录 role 的表/列/policy 授权按成员关系生效。
-  `SET ROLE` 和 `CREATE ROLE` 仍未实现。
+  `SET ROLE` / `RESET ROLE` 切换 ACL、policy 和 catalog 使用的 effective user；
+  `CREATE ROLE` 仍未实现。
 
 ## 6. S3 proxy
 
@@ -455,7 +457,7 @@ S3 proxy 对表路径的访问增加 ACL 检查：
 - v1 不做 group ACL（表结构预留 `grantee_kind`）。
 - SQL `GRANT/REVOKE` 只覆盖表级子集；namespace ACL 仍由管理 API/直接元数据
   操作维护。角色成员、列级权限、`WITH GRANT OPTION` 不做。
-- v1 不做 `SET ROLE`。
+- v1 不做 `SET ROLE`；P3 已补 session 级 `SET ROLE` / `RESET ROLE`，事务块内仍拒绝。
 - HDFS 存储层授权暂不做；对象存储必须通过 S3 proxy 访问。
 - `public` / `lake-public` 表完全开放读写；DDL 仍由 creator / space admin
   控制（避免任意用户 DROP 共享表）。

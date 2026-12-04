@@ -181,7 +181,7 @@ impl UserStatementHook {
                 "CREATE USER is not allowed in the public domain".to_string(),
             ));
         }
-        if !acl.acl.view().is_domain_admin(&domain) {
+        if !acl.view().is_domain_admin(&domain) {
             return Err(user_error(
                 INSUFFICIENT_PRIVILEGE,
                 format!("must be an administrator of domain {domain:?}"),

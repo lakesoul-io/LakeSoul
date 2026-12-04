@@ -1701,6 +1701,79 @@ async fn role_acl_and_policy_contract() -> Result<()> {
                 .get(0);
             ensure!(rows == 2, "group grant visible rows: {rows}");
 
+            // `SET ROLE` switches current_user (but not session_user). A
+            // direct grant to carol is invisible to the role identity.
+            let private_table = unique("role_private");
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {private_table} (id BIGINT NOT NULL PRIMARY KEY)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "INSERT INTO {private_table} VALUES (1)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("GRANT SELECT ON {private_table} TO {RBAC_TEAM_B}.{carol}"))
+                .await?;
+            let carol_private =
+                connect_as(h, "role-acl-carol-private", &team_a_namespace, &carol, &carol_token)
+                    .await?;
+            let row = carol_private
+                .query_one("SELECT current_user, session_user", &[])
+                .await?;
+            let current: String = row.get(0);
+            let session: String = row.get(1);
+            ensure!(
+                current == carol && session == carol,
+                "role-acl: before SET ROLE current_user/session_user: {current}/{session}"
+            );
+            carol_private
+                .batch_execute(&format!("SET ROLE {RBAC_TEAM_B}_users"))
+                .await
+                .context("role-acl: SET ROLE to a member role")?;
+            let effective: String = carol_private
+                .query_one("SELECT lakesoul_current_user()", &[])
+                .await?
+                .get(0);
+            ensure!(
+                effective == format!("{RBAC_TEAM_B}_users"),
+                "role-acl: effective user after SET ROLE: {effective}"
+            );
+            let row = carol_private
+                .query_one("SELECT current_user, session_user", &[])
+                .await?;
+            let current: String = row.get(0);
+            let session: String = row.get(1);
+            ensure!(
+                current == format!("{RBAC_TEAM_B}_users") && session == carol,
+                "role-acl: SET ROLE identities: {current}/{session}"
+            );
+            ensure!(
+                sqlstate(
+                    &carol_private,
+                    &format!("SELECT count(*) FROM {private_table}")
+                )
+                .await?
+                    == "42P01",
+                "the role identity must not see carol's direct grant"
+            );
+            ensure!(
+                sqlstate(&carol_private, &format!("SET ROLE {RBAC_TEAM_A}_users")).await?
+                    == "42501",
+                "SET ROLE must refuse a role the session user does not hold"
+            );
+            carol_private
+                .batch_execute("RESET ROLE")
+                .await
+                .context("role-acl: RESET ROLE")?;
+            let rows: i64 = carol_private
+                .query_one(&format!("SELECT count(*) FROM {private_table}"), &[])
+                .await?
+                .get(0);
+            ensure!(rows == 1, "RESET ROLE should restore carol's direct grant");
+
             alice
                 .batch_execute(&format!(
                     "ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"

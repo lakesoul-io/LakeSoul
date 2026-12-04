@@ -159,11 +159,10 @@ visible rather than hidden: `RETURNING` for `ON CONFLICT DO NOTHING` and
 `RETURNING` expressions, and `pg_dump --data-only` (it opens a REPEATABLE READ transaction and
 uses `OPERATOR(pg_catalog.=)` syntax this parser does not accept). Numeric
 `to_char` patterns are not
-implemented and fail explicitly; selecting `current_user` and `session_user`
-in one projection is still limited by the compatibility parser's
-`current_user -> session_user` rewrite. `psql \du` works with real role OIDs
-and `memberof` values under `--rbac`; role-based table ACLs and `SET ROLE` are
-still not implemented. SQLAlchemy's
+implemented and fail explicitly. `current_user` is preserved for `SET ROLE`
+by a pre-parser rewrite, so it can be selected together with `session_user`.
+`psql \du` works with real role OIDs and `memberof` values under `--rbac`;
+role-targeted table/column grants and `SET ROLE` are supported. SQLAlchemy's
 `psycopg3` dialect is not part of the baseline yet; its reflection now uses
 the supported `SAVEPOINT` path, but other reflection queries remain gaps. See
 the README in that directory for exact versions and the status of each gap.

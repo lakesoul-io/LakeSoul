@@ -139,10 +139,9 @@ forward-only、非 holdable；`WITH HOLD`、`SCROLL` 和 backward fetch 会显�
 已知缺口会显式保留，而不是隐藏：`ON CONFLICT DO NOTHING` 上的 `RETURNING` 以及
 `RETURNING` 表达式，以及 `pg_dump --data-only`（它使用 REPEATABLE READ 事务和
 `OPERATOR(pg_catalog.=)` 语法，当前 parser 不接受）。数字 `to_char`
-pattern 未实现，会显式报错；在同一个 projection 里同时选择 `current_user` 和
-`session_user` 仍受兼容 parser 的 `current_user -> session_user` 重写限制。
-`psql \du` 已可用；在 `--rbac` 下会显示真实 role OID 和 `memberof`。角色级表 ACL
-和 `SET ROLE` 仍未实现。SQLAlchemy
+pattern 未实现，会显式报错。`current_user` 会在进入兼容 parser 前被保留，因此可以
+和 `session_user` 同时选择。`psql \du` 已可用；在 `--rbac` 下会显示真实 role OID
+和 `memberof`。按 role 的表/列授权和 `SET ROLE` 已支持。SQLAlchemy
 的 `psycopg3` dialect 尚未纳入基线；它的 reflection 现在走已支持的 `SAVEPOINT`
 路径，但其余 reflection 查询仍有缺口。具体版本和每个缺口的状态见该目录的
 README。

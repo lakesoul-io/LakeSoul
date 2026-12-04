@@ -99,6 +99,7 @@ pub fn register_pg_catalog_shims(
     context: &SessionContext,
     parameters: &Arc<PgParameters>,
     user: &str,
+    effective_user: Arc<parking_lot::RwLock<Option<String>>>,
     policy: Option<Arc<crate::policy_rules::PolicySession>>,
 ) {
     context.register_udf(ScalarUDF::from(PgRelationIsPublishable));
@@ -123,7 +124,15 @@ pub fn register_pg_catalog_shims(
     // statements; policy expressions are parsed directly, so register the
     // keyword spelling as well.
     context.register_udf(ScalarUDF::from(PgSessionUser::new(user)));
-    context.register_udf(ScalarUDF::from(PgSessionUser::current_user(user)));
+    context.register_udf(ScalarUDF::from(PgSessionUser::current_user(
+        user,
+        Arc::clone(&effective_user),
+    )));
+    context.register_udf(ScalarUDF::from(PgSessionUser::effective(
+        "lakesoul_current_user",
+        user,
+        effective_user,
+    )));
     crate::policy_rules::register_assert_udf(context);
     context.register_udf(ScalarUDF::from(PgCurrentSetting::new(Arc::clone(
         parameters,
@@ -219,10 +228,35 @@ impl ScalarUDFImpl for TrimParseIdent {
 
 /// `session_user` (and, through the compatibility parser's rewrite,
 /// `current_user`) for this connection.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug)]
 struct PgSessionUser {
     name: &'static str,
     user: String,
+    effective: Option<Arc<parking_lot::RwLock<Option<String>>>>,
+}
+
+impl PartialEq for PgSessionUser {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.user == other.user
+            && match (&self.effective, &other.effective) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for PgSessionUser {}
+
+impl std::hash::Hash for PgSessionUser {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.user.hash(state);
+        if let Some(effective) = &self.effective {
+            Arc::as_ptr(effective).hash(state);
+        }
+    }
 }
 
 impl PgSessionUser {
@@ -230,16 +264,30 @@ impl PgSessionUser {
         Self {
             name: "session_user",
             user: user.to_string(),
+            effective: None,
         }
     }
 
-    /// The same value under the parenthesis-less PostgreSQL keyword name.
-    /// `CREATE POLICY` expressions are parsed through `create_logical_expr`,
-    /// which does not apply the statement-level `current_user` rewrite.
-    fn current_user(user: &str) -> Self {
+    /// The effective user under the parenthesis-less PostgreSQL keyword
+    /// name. `CREATE POLICY` expressions are parsed through
+    /// `create_logical_expr`, which does not apply the statement-level
+    /// `current_user` rewrite.
+    fn current_user(
+        user: &str,
+        effective: Arc<parking_lot::RwLock<Option<String>>>,
+    ) -> Self {
+        Self::effective("current_user", user, effective)
+    }
+
+    fn effective(
+        name: &'static str,
+        user: &str,
+        effective: Arc<parking_lot::RwLock<Option<String>>>,
+    ) -> Self {
         Self {
-            name: "current_user",
+            name,
             user: user.to_string(),
+            effective: Some(effective),
         }
     }
 }
@@ -260,10 +308,13 @@ impl ScalarUDFImpl for PgSessionUser {
     }
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
-        let array: ArrayRef = Arc::new(StringArray::from(vec![
-            self.user.as_str();
-            args.number_rows
-        ]));
+        let user = self
+            .effective
+            .as_ref()
+            .and_then(|effective| effective.read().clone())
+            .unwrap_or_else(|| self.user.clone());
+        let array: ArrayRef =
+            Arc::new(StringArray::from(vec![user.as_str(); args.number_rows]));
         Ok(ColumnarValue::Array(array))
     }
 }
@@ -1183,6 +1234,129 @@ impl ScalarUDFImpl for PgVisibility {
 /// three bytes `00 01 ff`. PostgreSQL's `byteain` accepts both the hex form
 /// and the escape form (`\\`, `\ooo`); decode both here so the planner only
 /// sees a normal `Binary` expression.
+/// Replace the `current_user` keyword with the effective-user UDF before the
+/// compatibility parser rewrites it to `session_user`. `session_user` must
+/// keep the token identity after `SET ROLE`; `current_user` follows the
+/// selected role. Strings, quoted identifiers and comments are skipped.
+pub(crate) fn rewrite_current_user(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let mut changed = false;
+    let mut index = 0;
+    let mut single = false;
+    let mut double = false;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if line_comment {
+            out.push(byte as char);
+            index += 1;
+            if byte == b'\n' {
+                line_comment = false;
+            }
+            continue;
+        }
+        if block_comment {
+            if byte == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                out.push_str("*/");
+                index += 2;
+                block_comment = false;
+            } else {
+                out.push(byte as char);
+                index += 1;
+            }
+            continue;
+        }
+        if single {
+            out.push(byte as char);
+            index += 1;
+            if byte == b'\'' {
+                if bytes.get(index) == Some(&b'\'') {
+                    out.push('\'');
+                    index += 1;
+                } else {
+                    single = false;
+                }
+            }
+            continue;
+        }
+        if double {
+            out.push(byte as char);
+            index += 1;
+            if byte == b'"' {
+                if bytes.get(index) == Some(&b'"') {
+                    out.push('"');
+                    index += 1;
+                } else {
+                    double = false;
+                }
+            }
+            continue;
+        }
+        match byte {
+            b'\'' => {
+                single = true;
+                out.push('\'');
+                index += 1;
+            }
+            b'"' => {
+                double = true;
+                out.push('"');
+                index += 1;
+            }
+            b'-' if bytes.get(index + 1) == Some(&b'-') => {
+                line_comment = true;
+                out.push_str("--");
+                index += 2;
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                block_comment = true;
+                out.push_str("/*");
+                index += 2;
+            }
+            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let start = index;
+                index += 1;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+                {
+                    index += 1;
+                }
+                let word = &sql[start..index];
+                let previous = start
+                    .checked_sub(1)
+                    .and_then(|position| bytes.get(position))
+                    .copied();
+                let previous_word = sql[..start]
+                    .trim_end()
+                    .rsplit(|character: char| {
+                        !character.is_ascii_alphanumeric() && character != '_'
+                    })
+                    .next()
+                    .unwrap_or("");
+                if word.eq_ignore_ascii_case("current_user")
+                    && previous != Some(b'.')
+                    && !previous_word.eq_ignore_ascii_case("to")
+                    && !previous_word.eq_ignore_ascii_case("owner")
+                    && !previous_word.eq_ignore_ascii_case("role")
+                {
+                    out.push_str("lakesoul_current_user()");
+                    changed = true;
+                } else {
+                    out.push_str(word);
+                }
+            }
+            _ => {
+                let character = sql[index..].chars().next().expect("valid UTF-8");
+                out.push(character);
+                index += character.len_utf8();
+            }
+        }
+    }
+    changed.then_some(out)
+}
+
 pub(crate) fn rewrite_bytea_literals(sql: &str) -> PgWireResult<Option<String>> {
     let lower = sql.to_ascii_lowercase();
     if !lower.contains("bytea")

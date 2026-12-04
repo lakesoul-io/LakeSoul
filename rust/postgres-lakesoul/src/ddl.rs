@@ -961,7 +961,7 @@ impl DdlStatementHook {
         };
         let write_domain = self.domain.as_deref().unwrap_or("public");
         if info.domain == write_domain
-            && (info.creator == self.user || acl.acl.view().is_domain_admin(&info.domain))
+            && (info.creator == self.user || acl.view().is_domain_admin(&info.domain))
         {
             return Ok(());
         }

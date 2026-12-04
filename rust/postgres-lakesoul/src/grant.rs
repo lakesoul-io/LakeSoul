@@ -422,7 +422,7 @@ impl AclStatementHook {
                 user_error("XX000", format!("reading role membership: {error}"))
             })?;
         let roles = policy.roles();
-        let domain_admin = acl.acl.view().is_domain_admin(&domain);
+        let domain_admin = acl.view().is_domain_admin(&domain);
 
         for role_name in &parsed.roles {
             let role = roles.role_by_name(role_name).ok_or_else(|| {
@@ -523,7 +523,7 @@ impl AclStatementHook {
         acl: &PgAclSession,
         name: &PgName,
     ) -> PgWireResult<Option<TableAccess>> {
-        let view = acl.acl.view();
+        let view = acl.view();
         if let Some(access) = view.effective_table_access_in_schema(
             &self.namespace,
             &name.schema,
@@ -533,7 +533,7 @@ impl AclStatementHook {
             return Ok(Some(access));
         }
         let Some(mut live) = acl
-            .acl
+            .entry()
             .live_table_access_in_schema(&self.namespace, &name.schema, name.bare())
             .await
             .map_err(acl_write_error)?

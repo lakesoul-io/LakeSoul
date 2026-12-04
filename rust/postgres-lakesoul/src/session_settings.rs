@@ -90,6 +90,7 @@ use pgwire::messages::response::NoticeResponse;
 use pgwire::messages::startup::ParameterStatus;
 
 use crate::cancel::STATEMENT_TIMEOUT_KEY;
+use crate::pg_error::user_error;
 use crate::pg_settings::{PgParameters, TIME_TRAVEL_PARAMETER, description, show_name};
 use crate::server::{ConnectionSession, session_not_initialized};
 use crate::session::PgSession;
@@ -445,6 +446,12 @@ impl SessionSettingsHook {
         client: &mut dyn HookClient,
     ) -> Option<PgWireResult<Response>> {
         match set {
+            Set::SetRole {
+                context_modifier,
+                role_name,
+            } => Some(
+                assign_role(context, client, *context_modifier, role_name.as_ref()).await,
+            ),
             Set::SingleAssignment {
                 scope,
                 hivevar,
@@ -598,6 +605,12 @@ impl SessionSettingsHook {
         context: &SessionContext,
         client: &mut dyn HookClient,
     ) -> PgWireResult<Response> {
+        if let Reset::ConfigurationParameter(variable) = reset
+            && normalized_parameter(variable).eq_ignore_ascii_case("role")
+        {
+            assign_role(context, client, None, None).await?;
+            return Ok(Response::Execution(Tag::new("RESET")));
+        }
         if let Some(session) = client.session_extensions().get::<ConnectionSession>() {
             match reset {
                 Reset::ALL => session.session.parameters.reset_all(),
@@ -655,8 +668,12 @@ impl SessionSettingsHook {
                     client.session_extensions().get::<ConnectionSession>()
                 {
                     // DISCARD ALL resets every parameter, including the
-                    // connection-local overrides `SET`/`set_config` wrote.
+                    // connection-local overrides `SET`/`set_config` wrote,
+                    // and returns the session to its token user.
                     session.session.parameters.reset_all();
+                }
+                if crate::acl::pg_acl(context).is_some() {
+                    assign_role(context, client, None, None).await?;
                 }
                 reset_row_security(client);
                 let defaults = session_defaults(client)?;
@@ -680,6 +697,104 @@ impl SessionSettingsHook {
             schema: Arc::new(DFSchema::empty()),
         })
     }
+}
+
+/// Apply `SET ROLE role` / `SET ROLE NONE` to the connection. The token user
+/// remains `session_user`; `current_user`, the ACL entry and row policies use
+/// the selected role.
+async fn assign_role(
+    context: &SessionContext,
+    client: &mut dyn HookClient,
+    modifier: Option<ContextModifier>,
+    role: Option<&Ident>,
+) -> PgWireResult<Response> {
+    if matches!(
+        modifier,
+        Some(ContextModifier::Local) | Some(ContextModifier::Global)
+    ) {
+        return Err(feature_not_supported(
+            "SET LOCAL ROLE and SET GLOBAL ROLE are not supported; use SET ROLE"
+                .to_string(),
+        ));
+    }
+    if client.transaction_status() != pgwire::messages::response::TransactionStatus::Idle
+    {
+        return Err(feature_not_supported(
+            "SET ROLE is not supported inside a transaction block".to_string(),
+        ));
+    }
+    let Some(session) = client.session_extensions().get::<ConnectionSession>() else {
+        return Err(session_not_initialized());
+    };
+    let Some(acl) = crate::acl::pg_acl(context) else {
+        return Err(feature_not_supported(
+            "SET ROLE requires --rbac".to_string(),
+        ));
+    };
+    let policy = crate::policy_rules::policy_session(context)
+        .ok_or_else(|| feature_not_supported("SET ROLE requires --rbac".to_string()))?;
+    policy
+        .reload_roles(acl.client.as_ref())
+        .await
+        .map_err(|error| {
+            user_error("XX000", format!("reading role membership: {error}"))
+        })?;
+    let session_user = session.session.identity.user.clone();
+    let target = match role {
+        None => session_user.clone(),
+        Some(role) => {
+            let name = crate::ddl::normalize_ident(role)?;
+            if name.eq_ignore_ascii_case("none") {
+                session_user.clone()
+            } else {
+                name
+            }
+        }
+    };
+    if target != session_user {
+        let roles = policy.roles();
+        if roles.role_by_name(&target).is_none() {
+            return Err(user_error(
+                "42704",
+                format!("role \"{target}\" does not exist"),
+            ));
+        }
+        let superuser = roles
+            .role_by_name(&session_user)
+            .is_some_and(|role| role.superuser);
+        let member = roles
+            .effective_role_names(&session_user)
+            .iter()
+            .any(|role| role == &target);
+        if !superuser && !member {
+            return Err(user_error(
+                crate::acl::INSUFFICIENT_PRIVILEGE,
+                format!("permission denied to set role \"{target}\""),
+            ));
+        }
+    }
+    let entry = acl
+        .switch_user(&target)
+        .await
+        .map_err(|error| user_error("XX000", format!("loading role ACL: {error}")))?;
+    acl.set_entry(Arc::clone(&entry));
+    session.session.set_acl(Arc::clone(&entry));
+    policy.set_acl(Arc::clone(&entry));
+    if let Some(effective) = context
+        .state()
+        .config()
+        .options()
+        .extensions
+        .get::<crate::session::PgEffectiveUser>()
+    {
+        effective.set((target != session_user).then(|| target.clone()));
+    }
+    session
+        .session
+        .replace_visible_databases(entry.view().visible_namespaces());
+    session.session.reload_views_now().await;
+    session.settings.bump();
+    Ok(Response::Execution(Tag::new("SET")))
 }
 
 impl QueryHook for SessionSettingsHook {

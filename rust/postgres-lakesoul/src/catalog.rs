@@ -36,7 +36,7 @@ use lakesoul_datafusion::datasource::table_provider::{
 use lakesoul_metadata::MetaDataClientRef;
 use parking_lot::RwLock;
 
-use crate::acl::AclEntry;
+use crate::acl::PgAclSession;
 use crate::auth::DomainAccess;
 use crate::federation::FederationRuntime;
 use crate::pg_settings::{PgParameters, TIME_TRAVEL_PARAMETER};
@@ -71,7 +71,7 @@ pub struct PgSchemaFactory {
     namespace: String,
     user: String,
     access: Option<DomainAccess>,
-    acl: Option<Arc<AclEntry>>,
+    acl: Option<Arc<PgAclSession>>,
     parameters: Arc<PgParameters>,
     transaction: crate::transaction::SharedTransaction,
     temp_tables: Arc<crate::temp_table::TempTableCatalog>,
@@ -190,7 +190,7 @@ pub struct PgPublicSchema {
     database: String,
     user: String,
     access: Option<DomainAccess>,
-    acl: Option<Arc<AclEntry>>,
+    acl: Option<Arc<PgAclSession>>,
     /// Connection-local session parameters; `lakesoul.read.time_travel` pins
     /// every local table scan resolved through this schema.
     parameters: Arc<PgParameters>,
@@ -223,7 +223,7 @@ impl PgPublicSchema {
         database: &str,
         user: &str,
         access: Option<DomainAccess>,
-        acl: Option<Arc<AclEntry>>,
+        acl: Option<Arc<PgAclSession>>,
         parameters: Arc<PgParameters>,
         transaction: crate::transaction::SharedTransaction,
         temp_tables: Arc<crate::temp_table::TempTableCatalog>,
@@ -808,7 +808,7 @@ pub fn pg_lakesoul_catalog_with_federation(
     federation: Option<Arc<FederationRuntime>>,
     user: &str,
     access: Option<DomainAccess>,
-    acl: Option<Arc<AclEntry>>,
+    acl: Option<Arc<PgAclSession>>,
     parameters: Arc<PgParameters>,
     transaction: crate::transaction::SharedTransaction,
     temp_tables: Arc<crate::temp_table::TempTableCatalog>,

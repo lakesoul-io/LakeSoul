@@ -667,13 +667,13 @@ async fn authorize_statement(
 async fn table_subject_to_rls(acl: &crate::acl::PgAclSession, info: &TableInfo) -> bool {
     let schema = lakesoul_metadata::pg_schema_of(info);
     let access = acl
-        .acl
+        .entry()
         .live_table_access_in_schema(&info.table_namespace, schema, &info.table_name)
         .await
         .ok()
         .flatten()
         .or_else(|| {
-            acl.acl.view().effective_table_access_in_schema(
+            acl.view().effective_table_access_in_schema(
                 &info.table_namespace,
                 schema,
                 &info.table_name,

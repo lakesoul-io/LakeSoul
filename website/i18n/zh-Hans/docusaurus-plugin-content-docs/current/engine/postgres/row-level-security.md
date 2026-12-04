@@ -322,8 +322,10 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
 - 不接受 `row_security = force`；请使用 `ALTER TABLE ... FORCE ROW LEVEL SECURITY`。
 - 角色成员关系通过 `pg_roles` / `pg_auth_members` 暴露（带真实 PostgreSQL OID 和
   `\du` 的 `memberof`），域管理员可以授予/回收本域的成员角色。对非登录 role 的
-  表、列或策略授权会通过 `pg_has_role` 作用于其成员。`SET ROLE` 未实现：连接以
-  token 中的用户身份执行，域也来自 token。
+  表、列或策略授权会通过 `pg_has_role` 作用于其成员。`SET ROLE` / `RESET ROLE`
+  会切换 `current_user`，影响 ACL、策略和 catalog 检查；`session_user` 仍是 token
+  用户，token 的 domain 集合也保持不变。`SET LOCAL ROLE` 和事务块内的 `SET ROLE`
+  会被拒绝。
 - 未实现 `ALTER USER` 和 `DROP USER`。
 - 未提供 `information_schema.role_table_grants` 和 `role_column_grants`。
   `table_privileges` 和 `column_privileges` 由虚拟表提供，不会出现在

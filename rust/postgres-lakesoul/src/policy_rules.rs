@@ -148,9 +148,11 @@ impl Default for PolicyContext {
 
 /// The per-connection policy state shared by the two rules and the DML hooks.
 pub(crate) struct PolicySession {
-    pub(crate) acl: Arc<AclEntry>,
+    acl: parking_lot::RwLock<Arc<AclEntry>>,
     roles: parking_lot::RwLock<Arc<crate::role_catalog::RoleDirectory>>,
+    /// The token user; `current_user` may be a selected role.
     pub(crate) user: String,
+    effective_user: Arc<parking_lot::RwLock<Option<String>>>,
     pub(crate) domains: Vec<String>,
     /// The LakeSoul namespace this connection maps to `public`.
     pub(crate) database: String,
@@ -184,13 +186,15 @@ impl PolicySession {
         acl: Arc<AclEntry>,
         roles: Arc<crate::role_catalog::RoleDirectory>,
         user: String,
+        effective_user: Arc<parking_lot::RwLock<Option<String>>>,
         domains: Vec<String>,
         database: String,
     ) -> Arc<Self> {
         Arc::new(Self {
-            acl,
+            acl: parking_lot::RwLock::new(acl),
             roles: parking_lot::RwLock::new(roles),
             user,
+            effective_user,
             domains,
             database,
             // 0 = on, 1 = off; matches the PostgreSQL GUC's default.
@@ -202,12 +206,27 @@ impl PolicySession {
         })
     }
 
+    pub(crate) fn view(&self) -> Arc<lakesoul_metadata::acl::AclView> {
+        self.acl.read().view()
+    }
+
+    pub(crate) fn set_acl(&self, entry: Arc<AclEntry>) {
+        *self.acl.write() = entry;
+    }
+
     pub(crate) fn roles(&self) -> Arc<crate::role_catalog::RoleDirectory> {
         Arc::clone(&self.roles.read())
     }
 
+    pub(crate) fn current_user(&self) -> String {
+        self.effective_user
+            .read()
+            .clone()
+            .unwrap_or_else(|| self.user.clone())
+    }
+
     pub(crate) fn role_names(&self) -> Vec<String> {
-        self.roles().effective_role_names(&self.user)
+        self.roles().effective_role_names(&self.current_user())
     }
 
     /// Re-read `pg_roles` / `pg_auth_members` after a role change on this
@@ -290,8 +309,9 @@ pub(crate) fn policy_session(context: &SessionContext) -> Option<Arc<PolicySessi
 /// clearly see. Explicit cross-domain grants wait for the next refresh.
 fn fallback_access(policy: &PolicySession, info: &TableInfo) -> Option<TableAccess> {
     let same_domain = policy.domains.iter().any(|domain| domain == &info.domain);
-    let owner = !info.creator.is_empty() && info.creator == policy.user && same_domain;
-    let admin = same_domain && policy.acl.view().is_domain_admin(&info.domain);
+    let owner =
+        !info.creator.is_empty() && info.creator == policy.current_user() && same_domain;
+    let admin = same_domain && policy.view().is_domain_admin(&info.domain);
     let privilege = if matches!(info.domain.as_str(), "public" | "lake-public")
         || (same_domain && (owner || admin))
     {
@@ -406,7 +426,7 @@ impl RowPolicyRule {
             return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
         };
         let info = lakesoul.table_info();
-        let view = self.session.acl.view();
+        let view = self.session.view();
         let Some(access) = view
             .effective_table_access_in_schema(
                 &info.table_namespace,
@@ -443,7 +463,7 @@ impl RowPolicyRule {
                     &access,
                     PolicyCommand::Select,
                     false,
-                    &self.session.user,
+                    &self.session.current_user(),
                     &self.session.domains,
                     &role_names,
                     &mut parse,
@@ -456,7 +476,7 @@ impl RowPolicyRule {
                             &access,
                             PolicyCommand::Select,
                             false,
-                            &self.session.user,
+                            &self.session.current_user(),
                             &self.session.domains,
                             &role_names,
                             &mut parse,
@@ -466,7 +486,7 @@ impl RowPolicyRule {
                         &access,
                         statement.command,
                         false,
-                        &self.session.user,
+                        &self.session.current_user(),
                         &self.session.domains,
                         &role_names,
                         &mut parse,
@@ -476,7 +496,7 @@ impl RowPolicyRule {
                         &access,
                         PolicyCommand::Select,
                         false,
-                        &self.session.user,
+                        &self.session.current_user(),
                         &self.session.domains,
                         &role_names,
                         &mut parse,
@@ -533,7 +553,7 @@ impl OptimizerRule for ColumnPrivilegeRule {
         plan: LogicalPlan,
         _config: &dyn datafusion::optimizer::OptimizerConfig,
     ) -> DFResult<Transformed<LogicalPlan>> {
-        let view = self.session.acl.view();
+        let view = self.session.view();
         let statement = self.session.statement_context();
         plan.transform_up(|node| {
             let LogicalPlan::TableScan(scan) = &node else {
@@ -836,7 +856,7 @@ pub(crate) async fn guard_insert(
         return Ok(plan);
     };
     let info = lakesoul.table_info();
-    let view = policy.acl.view();
+    let view = policy.view();
     let Some(access) = view.effective_table_access_in_schema(
         &info.table_namespace,
         lakesoul_metadata::pg_schema_of(&info),
@@ -886,7 +906,7 @@ pub(crate) async fn guard_insert(
         &access,
         PolicyCommand::Insert,
         true,
-        &policy.user,
+        &policy.current_user(),
         &policy.domains,
         &policy.role_names(),
         &mut parse,
@@ -922,7 +942,7 @@ pub(crate) fn guard_insert_columns(
         return Ok(plan);
     };
     let info = lakesoul.table_info();
-    let view = policy.acl.view();
+    let view = policy.view();
     let Some(access) = view
         .effective_table_access_in_schema(
             &info.table_namespace,
@@ -953,7 +973,7 @@ pub(crate) fn guard_insert_columns(
         &access,
         PolicyCommand::Insert,
         true,
-        &policy.user,
+        &policy.current_user(),
         &policy.domains,
         &policy.role_names(),
         &mut parse,
@@ -974,7 +994,7 @@ pub(crate) fn reject_upsert_under_rls(
         return Ok(());
     };
     let info = lakesoul.table_info();
-    let view = policy.acl.view();
+    let view = policy.view();
     let access = view
         .effective_table_access_in_schema(
             &info.table_namespace,
@@ -1148,7 +1168,7 @@ pub(crate) fn guard_update_check(
     let Some(policy) = policy_session(context) else {
         return Ok(plan);
     };
-    let view = policy.acl.view();
+    let view = policy.view();
     let Some(access) = view.effective_table_access_in_schema(database, pg_schema, table)
     else {
         return Ok(plan);
@@ -1170,7 +1190,7 @@ pub(crate) fn guard_update_check(
         &access,
         PolicyCommand::Update,
         true,
-        &policy.user,
+        &policy.current_user(),
         &policy.domains,
         &policy.role_names(),
         &mut parse,

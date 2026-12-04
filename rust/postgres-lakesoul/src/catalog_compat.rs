@@ -186,7 +186,7 @@ impl ScalarUDFImpl for PgClassRls {
             }
             let value = match &self.policy {
                 Some(policy) => {
-                    let view = policy.acl.view();
+                    let view = policy.view();
                     catalog_access(
                         &view,
                         &policy.database,
@@ -385,11 +385,11 @@ impl PgPrivilege {
             // No --rbac session: keep the stock "full access" behaviour.
             return true;
         };
-        if user.is_some_and(|user| user != policy.user) {
+        if user.is_some_and(|user| user != policy.current_user()) {
             return false;
         }
         let (schema, table_name) = split_table_name(table);
-        let view = policy.acl.view();
+        let view = policy.view();
         let Some(access) =
             view.table_access_in_schema(&policy.database, schema, table_name)
         else {
@@ -443,7 +443,7 @@ impl PgSchemaPrivilege {
             // No --rbac session: keep the stock "full access" behaviour.
             return true;
         };
-        if user.is_some_and(|user| user != policy.user) {
+        if user.is_some_and(|user| user != policy.current_user()) {
             return false;
         }
         if matches!(
@@ -452,7 +452,7 @@ impl PgSchemaPrivilege {
         ) {
             return true;
         }
-        let view = policy.acl.view();
+        let view = policy.view();
         let Some(access) = view.schema_access(&policy.database, schema) else {
             return false;
         };
@@ -628,14 +628,14 @@ impl ScalarUDFImpl for PgClassRelacl {
             let value = match (&self.policy, names.is_null(index), schemas.is_null(index))
             {
                 (Some(policy), false, false) => {
-                    let view = policy.acl.view();
+                    let view = policy.view();
                     catalog_access(
                         &view,
                         &policy.database,
                         schemas.value(index),
                         names.value(index),
                     )
-                    .and_then(|access| relacl_text(access, &policy.user))
+                    .and_then(|access| relacl_text(access, &policy.current_user()))
                 }
                 _ => None,
             };
@@ -1745,7 +1745,7 @@ async fn policy_batch(
     // `polrelid` must be the same OID the stock `pg_class` reports, so psql's
     // `\d` filter (and client joins on the OID) select this table's policies.
     let oids = relation_oids(state).await?;
-    let view = policy.acl.view();
+    let view = policy.view();
     let mut names = Vec::new();
     let mut relids = Vec::new();
     let mut commands = Vec::new();
@@ -1784,7 +1784,7 @@ async fn policy_batch(
 }
 
 fn policies_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
-    let view = policy.acl.view();
+    let view = policy.view();
     let mut schemas = Vec::new();
     let mut tables = Vec::new();
     let mut names = Vec::new();
@@ -1987,7 +1987,7 @@ async fn column_privileges_batch(
     policy: &PolicySession,
     state: &dyn Session,
 ) -> DFResult<RecordBatch> {
-    let view = policy.acl.view();
+    let view = policy.view();
     let mut rows: BTreeSet<(String, String, String, String)> = BTreeSet::new();
     for access in visible_access(policy, &view) {
         // PostgreSQL lists column-level SELECT/INSERT/UPDATE; table-level
@@ -2045,9 +2045,9 @@ async fn column_privileges_batch(
             .table_access_in_schema(&policy.database, &schema, &table)
             .map(|access| access.creator.clone())
             .filter(|creator| !creator.is_empty())
-            .unwrap_or_else(|| policy.user.clone());
+            .unwrap_or_else(|| policy.current_user().clone());
         grantors.push(grantor);
-        grantees.push(policy.user.clone());
+        grantees.push(policy.current_user().clone());
         catalogs.push(policy.database.clone());
         schemas.push(schema);
         tables.push(table);
@@ -2110,7 +2110,7 @@ impl TableProvider for AclTablePrivilegesTable {
 }
 
 fn table_privileges_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
-    let view = policy.acl.view();
+    let view = policy.view();
     let mut rows: BTreeSet<(String, String, String)> = BTreeSet::new();
     for access in visible_access(policy, &view) {
         let privileges: &[&str] = if access.privilege.can_write() {
@@ -2141,9 +2141,9 @@ fn table_privileges_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
             .table_access_in_schema(&policy.database, &schema, &table)
             .map(|access| access.creator.clone())
             .filter(|creator| !creator.is_empty())
-            .unwrap_or_else(|| policy.user.clone());
+            .unwrap_or_else(|| policy.current_user().clone());
         grantors.push(grantor);
-        grantees.push(policy.user.clone());
+        grantees.push(policy.current_user().clone());
         catalogs.push(policy.database.clone());
         schemas.push(schema);
         tables.push(table);

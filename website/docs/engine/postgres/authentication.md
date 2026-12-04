@@ -272,11 +272,14 @@ REVOKE ALL ON t FROM bob;
   `psql \du` reports `memberof`, and `GRANT <role> TO <user>` /
   `REVOKE <role> FROM <user>` change real PostgreSQL memberships. A domain
   administrator may manage `<domain>` and `<domain>_users`. A table or column
-  grant to a non-login role applies to its members through `pg_has_role`;
-  `SET ROLE` and `WITH GRANT OPTION` are not implemented. `CREATE ROLE` for
-  non-login group roles is not implemented; grants accept roles that already
-  exist in the metadata PostgreSQL catalog. Column privileges and row-level
-  security are supported, including `psql \d` / `\dp`; see
+  grant to a non-login role applies to its members through `pg_has_role`.
+  `SET ROLE` / `RESET ROLE` switch `current_user` for ACLs, policies and
+  catalog visibility (session-level only, refused inside a transaction);
+  `session_user` stays the token user. `WITH GRANT OPTION` is not implemented.
+  `CREATE ROLE` for non-login group roles is not implemented; grants and
+  `SET ROLE` accept roles that already exist in the metadata PostgreSQL
+  catalog. Column privileges and row-level security are supported, including
+  `psql \d` / `\dp`; see
   [Row-level security and column privileges](row-level-security.md).
 
 ## Creating users
