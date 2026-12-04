@@ -81,6 +81,13 @@ DROP TABLE slt_bag
 query error (XX000)
 SELECT (SELECT val FROM items WHERE id = 2), (SELECT val FROM items WHERE id > 1000)
 
+# Current mapping boundary: PostgreSQL answers 42P01 ("missing FROM-clause
+# entry for table") for a qualifier no FROM item has. DataFusion reports it as
+# an unknown column, the same error as an unknown column of an outer query's
+# table, so both are 42703.
+query error (42703)
+SELECT x.id FROM items i
+
 query I
 SELECT COUNT(*) FROM items
 ----

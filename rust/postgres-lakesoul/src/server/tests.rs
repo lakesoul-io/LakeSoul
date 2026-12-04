@@ -4014,6 +4014,121 @@ fn incompatible_file_types_map_to_datatype_mismatch() {
     ));
 }
 
+/// A name the SQL planner could not resolve is PostgreSQL's `42703` or
+/// `42702`, however DataFusion wrapped it; the same schema error raised by an
+/// analyzer or optimizer rule is a broken plan and keeps the generic mapping.
+#[test]
+fn unresolved_columns_map_to_postgres_sqlstates() {
+    use datafusion::common::{
+        Column, DFSchema, Diagnostic, SchemaError, field_not_found,
+        unqualified_field_not_found,
+    };
+    use datafusion::error::DataFusionError;
+    use pgwire::error::PgWireError;
+
+    let map = |error: DataFusionError| {
+        super::map_statement_error(PgWireError::ApiError(Box::new(error)))
+    };
+    let unknown = || unqualified_field_not_found("nosuch", &DFSchema::empty());
+    let ambiguous = || {
+        DataFusionError::SchemaError(
+            Box::new(SchemaError::AmbiguousReference {
+                field: Box::new(Column::new_unqualified("id")),
+            }),
+            Box::new(None),
+        )
+    };
+    let cases = [
+        (unknown(), "42703", "column \"nosuch\" does not exist"),
+        (
+            field_not_found(Some("i"), "nosuch", &DFSchema::empty()),
+            "42703",
+            "column i.nosuch does not exist",
+        ),
+        (
+            unknown().with_diagnostic(Diagnostic::new_error(
+                "column 'nosuch' not found",
+                None,
+            )),
+            "42703",
+            "column \"nosuch\" does not exist",
+        ),
+        (
+            DataFusionError::Shared(std::sync::Arc::new(unknown())),
+            "42703",
+            "column \"nosuch\" does not exist",
+        ),
+        (ambiguous(), "42702", "column reference \"id\" is ambiguous"),
+    ];
+    for (error, code, message) in cases {
+        let display = error.to_string();
+        match map(error) {
+            PgWireError::UserError(info) => {
+                assert_eq!(
+                    (info.code.as_str(), info.message.as_str()),
+                    (code, message),
+                    "{display}"
+                );
+            }
+            other => panic!("{display}: expected {code}, got {other:?}"),
+        }
+    }
+
+    // Several unresolved names in one statement come as one collection: the
+    // first one is reported, as PostgreSQL reports the first it meets.
+    let other = || unqualified_field_not_found("other", &DFSchema::empty());
+    for (error, code, message) in [
+        (
+            DataFusionError::Collection(vec![unknown(), other()]),
+            "42703",
+            "column \"nosuch\" does not exist",
+        ),
+        (
+            DataFusionError::Collection(vec![ambiguous(), unknown()]),
+            "42702",
+            "column reference \"id\" is ambiguous",
+        ),
+    ] {
+        let display = error.to_string();
+        match map(error) {
+            PgWireError::UserError(info) => {
+                assert_eq!(
+                    (info.code.as_str(), info.message.as_str()),
+                    (code, message),
+                    "{display}"
+                );
+            }
+            other => panic!("{display}: expected {code}, got {other:?}"),
+        }
+    }
+
+    let internal = [
+        DataFusionError::Collection(vec![
+            unknown(),
+            DataFusionError::Plan("something else".to_string()),
+        ]),
+        DataFusionError::Collection(vec![
+            unknown(),
+            other().context("Optimizer rule 'push_down_filter' failed"),
+        ]),
+        unknown().context("Optimizer rule 'push_down_filter' failed"),
+        ambiguous().context("type_coercion"),
+        DataFusionError::SchemaError(
+            Box::new(SchemaError::DuplicateUnqualifiedField {
+                name: "id".to_string(),
+            }),
+            Box::new(None),
+        ),
+    ];
+    for error in internal {
+        let display = error.to_string();
+        assert!(
+            matches!(map(error), PgWireError::ApiError(_)),
+            "{display} must keep the generic mapping"
+        );
+    }
+}
+
 #[test]
 fn report_wrapped_cardinality_does_not_guess_between_multiple_causes() {
     use datafusion::error::DataFusionError;

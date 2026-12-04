@@ -17,6 +17,8 @@ use crate::auth::DomainAccess;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, SchemaError};
+use datafusion::error::DataFusionError;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::physical_plan::scalar_subquery::ScalarSubqueryCardinalityError;
 use datafusion::prelude::SessionContext;
@@ -282,13 +284,72 @@ fn map_statement_error(error: PgWireError) -> PgWireError {
             .map(|error| sqlstate_error(&SqlState::DATATYPE_MISMATCH, error.to_string()))
     }) {
         Ok(Some(mapped)) => return mapped,
-        Err(_) => return error,
+        // Independent failures have no single SQLSTATE, unless every one is a
+        // name the planner could not resolve.
+        Err(_) => return unresolved_column_error(source.as_ref()).unwrap_or(error),
         Ok(None) => {}
     }
     let source: &dyn std::error::Error = source.as_ref();
+    if let Some(mapped) = unresolved_column_error(source) {
+        return mapped;
+    }
     std::iter::successors(Some(source), |cause| cause.source())
         .find_map(missing_table_error)
         .unwrap_or(error)
+}
+
+/// A column name DataFusion's SQL planner could not resolve, reported the way
+/// PostgreSQL reports it: `42703` for a name no FROM item has, `42702` for a
+/// name two of them have. Several such names are reported by the first.
+///
+/// The analyzer and the optimizer wrap their failures in
+/// `DataFusionError::Context`. A schema error under one is a plan LakeSoul or
+/// DataFusion built wrong, not a name in the query, so it keeps `XX000`.
+fn unresolved_column_error(
+    error: &(dyn std::error::Error + 'static),
+) -> Option<PgWireError> {
+    let mapped = classify_error(error, |cause| {
+        if let Some(DataFusionError::Context(..)) =
+            cause.downcast_ref::<DataFusionError>()
+        {
+            return Some(None);
+        }
+        // The SQL planner reports every unresolved name of a select list at
+        // once. PostgreSQL stops at the first; report that one, but only when
+        // each of them is an unresolved name.
+        if let Some(DataFusionError::Collection(errors)) =
+            cause.downcast_ref::<DataFusionError>()
+        {
+            let mut mapped = errors.iter().map(|error| unresolved_column_error(error));
+            let first = mapped.next().flatten();
+            return Some(first.filter(|_| mapped.all(|other| other.is_some())));
+        }
+        match cause.downcast_ref::<SchemaError>()? {
+            SchemaError::FieldNotFound { field, .. } => {
+                Some(Some(undefined_column(field)))
+            }
+            SchemaError::AmbiguousReference { field } => Some(Some(sqlstate_error(
+                &SqlState::AMBIGUOUS_COLUMN,
+                format!("column reference \"{}\" is ambiguous", field.name),
+            ))),
+            _ => Some(None),
+        }
+    });
+    mapped.ok().flatten().flatten()
+}
+
+/// PostgreSQL's `undefined_column`, quoting an unqualified name as it does.
+///
+/// A qualifier no FROM item has is `42P01` in PostgreSQL ("missing
+/// FROM-clause entry"). DataFusion's error lists only the columns of the
+/// innermost FROM, so it cannot tell that case from an unknown column of an
+/// outer query's table; both stay `42703`, whose message is true for both.
+fn undefined_column(field: &Column) -> PgWireError {
+    let message = match &field.relation {
+        Some(_) => format!("column {} does not exist", field.flat_name()),
+        None => format!("column \"{}\" does not exist", field.name),
+    };
+    sqlstate_error(&SqlState::UNDEFINED_COLUMN, message)
 }
 
 /// DataFusion reports a catalog miss as a planning error. PostgreSQL reports

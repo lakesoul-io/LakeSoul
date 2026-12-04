@@ -29,6 +29,23 @@ INSERT INTO slt_items (id, n, label) SELECT CASE WHEN id = 2 THEN CAST(NULL AS B
 statement error (42601)
 INSERT INTO slt_items (id, n) VALUES (4)
 
+# An unknown column in a write is 42703 too, and the write changes nothing:
+# the row count below and the final contents check it.
+statement error (42703)
+UPDATE slt_items SET n = 1 WHERE nosuch = 1
+
+statement error (42703)
+UPDATE slt_items SET n = nosuch
+
+statement error (42703)
+UPDATE slt_items SET nosuch = 1
+
+statement error (42703)
+DELETE FROM slt_items WHERE nosuch = 1
+
+statement error (42703)
+INSERT INTO slt_items (id, n) SELECT id, nosuch FROM items
+
 query I
 SELECT COUNT(*) FROM slt_items
 ----
