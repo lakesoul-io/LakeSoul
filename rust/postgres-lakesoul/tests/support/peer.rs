@@ -44,24 +44,31 @@ impl Harness {
         self.connect_peer_with_metadata(None).await
     }
 
-    /// Another connection to the peer coordinator started last.
-    pub async fn connect_last_peer(&self) -> Result<Client> {
-        let pg = self
-            .state
-            .peers
-            .lock()
-            .last()
-            .map(|peer| peer.pg)
-            .context("no peer coordinator was started")?;
-        self.connect_extra(&lake_config(pg, &self.lake_namespace), false)
-            .await
-    }
-
     /// Override only this child's metadata endpoint (e.g. a fault proxy).
     pub async fn connect_peer_with_metadata(
         &self,
         metadata: Option<(SocketAddr, &Config)>,
     ) -> Result<Client> {
+        Ok(self.spawn_peer(metadata).await?.1)
+    }
+
+    /// Start one peer coordinator and open two connections to it.
+    pub async fn connect_peer_pair(
+        &self,
+        metadata: Option<(SocketAddr, &Config)>,
+    ) -> Result<(Client, Client)> {
+        let (pg, first) = self.spawn_peer(metadata).await?;
+        let second = self
+            .connect_extra(&lake_config(pg, &self.lake_namespace), false)
+            .await?;
+        Ok((first, second))
+    }
+
+    /// Start a peer coordinator; returns its PostgreSQL address and a client.
+    async fn spawn_peer(
+        &self,
+        metadata: Option<(SocketAddr, &Config)>,
+    ) -> Result<(SocketAddr, Client)> {
         ensure!(
             self.state.jwt.is_none() && !self.state.rbac,
             "peer fixture requires unauthenticated suite"
@@ -157,6 +164,6 @@ impl Harness {
             "peer coordinator ready pid={pid} pg={pg} metrics={metrics} namespace={}",
             self.lake_namespace
         );
-        Ok(client)
+        Ok((pg, client))
     }
 }

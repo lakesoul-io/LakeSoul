@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use lakesoul_metadata::{PRIMARY_URL_ENV_KEY, PRIMARY_URL_PROP_KEY, pg_config_from_env};
 use tokio_postgres::{Client, Config};
 
-use crate::pg_commit_proxy::{MetadataProxy, PARTITION_INFO_FAULTS};
+use crate::metadata_faults::{METADATA_FAULTS, MetadataProxy};
 use crate::support::{self, Harness, Outcome, TableIdentity, Writer};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -161,7 +161,7 @@ async fn deadlock_at_commit_is_a_definite_abort(h: &Harness) -> Result<()> {
     let fault = format!("commit_abort_{pid}");
     // Trigger DDL on the shared table must not queue behind another suite's
     // gated partition insert.
-    let faults = PARTITION_INFO_FAULTS.lock().await;
+    let faults = METADATA_FAULTS.lock().await;
     h.reference
         .batch_execute(&format!(
             "

@@ -2251,10 +2251,11 @@ impl MetaDataClient {
     /// rows too. Partition versions are not removed and reused while
     /// validation is in flight beyond that identity lock (no GC/read lease).
     ///
-    /// The generic [`Self::commit_data`] path stages its partition rows
-    /// through a database function in its own transaction and does not take
-    /// this lock; a DROP concurrent with that path can still leave orphan
-    /// rows. Read-modify-write statements use this method, not that one.
+    /// The generic [`Self::commit_data`] path publishes through the
+    /// `TransactionInsertPartitionInfo` DAO, which share-locks the same row in
+    /// its own transaction (`lock_existing_tables`), so a DROP serializes with
+    /// it too. That path rebases over intervening commits, though, so
+    /// read-modify-write statements use this method, not that one.
     pub async fn commit_insert_only(
         &self,
         table_info: &TableInfo,

@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use lakesoul_metadata::{PRIMARY_URL_ENV_KEY, PRIMARY_URL_PROP_KEY, pg_config_from_env};
 use tokio_postgres::{Client, Config};
 
-use crate::pg_commit_proxy::{MetadataProxy, PARTITION_INFO_FAULTS, WriterGate};
+use crate::metadata_faults::{METADATA_FAULTS, MetadataProxy, WriterGate};
 use crate::support::{self, Harness, Outcome, TableIdentity, Writer};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -65,7 +65,7 @@ async fn rollback_with_independent_peer(h: &Harness) -> Result<()> {
         h,
         id,
         "part=2",
-        "injected failure on second partition",
+        "injected failure on the writer's second partition",
     )
     .await?;
     let write = h
@@ -92,12 +92,7 @@ async fn rollback_with_independent_peer(h: &Harness) -> Result<()> {
                 == [("part=1".into(), 1, 1, 1), ("part=3".into(), 1, 1, 1)],
             "writer staged durable metadata before publication"
         );
-        let peer_files = h
-            .files_since(&baseline)
-            .await?
-            .difference(&writer_files)
-            .cloned()
-            .collect();
+        let peer_files = h.new_files(&baseline, &writer_files).await?;
         Ok::<_, anyhow::Error>((writer_files, peer_files))
     };
     let held = tokio::select! {
@@ -118,7 +113,7 @@ async fn rollback_with_independent_peer(h: &Harness) -> Result<()> {
     ensure!(
         error.as_db_error().is_some_and(|e| e
             .message()
-            .contains("injected failure on second partition")),
+            .contains("injected failure on the writer's second partition")),
         "expected injected error: {error:?}"
     );
     ensure!(
@@ -152,7 +147,7 @@ async fn retries_at_metadata_commit(h: &Harness) -> Result<()> {
         .await?
         .get(0);
     let fault = format!("append_retry_{pid}");
-    let faults = PARTITION_INFO_FAULTS.lock().await;
+    let faults = METADATA_FAULTS.lock().await;
     h.reference.batch_execute(&format!("
         CREATE SEQUENCE public.{fault};
         CREATE FUNCTION public.{fault}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN

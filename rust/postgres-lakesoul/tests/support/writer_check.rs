@@ -25,6 +25,9 @@ const INDEX_DIRECTORIES: &[&str] = &["_vector_index", "_text_index"];
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Committed,
+    /// It succeeded without changing a row (`INSERT 0`, `UPDATE 0`,
+    /// `DELETE 0`): any file it wrote must be discarded, as for an abort.
+    Unchanged,
     /// A definite abort, with its SQLSTATE.
     Aborted(String),
     /// `40003`, or an error without a SQLSTATE: the write may or may not be
@@ -36,10 +39,24 @@ impl Outcome {
     pub fn of<T>(result: &std::result::Result<T, tokio_postgres::Error>) -> Self {
         match result {
             Ok(_) => Self::Committed,
-            Err(error) => match error.code().map(|code| code.code()) {
-                None | Some("40003") => Self::Unknown,
-                Some(code) => Self::Aborted(code.to_owned()),
-            },
+            Err(error) => Self::of_error(error),
+        }
+    }
+
+    /// Like [`Outcome::of`], for a statement that reports a row count: a
+    /// success that changed no row is [`Outcome::Unchanged`].
+    pub fn of_rows(result: &std::result::Result<u64, tokio_postgres::Error>) -> Self {
+        match result {
+            Ok(0) => Self::Unchanged,
+            Ok(_) => Self::Committed,
+            Err(error) => Self::of_error(error),
+        }
+    }
+
+    fn of_error(error: &tokio_postgres::Error) -> Self {
+        match error.code().map(|code| code.code()) {
+            None | Some("40003") => Self::Unknown,
+            Some(code) => Self::Aborted(code.to_owned()),
         }
     }
 }
@@ -166,14 +183,31 @@ impl Harness {
             .collect())
     }
 
+    /// Data files that are in neither `baseline` nor `seen`: what a writer
+    /// wrote after the writers whose files are `seen`.
+    pub async fn new_files(
+        &self,
+        baseline: &TableBaseline,
+        seen: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        Ok(self
+            .files_since(baseline)
+            .await?
+            .difference(seen)
+            .cloned()
+            .collect())
+    }
+
     /// Check the table against `baseline` and each writer's outcome.
     ///
-    /// Every data file is in the baseline with its bytes unchanged, or is
-    /// added by a committed commit; every file a live snapshot adds exists;
-    /// no `data_commit_info` row stays uncommitted. A committed writer's
-    /// files are in new, published commits. An aborted writer's files are
-    /// gone from disk and from every commit. An unknown writer's files are
-    /// kept, and either all or none of them are published.
+    /// Every data file is in the baseline with its bytes unchanged, is added
+    /// by a published commit (committed and named by a partition snapshot),
+    /// or belongs to a writer whose outcome is unknown; every file a live
+    /// snapshot adds exists; no `data_commit_info` row stays uncommitted. A
+    /// committed writer's files are in new, published commits. An aborted
+    /// writer's files, and those of a writer that changed no row, are gone
+    /// from disk and from every commit. An unknown writer's files are kept,
+    /// and either all or none of them are published.
     pub async fn reconcile(
         &self,
         baseline: &TableBaseline,
@@ -191,12 +225,22 @@ impl Harness {
                 commits.uncommitted
             ));
         }
-        let committed_adds: BTreeMap<&str, &str> = commits
+        // Every add op, by path: its commit and whether that row is committed.
+        let adds: BTreeMap<&str, (&str, bool)> = commits
             .ops
             .iter()
-            .filter(|op| op.committed && op.add)
-            .map(|op| (op.path.as_str(), op.commit_id.as_str()))
+            .filter(|op| op.add)
+            .map(|op| (op.path.as_str(), (op.commit_id.as_str(), op.committed)))
             .collect();
+        // The commit that publishes `path`: committed, and named by a
+        // partition snapshot.
+        let published_by = |path: &str| {
+            adds.get(path)
+                .filter(|(commit, committed)| {
+                    *committed && commits.published.contains(*commit)
+                })
+                .map(|(commit, _)| *commit)
+        };
         for (path, bytes) in &baseline.files {
             match files.get(path) {
                 None => problems.push(format!("baseline file {path} is gone")),
@@ -206,11 +250,25 @@ impl Harness {
                 Some(_) => {}
             }
         }
+        // A writer whose outcome is unknown keeps its files whether or not
+        // they were published; its own check below decides.
+        let kept: BTreeSet<&str> = writers
+            .iter()
+            .filter(|writer| writer.outcome == Outcome::Unknown)
+            .flat_map(|writer| writer.attempted.iter().map(String::as_str))
+            .collect();
         for path in files.keys() {
-            if !baseline.files.contains_key(path)
-                && !committed_adds.contains_key(path.as_str())
+            if baseline.files.contains_key(path)
+                || kept.contains(path.as_str())
+                || published_by(path).is_some()
             {
-                problems.push(format!("no committed commit adds file {path}"));
+                continue;
+            }
+            match adds.get(path.as_str()) {
+                Some((commit, true)) => problems.push(format!(
+                    "file {path} is in commit {commit}, which no partition snapshot names"
+                )),
+                _ => problems.push(format!("no published commit adds file {path}")),
             }
         }
         let deleted_live: BTreeSet<&str> = commits
@@ -234,18 +292,15 @@ impl Harness {
 
         for writer in writers {
             let label = &writer.label;
-            match &writer.outcome {
+            let discarded = match &writer.outcome {
                 Outcome::Committed => {
                     for path in &writer.attempted {
-                        match committed_adds.get(path.as_str()) {
+                        match published_by(path) {
                             None => problems.push(format!(
-                                "{label} committed file {path}, but no committed commit adds it"
+                                "{label} committed file {path}, but no published commit adds it"
                             )),
-                            Some(commit) if baseline.commits.contains(*commit) => problems.push(
+                            Some(commit) if baseline.commits.contains(commit) => problems.push(
                                 format!("{label}'s file {path} is in commit {commit}, which predates it"),
-                            ),
-                            Some(commit) if !commits.published.contains(*commit) => problems.push(
-                                format!("{label}'s commit {commit} is in no partition snapshot"),
                             ),
                             Some(_) => {}
                         }
@@ -255,30 +310,15 @@ impl Harness {
                             ));
                         }
                     }
+                    None
                 }
-                Outcome::Aborted(code) => {
-                    for path in &writer.attempted {
-                        if files.contains_key(path) {
-                            problems.push(format!(
-                                "{label} aborted ({code}) but left file {path}"
-                            ));
-                        }
-                        if commits.ops.iter().any(|op| op.path == *path) {
-                            problems.push(format!(
-                                "{label} aborted ({code}) but a data_commit_info row lists {path}"
-                            ));
-                        }
-                    }
-                }
+                Outcome::Aborted(code) => Some(format!("aborted ({code})")),
+                Outcome::Unchanged => Some("changed no row".to_owned()),
                 Outcome::Unknown => {
                     let published: BTreeSet<&String> = writer
                         .attempted
                         .iter()
-                        .filter(|path| {
-                            committed_adds
-                                .get(path.as_str())
-                                .is_some_and(|commit| commits.published.contains(*commit))
-                        })
+                        .filter(|path| published_by(path).is_some())
                         .collect();
                     if !published.is_empty() && published.len() != writer.attempted.len()
                     {
@@ -294,6 +334,20 @@ impl Harness {
                             ));
                         }
                     }
+                    None
+                }
+            };
+            // An aborted writer, or one that changed no row, leaves nothing.
+            if let Some(reason) = discarded {
+                for path in &writer.attempted {
+                    if files.contains_key(path) {
+                        problems.push(format!("{label} {reason} but left file {path}"));
+                    }
+                    if commits.ops.iter().any(|op| op.path == *path) {
+                        problems.push(format!(
+                            "{label} {reason} but a data_commit_info row lists {path}"
+                        ));
+                    }
                 }
             }
         }
@@ -305,6 +359,30 @@ impl Harness {
             problems.join("; ")
         );
         Ok(())
+    }
+
+    /// The first partition version whose snapshot names the commit that adds
+    /// `path` (relative to the table directory), if any does.
+    pub async fn publication_version(
+        &self,
+        baseline: &TableBaseline,
+        path: &str,
+    ) -> Result<Option<i32>> {
+        let commits = self
+            .commits(&baseline.identity, &baseline.directory)
+            .await?;
+        let Some(op) = commits.ops.iter().find(|op| op.add && op.path == path) else {
+            return Ok(None);
+        };
+        let row = self
+            .reference
+            .query_one(
+                "SELECT min(version) FROM public.partition_info \
+                 WHERE table_id = $1 AND $2::text::uuid = ANY(snapshot)",
+                &[&baseline.identity.table_id, &op.commit_id],
+            )
+            .await?;
+        Ok(row.try_get(0)?)
     }
 
     async fn commits(

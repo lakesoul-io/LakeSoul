@@ -114,6 +114,8 @@ async fn cdc_update_concurrent_commits_conflict_and_retry() -> Result<()> {
                 )
                 .await
                 .context("INSERT update_cdc_race")?;
+            let identity = h.table_identity("update_cdc_race").await?;
+            let baseline = h.table_baseline(&identity).await?;
             let keys = (1..=12i64).collect::<Vec<_>>();
             let conflicts = h
                 .commit_keys_retrying_conflicts(
@@ -134,6 +136,8 @@ async fn cdc_update_concurrent_commits_conflict_and_retry() -> Result<()> {
                 .map(|id| (id, if id == 0 { 0 } else { 100 + id }))
                 .collect::<Vec<_>>();
             ensure_eq("CDC UPDATE rows after retries", rows, expected)?;
+            // No conflicted attempt left a file outside a committed commit.
+            h.reconcile(&baseline, &[]).await?;
             eprintln!(
                 "PASS case=cdc-update-conflict-retry concurrent=12 conflicts={conflicts}"
             );

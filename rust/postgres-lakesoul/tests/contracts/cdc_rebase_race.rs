@@ -156,6 +156,27 @@ fn cases() -> Vec<Case> {
             expectation: "A 40001; B's (1,5,7) remains",
         },
         Case {
+            name: "control-plain-delete-stale-where",
+            table: "race_plain_stale_del",
+            ddl: "(id BIGINT PRIMARY KEY, val BIGINT)",
+            // Row 2 survives, so A's rewrite writes a file it must account for.
+            seed: Some("INSERT INTO {t} VALUES (1, 0), (2, 5)"),
+            a: "DELETE FROM {t} WHERE val = 0",
+            b: "UPDATE {t} SET val = 1 WHERE id = 1",
+            read: "SELECT id, val FROM {t} ORDER BY id",
+            hold: Hold::PartitionInsert,
+            retry: false,
+            serializes_locally: false,
+            // A plain-table keyed DELETE held at its partition insert: a loss
+            // is the next-version unique-key branch, as for INSERT and UPDATE.
+            allowed: |o| {
+                applied(&o.b)
+                    && (failed(&o.a, "40001") || o.a == ok(0))
+                    && o.rows == [row(&[1, 1]), row(&[2, 5])]
+            },
+            expectation: "A 40001 or DELETE 0; the updated row (1,1) survives",
+        },
+        Case {
             name: "cdc-increment",
             table: "race_cdc_inc",
             ddl: CDC_VAL,
