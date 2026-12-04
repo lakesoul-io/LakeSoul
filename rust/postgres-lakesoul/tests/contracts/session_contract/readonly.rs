@@ -255,15 +255,20 @@ async fn supported_delete_is_not_a_read_only_refusal(h: &Harness) -> Result<()> 
 async fn supported_copy_out_is_not_a_read_only_refusal(h: &Harness) -> Result<()> {
     const SQL: &str = "COPY items TO STDOUT";
     let context = format!("case=read-only-copy-out-supported SQL={SQL}");
-    let stream = h.lake.copy_out(SQL).await.with_context(|| {
-        format!("{context}: expected a CopyOutResponse, actual error")
-    })?;
-    let mut stream = std::pin::pin!(stream);
-    let mut rows = 0usize;
-    while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
-        let chunk = chunk.with_context(|| format!("{context}: read CopyData"))?;
-        rows += chunk.iter().filter(|&&byte| byte == b'\n').count();
-    }
+    let rows = {
+        let stream = h.lake.copy_out(SQL).await.with_context(|| {
+            format!("{context}: expected a CopyOutResponse, actual error")
+        })?;
+        let mut stream = std::pin::pin!(stream);
+        let mut rows = 0usize;
+        while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+            let chunk = chunk.with_context(|| format!("{context}: read CopyData"))?;
+            rows += chunk.iter().filter(|&&byte| byte == b'\n').count();
+        }
+        // CopyOutStream stops at CopyDone. Drop its response receiver before
+        // reusing the connection so trailing COPY messages can't block it.
+        rows
+    };
     ensure!(
         rows == 4,
         "{context}: expected 4 exported rows, actual {rows}"
