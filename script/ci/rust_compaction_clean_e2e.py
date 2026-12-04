@@ -57,7 +57,9 @@ CLEAN_BIN = os.environ.get(
     "LAKESOUL_CLEAN_BIN", str(ROOT / "rust/target/test-fast/lakesoul-clean")
 )
 
-ARTIFACT_DIR = Path(os.environ.get("E2E_ARTIFACT_DIR", "/tmp/rust-compaction-clean-e2e"))
+ARTIFACT_DIR = Path(
+    os.environ.get("E2E_ARTIFACT_DIR", "/tmp/rust-compaction-clean-e2e")
+)
 ROUNDS = int(os.environ.get("E2E_ROUNDS", "12"))
 BATCH_ROWS = 100
 WORKER_PORT = int(os.environ.get("E2E_WORKER_PORT", "50151"))
@@ -164,9 +166,7 @@ def psql(sql: str) -> str:
         "-d",
         database,
     ]
-    result = subprocess.run(
-        command, input=sql, text=True, capture_output=True, env=env
-    )
+    result = subprocess.run(command, input=sql, text=True, capture_output=True, env=env)
     if result.returncode:
         raise RuntimeError(
             f"psql failed ({result.returncode}):\n{result.stderr}\nSQL:\n{sql}"
@@ -252,9 +252,7 @@ def create_mirror_tables(catalog: LakeSoulCatalog) -> dict:
     return tables
 
 
-def seed_mirror(
-    catalog: LakeSoulCatalog, mirror: dict, table_name: str
-) -> None:
+def seed_mirror(catalog: LakeSoulCatalog, mirror: dict, table_name: str) -> None:
     client = catalog._client
     info = client.get_table_info_by_name(table_name, "default")
     partitions = client.get_partition_info_by_table_id(info.table_id)
@@ -314,9 +312,7 @@ def seed_mirror(
                 "version": partition.version,
                 "commit_op": entity_pb2.CommitOp.Name(partition.commit_op),
                 "timestamp": partition.timestamp,
-                "snapshot": json.dumps(
-                    [uuid_string(value) for value in snapshot]
-                ),
+                "snapshot": json.dumps([uuid_string(value) for value in snapshot]),
                 "expression": partition.expression,
                 "domain": partition.domain,
                 "pinned": getattr(partition, "pinned", False),
@@ -394,8 +390,13 @@ def scenario_protected_discard(catalog, mirror, *, use_tag):
     name = f"e2e_{protection}_{RUN_ID}"
     base = f"{WAREHOUSE}/{name}"
     table = catalog.create_table(
-        name, path=base, schema=DEMO_SCHEMA, namespace="default",
-        primary_keys=["id"], hash_bucket_num=4, properties={"file_format": "parquet"},
+        name,
+        path=base,
+        schema=DEMO_SCHEMA,
+        namespace="default",
+        primary_keys=["id"],
+        hash_bucket_num=4,
+        properties={"file_format": "parquet"},
     )
     tag_created = False
     store = s3_store()
@@ -406,7 +407,9 @@ def scenario_protected_discard(catalog, mirror, *, use_tag):
         key = next(iter(original))
         target = f"s3://{key}"
         partition = f"table_id='{table.id}' and partition_desc='-5'"
-        version = int(psql(f"select max(version) from partition_info where {partition}"))
+        version = int(
+            psql(f"select max(version) from partition_info where {partition}")
+        )
         original_version = f"{partition} and version={version}"
         pg_now_ms = "(extract(epoch from clock_timestamp()) * 1000)::bigint"
         if use_tag:
@@ -415,19 +418,25 @@ def scenario_protected_discard(catalog, mirror, *, use_tag):
         else:
             # Keep this actual snapshot inside retention throughout compaction.
             # Move its test timestamp past the cutoff explicitly at release.
-            psql(f"update partition_info set timestamp={pg_now_ms}+{(TIMEOUT+60)*4000} "
-                 f"where {original_version}")
+            psql(
+                f"update partition_info set timestamp={pg_now_ms}+{(TIMEOUT + 60) * 4000} "
+                f"where {original_version}"
+            )
 
         for batch in range(ROUNDS):
-            write_rows(table, [
-                {"id": 1 + batch * BATCH_ROWS + offset, "value": "new", "ts": batch}
-                for offset in range(BATCH_ROWS)
-            ])
+            write_rows(
+                table,
+                [
+                    {"id": 1 + batch * BATCH_ROWS + offset, "value": "new", "ts": batch}
+                    for offset in range(BATCH_ROWS)
+                ],
+            )
         appended = scenarios._data_files(scenarios._list_files(base)) - original
         seed_mirror(catalog, mirror, name)
         scenarios._wait_for(
             lambda: bool(appended - scenarios._list_files(base)),
-            f"{protection}: compaction and cleanup of other inputs", seconds=TIMEOUT,
+            f"{protection}: compaction and cleanup of other inputs",
+            seconds=TIMEOUT,
         )
         head = int(psql(f"select max(version) from partition_info where {partition}"))
         assert head > version
@@ -443,8 +452,10 @@ def scenario_protected_discard(catalog, mirror, *, use_tag):
         # Age other historical references beyond discard retention (1s), but
         # keep the versions inside history retention (24h).
         keep = "" if use_tag else f" and version<>{version}"
-        psql(f"update partition_info set timestamp={pg_now_ms}-60000 "
-             f"where {partition} and version<{head}{keep}")
+        psql(
+            f"update partition_info set timestamp={pg_now_ms}-60000 "
+            f"where {partition} and version<{head}{keep}"
+        )
 
         control = f"{base}/control-{RUN_ID}.parquet"
         store.copy_file(key, scenarios._s3_path(control))
@@ -457,17 +468,35 @@ def scenario_protected_discard(catalog, mirror, *, use_tag):
         """)
 
         def deleted_and_acknowledged(path):
-            return not s3_exists(store, path) and psql(
-                f"select count(*) from discard_compressed_file_info where file_path='{path}'"
-            ) == "0"
+            return (
+                not s3_exists(store, path)
+                and psql(
+                    f"select count(*) from discard_compressed_file_info where file_path='{path}'"
+                )
+                == "0"
+            )
 
-        scenarios._wait_for(lambda: deleted_and_acknowledged(control),
-                            f"{protection}: deletion of unprotected control", seconds=TIMEOUT)
+        scenarios._wait_for(
+            lambda: deleted_and_acknowledged(control),
+            f"{protection}: deletion of unprotected control",
+            seconds=TIMEOUT,
+        )
         assert s3_exists(store, target), f"{protection} failed to protect {target}"
-        assert psql(f"select count(*) from discard_compressed_file_info "
-                    f"where file_path='{target}'") == "1", f"premature ack of {target}"
+        assert (
+            psql(
+                f"select count(*) from discard_compressed_file_info "
+                f"where file_path='{target}'"
+            )
+            == "1"
+        ), f"premature ack of {target}"
         if use_tag:
-            ids = table.scan().options(tag="keep-me").to_arrow_table().column("id").to_pylist()
+            ids = (
+                table.scan()
+                .options(tag="keep-me")
+                .to_arrow_table()
+                .column("id")
+                .to_pylist()
+            )
             assert ids == [0], f"tag resolved to unexpected data: {ids}"
             tag_info = next(t for t in catalog.list_tags(name) if t.tag == "keep-me")
             assert catalog.drop_tag(name, "keep-me")
@@ -477,16 +506,29 @@ def scenario_protected_discard(catalog, mirror, *, use_tag):
             ticks = read_log("clean").count("cleanup tick finished")
             scenarios._wait_for(
                 lambda: read_log("clean").count("cleanup tick finished") > ticks,
-                f"{protection}: cleaner tick after drop_tag", seconds=TIMEOUT,
+                f"{protection}: cleaner tick after drop_tag",
+                seconds=TIMEOUT,
             )
-            assert s3_exists(store, target), "drop_tag released the file before drop_snapshot"
-            assert psql(f"select count(*) from discard_compressed_file_info "
-                        f"where file_path='{target}'") == "1", "drop_tag acked the file"
+            assert s3_exists(store, target), (
+                "drop_tag released the file before drop_snapshot"
+            )
+            assert (
+                psql(
+                    f"select count(*) from discard_compressed_file_info "
+                    f"where file_path='{target}'"
+                )
+                == "1"
+            ), "drop_tag acked the file"
             assert catalog.drop_snapshot(name, tag_info.snapshot_id)
         else:
-            psql(f"update partition_info set timestamp={pg_now_ms}-60000 where {original_version}")
-        scenarios._wait_for(lambda: deleted_and_acknowledged(target),
-                            f"{protection}: cleanup after release of {target}", seconds=TIMEOUT)
+            psql(
+                f"update partition_info set timestamp={pg_now_ms}-60000 where {original_version}"
+            )
+        scenarios._wait_for(
+            lambda: deleted_and_acknowledged(target),
+            f"{protection}: cleanup after release of {target}",
+            seconds=TIMEOUT,
+        )
     finally:
         if tag_created:
             catalog.drop_tag(name, "keep-me")
@@ -501,10 +543,16 @@ def scenario_blob(catalog, mirror):
                 table.id in line and "blob compaction is not supported" in line
                 for line in read_log("compaction").splitlines()
             ),
-            "coordinator to reject unsupported blob compaction", seconds=TIMEOUT,
+            "coordinator to reject unsupported blob compaction",
+            seconds=TIMEOUT,
         )
-        assert psql(f"select count(*) from partition_info where table_id='{table.id}' "
-                    "and commit_op='CompactionCommit'") == "0"
+        assert (
+            psql(
+                f"select count(*) from partition_info where table_id='{table.id}' "
+                "and commit_op='CompactionCommit'"
+            )
+            == "0"
+        )
         # Give the cleaner a retired pair outside every live snapshot. The copied
         # sidecar still points to live packs, which the subsequent vacuum checks.
         source = next(iter(sorted(scenarios._data_files(before))))
@@ -514,14 +562,23 @@ def scenario_blob(catalog, mirror):
         for suffix in ("", ".blobref"):
             store.copy_file(source + suffix, key + suffix)
             assert s3_exists(store, retired + suffix)
-        psql("insert into discard_compressed_file_info"
-             "(file_path,table_path,partition_desc,timestamp,t_date) "
-             f"values ('{retired}','{base}','-5',1,current_date)")
-        scenarios._wait_for(
-            lambda: not s3_exists(store, retired) and not s3_exists(store, retired + ".blobref"),
-            "Rust cleaner to remove the retired parquet and its real sidecar", seconds=TIMEOUT,
+        psql(
+            "insert into discard_compressed_file_info"
+            "(file_path,table_path,partition_desc,timestamp,t_date) "
+            f"values ('{retired}','{base}','-5',1,current_date)"
         )
-    scenarios.scenario_blob(catalog, warehouse=WAREHOUSE, rust_blob_check=check_rust_blob)
+        scenarios._wait_for(
+            lambda: (
+                not s3_exists(store, retired)
+                and not s3_exists(store, retired + ".blobref")
+            ),
+            "Rust cleaner to remove the retired parquet and its real sidecar",
+            seconds=TIMEOUT,
+        )
+
+    scenarios.scenario_blob(
+        catalog, warehouse=WAREHOUSE, rust_blob_check=check_rust_blob
+    )
 
 
 def run() -> None:
@@ -707,10 +764,7 @@ def run() -> None:
 
         rows = catalog.table("clean_demo", namespace="default").scan().to_arrow_table()
         if rows.num_rows != ROUNDS * BATCH_ROWS:
-            fail(
-                f"demo table has {rows.num_rows} rows, expected "
-                f"{ROUNDS * BATCH_ROWS}"
-            )
+            fail(f"demo table has {rows.num_rows} rows, expected {ROUNDS * BATCH_ROWS}")
         ids = sorted(rows.column("id").to_pylist())
         if ids != list(range(ROUNDS * BATCH_ROWS)):
             fail("compaction changed the set or multiplicity of primary keys")
@@ -731,11 +785,15 @@ def run() -> None:
         # Age the old version beyond the cleaner's 24-hour history window.
         # Source-PG discovery reads both versions directly; no Flink broadcast.
         scenarios.scenario_update_commit(
-            execute_sql=psql, warehouse=WAREHOUSE, wait_for_broadcast=False,
+            execute_sql=psql,
+            warehouse=WAREHOUSE,
+            wait_for_broadcast=False,
             history_age_ms=2 * 86_400_000,
         )
         scenario_blob(catalog, mirror)
-        log("PASS: normal, tag, retained snapshot, update_commit and blob cleanup scenarios")
+        log(
+            "PASS: normal, tag, retained snapshot, update_commit and blob cleanup scenarios"
+        )
     finally:
         stop_process(clean)
         stop_process(compaction)

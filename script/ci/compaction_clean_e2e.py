@@ -147,7 +147,14 @@ def _live_blob_state(
     return files, data_files, used_packs
 
 
-def _table(catalog: LakeSoulCatalog, name: str, schema: pa.Schema, *, warehouse=WAREHOUSE, **kwargs):
+def _table(
+    catalog: LakeSoulCatalog,
+    name: str,
+    schema: pa.Schema,
+    *,
+    warehouse=WAREHOUSE,
+    **kwargs,
+):
     catalog.drop_table(name, if_exists=True)
     return catalog.create_table(
         name,
@@ -253,8 +260,13 @@ def scenario_tag(catalog: LakeSoulCatalog) -> None:
         catalog.drop_table(name, if_exists=True)
 
 
-def scenario_update_commit(*, execute_sql=_psql, warehouse=WAREHOUSE,
-                           wait_for_broadcast=True, history_age_ms=600_000) -> None:
+def scenario_update_commit(
+    *,
+    execute_sql=_psql,
+    warehouse=WAREHOUSE,
+    wait_for_broadcast=True,
+    history_age_ms=600_000,
+) -> None:
     """The clean job must keep files re-added by an UpdateCommit.
 
     Spark builds an update commit from the current partition files: unchanged
@@ -413,7 +425,9 @@ def scenario_update_commit(*, execute_sql=_psql, warehouse=WAREHOUSE,
                 filesystem.delete_file(path)
 
 
-def scenario_blob(catalog: LakeSoulCatalog, *, warehouse=WAREHOUSE, rust_blob_check=None) -> None:
+def scenario_blob(
+    catalog: LakeSoulCatalog, *, warehouse=WAREHOUSE, rust_blob_check=None
+) -> None:
     name = f"e2e_blob_{uuid4().hex[:8]}"
     schema = pa.schema(
         [
