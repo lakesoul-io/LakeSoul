@@ -87,6 +87,44 @@ SELECT (SELECT AVG(val) FROM items GROUP BY id)
 query error (21000)
 SELECT (SELECT AVG(val) FROM items) AS overall_avg, (SELECT val FROM items WHERE id = 1) AS item_val
 
+# An unknown column is 42703 wherever the query names it, qualified or not,
+# and also when a correlated subquery names it on the outer table.
+query error (42703)
+SELECT nosuch FROM items
+
+query error (42703)
+SELECT nosuch
+
+query error (42703)
+SELECT id FROM items WHERE nosuch = 1
+
+query error (42703)
+SELECT id FROM items ORDER BY nosuch
+
+query error (42703)
+SELECT COUNT(*) FROM items GROUP BY nosuch
+
+query error (42703)
+SELECT i.nosuch FROM items i
+
+query error (42703)
+SELECT id FROM items o WHERE EXISTS (SELECT 1 FROM pk_items p WHERE p.id = o.nosuch)
+
+query error (42703)
+SELECT id FROM items JOIN pk_items USING (nosuch)
+
+# The planner reports every unknown name of a select list together; the
+# statement is still 42703.
+query error (42703)
+SELECT nosuch, other FROM items
+
+query error (42703)
+SELECT nosuch, COUNT(*) OVER (ORDER BY nosuch) FROM items
+
+# A column two FROM items share is ambiguous unless it is qualified.
+query error (42702)
+SELECT id FROM items a, pk_items b
+
 # First read on the same connection after a server error.
 query I
 SELECT COUNT(*) FROM items
