@@ -1820,6 +1820,26 @@ async fn insert_analysis_matches_postgres(h: &Harness) -> Result<()> {
             "TEXT SELECT column into INTEGER",
         ),
         (
+            // A BIGINT value outside INTEGER fails the runtime assignment cast.
+            "INSERT INTO empty_items (id, val) SELECT 77, id + 3000000000 FROM pk_items",
+            "22003",
+            "BIGINT SELECT value out of INTEGER range",
+        ),
+        (
+            // Wrapping BIGINT arithmetic would land back in range and insert
+            // `id`; PostgreSQL rejects the first `+`.
+            "INSERT INTO empty_items (id, val) \
+             SELECT 78, CAST(id + 9223372036854775807 + 9223372036854775807 + 2 AS INTEGER) \
+             FROM pk_items",
+            "22003",
+            "BIGINT arithmetic overflow in a SELECT source",
+        ),
+        (
+            "INSERT INTO pk_items (id, val) VALUES (79, 9223372036854775807 + 1)",
+            "22003",
+            "BIGINT arithmetic overflow in VALUES",
+        ),
+        (
             "INSERT INTO empty_items (id, val, label) VALUES (5, 6)",
             "42601",
             "explicit list with too few expressions",
@@ -2072,7 +2092,7 @@ async fn insert_analysis_matches_postgres(h: &Harness) -> Result<()> {
     }
     eprintln!(
         "PASS case=insert-analysis lake-and-postgres=agree \
-         checked=22P02,42804,42601,values-null-fill,select-null-fill,\
+         checked=22P02,22003,42804,42601,values-null-fill,select-null-fill,\
          select-literal,control"
     );
     Ok(())

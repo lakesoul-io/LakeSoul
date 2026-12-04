@@ -4198,7 +4198,7 @@ fn report_wrapped_write_errors_keep_conflict_and_unknown_outcome_distinct() {
     .context("publishing file references")
     .into_boxed_error();
     for (error, expected) in [(conflict, "40001"), (unknown, "40003")] {
-        match crate::insert::insert_error(DataFusionError::External(error)) {
+        match crate::insert::write_error(DataFusionError::External(error)) {
             PgWireError::UserError(info) => assert_eq!(info.code, expected),
             other => panic!("expected SQLSTATE {expected}, got {other:?}"),
         }
@@ -4218,7 +4218,7 @@ fn insert_recovers_remote_sqlstate_but_not_from_a_report_collection() {
         column: "qty".to_string(),
     });
     let flattened = DataFusionError::Execution(encoded.to_string());
-    match crate::insert::insert_error(flattened) {
+    match crate::insert::write_error(flattened) {
         PgWireError::UserError(info) => assert_eq!(info.code, "23502"),
         other => panic!("expected worker SQLSTATE 23502, got {other:?}"),
     }
@@ -4236,7 +4236,7 @@ fn insert_recovers_remote_sqlstate_but_not_from_a_report_collection() {
             .into_boxed_error(),
     );
     assert!(matches!(
-        crate::insert::insert_error(error),
+        crate::insert::write_error(error),
         PgWireError::ApiError(_)
     ));
 }

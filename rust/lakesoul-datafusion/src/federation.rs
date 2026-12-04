@@ -336,7 +336,25 @@ impl TableProvider for FederationTableProvider {
         &self,
         filters: &[&Expr],
     ) -> DFResult<Vec<TableProviderFilterPushDown>> {
-        self.table.supports_filters_pushdown(filters)
+        // A filter with checked integer arithmetic would be unparsed into a
+        // LakeSoul function the remote database does not have, so it stays
+        // local; the others are offered to the remote table as before.
+        let remote = filters
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, filter)| {
+                !crate::planner::checked_arithmetic::contains_checked_arithmetic(filter)
+            })
+            .collect::<Vec<_>>();
+        let pushed = self.table.supports_filters_pushdown(
+            &remote.iter().map(|(_, filter)| *filter).collect::<Vec<_>>(),
+        )?;
+        let mut answers = vec![TableProviderFilterPushDown::Unsupported; filters.len()];
+        for ((index, _), answer) in remote.into_iter().zip(pushed) {
+            answers[index] = answer;
+        }
+        Ok(answers)
     }
 
     fn scan<'life0, 'life1, 'life2, 'life3, 'async_trait>(
@@ -1684,6 +1702,114 @@ mod tests {
         )
         .expect("build URI");
         assert_eq!(uri, "postgresql://reader:secret@db.example:5433/app");
+    }
+
+    /// A Postgres federated table over the never-connecting test pool.
+    fn provider() -> FederationTableProvider {
+        let pool: FederationPool = Arc::new(TestPool);
+        let remote = TableReference::partial("public", "remote_users");
+        let table =
+            SqlTable::new_with_schema("federation", &pool, schema(), remote.clone())
+                .with_dialect(DialectKind::Postgres.dialect());
+        FederationTableProvider::new(
+            "pushdown:reader".to_string(),
+            table,
+            remote,
+            DialectKind::Postgres,
+            BTreeMap::new(),
+        )
+    }
+
+    fn checked_add(left: Expr, right: Expr) -> Expr {
+        use crate::planner::checked_arithmetic::{CHECKED_ADD, udfs};
+        let udf = udfs()
+            .into_iter()
+            .find(|udf| udf.name() == CHECKED_ADD)
+            .expect("the checked add UDF");
+        Expr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction::new_udf(
+            udf,
+            vec![left, right],
+        ))
+    }
+
+    #[test]
+    fn checked_arithmetic_filters_are_not_offered_to_the_remote_table() {
+        use TableProviderFilterPushDown::Unsupported;
+        use datafusion::prelude::{col, lit};
+
+        let provider = provider();
+        let positive = col("id").gt(lit(0i64));
+        let checked = checked_add(col("id"), lit(1i64)).gt(lit(2i64));
+        let named = col("name").eq(lit("a"));
+
+        // The remote table alone would accept every one of them, the checked
+        // filter included.
+        let remote = provider
+            .table
+            .supports_filters_pushdown(&[&positive, &checked, &named])
+            .unwrap();
+        assert!(
+            remote.iter().all(|answer| *answer != Unsupported),
+            "{remote:?}"
+        );
+
+        // The checked filter stays local; the others keep the remote
+        // table's answer at their own positions.
+        let answers = provider
+            .supports_filters_pushdown(&[&positive, &checked, &named])
+            .unwrap();
+        assert_eq!(answers, [remote[0].clone(), Unsupported, remote[2].clone()]);
+        let answers = provider
+            .supports_filters_pushdown(&[&checked, &named])
+            .unwrap();
+        assert_eq!(answers, [Unsupported, remote[2].clone()]);
+    }
+
+    #[tokio::test]
+    async fn a_checked_filter_is_evaluated_locally() {
+        use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+        use datafusion::execution::SessionStateBuilder;
+        use datafusion::physical_plan::displayable;
+        use datafusion::prelude::SessionContext;
+
+        use crate::planner::checked_arithmetic::{CheckedIntegerArithmetic, udfs};
+
+        let mut rules = datafusion::optimizer::analyzer::Analyzer::new().rules;
+        rules.push(Arc::new(CheckedIntegerArithmetic));
+        let state = SessionStateBuilder::new()
+            .with_default_features()
+            .with_analyzer_rules(rules)
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        for udf in udfs() {
+            ctx.register_udf((*udf).clone());
+        }
+        ctx.register_table("remote_users", Arc::new(provider()))
+            .unwrap();
+
+        // Planning only: the test pool never connects.
+        let plan = ctx
+            .sql("SELECT id FROM remote_users WHERE id + 1 > 2 AND id > 0")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let mut remote_sql = Vec::new();
+        plan.apply(|node| {
+            if let Some(exec) = node.downcast_ref::<FederationExec>() {
+                remote_sql.push(exec.inner.sql().unwrap());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })
+        .unwrap();
+        let [remote_sql] = remote_sql.as_slice() else {
+            panic!("one federation scan expected: {remote_sql:?}");
+        };
+        let local = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(!remote_sql.contains("lakesoul_checked"), "{remote_sql}");
+        assert!(remote_sql.contains("> 0"), "{remote_sql}");
+        assert!(local.contains("lakesoul_checked_add"), "{local}");
     }
 }
 

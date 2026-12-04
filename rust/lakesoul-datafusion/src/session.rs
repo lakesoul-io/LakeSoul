@@ -669,6 +669,11 @@ fn fold_vector_literals() -> bool {
     !std::env::var("LAKESOUL_FOLD_VECTOR_LITERALS").is_ok_and(|value| value == "0")
 }
 
+/// Whether integer arithmetic is planned with overflow checks.
+fn checked_integer_arithmetic() -> bool {
+    !std::env::var("LAKESOUL_CHECKED_INTEGER_ARITHMETIC").is_ok_and(|value| value == "0")
+}
+
 impl LakeSoulSessionFactory {
     pub fn new(meta_client: crate::MetaDataClientRef, args: &CoreArgs) -> Result<Self> {
         Self::new_with_memory_pool(
@@ -857,6 +862,15 @@ impl LakeSoulSessionFactory {
                 Arc::new(crate::planner::fold_vector_literals::FoldVectorQueryLiterals),
             );
         }
+        // Integer `+`, `-`, `*` and negation raise on overflow, as in
+        // PostgreSQL, instead of wrapping. It must follow type coercion, which
+        // gives both operands of an integer operator one type.
+        // `LAKESOUL_CHECKED_INTEGER_ARITHMETIC=0` restores wrapping.
+        if checked_integer_arithmetic() {
+            analyzer_rules.push(Arc::new(
+                crate::planner::checked_arithmetic::CheckedIntegerArithmetic,
+            ));
+        }
         let mut builder = SessionStateBuilder::new()
             .with_config(session_config)
             .with_runtime_env(runtime)
@@ -1020,6 +1034,9 @@ impl LakeSoulSessionFactory {
         ));
         crate::udf::json::register(&ctx)
             .map_err(|error| report!("JSON functions: {error}"))?;
+        for udf in crate::planner::checked_arithmetic::udfs() {
+            ctx.register_udf((*udf).clone());
+        }
 
         let lakesoul_catalog = Arc::new(LakeSoulCatalog::with_snapshot(
             Arc::clone(&self.meta_client),

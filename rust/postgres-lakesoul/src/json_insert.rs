@@ -332,7 +332,7 @@ fn with_json_parameter(plan: LogicalPlan, id: &str) -> PgWireResult<LogicalPlan>
         ));
     let wrap = |input: Arc<LogicalPlan>| -> PgWireResult<Arc<LogicalPlan>> {
         let filter = Filter::try_new(predicate.clone(), input)
-            .map_err(crate::insert::insert_error)?;
+            .map_err(crate::insert::write_error)?;
         Ok(Arc::new(LogicalPlan::Filter(filter)))
     };
     match plan {

@@ -19,7 +19,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
+use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::logical_expr::ScalarUDF;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use lakesoul_io::config::LakeSoulIOConfig;
 use lakesoul_io::file_format::PhysicalFormat;
@@ -168,6 +170,11 @@ pub struct IvmRuntimeConfig {
     /// read them.  `None` rejects statements whose relations cannot be opened
     /// as LakeSoul tables.
     pub external_source_resolver: Option<Arc<dyn ExternalSourceResolver>>,
+    /// Scalar functions the embedder's session adds to DataFusion's own. A
+    /// refresh session built without a factory registers them, so a stored
+    /// expression planned in the embedder's session (for example LakeSoul's
+    /// checked integer arithmetic) resolves when it is parsed again.
+    pub scalar_functions: Vec<Arc<ScalarUDF>>,
 }
 
 impl IvmRuntimeConfig {
@@ -180,17 +187,27 @@ impl IvmRuntimeConfig {
             options: IvmOptions::default(),
             session_factory: None,
             external_source_resolver: None,
+            scalar_functions: Vec::new(),
         }
     }
 
-    /// Copy the config, runtime env and object-store options of an existing
-    /// DataFusion session.
+    /// Copy the config, runtime env, object-store options and added scalar
+    /// functions of an existing DataFusion session.
     pub fn from_session(context: &SessionContext) -> Self {
         let session = context.copied_config();
         let object_store_options = session
             .get_extension::<LakeSoulIOConfig>()
             .map(|config| config.object_store_options().clone().into_inner())
             .unwrap_or_default();
+        let defaults = SessionStateBuilder::new().with_default_features().build();
+        let state = context.state();
+        let mut scalar_functions = state
+            .scalar_functions()
+            .iter()
+            .filter(|(name, _)| !defaults.scalar_functions().contains_key(*name))
+            .map(|(_, udf)| Arc::clone(udf))
+            .collect::<Vec<_>>();
+        scalar_functions.sort_by(|left, right| left.name().cmp(right.name()));
         Self {
             session,
             runtime: context.runtime_env(),
@@ -198,6 +215,7 @@ impl IvmRuntimeConfig {
             options: IvmOptions::default(),
             session_factory: None,
             external_source_resolver: None,
+            scalar_functions,
         }
     }
 
@@ -276,10 +294,9 @@ pub fn install(value: IvmRuntimeConfig) {
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
 }
 
-/// The session template shared by every refresh session.
-pub(crate) fn session() -> (SessionConfig, Arc<RuntimeEnv>) {
-    let config = read_config();
-    (config.session, config.runtime)
+/// The installed config, the template of every factory-less refresh session.
+pub(crate) fn template() -> IvmRuntimeConfig {
+    read_config()
 }
 
 /// The optional isolated-session factory installed by the embedder.
@@ -303,8 +320,47 @@ pub(crate) fn object_store_options() -> HashMap<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::arrow::compute::kernels::numeric;
+    use datafusion::arrow::datatypes::DataType;
+    use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+
     use super::*;
+
+    /// A scalar function no DataFusion session has by default, standing in
+    /// for one an embedder adds.
+    pub(crate) fn doubling_udf() -> ScalarUDF {
+        create_udf(
+            "ivm_test_double",
+            vec![DataType::Int64],
+            DataType::Int64,
+            Volatility::Immutable,
+            Arc::new(|args: &[ColumnarValue]| {
+                let arrays = ColumnarValue::values_to_arrays(args)?;
+                let doubled = numeric::mul(&arrays[0], &Int64Array::new_scalar(2))?;
+                Ok(ColumnarValue::Array(doubled))
+            }),
+        )
+    }
+
+    #[test]
+    fn from_session_carries_only_added_scalar_functions() {
+        let plain = IvmRuntimeConfig::from_session(&SessionContext::new());
+        let names = |config: &IvmRuntimeConfig| {
+            config
+                .scalar_functions
+                .iter()
+                .map(|udf| udf.name().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(plain.scalar_functions.is_empty(), "{:?}", names(&plain));
+
+        let context = SessionContext::new();
+        context.register_udf(doubling_udf());
+        let config = IvmRuntimeConfig::from_session(&context);
+        assert_eq!(names(&config), ["ivm_test_double"]);
+    }
 
     #[test]
     fn state_index_defaults_match_the_storage_format() {

@@ -75,6 +75,8 @@ const INVALID_TEXT_REPRESENTATION: &str = "22P02";
 const DATATYPE_MISMATCH: &str = "42804";
 /// SQLSTATE for an integer division by zero.
 const DIVISION_BY_ZERO: &str = "22012";
+/// SQLSTATE for a value outside the range of its target type.
+const NUMERIC_VALUE_OUT_OF_RANGE: &str = "22003";
 /// SQLSTATE for duplicate assignment targets in a `SET` list.
 const SYNTAX_ERROR: &str = "42601";
 /// SQLSTATE for a prepared `UPDATE` whose pinned target `table_id` is no
@@ -1040,6 +1042,29 @@ async fn late_failures_publish_nothing(h: &Harness) -> Result<()> {
             DIVISION_BY_ZERO,
             "late division by zero with RETURNING",
         ),
+        (
+            // Row 1 fits INTEGER, row 2 is out of range.
+            "UPDATE update_types SET n = CAST(n * 150000000 AS INTEGER) WHERE id <= 2",
+            NUMERIC_VALUE_OUT_OF_RANGE,
+            "late integer overflow on the second row",
+        ),
+        (
+            "UPDATE update_types SET n = CAST(n * 150000000 AS INTEGER) WHERE id <= 2 \
+             RETURNING n",
+            NUMERIC_VALUE_OUT_OF_RANGE,
+            "late integer overflow with RETURNING",
+        ),
+        (
+            // Row 1's product fits BIGINT, row 2's does not.
+            "UPDATE update_types SET n = n * 500000000000000000 WHERE id <= 2",
+            NUMERIC_VALUE_OUT_OF_RANGE,
+            "late BIGINT arithmetic overflow",
+        ),
+        (
+            "UPDATE update_types SET n = n * 500000000000000000 WHERE id <= 2 RETURNING n",
+            NUMERIC_VALUE_OUT_OF_RANGE,
+            "late BIGINT arithmetic overflow with RETURNING",
+        ),
     ] {
         let before = h.authoritative_snapshot().await?;
         for protocol in Protocol::BOTH {
@@ -1072,8 +1097,8 @@ async fn late_failures_publish_nothing(h: &Harness) -> Result<()> {
 
     eprintln!(
         "PASS case=update-late-failure sqlstates={NOT_NULL_VIOLATION},\
-         {INVALID_TEXT_REPRESENTATION},{DATATYPE_MISMATCH},{DIVISION_BY_ZERO} \
-         returning=same rows=unchanged metadata=unchanged files=unchanged"
+         {INVALID_TEXT_REPRESENTATION},{DATATYPE_MISMATCH},{DIVISION_BY_ZERO},\
+         {NUMERIC_VALUE_OUT_OF_RANGE} returning=same rows=unchanged metadata=unchanged files=unchanged"
     );
     Ok(())
 }
@@ -1522,61 +1547,42 @@ async fn cdc_update_failures_publish_nothing(h: &Harness) -> Result<()> {
     for (sql, expected, case) in [
         (
             "UPDATE update_cdc_types SET n = 'not-a-number' WHERE id = 1",
-            Some(INVALID_TEXT_REPRESENTATION),
+            INVALID_TEXT_REPRESENTATION,
             "CDC literal that does not convert",
         ),
         (
             "UPDATE update_cdc_types SET n = ARRAY[1, 2] WHERE id = 1",
-            Some(DATATYPE_MISMATCH),
+            DATATYPE_MISMATCH,
             "CDC array assigned to a scalar column",
         ),
         (
             "UPDATE update_cdc_types SET n = label WHERE id = 1",
-            Some(DATATYPE_MISMATCH),
+            DATATYPE_MISMATCH,
             "CDC assignment type mismatch",
         ),
         (
             // Row 1 converts, row 2 does not: a runtime cast failure.
             "UPDATE update_cdc_types SET n = CAST(label AS BIGINT) WHERE id <= 2",
-            Some(INVALID_TEXT_REPRESENTATION),
+            INVALID_TEXT_REPRESENTATION,
             "CDC late cast failure on the second row",
         ),
         (
             // Row 1 fits SMALLINT, row 2 overflows the implicit assignment
-            // cast applied while building the new version. PostgreSQL reports
-            // `22003`; LakeSoul maps every runtime arrow cast error to
-            // `22P02` on all write paths, a separate SQLSTATE gap, so only
-            // the refusal and the unchanged publication are checked here.
+            // cast applied while building the new version.
             "UPDATE update_cdc_types SET s = n * 3000 WHERE id <= 2",
-            None,
+            NUMERIC_VALUE_OUT_OF_RANGE,
             "CDC implicit assignment cast overflow",
         ),
         (
             "UPDATE update_cdc_types SET n = NULL WHERE id = 1",
-            Some(NOT_NULL_VIOLATION),
+            NOT_NULL_VIOLATION,
             "CDC NOT NULL violation",
         ),
     ] {
         for protocol in Protocol::BOTH {
             let lake = rejection(&h.lake, sql, protocol).await?;
             let reference = rejection(&h.reference, sql, protocol).await?;
-            match expected {
-                Some(expected) => {
-                    ensure_rejection(lake, reference, expected, case, protocol.label())?
-                }
-                None => {
-                    ensure!(
-                        lake.is_some() && reference.is_some(),
-                        "{case}/{}: both must refuse (LakeSoul {lake:?}, \
-                         PostgreSQL {reference:?})",
-                        protocol.label()
-                    );
-                    eprintln!(
-                        "NOTE case={case} protocol={} LakeSoul={lake:?} PostgreSQL={reference:?}",
-                        protocol.label()
-                    );
-                }
-            }
+            ensure_rejection(lake, reference, expected, case, protocol.label())?;
         }
         ensure_eq(
             &format!("{case}: committed data records"),
@@ -1598,7 +1604,7 @@ async fn cdc_update_failures_publish_nothing(h: &Harness) -> Result<()> {
     }
     eprintln!(
         "PASS case=cdc-update-failures sqlstates={INVALID_TEXT_REPRESENTATION},\
-         {DATATYPE_MISMATCH},{NOT_NULL_VIOLATION} overflow=refused \
+         {DATATYPE_MISMATCH},{NUMERIC_VALUE_OUT_OF_RANGE},{NOT_NULL_VIOLATION} \
          rows=unchanged files=unchanged"
     );
     Ok(())

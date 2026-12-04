@@ -40,7 +40,7 @@ use lakesoul_metadata_proto::entity::PartitionInfo;
 use rootcause::compat::boxed_error::IntoBoxedError;
 
 use crate::insert::{
-    insert_error, reject_transaction_strict, request_context, target_reference,
+    reject_transaction_strict, request_context, target_reference, write_error,
 };
 use crate::pg_error::user_error;
 use crate::server::ConnectionSession;
@@ -349,9 +349,9 @@ async fn execute(
             lakesoul_metadata::LakeSoulMetaDataError::CommitConflict(message) => {
                 user_error("40001", message)
             }
-            other => insert_error(datafusion::error::DataFusionError::External(
-                Box::new(other),
-            )),
+            other => write_error(datafusion::error::DataFusionError::External(Box::new(
+                other,
+            ))),
         })?;
     Ok(Response::Execution(Tag::new("TRUNCATE TABLE")))
 }

@@ -78,6 +78,10 @@ impl WorkerSessionBuilder for LakeSoulWorkerSessionBuilder {
         for udf in crate::udf::json::all_udfs() {
             state.register_udf(udf)?;
         }
+        // Integer arithmetic is planned as checked UDF calls.
+        for udf in crate::planner::checked_arithmetic::udfs() {
+            state.register_udf(udf)?;
+        }
         #[cfg(feature = "ivm")]
         {
             state.register_udf(lakesoul_ivm::runtime::worker_group_row_udf())?;
