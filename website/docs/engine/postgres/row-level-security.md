@@ -284,14 +284,23 @@ only while `lakesoul_table_privilege` returns `ro` or `rw`, and writes require
 `rw`. A reader may still take and release an index read lease. The PostgreSQL
 front-end rows in `pg.views` and `pg.schemas` follow the namespace privilege,
 so a direct client sees only the views and schemas of namespaces it can read.
-The pg-wire service connects as the metadata table owner and is not limited by
-these policies. The service-only schemas are covered as well: federation
-servers and foreign tables follow their domain (public objects are readable by
-everyone), user mappings are visible only to their own user or a space
-administrator, detached jobs are private to their submitter and to space
-administrators of the job's domain, IVM internals require write access to the
-materialized view's target table, and a subscription is visible only while the
-caller can write every target table.
+The compaction discard queue follows the same rule: a client sees a row only
+while it can read the queue row's table, and may enqueue a file only under a
+table it can write. The grant directories themselves are not a cross-domain
+directory either: `table_acl` and `namespace_acl` rows are visible only for
+tables and namespaces the caller can see, and `domain_admin` is limited to the
+caller's own and public domains. The pg-wire service connects as the metadata
+table owner and is not limited by these policies. The service-only schemas are
+covered as well: federation servers and foreign tables follow their domain
+(public objects are readable by everyone), user mappings are visible only to
+their own user or a space administrator, detached jobs are private to their
+submitter and to space administrators of the job's domain, IVM internals
+require write access to the materialized view's target table, and a
+subscription is visible only while the caller can write every target table.
+
+Path checks compare the object key rather than the literal URL, so `s3://`,
+`s3a://` and `file:///` spellings of the same object reach the same table ACL;
+a trailing slash or a partition subdirectory does not evade the check.
 
 ## Direct file access
 
@@ -302,6 +311,10 @@ client bypasses both. For any deployment that uses these features:
 - Route object-store traffic through the LakeSoul S3 proxy, which rejects
   direct access to a table that is subject to RLS or has column-only grants
   (`PERMISSION_DENIED`, asking the client to use the SQL gateway).
+- The proxy also checks a `CopyObject` source for read access, and a list
+  request must stay under a table the caller can read or under the tenant's
+  own scratch/checkpoint/files prefixes; a bucket or namespace root list is
+  refused.
 - The owner (before `FORCE`) and space administrators remain allowed to read
   the files directly **while they act in the table's domain**. A cross-domain
   owner or administrator is an ordinary granted reader and stays restricted.
@@ -333,6 +346,9 @@ the transfer.
 - A view may be replaced, dropped or renamed only by its creator or a space
   administrator of the view's domain; another reader in the same domain cannot
   take over someone else's view.
+- A PostgreSQL schema has no per-schema owner yet. `CREATE SCHEMA` and
+  `DROP SCHEMA` require namespace write, so a read-only user cannot remove an
+  empty schema, but a namespace writer can still modify another user's schema.
 - `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` cannot be combined with other
   `ALTER TABLE` actions in one statement.
 - `INSERT ... RETURNING` and `UPDATE ... RETURNING` are refused on a table

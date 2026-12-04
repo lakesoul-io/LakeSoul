@@ -299,8 +299,9 @@ impl FederationStatementHook {
                                 "42501",
                                 format!(
                                     "permission denied: external-file path \
-                                     {path:?} belongs to a table with row-level \
-                                     security or column privileges"
+                                     {path:?} is not directly readable by this \
+                                     user (table ACL, row-level security or \
+                                     column privileges)"
                                 ),
                             ));
                         }

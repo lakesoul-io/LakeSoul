@@ -1715,6 +1715,53 @@ impl MetaDataClient {
         )))
     }
 
+    /// Resolve a file or directory inside a table to that table's effective
+    /// privilege. A parent directory (the bucket root or a namespace root) is
+    /// deliberately not resolved: listing it must not inherit the ACL of one
+    /// table below it.
+    pub async fn table_privilege_by_prefix(
+        &self,
+        path: &str,
+        user: &str,
+        domain: &str,
+    ) -> Result<Option<Privilege>> {
+        let function_result = {
+            let pooled = self.pooled_client();
+            let locked = pooled.lock().await;
+            let connection = locked.get(QueryType::RW).await?;
+            let installed: bool = connection
+                .query_one(
+                    "select to_regprocedure(
+                        'lakesoul_table_privilege_by_prefix(text,text,text)'
+                     ) is not null",
+                    &[],
+                )
+                .await?
+                .get(0);
+            if installed {
+                let row = connection
+                    .query_opt(
+                        "select lakesoul_table_privilege_by_prefix(
+                            $1::TEXT, $2::TEXT, $3::TEXT
+                         )",
+                        &[&path, &user, &domain],
+                    )
+                    .await?;
+                Some(
+                    row.and_then(|row| row.get::<_, Option<String>>(0))
+                        .map(|value| Privilege::parse(&value)),
+                )
+            } else {
+                None
+            }
+        };
+        if let Some(privilege) = function_result {
+            return Ok(privilege);
+        }
+        // Without the SQL helper, only an exact table root can be resolved.
+        self.table_privilege_by_path(path, user, domain).await
+    }
+
     /// Resolve the full access record for a table path, including RLS flags
     /// and the user's column grants. The S3 proxy uses it to refuse direct
     /// file access to tables whose rows or columns are restricted.

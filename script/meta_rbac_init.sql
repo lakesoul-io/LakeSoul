@@ -274,6 +274,26 @@ AS $$
     END;
 $$;
 
+-- Canonical object key for path comparisons: strip the URL scheme and the
+-- slash run after it, but keep the bucket and object path. `s3://b/t`,
+-- `s3a://b/t`, `s3n://b/t` and `file:///b/t` all compare as `b/t`, so a
+-- caller cannot bypass a path ACL by spelling the same object with another
+-- scheme. Trailing slashes are removed by the caller-facing functions.
+CREATE OR REPLACE FUNCTION lakesoul_object_path(p_path TEXT)
+RETURNS TEXT
+LANGUAGE sql
+IMMUTABLE
+PARALLEL SAFE
+AS $$
+    SELECT rtrim(
+        ltrim(
+            regexp_replace(coalesce(p_path, ''), '^[A-Za-z0-9+.-]+:/+', ''),
+            '/'
+        ),
+        '/'
+    );
+$$;
+
 CREATE OR REPLACE FUNCTION lakesoul_table_privilege_by_path(
     p_path TEXT, p_user TEXT, p_domain TEXT
 )
@@ -288,7 +308,40 @@ AS $$
     )
     FROM table_path_id p
     JOIN table_info ti ON ti.table_id = p.table_id
-    WHERE p.table_path = p_path;
+    WHERE p.table_path = p_path
+       OR lakesoul_object_path(p.table_path) = lakesoul_object_path(p_path);
+$$;
+
+-- Resolve a file or directory path to the table directory that contains it.
+-- Unlike the direct-access predicate this never treats a parent directory as a
+-- table, so an S3 list of the bucket or a namespace root does not inherit the
+-- ACL of every table below it.
+CREATE OR REPLACE FUNCTION lakesoul_table_privilege_by_prefix(
+    p_path TEXT, p_user TEXT, p_domain TEXT
+)
+RETURNS TEXT
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+    WITH candidates AS (
+        SELECT ti.table_id,
+               length(lakesoul_object_path(p.table_path)) AS depth
+        FROM table_path_id p
+        JOIN table_info ti ON ti.table_id = p.table_id
+        WHERE lakesoul_object_path(p.table_path) = lakesoul_object_path(p_path)
+           OR left(
+                  lakesoul_object_path(p_path),
+                  length(lakesoul_object_path(p.table_path)) + 1
+              ) = lakesoul_object_path(p.table_path) || '/'
+        ORDER BY depth DESC
+        LIMIT 1
+    )
+    SELECT lakesoul_effective_table_privilege_for_domains(
+        table_id, p_user, ARRAY[p_domain]::TEXT[]
+    )
+    FROM candidates;
 $$;
 
 -- Whether a direct (file-level) read of this table would bypass row or column
@@ -317,11 +370,17 @@ AS $$
         JOIN table_info ti ON ti.table_id = p.table_id
         -- A foreign table may point at the table root, a partition
         -- subdirectory, or a parent directory. All three can expose the
-        -- restricted table's files, so compare on path boundaries.
-        WHERE p.table_path = p_path
-           OR rtrim(p_path, '/') = p.table_path
-           OR rtrim(p_path, '/') LIKE p.table_path || '/%'
-           OR p.table_path LIKE rtrim(p_path, '/') || '/%'
+        -- restricted table's files, so compare on object-path boundaries.
+        -- The scheme is ignored so `s3a://` cannot bypass a `s3://` table.
+        WHERE lakesoul_object_path(p.table_path) = lakesoul_object_path(p_path)
+           OR left(
+                  lakesoul_object_path(p_path),
+                  length(lakesoul_object_path(p.table_path)) + 1
+              ) = lakesoul_object_path(p.table_path) || '/'
+           OR left(
+                  lakesoul_object_path(p.table_path),
+                  length(lakesoul_object_path(p_path)) + 1
+              ) = lakesoul_object_path(p_path) || '/'
     )
     SELECT coalesce((
         SELECT bool_or(CASE
@@ -397,6 +456,9 @@ $$;
 
 CREATE INDEX CONCURRENTLY IF NOT EXISTS table_path_id_normalized_path_index
     ON table_path_id (lakesoul_normalized_path(table_path));
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS table_path_id_object_path_index
+    ON table_path_id (lakesoul_object_path(table_path));
 
 CREATE OR REPLACE FUNCTION lakesoul_table_privilege(p_table_id TEXT, p_user TEXT)
 RETURNS TEXT
@@ -498,6 +560,11 @@ ALTER TABLE table_name_id ENABLE ROW LEVEL SECURITY;
 ALTER TABLE table_path_id ENABLE ROW LEVEL SECURITY;
 ALTER TABLE partition_info ENABLE ROW LEVEL SECURITY;
 ALTER TABLE data_commit_info ENABLE ROW LEVEL SECURITY;
+-- The compaction discard queue names object-store paths. It must follow the
+-- table the path belongs to, and a row may only enqueue files under that same
+-- table; otherwise a tenant could make the cleaner delete another table's
+-- files.
+ALTER TABLE discard_compressed_file_info ENABLE ROW LEVEL SECURITY;
 ALTER TABLE table_acl ENABLE ROW LEVEL SECURITY;
 ALTER TABLE namespace_acl ENABLE ROW LEVEL SECURITY;
 ALTER TABLE domain_admin ENABLE ROW LEVEL SECURITY;
@@ -582,6 +649,8 @@ DROP POLICY IF EXISTS partition_info_read_acl ON partition_info;
 DROP POLICY IF EXISTS partition_info_write_acl ON partition_info;
 DROP POLICY IF EXISTS data_commit_info_read_acl ON data_commit_info;
 DROP POLICY IF EXISTS data_commit_info_write_acl ON data_commit_info;
+DROP POLICY IF EXISTS discard_compressed_file_info_read_acl ON discard_compressed_file_info;
+DROP POLICY IF EXISTS discard_compressed_file_info_write_acl ON discard_compressed_file_info;
 DROP POLICY IF EXISTS table_acl_read_acl ON table_acl;
 DROP POLICY IF EXISTS table_acl_write_acl ON table_acl;
 DROP POLICY IF EXISTS namespace_acl_read_acl ON namespace_acl;
@@ -713,17 +782,53 @@ CREATE POLICY data_commit_info_write_acl ON data_commit_info FOR ALL
     USING (lakesoul_table_privilege(table_id, current_user) = 'rw')
     WITH CHECK (lakesoul_table_privilege(table_id, current_user) = 'rw');
 
--- ACL tables: readable like pg_catalog.relacl, writable by the table/namespace
--- owner or a space admin only.
-CREATE POLICY table_acl_read_acl ON table_acl FOR SELECT USING (true);
+-- The discard queue follows the table path named by the row. A writer may
+-- only enqueue files that live under a table it can write; a file path
+-- outside the row's own table directory is refused so a tenant cannot make
+-- the cleaner delete another table's files.
+CREATE POLICY discard_compressed_file_info_read_acl ON discard_compressed_file_info FOR SELECT
+    USING (lakesoul_table_privilege_by_path(table_path, current_user) <> 'none');
+CREATE POLICY discard_compressed_file_info_write_acl ON discard_compressed_file_info FOR ALL
+    USING (
+        lakesoul_table_privilege_by_path(table_path, current_user) = 'rw'
+        AND (
+            lakesoul_object_path(file_path) = lakesoul_object_path(table_path)
+            OR left(
+                   lakesoul_object_path(file_path),
+                   length(lakesoul_object_path(table_path)) + 1
+               ) = lakesoul_object_path(table_path) || '/'
+        )
+    )
+    WITH CHECK (
+        lakesoul_table_privilege_by_path(table_path, current_user) = 'rw'
+        AND (
+            lakesoul_object_path(file_path) = lakesoul_object_path(table_path)
+            OR left(
+                   lakesoul_object_path(file_path),
+                   length(lakesoul_object_path(table_path)) + 1
+               ) = lakesoul_object_path(table_path) || '/'
+        )
+    );
+
+-- ACL tables: only rows for tables/namespaces the caller can see. The
+-- resolver functions are SECURITY DEFINER and do not need a tenant grant, so
+-- a tenant role must not be able to enumerate another domain's grants.
+CREATE POLICY table_acl_read_acl ON table_acl FOR SELECT
+    USING (lakesoul_table_privilege(table_id, current_user) <> 'none');
 CREATE POLICY table_acl_write_acl ON table_acl FOR ALL
     USING (lakesoul_can_manage_table(table_id, current_user))
     WITH CHECK (lakesoul_can_manage_table(table_id, current_user));
-CREATE POLICY namespace_acl_read_acl ON namespace_acl FOR SELECT USING (true);
+CREATE POLICY namespace_acl_read_acl ON namespace_acl FOR SELECT
+    USING (lakesoul_namespace_privilege(namespace, current_user) <> 'none');
 CREATE POLICY namespace_acl_write_acl ON namespace_acl FOR ALL
     USING (lakesoul_can_manage_namespace(namespace, current_user))
     WITH CHECK (lakesoul_can_manage_namespace(namespace, current_user));
-CREATE POLICY domain_admin_read_acl ON domain_admin FOR SELECT USING (true);
+-- Space administrators are directory information, not a cross-domain
+-- directory: a tenant sees the admins of its own and public domains only.
+CREATE POLICY domain_admin_read_acl ON domain_admin FOR SELECT
+    USING (domain IN ('public', 'lake-public')
+           OR domain = ANY (lakesoul_current_domains(current_user))
+           OR lakesoul_is_domain_admin(domain, current_user));
 CREATE POLICY domain_admin_write_acl ON domain_admin FOR ALL
     USING (pg_has_role(current_user, 'base_super_admin_role', 'member'))
     WITH CHECK (pg_has_role(current_user, 'base_super_admin_role', 'member'));
@@ -1150,8 +1255,10 @@ GRANT EXECUTE ON FUNCTION lakesoul_table_privilege(TEXT, TEXT) TO base_super_adm
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege(TEXT, TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege_by_path(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege_by_path(TEXT, TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT EXECUTE ON FUNCTION lakesoul_table_privilege_by_prefix(TEXT, TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_direct_access_restricted_by_path(TEXT, TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_normalized_path(TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT EXECUTE ON FUNCTION lakesoul_object_path(TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_index_prefix_table_id(TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_namespace_privilege(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_namespace_privilege_for_domains(TEXT, TEXT, TEXT[]) TO base_super_admin_role, base_admin_role, base_user_role;

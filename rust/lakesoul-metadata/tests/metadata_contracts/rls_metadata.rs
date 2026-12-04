@@ -125,7 +125,9 @@ async fn snapshot_index_and_pg_tables_follow_table_privilege() {
              grant select, insert, update, delete on \
                  table_snapshot, snapshot_commit, table_snapshot_tag, \
                  index_shard, index_commit, index_lease, index_read_lease, \
-                 index_drop, pg.views, pg.schemas to {user};"
+                 index_drop, discard_compressed_file_info, \
+                 pg.views, pg.schemas to {user}; \
+             grant select on table_acl, namespace_acl, domain_admin to {user};"
         ),
         QueryType::RW,
     )
@@ -209,7 +211,29 @@ async fn snapshot_index_and_pg_tables_follow_table_privilege() {
                  ('{ns_b}_view', '{ns_b}', 'public', 'v_b', 'select 1', '[]',
                   '{domain_b}', 'someone_else'); \
              insert into pg.schemas(schema_namespace, schema_name)
-             values ('{ns_a}', 'schema_a'), ('{ns_b}', 'schema_b');"
+             values ('{ns_a}', 'schema_a'), ('{ns_b}', 'schema_b'); \
+             insert into table_acl(
+                 table_id, grantee_domain, grantee_kind, grantee, privilege,
+                 granted_by
+             ) values
+                 ('{table_a_id}', '{domain_a}', 'user', '{user}', 'ro', '{user}'),
+                 ('{table_b_id}', '{domain_b}', 'user', '{user}', 'ro',
+                  'someone_else'); \
+             insert into namespace_acl(
+                 namespace, grantee_domain, grantee_kind, grantee, privilege,
+                 granted_by
+             ) values
+                 ('{ns_a}', '{domain_a}', 'user', '{user}', 'ro', '{user}'),
+                 ('{ns_b}', '{domain_b}', 'user', '{user}', 'ro', 'someone_else'); \
+             insert into domain_admin(domain, user_name)
+             values ('{domain_a}', '{user}'), ('{domain_b}', 'someone_else'); \
+             insert into discard_compressed_file_info(
+                 file_path, table_path, partition_desc, timestamp, t_date
+             ) values
+                 ('file:///tmp/{table_a}/data.parquet',
+                  'file:///tmp/{table_a}', '-5', 1, current_date),
+                 ('file:///tmp/{table_b}/data.parquet',
+                  'file:///tmp/{table_b}', '-5', 2, current_date);"
         ),
         QueryType::RW,
     )
@@ -285,6 +309,60 @@ async fn snapshot_index_and_pg_tables_follow_table_privilege() {
         .get(0);
     assert_eq!(visible_schemas, 1, "only the probe's schema is visible");
 
+    let visible_discards: i64 = transaction
+        .query_one(
+            "select count(*) from discard_compressed_file_info
+             where table_path = any($1)",
+            &[&vec![
+                format!("file:///tmp/{table_a}"),
+                format!("file:///tmp/{table_b}"),
+            ]],
+        )
+        .await
+        .expect("read discard rows")
+        .get(0);
+    assert_eq!(visible_discards, 1, "only the probe's discard is visible");
+
+    // The ACL directories are not a cross-domain directory either.
+    let visible_table_grants: i64 = transaction
+        .query_one(
+            "select count(*) from table_acl where table_id = any($1)",
+            &[&vec![table_a_id.clone(), table_b_id.clone()]],
+        )
+        .await
+        .expect("read table ACLs")
+        .get(0);
+    assert_eq!(
+        visible_table_grants, 1,
+        "only the probe's table grant is visible"
+    );
+
+    let visible_namespace_grants: i64 = transaction
+        .query_one(
+            "select count(*) from namespace_acl where namespace = any($1)",
+            &[&vec![ns_a.clone(), ns_b.clone()]],
+        )
+        .await
+        .expect("read namespace ACLs")
+        .get(0);
+    assert_eq!(
+        visible_namespace_grants, 1,
+        "only the probe's namespace grant is visible"
+    );
+
+    let visible_admins: i64 = transaction
+        .query_one(
+            "select count(*) from domain_admin where domain = any($1)",
+            &[&vec![domain_a.clone(), domain_b.clone()]],
+        )
+        .await
+        .expect("read domain admins")
+        .get(0);
+    assert_eq!(
+        visible_admins, 1,
+        "only the probe's domain admin is visible"
+    );
+
     // The probe owns table_a, so it may write its snapshot row.
     transaction
         .execute(
@@ -294,6 +372,65 @@ async fn snapshot_index_and_pg_tables_follow_table_privilege() {
         )
         .await
         .expect("write the probe's own snapshot");
+
+    // The probe may enqueue a file under its own table, but not a file under
+    // another table even when the row's table_path is its own.
+    transaction
+        .execute(
+            "insert into discard_compressed_file_info(
+                 file_path, table_path, partition_desc, timestamp, t_date
+             ) values ('file:///tmp/' || $1 || '/own.parquet', $2, '-5', 3,
+                       current_date)",
+            &[&table_a, &format!("file:///tmp/{table_a}")],
+        )
+        .await
+        .expect("write the probe's own discard row");
+    transaction
+        .batch_execute("savepoint discard_containment")
+        .await
+        .expect("discard containment savepoint");
+    let error = transaction
+        .execute(
+            "insert into discard_compressed_file_info(
+                 file_path, table_path, partition_desc, timestamp, t_date
+             ) values ('file:///tmp/' || $1 || '/data.parquet', $2, '-5', 4,
+                       current_date)",
+            &[&table_b, &format!("file:///tmp/{table_a}")],
+        )
+        .await
+        .expect_err("a file outside the row's table path must be refused");
+    assert_eq!(
+        error.code(),
+        Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+        "unexpected discard containment error: {error}"
+    );
+    transaction
+        .batch_execute("rollback to savepoint discard_containment")
+        .await
+        .expect("discard containment rollback");
+    transaction
+        .batch_execute("savepoint discard_cross_domain")
+        .await
+        .expect("discard cross-domain savepoint");
+    let error = transaction
+        .execute(
+            "insert into discard_compressed_file_info(
+                 file_path, table_path, partition_desc, timestamp, t_date
+             ) values ('file:///tmp/' || $1 || '/data.parquet', $2, '-5', 5,
+                       current_date)",
+            &[&table_b, &format!("file:///tmp/{table_b}")],
+        )
+        .await
+        .expect_err("another domain's discard row must be refused");
+    assert_eq!(
+        error.code(),
+        Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+        "unexpected cross-domain discard error: {error}"
+    );
+    transaction
+        .batch_execute("rollback to savepoint discard_cross_domain")
+        .await
+        .expect("discard cross-domain rollback");
 
     // table_b belongs to another domain: the same write is refused.
     let error = transaction
@@ -331,10 +468,20 @@ async fn snapshot_index_and_pg_tables_follow_table_privilege() {
              where shard_id in ({shard_a}, {shard_b}); \
              delete from index_shard
              where shard_id in ({shard_a}, {shard_b}); \
+             delete from discard_compressed_file_info
+             where table_path in ('file:///tmp/{table_a}', 'file:///tmp/{table_b}'); \
+             delete from table_acl
+             where table_id in ('{table_a_id}', '{table_b_id}'); \
+             delete from namespace_acl
+             where namespace in ('{ns_a}', '{ns_b}'); \
+             delete from domain_admin
+             where domain in ('{domain_a}', '{domain_b}'); \
              delete from namespace where namespace in ('{ns_a}', '{ns_b}'); \
              revoke all on table_snapshot, snapshot_commit, table_snapshot_tag,
                  index_shard, index_commit, index_lease, index_read_lease,
-                 index_drop, pg.views, pg.schemas from {user}; \
+                 index_drop, discard_compressed_file_info, pg.views, pg.schemas
+                 from {user}; \
+             revoke all on table_acl, namespace_acl, domain_admin from {user}; \
              revoke usage on schema pg from {user}; \
              revoke {domain_a} from {user}; \
              revoke {user} from \"{owner}\"; \
