@@ -27,6 +27,7 @@
 
 mod catalog;
 pub mod compare;
+mod identity;
 mod observed;
 mod peer;
 mod retry;
@@ -36,8 +37,11 @@ pub mod tpch;
 mod tpch_driver;
 mod tpch_workers;
 pub mod vector;
+mod writer_check;
 
+pub use identity::{IdentityRows, TableIdentity};
 pub use observed::ParameterProbe;
+pub use writer_check::{Outcome, TableBaseline, Writer};
 
 use std::any::Any;
 use std::future::Future;
@@ -349,6 +353,10 @@ struct StartupState {
     created_tables: Vec<String>,
     extra_namespaces: Vec<(String, Vec<String>)>,
     connections: parking_lot::Mutex<Vec<JoinHandle<()>>>,
+    /// `(namespace, table_id)` of every table the suite captured or
+    /// snapshotted. A table dropped mid-run has no name or path row left to
+    /// find its id by, so teardown checks these ids as well.
+    table_ids: parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>,
 }
 
 impl StartupState {
@@ -426,6 +434,7 @@ impl StartupState {
             created_tables: Vec::new(),
             extra_namespaces: Vec::new(),
             connections: parking_lot::Mutex::new(Vec::new()),
+            table_ids: parking_lot::Mutex::default(),
         })
     }
 
@@ -1025,36 +1034,47 @@ impl StartupState {
                 .resources
                 .push("metadata namespaces were not created".to_string());
         }
+        let recorded = std::mem::take(self.table_ids.get_mut());
         for (namespace, tables) in namespaces {
+            let recorded = recorded
+                .iter()
+                .filter(|(owner, _)| *owner == namespace)
+                .map(|(_, table_id)| table_id.clone())
+                .collect();
             self.reclaim_namespace(
                 metadata.as_ref().map(|(client, _)| client),
                 namespace,
                 tables,
+                recorded,
                 &mut outcome,
             )
             .await;
         }
 
-        // Index deletion is best-effort inside drop_table. A leftover shard
-        // must still fail this harness; commits/leases reference it by FK.
-        let catalog = self.meta.vector_index_catalog();
-        match bounded(CLEANUP_TIMEOUT, "verify vector index cleanup", async {
-            catalog
-                .list_shards_under(&self.warehouse_url)
-                .await
-                .map_err(|error| format!("{error:?}"))
-        })
-        .await
-        {
-            Ok(shards) if shards.is_empty() => outcome
-                .resources
-                .push("owned vector index shards=0 (commit/lease FK cascade)".to_owned()),
-            Ok(shards) => outcome
+        // Index deletion is best-effort inside drop_table. A leftover shard of
+        // any kind must still fail this harness; commits/leases reference it
+        // by FK.
+        match metadata.as_ref() {
+            Some((client, _)) => match bounded(
+                CLEANUP_TIMEOUT,
+                "verify index cleanup",
+                state::index_shards_under(client, &self.warehouse_url),
+            )
+            .await
+            {
+                Ok(shards) if shards.is_empty() => outcome
+                    .resources
+                    .push("owned index shards=0 (commit/lease FK cascade)".to_owned()),
+                Ok(shards) => outcome
+                    .errors
+                    .push(format!("owned index shards remain: {shards:?}")),
+                Err(error) => outcome
+                    .errors
+                    .push(format!("verify index cleanup: {error:#}")),
+            },
+            None => outcome
                 .errors
-                .push(format!("owned vector index shards remain: {shards:?}")),
-            Err(error) => outcome
-                .errors
-                .push(format!("verify vector index cleanup: {error:#}")),
+                .push("index shards not verified: no cleanup connection".to_owned()),
         }
 
         let reference_schema = self.reference_schema.clone();
@@ -1113,12 +1133,14 @@ impl StartupState {
     /// exists, which anything that lists namespaces then misses. A table whose
     /// `table_info` row is already gone gets no drop attempt (the listing
     /// reads `table_info`), so only the residue count catches its name, path,
-    /// partition and commit rows.
+    /// partition and commit rows. `recorded` holds the ids the suite captured;
+    /// a table dropped mid-run is found only through them.
     async fn reclaim_namespace(
         &self,
         metadata: Option<&Client>,
         namespace: String,
         mut tables: Vec<String>,
+        recorded: Vec<String>,
         outcome: &mut CleanupOutcome,
     ) {
         let mut reclaimed = metadata.is_some();
@@ -1143,6 +1165,9 @@ impl StartupState {
                 }
             }
         }
+        table_ids.extend(recorded);
+        table_ids.sort();
+        table_ids.dedup();
         tables.sort();
         tables.dedup();
         for table in tables {

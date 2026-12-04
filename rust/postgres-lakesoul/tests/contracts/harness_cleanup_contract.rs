@@ -10,16 +10,20 @@
 //! so it attempts no drop and sees no drop error. The residue check must
 //! detect the remaining rows and keep the namespace. The test then removes
 //! the leftovers itself.
+//!
+//! A table dropped mid-run leaves no row to find its id by at all, so the
+//! residue check also counts the ids the suite captured.
 
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use lakesoul_metadata::{PRIMARY_URL_ENV_KEY, PRIMARY_URL_PROP_KEY, pg_config_from_env};
 use tokio_postgres::{Client, Config, NoTls};
 
 use crate::support;
 
 const TABLE: &str = "cleanup_orphan";
+const DROPPED: &str = "cleanup_dropped";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leftover_metadata_keeps_the_namespace() -> Result<()> {
@@ -58,10 +62,7 @@ async fn leftover_metadata_keeps_the_namespace() -> Result<()> {
             format!("the suite did not record its orphan: {result:?}")
         })?;
 
-    let config: Config =
-        pg_config_from_env(PRIMARY_URL_PROP_KEY, PRIMARY_URL_ENV_KEY)?.parse()?;
-    let (client, connection) = config.connect(NoTls).await?;
-    let driver = tokio::spawn(connection);
+    let (client, driver) = connect_metadata().await?;
     let checked = check(&client, &namespace, &table_id, result).await;
     // Remove what the run deliberately left, whatever the check concluded.
     let reclaimed = reclaim(&client, &namespace, &table_id).await;
@@ -69,6 +70,125 @@ async fn leftover_metadata_keeps_the_namespace() -> Result<()> {
     let _ = driver.await;
     checked?;
     reclaimed
+}
+
+/// A partition row left under the id of a table the suite dropped keeps the
+/// namespace. Without the captured ids, nothing names that id any more: the
+/// run passed and deleted the namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_of_a_dropped_table_keep_the_namespace() -> Result<()> {
+    let recorded: Arc<Mutex<Option<(String, String)>>> = Arc::default();
+    let record = Arc::clone(&recorded);
+    eprintln!("harness self-test: the cleanup failure reported next is expected");
+    let result = support::run_suite(move |h| {
+        Box::pin(async move {
+            h.lake
+                .batch_execute(&format!(
+                    "CREATE TABLE {DROPPED} (id BIGINT PRIMARY KEY, val BIGINT)"
+                ))
+                .await
+                .context("create the table to drop")?;
+            h.lake
+                .batch_execute(&format!("INSERT INTO {DROPPED} VALUES (1, 1)"))
+                .await
+                .context("give the table partition and commit rows")?;
+            let identity = h.table_identity(DROPPED).await?;
+            h.lake
+                .batch_execute(&format!("DROP TABLE {DROPPED}"))
+                .await
+                .context("drop the table")?;
+            h.assert_dropped(&identity)
+                .await
+                .context("the DROP itself cascades")?;
+            // Stand in for a cascade that missed one row.
+            h.connect_metadata()
+                .await?
+                .execute(
+                    "INSERT INTO public.partition_info \
+                     (table_id, partition_desc, version, commit_op, snapshot) \
+                     VALUES ($1, '-5', 0, 'AppendCommit', '{}')",
+                    &[&identity.table_id],
+                )
+                .await
+                .context("leave a partition row under the dropped id")?;
+            *record.lock().unwrap() = Some((h.lake_namespace.clone(), identity.table_id));
+            Ok(())
+        })
+    })
+    .await;
+    let (namespace, table_id) = recorded.lock().unwrap().take().with_context(|| {
+        format!("the suite did not record the dropped table: {result:?}")
+    })?;
+
+    let (client, driver) = connect_metadata().await?;
+    let checked = async {
+        let error = match result {
+            Ok(()) => {
+                bail!("cleanup accepted a partition row of dropped table {table_id}")
+            }
+            Err(error) => format!("{error:#}"),
+        };
+        let residue = format!(
+            "metadata rows remain for {namespace}: table_info=0 table_name_id=0 \
+             table_path_id=0 partition_info=1 data_commit_info=0"
+        );
+        ensure!(
+            error.contains(&residue),
+            "cleanup did not report the residue `{residue}`: {error}"
+        );
+        ensure!(
+            error.contains(&format!("metadata namespace {namespace} kept")),
+            "cleanup did not report keeping {namespace}: {error}"
+        );
+        let kept: i64 = client
+            .query_one(
+                "SELECT count(*) FROM public.namespace WHERE namespace = $1",
+                &[&namespace],
+            )
+            .await?
+            .get(0);
+        ensure!(kept == 1, "namespace {namespace} was deleted: {error}");
+        eprintln!("PASS case=cleanup-checks-dropped-table-ids {residue}");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    // Remove what the run deliberately left, whatever the check concluded.
+    let reclaimed = async {
+        client
+            .execute(
+                "DELETE FROM public.partition_info WHERE table_id = $1",
+                &[&table_id],
+            )
+            .await
+            .context("reclaim the leftover partition row")?;
+        client
+            .execute(
+                "DELETE FROM public.namespace WHERE namespace = $1",
+                &[&namespace],
+            )
+            .await?;
+        let left = counts(&client, &namespace, &table_id).await?;
+        ensure!(
+            left == OrphanRows::default(),
+            "the self-test left metadata rows behind: {left:?}"
+        );
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    drop(client);
+    let _ = driver.await;
+    checked?;
+    reclaimed
+}
+
+async fn connect_metadata() -> Result<(Client, tokio::task::JoinHandle<()>)> {
+    let config: Config =
+        pg_config_from_env(PRIMARY_URL_PROP_KEY, PRIMARY_URL_ENV_KEY)?.parse()?;
+    let (client, connection) = config.connect(NoTls).await?;
+    let driver = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok((client, driver))
 }
 
 /// The test's own count of the orphan's metadata rows, independent of the
