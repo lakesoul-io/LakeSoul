@@ -730,12 +730,19 @@ create table if not exists table_acl
     grantee_kind   text not null,
     grantee        text not null,
     privilege      text not null,
+    select_grant_option boolean not null default false,
+    write_grant_option  boolean not null default false,
     granted_by     text not null,
     updated_at     timestamptz not null default now(),
     primary key (table_id, grantee_domain, grantee_kind, grantee),
     constraint table_acl_privilege_check check (privilege in ('ro', 'rw', 'none')),
     constraint table_acl_grantee_kind_check check (grantee_kind in ('user', 'group', 'domain'))
 );
+
+alter table table_acl
+    add column if not exists select_grant_option boolean not null default false;
+alter table table_acl
+    add column if not exists write_grant_option boolean not null default false;
 
 create index if not exists table_acl_grantee_index
     on table_acl (grantee_domain, grantee_kind, grantee, privilege, table_id);
@@ -808,15 +815,24 @@ create table if not exists table_column_acl
     grantee        text not null,
     column_name    text not null,
     privilege      text not null,
+    grant_option   boolean not null default false,
     granted_by     text not null,
     updated_at     timestamptz not null default now(),
     primary key (table_id, grantee_domain, grantee_kind, grantee,
                  column_name, privilege),
     constraint table_column_acl_grantee_kind_check
-        check (grantee_kind in ('user', 'domain')),
+        check (grantee_kind in ('user', 'group', 'domain')),
     constraint table_column_acl_privilege_check
         check (privilege in ('select', 'insert', 'update'))
 );
+
+alter table table_column_acl
+    add column if not exists grant_option boolean not null default false;
+alter table table_column_acl
+    drop constraint if exists table_column_acl_grantee_kind_check;
+alter table table_column_acl
+    add constraint table_column_acl_grantee_kind_check
+        check (grantee_kind in ('user', 'group', 'domain'));
 
 create index if not exists table_column_acl_grantee_index
     on table_column_acl (grantee_domain, grantee_kind, grantee, table_id);

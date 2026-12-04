@@ -77,7 +77,7 @@ schema，但只有 owner 或所属 domain 的管理员可以在其中建对象�
 - RLS 表上的 `INSERT ... RETURNING`、`UPDATE ... RETURNING`，以及
   `INSERT ... ON CONFLICT DO UPDATE`
 - 策略表达式中的子查询、聚合、窗口函数、集合返回函数和 volatile 函数
-- `WITH GRANT OPTION`、`GRANTED BY`、`AS GRANTOR`、`CURRENT GRANTS`
+- `GRANTED BY`、`AS GRANTOR`、`CURRENT GRANTS`；role 授权上的 `WITH ADMIN OPTION`
 - 无主键表、append-only 表上的 `UPDATE`，单源等值合并以外的
   `UPDATE ... FROM` 形态，以及更新主键、分区列或 CDC 变更列；append-only 表和无主键 CDC 表上的 `DELETE`
 - 分区表上的 `ON CONFLICT`；CDC 表的通用 `DO UPDATE`；修改冲突键

@@ -17,7 +17,7 @@
 //! * replaces the stock always-true `has_table_privilege` /
 //!   `has_any_column_privilege` UDFs and adds `has_column_privilege`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -41,7 +41,7 @@ use datafusion::logical_expr::{
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::sql::sqlparser::ast::{ObjectName, ObjectNamePart, TableFactor};
 use lakesoul_metadata::acl::{
-    AclView, ColumnPrivilegeKind, PolicyCommand, PolicyRole, Privilege, TableAccess,
+    AclView, ColumnPrivilegeKind, PolicyCommand, PolicyRole, TableAccess,
 };
 
 use crate::policy_rules::PolicySession;
@@ -395,21 +395,50 @@ impl PgPrivilege {
         else {
             return false;
         };
-        let privilege = privilege.to_ascii_uppercase();
+        let (privilege, with_grant_option) = parse_privilege_text(privilege);
         match (self.scope, column) {
             (PrivilegeScope::Table, _) => match privilege.as_str() {
-                "SELECT" => access.privilege.can_read(),
-                "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" | "ALL" => {
+                "SELECT" => {
+                    access.privilege.can_read()
+                        && (!with_grant_option || access.select_grant_option)
+                }
+                "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" => {
                     access.privilege.can_write()
+                        && (!with_grant_option || access.write_grant_option)
+                }
+                "ALL" => {
+                    access.privilege.can_write()
+                        && (!with_grant_option
+                            || (access.select_grant_option && access.write_grant_option))
                 }
                 "REFERENCES" => false,
                 _ => false,
             },
             (PrivilegeScope::AnyColumn, _) => match privilege.as_str() {
-                "SELECT" => access.can_select_any(),
-                "INSERT" => access.privilege.can_write() || access.columns.any_insert(),
-                "UPDATE" => access.privilege.can_write() || access.columns.any_update(),
-                "ALL" => access.privilege.can_write() || !access.columns.is_empty(),
+                "SELECT" => {
+                    access.can_select_any()
+                        && (!with_grant_option
+                            || access.select_grant_option
+                            || access.columns.any_select_grant_option())
+                }
+                "INSERT" => {
+                    (access.privilege.can_write() || access.columns.any_insert())
+                        && (!with_grant_option
+                            || access.write_grant_option
+                            || access.columns.any_insert_grant_option())
+                }
+                "UPDATE" => {
+                    (access.privilege.can_write() || access.columns.any_update())
+                        && (!with_grant_option
+                            || access.write_grant_option
+                            || access.columns.any_update_grant_option())
+                }
+                "ALL" => {
+                    (access.privilege.can_write() || !access.columns.is_empty())
+                        && (!with_grant_option
+                            || access.write_grant_option
+                            || access.columns.any_grant_option())
+                }
                 _ => false,
             },
             (PrivilegeScope::Column, Some(column)) => {
@@ -419,11 +448,34 @@ impl PgPrivilege {
                     "UPDATE" => ColumnPrivilegeKind::Update,
                     _ => return false,
                 };
-                access.column_allowed(column, kind)
+                if with_grant_option {
+                    access.column_grantable(column, kind)
+                } else {
+                    access.column_allowed(column, kind)
+                }
             }
             (PrivilegeScope::Column, None) => false,
         }
     }
+}
+
+/// Split PostgreSQL's `SELECT WITH GRANT OPTION` spelling. The privilege name
+/// is folded to upper case; whitespace between the words is flexible.
+fn parse_privilege_text(value: &str) -> (String, bool) {
+    let words: Vec<String> = value
+        .split_whitespace()
+        .map(|word| word.to_ascii_uppercase())
+        .collect();
+    let with_grant_option = words.len() >= 4
+        && words[words.len() - 3] == "WITH"
+        && words[words.len() - 2] == "GRANT"
+        && words[words.len() - 1] == "OPTION";
+    let privilege = if with_grant_option {
+        words[..words.len() - 3].join(" ")
+    } else {
+        words.join(" ")
+    };
+    (privilege, with_grant_option)
 }
 
 /// `has_schema_privilege`, evaluated against schema ownership and the
@@ -650,14 +702,33 @@ impl ScalarUDFImpl for PgClassRelacl {
 
 /// PostgreSQL `relacl` letters for the privileges an effective grant covers.
 fn relacl_text(access: &TableAccess, user: &str) -> Option<String> {
-    let letters = if access.privilege == Privilege::Write {
-        // a=INSERT, r=SELECT, w=UPDATE, d=DELETE, D=TRUNCATE.
-        "arwdD"
-    } else if access.privilege == Privilege::Read {
-        "r"
+    // Owner/admin/public rights are implicit; PostgreSQL does not print a
+    // grant-option star for them. Only an explicit ACL row carries one.
+    let explicit = !(access.owner || access.admin || access.is_public());
+    let mut letters = String::new();
+    if access.privilege.can_write() {
+        // a=INSERT, r=SELECT, w=UPDATE, d=DELETE, D=TRUNCATE. PostgreSQL puts
+        // `*` after each letter that carries the grant option.
+        for (letter, grant_option) in [
+            ('a', access.write_grant_option),
+            ('r', access.select_grant_option),
+            ('w', access.write_grant_option),
+            ('d', access.write_grant_option),
+            ('D', access.write_grant_option),
+        ] {
+            letters.push(letter);
+            if explicit && grant_option {
+                letters.push('*');
+            }
+        }
+    } else if access.privilege.can_read() {
+        letters.push('r');
+        if explicit && access.select_grant_option {
+            letters.push('*');
+        }
     } else {
         return None;
-    };
+    }
     let grantor = if access.creator.is_empty() {
         user
     } else {
@@ -1988,7 +2059,7 @@ async fn column_privileges_batch(
     state: &dyn Session,
 ) -> DFResult<RecordBatch> {
     let view = policy.view();
-    let mut rows: BTreeSet<(String, String, String, String)> = BTreeSet::new();
+    let mut rows: BTreeMap<(String, String, String, String), bool> = BTreeMap::new();
     for access in visible_access(policy, &view) {
         // PostgreSQL lists column-level SELECT/INSERT/UPDATE; table-level
         // rights cover every column, and explicit grants add their columns.
@@ -2005,28 +2076,34 @@ async fn column_privileges_batch(
         {
             for column in columns {
                 for privilege in table_privileges {
-                    rows.insert((
+                    let grantable = match *privilege {
+                        "SELECT" => access.select_grant_option,
+                        _ => access.write_grant_option,
+                    };
+                    let key = (
                         access.schema.clone(),
                         access.table.clone(),
                         column.clone(),
                         (*privilege).to_string(),
-                    ));
+                    );
+                    *rows.entry(key).or_insert(false) |= grantable;
                 }
             }
         }
         for (column, grants) in access.columns.grants() {
-            for (granted, privilege) in [
-                (grants.select, "SELECT"),
-                (grants.insert, "INSERT"),
-                (grants.update, "UPDATE"),
+            for (granted, grantable, privilege) in [
+                (grants.select, grants.select_grant_option, "SELECT"),
+                (grants.insert, grants.insert_grant_option, "INSERT"),
+                (grants.update, grants.update_grant_option, "UPDATE"),
             ] {
                 if granted {
-                    rows.insert((
+                    let key = (
                         access.schema.clone(),
                         access.table.clone(),
                         column.to_string(),
                         privilege.to_string(),
-                    ));
+                    );
+                    *rows.entry(key).or_insert(false) |= grantable;
                 }
             }
         }
@@ -2040,7 +2117,7 @@ async fn column_privileges_batch(
     let mut columns = Vec::with_capacity(rows.len());
     let mut privileges = Vec::with_capacity(rows.len());
     let mut grantable = Vec::with_capacity(rows.len());
-    for (schema, table, column, privilege) in rows {
+    for ((schema, table, column, privilege), is_grantable) in rows {
         let grantor = view
             .table_access_in_schema(&policy.database, &schema, &table)
             .map(|access| access.creator.clone())
@@ -2053,7 +2130,7 @@ async fn column_privileges_batch(
         tables.push(table);
         columns.push(column);
         privileges.push(privilege);
-        grantable.push("NO".to_string());
+        grantable.push(if is_grantable { "YES" } else { "NO" }.to_string());
     }
     RecordBatch::try_new(
         column_privileges_schema(),
@@ -2111,7 +2188,7 @@ impl TableProvider for AclTablePrivilegesTable {
 
 fn table_privileges_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
     let view = policy.view();
-    let mut rows: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut rows: BTreeMap<(String, String, String), bool> = BTreeMap::new();
     for access in visible_access(policy, &view) {
         let privileges: &[&str] = if access.privilege.can_write() {
             &["DELETE", "INSERT", "SELECT", "TRUNCATE", "UPDATE"]
@@ -2121,11 +2198,16 @@ fn table_privileges_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
             &[]
         };
         for privilege in privileges {
-            rows.insert((
+            let grantable = match *privilege {
+                "SELECT" => access.select_grant_option,
+                _ => access.write_grant_option,
+            };
+            let key = (
                 access.schema.clone(),
                 access.table.clone(),
                 (*privilege).to_string(),
-            ));
+            );
+            *rows.entry(key).or_insert(false) |= grantable;
         }
     }
 
@@ -2136,7 +2218,7 @@ fn table_privileges_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
     let mut tables = Vec::with_capacity(rows.len());
     let mut privileges = Vec::with_capacity(rows.len());
     let mut grantable = Vec::with_capacity(rows.len());
-    for (schema, table, privilege) in rows {
+    for ((schema, table, privilege), is_grantable) in rows {
         let grantor = view
             .table_access_in_schema(&policy.database, &schema, &table)
             .map(|access| access.creator.clone())
@@ -2148,7 +2230,7 @@ fn table_privileges_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
         schemas.push(schema);
         tables.push(table);
         privileges.push(privilege);
-        grantable.push("NO".to_string());
+        grantable.push(if is_grantable { "YES" } else { "NO" }.to_string());
     }
     RecordBatch::try_new(
         table_privileges_schema(),

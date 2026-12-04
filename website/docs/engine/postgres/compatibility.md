@@ -86,7 +86,8 @@ These return SQLSTATE `0A000` rather than being silently ignored:
   `INSERT ... ON CONFLICT DO UPDATE` on such a table
 - Policy expressions with subqueries, aggregates, window functions,
   set-returning functions or volatile functions
-- `WITH GRANT OPTION`, `GRANTED BY`, `AS GRANTOR` and `CURRENT GRANTS`
+- `GRANTED BY`, `AS GRANTOR` and `CURRENT GRANTS`; `WITH ADMIN OPTION` on role
+  grants
 - `UPDATE` on tables without a primary key, append-only tables, `UPDATE ... FROM`
   shapes other than a single-source equality merge, and assignments to
   primary-key, partition or CDC change columns;

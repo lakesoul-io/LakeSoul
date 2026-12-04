@@ -334,6 +334,8 @@ fn fallback_access(policy: &PolicySession, info: &TableInfo) -> Option<TableAcce
         owner,
         admin,
         privilege,
+        select_grant_option: privilege == Privilege::Write,
+        write_grant_option: privilege == Privilege::Write,
         internal: lakesoul_metadata::acl::ivm_internal(&info.properties),
         rls_enabled: false,
         rls_forced: false,

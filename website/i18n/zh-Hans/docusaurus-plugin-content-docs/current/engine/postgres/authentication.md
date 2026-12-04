@@ -175,14 +175,16 @@ token 的域在启动时确定，`SET` / `RESET` 无法修改。共享 cluster �
 
 新表默认 owner 可读写、同域其他人只读。metadata 侧的 ACL 对象和策略（包括存量表的 `script/migrate_acl.sql` 一次性升级）在启用多租户时安装，见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#启用多租户)。
 
-服务接受 PostgreSQL `GRANT` / `REVOKE` 的表级子集：
+服务接受 PostgreSQL `GRANT` / `REVOKE` 的表级和列级子集：
 
 ```sql
 GRANT SELECT ON t TO bob;
 GRANT INSERT, UPDATE ON t TO bob;
+GRANT SELECT ON t TO bob WITH GRANT OPTION; -- bob 可以转授 SELECT
 GRANT SELECT ON t TO team_b.carol;          -- 跨域，只读
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO bob;
 REVOKE INSERT ON t FROM bob;
+REVOKE GRANT OPTION FOR SELECT ON t FROM bob CASCADE;
 REVOKE ALL ON t FROM bob;
 ```
 
@@ -190,7 +192,7 @@ REVOKE ALL ON t FROM bob;
 - 裸用户名属于表所在域；`domain.user` 是 LakeSoul 的跨域**只读**授权扩展；跨域的 `ALL` 或写权限会被拒绝。
 - `PUBLIC` 写入域级授权（`grantee_kind = 'domain'`）。`REVOKE ALL ... FROM PUBLIC` 会让表只对 owner 和空间管理员可见。
 - `REVOKE` 写权限会降为 `ro`；`REVOKE SELECT` / `ALL` 会给同域用户写显式 `none`，从而隐藏该表。
-- owner 或空间管理员才能授权。不可见的表返回 `42P01`；可见但无管理权返回 `42501`；public 表不接受 ACL。
+- owner 或空间管理员才能授权；持有同一权限 `WITH GRANT OPTION` 的用户也可以转授，且只能撤销自己发出的授权。不可见的表返回 `42P01`；可见但既非 owner 又无 grant option 返回 `42501`；public 表不接受 ACL。
 - grantee 名字按原样保存。RBAC 部署还维护 `lakesoul_user` / `domain_user` 全局用户目录，供 `CREATE USER` 和 token 校验使用；仍然可以先授权、后建用户。
 - `ON ALL TABLES IN SCHEMA public` 只覆盖当前 database（即当前 namespace）中的表。
 - `GRANT` / `REVOKE` 立即提交，和 DDL 一样不支持在事务块内执行。当前连接立即生效；其他连接和 S3 proxy 在 5 秒 ACL 缓存内生效。ACL 视图刷新后如果可见权限发生变化，连接上的 prepared statement 会在执行前重新 plan，避免 revoke 后旧 plan 继续读表。
@@ -200,7 +202,12 @@ REVOKE ALL ON t FROM bob;
   可以管理 `<domain>` 和 `<domain>_users`。对非登录 role 的表/列授权会通过
   `pg_has_role` 作用于其成员。`SET ROLE` / `RESET ROLE` 会切换 `current_user`，
   影响 ACL、策略和 catalog 可见性（仅 session 级，事务块内拒绝）；`session_user`
-  仍是 token 用户。`WITH GRANT OPTION` 仍未实现。`CREATE ROLE`（非登录 group role）
+  仍是 token 用户。`WITH GRANT OPTION` 允许持有者转授同一权限：授权行记录 effective
+  user 为 grantor，`has_table_privilege(..., 'SELECT WITH GRANT OPTION')` 和
+  `information_schema.*_privileges.is_grantable` 会报告该选项，`REVOKE GRANT
+  OPTION FOR` 只撤销选项。普通 `REVOKE` 和 grant-option 撤销在 `CASCADE` 时会级联
+  撤销被撤销者发出的授权；默认 `RESTRICT` 在存在依赖授权时返回 `2BP01`。
+  `CREATE ROLE`（非登录 group role）
   尚未实现；GRANT 和 `SET ROLE` 只接受 metadata PostgreSQL catalog 中已存在的
   role。列级权限和行级安全已经支持，包括
   `psql \d` / `\dp`，见[行级安全与列级权限](row-level-security.md)。

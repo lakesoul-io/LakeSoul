@@ -308,9 +308,18 @@ REVOKE { SELECT | INSERT | UPDATE | DELETE | TRUNCATE | ALL }
   PostgreSQL 成员关系。对非登录 role 的表/列授权使用 `group` grantee，
   通过 `lakesoul_user_is_role`（即 `pg_has_role`）解析到成员；role policy 的
   `TO role` 也按成员关系匹配。`SET ROLE` / `RESET ROLE` 支持 session 级切换
-  effective user（事务块内拒绝）；`WITH GRANT OPTION`、`CREATE ROLE` 仍不做；
+  effective user（事务块内拒绝）；`CREATE ROLE` 仍不做；
   列级权限见 10.6。ACL 变更当前连接立即生效，其他连接和 S3 proxy 在 5 秒 TTL
   内生效。
+- `WITH GRANT OPTION` 允许持有者转授同一权限：表级授权分别记录
+  `select_grant_option` / `write_grant_option`，列级授权记录
+  `grant_option`；授权行的 `granted_by` 是 effective user（`SET ROLE` 后为
+  被选中的 role）。`REVOKE GRANT OPTION FOR` 只清除选项；普通 `REVOKE` 和
+  grant-option 撤销默认 `RESTRICT`，存在被撤销者发出的授权时返回 `2BP01`，
+  `CASCADE` 递归撤销。`has_table_privilege` / `has_column_privilege` 接受
+  `... WITH GRANT OPTION`，catalog 的 `is_grantable` 与 `relacl` 的 `*`
+  也反映该选项。grantor 链只有一层存储：同一 grantee 的授权行只保留最后一次
+  `granted_by`，多个 grantor 的同一权限不能分别撤销；这是当前模型的已知简化。
 - ACL 视图刷新后如果可见权限发生变化，连接会 bump prepared-plan generation；
   `Execute` 前重新 plan，避免 revoke 之后旧 plan 继续读表。
 - 列级权限、`information_schema.table_privileges` / `column_privileges`、
@@ -440,6 +449,10 @@ S3 proxy 对表路径的访问增加 ACL 检查：
 - SQL GRANT/REVOKE：`acl_contract.rs` 覆盖 GRANT/REVOKE 的读写、跨 domain、
   PUBLIC、ALL TABLES、非 owner、public 表、事务块和扩展协议；
   `lakesoul-metadata/tests/metadata_contracts/acl_mutation.rs` 覆盖原子性与折叠语义。
+- `WITH GRANT OPTION`：`acl_contract.rs` 覆盖 `has_*_privilege` 的 grant option
+  后缀、`is_grantable`、`relacl` 的 `*`、转授、禁止越权转授、`RESTRICT` 的
+  `2BP01` 与 `CASCADE`；`acl_mutation.rs` 覆盖选项叠加、`REVOKE GRANT OPTION
+  FOR` 保留权限、表/列级级联和跨 domain 列授权。
 - 回归：现有 `rbac_contract`、`session_contract`、`sql_compat`、`copy_contract`
   等。测试 harness 的 out-of-band 表需要补 domain rw ACL，模拟旧表。
 - S3 proxy：单元测试 path ACL 读写判断；跨 domain ro 读通过、写 403。
@@ -455,9 +468,12 @@ S3 proxy 对表路径的访问增加 ACL 检查：
 ## 9. 边界
 
 - v1 不做 group ACL（表结构预留 `grantee_kind`）。
-- SQL `GRANT/REVOKE` 只覆盖表级子集；namespace ACL 仍由管理 API/直接元数据
-  操作维护。角色成员、列级权限、`WITH GRANT OPTION` 不做。
+- SQL `GRANT/REVOKE` 覆盖表级和列级子集；namespace ACL 仍由管理 API/直接元数据
+  操作维护。角色成员、列级权限和 `WITH GRANT OPTION` 已支持；grantor 链是单层
+  简化（见 5.1）。
 - v1 不做 `SET ROLE`；P3 已补 session 级 `SET ROLE` / `RESET ROLE`，事务块内仍拒绝。
+- `WITH ADMIN OPTION`（role 成员转授）仍未实现；`CREATE ROLE` 非登录 role 也
+  未实现。
 - HDFS 存储层授权暂不做；对象存储必须通过 S3 proxy 访问。
 - `public` / `lake-public` 表完全开放读写；DDL 仍由 creator / space admin
   控制（避免任意用户 DROP 共享表）。
@@ -567,15 +583,18 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   （FORCE 时显示 `Policies (forced row security enabled):`）。
 - psql `\dp` 的查询同样含 `ARRAY(SELECT ...)`；项目侧改写保留 relation、
   `relacl` 和过滤列，把 Column privileges / Policies 两列置空。psql 因此能
-  显示当前用户的 `Access privileges`（如 `{bob=r/alice}`）。
+  显示当前用户的 `Access privileges`（如 `{bob=r/alice}`）；显式 grant option
+  显示为 `{bob=r*/alice}`，owner/admin 的隐式权限不带 `*`。
 - `information_schema.column_privileges` 由 planner 提供：表级 `ro/rw` 展开到
   表的所有列，显式列级 grant 覆盖对应列；`grantee` 为当前用户，`grantor`
-  取表 creator（未知时用当前用户），`is_grantable` 恒为 `NO`。
+  取表 creator（未知时用当前用户），`is_grantable` 按有效表/列 grant 的
+  `WITH GRANT OPTION` 返回 `YES`/`NO`。
 - `information_schema.table_privileges` 提供表级 `ro/rw` 对应的
   SELECT/INSERT/UPDATE/DELETE/TRUNCATE 行；只有列级 grant 的用户没有 table
-  级行。
+  级行，`is_grantable` 按对应权限的 grant option 返回。
 - `has_table_privilege` / `has_any_column_privilege` / `has_column_privilege`
   覆盖 stock UDF：表级授权看 `ro/rw`，列级授权看用户列 grant；
+  `... WITH GRANT OPTION` 后缀要求对应的 grant option；
   `has_*` 的 user 参数只接受当前 session user，其它用户返回 false。
 - 非 `--rbac` 会话仍返回 stock 的“完全访问”语义；`--rbac` 下按 ACL view 解析，
   与查询规划器使用同一份 5s TTL 的视图。
@@ -601,7 +620,8 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   `pg_policy` 仍是 stock 的空表，`pg_policies` / `relacl` /
   `information_schema.table_privileges` / `column_privileges` 不存在或为空。
 - `information_schema.table_privileges` / `column_privileges` 只反映当前
-  session user 的有效权限，不展开 role membership；`is_grantable` 恒为 `NO`。
+  session user 的有效权限，不展开 role membership；`is_grantable` 反映该
+  session user 的有效 grant option，但不区分多个 grantor。
   两张表也不在 `information_schema.tables` 的列举中（DataFusion 的 info schema
   列表是固定集合），直接查询可用。
 - `pg_class.relacl` 只显示当前用户的一条，不展开其他角色；`pg_attribute.attacl`

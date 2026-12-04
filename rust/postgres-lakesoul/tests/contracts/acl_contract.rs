@@ -1814,6 +1814,300 @@ async fn role_acl_and_policy_contract() -> Result<()> {
     .await
 }
 
+/// A table/column grant can carry `WITH GRANT OPTION`: the holder delegates
+/// the same privilege, the catalog reports grantability, and a revoke walks
+/// the grantor chain with RESTRICT/CASCADE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grant_option_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let delegate_user = unique("grant_option_delegate");
+            let delegate_token = h.token(&delegate_user, RBAC_TEAM_A)?;
+            let cross_user = unique("grant_option_cross");
+            let cross_token = h.token(&cross_user, RBAC_TEAM_B)?;
+            let cross2_user = unique("grant_option_cross2");
+            let cross2_token = h.token(&cross2_user, RBAC_TEAM_B)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("grant_option");
+
+            let alice =
+                connect_as(h, "grant-option-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await
+                .context("grant-option: create table")?;
+            alice
+                .batch_execute(&format!("INSERT INTO {table} VALUES (1, 10), (2, 20)"))
+                .await?;
+
+            alice
+                .batch_execute(&format!(
+                    "GRANT SELECT ON {table} TO bob WITH GRANT OPTION"
+                ))
+                .await
+                .context("grant-option: grant SELECT with option")?;
+            // Connect after the grant so this session loads the new ACL.
+            let bob =
+                connect_as(h, "grant-option-bob", &namespace, "bob", &bob_token).await?;
+            let row = bob
+                .query_one(
+                    &format!(
+                        "SELECT has_table_privilege('{table}', 'SELECT WITH GRANT OPTION'),
+                                has_table_privilege('{table}', 'INSERT WITH GRANT OPTION')"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                row.get::<_, bool>(0),
+                "the holder must report SELECT WITH GRANT OPTION"
+            );
+            ensure!(
+                !row.get::<_, bool>(1),
+                "a read option must not imply a write option"
+            );
+            let relacl: Option<String> = bob
+                .query_one(
+                    "SELECT relacl FROM pg_catalog.pg_class WHERE relname = $1",
+                    &[&table],
+                )
+                .await?
+                .get(0);
+            ensure!(
+                relacl.as_deref() == Some("{bob=r*/alice}"),
+                "grant-option relacl: {relacl:?}"
+            );
+            let rows = bob
+                .query(
+                    "SELECT privilege_type, is_grantable \
+                     FROM information_schema.table_privileges \
+                     WHERE table_name = $1 ORDER BY 1",
+                    &[&table],
+                )
+                .await?;
+            ensure!(
+                rows.len() == 1
+                    && rows[0].get::<_, String>(0) == "SELECT"
+                    && rows[0].get::<_, String>(1) == "YES",
+                "grantable table privileges: {rows:?}"
+            );
+
+            // Delegation: bob may grant what he holds with the option.
+            bob.batch_execute(&format!("GRANT SELECT ON {table} TO {delegate_user}"))
+                .await
+                .context("grant-option: bob delegates SELECT")?;
+            let delegate =
+                connect_as(
+                h,
+                "grant-option-delegate",
+                &namespace,
+                &delegate_user,
+                &delegate_token,
+            )
+                    .await?;
+            let rows: i64 = delegate
+                .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                .await?
+                .get(0);
+            ensure!(rows == 2, "delegated SELECT rows: {rows}");
+            ensure!(
+                sqlstate(&bob, &format!("GRANT INSERT ON {table} TO {delegate_user}")).await?
+                    == "42501",
+                "a SELECT option must not allow granting writes"
+            );
+
+            // bob issued the delegate's grant, so a RESTRICT revoke of his option
+            // must refuse; CASCADE removes the dependent grant but leaves
+            // bob's own SELECT.
+            ensure!(
+                sqlstate(
+                    &alice,
+                    &format!(
+                        "REVOKE GRANT OPTION FOR SELECT ON {table} FROM bob"
+                    )
+                )
+                .await?
+                    == "2BP01",
+                "dependent grants must block a RESTRICT grant-option revoke"
+            );
+            alice
+                .batch_execute(&format!(
+                    "REVOKE GRANT OPTION FOR SELECT ON {table} FROM bob CASCADE"
+                ))
+                .await
+                .context("grant-option: cascade the grant option")?;
+            // The ACL cache is per session; reconnect to observe the revoke.
+            drop(bob);
+            let bob = connect_as(
+                h,
+                "grant-option-bob-after",
+                &namespace,
+                "bob",
+                &bob_token,
+            )
+            .await?;
+            let row = bob
+                .query_one(
+                    &format!(
+                        "SELECT has_table_privilege('{table}', 'SELECT'),
+                                has_table_privilege('{table}', 'SELECT WITH GRANT OPTION')"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                row.get::<_, bool>(0) && !row.get::<_, bool>(1),
+                "bob must keep SELECT but lose the option"
+            );
+            drop(delegate);
+            let delegate = connect_as(
+                h,
+                "grant-option-delegate-after",
+                &namespace,
+                &delegate_user,
+                &delegate_token,
+            )
+            .await?;
+            ensure!(
+                sqlstate(&delegate, &format!("SELECT count(*) FROM {table}")).await?
+                    == "42P01",
+                "the grant bob issued must be cascaded away"
+            );
+
+            // Column-level option: a cross-domain grantee can delegate only
+            // the column named in the grant.
+            alice
+                .batch_execute(&format!(
+                    "GRANT SELECT (val) ON {table} TO {RBAC_TEAM_B}.{cross_user} \
+                     WITH GRANT OPTION"
+                ))
+                .await
+                .context("grant-option: column grant")?;
+            let cross = connect_as(
+                h,
+                "grant-option-cross",
+                &namespace,
+                &cross_user,
+                &cross_token,
+            )
+            .await?;
+            let row = cross
+                .query_one(
+                    &format!(
+                        "SELECT has_column_privilege('{table}', 'val', \
+                                'SELECT WITH GRANT OPTION'),
+                                has_column_privilege('{table}', 'id', \
+                                'SELECT WITH GRANT OPTION')"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                row.get::<_, bool>(0) && !row.get::<_, bool>(1),
+                "only the granted column must be grantable"
+            );
+            ensure!(
+                sqlstate(
+                    &cross,
+                    &format!(
+                        "GRANT UPDATE (val) ON {table} TO {RBAC_TEAM_B}.{cross2_user}"
+                    )
+                )
+                .await?
+                    == "42501",
+                "a SELECT column option must not allow UPDATE"
+            );
+
+            cross
+                .batch_execute(&format!(
+                    "GRANT SELECT (val) ON {table} TO {RBAC_TEAM_B}.{cross2_user}"
+                ))
+                .await
+                .context("grant-option: delegate the column grant")?;
+            let cross2 = connect_as(
+                h,
+                "grant-option-cross2",
+                &namespace,
+                &cross2_user,
+                &cross2_token,
+            )
+            .await?;
+            let rows: i64 = cross2
+                .query_one(&format!("SELECT count(val) FROM {table}"), &[])
+                .await?
+                .get(0);
+            ensure!(rows == 2, "delegated column rows: {rows}");
+            ensure!(
+                sqlstate(&cross2, &format!("SELECT count(id) FROM {table}")).await?
+                    == "42501",
+                "the delegated column grant must not expose other columns"
+            );
+
+            alice
+                .batch_execute(&format!(
+                    "REVOKE GRANT OPTION FOR SELECT (val) ON {table} \
+                     FROM {RBAC_TEAM_B}.{cross_user} CASCADE"
+                ))
+                .await
+                .context("grant-option: cascade the column option")?;
+            drop(cross2);
+            let cross2 = connect_as(
+                h,
+                "grant-option-cross2-after",
+                &namespace,
+                &cross2_user,
+                &cross2_token,
+            )
+            .await?;
+            ensure!(
+                sqlstate(&cross2, &format!("SELECT count(val) FROM {table}")).await?
+                    == "42P01",
+                "the column grant cross issued must be cascaded away"
+            );
+            drop(cross);
+            let cross = connect_as(
+                h,
+                "grant-option-cross-after",
+                &namespace,
+                &cross_user,
+                &cross_token,
+            )
+            .await?;
+            let row = cross
+                .query_one(
+                    &format!(
+                        "SELECT has_column_privilege('{table}', 'val', 'SELECT'), \
+                                has_column_privilege('{table}', 'val', \
+                                'SELECT WITH GRANT OPTION')"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                row.get::<_, bool>(0) && !row.get::<_, bool>(1),
+                "cross must keep the column privilege but lose the option"
+            );
+
+            alice
+                .batch_execute(&format!("REVOKE ALL ON {table} FROM bob"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "REVOKE ALL ON {table} FROM {RBAC_TEAM_B}.{cross_user}"
+                ))
+                .await?;
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
 /// Federation objects use the same default as LakeSoul tables: readable in the
 /// domain, writable only by the creator or a domain administrator.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

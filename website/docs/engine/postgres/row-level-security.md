@@ -193,8 +193,9 @@ GRANT INSERT (id, tenant, body) ON documents TO alice;
 
 `GRANT SELECT (column)`, `GRANT INSERT (column)` and `GRANT UPDATE (column)`
 are accepted; `DELETE` and `TRUNCATE` have no column form in PostgreSQL and are
-not accepted with a column list. `WITH GRANT OPTION`, `GRANTED BY`,
-`AS GRANTOR` and `CURRENT GRANTS` are refused.
+not accepted with a column list. Each column grant may carry
+`WITH GRANT OPTION`, which lets the holder delegate that column privilege.
+`GRANTED BY`, `AS GRANTOR` and `CURRENT GRANTS` are refused.
 
 The effective privilege for a column and command is:
 
@@ -268,12 +269,15 @@ Policies:
 column of the relation and lists explicit column grants for their columns.
 `information_schema.table_privileges` lists table-level grants only. In this
 implementation `grantee` is the session user, `grantor` is the table creator
-(or the session user when unknown), and `is_grantable` is always `NO`.
+(or the session user when unknown), and `is_grantable` is `YES` when the
+effective grant carries `WITH GRANT OPTION` (the owner and space
+administrators always hold it).
 
 `psql \dp` reads `pg_class.relacl` and shows the session user's entry, for
-example `{bob=r/alice}`. Its Column privileges and Policies columns are blank:
-use `psql \d` for policies and `information_schema.column_privileges` for
-column grants.
+example `{bob=r/alice}`; a grant option appears as a star after the privilege,
+for example `{bob=r*/alice}`. Its Column privileges and Policies columns are
+blank: use `psql \d` for policies and `information_schema.column_privileges`
+for column grants.
 
 `pg_policy.polroles` and `pg_policies.roles` are returned as text, not as
 PostgreSQL `oid[]` / `name[]` values.

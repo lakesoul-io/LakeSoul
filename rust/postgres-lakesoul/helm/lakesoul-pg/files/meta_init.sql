@@ -72,6 +72,8 @@ create table if not exists table_acl
     grantee_kind   text not null,
     grantee        text not null,
     privilege      text not null,
+    select_grant_option boolean not null default false,
+    write_grant_option  boolean not null default false,
     granted_by     text not null,
     updated_at     timestamptz not null default now(),
     primary key (table_id, grantee_domain, grantee_kind, grantee),
@@ -80,6 +82,40 @@ create table if not exists table_acl
 );
 CREATE INDEX CONCURRENTLY IF NOT EXISTS table_acl_grantee_index
     ON table_acl (grantee_domain, grantee_kind, grantee, privilege, table_id);
+ALTER TABLE table_acl ADD COLUMN IF NOT EXISTS select_grant_option boolean not null default false;
+ALTER TABLE table_acl ADD COLUMN IF NOT EXISTS write_grant_option boolean not null default false;
+
+-- Column-level grants. The table-level `ro`/`rw` grant still covers every
+-- column; these rows add per-column SELECT/INSERT/UPDATE privileges.
+create table if not exists table_column_acl
+(
+    table_id       text not null references table_info (table_id) on delete cascade,
+    grantee_domain text not null,
+    grantee_kind   text not null,
+    grantee        text not null,
+    column_name    text not null,
+    privilege      text not null,
+    grant_option   boolean not null default false,
+    granted_by     text not null,
+    updated_at     timestamptz not null default now(),
+    primary key (table_id, grantee_domain, grantee_kind, grantee,
+                 column_name, privilege),
+    constraint table_column_acl_grantee_kind_check
+        check (grantee_kind in ('user', 'group', 'domain')),
+    constraint table_column_acl_privilege_check
+        check (privilege in ('select', 'insert', 'update'))
+);
+create index if not exists table_column_acl_grantee_index
+    on table_column_acl (grantee_domain, grantee_kind, grantee, table_id);
+create index if not exists table_column_acl_table_index
+    on table_column_acl (table_id);
+alter table table_column_acl
+    add column if not exists grant_option boolean not null default false;
+alter table table_column_acl
+    drop constraint if exists table_column_acl_grantee_kind_check;
+alter table table_column_acl
+    add constraint table_column_acl_grantee_kind_check
+        check (grantee_kind in ('user', 'group', 'domain'));
 
 create table if not exists namespace_acl
 (

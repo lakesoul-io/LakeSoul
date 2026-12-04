@@ -178,8 +178,8 @@ GRANT INSERT (id, tenant, body) ON documents TO alice;
 
 接受 `GRANT SELECT (column)`、`GRANT INSERT (column)` 和
 `GRANT UPDATE (column)`；PostgreSQL 中 `DELETE` 和 `TRUNCATE` 没有列级形式，
-带列清单时会被拒绝。`WITH GRANT OPTION`、`GRANTED BY`、`AS GRANTOR` 和
-`CURRENT GRANTS` 会被拒绝。
+带列清单时会被拒绝。每个列授权可以带 `WITH GRANT OPTION`，使持有者可以转授该列
+权限。`GRANTED BY`、`AS GRANTOR` 和 `CURRENT GRANTS` 会被拒绝。
 
 某列某命令的最终权限为：
 
@@ -249,9 +249,11 @@ Policies:
 
 `information_schema.column_privileges` 会把表级授权展开到关系的每一列，并列出显式
 列授权；`information_schema.table_privileges` 只列 table 级授权。本实现中 `grantee`
-是当前会话用户，`grantor` 是建表者（未知时用当前用户），`is_grantable` 恒为 `NO`。
+是当前会话用户，`grantor` 是建表者（未知时用当前用户），有效授权带
+`WITH GRANT OPTION` 时 `is_grantable` 为 `YES`（owner 和空间管理员始终持有该选项）。
 
-`psql \dp` 读取 `pg_class.relacl`，显示当前用户的条目，例如 `{bob=r/alice}`。
+`psql \dp` 读取 `pg_class.relacl`，显示当前用户的条目，例如 `{bob=r/alice}`；
+grant option 会在权限字母后显示星号，例如 `{bob=r*/alice}`。
 它的 Column privileges 和 Policies 两列为空：策略用 `psql \d` 查看，列级授权用
 `information_schema.column_privileges` 查看。
 
