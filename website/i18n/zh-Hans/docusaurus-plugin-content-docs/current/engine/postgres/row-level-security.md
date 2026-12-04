@@ -320,7 +320,9 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
 - 受 RLS 约束的表上拒绝 `INSERT ... ON CONFLICT DO UPDATE`；`DO NOTHING` 支持。
 - 策略表达式不能包含子查询、聚合、窗口函数、集合返回函数或 volatile 函数。
 - 不接受 `row_security = force`；请使用 `ALTER TABLE ... FORCE ROW LEVEL SECURITY`。
-- 未实现角色成员和 `SET ROLE`：连接以 token 中的用户身份执行，域也来自 token。
+- 角色成员关系通过 `pg_roles` / `pg_auth_members` 暴露（带真实 PostgreSQL OID 和
+  `\du` 的 `memberof`），域管理员可以授予/回收本域的成员角色。表 ACL 和策略仍按
+  用户/域解析，`SET ROLE` 未实现：连接以 token 中的用户身份执行，域也来自 token。
 - 未实现 `ALTER USER` 和 `DROP USER`。
 - 未提供 `information_schema.role_table_grants` 和 `role_column_grants`。
   `table_privileges` 和 `column_privileges` 由虚拟表提供，不会出现在

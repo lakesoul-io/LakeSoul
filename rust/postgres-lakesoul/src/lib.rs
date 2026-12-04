@@ -64,6 +64,7 @@ mod pg_vector;
 mod policy;
 mod policy_rules;
 mod read_only;
+mod role_catalog;
 mod server;
 mod session;
 mod session_settings;

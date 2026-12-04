@@ -22,7 +22,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, Int32Array, RecordBatch, StringArray,
+    Array, ArrayRef, BooleanArray, Int32Array, ListBuilder, RecordBatch, StringArray,
+    StringBuilder, TimestampMicrosecondBuilder,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
@@ -90,7 +91,8 @@ pub(crate) fn register_udfs(
         policy.clone(),
     )));
     context.register_udf(ScalarUDF::from(PgSchemaPrivilege::new(policy.clone())));
-    context.register_udf(ScalarUDF::from(PgClassRelacl::new(policy)));
+    context.register_udf(ScalarUDF::from(PgClassRelacl::new(policy.clone())));
+    context.register_udf(ScalarUDF::from(RoleMemberOf::new(policy)));
     context.register_udf(ScalarUDF::from(PgGetExprPassthrough));
     // psql's `\dn+`/`\d+` read comments through `obj_description`; LakeSoul has
     // no COMMENT storage, so answer NULL instead of failing the catalog query.
@@ -688,6 +690,85 @@ impl ScalarUDFImpl for PgObjDescription {
     }
 }
 
+/// `lakesoul_role_memberof(oid)`: the role names a role is a direct member
+/// of. psql's `\du` spells this as an `ARRAY(SELECT ...)`, which DataFusion
+/// cannot plan; the rewrite calls this scalar instead.
+#[derive(Debug)]
+struct RoleMemberOf {
+    policy: Option<Arc<PolicySession>>,
+}
+
+impl RoleMemberOf {
+    fn new(policy: Option<Arc<PolicySession>>) -> Self {
+        Self { policy }
+    }
+}
+
+impl PartialEq for RoleMemberOf {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.policy, &other.policy) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for RoleMemberOf {}
+
+impl std::hash::Hash for RoleMemberOf {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if let Some(policy) = &self.policy {
+            Arc::as_ptr(policy).hash(state);
+        }
+    }
+}
+
+impl ScalarUDFImpl for RoleMemberOf {
+    fn name(&self) -> &str {
+        "lakesoul_role_memberof"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::exact(vec![DataType::Int32], Volatility::Stable)
+            });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::Utf8,
+            true,
+        ))))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let oids = args.args[0].clone().into_array(args.number_rows)?;
+        let oids = oids.as_any().downcast_ref::<Int32Array>().ok_or_else(|| {
+            DataFusionError::Plan(
+                "role membership lookup requires an integer role OID".to_string(),
+            )
+        })?;
+        let mut builder = ListBuilder::new(StringBuilder::new());
+        for index in 0..args.number_rows {
+            match (&self.policy, oids.is_null(index)) {
+                (Some(policy), false) => {
+                    let roles = policy.roles();
+                    for role in roles.member_of(oids.value(index)) {
+                        builder.values().append_value(&role.name);
+                    }
+                    builder.append(true);
+                }
+                _ => builder.append(false),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+    }
+}
+
 /// `pg_get_expr(text, oid)` over our text-form policy expressions.
 ///
 /// The stock UDF returns an empty string; policy `qual`/`with_check` columns
@@ -818,7 +899,7 @@ fn rewrite_roles_query(sql: &str) -> Option<String> {
     let end = lower[start..].find(marker)? + start;
     let after = end + marker.len();
     Some(format!(
-        "{}NULL::text AS memberof{}",
+        "{}lakesoul_role_memberof(r.oid) AS memberof{}",
         &sql[..start],
         &sql[after..]
     ))
@@ -1023,6 +1104,22 @@ impl RelationPlanner for PgCatalogAclPlanner {
                         Arc::clone(&self.policy),
                         table == "pg_policy",
                     ));
+                    let plan = virtual_table_plan(provider, table_ref)?;
+                    return Ok(RelationPlanning::Planned(Box::new(
+                        PlannedRelation::new(plan, alias.clone()),
+                    )));
+                }
+                "pg_roles" | "pg_auth_members" => {
+                    let table_ref = TableReference::Partial {
+                        schema: PG_CATALOG.into(),
+                        table: table.into(),
+                    };
+                    let provider: Arc<dyn TableProvider> = match table {
+                        "pg_roles" => {
+                            Arc::new(AclRolesTable::new(Arc::clone(&self.policy)))
+                        }
+                        _ => Arc::new(AclAuthMembersTable::new(Arc::clone(&self.policy))),
+                    };
                     let plan = virtual_table_plan(provider, table_ref)?;
                     return Ok(RelationPlanning::Planned(Box::new(
                         PlannedRelation::new(plan, alias.clone()),
@@ -1419,6 +1516,226 @@ impl TableProvider for AclPolicyTable {
         let table = MemTable::try_new(self.schema(), vec![vec![batch]])?;
         table.scan(state, projection, filters, limit).await
     }
+}
+
+/// `pg_roles` rebuilt from the metadata PostgreSQL role catalog. The stock
+/// provider lives in the process-local `AuthManager` and reports OID 0 for
+/// every row, so joins in psql `\du` never match.
+#[derive(Debug)]
+struct AclRolesTable {
+    policy: Arc<PolicySession>,
+}
+
+impl AclRolesTable {
+    fn new(policy: Arc<PolicySession>) -> Self {
+        Self { policy }
+    }
+}
+
+#[async_trait]
+impl TableProvider for AclRolesTable {
+    fn schema(&self) -> SchemaRef {
+        pg_roles_schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::View
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[DfExpr],
+        limit: Option<usize>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let table =
+            MemTable::try_new(self.schema(), vec![vec![roles_batch(&self.policy)?]])?;
+        table.scan(state, projection, filters, limit).await
+    }
+}
+
+/// `pg_auth_members` rebuilt from the same role directory.
+#[derive(Debug)]
+struct AclAuthMembersTable {
+    policy: Arc<PolicySession>,
+}
+
+impl AclAuthMembersTable {
+    fn new(policy: Arc<PolicySession>) -> Self {
+        Self { policy }
+    }
+}
+
+#[async_trait]
+impl TableProvider for AclAuthMembersTable {
+    fn schema(&self) -> SchemaRef {
+        auth_members_schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::View
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&Vec<usize>>,
+        filters: &[DfExpr],
+        limit: Option<usize>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let table = MemTable::try_new(
+            self.schema(),
+            vec![vec![auth_members_batch(&self.policy)?]],
+        )?;
+        table.scan(state, projection, filters, limit).await
+    }
+}
+
+fn pg_roles_schema() -> SchemaRef {
+    static SCHEMA: std::sync::LazyLock<SchemaRef> = std::sync::LazyLock::new(|| {
+        Arc::new(Schema::new(vec![
+            Field::new("rolname", DataType::Utf8, true),
+            Field::new("rolsuper", DataType::Boolean, true),
+            Field::new("rolinherit", DataType::Boolean, true),
+            Field::new("rolcreaterole", DataType::Boolean, true),
+            Field::new("rolcreatedb", DataType::Boolean, true),
+            Field::new("rolcanlogin", DataType::Boolean, true),
+            Field::new("rolreplication", DataType::Boolean, true),
+            Field::new("rolconnlimit", DataType::Int32, true),
+            Field::new("rolpassword", DataType::Utf8, true),
+            Field::new(
+                "rolvaliduntil",
+                DataType::Timestamp(
+                    datafusion::arrow::datatypes::TimeUnit::Microsecond,
+                    Some(Arc::from("UTC")),
+                ),
+                true,
+            ),
+            Field::new("rolbypassrls", DataType::Boolean, true),
+            Field::new(
+                "rolconfig",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+            Field::new("oid", DataType::Int32, true),
+        ]))
+    });
+    Arc::clone(&SCHEMA)
+}
+
+fn auth_members_schema() -> SchemaRef {
+    static SCHEMA: std::sync::LazyLock<SchemaRef> = std::sync::LazyLock::new(|| {
+        Arc::new(Schema::new(vec![
+            Field::new("oid", DataType::Int32, true),
+            Field::new("roleid", DataType::Int32, true),
+            Field::new("member", DataType::Int32, true),
+            Field::new("grantor", DataType::Int32, true),
+            Field::new("admin_option", DataType::Boolean, true),
+            Field::new("inherit_option", DataType::Boolean, true),
+            Field::new("set_option", DataType::Boolean, true),
+        ]))
+    });
+    Arc::clone(&SCHEMA)
+}
+
+fn roles_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
+    let directory = policy.roles();
+    let roles = directory.roles();
+    let mut names = Vec::with_capacity(roles.len());
+    let mut superuser = Vec::with_capacity(roles.len());
+    let mut inherit = Vec::with_capacity(roles.len());
+    let mut create_role = Vec::with_capacity(roles.len());
+    let mut create_db = Vec::with_capacity(roles.len());
+    let mut can_login = Vec::with_capacity(roles.len());
+    let mut replication = Vec::with_capacity(roles.len());
+    let mut conn_limit = Vec::with_capacity(roles.len());
+    let mut valid = TimestampMicrosecondBuilder::with_capacity(roles.len())
+        .with_data_type(DataType::Timestamp(
+            datafusion::arrow::datatypes::TimeUnit::Microsecond,
+            Some(Arc::from("UTC")),
+        ));
+    let mut bypass_rls = Vec::with_capacity(roles.len());
+    let mut config = ListBuilder::new(StringBuilder::new());
+    let mut oids = Vec::with_capacity(roles.len());
+    for role in roles {
+        names.push(role.name.clone());
+        superuser.push(role.superuser);
+        inherit.push(role.inherit);
+        create_role.push(role.create_role);
+        create_db.push(role.create_db);
+        can_login.push(role.can_login);
+        replication.push(role.replication);
+        conn_limit.push(role.conn_limit);
+        match role.valid_until {
+            Some(until) => valid.append_value(until.timestamp_micros()),
+            None => valid.append_null(),
+        }
+        bypass_rls.push(role.bypass_rls);
+        if role.config.is_empty() {
+            config.append(false);
+        } else {
+            for value in &role.config {
+                config.values().append_value(value);
+            }
+            config.append(true);
+        }
+        oids.push(role.oid);
+    }
+    let password: Vec<Option<&str>> = vec![None; roles.len()];
+    RecordBatch::try_new(
+        pg_roles_schema(),
+        vec![
+            Arc::new(StringArray::from(names)),
+            Arc::new(BooleanArray::from(superuser)),
+            Arc::new(BooleanArray::from(inherit)),
+            Arc::new(BooleanArray::from(create_role)),
+            Arc::new(BooleanArray::from(create_db)),
+            Arc::new(BooleanArray::from(can_login)),
+            Arc::new(BooleanArray::from(replication)),
+            Arc::new(Int32Array::from(conn_limit)),
+            Arc::new(StringArray::from(password)),
+            Arc::new(valid.finish()),
+            Arc::new(BooleanArray::from(bypass_rls)),
+            Arc::new(config.finish()),
+            Arc::new(Int32Array::from(oids)),
+        ],
+    )
+    .map_err(Into::into)
+}
+
+fn auth_members_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
+    let directory = policy.roles();
+    let memberships = directory.memberships();
+    let mut oids = Vec::with_capacity(memberships.len());
+    let mut roles = Vec::with_capacity(memberships.len());
+    let mut members = Vec::with_capacity(memberships.len());
+    let mut grantors = Vec::with_capacity(memberships.len());
+    let mut admin = Vec::with_capacity(memberships.len());
+    let mut inherit = Vec::with_capacity(memberships.len());
+    let mut set = Vec::with_capacity(memberships.len());
+    for membership in memberships {
+        oids.push(membership.oid);
+        roles.push(membership.role_id);
+        members.push(membership.member_id);
+        grantors.push(membership.grantor_id);
+        admin.push(membership.admin_option);
+        inherit.push(true);
+        set.push(true);
+    }
+    RecordBatch::try_new(
+        auth_members_schema(),
+        vec![
+            Arc::new(Int32Array::from(oids)),
+            Arc::new(Int32Array::from(roles)),
+            Arc::new(Int32Array::from(members)),
+            Arc::new(Int32Array::from(grantors)),
+            Arc::new(BooleanArray::from(admin)),
+            Arc::new(BooleanArray::from(inherit)),
+            Arc::new(BooleanArray::from(set)),
+        ],
+    )
+    .map_err(Into::into)
 }
 
 async fn policy_batch(
@@ -1956,7 +2273,7 @@ ORDER BY 1;";
     fn rewrites_the_psql_roles_query() {
         let rewritten = rewrite(PSQL_ROLES_QUERY).expect("psql roles query");
         assert!(!rewritten.to_ascii_lowercase().contains("array(select"));
-        assert!(rewritten.contains("NULL::text AS memberof"));
+        assert!(rewritten.contains("lakesoul_role_memberof(r.oid) AS memberof"));
         assert!(rewritten.contains(", r.rolreplication"));
         assert!(rewritten.contains("WHERE r.rolname !~ '^pg_'"));
         assert!(rewritten.ends_with("ORDER BY 1;"));

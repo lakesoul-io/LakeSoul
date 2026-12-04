@@ -303,8 +303,11 @@ REVOKE { SELECT | INSERT | UPDATE | DELETE | TRUNCATE | ALL }
 - `ON ALL TABLES IN SCHEMA public` 枚举当前 namespace 的表，public 表跳过；
   任一非 public 表不可管理则整条语句失败。
 - 语句在 metadata 中单事务提交，但 pg-wire 事务块内不支持（与 DDL 一致）。
-- 不支持角色成员、`WITH GRANT OPTION`、group ACL；列级权限见 10.6。ACL
-  变更当前连接立即生效，其他连接和 S3 proxy 在 5 秒 TTL 内生效。
+- 角色成员目录已经接入：`pg_roles` / `pg_auth_members` 来自 metadata 的
+  PostgreSQL catalog，`GRANT role TO user` / `REVOKE role FROM user` 修改真实
+  PostgreSQL 成员关系；`SET ROLE`、角色级表 ACL、`WITH GRANT OPTION`、group ACL
+  仍不做；列级权限见 10.6。ACL 变更当前连接立即生效，其他连接和 S3 proxy 在
+  5 秒 TTL 内生效。
 - ACL 视图刷新后如果可见权限发生变化，连接会 bump prepared-plan generation；
   `Execute` 前重新 plan，避免 revoke 之后旧 plan 继续读表。
 - 列级权限、`information_schema.table_privileges` / `column_privileges`、
@@ -359,7 +362,10 @@ federation server 和 foreign table 与普通表使用相同的 domain 默认规
 - `information_schema`/`pg_class` 列表由 ACL 过滤；相关契约测试已补充。
 - `pg_roles` 仍由进程内目录提供，`CREATE USER` 后不保证立即完整反射真实 PG
   role；后续用目录加载/同步完善。连接用户首次连接时会登记到该目录，
-  `psql \du` 通过重写 `memberof` 列可用，但该列为空（角色成员关系未实现）。
+  `psql \du` 通过重写 `memberof` 列可用；`--rbac` 下 `pg_roles` /
+  `pg_auth_members` 从 metadata 的 PostgreSQL catalog 加载，带真实 OID，
+  `memberof` 显示直接成员关系。`GRANT role TO user` / `REVOKE role FROM user`
+  修改真实 PostgreSQL 成员关系；`SET ROLE` 和角色级表 ACL 仍未实现。
 
 ## 6. S3 proxy
 

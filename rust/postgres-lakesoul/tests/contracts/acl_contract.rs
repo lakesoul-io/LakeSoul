@@ -11,8 +11,8 @@
 use crate::support;
 
 use anyhow::{Context, Result, bail, ensure};
-use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
+use tokio_postgres::{Client, SimpleQueryMessage};
 
 use crate::support::{Harness, RBAC_TEAM_A, RBAC_TEAM_B};
 
@@ -1471,6 +1471,155 @@ async fn create_user_contract() -> Result<()> {
             ensure!(
                 sqlstate(&admin_client, "CREATE USER create_user_no_password").await? == "0A000",
                 "CREATE USER must remain password-only"
+            );
+
+            reference
+                .execute(
+                    "DELETE FROM public.domain_admin
+                     WHERE domain = $1 AND user_name = $2",
+                    &[&RBAC_TEAM_A, &admin],
+                )
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// Role membership is served from the metadata PostgreSQL catalog, so
+/// `pg_roles` / `pg_auth_members` joins and psql `\du` see real OIDs. Domain
+/// administrators may grant their own membership roles; granting an admin
+/// role stays a superuser operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_catalog_and_membership_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let admin = unique("role_admin");
+            let admin_token = h.token(&admin, RBAC_TEAM_A)?;
+            h.ensure_token_user(&admin_token).await?;
+            let reference = h.connect_reference().await?;
+            reference
+                .execute(
+                    "INSERT INTO public.domain_admin(domain, user_name)
+                     VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    &[&RBAC_TEAM_A, &admin],
+                )
+                .await
+                .context("role-catalog: make the fixture user a domain admin")?;
+
+            let namespace = h.lake_namespace.clone();
+            let admin_client =
+                connect_as(h, "role-catalog-admin", &namespace, &admin, &admin_token)
+                    .await?;
+            let member = unique("role_member");
+            admin_client
+                .batch_execute(&format!(
+                    "CREATE USER {member} WITH PASSWORD 'role-secret'"
+                ))
+                .await
+                .context("role-catalog: create a real login role")?;
+            let member_token = h.token(&member, RBAC_TEAM_A)?;
+            let member_client =
+                connect_as(h, "role-catalog-member", &namespace, &member, &member_token)
+                    .await?;
+
+            let oid: i32 = member_client
+                .query_one("SELECT oid FROM pg_roles WHERE rolname = $1", &[&member])
+                .await
+                .context("role-catalog: read the member OID")?
+                .get(0);
+            ensure!(oid > 0, "pg_roles must report a real role OID");
+
+            let expected = vec![RBAC_TEAM_A.to_string(), format!("{RBAC_TEAM_A}_users")];
+            let memberships: i64 = member_client
+                .query_one(
+                    "SELECT count(*) FROM pg_auth_members m
+                     JOIN pg_roles r ON r.oid = m.roleid
+                     WHERE m.member = $1 AND r.rolname = ANY($2::text[])",
+                    &[&oid, &expected],
+                )
+                .await
+                .context("role-catalog: read pg_auth_members")?
+                .get(0);
+            ensure!(
+                memberships == 2,
+                "CREATE USER must expose both domain memberships, got {memberships}"
+            );
+
+            let psql_du = "SELECT r.rolname, r.rolsuper, r.rolinherit, \
+                 r.rolcreaterole, r.rolcreatedb, r.rolcanlogin, \
+                 r.rolconnlimit, r.rolvaliduntil, \
+                 ARRAY(SELECT b.rolname \
+                       FROM pg_catalog.pg_auth_members m \
+                       JOIN pg_catalog.pg_roles b ON (m.roleid = b.oid) \
+                       WHERE m.member = r.oid) as memberof \
+                 , r.rolreplication \
+                 , r.rolbypassrls \
+                 FROM pg_catalog.pg_roles r \
+                 WHERE r.rolname !~ '^pg_' \
+                 ORDER BY 1";
+            let messages = member_client
+                .simple_query(psql_du)
+                .await
+                .context("role-catalog: psql \\du")?;
+            let mut memberof = None;
+            for message in messages {
+                if let SimpleQueryMessage::Row(row) = message
+                    && row.get(0) == Some(member.as_str())
+                {
+                    memberof = row.get(8).map(str::to_string);
+                    break;
+                }
+            }
+            let memberof = memberof.context("psql \\du must list the member")?;
+            ensure!(
+                memberof.contains(RBAC_TEAM_A)
+                    && memberof.contains(&format!("{RBAC_TEAM_A}_users")),
+                "psql \\du memberof missing the domain memberships: {memberof}"
+            );
+
+            // A domain admin can manage the two membership roles, including
+            // revoking and re-granting them, but not the admin role.
+            admin_client
+                .batch_execute(&format!("REVOKE {RBAC_TEAM_A}_users FROM {member}"))
+                .await
+                .context("role-catalog: revoke the users role")?;
+            let remaining: i64 = admin_client
+                .query_one(
+                    "SELECT count(*) FROM pg_auth_members m
+                     JOIN pg_roles r ON r.oid = m.roleid
+                     JOIN pg_roles u ON u.oid = m.member
+                     WHERE r.rolname = $1 AND u.rolname = $2",
+                    &[&format!("{RBAC_TEAM_A}_users"), &member],
+                )
+                .await
+                .context("role-catalog: read the revoked membership")?
+                .get(0);
+            ensure!(remaining == 0, "REVOKE left a membership behind");
+            admin_client
+                .batch_execute(&format!("GRANT {RBAC_TEAM_A}_users TO {member}"))
+                .await
+                .context("role-catalog: grant the users role")?;
+            let restored: i64 = admin_client
+                .query_one(
+                    "SELECT count(*) FROM pg_auth_members m
+                     JOIN pg_roles r ON r.oid = m.roleid
+                     JOIN pg_roles u ON u.oid = m.member
+                     WHERE r.rolname = $1 AND u.rolname = $2",
+                    &[&format!("{RBAC_TEAM_A}_users"), &member],
+                )
+                .await
+                .context("role-catalog: read the restored membership")?
+                .get(0);
+            ensure!(restored == 1, "GRANT did not restore the membership");
+            ensure!(
+                sqlstate(
+                    &admin_client,
+                    &format!("GRANT {RBAC_TEAM_A}_admins TO {member}")
+                )
+                .await?
+                    == "42501",
+                "a domain admin must not grant the admin role"
             );
 
             reference

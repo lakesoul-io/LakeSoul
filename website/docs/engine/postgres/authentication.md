@@ -267,8 +267,15 @@ REVOKE ALL ON t FROM bob;
   within the five-second ACL cache for other sessions and the S3 proxy. When a
   refresh changes visibility, prepared statements on that connection are
   replanned before execution, so a revoke cannot be bypassed by an old plan.
-- Role membership, `WITH GRANT OPTION` and group ACLs are not implemented.
-  Column privileges and row-level security are supported, including
+- Role membership is exposed under `--rbac`: `pg_roles` and
+  `pg_auth_members` come from the metadata PostgreSQL catalog with real OIDs,
+  `psql \du` reports `memberof`, and `GRANT <role> TO <user>` /
+  `REVOKE <role> FROM <user>` change real PostgreSQL memberships. A domain
+  administrator may manage `<domain>` and `<domain>_users`; role-based table
+  ACLs, `SET ROLE`, `WITH GRANT OPTION` and group ACLs are not implemented.
+  `CREATE ROLE` for non-login group roles is not implemented; grants accept
+  roles that already exist in the metadata PostgreSQL catalog. Column
+  privileges and row-level security are supported, including
   `psql \d` / `\dp`; see
   [Row-level security and column privileges](row-level-security.md).
 

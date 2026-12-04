@@ -126,6 +126,86 @@ impl ParsedAcl {
     }
 }
 
+/// A PostgreSQL role-membership GRANT/REVOKE.
+#[derive(Debug, Clone)]
+struct ParsedRoleGrant {
+    grant: bool,
+    roles: Vec<String>,
+    members: Vec<String>,
+}
+
+impl ParsedRoleGrant {
+    fn verb(&self) -> &'static str {
+        if self.grant {
+            "GRANT ROLE"
+        } else {
+            "REVOKE ROLE"
+        }
+    }
+}
+
+/// PostgreSQL spells a role membership grant as `GRANT role TO member`;
+/// sqlparser only understands the explicit `GRANT ROLE role TO member` form.
+/// Insert the keyword when the token after GRANT/REVOKE is not a privilege
+/// keyword. Privilege statements are left untouched.
+pub(crate) fn rewrite_role_grant(sql: &str) -> Option<String> {
+    let trimmed = sql.trim_start();
+    let leading = &sql[..sql.len() - trimmed.len()];
+    let (verb, rest) = if trimmed
+        .get(..5)
+        .is_some_and(|word| word.eq_ignore_ascii_case("grant"))
+        && trimmed
+            .get(5..)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    {
+        ("GRANT", trimmed.get(5..)?)
+    } else if trimmed
+        .get(..6)
+        .is_some_and(|word| word.eq_ignore_ascii_case("revoke"))
+        && trimmed
+            .get(6..)
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    {
+        ("REVOKE", trimmed.get(6..)?)
+    } else {
+        return None;
+    };
+    let first = rest
+        .split_whitespace()
+        .next()?
+        .trim_end_matches([';', ','])
+        .to_ascii_uppercase();
+    if first == "ROLE" || is_privilege_keyword(&first) {
+        return None;
+    }
+    let body = rest.trim_start();
+    Some(format!("{leading}{verb} ROLE {body}"))
+}
+
+fn is_privilege_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "ALL"
+            | "SELECT"
+            | "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "TRUNCATE"
+            | "REFERENCES"
+            | "TRIGGER"
+            | "CREATE"
+            | "CONNECT"
+            | "EXECUTE"
+            | "TEMPORARY"
+            | "TEMP"
+            | "USAGE"
+            | "SET"
+            | "ALTER"
+            | "MAINTAIN"
+            | "GRANT"
+    )
+}
+
 /// Hook that owns SQL `GRANT` / `REVOKE` before the read-only guard sees them.
 pub(crate) struct AclStatementHook {
     client: MetaDataClientRef,
@@ -305,6 +385,136 @@ impl AclStatementHook {
 
     /// The table's effective access, falling back to a live lookup for a table
     /// another engine created after the last ACL view refresh.
+    async fn execute_role(
+        &self,
+        parsed: ParsedRoleGrant,
+        session_context: &SessionContext,
+        client: &mut dyn HookClient,
+    ) -> PgWireResult<Response> {
+        validate_statement(session_context, client.transaction_status(), parsed.verb())?;
+        let acl = pg_acl(session_context).expect("validated --rbac");
+        let domain = session_context
+            .state()
+            .config()
+            .options()
+            .extensions
+            .get::<crate::session::PgIdentityConfig>()
+            .and_then(|identity| identity.domain.clone())
+            .ok_or_else(|| {
+                feature_not_supported(
+                    "role grants require a domain on the connection".to_string(),
+                )
+            })?;
+        let policy =
+            crate::policy_rules::policy_session(session_context).ok_or_else(|| {
+                feature_not_supported("role grants require --rbac".to_string())
+            })?;
+        // A peer connection may have created the role or changed membership
+        // since this session loaded its snapshot. A role grant is rare, so
+        // re-read the directory before deciding.
+        policy
+            .reload_roles(self.client.as_ref())
+            .await
+            .map_err(|error| {
+                user_error("XX000", format!("reading role membership: {error}"))
+            })?;
+        let roles = policy.roles();
+        let domain_admin = acl.acl.view().is_domain_admin(&domain);
+
+        for role_name in &parsed.roles {
+            let role = roles.role_by_name(role_name).ok_or_else(|| {
+                user_error("42704", format!("role \"{role_name}\" does not exist"))
+            })?;
+            for member_name in &parsed.members {
+                let member = roles.role_by_name(member_name).ok_or_else(|| {
+                    user_error("42704", format!("role \"{member_name}\" does not exist"))
+                })?;
+                // A member may always leave a role; every other change needs
+                // superuser, ADMIN OPTION, or a domain-admin grant of a
+                // domain role.
+                let leaving = !parsed.grant && member_name == &self.user;
+                if !leaving
+                    && !self
+                        .role_grant_allowed(
+                            roles.as_ref(),
+                            &domain,
+                            domain_admin,
+                            role,
+                            member,
+                        )
+                        .await?
+                {
+                    return Err(user_error(
+                        INSUFFICIENT_PRIVILEGE,
+                        format!(
+                            "permission denied to {} role \"{role_name}\"",
+                            if parsed.grant { "grant" } else { "revoke" }
+                        ),
+                    ));
+                }
+                let result = if parsed.grant {
+                    self.client
+                        .grant_pg_role(&role.name, &member.name, false)
+                        .await
+                } else {
+                    self.client.revoke_pg_role(&role.name, &member.name).await
+                };
+                result.map_err(role_grant_error)?;
+            }
+        }
+        // The connection's `pg_roles` / `pg_auth_members` snapshot should
+        // reflect the change before the next statement.
+        policy
+            .reload_roles(self.client.as_ref())
+            .await
+            .map_err(|error| {
+                user_error("XX000", format!("refreshing role membership: {error}"))
+            })?;
+        Ok(Response::Execution(Tag::new(parsed.verb())))
+    }
+
+    async fn role_grant_allowed(
+        &self,
+        roles: &crate::role_catalog::RoleDirectory,
+        domain: &str,
+        domain_admin: bool,
+        role: &lakesoul_metadata::acl::PgRoleInfo,
+        member: &lakesoul_metadata::acl::PgRoleInfo,
+    ) -> PgWireResult<bool> {
+        let grantor = roles.role_by_name(&self.user);
+        if grantor.is_some_and(|role| role.superuser) {
+            return Ok(true);
+        }
+        // Do not let a non-superuser hand out a superuser role even through
+        // an admin grant on that role.
+        if role.superuser {
+            return Ok(false);
+        }
+        if let Some(grantor) = grantor
+            && roles.memberships().iter().any(|membership| {
+                membership.role_id == role.oid
+                    && membership.member_id == grantor.oid
+                    && membership.admin_option
+            })
+        {
+            return Ok(true);
+        }
+        // Domain administrators manage their own two membership roles. They
+        // cannot promote a user into `<domain>_admins`; that remains a
+        // superuser operation.
+        if domain_admin && (role.name == domain || role.name == format!("{domain}_users"))
+        {
+            return self
+                .client
+                .is_domain_user(domain, &member.name)
+                .await
+                .map_err(|error| {
+                    user_error("XX000", format!("reading domain users: {error}"))
+                });
+        }
+        Ok(false)
+    }
+
     async fn table_access(
         &self,
         acl: &PgAclSession,
@@ -342,6 +552,14 @@ impl QueryHook for AclStatementHook {
         client: &'a mut dyn HookClient,
     ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
         Box::pin(async move {
+            let role = match parse_role_grant(statement) {
+                Ok(Some(parsed)) => Some(parsed),
+                Ok(None) => None,
+                Err(error) => return Some(Err(error)),
+            };
+            if let Some(parsed) = role {
+                return Some(self.execute_role(parsed, session_context, client).await);
+            }
             let parsed = match parse_acl(statement, &self.namespace)? {
                 Ok(parsed) => parsed,
                 Err(error) => return Some(Err(error)),
@@ -359,6 +577,19 @@ impl QueryHook for AclStatementHook {
         Box::pin(async move {
             // Only syntax and session-level checks run at Parse. Table lookup and
             // authorization happen at Execute, like a normal PostgreSQL statement.
+            let role = match parse_role_grant(statement) {
+                Ok(Some(parsed)) => Some(parsed),
+                Ok(None) => None,
+                Err(error) => return Some(Err(error)),
+            };
+            if let Some(parsed) = role {
+                let validated = validate_statement(
+                    session_context,
+                    client.transaction_status(),
+                    parsed.verb(),
+                );
+                return Some(validated.map(|()| SessionSettingsHook::placeholder_plan()));
+            }
             let parsed = match parse_acl(statement, &self.namespace)? {
                 Ok(parsed) => parsed,
                 Err(error) => return Some(Err(error)),
@@ -381,6 +612,14 @@ impl QueryHook for AclStatementHook {
         client: &'a mut dyn HookClient,
     ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
         Box::pin(async move {
+            let role = match parse_role_grant(statement) {
+                Ok(Some(parsed)) => Some(parsed),
+                Ok(None) => None,
+                Err(error) => return Some(Err(error)),
+            };
+            if let Some(parsed) = role {
+                return Some(self.execute_role(parsed, session_context, client).await);
+            }
             let parsed = match parse_acl(statement, &self.namespace)? {
                 Ok(parsed) => parsed,
                 Err(error) => return Some(Err(error)),
@@ -409,6 +648,110 @@ fn parse_acl(statement: &Statement, database: &str) -> Option<PgWireResult<Parse
         Statement::Revoke(revoke) => Some(parse_revoke(revoke, database)),
         _ => None,
     }
+}
+
+/// Role membership is a separate statement shape: `GRANT role TO member` has
+/// no `ON` object and carries an `Action::Role`. Returning `None` leaves
+/// ordinary table ACL statements to [`parse_acl`].
+fn parse_role_grant(statement: &Statement) -> PgWireResult<Option<ParsedRoleGrant>> {
+    match statement {
+        Statement::Grant(grant) => {
+            let Some(roles) = role_actions(&grant.privileges)? else {
+                return Ok(None);
+            };
+            if grant.objects.is_some() {
+                return Err(feature_not_supported(
+                    "GRANT ROLE does not take an ON object".to_string(),
+                ));
+            }
+            if grant.with_grant_option {
+                return Err(feature_not_supported(
+                    "GRANT ROLE ... WITH ADMIN OPTION is not supported yet".to_string(),
+                ));
+            }
+            if grant.as_grantor.is_some()
+                || grant.granted_by.is_some()
+                || grant.current_grants.is_some()
+            {
+                return Err(feature_not_supported(
+                    "AS GRANTOR, GRANTED BY and CURRENT GRANTS are not \
+                     supported for role grants"
+                        .to_string(),
+                ));
+            }
+            Ok(Some(ParsedRoleGrant {
+                grant: true,
+                roles,
+                members: role_members(&grant.grantees)?,
+            }))
+        }
+        Statement::Revoke(revoke) => {
+            let Some(roles) = role_actions(&revoke.privileges)? else {
+                return Ok(None);
+            };
+            if revoke.objects.is_some() {
+                return Err(feature_not_supported(
+                    "REVOKE ROLE does not take an ON object".to_string(),
+                ));
+            }
+            if revoke.granted_by.is_some() {
+                return Err(feature_not_supported(
+                    "GRANTED BY is not supported for role grants".to_string(),
+                ));
+            }
+            Ok(Some(ParsedRoleGrant {
+                grant: false,
+                roles,
+                members: role_members(&revoke.grantees)?,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn role_actions(privileges: &Privileges) -> PgWireResult<Option<Vec<String>>> {
+    let Privileges::Actions(actions) = privileges else {
+        return Ok(None);
+    };
+    let mut roles = Vec::new();
+    for action in actions {
+        let Action::Role { role } = action else {
+            // A mixed statement keeps the table-ACL parser in charge.
+            return Ok(None);
+        };
+        let parts = name_parts(role)?;
+        let [role] = parts.as_slice() else {
+            return Err(feature_not_supported(
+                "a role name must be unqualified".to_string(),
+            ));
+        };
+        roles.push(role.clone());
+    }
+    Ok((!roles.is_empty()).then_some(roles))
+}
+
+fn role_members(
+    grantees: &[datafusion::sql::sqlparser::ast::Grantee],
+) -> PgWireResult<Vec<String>> {
+    let mut members = Vec::with_capacity(grantees.len());
+    for grantee in parse_grantees(grantees)? {
+        match grantee {
+            GranteeSpec::User { domain: None, name } => members.push(name),
+            GranteeSpec::User {
+                domain: Some(_), ..
+            } => {
+                return Err(feature_not_supported(
+                    "a role member must be an unqualified role name".to_string(),
+                ));
+            }
+            GranteeSpec::Public => {
+                return Err(feature_not_supported(
+                    "PUBLIC cannot be a role member".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(members)
 }
 
 fn parse_grant(grant: &Grant, database: &str) -> PgWireResult<ParsedAcl> {
@@ -882,12 +1225,47 @@ fn acl_refresh_error(error: impl std::fmt::Display) -> PgWireError {
     user_error("XX000", format!("refreshing table ACLs failed: {error}"))
 }
 
+fn role_grant_error(error: LakeSoulMetaDataError) -> PgWireError {
+    match error {
+        LakeSoulMetaDataError::PermissionDenied(message) => {
+            user_error(INSUFFICIENT_PRIVILEGE, message)
+        }
+        LakeSoulMetaDataError::NotFound(message) => user_error("42704", message),
+        LakeSoulMetaDataError::AlreadyExists(message) => user_error("42710", message),
+        other => user_error("XX000", format!("updating role membership failed: {other}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
     use datafusion::sql::sqlparser::parser::Parser;
 
     use super::*;
+
+    #[test]
+    fn rewrites_role_grants_without_touching_privileges() {
+        assert_eq!(
+            rewrite_role_grant("GRANT team_a TO bob").as_deref(),
+            Some("GRANT ROLE team_a TO bob")
+        );
+        assert_eq!(
+            rewrite_role_grant("REVOKE team_a FROM bob").as_deref(),
+            Some("REVOKE ROLE team_a FROM bob")
+        );
+        assert!(
+            rewrite_role_grant("GRANT INSERT, UPDATE ON t TO bob").is_none(),
+            "a privilege list must not become a role grant"
+        );
+        assert!(
+            rewrite_role_grant("GRANT SELECT ON t TO bob").is_none(),
+            "SELECT must stay a privilege"
+        );
+        assert!(
+            rewrite_role_grant("GRANT ROLE team_a TO bob").is_none(),
+            "an explicit ROLE keyword is already in the parser form"
+        );
+    }
 
     fn parse(sql: &str) -> Statement {
         Parser::parse_sql(&PostgreSqlDialect {}, sql)

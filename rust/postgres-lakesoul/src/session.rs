@@ -647,9 +647,23 @@ impl PgSessionFactory {
         } else {
             None
         };
+        let roles = if acl.is_some() {
+            match crate::role_catalog::RoleDirectory::load(self.meta_client.as_ref())
+                .await
+            {
+                Ok(roles) => Arc::new(roles),
+                Err(error) => {
+                    tracing::warn!(%error, "loading PostgreSQL roles failed; using an empty role directory");
+                    Arc::new(crate::role_catalog::RoleDirectory::default())
+                }
+            }
+        } else {
+            Arc::new(crate::role_catalog::RoleDirectory::default())
+        };
         let policy = acl.as_ref().map(|acl| {
             crate::policy_rules::PolicySession::new(
                 Arc::clone(acl),
+                Arc::clone(&roles),
                 identity.user.clone(),
                 token_domain.clone().into_iter().collect(),
                 identity.database.clone(),

@@ -25,6 +25,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
+use chrono::{DateTime, Utc};
+
 use crate::PUBLIC_PG_SCHEMA;
 use crate::error::{LakeSoulMetaDataError, Result};
 use crate::metadata_client::MetaDataClient;
@@ -607,6 +609,33 @@ impl TableAccess {
         // cannot be enforced at the file layer.
         true
     }
+}
+
+/// One PostgreSQL role, as stored in the metadata database's `pg_roles`.
+#[derive(Debug, Clone)]
+pub struct PgRoleInfo {
+    pub oid: i32,
+    pub name: String,
+    pub superuser: bool,
+    pub inherit: bool,
+    pub create_role: bool,
+    pub create_db: bool,
+    pub can_login: bool,
+    pub replication: bool,
+    pub conn_limit: i32,
+    pub valid_until: Option<DateTime<Utc>>,
+    pub bypass_rls: bool,
+    pub config: Vec<String>,
+}
+
+/// One direct PostgreSQL role membership (`pg_auth_members`).
+#[derive(Debug, Clone)]
+pub struct PgRoleMembership {
+    pub oid: i32,
+    pub role_id: i32,
+    pub member_id: i32,
+    pub grantor_id: i32,
+    pub admin_option: bool,
 }
 
 impl NamespaceAccess {
@@ -1548,6 +1577,119 @@ fn namespace_privilege(
 
 impl MetaDataClient {
     /// Load the ACL view for one user.
+    /// Load the PostgreSQL role directory and its direct membership edges.
+    ///
+    /// The pg-wire catalog exposes these rows as `pg_roles` and
+    /// `pg_auth_members`; role grants and, later, `SET ROLE` read the same
+    /// graph. The query deliberately selects only the columns present since
+    /// PostgreSQL 14 (`inherit_option`/`set_option` are newer).
+    pub async fn load_pg_role_catalog(
+        &self,
+    ) -> Result<(Vec<PgRoleInfo>, Vec<PgRoleMembership>)> {
+        let pooled = self.pooled_client();
+        let locked = pooled.lock().await;
+        let connection = locked.get(QueryType::RO).await?;
+        let role_rows = connection
+            .query(
+                "select oid::int4, rolname, rolsuper, rolinherit, rolcreaterole,
+                        rolcreatedb, rolcanlogin, rolreplication, rolconnlimit,
+                        rolvaliduntil, rolbypassrls, rolconfig
+                 from pg_roles
+                 order by rolname",
+                &[],
+            )
+            .await?;
+        let roles = role_rows
+            .into_iter()
+            .map(|row| PgRoleInfo {
+                oid: row.get(0),
+                name: row.get(1),
+                superuser: row.get(2),
+                inherit: row.get(3),
+                create_role: row.get(4),
+                create_db: row.get(5),
+                can_login: row.get(6),
+                replication: row.get(7),
+                conn_limit: row.get(8),
+                valid_until: row.get(9),
+                bypass_rls: row.get(10),
+                config: row.get::<_, Option<Vec<String>>>(11).unwrap_or_default(),
+            })
+            .collect();
+        let membership_rows = connection
+            .query(
+                "select oid::int4, roleid::int4, member::int4, grantor::int4,
+                        admin_option
+                 from pg_auth_members
+                 order by roleid, member",
+                &[],
+            )
+            .await?;
+        let memberships = membership_rows
+            .into_iter()
+            .map(|row| PgRoleMembership {
+                oid: row.get(0),
+                role_id: row.get(1),
+                member_id: row.get(2),
+                grantor_id: row.get(3),
+                admin_option: row.get(4),
+            })
+            .collect();
+        Ok((roles, memberships))
+    }
+
+    /// Grant one PostgreSQL role membership. Authorization happens in the
+    /// pg-wire hook; this runs the real `GRANT` so direct metadata clients and
+    /// `pg_auth_members` see the same edge.
+    pub async fn grant_pg_role(
+        &self,
+        role: &str,
+        member: &str,
+        admin_option: bool,
+    ) -> Result<()> {
+        let pooled = self.pooled_client();
+        let locked = pooled.lock().await;
+        let connection = locked.get(QueryType::RW).await?;
+        let role: String = connection
+            .query_one("select quote_ident($1::TEXT)", &[&role])
+            .await?
+            .get(0);
+        let member: String = connection
+            .query_one("select quote_ident($1::TEXT)", &[&member])
+            .await?
+            .get(0);
+        let suffix = if admin_option {
+            " with admin option"
+        } else {
+            ""
+        };
+        connection
+            .execute(&format!("grant {role} to {member}{suffix}"), &[])
+            .await?;
+        Ok(())
+    }
+
+    /// Revoke one PostgreSQL role membership. `granted_by` is accepted by the
+    /// pg-wire hook for audit/error context but PostgreSQL records the current
+    /// role as grantor.
+    pub async fn revoke_pg_role(&self, role: &str, member: &str) -> Result<()> {
+        let pooled = self.pooled_client();
+        let locked = pooled.lock().await;
+        let connection = locked.get(QueryType::RW).await?;
+        let role: String = connection
+            .query_one("select quote_ident($1::TEXT)", &[&role])
+            .await?
+            .get(0);
+        let member: String = connection
+            .query_one("select quote_ident($1::TEXT)", &[&member])
+            .await?
+            .get(0);
+        connection
+            .execute(&format!("revoke {role} from {member}"), &[])
+            .await?;
+        Ok(())
+    }
+
     pub async fn load_acl_view(&self, user: &str, domains: &[String]) -> Result<AclView> {
         AclView::load(self, user, domains).await
     }

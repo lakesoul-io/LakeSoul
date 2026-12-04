@@ -141,8 +141,8 @@ forward-only、非 holdable；`WITH HOLD`、`SCROLL` 和 backward fetch 会显�
 `OPERATOR(pg_catalog.=)` 语法，当前 parser 不接受）。数字 `to_char`
 pattern 未实现，会显式报错；在同一个 projection 里同时选择 `current_user` 和
 `session_user` 仍受兼容 parser 的 `current_user -> session_user` 重写限制。
-`psql \du` 已可用；`memberof` 列为空，因为角色成员关系尚未纳入 ACL 模型。
-SQLAlchemy
+`psql \du` 已可用；在 `--rbac` 下会显示真实 role OID 和 `memberof`。角色级表 ACL
+和 `SET ROLE` 仍未实现。SQLAlchemy
 的 `psycopg3` dialect 尚未纳入基线；它的 reflection 现在走已支持的 `SAVEPOINT`
 路径，但其余 reflection 查询仍有缺口。具体版本和每个缺口的状态见该目录的
 README。

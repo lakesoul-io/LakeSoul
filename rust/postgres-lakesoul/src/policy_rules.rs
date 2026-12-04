@@ -149,6 +149,7 @@ impl Default for PolicyContext {
 /// The per-connection policy state shared by the two rules and the DML hooks.
 pub(crate) struct PolicySession {
     pub(crate) acl: Arc<AclEntry>,
+    roles: parking_lot::RwLock<Arc<crate::role_catalog::RoleDirectory>>,
     pub(crate) user: String,
     pub(crate) domains: Vec<String>,
     /// The LakeSoul namespace this connection maps to `public`.
@@ -181,12 +182,14 @@ impl fmt::Debug for PolicySession {
 impl PolicySession {
     pub(crate) fn new(
         acl: Arc<AclEntry>,
+        roles: Arc<crate::role_catalog::RoleDirectory>,
         user: String,
         domains: Vec<String>,
         database: String,
     ) -> Arc<Self> {
         Arc::new(Self {
             acl,
+            roles: parking_lot::RwLock::new(roles),
             user,
             domains,
             database,
@@ -197,6 +200,23 @@ impl PolicySession {
             filtered: Mutex::new(HashSet::new()),
             policy_columns: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub(crate) fn roles(&self) -> Arc<crate::role_catalog::RoleDirectory> {
+        Arc::clone(&self.roles.read())
+    }
+
+    /// Re-read `pg_roles` / `pg_auth_members` after a role change on this
+    /// connection. Catalog virtual tables and `\du` use the new snapshot;
+    /// existing plans are not affected because roles do not participate in
+    /// table ACL planning yet.
+    pub(crate) async fn reload_roles(
+        &self,
+        client: &lakesoul_metadata::MetaDataClient,
+    ) -> lakesoul_metadata::Result<()> {
+        let roles = Arc::new(crate::role_catalog::RoleDirectory::load(client).await?);
+        *self.roles.write() = roles;
+        Ok(())
     }
 
     /// Start a new statement: clear the target/command context and the scans

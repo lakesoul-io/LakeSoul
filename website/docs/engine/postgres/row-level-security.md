@@ -365,8 +365,11 @@ the transfer.
   set-returning functions or volatile functions.
 - `row_security = force` is not accepted; use `ALTER TABLE ... FORCE ROW LEVEL
   SECURITY`.
-- Role membership and `SET ROLE` are not implemented: a connection acts as the
-  user in its token, with the domains the token carries.
+- Role membership is visible through `pg_roles` / `pg_auth_members` (with real
+  PostgreSQL OIDs and `\du` `memberof`), and a domain administrator can grant
+  or revoke the domain's membership roles. Table ACLs and policies remain
+  user/domain scoped, and `SET ROLE` is not implemented: a connection acts as
+  the user in its token, with the domains the token carries.
 - `ALTER USER` and `DROP USER` are not implemented.
 - `information_schema.role_table_grants` and `role_column_grants` are not
   provided. `table_privileges` and `column_privileges` are answered by virtual

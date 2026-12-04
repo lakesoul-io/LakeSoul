@@ -194,7 +194,14 @@ REVOKE ALL ON t FROM bob;
 - grantee 名字按原样保存。RBAC 部署还维护 `lakesoul_user` / `domain_user` 全局用户目录，供 `CREATE USER` 和 token 校验使用；仍然可以先授权、后建用户。
 - `ON ALL TABLES IN SCHEMA public` 只覆盖当前 database（即当前 namespace）中的表。
 - `GRANT` / `REVOKE` 立即提交，和 DDL 一样不支持在事务块内执行。当前连接立即生效；其他连接和 S3 proxy 在 5 秒 ACL 缓存内生效。ACL 视图刷新后如果可见权限发生变化，连接上的 prepared statement 会在执行前重新 plan，避免 revoke 后旧 plan 继续读表。
-- 角色成员、`WITH GRANT OPTION`、group ACL 暂不支持。列级权限和行级安全已经支持，包括 `psql \d` / `\dp`，见[行级安全与列级权限](row-level-security.md)。
+- `--rbac` 下会暴露角色成员关系：`pg_roles` / `pg_auth_members` 来自 metadata 的
+  PostgreSQL catalog，带真实 OID，`psql \du` 会显示 `memberof`；`GRANT <role> TO
+  <user>` / `REVOKE <role> FROM <user>` 会修改真实的 PostgreSQL 成员关系。域管理员
+  可以管理 `<domain>` 和 `<domain>_users`；角色级表 ACL、`SET ROLE`、
+  `WITH GRANT OPTION` 和 group ACL 仍未实现。`CREATE ROLE`（非登录 group role）
+  尚未实现；GRANT 只接受 metadata PostgreSQL catalog 中已存在的 role。列级权限
+  和行级安全已经支持，包括
+  `psql \d` / `\dp`，见[行级安全与列级权限](row-level-security.md)。
 
 ## 创建用户
 

@@ -198,6 +198,10 @@ impl UserStatementHook {
             )
             .await
             .map_err(create_user_error)?;
+        // A following GRANT in the same connection must see the new role.
+        if let Some(policy) = crate::policy_rules::policy_session(session_context) {
+            let _ = policy.reload_roles(self.client.as_ref()).await;
+        }
         Ok(Response::Execution(Tag::new("CREATE ROLE")))
     }
 }
