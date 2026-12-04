@@ -1635,6 +1635,112 @@ async fn role_catalog_and_membership_contract() -> Result<()> {
     .await
 }
 
+/// A table grant to a non-login role applies to its members, and a policy
+/// addressed to that role follows the same membership graph.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_acl_and_policy_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let team_a_namespace = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            let admin_b = unique("role_b_admin");
+            let admin_b_token = h.token(&admin_b, RBAC_TEAM_B)?;
+            h.ensure_token_user(&admin_b_token).await?;
+            let reference = h.connect_reference().await?;
+            reference
+                .execute(
+                    "INSERT INTO public.domain_admin(domain, user_name)
+                     VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    &[&RBAC_TEAM_B, &admin_b],
+                )
+                .await
+                .context("role-acl: make the team-B fixture a domain admin")?;
+            let admin_b_client =
+                connect_as(h, "role-acl-admin-b", &h.lake_namespace, &admin_b, &admin_b_token)
+                    .await?;
+            let carol = unique("role_carol");
+            admin_b_client
+                .batch_execute(&format!(
+                    "CREATE USER {carol} WITH PASSWORD 'role-acl-secret'"
+                ))
+                .await
+                .context("role-acl: create the team-B member")?;
+
+            let alice =
+                connect_as(h, "role-acl-alice", &team_a_namespace, "alice", &alice_token)
+                    .await?;
+            let table = unique("role_acl");
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await
+                .context("role-acl: create the team-A table")?;
+            alice
+                .batch_execute(&format!(
+                    "INSERT INTO {table} VALUES (1, 1), (2, 2)"
+                ))
+                .await
+                .context("role-acl: seed the team-A table")?;
+            alice
+                .batch_execute(&format!(
+                    "GRANT SELECT ON {table} TO {RBAC_TEAM_B}_users"
+                ))
+                .await
+                .context("role-acl: grant to the team-B group")?;
+
+            let carol_token = h.token(&carol, RBAC_TEAM_B)?;
+            let carol_client =
+                connect_as(h, "role-acl-carol", &team_a_namespace, &carol, &carol_token)
+                    .await
+                    .context("role-acl: the group grant makes the namespace visible")?;
+            let rows: i64 = carol_client
+                .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                .await
+                .context("role-acl: read through the group grant")?
+                .get(0);
+            ensure!(rows == 2, "group grant visible rows: {rows}");
+
+            alice
+                .batch_execute(&format!(
+                    "ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY role_rows ON {table} FOR SELECT TO {RBAC_TEAM_B}_users \
+                     USING (val = 1)"
+                ))
+                .await
+                .context("role-acl: create the role policy")?;
+            // A fresh connection loads the policy with its ACL view; another
+            // session's five-second TTL is not part of this contract.
+            let carol_client =
+                connect_as(h, "role-acl-carol-policy", &team_a_namespace, &carol, &carol_token)
+                    .await?;
+            let rows: i64 = carol_client
+                .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                .await
+                .context("role-acl: read through the role policy")?
+                .get(0);
+            ensure!(rows == 1, "role policy visible rows: {rows}");
+
+            reference
+                .execute(
+                    "DELETE FROM public.domain_admin
+                     WHERE domain = $1 AND user_name = $2",
+                    &[&RBAC_TEAM_B, &admin_b],
+                )
+                .await?;
+            alice
+                .batch_execute(&format!("DROP TABLE {table}"))
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
 /// Federation objects use the same default as LakeSoul tables: readable in the
 /// domain, writable only by the creator or a domain administrator.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

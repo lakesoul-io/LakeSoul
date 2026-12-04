@@ -77,4 +77,34 @@ impl RoleDirectory {
             .filter_map(|membership| self.role(membership.role_id))
             .collect()
     }
+
+    /// Names of every role `member` belongs to, transitively. Used for
+    /// role-targeted policies and group grants.
+    pub(crate) fn effective_role_names(&self, member: &str) -> Vec<String> {
+        let Some(member) = self.role_by_name(member) else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut pending = vec![member.oid];
+        while let Some(oid) = pending.pop() {
+            for membership in self
+                .memberships
+                .iter()
+                .filter(|membership| membership.member_id == oid)
+            {
+                if seen.insert(membership.role_id)
+                    && let Some(role) = self.role(membership.role_id)
+                {
+                    pending.push(role.oid);
+                }
+            }
+        }
+        let mut names: Vec<String> = seen
+            .into_iter()
+            .filter_map(|oid| self.role(oid))
+            .map(|role| role.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
 }

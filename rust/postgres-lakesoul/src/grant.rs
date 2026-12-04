@@ -274,7 +274,10 @@ impl AclStatementHook {
                 self.resolve_all(&acl, schemas, &session_domain).await?
             }
         };
-        let changes = build_changes(&parsed, &tables, &self.user)?;
+        let roles = crate::policy_rules::policy_session(session_context)
+            .map(|policy| policy.roles())
+            .unwrap_or_default();
+        let changes = build_changes(&parsed, &tables, &self.user, roles.as_ref())?;
         self.client
             .apply_acl_changes(&changes)
             .await
@@ -1085,12 +1088,24 @@ fn build_changes(
     parsed: &ParsedAcl,
     tables: &[TableAccess],
     granted_by: &str,
+    roles: &crate::role_catalog::RoleDirectory,
 ) -> PgWireResult<Vec<AclChange>> {
     let mut changes = Vec::new();
     for table in tables {
         for grantee in &parsed.grantees {
-            let (grantee_kind, grantee_domain, grantee_name) =
+            let (mut grantee_kind, mut grantee_domain, grantee_name) =
                 grantee.resolve(&table.domain);
+            // A non-login PostgreSQL role is a group; its members inherit the
+            // grant through pg_has_role. A login user keeps the direct user
+            // row so existing per-user catalog output is unchanged.
+            if grantee_kind == AclGranteeKind::User
+                && roles
+                    .role_by_name(&grantee_name)
+                    .is_some_and(|role| !role.can_login)
+            {
+                grantee_kind = AclGranteeKind::Group;
+                grantee_domain = table.domain.clone();
+            }
             if let Some(action) = parsed.table {
                 match action {
                     AclAction::Grant(privilege) => {

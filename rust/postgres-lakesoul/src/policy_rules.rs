@@ -206,6 +206,10 @@ impl PolicySession {
         Arc::clone(&self.roles.read())
     }
 
+    pub(crate) fn role_names(&self) -> Vec<String> {
+        self.roles().effective_role_names(&self.user)
+    }
+
     /// Re-read `pg_roles` / `pg_auth_members` after a role change on this
     /// connection. Catalog virtual tables and `\du` use the new snapshot;
     /// existing plans are not affected because roles do not participate in
@@ -432,6 +436,7 @@ impl RowPolicyRule {
         let mut parse = |sql: &str| parse_policy_expr(state, schema.as_ref(), sql);
 
         let mut predicates = Vec::new();
+        let role_names = self.session.role_names();
         match statement.command {
             PolicyCommand::Insert | PolicyCommand::Select | PolicyCommand::All => {
                 predicates.push(policy_predicate(
@@ -440,6 +445,7 @@ impl RowPolicyRule {
                     false,
                     &self.session.user,
                     &self.session.domains,
+                    &role_names,
                     &mut parse,
                 )?);
             }
@@ -452,6 +458,7 @@ impl RowPolicyRule {
                             false,
                             &self.session.user,
                             &self.session.domains,
+                            &role_names,
                             &mut parse,
                         )?);
                     }
@@ -461,6 +468,7 @@ impl RowPolicyRule {
                         false,
                         &self.session.user,
                         &self.session.domains,
+                        &role_names,
                         &mut parse,
                     )?);
                 } else {
@@ -470,6 +478,7 @@ impl RowPolicyRule {
                         false,
                         &self.session.user,
                         &self.session.domains,
+                        &role_names,
                         &mut parse,
                     )?);
                 }
@@ -618,6 +627,7 @@ fn policy_predicate(
     for_check: bool,
     user: &str,
     domains: &[String],
+    role_names: &[String],
     parse: &mut impl FnMut(&str) -> DFResult<DfExpr>,
 ) -> DFResult<DfExpr> {
     let policies: Vec<&RowPolicy> = access
@@ -625,7 +635,7 @@ fn policy_predicate(
         .iter()
         .filter(|policy| {
             policy.command.covers(command)
-                && policy.applies_to(user, domains, &access.domain)
+                && policy.applies_to(user, domains, &access.domain, role_names)
         })
         .collect();
     let permissive: Vec<&&RowPolicy> =
@@ -878,6 +888,7 @@ pub(crate) async fn guard_insert(
         true,
         &policy.user,
         &policy.domains,
+        &policy.role_names(),
         &mut parse,
     )
     .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
@@ -944,6 +955,7 @@ pub(crate) fn guard_insert_columns(
         true,
         &policy.user,
         &policy.domains,
+        &policy.role_names(),
         &mut parse,
     )
     .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
@@ -1160,6 +1172,7 @@ pub(crate) fn guard_update_check(
         true,
         &policy.user,
         &policy.domains,
+        &policy.role_names(),
         &mut parse,
     )
     .map_err(|error| PgWireError::ApiError(Box::new(error)))?;

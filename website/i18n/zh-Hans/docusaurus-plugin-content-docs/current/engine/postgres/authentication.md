@@ -197,10 +197,10 @@ REVOKE ALL ON t FROM bob;
 - `--rbac` 下会暴露角色成员关系：`pg_roles` / `pg_auth_members` 来自 metadata 的
   PostgreSQL catalog，带真实 OID，`psql \du` 会显示 `memberof`；`GRANT <role> TO
   <user>` / `REVOKE <role> FROM <user>` 会修改真实的 PostgreSQL 成员关系。域管理员
-  可以管理 `<domain>` 和 `<domain>_users`；角色级表 ACL、`SET ROLE`、
-  `WITH GRANT OPTION` 和 group ACL 仍未实现。`CREATE ROLE`（非登录 group role）
-  尚未实现；GRANT 只接受 metadata PostgreSQL catalog 中已存在的 role。列级权限
-  和行级安全已经支持，包括
+  可以管理 `<domain>` 和 `<domain>_users`。对非登录 role 的表/列授权会通过
+  `pg_has_role` 作用于其成员；`SET ROLE` 和 `WITH GRANT OPTION` 仍未实现。
+  `CREATE ROLE`（非登录 group role）尚未实现；GRANT 只接受 metadata PostgreSQL
+  catalog 中已存在的 role。列级权限和行级安全已经支持，包括
   `psql \d` / `\dp`，见[行级安全与列级权限](row-level-security.md)。
 
 ## 创建用户

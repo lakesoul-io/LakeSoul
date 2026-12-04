@@ -84,6 +84,8 @@ impl Privilege {
 pub enum AclGranteeKind {
     /// One user identified by `(grantee_domain, grantee)`.
     User,
+    /// A PostgreSQL role; `grantee` is the role name.
+    Group,
     /// Every user of `grantee_domain`; `grantee` is `*`.
     Domain,
 }
@@ -92,6 +94,7 @@ impl AclGranteeKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
+            Self::Group => "group",
             Self::Domain => "domain",
         }
     }
@@ -169,16 +172,28 @@ impl PolicyRole {
         }
     }
 
-    pub fn matches(&self, user: &str, domains: &[String], table_domain: &str) -> bool {
+    pub fn matches(
+        &self,
+        user: &str,
+        domains: &[String],
+        table_domain: &str,
+        roles: &[String],
+    ) -> bool {
         match self {
             Self::Public => true,
             Self::User { name } => {
-                name == user
-                    && (is_public_domain(table_domain)
-                        || domains.iter().any(|domain| domain == table_domain))
+                // A role target is global: membership is enough even when the
+                // role member acts in another domain. A user target keeps the
+                // same-domain rule used by table ACLs.
+                roles.iter().any(|role| role == name)
+                    || (name == user
+                        && (is_public_domain(table_domain)
+                            || domains.iter().any(|domain| domain == table_domain)))
             }
             Self::UserInDomain { domain, name } => {
-                name == user && domains.iter().any(|candidate| candidate == domain)
+                roles.iter().any(|role| role == name)
+                    || (name == user
+                        && domains.iter().any(|candidate| candidate == domain))
             }
         }
     }
@@ -198,12 +213,18 @@ pub struct RowPolicy {
 }
 
 impl RowPolicy {
-    pub fn applies_to(&self, user: &str, domains: &[String], table_domain: &str) -> bool {
+    pub fn applies_to(
+        &self,
+        user: &str,
+        domains: &[String],
+        table_domain: &str,
+        role_names: &[String],
+    ) -> bool {
         self.roles.is_empty()
             || self
                 .roles
                 .iter()
-                .any(|role| role.matches(user, domains, table_domain))
+                .any(|role| role.matches(user, domains, table_domain, role_names))
     }
 }
 
@@ -831,8 +852,11 @@ impl AclView {
                                  and a.grantee = $1)
                              or (a.grantee_kind = 'domain'
                                  and a.grantee_domain = ti.domain
-                                 and ti.domain = any($2)))
-                         order by case a.grantee_kind when 'user' then 0 else 1 end
+                                 and ti.domain = any($2))
+                             or (a.grantee_kind = 'group'
+                                 and lakesoul_user_is_role($1, a.grantee)))
+                         order by case a.grantee_kind
+                                  when 'user' then 0 when 'group' then 1 else 2 end
                          limit 1),
                         coalesce(ti.properties, '{}'::json)::text,
                         coalesce(nullif(ti.pg_schema, ''), 'public')
@@ -1029,8 +1053,11 @@ async fn load_table_extras(
             "select table_id, grantee_domain, grantee_kind, grantee,
                     column_name, privilege
              from table_column_acl
-             where table_id = any($1)",
-            &[&table_ids],
+             where table_id = any($1)
+               and (grantee_kind in ('user', 'domain')
+                    or (grantee_kind = 'group'
+                        and lakesoul_user_is_role($2, table_column_acl.grantee)))",
+            &[&table_ids, &user],
         )
         .await?;
     for row in &column_rows {
@@ -1053,6 +1080,9 @@ async fn load_table_extras(
                 domains.iter().any(|domain| domain == &grantee_domain) && grantee == user
             }
             "domain" => same_domain && grantee_domain == table_domain && grantee == "*",
+            // The SQL above already filtered group rows to memberships of
+            // `$2`; the role and the member are both global.
+            "group" => true,
             _ => false,
         };
         if applies {
@@ -1094,8 +1124,11 @@ impl AclView {
                                  and a.grantee = $1)
                              or (a.grantee_kind = 'domain'
                                  and a.grantee_domain = ti.domain
-                                 and ti.domain = any($3)))
-                         order by case a.grantee_kind when 'user' then 0 else 1 end
+                                 and ti.domain = any($3))
+                             or (a.grantee_kind = 'group'
+                                 and lakesoul_user_is_role($1, a.grantee)))
+                         order by case a.grantee_kind
+                                  when 'user' then 0 when 'group' then 1 else 2 end
                          limit 1),
                         coalesce(ti.properties, '{}'::json)::text,
                         coalesce(nullif(ti.pg_schema, ''), 'public')
@@ -1191,8 +1224,11 @@ impl AclView {
                                  and a.grantee = $1)
                              or (a.grantee_kind = 'domain'
                                  and a.grantee_domain = ti.domain
-                                 and ti.domain = any($3)))
-                         order by case a.grantee_kind when 'user' then 0 else 1 end
+                                 and ti.domain = any($3))
+                             or (a.grantee_kind = 'group'
+                                 and lakesoul_user_is_role($1, a.grantee)))
+                         order by case a.grantee_kind
+                                  when 'user' then 0 when 'group' then 1 else 2 end
                          limit 1),
                         coalesce(ti.properties, '{}'::json)::text,
                         coalesce(nullif(ti.pg_schema, ''), 'public')
