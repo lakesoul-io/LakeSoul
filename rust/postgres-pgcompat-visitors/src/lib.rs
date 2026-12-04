@@ -18,10 +18,82 @@ use std::ops::ControlFlow;
 use datafusion::sql::sqlparser::ast::{
     DataType as SqlDataType, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentList, FunctionArguments, Ident, LimitClause, ObjectName, Query,
-    SetExpr, Statement, TableFactor, Value, ValueWithSpan, Visit, VisitMut, Visitor,
-    VisitorMut,
+    SetExpr, Statement, TableAliasColumnDef, TableFactor, Value, ValueWithSpan, Visit,
+    VisitMut, Visitor, VisitorMut,
 };
 use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+
+/// Name the column of `generate_series(...) x` after its alias, as PostgreSQL
+/// does.
+///
+/// PostgreSQL gives a function that returns a scalar type, used in `FROM` with
+/// a table alias and no column list, one column named after the alias:
+/// `SELECT x FROM generate_series(1, 3) x`. DataFusion names that column
+/// `value` whatever the alias, so the query fails to bind `x`. The rewrite
+/// spells the PostgreSQL meaning out as `generate_series(1, 3) AS x(x)`.
+///
+/// An explicit column list, `WITH ORDINALITY`, another schema's function and an
+/// unaliased call are left alone; an unaliased call keeps DataFusion's `value`
+/// column. (`pg_catalog.generate_series` reaches here unqualified: the
+/// compatibility parser drops `pg_catalog.`.) Returns `None` when nothing changed or the SQL does not
+/// parse (the planner reports the syntax error).
+pub fn rewrite_scalar_function_aliases(sql: &str) -> Option<String> {
+    if !sql.to_ascii_lowercase().contains("generate_series") {
+        return None;
+    }
+    let statements = datafusion_postgres::datafusion_pg_catalog::sql::PostgresCompatibilityParser::new()
+        .parse(sql)
+        .ok()?;
+    let mut visitor = ScalarFunctionAliasVisitor { changed: false };
+    let mut rewritten = Vec::with_capacity(statements.len());
+    for mut statement in statements {
+        let _ = VisitMut::visit(&mut statement, &mut visitor);
+        rewritten.push(statement.to_string());
+    }
+    visitor.changed.then(|| rewritten.join("; "))
+}
+
+struct ScalarFunctionAliasVisitor {
+    changed: bool,
+}
+
+impl VisitorMut for ScalarFunctionAliasVisitor {
+    type Break = ();
+
+    fn pre_visit_table_factor(
+        &mut self,
+        factor: &mut TableFactor,
+    ) -> ControlFlow<Self::Break> {
+        if let TableFactor::Table {
+            name,
+            args: Some(_),
+            alias: Some(alias),
+            with_ordinality: false,
+            ..
+        } = factor
+            && alias.columns.is_empty()
+            && is_generate_series(name)
+        {
+            alias.columns.push(TableAliasColumnDef {
+                name: alias.name.clone(),
+                data_type: None,
+            });
+            self.changed = true;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// An unqualified `generate_series`, as the planner resolves it.
+fn is_generate_series(name: &ObjectName) -> bool {
+    matches!(name.0.as_slice(), [part] if part.as_ident().is_some_and(|ident| {
+        if ident.quote_style.is_some() {
+            ident.value == "generate_series"
+        } else {
+            ident.value.eq_ignore_ascii_case("generate_series")
+        }
+    }))
+}
 
 /// Rewrite pgjdbc/PG wire bytea literals into `decode('...', 'hex')` calls.
 pub fn rewrite_bytea_literals(sql: &str) -> PgWireResult<Option<String>> {
@@ -427,4 +499,57 @@ fn references_pg_cursors_impl(statement: &Statement) -> bool {
     let mut detector = Detector(false);
     let _ = Visit::visit(statement, &mut detector);
     detector.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rewrite_scalar_function_aliases;
+
+    #[test]
+    fn generate_series_alias_names_its_column() {
+        for (sql, expected) in [
+            (
+                "SELECT x FROM generate_series(1, 3) x",
+                "SELECT x FROM generate_series(1, 3) x (x)",
+            ),
+            (
+                "SELECT g FROM GENERATE_SERIES(1, 3) AS g WHERE g > 1",
+                "SELECT g FROM GENERATE_SERIES(1, 3) AS g (g) WHERE g > 1",
+            ),
+            (
+                "SELECT \"X\" FROM generate_series(1, 3) \"X\"",
+                "SELECT \"X\" FROM generate_series(1, 3) \"X\" (\"X\")",
+            ),
+            (
+                "SELECT * FROM t WHERE id IN (SELECT s FROM generate_series(1, 2) s)",
+                "SELECT * FROM t WHERE id IN (SELECT s FROM generate_series(1, 2) s (s))",
+            ),
+            // The compatibility parser drops `pg_catalog.`: the same function.
+            (
+                "SELECT x FROM pg_catalog.generate_series(1, 3) x",
+                "SELECT x FROM generate_series(1, 3) x (x)",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_scalar_function_aliases(sql).as_deref(),
+                Some(expected),
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_forms_are_left_alone() {
+        for sql in [
+            "SELECT i FROM generate_series(1, 3) AS t(i)",
+            "SELECT value FROM generate_series(1, 3)",
+            "SELECT x FROM generate_series(1, 3) WITH ORDINALITY x",
+            "SELECT x FROM \"Generate_Series\"(1, 3) x",
+            "SELECT x FROM range(1, 3) x",
+            "SELECT generate_series FROM t x",
+            "SELECT x FROM generate_series(1, 3 x",
+        ] {
+            assert_eq!(rewrite_scalar_function_aliases(sql), None, "{sql}");
+        }
+    }
 }

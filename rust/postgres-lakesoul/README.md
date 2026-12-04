@@ -130,15 +130,16 @@ record has original SQL/output line references. The first selection contains
 unchanged and answers come from PostgreSQL's checked-in outputs. Of these,
 48 queries and all 41 setup statements enter `tests/slt/pg/upstream/` and the
 ordinary four protocol/execution runners. The second selection adds 22
-self-contained queries from `aggregates.sql` and `window.sql`: 12 pass the normal
-runners and 10 reproduce incompatibilities. CI needs no source downloads.
+self-contained queries from `aggregates.sql` and `window.sql`: 18 run in the
+normal gate, including six `RANGE` frame queries near the `smallint`/`int`/`bigint`
+limits enabled by the `generate_series` alias fix. CI needs no source downloads.
 
-The 22 incompatible queries across both batches keep strict PostgreSQL answers
+The 16 incompatible queries across both batches keep strict PostgreSQL answers
 in `tests/known_defects/upstream/`. They cover USING ordering/binding, FULL JOIN
-merged keys, scalar UNION parsing, simple FLOAT formatting, outer references in
-aggregate FILTER, scalar `generate_series` alias binding and sliding boolean
-aggregates. They do not count as passing coverage and are exercised by one named
-ignored test. It first validates the reference PostgreSQL answers, then checks
+merged keys, scalar UNION parsing, simple FLOAT formatting, the scale of an
+unconstrained `::numeric` cast, outer references in aggregate FILTER and sliding
+boolean aggregates. They are not counted as passing coverage. One named ignored
+test first validates the reference PostgreSQL answers, then checks
 every LakeSoul query in all four protocol/execution combinations and reports all
 failures; a fixture failure still stops that suite. Run it explicitly:
 
@@ -167,6 +168,15 @@ same file keeps a null-safe `EXISTS` a membership test, and
 `LEFT SEMI/ANTI JOIN ... IS NOT DISTINCT FROM`, which PostgreSQL cannot parse.
 IVM restores the counted plan to the semi/anti join before optimizing it for
 analysis and maintains the counts from the join.
+
+`SELECT x FROM generate_series(1, 3) x` uses the table alias as the column
+name in both simple and extended queries (`tests/slt/pg/queries.slt`).
+Explicit column lists and `WITH ORDINALITY` are unchanged, as are other
+functions. Unaliased `generate_series(...)` still exposes `value` rather than
+PostgreSQL's `generate_series`.
+
+An unconstrained `::numeric` cast still uses `Decimal(38, 10)`: `1::numeric`
+prints `1.0000000000` instead of PostgreSQL's `1`.
 
 Local validation on 2026-11-16 used an isolated PostgreSQL 18.6 metadata
 instance: legacy/v2 each **4 passed / 1 ignored** in `sqllogic`, and each

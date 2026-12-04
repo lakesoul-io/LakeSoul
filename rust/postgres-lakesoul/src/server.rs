@@ -196,6 +196,9 @@ fn rewrite_special_statements(sql: &str) -> PgWireResult<String> {
     // psql's `\d` policy query is replaced by the compatibility parser's
     // blacklist; rewrite it to a projection the planner can run.
     let sql = crate::catalog_compat::rewrite(&sql).unwrap_or(sql);
+    // `generate_series(...) x` names its column `x` in PostgreSQL.
+    let sql =
+        postgres_pgcompat_visitors::rewrite_scalar_function_aliases(&sql).unwrap_or(sql);
     // psycopg2 and other libpq clients send bytea parameters as text
     // literals (`'\\x...'::bytea`). Decode them before DataFusion's raw
     // Utf8 -> Binary cast can store the literal characters.
