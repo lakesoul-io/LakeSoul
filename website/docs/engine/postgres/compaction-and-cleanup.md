@@ -111,7 +111,7 @@ the workers; the result is published to the source metadata database as a
 
 The coordinator uses a built-in policy. L0 processing starts at four L0 files in a bucket. Rolling is enabled for all eligible tables by default, with a 256 MiB input target for L1 merges. The CLI has no flag for a per-table rolling list or for changing that target. When migrating from Spark, account for any tables you previously left out of rolling.
 
-Rust compaction supports hash-bucketed tables with default merge semantics. Blob compaction is unsupported. Exclude tables that require a custom merge operator with `--exclude-table`.
+Rust compaction supports hash-bucketed tables with default merge semantics. Parquet blob compaction preserves tagged values and existing packs. Each new data file receives a `.blobref` listing the packs referenced by its input bucket. Every input in a selected blob bucket must have a readable sidecar with a JSON `packs` array, including `[]` for inline-only data. A missing sidecar fails compaction of that partition before the bucket writes any files. Blobs in Vortex files are unsupported. Exclude tables that require a custom merge operator with `--exclude-table`.
 
 Use `--exclude-namespace` and `--exclude-table` to keep internal, mirror or
 test tables out of discovery. A candidate that is already stale in the source

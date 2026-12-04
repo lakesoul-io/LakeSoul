@@ -118,6 +118,7 @@ pub struct CompactionTask {
     policy: CompactionPolicy,
     policy_revision: String,
     table_descriptor: Option<CompactionTableDescriptor>,
+    blob_columns: Option<String>,
 }
 
 /// A changed partition and the validated results that produced it.
@@ -181,10 +182,12 @@ pub fn policy_revision(policy: &CompactionPolicy) -> Result<String> {
     Ok(revision)
 }
 
-pub fn build_table_descriptor(
+/// Build the per-partition compaction descriptor and return the table's
+/// `blob_columns` policy so the coordinator can inject it into reader options.
+fn build_compaction_table_descriptor(
     table: &TableInfo,
     partition: &PartitionInfo,
-) -> Result<CompactionTableDescriptor> {
+) -> Result<(CompactionTableDescriptor, Option<String>)> {
     if table.table_id != partition.table_id {
         return Err(execution_error(
             "compaction table and partition identities disagree",
@@ -204,16 +207,14 @@ pub fn build_table_descriptor(
         serde_json::from_str(&table.properties).map_err(execution_error)?;
     // Spark table properties are string-valued. A blank value does not
     // activate blob handling in CompactBucketIO.
-    match properties.get(lakesoul_io::config::OPTION_KEY_BLOB_COLUMNS) {
-        None | Some(serde_json::Value::Null) => {}
-        Some(serde_json::Value::String(value)) if value.trim().is_empty() => {}
-        Some(serde_json::Value::String(_)) => {
-            return Err(DataFusionError::NotImplemented(
-                "blob compaction is not supported".into(),
-            ));
+    let blob_columns = match properties.get(lakesoul_io::config::OPTION_KEY_BLOB_COLUMNS)
+    {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(value)) => {
+            (!value.trim().is_empty()).then(|| value.clone())
         }
         Some(_) => return Err(execution_error("blob_columns must be a string")),
-    }
+    };
     let hash_bucket_num = match properties.get("hashBucketNum") {
         Some(serde_json::Value::String(value)) => {
             value.parse::<i64>().map_err(execution_error)?
@@ -286,7 +287,12 @@ pub fn build_table_descriptor(
         merge_operators: BTreeMap::new(),
     };
     descriptor.validate_for_execution()?;
-    Ok(descriptor)
+    if blob_columns.is_some() && descriptor.physical_format != "parquet" {
+        return Err(DataFusionError::NotImplemented(
+            "blob compaction requires Parquet".into(),
+        ));
+    }
+    Ok((descriptor, blob_columns))
 }
 
 impl CompactionCoordinator {
@@ -301,7 +307,9 @@ impl CompactionCoordinator {
             execution_error("compaction execution session is not configured")
         })?;
         let policy = resolve_policy(&config.policy, &input.table)?;
-        let table_descriptor = if let Some(highest) = input.active_files.first() {
+        let (table_descriptor, blob_columns) = if let Some(highest) =
+            input.active_files.first()
+        {
             // Discovery returns files in descending level order.
             if highest.level > policy.max_level {
                 return Err(execution_error(format!(
@@ -309,9 +317,11 @@ impl CompactionCoordinator {
                     highest.file.path, highest.level, policy.max_level
                 )));
             }
-            Some(build_table_descriptor(&input.table, &input.partition)?)
+            let (table, blob_columns) =
+                build_compaction_table_descriptor(&input.table, &input.partition)?;
+            (Some(table), blob_columns)
         } else {
-            None
+            (None, None)
         };
         let policy_revision = policy_revision(&policy)?;
         Ok(CompactionTask {
@@ -320,6 +330,7 @@ impl CompactionCoordinator {
             policy,
             policy_revision,
             table_descriptor,
+            blob_columns,
         })
     }
 
@@ -408,6 +419,23 @@ impl CompactionCoordinator {
         let (session, config) = self.execution.as_ref().ok_or_else(|| {
             execution_error("compaction execution session is not configured")
         })?;
+        let mut reader_options = config.reader_options.clone();
+        // Only the source table declares blob columns. This wire option also
+        // makes older workers reject blob runs before touching any files.
+        if reader_options
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(lakesoul_io::config::OPTION_KEY_BLOB_COLUMNS))
+        {
+            return Err(execution_error(
+                "blob_columns must come from table properties",
+            ));
+        }
+        if let Some(columns) = &task.blob_columns {
+            reader_options.insert(
+                lakesoul_io::config::OPTION_KEY_BLOB_COLUMNS.into(),
+                columns.clone(),
+            );
+        }
         let descriptor = CompactionDescriptor {
             protocol_version: CODEC_VERSION,
             task_id: task.task_id.clone(),
@@ -416,7 +444,7 @@ impl CompactionCoordinator {
             })?,
             partition_desc: task.input.partition.partition_desc.clone(),
             policy: task.policy.clone(),
-            reader_options: config.reader_options.clone(),
+            reader_options,
             writer_options: config.writer_options.clone(),
             runs,
         };
@@ -607,8 +635,12 @@ impl CompactionCoordinator {
             .0
             .task_ctx();
         for path in output.run_outputs.iter().flat_map(|r| &r.created_paths) {
-            if let Err(error) =
-                super::compaction::remove_attempt_output(&context, path).await
+            if let Err(error) = super::compaction::remove_attempt_output(
+                &context,
+                path,
+                task.blob_columns.is_some(),
+            )
+            .await
             {
                 tracing::warn!(%id, %path, %error, "failed to remove unpublished output");
             }
