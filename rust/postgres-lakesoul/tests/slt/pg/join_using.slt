@@ -1,0 +1,170 @@
+# USING and NATURAL joins merge each join key into one column. Its value is
+# the left key for INNER and LEFT joins, the right key for RIGHT joins, and
+# COALESCE(left, right) for FULL joins; SELECT * lists the merged columns
+# first, and an unqualified name means the merged column wherever it is used.
+statement ok
+CREATE TABLE ju_a (k INTEGER, x INTEGER)
+
+statement ok
+CREATE TABLE ju_b (k INTEGER, y INTEGER)
+
+statement ok
+CREATE TABLE ju_c (k INTEGER, z INTEGER)
+
+statement ok
+CREATE TABLE ju_d (x INTEGER, k INTEGER)
+
+statement count 3
+INSERT INTO ju_a VALUES (1, 10), (2, 20), (NULL, 30)
+
+statement count 2
+INSERT INTO ju_b VALUES (2, 200), (3, 300)
+
+statement count 2
+INSERT INTO ju_c VALUES (3, 3000), (4, 4000)
+
+statement count 2
+INSERT INTO ju_d VALUES (10, 1), (20, 2)
+
+query III rowsort
+SELECT * FROM ju_a JOIN ju_b USING (k)
+----
+2 20 200
+
+query III rowsort
+SELECT * FROM ju_a LEFT JOIN ju_b USING (k)
+----
+1 10 NULL
+2 20 200
+NULL 30 NULL
+
+query III rowsort
+SELECT * FROM ju_a RIGHT JOIN ju_b USING (k)
+----
+2 20 200
+3 NULL 300
+
+query III rowsort
+SELECT * FROM ju_a FULL JOIN ju_b USING (k)
+----
+1 10 NULL
+2 20 200
+3 NULL 300
+NULL 30 NULL
+
+query III rowsort
+SELECT * FROM ju_a NATURAL FULL JOIN ju_b
+----
+1 10 NULL
+2 20 200
+3 NULL 300
+NULL 30 NULL
+
+# The merged key comes first even when it is not a table's first column.
+query III rowsort
+SELECT * FROM ju_d JOIN ju_b USING (k)
+----
+2 20 200
+
+query III rowsort
+SELECT * FROM ju_b JOIN ju_d USING (k)
+----
+2 200 20
+
+# An unqualified key in WHERE, GROUP BY and the select list is the merged one.
+query III rowsort
+SELECT k, x, y FROM ju_a LEFT JOIN ju_b USING (k) WHERE k = 1
+----
+1 10 NULL
+
+query III rowsort
+SELECT k, x, y FROM ju_a FULL JOIN ju_b USING (k) WHERE k = 3
+----
+3 NULL 300
+
+query II rowsort
+SELECT k, COUNT(*) FROM ju_a FULL JOIN ju_b USING (k) GROUP BY k
+----
+1 1
+2 1
+3 1
+NULL 1
+
+# A qualified key keeps its own side's value.
+query III rowsort
+SELECT ju_a.k, ju_b.k, k FROM ju_a FULL JOIN ju_b USING (k)
+----
+1 NULL 1
+2 2 2
+NULL 3 3
+NULL NULL NULL
+
+# In a subquery the merged key is found before an outer column of the same
+# name: every ju_c row sees the merged key 3 of the inner join.
+query I rowsort
+SELECT k FROM ju_c o WHERE EXISTS (SELECT 1 FROM ju_a FULL JOIN ju_b USING (k) WHERE k = 3)
+----
+3
+4
+
+# A chained FULL join matches on the merged key of the join before it.
+query IIII rowsort
+SELECT * FROM ju_a FULL JOIN ju_b USING (k) FULL JOIN ju_c USING (k)
+----
+1 10 NULL NULL
+2 20 200 NULL
+3 NULL 300 3000
+4 NULL NULL 4000
+NULL 30 NULL NULL
+
+# An aliased join exposes the merged key and each side's other columns.
+query III rowsort
+SELECT * FROM (ju_a FULL JOIN ju_b USING (k)) AS j
+----
+1 10 NULL
+2 20 200
+3 NULL 300
+NULL 30 NULL
+
+query I rowsort
+SELECT j.k FROM (ju_a FULL JOIN ju_b USING (k)) AS j WHERE j.k > 1
+----
+2
+3
+
+# Keys of different types merge to their common type: 65536 * 65536 fits a
+# BIGINT, not an INTEGER.
+statement ok
+CREATE TABLE ju_int (k INTEGER)
+
+statement ok
+CREATE TABLE ju_big (k BIGINT)
+
+statement count 1
+INSERT INTO ju_int VALUES (65536)
+
+statement count 1
+INSERT INTO ju_big VALUES (65536)
+
+query I
+SELECT k * k FROM ju_int JOIN ju_big USING (k)
+----
+4294967296
+
+statement ok
+DROP TABLE ju_int
+
+statement ok
+DROP TABLE ju_big
+
+statement ok
+DROP TABLE ju_a
+
+statement ok
+DROP TABLE ju_b
+
+statement ok
+DROP TABLE ju_c
+
+statement ok
+DROP TABLE ju_d

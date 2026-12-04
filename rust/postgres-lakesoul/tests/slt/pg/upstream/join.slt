@@ -1685,6 +1685,18 @@ SELECT *
 5 0 five -5
 5 0 five -5
 
+# upstream-sql: sql/join.sql:125-127
+# upstream-expected: expected/join.out:1613-1622
+query IITI rowsort
+SELECT *
+  FROM J1_TBL t1 (a, b, c) JOIN J2_TBL t2 (a, b) USING (b)
+  ORDER BY b, t1.a;
+----
+0 5 five NULL
+0 NULL zero NULL
+2 3 three 2
+4 1 one 2
+
 # upstream-sql: sql/join.sql:146-147
 # upstream-expected: expected/join.out:1680-1691
 query IITI rowsort
@@ -1890,6 +1902,14 @@ SELECT *
   FROM J1_TBL LEFT JOIN J2_TBL USING (i) WHERE (k = 1);
 ----
 
+# upstream-sql: sql/join.sql:210-211
+# upstream-expected: expected/join.out:1897-1902
+query IITI rowsort
+SELECT *
+  FROM J1_TBL LEFT JOIN J2_TBL USING (i) WHERE (i = 1);
+----
+1 4 one -1
+
 # upstream-sql: sql/join.sql:231-231
 # upstream-expected: expected/join.out:1933
 statement ok
@@ -1940,6 +1960,16 @@ INSERT INTO t3 VALUES ( 'cc', 23 );
 statement count 1
 INSERT INTO t3 VALUES ( 'dd', 33 );
 
+# upstream-sql: sql/join.sql:243-243
+# upstream-expected: expected/join.out:1943-1950
+query TIII rowsort
+SELECT * FROM t1 FULL JOIN t2 USING (name) FULL JOIN t3 USING (name);
+----
+bb 11 12 13
+cc NULL 22 23
+dd NULL NULL 33
+ee NULL 42 NULL
+
 # upstream-sql: sql/join.sql:250-254
 # upstream-expected: expected/join.out:1956-1965
 query TII rowsort
@@ -1965,6 +1995,20 @@ bb 12 13
 cc 22 23
 ee 42 NULL
 
+# upstream-sql: sql/join.sql:262-266
+# upstream-expected: expected/join.out:1979-1990
+query TII rowsort
+SELECT * FROM
+(SELECT * FROM t2) as s2
+FULL JOIN
+(SELECT * FROM t3) s3
+USING (name);
+----
+bb 12 13
+cc 22 23
+dd NULL 33
+ee 42 NULL
+
 # upstream-sql: sql/join.sql:270-273
 # upstream-expected: expected/join.out:1994-2002
 query TIIII rowsort
@@ -1988,6 +2032,19 @@ bb 12 2 13 3
 cc 22 2 23 3
 ee 42 2 NULL NULL
 
+# upstream-sql: sql/join.sql:280-283
+# upstream-expected: expected/join.out:2015-2025
+query TIIII rowsort
+SELECT * FROM
+(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2
+NATURAL FULL JOIN
+(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3;
+----
+bb 12 2 13 3
+cc 22 2 23 3
+dd NULL NULL 33 3
+ee 42 2 NULL NULL
+
 # upstream-sql: sql/join.sql:285-290
 # upstream-expected: expected/join.out:2027-2036
 query TIIIIII rowsort
@@ -1999,6 +2056,55 @@ NATURAL INNER JOIN
 (SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3;
 ----
 bb 11 1 12 2 13 3
+
+# upstream-sql: sql/join.sql:292-297
+# upstream-expected: expected/join.out:2038-2050
+query TIIIIII rowsort
+SELECT * FROM
+(SELECT name, n as s1_n, 1 as s1_1 FROM t1) as s1
+NATURAL FULL JOIN
+(SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2
+NATURAL FULL JOIN
+(SELECT name, n as s3_n, 3 as s3_2 FROM t3) s3;
+----
+bb 11 1 12 2 13 3
+cc NULL NULL 22 2 23 3
+dd NULL NULL NULL NULL 33 3
+ee NULL NULL 42 2 NULL NULL
+
+# upstream-sql: sql/join.sql:299-306
+# upstream-expected: expected/join.out:2052-2066
+query TIII rowsort
+SELECT * FROM
+(SELECT name, n as s1_n FROM t1) as s1
+NATURAL FULL JOIN
+  (SELECT * FROM
+    (SELECT name, n as s2_n FROM t2) as s2
+    NATURAL FULL JOIN
+    (SELECT name, n as s3_n FROM t3) as s3
+  ) ss2;
+----
+bb 11 12 13
+cc NULL 22 23
+dd NULL NULL 33
+ee NULL 42 NULL
+
+# upstream-sql: sql/join.sql:308-315
+# upstream-expected: expected/join.out:2068-2082
+query TIIII rowsort
+SELECT * FROM
+(SELECT name, n as s1_n FROM t1) as s1
+NATURAL FULL JOIN
+  (SELECT * FROM
+    (SELECT name, n as s2_n, 2 as s2_2 FROM t2) as s2
+    NATURAL FULL JOIN
+    (SELECT name, n as s3_n FROM t3) as s3
+  ) ss2;
+----
+bb 11 12 2 13
+cc NULL 22 2 23
+dd NULL NULL NULL 33
+ee NULL 42 2 NULL
 
 # upstream-sql: sql/join.sql:318-322
 # upstream-expected: expected/join.out:2085-2096
