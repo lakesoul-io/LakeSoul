@@ -713,3 +713,70 @@ async fn text(client: &tokio_postgres::Client, sql: &str) -> Result<String> {
         .with_context(|| format!("SQL={sql}"))?;
     row.try_get(0).with_context(|| format!("SQL={sql}"))
 }
+
+/// Schema DDL that LakeSoul cannot represent is refused explicitly instead
+/// of falling through to the generic read-only error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_ddl_refusals() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            let schema = format!("ddl_refuse_{}", uuid::Uuid::new_v4().simple());
+            command(h, &format!("CREATE SCHEMA {schema}")).await?;
+            command(h, &format!("CREATE TABLE {schema}.t (id INT)")).await?;
+
+            expect_sqlstate(
+                h,
+                &format!("DROP SCHEMA {schema} CASCADE"),
+                "0A000",
+                "DROP SCHEMA ... CASCADE must be refused",
+            )
+            .await?;
+            expect_sqlstate(
+                h,
+                &format!("COMMENT ON SCHEMA {schema} IS 'x'"),
+                "0A000",
+                "COMMENT ON SCHEMA must be refused",
+            )
+            .await?;
+            expect_sqlstate(
+                h,
+                &format!("ALTER SCHEMA {schema} RENAME TO {schema}_x"),
+                "0A000",
+                "ALTER SCHEMA must be refused",
+            )
+            .await?;
+            expect_sqlstate(
+                h,
+                &format!("SET SCHEMA '{schema}'"),
+                "0A000",
+                "SET SCHEMA to a custom schema must be refused",
+            )
+            .await?;
+            expect_sqlstate(
+                h,
+                &format!("SET search_path = '{schema}, public'"),
+                "0A000",
+                "SET search_path to a custom schema must be refused",
+            )
+            .await?;
+            command(h, "SET SCHEMA 'public'").await?;
+            command(h, "SET search_path = 'public, pg_catalog'").await?;
+            ensure_eq!(
+                scalar(
+                    &h.lake,
+                    &format!(
+                        "SELECT count(*) FROM pg_namespace WHERE nspname = '{schema}'"
+                    )
+                )
+                .await?,
+                1,
+                "a refused schema DDL must leave the schema in place"
+            );
+
+            command(h, &format!("DROP TABLE {schema}.t")).await?;
+            command(h, &format!("DROP SCHEMA {schema}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}

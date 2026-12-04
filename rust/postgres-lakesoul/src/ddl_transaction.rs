@@ -208,10 +208,16 @@ pub(crate) struct PendingAlter {
 }
 
 /// One net PostgreSQL schema change in a block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SchemaChange {
-    Create { if_not_exists: bool },
-    Drop { if_exists: bool },
+    Create {
+        if_not_exists: bool,
+        creator: String,
+        domain: String,
+    },
+    Drop {
+        if_exists: bool,
+    },
 }
 
 /// A normalized set of table DDL staged by one transaction block.
@@ -260,9 +266,15 @@ impl DdlChanges {
                 .schemas
                 .iter()
                 .map(|(schema, change)| match change {
-                    SchemaChange::Create { if_not_exists } => PgSchemaChange::Create {
+                    SchemaChange::Create {
+                        if_not_exists,
+                        creator,
+                        domain,
+                    } => PgSchemaChange::Create {
                         namespace: namespace.to_string(),
                         schema: schema.clone(),
+                        creator: creator.clone(),
+                        domain: domain.clone(),
                         if_not_exists: *if_not_exists,
                     },
                     SchemaChange::Drop { if_exists } => PgSchemaChange::Drop {
@@ -286,15 +298,27 @@ impl DdlChanges {
 
     /// Record a net schema create, cancelling an earlier drop of the same
     /// empty schema.
-    pub(crate) fn record_schema_create(&mut self, name: &str, if_not_exists: bool) {
-        match self.schemas.get(name).copied() {
+    pub(crate) fn record_schema_create(
+        &mut self,
+        name: &str,
+        if_not_exists: bool,
+        creator: String,
+        domain: String,
+    ) {
+        match self.schemas.get(name).cloned() {
             Some(SchemaChange::Drop { .. }) => {
                 self.schemas.remove(name);
             }
             Some(SchemaChange::Create { .. }) => {}
             None => {
-                self.schemas
-                    .insert(name.to_string(), SchemaChange::Create { if_not_exists });
+                self.schemas.insert(
+                    name.to_string(),
+                    SchemaChange::Create {
+                        if_not_exists,
+                        creator,
+                        domain,
+                    },
+                );
             }
         }
     }
@@ -302,7 +326,7 @@ impl DdlChanges {
     /// Record a net schema drop, cancelling an earlier create of the same
     /// schema in this block.
     pub(crate) fn record_schema_drop(&mut self, name: &str, if_exists: bool) {
-        match self.schemas.get(name).copied() {
+        match self.schemas.get(name).cloned() {
             Some(SchemaChange::Create { .. }) => {
                 self.schemas.remove(name);
             }

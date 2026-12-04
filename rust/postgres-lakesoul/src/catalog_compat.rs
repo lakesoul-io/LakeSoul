@@ -89,6 +89,7 @@ pub(crate) fn register_udfs(
         PrivilegeScope::Column,
         policy.clone(),
     )));
+    context.register_udf(ScalarUDF::from(PgSchemaPrivilege::new(policy.clone())));
     context.register_udf(ScalarUDF::from(PgClassRelacl::new(policy)));
     context.register_udf(ScalarUDF::from(PgGetExprPassthrough));
 }
@@ -402,6 +403,129 @@ impl PgPrivilege {
             }
             (PrivilegeScope::Column, None) => false,
         }
+    }
+}
+
+/// `has_schema_privilege`, evaluated against schema ownership and the
+/// namespace privilege.
+#[derive(Debug)]
+struct PgSchemaPrivilege {
+    policy: Option<Arc<PolicySession>>,
+}
+
+impl PgSchemaPrivilege {
+    fn new(policy: Option<Arc<PolicySession>>) -> Self {
+        Self { policy }
+    }
+
+    fn allows(&self, user: Option<&str>, schema: &str, privilege: &str) -> bool {
+        let Some(policy) = &self.policy else {
+            // No --rbac session: keep the stock "full access" behaviour.
+            return true;
+        };
+        if user.is_some_and(|user| user != policy.user) {
+            return false;
+        }
+        if matches!(
+            schema.to_ascii_lowercase().as_str(),
+            "pg_catalog" | "information_schema"
+        ) {
+            return true;
+        }
+        let view = policy.acl.view();
+        let Some(access) = view.schema_access(&policy.database, schema) else {
+            return false;
+        };
+        match privilege.to_ascii_uppercase().as_str() {
+            "USAGE" => access.can_use,
+            "CREATE" => access.can_create,
+            "ALL" => access.can_use && access.can_create,
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq for PgSchemaPrivilege {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.policy, &other.policy) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PgSchemaPrivilege {}
+
+impl std::hash::Hash for PgSchemaPrivilege {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if let Some(policy) = &self.policy {
+            Arc::as_ptr(policy).hash(state);
+        }
+    }
+}
+
+impl ScalarUDFImpl for PgSchemaPrivilege {
+    fn name(&self) -> &str {
+        "has_schema_privilege"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::one_of(
+                    vec![
+                        TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8]),
+                        TypeSignature::Exact(vec![
+                            DataType::Utf8,
+                            DataType::Utf8,
+                            DataType::Utf8,
+                        ]),
+                    ],
+                    Volatility::Stable,
+                )
+            });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let arrays: Vec<ArrayRef> = args
+            .args
+            .iter()
+            .map(|value| value.clone().into_array(args.number_rows))
+            .collect::<DFResult<_>>()?;
+        let strings: Vec<&StringArray> = arrays
+            .iter()
+            .map(|array| {
+                array.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "has_schema_privilege requires text arguments".to_string(),
+                    )
+                })
+            })
+            .collect::<DFResult<_>>()?;
+        let mut values = Vec::with_capacity(args.number_rows);
+        for index in 0..args.number_rows {
+            if strings.iter().any(|array| array.is_null(index)) {
+                values.push(false);
+                continue;
+            }
+            let (user, schema, privilege) = if strings.len() == 2 {
+                (None, strings[0].value(index), strings[1].value(index))
+            } else {
+                (
+                    Some(strings[0].value(index)),
+                    strings[1].value(index),
+                    strings[2].value(index),
+                )
+            };
+            values.push(self.allows(user, schema, privilege));
+        }
+        Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(values))))
     }
 }
 

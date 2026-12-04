@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire;
 use lakesoul_metadata::MetaDataClientRef;
-use lakesoul_metadata::acl::{AclView, ColumnPrivilegeKind, TableAccess};
+use lakesoul_metadata::acl::{AclView, ColumnPrivilegeKind, SchemaAccess, TableAccess};
 use parking_lot::{Mutex, RwLock};
 use pgwire::api::ClientInfo;
 use pgwire::api::results::Response;
@@ -307,6 +307,17 @@ fn pending_table_visible(session: &SessionContext, schema: &str, table: &str) ->
         .is_some_and(|state| state.pending_acl.can_access(schema, table))
 }
 
+/// Whether the open block created this schema and it is not hidden again.
+fn pending_schema_visible(session: &SessionContext, schema: &str) -> bool {
+    let Some(acl) = pg_acl(session) else {
+        return false;
+    };
+    let block = acl.transaction.lock();
+    block
+        .as_ref()
+        .is_some_and(|state| matches!(state.catalog.schema(schema), Some(Some(_))))
+}
+
 pub(crate) async fn require_table_write(
     session: &SessionContext,
     namespace: &str,
@@ -516,6 +527,111 @@ pub(crate) fn require_namespace_write(
         Ok(())
     } else {
         Err(insufficient(namespace))
+    }
+}
+
+fn schema_write_domain_allows(acl: &PgAclSession, access: &SchemaAccess) -> bool {
+    if access.is_public() {
+        return true;
+    }
+    match acl.cluster_domain.as_deref() {
+        Some(cluster) => access.domain == cluster,
+        None => true,
+    }
+}
+
+/// Require that the user may create objects in a PostgreSQL schema.
+///
+/// `public` keeps the namespace-write rule. A custom schema is created by its
+/// owner; a schema missing from the ACL view (created by a peer since the last
+/// refresh) falls back to namespace write, the same gate CREATE SCHEMA used.
+pub(crate) fn require_schema_create(
+    session: &SessionContext,
+    namespace: &str,
+    schema: &str,
+) -> PgWireResult<()> {
+    let Some(acl) = pg_acl(session) else {
+        return Ok(());
+    };
+    if schema.eq_ignore_ascii_case(lakesoul_metadata::PUBLIC_PG_SCHEMA) {
+        return require_namespace_write(session, namespace);
+    }
+    // Resolve existence first: a missing schema is 3F000, while an existing
+    // schema the ACL view has not refreshed yet is a permission decision.
+    crate::ddl::schema_for(session, namespace, schema)?;
+    let view = acl.acl.view();
+    let Some(access) = view.schema_access(namespace, schema) else {
+        if pending_schema_visible(session, schema) {
+            return Ok(());
+        }
+        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+            "ERROR".to_string(),
+            INSUFFICIENT_PRIVILEGE.to_string(),
+            format!("permission denied for schema {schema}"),
+        ))));
+    };
+    if !access.can_use {
+        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+            "ERROR".to_string(),
+            "3F000".to_string(),
+            format!("schema \"{schema}\" does not exist"),
+        ))));
+    }
+    if access.can_create && schema_write_domain_allows(&acl, &access) {
+        Ok(())
+    } else {
+        Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+            "ERROR".to_string(),
+            INSUFFICIENT_PRIVILEGE.to_string(),
+            format!("permission denied for schema {schema}"),
+        ))))
+    }
+}
+
+/// Require schema ownership/admin rights for schema DDL.
+pub(crate) fn require_schema_ddl(
+    session: &SessionContext,
+    namespace: &str,
+    schema: &str,
+) -> PgWireResult<()> {
+    let Some(acl) = pg_acl(session) else {
+        return Ok(());
+    };
+    if schema.eq_ignore_ascii_case(lakesoul_metadata::PUBLIC_PG_SCHEMA) {
+        return Err(user_error(
+            "0A000",
+            "cannot drop the public schema".to_string(),
+        ));
+    }
+    let view = acl.acl.view();
+    let Some(access) = view.schema_access(namespace, schema) else {
+        // A schema created in this block is not in the published ACL view yet.
+        // Anything else must wait for the ACL refresh; namespace write alone
+        // does not make another owner's schema droppable.
+        if pending_schema_visible(session, schema) {
+            return Ok(());
+        }
+        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+            "ERROR".to_string(),
+            INSUFFICIENT_PRIVILEGE.to_string(),
+            format!("permission denied for schema {schema}"),
+        ))));
+    };
+    if !access.can_use {
+        return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+            "ERROR".to_string(),
+            "3F000".to_string(),
+            format!("schema \"{schema}\" does not exist"),
+        ))));
+    }
+    if access.can_ddl() && schema_write_domain_allows(&acl, &access) {
+        Ok(())
+    } else {
+        Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+            "ERROR".to_string(),
+            INSUFFICIENT_PRIVILEGE.to_string(),
+            format!("permission denied for schema {schema}"),
+        ))))
     }
 }
 

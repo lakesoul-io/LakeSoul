@@ -565,6 +565,12 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
 
 ### 10.7 明确限制
 
+- 自定义 PostgreSQL schema 在 `pg.schemas.creator/domain` 记录归属：
+  namespace 读者拥有 `USAGE`，只有 schema 创建者或所属 domain 的管理员拥有
+  `CREATE`/`DROP`；`public` 继续沿用 namespace 写权限。显式
+  `GRANT/REVOKE ON SCHEMA` 未建模。`DROP SCHEMA ... CASCADE`、`ALTER SCHEMA`、
+  `COMMENT ON SCHEMA` 返回 `0A000`；`SET search_path` / `SET SCHEMA` 只接受
+  `public`/`pg_catalog`，自定义路径被明确拒绝。
 - 第一版不支持策略表达式中的子查询、聚合、窗口、volatile 函数。
 - `UPDATE ... RETURNING` / `INSERT ... RETURNING` 在 RLS 表上拒绝（返回
   `0A000`）；`INSERT ... RETURNING` 在只有列级 SELECT 授权的表上也拒绝。
@@ -597,8 +603,9 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   `file_path` 位于该表目录下，防止租户把其他表的文件塞进清理队列。
 - `table_acl` / `namespace_acl` 的读策略按表/namespace 可见性过滤，
   `domain_admin` 只显示本域和 public 域；避免普通 metadata 角色跨域枚举授权。
-- `CREATE SCHEMA` / `DROP SCHEMA` 都要求 namespace 写权限；schema 级别的
-  creator/owner 仍属于后续工作。
+- `CREATE SCHEMA` 记录 creator/domain；`DROP SCHEMA` 要求 namespace 写权限
+  以及 schema 创建者或 domain 管理员；在 custom schema 中建对象也要求该归属。
+  `public` 继续沿用 namespace 写权限。
 - service-only schema 也启用 RLS：`federation.servers` / `foreign_tables`
   按 domain（public 对象所有人可读），`user_mappings` 只对本人或空间管理员，
   `job.queries` 只对提交者和该 domain 的空间管理员；`ivm.*` 要求对 MV 目标表

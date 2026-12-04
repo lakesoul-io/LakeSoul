@@ -56,6 +56,8 @@ applied in version order.
 
 4.1 has not shipped, so every post-4.0 metadata change is folded into
 `V4000001__release_4_1_0.sql`, including `table_info.pg_schema`, the
-PostgreSQL schema registry and `pg.views`. Fresh deployments get the same
-objects from `script/meta_init.sql`. After 4.1 ships, add new versioned files
-instead of editing `V4000001`.
+PostgreSQL schema registry (`pg.schemas`, with each schema's `creator` and
+`domain`) and `pg.views`. Existing schemas adopt the namespace creator/domain
+during the upgrade. Fresh deployments get the same objects from
+`script/meta_init.sql`. After 4.1 ships, add new versioned files instead of
+editing `V4000001`.

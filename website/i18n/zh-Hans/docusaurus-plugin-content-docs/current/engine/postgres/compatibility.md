@@ -50,6 +50,15 @@ schema，且未实现 `CASCADE`。ACL、GRANT 和行策略按
 定位，`marts.t` 上的 vector/text 索引不会影响 `public.t`；
 `SHOW TAGS schema.table` 也会解析到同一张表。
 
+自定义 schema 会记录创建者与所属 domain。namespace 的读者可以使用该
+schema，但只有 owner 或所属 domain 的管理员可以在其中建对象或删除它；
+`has_schema_privilege(schema, 'USAGE'|'CREATE')` 按此规则返回。`public` 仍
+沿用 namespace 写权限。显式 `GRANT`/`REVOKE ON SCHEMA` 未建模。
+`DROP SCHEMA ... CASCADE`、`ALTER SCHEMA` 和 `COMMENT ON SCHEMA` 返回
+`0A000`，需要先清空 schema。`SET search_path` / `SET SCHEMA` 只接受
+`public` 和 `pg_catalog`：非限定名始终解析到 `public`，因此自定义路径会被
+明确拒绝，而不是接受成误导性的 no-op。
+
 ## 拒绝
 
 以下操作返回 SQLSTATE `0A000`，而不是被静默忽略：
@@ -73,6 +82,12 @@ schema，且未实现 `CASCADE`。ACL、GRANT 和行策略按
 - btree/hash/GiST/BRIN 索引、表达式/多列/部分索引
 - `DROP INDEX`、`REINDEX INDEX/SCHEMA/DATABASE`（改用
   `lakesoul_drop_vector_index` 和 `REINDEX TABLE`）
+- `CREATE SCHEMA AUTHORIZATION`、`DROP SCHEMA ... CASCADE`、`ALTER SCHEMA`、
+  `COMMENT ON SCHEMA`；需要先用 `DROP TABLE`/`DROP VIEW` 清空 schema
+- `GRANT`/`REVOKE ... ON SCHEMA`；schema 访问由创建者/domain 和 namespace
+  权限决定
+- 指向 `public`/`pg_catalog` 以外 schema 的 `SET search_path` / `SET SCHEMA`；
+  请使用 schema 限定名
 - DDL 里的 `STORED AS` / `LOCATION`（改用 `WITH (file_format = ...)`）
 - PostgreSQL 扩展、PL/pgSQL、`LISTEN`/`NOTIFY`
 

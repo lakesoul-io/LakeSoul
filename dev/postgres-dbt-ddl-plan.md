@@ -53,12 +53,16 @@ Spark/Flink:  catalog (LakeSoul)            -> database (namespace) -> table
   the PostgreSQL identity. Non-public tables deliberately have no
   `table_name_id` row, so Spark/Flink keep their three-level catalog and only
   see `public`.
-- `pg.schemas` is the registry of PostgreSQL-only schema names. It makes an
-  empty schema visible to every connection (dbt creates schemas before models)
-  and lets a long-lived connection discover a peer-created schema through the
-  refreshed catalog snapshot.
+- `pg.schemas` is the registry of PostgreSQL-only schema names, with the
+  creator and domain that own the schema. It makes an empty schema visible to
+  every connection (dbt creates schemas before models) and lets a long-lived
+  connection discover a peer-created schema through the refreshed catalog
+  snapshot.
 - `CREATE SCHEMA` / `DROP SCHEMA` are supported; `public` is implicit and
-  cannot be dropped. `DROP SCHEMA CASCADE` is not implemented yet.
+  cannot be dropped. Namespace readers have `USAGE`; only the schema owner or
+  a domain administrator has `CREATE`/`DROP` (`has_schema_privilege` reports
+  it). Explicit `GRANT/REVOKE ON SCHEMA` is not modeled. `DROP SCHEMA
+  CASCADE`, `ALTER SCHEMA` and `COMMENT ON SCHEMA` are refused with `0A000`.
 - DML keeps the resolved schema: the physical planner re-reads the target by
   `(namespace, pg_schema, name)`, and CTAS builds a qualified INSERT target.
 - The catalog snapshot also carries `(schema, table)` names, so
@@ -66,7 +70,8 @@ Spark/Flink:  catalog (LakeSoul)            -> database (namespace) -> table
 - dbt adapter: `generate_schema_name`, `create_schema`, `list_schemas` and
   `check_schema_exists` support custom schemas. The default naming convention
   is dbt's `<target schema>_<custom schema>`.
-- Limits: `search_path` is not implemented (names must be schema-qualified);
+- Limits: unqualified names always resolve through `public`; `SET search_path`
+  / `SET SCHEMA` accept only `public`/`pg_catalog` and refuse a custom path.
   `DROP SCHEMA CASCADE` is a follow-up. ACLs, grants and policies are keyed by
   `(namespace, pg_schema, table_name)`, so same-named public and custom tables
   have independent access rules.
