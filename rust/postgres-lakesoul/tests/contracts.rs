@@ -15,6 +15,10 @@ mod support;
 #[path = "support/pg_commit_proxy.rs"]
 mod pg_commit_proxy;
 
+/// Two-writer race runner shared by the race contracts.
+#[path = "support/write_race.rs"]
+mod write_race;
+
 #[path = "contracts/acl_contract.rs"]
 mod acl_contract;
 
@@ -48,6 +52,9 @@ mod temp_table_contract;
 #[path = "contracts/detached_query_contract.rs"]
 mod detached_query_contract;
 
+#[path = "contracts/dropped_identity_contract.rs"]
+mod dropped_identity_contract;
+
 #[path = "contracts/harness_cleanup_contract.rs"]
 mod harness_cleanup_contract;
 
@@ -56,6 +63,9 @@ mod index_ddl_contract;
 
 #[path = "contracts/insert_contract.rs"]
 mod insert_contract;
+
+#[path = "contracts/insert_race_contract.rs"]
+mod insert_race_contract;
 
 #[path = "contracts/ivm_contract.rs"]
 mod ivm_contract;
@@ -105,8 +115,14 @@ mod type_contract;
 #[path = "contracts/update_contract.rs"]
 mod update_contract;
 
+#[path = "contracts/version_moved_contract.rs"]
+mod version_moved_contract;
+
 #[path = "contracts/view_contract.rs"]
 mod view_contract;
+
+#[path = "contracts/writer_check_contract.rs"]
+mod writer_check_contract;
 
 #[path = "contracts/upsert_contract.rs"]
 mod upsert_contract;

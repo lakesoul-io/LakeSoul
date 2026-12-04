@@ -5,7 +5,7 @@
 //! Client transaction identity locks, with an independent coordinator and
 //! PostgreSQL lock-state barriers instead of timing-based collision attempts.
 
-use crate::support::{self, Harness};
+use crate::support::{self, Harness, TableIdentity};
 use anyhow::{Context, Result, bail, ensure};
 use std::time::Duration;
 use tokio_postgres::{Client, NoTls};
@@ -60,14 +60,11 @@ async fn command(client: &Client, simple: bool, sql: &str) -> Result<()> {
     Ok(())
 }
 
-async fn create(h: &Harness, name: &str) -> Result<String> {
+async fn create(h: &Harness, name: &str) -> Result<TableIdentity> {
     h.lake
         .batch_execute(&format!("CREATE TABLE {name} (id INTEGER)"))
         .await?;
-    Ok(h.reference.query_one(
-        "SELECT table_id FROM public.table_info WHERE table_namespace=$1 AND table_name=$2",
-        &[&h.lake_namespace, &name],
-    ).await?.get(0))
+    h.table_identity(name).await
 }
 
 async fn holder(h: &Harness, table_id: &str) -> Result<i32> {
@@ -78,32 +75,11 @@ async fn holder(h: &Harness, table_id: &str) -> Result<i32> {
     ).await.context("table access must retain a real metadata transaction")?.get(0))
 }
 
-async fn no_owned_metadata(h: &Harness, id: &str) -> Result<()> {
-    for table in [
-        "table_info",
-        "table_name_id",
-        "table_path_id",
-        "partition_info",
-        "data_commit_info",
-    ] {
-        let count: i64 = h
-            .reference
-            .query_one(
-                &format!("SELECT count(*) FROM public.{table} WHERE table_id=$1"),
-                &[&id],
-            )
-            .await?
-            .get(0);
-        ensure!(count == 0, "old id {id} left {count} rows in {table}");
-    }
-    Ok(())
-}
-
 async fn begin_is_lazy(h: &Harness, peer: &Client) -> Result<()> {
     let id = create(h, "tx_lazy").await?;
     let client = h.connect_lake().await?;
     client.batch_execute("BEGIN; SELECT 1").await?;
-    let label = format!("lakesoul-tx:{id}");
+    let label = format!("lakesoul-tx:{}", id.table_id);
     let count: i64 = h
         .reference
         .query_one(
@@ -118,7 +94,7 @@ async fn begin_is_lazy(h: &Harness, peer: &Client) -> Result<()> {
     );
     command(peer, true, "DROP TABLE tx_lazy").await?;
     client.batch_execute("ROLLBACK").await?;
-    no_owned_metadata(h, &id).await?;
+    h.assert_dropped(&id).await?;
     eprintln!(
         "PASS transaction-lock lazy BEGIN permits peer DROP before first table access"
     );
@@ -138,7 +114,7 @@ async fn read_lock(h: &Harness, peer: &Client, simple: bool, ending: &str) -> Re
     } else {
         client.as_ref().unwrap().query(&prepared, &[]).await?;
     }
-    let pid = holder(h, &id).await?;
+    let pid = holder(h, &id.table_id).await?;
     let drop_sql = format!("DROP TABLE {table}");
     let drop = command(peer, simple, &drop_sql);
     tokio::pin!(drop);
@@ -152,7 +128,7 @@ async fn read_lock(h: &Harness, peer: &Client, simple: bool, ending: &str) -> Re
         command(client.as_ref().unwrap(), simple, ending).await?;
     }
     drop.await?;
-    no_owned_metadata(h, &id).await?;
+    h.assert_dropped(&id).await?;
     eprintln!(
         "PASS transaction-lock read simple={simple} ending={ending} metadata_pid={pid}"
     );
@@ -175,7 +151,7 @@ async fn write_lock(
         !pending.is_empty(),
         "the transaction must own real staged files"
     );
-    let pid = holder(h, &id).await?;
+    let pid = holder(h, &id.table_id).await?;
     let drop_sql = format!("DROP TABLE {table}");
     let drop = command(peer, simple, &drop_sql);
     tokio::pin!(drop);
@@ -185,7 +161,7 @@ async fn write_lock(
     }
     command(&client, simple, ending).await?;
     drop.await?;
-    no_owned_metadata(h, &id).await?;
+    h.assert_dropped(&id).await?;
     let files = h.table_file_bytes(&table).await?;
     if ending == "ROLLBACK" {
         ensure!(files.is_empty(), "ROLLBACK leaked staged files");
@@ -232,7 +208,7 @@ async fn cancellation_releases_a_waiting_lock(h: &Harness) -> Result<()> {
     admin
         .query_one(
             "SELECT 1 FROM public.table_info WHERE table_id=$1 FOR UPDATE",
-            &[&id],
+            &[&id.table_id],
         )
         .await?;
     let client = h.connect_lake().await?;
@@ -255,7 +231,7 @@ async fn cancellation_releases_a_waiting_lock(h: &Harness) -> Result<()> {
     // The metadata query must be cancelled too: ROLLBACK cannot remain queued
     // behind it while the administrator still holds the conflicting lock.
     command(&client, true, "ROLLBACK").await?;
-    let label = format!("lakesoul-tx:{id}");
+    let label = format!("lakesoul-tx:{}", id.table_id);
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let count: i64 = h
@@ -300,7 +276,7 @@ async fn ddl_and_data_publish_with_retained_locks(
     ] {
         command(&client, true, sql).await?;
     }
-    holder(h, &id).await?;
+    holder(h, &id.table_id).await?;
     let count: i64 = peer
         .query_one("SELECT count(*) FROM tx_ddl_existing", &[])
         .await?
@@ -343,7 +319,7 @@ async fn rollback_to_savepoint_preserves_earlier_locks(
     ] {
         command(&client, true, sql).await?;
     }
-    let pid = holder(h, &id).await?;
+    let pid = holder(h, &id.table_id).await?;
     ensure!(client.query("SELECT 1 / 0", &[]).await.is_err());
     command(&client, true, "ROLLBACK TO SAVEPOINT s").await?;
     command(peer, true, "DROP TABLE tx_save_after").await?;
@@ -356,7 +332,7 @@ async fn rollback_to_savepoint_preserves_earlier_locks(
     command(&client, true, "RELEASE SAVEPOINT s").await?;
     command(&client, true, "COMMIT").await?;
     drop.await?;
-    no_owned_metadata(h, &id).await
+    h.assert_dropped(&id).await
 }
 
 async fn failed_statement_releases_locks(h: &Harness, peer: &Client) -> Result<()> {
@@ -365,7 +341,7 @@ async fn failed_statement_releases_locks(h: &Harness, peer: &Client) -> Result<(
     client
         .batch_execute("BEGIN; SELECT count(*) FROM tx_error_release")
         .await?;
-    holder(h, &id).await?;
+    holder(h, &id.table_id).await?;
     ensure!(
         client.query("SELECT 1 / 0", &[]).await.is_err(),
         "statement must fail"
@@ -373,7 +349,7 @@ async fn failed_statement_releases_locks(h: &Harness, peer: &Client) -> Result<(
     command(peer, true, "DROP TABLE tx_error_release").await?;
     client.batch_execute("COMMIT").await?;
     client.batch_execute("SELECT 1").await?;
-    no_owned_metadata(h, &id).await?;
+    h.assert_dropped(&id).await?;
     eprintln!(
         "PASS transaction-lock failed statement aborts metadata before explicit ROLLBACK"
     );
@@ -385,17 +361,10 @@ async fn stale_drop_preserves_replacement_indexes(
     peer: &Client,
 ) -> Result<()> {
     let old = create(h, "tx_replaced").await?;
-    let path: String = h
-        .reference
-        .query_one(
-            "SELECT table_path FROM public.table_info WHERE table_id=$1",
-            &[&old],
-        )
-        .await?
-        .get(0);
+    let path = old.table_path.clone();
     command(peer, true, "DROP TABLE tx_replaced").await?;
     let new = create(h, "tx_replaced").await?;
-    ensure!(new != old);
+    ensure!(new.table_id != old.table_id && new.table_path == path);
     let prefix = format!(
         "{}/_vector_index/guard",
         lakesoul_metadata::index_catalog::normalize_index_prefix(&path)
@@ -404,12 +373,14 @@ async fn stale_drop_preserves_replacement_indexes(
     let meta = lakesoul_metadata::MetaDataClient::from_env().await?;
     ensure!(
         !meta
-            .delete_table_by_table_id_cascade_if_exists(&old, &path)
+            .delete_table_by_table_id_cascade_if_exists(&old.table_id, &path)
             .await?,
         "old identity must report zero deletions"
     );
     ensure!(
-        meta.delete_table_info_by_id_and_path(&old, &path).await? == 0,
+        meta.delete_table_info_by_id_and_path(&old.table_id, &path)
+            .await?
+            == 0,
         "legacy DAO must also report zero deletions"
     );
     let kept: i64 = h
@@ -422,7 +393,7 @@ async fn stale_drop_preserves_replacement_indexes(
         .get(0);
     ensure!(kept == 1, "zero-row old DROP removed a replacement's index");
     let commit = lakesoul_metadata_proto::entity::DataCommitInfo {
-        table_id: old.clone(),
+        table_id: old.table_id.clone(),
         partition_desc: "-5".to_owned(),
         commit_id: Some(lakesoul_metadata_proto::entity::Uuid { high: 11, low: 17 }),
         commit_op: lakesoul_metadata_proto::entity::CommitOp::AppendCommit as i32,
@@ -435,7 +406,7 @@ async fn stale_drop_preserves_replacement_indexes(
         ),
         "independent staging must reject a dropped parent"
     );
-    no_owned_metadata(h, &old).await?;
+    h.assert_dropped(&old).await?;
     command(peer, true, "DROP TABLE tx_replaced").await?;
     let removed: i64 = h
         .reference
@@ -449,7 +420,7 @@ async fn stale_drop_preserves_replacement_indexes(
         removed == 0,
         "the replacement's own DROP must remove its index"
     );
-    no_owned_metadata(h, &new).await?;
+    h.assert_dropped(&new).await?;
     eprintln!(
         "PASS transaction-lock stale DROP preserves replacement index; staging rejects old identity"
     );
@@ -462,7 +433,7 @@ async fn alter_waits_for_reader(h: &Harness, peer: &Client) -> Result<()> {
     reader
         .batch_execute("BEGIN; SELECT count(*) FROM tx_alter")
         .await?;
-    let pid = holder(h, &id).await?;
+    let pid = holder(h, &id.table_id).await?;
     let alter = command(peer, false, "ALTER TABLE tx_alter ADD COLUMN extra BIGINT");
     tokio::pin!(alter);
     tokio::select! {
@@ -473,7 +444,7 @@ async fn alter_waits_for_reader(h: &Harness, peer: &Client) -> Result<()> {
     alter.await?;
     reader.query("SELECT extra FROM tx_alter", &[]).await?;
     command(peer, true, "DROP TABLE tx_alter").await?;
-    no_owned_metadata(h, &id).await?;
+    h.assert_dropped(&id).await?;
     eprintln!("PASS transaction-lock ALTER waits for the client's table-identity lock");
     Ok(())
 }
@@ -489,7 +460,7 @@ async fn deleted_identity_is_not_rebound(h: &Harness, peer: &Client) -> Result<(
     admin
         .query_one(
             "SELECT 1 FROM public.table_info WHERE table_id=$1 FOR UPDATE",
-            &[&id],
+            &[&id.table_id],
         )
         .await?;
     let reader = h.connect_lake().await?;
@@ -513,7 +484,7 @@ async fn deleted_identity_is_not_rebound(h: &Harness, peer: &Client) -> Result<(
         admin
             .execute(
                 &format!("DELETE FROM public.{table} WHERE table_id=$1"),
-                &[&id],
+                &[&id.table_id],
             )
             .await?;
     }
@@ -527,15 +498,15 @@ async fn deleted_identity_is_not_rebound(h: &Harness, peer: &Client) -> Result<(
     );
     reader.batch_execute("ROLLBACK").await?;
     let replacement = create(h, "tx_drop_wins").await?;
-    ensure!(replacement != id);
+    ensure!(replacement.table_id != id.table_id);
     let count: i64 = reader
         .query_one("SELECT count(*) FROM tx_drop_wins", &[])
         .await?
         .get(0);
     ensure!(count == 0);
     command(peer, true, "DROP TABLE tx_drop_wins").await?;
-    no_owned_metadata(h, &id).await?;
-    no_owned_metadata(h, &replacement).await?;
+    h.assert_dropped(&id).await?;
+    h.assert_dropped(&replacement).await?;
     eprintln!(
         "PASS transaction-lock first access waits for deletion then returns 42P01 without rebinding"
     );
@@ -558,7 +529,7 @@ async fn prepared_queries_without_scans_still_lock(
         let plan = reader.prepare(&sql).await?;
         reader.batch_execute("BEGIN").await?;
         ensure!(reader.query(&plan, &[]).await?.is_empty());
-        let pid = holder(h, &id).await.context("a prepared query must lock referenced tables even when optimization removes their scans")?;
+        let pid = holder(h, &id.table_id).await.context("a prepared query must lock referenced tables even when optimization removes their scans")?;
         let sql = format!("DROP TABLE {table}");
         let drop = command(peer, true, &sql);
         tokio::pin!(drop);
@@ -568,7 +539,7 @@ async fn prepared_queries_without_scans_still_lock(
         }
         command(&reader, true, "COMMIT").await?;
         drop.await?;
-        no_owned_metadata(h, &id).await?;
+        h.assert_dropped(&id).await?;
         eprintln!(
             "PASS transaction-lock prepared query retains identity despite removed scan subquery={subquery}"
         );

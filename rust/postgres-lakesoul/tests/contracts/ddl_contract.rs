@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail, ensure};
 use tokio_postgres::Client;
 use tokio_postgres::types::Type;
 
-use crate::support::Harness;
+use crate::support::{Harness, IdentityRows};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ddl_create_database() -> Result<()> {
@@ -317,20 +317,18 @@ async fn duplicate_and_if_not_exists(h: &Harness) -> Result<()> {
 async fn drop_table_removes_metadata(h: &Harness) -> Result<()> {
     // Capture the identity before the drop: counting through `table_info`
     // afterwards would return zero even if the dependent rows survived.
-    let table_id = metadata(h, "ddl_notes")
-        .await?
-        .with_context(|| context("ddl_notes", "before DROP", "metadata row"))?
-        .table_id;
-    let before = counts_for_table_id(h, &table_id).await?;
+    let identity = h
+        .table_identity("ddl_notes")
+        .await
+        .with_context(|| context("ddl_notes", "before DROP", "metadata row"))?;
+    let before = h.identity_rows(&identity).await?;
     ensure!(
-        before == [1, 1, 1, 0, 0],
+        before == IdentityRows::REGISTERED,
         "{}",
         detail(
             "ddl_notes",
             "rows by table_id before DROP",
-            &format!(
-                "expected [table_info, table_name_id, table_path_id, partition_info, data_commit_info] = [1, 1, 1, 0, 0], actual {before:?}"
-            )
+            &format!("expected {}, actual {before}", IdentityRows::REGISTERED)
         )
     );
     command(h, "DROP TABLE ddl_notes").await?;
@@ -343,16 +341,13 @@ async fn drop_table_removes_metadata(h: &Harness) -> Result<()> {
             "table_info row must be gone"
         )
     );
-    let after = counts_for_table_id(h, &table_id).await?;
-    ensure!(
-        after == [0, 0, 0, 0, 0],
-        "{}",
-        detail(
+    h.assert_dropped(&identity).await.with_context(|| {
+        context(
             "ddl_notes",
-            "rows by the pre-drop table_id after DROP TABLE",
-            &format!("expected every count to be 0, actual {after:?}")
+            "after DROP TABLE",
+            "no row of the pre-drop identity",
         )
-    );
+    })?;
     ensure!(
         metadata_counts(h, "ddl_notes").await? == [0, 0, 0, 0, 0],
         "{}",
@@ -1284,10 +1279,10 @@ async fn identifiers_are_folded_and_contained(h: &Harness) -> Result<()> {
 /// A multi-name `DROP TABLE` that fails leaves every named table in place.
 async fn drop_table_is_all_or_nothing(h: &Harness) -> Result<()> {
     command(h, "CREATE TABLE ddl_multi (id INT)").await?;
-    let table_id = metadata(h, "ddl_multi")
-        .await?
-        .with_context(|| context("ddl_multi", "after CREATE", "metadata row"))?
-        .table_id;
+    let identity = h
+        .table_identity("ddl_multi")
+        .await
+        .with_context(|| context("ddl_multi", "after CREATE", "metadata row"))?;
 
     let code = error_code(h, "DROP TABLE ddl_multi, ddl_missing")
         .await
@@ -1310,13 +1305,14 @@ async fn drop_table_is_all_or_nothing(h: &Harness) -> Result<()> {
             "the first table must still exist"
         )
     );
+    let rows = h.identity_rows(&identity).await?;
     ensure!(
-        counts_for_table_id(h, &table_id).await? == [1, 1, 1, 0, 0],
+        rows == IdentityRows::REGISTERED,
         "{}",
         detail(
             "ddl_multi",
             "rows after a failed multi-name DROP",
-            "expected [table_info, table_name_id, table_path_id, partition_info, data_commit_info] = [1, 1, 1, 0, 0]"
+            &format!("expected {}, actual {rows}", IdentityRows::REGISTERED)
         )
     );
 
@@ -2698,26 +2694,6 @@ async fn namespace_table_count(h: &Harness) -> Result<i64> {
         .context("count table_info rows in the test namespace")?;
     row.try_get(0)
         .context("count table_info rows in the test namespace")
-}
-
-/// `[table_info, table_name_id, table_path_id, partition_info, data_commit_info]`
-/// counts keyed by `table_id`, so a drop is proven to cascade even after the
-/// `table_info` row it used to be found through is gone.
-async fn counts_for_table_id(h: &Harness, table_id: &str) -> Result<[i64; 5]> {
-    let row = h
-        .reference
-        .query_one(
-            "SELECT \
-             (SELECT count(*) FROM public.table_info WHERE table_id = $1), \
-             (SELECT count(*) FROM public.table_name_id WHERE table_id = $1), \
-             (SELECT count(*) FROM public.table_path_id WHERE table_id = $1), \
-             (SELECT count(*) FROM public.partition_info WHERE table_id = $1), \
-             (SELECT count(*) FROM public.data_commit_info WHERE table_id = $1)",
-            &[&table_id],
-        )
-        .await
-        .with_context(|| format!("metadata counts for table_id={table_id}"))?;
-    Ok([row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)])
 }
 
 async fn pg_class_count(h: &Harness, table: &str) -> Result<i64> {

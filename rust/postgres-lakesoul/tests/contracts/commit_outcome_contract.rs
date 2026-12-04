@@ -18,8 +18,8 @@ use anyhow::{Context, Result, ensure};
 use lakesoul_metadata::{PRIMARY_URL_ENV_KEY, PRIMARY_URL_PROP_KEY, pg_config_from_env};
 use tokio_postgres::{Client, Config};
 
-use crate::pg_commit_proxy::{CommitReplyDropper, PARTITION_INFO_FAULTS};
-use crate::support::{self, Harness};
+use crate::pg_commit_proxy::{MetadataProxy, PARTITION_INFO_FAULTS};
+use crate::support::{self, Harness, Outcome, TableIdentity, Writer};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commit_outcome_contract() -> Result<()> {
@@ -37,7 +37,7 @@ async fn commit_outcome_contract() -> Result<()> {
 /// partition, read by the table's id from the primary metadata.
 type Publication = Vec<(String, i64, i64, i64)>;
 
-async fn create(h: &Harness, table: &str, primary_key: bool) -> Result<String> {
+async fn create(h: &Harness, table: &str, primary_key: bool) -> Result<TableIdentity> {
     let key = if primary_key {
         ", PRIMARY KEY (id)"
     } else {
@@ -50,14 +50,7 @@ async fn create(h: &Harness, table: &str, primary_key: bool) -> Result<String> {
         ))
         .await
         .with_context(|| format!("CREATE TABLE {table}"))?;
-    Ok(h.reference
-        .query_one(
-            "SELECT table_id FROM public.table_info \
-             WHERE table_namespace = $1 AND table_name = $2",
-            &[&h.lake_namespace, &table],
-        )
-        .await?
-        .get(0))
+    h.table_identity(table).await
 }
 
 async fn publication(h: &Harness, id: &str) -> Result<Publication> {
@@ -131,11 +124,11 @@ async fn deadlock_at_commit_is_a_definite_abort(h: &Harness) -> Result<()> {
     h.lake
         .execute("INSERT INTO commit_abort_append VALUES (1, 1)", &[])
         .await?;
-    let committed_keyed = h.table_file_bytes("commit_abort_keyed").await?;
-    let committed_append = h.table_file_bytes("commit_abort_append").await?;
+    let keyed_baseline = h.table_baseline(&keyed).await?;
+    let append_baseline = h.table_baseline(&append).await?;
     ensure!(
-        publication(h, &keyed).await? == published(&["part=1"])
-            && publication(h, &append).await? == published(&["part=1"]),
+        publication(h, &keyed.table_id).await? == published(&["part=1"])
+            && publication(h, &append.table_id).await? == published(&["part=1"]),
         "the baseline is one published version per table"
     );
 
@@ -150,10 +143,10 @@ async fn deadlock_at_commit_is_a_definite_abort(h: &Harness) -> Result<()> {
     lake.execute("INSERT INTO commit_abort_append VALUES (30, 1)", &[])
         .await
         .context("the block stages the appended row")?;
+    let staged_keyed = h.files_since(&keyed_baseline).await?;
+    let staged_append = h.files_since(&append_baseline).await?;
     ensure!(
-        h.table_file_bytes("commit_abort_keyed").await?.len() > committed_keyed.len()
-            && h.table_file_bytes("commit_abort_append").await?.len()
-                > committed_append.len(),
+        !staged_keyed.is_empty() && !staged_append.is_empty(),
         "the block staged files for both tables before COMMIT"
     );
 
@@ -174,14 +167,15 @@ async fn deadlock_at_commit_is_a_definite_abort(h: &Harness) -> Result<()> {
             "
         CREATE SEQUENCE public.{fault};
         CREATE FUNCTION public.{fault}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-            IF NEW.table_id = '{keyed}' THEN
+            IF NEW.table_id = '{}' THEN
                 PERFORM nextval('public.{fault}');
                 RAISE deadlock_detected USING MESSAGE = 'injected at COMMIT';
             END IF;
             RETURN NEW;
         END $$;
         CREATE CONSTRAINT TRIGGER {fault} AFTER INSERT ON public.partition_info
-            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.{fault}();"
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.{fault}();",
+            keyed.table_id
         ))
         .await?;
     let commit = lake.batch_execute("COMMIT").await;
@@ -203,9 +197,11 @@ async fn deadlock_at_commit_is_a_definite_abort(h: &Harness) -> Result<()> {
     drop(faults);
     let fired: i64 = fired?.get(0);
 
-    let error = commit.expect_err("a deadlock at the metadata COMMIT fails the block");
+    let error = commit
+        .as_ref()
+        .expect_err("a deadlock at the metadata COMMIT fails the block");
     ensure!(
-        state(&error) == Some("40P01"),
+        state(error) == Some("40P01"),
         "a definite abort keeps its SQLSTATE, got {error:?}"
     );
     // The first raise aborts the metadata transaction, and the block does not
@@ -215,15 +211,21 @@ async fn deadlock_at_commit_is_a_definite_abort(h: &Harness) -> Result<()> {
         "the fault fired once, at the block's only publication, got {fired}"
     );
     ensure!(
-        publication(h, &keyed).await? == published(&["part=1"])
-            && publication(h, &append).await? == published(&["part=1"]),
+        publication(h, &keyed.table_id).await? == published(&["part=1"])
+            && publication(h, &append.table_id).await? == published(&["part=1"]),
         "the aborted block published a version on some table"
     );
-    ensure!(
-        h.table_file_bytes("commit_abort_keyed").await? == committed_keyed
-            && h.table_file_bytes("commit_abort_append").await? == committed_append,
-        "the abort must delete exactly the block's files and keep committed bytes"
-    );
+    // The abort deletes exactly the block's files and keeps committed bytes.
+    h.reconcile(
+        &keyed_baseline,
+        &[Writer::new("block", Outcome::of(&commit), staged_keyed)],
+    )
+    .await?;
+    h.reconcile(
+        &append_baseline,
+        &[Writer::new("block", Outcome::of(&commit), staged_append)],
+    )
+    .await?;
     ensure!(
         rows(&lake, "commit_abort_keyed").await? == [(1, 1)]
             && rows(&lake, "commit_abort_append").await? == [(1, 1)],
@@ -251,9 +253,11 @@ async fn deadlock_at_commit_is_a_definite_abort(h: &Harness) -> Result<()> {
 async fn lost_commit_reply_is_an_unknown_outcome(h: &Harness) -> Result<()> {
     let keyed = create(h, "commit_unknown_keyed", true).await?;
     let append = create(h, "commit_unknown_append", false).await?;
+    let keyed_baseline = h.table_baseline(&keyed).await?;
+    let append_baseline = h.table_baseline(&append).await?;
     let config: Config =
         pg_config_from_env(PRIMARY_URL_PROP_KEY, PRIMARY_URL_ENV_KEY)?.parse()?;
-    let proxy = CommitReplyDropper::start(&config).await?;
+    let proxy = MetadataProxy::start(&config).await?;
     let writer = h
         .connect_peer_with_metadata(Some((proxy.addr, &config)))
         .await?;
@@ -277,27 +281,41 @@ async fn lost_commit_reply_is_an_unknown_outcome(h: &Harness) -> Result<()> {
         "the block staged files for both tables"
     );
     ensure!(
-        publication(h, &keyed).await?.is_empty()
-            && publication(h, &append).await?.is_empty(),
+        publication(h, &keyed.table_id).await?.is_empty()
+            && publication(h, &append.table_id).await?.is_empty(),
         "nothing is published before COMMIT"
     );
 
-    proxy.arm();
-    let error = writer
-        .batch_execute("COMMIT")
-        .await
+    proxy.drop_next_commit_reply();
+    let commit = writer.batch_execute("COMMIT").await;
+    let error = commit
+        .as_ref()
         .expect_err("a lost metadata COMMIT reply must fail the client's COMMIT");
     ensure!(
         proxy.saw_commit(),
         "the proxy must see the metadata COMMIT succeed before dropping its reply: {error:?}"
     );
-    ensure_unknown_outcome(&error)?;
+    ensure_unknown_outcome(error)?;
     // Published once: no replay of the block after the lost reply.
     ensure!(
-        publication(h, &keyed).await? == published(&["part=1", "part=2"])
-            && publication(h, &append).await? == published(&["part=1"]),
+        publication(h, &keyed.table_id).await? == published(&["part=1", "part=2"])
+            && publication(h, &append.table_id).await? == published(&["part=1"]),
         "the lost reply caused an extra or a missing publication"
     );
+    for (baseline, staged) in [
+        (&keyed_baseline, &staged_keyed),
+        (&append_baseline, &staged_append),
+    ] {
+        h.reconcile(
+            baseline,
+            &[Writer::new(
+                "block",
+                Outcome::of(&commit),
+                staged.keys().cloned().collect(),
+            )],
+        )
+        .await?;
+    }
     ensure!(
         h.table_file_bytes("commit_unknown_keyed").await? == staged_keyed
             && h.table_file_bytes("commit_unknown_append").await? == staged_append,
@@ -333,7 +351,7 @@ async fn lost_commit_reply_reloads_the_catalog(h: &Harness) -> Result<()> {
     let table = "commit_unknown_created";
     let config: Config =
         pg_config_from_env(PRIMARY_URL_PROP_KEY, PRIMARY_URL_ENV_KEY)?.parse()?;
-    let proxy = CommitReplyDropper::start(&config).await?;
+    let proxy = MetadataProxy::start(&config).await?;
     let writer = h
         .connect_peer_with_metadata(Some((proxy.addr, &config)))
         .await?;
@@ -357,7 +375,7 @@ async fn lost_commit_reply_reloads_the_catalog(h: &Harness) -> Result<()> {
         .await
         .context("the block writes into the table it created")?;
 
-    proxy.arm();
+    proxy.drop_next_commit_reply();
     let error = writer
         .batch_execute("COMMIT")
         .await

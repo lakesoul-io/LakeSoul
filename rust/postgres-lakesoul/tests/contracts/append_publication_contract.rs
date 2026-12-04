@@ -2,12 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use lakesoul_metadata::{PRIMARY_URL_ENV_KEY, PRIMARY_URL_PROP_KEY, pg_config_from_env};
 use tokio_postgres::{Client, Config};
 
-use crate::pg_commit_proxy::{CommitReplyDropper, PARTITION_INFO_FAULTS};
-use crate::support::{self, Harness};
+use crate::pg_commit_proxy::{MetadataProxy, PARTITION_INFO_FAULTS, WriterGate};
+use crate::support::{self, Harness, Outcome, TableIdentity, Writer};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn append_publication_contract() -> Result<()> {
@@ -21,12 +21,9 @@ async fn append_publication_contract() -> Result<()> {
     .await
 }
 
-async fn create(h: &Harness, table: &str) -> Result<String> {
+async fn create(h: &Harness, table: &str) -> Result<TableIdentity> {
     h.lake.batch_execute(&format!("CREATE TABLE {table} (id INTEGER NOT NULL, part INTEGER NOT NULL) PARTITIONED BY (part) WITH (file_format = 'parquet')")).await?;
-    Ok(h.reference.query_one(
-        "SELECT table_id FROM public.table_info WHERE table_namespace = $1 AND table_name = $2",
-        &[&h.lake_namespace, &table],
-    ).await?.get(0))
+    h.table_identity(table).await
 }
 
 async fn metadata(h: &Harness, id: &str) -> Result<Vec<(String, i64, i64, i64)>> {
@@ -55,37 +52,22 @@ fn state(error: &tokio_postgres::Error) -> Option<&str> {
 }
 
 async fn rollback_with_independent_peer(h: &Harness) -> Result<()> {
-    let id = create(h, "append_abort").await?;
+    let table = create(h, "append_abort").await?;
+    let id = &table.table_id;
     let peer = h.connect_peer_coordinator().await?;
     h.lake
         .batch_execute("INSERT INTO append_abort VALUES (1, 1)")
         .await?;
-    let initial = h.table_file_bytes("append_abort").await?;
-    ensure!(initial.len() == 1, "expected one baseline file");
+    let baseline = h.table_baseline(&table).await?;
 
-    let gate = h.connect_reference().await?;
-    let pid: i32 = gate.query_one("SELECT pg_backend_pid()", &[]).await?.get(0);
-    let key = i64::from(pid);
-    gate.query_one("SELECT pg_advisory_lock($1)", &[&key])
-        .await?;
-    let fault = format!("append_abort_{pid}");
-    // The writer holds its first partition insert while the gate is closed.
-    let faults = PARTITION_INFO_FAULTS.lock().await;
-    h.reference
-        .batch_execute(&format!(
-            "
-        CREATE FUNCTION public.{fault}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-            IF NEW.table_id = '{id}' AND NEW.partition_desc = 'part=2' THEN
-                PERFORM pg_advisory_xact_lock({key}::bigint);
-                RAISE EXCEPTION 'injected failure on second partition';
-            END IF;
-            RETURN NEW;
-        END $$;
-        CREATE TRIGGER {fault} BEFORE INSERT ON public.partition_info
-            FOR EACH ROW EXECUTE FUNCTION public.{fault}();"
-        ))
-        .await?;
-
+    // The writer holds its second partition's insert, then fails it.
+    let mut gate = WriterGate::fail_partition(
+        h,
+        id,
+        "part=2",
+        "injected failure on second partition",
+    )
+    .await?;
     let write = h
         .lake
         .simple_query("INSERT INTO append_abort VALUES (10, 1), (20, 2)");
@@ -93,7 +75,12 @@ async fn rollback_with_independent_peer(h: &Harness) -> Result<()> {
     let concurrent = async {
         // part=2 sorts after part=1: this waiter proves the writer reached the
         // second partition while its first partition is still uncommitted.
-        h.wait_for_metadata_blocker(pid).await?;
+        gate.held().await?;
+        let writer_files = h.files_since(&baseline).await?;
+        ensure!(
+            writer_files.len() == 2,
+            "expected one file per partition from the held writer, got {writer_files:?}"
+        );
         peer.execute("INSERT INTO append_abort VALUES (30, 3)", &[])
             .await?;
         ensure!(
@@ -101,32 +88,33 @@ async fn rollback_with_independent_peer(h: &Harness) -> Result<()> {
             "failed writer became visible before COMMIT"
         );
         ensure!(
-            metadata(h, &id).await?
+            metadata(h, id).await?
                 == [("part=1".into(), 1, 1, 1), ("part=3".into(), 1, 1, 1)],
             "writer staged durable metadata before publication"
         );
-        let in_flight = h.table_file_bytes("append_abort").await?;
-        ensure!(
-            in_flight.len() == 4,
-            "expected one file per partition from the failed writer plus both committed files"
-        );
-        Ok::<_, anyhow::Error>(in_flight)
+        let peer_files = h
+            .files_since(&baseline)
+            .await?
+            .difference(&writer_files)
+            .cloned()
+            .collect();
+        Ok::<_, anyhow::Error>((writer_files, peer_files))
     };
-    let result = tokio::select! {
+    let held = tokio::select! {
         observed = concurrent => observed,
         result = &mut write => Err(anyhow::anyhow!("write completed before lock barrier: {result:?}")),
     };
-    gate.query_one("SELECT pg_advisory_unlock($1)", &[&key])
-        .await?;
-    let failed = if result.is_ok() {
+    let released = gate.release().await;
+    let failed = if held.is_ok() && released.is_ok() {
         Some(write.await)
     } else {
         None
     };
-    h.reference.batch_execute(&format!("DROP TRIGGER {fault} ON public.partition_info; DROP FUNCTION public.{fault}();")).await?;
-    drop(faults);
-    let in_flight = result?;
-    let error = failed.unwrap().expect_err("injected write must fail");
+    gate.remove().await?;
+    released?;
+    let (writer_files, peer_files) = held?;
+    let failed = failed.unwrap();
+    let error = failed.as_ref().expect_err("injected write must fail");
     ensure!(
         error.as_db_error().is_some_and(|e| e
             .message()
@@ -138,26 +126,26 @@ async fn rollback_with_independent_peer(h: &Harness) -> Result<()> {
         "rollback changed committed rows or connection is unusable"
     );
     ensure!(
-        metadata(h, &id).await?
+        metadata(h, id).await?
             == [("part=1".into(), 1, 1, 1), ("part=3".into(), 1, 1, 1)],
         "failed writer left partition or commit metadata"
     );
-    let remaining = h.table_file_bytes("append_abort").await?;
-    ensure!(
-        remaining.len() == 2
-            && remaining
-                .iter()
-                .all(|(path, bytes)| in_flight.get(path) == Some(bytes))
-            && initial
-                .iter()
-                .all(|(path, bytes)| remaining.get(path) == Some(bytes)),
-        "cleanup removed or changed a committed file or leaked a failed file"
-    );
-    Ok(())
+    // The writer's files are gone, the peer's are published, and the
+    // baseline file keeps its bytes.
+    h.reconcile(
+        &baseline,
+        &[
+            Writer::new("writer", Outcome::of(&failed), writer_files),
+            Writer::new("peer", Outcome::Committed, peer_files),
+        ],
+    )
+    .await
 }
 
 async fn retries_at_metadata_commit(h: &Harness) -> Result<()> {
-    let id = create(h, "append_retry").await?;
+    let table = create(h, "append_retry").await?;
+    let id = &table.table_id;
+    let baseline = h.table_baseline(&table).await?;
     let pid: i32 = h
         .reference
         .query_one("SELECT pg_backend_pid()", &[])
@@ -195,10 +183,16 @@ async fn retries_at_metadata_commit(h: &Harness) -> Result<()> {
         .get(0);
     h.reference.batch_execute(&format!("DROP TRIGGER {fault} ON public.partition_info; DROP FUNCTION public.{fault}(); DROP SEQUENCE public.{fault};")).await?;
     drop(faults);
-    ensure!(first.context("definite COMMIT serialization failure must be retried")? == 1);
-    let error = second.expect_err("the deadlock retries must be exhausted");
     ensure!(
-        state(&error) == Some("40P01"),
+        *first.as_ref().map_err(|error| anyhow::anyhow!(
+            "definite COMMIT serialization failure must be retried: {error}"
+        ))? == 1
+    );
+    let error = second
+        .as_ref()
+        .expect_err("the deadlock retries must be exhausted");
+    ensure!(
+        state(error) == Some("40P01"),
         "deadlock SQLSTATE lost: {error:?}"
     );
     ensure!(
@@ -206,41 +200,64 @@ async fn retries_at_metadata_commit(h: &Harness) -> Result<()> {
         "one serialization retry plus five deadlock attempts, got {attempts}"
     );
     ensure!(rows(&h.lake, "append_retry").await? == [(1, 1)]);
-    ensure!(metadata(h, &id).await? == [("part=1".into(), 1, 1, 1)]);
+    ensure!(metadata(h, id).await? == [("part=1".into(), 1, 1, 1)]);
     ensure!(
         h.table_file_bytes("append_retry").await?.len() == 1,
         "failed attempts left files"
     );
-    Ok(())
+    // Neither writer was held, so only the table-level checks apply: every
+    // file left is in a committed commit.
+    h.reconcile(
+        &baseline,
+        &[
+            Writer::new("retried", Outcome::of(&first), Default::default()),
+            Writer::new("exhausted", Outcome::of(&second), Default::default()),
+        ],
+    )
+    .await
 }
 
 async fn lost_successful_commit_reply(h: &Harness) -> Result<()> {
-    let id = create(h, "append_unknown").await?;
+    let table = create(h, "append_unknown").await?;
+    let id = &table.table_id;
+    let baseline = h.table_baseline(&table).await?;
     let config: Config =
         pg_config_from_env(PRIMARY_URL_PROP_KEY, PRIMARY_URL_ENV_KEY)?.parse()?;
-    let proxy = CommitReplyDropper::start(&config).await?;
+    let proxy = MetadataProxy::start(&config).await?;
     let writer = h
         .connect_peer_with_metadata(Some((proxy.addr, &config)))
         .await?;
-    proxy.arm();
-    let error = writer
+    proxy.drop_next_commit_reply();
+    let result = writer
         .execute("INSERT INTO append_unknown VALUES (10, 1), (20, 2)", &[])
-        .await
+        .await;
+    let error = result
+        .as_ref()
         .expect_err("lost metadata COMMIT reply must fail the PG statement");
     ensure!(
         proxy.saw_commit(),
         "proxy must observe successful metadata COMMIT before dropping its reply: {error:?}"
     );
     ensure!(
-        state(&error) == Some("40003"),
+        state(error) == Some("40003"),
         "expected unknown commit SQLSTATE, got {error:?}"
     );
     ensure!(
-        metadata(h, &id).await?
+        metadata(h, id).await?
             == [("part=1".into(), 1, 1, 1), ("part=2".into(), 1, 1, 1)],
         "lost COMMIT reply caused extra or missing publication"
     );
-    ensure!(h.table_file_bytes("append_unknown").await?.len() == 2);
+    // The only writer: every new file is its own.
+    let written = h.files_since(&baseline).await?;
+    ensure!(
+        written.len() == 2,
+        "expected one file per partition, got {written:?}"
+    );
+    h.reconcile(
+        &baseline,
+        &[Writer::new("writer", Outcome::of(&result), written)],
+    )
+    .await?;
     let reader = h.connect_lake().await?;
     ensure!(
         rows(&reader, "append_unknown").await? == [(10, 1), (20, 2)],

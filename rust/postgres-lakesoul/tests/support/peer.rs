@@ -44,6 +44,19 @@ impl Harness {
         self.connect_peer_with_metadata(None).await
     }
 
+    /// Another connection to the peer coordinator started last.
+    pub async fn connect_last_peer(&self) -> Result<Client> {
+        let pg = self
+            .state
+            .peers
+            .lock()
+            .last()
+            .map(|peer| peer.pg)
+            .context("no peer coordinator was started")?;
+        self.connect_extra(&lake_config(pg, &self.lake_namespace), false)
+            .await
+    }
+
     /// Override only this child's metadata endpoint (e.g. a fault proxy).
     pub async fn connect_peer_with_metadata(
         &self,

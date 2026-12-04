@@ -275,6 +275,14 @@ impl Harness {
         self.connect_extra(&self.state.reference_config, true).await
     }
 
+    /// Metadata connection on the default search path. Inserting into
+    /// `partition_info` fires a trigger that names metadata tables
+    /// unqualified, which the reference schema's search path cannot resolve.
+    pub async fn connect_metadata(&self) -> Result<Client> {
+        self.connect_extra(&self.state.reference_config, false)
+            .await
+    }
+
     /// Connect through the real server without applying [`SESSION_SETTINGS`],
     /// so the connection's process-startup defaults stay observable.
     ///
@@ -330,6 +338,13 @@ impl Harness {
                     .map_err(|error| anyhow::anyhow!("authoritative metadata table={table} SQL={sql}: {error:?}"))?;
                 metadata.insert(table, rows.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>());
             }
+            // Teardown checks these ids even if a later DROP removes every
+            // row they could be found by.
+            let live = client
+                .query("SELECT table_id FROM public.table_info WHERE table_namespace = $1", &[&self.lake_namespace])
+                .await
+                .context("record live table ids")?;
+            self.record_table_ids(&self.lake_namespace, live.iter().map(|row| row.get(0)));
             let mut data = BTreeMap::new();
             for table in ["items", "empty_items", "pk_items"] {
                 let sql = format!("SELECT id, val, label FROM lakesoul.{}.{table} ORDER BY id NULLS LAST, val NULLS LAST, label NULLS LAST", self.lake_namespace);
@@ -562,7 +577,28 @@ pub(super) async fn namespace_residue(
     })
 }
 
-fn snapshot_files(
+/// `(kind, index_prefix)` of every index shard under `directory`, whatever
+/// its kind.
+pub(super) async fn index_shards_under(
+    client: &Client,
+    directory: &str,
+) -> Result<Vec<(String, String)>> {
+    let Some(prefix) = super::identity::shard_prefix(directory) else {
+        return Ok(Vec::new());
+    };
+    let rows = client
+        .query(
+            "SELECT kind, index_prefix FROM public.index_shard \
+             WHERE left(index_prefix, length($1)) = $1 ORDER BY kind, index_prefix",
+            &[&prefix],
+        )
+        .await?;
+    rows.iter()
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+        .collect()
+}
+
+pub(super) fn snapshot_files(
     root: &Path,
     directory: &Path,
     files: &mut BTreeMap<PathBuf, Option<Vec<u8>>>,
