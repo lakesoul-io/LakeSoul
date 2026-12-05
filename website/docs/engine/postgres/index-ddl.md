@@ -132,13 +132,23 @@ With `index_maintenance = 'deferred'`, writes commit data files only. The index
 is built by a separate process:
 
 - `lakesoul pg_endpoint --index-maintenance-executor local` starts and supervises
-  one `--index-maintenance-runner` child. This is the all-in-one default.
+  one `lakesoul index_runner` child. This is the all-in-one default.
 - `--index-maintenance-executor external` leaves it to a separate Deployment.
-  The Helm chart's `indexMaintenance.mode=runner` uses this shape; `coordinator`
-  uses the local child, and `off` disables deferred builds.
+  The Helm chart's `indexMaintenance.mode=runner` runs `lakesoul index_runner`;
+  `coordinator` uses the local child, and `off` disables deferred builds.
 - The runner scans metadata for deferred tables and builds pending shards. It
   holds a lease in `maintenance.lease`, so several coordinators and runners do
   not duplicate the work.
+
+To run the builder yourself, start one or more `lakesoul index_runner`
+processes with the same metadata and object-store environment as the endpoint:
+
+```bash
+lakesoul index_runner \
+  --index-runner-id "$HOSTNAME" \
+  --index-maintenance-poll-ms 5000 \
+  --index-lease-ttl-ms 60000
+```
 
 A deferred vector declaration starts unavailable. Until the runner builds it,
 the planner keeps the exact ordered scan instead of requesting index-only

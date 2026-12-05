@@ -5,8 +5,9 @@
 //! One LakeSoul executable with role subcommands.
 //!
 //! `lakesoul pg_endpoint` is the PostgreSQL wire endpoint, `lakesoul worker`
-//! is the distributed worker and `lakesoul subscribe` is a logical-replication
-//! subscriber.
+//! is the distributed worker, `lakesoul subscribe` is a logical-replication
+//! subscriber, `lakesoul index_runner` builds deferred indexes and
+//! `lakesoul subscription_runner` supervises subscriber processes.
 
 use std::ffi::OsString;
 
@@ -16,7 +17,7 @@ use postgres_lakesoul::ChildCommands;
 #[derive(Parser)]
 #[command(
     name = "lakesoul",
-    about = "LakeSoul PostgreSQL endpoint, distributed worker and subscriber",
+    about = "LakeSoul PostgreSQL endpoint, worker, subscriber and background runners",
     version = lakesoul_build_info::VERSION_WITH_COMMIT,
     subcommand_required = true,
     arg_required_else_help = true,
@@ -38,6 +39,12 @@ enum Command {
     /// Run a logical-replication subscriber.
     #[command(name = "subscribe", disable_help_flag = true)]
     Subscribe(Passthrough),
+    /// Build pending indexes for tables with `index_maintenance = deferred`.
+    #[command(name = "index_runner", disable_help_flag = true)]
+    IndexRunner(Passthrough),
+    /// Run only the subscription supervisor.
+    #[command(name = "subscription_runner", disable_help_flag = true)]
+    SubscriptionRunner(Passthrough),
 }
 
 /// Arguments after the role subcommand, passed unchanged to the role's own
@@ -64,8 +71,8 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             "lakesoul pg_endpoint",
             passthrough.args,
             ChildCommands {
-                endpoint: vec![OsString::from("pg_endpoint")],
                 subscribe: vec![OsString::from("subscribe")],
+                index_runner: vec![OsString::from("index_runner")],
             },
         ),
         Command::Worker(passthrough) => {
@@ -74,6 +81,17 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Command::Subscribe(passthrough) => {
             run_subscriber("lakesoul subscribe", passthrough.args)
         }
+        Command::IndexRunner(passthrough) => {
+            run_index_runner("lakesoul index_runner", passthrough.args)
+        }
+        Command::SubscriptionRunner(passthrough) => run_subscription_runner(
+            "lakesoul subscription_runner",
+            passthrough.args,
+            ChildCommands {
+                subscribe: vec![OsString::from("subscribe")],
+                ..ChildCommands::default()
+            },
+        ),
     }
 }
 
@@ -86,6 +104,31 @@ where
     T: Into<OsString> + Clone,
 {
     postgres_lakesoul::run_subscriber_with_args(bin_name, args)
+        .map_err(|error| error.to_string().into())
+}
+
+fn run_index_runner<I, T>(
+    bin_name: &str,
+    args: I,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    postgres_lakesoul::run_index_runner_with_args(bin_name, args)
+        .map_err(|error| error.to_string().into())
+}
+
+fn run_subscription_runner<I, T>(
+    bin_name: &str,
+    args: I,
+    child_commands: ChildCommands,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    postgres_lakesoul::run_subscription_runner_with_args(bin_name, args, child_commands)
         .map_err(|error| error.to_string().into())
 }
 

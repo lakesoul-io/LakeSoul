@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Standalone subscription runner.
+//! Standalone subscription runner (`lakesoul subscription_runner`).
 //!
 //! The PG wire server in external-executor mode only writes desired state to
 //! the metadata database. This process owns the subscriber children:

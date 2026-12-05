@@ -83,7 +83,7 @@ a ReadWriteMany storage class and set `worker.replicas` accordingly.
 
 | `subscriptions.mode` | Behaviour |
 | --- | --- |
-| `runner` (default) | `CREATE/DROP/ALTER SUBSCRIPTION` writes metadata only; the `subscription-runner` Deployment owns children. `DROP` and `ALTER ... DISABLE` wait up to 30 s for the runner, then return `55006` and leave `dropping`/`disabling` state for retry. |
+| `runner` (default) | `CREATE/DROP/ALTER SUBSCRIPTION` writes metadata only; the `subscription-runner` Deployment runs `lakesoul subscription_runner` and owns children. `DROP` and `ALTER ... DISABLE` wait up to 30 s for the runner, then return `55006` and leave `dropping`/`disabling` state for retry. |
 | `coordinator` | The coordinator starts children itself, as in the kustomize base. The coordinator must stay at one replica; the chart schema enforces that. |
 
 The runner is single-replica. It uses `subscription.progress.owner` and
@@ -96,7 +96,7 @@ rely on the single runner replica.
 
 | `indexMaintenance.mode` | Behaviour |
 | --- | --- |
-| `runner` (default) | A separate `index-maintenance-runner` Deployment builds pending indexes for tables with `index_maintenance=deferred`. |
+| `runner` (default) | A separate `index-maintenance-runner` Deployment runs `lakesoul index_runner` and builds pending indexes for tables with `index_maintenance=deferred`. |
 | `coordinator` | The coordinator supervises one child process. Use this only when the coordinator stays at one replica. |
 | `off` | Deferred-index builds are disabled; `CREATE INDEX` on an inline table still builds synchronously. |
 

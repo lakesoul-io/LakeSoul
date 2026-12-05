@@ -297,7 +297,7 @@ run the endpoint with an external executor and start a dedicated runner:
 lakesoul pg_endpoint --subscription-executor external ...
 
 # One runner owns subscriber children and their leases.
-lakesoul pg_endpoint --subscription-runner \
+lakesoul subscription_runner \
   --runner-id "$HOSTNAME" \
   --subscription-log-dir /var/log/lakesoul/subscriptions
 ```

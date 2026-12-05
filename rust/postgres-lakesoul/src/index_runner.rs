@@ -4,10 +4,10 @@
 
 //! Background builder for tables that use `index_maintenance = deferred`.
 //!
-//! Writes to a deferred table commit data files only.  This process (or the
-//! child the coordinator starts in `local` mode) scans the metadata for such
-//! tables and builds the shards whose active files are not covered by an
-//! index commit yet.
+//! Writes to a deferred table commit data files only.  `lakesoul index_runner`
+//! (or the child the coordinator starts in `local` mode) scans the metadata
+//! for such tables and builds the shards whose active files are not covered by
+//! an index commit yet.
 //!
 //! The runner holds a lease in `maintenance.lease`, so several coordinators
 //! and an external Kubernetes Deployment can run at the same time and only
@@ -188,7 +188,6 @@ pub fn spawn_local_supervisor(
             let mut command = Command::new(&program);
             command
                 .args(&program_args)
-                .arg("--index-maintenance-runner")
                 .arg("--no-metrics")
                 .arg("--index-maintenance-poll-ms")
                 .arg(poll_interval.as_millis().to_string())

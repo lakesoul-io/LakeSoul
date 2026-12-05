@@ -28,10 +28,16 @@ fn output(args: &[&str]) -> (i32, String, String) {
 }
 
 #[test]
-fn top_level_help_lists_the_three_roles() {
+fn top_level_help_lists_the_roles() {
     let (code, stdout, stderr) = output(&["--help"]);
     assert_eq!(code, 0, "stderr: {stderr}");
-    for role in ["pg_endpoint", "worker", "subscribe"] {
+    for role in [
+        "pg_endpoint",
+        "worker",
+        "subscribe",
+        "index_runner",
+        "subscription_runner",
+    ] {
         assert!(stdout.contains(role), "missing {role} in:\n{stdout}");
     }
 }
@@ -43,6 +49,24 @@ fn endpoint_help_comes_from_the_endpoint_parser() {
     assert!(stdout.contains("--warehouse-prefix"), "{stdout}");
     assert!(stdout.contains("--tls-cert"), "{stdout}");
     assert!(stdout.contains("--subscription-runner"), "{stdout}");
+    assert!(stdout.contains("--index-maintenance-runner"), "{stdout}");
+}
+
+#[test]
+fn index_runner_help_comes_from_the_endpoint_parser() {
+    let (code, stdout, stderr) = output(&["index_runner", "--help"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("Build pending indexes"), "{stdout}");
+    assert!(stdout.contains("--index-maintenance-poll-ms"), "{stdout}");
+    assert!(stdout.contains("--index-lease-ttl-ms"), "{stdout}");
+}
+
+#[test]
+fn subscription_runner_help_comes_from_the_endpoint_parser() {
+    let (code, stdout, stderr) = output(&["subscription_runner", "--help"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stdout.contains("subscription supervisor"), "{stdout}");
+    assert!(stdout.contains("--runner-poll-ms"), "{stdout}");
 }
 
 #[test]

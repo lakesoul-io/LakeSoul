@@ -85,15 +85,16 @@ pub type Result<T, E = Report> = std::result::Result<T, E>;
 
 /// Subcommand prefix for a child process started from the same executable.
 ///
-/// The standalone `postgres-lakesoul` binary leaves both vectors empty: a
-/// subscriber child is `postgres-lakesoul --subscribe ...`. The merged
-/// `lakesoul` binary sets `endpoint` to `["pg_endpoint"]` and `subscribe` to
-/// `["subscribe"]`, so its children are `lakesoul pg_endpoint
-/// --index-maintenance-runner ...` and `lakesoul subscribe ...`.
+/// The standalone `postgres-lakesoul` binary leaves `subscribe` empty and sets
+/// `index_runner` to `["--index-maintenance-runner"]`: its subscriber child is
+/// `postgres-lakesoul --subscribe ...` and its deferred index child is
+/// `postgres-lakesoul --index-maintenance-runner ...`. The merged `lakesoul`
+/// binary sets them to `["subscribe"]` and `["index_runner"]`, so its children
+/// are `lakesoul subscribe ...` and `lakesoul index_runner ...`.
 #[derive(Clone, Debug, Default)]
 pub struct ChildCommands {
-    pub endpoint: Vec<OsString>,
     pub subscribe: Vec<OsString>,
+    pub index_runner: Vec<OsString>,
 }
 
 fn init_logger() -> Result<TracingGuard> {
@@ -138,7 +139,7 @@ struct Cli {
     pub subscribe: subscribe::SubscribeArgs,
 
     /// Who owns subscriber processes: `local` starts them in this server,
-    /// `external` leaves them to a `--subscription-runner` process.
+    /// `external` leaves them to `lakesoul subscription_runner`.
     #[clap(
         long,
         env = "LAKESOUL_PG_SUBSCRIPTION_EXECUTOR",
@@ -149,7 +150,7 @@ struct Cli {
 
     /// Run only the subscription supervisor (no PG wire server). It reconciles
     /// SQL-created subscriptions from the metadata database and starts their
-    /// child processes.
+    /// child processes. Equivalent to `lakesoul subscription_runner`.
     #[clap(long, env = "LAKESOUL_PG_SUBSCRIPTION_RUNNER")]
     subscription_runner: bool,
 
@@ -177,7 +178,8 @@ struct Cli {
     )]
     index_maintenance_executor: index_runner::IndexMaintenanceExecutor,
 
-    /// Run only the deferred-index builder (no PG wire server).
+    /// Run only the deferred-index builder (no PG wire server). Equivalent to
+    /// `lakesoul index_runner`.
     #[clap(long, env = "LAKESOUL_PG_INDEX_MAINTENANCE_RUNNER")]
     index_maintenance_runner: bool,
 
@@ -482,8 +484,8 @@ async fn start_subscription_supervisor(
         }
     } else {
         info!(
-            "external subscription executor configured; start \
-             `postgres-lakesoul --subscription-runner` to run subscribers"
+            "external subscription executor configured; start the subscription \
+             runner (`lakesoul subscription_runner`) to run subscribers"
         );
     }
     subscriptions
@@ -586,14 +588,12 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
     let object_store_options = SecretMap::from_map(cli.core.s3_options());
     if cli.subscription_runner && (cli.is_subscriber() || cli.index_maintenance_runner) {
         rootcause::bail!(
-            "--subscription-runner cannot be combined with --subscribe or \
+            "the subscription runner cannot be combined with --subscribe or \
              --index-maintenance-runner"
         );
     }
     if cli.index_maintenance_runner && cli.is_subscriber() {
-        rootcause::bail!(
-            "--index-maintenance-runner cannot be combined with --subscribe"
-        );
+        rootcause::bail!("the index runner cannot be combined with --subscribe");
     }
     if cli.index_maintenance_runner {
         let owner = cli.index_runner_id.clone().unwrap_or_else(|| {
@@ -630,7 +630,7 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
     if cli.subscription_runner {
         if cli.subscription_executor != subscribe::supervisor::SubscriptionMode::Local {
             rootcause::bail!(
-                "--subscription-runner owns local subscriber processes; it cannot \
+                "the subscription runner owns local subscriber processes; it cannot \
                  also be configured as an external executor"
             );
         }
@@ -871,15 +871,15 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
             );
             Some(index_runner::spawn_local_supervisor(
                 program,
-                cli.child_commands.endpoint.clone(),
+                cli.child_commands.index_runner.clone(),
                 std::time::Duration::from_millis(cli.index_maintenance_poll_ms),
                 std::time::Duration::from_millis(cli.index_lease_ttl_ms),
             ))
         }
         index_runner::IndexMaintenanceExecutor::External => {
             info!(
-                "external index maintenance executor configured; start \
-                 `postgres-lakesoul --index-maintenance-runner` to build deferred indexes"
+                "external index maintenance executor configured; start the index \
+                 runner (`lakesoul index_runner`) to build deferred indexes"
             );
             None
         }
@@ -944,16 +944,19 @@ pub fn run() -> Result<()> {
     run_with_args(
         "postgres-lakesoul",
         std::env::args_os().skip(1),
-        ChildCommands::default(),
+        ChildCommands {
+            index_runner: vec![OsString::from("--index-maintenance-runner")],
+            ..ChildCommands::default()
+        },
     )
 }
 
 /// Parse and run the endpoint command line under `bin_name`.
 ///
 /// `child_commands` tells the subscription supervisor and the deferred-index
-/// supervisor how to invoke this executable as a child. The standalone
-/// binary passes [`ChildCommands::default`]; the merged `lakesoul` binary
-/// passes its `pg_endpoint`/`subscribe` prefixes.
+/// supervisor how to invoke this executable as a child. The standalone binary
+/// passes `--index-maintenance-runner` for the index child; the merged
+/// `lakesoul` binary passes its `subscribe` and `index_runner` prefixes.
 pub fn run_with_args<I, T>(
     bin_name: &str,
     args: I,
@@ -977,6 +980,47 @@ where
 {
     let mut cli = parse_cli(bin_name, args, Some("Run a logical-replication subscriber"));
     cli.subscribe.subscribe = true;
+    run_cli(cli)
+}
+
+/// Parse and run only the deferred-index builder. The `index_runner`
+/// subcommand implies the `--index-maintenance-runner` flag of the endpoint
+/// CLI.
+pub fn run_index_runner_with_args<I, T>(bin_name: &str, args: I) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let mut cli = parse_cli(
+        bin_name,
+        args,
+        Some("Build pending indexes for tables with `index_maintenance = deferred`"),
+    );
+    cli.index_maintenance_runner = true;
+    run_cli(cli)
+}
+
+/// Parse and run only the subscription supervisor. The `subscription_runner`
+/// subcommand implies the `--subscription-runner` flag of the endpoint CLI.
+///
+/// `child_commands.subscribe` tells the supervisor how to start subscriber
+/// children; the merged `lakesoul` binary passes `["subscribe"]`.
+pub fn run_subscription_runner_with_args<I, T>(
+    bin_name: &str,
+    args: I,
+    child_commands: ChildCommands,
+) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let mut cli = parse_cli(
+        bin_name,
+        args,
+        Some("Run only the subscription supervisor (no PG wire server)"),
+    );
+    cli.subscription_runner = true;
+    cli.child_commands = child_commands;
     run_cli(cli)
 }
 

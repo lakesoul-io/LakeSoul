@@ -22,15 +22,18 @@ separate infrastructure.
 ## The `lakesoul` executable
 
 `lakesoul` is the single LakeSoul executable. It contains the PostgreSQL wire
-endpoint, the distributed worker and the logical-replication subscriber, so a
-deployment image ships one binary instead of one binary per role. The roles
-share the object-store and metadata configuration but start independently.
+endpoint, the distributed worker, the logical-replication subscriber and the
+background runners, so a deployment image ships one binary instead of one
+binary per role. The roles share the object-store and metadata configuration
+but start independently.
 
 | Subcommand | Role |
 | --- | --- |
 | `lakesoul pg_endpoint` | PostgreSQL wire endpoint and query coordinator |
 | `lakesoul worker` | Distributed worker executing scan, shuffle and merge stages |
 | `lakesoul subscribe` | One logical-replication subscriber process |
+| `lakesoul index_runner` | Builds pending indexes for `index_maintenance = deferred` tables |
+| `lakesoul subscription_runner` | Supervises subscriber processes for the external subscription executor |
 
 Build it from the repository root:
 
@@ -54,14 +57,37 @@ list:
 lakesoul pg_endpoint --help
 lakesoul worker --help
 lakesoul subscribe --help
+lakesoul index_runner --help
+lakesoul subscription_runner --help
 ```
 
-The endpoint also keeps the supervisor-only modes as flags:
-`lakesoul pg_endpoint --subscription-runner` runs only the subscription
-reconciler, and `lakesoul pg_endpoint --index-maintenance-runner` runs only the
-deferred-index builder. In `local` mode the endpoint starts those children
-itself. `lakesoul subscribe` is normally started by the subscription supervisor;
-run it by hand only for debugging or with a custom supervisor.
+The runner subcommands reuse the endpoint parser, so their `--help` lists the
+shared metadata, object-store and memory flags as well as the runner-specific
+ones.
+
+### Role commands
+
+- `lakesoul pg_endpoint` starts the PostgreSQL wire server and query
+  coordinator. It accepts the flags in [Operations](operations.md); see
+  [Start it](#start-it) for a local example.
+- `lakesoul worker` joins the distributed execution cluster and runs scan,
+  shuffle and merge stages. It needs the same metadata and warehouse settings
+  as the endpoint; see
+  [Compaction and cleanup](compaction-and-cleanup.md#compaction) for an example.
+- `lakesoul subscribe --subscription-id <id>` runs one subscriber stored in
+  metadata. The subscription supervisor starts it automatically; run it by hand
+  only for debugging or with a custom supervisor.
+- `lakesoul index_runner` builds pending indexes for tables with
+  `index_maintenance = deferred`. In `local` mode the endpoint starts and
+  supervises that subcommand itself; `external` leaves it to a separate
+  Deployment. Run one or more instances: a lease in `maintenance.lease` keeps
+  the work single-owner.
+- `lakesoul subscription_runner` runs the subscription supervisor for
+  `--subscription-executor external`. It owns `lakesoul subscribe` children and
+  their leases; run one replica.
+
+The endpoint still accepts `--index-maintenance-runner` and
+`--subscription-runner` as the underlying flags for the two runner modes.
 
 ## Start it
 

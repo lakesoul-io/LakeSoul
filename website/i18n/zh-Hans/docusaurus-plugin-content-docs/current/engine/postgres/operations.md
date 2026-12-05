@@ -13,8 +13,8 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 服务参数
 
-下面的参数属于 `lakesoul pg_endpoint`。`lakesoul` 二进制、`worker`/`subscribe`
-角色和构建方式见[概览](overview.md)。
+下面的参数属于 `lakesoul pg_endpoint`。`lakesoul` 二进制、`worker`、`subscribe`
+和 runner 角色，以及构建方式见[概览](overview.md)。
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
@@ -35,12 +35,12 @@ SPDX-License-Identifier: Apache-2.0
 | `--max-result-rows` | `0` | 每条语句的行数上限 |
 | `--max-result-bytes` | `0` | 每条语句的编码结果大小上限 |
 | `--ivm-default` | 关闭 | 新连接默认 `lakesoul.ivm.enabled = on`（`LAKESOUL_PG_IVM_DEFAULT`） |
-| `--subscription-executor` | `local` | `local` 由本进程拉起订阅子进程；`external` 交给 `--subscription-runner`（`LAKESOUL_PG_SUBSCRIPTION_EXECUTOR`） |
-| `--subscription-runner` | 关闭 | 只运行订阅 supervisor，不启动 PG wire server |
+| `--subscription-executor` | `local` | `local` 由本进程拉起订阅子进程；`external` 交给 `lakesoul subscription_runner`（`LAKESOUL_PG_SUBSCRIPTION_EXECUTOR`） |
+| `--subscription-runner` | 关闭 | 只运行订阅 supervisor，不启动 PG wire server（等价于 `lakesoul subscription_runner`） |
 | `--runner-id` | 主机名 / pid | 订阅 runner 的租约 owner |
 | `--runner-poll-ms` | `2000` | 订阅 runner 的 reconcile 间隔 |
 | `--index-maintenance-executor` | `local` | `local` 监督一个索引维护子进程；`external` 交给独立 Deployment；`off` 关闭 deferred 构建（`LAKESOUL_PG_INDEX_MAINTENANCE_EXECUTOR`） |
-| `--index-maintenance-runner` | 关闭 | 只运行 deferred 索引 builder，不启动 PG wire server |
+| `--index-maintenance-runner` | 关闭 | 只运行 deferred 索引 builder，不启动 PG wire server（等价于 `lakesoul index_runner`） |
 | `--index-runner-id` | hostname / pid | 索引 runner 的租约 owner（`LAKESOUL_PG_INDEX_RUNNER_ID`） |
 | `--index-maintenance-poll-ms` | `5000` | deferred 索引扫描间隔 |
 | `--index-lease-ttl-ms` | `60000` | 租约有效期；构建大索引时由心跳续约 |
@@ -58,13 +58,13 @@ IVM 总是安装；`--ivm-default` 只改变每个连接 `lakesoul.ivm.enabled` 
 连接仍可用 `SET` 覆盖。
 
 `--subscription-executor external` 使 `CREATE/DROP/ALTER SUBSCRIPTION` 变成
-metadata 控制面操作；必须另外运行 `lakesoul pg_endpoint --subscription-runner`，
+metadata 控制面操作；必须另外运行 `lakesoul subscription_runner`，
 详见[PostgreSQL 订阅](subscription.md)。
 
-`--index-maintenance-executor local` 会启动一个
-`lakesoul pg_endpoint --index-maintenance-runner` 子进程，并在退出后按退避重启。
-该进程为 `index_maintenance = 'deferred'` 的表构建 pending 索引；`external`
-把它交给独立 Deployment（Helm 的 `indexMaintenance.mode: runner`）。
+`--index-maintenance-executor local` 会启动一个 `lakesoul index_runner`
+子进程，并在退出后按退避重启。该进程为 `index_maintenance = 'deferred'` 的表
+构建 pending 索引；`external` 把它交给独立 Deployment（Helm 的
+`indexMaintenance.mode: runner` 会运行 `lakesoul index_runner`）。
 runner 会在 `maintenance.lease` 中持有租约，同一时间只有一个 runner 工作。
 租约依赖 `script/meta_init.sql` 或 `script/metadata_migrate.py` 安装的
 metadata schema。

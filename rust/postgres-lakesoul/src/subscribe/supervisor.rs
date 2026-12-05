@@ -14,9 +14,9 @@
 //! * `Local`: the PG wire server starts the child itself (all-in-one and
 //!   single-server deployments).
 //! * `External`: the server only writes the desired state; a separate
-//!   `--subscription-runner` process reconciles metadata and owns the child.
-//!   That process uses [`SubscriptionSupervisor::runner`] so it also holds the
-//!   per-subscription lease while a child runs.
+//!   `lakesoul subscription_runner` process reconciles metadata and owns the
+//!   child. That process uses [`SubscriptionSupervisor::runner`] so it also
+//!   holds the per-subscription lease while a child runs.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
