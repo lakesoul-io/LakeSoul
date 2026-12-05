@@ -88,6 +88,16 @@ impl ViewCatalog {
             .contains_key(&(schema.to_string(), name.to_string()))
     }
 
+    /// The loaded view definitions, for catalog metadata that is derived from
+    /// the stored view schema (currently comments).
+    pub fn infos(&self) -> Vec<PgViewInfo> {
+        self.views
+            .read()
+            .values()
+            .map(|entry| entry.info.clone())
+            .collect()
+    }
+
     /// Plan a stored definition into a DataFusion view.
     pub async fn provider_for(
         &self,

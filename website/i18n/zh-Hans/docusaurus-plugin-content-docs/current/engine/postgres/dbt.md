@@ -28,6 +28,7 @@ Adapter 代码位于
 - `incremental` 的 `append`、`merge`、`delete+insert`，以及带简单
   `unique_key` 的默认策略
 - `on_schema_change`：`ignore`、`fail`、`append_new_columns`
+- `persist_docs`，写入表和列描述
 - 自定义 PostgreSQL schema，包括建模前创建空 schema
 - `--full-refresh`
 - `dbt compile`、`dbt parse`、`dbt show`、`dbt debug`
@@ -36,7 +37,7 @@ Adapter 代码位于
 
 - materialized view
 - contract
-- comment、grant 和 index
+- grant 和 index
 - 表 rename（`ALTER TABLE <table> RENAME`）；视图 rename 已支持
 - incremental `microbatch`、自定义策略和 predicates
 - `unique_key` 中使用表达式
@@ -161,7 +162,9 @@ LakeSoul 的 `information_schema.columns` 描述的是 Arrow 物理类型
 `pg_catalog.format_type`，因此 `dbt docs generate` 展示的是 PostgreSQL 类型，
 schema change 检测也能看到稳定的类型名。
 
-catalog 也通过 `pg_class` 列出视图；index 和 comment 元数据仍为空。
+catalog 也通过 `pg_class` 列出视图；index 元数据仍为空，表和列 comment 由
+`persist_docs` 通过 `COMMENT ON` 写入，并可通过
+`obj_description`/`col_description` 读取。
 
 ## 试用
 

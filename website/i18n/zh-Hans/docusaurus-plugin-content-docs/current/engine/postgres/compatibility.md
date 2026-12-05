@@ -27,12 +27,12 @@ LakeSoul 是 **PostgreSQL-native，不是 drop-in 的 PostgreSQL**。wire protoc
 | 领域 | 语句 |
 | --- | --- |
 | 查询 | 带 join、聚合、窗口、CTE、`UNION`/`INTERSECT`/`EXCEPT`、子查询的 `SELECT` |
-| DDL | `CREATE SCHEMA [IF NOT EXISTS]`、空 schema 的 `DROP SCHEMA [IF EXISTS]`、`CREATE TABLE`、`CREATE TABLE AS`、会话级 `CREATE TEMP TABLE [AS]`、`CREATE [OR REPLACE] VIEW`、`ALTER VIEW ... AS`、`DROP TABLE`/`DROP VIEW`、视图 rename、`ALTER TABLE` schema evolution（加列/加宽列、`SET`/`RESET` 支持的选项）、向量/文本索引的 `CREATE INDEX`、`REINDEX TABLE`、主键、`PARTITIONED BY`、`WITH (...)` |
+| DDL | `CREATE SCHEMA [IF NOT EXISTS]`、空 schema 的 `DROP SCHEMA [IF EXISTS]`、`CREATE TABLE`、`CREATE TABLE AS`、会话级 `CREATE TEMP TABLE [AS]`、`CREATE [OR REPLACE] VIEW`、`ALTER VIEW ... AS`、`DROP TABLE`/`DROP VIEW`、视图 rename、`ALTER TABLE` schema evolution（加列/加宽列、`SET`/`RESET` 支持的选项）、`COMMENT ON TABLE/COLUMN`、`CREATE TABLE ... COMMENT`、`ADD COLUMN ... COMMENT`、向量/文本索引的 `CREATE INDEX`、`REINDEX TABLE`、主键、`PARTITIONED BY`、`WITH (...)` |
 | 写入 | `INSERT ... VALUES` 与 `INSERT ... SELECT`（均支持 `RETURNING *`/列引用）、`COPY ... FROM STDIN`（TEXT、CSV 和 binary）和 `COPY ... TO STDOUT`（TEXT、CSV 和 binary）、主键表上的 `UPDATE`（CDC 写 tombstone 加新行）、dbt snapshot 使用的单源等值 `UPDATE ... FROM`（其他形态会被拒绝）、`DELETE`（CDC tombstone、分区清空或分区重写）和 `TRUNCATE`（含 `PARTITION (...)`）、`ON CONFLICT DO NOTHING`、通用 `ON CONFLICT ... DO UPDATE`（部分列、表达式和 conflict `WHERE`） |
 | 安全 | 行级安全（`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`）、`CREATE`/`ALTER`/`DROP POLICY`、列级 `GRANT`/`REVOKE`、`pg_policy`/`pg_policies`、`pg_class.relacl`、`information_schema.table_privileges`/`column_privileges` 和 `has_*_privilege` 函数；需要 `--rbac` |
 | 订阅 | `CREATE SUBSCRIPTION`、`ALTER SUBSCRIPTION ... ENABLE/DISABLE`、`DROP SUBSCRIPTION`，把源 PostgreSQL 逻辑复制到 LakeSoul CDC 表 |
 | 事务 | Autocommit、`READ COMMITTED`；LakeSoul 写入使用 deferred publication 的 `BEGIN`/`COMMIT`/`ROLLBACK` |
-| 目录 | `pg_catalog`、`information_schema`、`psql \d`/`\dt`/`\l`/`\dn`、`pg_cursors`、`pg_settings`、`pg_roles`、`current_database()`、`current_user`/`session_user`、`to_regtype`、`current_setting`/`set_config`、`psycopg2` dialect 下的 SQLAlchemy reflection |
+| 目录 | `pg_catalog`、`information_schema`、`psql \d`/`\dt`/`\l`/`\dn`、`pg_cursors`、`pg_settings`、`pg_roles`、`pg_description`、`current_database()`、`current_user`/`session_user`、`to_regtype`、`current_setting`/`set_config`、`psycopg2` dialect 下的 SQLAlchemy reflection |
 | 会话 | `SHOW`/`SHOW ALL`、`SET TIME ZONE`、`statement_timeout`、`search_path`、`ivfflat.probes`、`RESET`、`DISCARD ALL` |
 | 报表 | `date_trunc`、`date_part`/`extract`、PostgreSQL 日期/时间 pattern 的 `to_char`、`generate_series`、`DISTINCT ON`、`ROLLUP`/`GROUPING SETS`/`CUBE` |
 | 向量 | `vector(n)`、`<->`、`<#>`、`<=>`、`ORDER BY ... LIMIT k`、精确回退、ANN |
@@ -51,9 +51,13 @@ schema，且未实现 `CASCADE`。ACL、GRANT 和行策略按
 `SHOW TAGS schema.table` 也会解析到同一张表。`pg_class.relacl`/
 `relrowsecurity` 和 `pg_policy.polrelid` 按 `(nspname, relname)` 解析，同名的
 public 与自定义 schema 表各自报告 ACL/RLS 状态；`information_schema.views`
-使用 PostgreSQL 的 `view_definition` 列；`obj_description` 返回 NULL（未存储
-comment）。relation/schema 名不能包含 `.`（会让 `schema.table` key 产生歧义），
-以 `pg_` 开头的 schema 名保留。
+使用 PostgreSQL 的 `view_definition` 列。表 comment 存在
+`table_info.properties.comment`，列 comment 存在 Arrow field metadata 的
+`spark_comment`，因此 Spark、Flink、Presto 与 PostgreSQL 看到同一份注释。
+`COMMENT ON TABLE/COLUMN`、`CREATE TABLE ... COMMENT` 和
+`ADD COLUMN ... COMMENT` 会写入；`col_description`/`obj_description` 读取。
+view 和 schema comment 尚未存储。relation/schema 名不能包含 `.`（会让
+`schema.table` key 产生歧义），以 `pg_` 开头的 schema 名保留。
 
 自定义 schema 会记录创建者与所属 domain。namespace 的读者可以使用该
 schema，但只有 owner 或所属 domain 的管理员可以在其中建对象或删除它；
@@ -88,7 +92,8 @@ schema，但只有 owner 或所属 domain 的管理员可以在其中建对象�
 - `DROP INDEX`、`REINDEX INDEX/SCHEMA/DATABASE`（改用
   `lakesoul_drop_vector_index` 和 `REINDEX TABLE`）
 - `CREATE SCHEMA AUTHORIZATION`、`DROP SCHEMA ... CASCADE`、`ALTER SCHEMA`、
-  `COMMENT ON SCHEMA`；需要先用 `DROP TABLE`/`DROP VIEW` 清空 schema
+  `COMMENT ON SCHEMA`、`COMMENT ON VIEW`；需要先用 `DROP TABLE`/`DROP VIEW`
+  清空 schema
 - `GRANT`/`REVOKE ... ON SCHEMA`；schema 访问由创建者/domain 和 namespace
   权限决定
 - 指向 `public`/`pg_catalog` 以外 schema 的 `SET search_path` / `SET SCHEMA`；

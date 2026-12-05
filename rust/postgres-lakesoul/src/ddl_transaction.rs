@@ -237,6 +237,10 @@ pub(crate) struct DdlChanges {
     /// Net schema creates and drops. `CREATE s; DROP s` and `DROP s;
     /// CREATE s` cancel; only the published registry row matters.
     pub(crate) schemas: BTreeMap<String, SchemaChange>,
+    /// Whether any staged object carries a comment. `COMMIT` reloads the
+    /// session comment view only when this is set; ordinary table DDL does
+    /// not pay for a catalog scan.
+    pub(crate) comments_changed: bool,
 }
 
 impl DdlChanges {

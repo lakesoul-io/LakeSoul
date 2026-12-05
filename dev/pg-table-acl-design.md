@@ -585,8 +585,13 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   `attacl` 替换为按 `(schema, table, column)` 读取显式列授权的文本；列上没有
   显式授权时为 NULL。
 - 独立安装的 views planner 把 DataFusion 的 `information_schema.views.definition`
-  投影成 PostgreSQL 标准的 `view_definition`，并补上只读 updatability 列；
-  `obj_description` 返回 NULL，使 psql `\dn+` / `\d+` 的 catalog 探测可用。
+  投影成 PostgreSQL 标准的 `view_definition`，并补上只读 updatability 列。
+- 表/列 comment 直接复用已有元数据：表 comment 在
+  `table_info.properties.comment`，列 comment 在 Arrow field metadata 的
+  `spark_comment`。`pg_class`/`pg_attribute` planner 追加
+  `relcomment`/`attcomment`，psql 的 `col_description`/`obj_description`
+  探测被改写到这两列；`COMMENT ON TABLE/COLUMN` 通过
+  `alter_table_definition` 更新对应字段。view/schema comment 暂无存储。
 - psql `\d` 的策略查询会在进入兼容 parser 之前被项目侧改写：去掉 fork
   blacklist 无法处理的 `array(SELECT ...)` 角色展开，并把 `polrelid` 的带引号
   OID 字面量改为整数。psql 因此能正常显示 `Policies:` 段
