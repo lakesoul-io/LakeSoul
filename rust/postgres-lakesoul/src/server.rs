@@ -1329,6 +1329,7 @@ impl QueryParser for __ConnectionParser {
         let sql =
             crate::subscribe::sql::rewrite(&sql)?.unwrap_or_else(|| sql.to_string());
         let sql = crate::snapshot::rewrite(&sql).unwrap_or(sql);
+        let sql = crate::catalog_compat::rewrite(&sql).unwrap_or(sql);
         reject_prepared_batch(&sql)?;
         let state = connection_session(client)?;
         let parser = state.service.query_parser();

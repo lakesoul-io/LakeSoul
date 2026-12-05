@@ -109,7 +109,8 @@ these features:
 - seed: separate `CREATE TABLE` and `INSERT` statements, not a batch;
 - view: explicitly unsupported, or materialized as a table if the product
   decision is to accept the semantic difference;
-- docs/indexes/comments: no-op or adapter-side warnings.
+- docs/indexes: no-op or adapter-side warnings; table/column comments are
+  stored by the endpoint and written through `COMMENT ON`.
 
 This keeps the server contract to LakeSoul-expressible DDL/DML and avoids
 implementing half of PostgreSQL just for dbt.
@@ -322,8 +323,11 @@ designed.
 
 - Generic tests are query-only and should work on tables.
 - `store_failures`: use the table materialization (CTAS is not required).
-- `persist_docs`: no-op in the first version; comments are a TODO.
-- `dbt docs generate`: table catalog only; views/comments are TODOs.
+- `persist_docs`: implemented for table and column descriptions; comments
+  round-trip through `table_info.properties.comment` and the Arrow field
+  metadata `spark_comment`.
+- `dbt docs generate`: table catalog and table/column comments are supported;
+  views are TODO.
 
 ## Catalog overrides
 
@@ -353,8 +357,7 @@ These remain server TODOs and are not part of the adapter's first version:
 5. `ALTER TABLE ... RENAME TO`
 6. `MERGE`
 7. `CREATE SCHEMA` / `DROP SCHEMA`
-8. `COMMENT ON`
-9. btree / unique indexes and `DROP INDEX`
+8. btree / unique indexes and `DROP INDEX`
 10. `ALTER TABLE DROP/RENAME COLUMN`
 11. multi-statement implicit transactions (Phase 3; not required if adapter
     issues separate statements)

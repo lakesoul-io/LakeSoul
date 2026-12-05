@@ -29,7 +29,7 @@ use datafusion::datasource::ViewTable;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
-    AlterTable, AlterTableOperation, ColumnDef, ColumnOption, CommentObject,
+    AlterTable, AlterTableOperation, ColumnDef, ColumnOption, CommentDef, CommentObject,
     ConstraintCharacteristics, CreateTable, CreateTableOptions, CreateView,
     DataType as SqlDataType, ExactNumberInfo, Expr, HiveDistributionStyle, Ident,
     IndexColumn, IndexOption, IndexType, ObjectName, ObjectType, Owner, Query,
@@ -54,9 +54,9 @@ use lakesoul_datafusion::datasource::table_provider::{
 };
 use lakesoul_metadata::{
     LakeSoulMetaDataError, MetaDataClientRef, MetadataChangeSet, PgSchemaChange,
-    PgViewChange, PgViewInfo,
+    PgViewChange, PgViewInfo, TableDefinitionUpdate,
 };
-use lakesoul_metadata_proto::entity::Namespace;
+use lakesoul_metadata_proto::entity::{Namespace, TableInfo};
 use pgwire::api::ClientInfo;
 use pgwire::api::results::{Response, Tag};
 use pgwire::error::{PgWireError, PgWireResult};
@@ -208,6 +208,25 @@ pub(crate) fn target_table(database: &str, name: &ObjectName) -> PgWireResult<Pg
     validate_schema_name(schema)?;
     validate_relation_name(table)?;
     Ok(PgName::new(schema.clone(), table.clone()))
+}
+
+/// Resolve `COMMENT ON COLUMN`'s two- or three-part name.
+fn comment_column_target(name: &ObjectName) -> PgWireResult<(PgName, String)> {
+    let parts = name_parts(name)?;
+    let (schema, table, column) = match parts.as_slice() {
+        [table, column] => (PUBLIC_SCHEMA, table, column),
+        [schema, table, column] => (schema.as_str(), table, column),
+        _ => {
+            return Err(feature_not_supported(
+                "COMMENT ON COLUMN expects table.column or schema.table.column"
+                    .to_string(),
+            ));
+        }
+    };
+    validate_schema_name(schema)?;
+    validate_relation_name(table)?;
+    validate_name(column)?;
+    Ok((PgName::new(schema, table.clone()), column.clone()))
 }
 
 /// The single identifier of a `CREATE SCHEMA` name.
@@ -474,6 +493,12 @@ impl DdlStatementHook {
         let primary_keys = primary_key_names(&schema, primary_key.as_deref());
         let partition_cols = partition_columns(&create.hive_distribution, &schema)?;
         let mut options = table_options(&create.table_options)?;
+        if let Some(comment) = &create.comment {
+            options.insert(
+                crate::comment::TABLE_COMMENT_KEY.to_string(),
+                comment_def_text(comment).to_string(),
+            );
+        }
         crate::index_ddl::normalize_and_validate_index_options(
             table.bare(),
             &mut options,
@@ -735,6 +760,12 @@ impl DdlStatementHook {
         let data = self.query_dataframe(create, context).await?;
         let schema = self.query_schema(create, data.schema().as_arrow())?;
         let mut options = table_options(&create.table_options)?;
+        if let Some(comment) = &create.comment {
+            options.insert(
+                crate::comment::TABLE_COMMENT_KEY.to_string(),
+                comment_def_text(comment).to_string(),
+            );
+        }
         let (schema, primary_key) = ctas_primary_key(schema, &mut options)?;
         let provider = self
             .prepare_table(
@@ -758,6 +789,7 @@ impl DdlStatementHook {
     ) -> PgWireResult<Response> {
         let (table, provider, _data) = self.prepare_create_as(create, context).await?;
         let schema_provider = self.schema_provider(context, &table.schema)?;
+        let created_info = provider.table_info().as_ref().clone();
         let provider: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(provider);
         let existed = schema_provider
             .register_table(table.bare().to_string(), provider)
@@ -780,8 +812,10 @@ impl DdlStatementHook {
             // metadata to roll back, so remove the target on a best-effort
             // basis.
             let _ = schema_provider.deregister_table(table.bare());
+            self.remove_table_comments(context, &table);
             return Err(error);
         }
+        self.upsert_table_comments(context, &created_info);
         Ok(Response::Execution(Tag::new("SELECT")))
     }
 
@@ -836,6 +870,7 @@ impl DdlStatementHook {
                     format!("relation \"{table}\" already exists"),
                 ));
             }
+            state.ddl.comments_changed |= crate::comment::table_has_comments(&table_info);
             state.ddl.creates.insert(
                 key.clone(),
                 crate::ddl_transaction::PendingCreate { table_info },
@@ -1924,12 +1959,25 @@ impl DdlStatementHook {
         Ok(!tables.is_empty() || !views.is_empty())
     }
 
+    fn upsert_table_comments(&self, context: &SessionContext, info: &TableInfo) {
+        if let Some(catalog) = crate::comment::comment_catalog(context) {
+            catalog.upsert_table(info);
+        }
+    }
+
+    fn remove_table_comments(&self, context: &SessionContext, table: &PgName) {
+        if let Some(catalog) = crate::comment::comment_catalog(context) {
+            catalog.remove_relation(&table.schema, &table.table);
+        }
+    }
+
     async fn create_table(
         &self,
         create: &CreateTable,
         context: &SessionContext,
     ) -> PgWireResult<Response> {
         let (table, provider) = self.prepare_create(create, context).await?;
+        let table_info = provider.table_info().as_ref().clone();
         let provider: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(provider);
         let schema_provider = self.schema_provider(context, &table.schema)?;
         let existed = schema_provider
@@ -1941,6 +1989,9 @@ impl DdlStatementHook {
                 DUPLICATE_TABLE,
                 format!("relation \"{table}\" already exists"),
             ));
+        }
+        if !existed {
+            self.upsert_table_comments(context, &table_info);
         }
         Ok(Response::Execution(Tag::new("CREATE TABLE")))
     }
@@ -1986,6 +2037,7 @@ impl DdlStatementHook {
         };
         // `DROP t; CREATE t` keeps the drop and creates a new table with a
         // new table id; the old table's staged writes stay discarded.
+        state.ddl.comments_changed |= crate::comment::table_has_comments(&table_info);
         state.ddl.creates.insert(
             key.clone(),
             crate::ddl_transaction::PendingCreate { table_info },
@@ -2084,6 +2136,7 @@ impl DdlStatementHook {
                             format!("table \"{table}\" does not exist"),
                         ));
                     }
+                    self.remove_table_comments(context, &table);
                 }
             }
         }
@@ -2227,6 +2280,8 @@ impl DdlStatementHook {
                     .ddl
                     .discarded
                     .insert(target.table_info.table_id.clone());
+                state.ddl.comments_changed |=
+                    crate::comment::table_has_comments(&target.table_info);
                 state.ddl.drops.insert(key.clone(), target.table_info);
                 state.catalog.hide(key.clone());
                 state.pending_acl.created.remove(&key);
@@ -2250,6 +2305,263 @@ impl DdlStatementHook {
         let applied = self.apply_alter(alter, context, client).await;
         crate::alter::record_outcome(applied.as_ref().copied());
         applied.map(|_| Response::Execution(Tag::new("ALTER TABLE")))
+    }
+
+    /// `COMMENT ON TABLE` / `COMMENT ON COLUMN`.
+    async fn comment(
+        &self,
+        object_type: &CommentObject,
+        object_name: &ObjectName,
+        comment: Option<&str>,
+        context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+    ) -> PgWireResult<Response> {
+        match object_type {
+            CommentObject::Table => {
+                self.comment_table(object_name, comment, context, transaction)
+                    .await
+            }
+            CommentObject::Column => {
+                self.comment_column(object_name, comment, context, transaction)
+                    .await
+            }
+            other => Err(feature_not_supported(format!(
+                "COMMENT ON {other} is not supported"
+            ))),
+        }
+    }
+
+    async fn comment_table(
+        &self,
+        object_name: &ObjectName,
+        comment: Option<&str>,
+        context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+    ) -> PgWireResult<Response> {
+        let table = self.target(object_name)?;
+        if self.views(context)?.exists(&table.schema, &table.table) {
+            return Err(user_error(
+                WRONG_OBJECT_TYPE,
+                format!("\"{table}\" is a view, not a table"),
+            ));
+        }
+        let provider = self
+            .schema_provider(context, &table.schema)?
+            .table(table.bare())
+            .await
+            .map_err(|error| PgWireError::ApiError(Box::new(error)))?
+            .ok_or_else(|| {
+                user_error(
+                    UNDEFINED_TABLE,
+                    format!("relation \"{table}\" does not exist"),
+                )
+            })?;
+        let provider_any: &dyn std::any::Any = provider.as_ref();
+        let Some(provider) = provider_any.downcast_ref::<LakeSoulTableProvider>() else {
+            return Err(feature_not_supported(format!(
+                "COMMENT ON TABLE \"{table}\" is not supported: it is a foreign \
+                 table, whose comment belongs to its remote server"
+            )));
+        };
+        let key = table.qualified();
+        let (pending_create, current) = self
+            .pending_table_definition(transaction, &key, provider, &table)
+            .await?;
+        if !pending_create {
+            crate::acl::require_table_ddl(
+                context,
+                &self.database,
+                &table.schema,
+                table.bare(),
+            )?;
+        }
+        let properties = crate::comment::with_table_comment(&current.properties, comment)
+            .map_err(|error| {
+                user_error(
+                    INTERNAL_ERROR,
+                    format!("reading table properties for \"{table}\": {error}"),
+                )
+            })?;
+        let update = TableDefinitionUpdate {
+            schema: None,
+            properties: Some(properties),
+        };
+        self.apply_comment_update(
+            &table,
+            provider,
+            current,
+            update,
+            context,
+            transaction,
+        )
+        .await?;
+        Ok(Response::Execution(Tag::new("COMMENT")))
+    }
+
+    async fn comment_column(
+        &self,
+        object_name: &ObjectName,
+        comment: Option<&str>,
+        context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+    ) -> PgWireResult<Response> {
+        let (table, column) = comment_column_target(object_name)?;
+        if self.views(context)?.exists(&table.schema, &table.table) {
+            return Err(feature_not_supported(format!(
+                "COMMENT ON COLUMN \"{table}.{column}\" is not supported for a \
+                 view yet"
+            )));
+        }
+        let provider = self
+            .schema_provider(context, &table.schema)?
+            .table(table.bare())
+            .await
+            .map_err(|error| PgWireError::ApiError(Box::new(error)))?
+            .ok_or_else(|| {
+                user_error(
+                    UNDEFINED_TABLE,
+                    format!("relation \"{table}\" does not exist"),
+                )
+            })?;
+        let provider_any: &dyn std::any::Any = provider.as_ref();
+        let Some(provider) = provider_any.downcast_ref::<LakeSoulTableProvider>() else {
+            return Err(feature_not_supported(format!(
+                "COMMENT ON COLUMN \"{table}.{column}\" is not supported: it is a \
+                 foreign table, whose comment belongs to its remote server"
+            )));
+        };
+        let key = table.qualified();
+        let (pending_create, current) = self
+            .pending_table_definition(transaction, &key, provider, &table)
+            .await?;
+        if !pending_create {
+            crate::acl::require_table_ddl(
+                context,
+                &self.database,
+                &table.schema,
+                table.bare(),
+            )?;
+        }
+        let schema = lakesoul_common::ser::arrow_java::schema_from_table_info_metadata(
+            &current.table_schema,
+            &current.table_schema_arrow_ipc,
+            &current.table_schema_arrow_ipc_json_hash,
+        )
+        .map_err(|error| {
+            user_error(
+                INTERNAL_ERROR,
+                format!("reading schema of \"{table}\": {error}"),
+            )
+        })?;
+        let schema = crate::comment::with_column_comment(&schema, &column, comment)
+            .ok_or_else(|| {
+                user_error(
+                    UNDEFINED_COLUMN,
+                    format!("column \"{column}\" of relation \"{table}\" does not exist"),
+                )
+            })?;
+        let update = TableDefinitionUpdate {
+            schema: Some(schema_to_metadata_parts(&schema)),
+            properties: None,
+        };
+        self.apply_comment_update(
+            &table,
+            provider,
+            current,
+            update,
+            context,
+            transaction,
+        )
+        .await?;
+        Ok(Response::Execution(Tag::new("COMMENT")))
+    }
+
+    async fn pending_table_definition(
+        &self,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+        key: &str,
+        provider: &LakeSoulTableProvider,
+        table: &PgName,
+    ) -> PgWireResult<(bool, TableInfo)> {
+        let (pending_create, current) = match transaction {
+            Some(transaction) => {
+                let block = transaction.lock();
+                match block.as_ref() {
+                    Some(state) => (
+                        state.ddl.creates.contains_key(key),
+                        state.ddl.table_info(key),
+                    ),
+                    None => (false, None),
+                }
+            }
+            None => (false, None),
+        };
+        let current = match current {
+            Some(current) => current,
+            None => provider
+                .primary_table_info()
+                .await
+                .map_err(|error| crate::alter::publish_error(table.bare(), error))?,
+        };
+        Ok((pending_create, current))
+    }
+
+    async fn apply_comment_update(
+        &self,
+        table: &PgName,
+        provider: &LakeSoulTableProvider,
+        current: TableInfo,
+        update: TableDefinitionUpdate,
+        context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+    ) -> PgWireResult<()> {
+        let final_info = crate::ddl_transaction::apply_update(&current, &update);
+        if let Some(transaction) = transaction {
+            let key = table.qualified();
+            let options = LakeSoulProviderOptions::from_session(&context.state());
+            let rebuilt = provider
+                .with_pending_table_info(options, Arc::new(final_info.clone()))
+                .await
+                .map_err(|error| {
+                    user_error(
+                        INTERNAL_ERROR,
+                        format!(
+                            "rebuilding table \"{table}\" after COMMENT failed: {error}"
+                        ),
+                    )
+                })?;
+            let mut block = transaction.lock();
+            let Some(state) = block.as_mut() else {
+                return Err(user_error(
+                    INTERNAL_ERROR,
+                    "the transaction block ended while COMMENT was running".to_string(),
+                ));
+            };
+            state.ddl.comments_changed = true;
+            if let Some(create) = state.ddl.creates.get_mut(&key) {
+                create.table_info = final_info;
+            } else if let Some(alter) = state.ddl.alters.get_mut(&key) {
+                crate::ddl_transaction::merge_update(&mut alter.update, update);
+                alter.final_info = final_info;
+            } else {
+                state.ddl.alters.insert(
+                    key.clone(),
+                    crate::ddl_transaction::PendingAlter {
+                        expected: current,
+                        update,
+                        final_info,
+                    },
+                );
+            }
+            state.catalog.register(key, Arc::new(rebuilt));
+        } else {
+            self.client
+                .alter_table_definition(&current, &update)
+                .await
+                .map_err(|error| crate::alter::publish_error(table.bare(), error))?;
+            self.upsert_table_comments(context, &final_info);
+        }
+        Ok(())
     }
 
     /// Stage `ALTER TABLE` in the open block and keep the overlay provider in
@@ -2350,6 +2662,7 @@ impl DdlStatementHook {
                         .to_string(),
                 ));
             };
+            state.ddl.comments_changed |= crate::comment::update_has_comments(&update);
             if let Some(create) = state.ddl.creates.get_mut(&key) {
                 create.table_info = final_info;
             } else if let Some(alter) = state.ddl.alters.get_mut(&key) {
@@ -2441,6 +2754,8 @@ impl DdlStatementHook {
                 .alter_table_definition(&table_info, &update)
                 .await
                 .map_err(|error| crate::alter::publish_error(table.bare(), error))?;
+            let final_info = crate::ddl_transaction::apply_update(&table_info, &update);
+            self.upsert_table_comments(context, &final_info);
         }
         for message in notices {
             crate::alter::notice(client, message).await?;
@@ -2506,19 +2821,50 @@ impl DdlStatementHook {
             database_options(statement)?;
             return Ok(());
         }
-        if matches!(
-            statement,
-            Statement::Comment {
-                object_type: CommentObject::Schema,
-                ..
-            } | Statement::AlterSchema(_)
-        ) {
+        if matches!(statement, Statement::AlterSchema(_)) {
             return Err(feature_not_supported(
-                "ALTER SCHEMA and COMMENT ON SCHEMA are not supported: \
-                 schema comments and rename/owner changes have no LakeSoul \
-                 metadata representation"
+                "ALTER SCHEMA is not supported: schema rename/owner changes have \
+                 no LakeSoul metadata representation"
                     .to_string(),
             ));
+        }
+        if let Statement::Comment {
+            object_type,
+            object_name,
+            ..
+        } = statement
+        {
+            match object_type {
+                CommentObject::Schema => {
+                    return Err(feature_not_supported(
+                        "COMMENT ON SCHEMA is not supported: the schema registry \
+                         has no comment column"
+                            .to_string(),
+                    ));
+                }
+                CommentObject::Table => {
+                    let table = self.target(object_name)?;
+                    self.schema_provider(session_context, &table.schema)?;
+                    return Ok(());
+                }
+                CommentObject::Column => {
+                    let (table, _) = comment_column_target(object_name)?;
+                    self.schema_provider(session_context, &table.schema)?;
+                    return Ok(());
+                }
+                CommentObject::View => {
+                    return Err(feature_not_supported(
+                        "COMMENT ON VIEW is not supported: pg.views has no comment \
+                         column yet"
+                            .to_string(),
+                    ));
+                }
+                other => {
+                    return Err(feature_not_supported(format!(
+                        "COMMENT ON {other} is not supported"
+                    )));
+                }
+            }
         }
         if let Statement::CreateSchema {
             schema_name,
@@ -2733,16 +3079,26 @@ impl DdlStatementHook {
                 )
                 .await
             }
-            Statement::Comment {
-                object_type: CommentObject::Schema,
-                ..
-            }
-            | Statement::AlterSchema(_) => Err(feature_not_supported(
-                "ALTER SCHEMA and COMMENT ON SCHEMA are not supported: \
-                 schema comments and rename/owner changes have no LakeSoul \
-                 metadata representation"
+            Statement::AlterSchema(_) => Err(feature_not_supported(
+                "ALTER SCHEMA is not supported: schema rename/owner changes have \
+                 no LakeSoul metadata representation"
                     .to_string(),
             )),
+            Statement::Comment {
+                object_type,
+                object_name,
+                comment,
+                ..
+            } => {
+                self.comment(
+                    object_type,
+                    object_name,
+                    comment.as_deref(),
+                    session_context,
+                    block.as_ref(),
+                )
+                .await
+            }
             Statement::Drop {
                 object_type: ObjectType::Schema,
                 if_exists,
@@ -2947,6 +3303,18 @@ fn ddl_verb(statement: &Statement) -> Option<&'static str> {
             object_type: CommentObject::Schema,
             ..
         } => Some("COMMENT ON SCHEMA"),
+        Statement::Comment {
+            object_type: CommentObject::Table,
+            ..
+        } => Some("COMMENT ON TABLE"),
+        Statement::Comment {
+            object_type: CommentObject::Column,
+            ..
+        } => Some("COMMENT ON COLUMN"),
+        Statement::Comment {
+            object_type: CommentObject::View,
+            ..
+        } => Some("COMMENT ON VIEW"),
         _ => None,
     }
 }
@@ -3273,7 +3641,6 @@ fn reject_unsupported_create_shape(
             "CREATE TABLE ... CLUSTERED BY",
         ),
         (create.version.is_some(), "CREATE TABLE ... VERSION"),
-        (create.comment.is_some(), "CREATE TABLE ... COMMENT"),
         (create.hive_formats.is_some(), "CREATE TABLE ... ROW FORMAT"),
         (create.copy_grants, "CREATE TABLE ... COPY GRANTS"),
     ] {
@@ -3289,6 +3656,12 @@ fn reject_unsupported_create_shape(
         ));
     }
     Ok(())
+}
+
+fn comment_def_text(comment: &CommentDef) -> &str {
+    match comment {
+        CommentDef::WithEq(comment) | CommentDef::WithoutEq(comment) => comment,
+    }
 }
 
 /// LakeSoul's `PARTITIONED BY` references existing columns; unlike Hive, it
@@ -3382,8 +3755,12 @@ pub(crate) fn build_schema(
             ));
         }
         let mut not_null: Option<bool> = None;
+        let mut comment: Option<String> = None;
         for option in &column.options {
             match &option.option {
+                ColumnOption::Comment(value) => {
+                    comment = Some(value.clone());
+                }
                 ColumnOption::NotNull => {
                     if not_null == Some(false) {
                         return Err(conflicting_null_declaration(&name));
@@ -3424,7 +3801,13 @@ pub(crate) fn build_schema(
         }
         names.push(name.clone());
         declared_not_null.push(not_null);
-        let field = crate::pg_types::field_for_sql_type(&name, &column.data_type, true)?;
+        let mut field =
+            crate::pg_types::field_for_sql_type(&name, &column.data_type, true)?;
+        if let Some(comment) = comment {
+            let mut metadata = field.metadata().clone();
+            metadata.insert(crate::comment::SPARK_COMMENT_KEY.to_string(), comment);
+            field = field.with_metadata(metadata);
+        }
         fields.push(field);
     }
 
@@ -3890,6 +4273,14 @@ fn invalid_index_property(name: &str, detail: &str) -> PgWireError {
 /// One `key = value` table option, validated and normalized. Shared by
 /// `CREATE TABLE ... WITH (...)` and `ALTER TABLE ... SET (...)`.
 pub(crate) fn table_option(entry: &SqlOption) -> PgWireResult<(String, String)> {
+    // MySQL/Spark spell a table comment as `CREATE TABLE ... COMMENT 'text'`.
+    // It is a normal `comment` property, not a writer option.
+    if let SqlOption::Comment(comment) = entry {
+        return Ok((
+            crate::comment::TABLE_COMMENT_KEY.to_string(),
+            comment_def_text(comment).to_string(),
+        ));
+    }
     let SqlOption::KeyValue { key, value } = entry else {
         return Err(feature_not_supported(format!(
             "table option {entry} is not supported: use key = value"

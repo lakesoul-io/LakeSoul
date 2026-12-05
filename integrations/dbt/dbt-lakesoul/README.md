@@ -6,7 +6,7 @@ LakeSoul speaks the PostgreSQL protocol but implements a deliberately smaller
 SQL surface than PostgreSQL. This adapter keeps that boundary explicit: it
 generates SQL that LakeSoul can execute today and fails early with an actionable
 error for PostgreSQL features LakeSoul does not model (materialized views,
-table renames, `MERGE`, comments, btree indexes). PostgreSQL schemas are
+table renames, `MERGE`, btree indexes). PostgreSQL schemas are
 supported: `public` is the shared Spark/Flink layer, and custom schemas stay
 inside the PostgreSQL endpoint.
 
@@ -29,6 +29,7 @@ First usable version. Supported:
 - `dbt run` with `materialized='view'`
 - `dbt snapshot` with the `timestamp` and `check` strategies
 - `dbt compile`, `dbt parse`, `dbt show`, `dbt debug`
+- `persist_docs` for table and column descriptions
 - custom PostgreSQL schemas, including empty-schema creation before models
 - `incremental` with:
   - `incremental_strategy='append'`
@@ -43,7 +44,6 @@ Explicitly not supported yet:
 - dbt clone
 - `search_path`-dependent unqualified SQL (use schema-qualified relations)
 - enforced model contracts
-- `persist_docs` / `COMMENT ON`
 - grants
 - btree or unique indexes
 - table rename (`ALTER TABLE <table> RENAME`); view rename is supported
@@ -245,8 +245,10 @@ The endpoint's `information_schema.columns` reports Arrow physical type names
 `pg_catalog.format_type` instead, so `dbt docs generate` shows PostgreSQL types
 and schema-change detection sees stable names.
 
-The catalog query also lists PostgreSQL views through `pg_class`; index and
-comment metadata remain empty.
+The catalog query also lists PostgreSQL views through `pg_class`; index
+metadata remains empty. Table and column comments are written by
+`persist_docs` through `COMMENT ON` and are visible to `dbt docs generate`
+through `obj_description`/`col_description`.
 
 ## Transactions
 

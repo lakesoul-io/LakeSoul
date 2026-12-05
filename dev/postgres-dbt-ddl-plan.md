@@ -69,8 +69,10 @@ Spark/Flink:  catalog (LakeSoul)            -> database (namespace) -> table
   `pg_class`/`information_schema` listings see tables created by peers.
 - `pg_class.relacl`/`relrowsecurity` and `pg_policy.polrelid` resolve by
   `(nspname, relname)`; `information_schema.views` uses the PostgreSQL
-  `view_definition` column; `obj_description` returns NULL because comments
-  are not stored.
+  `view_definition` column. Table comments live in
+  `table_info.properties.comment`; column comments live in the Arrow field
+  metadata `spark_comment`, so `COMMENT ON TABLE/COLUMN` and
+  `col_description`/`obj_description` interoperate with Spark/Flink/Presto.
 - dbt adapter: `generate_schema_name`, `create_schema`, `list_schemas` and
   `check_schema_exists` support custom schemas. The default naming convention
   is dbt's `<target schema>_<custom schema>`.

@@ -28,12 +28,12 @@ covered today.
 | Area | Statements |
 | --- | --- |
 | Queries | `SELECT` with joins, aggregates, windows, CTEs, `UNION`/`INTERSECT`/`EXCEPT`, subqueries |
-| DDL | `CREATE DATABASE [IF NOT EXISTS]` for LakeSoul namespaces, `CREATE SCHEMA [IF NOT EXISTS]`, `DROP SCHEMA [IF EXISTS]` for empty schemas, `CREATE TABLE`, `CREATE TABLE AS`, session-local `CREATE TEMP TABLE [AS]`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW ... AS`, `DROP TABLE`/`DROP VIEW`, view rename, `ALTER TABLE` schema evolution (add/widen columns, `SET`/`RESET` supported options), `CREATE INDEX` for vector/text declarations, `REINDEX TABLE`, primary keys, `PARTITIONED BY`, `WITH (...)` |
+| DDL | `CREATE DATABASE [IF NOT EXISTS]` for LakeSoul namespaces, `CREATE SCHEMA [IF NOT EXISTS]`, `DROP SCHEMA [IF EXISTS]` for empty schemas, `CREATE TABLE`, `CREATE TABLE AS`, session-local `CREATE TEMP TABLE [AS]`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW ... AS`, `DROP TABLE`/`DROP VIEW`, view rename, `ALTER TABLE` schema evolution (add/widen columns, `SET`/`RESET` supported options), `COMMENT ON TABLE/COLUMN`, `CREATE TABLE ... COMMENT`, `ADD COLUMN ... COMMENT`, `CREATE INDEX` for vector/text declarations, `REINDEX TABLE`, primary keys, `PARTITIONED BY`, `WITH (...)` |
 | Writes | `INSERT ... VALUES` and `INSERT ... SELECT` (both with `RETURNING *`/column references), `COPY ... FROM STDIN` (TEXT, CSV and binary) and `COPY ... TO STDOUT` (TEXT, CSV and binary), `UPDATE` on primary-key tables (CDC writes a tombstone plus a new row version), the single-source equality form of `UPDATE ... FROM` that dbt snapshots use (other shapes are refused), `DELETE` (CDC tombstone, partition clear or partition rewrite) and `TRUNCATE` (including `PARTITION (...)`), `ON CONFLICT DO NOTHING`, general `ON CONFLICT ... DO UPDATE` (partial column lists, expressions and conflict `WHERE`) |
 | Security | Row-level security (`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`), `CREATE`/`ALTER`/`DROP POLICY`, column-level `GRANT`/`REVOKE`, `pg_policy`/`pg_policies`, `pg_class.relacl`, `information_schema.table_privileges`/`column_privileges` and the `has_*_privilege` functions; requires `--rbac` |
 | Subscriptions | `CREATE SUBSCRIPTION`, `ALTER SUBSCRIPTION ... ENABLE/DISABLE`, `DROP SUBSCRIPTION` for logical replication into a LakeSoul CDC table |
 | Transactions | Autocommit and `READ COMMITTED`; `BEGIN`/`COMMIT`/`ROLLBACK` with deferred publication for LakeSoul writes |
-| Catalog | `pg_catalog`, `information_schema`, `psql \d`/`\dt`/`\l`/`\dn`, `pg_cursors`, `pg_settings`, `pg_roles`, `current_database()`, `current_user`/`session_user`, `to_regtype`, `current_setting`/`set_config`, SQLAlchemy reflection through the `psycopg2` dialect |
+| Catalog | `pg_catalog`, `information_schema`, `psql \d`/`\dt`/`\l`/`\dn`, `pg_cursors`, `pg_settings`, `pg_roles`, `pg_description`, `current_database()`, `current_user`/`session_user`, `to_regtype`, `current_setting`/`set_config`, SQLAlchemy reflection through the `psycopg2` dialect |
 | Session | `SHOW`/`SHOW ALL`, `SET TIME ZONE`, `statement_timeout`, `search_path`, `ivfflat.probes`, `RESET`, `DISCARD ALL` |
 | Reporting | `date_trunc`, `date_part`/`extract`, `to_char` with PostgreSQL date/time patterns, `generate_series`, `DISTINCT ON`, `ROLLUP`/`GROUPING SETS`/`CUBE` |
 | Vector | `vector(n)`, `<->`, `<#>`, `<=>`, `ORDER BY ... LIMIT k`, exact fallback, ANN |
@@ -54,10 +54,14 @@ text index on `marts.t` never touches `public.t`; `SHOW TAGS schema.table`
 resolves the same relation. `pg_class.relacl`/`relrowsecurity` and
 `pg_policy.polrelid` resolve by `(nspname, relname)`, so same-named public and
 custom tables report their own ACL/RLS state. `information_schema.views`
-exposes PostgreSQL's `view_definition`; `obj_description` returns NULL because
-comments are not stored. Relation and schema names may not contain `.` (it
-would make `schema.table` keys ambiguous), and schema names starting with `pg_`
-are reserved.
+exposes PostgreSQL's `view_definition`. Table comments are stored in
+`table_info.properties.comment` and column comments in the Arrow field
+metadata `spark_comment`, so Spark, Flink and Presto see the same comments as
+PostgreSQL. `COMMENT ON TABLE`/`COLUMN`, `CREATE TABLE ... COMMENT` and
+`ADD COLUMN ... COMMENT` write them; `col_description` and `obj_description`
+read them. View and schema comments are not stored. Relation and schema names
+may not contain `.` (it would make `schema.table` keys ambiguous), and schema
+names starting with `pg_` are reserved.
 
 A custom schema records the creating user and domain. Namespace readers may
 use it, but only its owner or a domain administrator may create objects in it
@@ -100,9 +104,9 @@ These return SQLSTATE `0A000` rather than being silently ignored:
 - btree/hash/GiST/BRIN indexes, expression, multi-column and partial indexes
 - `DROP INDEX`, `REINDEX INDEX/SCHEMA/DATABASE` (use the per-column
   `lakesoul_drop_vector_index` function and `REINDEX TABLE`)
-- `CREATE SCHEMA AUTHORIZATION`, `DROP SCHEMA ... CASCADE`, `ALTER SCHEMA`
-  and `COMMENT ON SCHEMA`; empty the schema with `DROP TABLE`/`DROP VIEW`
-  first
+- `CREATE SCHEMA AUTHORIZATION`, `DROP SCHEMA ... CASCADE`, `ALTER SCHEMA`,
+  `COMMENT ON SCHEMA` and `COMMENT ON VIEW`; empty the schema with
+  `DROP TABLE`/`DROP VIEW` first
 - `GRANT`/`REVOKE ... ON SCHEMA`; schema access follows its creator/domain and
   the namespace privilege
 - `SET search_path` / `SET SCHEMA` to anything other than `public`/`pg_catalog`;

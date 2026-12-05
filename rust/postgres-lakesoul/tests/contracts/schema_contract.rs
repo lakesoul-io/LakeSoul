@@ -803,9 +803,10 @@ async fn schema_ddl_refusals() -> Result<()> {
     .await
 }
 
-/// psql's `\dn+`/`\d+` probe comments through `obj_description`. LakeSoul has
-/// no COMMENT storage, so the function must answer NULL rather than failing
-/// the whole catalog query.
+/// psql's `\dn+` probes namespace comments through `obj_description`.
+/// LakeSoul stores table/column comments, but the schema registry has no
+/// comment column, so this namespace probe must answer NULL rather than
+/// failing the whole catalog query.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_comment_probe_is_null() -> Result<()> {
     support::run_suite(|h| {
@@ -816,7 +817,7 @@ async fn catalog_comment_probe_is_null() -> Result<()> {
                 .await?;
             ensure!(
                 row.get::<_, bool>(0),
-                "obj_description must return NULL without comment storage"
+                "obj_description must return NULL for a namespace without a comment"
             );
             // The exact psql `\dn+` catalog probe must plan and run.
             let rows = h

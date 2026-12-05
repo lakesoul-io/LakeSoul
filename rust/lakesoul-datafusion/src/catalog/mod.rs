@@ -178,6 +178,11 @@ pub struct LakeSoulTableProperty {
         skip_serializing_if = "Option::is_none"
     )]
     pub ivm_bucket_columns: Option<String>,
+    /// Table comment, shared with Spark/Flink under the `comment` property.
+    /// Column comments live in the Arrow field metadata (`spark_comment`)
+    /// instead.
+    #[serde(rename = "comment", default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
 /// Resolve the file format declared by a table's properties

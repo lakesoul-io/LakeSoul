@@ -1284,6 +1284,11 @@ impl LakeSoulTableProvider {
                 file_format,
                 vortex_row_block_size,
                 vortex_data_block_target_bytes,
+                comment: cmd
+                    .options
+                    .get("comment")
+                    .or_else(|| cmd.options.get("format.comment"))
+                    .cloned(),
                 ..Default::default()
             })
             .unwrap(),

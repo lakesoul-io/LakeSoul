@@ -1081,6 +1081,7 @@ impl LakeSoulTransactionHook {
                 } = state;
                 let has_ddl = !ddl.is_empty();
                 let has_views = !ddl.views.is_empty();
+                let comments_changed = ddl.comments_changed;
                 // The files stay owned until the publication's outcome is
                 // known. The publication itself runs detached: a cancelled
                 // `COMMIT` must not delete files it may have published.
@@ -1159,6 +1160,13 @@ impl LakeSoulTransactionHook {
                             && let Err(error) = catalog.load_all().await
                         {
                             warn!(%error, "reloading views after COMMIT failed");
+                        }
+                        if comments_changed
+                            && let Some(catalog) =
+                                crate::comment::comment_catalog(&session.session.context)
+                            && let Err(error) = catalog.refresh().await
+                        {
+                            warn!(%error, "reloading comments after COMMIT failed");
                         }
                         if has_ddl {
                             session.settings.bump();

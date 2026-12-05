@@ -200,7 +200,12 @@ pub fn check_evolution(
                     field, to
                 )));
             }
-            let mut replacement = to.clone();
+            // Keep field metadata that is not part of the type marker, most
+            // importantly the cross-engine `spark_comment`; the new type's
+            // own keys overwrite the old values.
+            let mut metadata = field.metadata().clone();
+            metadata.extend(to.metadata().clone());
+            let mut replacement = to.clone().with_metadata(metadata);
             replacement = replacement.with_nullable(field.is_nullable());
             Ok(replace(current, index, replacement))
         }
@@ -413,7 +418,7 @@ pub fn can_widen_field(from: &Field, to: &Field) -> bool {
                 let to_precision = time_typmod_precision(to.metadata().get("pg.typmod"));
                 to_precision >= from_precision
             }
-            "uuid" | "money" | "interval" => from.metadata() == to.metadata(),
+            "uuid" | "money" | "interval" => same_type_metadata(from, to),
             _ => can_widen(from.data_type(), to.data_type()),
         },
         (None, Some("numeric")) => can_widen(from.data_type(), to.data_type()),
@@ -428,6 +433,21 @@ pub fn can_widen_field(from: &Field, to: &Field) -> bool {
         },
         _ => false,
     }
+}
+
+/// Compare the metadata that describes a type, ignoring presentation-only
+/// keys such as a column comment. Comments are stored by every engine in
+/// Arrow field metadata and must not make an otherwise unchanged type look
+/// like a different one.
+fn same_type_metadata(from: &Field, to: &Field) -> bool {
+    let without_comment = |metadata: &std::collections::HashMap<String, String>| {
+        metadata
+            .iter()
+            .filter(|(key, _)| key.as_str() != "spark_comment")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    without_comment(from.metadata()) == without_comment(to.metadata())
 }
 
 fn numeric_typmod_parts(typmod: Option<&String>) -> Option<(u8, i8)> {

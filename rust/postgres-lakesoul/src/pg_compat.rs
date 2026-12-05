@@ -101,6 +101,7 @@ pub fn register_pg_catalog_shims(
     user: &str,
     effective_user: Arc<parking_lot::RwLock<Option<String>>>,
     policy: Option<Arc<crate::policy_rules::PolicySession>>,
+    comments: Arc<crate::comment::CommentCatalog>,
 ) {
     context.register_udf(ScalarUDF::from(PgRelationIsPublishable));
     context.register_udf(ScalarUDF::from(PgVersion));
@@ -141,7 +142,7 @@ pub fn register_pg_catalog_shims(
         Arc::clone(parameters),
         policy.clone(),
     )));
-    crate::catalog_compat::register_udfs(context, policy);
+    crate::catalog_compat::register_udfs(context, policy, comments);
     // Replaces DataFusion's strftime-based `to_char`: PostgreSQL patterns
     // (`YYYY-MM-DD`) are not chrono patterns, and the old function silently
     // returned the pattern text for them. `register_udf` alone leaves the
@@ -971,9 +972,11 @@ impl ScalarUDFImpl for PgMyTempSchema {
     }
 }
 
-/// `col_description(oid, integer)`: LakeSoul has no `COMMENT ON` storage yet,
-/// so every column comment is NULL. JDBC/ADBC metadata drivers select it while
-/// listing columns.
+/// `col_description(oid, integer)` fallback for a direct OID call that is not
+/// part of a `pg_attribute` catalog query. The catalog rewrite maps the
+/// usual `pg_attribute a` shape to `a.attcomment`, which reads the Arrow
+/// field metadata `spark_comment`; this stub keeps an unresolvable direct
+/// call from failing.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct PgColDescription;
 
