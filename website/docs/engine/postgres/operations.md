@@ -12,8 +12,8 @@ SPDX-License-Identifier: Apache-2.0
 
 ## Server flags
 
-The flags below belong to `lakesoul pg_endpoint`. The binary, its `worker` and
-`subscribe` roles, and the build commands are introduced in
+The flags below belong to `lakesoul pg_endpoint`. The binary, its `worker`,
+`subscribe` and runner roles, and the build commands are introduced in
 [Overview](overview.md#the-lakesoul-executable).
 
 | Flag | Default | Meaning |
@@ -35,12 +35,12 @@ The flags below belong to `lakesoul pg_endpoint`. The binary, its `worker` and
 | `--max-result-rows` | `0` | Row limit per statement |
 | `--max-result-bytes` | `0` | Encoded result size limit per statement |
 | `--ivm-default` | off | Start new sessions with `lakesoul.ivm.enabled = on` (`LAKESOUL_PG_IVM_DEFAULT`) |
-| `--subscription-executor` | `local` | `local` starts subscriber children in this server; `external` leaves them to `--subscription-runner` (`LAKESOUL_PG_SUBSCRIPTION_EXECUTOR`) |
-| `--subscription-runner` | off | Run only the subscription supervisor, without the PG wire server |
+| `--subscription-executor` | `local` | `local` starts subscriber children in this server; `external` leaves them to `lakesoul subscription_runner` (`LAKESOUL_PG_SUBSCRIPTION_EXECUTOR`) |
+| `--subscription-runner` | off | Run only the subscription supervisor, without the PG wire server (equivalent to `lakesoul subscription_runner`) |
 | `--runner-id` | hostname / pid | Lease owner for the subscription runner |
 | `--runner-poll-ms` | `2000` | Subscription runner reconcile interval |
 | `--index-maintenance-executor` | `local` | `local` supervises one index-maintenance child; `external` leaves it to a Deployment; `off` disables deferred builds (`LAKESOUL_PG_INDEX_MAINTENANCE_EXECUTOR`) |
-| `--index-maintenance-runner` | off | Run only the deferred-index builder, without the PG wire server |
+| `--index-maintenance-runner` | off | Run only the deferred-index builder, without the PG wire server (equivalent to `lakesoul index_runner`) |
 | `--index-runner-id` | hostname / pid | Lease owner for the index runner (`LAKESOUL_PG_INDEX_RUNNER_ID`) |
 | `--index-maintenance-poll-ms` | `5000` | Deferred-index scan interval |
 | `--index-lease-ttl-ms` | `60000` | Lease lifetime; a heartbeat renews it while a large index builds |
@@ -60,16 +60,16 @@ per-session `lakesoul.ivm.enabled` switch; `SET` still overrides it.
 
 `--subscription-executor external` makes `CREATE/DROP/ALTER SUBSCRIPTION`
 control-plane operations in metadata. A separate process must run
-`lakesoul pg_endpoint --subscription-runner`; see
+`lakesoul subscription_runner`; see
 [PostgreSQL subscriptions](subscription.md).
 
 `--index-maintenance-executor local` starts one child
-`lakesoul pg_endpoint --index-maintenance-runner` and restarts it with backoff.
-The child builds pending indexes for tables with
-`index_maintenance = 'deferred'`; `external` leaves that process to a separate
-Deployment (the Helm chart's `indexMaintenance.mode: runner`). Runners take a
-lease in `maintenance.lease`, so only one of them works at a time. The lease
-requires the metadata schema from `script/meta_init.sql` or
+`lakesoul index_runner` and restarts it with backoff. The child builds pending
+indexes for tables with `index_maintenance = 'deferred'`; `external` leaves that
+process to a separate Deployment (the Helm chart's
+`indexMaintenance.mode: runner`, which runs `lakesoul index_runner`). Runners
+take a lease in `maintenance.lease`, so only one of them works at a time. The
+lease requires the metadata schema from `script/meta_init.sql` or
 `script/metadata_migrate.py`.
 
 `--jwt-auth` and `--rbac` are covered in

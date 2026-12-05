@@ -17,13 +17,15 @@ SPDX-License-Identifier: Apache-2.0
 
 ## `lakesoul` 可执行文件
 
-`lakesoul` 是 LakeSoul 唯一的可执行文件，包含 PostgreSQL wire 端点、分布式 worker 和逻辑复制订阅进程。部署镜像因此只包含一个二进制，而不是每个角色一个。三个角色共享对象存储和元数据配置，但各自独立启动。
+`lakesoul` 是 LakeSoul 唯一的可执行文件，包含 PostgreSQL wire 端点、分布式 worker、逻辑复制订阅进程和后台 runner。部署镜像因此只包含一个二进制，而不是每个角色一个。所有角色共享对象存储和元数据配置，但各自独立启动。
 
 | 子命令 | 角色 |
 | --- | --- |
 | `lakesoul pg_endpoint` | PostgreSQL wire 端点和查询 coordinator |
 | `lakesoul worker` | 执行 scan、shuffle 和 merge 阶段的分布式 worker |
 | `lakesoul subscribe` | 单个逻辑复制订阅进程 |
+| `lakesoul index_runner` | 为 `index_maintenance = deferred` 的表构建 pending 索引 |
+| `lakesoul subscription_runner` | external 订阅执行模式下管理订阅子进程的 supervisor |
 
 从仓库根目录构建：
 
@@ -43,9 +45,22 @@ cargo build --profile binary -p lakesoul --bin lakesoul
 lakesoul pg_endpoint --help
 lakesoul worker --help
 lakesoul subscribe --help
+lakesoul index_runner --help
+lakesoul subscription_runner --help
 ```
 
-端点还把只运行 supervisor 的模式保留为参数：`lakesoul pg_endpoint --subscription-runner` 只运行订阅 reconciler，`lakesoul pg_endpoint --index-maintenance-runner` 只运行 deferred 索引 builder。在 `local` 模式下，端点会自己启动这些子进程。`lakesoul subscribe` 通常由订阅 supervisor 拉起；只有调试或使用自定义 supervisor 时才需要手工启动。
+runner 子命令复用端点的 parser，所以它们的 `--help` 会同时列出共享的 metadata、
+对象存储和内存参数，以及 runner 自己的参数。
+
+### 角色子命令
+
+- `lakesoul pg_endpoint` 启动 PostgreSQL wire server 和查询 coordinator。参数见[运维](operations.md)；本地启动示例见[启动](#启动)。
+- `lakesoul worker` 加入分布式执行集群，执行 scan、shuffle 和 merge 阶段。它需要和端点相同的元数据与 warehouse 配置；示例见[Compaction 与清理](compaction-and-cleanup.md#压缩)。
+- `lakesoul subscribe --subscription-id <id>` 运行 metadata 中保存的单个订阅。订阅 supervisor 会自动拉起它；只有调试或使用自定义 supervisor 时才需要手工启动。
+- `lakesoul index_runner` 为 `index_maintenance = deferred` 的表构建 pending 索引。在 `local` 模式下，端点会自己启动并监督这个子命令；`external` 把它交给独立 Deployment。可以运行一个或多个实例：`maintenance.lease` 中的租约保证同一时间只有一个实例在工作。
+- `lakesoul subscription_runner` 在 `--subscription-executor external` 时运行订阅 supervisor，管理 `lakesoul subscribe` 子进程及其租约；只应运行一个副本。
+
+端点仍然接受 `--index-maintenance-runner` 和 `--subscription-runner`，作为这两个 runner 模式的底层参数。
 
 ## 启动
 

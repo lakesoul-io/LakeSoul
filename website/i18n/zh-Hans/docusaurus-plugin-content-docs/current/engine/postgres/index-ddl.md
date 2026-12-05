@@ -120,13 +120,23 @@ SELECT lakesoul_rebuild_index('docs', 'all');  -- all | vector | text
 构建：
 
 - `lakesoul pg_endpoint --index-maintenance-executor local` 会拉起并监督一个
-  `--index-maintenance-runner` 子进程；all-in-one 默认使用这个模式。
+  `lakesoul index_runner` 子进程；all-in-one 默认使用这个模式。
 - `--index-maintenance-executor external` 交给独立 Deployment；Helm 的
-  `indexMaintenance.mode=runner` 使用这种形态，`coordinator` 使用本地子进程，
-  `off` 关闭 deferred 构建。
+  `indexMaintenance.mode=runner` 会运行 `lakesoul index_runner`，`coordinator`
+  使用本地子进程，`off` 关闭 deferred 构建。
 - runner 扫描 metadata 中的 deferred 表并构建 pending 分片。它会在
   `maintenance.lease` 中持有租约，因此多个 coordinator 和 runner 不会重复
   构建。
+
+要自己运行 builder，可以启动一个或多个 `lakesoul index_runner` 进程，并给它们
+和端点相同的 metadata 与对象存储配置：
+
+```bash
+lakesoul index_runner \
+  --index-runner-id "$HOSTNAME" \
+  --index-maintenance-poll-ms 5000 \
+  --index-lease-ttl-ms 60000
+```
 
 deferred 向量声明初始是不可用的。runner 构建完成前，planner 会保留精确排序
 扫描，而不是请求 index-only 排序；构建失败时声明保持不可用，精确扫描继续

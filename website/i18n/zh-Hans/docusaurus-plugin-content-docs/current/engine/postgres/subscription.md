@@ -240,7 +240,7 @@ FROM subscription.tables;
 lakesoul pg_endpoint --subscription-executor external ...
 
 # 一个 runner 管理订阅子进程和租约。
-lakesoul pg_endpoint --subscription-runner \
+lakesoul subscription_runner \
   --runner-id "$HOSTNAME" \
   --subscription-log-dir /var/log/lakesoul/subscriptions
 ```

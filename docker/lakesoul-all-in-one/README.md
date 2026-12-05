@@ -11,7 +11,8 @@ One container runs:
 - PostgreSQL 18 for LakeSoul metadata (`127.0.0.1:5432`, database `lakesoul`);
 - one `lakesoul worker` (`127.0.0.1:50051`);
 - the `lakesoul pg_endpoint` endpoint on the host at `127.0.0.1:5433`, with one
-  supervised index-maintenance child for `index_maintenance=deferred` tables.
+  supervised `lakesoul index_runner` child for `index_maintenance=deferred`
+  tables.
 
 JWT authentication and RBAC are off by default. IVM is always installed and
 new connections start with `lakesoul.ivm.enabled = on`. This is a local,

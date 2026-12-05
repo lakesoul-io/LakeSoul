@@ -48,9 +48,8 @@ spec:
         - name: subscription-runner
           image: {{ include "lakesoul-pg.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/app/lakesoul", "pg_endpoint"]
+          command: ["/app/lakesoul", "subscription_runner"]
           args:
-            - --subscription-runner
             - --no-metrics
             - --worker-threads
             - {{ .Values.subscriptions.runner.threads | quote }}

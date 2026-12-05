@@ -48,9 +48,8 @@ spec:
         - name: index-maintenance-runner
           image: {{ include "lakesoul-pg.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/app/lakesoul", "pg_endpoint"]
+          command: ["/app/lakesoul", "index_runner"]
           args:
-            - --index-maintenance-runner
             - --no-metrics
             - --worker-threads
             - {{ .Values.indexMaintenance.runner.threads | quote }}
