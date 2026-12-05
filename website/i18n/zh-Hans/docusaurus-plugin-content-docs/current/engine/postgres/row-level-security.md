@@ -326,6 +326,10 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
 - 受 RLS 约束的表上拒绝 `INSERT ... RETURNING` 和 `UPDATE ... RETURNING`；
   只有列级 `SELECT` 权限时也拒绝 `INSERT ... RETURNING`。
 - 受 RLS 约束的表上拒绝 `INSERT ... ON CONFLICT DO UPDATE`；`DO NOTHING` 支持。
+- `lakesoul_vector_search_batch` 和
+  `lakesoul_vector_search_batch_from_table` 要求表级 `SELECT`；受 RLS 约束的表
+  返回 `0A000`，因为它们的物理索引 scan 无法应用行策略。只有列级授权时返回
+  `42501`。普通的 `ORDER BY vector_distance(...)` 路径仍走行/列检查。
 - 策略表达式不能包含子查询、聚合、窗口函数、集合返回函数或 volatile 函数。
 - 不接受 `row_security = force`；请使用 `ALTER TABLE ... FORCE ROW LEVEL SECURITY`。
 - 角色成员关系通过 `pg_roles` / `pg_auth_members` 暴露（带真实 PostgreSQL OID 和

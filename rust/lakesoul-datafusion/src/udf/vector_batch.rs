@@ -32,6 +32,19 @@ pub const VECTOR_SEARCH_BATCH: &str = "lakesoul_vector_search_batch";
 pub const VECTOR_SEARCH_BATCH_FROM_TABLE: &str =
     "lakesoul_vector_search_batch_from_table";
 
+/// Authorization hook for the native vector table functions.
+///
+/// The table functions resolve their target through the catalog, but the
+/// returned provider scans the table directly in the physical plan. Row and
+/// column rules are logical-plan rules and never see that scan. The pg-wire
+/// front end installs a guard under `--rbac` so a caller cannot use these
+/// functions to bypass RLS or column privileges.
+pub trait VectorBatchGuard: std::fmt::Debug + Send + Sync {
+    /// Authorize reading `table`; `columns` are the columns the function
+    /// reads from it.
+    fn authorize(&self, table: &str, columns: &[&str]) -> Result<()>;
+}
+
 datafusion::common::extensions_options! {
     /// Bounded execution controls for native vector batch SQL functions.
     pub struct VectorBatchConfig {
@@ -79,6 +92,17 @@ impl VectorBatchConfig {
 /// Register both functions on the context that will actually plan SQL.
 /// No closure retains a stale context or bypasses its catalog.
 pub fn register(context: &SessionContext) {
+    register_with_guard(context, None);
+}
+
+/// Register both functions with an optional authorization hook.
+///
+/// The pg-wire front end passes a guard under `--rbac`; other embedders keep
+/// the catalog-only behavior.
+pub fn register_with_guard(
+    context: &SessionContext,
+    guard: Option<Arc<dyn VectorBatchGuard>>,
+) {
     {
         let state_ref = context.state_ref();
         let mut state = state_ref.write();
@@ -95,10 +119,13 @@ pub fn register(context: &SessionContext) {
                 .insert(VectorBatchConfig::default());
         }
     }
-    context.register_udtf(VECTOR_SEARCH_BATCH, Arc::new(VectorBatchFunction(false)));
+    context.register_udtf(
+        VECTOR_SEARCH_BATCH,
+        Arc::new(VectorBatchFunction::new(false, guard.clone())),
+    );
     context.register_udtf(
         VECTOR_SEARCH_BATCH_FROM_TABLE,
-        Arc::new(VectorBatchFunction(true)),
+        Arc::new(VectorBatchFunction::new(true, guard)),
     );
 }
 
@@ -107,7 +134,16 @@ pub(crate) fn is_vector_batch_provider(provider: &dyn TableProvider) -> bool {
 }
 
 #[derive(Debug)]
-struct VectorBatchFunction(bool);
+struct VectorBatchFunction {
+    from_table: bool,
+    guard: Option<Arc<dyn VectorBatchGuard>>,
+}
+
+impl VectorBatchFunction {
+    fn new(from_table: bool, guard: Option<Arc<dyn VectorBatchGuard>>) -> Self {
+        Self { from_table, guard }
+    }
+}
 
 #[derive(Clone, Debug)]
 enum QueryInput {
@@ -130,11 +166,11 @@ struct VectorBatchProvider {
 
 impl TableFunctionImpl for VectorBatchFunction {
     fn call(&self, args: &[Expr]) -> Result<Arc<dyn TableProvider>> {
-        let required = if self.0 { 6 } else { 4 };
+        let required = if self.from_table { 6 } else { 4 };
         if !(required..=required + 4).contains(&args.len()) {
             return Err(plan_error(format!(
                 "{} expects {} to {} literal arguments",
-                if self.0 {
+                if self.from_table {
                     VECTOR_SEARCH_BATCH_FROM_TABLE
                 } else {
                     VECTOR_SEARCH_BATCH
@@ -153,7 +189,10 @@ impl TableFunctionImpl for VectorBatchFunction {
         }
         let target = string_arg(args, 0, "target")?;
         let column = string_arg(args, 1, "column")?;
-        let input = if self.0 {
+        if let Some(guard) = &self.guard {
+            guard.authorize(&target, &[&column])?;
+        }
+        let input = if self.from_table {
             QueryInput::Table {
                 table: string_arg(args, 2, "query_table")?,
                 qid: string_arg(args, 3, "qid_col")?,
@@ -198,6 +237,11 @@ impl TableFunctionImpl for VectorBatchFunction {
             }
             QueryInput::Inline(Arc::new(queries))
         };
+        if let Some(guard) = &self.guard
+            && let QueryInput::Table { table, qid, vector } = &input
+        {
+            guard.authorize(table, &[qid.as_str(), vector.as_str()])?;
+        }
         let top_k = positive_arg(args, required - 1, "k")?;
         if top_k > i32::MAX as usize {
             return Err(plan_error("k exceeds the int32 rank limit"));
@@ -392,11 +436,15 @@ mod tests {
 
     #[test]
     fn vector_batch_literals_require_no_catalog_io_and_have_fixed_schema() {
-        let provider = VectorBatchFunction(false)
+        let provider = VectorBatchFunction::new(false, None)
             .call(&inline_args("[[1,2],[3,4]]"))
             .unwrap();
         assert_eq!(provider.schema(), output_schema());
-        assert!(VectorBatchFunction(false).call(&inline_args("[]")).is_ok());
+        assert!(
+            VectorBatchFunction::new(false, None)
+                .call(&inline_args("[]"))
+                .is_ok()
+        );
         let table_args = vec![
             lit("target"),
             lit("vec"),
@@ -405,7 +453,11 @@ mod tests {
             lit("qvec"),
             lit(5i64),
         ];
-        assert!(VectorBatchFunction(true).call(&table_args).is_ok());
+        assert!(
+            VectorBatchFunction::new(true, None)
+                .call(&table_args)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -420,40 +472,42 @@ mod tests {
             "{}",
         ] {
             assert!(
-                VectorBatchFunction(false).call(&inline_args(json)).is_err(),
+                VectorBatchFunction::new(false, None)
+                    .call(&inline_args(json))
+                    .is_err(),
                 "{json}"
             );
         }
         let mut args = inline_args("[[1,2]]");
         args[2] = Expr::Placeholder(Placeholder::new("$1".to_string(), None));
-        let error = VectorBatchFunction(false)
+        let error = VectorBatchFunction::new(false, None)
             .call(&args)
             .unwrap_err()
             .to_string();
         assert!(error.contains("placeholders"), "{error}");
         args = inline_args("[[1,2]]");
         args[3] = lit(0i64);
-        assert!(VectorBatchFunction(false).call(&args).is_err());
+        assert!(VectorBatchFunction::new(false, None).call(&args).is_err());
         args[3] = lit(i32::MAX as i64 + 1);
-        assert!(VectorBatchFunction(false).call(&args).is_err());
+        assert!(VectorBatchFunction::new(false, None).call(&args).is_err());
         args = inline_args("[[1,2]]");
         args.extend([lit(0i64), lit("L2"), lit("index")]);
-        assert!(VectorBatchFunction(false).call(&args).is_err());
+        assert!(VectorBatchFunction::new(false, None).call(&args).is_err());
         args[4] = lit(64i64);
         args[5] = lit("cosine");
-        assert!(VectorBatchFunction(false).call(&args).is_err());
+        assert!(VectorBatchFunction::new(false, None).call(&args).is_err());
         args[5] = lit("IP");
         args[6] = lit("invalid");
-        assert!(VectorBatchFunction(false).call(&args).is_err());
+        assert!(VectorBatchFunction::new(false, None).call(&args).is_err());
         args[6] = lit("exact");
-        assert!(VectorBatchFunction(false).call(&args).is_ok());
+        assert!(VectorBatchFunction::new(false, None).call(&args).is_ok());
         args.push(lit(1i64));
-        assert!(VectorBatchFunction(false).call(&args).is_ok());
+        assert!(VectorBatchFunction::new(false, None).call(&args).is_ok());
         args[7] = lit(0i64);
-        assert!(VectorBatchFunction(false).call(&args).is_err());
+        assert!(VectorBatchFunction::new(false, None).call(&args).is_err());
         let too_many = format!("[{}]", vec!["[1]"; MAX_BATCH_QUERIES + 1].join(","));
         assert!(
-            VectorBatchFunction(false)
+            VectorBatchFunction::new(false, None)
                 .call(&inline_args(&too_many))
                 .unwrap_err()
                 .to_string()

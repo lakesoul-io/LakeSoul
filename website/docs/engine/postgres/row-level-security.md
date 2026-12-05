@@ -371,6 +371,12 @@ the transfer.
   `SELECT` access.
 - `INSERT ... ON CONFLICT DO UPDATE` is refused on a table subject to RLS;
   `DO NOTHING` is supported.
+- `lakesoul_vector_search_batch` and
+  `lakesoul_vector_search_batch_from_table` require table-level `SELECT` and
+  are refused with `0A000` on a table subject to RLS, because their physical
+  index scan cannot apply row policies. A column-only grant is also refused
+  (`42501`). The ordinary `ORDER BY vector_distance(...)` path keeps the normal
+  row and column checks.
 - Policy expressions cannot contain subqueries, aggregates, window functions,
   set-returning functions or volatile functions.
 - `row_security = force` is not accepted; use `ALTER TABLE ... FORCE ROW LEVEL

@@ -1,7 +1,9 @@
 # PostgreSQL 行级安全与列级权限实施计划
 
-Status: Phase A–E implemented on `feature/pg-rls-column-acl`; only the Flight
-integration remains. Scope approved 2026-11-30.
+Status: Phase A–E and the P3 role/catalog work are implemented. P0 authorization
+hardening started 2026-12; P0-1 (vector table-function guard) is implemented on
+`feature/pg-acl-p0-vector-rls`, P0-2/P0-3 remain. Flight integration stays out
+of scope. Scope approved 2026-11-30.
 
 ## 1. 目标与范围
 
@@ -236,3 +238,59 @@ Flight integration and the optional psql `\d` / `information_schema` display.
 - S3 proxy 测试：RLS/部分列授权用户直连返回 `42501`；owner/admin 放行。
 - 部署前置：新 server 启动前执行 metadata 迁移并重跑
   `meta_rbac_init.sql`；建议启动时检查 `to_regclass('row_policy')`。
+
+## 8. P0 权限加固（2026-12，进行中）
+
+P3 合并后复审发现仍有绕过和语义不一致的路径。按风险排序，先处理能在
+pg-wire 内闭环的项；Flight 和直连引擎继续只做边界约束。
+
+### P0-1 向量表函数（本分支）
+
+- [x] `lakesoul_vector_search_batch` / `lakesoul_vector_search_batch_from_table`
+      在物理 scan 前安装 `VectorBatchGuard`，检查目标表和 query 源表：
+      - 表必须在当前 namespace/schema 中可见；
+      - 必须有表级 SELECT（只有列级授权时拒绝，避免绕过列权限）；
+      - 不得受 RLS 约束（`subject_to_rls()` 为真时拒绝，返回 `0A000`）。
+- [x] `--rbac` 会话安装 guard；非 RBAC 会话保持原行为。
+- [x] guard 的拒绝走 `AclError`，保持 `42P01` / `42501` / `0A000` 的
+      SQLSTATE 语义。
+- [x] contract test：
+      - RLS 目标表上拒绝向量检索；
+      - RLS query 源表上拒绝 `_from_table`；
+      - 只有列级 SELECT 的表上拒绝；
+      - owner（不受 RLS 约束）仍可使用。
+- 说明：普通 `ORDER BY vec <-> ...` 走逻辑 `TableScan`，继续由
+  `RowPolicyRule` / `ColumnPrivilegeRule` 过滤；这里只堵内置表函数的
+  物理 scan 旁路。
+
+### P0-2 角色属性与用户生命周期
+
+- [ ] 明确并实现 `BYPASSRLS`、`SUPERUSER`、`NOINHERIT`、`VALID UNTIL`、
+      `CONNECTION LIMIT`、`CREATEDB` 的语义：要么在 ACL/RLS/认证层生效，
+      要么不在 `pg_roles` 中暴露并在文档中说明。
+- [ ] `ALTER USER`（改密、`NOLOGIN`、`VALID UNTIL`）和 `DROP USER`
+      （禁用、ACL/ownership 清理或拒绝）。
+- [ ] token/连接撤销：至少给出轮换流程；如果实现，补 `pg_stat_activity`
+      和强制断开路径。
+
+### P0-3 database 级权限
+
+- [ ] `CREATE DATABASE` 要求 `CREATEDB`、domain admin 或明确的
+      namespace 管理员；与 `CREATE SCHEMA` 的 namespace write 规则对齐。
+- [ ] `has_database_privilege` 按 namespace/database ACL 返回，
+      `pg_database.datdba`/`datacl` 反映真实 owner 和授权。
+- [ ] `GRANT/REVOKE ON DATABASE`（可后置；先做 `CREATE` 闸门）。
+
+### P0-4 边界（暂不在本分支）
+
+- [ ] Flight SQL 强制执行；接入前保持不暴露。
+- [ ] Spark/Flink/Python 直连的行/列裁剪；继续由 S3 proxy fail-closed，
+      并要求对象存储只能经 proxy 访问。
+
+### P0 验收
+
+- [ ] `cargo check --workspace --all-targets --profile test-fast`。
+- [ ] `lakesoul-metadata` / `postgres-lakesoul` 相关 contracts 通过。
+- [ ] 新 contract 覆盖上述拒绝路径；非 RBAC 路径不回归。
+- [ ] `dev/pg-table-acl-design.md` 和 `website/docs/engine/postgres/row-level-security.md`
+      同步限制说明。

@@ -1085,7 +1085,22 @@ impl PgSessionFactory {
                 Arc::clone(self.meta_client()),
             )),
         );
-        lakesoul_datafusion::udf::vector_batch::register(&context);
+        // The vector batch functions scan the target in the physical plan,
+        // below the logical row/column rules. Under --rbac, install a guard
+        // that refuses RLS tables and column-only access instead of letting
+        // the functions read rows the caller cannot SELECT normally.
+        let vector_guard: Option<
+            Arc<dyn lakesoul_datafusion::udf::vector_batch::VectorBatchGuard>,
+        > = policy.as_ref().map(|policy| {
+            Arc::new(crate::vector_guard::PgVectorBatchGuard::new(Arc::clone(
+                policy,
+            )))
+                as Arc<dyn lakesoul_datafusion::udf::vector_batch::VectorBatchGuard>
+        });
+        lakesoul_datafusion::udf::vector_batch::register_with_guard(
+            &context,
+            vector_guard,
+        );
         if let Some(policy) = &policy {
             policy.set_session_context(&context);
         }
