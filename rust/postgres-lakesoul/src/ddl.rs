@@ -34,7 +34,7 @@ use datafusion::sql::sqlparser::ast::{
     DataType as SqlDataType, ExactNumberInfo, Expr, HiveDistributionStyle, Ident,
     IndexColumn, IndexOption, IndexType, ObjectName, ObjectType, Owner, Query,
     RenameTableNameKind, SchemaName, SqlOption, Statement, TableConstraint, TimezoneInfo,
-    UnaryOperator, Value,
+    UnaryOperator, Value, ViewColumnDef,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -961,7 +961,7 @@ impl DdlStatementHook {
         };
         let write_domain = self.domain.as_deref().unwrap_or("public");
         if info.domain == write_domain
-            && (info.creator == self.user || acl.acl.view().is_domain_admin(&info.domain))
+            && (info.creator == self.user || acl.view().is_domain_admin(&info.domain))
         {
             return Ok(());
         }
@@ -1178,6 +1178,49 @@ impl DdlStatementHook {
             })
             .collect::<Vec<_>>();
         Ok(Schema::new_with_metadata(fields, schema.metadata().clone()))
+    }
+
+    /// PostgreSQL's `ALTER VIEW name AS query` is the same definition update
+    /// as `CREATE OR REPLACE VIEW`; sqlparser models it separately because it
+    /// also accepts a new column list. Build the equivalent `CreateView` so
+    /// the existing ownership and schema-compatibility checks apply.
+    fn alter_view_as_create(
+        name: ObjectName,
+        columns: &[Ident],
+        query: Box<Query>,
+        with_options: &[SqlOption],
+    ) -> PgWireResult<CreateView> {
+        if !with_options.is_empty() {
+            return Err(feature_not_supported(
+                "ALTER VIEW ... WITH (...) options are not supported".to_string(),
+            ));
+        }
+        Ok(CreateView {
+            or_alter: false,
+            or_replace: true,
+            materialized: false,
+            secure: false,
+            name,
+            name_before_not_exists: false,
+            columns: columns
+                .iter()
+                .map(|column| ViewColumnDef {
+                    name: column.clone(),
+                    data_type: None,
+                    options: None,
+                })
+                .collect(),
+            query,
+            options: CreateTableOptions::None,
+            cluster_by: Vec::new(),
+            comment: None,
+            with_no_schema_binding: false,
+            if_not_exists: false,
+            temporary: false,
+            copy_grants: false,
+            to: None,
+            params: None,
+        })
     }
 
     fn reject_unsupported_view(create: &CreateView) -> PgWireResult<()> {
@@ -2549,6 +2592,24 @@ impl DdlStatementHook {
             self.schema_provider(session_context, &table.schema)?;
             return Ok(());
         }
+        if let Statement::AlterView {
+            name,
+            columns,
+            query,
+            with_options,
+        } = statement
+        {
+            let create = Self::alter_view_as_create(
+                name.clone(),
+                columns,
+                query.clone(),
+                with_options,
+            )?;
+            Self::reject_unsupported_view(&create)?;
+            let table = self.target(&create.name)?;
+            self.schema_provider(session_context, &table.schema)?;
+            return Ok(());
+        }
         if let Statement::Drop {
             object_type: ObjectType::View,
             names,
@@ -2702,6 +2763,29 @@ impl DdlStatementHook {
                 self.create_view(create, session_context, block.as_ref())
                     .await
             }
+            Statement::AlterView {
+                name,
+                columns,
+                query,
+                with_options,
+            } => match Self::alter_view_as_create(
+                name.clone(),
+                columns,
+                query.clone(),
+                with_options,
+            ) {
+                Ok(create) => match self
+                    .create_view(&create, session_context, block.as_ref())
+                    .await
+                {
+                    Ok(Response::Execution(_)) => {
+                        Ok(Response::Execution(Tag::new("ALTER VIEW")))
+                    }
+                    Ok(other) => Ok(other),
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            },
             Statement::Drop {
                 object_type: ObjectType::View,
                 if_exists,
@@ -2827,6 +2911,7 @@ pub(crate) fn is_ddl(statement: &Statement) -> bool {
             | Statement::CreateTable(_)
             | Statement::CreateIndex(_)
             | Statement::CreateView(_)
+            | Statement::AlterView { .. }
             | Statement::AlterTable(_)
             | Statement::Drop {
                 object_type: ObjectType::Table | ObjectType::View | ObjectType::Schema,
@@ -2843,6 +2928,7 @@ fn ddl_verb(statement: &Statement) -> Option<&'static str> {
         Statement::CreateSchema { .. } => Some("CREATE SCHEMA"),
         Statement::CreateTable(_) => Some("CREATE TABLE"),
         Statement::CreateView(_) => Some("CREATE VIEW"),
+        Statement::AlterView { .. } => Some("ALTER VIEW"),
         Statement::Drop {
             object_type: ObjectType::Table,
             ..

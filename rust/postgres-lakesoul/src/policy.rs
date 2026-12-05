@@ -414,7 +414,7 @@ impl PolicyStatementHook {
         let Some(acl) = pg_acl(context) else {
             return Ok(None);
         };
-        let view = acl.acl.view();
+        let view = acl.view();
         if let Some(access) = view.effective_table_access_in_schema(
             &self.database,
             &table.schema,
@@ -422,7 +422,7 @@ impl PolicyStatementHook {
         ) {
             return Ok(Some(access));
         }
-        acl.acl
+        acl.entry()
             .live_table_access_in_schema(&self.database, &table.schema, table.bare())
             .await
             .map_err(policy_error)

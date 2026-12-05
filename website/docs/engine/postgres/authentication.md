@@ -234,14 +234,17 @@ policies, including the one-off `script/migrate_acl.sql` upgrade for existing
 tables, are installed when multi-tenancy is enabled; see
 [Workspace and RBAC](../../operations/workspace-and-rbac.md#enable-multi-tenancy).
 
-The server accepts a table-level subset of PostgreSQL `GRANT` / `REVOKE`:
+The server accepts a table- and column-level subset of PostgreSQL `GRANT` /
+`REVOKE`:
 
 ```sql
 GRANT SELECT ON t TO bob;
 GRANT INSERT, UPDATE ON t TO bob;
+GRANT SELECT ON t TO bob WITH GRANT OPTION; -- bob may delegate SELECT
 GRANT SELECT ON t TO team_b.carol;          -- cross-domain: read-only
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO bob;
 REVOKE INSERT ON t FROM bob;
+REVOKE GRANT OPTION FOR SELECT ON t FROM bob CASCADE;
 REVOKE ALL ON t FROM bob;
 ```
 
@@ -255,8 +258,11 @@ REVOKE ALL ON t FROM bob;
   administrators.
 - `REVOKE` of a write privilege leaves `ro`; revoking read/all hides the table
   from a same-domain user with an explicit `none`.
-- The owner or a space administrator may grant. A hidden table is `42P01`; a
-  visible table the user does not own is `42501`; public tables take no ACL.
+- The owner or a space administrator may grant. A holder of the same privilege
+  with `WITH GRANT OPTION` may also grant it, and may revoke only grants it
+  issued itself; the owner and space administrators may revoke any grant. A
+  hidden table is `42P01`; a visible table the user neither owns nor holds a
+  grant option on is `42501`; public tables take no ACL.
 - Grantee names are stored as written. RBAC deployments also keep a global
   `lakesoul_user` / `domain_user` directory used by `CREATE USER` and token
   validation; a grant can still be created before that user first connects.
@@ -267,8 +273,24 @@ REVOKE ALL ON t FROM bob;
   within the five-second ACL cache for other sessions and the S3 proxy. When a
   refresh changes visibility, prepared statements on that connection are
   replanned before execution, so a revoke cannot be bypassed by an old plan.
-- Role membership, `WITH GRANT OPTION` and group ACLs are not implemented.
-  Column privileges and row-level security are supported, including
+- Role membership is exposed under `--rbac`: `pg_roles` and
+  `pg_auth_members` come from the metadata PostgreSQL catalog with real OIDs,
+  `psql \du` reports `memberof`, and `GRANT <role> TO <user>` /
+  `REVOKE <role> FROM <user>` change real PostgreSQL memberships. A domain
+  administrator may manage `<domain>` and `<domain>_users`. A table or column
+  grant to a non-login role applies to its members through `pg_has_role`.
+  `SET ROLE` / `RESET ROLE` switch `current_user` for ACLs, policies and
+  catalog visibility (session-level only, refused inside a transaction);
+  `session_user` stays the token user. `WITH GRANT OPTION` lets the holder
+  delegate the same privilege: the grant records the effective user as its
+  grantor, `has_table_privilege(..., 'SELECT WITH GRANT OPTION')` and
+  `information_schema.*_privileges.is_grantable` report it, and
+  `REVOKE GRANT OPTION FOR` removes only the option. A plain `REVOKE` and a
+  grant-option revoke cascade to grants issued by the grantee with `CASCADE`;
+  the default `RESTRICT` returns `2BP01` while dependent grants exist.
+  `CREATE ROLE` for non-login group roles is not implemented; grants and
+  `SET ROLE` accept roles that already exist in the metadata PostgreSQL
+  catalog. Column privileges and row-level security are supported, including
   `psql \d` / `\dp`; see
   [Row-level security and column privileges](row-level-security.md).
 

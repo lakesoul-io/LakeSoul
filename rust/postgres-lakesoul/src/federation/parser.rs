@@ -290,7 +290,7 @@ impl FederationStatementHook {
                     {
                         let path = spec.url.to_string();
                         let restricted = acl
-                            .acl
+                            .entry()
                             .direct_access_restricted_by_path(&path, &domain)
                             .await
                             .map_err(|error| user_error("XX000", error.to_string()))?;
@@ -1229,7 +1229,7 @@ fn current_user(client: &dyn ClientInfo) -> PgWireResult<String> {
 fn acl_view(
     session_context: &datafusion::prelude::SessionContext,
 ) -> Option<Arc<lakesoul_metadata::acl::AclView>> {
-    crate::acl::pg_acl(session_context).map(|acl| acl.acl.view())
+    crate::acl::pg_acl(session_context).map(|acl| acl.view())
 }
 
 /// The server's effective privilege, or `None` when the session has no ACL

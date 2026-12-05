@@ -11,8 +11,8 @@
 use crate::support;
 
 use anyhow::{Context, Result, bail, ensure};
-use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
+use tokio_postgres::{Client, SimpleQueryMessage};
 
 use crate::support::{Harness, RBAC_TEAM_A, RBAC_TEAM_B};
 
@@ -1480,6 +1480,696 @@ async fn create_user_contract() -> Result<()> {
                     &[&RBAC_TEAM_A, &admin],
                 )
                 .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// Role membership is served from the metadata PostgreSQL catalog, so
+/// `pg_roles` / `pg_auth_members` joins and psql `\du` see real OIDs. Domain
+/// administrators may grant their own membership roles; granting an admin
+/// role stays a superuser operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_catalog_and_membership_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let admin = unique("role_admin");
+            let admin_token = h.token(&admin, RBAC_TEAM_A)?;
+            h.ensure_token_user(&admin_token).await?;
+            let reference = h.connect_reference().await?;
+            reference
+                .execute(
+                    "INSERT INTO public.domain_admin(domain, user_name)
+                     VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    &[&RBAC_TEAM_A, &admin],
+                )
+                .await
+                .context("role-catalog: make the fixture user a domain admin")?;
+
+            let namespace = h.lake_namespace.clone();
+            let admin_client =
+                connect_as(h, "role-catalog-admin", &namespace, &admin, &admin_token)
+                    .await?;
+            let member = unique("role_member");
+            admin_client
+                .batch_execute(&format!(
+                    "CREATE USER {member} WITH PASSWORD 'role-secret'"
+                ))
+                .await
+                .context("role-catalog: create a real login role")?;
+            let member_token = h.token(&member, RBAC_TEAM_A)?;
+            let member_client =
+                connect_as(h, "role-catalog-member", &namespace, &member, &member_token)
+                    .await?;
+
+            let oid: i32 = member_client
+                .query_one("SELECT oid FROM pg_roles WHERE rolname = $1", &[&member])
+                .await
+                .context("role-catalog: read the member OID")?
+                .get(0);
+            ensure!(oid > 0, "pg_roles must report a real role OID");
+
+            let expected = vec![RBAC_TEAM_A.to_string(), format!("{RBAC_TEAM_A}_users")];
+            let memberships: i64 = member_client
+                .query_one(
+                    "SELECT count(*) FROM pg_auth_members m
+                     JOIN pg_roles r ON r.oid = m.roleid
+                     WHERE m.member = $1 AND r.rolname = ANY($2::text[])",
+                    &[&oid, &expected],
+                )
+                .await
+                .context("role-catalog: read pg_auth_members")?
+                .get(0);
+            ensure!(
+                memberships == 2,
+                "CREATE USER must expose both domain memberships, got {memberships}"
+            );
+
+            let psql_du = "SELECT r.rolname, r.rolsuper, r.rolinherit, \
+                 r.rolcreaterole, r.rolcreatedb, r.rolcanlogin, \
+                 r.rolconnlimit, r.rolvaliduntil, \
+                 ARRAY(SELECT b.rolname \
+                       FROM pg_catalog.pg_auth_members m \
+                       JOIN pg_catalog.pg_roles b ON (m.roleid = b.oid) \
+                       WHERE m.member = r.oid) as memberof \
+                 , r.rolreplication \
+                 , r.rolbypassrls \
+                 FROM pg_catalog.pg_roles r \
+                 WHERE r.rolname !~ '^pg_' \
+                 ORDER BY 1";
+            let messages = member_client
+                .simple_query(psql_du)
+                .await
+                .context("role-catalog: psql \\du")?;
+            let mut memberof = None;
+            for message in messages {
+                if let SimpleQueryMessage::Row(row) = message
+                    && row.get(0) == Some(member.as_str())
+                {
+                    memberof = row.get(8).map(str::to_string);
+                    break;
+                }
+            }
+            let memberof = memberof.context("psql \\du must list the member")?;
+            ensure!(
+                memberof.contains(RBAC_TEAM_A)
+                    && memberof.contains(&format!("{RBAC_TEAM_A}_users")),
+                "psql \\du memberof missing the domain memberships: {memberof}"
+            );
+
+            // A domain admin can manage the two membership roles, including
+            // revoking and re-granting them, but not the admin role.
+            admin_client
+                .batch_execute(&format!("REVOKE {RBAC_TEAM_A}_users FROM {member}"))
+                .await
+                .context("role-catalog: revoke the users role")?;
+            let remaining: i64 = admin_client
+                .query_one(
+                    "SELECT count(*) FROM pg_auth_members m
+                     JOIN pg_roles r ON r.oid = m.roleid
+                     JOIN pg_roles u ON u.oid = m.member
+                     WHERE r.rolname = $1 AND u.rolname = $2",
+                    &[&format!("{RBAC_TEAM_A}_users"), &member],
+                )
+                .await
+                .context("role-catalog: read the revoked membership")?
+                .get(0);
+            ensure!(remaining == 0, "REVOKE left a membership behind");
+            admin_client
+                .batch_execute(&format!("GRANT {RBAC_TEAM_A}_users TO {member}"))
+                .await
+                .context("role-catalog: grant the users role")?;
+            let restored: i64 = admin_client
+                .query_one(
+                    "SELECT count(*) FROM pg_auth_members m
+                     JOIN pg_roles r ON r.oid = m.roleid
+                     JOIN pg_roles u ON u.oid = m.member
+                     WHERE r.rolname = $1 AND u.rolname = $2",
+                    &[&format!("{RBAC_TEAM_A}_users"), &member],
+                )
+                .await
+                .context("role-catalog: read the restored membership")?
+                .get(0);
+            ensure!(restored == 1, "GRANT did not restore the membership");
+            ensure!(
+                sqlstate(
+                    &admin_client,
+                    &format!("GRANT {RBAC_TEAM_A}_admins TO {member}")
+                )
+                .await?
+                    == "42501",
+                "a domain admin must not grant the admin role"
+            );
+
+            reference
+                .execute(
+                    "DELETE FROM public.domain_admin
+                     WHERE domain = $1 AND user_name = $2",
+                    &[&RBAC_TEAM_A, &admin],
+                )
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// A table grant to a non-login role applies to its members, and a policy
+/// addressed to that role follows the same membership graph.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_acl_and_policy_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let team_a_namespace = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            let admin_b = unique("role_b_admin");
+            let admin_b_token = h.token(&admin_b, RBAC_TEAM_B)?;
+            h.ensure_token_user(&admin_b_token).await?;
+            let reference = h.connect_reference().await?;
+            reference
+                .execute(
+                    "INSERT INTO public.domain_admin(domain, user_name)
+                     VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    &[&RBAC_TEAM_B, &admin_b],
+                )
+                .await
+                .context("role-acl: make the team-B fixture a domain admin")?;
+            let admin_b_client =
+                connect_as(h, "role-acl-admin-b", &h.lake_namespace, &admin_b, &admin_b_token)
+                    .await?;
+            let carol = unique("role_carol");
+            admin_b_client
+                .batch_execute(&format!(
+                    "CREATE USER {carol} WITH PASSWORD 'role-acl-secret'"
+                ))
+                .await
+                .context("role-acl: create the team-B member")?;
+
+            let alice =
+                connect_as(h, "role-acl-alice", &team_a_namespace, "alice", &alice_token)
+                    .await?;
+            let table = unique("role_acl");
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await
+                .context("role-acl: create the team-A table")?;
+            alice
+                .batch_execute(&format!(
+                    "INSERT INTO {table} VALUES (1, 1), (2, 2)"
+                ))
+                .await
+                .context("role-acl: seed the team-A table")?;
+            alice
+                .batch_execute(&format!(
+                    "GRANT SELECT ON {table} TO {RBAC_TEAM_B}_users"
+                ))
+                .await
+                .context("role-acl: grant to the team-B group")?;
+
+            let carol_token = h.token(&carol, RBAC_TEAM_B)?;
+            let carol_client =
+                connect_as(h, "role-acl-carol", &team_a_namespace, &carol, &carol_token)
+                    .await
+                    .context("role-acl: the group grant makes the namespace visible")?;
+            let rows: i64 = carol_client
+                .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                .await
+                .context("role-acl: read through the group grant")?
+                .get(0);
+            ensure!(rows == 2, "group grant visible rows: {rows}");
+
+            // `SET ROLE` switches current_user (but not session_user). A
+            // direct grant to carol is invisible to the role identity.
+            let private_table = unique("role_private");
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {private_table} (id BIGINT NOT NULL PRIMARY KEY)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "INSERT INTO {private_table} VALUES (1)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("GRANT SELECT ON {private_table} TO {RBAC_TEAM_B}.{carol}"))
+                .await?;
+            let carol_private =
+                connect_as(h, "role-acl-carol-private", &team_a_namespace, &carol, &carol_token)
+                    .await?;
+            let row = carol_private
+                .query_one("SELECT current_user, session_user", &[])
+                .await?;
+            let current: String = row.get(0);
+            let session: String = row.get(1);
+            ensure!(
+                current == carol && session == carol,
+                "role-acl: before SET ROLE current_user/session_user: {current}/{session}"
+            );
+            let applicable = carol_private
+                .query(
+                    "SELECT role_name, is_grantable \
+                     FROM information_schema.applicable_roles ORDER BY role_name",
+                    &[],
+                )
+                .await
+                .context("role-acl: applicable_roles")?;
+            ensure!(
+                applicable
+                    .iter()
+                    .any(|row| row.get::<_, String>(0) == format!("{RBAC_TEAM_B}_users")),
+                "applicable_roles missing the domain membership: {applicable:?}"
+            );
+            ensure!(
+                applicable
+                    .iter()
+                    .all(|row| row.get::<_, String>(1) == "NO"),
+                "fixture memberships must not be grantable: {applicable:?}"
+            );
+            let enabled = carol_private
+                .query(
+                    "SELECT role_name FROM information_schema.enabled_roles \
+                     ORDER BY role_name",
+                    &[],
+                )
+                .await
+                .context("role-acl: enabled_roles")?;
+            ensure!(
+                enabled.iter().any(|row| row.get::<_, String>(0) == carol)
+                    && enabled.iter().any(|row| {
+                        row.get::<_, String>(0) == format!("{RBAC_TEAM_B}_users")
+                    }),
+                "enabled_roles missing the user or its role: {enabled:?}"
+            );
+            carol_private
+                .batch_execute(&format!("SET ROLE {RBAC_TEAM_B}_users"))
+                .await
+                .context("role-acl: SET ROLE to a member role")?;
+            let effective: String = carol_private
+                .query_one("SELECT lakesoul_current_user()", &[])
+                .await?
+                .get(0);
+            ensure!(
+                effective == format!("{RBAC_TEAM_B}_users"),
+                "role-acl: effective user after SET ROLE: {effective}"
+            );
+            let row = carol_private
+                .query_one("SELECT current_user, session_user", &[])
+                .await?;
+            let current: String = row.get(0);
+            let session: String = row.get(1);
+            ensure!(
+                current == format!("{RBAC_TEAM_B}_users") && session == carol,
+                "role-acl: SET ROLE identities: {current}/{session}"
+            );
+            ensure!(
+                sqlstate(
+                    &carol_private,
+                    &format!("SELECT count(*) FROM {private_table}")
+                )
+                .await?
+                    == "42P01",
+                "the role identity must not see carol's direct grant"
+            );
+            ensure!(
+                sqlstate(&carol_private, &format!("SET ROLE {RBAC_TEAM_A}_users")).await?
+                    == "42501",
+                "SET ROLE must refuse a role the session user does not hold"
+            );
+            carol_private
+                .batch_execute("RESET ROLE")
+                .await
+                .context("role-acl: RESET ROLE")?;
+            let rows: i64 = carol_private
+                .query_one(&format!("SELECT count(*) FROM {private_table}"), &[])
+                .await?
+                .get(0);
+            ensure!(rows == 1, "RESET ROLE should restore carol's direct grant");
+
+            alice
+                .batch_execute(&format!(
+                    "ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY role_rows ON {table} FOR SELECT TO {RBAC_TEAM_B}_users \
+                     USING (val = 1)"
+                ))
+                .await
+                .context("role-acl: create the role policy")?;
+            let role_oid: i32 = alice
+                .query_one(
+                    "SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1",
+                    &[&format!("{RBAC_TEAM_B}_users")],
+                )
+                .await?
+                .get(0);
+            let polroles: Vec<i32> = alice
+                .query_one(
+                    "SELECT polroles FROM pg_catalog.pg_policy \
+                     WHERE polname = 'role_rows'",
+                    &[],
+                )
+                .await
+                .context("role-acl: pg_policy polroles")?
+                .get(0);
+            ensure!(
+                polroles == vec![role_oid],
+                "role policy polroles: expected [{role_oid}], got {polroles:?}"
+            );
+            let policy_roles: Vec<String> = alice
+                .query_one(
+                    "SELECT roles FROM pg_catalog.pg_policies \
+                     WHERE policyname = 'role_rows'",
+                    &[],
+                )
+                .await
+                .context("role-acl: pg_policies roles")?
+                .get(0);
+            ensure!(
+                policy_roles == vec![format!("{RBAC_TEAM_B}_users")],
+                "role policy names: {policy_roles:?}"
+            );
+            // A fresh connection loads the policy with its ACL view; another
+            // session's five-second TTL is not part of this contract.
+            let carol_client =
+                connect_as(h, "role-acl-carol-policy", &team_a_namespace, &carol, &carol_token)
+                    .await?;
+            let rows: i64 = carol_client
+                .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                .await
+                .context("role-acl: read through the role policy")?
+                .get(0);
+            ensure!(rows == 1, "role policy visible rows: {rows}");
+
+            reference
+                .execute(
+                    "DELETE FROM public.domain_admin
+                     WHERE domain = $1 AND user_name = $2",
+                    &[&RBAC_TEAM_B, &admin_b],
+                )
+                .await?;
+            alice
+                .batch_execute(&format!("DROP TABLE {table}"))
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// A table/column grant can carry `WITH GRANT OPTION`: the holder delegates
+/// the same privilege, the catalog reports grantability, and a revoke walks
+/// the grantor chain with RESTRICT/CASCADE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grant_option_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let delegate_user = unique("grant_option_delegate");
+            let delegate_token = h.token(&delegate_user, RBAC_TEAM_A)?;
+            let cross_user = unique("grant_option_cross");
+            let cross_token = h.token(&cross_user, RBAC_TEAM_B)?;
+            let cross2_user = unique("grant_option_cross2");
+            let cross2_token = h.token(&cross2_user, RBAC_TEAM_B)?;
+            let namespace = h.lake_namespace.clone();
+            let table = unique("grant_option");
+
+            let alice =
+                connect_as(h, "grant-option-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, val BIGINT)"
+                ))
+                .await
+                .context("grant-option: create table")?;
+            alice
+                .batch_execute(&format!("INSERT INTO {table} VALUES (1, 10), (2, 20)"))
+                .await?;
+
+            alice
+                .batch_execute(&format!(
+                    "GRANT SELECT ON {table} TO bob WITH GRANT OPTION"
+                ))
+                .await
+                .context("grant-option: grant SELECT with option")?;
+            // Connect after the grant so this session loads the new ACL.
+            let bob =
+                connect_as(h, "grant-option-bob", &namespace, "bob", &bob_token).await?;
+            let row = bob
+                .query_one(
+                    &format!(
+                        "SELECT has_table_privilege('{table}', 'SELECT WITH GRANT OPTION'),
+                                has_table_privilege('{table}', 'INSERT WITH GRANT OPTION')"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                row.get::<_, bool>(0),
+                "the holder must report SELECT WITH GRANT OPTION"
+            );
+            ensure!(
+                !row.get::<_, bool>(1),
+                "a read option must not imply a write option"
+            );
+            let relacl: Option<String> = bob
+                .query_one(
+                    "SELECT relacl FROM pg_catalog.pg_class WHERE relname = $1",
+                    &[&table],
+                )
+                .await?
+                .get(0);
+            ensure!(
+                relacl.as_deref() == Some("{bob=r*/alice}"),
+                "grant-option relacl: {relacl:?}"
+            );
+            let rows = bob
+                .query(
+                    "SELECT privilege_type, is_grantable \
+                     FROM information_schema.table_privileges \
+                     WHERE table_name = $1 ORDER BY 1",
+                    &[&table],
+                )
+                .await?;
+            ensure!(
+                rows.len() == 1
+                    && rows[0].get::<_, String>(0) == "SELECT"
+                    && rows[0].get::<_, String>(1) == "YES",
+                "grantable table privileges: {rows:?}"
+            );
+
+            // Delegation: bob may grant what he holds with the option.
+            bob.batch_execute(&format!("GRANT SELECT ON {table} TO {delegate_user}"))
+                .await
+                .context("grant-option: bob delegates SELECT")?;
+            let delegate =
+                connect_as(
+                h,
+                "grant-option-delegate",
+                &namespace,
+                &delegate_user,
+                &delegate_token,
+            )
+                    .await?;
+            let rows: i64 = delegate
+                .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                .await?
+                .get(0);
+            ensure!(rows == 2, "delegated SELECT rows: {rows}");
+            ensure!(
+                sqlstate(&bob, &format!("GRANT INSERT ON {table} TO {delegate_user}")).await?
+                    == "42501",
+                "a SELECT option must not allow granting writes"
+            );
+
+            // bob issued the delegate's grant, so a RESTRICT revoke of his option
+            // must refuse; CASCADE removes the dependent grant but leaves
+            // bob's own SELECT.
+            ensure!(
+                sqlstate(
+                    &alice,
+                    &format!(
+                        "REVOKE GRANT OPTION FOR SELECT ON {table} FROM bob"
+                    )
+                )
+                .await?
+                    == "2BP01",
+                "dependent grants must block a RESTRICT grant-option revoke"
+            );
+            alice
+                .batch_execute(&format!(
+                    "REVOKE GRANT OPTION FOR SELECT ON {table} FROM bob CASCADE"
+                ))
+                .await
+                .context("grant-option: cascade the grant option")?;
+            // The ACL cache is per session; reconnect to observe the revoke.
+            drop(bob);
+            let bob = connect_as(
+                h,
+                "grant-option-bob-after",
+                &namespace,
+                "bob",
+                &bob_token,
+            )
+            .await?;
+            let row = bob
+                .query_one(
+                    &format!(
+                        "SELECT has_table_privilege('{table}', 'SELECT'),
+                                has_table_privilege('{table}', 'SELECT WITH GRANT OPTION')"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                row.get::<_, bool>(0) && !row.get::<_, bool>(1),
+                "bob must keep SELECT but lose the option"
+            );
+            drop(delegate);
+            let delegate = connect_as(
+                h,
+                "grant-option-delegate-after",
+                &namespace,
+                &delegate_user,
+                &delegate_token,
+            )
+            .await?;
+            ensure!(
+                sqlstate(&delegate, &format!("SELECT count(*) FROM {table}")).await?
+                    == "42P01",
+                "the grant bob issued must be cascaded away"
+            );
+
+            // Column-level option: a cross-domain grantee can delegate only
+            // the column named in the grant.
+            alice
+                .batch_execute(&format!(
+                    "GRANT SELECT (val) ON {table} TO {RBAC_TEAM_B}.{cross_user} \
+                     WITH GRANT OPTION"
+                ))
+                .await
+                .context("grant-option: column grant")?;
+            let cross = connect_as(
+                h,
+                "grant-option-cross",
+                &namespace,
+                &cross_user,
+                &cross_token,
+            )
+            .await?;
+            let row = cross
+                .query_one(
+                    &format!(
+                        "SELECT has_column_privilege('{table}', 'val', \
+                                'SELECT WITH GRANT OPTION'),
+                                has_column_privilege('{table}', 'id', \
+                                'SELECT WITH GRANT OPTION')"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                row.get::<_, bool>(0) && !row.get::<_, bool>(1),
+                "only the granted column must be grantable"
+            );
+            ensure!(
+                sqlstate(
+                    &cross,
+                    &format!(
+                        "GRANT UPDATE (val) ON {table} TO {RBAC_TEAM_B}.{cross2_user}"
+                    )
+                )
+                .await?
+                    == "42501",
+                "a SELECT column option must not allow UPDATE"
+            );
+
+            cross
+                .batch_execute(&format!(
+                    "GRANT SELECT (val) ON {table} TO {RBAC_TEAM_B}.{cross2_user}"
+                ))
+                .await
+                .context("grant-option: delegate the column grant")?;
+            let cross2 = connect_as(
+                h,
+                "grant-option-cross2",
+                &namespace,
+                &cross2_user,
+                &cross2_token,
+            )
+            .await?;
+            let rows: i64 = cross2
+                .query_one(&format!("SELECT count(val) FROM {table}"), &[])
+                .await?
+                .get(0);
+            ensure!(rows == 2, "delegated column rows: {rows}");
+            ensure!(
+                sqlstate(&cross2, &format!("SELECT count(id) FROM {table}")).await?
+                    == "42501",
+                "the delegated column grant must not expose other columns"
+            );
+
+            alice
+                .batch_execute(&format!(
+                    "REVOKE GRANT OPTION FOR SELECT (val) ON {table} \
+                     FROM {RBAC_TEAM_B}.{cross_user} CASCADE"
+                ))
+                .await
+                .context("grant-option: cascade the column option")?;
+            drop(cross2);
+            let cross2 = connect_as(
+                h,
+                "grant-option-cross2-after",
+                &namespace,
+                &cross2_user,
+                &cross2_token,
+            )
+            .await?;
+            ensure!(
+                sqlstate(&cross2, &format!("SELECT count(val) FROM {table}")).await?
+                    == "42P01",
+                "the column grant cross issued must be cascaded away"
+            );
+            drop(cross);
+            let cross = connect_as(
+                h,
+                "grant-option-cross-after",
+                &namespace,
+                &cross_user,
+                &cross_token,
+            )
+            .await?;
+            let row = cross
+                .query_one(
+                    &format!(
+                        "SELECT has_column_privilege('{table}', 'val', 'SELECT'), \
+                                has_column_privilege('{table}', 'val', \
+                                'SELECT WITH GRANT OPTION')"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                row.get::<_, bool>(0) && !row.get::<_, bool>(1),
+                "cross must keep the column privilege but lose the option"
+            );
+
+            alice
+                .batch_execute(&format!("REVOKE ALL ON {table} FROM bob"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "REVOKE ALL ON {table} FROM {RBAC_TEAM_B}.{cross_user}"
+                ))
+                .await?;
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
             Ok(())
         })
     })

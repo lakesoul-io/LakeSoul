@@ -181,7 +181,7 @@ impl UserStatementHook {
                 "CREATE USER is not allowed in the public domain".to_string(),
             ));
         }
-        if !acl.acl.view().is_domain_admin(&domain) {
+        if !acl.view().is_domain_admin(&domain) {
             return Err(user_error(
                 INSUFFICIENT_PRIVILEGE,
                 format!("must be an administrator of domain {domain:?}"),
@@ -198,6 +198,10 @@ impl UserStatementHook {
             )
             .await
             .map_err(create_user_error)?;
+        // A following GRANT in the same connection must see the new role.
+        if let Some(policy) = crate::policy_rules::policy_session(session_context) {
+            let _ = policy.reload_roles(self.client.as_ref()).await;
+        }
         Ok(Response::Execution(Tag::new("CREATE ROLE")))
     }
 }

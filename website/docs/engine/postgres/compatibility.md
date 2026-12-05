@@ -28,7 +28,7 @@ covered today.
 | Area | Statements |
 | --- | --- |
 | Queries | `SELECT` with joins, aggregates, windows, CTEs, `UNION`/`INTERSECT`/`EXCEPT`, subqueries |
-| DDL | `CREATE DATABASE [IF NOT EXISTS]` for LakeSoul namespaces, `CREATE SCHEMA [IF NOT EXISTS]`, `DROP SCHEMA [IF EXISTS]` for empty schemas, `CREATE TABLE`, `CREATE TABLE AS`, session-local `CREATE TEMP TABLE [AS]`, `CREATE [OR REPLACE] VIEW`, `DROP TABLE`/`DROP VIEW`, view rename, `ALTER TABLE` schema evolution (add/widen columns, `SET`/`RESET` supported options), `CREATE INDEX` for vector/text declarations, `REINDEX TABLE`, primary keys, `PARTITIONED BY`, `WITH (...)` |
+| DDL | `CREATE DATABASE [IF NOT EXISTS]` for LakeSoul namespaces, `CREATE SCHEMA [IF NOT EXISTS]`, `DROP SCHEMA [IF EXISTS]` for empty schemas, `CREATE TABLE`, `CREATE TABLE AS`, session-local `CREATE TEMP TABLE [AS]`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW ... AS`, `DROP TABLE`/`DROP VIEW`, view rename, `ALTER TABLE` schema evolution (add/widen columns, `SET`/`RESET` supported options), `CREATE INDEX` for vector/text declarations, `REINDEX TABLE`, primary keys, `PARTITIONED BY`, `WITH (...)` |
 | Writes | `INSERT ... VALUES` and `INSERT ... SELECT` (both with `RETURNING *`/column references), `COPY ... FROM STDIN` (TEXT, CSV and binary) and `COPY ... TO STDOUT` (TEXT, CSV and binary), `UPDATE` on primary-key tables (CDC writes a tombstone plus a new row version), the single-source equality form of `UPDATE ... FROM` that dbt snapshots use (other shapes are refused), `DELETE` (CDC tombstone, partition clear or partition rewrite) and `TRUNCATE` (including `PARTITION (...)`), `ON CONFLICT DO NOTHING`, general `ON CONFLICT ... DO UPDATE` (partial column lists, expressions and conflict `WHERE`) |
 | Security | Row-level security (`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`), `CREATE`/`ALTER`/`DROP POLICY`, column-level `GRANT`/`REVOKE`, `pg_policy`/`pg_policies`, `pg_class.relacl`, `information_schema.table_privileges`/`column_privileges` and the `has_*_privilege` functions; requires `--rbac` |
 | Subscriptions | `CREATE SUBSCRIPTION`, `ALTER SUBSCRIPTION ... ENABLE/DISABLE`, `DROP SUBSCRIPTION` for logical replication into a LakeSoul CDC table |
@@ -86,7 +86,8 @@ These return SQLSTATE `0A000` rather than being silently ignored:
   `INSERT ... ON CONFLICT DO UPDATE` on such a table
 - Policy expressions with subqueries, aggregates, window functions,
   set-returning functions or volatile functions
-- `WITH GRANT OPTION`, `GRANTED BY`, `AS GRANTOR` and `CURRENT GRANTS`
+- `GRANTED BY`, `AS GRANTOR` and `CURRENT GRANTS`; `WITH ADMIN OPTION` on role
+  grants
 - `UPDATE` on tables without a primary key, append-only tables, `UPDATE ... FROM`
   shapes other than a single-source equality merge, and assignments to
   primary-key, partition or CDC change columns;
@@ -159,11 +160,10 @@ visible rather than hidden: `RETURNING` for `ON CONFLICT DO NOTHING` and
 `RETURNING` expressions, and `pg_dump --data-only` (it opens a REPEATABLE READ transaction and
 uses `OPERATOR(pg_catalog.=)` syntax this parser does not accept). Numeric
 `to_char` patterns are not
-implemented and fail explicitly; selecting `current_user` and `session_user`
-in one projection is still limited by the compatibility parser's
-`current_user -> session_user` rewrite. `psql \du` works; its `memberof`
-column is blank because role membership is not part of the ACL model yet.
-SQLAlchemy's
+implemented and fail explicitly. `current_user` is preserved for `SET ROLE`
+by a pre-parser rewrite, so it can be selected together with `session_user`.
+`psql \du` works with real role OIDs and `memberof` values under `--rbac`;
+role-targeted table/column grants and `SET ROLE` are supported. SQLAlchemy's
 `psycopg3` dialect is not part of the baseline yet; its reflection now uses
 the supported `SAVEPOINT` path, but other reflection queries remain gaps. See
 the README in that directory for exact versions and the status of each gap.

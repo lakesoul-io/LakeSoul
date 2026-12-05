@@ -1466,7 +1466,7 @@ fn authorize_rebuild(
     written: &str,
 ) -> datafusion::error::Result<()> {
     let (schema, table) = split_written_table(written);
-    let view = policy.acl.view();
+    let view = policy.view();
     let Some(access) =
         view.effective_table_access_in_schema(&policy.database, schema, table)
     else {

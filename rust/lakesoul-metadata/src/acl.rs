@@ -22,8 +22,10 @@
 //!   only when at least one of its tables is visible.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+
+use chrono::{DateTime, Utc};
 
 use crate::PUBLIC_PG_SCHEMA;
 use crate::error::{LakeSoulMetaDataError, Result};
@@ -82,6 +84,8 @@ impl Privilege {
 pub enum AclGranteeKind {
     /// One user identified by `(grantee_domain, grantee)`.
     User,
+    /// A PostgreSQL role; `grantee` is the role name.
+    Group,
     /// Every user of `grantee_domain`; `grantee` is `*`.
     Domain,
 }
@@ -90,7 +94,16 @@ impl AclGranteeKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
+            Self::Group => "group",
             Self::Domain => "domain",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "group" => Self::Group,
+            "domain" => Self::Domain,
+            _ => Self::User,
         }
     }
 }
@@ -167,16 +180,28 @@ impl PolicyRole {
         }
     }
 
-    pub fn matches(&self, user: &str, domains: &[String], table_domain: &str) -> bool {
+    pub fn matches(
+        &self,
+        user: &str,
+        domains: &[String],
+        table_domain: &str,
+        roles: &[String],
+    ) -> bool {
         match self {
             Self::Public => true,
             Self::User { name } => {
-                name == user
-                    && (is_public_domain(table_domain)
-                        || domains.iter().any(|domain| domain == table_domain))
+                // A role target is global: membership is enough even when the
+                // role member acts in another domain. A user target keeps the
+                // same-domain rule used by table ACLs.
+                roles.iter().any(|role| role == name)
+                    || (name == user
+                        && (is_public_domain(table_domain)
+                            || domains.iter().any(|domain| domain == table_domain)))
             }
             Self::UserInDomain { domain, name } => {
-                name == user && domains.iter().any(|candidate| candidate == domain)
+                roles.iter().any(|role| role == name)
+                    || (name == user
+                        && domains.iter().any(|candidate| candidate == domain))
             }
         }
     }
@@ -196,18 +221,24 @@ pub struct RowPolicy {
 }
 
 impl RowPolicy {
-    pub fn applies_to(&self, user: &str, domains: &[String], table_domain: &str) -> bool {
+    pub fn applies_to(
+        &self,
+        user: &str,
+        domains: &[String],
+        table_domain: &str,
+        role_names: &[String],
+    ) -> bool {
         self.roles.is_empty()
             || self
                 .roles
                 .iter()
-                .any(|role| role.matches(user, domains, table_domain))
+                .any(|role| role.matches(user, domains, table_domain, role_names))
     }
 }
 
 /// A column-level command. `DELETE`/`TRUNCATE` have no column form, matching
 /// PostgreSQL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ColumnPrivilegeKind {
     Select,
     Insert,
@@ -237,6 +268,10 @@ pub struct ColumnPrivilegeSet {
     pub select: bool,
     pub insert: bool,
     pub update: bool,
+    /// `WITH GRANT OPTION` for the matching command.
+    pub select_grant_option: bool,
+    pub insert_grant_option: bool,
+    pub update_grant_option: bool,
 }
 
 /// The column grants one user holds on one table.
@@ -261,6 +296,32 @@ impl ColumnPrivileges {
         }
     }
 
+    /// Whether the column grant carries `WITH GRANT OPTION` for `kind`.
+    pub fn allows_with_grant_option(
+        &self,
+        column: &str,
+        kind: ColumnPrivilegeKind,
+    ) -> bool {
+        let Some(set) = self.columns.get(column) else {
+            return false;
+        };
+        match kind {
+            ColumnPrivilegeKind::Select => set.select && set.select_grant_option,
+            ColumnPrivilegeKind::Insert => set.insert && set.insert_grant_option,
+            ColumnPrivilegeKind::Update => set.update && set.update_grant_option,
+        }
+    }
+
+    /// Whether any column grant carries a grant option, so the holder may
+    /// delegate at least one column privilege.
+    pub fn any_grant_option(&self) -> bool {
+        self.columns.values().any(|set| {
+            (set.select && set.select_grant_option)
+                || (set.insert && set.insert_grant_option)
+                || (set.update && set.update_grant_option)
+        })
+    }
+
     /// The explicit column grants, for catalog views that list them.
     pub fn grants(&self) -> impl Iterator<Item = (&str, ColumnPrivilegeSet)> {
         self.columns
@@ -280,6 +341,24 @@ impl ColumnPrivileges {
         self.columns.values().any(|set| set.update)
     }
 
+    pub fn any_select_grant_option(&self) -> bool {
+        self.columns
+            .values()
+            .any(|set| set.select && set.select_grant_option)
+    }
+
+    pub fn any_insert_grant_option(&self) -> bool {
+        self.columns
+            .values()
+            .any(|set| set.insert && set.insert_grant_option)
+    }
+
+    pub fn any_update_grant_option(&self) -> bool {
+        self.columns
+            .values()
+            .any(|set| set.update && set.update_grant_option)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.columns.is_empty()
     }
@@ -288,12 +367,27 @@ impl ColumnPrivileges {
         self.domain_explicit
     }
 
-    pub fn grant(&mut self, column: &str, kind: ColumnPrivilegeKind, domain: bool) {
+    pub fn grant(
+        &mut self,
+        column: &str,
+        kind: ColumnPrivilegeKind,
+        domain: bool,
+        grant_option: bool,
+    ) {
         let set = self.columns.entry(column.to_string()).or_default();
         match kind {
-            ColumnPrivilegeKind::Select => set.select = true,
-            ColumnPrivilegeKind::Insert => set.insert = true,
-            ColumnPrivilegeKind::Update => set.update = true,
+            ColumnPrivilegeKind::Select => {
+                set.select = true;
+                set.select_grant_option |= grant_option;
+            }
+            ColumnPrivilegeKind::Insert => {
+                set.insert = true;
+                set.insert_grant_option |= grant_option;
+            }
+            ColumnPrivilegeKind::Update => {
+                set.update = true;
+                set.update_grant_option |= grant_option;
+            }
         }
         if domain {
             self.domain_explicit = true;
@@ -305,16 +399,19 @@ impl ColumnPrivileges {
             Some(ColumnPrivilegeKind::Select) => {
                 if let Some(set) = self.columns.get_mut(column) {
                     set.select = false;
+                    set.select_grant_option = false;
                 }
             }
             Some(ColumnPrivilegeKind::Insert) => {
                 if let Some(set) = self.columns.get_mut(column) {
                     set.insert = false;
+                    set.insert_grant_option = false;
                 }
             }
             Some(ColumnPrivilegeKind::Update) => {
                 if let Some(set) = self.columns.get_mut(column) {
                     set.update = false;
+                    set.update_grant_option = false;
                 }
             }
             None => {
@@ -337,6 +434,8 @@ impl ColumnPrivileges {
         for set in self.columns.values_mut() {
             set.insert = false;
             set.update = false;
+            set.insert_grant_option = false;
+            set.update_grant_option = false;
         }
     }
 
@@ -363,6 +462,16 @@ pub enum AclRevokeScope {
     Write,
 }
 
+impl AclRevokeScope {
+    fn includes_select(self) -> bool {
+        matches!(self, Self::All | Self::Read)
+    }
+
+    fn includes_write(self) -> bool {
+        matches!(self, Self::All | Self::Write)
+    }
+}
+
 /// One atomic table ACL mutation.
 #[derive(Debug, Clone)]
 pub enum AclChange {
@@ -374,6 +483,10 @@ pub enum AclChange {
         grantee_kind: AclGranteeKind,
         grantee: String,
         privilege: Privilege,
+        /// `WITH GRANT OPTION` for SELECT.
+        select_grant_option: bool,
+        /// `WITH GRANT OPTION` for INSERT/UPDATE/DELETE/TRUNCATE.
+        write_grant_option: bool,
         granted_by: String,
     },
     /// Revoke all, read, or write from one table grant.
@@ -383,6 +496,14 @@ pub enum AclChange {
         grantee_kind: AclGranteeKind,
         grantee: String,
         scope: AclRevokeScope,
+        /// `REVOKE GRANT OPTION FOR`: remove only the option, keep the grant.
+        grant_option_only: bool,
+        /// `CASCADE`: also revoke grants this grantee issued. The default is
+        /// PostgreSQL's `RESTRICT`.
+        cascade: bool,
+        /// The caller owns or administers the table. A delegated grantor may
+        /// only revoke rows they granted themselves.
+        privileged: bool,
         granted_by: String,
     },
     /// Grant one column-level command (`select`, `insert` or `update`).
@@ -393,6 +514,7 @@ pub enum AclChange {
         grantee: String,
         column: String,
         privilege: ColumnPrivilegeKind,
+        grant_option: bool,
         granted_by: String,
     },
     /// Revoke one column-level command, or every command when `privilege` is
@@ -404,6 +526,9 @@ pub enum AclChange {
         grantee: String,
         column: String,
         privilege: Option<ColumnPrivilegeKind>,
+        grant_option_only: bool,
+        cascade: bool,
+        privileged: bool,
         granted_by: String,
     },
 }
@@ -522,6 +647,32 @@ impl SchemaAccess {
     }
 }
 
+/// One explicit table-level ACL row, kept for catalog reflection (`relacl`).
+#[derive(Debug, Clone)]
+pub struct TableGrant {
+    pub grantee_domain: String,
+    pub grantee_kind: AclGranteeKind,
+    pub grantee: String,
+    pub privilege: Privilege,
+    pub select_grant_option: bool,
+    pub write_grant_option: bool,
+    pub granted_by: String,
+    /// Whether this row applies to the user whose ACL view was loaded.
+    pub applies: bool,
+}
+
+/// One explicit column-level ACL row, kept for catalog reflection (`attacl`).
+#[derive(Debug, Clone)]
+pub struct ColumnGrant {
+    pub grantee_domain: String,
+    pub grantee_kind: AclGranteeKind,
+    pub grantee: String,
+    pub column: String,
+    pub privilege: ColumnPrivilegeKind,
+    pub grant_option: bool,
+    pub granted_by: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct TableAccess {
     pub table_id: String,
@@ -534,6 +685,10 @@ pub struct TableAccess {
     pub owner: bool,
     pub admin: bool,
     pub privilege: Privilege,
+    /// `WITH GRANT OPTION` for the effective table-level SELECT grant.
+    pub select_grant_option: bool,
+    /// `WITH GRANT OPTION` for the effective table-level write grant.
+    pub write_grant_option: bool,
     /// An IVM-internal table. Such a table is never a user-facing relation and
     /// direct file access must be refused even when its domain is public.
     pub internal: bool,
@@ -543,6 +698,10 @@ pub struct TableAccess {
     /// The column grants this user holds. Empty when the table-level grant
     /// already covers every column of every command.
     pub columns: ColumnPrivileges,
+    /// Every explicit table-level grant on this table, for `relacl`.
+    pub table_grants: Vec<TableGrant>,
+    /// Every explicit column-level grant on this table, for `attacl`.
+    pub column_grants: Vec<ColumnGrant>,
 }
 
 impl TableAccess {
@@ -552,6 +711,31 @@ impl TableAccess {
 
     pub fn can_ddl(&self) -> bool {
         self.owner || self.admin
+    }
+
+    /// Whether the user may grant `privilege` on the whole table.
+    pub fn table_grantable(&self, privilege: Privilege) -> bool {
+        match privilege {
+            Privilege::None => false,
+            Privilege::Read => self.privilege.can_read() && self.select_grant_option,
+            Privilege::Write => self.privilege.can_write() && self.write_grant_option,
+        }
+    }
+
+    /// Whether the user may grant `kind` on `column`.
+    ///
+    /// A table-level grant option covers the commands its privilege includes;
+    /// an explicit column grant option covers only its own column and command.
+    pub fn column_grantable(&self, column: &str, kind: ColumnPrivilegeKind) -> bool {
+        let table_grantable = match kind {
+            ColumnPrivilegeKind::Select => {
+                self.privilege.can_read() && self.select_grant_option
+            }
+            ColumnPrivilegeKind::Insert | ColumnPrivilegeKind::Update => {
+                self.privilege.can_write() && self.write_grant_option
+            }
+        };
+        table_grantable || self.columns.allows_with_grant_option(column, kind)
     }
 
     /// Visible when the table-level grant or at least one column grant makes
@@ -607,6 +791,33 @@ impl TableAccess {
         // cannot be enforced at the file layer.
         true
     }
+}
+
+/// One PostgreSQL role, as stored in the metadata database's `pg_roles`.
+#[derive(Debug, Clone)]
+pub struct PgRoleInfo {
+    pub oid: i32,
+    pub name: String,
+    pub superuser: bool,
+    pub inherit: bool,
+    pub create_role: bool,
+    pub create_db: bool,
+    pub can_login: bool,
+    pub replication: bool,
+    pub conn_limit: i32,
+    pub valid_until: Option<DateTime<Utc>>,
+    pub bypass_rls: bool,
+    pub config: Vec<String>,
+}
+
+/// One direct PostgreSQL role membership (`pg_auth_members`).
+#[derive(Debug, Clone)]
+pub struct PgRoleMembership {
+    pub oid: i32,
+    pub role_id: i32,
+    pub member_id: i32,
+    pub grantor_id: i32,
+    pub admin_option: bool,
 }
 
 impl NamespaceAccess {
@@ -795,19 +1006,28 @@ impl AclView {
                         coalesce(ti.creator, ''),
                         exists (select 1 from domain_admin da
                                 where da.domain = ti.domain and da.user_name = $1),
-                        (select a.privilege from table_acl a
-                         where a.table_id = ti.table_id
-                           and ((a.grantee_kind = 'user'
-                                 and a.grantee_domain = any($2)
-                                 and a.grantee = $1)
-                             or (a.grantee_kind = 'domain'
-                                 and a.grantee_domain = ti.domain
-                                 and ti.domain = any($2)))
-                         order by case a.grantee_kind when 'user' then 0 else 1 end
-                         limit 1),
+                        acl.privilege,
                         coalesce(ti.properties, '{}'::json)::text,
-                        coalesce(nullif(ti.pg_schema, ''), 'public')
-                 from table_info ti",
+                        coalesce(nullif(ti.pg_schema, ''), 'public'),
+                        coalesce(acl.select_grant_option, false),
+                        coalesce(acl.write_grant_option, false)
+                 from table_info ti
+                 left join lateral (
+                     select a.privilege, a.select_grant_option, a.write_grant_option
+                     from table_acl a
+                     where a.table_id = ti.table_id
+                       and ((a.grantee_kind = 'user'
+                             and a.grantee_domain = any($2)
+                             and a.grantee = $1)
+                         or (a.grantee_kind = 'domain'
+                             and a.grantee_domain = ti.domain
+                             and ti.domain = any($2))
+                         or (a.grantee_kind = 'group'
+                             and lakesoul_user_is_role($1, a.grantee)))
+                     order by case a.grantee_kind
+                              when 'user' then 0 when 'group' then 1 else 2 end
+                     limit 1
+                 ) acl on true",
                 &[&user, &domains],
             )
             .await?;
@@ -829,6 +1049,8 @@ impl AclView {
                 .map(|v| Privilege::parse(&v));
             let properties: String = row.get(7);
             let schema: String = row.get(8);
+            let select_grant_option: bool = row.get(9);
+            let write_grant_option: bool = row.get(10);
             let same_domain = domains.iter().any(|candidate| candidate == &domain);
             // Ownership and space-admin rights are identities in the object's
             // own domain. A token acting in another domain gets only an
@@ -837,7 +1059,15 @@ impl AclView {
             let admin = same_domain && admin;
             let privilege =
                 table_privilege(&domain, owner, admin, same_domain, acl, true);
-            raw_acls.insert(table_id.clone(), (acl, same_domain));
+            raw_acls.insert(
+                table_id.clone(),
+                RawTableAcl {
+                    privilege: acl,
+                    select_grant_option,
+                    write_grant_option,
+                    same_domain,
+                },
+            );
             tables.insert(
                 (
                     namespace.clone(),
@@ -854,11 +1084,15 @@ impl AclView {
                     owner,
                     admin,
                     privilege,
+                    select_grant_option,
+                    write_grant_option,
                     internal: ivm_internal(&properties),
                     rls_enabled: false,
                     rls_forced: false,
                     policies: Vec::new(),
                     columns: ColumnPrivileges::default(),
+                    table_grants: Vec::new(),
+                    column_grants: Vec::new(),
                 },
             );
         }
@@ -880,18 +1114,34 @@ impl AclView {
                 table.rls_forced = extra.rls_forced;
                 table.policies = extra.policies.clone();
                 table.columns = extra.columns.clone();
+                table.table_grants = extra.table_grants.clone();
+                table.column_grants = extra.column_grants.clone();
             }
-            let (acl, same_domain) = raw_acls
+            let raw = raw_acls
                 .get(&table.table_id)
                 .copied()
-                .unwrap_or((None, false));
+                .unwrap_or(RawTableAcl {
+                    privilege: None,
+                    select_grant_option: false,
+                    write_grant_option: false,
+                    same_domain: false,
+                });
             table.privilege = table_privilege(
                 &table.domain,
                 table.owner,
                 table.admin,
-                same_domain,
-                acl,
+                raw.same_domain,
+                raw.privilege,
                 !table.columns.domain_explicit(),
+            );
+            (table.select_grant_option, table.write_grant_option) = table_grant_options(
+                &table.domain,
+                table.owner,
+                table.admin,
+                raw.same_domain,
+                table.privilege,
+                raw.select_grant_option,
+                raw.write_grant_option,
             );
         }
 
@@ -928,6 +1178,16 @@ impl AclView {
     }
 }
 
+/// The table-level grant row as loaded, before the effective privilege is
+/// recomputed once column grants are known.
+#[derive(Debug, Clone, Copy)]
+struct RawTableAcl {
+    privilege: Option<Privilege>,
+    select_grant_option: bool,
+    write_grant_option: bool,
+    same_domain: bool,
+}
+
 /// RLS flags, policies, and the user's column grants for a set of tables.
 #[derive(Debug, Clone, Default)]
 struct TableExtras {
@@ -935,6 +1195,8 @@ struct TableExtras {
     rls_forced: bool,
     policies: Vec<RowPolicy>,
     columns: ColumnPrivileges,
+    table_grants: Vec<TableGrant>,
+    column_grants: Vec<ColumnGrant>,
 }
 
 async fn load_table_extras(
@@ -998,10 +1260,13 @@ async fn load_table_extras(
     let column_rows = connection
         .query(
             "select table_id, grantee_domain, grantee_kind, grantee,
-                    column_name, privilege
+                    column_name, privilege, grant_option
              from table_column_acl
-             where table_id = any($1)",
-            &[&table_ids],
+             where table_id = any($1)
+               and (grantee_kind in ('user', 'domain')
+                    or (grantee_kind = 'group'
+                        and lakesoul_user_is_role($2, table_column_acl.grantee)))",
+            &[&table_ids, &user],
         )
         .await?;
     for row in &column_rows {
@@ -1018,12 +1283,16 @@ async fn load_table_extras(
         let grantee: String = row.get(3);
         let column: String = row.get(4);
         let privilege: String = row.get(5);
+        let grant_option: bool = row.get(6);
         let same_domain = domains.iter().any(|domain| domain == table_domain);
         let applies = match grantee_kind.as_str() {
             "user" => {
                 domains.iter().any(|domain| domain == &grantee_domain) && grantee == user
             }
             "domain" => same_domain && grantee_domain == table_domain && grantee == "*",
+            // The SQL above already filtered group rows to memberships of
+            // `$2`; the role and the member are both global.
+            "group" => true,
             _ => false,
         };
         if applies {
@@ -1031,8 +1300,80 @@ async fn load_table_extras(
                 &column,
                 ColumnPrivilegeKind::parse(&privilege),
                 grantee_kind == "domain",
+                grant_option,
             );
         }
+    }
+
+    let table_grant_rows = connection
+        .query(
+            "select table_id, grantee_domain, grantee_kind, grantee, privilege,
+                    select_grant_option, write_grant_option, granted_by,
+                    (grantee_kind <> 'group'
+                     or lakesoul_user_is_role($2, grantee))
+             from table_acl
+             where table_id = any($1)
+               and privilege <> 'none'",
+            &[&table_ids, &user],
+        )
+        .await?;
+    for row in &table_grant_rows {
+        let table_id: String = row.get(0);
+        let Some(extra) = extras.get_mut(&table_id) else {
+            continue;
+        };
+        let table_domain = table_domains
+            .get(&table_id)
+            .map(String::as_str)
+            .unwrap_or("");
+        let grantee_domain: String = row.get(1);
+        let grantee_kind = AclGranteeKind::parse(&row.get::<_, String>(2));
+        let grantee: String = row.get(3);
+        let same_domain = domains.iter().any(|domain| domain == table_domain);
+        let applies = match grantee_kind {
+            AclGranteeKind::User => {
+                domains.iter().any(|domain| domain == &grantee_domain) && grantee == user
+            }
+            AclGranteeKind::Domain => {
+                same_domain && grantee_domain == table_domain && grantee == "*"
+            }
+            AclGranteeKind::Group => row.get(8),
+        };
+        extra.table_grants.push(TableGrant {
+            grantee_domain,
+            grantee_kind,
+            grantee,
+            privilege: Privilege::parse(&row.get::<_, String>(4)),
+            select_grant_option: row.get(5),
+            write_grant_option: row.get(6),
+            granted_by: row.get(7),
+            applies,
+        });
+    }
+
+    let column_grant_rows = connection
+        .query(
+            "select table_id, grantee_domain, grantee_kind, grantee,
+                    column_name, privilege, grant_option, granted_by
+             from table_column_acl
+             where table_id = any($1)",
+            &[&table_ids],
+        )
+        .await?;
+    for row in &column_grant_rows {
+        let table_id: String = row.get(0);
+        let Some(extra) = extras.get_mut(&table_id) else {
+            continue;
+        };
+        extra.column_grants.push(ColumnGrant {
+            grantee_domain: row.get(1),
+            grantee_kind: AclGranteeKind::parse(&row.get::<_, String>(2)),
+            grantee: row.get(3),
+            column: row.get(4),
+            privilege: ColumnPrivilegeKind::parse(&row.get::<_, String>(5)),
+            grant_option: row.get(6),
+            granted_by: row.get(7),
+        });
     }
 
     Ok(extras)
@@ -1058,19 +1399,28 @@ impl AclView {
                         coalesce(ti.creator, ''),
                         exists (select 1 from domain_admin da
                                 where da.domain = ti.domain and da.user_name = $1),
-                        (select a.privilege from table_acl a
-                         where a.table_id = ti.table_id
-                           and ((a.grantee_kind = 'user'
-                                 and a.grantee_domain = any($3)
-                                 and a.grantee = $1)
-                             or (a.grantee_kind = 'domain'
-                                 and a.grantee_domain = ti.domain
-                                 and ti.domain = any($3)))
-                         order by case a.grantee_kind when 'user' then 0 else 1 end
-                         limit 1),
+                        acl.privilege,
                         coalesce(ti.properties, '{}'::json)::text,
-                        coalesce(nullif(ti.pg_schema, ''), 'public')
+                        coalesce(nullif(ti.pg_schema, ''), 'public'),
+                        coalesce(acl.select_grant_option, false),
+                        coalesce(acl.write_grant_option, false)
                  from table_info ti
+                 left join lateral (
+                     select a.privilege, a.select_grant_option, a.write_grant_option
+                     from table_acl a
+                     where a.table_id = ti.table_id
+                       and ((a.grantee_kind = 'user'
+                             and a.grantee_domain = any($3)
+                             and a.grantee = $1)
+                         or (a.grantee_kind = 'domain'
+                             and a.grantee_domain = ti.domain
+                             and ti.domain = any($3))
+                         or (a.grantee_kind = 'group'
+                             and lakesoul_user_is_role($1, a.grantee)))
+                     order by case a.grantee_kind
+                              when 'user' then 0 when 'group' then 1 else 2 end
+                     limit 1
+                 ) acl on true
                  where ti.table_namespace = $2::TEXT
                    and lower(coalesce(nullif(ti.pg_schema, ''), 'public'))
                        = lower($4::TEXT)
@@ -1092,10 +1442,21 @@ impl AclView {
             .map(|v| Privilege::parse(&v));
         let properties: String = row.get(7);
         let schema: String = row.get(8);
+        let select_grant_option: bool = row.get(9);
+        let write_grant_option: bool = row.get(10);
         let same_domain = domains.iter().any(|candidate| candidate == &domain);
         let owner = same_domain && !creator.is_empty() && creator == user;
         let admin = same_domain && admin;
         let privilege = table_privilege(&domain, owner, admin, same_domain, acl, true);
+        let (select_grant_option, write_grant_option) = table_grant_options(
+            &domain,
+            owner,
+            admin,
+            same_domain,
+            privilege,
+            select_grant_option,
+            write_grant_option,
+        );
         let mut access = TableAccess {
             table_id,
             namespace,
@@ -1106,11 +1467,15 @@ impl AclView {
             owner,
             admin,
             privilege,
+            select_grant_option,
+            write_grant_option,
             internal: ivm_internal(&properties),
             rls_enabled: false,
             rls_forced: false,
             policies: Vec::new(),
             columns: ColumnPrivileges::default(),
+            table_grants: Vec::new(),
+            column_grants: Vec::new(),
         };
         let table_domains =
             HashMap::from([(access.table_id.clone(), access.domain.clone())]);
@@ -1127,6 +1492,8 @@ impl AclView {
             access.rls_forced = extra.rls_forced;
             access.policies = extra.policies.clone();
             access.columns = extra.columns.clone();
+            access.table_grants = extra.table_grants.clone();
+            access.column_grants = extra.column_grants.clone();
         }
         access.privilege = table_privilege(
             &access.domain,
@@ -1135,6 +1502,15 @@ impl AclView {
             same_domain,
             acl,
             !access.columns.domain_explicit(),
+        );
+        (access.select_grant_option, access.write_grant_option) = table_grant_options(
+            &access.domain,
+            access.owner,
+            access.admin,
+            same_domain,
+            access.privilege,
+            select_grant_option,
+            write_grant_option,
         );
         Ok(Some(access))
     }
@@ -1155,20 +1531,29 @@ impl AclView {
                         coalesce(ti.creator, ''),
                         exists (select 1 from domain_admin da
                                 where da.domain = ti.domain and da.user_name = $1),
-                        (select a.privilege from table_acl a
-                         where a.table_id = ti.table_id
-                           and ((a.grantee_kind = 'user'
-                                 and a.grantee_domain = any($3)
-                                 and a.grantee = $1)
-                             or (a.grantee_kind = 'domain'
-                                 and a.grantee_domain = ti.domain
-                                 and ti.domain = any($3)))
-                         order by case a.grantee_kind when 'user' then 0 else 1 end
-                         limit 1),
+                        acl.privilege,
                         coalesce(ti.properties, '{}'::json)::text,
-                        coalesce(nullif(ti.pg_schema, ''), 'public')
+                        coalesce(nullif(ti.pg_schema, ''), 'public'),
+                        coalesce(acl.select_grant_option, false),
+                        coalesce(acl.write_grant_option, false)
                  from table_path_id p
                  join table_info ti on ti.table_id = p.table_id
+                 left join lateral (
+                     select a.privilege, a.select_grant_option, a.write_grant_option
+                     from table_acl a
+                     where a.table_id = ti.table_id
+                       and ((a.grantee_kind = 'user'
+                             and a.grantee_domain = any($3)
+                             and a.grantee = $1)
+                         or (a.grantee_kind = 'domain'
+                             and a.grantee_domain = ti.domain
+                             and ti.domain = any($3))
+                         or (a.grantee_kind = 'group'
+                             and lakesoul_user_is_role($1, a.grantee)))
+                     order by case a.grantee_kind
+                              when 'user' then 0 when 'group' then 1 else 2 end
+                     limit 1
+                 ) acl on true
                  where p.table_path = $2::TEXT",
                 &[&user, &path, &domains],
             )
@@ -1187,10 +1572,21 @@ impl AclView {
             .map(|v| Privilege::parse(&v));
         let properties: String = row.get(7);
         let schema: String = row.get(8);
+        let select_grant_option: bool = row.get(9);
+        let write_grant_option: bool = row.get(10);
         let same_domain = domains.iter().any(|candidate| candidate == &domain);
         let owner = same_domain && !creator.is_empty() && creator == user;
         let admin = same_domain && admin;
         let privilege = table_privilege(&domain, owner, admin, same_domain, acl, true);
+        let (select_grant_option, write_grant_option) = table_grant_options(
+            &domain,
+            owner,
+            admin,
+            same_domain,
+            privilege,
+            select_grant_option,
+            write_grant_option,
+        );
         let mut access = TableAccess {
             table_id,
             namespace,
@@ -1201,11 +1597,15 @@ impl AclView {
             owner,
             admin,
             privilege,
+            select_grant_option,
+            write_grant_option,
             internal: ivm_internal(&properties),
             rls_enabled: false,
             rls_forced: false,
             policies: Vec::new(),
             columns: ColumnPrivileges::default(),
+            table_grants: Vec::new(),
+            column_grants: Vec::new(),
         };
         let table_domains =
             HashMap::from([(access.table_id.clone(), access.domain.clone())]);
@@ -1222,6 +1622,8 @@ impl AclView {
             access.rls_forced = extra.rls_forced;
             access.policies = extra.policies.clone();
             access.columns = extra.columns.clone();
+            access.table_grants = extra.table_grants.clone();
+            access.column_grants = extra.column_grants.clone();
         }
         access.privilege = table_privilege(
             &access.domain,
@@ -1230,6 +1632,15 @@ impl AclView {
             same_domain,
             acl,
             !access.columns.domain_explicit(),
+        );
+        (access.select_grant_option, access.write_grant_option) = table_grant_options(
+            &access.domain,
+            access.owner,
+            access.admin,
+            same_domain,
+            access.privilege,
+            select_grant_option,
+            write_grant_option,
         );
         Ok(Some(access))
     }
@@ -1335,7 +1746,11 @@ impl AclView {
         let namespace_privilege = self.namespace_privilege(namespace);
         access.privilege = namespace_privilege.min(access.privilege);
         if !namespace_privilege.can_write() {
+            access.write_grant_option = false;
             access.columns.retain_select();
+        }
+        if !namespace_privilege.can_read() {
+            access.select_grant_option = false;
         }
         Some(access)
     }
@@ -1447,6 +1862,8 @@ impl AclView {
             access.owner.hash(&mut hasher);
             access.admin.hash(&mut hasher);
             access.privilege.as_str().hash(&mut hasher);
+            access.select_grant_option.hash(&mut hasher);
+            access.write_grant_option.hash(&mut hasher);
             access.rls_enabled.hash(&mut hasher);
             access.rls_forced.hash(&mut hasher);
             access.columns.domain_explicit().hash(&mut hasher);
@@ -1470,6 +1887,9 @@ impl AclView {
                 set.select.hash(&mut hasher);
                 set.insert.hash(&mut hasher);
                 set.update.hash(&mut hasher);
+                set.select_grant_option.hash(&mut hasher);
+                set.insert_grant_option.hash(&mut hasher);
+                set.update_grant_option.hash(&mut hasher);
             }
         }
         let mut admins: Vec<&String> = self.domain_admins.iter().collect();
@@ -1520,6 +1940,30 @@ fn table_privilege(
     }
 }
 
+/// The table-level grant options that survive the effective privilege.
+///
+/// `public`, the owner and a space administrator hold every privilege with
+/// grant option. An explicit grant only carries the options stored on its row,
+/// and a write grant clamped to read by a read-only namespace keeps only its
+/// SELECT option.
+fn table_grant_options(
+    domain: &str,
+    owner: bool,
+    admin: bool,
+    same_domain: bool,
+    privilege: Privilege,
+    select_grant_option: bool,
+    write_grant_option: bool,
+) -> (bool, bool) {
+    if is_public_domain(domain) || (same_domain && (owner || admin)) {
+        return (true, true);
+    }
+    (
+        select_grant_option && privilege.can_read(),
+        write_grant_option && privilege.can_write(),
+    )
+}
+
 fn namespace_privilege(
     domain: &str,
     owner: bool,
@@ -1548,6 +1992,119 @@ fn namespace_privilege(
 
 impl MetaDataClient {
     /// Load the ACL view for one user.
+    /// Load the PostgreSQL role directory and its direct membership edges.
+    ///
+    /// The pg-wire catalog exposes these rows as `pg_roles` and
+    /// `pg_auth_members`; role grants and, later, `SET ROLE` read the same
+    /// graph. The query deliberately selects only the columns present since
+    /// PostgreSQL 14 (`inherit_option`/`set_option` are newer).
+    pub async fn load_pg_role_catalog(
+        &self,
+    ) -> Result<(Vec<PgRoleInfo>, Vec<PgRoleMembership>)> {
+        let pooled = self.pooled_client();
+        let locked = pooled.lock().await;
+        let connection = locked.get(QueryType::RO).await?;
+        let role_rows = connection
+            .query(
+                "select oid::int4, rolname, rolsuper, rolinherit, rolcreaterole,
+                        rolcreatedb, rolcanlogin, rolreplication, rolconnlimit,
+                        rolvaliduntil, rolbypassrls, rolconfig
+                 from pg_roles
+                 order by rolname",
+                &[],
+            )
+            .await?;
+        let roles = role_rows
+            .into_iter()
+            .map(|row| PgRoleInfo {
+                oid: row.get(0),
+                name: row.get(1),
+                superuser: row.get(2),
+                inherit: row.get(3),
+                create_role: row.get(4),
+                create_db: row.get(5),
+                can_login: row.get(6),
+                replication: row.get(7),
+                conn_limit: row.get(8),
+                valid_until: row.get(9),
+                bypass_rls: row.get(10),
+                config: row.get::<_, Option<Vec<String>>>(11).unwrap_or_default(),
+            })
+            .collect();
+        let membership_rows = connection
+            .query(
+                "select oid::int4, roleid::int4, member::int4, grantor::int4,
+                        admin_option
+                 from pg_auth_members
+                 order by roleid, member",
+                &[],
+            )
+            .await?;
+        let memberships = membership_rows
+            .into_iter()
+            .map(|row| PgRoleMembership {
+                oid: row.get(0),
+                role_id: row.get(1),
+                member_id: row.get(2),
+                grantor_id: row.get(3),
+                admin_option: row.get(4),
+            })
+            .collect();
+        Ok((roles, memberships))
+    }
+
+    /// Grant one PostgreSQL role membership. Authorization happens in the
+    /// pg-wire hook; this runs the real `GRANT` so direct metadata clients and
+    /// `pg_auth_members` see the same edge.
+    pub async fn grant_pg_role(
+        &self,
+        role: &str,
+        member: &str,
+        admin_option: bool,
+    ) -> Result<()> {
+        let pooled = self.pooled_client();
+        let locked = pooled.lock().await;
+        let connection = locked.get(QueryType::RW).await?;
+        let role: String = connection
+            .query_one("select quote_ident($1::TEXT)", &[&role])
+            .await?
+            .get(0);
+        let member: String = connection
+            .query_one("select quote_ident($1::TEXT)", &[&member])
+            .await?
+            .get(0);
+        let suffix = if admin_option {
+            " with admin option"
+        } else {
+            ""
+        };
+        connection
+            .execute(&format!("grant {role} to {member}{suffix}"), &[])
+            .await?;
+        Ok(())
+    }
+
+    /// Revoke one PostgreSQL role membership. `granted_by` is accepted by the
+    /// pg-wire hook for audit/error context but PostgreSQL records the current
+    /// role as grantor.
+    pub async fn revoke_pg_role(&self, role: &str, member: &str) -> Result<()> {
+        let pooled = self.pooled_client();
+        let locked = pooled.lock().await;
+        let connection = locked.get(QueryType::RW).await?;
+        let role: String = connection
+            .query_one("select quote_ident($1::TEXT)", &[&role])
+            .await?
+            .get(0);
+        let member: String = connection
+            .query_one("select quote_ident($1::TEXT)", &[&member])
+            .await?
+            .get(0);
+        connection
+            .execute(&format!("revoke {role} from {member}"), &[])
+            .await?;
+        Ok(())
+    }
+
     pub async fn load_acl_view(&self, user: &str, domains: &[String]) -> Result<AclView> {
         AclView::load(self, user, domains).await
     }
@@ -2118,6 +2675,8 @@ impl MetaDataClient {
             match change {
                 AclChange::GrantTable {
                     privilege,
+                    select_grant_option,
+                    write_grant_option,
                     granted_by,
                     ..
                 } => {
@@ -2137,9 +2696,10 @@ impl MetaDataClient {
                         .execute(
                             "insert into table_acl
                                (table_id, grantee_domain, grantee_kind, grantee,
-                                privilege, granted_by)
+                                privilege, select_grant_option, write_grant_option,
+                                granted_by)
                              values ($1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT,
-                                     $5::TEXT, $6::TEXT)
+                                     $5::TEXT, $6::BOOLEAN, $7::BOOLEAN, $8::TEXT)
                              on conflict
                                  (table_id, grantee_domain, grantee_kind, grantee)
                              do update set
@@ -2147,6 +2707,20 @@ impl MetaDataClient {
                                      when excluded.privilege = 'rw' then 'rw'
                                      when table_acl.privilege = 'rw' then 'rw'
                                      else 'ro'
+                                 end,
+                                 -- GRANT is additive: an existing option
+                                 -- survives a later grant without it. A write
+                                 -- grant obtained for the first time only
+                                 -- carries the option this statement gave.
+                                 select_grant_option =
+                                     table_acl.select_grant_option
+                                     or excluded.select_grant_option,
+                                 write_grant_option = case
+                                     when excluded.privilege = 'rw'
+                                          and table_acl.privilege <> 'rw'
+                                         then excluded.write_grant_option
+                                     else table_acl.write_grant_option
+                                          or excluded.write_grant_option
                                  end,
                                  granted_by = excluded.granted_by,
                                  updated_at = now()",
@@ -2156,91 +2730,40 @@ impl MetaDataClient {
                                 &grantee_kind.as_str(),
                                 grantee,
                                 &privilege.as_str(),
+                                select_grant_option,
+                                write_grant_option,
                                 granted_by,
                             ],
                         )
                         .await?;
                 }
                 AclChange::RevokeTable {
-                    scope, granted_by, ..
+                    scope,
+                    grant_option_only,
+                    cascade,
+                    privileged,
+                    granted_by,
+                    ..
                 } => {
-                    let same_domain = grantee_domain == table_domain;
-                    match scope {
-                        AclRevokeScope::All | AclRevokeScope::Read if same_domain => {
-                            // An explicit none overrides the same-domain default
-                            // ro; without it, removing the row would make the
-                            // table visible again.
-                            transaction
-                                .execute(
-                                    "insert into table_acl
-                                       (table_id, grantee_domain, grantee_kind,
-                                        grantee, privilege, granted_by)
-                                     values ($1::TEXT, $2::TEXT, $3::TEXT,
-                                             $4::TEXT, 'none', $5::TEXT)
-                                     on conflict
-                                         (table_id, grantee_domain, grantee_kind,
-                                          grantee)
-                                     do update set
-                                         privilege = 'none',
-                                         granted_by = excluded.granted_by,
-                                         updated_at = now()",
-                                    &[
-                                        &table_id,
-                                        grantee_domain,
-                                        &grantee_kind.as_str(),
-                                        grantee,
-                                        granted_by,
-                                    ],
-                                )
-                                .await?;
-                        }
-                        AclRevokeScope::All | AclRevokeScope::Read => {
-                            // A cross-domain user had no default access; drop
-                            // the row instead of leaving a redundant none.
-                            transaction
-                                .execute(
-                                    "delete from table_acl
-                                     where table_id = $1::TEXT
-                                       and grantee_domain = $2::TEXT
-                                       and grantee_kind = $3::TEXT
-                                       and grantee = $4::TEXT",
-                                    &[
-                                        &table_id,
-                                        grantee_domain,
-                                        &grantee_kind.as_str(),
-                                        grantee,
-                                    ],
-                                )
-                                .await?;
-                        }
-                        AclRevokeScope::Write => {
-                            // Write implies read in this model, so removing
-                            // write leaves ro. A missing row already has the
-                            // same-domain ro default, and a legacy cross-domain
-                            // rw row is clamped to ro as well.
-                            transaction
-                                .execute(
-                                    "update table_acl
-                                     set privilege = 'ro', updated_at = now()
-                                     where table_id = $1::TEXT
-                                       and grantee_domain = $2::TEXT
-                                       and grantee_kind = $3::TEXT
-                                       and grantee = $4::TEXT
-                                       and privilege = 'rw'",
-                                    &[
-                                        &table_id,
-                                        grantee_domain,
-                                        &grantee_kind.as_str(),
-                                        grantee,
-                                    ],
-                                )
-                                .await?;
-                        }
-                    }
+                    revoke_table_acl(
+                        &transaction,
+                        table_id,
+                        table_domain,
+                        grantee_domain,
+                        grantee_kind.as_str(),
+                        grantee,
+                        *scope,
+                        *grant_option_only,
+                        *cascade,
+                        *privileged,
+                        granted_by,
+                    )
+                    .await?;
                 }
                 AclChange::GrantColumn {
                     column,
                     privilege,
+                    grant_option,
                     granted_by,
                     ..
                 } => {
@@ -2262,13 +2785,15 @@ impl MetaDataClient {
                         .execute(
                             "insert into table_column_acl
                                (table_id, grantee_domain, grantee_kind, grantee,
-                                column_name, privilege, granted_by)
+                                column_name, privilege, grant_option, granted_by)
                              values ($1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT,
-                                     $5::TEXT, $6::TEXT, $7::TEXT)
+                                     $5::TEXT, $6::TEXT, $7::BOOLEAN, $8::TEXT)
                              on conflict
                                  (table_id, grantee_domain, grantee_kind, grantee,
                                   column_name, privilege)
                              do update set
+                                 grant_option = table_column_acl.grant_option
+                                     or excluded.grant_option,
                                  granted_by = excluded.granted_by,
                                  updated_at = now()",
                             &[
@@ -2278,13 +2803,20 @@ impl MetaDataClient {
                                 grantee,
                                 column,
                                 &privilege.as_str(),
+                                grant_option,
                                 granted_by,
                             ],
                         )
                         .await?;
                 }
                 AclChange::RevokeColumn {
-                    column, privilege, ..
+                    column,
+                    privilege,
+                    grant_option_only,
+                    cascade,
+                    privileged,
+                    granted_by,
+                    ..
                 } => {
                     if column.is_empty() {
                         transaction.rollback().await?;
@@ -2292,48 +2824,21 @@ impl MetaDataClient {
                             "a column revoke must name a column".to_string(),
                         ));
                     }
-                    match privilege {
-                        Some(privilege) => {
-                            transaction
-                                .execute(
-                                    "delete from table_column_acl
-                                     where table_id = $1::TEXT
-                                       and grantee_domain = $2::TEXT
-                                       and grantee_kind = $3::TEXT
-                                       and grantee = $4::TEXT
-                                       and column_name = $5::TEXT
-                                       and privilege = $6::TEXT",
-                                    &[
-                                        &table_id,
-                                        grantee_domain,
-                                        &grantee_kind.as_str(),
-                                        grantee,
-                                        column,
-                                        &privilege.as_str(),
-                                    ],
-                                )
-                                .await?;
-                        }
-                        None => {
-                            transaction
-                                .execute(
-                                    "delete from table_column_acl
-                                     where table_id = $1::TEXT
-                                       and grantee_domain = $2::TEXT
-                                       and grantee_kind = $3::TEXT
-                                       and grantee = $4::TEXT
-                                       and column_name = $5::TEXT",
-                                    &[
-                                        &table_id,
-                                        grantee_domain,
-                                        &grantee_kind.as_str(),
-                                        grantee,
-                                        column,
-                                    ],
-                                )
-                                .await?;
-                        }
-                    }
+                    revoke_column_acl(
+                        &transaction,
+                        table_id,
+                        table_domain,
+                        grantee_domain,
+                        grantee_kind.as_str(),
+                        grantee,
+                        column,
+                        *privilege,
+                        *grant_option_only,
+                        *cascade,
+                        *privileged,
+                        granted_by,
+                    )
+                    .await?;
                 }
             }
         }
@@ -2341,7 +2846,528 @@ impl MetaDataClient {
         transaction.commit().await?;
         Ok(())
     }
+}
 
+#[derive(Debug)]
+struct TableGrantRow {
+    granted_by: String,
+}
+
+#[derive(Debug)]
+struct ColumnGrantRow {
+    privilege: ColumnPrivilegeKind,
+    granted_by: String,
+}
+
+#[derive(Debug)]
+struct DependentTableGrant {
+    grantee_domain: String,
+    grantee_kind: String,
+    grantee: String,
+    privilege: Privilege,
+}
+
+#[derive(Debug)]
+struct DependentColumnGrant {
+    grantee_domain: String,
+    grantee_kind: String,
+    grantee: String,
+    column: String,
+    privilege: ColumnPrivilegeKind,
+}
+
+fn table_grant_in_scope(privilege: Privilege, scope: AclRevokeScope) -> bool {
+    (scope.includes_select() && privilege.can_read())
+        || (scope.includes_write() && privilege.can_write())
+}
+
+/// A table revoke of SELECT/ALL removes the whole table grant (write implies
+/// read), so every column grant the revoked grantor issued is dependent. A
+/// write-only revoke leaves the read part and cascades only write columns.
+fn table_revoke_cascades_column(
+    privilege: ColumnPrivilegeKind,
+    scope: AclRevokeScope,
+) -> bool {
+    match privilege {
+        ColumnPrivilegeKind::Select => scope.includes_select(),
+        ColumnPrivilegeKind::Insert | ColumnPrivilegeKind::Update => {
+            scope.includes_select() || scope.includes_write()
+        }
+    }
+}
+
+fn column_grant_in_scope(privilege: ColumnPrivilegeKind, scope: AclRevokeScope) -> bool {
+    match privilege {
+        ColumnPrivilegeKind::Select => scope.includes_select(),
+        ColumnPrivilegeKind::Insert | ColumnPrivilegeKind::Update => {
+            scope.includes_write()
+        }
+    }
+}
+
+/// Whether a table revoke cascades a column grant the revoked grantor issued.
+///
+/// A full read revoke removes the whole table grant, so it reaches write
+/// column grants too. A grant-option-only revoke leaves the privilege in
+/// place: losing the SELECT option invalidates only SELECT column grants, and
+/// losing the write option only INSERT/UPDATE ones.
+fn table_cascade_covers_column(
+    privilege: ColumnPrivilegeKind,
+    scope: AclRevokeScope,
+    grant_option_only: bool,
+) -> bool {
+    if grant_option_only {
+        column_grant_in_scope(privilege, scope)
+    } else {
+        table_revoke_cascades_column(privilege, scope)
+    }
+}
+
+async fn load_table_grant_row(
+    tx: &tokio_postgres::Transaction<'_>,
+    table_id: &str,
+    grantee_domain: &str,
+    grantee_kind: &str,
+    grantee: &str,
+) -> Result<Option<TableGrantRow>> {
+    let row = tx
+        .query_opt(
+            "select granted_by
+             from table_acl
+             where table_id = $1::TEXT
+               and grantee_domain = $2::TEXT
+               and grantee_kind = $3::TEXT
+               and grantee = $4::TEXT
+             for update",
+            &[&table_id, &grantee_domain, &grantee_kind, &grantee],
+        )
+        .await?;
+    Ok(row.map(|row| TableGrantRow {
+        granted_by: row.get(0),
+    }))
+}
+
+async fn load_column_grant_rows(
+    tx: &tokio_postgres::Transaction<'_>,
+    table_id: &str,
+    grantee_domain: &str,
+    grantee_kind: &str,
+    grantee: &str,
+    column: &str,
+    privilege: Option<ColumnPrivilegeKind>,
+) -> Result<Vec<ColumnGrantRow>> {
+    let rows = tx
+        .query(
+            "select privilege, granted_by
+             from table_column_acl
+             where table_id = $1::TEXT
+               and grantee_domain = $2::TEXT
+               and grantee_kind = $3::TEXT
+               and grantee = $4::TEXT
+               and column_name = $5::TEXT
+             for update",
+            &[&table_id, &grantee_domain, &grantee_kind, &grantee, &column],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| ColumnGrantRow {
+            privilege: ColumnPrivilegeKind::parse(&row.get::<_, String>(0)),
+            granted_by: row.get(1),
+        })
+        .filter(|row| privilege.is_none_or(|wanted| wanted == row.privilege))
+        .collect())
+}
+
+async fn table_grants_granted_by(
+    tx: &tokio_postgres::Transaction<'_>,
+    table_id: &str,
+    grantor: &str,
+) -> Result<Vec<DependentTableGrant>> {
+    let rows = tx
+        .query(
+            "select grantee_domain, grantee_kind, grantee, privilege
+             from table_acl
+             where table_id = $1::TEXT
+               and granted_by = $2::TEXT
+               and privilege <> 'none'",
+            &[&table_id, &grantor],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| DependentTableGrant {
+            grantee_domain: row.get(0),
+            grantee_kind: row.get(1),
+            grantee: row.get(2),
+            privilege: Privilege::parse(&row.get::<_, String>(3)),
+        })
+        .collect())
+}
+
+async fn column_grants_granted_by(
+    tx: &tokio_postgres::Transaction<'_>,
+    table_id: &str,
+    grantor: &str,
+) -> Result<Vec<DependentColumnGrant>> {
+    let rows = tx
+        .query(
+            "select grantee_domain, grantee_kind, grantee, column_name, privilege
+             from table_column_acl
+             where table_id = $1::TEXT
+               and granted_by = $2::TEXT",
+            &[&table_id, &grantor],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| DependentColumnGrant {
+            grantee_domain: row.get(0),
+            grantee_kind: row.get(1),
+            grantee: row.get(2),
+            column: row.get(3),
+            privilege: ColumnPrivilegeKind::parse(&row.get::<_, String>(4)),
+        })
+        .collect())
+}
+
+/// Revoke a table grant, optionally cascading to grants the grantee issued.
+///
+/// The pg-wire layer has already checked that a non-owner either holds the
+/// grant option or is revoking their own grant; `privileged` is the owner or
+/// space-admin bypass. A dependent grant exists when the revoked grantee was
+/// the `granted_by` of another grant, which is PostgreSQL's grantor chain in
+/// this metadata model. `RESTRICT` (the default) refuses when such grants
+/// exist; `CASCADE` revokes them too.
+#[allow(clippy::too_many_arguments)]
+async fn revoke_table_acl(
+    tx: &tokio_postgres::Transaction<'_>,
+    table_id: &str,
+    table_domain: &str,
+    grantee_domain: &str,
+    grantee_kind: &str,
+    grantee: &str,
+    scope: AclRevokeScope,
+    grant_option_only: bool,
+    cascade: bool,
+    privileged: bool,
+    actor: &str,
+) -> Result<()> {
+    let mut queue: VecDeque<(String, String, String)> = VecDeque::new();
+    queue.push_back((
+        grantee_domain.to_string(),
+        grantee_kind.to_string(),
+        grantee.to_string(),
+    ));
+    let mut visited: HashSet<(String, String, String)> = HashSet::new();
+    let mut first = true;
+    while let Some((domain, kind, name)) = queue.pop_front() {
+        if !visited.insert((domain.clone(), kind.clone(), name.clone())) {
+            continue;
+        }
+        let Some(row) = load_table_grant_row(tx, table_id, &domain, &kind, &name).await?
+        else {
+            // No explicit row: a same-domain user still inherits the default
+            // ro, so revoking SELECT/ALL must leave an explicit none. A
+            // non-privileged grantor has nothing to revoke.
+            let self_revoke = kind == AclGranteeKind::User.as_str() && name == actor;
+            if first
+                && !grant_option_only
+                && scope.includes_select()
+                && domain == table_domain
+                && (privileged || self_revoke)
+                && kind != AclGranteeKind::Group.as_str()
+            {
+                tx.execute(
+                    "insert into table_acl
+                       (table_id, grantee_domain, grantee_kind, grantee,
+                        privilege, select_grant_option, write_grant_option,
+                        granted_by)
+                     values ($1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT, 'none',
+                             false, false, $5::TEXT)
+                     on conflict
+                         (table_id, grantee_domain, grantee_kind, grantee)
+                     do update set
+                         privilege = 'none',
+                         select_grant_option = false,
+                         write_grant_option = false,
+                         granted_by = excluded.granted_by,
+                         updated_at = now()",
+                    &[&table_id, &domain, &kind, &name, &actor],
+                )
+                .await?;
+            }
+            first = false;
+            continue;
+        };
+        let self_revoke = kind == AclGranteeKind::User.as_str() && name == actor;
+        if first && !privileged && row.granted_by != actor && !self_revoke {
+            return Err(LakeSoulMetaDataError::PermissionDenied(format!(
+                "permission denied to revoke privileges on table {table_id}"
+            )));
+        }
+
+        let table_dependents = table_grants_granted_by(tx, table_id, &name).await?;
+        let column_dependents = column_grants_granted_by(tx, table_id, &name).await?;
+        let table_dependent_count = table_dependents
+            .iter()
+            .filter(|dependent| table_grant_in_scope(dependent.privilege, scope))
+            .count();
+        let column_dependent_count = column_dependents
+            .iter()
+            .filter(|dependent| {
+                table_cascade_covers_column(dependent.privilege, scope, grant_option_only)
+            })
+            .count();
+        if (table_dependent_count > 0 || column_dependent_count > 0) && !cascade {
+            return Err(LakeSoulMetaDataError::DependentObjects(format!(
+                "cannot revoke privileges on table {table_id}: dependent \
+                 privileges exist (use CASCADE)"
+            )));
+        }
+        if cascade {
+            for dependent in table_dependents {
+                if table_grant_in_scope(dependent.privilege, scope) {
+                    queue.push_back((
+                        dependent.grantee_domain,
+                        dependent.grantee_kind,
+                        dependent.grantee,
+                    ));
+                }
+            }
+            for dependent in column_dependents {
+                if table_cascade_covers_column(
+                    dependent.privilege,
+                    scope,
+                    grant_option_only,
+                ) {
+                    revoke_column_acl(
+                        tx,
+                        table_id,
+                        table_domain,
+                        &dependent.grantee_domain,
+                        &dependent.grantee_kind,
+                        &dependent.grantee,
+                        &dependent.column,
+                        Some(dependent.privilege),
+                        false,
+                        true,
+                        true,
+                        actor,
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        if first && grant_option_only {
+            // Keep the privilege, drop only the option the statement named.
+            tx.execute(
+                "update table_acl
+                 set select_grant_option = case when $5::BOOLEAN then false
+                                                else select_grant_option end,
+                     write_grant_option = case when $6::BOOLEAN then false
+                                               else write_grant_option end,
+                     updated_at = now()
+                 where table_id = $1::TEXT
+                   and grantee_domain = $2::TEXT
+                   and grantee_kind = $3::TEXT
+                   and grantee = $4::TEXT",
+                &[
+                    &table_id,
+                    &domain,
+                    &kind,
+                    &name,
+                    &scope.includes_select(),
+                    &scope.includes_write(),
+                ],
+            )
+            .await?;
+        } else if scope.includes_select() {
+            // Write implies read, so removing SELECT removes the whole grant.
+            if domain == table_domain {
+                // An explicit none overrides the same-domain default ro;
+                // without it, removing the row would make the table visible
+                // again.
+                tx.execute(
+                    "insert into table_acl
+                       (table_id, grantee_domain, grantee_kind, grantee,
+                        privilege, select_grant_option, write_grant_option,
+                        granted_by)
+                     values ($1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT, 'none',
+                             false, false, $5::TEXT)
+                     on conflict
+                         (table_id, grantee_domain, grantee_kind, grantee)
+                     do update set
+                         privilege = 'none',
+                         select_grant_option = false,
+                         write_grant_option = false,
+                         granted_by = excluded.granted_by,
+                         updated_at = now()",
+                    &[&table_id, &domain, &kind, &name, &actor],
+                )
+                .await?;
+            } else {
+                // A cross-domain user had no default access; drop the row
+                // instead of leaving a redundant none.
+                tx.execute(
+                    "delete from table_acl
+                     where table_id = $1::TEXT
+                       and grantee_domain = $2::TEXT
+                       and grantee_kind = $3::TEXT
+                       and grantee = $4::TEXT",
+                    &[&table_id, &domain, &kind, &name],
+                )
+                .await?;
+            }
+        } else {
+            // Write implies read, so removing write leaves ro. A missing row
+            // already has the same-domain ro default.
+            tx.execute(
+                "update table_acl
+                 set privilege = case when privilege = 'rw' then 'ro'
+                                      else privilege end,
+                     write_grant_option = false,
+                     updated_at = now()
+                 where table_id = $1::TEXT
+                   and grantee_domain = $2::TEXT
+                   and grantee_kind = $3::TEXT
+                   and grantee = $4::TEXT",
+                &[&table_id, &domain, &kind, &name],
+            )
+            .await?;
+        }
+        first = false;
+    }
+    Ok(())
+}
+
+/// Revoke one column grant (or every command on the column), cascading to
+/// column grants the grantee issued on the same column.
+#[allow(clippy::too_many_arguments)]
+async fn revoke_column_acl(
+    tx: &tokio_postgres::Transaction<'_>,
+    table_id: &str,
+    _table_domain: &str,
+    grantee_domain: &str,
+    grantee_kind: &str,
+    grantee: &str,
+    column: &str,
+    privilege: Option<ColumnPrivilegeKind>,
+    grant_option_only: bool,
+    cascade: bool,
+    privileged: bool,
+    actor: &str,
+) -> Result<()> {
+    type ColumnTarget = (String, String, String, String, Option<ColumnPrivilegeKind>);
+    let mut queue: VecDeque<ColumnTarget> = VecDeque::new();
+    queue.push_back((
+        grantee_domain.to_string(),
+        grantee_kind.to_string(),
+        grantee.to_string(),
+        column.to_string(),
+        privilege,
+    ));
+    let mut visited: HashSet<ColumnTarget> = HashSet::new();
+    let mut first = true;
+    while let Some((domain, kind, name, column, privilege)) = queue.pop_front() {
+        let target = (
+            domain.clone(),
+            kind.clone(),
+            name.clone(),
+            column.clone(),
+            privilege,
+        );
+        if !visited.insert(target) {
+            continue;
+        }
+        let rows = load_column_grant_rows(
+            tx, table_id, &domain, &kind, &name, &column, privilege,
+        )
+        .await?;
+        let self_revoke = kind == AclGranteeKind::User.as_str() && name == actor;
+        let mut authorized = false;
+        for row in rows {
+            if first && !privileged && row.granted_by != actor && !self_revoke {
+                continue;
+            }
+            authorized = true;
+            let dependents = column_grants_granted_by(tx, table_id, &name).await?;
+            let dependents: Vec<DependentColumnGrant> = dependents
+                .into_iter()
+                .filter(|dependent| {
+                    dependent.column == column && dependent.privilege == row.privilege
+                })
+                .collect();
+            if !dependents.is_empty() && !cascade {
+                return Err(LakeSoulMetaDataError::DependentObjects(format!(
+                    "cannot revoke privileges on table {table_id}.{column}: \
+                     dependent privileges exist (use CASCADE)"
+                )));
+            }
+            if cascade {
+                for dependent in dependents {
+                    queue.push_back((
+                        dependent.grantee_domain,
+                        dependent.grantee_kind,
+                        dependent.grantee,
+                        dependent.column,
+                        Some(dependent.privilege),
+                    ));
+                }
+            }
+            if first && grant_option_only {
+                tx.execute(
+                    "update table_column_acl
+                     set grant_option = false, updated_at = now()
+                     where table_id = $1::TEXT
+                       and grantee_domain = $2::TEXT
+                       and grantee_kind = $3::TEXT
+                       and grantee = $4::TEXT
+                       and column_name = $5::TEXT
+                       and privilege = $6::TEXT",
+                    &[
+                        &table_id,
+                        &domain,
+                        &kind,
+                        &name,
+                        &column,
+                        &row.privilege.as_str(),
+                    ],
+                )
+                .await?;
+            } else {
+                tx.execute(
+                    "delete from table_column_acl
+                     where table_id = $1::TEXT
+                       and grantee_domain = $2::TEXT
+                       and grantee_kind = $3::TEXT
+                       and grantee = $4::TEXT
+                       and column_name = $5::TEXT
+                       and privilege = $6::TEXT",
+                    &[
+                        &table_id,
+                        &domain,
+                        &kind,
+                        &name,
+                        &column,
+                        &row.privilege.as_str(),
+                    ],
+                )
+                .await?;
+            }
+        }
+        if first && !privileged && !authorized {
+            return Err(LakeSoulMetaDataError::PermissionDenied(format!(
+                "permission denied to revoke privileges on table {table_id}.{column}"
+            )));
+        }
+        first = false;
+    }
+    Ok(())
+}
+
+impl MetaDataClient {
     /// Apply RLS/policy DDL atomically.
     ///
     /// The front end validates ownership and expression syntax; this method

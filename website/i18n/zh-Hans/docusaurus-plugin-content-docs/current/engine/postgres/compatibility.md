@@ -27,7 +27,7 @@ LakeSoul 是 **PostgreSQL-native，不是 drop-in 的 PostgreSQL**。wire protoc
 | 领域 | 语句 |
 | --- | --- |
 | 查询 | 带 join、聚合、窗口、CTE、`UNION`/`INTERSECT`/`EXCEPT`、子查询的 `SELECT` |
-| DDL | `CREATE SCHEMA [IF NOT EXISTS]`、空 schema 的 `DROP SCHEMA [IF EXISTS]`、`CREATE TABLE`、`CREATE TABLE AS`、会话级 `CREATE TEMP TABLE [AS]`、`CREATE [OR REPLACE] VIEW`、`DROP TABLE`/`DROP VIEW`、视图 rename、`ALTER TABLE` schema evolution（加列/加宽列、`SET`/`RESET` 支持的选项）、向量/文本索引的 `CREATE INDEX`、`REINDEX TABLE`、主键、`PARTITIONED BY`、`WITH (...)` |
+| DDL | `CREATE SCHEMA [IF NOT EXISTS]`、空 schema 的 `DROP SCHEMA [IF EXISTS]`、`CREATE TABLE`、`CREATE TABLE AS`、会话级 `CREATE TEMP TABLE [AS]`、`CREATE [OR REPLACE] VIEW`、`ALTER VIEW ... AS`、`DROP TABLE`/`DROP VIEW`、视图 rename、`ALTER TABLE` schema evolution（加列/加宽列、`SET`/`RESET` 支持的选项）、向量/文本索引的 `CREATE INDEX`、`REINDEX TABLE`、主键、`PARTITIONED BY`、`WITH (...)` |
 | 写入 | `INSERT ... VALUES` 与 `INSERT ... SELECT`（均支持 `RETURNING *`/列引用）、`COPY ... FROM STDIN`（TEXT、CSV 和 binary）和 `COPY ... TO STDOUT`（TEXT、CSV 和 binary）、主键表上的 `UPDATE`（CDC 写 tombstone 加新行）、dbt snapshot 使用的单源等值 `UPDATE ... FROM`（其他形态会被拒绝）、`DELETE`（CDC tombstone、分区清空或分区重写）和 `TRUNCATE`（含 `PARTITION (...)`）、`ON CONFLICT DO NOTHING`、通用 `ON CONFLICT ... DO UPDATE`（部分列、表达式和 conflict `WHERE`） |
 | 安全 | 行级安全（`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`）、`CREATE`/`ALTER`/`DROP POLICY`、列级 `GRANT`/`REVOKE`、`pg_policy`/`pg_policies`、`pg_class.relacl`、`information_schema.table_privileges`/`column_privileges` 和 `has_*_privilege` 函数；需要 `--rbac` |
 | 订阅 | `CREATE SUBSCRIPTION`、`ALTER SUBSCRIPTION ... ENABLE/DISABLE`、`DROP SUBSCRIPTION`，把源 PostgreSQL 逻辑复制到 LakeSoul CDC 表 |
@@ -77,7 +77,7 @@ schema，但只有 owner 或所属 domain 的管理员可以在其中建对象�
 - RLS 表上的 `INSERT ... RETURNING`、`UPDATE ... RETURNING`，以及
   `INSERT ... ON CONFLICT DO UPDATE`
 - 策略表达式中的子查询、聚合、窗口函数、集合返回函数和 volatile 函数
-- `WITH GRANT OPTION`、`GRANTED BY`、`AS GRANTOR`、`CURRENT GRANTS`
+- `GRANTED BY`、`AS GRANTOR`、`CURRENT GRANTS`；role 授权上的 `WITH ADMIN OPTION`
 - 无主键表、append-only 表上的 `UPDATE`，单源等值合并以外的
   `UPDATE ... FROM` 形态，以及更新主键、分区列或 CDC 变更列；append-only 表和无主键 CDC 表上的 `DELETE`
 - 分区表上的 `ON CONFLICT`；CDC 表的通用 `DO UPDATE`；修改冲突键
@@ -139,10 +139,9 @@ forward-only、非 holdable；`WITH HOLD`、`SCROLL` 和 backward fetch 会显�
 已知缺口会显式保留，而不是隐藏：`ON CONFLICT DO NOTHING` 上的 `RETURNING` 以及
 `RETURNING` 表达式，以及 `pg_dump --data-only`（它使用 REPEATABLE READ 事务和
 `OPERATOR(pg_catalog.=)` 语法，当前 parser 不接受）。数字 `to_char`
-pattern 未实现，会显式报错；在同一个 projection 里同时选择 `current_user` 和
-`session_user` 仍受兼容 parser 的 `current_user -> session_user` 重写限制。
-`psql \du` 已可用；`memberof` 列为空，因为角色成员关系尚未纳入 ACL 模型。
-SQLAlchemy
+pattern 未实现，会显式报错。`current_user` 会在进入兼容 parser 前被保留，因此可以
+和 `session_user` 同时选择。`psql \du` 已可用；在 `--rbac` 下会显示真实 role OID
+和 `memberof`。按 role 的表/列授权和 `SET ROLE` 已支持。SQLAlchemy
 的 `psycopg3` dialect 尚未纳入基线；它的 reflection 现在走已支持的 `SAVEPOINT`
 路径，但其余 reflection 查询仍有缺口。具体版本和每个缺口的状态见该目录的
 README。

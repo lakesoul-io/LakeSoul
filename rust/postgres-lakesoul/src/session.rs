@@ -91,6 +91,50 @@ impl datafusion::common::config::ConfigExtension for PgIdentityConfig {
     const PREFIX: &'static str = "lakesoul_pg_identity";
 }
 
+/// The role selected by `SET ROLE`. `None` means the token user is current.
+/// `session_user` stays the token user; `current_user`, ACL and policies use
+/// this value.
+#[derive(Debug, Clone, Default)]
+pub struct PgEffectiveUser {
+    pub user: Arc<RwLock<Option<String>>>,
+}
+
+impl PgEffectiveUser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, user: Option<String>) {
+        *self.user.write() = user;
+    }
+}
+
+impl datafusion::common::config::ConfigExtension for PgEffectiveUser {
+    const PREFIX: &'static str = "lakesoul_pg_effective_user";
+}
+
+impl datafusion::common::config::ExtensionOptions for PgEffectiveUser {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn cloned(&self) -> Box<dyn datafusion::common::config::ExtensionOptions> {
+        Box::new(self.clone())
+    }
+
+    fn set(&mut self, _key: &str, _value: &str) -> datafusion::common::Result<()> {
+        Ok(())
+    }
+
+    fn entries(&self) -> Vec<datafusion::common::config::ConfigEntry> {
+        Vec::new()
+    }
+}
+
 /// PostgreSQL connection-local settings.
 #[derive(Debug, Clone)]
 pub struct SessionSettings {
@@ -140,8 +184,9 @@ pub struct PgSession {
     /// snapshot, i.e. one refresher per process rather than one per
     /// connection.
     catalog_snapshot: Arc<CatalogSnapshot>,
-    /// The connection's ACL view; `None` when `--rbac` is off.
-    acl: Option<Arc<AclEntry>>,
+    /// The connection's ACL view; `None` when `--rbac` is off. Replaced by
+    /// `SET ROLE`.
+    acl: Option<RwLock<Arc<AclEntry>>>,
     /// ACL version the connection's view plans were built under. A peer
     /// connection or a policy DDL bumps the shared version; the next statement
     /// reloads views so their cached row predicates cannot go stale.
@@ -189,7 +234,7 @@ impl PgSession {
             ivm: None,
             distributed,
             catalog_snapshot,
-            acl,
+            acl: acl.map(RwLock::new),
             view_acl_version: AtomicU64::new(view_acl_version),
             policy,
             catalog_list,
@@ -198,8 +243,15 @@ impl PgSession {
         })
     }
 
-    pub(crate) fn acl(&self) -> Option<&Arc<AclEntry>> {
-        self.acl.as_ref()
+    pub(crate) fn acl(&self) -> Option<Arc<AclEntry>> {
+        self.acl.as_ref().map(|acl| Arc::clone(&acl.read()))
+    }
+
+    /// Replace the effective ACL after `SET ROLE`/`RESET ROLE`.
+    pub(crate) fn set_acl(&self, entry: Arc<AclEntry>) {
+        if let Some(acl) = &self.acl {
+            *acl.write() = entry;
+        }
     }
 
     pub(crate) fn policy(&self) -> Option<&Arc<crate::policy_rules::PolicySession>> {
@@ -223,7 +275,7 @@ impl PgSession {
     ///
     /// Returns whether the visible privileges changed.
     pub(crate) async fn refresh_acl_now(&self) -> Result<bool> {
-        let Some(acl) = &self.acl else {
+        let Some(acl) = self.acl() else {
             return Ok(false);
         };
         let changed = acl.refresh().await?;
@@ -235,7 +287,7 @@ impl PgSession {
     /// Refresh the ACL view when its TTL expired. Returns whether the visible
     /// privileges changed.
     pub(crate) async fn refresh_acl_if_stale(&self) -> Result<bool> {
-        let Some(acl) = &self.acl else {
+        let Some(acl) = self.acl() else {
             return Ok(false);
         };
         let changed = acl.refresh_if_stale().await?;
@@ -252,13 +304,18 @@ impl PgSession {
     /// this a long-lived connection would keep using a policy that has since
     /// been enabled or changed.
     pub(crate) async fn reload_views_if_acl_changed(&self) {
-        let Some(acl) = &self.acl else {
+        let Some(acl) = self.acl() else {
             return;
         };
         let version = acl.version();
         if self.view_acl_version.swap(version, Ordering::SeqCst) == version {
             return;
         }
+        self.reload_views().await;
+    }
+
+    /// Reload view plans unconditionally after an identity switch.
+    pub(crate) async fn reload_views_now(&self) {
         self.reload_views().await;
     }
 
@@ -647,10 +704,26 @@ impl PgSessionFactory {
         } else {
             None
         };
+        let roles = if acl.is_some() {
+            match crate::role_catalog::RoleDirectory::load(self.meta_client.as_ref())
+                .await
+            {
+                Ok(roles) => Arc::new(roles),
+                Err(error) => {
+                    tracing::warn!(%error, "loading PostgreSQL roles failed; using an empty role directory");
+                    Arc::new(crate::role_catalog::RoleDirectory::default())
+                }
+            }
+        } else {
+            Arc::new(crate::role_catalog::RoleDirectory::default())
+        };
+        let effective_user = Arc::new(PgEffectiveUser::new());
         let policy = acl.as_ref().map(|acl| {
             crate::policy_rules::PolicySession::new(
                 Arc::clone(acl),
+                Arc::clone(&roles),
                 identity.user.clone(),
+                Arc::clone(&effective_user.user),
                 token_domain.clone().into_iter().collect(),
                 identity.database.clone(),
             )
@@ -728,13 +801,23 @@ impl PgSessionFactory {
                 .as_ref()
                 .map(|access| access.domain().to_string()),
         });
+        config
+            .options_mut()
+            .extensions
+            .insert((*effective_user).clone());
         let transaction = crate::transaction::shared();
-        if let Some(acl) = &acl {
-            config.set_extension(Arc::new(crate::acl::PgAclSession {
-                acl: Arc::clone(acl),
+        let domains: Vec<String> = token_domain.clone().into_iter().collect();
+        let acl_session = acl.as_ref().map(|acl| {
+            Arc::new(crate::acl::PgAclSession {
+                acl: RwLock::new(Arc::clone(acl)),
+                client: Arc::clone(&self.meta_client),
+                domains: domains.clone(),
                 cluster_domain: cluster_domain.clone(),
                 transaction: Arc::clone(&transaction),
-            }));
+            })
+        });
+        if let Some(acl) = &acl_session {
+            config.set_extension(Arc::clone(acl));
         }
         if let Some(policy) = &policy {
             config.set_extension(Arc::clone(policy));
@@ -891,7 +974,7 @@ impl PgSessionFactory {
             self.federation.clone(),
             &identity.user,
             identity.access.clone(),
-            acl.clone(),
+            acl_session.clone(),
             Arc::clone(&parameters),
             Arc::clone(&transaction),
             Arc::clone(&temp_tables),
@@ -926,6 +1009,7 @@ impl PgSessionFactory {
             &context,
             &parameters,
             &identity.user,
+            Arc::clone(&effective_user.user),
             policy.clone(),
         );
         // pgvector syntax (`<->`, `<#>`, `<=>` and `'[...]'` literals).  The

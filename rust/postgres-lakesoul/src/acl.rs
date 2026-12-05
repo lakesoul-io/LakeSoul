@@ -213,9 +213,14 @@ impl AclCache {
 }
 
 /// The ACL extension installed on every pg-wire session.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct PgAclSession {
-    pub acl: Arc<AclEntry>,
+    pub acl: RwLock<Arc<AclEntry>>,
+    /// Metadata client used to load a fresh ACL entry after `SET ROLE`.
+    pub(crate) client: MetaDataClientRef,
+    /// The domains carried by the session token. `SET ROLE` keeps the token
+    /// domains (a role is a user identity, not a domain selector).
+    pub(crate) domains: Vec<String>,
     /// The domain new tables are created in and the only domain a client may
     /// write to. `None` keeps the pre-cluster-domain behaviour (the token's
     /// domain).
@@ -223,6 +228,55 @@ pub(crate) struct PgAclSession {
     /// Pending DDL of the connection's transaction block, for tables that are
     /// not visible to the published ACL view yet.
     pub transaction: crate::transaction::SharedTransaction,
+}
+
+impl PgAclSession {
+    pub(crate) fn entry(&self) -> Arc<AclEntry> {
+        Arc::clone(&self.acl.read())
+    }
+
+    pub(crate) fn view(&self) -> Arc<AclView> {
+        self.entry().view()
+    }
+
+    pub(crate) fn set_entry(&self, entry: Arc<AclEntry>) {
+        *self.acl.write() = entry;
+    }
+
+    pub(crate) async fn live_table_access_in_schema(
+        &self,
+        namespace: &str,
+        schema: &str,
+        table: &str,
+    ) -> lakesoul_metadata::Result<Option<TableAccess>> {
+        self.entry()
+            .live_table_access_in_schema(namespace, schema, table)
+            .await
+    }
+
+    pub(crate) async fn direct_access_restricted_by_path(
+        &self,
+        path: &str,
+        domain: &str,
+    ) -> lakesoul_metadata::Result<Option<bool>> {
+        self.entry()
+            .direct_access_restricted_by_path(path, domain)
+            .await
+    }
+
+    /// Build and load the ACL entry for the role selected by `SET ROLE`.
+    pub(crate) async fn switch_user(
+        &self,
+        user: &str,
+    ) -> lakesoul_metadata::Result<Arc<AclEntry>> {
+        let entry = Arc::new(AclEntry::new(
+            Arc::clone(&self.client),
+            user.to_string(),
+            self.domains.clone(),
+        ));
+        entry.refresh().await?;
+        Ok(entry)
+    }
 }
 
 pub(crate) fn pg_acl(session: &SessionContext) -> Option<Arc<PgAclSession>> {
@@ -253,7 +307,7 @@ pub(crate) async fn require_foreign_table_write(
         table,
         &federation.user,
         federation.domain.as_deref(),
-        Some(&acl.acl.view()),
+        Some(&acl.view()),
     ) {
         lakesoul_metadata::acl::Privilege::Write => Ok(()),
         lakesoul_metadata::acl::Privilege::Read => Err(user_error(
@@ -330,14 +384,14 @@ pub(crate) async fn require_table_write(
     let Some(acl) = pg_acl(session) else {
         return Ok(());
     };
-    let view = acl.acl.view();
+    let view = acl.view();
     let access = match view.effective_table_access_in_schema(namespace, schema, table) {
         Some(access) if access.privilege.can_read() => access,
         _ => {
             // A table created by another engine (or a public table created
             // after the last refresh) may not be in the cached view yet.
             let Some(mut live) = acl
-                .acl
+                .entry()
                 .live_table_access_in_schema(namespace, schema, table)
                 .await
                 .map_err(refresh_error)?
@@ -369,14 +423,14 @@ async fn resolve_access(
     let Some(acl) = pg_acl(session) else {
         return Ok(None);
     };
-    let view = acl.acl.view();
+    let view = acl.view();
     if let Some(access) = view.effective_table_access_in_schema(namespace, schema, table)
         && access.is_visible()
     {
         return Ok(Some(access));
     }
     let Some(mut live) = acl
-        .acl
+        .entry()
         .live_table_access_in_schema(namespace, schema, table)
         .await
         .map_err(refresh_error)?
@@ -503,7 +557,7 @@ pub(crate) fn require_namespace_write(
     let Some(acl) = pg_acl(session) else {
         return Ok(());
     };
-    let view = acl.acl.view();
+    let view = acl.view();
     let Some(access) = view.namespace_access(namespace) else {
         return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
             "ERROR".to_string(),
@@ -559,7 +613,7 @@ pub(crate) fn require_schema_create(
     // Resolve existence first: a missing schema is 3F000, while an existing
     // schema the ACL view has not refreshed yet is a permission decision.
     crate::ddl::schema_for(session, namespace, schema)?;
-    let view = acl.acl.view();
+    let view = acl.view();
     let Some(access) = view.schema_access(namespace, schema) else {
         if pending_schema_visible(session, schema) {
             return Ok(());
@@ -603,7 +657,7 @@ pub(crate) fn require_schema_ddl(
             "cannot drop the public schema".to_string(),
         ));
     }
-    let view = acl.acl.view();
+    let view = acl.view();
     let Some(access) = view.schema_access(namespace, schema) else {
         // A schema created in this block is not in the published ACL view yet.
         // Anything else must wait for the ACL refresh; namespace write alone
@@ -648,7 +702,7 @@ pub(crate) fn require_table_ddl(
     let Some(acl) = pg_acl(session) else {
         return Ok(());
     };
-    let view = acl.acl.view();
+    let view = acl.view();
     let Some(access) = view.effective_table_access_in_schema(namespace, schema, table)
     else {
         return Err(invisible(table));

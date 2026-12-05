@@ -82,6 +82,24 @@ AS $$
            END;
 $$;
 
+-- PostgreSQL role membership, used by group ACL grants. A JWT-only user
+-- without a PG role simply has no role memberships.
+CREATE OR REPLACE FUNCTION lakesoul_user_is_role(p_user TEXT, p_role TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_roles u
+        JOIN pg_roles r ON r.rolname = p_role
+        WHERE u.rolname = p_user
+          AND pg_has_role(u.oid, r.oid, 'member')
+    );
+$$;
+
 -- Effective table privilege for an explicit domain set: none / ro / rw.
 CREATE OR REPLACE FUNCTION lakesoul_table_privilege_for_domains(
     p_table_id TEXT, p_user TEXT, p_domains TEXT[]
@@ -126,8 +144,12 @@ AS $$
                       (a.grantee_kind = 'domain'
                        AND a.grantee_domain = (SELECT domain FROM ti)
                        AND (SELECT domain FROM ti) = ANY (p_domains))
+                      OR
+                      (a.grantee_kind = 'group'
+                       AND lakesoul_user_is_role(p_user, a.grantee))
                   )
-                ORDER BY CASE a.grantee_kind WHEN 'user' THEN 0 ELSE 1 END
+                ORDER BY CASE a.grantee_kind
+                         WHEN 'user' THEN 0 WHEN 'group' THEN 1 ELSE 2 END
                 LIMIT 1
             ),
             CASE
@@ -1253,6 +1275,7 @@ GRANT SELECT ON TABLE pg.schemas TO base_super_admin_role, base_admin_role, base
 
 GRANT EXECUTE ON FUNCTION lakesoul_current_domains(TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_is_domain_admin(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT EXECUTE ON FUNCTION lakesoul_user_is_role(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege_for_domains(TEXT, TEXT, TEXT[]) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_effective_table_privilege_for_domains(TEXT, TEXT, TEXT[]) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;

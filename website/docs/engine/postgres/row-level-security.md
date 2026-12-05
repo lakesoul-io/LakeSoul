@@ -193,8 +193,9 @@ GRANT INSERT (id, tenant, body) ON documents TO alice;
 
 `GRANT SELECT (column)`, `GRANT INSERT (column)` and `GRANT UPDATE (column)`
 are accepted; `DELETE` and `TRUNCATE` have no column form in PostgreSQL and are
-not accepted with a column list. `WITH GRANT OPTION`, `GRANTED BY`,
-`AS GRANTOR` and `CURRENT GRANTS` are refused.
+not accepted with a column list. Each column grant may carry
+`WITH GRANT OPTION`, which lets the holder delegate that column privilege.
+`GRANTED BY`, `AS GRANTOR` and `CURRENT GRANTS` are refused.
 
 The effective privilege for a column and command is:
 
@@ -237,13 +238,17 @@ The connection's catalog reflects its own ACL view:
 | Object | Support |
 | --- | --- |
 | `pg_class.relrowsecurity` / `relforcerowsecurity` | The table's RLS flags, per connection |
-| `pg_class.relacl` | The session user's table-level access as an `aclitem[]`-style text value (`{user=letters/grantor}`); NULL without a table-level grant |
-| `pg_policy` | One row per policy: `polname`, `polrelid` (the `pg_class` OID), `polcmd`, `polpermissive`, `polroles`, `polqual`, `polwithcheck` |
-| `pg_policies` | The text view (`schemaname`, `tablename`, `policyname`, `permissive`, `roles`, `cmd`, `qual`, `with_check`) |
+| `pg_class.relacl` | Explicit table grants as an `aclitem[]`-style text value, plus the session user's implicit entry when no explicit row applies |
+| `pg_attribute.attacl` | Explicit column grants for each attribute; NULL when the column has none |
+| `pg_policy` | One row per policy: `polname`, `polrelid` (the `pg_class` OID), `polcmd`, `polpermissive`, `polroles` (`oid[]`), `polqual`, `polwithcheck` |
+| `pg_policies` | The text view (`schemaname`, `tablename`, `policyname`, `permissive`, `roles` (`name[]`), `cmd`, `qual`, `with_check`) |
 | `pg_get_expr(polqual, polrelid)` | Returns the stored policy text |
 | `has_table_privilege` / `has_any_column_privilege` / `has_column_privilege` | Evaluated against the session's grants and columns |
 | `information_schema.table_privileges` | One row per table-level privilege the session user holds |
 | `information_schema.column_privileges` | One row per column privilege the session user holds |
+| `information_schema.role_table_grants` / `role_column_grants` | The same rows as `table_privileges` / `column_privileges` |
+| `information_schema.applicable_roles` | Direct PostgreSQL memberships of the current user |
+| `information_schema.enabled_roles` | The current role and the roles it inherits |
 
 `pg_class` ACL/RLS rows and `pg_policy.polrelid` are matched by
 `(nspname, relname)`: `public.t` and `marts.t` do not share ACL/RLS state even
@@ -268,15 +273,20 @@ Policies:
 column of the relation and lists explicit column grants for their columns.
 `information_schema.table_privileges` lists table-level grants only. In this
 implementation `grantee` is the session user, `grantor` is the table creator
-(or the session user when unknown), and `is_grantable` is always `NO`.
+(or the session user when unknown), and `is_grantable` is `YES` when the
+effective grant carries `WITH GRANT OPTION` (the owner and space
+administrators always hold it).
 
-`psql \dp` reads `pg_class.relacl` and shows the session user's entry, for
-example `{bob=r/alice}`. Its Column privileges and Policies columns are blank:
-use `psql \d` for policies and `information_schema.column_privileges` for
-column grants.
+`psql \dp` reads `pg_class.relacl` and shows every explicit table grant; when
+no explicit row applies to the session user it falls back to the implicit
+entry. For example `{bob=r/alice}`; a grant option appears as a star after the
+privilege, for example `{bob=r*/alice}`. `pg_attribute.attacl` carries the
+explicit column grants, but psql's Column privileges column is still suppressed
+by the compatibility rewrite, so query `pg_attribute.attacl` directly.
 
-`pg_policy.polroles` and `pg_policies.roles` are returned as text, not as
-PostgreSQL `oid[]` / `name[]` values.
+`pg_policy.polroles` is an `oid[]` (`PUBLIC` is OID 0); a policy target that
+has no PostgreSQL role (a JWT-only user) gets a stable synthetic negative OID.
+`pg_policies.roles` returns the target names as `name[]`.
 
 ## Metadata tables
 
@@ -365,12 +375,19 @@ the transfer.
   set-returning functions or volatile functions.
 - `row_security = force` is not accepted; use `ALTER TABLE ... FORCE ROW LEVEL
   SECURITY`.
-- Role membership and `SET ROLE` are not implemented: a connection acts as the
-  user in its token, with the domains the token carries.
+- Role membership is visible through `pg_roles` / `pg_auth_members` (with real
+  PostgreSQL OIDs and `\du` `memberof`), and a domain administrator can grant
+  or revoke the domain's membership roles. A table, column or policy grant to
+  a non-login role applies to its members through `pg_has_role`. `SET ROLE` /
+  `RESET ROLE` switch `current_user` for ACL, policy and catalog checks;
+  `session_user` stays the token user and the token domains still apply.
+  `SET LOCAL ROLE` and `SET ROLE` inside a transaction block are refused.
 - `ALTER USER` and `DROP USER` are not implemented.
-- `information_schema.role_table_grants` and `role_column_grants` are not
-  provided. `table_privileges` and `column_privileges` are answered by virtual
-  tables and are not listed in `information_schema.tables`.
+- `information_schema.role_table_grants` and `role_column_grants` mirror the
+  session user's table/column privileges; `applicable_roles` lists direct
+  memberships and `enabled_roles` the current role plus inherited roles. The
+  privilege views are virtual tables and are not listed in
+  `information_schema.tables`.
 - `has_table_privilege`, `has_any_column_privilege` and `has_column_privilege`
   only answer for the session user; an explicit other-user argument returns
   `false`. `has_schema_privilege` follows schema ownership: `USAGE` requires
@@ -378,9 +395,10 @@ the transfer.
   administrator (for `public`, namespace write). Explicit `GRANT ON SCHEMA`
   is not modeled. `has_database_privilege` still returns the stock
   always-true answer.
-- `pg_class.relacl` shows only the session user's table-level entry, not every
-  role's grant, and `pg_attribute.attacl` is not populated. `psql \dp` therefore
-  leaves its column and policy columns blank.
+- `psql \dp` still suppresses its Column privileges and Policies columns, but
+  `pg_attribute.attacl` and `pg_policy` can be queried directly. A policy
+  target without a PostgreSQL role is represented by a synthetic negative OID
+  in `polroles`.
 - Flight SQL does not yet apply these rules; the pg-wire server is the only
   enforced SQL endpoint. Object storage must still be protected by the S3 proxy.
 
