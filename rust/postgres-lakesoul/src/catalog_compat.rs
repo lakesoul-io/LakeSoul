@@ -1088,12 +1088,17 @@ impl ScalarUDFImpl for PolicyRolesText {
     fn signature(&self) -> &Signature {
         static SIGNATURE: std::sync::LazyLock<Signature> =
             std::sync::LazyLock::new(|| {
-                Signature::exact(
-                    vec![DataType::List(Arc::new(Field::new(
-                        "item",
-                        DataType::Int32,
-                        true,
-                    )))],
+                Signature::one_of(
+                    vec![
+                        // Non-RBAC sessions use the stock `pg_policy`, whose
+                        // `polroles` column is text.
+                        TypeSignature::Exact(vec![DataType::Utf8]),
+                        TypeSignature::Exact(vec![DataType::List(Arc::new(Field::new(
+                            "item",
+                            DataType::Int32,
+                            true,
+                        )))]),
+                    ],
                     Volatility::Stable,
                 )
             });
@@ -1106,6 +1111,19 @@ impl ScalarUDFImpl for PolicyRolesText {
 
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
         let values = args.args[0].clone().into_array(args.number_rows)?;
+        if let Some(strings) = values.as_any().downcast_ref::<StringArray>() {
+            let mut builder = StringBuilder::new();
+            for index in 0..args.number_rows {
+                if strings.is_null(index)
+                    || strings.value(index).eq_ignore_ascii_case("PUBLIC")
+                {
+                    builder.append_null();
+                } else {
+                    builder.append_value(strings.value(index));
+                }
+            }
+            return Ok(ColumnarValue::Array(Arc::new(builder.finish())));
+        }
         let values = values.as_any().downcast_ref::<ListArray>().ok_or_else(|| {
             DataFusionError::Plan(
                 "policy role rendering requires an oid array".to_string(),
