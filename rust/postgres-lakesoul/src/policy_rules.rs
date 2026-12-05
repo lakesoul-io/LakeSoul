@@ -66,6 +66,12 @@ pub(crate) enum AclError {
     RlsViolation(String),
     /// The query reads a column the user was not granted.
     ColumnDenied { table: String, column: String },
+    /// The table is not visible in the connection's catalog.
+    TableNotVisible(String),
+    /// The table is visible but the caller lacks table-level read access.
+    TableDenied(String),
+    /// A physical read path cannot apply the table's row policies.
+    RlsUnsupported(String),
 }
 
 impl AclError {
@@ -87,6 +93,19 @@ impl AclError {
             Self::ColumnDenied { table, column } => (
                 format!("permission denied for table {table} (column \"{column}\")"),
                 "42501",
+            ),
+            Self::TableNotVisible(table) => {
+                (format!("relation \"{table}\" does not exist"), "42P01")
+            }
+            Self::TableDenied(table) => {
+                (format!("permission denied for table {table}"), "42501")
+            }
+            Self::RlsUnsupported(table) => (
+                format!(
+                    "row-level security is not supported through this read \
+                     path for table \"{table}\"; use a normal SELECT"
+                ),
+                "0A000",
             ),
         };
         PgWireError::UserError(Box::new(ErrorInfo::new(
@@ -115,6 +134,17 @@ impl fmt::Display for AclError {
                     "permission denied for table {table} (column \"{column}\")"
                 )
             }
+            Self::TableNotVisible(table) => {
+                write!(formatter, "relation \"{table}\" does not exist")
+            }
+            Self::TableDenied(table) => {
+                write!(formatter, "permission denied for table {table}")
+            }
+            Self::RlsUnsupported(table) => write!(
+                formatter,
+                "row-level security is not supported through this read path \
+                 for table \"{table}\"; use a normal SELECT"
+            ),
         }
     }
 }

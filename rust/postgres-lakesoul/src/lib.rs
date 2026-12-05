@@ -78,6 +78,7 @@ mod truncate;
 mod update;
 mod update_from;
 mod user;
+mod vector_guard;
 mod view_catalog;
 use rootcause::Report;
 

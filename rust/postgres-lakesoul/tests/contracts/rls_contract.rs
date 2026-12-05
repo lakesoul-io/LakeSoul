@@ -1556,3 +1556,171 @@ async fn schema_catalog_acl_isolation_contract() -> Result<()> {
     })
     .await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vector_table_functions_respect_rls_and_column_grants() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.lake_namespace.clone();
+            let rls_table = unique("vector_rls");
+            let column_table = unique("vector_cols");
+            let target_table = unique("vector_target");
+
+            let alice =
+                connect_as(h, "vector-rls-alice", &namespace, "alice", &alice_token)
+                    .await?;
+
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {rls_table} (\
+                       id BIGINT NOT NULL PRIMARY KEY, \
+                       vec vector(8) NOT NULL, \
+                       tenant TEXT NOT NULL) \
+                     WITH (vector_index_columns = \
+                           '[{{\"column\":\"vec\",\"dim\":8}}]')"
+                ))
+                .await
+                .context("vector-rls: create table")?;
+            alice
+                .batch_execute(&format!(
+                    "INSERT INTO {rls_table} VALUES \
+                     (1, '[0,0,0,0,0,0,0,0]'::vector(8), 'a'), \
+                     (2, '[1,1,1,1,1,1,1,1]'::vector(8), 'b')"
+                ))
+                .await
+                .context("vector-rls: insert rows")?;
+            alice
+                .batch_execute(&format!(
+                    "ALTER TABLE {rls_table} ENABLE ROW LEVEL SECURITY"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY vector_rows ON {rls_table} \
+                     FOR SELECT TO bob USING (tenant = 'a')"
+                ))
+                .await?;
+
+            let batch_sql = |table: &str| {
+                format!(
+                    "SELECT * FROM lakesoul_vector_search_batch(\
+                     '{table}', 'vec', '[[0,0,0,0,0,0,0,0]]', 1, 4, 'L2', 'exact')"
+                )
+            };
+
+            // The owner bypasses RLS without FORCE, so the function itself is
+            // usable and the test would fail if the guard rejected every RLS
+            // table.
+            let owner_rows = alice
+                .query(&batch_sql(&rls_table), &[])
+                .await
+                .context("vector-rls: owner query")?;
+            ensure!(
+                !owner_rows.is_empty(),
+                "the owner should be able to use vector search"
+            );
+
+            // Column-only access: the physical scan must not use the vector
+            // column when the caller has no table-level SELECT.
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {column_table} (\
+                       id BIGINT NOT NULL PRIMARY KEY, \
+                       vec vector(8) NOT NULL, \
+                       tenant TEXT NOT NULL)"
+                ))
+                .await
+                .context("vector-columns: create table")?;
+            alice
+                .batch_execute(&format!(
+                    "INSERT INTO {column_table} VALUES \
+                     (1, '[0,0,0,0,0,0,0,0]'::vector(8), 'a'), \
+                     (2, '[1,1,1,1,1,1,1,1]'::vector(8), 'b')"
+                ))
+                .await
+                .context("vector-columns: insert rows")?;
+            alice
+                .batch_execute(&format!("REVOKE ALL ON {column_table} FROM PUBLIC"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "GRANT SELECT (id, vec) ON {column_table} TO bob"
+                ))
+                .await?;
+
+            // A fully readable target for the `_from_table` query-source
+            // check: the target must pass, then the RLS query source must
+            // fail.
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {target_table} (\
+                       id BIGINT NOT NULL PRIMARY KEY, \
+                       vec vector(8) NOT NULL) \
+                     WITH (vector_index_columns = \
+                           '[{{\"column\":\"vec\",\"dim\":8}}]')"
+                ))
+                .await
+                .context("vector-target: create table")?;
+            alice
+                .batch_execute(&format!(
+                    "INSERT INTO {target_table} VALUES \
+                     (1, '[0,0,0,0,0,0,0,0]'::vector(8))"
+                ))
+                .await
+                .context("vector-target: insert row")?;
+
+            // Connect after every ACL/policy change: a new connection loads a
+            // fresh ACL view, while an existing one may keep the five-second
+            // snapshot from before the DDL.
+            let bob =
+                connect_as(h, "vector-rls-bob", &namespace, "bob", &bob_token).await?;
+            ensure!(
+                count(&bob, &rls_table).await? == 1,
+                "bob should see only the row allowed by the policy"
+            );
+            ensure!(
+                sqlstate(&bob, &batch_sql(&rls_table)).await? == "0A000",
+                "vector search must refuse an RLS table for a subject user"
+            );
+            ensure!(
+                sqlstate(
+                    &bob,
+                    &format!(
+                        "SELECT * FROM lakesoul_vector_search_batch_from_table(\
+                         '{target_table}', 'vec', '{rls_table}', 'id', 'vec', \
+                         1, 4, 'L2', 'exact')"
+                    )
+                )
+                .await?
+                    == "0A000",
+                "vector search must refuse an RLS query source"
+            );
+            bob.query_one(&format!("SELECT count(*) FROM {column_table}"), &[])
+                .await
+                .context("vector-columns: bob can count")?;
+            ensure!(
+                sqlstate(&bob, &format!("SELECT tenant FROM {column_table}")).await?
+                    == "42501",
+                "bob must not read the column outside his grant"
+            );
+            ensure!(
+                sqlstate(&bob, &batch_sql(&column_table)).await? == "42501",
+                "vector search must require table-level SELECT"
+            );
+
+            alice
+                .batch_execute(&format!("DROP TABLE {target_table}"))
+                .await?;
+            alice
+                .batch_execute(&format!("DROP TABLE {rls_table}"))
+                .await?;
+            alice
+                .batch_execute(&format!("DROP TABLE {column_table}"))
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}

@@ -628,6 +628,11 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   `DELETE ... RETURNING` 可用。
 - 受限表上的 `INSERT ... ON CONFLICT DO UPDATE` 拒绝；`DO NOTHING` 允许，
   冲突行被跳过，新行仍经过 `WITH CHECK`。
+- `lakesoul_vector_search_batch` / `lakesoul_vector_search_batch_from_table`
+  在 `--rbac` 下通过 `VectorBatchGuard` 要求表级 SELECT，并拒绝受 RLS 约束的
+  目标表或 query 源表（`0A000`）；只有列级授权时返回 `42501`。这些函数的
+  物理索引 scan 不经过 `RowPolicyRule` / `ColumnPrivilegeRule`；普通
+  `ORDER BY vec <-> ...` 仍走逻辑计划，不受影响。
 - 策略谓词读取的列不再要求用户的列级 SELECT：`RowPolicyRule` 记录本语句
   策略独占的列（`PolicySession::policy_columns`），`ColumnPrivilegeRule`
   跳过它们；用户显式引用同名策略列时仍会检查。
