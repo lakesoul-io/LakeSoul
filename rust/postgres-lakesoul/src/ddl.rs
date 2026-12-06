@@ -311,6 +311,7 @@ impl DdlStatementHook {
         context: &SessionContext,
     ) -> PgWireResult<Response> {
         let (database, if_not_exists) = database_options(statement)?;
+        crate::acl::require_create_database(context, self.domain.as_deref())?;
         let namespace = Namespace {
             namespace: database.clone(),
             properties: "{}".to_string(),

@@ -364,6 +364,10 @@ the transfer.
   requires namespace write plus schema ownership (or a domain administrator);
   creating objects in a custom schema requires the same ownership. `public`
   keeps the namespace-write rule.
+- Under `--rbac`, `CREATE DATABASE` requires `CREATEDB` (or superuser) on the
+  effective role, or a space administrator of the token's domain. A namespace
+  `ro/rw` grant does not cover creating a new database. Without `--rbac` the
+  statement keeps its previous behavior.
 - `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` cannot be combined with other
   `ALTER TABLE` actions in one statement.
 - `INSERT ... RETURNING` and `UPDATE ... RETURNING` are refused on a table
@@ -393,8 +397,10 @@ the transfer.
   `false`. `has_schema_privilege` follows schema ownership: `USAGE` requires
   namespace read, `CREATE` requires the schema owner or a domain
   administrator (for `public`, namespace write). Explicit `GRANT ON SCHEMA`
-  is not modeled. `has_database_privilege` still returns the stock
-  always-true answer.
+  is not modeled. `has_database_privilege` follows the namespace ACL:
+  `CONNECT` and `TEMP` require namespace read, `CREATE` requires namespace
+  write. An explicit other-user argument returns `false`, like the other
+  ACL-aware `has_*` functions.
 - `psql \dp` still suppresses its Column privileges and Policies columns, but
   `pg_attribute.attacl` and `pg_policy` can be queried directly. A policy
   target without a PostgreSQL role is represented by a synthetic negative OID

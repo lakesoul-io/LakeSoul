@@ -864,3 +864,120 @@ async fn expect_item_count(client: &Client, id: &str) -> Result<()> {
     ensure!(count == 4, "{id}: items has {count} rows, expected 4");
     Ok(())
 }
+
+/// `CREATE DATABASE` is a cluster-level operation in PostgreSQL, so it needs
+/// `CREATEDB` or a domain administrator; the namespace `ro/rw` ACL does not
+/// cover it. `has_database_privilege` follows the namespace ACL instead of the
+/// stock always-true answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn database_privilege_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let team_a = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            let team_b = h.namespace_of(RBAC_TEAM_B)?.to_string();
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let bob = connect(h, "db-bob", &team_a, "bob", &bob_token).await?;
+
+            ensure!(
+                database_privilege(&bob, &team_a, "CONNECT").await?,
+                "a same-domain user must be able to connect"
+            );
+            ensure!(
+                database_privilege(&bob, &team_a, "CREATE").await?,
+                "a same-domain reader has namespace write by default"
+            );
+            ensure!(
+                database_privilege(&bob, &team_a, "TEMP").await?,
+                "temporary tables need only a visible database"
+            );
+            ensure!(
+                !database_privilege(&bob, &team_b, "CONNECT").await?,
+                "another domain's database must not be connectable"
+            );
+            let other_user: bool = bob
+                .query_one(
+                    "SELECT has_database_privilege('alice', $1, 'CONNECT')",
+                    &[&team_a],
+                )
+                .await
+                .context("db-privilege: explicit other user")?
+                .get(0);
+            ensure!(
+                !other_user,
+                "an explicit other-user argument must not evaluate to true"
+            );
+
+            let database = format!("p0db_{}", uuid::Uuid::new_v4().simple());
+            expect_sqlstate(
+                &bob,
+                "db-create-denied",
+                &format!("CREATE DATABASE {database}"),
+                &SqlState::INSUFFICIENT_PRIVILEGE,
+            )
+            .await?;
+
+            // A unique admin avoids racing the other suites that share
+            // RBAC_TEAM_A and its domain_admin fixture.
+            let admin_user = format!("dbadmin_{}", uuid::Uuid::new_v4().simple());
+            let admin = h.connect_reference().await?;
+            admin
+                .execute(
+                    "INSERT INTO public.domain_admin(domain, user_name) \
+                     VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    &[&RBAC_TEAM_A, &admin_user],
+                )
+                .await
+                .context("db-admin: seed domain_admin")?;
+            let admin_token = h.token(&admin_user, RBAC_TEAM_A)?;
+            let admin_client =
+                connect(h, "db-admin", &team_a, &admin_user, &admin_token).await?;
+
+            let outcome: Result<()> = async {
+                admin_client
+                    .batch_execute(&format!("CREATE DATABASE {database}"))
+                    .await
+                    .context("db-admin: create database")?;
+                let found: i64 = admin_client
+                    .query_one(
+                        "SELECT count(*) FROM pg_database WHERE datname = $1",
+                        &[&database],
+                    )
+                    .await
+                    .context("db-admin: list created database")?
+                    .get(0);
+                ensure!(found == 1, "created database must be listed");
+                Ok(())
+            }
+            .await;
+
+            h.meta()
+                .delete_namespace_by_namespace(&database)
+                .await
+                .context("db-admin: clean up namespace")?;
+            admin
+                .execute(
+                    "DELETE FROM public.domain_admin \
+                     WHERE domain = $1 AND user_name = $2",
+                    &[&RBAC_TEAM_A, &admin_user],
+                )
+                .await
+                .context("db-admin: clean up domain_admin")?;
+            outcome
+        })
+    })
+    .await
+}
+
+async fn database_privilege(
+    client: &Client,
+    database: &str,
+    privilege: &str,
+) -> Result<bool> {
+    Ok(client
+        .query_one(
+            "SELECT has_database_privilege(current_user, $1, $2)",
+            &[&database, &privilege],
+        )
+        .await?
+        .get(0))
+}
