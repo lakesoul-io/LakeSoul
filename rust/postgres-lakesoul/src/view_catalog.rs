@@ -88,6 +88,22 @@ impl ViewCatalog {
             .contains_key(&(schema.to_string(), name.to_string()))
     }
 
+    /// The stored `SELECT` text of one view, if it is loaded.
+    pub fn definition(&self, schema: &str, name: &str) -> Option<String> {
+        self.views
+            .read()
+            .get(&(schema.to_string(), name.to_string()))
+            .map(|entry| entry.info.definition.clone())
+    }
+
+    /// The logical owner of one view, if it is loaded.
+    pub fn owner(&self, schema: &str, name: &str) -> Option<String> {
+        self.views
+            .read()
+            .get(&(schema.to_string(), name.to_string()))
+            .map(|entry| entry.info.creator.clone())
+    }
+
     /// The loaded view definitions, for catalog metadata that is derived from
     /// the stored view schema (currently comments).
     pub fn infos(&self) -> Vec<PgViewInfo> {

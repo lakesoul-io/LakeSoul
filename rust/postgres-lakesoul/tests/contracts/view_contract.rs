@@ -8,11 +8,26 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::support::{self, Harness};
 
+macro_rules! ensure_eq {
+    ($left:expr, $right:expr $(, $($arg:tt)+)?) => {
+        ensure!($left == $right $(, $($arg)+)?)
+    };
+}
+
 async fn command(h: &Harness, sql: &str) -> Result<()> {
     h.lake
         .batch_execute(sql)
         .await
         .with_context(|| format!("execute {sql}"))
+}
+
+async fn text(h: &Harness, sql: &str) -> Result<Option<String>> {
+    let row = h
+        .lake
+        .query_one(sql, &[])
+        .await
+        .with_context(|| format!("query {sql}"))?;
+    Ok(row.get(0))
 }
 
 async fn scalar(h: &Harness, sql: &str) -> Result<i64> {
@@ -198,6 +213,104 @@ async fn views(h: &Harness) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn view_lifecycle() -> Result<()> {
     support::run_suite(|h| Box::pin(async move { views(h).await })).await
+}
+
+/// `pg_views` and `pg_get_viewdef` expose the view catalog the same way
+/// PostgreSQL does, including definition lookups by OID and by text name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn view_catalog_contract() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            command(
+                h,
+                "CREATE VIEW pg_views_probe AS                  SELECT id, label FROM items WHERE id = 1",
+            )
+            .await?;
+            let row = h
+                .lake
+                .query_one(
+                    "SELECT schemaname, viewname, viewowner, definition                      FROM pg_views WHERE viewname = 'pg_views_probe'",
+                    &[],
+                )
+                .await?;
+            ensure_eq!(row.get::<_, String>(0), "public");
+            ensure_eq!(row.get::<_, String>(1), "pg_views_probe");
+            let owner = text(h, "SELECT current_user").await?;
+            ensure_eq!(row.get::<_, Option<String>>(2), owner);
+            let definition = row
+                .get::<_, Option<String>>(3)
+                .ok_or_else(|| anyhow::anyhow!("pg_views.definition is NULL"))?;
+            ensure!(
+                definition.to_ascii_lowercase().contains("items"),
+                "pg_views.definition must carry the view SQL: {definition}"
+            );
+
+            // A table is not a view.
+            ensure_eq!(
+                scalar(
+                    h,
+                    "SELECT count(*) FROM pg_views WHERE viewname = 'items'"
+                )
+                .await?,
+                0
+            );
+
+            // psql's catalog shape and the direct OID/text overloads.
+            let psql = text(
+                h,
+                "SELECT pg_get_viewdef(c.oid)                  FROM pg_catalog.pg_class c                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace                  WHERE n.nspname = 'public' AND c.relname = 'pg_views_probe'",
+            )
+            .await?;
+            let pretty = text(
+                h,
+                "SELECT pg_get_viewdef(c.oid, true)                  FROM pg_catalog.pg_class c                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace                  WHERE n.nspname = 'public' AND c.relname = 'pg_views_probe'",
+            )
+            .await?;
+            let direct_oid = text(
+                h,
+                "SELECT pg_get_viewdef('public.pg_views_probe'::regclass)",
+            )
+            .await?;
+            let direct_text =
+                text(h, "SELECT pg_get_viewdef('public.pg_views_probe')").await?;
+            let unqualified =
+                text(h, "SELECT pg_get_viewdef('pg_views_probe')").await?;
+            ensure_eq!(psql, Some(definition.clone()));
+            ensure_eq!(pretty, Some(definition.clone()));
+            ensure_eq!(direct_oid, Some(definition.clone()));
+            ensure_eq!(direct_text, Some(definition.clone()));
+            ensure_eq!(unqualified, Some(definition));
+
+            // Custom schemas use the same view catalog and text lookup.
+            command(h, "CREATE SCHEMA view_catalog_schema").await?;
+            command(
+                h,
+                "CREATE VIEW view_catalog_schema.v AS SELECT 2 AS id",
+            )
+            .await?;
+            ensure_eq!(
+                scalar(
+                    h,
+                    "SELECT count(*) FROM pg_views \
+                     WHERE schemaname = 'view_catalog_schema' AND viewname = 'v'"
+                )
+                .await?,
+                1
+            );
+            ensure!(
+                text(h, "SELECT pg_get_viewdef('view_catalog_schema.v')")
+                    .await?
+                    .is_some_and(|definition| definition.contains("SELECT 2")),
+                "text pg_get_viewdef must resolve a custom-schema view"
+            );
+            command(h, "DROP VIEW view_catalog_schema.v").await?;
+            command(h, "DROP SCHEMA view_catalog_schema").await?;
+
+            command(h, "DROP VIEW pg_views_probe").await?;
+            Ok(())
+        })
+    })
+    .await
 }
 
 /// `information_schema.views` uses PostgreSQL's `view_definition` column (the

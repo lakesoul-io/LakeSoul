@@ -102,6 +102,7 @@ pub fn register_pg_catalog_shims(
     effective_user: Arc<parking_lot::RwLock<Option<String>>>,
     policy: Option<Arc<crate::policy_rules::PolicySession>>,
     comments: Arc<crate::comment::CommentCatalog>,
+    views: Arc<crate::view_catalog::ViewCatalog>,
 ) {
     context.register_udf(ScalarUDF::from(PgRelationIsPublishable));
     context.register_udf(ScalarUDF::from(PgVersion));
@@ -142,7 +143,7 @@ pub fn register_pg_catalog_shims(
         Arc::clone(parameters),
         policy.clone(),
     )));
-    crate::catalog_compat::register_udfs(context, policy, comments);
+    crate::catalog_compat::register_udfs(context, policy, comments, views);
     // Replaces DataFusion's strftime-based `to_char`: PostgreSQL patterns
     // (`YYYY-MM-DD`) are not chrono patterns, and the old function silently
     // returned the pattern text for them. `register_udf` alone leaves the

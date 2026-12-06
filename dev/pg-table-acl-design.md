@@ -586,6 +586,9 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   显式授权时为 NULL。
 - 独立安装的 views planner 把 DataFusion 的 `information_schema.views.definition`
   投影成 PostgreSQL 标准的 `view_definition`，并补上只读 updatability 列。
+- `pg_views` 从 view catalog 合成 `schemaname`/`viewname`/`viewowner`/
+  `definition`；`pg_get_viewdef` 的 OID 形式改写为 `pg_class.relviewdef` 或
+  `pg_class` 子查询，text 名称形式由 UDF 直接从 view catalog 返回。
 - 表/列 comment 直接复用已有元数据：表 comment 在
   `table_info.properties.comment`，列 comment 在 Arrow field metadata 的
   `spark_comment`。`pg_class`/`pg_attribute` planner 追加
