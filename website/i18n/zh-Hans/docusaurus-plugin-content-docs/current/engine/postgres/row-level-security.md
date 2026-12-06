@@ -322,6 +322,9 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
 - `CREATE SCHEMA` 会在 `pg.schemas` 记录创建者与 domain。`DROP SCHEMA` 要求
   namespace 写权限以及 schema 归属（或所属 domain 管理员）；在自定义 schema 中
   创建对象也要求同样的归属。`public` 继续沿用 namespace 写权限。
+- `--rbac` 下 `CREATE DATABASE` 要求 effective role 具备 `CREATEDB` 或
+  superuser，或为 token domain 的空间管理员；namespace 的 `ro/rw` 授权不覆盖
+  建库。非 `--rbac` 会话保持原行为。
 - 一条 `ALTER TABLE` 中不能把 `ENABLE ROW LEVEL SECURITY` 与其他 ALTER 动作混用。
 - 受 RLS 约束的表上拒绝 `INSERT ... RETURNING` 和 `UPDATE ... RETURNING`；
   只有列级 `SELECT` 权限时也拒绝 `INSERT ... RETURNING`。
@@ -348,7 +351,8 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
   `has_schema_privilege` 按 schema 归属判断：`USAGE` 要求 namespace 可读，
   `CREATE` 要求 schema 的创建者或所属 domain 管理员（`public` 则沿用
   namespace 写权限）。显式 `GRANT ON SCHEMA` 未建模。
-  `has_database_privilege` 仍返回 stock 的恒 true。
+  `has_database_privilege` 按 namespace ACL 判断：`CONNECT` / `TEMP` 要求
+  namespace 可读，`CREATE` 要求 namespace 可写；显式传入其他用户返回 `false`。
 - `psql \dp` 仍抑制 Column privileges 和 Policies 两列，但可以直接查询
   `pg_attribute.attacl` 和 `pg_policy`。没有 PostgreSQL role 的策略目标在
   `polroles` 中表示为合成负 OID。

@@ -92,6 +92,7 @@ pub(crate) fn register_udfs(
         policy.clone(),
     )));
     context.register_udf(ScalarUDF::from(PgSchemaPrivilege::new(policy.clone())));
+    context.register_udf(ScalarUDF::from(PgDatabasePrivilege::new(policy.clone())));
     context.register_udf(ScalarUDF::from(PgClassRelacl::new(policy.clone())));
     context.register_udf(ScalarUDF::from(PgAttributeAttacl::new(policy.clone())));
     context.register_udf(ScalarUDF::from(PolicyRolesText::new(policy.clone())));
@@ -599,6 +600,124 @@ impl ScalarUDFImpl for PgSchemaPrivilege {
                 )
             };
             values.push(self.allows(user, schema, privilege));
+        }
+        Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(values))))
+    }
+}
+
+/// `has_database_privilege`, evaluated against the namespace ACL.
+///
+/// A LakeSoul namespace is a PostgreSQL database and there is no separate
+/// database ACL. `CONNECT` and `TEMP` follow namespace read access, `CREATE`
+/// follows namespace write (the same gate `CREATE SCHEMA` uses), and `ALL`
+/// requires write. An explicit other-user argument returns false, matching the
+/// other ACL-aware `has_*` functions.
+#[derive(Debug)]
+struct PgDatabasePrivilege {
+    policy: Option<Arc<PolicySession>>,
+}
+
+impl PgDatabasePrivilege {
+    fn new(policy: Option<Arc<PolicySession>>) -> Self {
+        Self { policy }
+    }
+
+    fn allows(&self, user: Option<&str>, database: &str, privilege: &str) -> bool {
+        let Some(policy) = &self.policy else {
+            // No --rbac session: keep the stock "full access" behaviour.
+            return true;
+        };
+        if user.is_some_and(|user| user != policy.current_user()) {
+            return false;
+        }
+        let access = policy.view().namespace_privilege(database);
+        match privilege.to_ascii_uppercase().as_str() {
+            "CONNECT" | "TEMP" => access.can_read(),
+            "CREATE" | "ALL" | "ALL PRIVILEGES" => access.can_write(),
+            _ => false,
+        }
+    }
+}
+
+impl PartialEq for PgDatabasePrivilege {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.policy, &other.policy) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PgDatabasePrivilege {}
+
+impl std::hash::Hash for PgDatabasePrivilege {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if let Some(policy) = &self.policy {
+            Arc::as_ptr(policy).hash(state);
+        }
+    }
+}
+
+impl ScalarUDFImpl for PgDatabasePrivilege {
+    fn name(&self) -> &str {
+        "has_database_privilege"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::one_of(
+                    vec![
+                        TypeSignature::Exact(vec![DataType::Utf8, DataType::Utf8]),
+                        TypeSignature::Exact(vec![
+                            DataType::Utf8,
+                            DataType::Utf8,
+                            DataType::Utf8,
+                        ]),
+                    ],
+                    Volatility::Stable,
+                )
+            });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let arrays: Vec<ArrayRef> = args
+            .args
+            .iter()
+            .map(|value| value.clone().into_array(args.number_rows))
+            .collect::<DFResult<_>>()?;
+        let strings: Vec<&StringArray> = arrays
+            .iter()
+            .map(|array| {
+                array.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "has_database_privilege requires text arguments".to_string(),
+                    )
+                })
+            })
+            .collect::<DFResult<_>>()?;
+        let mut values = Vec::with_capacity(args.number_rows);
+        for index in 0..args.number_rows {
+            if strings.iter().any(|array| array.is_null(index)) {
+                values.push(false);
+                continue;
+            }
+            let (user, database, privilege) = if strings.len() == 2 {
+                (None, strings[0].value(index), strings[1].value(index))
+            } else {
+                (
+                    Some(strings[0].value(index)),
+                    strings[1].value(index),
+                    strings[2].value(index),
+                )
+            };
+            values.push(self.allows(user, database, privilege));
         }
         Ok(ColumnarValue::Array(Arc::new(BooleanArray::from(values))))
     }

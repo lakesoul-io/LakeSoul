@@ -268,6 +268,10 @@ REVOKE ALL ON t FROM bob;
   validation; a grant can still be created before that user first connects.
 - `ON ALL TABLES IN SCHEMA public` covers the tables of the current database
   (workspace) only.
+- `CREATE DATABASE` is a cluster-level operation: under `--rbac` it requires
+  the `CREATEDB` role attribute (or superuser) or a space administrator of the
+  token's domain, not a namespace `ro/rw` grant. `has_database_privilege`
+  follows the namespace ACL instead of the stock always-true answer.
 - `GRANT` / `REVOKE` commit immediately and are refused inside a transaction
   block, like DDL. They take effect at once for the current connection and
   within the five-second ACL cache for other sessions and the S3 proxy. When a

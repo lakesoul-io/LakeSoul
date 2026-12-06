@@ -584,6 +584,34 @@ pub(crate) fn require_namespace_write(
     }
 }
 
+/// Require `CREATEDB`, superuser, or domain administration for
+/// `CREATE DATABASE`.
+///
+/// A LakeSoul namespace is a PostgreSQL database, so `CREATE DATABASE` is a
+/// cluster-level operation: there is no existing namespace ACL to consult.
+/// The stock behaviour is preserved without `--rbac`.
+pub(crate) fn require_create_database(
+    session: &SessionContext,
+    domain: Option<&str>,
+) -> PgWireResult<()> {
+    let Some(policy) = crate::policy_rules::policy_session(session) else {
+        return Ok(());
+    };
+    let roles = policy.roles();
+    let allowed = roles
+        .role_by_name(&policy.current_user())
+        .is_some_and(|role| role.superuser || role.create_db)
+        || domain.is_some_and(|domain| policy.view().is_domain_admin(domain));
+    if allowed {
+        Ok(())
+    } else {
+        Err(user_error(
+            INSUFFICIENT_PRIVILEGE,
+            "permission denied to create database".to_string(),
+        ))
+    }
+}
+
 fn schema_write_domain_allows(acl: &PgAclSession, access: &SchemaAccess) -> bool {
     if access.is_public() {
         return true;

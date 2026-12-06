@@ -611,6 +611,9 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   覆盖 stock UDF：表级授权看 `ro/rw`，列级授权看用户列 grant；
   `... WITH GRANT OPTION` 后缀要求对应的 grant option；
   `has_*` 的 user 参数只接受当前 session user，其它用户返回 false。
+- `has_database_privilege` 覆盖 stock 的恒 true：`CONNECT` / `TEMP` 要求
+  namespace 可读，`CREATE` / `ALL` 要求 namespace 可写；显式传入其他用户
+  返回 false。
 - 非 `--rbac` 会话仍返回 stock 的“完全访问”语义；`--rbac` 下按 ACL view 解析，
   与查询规划器使用同一份 5s TTL 的视图。
 
@@ -664,6 +667,10 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
 - `CREATE SCHEMA` 记录 creator/domain；`DROP SCHEMA` 要求 namespace 写权限
   以及 schema 创建者或 domain 管理员；在 custom schema 中建对象也要求该归属。
   `public` 继续沿用 namespace 写权限。
+- `CREATE DATABASE` 在 `--rbac` 下要求 effective role 的 `CREATEDB` / superuser，
+  或 token domain 的 domain admin；namespace 的 `ro/rw` 授权不覆盖建库。
+  非 `--rbac` 会话保持原行为。`pg_database.datdba` / `datacl` 尚未映射到
+  namespace creator，仍显示 stock 值。
 - service-only schema 也启用 RLS：`federation.servers` / `foreign_tables`
   按 domain（public 对象所有人可读），`user_mappings` 只对本人或空间管理员，
   `job.queries` 只对提交者和该 domain 的空间管理员；`ivm.*` 要求对 MV 目标表

@@ -195,6 +195,9 @@ REVOKE ALL ON t FROM bob;
 - owner 或空间管理员才能授权；持有同一权限 `WITH GRANT OPTION` 的用户也可以转授，且只能撤销自己发出的授权。不可见的表返回 `42P01`；可见但既非 owner 又无 grant option 返回 `42501`；public 表不接受 ACL。
 - grantee 名字按原样保存。RBAC 部署还维护 `lakesoul_user` / `domain_user` 全局用户目录，供 `CREATE USER` 和 token 校验使用；仍然可以先授权、后建用户。
 - `ON ALL TABLES IN SCHEMA public` 只覆盖当前 database（即当前 namespace）中的表。
+- `CREATE DATABASE` 是 cluster 级操作：`--rbac` 下要求 `CREATEDB` 角色属性
+  （或 superuser），或 token domain 的空间管理员；namespace 的 `ro/rw` 授权
+  不覆盖建库。`has_database_privilege` 按 namespace ACL 判断，不再恒为 true。
 - `GRANT` / `REVOKE` 立即提交，和 DDL 一样不支持在事务块内执行。当前连接立即生效；其他连接和 S3 proxy 在 5 秒 ACL 缓存内生效。ACL 视图刷新后如果可见权限发生变化，连接上的 prepared statement 会在执行前重新 plan，避免 revoke 后旧 plan 继续读表。
 - `--rbac` 下会暴露角色成员关系：`pg_roles` / `pg_auth_members` 来自 metadata 的
   PostgreSQL catalog，带真实 OID，`psql \du` 会显示 `memberof`；`GRANT <role> TO
