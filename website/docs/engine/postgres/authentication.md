@@ -320,7 +320,18 @@ CREATE USER IF NOT EXISTS alice WITH PASSWORD 'secret';
 - To create another space administrator, the metadata super administrator runs
   `script/meta_rbac_add_user.sql` with `is_admin=true`, as described in
   [Workspace and RBAC](../../operations/workspace-and-rbac.md#create-a-workspace-administrator).
-- `ALTER USER` and `DROP USER` are not implemented yet.
+- `ALTER USER <name> NOLOGIN|LOGIN` disables or re-enables the user in the
+  caller's domain. It changes `domain_user.disabled`, not the global
+  PostgreSQL role, so the user can still belong to other domains. A new
+  connection stops within the five-second directory cache; existing
+  connections are not closed.
+- `ALTER USER ... PASSWORD` and `VALID UNTIL` are not supported through
+  pg-wire; password changes do not affect token authentication. A metadata
+  administrator can set the role attributes directly. `NOLOGIN` and
+  `VALID UNTIL` on a real PostgreSQL role are enforced for new `--rbac`
+  connections.
+- `DROP USER` is refused with `0A000`; use `ALTER USER ... NOLOGIN`. The
+  global role may own tables or belong to other domains.
 
 The pg-wire metadata account needs `CREATEROLE` and ADMIN OPTION on the domain
 roles. The token command reads the same directory, so the account used to mint
@@ -377,6 +388,9 @@ connections still work while new ones cannot authenticate.
   strong as the weakest component holding those credentials.
 - `public` and `lake-public` objects are visible to every connection, and (as
   under the JVM engines' row-level security) writable.
+- `NOLOGIN` and `VALID UNTIL` are enforced for new `--rbac` connections.
+  `BYPASSRLS`, `NOINHERIT`, `CONNECTION LIMIT` and per-role `rolconfig` are
+  still not enforced; do not rely on them for access control yet.
 
 ## Next
 

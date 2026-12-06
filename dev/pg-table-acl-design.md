@@ -350,7 +350,12 @@ domain_user(domain, user_name, disabled, ...)
   账号需要 `CREATEROLE`/domain role ADMIN OPTION。
 - token CLI 和 `--rbac` 连接都校验 `(sub, group)` 存在于 `domain_user`；连接
   目录缓存 5 秒，失败返回通用 `28P01`。未启用 `--rbac` 的 JWT 部署保持旧行为。
-- `ALTER USER ... PASSWORD` / `DROP USER` 暂不实现。
+- `ALTER USER name NOLOGIN|LOGIN` 通过 `domain_user.disabled` 做域级禁用/恢复；
+  新连接在 5 秒目录缓存内生效，已建立的连接不会主动断开。
+- `ALTER USER ... PASSWORD` / `VALID UNTIL` 不由 pg-wire 处理；`DROP USER`
+  返回 `0A000`。真实 role 的 `NOLOGIN` / `VALID UNTIL` 会在新建 `--rbac`
+  连接时检查；`BYPASSRLS` / `NOINHERIT` / `CONNECTION LIMIT` / `rolconfig`
+  仍未执行。
 
 ### 5.3 Federation ACL
 
@@ -488,8 +493,10 @@ S3 proxy 对表路径的访问增加 ACL 检查：
 - Federation server/foreign table 复用 domain 默认规则；public federation 对象
   对所有 domain 只读、creator/domain admin 可写（不采用普通 public 表的全开放
   写语义，因为 server 可能持有远端凭据）。
-- `CREATE USER` 只创建普通用户；`ALTER USER`/`DROP USER` 与密码轮换后续实现。
-- 连接时的用户目录校验只在 `--rbac` 下启用；token CLI 在 `domain_user` 表存在时校验，旧 metadata 库保持离线签发。`pg_roles` 的完整目录同步后续完善。
+- `CREATE USER` 创建普通用户；`ALTER USER ... NOLOGIN/LOGIN` 支持域级禁用/恢复；
+  `DROP USER` 返回 `0A000`；`PASSWORD` / `VALID UNTIL` 由 metadata 超级管理员
+  直接修改真实 role。
+- 连接时的用户目录校验只在 `--rbac` 下启用；token CLI 在 `domain_user` 表存在时校验，旧 metadata 库保持离线签发。真实 role 的 `NOLOGIN` / `VALID UNTIL` 也只在新建 `--rbac` 连接时检查；`pg_roles` 的完整目录同步后续完善。
 
 ## 10. 行级安全与列级权限（2026-11 新增）
 

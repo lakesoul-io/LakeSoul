@@ -981,3 +981,201 @@ async fn database_privilege(
         .await?
         .get(0))
 }
+/// `NOLOGIN` and `VALID UNTIL` on a real PostgreSQL role stop a new `--rbac`
+/// connection even when the token and the `domain_user` row are valid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_login_attributes_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let team_a = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            let suffix = uuid::Uuid::new_v4().simple().to_string();
+            let nologin = format!("nologin_{suffix}");
+            let expired = format!("expired_{suffix}");
+            let allowed = format!("valid_{suffix}");
+            let admin = h.connect_reference().await?;
+
+            admin
+                .batch_execute(&format!("CREATE ROLE {nologin} NOLOGIN"))
+                .await
+                .context("role-attrs: create NOLOGIN role")?;
+            admin
+                .batch_execute(&format!(
+                    "CREATE ROLE {expired} LOGIN \
+                     VALID UNTIL '2000-01-01 00:00:00+00'"
+                ))
+                .await
+                .context("role-attrs: create expired role")?;
+            admin
+                .batch_execute(&format!(
+                    "CREATE ROLE {allowed} LOGIN \
+                     VALID UNTIL '2099-01-01 00:00:00+00'"
+                ))
+                .await
+                .context("role-attrs: create valid role")?;
+
+            let nologin_token = h.token(&nologin, RBAC_TEAM_A)?;
+            h.ensure_token_user(&nologin_token).await?;
+            let expired_token = h.token(&expired, RBAC_TEAM_A)?;
+            h.ensure_token_user(&expired_token).await?;
+            let allowed_token = h.token(&allowed, RBAC_TEAM_A)?;
+            h.ensure_token_user(&allowed_token).await?;
+
+            expect_invalid_password(
+                h,
+                "role-attrs-nologin",
+                &h.lake_config_as(&team_a, &nologin, Some(&nologin_token)),
+            )
+            .await?;
+            expect_invalid_password(
+                h,
+                "role-attrs-expired",
+                &h.lake_config_as(&team_a, &expired, Some(&expired_token)),
+            )
+            .await?;
+            let client =
+                connect(h, "role-attrs-valid", &team_a, &allowed, &allowed_token).await?;
+            let current: String = client
+                .query_one("SELECT current_user", &[])
+                .await
+                .context("role-attrs: current_user")?
+                .get(0);
+            ensure!(
+                current == allowed,
+                "connected as {current}, expected {allowed}"
+            );
+            drop(client);
+
+            for user in [&nologin, &expired, &allowed] {
+                admin
+                    .execute(
+                        "DELETE FROM public.domain_user \
+                         WHERE domain = $1 AND user_name = $2",
+                        &[&RBAC_TEAM_A, user],
+                    )
+                    .await
+                    .context("role-attrs: delete domain_user")?;
+                admin
+                    .execute(
+                        "DELETE FROM public.lakesoul_user WHERE user_name = $1",
+                        &[user],
+                    )
+                    .await
+                    .context("role-attrs: delete lakesoul_user")?;
+                admin
+                    .batch_execute(&format!("DROP ROLE IF EXISTS {user}"))
+                    .await
+                    .context("role-attrs: drop role")?;
+            }
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// `ALTER USER ... NOLOGIN/LOGIN` is a domain-scoped switch over
+/// `domain_user.disabled`; password changes and `DROP USER` are not supported
+/// because pg-wire authentication uses tokens and the PostgreSQL role may be
+/// shared by other domains or own objects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alter_user_lifecycle_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let team_a = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            let suffix = uuid::Uuid::new_v4().simple().to_string();
+            let admin_user = format!("uadmin_{suffix}");
+            let target = format!("utarget_{suffix}");
+            let reference = h.connect_reference().await?;
+
+            h.ensure_domain_user(RBAC_TEAM_A, &target).await?;
+            reference
+                .execute(
+                    "INSERT INTO public.domain_admin(domain, user_name) \
+                     VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    &[&RBAC_TEAM_A, &admin_user],
+                )
+                .await
+                .context("alter-user: seed domain_admin")?;
+            let admin_token = h.token(&admin_user, RBAC_TEAM_A)?;
+            let admin =
+                connect(h, "alter-user-admin", &team_a, &admin_user, &admin_token)
+                    .await?;
+            let target_token = h.token(&target, RBAC_TEAM_A)?;
+            let target_client =
+                connect(h, "alter-user-target", &team_a, &target, &target_token).await?;
+
+            admin
+                .batch_execute(&format!("ALTER USER {target} NOLOGIN"))
+                .await
+                .context("alter-user: disable")?;
+            // The directory cache has a five-second TTL.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            expect_invalid_password(
+                h,
+                "alter-user-disabled-connect",
+                &h.lake_config_as(&team_a, &target, Some(&target_token)),
+            )
+            .await?;
+
+            admin
+                .batch_execute(&format!("ALTER USER {target} LOGIN"))
+                .await
+                .context("alter-user: enable")?;
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let again =
+                connect(h, "alter-user-reenabled", &team_a, &target, &target_token)
+                    .await?;
+            drop(again);
+
+            expect_sqlstate(
+                &target_client,
+                "alter-user-not-admin",
+                &format!("ALTER USER {target} NOLOGIN"),
+                &SqlState::INSUFFICIENT_PRIVILEGE,
+            )
+            .await?;
+            expect_sqlstate(
+                &admin,
+                "alter-user-password-unsupported",
+                &format!("ALTER USER {target} PASSWORD 'x'"),
+                &SqlState::FEATURE_NOT_SUPPORTED,
+            )
+            .await?;
+            expect_sqlstate(
+                &admin,
+                "alter-user-drop-unsupported",
+                &format!("DROP USER {target}"),
+                &SqlState::FEATURE_NOT_SUPPORTED,
+            )
+            .await?;
+
+            drop(target_client);
+            reference
+                .execute(
+                    "DELETE FROM public.domain_admin \
+                     WHERE domain = $1 AND user_name = $2",
+                    &[&RBAC_TEAM_A, &admin_user],
+                )
+                .await
+                .context("alter-user: delete domain_admin")?;
+            for user in [&admin_user, &target] {
+                reference
+                    .execute(
+                        "DELETE FROM public.domain_user \
+                         WHERE domain = $1 AND user_name = $2",
+                        &[&RBAC_TEAM_A, user],
+                    )
+                    .await
+                    .context("alter-user: delete domain_user")?;
+                reference
+                    .execute(
+                        "DELETE FROM public.lakesoul_user WHERE user_name = $1",
+                        &[user],
+                    )
+                    .await
+                    .context("alter-user: delete lakesoul_user")?;
+            }
+            Ok(())
+        })
+    })
+    .await
+}

@@ -24,6 +24,7 @@ use std::fmt;
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use datafusion_postgres::pgwire;
 use jsonwebtoken::errors::ErrorKind;
 use lakesoul_metadata::{Claims, JwtServer, MetaDataClientRef};
@@ -33,12 +34,14 @@ use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
 /// Refused connection attempts, by reason.
 const AUTH_FAILURES_TOTAL: &str = "lakesoul_auth_failures_total";
-const FAILURE_REASONS: [&str; 5] = [
+const FAILURE_REASONS: [&str; 7] = [
     "missing_token",
     "invalid_token",
     "expired",
     "user_mismatch",
     "unknown_user",
+    "role_not_login",
+    "role_expired",
 ];
 static DESCRIBE_METRICS: Once = Once::new();
 
@@ -65,13 +68,26 @@ pub struct AuthSettings {
     pub require_tls: bool,
 }
 
-/// A short-lived cache of the `domain_user` directory. The ACL view has a
-/// five-second TTL; the same bound applies to new connections so a just-created
-/// user can connect immediately and a disabled user stops on the next token.
+/// The outcome of the login-directory check for one `(domain, user)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoginStatus {
+    Allowed,
+    /// The user is absent or `domain_user.disabled`.
+    UnknownUser,
+    /// A real PostgreSQL role exists but has `NOLOGIN`.
+    RoleNotLogin,
+    /// A real PostgreSQL role exists but its `VALID UNTIL` has passed.
+    RoleExpired,
+}
+
+/// A short-lived cache of the `domain_user` directory and the PostgreSQL
+/// role's login attributes. The ACL view has a five-second TTL; the same bound
+/// applies to new connections so a just-created user can connect immediately
+/// and a disabled or expired user stops on the next token.
 #[derive(Debug)]
 pub struct UserDirectory {
     client: MetaDataClientRef,
-    entries: Mutex<HashMap<(String, String), (bool, Instant)>>,
+    entries: Mutex<HashMap<(String, String), (LoginStatus, Instant)>>,
 }
 
 impl UserDirectory {
@@ -84,20 +100,43 @@ impl UserDirectory {
         }
     }
 
-    pub async fn is_user(
+    /// Check the LakeSoul directory first, then the real PostgreSQL role's
+    /// `NOLOGIN`/`VALID UNTIL` attributes. A JWT-only user has no role row and
+    /// keeps the directory-only behaviour.
+    pub(crate) async fn login_status(
         &self,
         domain: &str,
         user: &str,
-    ) -> lakesoul_metadata::Result<bool> {
+    ) -> lakesoul_metadata::Result<LoginStatus> {
         let key = (domain.to_string(), user.to_string());
-        if let Some((allowed, checked)) = self.entries.lock().get(&key).cloned()
+        if let Some((status, checked)) = self.entries.lock().get(&key).cloned()
             && checked.elapsed() < Self::TTL
         {
-            return Ok(allowed);
+            return Ok(status);
         }
-        let allowed = self.client.is_domain_user(domain, user).await?;
-        self.entries.lock().insert(key, (allowed, Instant::now()));
-        Ok(allowed)
+        let status = self.check_login(domain, user).await?;
+        self.entries.lock().insert(key, (status, Instant::now()));
+        Ok(status)
+    }
+
+    async fn check_login(
+        &self,
+        domain: &str,
+        user: &str,
+    ) -> lakesoul_metadata::Result<LoginStatus> {
+        if !self.client.is_domain_user(domain, user).await? {
+            return Ok(LoginStatus::UnknownUser);
+        }
+        let Some(role) = self.client.pg_role_login_state(user).await? else {
+            return Ok(LoginStatus::Allowed);
+        };
+        if !role.can_login {
+            return Ok(LoginStatus::RoleNotLogin);
+        }
+        if role.valid_until.is_some_and(|until| until <= Utc::now()) {
+            return Ok(LoginStatus::RoleExpired);
+        }
+        Ok(LoginStatus::Allowed)
     }
 }
 
@@ -228,6 +267,10 @@ pub(crate) enum AuthFailure {
     UserMismatch { token_user: String },
     /// The token is valid but the user is absent or disabled in the directory.
     UnknownUser { user: String, group: String },
+    /// The directory allows the user, but the PostgreSQL role has `NOLOGIN`.
+    RoleNotLogin { user: String },
+    /// The directory allows the user, but the role's `VALID UNTIL` passed.
+    RoleExpired { user: String },
     /// Malformed, wrongly signed, or missing a required claim.
     Invalid(String),
 }
@@ -240,6 +283,8 @@ impl AuthFailure {
             AuthFailure::Expired => "expired",
             AuthFailure::UserMismatch { .. } => "user_mismatch",
             AuthFailure::UnknownUser { .. } => "unknown_user",
+            AuthFailure::RoleNotLogin { .. } => "role_not_login",
+            AuthFailure::RoleExpired { .. } => "role_expired",
             AuthFailure::Invalid(_) => "invalid_token",
         }
     }
@@ -255,6 +300,12 @@ impl fmt::Display for AuthFailure {
             }
             AuthFailure::UnknownUser { user, group } => {
                 write!(f, "user {user:?} is not enabled in domain {group:?}")
+            }
+            AuthFailure::RoleNotLogin { user } => {
+                write!(f, "role {user:?} is not permitted to log in")
+            }
+            AuthFailure::RoleExpired { user } => {
+                write!(f, "role {user:?} has expired")
             }
             AuthFailure::Invalid(detail) => write!(f, "the token is invalid: {detail}"),
         }

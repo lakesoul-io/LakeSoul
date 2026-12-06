@@ -341,7 +341,12 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
   会切换 `current_user`，影响 ACL、策略和 catalog 检查；`session_user` 仍是 token
   用户，token 的 domain 集合也保持不变。`SET LOCAL ROLE` 和事务块内的 `SET ROLE`
   会被拒绝。
-- 未实现 `ALTER USER` 和 `DROP USER`。
+- `ALTER USER ... NOLOGIN|LOGIN` 通过 `domain_user.disabled` 在调用者的域内
+  禁用/恢复用户；新连接在 5 秒目录缓存内被拒绝，已建立的连接不会断开。
+  `DROP USER` 返回 `0A000`；pg-wire 不处理 `PASSWORD` 和 `VALID UNTIL`。真实
+  PostgreSQL role 的 `NOLOGIN` / `VALID UNTIL` 在新建 `--rbac` 连接时检查。
+  `BYPASSRLS`、`NOINHERIT`、`CONNECTION LIMIT` 和 `rolconfig` 仍只出现在
+  `pg_roles` 中，尚未强制执行。
 - `information_schema.role_table_grants` 和 `role_column_grants` 镜像当前用户的
   表/列权限；`applicable_roles` 列出直接成员关系，`enabled_roles` 列出当前 role
   及其继承的 role。这些权限视图是虚拟表，不会出现在

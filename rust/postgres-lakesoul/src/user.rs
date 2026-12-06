@@ -13,7 +13,8 @@
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
-    CreateRole, Expr, ObjectName, Password, Statement, Value,
+    AlterRoleOperation, CreateRole, Expr, Ident, ObjectName, ObjectType, Password,
+    RoleOption, Statement, Value,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -25,7 +26,9 @@ use datafusion_postgres::pgwire::error::{PgWireError, PgWireResult};
 use lakesoul_metadata::{LakeSoulMetaDataError, MetaDataClientRef};
 
 use crate::acl::{INSUFFICIENT_PRIVILEGE, pg_acl};
-use crate::ddl::{feature_not_supported, name_parts, reject_in_transaction};
+use crate::ddl::{
+    feature_not_supported, name_parts, normalize_ident, reject_in_transaction,
+};
 use crate::pg_error::user_error;
 use crate::session_settings::SessionSettingsHook;
 
@@ -80,7 +83,52 @@ pub(crate) fn rewrite_create_user(sql: &str) -> Option<String> {
     Some(format!("{leading}{rewritten}"))
 }
 
-/// Hook that owns `CREATE USER` (rewritten to a login `CREATE ROLE`).
+/// Rewrite the PostgreSQL user statements sqlparser does not model directly.
+pub(crate) fn rewrite_user_sql(sql: &str) -> Option<String> {
+    rewrite_create_user(sql).or_else(|| rewrite_alter_user(sql))
+}
+
+/// Rewrite PostgreSQL `ALTER USER` to `ALTER ROLE`.
+///
+/// sqlparser's `ALTER USER` grammar is Snowflake-shaped and does not accept
+/// PostgreSQL role options such as `NOLOGIN` or `VALID UNTIL`. `ALTER ROLE`
+/// uses the PostgreSQL grammar we already parse. `ALTER USER MAPPING` belongs
+/// to federation and is left untouched.
+pub(crate) fn rewrite_alter_user(sql: &str) -> Option<String> {
+    let trimmed = sql.trim_start();
+    let prefix = "alter user";
+    if !trimmed
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    {
+        return None;
+    }
+    let rest = &trimmed[prefix.len()..];
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest_trimmed = rest.trim_start();
+    let next = rest_trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if next == "MAPPING" {
+        return None;
+    }
+    let body = rest_trimmed.trim_end();
+    let body = body.strip_suffix(';').unwrap_or(body);
+    let role_sql = format!("ALTER ROLE {body}");
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, &role_sql).ok()?;
+    if !matches!(statements.as_slice(), [Statement::AlterRole { .. }]) {
+        return None;
+    }
+    let leading = &sql[..sql.len() - trimmed.len()];
+    Some(format!("{leading}{role_sql}"))
+}
+
+/// Hook that owns `CREATE USER` (rewritten to a login `CREATE ROLE`) and the
+/// supported subset of `ALTER USER`.
 pub(crate) struct UserStatementHook {
     client: MetaDataClientRef,
     user: String,
@@ -103,7 +151,29 @@ impl UserStatementHook {
         Ok(Some(role))
     }
 
-    fn parse(&self, statement: &Statement) -> PgWireResult<Option<ParsedCreateUser>> {
+    fn parse(&self, statement: &Statement) -> PgWireResult<Option<ParsedUserStatement>> {
+        if let Some(create) = self.parse_create(statement)? {
+            return Ok(Some(ParsedUserStatement::Create(create)));
+        }
+        if let Statement::AlterRole { name, operation } = statement {
+            return self
+                .parse_alter(name, operation)
+                .map(|parsed| parsed.map(ParsedUserStatement::Alter));
+        }
+        if let Statement::Drop {
+            object_type: ObjectType::User,
+            ..
+        } = statement
+        {
+            return Ok(Some(ParsedUserStatement::Drop));
+        }
+        Ok(None)
+    }
+
+    fn parse_create(
+        &self,
+        statement: &Statement,
+    ) -> PgWireResult<Option<ParsedCreateUser>> {
         let Some(role) = self.role(statement)? else {
             return Ok(None);
         };
@@ -148,20 +218,57 @@ impl UserStatementHook {
         }))
     }
 
-    async fn execute(
+    fn parse_alter(
         &self,
-        parsed: ParsedCreateUser,
-        session_context: &SessionContext,
-        client: &mut dyn HookClient,
-    ) -> PgWireResult<Response> {
-        reject_in_transaction(client.transaction_status(), "CREATE USER")?;
-        let Some(acl) = pg_acl(session_context) else {
+        name: &Ident,
+        operation: &AlterRoleOperation,
+    ) -> PgWireResult<Option<ParsedAlterUser>> {
+        let AlterRoleOperation::WithOptions { options } = operation else {
             return Err(feature_not_supported(
-                "CREATE USER requires --rbac".to_string(),
+                "ALTER USER only supports LOGIN and NOLOGIN".to_string(),
             ));
         };
+        let mut login = None;
+        for option in options {
+            match option {
+                RoleOption::Login(value) => {
+                    if login.replace(*value).is_some() {
+                        return Err(feature_not_supported(
+                            "ALTER USER specifies LOGIN or NOLOGIN more than once"
+                                .to_string(),
+                        ));
+                    }
+                }
+                other => {
+                    return Err(feature_not_supported(format!(
+                        "ALTER USER option {other} is not supported; use LOGIN \
+                         or NOLOGIN"
+                    )));
+                }
+            }
+        }
+        let Some(login) = login else {
+            return Err(feature_not_supported(
+                "ALTER USER requires LOGIN or NOLOGIN".to_string(),
+            ));
+        };
+        Ok(Some(ParsedAlterUser {
+            user: normalize_ident(name)?,
+            login,
+        }))
+    }
+
+    /// The connection's LakeSoul domain and the caller's space-admin check.
+    fn manage_domain(
+        &self,
+        session_context: &SessionContext,
+        verb: &str,
+    ) -> PgWireResult<String> {
+        let Some(acl) = pg_acl(session_context) else {
+            return Err(feature_not_supported(format!("{verb} requires --rbac")));
+        };
         // The session's domain comes from the token's group, not the cluster's
-        // write domain. A space admin can only create users in the domain the
+        // write domain. A space admin can only manage users in the domain the
         // connection acts in.
         let domain = session_context
             .state()
@@ -171,14 +278,14 @@ impl UserStatementHook {
             .get::<crate::session::PgIdentityConfig>()
             .and_then(|identity| identity.domain.clone())
             .ok_or_else(|| {
-                feature_not_supported(
-                    "CREATE USER requires a domain on the connection".to_string(),
-                )
+                feature_not_supported(format!(
+                    "{verb} requires a domain on the connection"
+                ))
             })?;
         if matches!(domain.as_str(), "public" | "lake-public") {
             return Err(user_error(
                 INSUFFICIENT_PRIVILEGE,
-                "CREATE USER is not allowed in the public domain".to_string(),
+                format!("{verb} is not allowed in the public domain"),
             ));
         }
         if !acl.view().is_domain_admin(&domain) {
@@ -187,6 +294,34 @@ impl UserStatementHook {
                 format!("must be an administrator of domain {domain:?}"),
             ));
         }
+        Ok(domain)
+    }
+
+    async fn execute(
+        &self,
+        parsed: ParsedUserStatement,
+        session_context: &SessionContext,
+        client: &mut dyn HookClient,
+    ) -> PgWireResult<Response> {
+        match parsed {
+            ParsedUserStatement::Create(create) => {
+                self.execute_create(create, session_context, client).await
+            }
+            ParsedUserStatement::Alter(alter) => {
+                self.execute_alter(alter, session_context, client).await
+            }
+            ParsedUserStatement::Drop => self.execute_drop(),
+        }
+    }
+
+    async fn execute_create(
+        &self,
+        parsed: ParsedCreateUser,
+        session_context: &SessionContext,
+        client: &mut dyn HookClient,
+    ) -> PgWireResult<Response> {
+        reject_in_transaction(client.transaction_status(), "CREATE USER")?;
+        let domain = self.manage_domain(session_context, "CREATE USER")?;
 
         self.client
             .create_domain_user(
@@ -197,12 +332,58 @@ impl UserStatementHook {
                 &self.user,
             )
             .await
-            .map_err(create_user_error)?;
+            .map_err(|error| user_statement_error("CREATE USER", error))?;
         // A following GRANT in the same connection must see the new role.
         if let Some(policy) = crate::policy_rules::policy_session(session_context) {
             let _ = policy.reload_roles(self.client.as_ref()).await;
         }
         Ok(Response::Execution(Tag::new("CREATE ROLE")))
+    }
+
+    async fn execute_alter(
+        &self,
+        parsed: ParsedAlterUser,
+        session_context: &SessionContext,
+        client: &mut dyn HookClient,
+    ) -> PgWireResult<Response> {
+        reject_in_transaction(client.transaction_status(), "ALTER USER")?;
+        let domain = self.manage_domain(session_context, "ALTER USER")?;
+        // This is a domain-scoped disable, not a PostgreSQL `ALTER ROLE
+        // NOLOGIN`: the same user may belong to other domains and their role
+        // may own objects. The directory row is what authentication checks.
+        self.client
+            .set_domain_user_disabled(&domain, &parsed.user, !parsed.login)
+            .await
+            .map_err(|error| user_statement_error("ALTER USER", error))?;
+        Ok(Response::Execution(Tag::new("ALTER ROLE")))
+    }
+
+    fn execute_drop(&self) -> PgWireResult<Response> {
+        // A global role drop would affect the user's other domains and may
+        // fail on owned tables. The directory-level disable is the supported
+        // lifecycle operation.
+        Err(feature_not_supported(
+            "DROP USER is not supported; use \
+             ALTER USER <name> NOLOGIN to disable the user in this domain"
+                .to_string(),
+        ))
+    }
+}
+
+#[derive(Debug)]
+enum ParsedUserStatement {
+    Create(ParsedCreateUser),
+    Alter(ParsedAlterUser),
+    Drop,
+}
+
+impl ParsedUserStatement {
+    fn verb(&self) -> &'static str {
+        match self {
+            Self::Create(_) => "CREATE USER",
+            Self::Alter(_) => "ALTER USER",
+            Self::Drop => "DROP USER",
+        }
     }
 }
 
@@ -211,6 +392,12 @@ struct ParsedCreateUser {
     user: String,
     password: String,
     if_not_exists: bool,
+}
+
+#[derive(Debug)]
+struct ParsedAlterUser {
+    user: String,
+    login: bool,
 }
 
 fn single_name(name: &ObjectName) -> PgWireResult<String> {
@@ -236,14 +423,14 @@ fn value_string(value: &Value) -> PgWireResult<String> {
     }
 }
 
-fn create_user_error(error: LakeSoulMetaDataError) -> PgWireError {
+fn user_statement_error(verb: &str, error: LakeSoulMetaDataError) -> PgWireError {
     match error {
         LakeSoulMetaDataError::AlreadyExists(message) => user_error("42710", message),
         LakeSoulMetaDataError::PermissionDenied(message) => {
             user_error(INSUFFICIENT_PRIVILEGE, message)
         }
         LakeSoulMetaDataError::NotFound(message) => user_error("42704", message),
-        other => user_error("XX000", format!("CREATE USER failed: {other}")),
+        other => user_error("XX000", format!("{verb} failed: {other}")),
     }
 }
 
@@ -276,15 +463,14 @@ impl QueryHook for UserStatementHook {
                 Ok(None) => return None,
                 Err(error) => return Some(Err(error)),
             };
-            if let Err(error) =
-                reject_in_transaction(client.transaction_status(), "CREATE USER")
-            {
+            let verb = parsed.verb();
+            if let Err(error) = reject_in_transaction(client.transaction_status(), verb) {
                 return Some(Err(error));
             }
             if pg_acl(session_context).is_none() {
-                return Some(Err(feature_not_supported(
-                    "CREATE USER requires --rbac".to_string(),
-                )));
+                return Some(Err(feature_not_supported(format!(
+                    "{verb} requires --rbac"
+                ))));
             }
             let _ = parsed;
             Some(Ok(SessionSettingsHook::placeholder_plan()))
@@ -355,5 +541,23 @@ mod tests {
         assert_eq!(role.login, Some(true));
         assert!(role.if_not_exists);
         assert!(matches!(role.password, Some(Password::Password(_))));
+    }
+
+    #[test]
+    fn rewrites_postgres_alter_user() {
+        assert_eq!(
+            rewrite_alter_user("ALTER USER alice NOLOGIN").as_deref(),
+            Some("ALTER ROLE alice NOLOGIN")
+        );
+        assert_eq!(
+            rewrite_alter_user("ALTER USER alice WITH LOGIN").as_deref(),
+            Some("ALTER ROLE alice WITH LOGIN")
+        );
+        assert_eq!(
+            rewrite_alter_user("ALTER USER alice PASSWORD 'x'").as_deref(),
+            Some("ALTER ROLE alice PASSWORD 'x'")
+        );
+        assert!(rewrite_alter_user("ALTER USER MAPPING FOR alice SERVER s").is_none());
+        assert!(rewrite_alter_user("ALTER ROLE alice NOLOGIN").is_none());
     }
 }
