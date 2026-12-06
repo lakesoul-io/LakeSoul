@@ -1915,7 +1915,10 @@ fn adbc_catalog_query(statement: &Statement) -> Option<AdbcCatalogQuery> {
     {
         return Some(AdbcCatalogQuery::Constraints);
     }
-    if lower.contains("col_description")
+    // The catalog rewrite in `catalog_compat` may already have replaced
+    // `col_description` with a `pg_description` subquery; recognise both
+    // shapes so the driver's column list stays in attnum order.
+    if (lower.contains("col_description") || lower.contains("pg_description"))
         && lower.contains("pg_catalog.pg_attribute")
         && lower.contains("attr.attnum")
         && !lower.contains("order by")
@@ -2745,6 +2748,32 @@ mod tests {
         );
         // A user query keeps its own array semantics.
         assert!(rewrite_adbc_array_contains("SELECT array_contains($1, x)").is_none());
+    }
+
+    #[test]
+    fn adbc_catalog_query_orders_after_comment_rewrite() {
+        use datafusion_postgres::datafusion_pg_catalog::sql::PostgresCompatibilityParser;
+
+        let sql = "SELECT attr.attname, attr.attnum, \
+                   pg_catalog.col_description(cls.oid, attr.attnum), typ.typname \
+                   FROM pg_catalog.pg_attribute AS attr \
+                   INNER JOIN pg_catalog.pg_class AS cls ON attr.attrelid = cls.oid \
+                   INNER JOIN pg_catalog.pg_namespace AS nsp ON nsp.oid = cls.relnamespace \
+                   INNER JOIN pg_catalog.pg_type AS typ ON attr.atttypid = typ.oid";
+        let rewritten = crate::catalog_compat::rewrite(sql).expect("comment rewrite");
+        let statement = PostgresCompatibilityParser::new()
+            .parse(&rewritten)
+            .expect("parse rewritten ADBC query")
+            .remove(0);
+        match adbc_catalog_query(&statement) {
+            Some(AdbcCatalogQuery::Sql(sql)) => {
+                assert!(
+                    sql.ends_with("ORDER BY attr.attrelid, attr.attnum"),
+                    "{sql}"
+                );
+            }
+            _ => panic!("expected an ordered ADBC catalog query"),
+        }
     }
 
     #[test]
