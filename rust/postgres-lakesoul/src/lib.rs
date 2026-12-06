@@ -38,6 +38,7 @@ mod auth;
 mod cancel;
 mod catalog;
 mod catalog_compat;
+mod comment;
 mod copy_in;
 mod copy_out;
 mod cursor;

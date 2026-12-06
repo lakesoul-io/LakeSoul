@@ -36,17 +36,16 @@
       n.nspname as table_schema,
       c.relname as table_name,
       case when c.relkind = 'v' then 'VIEW' else 'BASE TABLE' end as table_type,
-      null as table_comment,
+      pg_catalog.obj_description(c.oid, 'pg_class') as table_comment,
       a.attname as column_name,
       a.attnum as column_index,
       pg_catalog.format_type(a.atttypid, a.atttypmod) as column_type,
-      null as column_comment,
+      pg_catalog.col_description(a.attrelid, a.attnum) as column_comment,
       current_user as table_owner
     from pg_catalog.pg_class c
     join pg_catalog.pg_namespace n on n.oid = c.relnamespace
     join pg_catalog.pg_attribute a on a.attrelid = c.oid
-    where n.nspname = 'public'
-      and c.relkind in ('r', 'p', 'v', 'm', 'f')
+    where c.relkind in ('r', 'p', 'v', 'm', 'f')
       and a.attnum > 0
       and not a.attisdropped
       {%- if relations | length > 0 %}

@@ -3,13 +3,26 @@
    SPDX-License-Identifier: Apache-2.0 #}
 
 {% macro lakesoul__persist_docs(relation, model, for_relation, for_columns) %}
-  {% if (for_relation and config.persist_relation_docs())
-        or (for_columns and config.persist_column_docs()) %}
-    {{ log(
-      "LakeSoul dbt adapter: persist_docs is not supported yet; skipping "
-      ~ "comments for " ~ relation.render() ~ ".",
-      info=True
-    ) }}
+  {# LakeSoul stores table comments in table_info.properties.comment and
+     column comments in the Arrow field metadata (spark_comment), so dbt
+     docs persist across PostgreSQL, Spark and Flink. Execute one COMMENT
+     per statement: the endpoint refuses mixed DDL batches. #}
+  {% if for_relation and config.persist_relation_docs() and model.description %}
+    {% call statement('persist_relation_comment') %}
+      comment on table {{ relation }} is '{{ model.description | replace("'", "''") }}'
+    {% endcall %}
+  {% endif %}
+  {% if for_columns and config.persist_column_docs() and model.columns %}
+    {% set existing_columns = adapter.get_columns_in_relation(relation) | map(attribute="name") | list %}
+    {% set existing_lower = existing_columns | map('lower') | list %}
+    {% for column_name, column in model.columns.items() %}
+      {% set description = column.get('description') %}
+      {% if description is not none and (column_name | lower) in existing_lower %}
+        {% call statement('persist_column_comment_' ~ loop.index) %}
+          comment on column {{ relation }}.{{ adapter.quote(column_name) }} is '{{ description | replace("'", "''") }}'
+        {% endcall %}
+      {% endif %}
+    {% endfor %}
   {% endif %}
 {% endmacro %}
 
@@ -81,15 +94,24 @@
 {% endmacro %}
 
 
-{% macro lakesoul__alter_relation_comment(relation, comment) %}
-  {{ exceptions.raise_compiler_error(
-    "LakeSoul dbt adapter does not support COMMENT ON yet."
-  ) }}
+{% macro lakesoul__alter_relation_comment(relation, relation_comment) %}
+  {% if relation_comment is not none %}
+    {{ return("comment on table " ~ relation ~ " is '"
+      ~ relation_comment | replace("'", "''") ~ "'") }}
+  {% endif %}
 {% endmacro %}
 
 
 {% macro lakesoul__alter_column_comment(relation, column_dict) %}
-  {{ exceptions.raise_compiler_error(
-    "LakeSoul dbt adapter does not support COMMENT ON COLUMN yet."
-  ) }}
+  {% set statements = [] %}
+  {% for column_name, column in column_dict.items() %}
+    {% set description = column.get('description') %}
+    {% if description is not none %}
+      {% do statements.append(
+        "comment on column " ~ relation ~ "." ~ adapter.quote(column_name)
+        ~ " is '" ~ description | replace("'", "''") ~ "'"
+      ) %}
+    {% endif %}
+  {% endfor %}
+  {{ return(statements | join(';\n')) }}
 {% endmacro %}

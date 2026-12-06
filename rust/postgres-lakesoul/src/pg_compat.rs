@@ -101,6 +101,7 @@ pub fn register_pg_catalog_shims(
     user: &str,
     effective_user: Arc<parking_lot::RwLock<Option<String>>>,
     policy: Option<Arc<crate::policy_rules::PolicySession>>,
+    comments: Arc<crate::comment::CommentCatalog>,
 ) {
     context.register_udf(ScalarUDF::from(PgRelationIsPublishable));
     context.register_udf(ScalarUDF::from(PgVersion));
@@ -141,7 +142,7 @@ pub fn register_pg_catalog_shims(
         Arc::clone(parameters),
         policy.clone(),
     )));
-    crate::catalog_compat::register_udfs(context, policy);
+    crate::catalog_compat::register_udfs(context, policy, comments);
     // Replaces DataFusion's strftime-based `to_char`: PostgreSQL patterns
     // (`YYYY-MM-DD`) are not chrono patterns, and the old function silently
     // returned the pattern text for them. `register_udf` alone leaves the
@@ -971,9 +972,11 @@ impl ScalarUDFImpl for PgMyTempSchema {
     }
 }
 
-/// `col_description(oid, integer)`: LakeSoul has no `COMMENT ON` storage yet,
-/// so every column comment is NULL. JDBC/ADBC metadata drivers select it while
-/// listing columns.
+/// `col_description(oid, integer)` fallback for a direct OID call that is not
+/// part of a `pg_attribute` catalog query. The catalog rewrite maps the
+/// usual `pg_attribute a` shape to `a.attcomment`, which reads the Arrow
+/// field metadata `spark_comment`; this stub keeps an unresolvable direct
+/// call from failing.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct PgColDescription;
 
@@ -1912,7 +1915,10 @@ fn adbc_catalog_query(statement: &Statement) -> Option<AdbcCatalogQuery> {
     {
         return Some(AdbcCatalogQuery::Constraints);
     }
-    if lower.contains("col_description")
+    // The catalog rewrite in `catalog_compat` may already have replaced
+    // `col_description` with a `pg_description` subquery; recognise both
+    // shapes so the driver's column list stays in attnum order.
+    if (lower.contains("col_description") || lower.contains("pg_description"))
         && lower.contains("pg_catalog.pg_attribute")
         && lower.contains("attr.attnum")
         && !lower.contains("order by")
@@ -2742,6 +2748,32 @@ mod tests {
         );
         // A user query keeps its own array semantics.
         assert!(rewrite_adbc_array_contains("SELECT array_contains($1, x)").is_none());
+    }
+
+    #[test]
+    fn adbc_catalog_query_orders_after_comment_rewrite() {
+        use datafusion_postgres::datafusion_pg_catalog::sql::PostgresCompatibilityParser;
+
+        let sql = "SELECT attr.attname, attr.attnum, \
+                   pg_catalog.col_description(cls.oid, attr.attnum), typ.typname \
+                   FROM pg_catalog.pg_attribute AS attr \
+                   INNER JOIN pg_catalog.pg_class AS cls ON attr.attrelid = cls.oid \
+                   INNER JOIN pg_catalog.pg_namespace AS nsp ON nsp.oid = cls.relnamespace \
+                   INNER JOIN pg_catalog.pg_type AS typ ON attr.atttypid = typ.oid";
+        let rewritten = crate::catalog_compat::rewrite(sql).expect("comment rewrite");
+        let statement = PostgresCompatibilityParser::new()
+            .parse(&rewritten)
+            .expect("parse rewritten ADBC query")
+            .remove(0);
+        match adbc_catalog_query(&statement) {
+            Some(AdbcCatalogQuery::Sql(sql)) => {
+                assert!(
+                    sql.ends_with("ORDER BY attr.attrelid, attr.attnum"),
+                    "{sql}"
+                );
+            }
+            _ => panic!("expected an ordered ADBC catalog query"),
+        }
     }
 
     #[test]

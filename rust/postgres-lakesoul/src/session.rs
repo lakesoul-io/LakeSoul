@@ -759,6 +759,13 @@ impl PgSessionFactory {
 
         let state = context.state();
 
+        // Comments live in the Arrow schema and table properties. Keep a
+        // session-local view so catalog queries do not hit metadata per row.
+        let comment_catalog = Arc::new(crate::comment::CommentCatalog::new(
+            Arc::clone(&self.meta_client),
+            identity.database.clone(),
+        ));
+
         // Report the table's vector columns as the pgvector `vector` type on
         // the wire.  The provider tags the declared vector columns with this
         // marker, the result schemas inherit it, and the encoder picks the
@@ -871,10 +878,19 @@ impl PgSessionFactory {
         config.set_extension(Arc::new(crate::view_catalog::PgViewCatalog(Arc::clone(
             &view_catalog,
         ))));
+        config.set_extension(Arc::new(crate::comment::PgCommentCatalog(Arc::clone(
+            &comment_catalog,
+        ))));
         let mut builder =
             SessionStateBuilder::new_from_existing(state).with_config(config);
         let mut planners = builder.relation_planners().take().unwrap_or_default();
         planners.push(Arc::new(crate::catalog_compat::PgCatalogViewsPlanner));
+        // The comments part works for every session; ACL/policy columns are
+        // added only when `--rbac` created a policy session.
+        planners.push(Arc::new(crate::catalog_compat::PgCatalogAclPlanner::new(
+            policy.clone(),
+            Arc::clone(&comment_catalog),
+        )));
         builder = builder.with_relation_planners(planners);
         if let Some(policy) = &policy {
             // The RLS rule must run before type coercion, so insert it at the
@@ -890,11 +906,6 @@ impl PgSessionFactory {
             builder = builder.with_optimizer_rule(Arc::new(
                 crate::policy_rules::ColumnPrivilegeRule::new(Arc::clone(policy)),
             ));
-            let mut planners = builder.relation_planners().take().unwrap_or_default();
-            planners.push(Arc::new(crate::catalog_compat::PgCatalogAclPlanner::new(
-                Arc::clone(policy),
-            )));
-            builder = builder.with_relation_planners(planners);
         }
         let state = builder.build();
         // Created before the catalog: the catalog pins local table scans to
@@ -910,8 +921,8 @@ impl PgSessionFactory {
             .await
         {
             Ok(tables) => {
-                for table in tables {
-                    let schema = lakesoul_metadata::pg_schema_of(&table);
+                for table in &tables {
+                    let schema = lakesoul_metadata::pg_schema_of(table);
                     if schema == crate::catalog::PUBLIC_SCHEMA {
                         continue;
                     }
@@ -926,6 +937,7 @@ impl PgSessionFactory {
                     seed.domains
                         .push((table.table_name.clone(), table.domain.clone()));
                 }
+                comment_catalog.replace_tables(&tables);
             }
             Err(error) => tracing::warn!(
                 database = %identity.database,
@@ -1011,6 +1023,7 @@ impl PgSessionFactory {
             &identity.user,
             Arc::clone(&effective_user.user),
             policy.clone(),
+            Arc::clone(&comment_catalog),
         );
         // pgvector syntax (`<->`, `<#>`, `<=>` and `'[...]'` literals).  The
         // install rebuilds the state from the existing one, so the LakeSoul
@@ -1024,9 +1037,11 @@ impl PgSessionFactory {
         datafusion_postgres::pgvector::install(&context)
             .map_err(|error| report!("pgvector install: {error}"))?;
         view_catalog.attach_context(&context);
+        comment_catalog.attach_context(&context);
         if let Err(error) = view_catalog.load_all().await {
             tracing::warn!(%error, "loading PostgreSQL views failed");
         }
+        comment_catalog.replace_views(&view_catalog.infos());
         if let Some(jobs) = &self.jobs {
             crate::jobs::register_control_stubs(&context);
             context.register_udtf(

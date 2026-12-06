@@ -28,6 +28,7 @@ The adapter lives in
 - `incremental` with `append`, `merge`, `delete+insert` and the default
   strategy when `unique_key` is simple
 - `on_schema_change`: `ignore`, `fail`, `append_new_columns`
+- `persist_docs` for table and column descriptions
 - custom PostgreSQL schemas, including empty-schema creation before models
 - `--full-refresh`
 - `dbt compile`, `dbt parse`, `dbt show`, `dbt debug`
@@ -36,7 +37,7 @@ Not supported yet:
 
 - materialized views
 - enforced contracts
-- comments, grants and indexes
+- grants and indexes
 - table rename (`ALTER TABLE <table> RENAME`); view rename is supported
 - incremental `microbatch`, custom strategies and predicates
 - expressions in `unique_key`

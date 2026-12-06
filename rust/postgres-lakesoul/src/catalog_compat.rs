@@ -15,7 +15,10 @@
 //!   and `information_schema.column_privileges` virtual tables built from the
 //!   ACL view;
 //! * replaces the stock always-true `has_table_privilege` /
-//!   `has_any_column_privilege` UDFs and adds `has_column_privilege`.
+//!   `has_any_column_privilege` UDFs and adds `has_column_privilege`;
+//! * appends table/column comments to `pg_class`/`pg_attribute` and
+//!   synthesizes `pg_description` from the Arrow field metadata
+//!   (`spark_comment`) and `table_info.properties.comment`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -45,6 +48,7 @@ use lakesoul_metadata::acl::{
     TableAccess,
 };
 
+use crate::comment::CommentCatalog;
 use crate::policy_rules::PolicySession;
 
 const PG_CATALOG: &str = "pg_catalog";
@@ -65,6 +69,7 @@ fn split_table_name(table: &str) -> (&str, &str) {
 pub(crate) fn register_udfs(
     context: &datafusion::prelude::SessionContext,
     policy: Option<Arc<PolicySession>>,
+    comments: Arc<CommentCatalog>,
 ) {
     context.register_udf(ScalarUDF::from(PgClassRls::new(
         "lakesoul_pg_relrowsecurity",
@@ -95,11 +100,14 @@ pub(crate) fn register_udfs(
     context.register_udf(ScalarUDF::from(PgDatabasePrivilege::new(policy.clone())));
     context.register_udf(ScalarUDF::from(PgClassRelacl::new(policy.clone())));
     context.register_udf(ScalarUDF::from(PgAttributeAttacl::new(policy.clone())));
+    context.register_udf(ScalarUDF::from(PgClassComment::new(Arc::clone(&comments))));
+    context.register_udf(ScalarUDF::from(PgAttributeComment::new(comments)));
     context.register_udf(ScalarUDF::from(PolicyRolesText::new(policy.clone())));
     context.register_udf(ScalarUDF::from(RoleMemberOf::new(policy)));
     context.register_udf(ScalarUDF::from(PgGetExprPassthrough));
-    // psql's `\dn+`/`\d+` read comments through `obj_description`; LakeSoul has
-    // no COMMENT storage, so answer NULL instead of failing the catalog query.
+    // psql's `\dn+`/`\d+` read comments through `obj_description`. The
+    // catalog rewrites those calls to the `relcomment`/`attcomment` columns;
+    // this stub covers a direct call that has no relation row to resolve.
     context.register_udf(ScalarUDF::from(PgObjDescription));
 }
 
@@ -822,6 +830,168 @@ impl ScalarUDFImpl for PgClassRelacl {
     }
 }
 
+/// `pg_class` comment for one relation, read from `table_info.properties`.
+#[derive(Debug)]
+struct PgClassComment {
+    comments: Arc<CommentCatalog>,
+}
+
+impl PgClassComment {
+    fn new(comments: Arc<CommentCatalog>) -> Self {
+        Self { comments }
+    }
+}
+
+impl PartialEq for PgClassComment {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.comments, &other.comments)
+    }
+}
+
+impl Eq for PgClassComment {}
+
+impl std::hash::Hash for PgClassComment {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.comments).hash(state);
+    }
+}
+
+impl ScalarUDFImpl for PgClassComment {
+    fn name(&self) -> &str {
+        "lakesoul_pg_relcomment"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::exact(vec![DataType::Utf8, DataType::Utf8], Volatility::Stable)
+            });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let schemas = args.args[0].clone().into_array(args.number_rows)?;
+        let schemas =
+            schemas
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "relation comment lookup requires a text schema name".to_string(),
+                    )
+                })?;
+        let tables = args.args[1].clone().into_array(args.number_rows)?;
+        let tables = tables
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| {
+                DataFusionError::Plan(
+                    "relation comment lookup requires a text relation name".to_string(),
+                )
+            })?;
+        let mut builder = StringBuilder::new();
+        for index in 0..args.number_rows {
+            if schemas.is_null(index) || tables.is_null(index) {
+                builder.append_null();
+                continue;
+            }
+            match self
+                .comments
+                .table_comment(schemas.value(index), tables.value(index))
+            {
+                Some(comment) => builder.append_value(comment),
+                None => builder.append_null(),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+    }
+}
+
+/// `pg_attribute` column comment, read from the field's `spark_comment`.
+#[derive(Debug)]
+struct PgAttributeComment {
+    comments: Arc<CommentCatalog>,
+}
+
+impl PgAttributeComment {
+    fn new(comments: Arc<CommentCatalog>) -> Self {
+        Self { comments }
+    }
+}
+
+impl PartialEq for PgAttributeComment {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.comments, &other.comments)
+    }
+}
+
+impl Eq for PgAttributeComment {}
+
+impl std::hash::Hash for PgAttributeComment {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.comments).hash(state);
+    }
+}
+
+impl ScalarUDFImpl for PgAttributeComment {
+    fn name(&self) -> &str {
+        "lakesoul_pg_attcomment"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::exact(
+                    vec![DataType::Utf8, DataType::Utf8, DataType::Utf8],
+                    Volatility::Stable,
+                )
+            });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let arrays: Vec<ArrayRef> = args
+            .args
+            .iter()
+            .map(|value| value.clone().into_array(args.number_rows))
+            .collect::<DFResult<_>>()?;
+        let strings: Vec<&StringArray> = arrays
+            .iter()
+            .map(|array| {
+                array.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "column comment lookup requires text arguments".to_string(),
+                    )
+                })
+            })
+            .collect::<DFResult<_>>()?;
+        let mut builder = StringBuilder::new();
+        for index in 0..args.number_rows {
+            if strings.iter().any(|array| array.is_null(index)) {
+                builder.append_null();
+                continue;
+            }
+            match self.comments.column_comment(
+                strings[0].value(index),
+                strings[1].value(index),
+                strings[2].value(index),
+            ) {
+                Some(comment) => builder.append_value(comment),
+                None => builder.append_null(),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+    }
+}
+
 /// `pg_attribute.attacl` for the connection's explicit column grants.
 #[derive(Debug)]
 struct PgAttributeAttacl {
@@ -1062,7 +1232,10 @@ fn attacl_text(access: &TableAccess, column: &str) -> Option<String> {
     ))
 }
 
-/// `obj_description(oid[, catalog])`: comments are not stored, so NULL.
+/// `obj_description(oid[, catalog])` fallback for a direct OID call that is
+/// not part of a `pg_class`/`pg_attribute` catalog query. Table/column
+/// comments are exposed as `relcomment`/`attcomment` and rewritten by
+/// [`rewrite`]; this stub keeps an unresolvable direct call from failing.
 #[derive(Debug, PartialEq, Eq, Hash)]
 struct PgObjDescription;
 
@@ -1399,6 +1572,241 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
         .or_else(|| rewrite_permissions_query(sql))
         .or_else(|| rewrite_roles_query(sql))
         .or_else(|| rewrite_namespace_query(sql))
+        .or_else(|| rewrite_comment_functions(sql))
+}
+
+/// Rewrite the two PostgreSQL comment functions in catalog queries to the
+/// columns the `pg_class`/`pg_attribute` planners append.
+///
+/// psql's `\d+` calls `col_description(a.attrelid, a.attnum)` and its
+/// `\dt+`/`\dv+` call `obj_description(c.oid, 'pg_class')`. The qualified
+/// catalog shape is rewritten to the `attcomment`/`relcomment` columns the
+/// planners append; a direct OID call is rewritten to a scalar subquery over
+/// the synthesized `pg_description` table. Namespace comments have no storage
+/// yet and are left as the NULL-returning stub.
+fn rewrite_comment_functions(sql: &str) -> Option<String> {
+    let mut sql = sql.to_string();
+    let mut changed = false;
+    for (function, kind) in [
+        ("col_description", CommentFunction::Column),
+        ("obj_description", CommentFunction::Object),
+    ] {
+        let mut search_from = 0;
+        while let Some(call) = find_function_call(&sql, function, search_from) {
+            let Some(replacement) = comment_replacement(&call.args, kind) else {
+                search_from = call.end;
+                continue;
+            };
+            let mut next = String::with_capacity(sql.len());
+            next.push_str(&sql[..call.start]);
+            next.push_str(&replacement);
+            next.push_str(&sql[call.end..]);
+            search_from = call.start + replacement.len();
+            sql = next;
+            changed = true;
+        }
+    }
+    // JDBC's comment reflection filters `pg_description.classoid` with the
+    // unqualified `pg_class` input. The stock regclass lookup resolves an
+    // unqualified name through `current_schema()` (public), so qualify the
+    // catalog relation when the query actually reads `pg_description`.
+    if sql.to_ascii_lowercase().contains("pg_description") {
+        let qualified =
+            sql.replace("'pg_class'::regclass", "'pg_catalog.pg_class'::regclass");
+        if qualified != sql {
+            sql = qualified;
+            changed = true;
+        }
+    }
+    changed.then_some(sql)
+}
+
+#[derive(Clone, Copy)]
+enum CommentFunction {
+    Column,
+    Object,
+}
+
+struct FunctionCall {
+    start: usize,
+    end: usize,
+    args: Vec<String>,
+}
+
+fn find_function_call(sql: &str, function: &str, from: usize) -> Option<FunctionCall> {
+    let lower = sql.to_ascii_lowercase();
+    let mut search = from.min(sql.len());
+    while let Some(relative) = lower[search..].find(function) {
+        let name_start = search + relative;
+        let before = &lower[..name_start];
+        let prefix = if before.ends_with("pg_catalog.") {
+            name_start - "pg_catalog.".len()
+        } else {
+            name_start
+        };
+        // Do not match a longer identifier such as `my_col_description`.
+        if prefix > 0 {
+            let previous = lower[..prefix].chars().next_back();
+            if previous.is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
+                search = name_start + function.len();
+                continue;
+            }
+        }
+        let after_name = name_start + function.len();
+        let rest = &sql[after_name..];
+        let Some(open_offset) = rest.find('(') else {
+            search = after_name;
+            continue;
+        };
+        if !rest[..open_offset].trim().is_empty() {
+            search = after_name;
+            continue;
+        }
+        let open = after_name + open_offset;
+        let close = matching_paren(sql, open)?;
+        let args = split_function_args(&sql[open + 1..close]);
+        return Some(FunctionCall {
+            start: prefix,
+            end: close + 1,
+            args,
+        });
+    }
+    None
+}
+
+fn matching_paren(sql: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = sql[open..].char_indices();
+    while let Some((offset, ch)) = chars.next() {
+        if let Some(active) = quote {
+            if ch == active {
+                // A doubled single quote inside a string is an escaped quote.
+                if active == '\'' && sql[open + offset + 1..].starts_with(active) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            } else if ch == '\\' && active == '\'' {
+                // Backslash escapes are accepted by PostgreSQL string
+                // literals; skip the next character.
+                chars.next();
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_function_args(args: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut chars = args.char_indices();
+    while let Some((offset, ch)) = chars.next() {
+        if let Some(active) = quote {
+            if ch == active {
+                if active == '\'' && args[offset + 1..].starts_with(active) {
+                    chars.next();
+                } else {
+                    quote = None;
+                }
+            } else if ch == '\\' && active == '\'' {
+                chars.next();
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                result.push(args[start..offset].trim().to_string());
+                start = offset + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    result.push(args[start..].trim().to_string());
+    result
+}
+
+fn comment_replacement(args: &[String], kind: CommentFunction) -> Option<String> {
+    match kind {
+        CommentFunction::Column => {
+            let [relation, column] = args else {
+                return None;
+            };
+            // The catalog query shape: use the comment column the
+            // `pg_attribute` planner already joined in.
+            if let (Some(relation), Some(column)) = (
+                qualified_member(relation, "attrelid"),
+                qualified_member(column, "attnum"),
+            ) && relation == column
+            {
+                return Some(format!("{relation}.attcomment"));
+            }
+            // A direct OID call: answer it from the synthesized
+            // `pg_description` table.
+            Some(format!(
+                "(SELECT max(description) FROM pg_catalog.pg_description \
+                 WHERE objoid = ({}) AND objsubid = ({}) \
+                   AND classoid = 'pg_catalog.pg_class'::regclass)",
+                args[0], args[1]
+            ))
+        }
+        CommentFunction::Object => {
+            let [object, catalog] = args else {
+                return None;
+            };
+            let catalog = catalog
+                .trim_end_matches("::regclass")
+                .trim()
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            let catalog = catalog
+                .strip_prefix("pg_catalog.")
+                .unwrap_or(catalog.as_str())
+                .to_string();
+            if catalog != "pg_class" {
+                return None;
+            }
+            if let Some(object) = qualified_member(object, "oid") {
+                return Some(format!("{object}.relcomment"));
+            }
+            Some(format!(
+                "(SELECT max(description) FROM pg_catalog.pg_description \
+                 WHERE objoid = ({}) AND objsubid = 0 \
+                   AND classoid = 'pg_catalog.pg_class'::regclass)",
+                args[0]
+            ))
+        }
+    }
+}
+
+fn qualified_member(expression: &str, member: &str) -> Option<String> {
+    let expression = expression.trim();
+    let (relation, field) = expression.rsplit_once('.')?;
+    let relation = relation.trim();
+    if !relation
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '"')
+    {
+        return None;
+    }
+    (field.trim().eq_ignore_ascii_case(member)).then(|| relation.to_string())
 }
 
 /// psql `\dn+`: the stock `pg_namespace.nspacl` is text, not an array, so
@@ -1581,15 +1989,22 @@ impl RelationPlanner for PgCatalogViewsPlanner {
     }
 }
 
-/// Relation planner for the virtual RLS catalog tables.
+/// Relation planner for the virtual RLS/ACL catalog tables and comments.
+///
+/// Comments are resolved for every session; ACL columns only exist when
+/// `--rbac` supplied a policy session.
 #[derive(Debug)]
 pub(crate) struct PgCatalogAclPlanner {
-    policy: Arc<PolicySession>,
+    policy: Option<Arc<PolicySession>>,
+    comments: Arc<CommentCatalog>,
 }
 
 impl PgCatalogAclPlanner {
-    pub(crate) fn new(policy: Arc<PolicySession>) -> Self {
-        Self { policy }
+    pub(crate) fn new(
+        policy: Option<Arc<PolicySession>>,
+        comments: Arc<CommentCatalog>,
+    ) -> Self {
+        Self { policy, comments }
     }
 }
 
@@ -1619,6 +2034,12 @@ impl RelationPlanner for PgCatalogAclPlanner {
         if pg_catalog && parts.len() <= 2 {
             let table = parts.last().copied().unwrap_or_default();
             match table {
+                "pg_description" => {
+                    let plan = pg_description_plan(&self.comments)?;
+                    return Ok(RelationPlanning::Planned(Box::new(
+                        PlannedRelation::new(plan, alias.clone()),
+                    )));
+                }
                 "pg_class" => {
                     let table_ref = TableReference::Partial {
                         schema: PG_CATALOG.into(),
@@ -1627,7 +2048,12 @@ impl RelationPlanner for PgCatalogAclPlanner {
                     let source = context
                         .context_provider()
                         .get_table_source(table_ref.clone())?;
-                    let plan = pg_class_plan(source, table_ref, &self.policy)?;
+                    let plan = pg_class_plan(
+                        source,
+                        table_ref,
+                        self.policy.as_ref(),
+                        &self.comments,
+                    )?;
                     return Ok(RelationPlanning::Planned(Box::new(
                         PlannedRelation::new(plan, alias.clone()),
                     )));
@@ -1640,59 +2066,70 @@ impl RelationPlanner for PgCatalogAclPlanner {
                     let source = context
                         .context_provider()
                         .get_table_source(table_ref.clone())?;
-                    let plan = pg_attribute_plan(source, table_ref, &self.policy)?;
-                    return Ok(RelationPlanning::Planned(Box::new(
-                        PlannedRelation::new(plan, alias.clone()),
-                    )));
-                }
-                "pg_policy" | "pg_policies" => {
-                    let table_ref = TableReference::Partial {
-                        schema: PG_CATALOG.into(),
-                        table: table.into(),
-                    };
-                    let provider: Arc<dyn TableProvider> = Arc::new(AclPolicyTable::new(
-                        Arc::clone(&self.policy),
-                        table == "pg_policy",
-                    ));
-                    let plan = virtual_table_plan(provider, table_ref)?;
-                    return Ok(RelationPlanning::Planned(Box::new(
-                        PlannedRelation::new(plan, alias.clone()),
-                    )));
-                }
-                "pg_roles" | "pg_auth_members" => {
-                    let table_ref = TableReference::Partial {
-                        schema: PG_CATALOG.into(),
-                        table: table.into(),
-                    };
-                    let provider: Arc<dyn TableProvider> = match table {
-                        "pg_roles" => {
-                            Arc::new(AclRolesTable::new(Arc::clone(&self.policy)))
-                        }
-                        _ => Arc::new(AclAuthMembersTable::new(Arc::clone(&self.policy))),
-                    };
-                    let plan = virtual_table_plan(provider, table_ref)?;
+                    let plan = pg_attribute_plan(
+                        source,
+                        table_ref,
+                        self.policy.as_ref(),
+                        &self.comments,
+                    )?;
                     return Ok(RelationPlanning::Planned(Box::new(
                         PlannedRelation::new(plan, alias.clone()),
                     )));
                 }
                 _ => {}
             }
+            if let Some(policy) = &self.policy {
+                match table {
+                    "pg_policy" | "pg_policies" => {
+                        let table_ref = TableReference::Partial {
+                            schema: PG_CATALOG.into(),
+                            table: table.into(),
+                        };
+                        let provider: Arc<dyn TableProvider> = Arc::new(
+                            AclPolicyTable::new(Arc::clone(policy), table == "pg_policy"),
+                        );
+                        let plan = virtual_table_plan(provider, table_ref)?;
+                        return Ok(RelationPlanning::Planned(Box::new(
+                            PlannedRelation::new(plan, alias.clone()),
+                        )));
+                    }
+                    "pg_roles" | "pg_auth_members" => {
+                        let table_ref = TableReference::Partial {
+                            schema: PG_CATALOG.into(),
+                            table: table.into(),
+                        };
+                        let provider: Arc<dyn TableProvider> = match table {
+                            "pg_roles" => {
+                                Arc::new(AclRolesTable::new(Arc::clone(policy)))
+                            }
+                            _ => Arc::new(AclAuthMembersTable::new(Arc::clone(policy))),
+                        };
+                        let plan = virtual_table_plan(provider, table_ref)?;
+                        return Ok(RelationPlanning::Planned(Box::new(
+                            PlannedRelation::new(plan, alias.clone()),
+                        )));
+                    }
+                    _ => {}
+                }
+            }
         }
 
-        if let [INFORMATION_SCHEMA, table] = parts.as_slice() {
+        if let (Some(policy), [INFORMATION_SCHEMA, table]) =
+            (&self.policy, parts.as_slice())
+        {
             let provider: Option<Arc<dyn TableProvider>> = match *table {
-                "column_privileges" | "role_column_grants" => Some(Arc::new(
-                    AclColumnPrivilegesTable::new(Arc::clone(&self.policy)),
-                )),
-                "table_privileges" | "role_table_grants" => Some(Arc::new(
-                    AclTablePrivilegesTable::new(Arc::clone(&self.policy)),
-                )),
-                "applicable_roles" => Some(Arc::new(AclApplicableRolesTable::new(
-                    Arc::clone(&self.policy),
-                ))),
-                "enabled_roles" => Some(Arc::new(AclEnabledRolesTable::new(Arc::clone(
-                    &self.policy,
-                )))),
+                "column_privileges" | "role_column_grants" => {
+                    Some(Arc::new(AclColumnPrivilegesTable::new(Arc::clone(policy))))
+                }
+                "table_privileges" | "role_table_grants" => {
+                    Some(Arc::new(AclTablePrivilegesTable::new(Arc::clone(policy))))
+                }
+                "applicable_roles" => {
+                    Some(Arc::new(AclApplicableRolesTable::new(Arc::clone(policy))))
+                }
+                "enabled_roles" => {
+                    Some(Arc::new(AclEnabledRolesTable::new(Arc::clone(policy))))
+                }
                 _ => None,
             };
             if let Some(provider) = provider {
@@ -1815,15 +2252,15 @@ fn information_schema_views_plan(
 /// `ContextProvider::get_table_source` cannot fetch `pg_namespace` while
 /// rewriting a plain `pg_class` query. The catalog's dynamic table constructor
 /// is synchronous, so this future is ready and does not block a runtime.
-fn pg_namespace_source(policy: &Arc<PolicySession>) -> DFResult<Arc<dyn TableSource>> {
-    pg_catalog_source(policy, "pg_namespace")
+fn pg_namespace_source(comments: &Arc<CommentCatalog>) -> DFResult<Arc<dyn TableSource>> {
+    pg_catalog_source(comments, "pg_namespace")
 }
 
 fn pg_catalog_source(
-    policy: &Arc<PolicySession>,
+    comments: &Arc<CommentCatalog>,
     table: &str,
 ) -> DFResult<Arc<dyn TableSource>> {
-    let context = policy.session_context().ok_or_else(|| {
+    let context = comments.session_context().ok_or_else(|| {
         DataFusionError::Plan("the session has been closed".to_string())
     })?;
     let state = context.state();
@@ -1841,17 +2278,19 @@ fn pg_catalog_source(
     Ok(Arc::new(DefaultTableSource::new(provider)))
 }
 
-/// Wrap the stock `pg_class` scan so the two RLS columns come from the
-/// connection's ACL view.
+/// Wrap the stock `pg_class` scan so comments are read from the Arrow
+/// schema/table properties and, under `--rbac`, the RLS/ACL columns come from
+/// the connection's ACL view.
 fn pg_class_plan(
     source: Arc<dyn TableSource>,
     table_ref: TableReference,
-    policy: &Arc<PolicySession>,
+    policy: Option<&Arc<PolicySession>>,
+    comments: &Arc<CommentCatalog>,
 ) -> DFResult<LogicalPlan> {
     let scan = LogicalPlanBuilder::scan(table_ref.clone(), source, None)?.build()?;
     let schema = scan.schema().clone();
     // `pg_class.relnamespace` is the namespace OID. Join the stock
-    // `pg_namespace` relation so ACL/RLS columns are resolved for the exact
+    // `pg_namespace` relation so ACL/RLS/comments are resolved for the exact
     // (schema, relname) pair; a bare relname is ambiguous when public.t and
     // marts.t both exist.
     let namespace_ref = TableReference::Partial {
@@ -1860,7 +2299,7 @@ fn pg_class_plan(
     };
     let namespace_scan = LogicalPlanBuilder::scan(
         namespace_ref.clone(),
-        pg_namespace_source(policy)?,
+        pg_namespace_source(comments)?,
         None,
     )?
     .build()?;
@@ -1877,20 +2316,19 @@ fn pg_class_plan(
         .build()?;
     let rls = Arc::new(ScalarUDF::from(PgClassRls::new(
         "lakesoul_pg_relrowsecurity",
-        Some(Arc::clone(policy)),
+        policy.cloned(),
         false,
     )));
     let forced = Arc::new(ScalarUDF::from(PgClassRls::new(
         "lakesoul_pg_relforcerowsecurity",
-        Some(Arc::clone(policy)),
+        policy.cloned(),
         true,
     )));
-    let relacl = Arc::new(ScalarUDF::from(PgClassRelacl::new(Some(Arc::clone(
-        policy,
-    )))));
+    let relacl = Arc::new(ScalarUDF::from(PgClassRelacl::new(policy.cloned())));
+    let relcomment = Arc::new(ScalarUDF::from(PgClassComment::new(Arc::clone(comments))));
     let relname = || DfExpr::Column(Column::new(Some(table_ref.clone()), "relname"));
     let nspname = || DfExpr::Column(Column::new(Some(namespace_ref.clone()), "nspname"));
-    let mut expressions = Vec::with_capacity(schema.fields().len() + 1);
+    let mut expressions = Vec::with_capacity(schema.fields().len() + 2);
     for field in schema.fields() {
         let expression = match field.name().as_str() {
             "relrowsecurity" => DfExpr::ScalarFunction(
@@ -1924,13 +2362,24 @@ fn pg_class_plan(
         ))
         .alias("relacl"),
     );
+    expressions.push(
+        DfExpr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction::new_udf(
+            Arc::clone(&relcomment),
+            vec![nspname(), relname()],
+        ))
+        .alias("relcomment"),
+    );
     let mut fields: Vec<(Option<TableReference>, Arc<Field>)> = schema
         .iter()
         .map(|(qualifier, field)| (qualifier.cloned(), Arc::new(field.as_ref().clone())))
         .collect();
     fields.push((
-        qualifier,
+        qualifier.clone(),
         Arc::new(Field::new("relacl", DataType::Utf8, true)),
+    ));
+    fields.push((
+        qualifier,
+        Arc::new(Field::new("relcomment", DataType::Utf8, true)),
     ));
     let out_schema = Arc::new(DFSchema::new_with_metadata(
         fields,
@@ -1949,13 +2398,16 @@ fn pg_class_plan(
         .build()
 }
 
-/// Append `attacl` to the stock `pg_attribute` scan. The attribute row only
-/// carries `attrelid`; join `pg_class` and `pg_namespace` to resolve the
-/// (schema, table, column) key the ACL view uses.
+/// Append `attacl` and `attcomment` to the stock `pg_attribute` scan.
+///
+/// The attribute row only carries `attrelid`; join `pg_class` and
+/// `pg_namespace` to resolve the (schema, table, column) key used by the ACL
+/// view and the comment catalog.
 fn pg_attribute_plan(
     source: Arc<dyn TableSource>,
     table_ref: TableReference,
-    policy: &Arc<PolicySession>,
+    policy: Option<&Arc<PolicySession>>,
+    comments: &Arc<CommentCatalog>,
 ) -> DFResult<LogicalPlan> {
     let scan = LogicalPlanBuilder::scan(table_ref.clone(), source, None)?.build()?;
     let schema = scan.schema().clone();
@@ -1965,7 +2417,7 @@ fn pg_attribute_plan(
     };
     let class_scan = LogicalPlanBuilder::scan(
         class_ref.clone(),
-        pg_catalog_source(policy, "pg_class")?,
+        pg_catalog_source(comments, "pg_class")?,
         None,
     )?
     .build()?;
@@ -1986,7 +2438,7 @@ fn pg_attribute_plan(
     };
     let namespace_scan = LogicalPlanBuilder::scan(
         namespace_ref.clone(),
-        pg_namespace_source(policy)?,
+        pg_namespace_source(comments)?,
         None,
     )?
     .build()?;
@@ -2001,50 +2453,77 @@ fn pg_attribute_plan(
             None,
         )?
         .build()?;
-    let attacl = Arc::new(ScalarUDF::from(PgAttributeAttacl::new(Some(Arc::clone(
-        policy,
-    )))));
+    let attacl = Arc::new(ScalarUDF::from(PgAttributeAttacl::new(policy.cloned())));
+    let attcomment = Arc::new(ScalarUDF::from(PgAttributeComment::new(Arc::clone(
+        comments,
+    ))));
+    let nspname = || DfExpr::Column(Column::new(Some(namespace_ref.clone()), "nspname"));
+    let relname = || DfExpr::Column(Column::new(Some(class_ref.clone()), "relname"));
+    let attname = || DfExpr::Column(Column::new(Some(table_ref.clone()), "attname"));
     let attacl_expr = || {
         DfExpr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction::new_udf(
             Arc::clone(&attacl),
-            vec![
-                DfExpr::Column(Column::new(Some(namespace_ref.clone()), "nspname")),
-                DfExpr::Column(Column::new(Some(class_ref.clone()), "relname")),
-                DfExpr::Column(Column::new(Some(table_ref.clone()), "attname")),
-            ],
+            vec![nspname(), relname(), attname()],
         ))
         .alias("attacl")
+    };
+    let attcomment_expr = || {
+        DfExpr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction::new_udf(
+            Arc::clone(&attcomment),
+            vec![nspname(), relname(), attname()],
+        ))
+        .alias("attcomment")
     };
     let qualifier = schema
         .iter()
         .next()
         .and_then(|(qualifier, _)| qualifier.cloned());
-    let mut expressions = Vec::with_capacity(schema.fields().len() + 1);
+    let mut expressions = Vec::with_capacity(schema.fields().len() + 2);
     let mut fields: Vec<(Option<TableReference>, Arc<Field>)> = Vec::new();
     let mut has_attacl = false;
+    let mut has_attcomment = false;
     for field in schema.fields() {
-        if field.name() == "attacl" {
-            // The stock catalog has the column but leaves it empty; replace
-            // it in place so the projection has no duplicate field.
-            expressions.push(attacl_expr());
-            fields.push((
-                qualifier.clone(),
-                Arc::new(Field::new("attacl", DataType::Utf8, true)),
-            ));
-            has_attacl = true;
-        } else {
-            expressions.push(DfExpr::Column(Column::new(
-                Some(table_ref.clone()),
-                field.name(),
-            )));
-            fields.push((qualifier.clone(), Arc::new(field.as_ref().clone())));
+        match field.name().as_str() {
+            "attacl" => {
+                // The stock catalog has the column but leaves it empty;
+                // replace it in place so the projection has no duplicate
+                // field.
+                expressions.push(attacl_expr());
+                fields.push((
+                    qualifier.clone(),
+                    Arc::new(Field::new("attacl", DataType::Utf8, true)),
+                ));
+                has_attacl = true;
+            }
+            "attcomment" => {
+                expressions.push(attcomment_expr());
+                fields.push((
+                    qualifier.clone(),
+                    Arc::new(Field::new("attcomment", DataType::Utf8, true)),
+                ));
+                has_attcomment = true;
+            }
+            _ => {
+                expressions.push(DfExpr::Column(Column::new(
+                    Some(table_ref.clone()),
+                    field.name(),
+                )));
+                fields.push((qualifier.clone(), Arc::new(field.as_ref().clone())));
+            }
         }
     }
     if !has_attacl {
         expressions.push(attacl_expr());
         fields.push((
-            qualifier,
+            qualifier.clone(),
             Arc::new(Field::new("attacl", DataType::Utf8, true)),
+        ));
+    }
+    if !has_attcomment {
+        expressions.push(attcomment_expr());
+        fields.push((
+            qualifier,
+            Arc::new(Field::new("attcomment", DataType::Utf8, true)),
         ));
     }
     let out_schema = Arc::new(DFSchema::new_with_metadata(
@@ -2062,6 +2541,188 @@ fn pg_attribute_plan(
             table: "pg_attribute".into(),
         })?
         .build()
+}
+
+/// Synthesize `pg_description` from the table/column comments.
+///
+/// The stock table is empty. Rows carry the same synthetic `pg_class` OID a
+/// `pg_class` scan reports, so clients can join `objoid = c.oid` and filter
+/// `classoid = 'pg_catalog.pg_class'::regclass` exactly as they do on PostgreSQL.
+fn pg_description_plan(comments: &Arc<CommentCatalog>) -> DFResult<LogicalPlan> {
+    let classoid = pg_class_oid_plan(comments)?;
+    let tables = pg_table_descriptions(comments, classoid.clone())?;
+    let columns = pg_column_descriptions(comments, classoid)?;
+    LogicalPlanBuilder::from(tables)
+        .union(columns)?
+        .alias(TableReference::Partial {
+            schema: PG_CATALOG.into(),
+            table: "pg_description".into(),
+        })?
+        .build()
+}
+
+fn pg_scan(
+    comments: &Arc<CommentCatalog>,
+    table: &str,
+    alias: &str,
+) -> DFResult<LogicalPlan> {
+    let reference = TableReference::Partial {
+        schema: PG_CATALOG.into(),
+        table: table.into(),
+    };
+    LogicalPlanBuilder::scan(reference, pg_catalog_source(comments, table)?, None)?
+        .alias(TableReference::from(alias))?
+        .build()
+}
+
+fn pg_column(alias: &str, column: &str) -> DfExpr {
+    DfExpr::Column(Column::new(Some(TableReference::from(alias)), column))
+}
+
+fn pg_string(value: &str) -> DfExpr {
+    DfExpr::Literal(ScalarValue::Utf8(Some(value.to_string())), None)
+}
+
+fn pg_int(value: i32) -> DfExpr {
+    DfExpr::Literal(ScalarValue::Int32(Some(value)), None)
+}
+
+/// The OID of the `pg_class` catalog relation itself, as assigned by the same
+/// stock catalog scan the surrounding query uses.
+fn pg_class_oid_plan(comments: &Arc<CommentCatalog>) -> DFResult<LogicalPlan> {
+    let class = pg_scan(comments, "pg_class", "lakesoul_cls")?;
+    let namespace = pg_scan(comments, "pg_namespace", "lakesoul_nsp")?;
+    let joined = LogicalPlanBuilder::from(class)
+        .join(
+            namespace,
+            JoinType::Inner,
+            (
+                vec![Column::new(
+                    Some(TableReference::from("lakesoul_cls")),
+                    "relnamespace",
+                )],
+                vec![Column::new(
+                    Some(TableReference::from("lakesoul_nsp")),
+                    "oid",
+                )],
+            ),
+            None,
+        )?
+        .filter(
+            pg_column("lakesoul_nsp", "nspname")
+                .eq(pg_string(PG_CATALOG))
+                .and(pg_column("lakesoul_cls", "relname").eq(pg_string("pg_class"))),
+        )?
+        .project(vec![pg_column("lakesoul_cls", "oid").alias("classoid")])?
+        .build()?;
+    Ok(joined)
+}
+
+fn pg_table_descriptions(
+    comments: &Arc<CommentCatalog>,
+    classoid: LogicalPlan,
+) -> DFResult<LogicalPlan> {
+    let class = pg_scan(comments, "pg_class", "c")?;
+    let namespace = pg_scan(comments, "pg_namespace", "n")?;
+    let joined = LogicalPlanBuilder::from(class)
+        .join(
+            namespace,
+            JoinType::Inner,
+            (
+                vec![Column::new(Some(TableReference::from("c")), "relnamespace")],
+                vec![Column::new(Some(TableReference::from("n")), "oid")],
+            ),
+            None,
+        )?
+        .cross_join(classoid)?
+        .project(vec![
+            pg_column("c", "oid").alias("objoid"),
+            DfExpr::Column(Column::new(None::<TableReference>, "classoid"))
+                .alias("classoid"),
+            pg_int(0).alias("objsubid"),
+            scalar(
+                PgClassComment::new(Arc::clone(comments)),
+                vec![pg_column("n", "nspname"), pg_column("c", "relname")],
+            )
+            .alias("description"),
+        ])?
+        .filter(
+            DfExpr::Column(Column::new(None::<TableReference>, "description"))
+                .is_not_null(),
+        )?
+        .build()?;
+    Ok(joined)
+}
+
+fn pg_column_descriptions(
+    comments: &Arc<CommentCatalog>,
+    classoid: LogicalPlan,
+) -> DFResult<LogicalPlan> {
+    let attribute = pg_scan(comments, "pg_attribute", "a")?;
+    let class = pg_scan(comments, "pg_class", "c")?;
+    let namespace = pg_scan(comments, "pg_namespace", "n")?;
+    let with_class = LogicalPlanBuilder::from(attribute)
+        .join(
+            class,
+            JoinType::Inner,
+            (
+                vec![Column::new(Some(TableReference::from("a")), "attrelid")],
+                vec![Column::new(Some(TableReference::from("c")), "oid")],
+            ),
+            None,
+        )?
+        .build()?;
+    let joined = LogicalPlanBuilder::from(with_class)
+        .join(
+            namespace,
+            JoinType::Inner,
+            (
+                vec![Column::new(Some(TableReference::from("c")), "relnamespace")],
+                vec![Column::new(Some(TableReference::from("n")), "oid")],
+            ),
+            None,
+        )?
+        .filter(
+            pg_column("a", "attnum")
+                .gt(DfExpr::Literal(ScalarValue::Int16(Some(0)), None))
+                .and(
+                    pg_column("a", "attisdropped")
+                        .eq(DfExpr::Literal(ScalarValue::Boolean(Some(false)), None)),
+                ),
+        )?
+        .cross_join(classoid)?
+        .project(vec![
+            pg_column("c", "oid").alias("objoid"),
+            DfExpr::Column(Column::new(None::<TableReference>, "classoid"))
+                .alias("classoid"),
+            DfExpr::Cast(datafusion::logical_expr::expr::Cast::new(
+                Box::new(pg_column("a", "attnum")),
+                DataType::Int32,
+            ))
+            .alias("objsubid"),
+            scalar(
+                PgAttributeComment::new(Arc::clone(comments)),
+                vec![
+                    pg_column("n", "nspname"),
+                    pg_column("c", "relname"),
+                    pg_column("a", "attname"),
+                ],
+            )
+            .alias("description"),
+        ])?
+        .filter(
+            DfExpr::Column(Column::new(None::<TableReference>, "description"))
+                .is_not_null(),
+        )?
+        .build()?;
+    Ok(joined)
+}
+
+fn scalar<T: ScalarUDFImpl + 'static>(function: T, args: Vec<DfExpr>) -> DfExpr {
+    DfExpr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction::new_udf(
+        Arc::new(ScalarUDF::from(function)),
+        args,
+    ))
 }
 
 /// Resolve one `pg_class` row to its table ACL by the exact (schema, name)
@@ -3183,6 +3844,55 @@ ORDER BY 1;";
         );
         assert!(rewritten.contains("n.nspacl AS \"Access privileges\""));
         assert!(rewritten.contains("obj_description(n.oid, 'pg_namespace')"));
+    }
+
+    #[test]
+    fn rewrites_the_psql_column_description_query() {
+        let sql = "SELECT a.attname, pg_catalog.col_description(a.attrelid, a.attnum) \
+                   AS \"Description\" FROM pg_catalog.pg_attribute a \
+                   WHERE a.attnum > 0";
+        let rewritten = rewrite(sql).expect("psql column description query");
+        assert!(rewritten.contains("a.attcomment AS \"Description\""));
+        assert!(!rewritten.contains("col_description"));
+    }
+
+    #[test]
+    fn rewrites_the_psql_table_description_query() {
+        let sql = "SELECT c.relname, obj_description(c.oid, 'pg_class') AS \"Description\" \
+                   FROM pg_catalog.pg_class c";
+        let rewritten = rewrite(sql).expect("psql table description query");
+        assert!(rewritten.contains("c.relcomment AS \"Description\""));
+        assert!(!rewritten.contains("obj_description"));
+    }
+
+    #[test]
+    fn rewrites_direct_comment_functions() {
+        let column =
+            rewrite("SELECT col_description(1, 2)").expect("direct column lookup");
+        assert!(column.contains("FROM pg_catalog.pg_description"));
+        assert!(column.contains("objsubid = (2)"));
+
+        let table = rewrite("SELECT obj_description(1, 'pg_class')")
+            .expect("direct table lookup");
+        assert!(table.contains("FROM pg_catalog.pg_description"));
+        assert!(table.contains("objsubid = 0"));
+
+        let regclass =
+            rewrite("SELECT obj_description('comment_schema.t'::regclass, 'pg_class')")
+                .expect("direct regclass lookup");
+        assert!(regclass.contains("objoid = ('comment_schema.t'::regclass)"));
+
+        assert!(
+            rewrite("SELECT obj_description(1, 'pg_namespace')").is_none(),
+            "namespace comments have no storage yet"
+        );
+
+        let description = rewrite(
+            "SELECT description FROM pg_description \
+             WHERE classoid = 'pg_class'::regclass",
+        )
+        .expect("pg_description classoid");
+        assert!(description.contains("classoid = 'pg_catalog.pg_class'::regclass"));
     }
 
     #[test]

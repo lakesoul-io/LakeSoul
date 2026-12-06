@@ -164,8 +164,12 @@ fn action(operation: &AlterTableOperation) -> PgWireResult<AlterAction> {
                 ));
             }
             let name = normalize_column_ident(&column_def.name)?;
+            let mut comment = None;
             for option in &column_def.options {
                 match &option.option {
+                    ColumnOption::Comment(value) => {
+                        comment = Some(value.clone());
+                    }
                     ColumnOption::Null => {}
                     ColumnOption::NotNull => {
                         return Err(feature_not_supported(format!(
@@ -193,12 +197,15 @@ fn action(operation: &AlterTableOperation) -> PgWireResult<AlterAction> {
                     }
                 }
             }
+            let mut field =
+                crate::pg_types::field_for_sql_type(&name, &column_def.data_type, true)?;
+            if let Some(comment) = comment {
+                let mut metadata = field.metadata().clone();
+                metadata.insert(crate::comment::SPARK_COMMENT_KEY.to_string(), comment);
+                field = field.with_metadata(metadata);
+            }
             Ok(AlterAction::AddColumn {
-                field: crate::pg_types::field_for_sql_type(
-                    &name,
-                    &column_def.data_type,
-                    true,
-                )?,
+                field,
                 if_not_exists: *if_not_exists,
             })
         }
