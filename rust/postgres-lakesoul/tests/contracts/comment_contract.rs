@@ -184,6 +184,37 @@ async fn comment_contract() -> Result<()> {
                     == Some("updated body comment".to_string()),
                 "direct col_description must use pg_description"
             );
+            ensure!(
+                text(
+                    h,
+                    "SELECT pg_catalog.col_description(c.oid, a.attnum) \
+                     FROM pg_catalog.pg_attribute a \
+                     JOIN pg_catalog.pg_class c ON a.attrelid = c.oid \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = 'comment_schema' AND c.relname = 't' \
+                       AND a.attname = 'body'"
+                )
+                .await?
+                    == Some("updated body comment".to_string()),
+                "correlated col_description must be aggregated"
+            );
+            ensure!(
+                text(
+                    h,
+                    "SELECT pg_catalog.col_description(cls.oid, attr.attnum) \
+                     FROM pg_catalog.pg_attribute AS attr \
+                     INNER JOIN pg_catalog.pg_class AS cls ON attr.attrelid = cls.oid \
+                     INNER JOIN pg_catalog.pg_namespace AS nsp \
+                       ON nsp.oid = cls.relnamespace \
+                     INNER JOIN pg_catalog.pg_type AS typ ON attr.atttypid = typ.oid \
+                     WHERE attr.attnum > 0 AND NOT attr.attisdropped \
+                       AND nsp.nspname LIKE 'comment_schema' \
+                       AND cls.relname LIKE 't' AND attr.attname = 'body'"
+                )
+                .await?
+                    == Some("updated body comment".to_string()),
+                "ADBC col_description shape must plan"
+            );
             command(
                 h,
                 "COMMENT ON COLUMN comment_schema.t.body IS NULL",

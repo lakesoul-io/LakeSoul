@@ -1642,7 +1642,7 @@ fn comment_replacement(args: &[String], kind: CommentFunction) -> Option<String>
             // A direct OID call: answer it from the synthesized
             // `pg_description` table.
             Some(format!(
-                "(SELECT description FROM pg_catalog.pg_description \
+                "(SELECT max(description) FROM pg_catalog.pg_description \
                  WHERE objoid = ({}) AND objsubid = ({}) \
                    AND classoid = 'pg_catalog.pg_class'::regclass)",
                 args[0], args[1]
@@ -1668,7 +1668,7 @@ fn comment_replacement(args: &[String], kind: CommentFunction) -> Option<String>
                 return Some(format!("{object}.relcomment"));
             }
             Some(format!(
-                "(SELECT description FROM pg_catalog.pg_description \
+                "(SELECT max(description) FROM pg_catalog.pg_description \
                  WHERE objoid = ({}) AND objsubid = 0 \
                    AND classoid = 'pg_catalog.pg_class'::regclass)",
                 args[0]
