@@ -114,9 +114,11 @@ CREATE POLICY name ON table
 | `UPDATE` | `UPDATE` + `ALL`；语句读取目标表时（`WHERE`、`RETURNING`，或读取旧行的赋值）还应用 `SELECT` | `UPDATE` + `ALL` |
 | `DELETE` | `DELETE` + `ALL`；有 `WHERE` 或 `RETURNING` 时还应用 `SELECT` | — |
 
-受 RLS 约束的表上，`INSERT ... ON CONFLICT DO UPDATE` 以 `0A000` 拒绝。
-`DO NOTHING` 允许：不需要 `SELECT` 策略，待插入的行仍然要经过 `INSERT` 的
-`WITH CHECK` 策略，冲突行会被跳过。`INSERT ... RETURNING` 和
+受 RLS 约束的表上支持 `INSERT ... ON CONFLICT DO UPDATE`：待插入行经过
+`INSERT` 的 `WITH CHECK`，匹配行经过 `UPDATE` 的 `USING` 和 `WITH CHECK`；
+任一不满足返回 `42501`。CDC / custom-merge 表的 legacy 全行形式仍拒绝。
+`DO NOTHING` 允许：不需要 `SELECT` 或 `UPDATE` 策略，待插入的行仍然要经过
+`INSERT` 的 `WITH CHECK`，冲突行会被跳过。`INSERT ... RETURNING` 和
 `UPDATE ... RETURNING` 允许：写操作仍由命令策略约束，返回行再经过 `SELECT`
 策略过滤，并且每个返回列都需要 `SELECT` 授权。`DELETE ... RETURNING` 同样
 经过 `SELECT` 策略。
@@ -332,7 +334,9 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
 - 受 RLS 约束的表上支持 `INSERT ... RETURNING` 和 `UPDATE ... RETURNING`：
   返回行经过 `SELECT` 策略过滤，每个返回列都需要 `SELECT`。通过写策略但不满足
   `SELECT` 策略的行会被写入，但不会返回。
-- 受 RLS 约束的表上拒绝 `INSERT ... ON CONFLICT DO UPDATE`；`DO NOTHING` 支持。
+- `INSERT ... ON CONFLICT DO UPDATE` 会应用 INSERT 的 `WITH CHECK` 和 UPDATE 的
+  `USING` / `WITH CHECK`；匹配行不满足时返回 `42501`。`DO NOTHING` 支持。
+  CDC / custom-merge 表的 legacy 全行 upsert 在 RLS 下仍拒绝。
 - `lakesoul_vector_search_batch` 和
   `lakesoul_vector_search_batch_from_table` 要求表级 `SELECT`；受 RLS 约束的表
   返回 `0A000`，因为它们的物理索引 scan 无法应用行策略。只有列级授权时返回

@@ -121,13 +121,17 @@ Evaluation follows PostgreSQL:
 | `UPDATE` | `UPDATE` + `ALL`; also `SELECT` when the statement reads the target (a `WHERE`, `RETURNING` or an assignment that reads the old row) | `UPDATE` + `ALL` |
 | `DELETE` | `DELETE` + `ALL`; also `SELECT` when there is a `WHERE` or `RETURNING` | — |
 
-`INSERT ... ON CONFLICT DO UPDATE` is refused with `0A000` on a table subject
-to RLS. `DO NOTHING` is allowed: it needs no `SELECT` policy, the proposed rows
-still pass the `INSERT` `WITH CHECK` policies, and a conflicting row is
-skipped. `INSERT ... RETURNING` and `UPDATE ... RETURNING` are allowed; the
-write itself is still governed by the command policies, and the returned rows
-are filtered by the `SELECT` policies and require `SELECT` on every returned
-column. `DELETE ... RETURNING` passes through the `SELECT` policies too.
+`INSERT ... ON CONFLICT DO UPDATE` is supported on a table subject to RLS:
+the proposed rows pass the `INSERT` `WITH CHECK` policies, a matched row must
+pass the `UPDATE` `USING` and `WITH CHECK` policies, and a row that fails
+either returns `42501`. The legacy full-row form on CDC or custom-merge tables
+is still refused. `DO NOTHING` is allowed: it needs no `SELECT` or `UPDATE`
+policy, the proposed rows still pass the `INSERT` `WITH CHECK` policies, and a
+conflicting row is skipped. `INSERT ... RETURNING` and `UPDATE ... RETURNING`
+are allowed; the write itself is still governed by the command policies, and
+the returned rows are filtered by the `SELECT` policies and require `SELECT` on
+every returned column. `DELETE ... RETURNING` passes through the `SELECT`
+policies too.
 
 ### Policy expressions
 
@@ -378,8 +382,10 @@ the transfer.
   subject to RLS: the returned rows are filtered by the `SELECT` policies and
   each returned column needs `SELECT`. A row that passes the write policy but
   fails the `SELECT` policy is written and not returned.
-- `INSERT ... ON CONFLICT DO UPDATE` is refused on a table subject to RLS;
-  `DO NOTHING` is supported.
+- `INSERT ... ON CONFLICT DO UPDATE` applies the INSERT `WITH CHECK` and the
+  UPDATE `USING`/`WITH CHECK` policies; a matched row that fails either returns
+  `42501`. `DO NOTHING` is supported. The legacy full-row upsert on CDC or
+  custom-merge tables is still refused under RLS.
 - `lakesoul_vector_search_batch` and
   `lakesoul_vector_search_batch_from_table` require table-level `SELECT` and
   are refused with `0A000` on a table subject to RLS, because their physical

@@ -46,10 +46,12 @@ SET day = EXCLUDED.day,
 
 范围分区表不支持 `ON CONFLICT`：LakeSoul 的唯一键是分区本地的。
 
-受行级安全约束的表上，`ON CONFLICT DO UPDATE` 以 `0A000` 拒绝；
-`DO NOTHING` 允许。`INSERT ... RETURNING` 和 `UPDATE ... RETURNING` 允许：
-返回行经过 `SELECT` 策略过滤，每个返回列都需要 `SELECT`（列级授权只覆盖
-对应列）。见[行级安全与列级权限](row-level-security.md)。
+受行级安全约束的表上，`ON CONFLICT DO UPDATE` 会检查待插入行的 INSERT
+`WITH CHECK`，以及匹配行的 UPDATE `USING` / `WITH CHECK`（不满足返回
+`42501`）；`DO NOTHING` 允许。CDC / custom-merge 表的 legacy 全行形式仍拒绝。
+`INSERT ... RETURNING` 和 `UPDATE ... RETURNING` 允许：返回行经过 `SELECT`
+策略过滤，每个返回列都需要 `SELECT`（列级授权只覆盖对应列）。见
+[行级安全与列级权限](row-level-security.md)。
 
 ## 从查询插入
 

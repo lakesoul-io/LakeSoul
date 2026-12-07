@@ -328,19 +328,21 @@ async fn on_conflict_do_nothing_contract() -> Result<()> {
                     == "42501",
                 "WITH CHECK must still reject a new row outside the policy"
             );
-            // DO UPDATE reads and rewrites the conflicting row, so it stays
-            // refused on an RLS table.
-            ensure!(
-                sqlstate(
-                    &bob,
+            // DO UPDATE applies the same INSERT/UPDATE policies: the
+            // conflicting row is visible under `USING (val = 1)` and the new
+            // row satisfies `WITH CHECK (val = 1)`.
+            let rows = bob
+                .execute(
                     &format!(
                         "INSERT INTO {table} VALUES (2, 1) \
                          ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val"
-                    )
+                    ),
+                    &[],
                 )
-                .await?
-                    == "0A000",
-                "ON CONFLICT DO UPDATE must stay unsupported under RLS"
+                .await?;
+            ensure!(
+                rows == 1,
+                "a visible conflicting row should be updated, got {rows}"
             );
 
             alice.batch_execute(&format!("DROP TABLE {table}")).await?;
@@ -1881,6 +1883,182 @@ async fn returning_under_rls_and_column_grants_contract() -> Result<()> {
             alice
                 .batch_execute(&format!("DROP TABLE {columns}"))
                 .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// `INSERT ... ON CONFLICT DO UPDATE` combines INSERT, UPDATE and SELECT
+/// policies. Proposed rows pass INSERT `WITH CHECK`; a matched row must pass
+/// UPDATE `USING` and UPDATE `WITH CHECK`; RETURNING then follows SELECT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upsert_under_rls_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            let table = unique("upsert_rls");
+
+            let alice =
+                connect_as(h, "upsert-rls-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (\
+                       id BIGINT NOT NULL PRIMARY KEY, \
+                       val BIGINT, \
+                       tenant TEXT NOT NULL)"
+                ))
+                .await
+                .context("upsert-rls: create table")?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await
+                .context("upsert-rls: enable RLS")?;
+            for policy in [
+                "CREATE POLICY ins ON {table} FOR INSERT \
+                 WITH CHECK (tenant IN ('a', 'b'))",
+                "CREATE POLICY sel ON {table} FOR SELECT USING (tenant = 'a')",
+                "CREATE POLICY upd ON {table} FOR UPDATE \
+                 USING (tenant = 'a') WITH CHECK (tenant = 'a')",
+            ] {
+                alice
+                    .batch_execute(&policy.replace("{table}", &table))
+                    .await
+                    .context("upsert-rls: create policy")?;
+            }
+            alice
+                .batch_execute(&format!("GRANT INSERT, UPDATE ON {table} TO bob"))
+                .await
+                .context("upsert-rls: grant writes")?;
+            // A row hidden from bob's SELECT but present for conflict testing.
+            alice
+                .batch_execute(&format!("INSERT INTO {table} VALUES (2, 20, 'b')"))
+                .await
+                .context("upsert-rls: seed hidden row")?;
+
+            let bob =
+                connect_as(h, "upsert-rls-bob", &namespace, "bob", &bob_token).await?;
+
+            // Fresh key: INSERT WITH CHECK passes and RETURNING sees tenant a.
+            let rows = bob
+                .query(
+                    &format!(
+                        "INSERT INTO {table} VALUES (1, 10, 'a') \
+                         ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val \
+                         RETURNING id, val"
+                    ),
+                    &[],
+                )
+                .await
+                .context("upsert-rls: fresh insert")?;
+            ensure!(
+                rows.len() == 1
+                    && rows[0].get::<_, i64>(0) == 1
+                    && rows[0].get::<_, i64>(1) == 10,
+                "fresh upsert should return its row: {rows:?}"
+            );
+
+            // Matched a: UPDATE USING and WITH CHECK pass.
+            let rows = bob
+                .query(
+                    &format!(
+                        "INSERT INTO {table} VALUES (1, 11, 'a') \
+                         ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val \
+                         RETURNING id, val"
+                    ),
+                    &[],
+                )
+                .await
+                .context("upsert-rls: update visible row")?;
+            ensure!(
+                rows.len() == 1 && rows[0].get::<_, i64>(1) == 11,
+                "visible upsert should return the new row: {rows:?}"
+            );
+
+            // UPDATE WITH CHECK rejects moving a visible row out of tenant a.
+            ensure!(
+                sqlstate(
+                    &bob,
+                    &format!(
+                        "INSERT INTO {table} VALUES (1, 12, 'b') \
+                         ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, \
+                         tenant = EXCLUDED.tenant"
+                    )
+                )
+                .await?
+                    == "42501",
+                "UPDATE WITH CHECK must reject tenant b"
+            );
+            let unchanged = alice
+                .query_one(
+                    &format!("SELECT val, tenant FROM {table} WHERE id = 1"),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                unchanged.get::<_, i64>(0) == 11 && unchanged.get::<_, String>(1) == "a",
+                "a rejected update must not change the row: {unchanged:?}"
+            );
+
+            // UPDATE USING rejects a matched row hidden from the policy.
+            ensure!(
+                sqlstate(
+                    &bob,
+                    &format!(
+                        "INSERT INTO {table} VALUES (2, 200, 'b') \
+                         ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val"
+                    )
+                )
+                .await?
+                    == "42501",
+                "UPDATE USING must reject the hidden row"
+            );
+            let hidden: i64 = alice
+                .query_one(&format!("SELECT val FROM {table} WHERE id = 2"), &[])
+                .await?
+                .get(0);
+            ensure!(hidden == 20, "hidden row changed to {hidden}");
+
+            // INSERT WITH CHECK rejects a proposed row outside its policy.
+            ensure!(
+                sqlstate(
+                    &bob,
+                    &format!(
+                        "INSERT INTO {table} VALUES (3, 30, 'c') \
+                         ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val"
+                    )
+                )
+                .await?
+                    == "42501",
+                "INSERT WITH CHECK must reject tenant c"
+            );
+
+            // A fresh row hidden from SELECT is written but not returned.
+            let rows = bob
+                .query(
+                    &format!(
+                        "INSERT INTO {table} VALUES (4, 40, 'b') \
+                         ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val \
+                         RETURNING id"
+                    ),
+                    &[],
+                )
+                .await
+                .context("upsert-rls: hidden RETURNING")?;
+            ensure!(
+                rows.is_empty(),
+                "a row hidden from SELECT must not be returned: {rows:?}"
+            );
+            let written: i64 = alice
+                .query_one(&format!("SELECT count(*) FROM {table} WHERE id = 4"), &[])
+                .await?
+                .get(0);
+            ensure!(written == 1, "the hidden fresh row must still be written");
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
             Ok(())
         })
     })

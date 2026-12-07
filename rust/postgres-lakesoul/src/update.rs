@@ -271,6 +271,7 @@ async fn prepare_with(
                 update, &schema,
             ),
             skip_column_check_target: true,
+            skip_row_policy_target: false,
         });
     }
     let mut rewritten = update.clone();
