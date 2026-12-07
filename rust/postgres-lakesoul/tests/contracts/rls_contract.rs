@@ -1724,3 +1724,165 @@ async fn vector_table_functions_respect_rls_and_column_grants() -> Result<()> {
     })
     .await
 }
+
+/// `RETURNING` is evaluated through the SELECT policy and column grants
+/// without filtering the write itself. A row that passes INSERT `WITH CHECK`
+/// but fails the SELECT policy is written and not returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returning_under_rls_and_column_grants_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            let table = unique("returning");
+            let columns = unique("returning_cols");
+
+            let alice =
+                connect_as(h, "returning-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (\
+                       id BIGINT NOT NULL PRIMARY KEY, \
+                       val BIGINT, \
+                       tenant TEXT NOT NULL)"
+                ))
+                .await
+                .context("returning: create RLS table")?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await
+                .context("returning: enable RLS")?;
+            for policy in [
+                "CREATE POLICY ins ON {table} FOR INSERT WITH CHECK (true)",
+                "CREATE POLICY sel ON {table} FOR SELECT USING (tenant = 'a')",
+                "CREATE POLICY upd ON {table} FOR UPDATE \
+                 USING (true) WITH CHECK (true)",
+            ] {
+                alice
+                    .batch_execute(&policy.replace("{table}", &table))
+                    .await
+                    .context("returning: create policy")?;
+            }
+            alice
+                .batch_execute(&format!("GRANT INSERT, UPDATE ON {table} TO bob"))
+                .await
+                .context("returning: grant writes")?;
+
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {columns} (\
+                       id BIGINT NOT NULL PRIMARY KEY, \
+                       val BIGINT, \
+                       tenant TEXT NOT NULL)"
+                ))
+                .await
+                .context("returning: create column-ACL table")?;
+            alice
+                .batch_execute(&format!("REVOKE ALL ON {columns} FROM PUBLIC"))
+                .await
+                .context("returning: hide column-ACL table")?;
+            alice
+                .batch_execute(&format!(
+                    "GRANT INSERT (id, val, tenant), SELECT (id), \
+                     UPDATE (val) ON {columns} TO bob"
+                ))
+                .await
+                .context("returning: grant columns")?;
+
+            // The connection must load the new policies and grants.
+            let bob =
+                connect_as(h, "returning-bob", &namespace, "bob", &bob_token).await?;
+
+            let rows = bob
+                .query(
+                    &format!(
+                        "INSERT INTO {table} VALUES (1, 10, 'a'), (2, 20, 'b') \
+                         RETURNING id"
+                    ),
+                    &[],
+                )
+                .await
+                .context("returning: INSERT RETURNING under RLS")?;
+            ensure!(
+                rows.len() == 1 && rows[0].get::<_, i64>(0) == 1,
+                "only the row visible to SELECT may be returned: {rows:?}"
+            );
+            let alice_count: i64 = alice
+                .query_one(&format!("SELECT count(*) FROM {table}"), &[])
+                .await?
+                .get(0);
+            ensure!(
+                alice_count == 2,
+                "both inserted rows must be written, got {alice_count}"
+            );
+            ensure!(
+                count(&bob, &table).await? == 1,
+                "bob's SELECT policy must still hide the second row"
+            );
+
+            let rows = bob
+                .query(
+                    &format!(
+                        "UPDATE {table} SET val = val + 1 WHERE id = 1 \
+                         RETURNING id, val"
+                    ),
+                    &[],
+                )
+                .await
+                .context("returning: UPDATE RETURNING under RLS")?;
+            ensure!(
+                rows.len() == 1
+                    && rows[0].get::<_, i64>(0) == 1
+                    && rows[0].get::<_, i64>(1) == 11,
+                "the updated visible row must be returned: {rows:?}"
+            );
+
+            let rows = bob
+                .query(
+                    &format!("INSERT INTO {columns} VALUES (1, 10, 'a') RETURNING id"),
+                    &[],
+                )
+                .await
+                .context("returning: column grant allows RETURNING id")?;
+            ensure!(rows.len() == 1, "RETURNING id must be allowed: {rows:?}");
+            ensure!(
+                sqlstate(
+                    &bob,
+                    &format!("INSERT INTO {columns} VALUES (2, 20, 'b') RETURNING val")
+                )
+                .await?
+                    == "42501",
+                "RETURNING val must require SELECT on val"
+            );
+            let rows = bob
+                .query(
+                    &format!("UPDATE {columns} SET val = 11 WHERE id = 1 RETURNING id"),
+                    &[],
+                )
+                .await
+                .context("returning: column grant allows UPDATE RETURNING id")?;
+            ensure!(
+                rows.len() == 1,
+                "UPDATE RETURNING id must be allowed: {rows:?}"
+            );
+            ensure!(
+                sqlstate(
+                    &bob,
+                    &format!("UPDATE {columns} SET val = 12 WHERE id = 1 RETURNING val")
+                )
+                .await?
+                    == "42501",
+                "UPDATE RETURNING val must require SELECT on val"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            alice
+                .batch_execute(&format!("DROP TABLE {columns}"))
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}

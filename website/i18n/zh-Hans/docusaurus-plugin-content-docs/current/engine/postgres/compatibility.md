@@ -79,8 +79,8 @@ schema，但只有 owner 或所属 domain 的管理员可以在其中建对象�
   `CREATE INDEX`、`REINDEX`、IVM 维护、订阅、非 CDC `DELETE` 重写和 `TRUNCATE`
 - 显式事务块内的 `CREATE POLICY`、RLS 变更、`GRANT` 和 `REVOKE`；以及没有
   `--rbac` 时的上述语句
-- RLS 表上的 `INSERT ... RETURNING`、`UPDATE ... RETURNING`，以及
-  `INSERT ... ON CONFLICT DO UPDATE`
+- RLS 表上的 `INSERT ... ON CONFLICT DO UPDATE`（`INSERT ... RETURNING` 和
+  `UPDATE ... RETURNING` 已支持；返回行遵循 SELECT 策略和列级授权）
 - 策略表达式中的子查询、聚合、窗口函数、集合返回函数和 volatile 函数
 - `GRANTED BY`、`AS GRANTOR`、`CURRENT GRANTS`；role 授权上的 `WITH ADMIN OPTION`
 - 无主键表、append-only 表上的 `UPDATE`，单源等值合并以外的

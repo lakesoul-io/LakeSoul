@@ -325,6 +325,7 @@ impl QueryHook for InsertStatementHook {
                     let returning = execute_returning(
                         &target,
                         &write_plan,
+                        &database,
                         &current_result_format(client),
                         session_context,
                     )
@@ -1789,7 +1790,8 @@ async fn execute_write(
     // Evaluate RETURNING before the write so a failing returning expression
     // cannot leave a committed insert without its response rows.
     let returning =
-        execute_returning(&target, &write_plan, format, session_context).await?;
+        execute_returning(&target, &write_plan, database, format, session_context)
+            .await?;
     if let TargetKind::LakeSoul(mode) = target.kind {
         write_mode(session_context)?.set(mode);
     }
@@ -1976,6 +1978,7 @@ pub(crate) fn current_result_format(client: &(impl ClientInfo + ?Sized)) -> Form
 async fn execute_returning(
     target: &Target,
     write_plan: &LogicalPlan,
+    database: &str,
     format: &Format,
     session_context: &SessionContext,
 ) -> PgWireResult<Option<ReturnedRows>> {
@@ -1985,16 +1988,23 @@ async fn execute_returning(
     let LogicalPlan::Dml(dml) = write_plan else {
         return Err(internal("the INSERT plan is not a DML node"));
     };
-    returning_rows_from(
-        dml.input.as_ref(),
-        &dml.target.schema(),
-        spec,
-        None,
-        format,
+    let (table_ref, _) = target_reference(&target.statement.table, database)?;
+    let pg_schema = table_ref
+        .schema()
+        .unwrap_or(lakesoul_metadata::PUBLIC_PG_SCHEMA);
+    let target_schema = dml.target.schema();
+    let input = crate::policy_rules::guard_returning(
         session_context,
-    )
-    .await
-    .map(Some)
+        database,
+        pg_schema,
+        table_ref.table(),
+        &target_schema,
+        spec,
+        dml.input.as_ref().clone(),
+    )?;
+    returning_rows_from(&input, &target_schema, spec, None, format, session_context)
+        .await
+        .map(Some)
 }
 
 /// Evaluate a RETURNING projection and encode its wire fields and batches.

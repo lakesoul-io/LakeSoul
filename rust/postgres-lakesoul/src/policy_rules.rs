@@ -908,20 +908,8 @@ pub(crate) async fn guard_insert(
             ));
         }
     }
-    if insert.returning.is_some() && !access.privilege.can_read() {
-        return Err(feature_not_supported(format!(
-            "INSERT ... RETURNING is not supported on \"{table_name}\": the \
-             table has column-level SELECT restrictions"
-        )));
-    }
     if !access.subject_to_rls() {
         return Ok(plan);
-    }
-    if insert.returning.is_some() {
-        return Err(feature_not_supported(format!(
-            "INSERT ... RETURNING is not supported on \"{table_name}\": the \
-             table has row-level security"
-        )));
     }
     if crate::insert::is_do_update(insert) {
         // `DO NOTHING` does not read or update the conflicting row, so
@@ -960,6 +948,67 @@ pub(crate) async fn guard_insert(
     );
     dml.input = Arc::new(input);
     Ok(LogicalPlan::Dml(dml))
+}
+
+/// Apply RETURNING column privileges and the SELECT row policy to the plan
+/// that produces returned rows.
+///
+/// The write input and the RETURNING input are separate plans. Filtering the
+/// write input would drop rows from the write itself; this wrapper is applied
+/// only where the returned rows are evaluated. A row that passes the command
+/// policy but not the SELECT policy is written and simply not returned, which
+/// is PostgreSQL's `INSERT/UPDATE ... RETURNING` behaviour.
+pub(crate) fn guard_returning(
+    context: &SessionContext,
+    database: &str,
+    pg_schema: &str,
+    table: &str,
+    schema: &Schema,
+    spec: &crate::insert::ReturningSpec,
+    input: LogicalPlan,
+) -> PgWireResult<LogicalPlan> {
+    let Some(policy) = policy_session(context) else {
+        return Ok(input);
+    };
+    let view = policy.view();
+    let Some(access) = view.effective_table_access_in_schema(database, pg_schema, table)
+    else {
+        return Ok(input);
+    };
+    for column in &spec.columns {
+        let name = schema
+            .fields()
+            .get(column.target_index)
+            .map(|field| field.name().as_str())
+            .unwrap_or("*");
+        if !access.column_allowed(name, ColumnPrivilegeKind::Select) {
+            return Err(user_error(
+                "42501",
+                format!("permission denied for table {table} (column \"{name}\")"),
+            ));
+        }
+    }
+    if !access.subject_to_rls() {
+        return Ok(input);
+    }
+    if !policy.row_security() {
+        return Err(AclError::RlsDisabled(table.to_string()).to_pg_error());
+    }
+    let mut parse = |sql: &str| parse_policy_expr(&context.state(), schema, sql);
+    let predicate = policy_predicate(
+        &access,
+        PolicyCommand::Select,
+        false,
+        &policy.current_user(),
+        &policy.domains,
+        &policy.role_names(),
+        &mut parse,
+    )
+    .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+    Ok(LogicalPlan::Filter(
+        Filter::try_new(predicate, Arc::new(input))
+            .map_err(|error| PgWireError::ApiError(Box::new(error)))?,
+    ))
 }
 
 /// COPY and INSERT share the write-side guard: column INSERT privileges plus
@@ -1187,16 +1236,14 @@ fn wrap_dml_assert(
     Ok(LogicalPlan::Dml(dml))
 }
 
-/// Apply UPDATE `WITH CHECK` to the new-row input. `UPDATE ... RETURNING` is
-/// refused while the table has RLS: the planner keeps a separate returning
-/// input that would otherwise bypass the check.
+/// Apply UPDATE `WITH CHECK` to the new-row input. The separate RETURNING
+/// input is guarded by [`guard_returning`], not by this write-side filter.
 pub(crate) fn guard_update_check(
     context: &SessionContext,
     database: &str,
     pg_schema: &str,
     table: &str,
     schema: &Schema,
-    update: &Update,
     plan: LogicalPlan,
 ) -> PgWireResult<LogicalPlan> {
     let Some(policy) = policy_session(context) else {
@@ -1209,12 +1256,6 @@ pub(crate) fn guard_update_check(
     };
     if !access.subject_to_rls() {
         return Ok(plan);
-    }
-    if update.returning.is_some() {
-        return Err(feature_not_supported(format!(
-            "UPDATE ... RETURNING is not supported on \"{table}\": the table \
-             has row-level security"
-        )));
     }
     if !policy.row_security() {
         return Err(AclError::RlsDisabled(table.to_string()).to_pg_error());
