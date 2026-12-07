@@ -94,7 +94,7 @@ lakesoul-compaction \
 
 协调器使用内置策略。一个桶的 L0 文件达到 4 个时开始处理 L0。默认对所有符合条件的表启用 rolling，L1 每组合并的输入目标为 256 MiB。当前 CLI 没有设置 rolling 表名单或调整该目标的参数。从 Spark 迁移时，需要核对原先哪些表启用了 rolling。
 
-Rust 压缩支持使用默认合并语义的 hash 分桶表，暂不支持 blob 表。依赖自定义 merge operator 的表应通过 `--exclude-table` 排除。
+Rust 压缩支持使用默认合并语义的 hash 分桶表。Parquet blob 表压缩时保留原有的编码值和 pack，每个新数据文件的 `.blobref` 记录输入桶引用的 pack。选中桶的每个输入文件都必须有可读的 sidecar，其中包含 JSON 数组 `packs`；即使全部值都是 inline，也要写 `packs: []`。缺少 sidecar 时，该桶在写文件前报错，该分区本次压缩失败。暂不支持 Vortex blob 文件。依赖自定义 merge operator 的表应通过 `--exclude-table` 排除。
 
 使用 `--exclude-namespace` 和 `--exclude-table` 将内部表、镜像表或测试表排除在发现范围之外。如果候选在源库中已经过期（镜像落后），会被跳过并在后续扫描中重试。
 

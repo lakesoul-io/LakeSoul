@@ -537,44 +537,64 @@ def scenario_protected_discard(catalog, mirror, *, use_tag):
 
 def scenario_blob(catalog, mirror):
     def check_rust_blob(table, name, base, before):
+        original = scenarios._data_files(before)
+        packs = {path for path in before if path.endswith(".blob")}
+        assert original and packs
+        assert all(f"{path}.blobref" in before for path in original)
         seed_mirror(catalog, mirror, name)
         scenarios._wait_for(
-            lambda: any(
-                table.id in line and "blob compaction is not supported" in line
-                for line in read_log("compaction").splitlines()
-            ),
-            "coordinator to reject unsupported blob compaction",
-            seconds=TIMEOUT,
-        )
-        assert (
-            psql(
-                f"select count(*) from partition_info where table_id='{table.id}' "
-                "and commit_op='CompactionCommit'"
-            )
-            == "0"
-        )
-        # Give the cleaner a retired pair outside every live snapshot. The copied
-        # sidecar still points to live packs, which the subsequent vacuum checks.
-        source = next(iter(sorted(scenarios._data_files(before))))
-        store = s3_store()
-        retired = f"{base}/retired-{RUN_ID}.parquet"
-        key = scenarios._s3_path(retired)
-        for suffix in ("", ".blobref"):
-            store.copy_file(source + suffix, key + suffix)
-            assert s3_exists(store, retired + suffix)
-        psql(
-            "insert into discard_compressed_file_info"
-            "(file_path,table_path,partition_desc,timestamp,t_date) "
-            f"values ('{retired}','{base}','-5',1,current_date)"
-        )
-        scenarios._wait_for(
             lambda: (
-                not s3_exists(store, retired)
-                and not s3_exists(store, retired + ".blobref")
+                int(
+                    psql(
+                        f"select count(*) from partition_info where table_id='{table.id}' "
+                        "and commit_op='CompactionCommit'"
+                    )
+                )
+                > 0
             ),
-            "Rust cleaner to remove the retired parquet and its real sidecar",
+            "Rust coordinator to publish blob compaction",
             seconds=TIMEOUT,
         )
+
+        # The fixture has one partition and no concurrent appends. Its published
+        # compaction commit lists the complete replacement snapshot.
+        published = psql(
+            "select f.path from (select snapshot, table_id, partition_desc "
+            "from partition_info where table_id = "
+            f"'{table.id}' and commit_op = 'CompactionCommit' "
+            "order by version desc limit 1) p "
+            "join data_commit_info d on d.table_id = p.table_id "
+            "and d.partition_desc = p.partition_desc and d.commit_id = any(p.snapshot) "
+            "cross join lateral unnest(d.file_ops) f where f.file_op = 'add'"
+        )
+        active = {scenarios._s3_path(path) for path in published.splitlines()}
+        replaced = original - active
+        outputs = active - original
+        assert outputs and replaced, (
+            f"expected a rewrite: active={active}, original={original}"
+        )
+
+        def retired_pairs_removed():
+            current = scenarios._list_files(base)
+            return all(
+                path not in current and f"{path}.blobref" not in current
+                for path in replaced
+            )
+
+        scenarios._wait_for(
+            retired_pairs_removed,
+            "cleaner to remove every replaced blob file and its sidecar",
+            seconds=TIMEOUT,
+        )
+        current = scenarios._list_files(base)
+        assert active <= current
+        assert {path for path in current if path.endswith(".blob")} == packs
+        fs = scenarios._s3()
+        for path in outputs:
+            refs = scenarios.read_blobref(f"s3://{path}", filesystem=fs)
+            assert (
+                refs is not None and {scenarios._s3_path(ref) for ref in refs} == packs
+            )
 
     scenarios.scenario_blob(
         catalog, warehouse=WAREHOUSE, rust_blob_check=check_rust_blob

@@ -5,7 +5,7 @@
 //! Worker-only bucket compaction and its result contract. No metadata client
 //! or publication lives here.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
@@ -249,6 +249,12 @@ impl CompactionTableDescriptor {
 }
 
 impl CompactionDescriptor {
+    fn has_blob_columns(&self) -> bool {
+        self.reader_options
+            .get(lakesoul_io::config::OPTION_KEY_BLOB_COLUMNS)
+            .is_some_and(|columns| !columns.trim().is_empty())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.protocol_version != CODEC_VERSION {
             return Err(error("incompatible compaction protocol version"));
@@ -284,15 +290,18 @@ impl CompactionDescriptor {
         }
         // Credentials belong to the worker's local configuration, never the
         // serialized descriptor or the coordinator's runtime IO config.
-        for (key, value) in self.reader_options.iter().chain(&self.writer_options) {
+        if self.writer_options.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case(lakesoul_io::config::OPTION_KEY_BLOB_COLUMNS)
+                && !v.trim().is_empty()
+        }) {
+            return Err(error("compaction writers must preserve tagged blob values"));
+        }
+        let blob = self.has_blob_columns();
+        if blob && self.table.physical_format != "parquet" {
+            return Err(error("blob compaction requires Parquet"));
+        }
+        for key in self.reader_options.keys().chain(self.writer_options.keys()) {
             let key = key.to_ascii_lowercase();
-            if key == lakesoul_io::config::OPTION_KEY_BLOB_COLUMNS
-                && !value.trim().is_empty()
-            {
-                return Err(DataFusionError::NotImplemented(
-                    "blob compaction is not supported yet".into(),
-                ));
-            }
             if key == "merge_operators" || key.starts_with("_lakesoul_merge_col_name_") {
                 return Err(DataFusionError::NotImplemented(
                     "custom compaction merge operators".into(),
@@ -337,6 +346,12 @@ impl CompactionDescriptor {
                     return Err(error(
                         "input files require credential-free s3:// or file:// URIs",
                     ));
+                }
+                if blob
+                    && PhysicalFormat::from_extension(&input.file.path).map_err(error)?
+                        != PhysicalFormat::Parquet
+                {
+                    return Err(error("blob compaction requires Parquet inputs"));
                 }
                 if input.file.partition_desc != self.partition_desc
                     || input.file.path.is_empty()
@@ -922,10 +937,17 @@ pub(crate) async fn execute_run_inner(
         &context.runtime_env(),
     )
     .map_err(error)?;
+    let blob = descriptor.has_blob_columns();
+    let blobref = if blob {
+        Some(bucket_blobref(&context, run).await?)
+    } else {
+        None
+    };
     let mut worker = BucketCompactor {
         descriptor,
         run,
-        outputs: Arc::new(AttemptOutputs::new(context)),
+        outputs: Arc::new(AttemptOutputs::new(context, blob)),
+        blobref: blobref.map(object_store::PutPayload::from),
         options,
         consumed_input_positions: Vec::new(),
     };
@@ -1044,19 +1066,77 @@ impl DerefMut for BucketFile {
     }
 }
 
+/// Keep existing tagged bytes and their immutable pack locations. A bucket
+/// may merge and promote several times; each output gets the same pack union.
+async fn bucket_blobref(context: &TaskContext, run: &RunTask) -> Result<Vec<u8>> {
+    #[derive(Deserialize)]
+    struct BlobRef {
+        packs: Vec<serde_json::Value>,
+    }
+    let mut packs = BTreeSet::new();
+    for input in &run.input_files {
+        let path = format!("{}.blobref", input.file.path);
+        let url = datafusion::datasource::listing::ListingTableUrl::parse(&path)?;
+        let store = context.runtime_env().object_store(url.object_store())?;
+        let data = store
+            .get(url.prefix())
+            .await
+            .map_err(|e| error(format!("read {path}: {e}")))?
+            .bytes()
+            .await
+            .map_err(error)?;
+        let refs: BlobRef = serde_json::from_slice(&data)
+            .map_err(|e| error(format!("invalid {path}: {e}")))?;
+        // CompactBucketIO.readBlobref reads the packs array irrespective of
+        // the input version, using Jackson JsonNode.asText() for each entry.
+        for pack in refs.packs {
+            packs.insert(match pack {
+                serde_json::Value::String(path) => path,
+                serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                    String::new()
+                }
+                scalar => scalar.to_string(),
+            });
+        }
+    }
+    serde_json::to_vec(&serde_json::json!({"version": 1, "packs": packs})).map_err(error)
+}
+
 /// Tracks only output paths reserved by this attempt. A writer or copy that
 /// outlives its caller keeps an Arc until it has finished touching storage.
 struct AttemptOutputs {
+    blob: bool,
     context: Arc<TaskContext>,
     paths: Mutex<HashSet<String>>,
 }
 
 impl AttemptOutputs {
-    fn new(context: Arc<TaskContext>) -> Self {
+    fn new(context: Arc<TaskContext>, blob: bool) -> Self {
         Self {
+            blob,
             context,
             paths: Mutex::new(HashSet::new()),
         }
+    }
+
+    async fn write_blobref(
+        &self,
+        path: &str,
+        payload: Option<object_store::PutPayload>,
+    ) -> Result<()> {
+        if let Some(payload) = payload {
+            let sidecar = format!("{path}.blobref");
+            let url = datafusion::datasource::listing::ListingTableUrl::parse(&sidecar)?;
+            let store = self
+                .context
+                .runtime_env()
+                .object_store(url.object_store())?;
+            store
+                .put(url.prefix(), payload)
+                .await
+                .map_err(|e| error(format!("write {sidecar}: {e}")))?;
+        }
+        Ok(())
     }
 
     fn record(&self, path: &str) -> Result<()> {
@@ -1074,7 +1154,7 @@ impl AttemptOutputs {
         let tracked = self.paths.lock().unwrap().clone();
         let keep: HashSet<_> = files.iter().map(|file| file.file.path.as_str()).collect();
         for path in tracked.iter().filter(|path| !keep.contains(path.as_str())) {
-            remove_attempt_output(&self.context, path).await?;
+            remove_attempt_output(&self.context, path, self.blob).await?;
             self.forget(path);
         }
         let created: Vec<_> = files
@@ -1097,10 +1177,11 @@ impl Drop for AttemptOutputs {
             return;
         }
         let context = Arc::clone(&self.context);
+        let blob = self.blob;
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 for path in paths {
-                    if let Err(err) = remove_attempt_output(&context, &path).await {
+                    if let Err(err) = remove_attempt_output(&context, &path, blob).await {
                         tracing::warn!(%path, %err, "failed to remove unpublished compaction output");
                     }
                 }
@@ -1112,7 +1193,16 @@ impl Drop for AttemptOutputs {
 pub(super) async fn remove_attempt_output(
     context: &TaskContext,
     path: &str,
+    blob: bool,
 ) -> Result<()> {
+    delete_output_object(context, path).await?;
+    if blob {
+        delete_output_object(context, &format!("{path}.blobref")).await?;
+    }
+    Ok(())
+}
+
+async fn delete_output_object(context: &TaskContext, path: &str) -> Result<()> {
     let url = datafusion::datasource::listing::ListingTableUrl::parse(path)?;
     let store = context.runtime_env().object_store(url.object_store())?;
     match store.delete(url.prefix()).await {
@@ -1125,6 +1215,7 @@ struct BucketCompactor<'a> {
     descriptor: &'a CompactionDescriptor,
     run: &'a RunTask,
     outputs: Arc<AttemptOutputs>,
+    blobref: Option<object_store::PutPayload>,
     options: CompactToOneOptions,
     consumed_input_positions: Vec<usize>,
 }
@@ -1144,15 +1235,19 @@ impl BucketCompactor<'_> {
         let io_path = path.clone();
         let options = self.options.clone();
         let outputs = Arc::clone(&self.outputs);
+        let blobref = self.blobref.clone();
         let span = tracing::Span::current();
         // Keep ownership of attempted output paths until the writer exits,
         // including when the remote consumer cancels its stream.
         let result = tokio::task::spawn_blocking(move || {
-            let _outputs = outputs;
             let _entered = span.enter();
-            handle
-                .block_on(compact_to_one_file(&inputs, &io_path, &options))
-                .map_err(error)
+            handle.block_on(async {
+                let result = compact_to_one_file(&inputs, &io_path, &options)
+                    .await
+                    .map_err(error)?;
+                outputs.write_blobref(&io_path, blobref).await?;
+                Ok::<_, DataFusionError>(result)
+            })
         })
         .await
         .map_err(|err| error(format!("compaction IO task failed: {err}")))??;
@@ -1274,6 +1369,7 @@ impl BucketCompactor<'_> {
             self.outputs.record(&path)?;
             let outputs = Arc::clone(&self.outputs);
             let copy_path = path.clone();
+            let blobref = self.blobref.clone();
             tracing::info!(task_id=%self.descriptor.task_id, bucket_id=%self.run.bucket_id, output=%path, "compaction copying output");
             tokio::spawn(async move {
                 let store = outputs
@@ -1291,7 +1387,7 @@ impl BucketCompactor<'_> {
                     )
                     .await
                 {
-                    Ok(()) => Ok(()),
+                    Ok(()) => outputs.write_blobref(&copy_path, blobref).await,
                     Err(err @ object_store::Error::AlreadyExists { .. }) => {
                         outputs.forget(&copy_path);
                         Err(error(err))
@@ -1344,6 +1440,10 @@ fn run_io_config(
             continue;
         }
         builder = builder.with_option(key, value);
+    }
+    if descriptor.has_blob_columns() {
+        builder =
+            builder.with_option(lakesoul_io::blob::OPTION_KEY_BLOB_MATERIALIZE, "false");
     }
     builder
         .with_option(lakesoul_io::config::OPTION_KEY_HASH_BUCKET_ID, bucket_id)
@@ -1454,7 +1554,7 @@ pub(crate) async fn execute_distributed_runs_inner(
     let plan = distributed_compaction_plan_inner(descriptor.clone())?;
     let context = session.task_ctx();
     let mut stream = datafusion::physical_plan::execute_stream(plan, context.clone())?;
-    let outputs_to_cleanup = AttemptOutputs::new(context);
+    let outputs_to_cleanup = AttemptOutputs::new(context, descriptor.has_blob_columns());
     let mut collector = RunOutputCollector::new_inner(descriptor);
     while let Some(batch) = stream.next().await {
         let mut first_error = None;
@@ -2449,6 +2549,83 @@ mod tests {
         assert_eq!(singleton.result_files, vec![files[1].clone()]);
         assert!(singleton.created_paths.is_empty());
         assert!(singleton.consumed_input_positions.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parquet_blob_promotion_requires_valid_sidecars_and_preserves_the_pack_union()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root = url::Url::from_directory_path(dir.path()).unwrap();
+        let schema = boundary_schema();
+        let mut files = Vec::new();
+        for generation in 1..=2 {
+            files.push(rolling_fixture(dir.path(), &root, &schema, 1, generation, 8)?.0);
+        }
+        let mut policy = test_policy();
+        policy.rolling_enabled_for_table = false;
+        policy.max_level = 2;
+        policy.level_base_bytes = u64::MAX;
+        policy.level_file_num_limit = u32::MAX;
+        policy.pick_next_level_min_bytes = 1;
+        policy.pick_next_level_multiplier = 1;
+        let mut descriptor = fixture_descriptor(
+            root.as_str().trim_end_matches('/'),
+            "day=2026-11-25",
+            &schema,
+            policy,
+            RunTask {
+                bucket_id: 0,
+                input_files: files.clone(),
+            },
+        );
+        descriptor.reader_options.insert(
+            lakesoul_io::config::OPTION_KEY_BLOB_COLUMNS.into(),
+            r#"{"payload":{"mode":"external"}}"#.into(),
+        );
+        let context = test_worker_context().task_ctx();
+        let sidecar =
+            |file: &CompactionFile| fixture_path(file).with_extension("parquet.blobref");
+        let packs = [
+            "s3://bucket/_blob/payload/a.blob",
+            "s3://bucket/_blob/payload/b.blob",
+        ];
+        let refs = |paths: &[&str]| serde_json::json!({"version": 1, "packs": paths});
+        std::fs::write(
+            sidecar(&files[0]),
+            serde_json::json!({"packs": &packs[..1]}).to_string(),
+        )?;
+        let run = &descriptor.runs[0];
+        for invalid in [None, Some("{"), Some("{}"), Some(r#"{"packs":null}"#)] {
+            if let Some(data) = invalid {
+                std::fs::write(sidecar(&files[1]), data)?;
+            }
+            let err = execute_run(&descriptor, run, context.clone())
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(".blobref"), "{err}");
+            assert!(!dir.path().join("compactdir2").exists());
+        }
+        std::fs::write(
+            sidecar(&files[1]),
+            serde_json::json!({"version": 2, "packs": [packs[1], packs[0]]}).to_string(),
+        )?;
+        let output = execute_run(&descriptor, run, context.clone()).await?;
+        assert_eq!(output.created_paths.len(), 2);
+        for (original, promoted) in files.iter().zip(&output.result_files) {
+            assert_eq!(promoted.level, 2);
+            assert_eq!(
+                std::fs::read(fixture_path(original))?,
+                std::fs::read(fixture_path(promoted))?
+            );
+            let actual: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(sidecar(promoted))?)?;
+            assert_eq!(actual, refs(&packs));
+            // A rejected publication only removes this attempt's pair.
+            remove_attempt_output(&context, &promoted.file.path, true).await?;
+            assert!(!fixture_path(promoted).exists() && !sidecar(promoted).exists());
+            assert!(fixture_path(original).exists() && sidecar(original).exists());
+        }
         Ok(())
     }
 
