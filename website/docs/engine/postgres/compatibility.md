@@ -33,7 +33,7 @@ covered today.
 | Security | Row-level security (`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`), `CREATE`/`ALTER`/`DROP POLICY`, column-level `GRANT`/`REVOKE`, `pg_policy`/`pg_policies`, `pg_class.relacl`, `information_schema.table_privileges`/`column_privileges` and the `has_*_privilege` functions; requires `--rbac` |
 | Subscriptions | `CREATE SUBSCRIPTION`, `ALTER SUBSCRIPTION ... ENABLE/DISABLE`, `DROP SUBSCRIPTION` for logical replication into a LakeSoul CDC table |
 | Transactions | Autocommit and `READ COMMITTED`; `BEGIN`/`COMMIT`/`ROLLBACK` with deferred publication for LakeSoul writes |
-| Catalog | `pg_catalog`, `information_schema`, `psql \d`/`\dt`/`\l`/`\dn`, `pg_cursors`, `pg_settings`, `pg_roles`, `pg_description`, `current_database()`, `current_user`/`session_user`, `to_regtype`, `current_setting`/`set_config`, SQLAlchemy reflection through the `psycopg2` dialect |
+| Catalog | `pg_catalog`, `information_schema`, `psql \d`/`\dt`/`\l`/`\dn`, `pg_cursors`, `pg_settings`, `pg_roles`, `pg_description`, `pg_views`, `pg_get_viewdef`, `current_database()`, `current_user`/`session_user`, `to_regtype`, `current_setting`/`set_config`, SQLAlchemy reflection through the `psycopg2` dialect |
 | Session | `SHOW`/`SHOW ALL`, `SET TIME ZONE`, `statement_timeout`, `search_path`, `ivfflat.probes`, `RESET`, `DISCARD ALL` |
 | Reporting | `date_trunc`, `date_part`/`extract`, `to_char` with PostgreSQL date/time patterns, `generate_series`, `DISTINCT ON`, `ROLLUP`/`GROUPING SETS`/`CUBE` |
 | Vector | `vector(n)`, `<->`, `<#>`, `<=>`, `ORDER BY ... LIMIT k`, exact fallback, ANN |
@@ -54,7 +54,9 @@ text index on `marts.t` never touches `public.t`; `SHOW TAGS schema.table`
 resolves the same relation. `pg_class.relacl`/`relrowsecurity` and
 `pg_policy.polrelid` resolve by `(nspname, relname)`, so same-named public and
 custom tables report their own ACL/RLS state. `information_schema.views`
-exposes PostgreSQL's `view_definition`. Table comments are stored in
+exposes PostgreSQL's `view_definition`. `pg_views` lists each view with its
+owner and stored definition, and `pg_get_viewdef` accepts both OID and text
+view names. Table comments are stored in
 `table_info.properties.comment` and column comments in the Arrow field
 metadata `spark_comment`, so Spark, Flink and Presto see the same comments as
 PostgreSQL. `COMMENT ON TABLE`/`COLUMN`, `CREATE TABLE ... COMMENT` and

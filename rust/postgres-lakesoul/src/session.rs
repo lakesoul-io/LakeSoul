@@ -890,6 +890,7 @@ impl PgSessionFactory {
         planners.push(Arc::new(crate::catalog_compat::PgCatalogAclPlanner::new(
             policy.clone(),
             Arc::clone(&comment_catalog),
+            Arc::clone(&view_catalog),
         )));
         builder = builder.with_relation_planners(planners);
         if let Some(policy) = &policy {
@@ -1024,6 +1025,7 @@ impl PgSessionFactory {
             Arc::clone(&effective_user.user),
             policy.clone(),
             Arc::clone(&comment_catalog),
+            Arc::clone(&view_catalog),
         );
         // pgvector syntax (`<->`, `<#>`, `<=>` and `'[...]'` literals).  The
         // install rebuilds the state from the existing one, so the LakeSoul

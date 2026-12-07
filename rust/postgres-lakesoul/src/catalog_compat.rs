@@ -50,6 +50,7 @@ use lakesoul_metadata::acl::{
 
 use crate::comment::CommentCatalog;
 use crate::policy_rules::PolicySession;
+use crate::view_catalog::ViewCatalog;
 
 const PG_CATALOG: &str = "pg_catalog";
 const INFORMATION_SCHEMA: &str = "information_schema";
@@ -70,6 +71,7 @@ pub(crate) fn register_udfs(
     context: &datafusion::prelude::SessionContext,
     policy: Option<Arc<PolicySession>>,
     comments: Arc<CommentCatalog>,
+    views: Arc<ViewCatalog>,
 ) {
     context.register_udf(ScalarUDF::from(PgClassRls::new(
         "lakesoul_pg_relrowsecurity",
@@ -102,6 +104,9 @@ pub(crate) fn register_udfs(
     context.register_udf(ScalarUDF::from(PgAttributeAttacl::new(policy.clone())));
     context.register_udf(ScalarUDF::from(PgClassComment::new(Arc::clone(&comments))));
     context.register_udf(ScalarUDF::from(PgAttributeComment::new(comments)));
+    context.register_udf(ScalarUDF::from(PgViewDefinition::new(Arc::clone(&views))));
+    context.register_udf(ScalarUDF::from(PgViewOwner::new(Arc::clone(&views))));
+    context.register_udf(ScalarUDF::from(PgGetViewDef::new(views)));
     context.register_udf(ScalarUDF::from(PolicyRolesText::new(policy.clone())));
     context.register_udf(ScalarUDF::from(RoleMemberOf::new(policy)));
     context.register_udf(ScalarUDF::from(PgGetExprPassthrough));
@@ -992,6 +997,240 @@ impl ScalarUDFImpl for PgAttributeComment {
     }
 }
 
+/// The stored definition of one view, keyed by schema and name.
+#[derive(Debug)]
+struct PgViewDefinition {
+    views: Arc<ViewCatalog>,
+}
+
+impl PgViewDefinition {
+    fn new(views: Arc<ViewCatalog>) -> Self {
+        Self { views }
+    }
+}
+
+impl PartialEq for PgViewDefinition {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.views, &other.views)
+    }
+}
+
+impl Eq for PgViewDefinition {}
+
+impl std::hash::Hash for PgViewDefinition {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.views).hash(state);
+    }
+}
+
+impl ScalarUDFImpl for PgViewDefinition {
+    fn name(&self) -> &str {
+        "lakesoul_pg_viewdef"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::exact(vec![DataType::Utf8, DataType::Utf8], Volatility::Stable)
+            });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let arrays: Vec<ArrayRef> = args
+            .args
+            .iter()
+            .map(|value| value.clone().into_array(args.number_rows))
+            .collect::<DFResult<_>>()?;
+        let strings: Vec<&StringArray> = arrays
+            .iter()
+            .map(|array| {
+                array.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "view definition lookup requires text arguments".to_string(),
+                    )
+                })
+            })
+            .collect::<DFResult<_>>()?;
+        let mut builder = StringBuilder::new();
+        for index in 0..args.number_rows {
+            if strings.iter().any(|array| array.is_null(index)) {
+                builder.append_null();
+                continue;
+            }
+            match self
+                .views
+                .definition(strings[0].value(index), strings[1].value(index))
+            {
+                Some(definition) => builder.append_value(definition),
+                None => builder.append_null(),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+    }
+}
+
+/// The logical owner of one view, keyed by schema and name.
+#[derive(Debug)]
+struct PgViewOwner {
+    views: Arc<ViewCatalog>,
+}
+
+impl PgViewOwner {
+    fn new(views: Arc<ViewCatalog>) -> Self {
+        Self { views }
+    }
+}
+
+impl PartialEq for PgViewOwner {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.views, &other.views)
+    }
+}
+
+impl Eq for PgViewOwner {}
+
+impl std::hash::Hash for PgViewOwner {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.views).hash(state);
+    }
+}
+
+impl ScalarUDFImpl for PgViewOwner {
+    fn name(&self) -> &str {
+        "lakesoul_pg_viewowner"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::exact(vec![DataType::Utf8, DataType::Utf8], Volatility::Stable)
+            });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let arrays: Vec<ArrayRef> = args
+            .args
+            .iter()
+            .map(|value| value.clone().into_array(args.number_rows))
+            .collect::<DFResult<_>>()?;
+        let strings: Vec<&StringArray> = arrays
+            .iter()
+            .map(|array| {
+                array.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "view owner lookup requires text arguments".to_string(),
+                    )
+                })
+            })
+            .collect::<DFResult<_>>()?;
+        let mut builder = StringBuilder::new();
+        for index in 0..args.number_rows {
+            if strings.iter().any(|array| array.is_null(index)) {
+                builder.append_null();
+                continue;
+            }
+            match self
+                .views
+                .owner(strings[0].value(index), strings[1].value(index))
+                .filter(|owner| !owner.is_empty())
+            {
+                Some(owner) => builder.append_value(owner),
+                None => builder.append_null(),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+    }
+}
+
+/// `pg_get_viewdef(text[, boolean])`: direct text-name calls. The OID form is
+/// rewritten to `pg_class.relviewdef` (or a catalog subquery) because the
+/// stock planner hands us synthetic OIDs.
+#[derive(Debug)]
+struct PgGetViewDef {
+    views: Arc<ViewCatalog>,
+}
+
+impl PgGetViewDef {
+    fn new(views: Arc<ViewCatalog>) -> Self {
+        Self { views }
+    }
+}
+
+impl PartialEq for PgGetViewDef {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.views, &other.views)
+    }
+}
+
+impl Eq for PgGetViewDef {}
+
+impl std::hash::Hash for PgGetViewDef {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.views).hash(state);
+    }
+}
+
+impl ScalarUDFImpl for PgGetViewDef {
+    fn name(&self) -> &str {
+        "pg_get_viewdef"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::one_of(
+                    vec![
+                        TypeSignature::Exact(vec![DataType::Utf8]),
+                        TypeSignature::Exact(vec![DataType::Utf8, DataType::Boolean]),
+                        TypeSignature::Exact(vec![DataType::Int32]),
+                        TypeSignature::Exact(vec![DataType::Int32, DataType::Boolean]),
+                    ],
+                    Volatility::Stable,
+                )
+            });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let values = args.args[0].clone().into_array(args.number_rows)?;
+        let mut builder = StringBuilder::new();
+        if let Some(names) = values.as_any().downcast_ref::<StringArray>() {
+            for index in 0..args.number_rows {
+                if names.is_null(index) {
+                    builder.append_null();
+                    continue;
+                }
+                let (schema, name) = split_table_name(names.value(index));
+                match self.views.definition(schema, name) {
+                    Some(definition) => builder.append_value(definition),
+                    None => builder.append_null(),
+                }
+            }
+        } else {
+            for _ in 0..args.number_rows {
+                // The OID overload is handled by the SQL rewrite; keep a
+                // direct unresolved call NULL rather than failing.
+                builder.append_null();
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+    }
+}
+
 /// `pg_attribute.attacl` for the connection's explicit column grants.
 #[derive(Debug)]
 struct PgAttributeAttacl {
@@ -1606,6 +1845,10 @@ fn rewrite_comment_functions(sql: &str) -> Option<String> {
             changed = true;
         }
     }
+    if let Some(rewritten) = rewrite_view_function_calls(&sql) {
+        sql = rewritten;
+        changed = true;
+    }
     // JDBC's comment reflection filters `pg_description.classoid` with the
     // unqualified `pg_class` input. The stock regclass lookup resolves an
     // unqualified name through `current_schema()` (public), so qualify the
@@ -1794,6 +2037,53 @@ fn comment_replacement(args: &[String], kind: CommentFunction) -> Option<String>
             ))
         }
     }
+}
+
+/// Rewrite `pg_get_viewdef` catalog calls.
+///
+/// The OID form is answered from `pg_class.relviewdef` because the view
+/// definition is already projected there; a direct OID expression uses a
+/// correlated aggregate subquery over the same column. Text-name calls stay
+/// with the `pg_get_viewdef(text)` UDF, which reads the view catalog.
+fn rewrite_view_function_calls(sql: &str) -> Option<String> {
+    let mut sql = sql.to_string();
+    let mut changed = false;
+    let mut search_from = 0;
+    while let Some(call) = find_function_call(&sql, "pg_get_viewdef", search_from) {
+        let Some(replacement) = view_function_replacement(&call.args) else {
+            search_from = call.end;
+            continue;
+        };
+        let mut next = String::with_capacity(sql.len());
+        next.push_str(&sql[..call.start]);
+        next.push_str(&replacement);
+        next.push_str(&sql[call.end..]);
+        search_from = call.start + replacement.len();
+        sql = next;
+        changed = true;
+    }
+    changed.then_some(sql)
+}
+
+fn view_function_replacement(args: &[String]) -> Option<String> {
+    if args.is_empty() || args.len() > 2 {
+        return None;
+    }
+    let first = args[0].trim();
+    if let Some(alias) = qualified_member(first, "oid") {
+        return Some(format!("{alias}.relviewdef"));
+    }
+    // A quoted or bare text name is the `pg_get_viewdef(text)` overload.
+    if first.starts_with('\'') && !first.to_ascii_lowercase().contains("::regclass") {
+        return None;
+    }
+    if first.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+        return None;
+    }
+    Some(format!(
+        "(SELECT max(vcls.relviewdef) FROM pg_catalog.pg_class vcls \
+         WHERE vcls.oid = ({first}) AND vcls.relkind = 'v')"
+    ))
 }
 
 fn qualified_member(expression: &str, member: &str) -> Option<String> {
@@ -1997,14 +2287,20 @@ impl RelationPlanner for PgCatalogViewsPlanner {
 pub(crate) struct PgCatalogAclPlanner {
     policy: Option<Arc<PolicySession>>,
     comments: Arc<CommentCatalog>,
+    views: Arc<ViewCatalog>,
 }
 
 impl PgCatalogAclPlanner {
     pub(crate) fn new(
         policy: Option<Arc<PolicySession>>,
         comments: Arc<CommentCatalog>,
+        views: Arc<ViewCatalog>,
     ) -> Self {
-        Self { policy, comments }
+        Self {
+            policy,
+            comments,
+            views,
+        }
     }
 }
 
@@ -2040,6 +2336,12 @@ impl RelationPlanner for PgCatalogAclPlanner {
                         PlannedRelation::new(plan, alias.clone()),
                     )));
                 }
+                "pg_views" => {
+                    let plan = pg_views_plan(&self.comments, &self.views)?;
+                    return Ok(RelationPlanning::Planned(Box::new(
+                        PlannedRelation::new(plan, alias.clone()),
+                    )));
+                }
                 "pg_class" => {
                     let table_ref = TableReference::Partial {
                         schema: PG_CATALOG.into(),
@@ -2053,6 +2355,7 @@ impl RelationPlanner for PgCatalogAclPlanner {
                         table_ref,
                         self.policy.as_ref(),
                         &self.comments,
+                        &self.views,
                     )?;
                     return Ok(RelationPlanning::Planned(Box::new(
                         PlannedRelation::new(plan, alias.clone()),
@@ -2278,6 +2581,54 @@ fn pg_catalog_source(
     Ok(Arc::new(DefaultTableSource::new(provider)))
 }
 
+/// PostgreSQL's `pg_views`: one row per view in the current database.
+///
+/// The stock catalog ships an empty static table. The definition and owner
+/// come from the connection's view catalog, keyed by the same
+/// `(nspname, relname)` pair the `pg_class` join reports.
+fn pg_views_plan(
+    comments: &Arc<CommentCatalog>,
+    views: &Arc<ViewCatalog>,
+) -> DFResult<LogicalPlan> {
+    let class = pg_scan(comments, "pg_class", "vcls")?;
+    let namespace = pg_scan(comments, "pg_namespace", "vnsp")?;
+    let joined = LogicalPlanBuilder::from(class)
+        .join(
+            namespace,
+            JoinType::Inner,
+            (
+                vec![Column::new(
+                    Some(TableReference::from("vcls")),
+                    "relnamespace",
+                )],
+                vec![Column::new(Some(TableReference::from("vnsp")), "oid")],
+            ),
+            None,
+        )?
+        .filter(pg_column("vcls", "relkind").eq(pg_string("v")))?
+        .project(vec![
+            pg_column("vnsp", "nspname").alias("schemaname"),
+            pg_column("vcls", "relname").alias("viewname"),
+            scalar(
+                PgViewOwner::new(Arc::clone(views)),
+                vec![pg_column("vnsp", "nspname"), pg_column("vcls", "relname")],
+            )
+            .alias("viewowner"),
+            scalar(
+                PgViewDefinition::new(Arc::clone(views)),
+                vec![pg_column("vnsp", "nspname"), pg_column("vcls", "relname")],
+            )
+            .alias("definition"),
+        ])?
+        .build()?;
+    LogicalPlanBuilder::from(joined)
+        .alias(TableReference::Partial {
+            schema: PG_CATALOG.into(),
+            table: "pg_views".into(),
+        })?
+        .build()
+}
+
 /// Wrap the stock `pg_class` scan so comments are read from the Arrow
 /// schema/table properties and, under `--rbac`, the RLS/ACL columns come from
 /// the connection's ACL view.
@@ -2286,6 +2637,7 @@ fn pg_class_plan(
     table_ref: TableReference,
     policy: Option<&Arc<PolicySession>>,
     comments: &Arc<CommentCatalog>,
+    views: &Arc<ViewCatalog>,
 ) -> DFResult<LogicalPlan> {
     let scan = LogicalPlanBuilder::scan(table_ref.clone(), source, None)?.build()?;
     let schema = scan.schema().clone();
@@ -2326,9 +2678,10 @@ fn pg_class_plan(
     )));
     let relacl = Arc::new(ScalarUDF::from(PgClassRelacl::new(policy.cloned())));
     let relcomment = Arc::new(ScalarUDF::from(PgClassComment::new(Arc::clone(comments))));
+    let relviewdef = Arc::new(ScalarUDF::from(PgViewDefinition::new(Arc::clone(views))));
     let relname = || DfExpr::Column(Column::new(Some(table_ref.clone()), "relname"));
     let nspname = || DfExpr::Column(Column::new(Some(namespace_ref.clone()), "nspname"));
-    let mut expressions = Vec::with_capacity(schema.fields().len() + 2);
+    let mut expressions = Vec::with_capacity(schema.fields().len() + 3);
     for field in schema.fields() {
         let expression = match field.name().as_str() {
             "relrowsecurity" => DfExpr::ScalarFunction(
@@ -2369,6 +2722,13 @@ fn pg_class_plan(
         ))
         .alias("relcomment"),
     );
+    expressions.push(
+        DfExpr::ScalarFunction(datafusion::logical_expr::expr::ScalarFunction::new_udf(
+            Arc::clone(&relviewdef),
+            vec![nspname(), relname()],
+        ))
+        .alias("relviewdef"),
+    );
     let mut fields: Vec<(Option<TableReference>, Arc<Field>)> = schema
         .iter()
         .map(|(qualifier, field)| (qualifier.cloned(), Arc::new(field.as_ref().clone())))
@@ -2378,8 +2738,12 @@ fn pg_class_plan(
         Arc::new(Field::new("relacl", DataType::Utf8, true)),
     ));
     fields.push((
-        qualifier,
+        qualifier.clone(),
         Arc::new(Field::new("relcomment", DataType::Utf8, true)),
+    ));
+    fields.push((
+        qualifier,
+        Arc::new(Field::new("relviewdef", DataType::Utf8, true)),
     ));
     let out_schema = Arc::new(DFSchema::new_with_metadata(
         fields,
@@ -3893,6 +4257,20 @@ ORDER BY 1;";
         )
         .expect("pg_description classoid");
         assert!(description.contains("classoid = 'pg_catalog.pg_class'::regclass"));
+
+        let viewdef = rewrite("SELECT pg_get_viewdef(c.oid) FROM pg_catalog.pg_class c")
+            .expect("pg_get_viewdef alias");
+        assert!(viewdef.contains("c.relviewdef"));
+        assert!(!viewdef.contains("pg_get_viewdef"));
+
+        let direct_viewdef = rewrite("SELECT pg_get_viewdef('public.v'::regclass)")
+            .expect("pg_get_viewdef OID");
+        assert!(direct_viewdef.contains("max(vcls.relviewdef)"));
+
+        assert!(
+            rewrite("SELECT pg_get_viewdef('public.v')").is_none(),
+            "the text overload is answered by the UDF"
+        );
     }
 
     #[test]

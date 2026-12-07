@@ -168,8 +168,10 @@ create table if not exists pg.views
 - `PgPublicSchema` keeps a view map and resolves views before/alongside
   LakeSoul tables. A view provider reports `TableType::View`, so
   `pg_class.relkind = 'v'` and `pg_attribute` lists its columns.
-- `pg_views` remains the fork's empty static table; the adapter lists relations
-  through `pg_class`, not `pg_views`.
+- `pg_views` is synthesized from the view catalog (`schemaname`, `viewname`,
+  `viewowner`, `definition`); `pg_get_viewdef` supports the OID and text
+  overloads. The adapter still lists relations through `pg_class`, which also
+  keeps view columns available through `pg_attribute`.
 - Adapter changes:
   - `list_relations_without_caching` uses `pg_class`/`pg_namespace` and reports
     `view` for `relkind = 'v'`;
@@ -299,7 +301,8 @@ LakeSoul's `ALTER COLUMN TYPE` supports lossless widening.
   first.
 - No table rename; table/view materialization switches fail clearly.
 - View ACL is namespace-level; base-table ACLs still apply at scan time.
-- `pg_views` stays empty; dbt uses `pg_class`.
+- `pg_views`/`pg_get_viewdef` are available; dbt still lists relations through
+  `pg_class`.
 - Temp tables use local disk; capacity and stale-directory cleanup are
   operational concerns.
 - `sql_header` with test/snapshot CTAS is not supported.

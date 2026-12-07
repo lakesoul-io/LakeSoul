@@ -32,7 +32,7 @@ LakeSoul 是 **PostgreSQL-native，不是 drop-in 的 PostgreSQL**。wire protoc
 | 安全 | 行级安全（`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`）、`CREATE`/`ALTER`/`DROP POLICY`、列级 `GRANT`/`REVOKE`、`pg_policy`/`pg_policies`、`pg_class.relacl`、`information_schema.table_privileges`/`column_privileges` 和 `has_*_privilege` 函数；需要 `--rbac` |
 | 订阅 | `CREATE SUBSCRIPTION`、`ALTER SUBSCRIPTION ... ENABLE/DISABLE`、`DROP SUBSCRIPTION`，把源 PostgreSQL 逻辑复制到 LakeSoul CDC 表 |
 | 事务 | Autocommit、`READ COMMITTED`；LakeSoul 写入使用 deferred publication 的 `BEGIN`/`COMMIT`/`ROLLBACK` |
-| 目录 | `pg_catalog`、`information_schema`、`psql \d`/`\dt`/`\l`/`\dn`、`pg_cursors`、`pg_settings`、`pg_roles`、`pg_description`、`current_database()`、`current_user`/`session_user`、`to_regtype`、`current_setting`/`set_config`、`psycopg2` dialect 下的 SQLAlchemy reflection |
+| 目录 | `pg_catalog`、`information_schema`、`psql \d`/`\dt`/`\l`/`\dn`、`pg_cursors`、`pg_settings`、`pg_roles`、`pg_description`、`pg_views`、`pg_get_viewdef`、`current_database()`、`current_user`/`session_user`、`to_regtype`、`current_setting`/`set_config`、`psycopg2` dialect 下的 SQLAlchemy reflection |
 | 会话 | `SHOW`/`SHOW ALL`、`SET TIME ZONE`、`statement_timeout`、`search_path`、`ivfflat.probes`、`RESET`、`DISCARD ALL` |
 | 报表 | `date_trunc`、`date_part`/`extract`、PostgreSQL 日期/时间 pattern 的 `to_char`、`generate_series`、`DISTINCT ON`、`ROLLUP`/`GROUPING SETS`/`CUBE` |
 | 向量 | `vector(n)`、`<->`、`<#>`、`<=>`、`ORDER BY ... LIMIT k`、精确回退、ANN |
@@ -51,7 +51,8 @@ schema，且未实现 `CASCADE`。ACL、GRANT 和行策略按
 `SHOW TAGS schema.table` 也会解析到同一张表。`pg_class.relacl`/
 `relrowsecurity` 和 `pg_policy.polrelid` 按 `(nspname, relname)` 解析，同名的
 public 与自定义 schema 表各自报告 ACL/RLS 状态；`information_schema.views`
-使用 PostgreSQL 的 `view_definition` 列。表 comment 存在
+使用 PostgreSQL 的 `view_definition` 列。`pg_views` 列出每个 view 的 owner
+和存储的 definition，`pg_get_viewdef` 同时接受 OID 和 text 名称。表 comment 存在
 `table_info.properties.comment`，列 comment 存在 Arrow field metadata 的
 `spark_comment`，因此 Spark、Flink、Presto 与 PostgreSQL 看到同一份注释。
 `COMMENT ON TABLE/COLUMN`、`CREATE TABLE ... COMMENT` 和
