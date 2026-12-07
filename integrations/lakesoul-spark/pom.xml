@@ -23,7 +23,7 @@ SPDX-License-Identifier: Apache-2.0
 
     <properties>
         <scalatest.version>3.2.14</scalatest.version>
-        <kafka.client.version>3.3.1</kafka.client.version>
+        <kafka.client.version>3.9.2</kafka.client.version>
         <schema.registry.version>7.3.1</schema.registry.version>
         <avro.version>1.11.4</avro.version>
         <mysql.version>8.0.30</mysql.version>
