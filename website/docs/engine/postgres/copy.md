@@ -96,10 +96,17 @@ date/time) instead of writing a different value.
 - An empty copy writes nothing and returns `COPY 0`.
 - A COPY (either direction) cannot share a simple-query batch; the batch is
   refused with `0A000` before it runs.
-- The client can abort with CopyFail; the buffered rows are discarded and the
+- The client can abort with CopyFail; staged files are cleaned up and the
   statement reports `57014`. The connection stays usable.
-- Rows are buffered in memory until `CopyDone`, because one statement must
-  become one commit. Split very large loads into several `COPY` statements.
+- Decoded rows stream to the write plan in bounded batches; the statement is
+  still one commit, made after `CopyDone`. An aborted copy cancels the write and
+  cleans up its staged files.
+- The COPY write executes on the coordinator even when distributed workers are
+  configured: the client stream is process-local and cannot be shipped to a
+  worker. Queries over the loaded table still use the workers normally.
+- Splitting a very large load into several `COPY` statements is still useful for
+  retry granularity and for producing several data files, but it is no longer
+  required to bound memory.
 - With `--rbac`, `COPY` enforces row policies and column privileges like the
   equivalent `SELECT` / `INSERT`: `COPY ... FROM` applies the `INSERT` column
   checks and `WITH CHECK` policies, `COPY ... TO` applies the `SELECT` column

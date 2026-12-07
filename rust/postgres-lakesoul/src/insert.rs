@@ -20,8 +20,11 @@
 //! and parameters, and a `SELECT` of them, qualify.
 //!
 //! `COPY ... FROM STDIN` uses the same write path through
-//! [`execute_copy_write`]: it plans the `Dml` node directly from the decoded
-//! rows instead of going through a SQL `INSERT`.
+//! [`execute_copy_write`]: it plans the `Dml` node directly from a streaming
+//! table fed by the decoded rows instead of going through a SQL `INSERT`. The
+//! stream is process-local, so the write runs on the coordinator even when the
+//! connection has distributed workers; only reads distribute the loaded
+//! table.
 //!
 //! A write inside a transaction block is staged: its files are recorded in the
 //! block and published by `COMMIT`, so `ROLLBACK` can still undo it. A
@@ -54,7 +57,7 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::catalog::TableProvider;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, ParamValues, ScalarValue};
-use datafusion::datasource::{DefaultTableSource, MemTable};
+use datafusion::datasource::DefaultTableSource;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::ExprSchemable;
 use datafusion::logical_expr::dml::InsertOp;
@@ -1670,16 +1673,19 @@ pub(crate) fn check_write_target(
 
 /// Writes the rows a `COPY ... FROM STDIN` decoded as one statement.
 ///
-/// The plan is the one `INSERT INTO <table> (<columns>) SELECT ...` would
-/// build: a projection puts the copied columns back into table order, fills
-/// the columns the COPY list omitted with their defaults (NULL when there is
-/// none), and casts each value to the target type. Building the `Dml` node
-/// directly avoids registering a staging relation in the connection's
-/// catalog, which RBAC would hide from the planner.
+/// The source is a streaming table backed by the COPY decoder: the write plan
+/// reads batches as they arrive, so a large COPY does not have to be held in
+/// memory before the write starts. The plan is the one
+/// `INSERT INTO <table> (<columns>) SELECT ...` would build: a projection puts
+/// the copied columns back into table order, fills the columns the COPY list
+/// omitted with their defaults (NULL when there is none), and casts each value
+/// to the target type. Building the `Dml` node directly avoids registering a
+/// staging relation in the connection's catalog, which RBAC would hide from the
+/// planner. The commit still happens once, after the source stream ends.
 pub(crate) async fn execute_copy_write(
     table: &datafusion::sql::sqlparser::ast::ObjectName,
     columns: &[String],
-    batches: Vec<RecordBatch>,
+    source: Arc<dyn TableProvider>,
     session_context: &SessionContext,
     status: TransactionStatus,
     database: &str,
@@ -1731,14 +1737,7 @@ pub(crate) async fn execute_copy_write(
             supplied.push(index);
         }
     }
-    if batches.is_empty() {
-        return Ok(0);
-    }
     let source_schema = Arc::new(Schema::new(source_fields));
-    let source = Arc::new(
-        MemTable::try_new(source_schema.clone(), vec![batches])
-            .map_err(|error| internal(&format!("COPY rows cannot be staged: {error}")))?,
-    );
     let source_plan = LogicalPlanBuilder::scan(
         "__lakesoul_copy_source",
         Arc::new(DefaultTableSource::new(source)),
@@ -1799,7 +1798,17 @@ pub(crate) async fn execute_copy_write(
             None => plan,
         }
     };
-    let dataframe = session_context
+    // The COPY source is a process-local channel and has no wire form. Plan
+    // and execute this DML on the coordinator even when the connection has
+    // workers; otherwise the distributed planner sends a worker a stage whose
+    // channel source it cannot decode. Reads after the load still distribute
+    // normally.
+    let local_state = lakesoul_datafusion::distributed::planner::coordinator_only_state(
+        &session_context.state(),
+    )
+    .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+    let local_context = SessionContext::new_with_state(local_state);
+    let dataframe = local_context
         .execute_logical_plan(plan)
         .await
         .map_err(write_error)?;

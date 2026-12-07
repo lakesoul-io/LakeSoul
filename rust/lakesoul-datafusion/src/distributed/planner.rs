@@ -49,8 +49,8 @@ use datafusion::catalog::memory::DataSourceExec;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::error::{DataFusionError, Result as DFResult};
-use datafusion::execution::SessionState;
 use datafusion::execution::context::QueryPlanner;
+use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionConfig;
@@ -85,6 +85,11 @@ struct CoordinatorPlanning;
 /// only shapes the plan: a resolver whose answer changes before the
 /// distributed planner asks again yields more or fewer merges per task, never
 /// a merge split across tasks.
+///
+/// The session factory raises a single-worker deployment to two tasks, so a
+/// production session with one configured worker reports 2 here. This fallback
+/// alone still reports 1 for a raw session config; that is what a query planned
+/// on one node uses when no factory applied the minimum.
 pub(crate) fn scan_task_budget(config: &SessionConfig) -> usize {
     if config.get_extension::<CoordinatorPlanning>().is_some() {
         return 1;
@@ -108,22 +113,39 @@ pub(crate) fn distributed_writes_enabled(config: &SessionConfig) -> bool {
             .is_ok_and(|resolver| resolver.get_urls().is_ok_and(|urls| !urls.is_empty()))
 }
 
-/// Build one locally packed historical-key scan. Its captured plan is sent
-/// intact to each writer, not split again by the distributed stage planner.
-pub(crate) fn local_key_scan_session(session: &dyn Session) -> DFResult<SessionState> {
+/// Build one session state in which the current statement is planned for the
+/// coordinator. The catalogs, runtime, settings and transaction state are
+/// shared with `session`; only distributed planning is disabled.
+///
+/// Statement sources that exist only in the coordinator process (a COPY
+/// stream backed by a channel, for example) cannot be serialized into a worker
+/// stage. Such a statement must still execute through the same session and
+/// table stack, so it plans against this state instead of the distributed one.
+pub fn coordinator_only_state(session: &dyn Session) -> DFResult<SessionState> {
     let mut state = session
         .as_any()
         .downcast_ref::<SessionState>()
         .ok_or_else(|| {
             DataFusionError::Internal(
-                "LakeSoul distributed writes require a SessionState".into(),
+                "coordinator-only planning requires a SessionState".into(),
             )
         })?
         .clone();
     state
         .config_mut()
         .set_extension(Arc::new(CoordinatorPlanning));
-    Ok(state)
+    // The extension alone shapes scans and writes; replacing the installed
+    // distributed planner is what actually keeps this statement on the
+    // coordinator.
+    Ok(SessionStateBuilder::new_from_existing(state)
+        .with_query_planner(LakeSoulQueryPlanner::new_ref())
+        .build())
+}
+
+/// Build one locally packed historical-key scan. Its captured plan is sent
+/// intact to each writer, not split again by the distributed stage planner.
+pub(crate) fn local_key_scan_session(session: &dyn Session) -> DFResult<SessionState> {
+    coordinator_only_state(session)
 }
 
 /// Wraps the distributed [`QueryPlanner`] installed by

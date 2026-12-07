@@ -39,8 +39,85 @@ async fn copy_contract() -> Result<()> {
     support::run_suite(|h| Box::pin(async move { copy_scenarios(h).await })).await
 }
 
+/// A streaming COPY source must also work when the write stage is planned onto
+/// real workers; the source stays on the coordinator and the write side is
+/// distributed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn distributed_copy_contract() -> Result<()> {
+    use std::fmt::Write as _;
+
+    support::run_distributed_insert_suite(|h| {
+        Box::pin(async move {
+            h.lake
+                .batch_execute(
+                    "CREATE TABLE distributed_copy (\
+                       id BIGINT NOT NULL PRIMARY KEY, label TEXT\
+                     )",
+                )
+                .await
+                .context("CREATE TABLE distributed_copy")?;
+            let mut sink = pin!(
+                h.lake
+                    .copy_in("COPY distributed_copy FROM STDIN")
+                    .await
+                    .context("start distributed COPY")?
+            );
+            let mut rows = String::new();
+            for id in 0..20_000_i64 {
+                writeln!(rows, "{id}\tlabel-{id}")?;
+            }
+            sink.send(Bytes::from(rows))
+                .await
+                .context("send distributed COPY rows")?;
+            let copied = sink.finish().await.context("finish distributed COPY")?;
+            ensure_eq!(copied, 20_000, "distributed COPY tag row count");
+            let count: i64 = h
+                .lake
+                .query_one("SELECT count(*) FROM distributed_copy", &[])
+                .await
+                .context("count distributed COPY rows")?
+                .get(0);
+            ensure_eq!(count, 20_000, "distributed COPY published every row");
+            h.lake.batch_execute("BEGIN").await?;
+            let mut sink = pin!(
+                h.lake
+                    .copy_in("COPY distributed_copy FROM STDIN")
+                    .await
+                    .context("start staged distributed COPY")?
+            );
+            sink.send(Bytes::from_static(b"99999\tstaged\n"))
+                .await
+                .context("send staged distributed COPY row")?;
+            ensure_eq!(
+                sink.finish()
+                    .await
+                    .context("finish staged distributed COPY")?,
+                1,
+                "staged distributed COPY tag"
+            );
+            h.lake.batch_execute("ROLLBACK").await?;
+            let count: i64 = h
+                .lake
+                .query_one("SELECT count(*) FROM distributed_copy", &[])
+                .await
+                .context("count after staged distributed COPY")?
+                .get(0);
+            ensure_eq!(
+                count,
+                20_000,
+                "ROLLBACK removes the staged distributed COPY"
+            );
+            eprintln!("PASS case=copy-distributed rows=20000 staged-rollback=ok");
+            Ok(())
+        })
+    })
+    .await
+}
+
 async fn copy_scenarios(h: &Harness) -> Result<()> {
     text_round_trip(h).await?;
+    large_copy_streams_batches(h).await?;
+    aborted_large_copy_leaves_no_rows(h).await?;
     csv_round_trip(h).await?;
     csv_force_null(h).await?;
     binary_round_trip(h).await?;
@@ -101,6 +178,92 @@ async fn text_round_trip(h: &Harness) -> Result<()> {
         .get(0);
     ensure_eq!(escaped, "line\nnext", "\\n unescapes to a newline");
     eprintln!("PASS case=copy-text rows=3 null=ok escapes=ok");
+    Ok(())
+}
+
+/// A COPY larger than one internal batch must stream through the bounded
+/// channel without changing the row count or ordering semantics.
+async fn large_copy_streams_batches(h: &Harness) -> Result<()> {
+    use std::fmt::Write as _;
+
+    h.lake
+        .batch_execute("CREATE TABLE copy_streamed (id BIGINT, label TEXT)")
+        .await
+        .context("CREATE TABLE copy_streamed")?;
+    let mut sink = pin!(
+        h.lake
+            .copy_in("COPY copy_streamed (id, label) FROM STDIN")
+            .await
+            .context("start streamed COPY")?
+    );
+    let mut chunk = String::new();
+    for id in 0..20_000_i64 {
+        writeln!(chunk, "{id}\tlabel-{id}")?;
+        if chunk.len() >= 64 * 1024 {
+            sink.send(Bytes::from(std::mem::take(&mut chunk)))
+                .await
+                .context("send streamed COPY chunk")?;
+        }
+    }
+    if !chunk.is_empty() {
+        sink.send(Bytes::from(chunk))
+            .await
+            .context("send final streamed COPY chunk")?;
+    }
+    let rows = sink.finish().await.context("finish streamed COPY")?;
+    ensure_eq!(rows, 20_000, "streamed COPY tag row count");
+    let count: i64 = h
+        .lake
+        .query_one("SELECT count(*) FROM copy_streamed", &[])
+        .await
+        .context("count streamed COPY rows")?
+        .get(0);
+    ensure_eq!(count, 20_000, "streamed COPY published every row");
+    let boundary: String = h
+        .lake
+        .query_one("SELECT label FROM copy_streamed WHERE id = 8192", &[])
+        .await
+        .context("read the batch boundary row")?
+        .get(0);
+    ensure_eq!(boundary, "label-8192", "batch boundary row");
+    eprintln!("PASS case=copy-streamed-batches rows=20000");
+    Ok(())
+}
+
+/// Dropping a COPY sink sends CopyFail. Even after the first internal batch
+/// has reached the write plan, the statement must publish nothing.
+async fn aborted_large_copy_leaves_no_rows(h: &Harness) -> Result<()> {
+    use std::fmt::Write as _;
+
+    h.lake
+        .batch_execute("CREATE TABLE copy_aborted (id BIGINT, label TEXT)")
+        .await
+        .context("CREATE TABLE copy_aborted")?;
+    {
+        let mut sink = pin!(
+            h.lake
+                .copy_in("COPY copy_aborted (id, label) FROM STDIN")
+                .await
+                .context("start aborted COPY")?
+        );
+        let mut rows = String::new();
+        for id in 0..12_000_i64 {
+            writeln!(rows, "{id}\tlabel-{id}")?;
+        }
+        sink.send(Bytes::from(rows))
+            .await
+            .context("send rows before CopyFail")?;
+        // The block ends with the sink still open: tokio-postgres sends
+        // CopyFail when it is dropped.
+    }
+    let count: i64 = h
+        .lake
+        .query_one("SELECT count(*) FROM copy_aborted", &[])
+        .await
+        .context("count aborted COPY rows")?
+        .get(0);
+    ensure_eq!(count, 0, "an aborted COPY publishes no row");
+    eprintln!("PASS case=copy-aborted-batches rows=0");
     Ok(())
 }
 
