@@ -37,9 +37,12 @@ use std::sync::Arc;
 
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, ScalarValue, TableReference};
 use datafusion::datasource::{DefaultTableSource, source_as_provider};
 use datafusion::error::DataFusionError;
+use datafusion::execution::FunctionRegistry;
+use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::{
     Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder, TableSource, when,
 };
@@ -112,6 +115,21 @@ pub struct UpsertIdentity {
     pub table_id: String,
     pub table_namespace: String,
     pub table_name: String,
+}
+
+/// Row-policy predicates for `INSERT ... ON CONFLICT DO UPDATE`.
+///
+/// The expressions use the table's column names. The planner rewrites them
+/// onto the proposed row, the existing row, or the produced new row before
+/// adding `lakesoul_rls_assert` checks:
+/// - `insert_check` runs for every proposed row;
+/// - `update_using` runs for a matched row's old values;
+/// - `update_check` runs for a matched row's new values.
+#[derive(Debug, Clone)]
+pub struct UpsertPolicy {
+    pub insert_check: Expr,
+    pub update_using: Expr,
+    pub update_check: Expr,
 }
 
 /// A planned upsert and (when captured) the snapshot it must execute with.
@@ -301,9 +319,18 @@ pub fn plan_upsert<'a>(
     table_ref: TableReference,
     mode: SnapshotMode,
 ) -> BoxFuture<'a, Result<PlannedUpsert, UpsertPlanError>> {
-    let future: BoxFuture<'a, Result<PlannedUpsert, UpsertPlanError>> =
-        Box::pin(plan_upsert_impl(session, insert, table_ref, mode));
-    future
+    plan_upsert_with_policy(session, insert, table_ref, mode, None)
+}
+
+/// Plan an upsert with optional row-level security predicates.
+pub fn plan_upsert_with_policy<'a>(
+    session: &'a SessionContext,
+    insert: &'a datafusion::sql::sqlparser::ast::Insert,
+    table_ref: TableReference,
+    mode: SnapshotMode,
+    policy: Option<UpsertPolicy>,
+) -> BoxFuture<'a, Result<PlannedUpsert, UpsertPlanError>> {
+    Box::pin(plan_upsert_impl(session, insert, table_ref, mode, policy))
 }
 
 async fn plan_upsert_impl(
@@ -311,6 +338,7 @@ async fn plan_upsert_impl(
     insert: &datafusion::sql::sqlparser::ast::Insert,
     table_ref: TableReference,
     mode: SnapshotMode,
+    policy: Option<UpsertPolicy>,
 ) -> Result<PlannedUpsert, UpsertPlanError> {
     let conflict = conflict_action(insert)?;
     reject_upsert_clauses(insert)?;
@@ -414,6 +442,15 @@ async fn plan_upsert_impl(
             &unsupported,
             Some(UpdateUnsupported::Cdc | UpdateUnsupported::CustomMergeOperator)
         );
+    if policy.is_some() && legacy_mode {
+        // The legacy form writes the proposed row without reading the old
+        // one, so it cannot evaluate UPDATE USING/WITH CHECK.
+        return Err(UpsertPlanError::Unsupported(
+            "ON CONFLICT DO UPDATE with row-level security on a CDC or \
+             custom-merge table"
+                .to_string(),
+        ));
+    }
     match unsupported {
         None => {}
         Some(UpdateUnsupported::NoPrimaryKey) => {
@@ -523,6 +560,29 @@ async fn plan_upsert_impl(
     } else {
         None
     };
+    // INSERT policies check the proposed row, including a row that will
+    // update an existing key. The assert raises 42501 instead of dropping the
+    // row, so the write outcome stays PostgreSQL-compatible. Keep it out of
+    // `returning_input`: the write already validates the row, and RETURNING
+    // must not re-evaluate the policy UDF.
+    let write_incoming = if let Some(policy) = &policy {
+        let check = remap_policy_columns(&policy.insert_check, |name| {
+            schema.index_of(name).ok().map(|index| {
+                Expr::Column(Column::new(
+                    Some(excluded_ref.clone()),
+                    format!("{NEW_PREFIX}{index}"),
+                ))
+            })
+        })?;
+        let assert = policy_assert(session, check, &provider_info.table_name)?;
+        LogicalPlanBuilder::from(incoming.clone())
+            .filter(assert)
+            .map_err(UpsertPlanError::DataFusion)?
+            .build()
+            .map_err(UpsertPlanError::DataFusion)?
+    } else {
+        incoming.clone()
+    };
     let output_columns = sparse
         .as_ref()
         .map(|sparse| sparse.columns.clone())
@@ -631,7 +691,12 @@ async fn plan_upsert_impl(
         // materialises the snapshot instead of the potentially huge source
         // stream.
         let join = LogicalPlanBuilder::from(target)
-            .join(incoming, JoinType::Right, (keys_right, keys_left), None)
+            .join(
+                write_incoming,
+                JoinType::Right,
+                (keys_right, keys_left),
+                None,
+            )
             .map_err(UpsertPlanError::DataFusion)?
             .build()
             .map_err(UpsertPlanError::DataFusion)?;
@@ -675,7 +740,7 @@ async fn plan_upsert_impl(
             .build()
             .map_err(UpsertPlanError::DataFusion)?;
 
-        let where_expr = match &conflict.action {
+        let mut where_expr = match &conflict.action {
             OnConflictAction::DoUpdate(update) => match &update.selection {
                 Some(selection) => {
                     let expression =
@@ -705,7 +770,6 @@ async fn plan_upsert_impl(
             };
             assignments.push(assignment);
         }
-
         // RETURNING reports the row the UpsertNode produces for each proposed
         // row, rebuilt from the same paired snapshot: a fresh key returns the
         // proposed row; a matched key returns its assignments over the old
@@ -767,6 +831,56 @@ async fn plan_upsert_impl(
                 .project(projections)?
                 .build()?;
             returning_input = Some(Arc::new(projected));
+        }
+
+        // A policy check re-evaluates the conflict WHERE and assignments. A
+        // volatile or otherwise non-repeatable expression could produce one
+        // value for the check and another for the write, so keep the same
+        // boundary RETURNING uses.
+        if policy.is_some()
+            && (crate::pg_plan::reevaluates_differently(&where_expr)
+                || assignments
+                    .iter()
+                    .flatten()
+                    .any(crate::pg_plan::reevaluates_differently))
+        {
+            return Err(UpsertPlanError::Unsupported(
+                "ON CONFLICT DO UPDATE with row-level security and a \
+                 volatile or non-repeatable SET/WHERE expression"
+                    .to_string(),
+            ));
+        }
+
+        // UPDATE USING applies to the existing row. UPDATE WITH CHECK applies
+        // to the row the conflict action produces: an assignment's expression
+        // for a written column, otherwise the old value. Both are evaluated
+        // only when the statement's own conflict WHERE is true, so a skipped
+        // conflict does not run them. They are added after the RETURNING plan:
+        // the write enforces them, and the RETURNING projection only needs the
+        // user's conflict WHERE to decide which produced rows it reports.
+        if let Some(policy) = &policy {
+            let using = remap_policy_columns(&policy.update_using, |name| {
+                Some(Expr::Column(Column::new(
+                    Some(target_ref.clone()),
+                    name.to_string(),
+                )))
+            })?;
+            let check = remap_policy_columns(&policy.update_check, |name| {
+                schema
+                    .index_of(name)
+                    .ok()
+                    .map(|index| match &assignments[index] {
+                        Some(expression) => expression.clone(),
+                        None => Expr::Column(Column::new(
+                            Some(target_ref.clone()),
+                            name.to_string(),
+                        )),
+                    })
+            })?;
+            let using = policy_assert(session, using, &table_name)?;
+            let check = policy_assert(session, check, &table_name)?;
+            where_expr =
+                when(where_expr.clone(), using.and(check)).otherwise(lit_bool(true))?;
         }
 
         let mut sort = Vec::with_capacity(primary_keys.len() + 1);
@@ -1830,6 +1944,44 @@ async fn build_target(
         .map_err(UpsertPlanError::DataFusion)?
         .build()
         .map_err(UpsertPlanError::DataFusion)
+}
+
+/// Rewrite a policy expression's unqualified table columns onto the row
+/// version the planner evaluates it against.
+fn remap_policy_columns(
+    expression: &Expr,
+    map: impl Fn(&str) -> Option<Expr>,
+) -> Result<Expr, UpsertPlanError> {
+    let transformed = expression.clone().transform_up(|node| {
+        if let Expr::Column(column) = &node
+            && column.relation.is_none()
+        {
+            let replacement = map(&column.name).ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "policy column \"{}\" is not in the target schema",
+                    column.name
+                ))
+            })?;
+            return Ok(Transformed::yes(replacement));
+        }
+        Ok(Transformed::no(node))
+    })?;
+    Ok(transformed.data)
+}
+
+fn policy_assert(
+    session: &SessionContext,
+    predicate: Expr,
+    table: &str,
+) -> Result<Expr, UpsertPlanError> {
+    let udf = session.udf("lakesoul_rls_assert")?;
+    Ok(Expr::ScalarFunction(ScalarFunction::new_udf(
+        udf,
+        vec![
+            predicate,
+            Expr::Literal(ScalarValue::Utf8(Some(table.to_string())), None),
+        ],
+    )))
 }
 
 fn lit_bool(value: bool) -> Expr {

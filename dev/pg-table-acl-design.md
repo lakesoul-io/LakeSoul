@@ -645,8 +645,11 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   返回行单独经过 `SELECT` 策略过滤，并按返回列检查列级 `SELECT` 授权；通过写
   `WITH CHECK` 但不满足 `SELECT` 策略的行会写入但不返回。`DELETE ... RETURNING`
   同样经过 `SELECT` 策略。
-- 受限表上的 `INSERT ... ON CONFLICT DO UPDATE` 拒绝；`DO NOTHING` 允许，
-  冲突行被跳过，新行仍经过 `WITH CHECK`。
+- 受限表上的 `INSERT ... ON CONFLICT DO UPDATE`：待插入行经过 INSERT
+  `WITH CHECK`，匹配行经过 UPDATE `USING` / `WITH CHECK`；冲突查找跳过
+  分析器的 SELECT 行策略（否则隐藏行会被误判为新键），由显式 assert 检查
+  UPDATE 策略。`DO NOTHING` 允许；CDC / custom-merge 的 legacy 全行 upsert
+  仍拒绝。
 - `lakesoul_vector_search_batch` / `lakesoul_vector_search_batch_from_table`
   在 `--rbac` 下通过 `VectorBatchGuard` 要求表级 SELECT，并拒绝受 RLS 约束的
   目标表或 query 源表（`0A000`）；只有列级授权时返回 `42501`。这些函数的

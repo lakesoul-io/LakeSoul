@@ -90,7 +90,7 @@ use lakesoul_datafusion::federation::FederationTableProvider;
 use lakesoul_datafusion::federation::external_file::ExternalFileTableProvider;
 use lakesoul_datafusion::pg_insert_analysis;
 use lakesoul_datafusion::planner::upsert::{
-    SnapshotMode as UpsertSnapshotMode, UpsertPlanError, plan_upsert,
+    SnapshotMode as UpsertSnapshotMode, UpsertPlanError, plan_upsert_with_policy,
 };
 use lakesoul_datafusion::write_mode::{
     ConflictMode, LakeSoulWriteMode, WriteConflict, WriteViolation,
@@ -290,6 +290,7 @@ impl QueryHook for InsertStatementHook {
                         let returning = upsert_returning_rows(
                             insert,
                             &planned,
+                            &database,
                             Some(params),
                             &current_result_format(client),
                             session_context,
@@ -378,6 +379,7 @@ pub(crate) async fn prepare_upsert(
     crate::acl::require_table_write(session_context, database, pg_schema, &table_bare)
         .await?;
     let mut rewritten = insert.clone();
+    let mut policy = None;
     if let Ok(provider) = session_context.table_provider(table_ref.clone()).await {
         rewrite_target_literals(&mut rewritten, &provider.schema())?;
         let any: &dyn std::any::Any = provider.as_ref();
@@ -388,14 +390,26 @@ pub(crate) async fn prepare_upsert(
                      cannot be written by user SQL"
                 )));
             }
-            crate::policy_rules::reject_upsert_under_rls(
-                session_context,
-                &table_name,
-                lakesoul,
-            )?;
+            policy = crate::policy_rules::upsert_policy(session_context, lakesoul)?;
+            if let Some(policy_session) =
+                crate::policy_rules::policy_session(session_context)
+            {
+                // The conflict lookup must see rows hidden from SELECT;
+                // INSERT/UPDATE policies are enforced by the upsert plan's
+                // explicit asserts.
+                policy_session.set_statement_context(
+                    crate::policy_rules::PolicyContext {
+                        command: lakesoul_metadata::acl::PolicyCommand::Insert,
+                        target_table_id: Some(lakesoul.table_info().table_id.clone()),
+                        apply_select_to_target: false,
+                        skip_column_check_target: true,
+                        skip_row_policy_target: true,
+                    },
+                );
+            }
         }
     }
-    plan_upsert(session_context, &rewritten, table_ref, mode)
+    plan_upsert_with_policy(session_context, &rewritten, table_ref, mode, policy)
         .await
         .map_err(upsert_plan_error)
 }
@@ -434,6 +448,7 @@ pub(crate) fn upsert_returning_plan(
 pub(crate) async fn upsert_returning_rows(
     insert: &Insert,
     planned: &lakesoul_datafusion::planner::upsert::PlannedUpsert,
+    database: &str,
     params: Option<&ParamValues>,
     format: &Format,
     session_context: &SessionContext,
@@ -444,9 +459,29 @@ pub(crate) async fn upsert_returning_rows(
     let (input, target_schema) = planned
         .returning()
         .ok_or_else(|| internal("the upsert plan has no RETURNING input"))?;
-    returning_rows_from(input, target_schema, &spec, params, format, session_context)
-        .await
-        .map(Some)
+    let (table_ref, _) = target_reference(&insert.table, database)?;
+    let pg_schema = table_ref
+        .schema()
+        .unwrap_or(lakesoul_metadata::PUBLIC_PG_SCHEMA);
+    let input = crate::policy_rules::guard_returning(
+        session_context,
+        database,
+        pg_schema,
+        table_ref.table(),
+        target_schema,
+        &spec,
+        input.clone(),
+    )?;
+    returning_rows_from(
+        &input,
+        target_schema,
+        &spec,
+        params,
+        format,
+        session_context,
+    )
+    .await
+    .map(Some)
 }
 
 pub(crate) async fn run_upsert(
@@ -467,7 +502,8 @@ pub(crate) async fn run_upsert(
     )
     .await?;
     let returning =
-        upsert_returning_rows(insert, &planned, None, format, session_context).await?;
+        upsert_returning_rows(insert, &planned, database, None, format, session_context)
+            .await?;
     execute_upsert(&planned, None, session_context, returning).await
 }
 

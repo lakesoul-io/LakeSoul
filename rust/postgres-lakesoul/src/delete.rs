@@ -283,6 +283,7 @@ async fn plan_with(
             apply_select_to_target: delete.selection.is_some()
                 || delete.returning.is_some(),
             skip_column_check_target: true,
+            skip_row_policy_target: false,
         });
     }
     if crate::alter::subscription_of(meta_client, &table_info.table_id)

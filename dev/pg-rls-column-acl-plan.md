@@ -183,7 +183,10 @@ Flight integration and the optional psql `\d` / `information_schema` display.
       输入分开，返回行经过 `SELECT` 策略过滤并按返回列检查列级 `SELECT`；
       通过写 `WITH CHECK` 但不满足 `SELECT` 策略的行写入但不返回；
       `DELETE ... RETURNING` 同样走 SELECT 策略。
-- [x] 受限表上的 `ON CONFLICT DO UPDATE` 返回 `0A000`（P3-D2 待做）。
+- [x] 受限表上的 `ON CONFLICT DO UPDATE`（P3-D2）：待插入行应用 INSERT
+      `WITH CHECK`，匹配行应用 UPDATE `USING` / `WITH CHECK`；冲突查找跳过
+      SELECT 行策略，由显式 assert 检查 UPDATE 策略。CDC/custom-merge 的
+      legacy 全行形式仍拒绝。
 - [x] 测试：违规 insert/update/delete、WITH CHECK、COPY、RETURNING（RLS 和
       列级授权）。
 

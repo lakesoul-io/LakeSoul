@@ -163,6 +163,10 @@ pub(crate) struct PolicyContext {
     /// UPDATE/DELETE only: skip the column-rule check for the target, whose
     /// columns the hook checks from the AST.
     pub(crate) skip_column_check_target: bool,
+    /// Upsert only: the conflict lookup must see every row, including rows
+    /// hidden from SELECT. INSERT/UPDATE policies are enforced by explicit
+    /// asserts in the upsert plan instead.
+    pub(crate) skip_row_policy_target: bool,
 }
 
 impl Default for PolicyContext {
@@ -172,6 +176,7 @@ impl Default for PolicyContext {
             target_table_id: None,
             apply_select_to_target: false,
             skip_column_check_target: false,
+            skip_row_policy_target: false,
         }
     }
 }
@@ -483,6 +488,9 @@ impl RowPolicyRule {
         let statement = self.session.statement_context();
         let is_target =
             statement.target_table_id.as_deref() == Some(info.table_id.as_str());
+        if is_target && statement.skip_row_policy_target {
+            return Ok(Transformed::no(LogicalPlan::TableScan(scan)));
+        }
         let schema = lakesoul.schema();
         // Policies are written against the table's columns, not the query
         // alias. An unqualified schema makes the predicate resolve directly
@@ -950,6 +958,72 @@ pub(crate) async fn guard_insert(
     Ok(LogicalPlan::Dml(dml))
 }
 
+/// Build the INSERT/UPDATE row-policy predicates for an upsert, or `None`
+/// when the effective user is not subject to RLS.
+pub(crate) fn upsert_policy(
+    context: &SessionContext,
+    lakesoul: &LakeSoulTableProvider,
+) -> PgWireResult<Option<lakesoul_datafusion::planner::upsert::UpsertPolicy>> {
+    let Some(policy) = policy_session(context) else {
+        return Ok(None);
+    };
+    let info = lakesoul.table_info();
+    let view = policy.view();
+    let Some(access) = view
+        .effective_table_access_in_schema(
+            &info.table_namespace,
+            lakesoul_metadata::pg_schema_of(&info),
+            &info.table_name,
+        )
+        .or_else(|| fallback_access(&policy, &info))
+    else {
+        return Ok(None);
+    };
+    if !access.subject_to_rls() {
+        return Ok(None);
+    }
+    if !policy.row_security() {
+        return Err(AclError::RlsDisabled(info.table_name.clone()).to_pg_error());
+    }
+    let schema = lakesoul.schema();
+    let mut parse = |sql: &str| parse_policy_expr(&context.state(), schema.as_ref(), sql);
+    let insert_check = policy_predicate(
+        &access,
+        PolicyCommand::Insert,
+        true,
+        &policy.current_user(),
+        &policy.domains,
+        &policy.role_names(),
+        &mut parse,
+    )
+    .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+    let update_using = policy_predicate(
+        &access,
+        PolicyCommand::Update,
+        false,
+        &policy.current_user(),
+        &policy.domains,
+        &policy.role_names(),
+        &mut parse,
+    )
+    .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+    let update_check = policy_predicate(
+        &access,
+        PolicyCommand::Update,
+        true,
+        &policy.current_user(),
+        &policy.domains,
+        &policy.role_names(),
+        &mut parse,
+    )
+    .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
+    Ok(Some(lakesoul_datafusion::planner::upsert::UpsertPolicy {
+        insert_check,
+        update_using,
+        update_check,
+    }))
+}
+
 /// Apply RETURNING column privileges and the SELECT row policy to the plan
 /// that produces returned rows.
 ///
@@ -1063,35 +1137,6 @@ pub(crate) fn guard_insert_columns(
     )
     .map_err(|error| PgWireError::ApiError(Box::new(error)))?;
     wrap_dml_assert(plan, check, &info.table_name)
-}
-
-/// `INSERT ... ON CONFLICT DO UPDATE` combines INSERT and UPDATE policies.
-/// The upsert planner does not run either check yet, so refuse it on a table
-/// that is subject to RLS instead of silently bypassing them.
-pub(crate) fn reject_upsert_under_rls(
-    context: &SessionContext,
-    table_name: &str,
-    lakesoul: &LakeSoulTableProvider,
-) -> PgWireResult<()> {
-    let Some(policy) = policy_session(context) else {
-        return Ok(());
-    };
-    let info = lakesoul.table_info();
-    let view = policy.view();
-    let access = view
-        .effective_table_access_in_schema(
-            &info.table_namespace,
-            lakesoul_metadata::pg_schema_of(&info),
-            &info.table_name,
-        )
-        .or_else(|| fallback_access(&policy, &info));
-    if access.is_some_and(|access| access.subject_to_rls()) {
-        return Err(feature_not_supported(format!(
-            "INSERT ... ON CONFLICT DO UPDATE is not supported on \
-             \"{table_name}\": the table has row-level security"
-        )));
-    }
-    Ok(())
 }
 
 /// Columns an INSERT targets: its explicit list, or every column when the
