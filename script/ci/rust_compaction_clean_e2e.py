@@ -543,9 +543,17 @@ def scenario_blob(catalog, mirror):
         assert all(f"{path}.blobref" in before for path in original)
         seed_mirror(catalog, mirror, name)
         scenarios._wait_for(
-            lambda: int(psql(f"select count(*) from partition_info where table_id='{table.id}' "
-                             "and commit_op='CompactionCommit'")) > 0,
-            "Rust coordinator to publish blob compaction", seconds=TIMEOUT,
+            lambda: (
+                int(
+                    psql(
+                        f"select count(*) from partition_info where table_id='{table.id}' "
+                        "and commit_op='CompactionCommit'"
+                    )
+                )
+                > 0
+            ),
+            "Rust coordinator to publish blob compaction",
+            seconds=TIMEOUT,
         )
 
         # The fixture has one partition and no concurrent appends. Its published
@@ -562,11 +570,16 @@ def scenario_blob(catalog, mirror):
         active = {scenarios._s3_path(path) for path in published.splitlines()}
         replaced = original - active
         outputs = active - original
-        assert outputs and replaced, f"expected a rewrite: active={active}, original={original}"
+        assert outputs and replaced, (
+            f"expected a rewrite: active={active}, original={original}"
+        )
 
         def retired_pairs_removed():
             current = scenarios._list_files(base)
-            return all(path not in current and f"{path}.blobref" not in current for path in replaced)
+            return all(
+                path not in current and f"{path}.blobref" not in current
+                for path in replaced
+            )
 
         scenarios._wait_for(
             retired_pairs_removed,
@@ -579,7 +592,9 @@ def scenario_blob(catalog, mirror):
         fs = scenarios._s3()
         for path in outputs:
             refs = scenarios.read_blobref(f"s3://{path}", filesystem=fs)
-            assert refs is not None and {scenarios._s3_path(ref) for ref in refs} == packs
+            assert (
+                refs is not None and {scenarios._s3_path(ref) for ref in refs} == packs
+            )
 
     scenarios.scenario_blob(
         catalog, warehouse=WAREHOUSE, rust_blob_check=check_rust_blob

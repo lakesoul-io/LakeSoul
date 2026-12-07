@@ -307,22 +307,21 @@ impl CompactionCoordinator {
             execution_error("compaction execution session is not configured")
         })?;
         let policy = resolve_policy(&config.policy, &input.table)?;
-        let (table_descriptor, blob_columns) = if let Some(highest) =
-            input.active_files.first()
-        {
-            // Discovery returns files in descending level order.
-            if highest.level > policy.max_level {
-                return Err(execution_error(format!(
-                    "input file {} is at level {}, above the configured maximum {}",
-                    highest.file.path, highest.level, policy.max_level
-                )));
-            }
-            let (table, blob_columns) =
-                build_compaction_table_descriptor(&input.table, &input.partition)?;
-            (Some(table), blob_columns)
-        } else {
-            (None, None)
-        };
+        let (table_descriptor, blob_columns) =
+            if let Some(highest) = input.active_files.first() {
+                // Discovery returns files in descending level order.
+                if highest.level > policy.max_level {
+                    return Err(execution_error(format!(
+                        "input file {} is at level {}, above the configured maximum {}",
+                        highest.file.path, highest.level, policy.max_level
+                    )));
+                }
+                let (table, blob_columns) =
+                    build_compaction_table_descriptor(&input.table, &input.partition)?;
+                (Some(table), blob_columns)
+            } else {
+                (None, None)
+            };
         let policy_revision = policy_revision(&policy)?;
         Ok(CompactionTask {
             task_id,
