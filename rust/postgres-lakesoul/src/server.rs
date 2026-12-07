@@ -192,7 +192,7 @@ fn rewrite_special_statements(sql: &str) -> PgWireResult<String> {
     // `IndexStatementHook` claims.
     let sql = crate::index_ddl::rewrite(&sql)?.unwrap_or(sql);
     let sql = crate::federation::rewrite(&sql)?.unwrap_or(sql);
-    let sql = crate::user::rewrite_create_user(&sql).unwrap_or(sql);
+    let sql = crate::user::rewrite_user_sql(&sql).unwrap_or(sql);
     let sql = crate::grant::rewrite_role_grant(&sql).unwrap_or(sql);
     let sql = crate::grant::rewrite_revoke_grant_option(&sql).unwrap_or(sql);
     let sql = crate::session_settings::rewrite_set_schema(&sql).unwrap_or(sql);
@@ -882,31 +882,44 @@ impl LakeSoulStartupHandler {
             }
         };
         let settings = self.session_factory.auth();
-        let listed = if settings.rbac {
+        let status = if settings.rbac {
             match settings.user_directory() {
-                Some(directory) => match directory.is_user(&claims.group, &user).await {
-                    Ok(listed) => listed,
-                    Err(error) => {
-                        // Fail closed, but keep the cause in the log: the
-                        // client still only sees a generic password failure.
-                        warn!(
-                            user = %user,
-                            group = %claims.group,
-                            %error,
-                            "user directory lookup failed"
-                        );
-                        false
+                Some(directory) => {
+                    match directory.login_status(&claims.group, &user).await {
+                        Ok(status) => status,
+                        Err(error) => {
+                            // Fail closed, but keep the cause in the log: the
+                            // client still only sees a generic password failure.
+                            warn!(
+                                user = %user,
+                                group = %claims.group,
+                                %error,
+                                "user directory lookup failed"
+                            );
+                            crate::auth::LoginStatus::UnknownUser
+                        }
                     }
-                },
-                None => true,
+                }
+                None => crate::auth::LoginStatus::Allowed,
             }
         } else {
-            true
+            crate::auth::LoginStatus::Allowed
         };
-        if !listed {
-            let failure = crate::auth::AuthFailure::UnknownUser {
-                user: user.clone(),
-                group: claims.group.clone(),
+        if status != crate::auth::LoginStatus::Allowed {
+            let failure = match status {
+                crate::auth::LoginStatus::UnknownUser => {
+                    crate::auth::AuthFailure::UnknownUser {
+                        user: user.clone(),
+                        group: claims.group.clone(),
+                    }
+                }
+                crate::auth::LoginStatus::RoleNotLogin => {
+                    crate::auth::AuthFailure::RoleNotLogin { user: user.clone() }
+                }
+                crate::auth::LoginStatus::RoleExpired => {
+                    crate::auth::AuthFailure::RoleExpired { user: user.clone() }
+                }
+                crate::auth::LoginStatus::Allowed => unreachable!(),
             };
             crate::auth::record_failure(&failure);
             warn!(
@@ -1325,7 +1338,7 @@ impl QueryParser for __ConnectionParser {
         let rewritten = crate::session_settings::rewrite_reset_time_zone(sql);
         let sql = rewritten.as_deref().unwrap_or(sql);
         let sql = crate::federation::rewrite(sql)?.unwrap_or_else(|| sql.to_string());
-        let sql = crate::user::rewrite_create_user(&sql).unwrap_or(sql);
+        let sql = crate::user::rewrite_user_sql(&sql).unwrap_or(sql);
         let sql =
             crate::subscribe::sql::rewrite(&sql)?.unwrap_or_else(|| sql.to_string());
         let sql = crate::snapshot::rewrite(&sql).unwrap_or(sql);

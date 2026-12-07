@@ -228,7 +228,14 @@ CREATE USER IF NOT EXISTS alice WITH PASSWORD 'secret';
 - 已存在且由 LakeSoul 管理的角色在 `IF NOT EXISTS` 下只补当前域成员关系，不改密码；未登记的 role 会被拒绝。
 - `public` / `lake-public` 不接受租户管理员创建用户。
 - 需要创建另一个空间管理员时，由 metadata 超级管理员执行 `script/meta_rbac_add_user.sql` 并设置 `is_admin=true`，见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#创建工作空间管理员)。
-- `ALTER USER` / `DROP USER` 暂未实现。
+- `ALTER USER <name> NOLOGIN|LOGIN` 可以在当前域禁用/恢复用户。它修改的是
+  `domain_user.disabled`，不是全局 PostgreSQL role，因此用户仍可属于其他域。
+  新连接会在 5 秒目录缓存内被拒绝；已经建立的连接不会被断开。
+- pg-wire 暂不支持 `ALTER USER ... PASSWORD` / `VALID UNTIL`；改密码不会影响
+  token 认证。metadata 超级管理员可以直接改 role 属性。真实 PostgreSQL role
+  的 `NOLOGIN` / `VALID UNTIL` 会在新的 `--rbac` 连接上生效。
+- `DROP USER` 返回 `0A000`；请使用 `ALTER USER ... NOLOGIN`。全局 role 可能
+  拥有表，或属于其他域。
 
 pg-wire 的 metadata 账号需要 `CREATEROLE` 以及对 domain role 的 ADMIN OPTION。签发 token 的账号还需要 `domain_user` 的 `SELECT` 权限。创建后即可为该用户签发 token。
 
@@ -257,6 +264,9 @@ python3 script/metadata_migrate.py migrate
 - token 以明文密码形式传输。请在服务端前面终止 TLS，或者配置 `--tls-cert`/`--tls-key` 并开启 `--require-tls`（服务端可以自己终止 TLS）。
 - HS256 是对称密钥：任何能读到 metadata 凭据的服务，都能为任意用户和 group 签出 token。域隔离的强度取决于持有该凭据的最弱组件。
 - `public` 和 `lake-public` 的对象对所有连接可见，并且（与 JVM 引擎的行级安全一致）可写。
+- 真实 PostgreSQL role 的 `NOLOGIN` / `VALID UNTIL` 会在新的 `--rbac` 连接上生效；
+  `BYPASSRLS`、`NOINHERIT`、`CONNECTION LIMIT` 和 `rolconfig` 仍未强制执行，
+  暂不要把它们作为访问控制手段。
 
 ## 下一步
 

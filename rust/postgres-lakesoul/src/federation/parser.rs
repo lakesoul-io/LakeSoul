@@ -1203,9 +1203,13 @@ fn statement_kind(tokens: &[Token]) -> Option<()> {
         [first, second, ..]
             if first == "DROP"
                 && (second == "SERVER"
-                    || second == "USER"
                     || second == "FOREIGN"
                     || second == "EXTENSION") =>
+        {
+            Some(())
+        }
+        [first, second, third, ..]
+            if first == "DROP" && second == "USER" && third == "MAPPING" =>
         {
             Some(())
         }
@@ -1461,6 +1465,15 @@ mod tests {
         assert_eq!(user, "CURRENT_USER");
         assert_eq!(server, "s");
         assert_eq!(options.get("user").map(String::as_str), Some("reader"));
+    }
+
+    #[test]
+    fn drop_user_is_not_foreign_data() {
+        assert!(statement_kind(&tokenize("DROP USER alice").unwrap()).is_none());
+        assert!(
+            statement_kind(&tokenize("DROP USER MAPPING FOR alice SERVER s").unwrap())
+                .is_some()
+        );
     }
 
     #[test]

@@ -392,7 +392,14 @@ the transfer.
   `RESET ROLE` switch `current_user` for ACL, policy and catalog checks;
   `session_user` stays the token user and the token domains still apply.
   `SET LOCAL ROLE` and `SET ROLE` inside a transaction block are refused.
-- `ALTER USER` and `DROP USER` are not implemented.
+- `ALTER USER ... NOLOGIN|LOGIN` disables or re-enables a user in the
+  caller's domain through `domain_user.disabled`; a new connection stops within
+  the five-second directory cache, while existing connections are not closed.
+  `DROP USER` is refused with `0A000`; `PASSWORD` and `VALID UNTIL` are not
+  handled by pg-wire. A real PostgreSQL role's `NOLOGIN` and `VALID UNTIL` are
+  checked when a new `--rbac` connection is established. `BYPASSRLS`,
+  `NOINHERIT`, `CONNECTION LIMIT` and `rolconfig` are exposed in `pg_roles` but
+  are not enforced yet.
 - `information_schema.role_table_grants` and `role_column_grants` mirror the
   session user's table/column privileges; `applicable_roles` lists direct
   memberships and `enabled_roles` the current role plus inherited roles. The

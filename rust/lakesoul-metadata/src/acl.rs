@@ -810,6 +810,16 @@ pub struct PgRoleInfo {
     pub config: Vec<String>,
 }
 
+/// Login-relevant attributes of one PostgreSQL role.
+///
+/// `pg-wire` checks these for a user that also has a real PostgreSQL role;
+/// JWT-only users have no entry and keep the directory-only check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgRoleLoginState {
+    pub can_login: bool,
+    pub valid_until: Option<DateTime<Utc>>,
+}
+
 /// One direct PostgreSQL role membership (`pg_auth_members`).
 #[derive(Debug, Clone)]
 pub struct PgRoleMembership {
@@ -1991,6 +2001,31 @@ fn namespace_privilege(
 }
 
 impl MetaDataClient {
+    /// Login attributes of the PostgreSQL role named `user`, if it exists.
+    ///
+    /// The pg-wire directory check runs first; this looks at the real role
+    /// attributes so `NOLOGIN` and `VALID UNTIL` also stop a JWT connection.
+    pub async fn pg_role_login_state(
+        &self,
+        user: &str,
+    ) -> Result<Option<PgRoleLoginState>> {
+        let pooled = self.pooled_client();
+        let locked = pooled.lock().await;
+        let connection = locked.get(QueryType::RO).await?;
+        let row = connection
+            .query_opt(
+                "select rolcanlogin, rolvaliduntil
+                 from pg_roles
+                 where rolname = $1::TEXT",
+                &[&user],
+            )
+            .await?;
+        Ok(row.map(|row| PgRoleLoginState {
+            can_login: row.get(0),
+            valid_until: row.get(1),
+        }))
+    }
+
     /// Load the ACL view for one user.
     /// Load the PostgreSQL role directory and its direct membership edges.
     ///
@@ -2153,6 +2188,50 @@ impl MetaDataClient {
             )
             .await?;
         Ok(row.get(0))
+    }
+
+    /// Enable or disable one user's membership in a domain.
+    ///
+    /// This is the domain-scoped switch behind `ALTER USER ... NOLOGIN` /
+    /// `LOGIN`. It deliberately does not change the global PostgreSQL role:
+    /// the same user may belong to other domains, and their role still owns
+    /// tables and grants. New connections and token checks stop using the row
+    /// within the five-second directory cache.
+    pub async fn set_domain_user_disabled(
+        &self,
+        domain: &str,
+        user: &str,
+        disabled: bool,
+    ) -> Result<()> {
+        // The update is parameterized; unlike CREATE USER this does not build
+        // SQL from the names, so JWT identities with hyphens or other
+        // non-identifier characters are accepted.
+        if domain.is_empty()
+            || user.is_empty()
+            || domain.contains('\0')
+            || user.contains('\0')
+        {
+            return Err(LakeSoulMetaDataError::PermissionDenied(
+                "domain and user names must not be empty".to_string(),
+            ));
+        }
+        let pooled = self.pooled_client();
+        let locked = pooled.lock().await;
+        let connection = locked.get(QueryType::RW).await?;
+        let updated = connection
+            .execute(
+                "update domain_user
+                    set disabled = $3
+                  where domain = $1::TEXT and user_name = $2::TEXT",
+                &[&domain, &user, &disabled],
+            )
+            .await?;
+        if updated == 0 {
+            return Err(LakeSoulMetaDataError::NotFound(format!(
+                "user {user:?} is not a member of domain {domain:?}"
+            )));
+        }
+        Ok(())
     }
 
     /// Create a PostgreSQL login role and its LakeSoul directory entry.
