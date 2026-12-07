@@ -631,9 +631,10 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   `COMMENT ON SCHEMA` 返回 `0A000`；`SET search_path` / `SET SCHEMA` 只接受
   `public`/`pg_catalog`，自定义路径被明确拒绝。
 - 第一版不支持策略表达式中的子查询、聚合、窗口、volatile 函数。
-- `UPDATE ... RETURNING` / `INSERT ... RETURNING` 在 RLS 表上拒绝（返回
-  `0A000`）；`INSERT ... RETURNING` 在只有列级 SELECT 授权的表上也拒绝。
-  `DELETE ... RETURNING` 可用。
+- `UPDATE ... RETURNING` / `INSERT ... RETURNING` 已支持：写输入与返回输入分开，
+  返回行单独经过 `SELECT` 策略过滤，并按返回列检查列级 `SELECT` 授权；通过写
+  `WITH CHECK` 但不满足 `SELECT` 策略的行会写入但不返回。`DELETE ... RETURNING`
+  同样经过 `SELECT` 策略。
 - 受限表上的 `INSERT ... ON CONFLICT DO UPDATE` 拒绝；`DO NOTHING` 允许，
   冲突行被跳过，新行仍经过 `WITH CHECK`。
 - `lakesoul_vector_search_batch` / `lakesoul_vector_search_batch_from_table`

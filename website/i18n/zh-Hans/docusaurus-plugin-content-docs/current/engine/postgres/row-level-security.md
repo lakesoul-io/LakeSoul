@@ -116,8 +116,10 @@ CREATE POLICY name ON table
 
 受 RLS 约束的表上，`INSERT ... ON CONFLICT DO UPDATE` 以 `0A000` 拒绝。
 `DO NOTHING` 允许：不需要 `SELECT` 策略，待插入的行仍然要经过 `INSERT` 的
-`WITH CHECK` 策略，冲突行会被跳过。`INSERT ... RETURNING` 仍然拒绝（返回的行可能
-暴露插入检查未覆盖的列）。`DELETE ... RETURNING` 允许，并经过 `SELECT` 策略。
+`WITH CHECK` 策略，冲突行会被跳过。`INSERT ... RETURNING` 和
+`UPDATE ... RETURNING` 允许：写操作仍由命令策略约束，返回行再经过 `SELECT`
+策略过滤，并且每个返回列都需要 `SELECT` 授权。`DELETE ... RETURNING` 同样
+经过 `SELECT` 策略。
 
 ### 策略表达式
 
@@ -211,8 +213,9 @@ GRANT INSERT (id, tenant, body) ON documents TO alice;
 ERROR:  permission denied for table documents (column "body")
 ```
 
-用户只有列级 `SELECT` 权限时，`INSERT ... RETURNING` 会被拒绝，因为返回的是完整
-逻辑行。
+`INSERT ... RETURNING` 和 `UPDATE ... RETURNING` 要求每个返回列都有 `SELECT`
+授权。`RETURNING *` 需要所有列，`RETURNING id` 只需要 `id`；缺列返回 `42501`。
+返回行随后再经过 `SELECT` 策略过滤，因此用户看不到的行会被写入但不会返回。
 
 ## Catalog 兼容
 
@@ -326,8 +329,9 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
   superuser，或为 token domain 的空间管理员；namespace 的 `ro/rw` 授权不覆盖
   建库。非 `--rbac` 会话保持原行为。
 - 一条 `ALTER TABLE` 中不能把 `ENABLE ROW LEVEL SECURITY` 与其他 ALTER 动作混用。
-- 受 RLS 约束的表上拒绝 `INSERT ... RETURNING` 和 `UPDATE ... RETURNING`；
-  只有列级 `SELECT` 权限时也拒绝 `INSERT ... RETURNING`。
+- 受 RLS 约束的表上支持 `INSERT ... RETURNING` 和 `UPDATE ... RETURNING`：
+  返回行经过 `SELECT` 策略过滤，每个返回列都需要 `SELECT`。通过写策略但不满足
+  `SELECT` 策略的行会被写入，但不会返回。
 - 受 RLS 约束的表上拒绝 `INSERT ... ON CONFLICT DO UPDATE`；`DO NOTHING` 支持。
 - `lakesoul_vector_search_batch` 和
   `lakesoul_vector_search_batch_from_table` 要求表级 `SELECT`；受 RLS 约束的表

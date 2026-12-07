@@ -84,6 +84,7 @@ impl QueryHook for UpdateStatementHook {
                     let returning = returning_rows(
                         update,
                         &planned,
+                        &database,
                         None,
                         &Format::UnifiedText,
                         session_context,
@@ -180,6 +181,7 @@ impl QueryHook for UpdateStatementHook {
                     let returning = returning_rows(
                         update,
                         &planned,
+                        &database,
                         Some(params),
                         &current_result_format(client),
                         session_context,
@@ -283,7 +285,6 @@ async fn prepare_with(
         &pg_schema,
         &table_name,
         &schema,
-        update,
         planned.plan,
     )?;
     Ok(planned)
@@ -317,6 +318,7 @@ fn rewrite_update_literals(
 async fn returning_rows(
     update: &Update,
     planned: &PlannedUpdate,
+    database: &str,
     params: Option<&ParamValues>,
     format: &Format,
     session_context: &SessionContext,
@@ -327,9 +329,30 @@ async fn returning_rows(
         return Ok(None);
     };
     let spec = ReturningSpec::new(items, target_schema)?;
-    returning_rows_from(input, target_schema, &spec, params, format, session_context)
-        .await
-        .map(Some)
+    let (table_ref, _) =
+        crate::insert::target_reference(&table_object(&update.table)?, database)?;
+    let pg_schema = table_ref
+        .schema()
+        .unwrap_or(lakesoul_metadata::PUBLIC_PG_SCHEMA);
+    let input = crate::policy_rules::guard_returning(
+        session_context,
+        database,
+        pg_schema,
+        table_ref.table(),
+        target_schema,
+        &spec,
+        input.clone(),
+    )?;
+    returning_rows_from(
+        &input,
+        target_schema,
+        &spec,
+        params,
+        format,
+        session_context,
+    )
+    .await
+    .map(Some)
 }
 
 async fn execute(

@@ -124,9 +124,10 @@ Evaluation follows PostgreSQL:
 `INSERT ... ON CONFLICT DO UPDATE` is refused with `0A000` on a table subject
 to RLS. `DO NOTHING` is allowed: it needs no `SELECT` policy, the proposed rows
 still pass the `INSERT` `WITH CHECK` policies, and a conflicting row is
-skipped. `INSERT ... RETURNING` remains refused on an RLS table (the returned
-row could reveal columns the insert itself does not check). `DELETE ...
-RETURNING` is allowed and passes through the `SELECT` policies.
+skipped. `INSERT ... RETURNING` and `UPDATE ... RETURNING` are allowed; the
+write itself is still governed by the command policies, and the returned rows
+are filtered by the `SELECT` policies and require `SELECT` on every returned
+column. `DELETE ... RETURNING` passes through the `SELECT` policies too.
 
 ### Policy expressions
 
@@ -228,8 +229,11 @@ A denied column returns `42501` with the column name:
 ERROR:  permission denied for table documents (column "body")
 ```
 
-`INSERT ... RETURNING` is refused when the user has only column-level `SELECT`
-access, because the returned row is the full table row.
+`INSERT ... RETURNING` and `UPDATE ... RETURNING` require `SELECT` on every
+returned column. `RETURNING *` therefore needs every column, while
+`RETURNING id` only needs `id`; a missing column is `42501`. The returned rows
+are then filtered by the `SELECT` policies, so a row the caller cannot see is
+written but not returned.
 
 ## Catalog compatibility
 
@@ -370,9 +374,10 @@ the transfer.
   statement keeps its previous behavior.
 - `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` cannot be combined with other
   `ALTER TABLE` actions in one statement.
-- `INSERT ... RETURNING` and `UPDATE ... RETURNING` are refused on a table
-  subject to RLS; `INSERT ... RETURNING` is also refused with only column-level
-  `SELECT` access.
+- `INSERT ... RETURNING` and `UPDATE ... RETURNING` are supported on a table
+  subject to RLS: the returned rows are filtered by the `SELECT` policies and
+  each returned column needs `SELECT`. A row that passes the write policy but
+  fails the `SELECT` policy is written and not returned.
 - `INSERT ... ON CONFLICT DO UPDATE` is refused on a table subject to RLS;
   `DO NOTHING` is supported.
 - `lakesoul_vector_search_batch` and

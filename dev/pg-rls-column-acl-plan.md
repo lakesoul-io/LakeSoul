@@ -179,11 +179,13 @@ Flight integration and the optional psql `\d` / `information_schema` display.
 - [x] INSERT/COPY FROM：列级 INSERT + `WITH CHECK`。
 - [x] UPDATE：`USING` + `WITH CHECK` + 列级 UPDATE/SELECT。
 - [x] DELETE：`USING` + 列级 SELECT（WHERE/RETURNING）。
-- [x] `UPDATE ... RETURNING` 和 `INSERT ... RETURNING` 在 RLS 表上明确
-      返回 `0A000`，避免返回未被 SELECT 策略允许的行；`INSERT ... RETURNING`
-      在只有列级 SELECT 授权的表上也拒绝；DELETE RETURNING 走 SELECT 策略。
-- [x] 受限表上的 `ON CONFLICT DO UPDATE` 返回 `0A000`。
-- [x] 测试：违规 insert/update/delete、WITH CHECK、COPY、RETURNING 拒绝。
+- [x] `UPDATE ... RETURNING` / `INSERT ... RETURNING`（P3-D1）：写输入和返回
+      输入分开，返回行经过 `SELECT` 策略过滤并按返回列检查列级 `SELECT`；
+      通过写 `WITH CHECK` 但不满足 `SELECT` 策略的行写入但不返回；
+      `DELETE ... RETURNING` 同样走 SELECT 策略。
+- [x] 受限表上的 `ON CONFLICT DO UPDATE` 返回 `0A000`（P3-D2 待做）。
+- [x] 测试：违规 insert/update/delete、WITH CHECK、COPY、RETURNING（RLS 和
+      列级授权）。
 
 ### Phase E: 直连闸门、Catalog、文档（完成）
 

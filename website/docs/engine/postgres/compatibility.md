@@ -86,8 +86,9 @@ These return SQLSTATE `0A000` rather than being silently ignored:
   rewrite and `TRUNCATE` inside an explicit transaction block
 - `CREATE POLICY`, RLS changes, `GRANT` and `REVOKE` inside an explicit
   transaction block, and any of them without `--rbac`
-- `INSERT ... RETURNING` and `UPDATE ... RETURNING` on a table subject to RLS;
-  `INSERT ... ON CONFLICT DO UPDATE` on such a table
+- `INSERT ... ON CONFLICT DO UPDATE` on a table subject to RLS
+  (`INSERT ... RETURNING` and `UPDATE ... RETURNING` are supported; the
+  returned rows follow the `SELECT` policies and column grants)
 - Policy expressions with subqueries, aggregates, window functions,
   set-returning functions or volatile functions
 - `GRANTED BY`, `AS GRANTOR` and `CURRENT GRANTS`; `WITH ADMIN OPTION` on role
