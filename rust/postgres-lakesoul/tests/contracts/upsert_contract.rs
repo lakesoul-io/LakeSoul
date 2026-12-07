@@ -121,6 +121,7 @@ async fn upsert_scenarios(h: &Harness) -> Result<()> {
     empty_and_all_skipped_change_nothing(h).await?;
     legacy_full_row_and_plain_insert_regressions(h).await?;
     returning_merged_rows(h).await?;
+    do_nothing_returning_rows(h).await?;
     returning_reports_committed_rows(h).await?;
     returning_errors_and_unrepeatable_sources(h).await?;
     refused_upserts_change_nothing(h).await?;
@@ -2129,6 +2130,126 @@ async fn returning_merged_rows(h: &Harness) -> Result<()> {
     Ok(())
 }
 
+/// `ON CONFLICT DO NOTHING ... RETURNING` returns only the proposed rows that
+/// were not matched by the target, keeping the first row of a repeated source
+/// key.
+async fn do_nothing_returning_rows(h: &Harness) -> Result<()> {
+    let table = "upsert_do_nothing_returning";
+    let ddl = format!(
+        "CREATE TABLE {table} (id BIGINT NOT NULL PRIMARY KEY, n BIGINT, label TEXT)"
+    );
+    create_mirrored_table(
+        h,
+        &ddl,
+        &ddl,
+        &format!("INSERT INTO {table} VALUES (1, 10, 'old'), (2, 20, 'two')"),
+    )
+    .await?;
+
+    let insert = format!(
+        "INSERT INTO {table} (id, n, label) VALUES (1, 11, 'new'), (3, 30, 'three') \
+         ON CONFLICT (id) DO NOTHING RETURNING id, n, label"
+    );
+    let lake = simple_text_rows(&h.lake, &insert).await?;
+    let reference = simple_text_rows(&h.reference, &insert).await?;
+    ensure_eq("DO NOTHING RETURNING parity", &lake, &reference)?;
+    ensure_eq("DO NOTHING RETURNING row count", lake.len(), 1)?;
+    ensure_eq(
+        "DO NOTHING RETURNING fresh id",
+        lake[0][0].as_deref(),
+        Some("3"),
+    )?;
+    ensure_eq(
+        "DO NOTHING RETURNING fresh label",
+        lake[0][2].as_deref(),
+        Some("three"),
+    )?;
+
+    let statement = h
+        .lake
+        .prepare_typed(
+            &format!(
+                "INSERT INTO {table} (id, n, label) VALUES ($1, $2, $3) \
+                 ON CONFLICT (id) DO NOTHING RETURNING *"
+            ),
+            &[Type::INT8, Type::INT8, Type::TEXT],
+        )
+        .await
+        .context("prepare DO NOTHING RETURNING")?;
+    ensure!(
+        h.lake
+            .query_opt(&statement, &[&1_i64, &99_i64, &"again"])
+            .await
+            .context("extended DO NOTHING RETURNING")?
+            .is_none(),
+        "a conflicting prepared row must not be returned"
+    );
+    let fresh = h
+        .lake
+        .query_opt(&statement, &[&5_i64, &50_i64, &"five"])
+        .await
+        .context("extended DO NOTHING RETURNING fresh row")?
+        .context("a fresh prepared row must be returned")?;
+    ensure_eq(
+        "extended DO NOTHING RETURNING id",
+        fresh.get::<_, i64>("id"),
+        5,
+    )?;
+    ensure_eq(
+        "extended DO NOTHING RETURNING label",
+        fresh.get::<_, String>("label").as_str(),
+        "five",
+    )?;
+
+    let duplicate = format!(
+        "INSERT INTO {table} (id, n) VALUES (4, 1), (4, 2) \
+         ON CONFLICT DO NOTHING RETURNING id, n"
+    );
+    let lake = simple_text_rows(&h.lake, &duplicate).await?;
+    let reference = simple_text_rows(&h.reference, &duplicate).await?;
+    ensure_eq("duplicate DO NOTHING RETURNING parity", &lake, &reference)?;
+    ensure_eq("duplicate DO NOTHING RETURNING rows", lake.len(), 1)?;
+    ensure_eq(
+        "duplicate DO NOTHING RETURNING keeps the first row",
+        lake[0][1].as_deref(),
+        Some("1"),
+    )?;
+
+    ensure_rows(
+        h,
+        &format!("SELECT id, n, label FROM {table} ORDER BY id"),
+        text_rows(&[
+            &[Some("1"), Some("10"), Some("old")],
+            &[Some("2"), Some("20"), Some("two")],
+            &[Some("3"), Some("30"), Some("three")],
+            &[Some("4"), Some("1"), None],
+            &[Some("5"), Some("50"), Some("five")],
+        ]),
+        "DO NOTHING RETURNING relation",
+    )
+    .await?;
+    eprintln!("PASS case=do-nothing-returning rows=inserted-only duplicate=first");
+    Ok(())
+}
+
+async fn simple_text_rows(
+    client: &Client,
+    sql: &str,
+) -> Result<Vec<Vec<Option<String>>>> {
+    let messages = client.simple_query(sql).await?;
+    Ok(messages
+        .into_iter()
+        .filter_map(|message| match message {
+            SimpleQueryMessage::Row(row) => Some(
+                (0..row.len())
+                    .map(|index| row.get(index).map(str::to_owned))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect())
+}
+
 /// `RETURNING` reports the row the conflict action produced, as PostgreSQL
 /// does: an INSERT-listed but unassigned column keeps its old value on a
 /// conflict and its INSERT value on a fresh key, an old-value assignment
@@ -2488,19 +2609,6 @@ async fn refused_upserts_change_nothing(h: &Harness) -> Result<()> {
             ),
             FEATURE_NOT_SUPPORTED,
             "refuse-named-constraint",
-        )
-        .await?;
-        // ON CONFLICT DO NOTHING still has no row stream; DO UPDATE RETURNING
-        // is covered by its own scenario.
-        reject_lake_only(
-            h,
-            protocol,
-            &format!(
-                "INSERT INTO {table} (id, n) VALUES (1,5) \
-                 ON CONFLICT (id) DO NOTHING RETURNING id"
-            ),
-            FEATURE_NOT_SUPPORTED,
-            "refuse-do-nothing-returning",
         )
         .await?;
     }

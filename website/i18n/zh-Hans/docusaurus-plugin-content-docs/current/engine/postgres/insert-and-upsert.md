@@ -78,7 +78,7 @@ SET day = EXCLUDED.day,
 
 ## 事务
 
-显式事务块内的普通 `INSERT` 和 `ON CONFLICT DO NOTHING` 会先 staged，由 `COMMIT` 发布；`ROLLBACK` 会删除它们。通用 `ON CONFLICT ... DO UPDATE` 仍使用自己的发布路径，在事务块内以 `0A000` 拒绝。多语句 simple-query batch 内的写入也会被拒绝。
+显式事务块内的普通 `INSERT` 和 `ON CONFLICT DO NOTHING` 会先 staged，由 `COMMIT` 发布；`ROLLBACK` 会删除它们。通用 `ON CONFLICT ... DO UPDATE` 和 `ON CONFLICT DO NOTHING ... RETURNING` 仍使用自己的发布路径，在事务块内以 `0A000` 拒绝。多语句 simple-query batch 内的写入也会被拒绝。
 
 `BEGIN` / `COMMIT` 可以用于只读操作；写入放在 autocommit 语句里。
 
@@ -91,13 +91,14 @@ SET day = EXCLUDED.day,
 | `42601` | 源列与目标列对不上 |
 | `42804` | 表达式无法赋值转换到目标列 |
 | `22P02` | 字符串字面量无法转换为目标类型 |
-| `0A000` | `RETURNING` 搭配 `ON CONFLICT DO NOTHING`、`RETURNING` 表达式、分区表或 CDC 表上的 `ON CONFLICT`，或事务块内的通用 `DO UPDATE` |
+| `0A000` | `RETURNING` 表达式、分区表或 CDC 表上的 `ON CONFLICT`，或事务块内的通用 `DO UPDATE` / `DO NOTHING ... RETURNING` |
 
-`INSERT ... VALUES ... RETURNING`、`INSERT ... SELECT ... RETURNING` 和
-`UPDATE ... RETURNING` 和 `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` 会返回
-写入所消费的行，支持 `RETURNING *`、列引用和列别名；表达式和
-`ON CONFLICT DO NOTHING ... RETURNING` 暂不支持。foreign table 和 external-file
-table 上的 `RETURNING` 也会被拒绝。如果 prepared write 的参数出现在 `SELECT` 源或
+`INSERT ... VALUES ... RETURNING`、`INSERT ... SELECT ... RETURNING`、
+`UPDATE ... RETURNING`、`INSERT ... ON CONFLICT DO UPDATE ... RETURNING` 和
+`INSERT ... ON CONFLICT DO NOTHING ... RETURNING` 会返回写入所消费的行。
+`DO NOTHING` 只返回键在快照中没有匹配行的提议行；同一键重复出现时保留源顺序
+中的第一行。支持 `RETURNING *`、列引用和列别名；不支持表达式。foreign table
+和 external-file table 上的 `RETURNING` 也会被拒绝。如果 prepared write 的参数出现在 `SELECT` 源或
 `UPDATE` 赋值中，必须给它们显式类型（`$1::integer`）或使用驱动的 typed-prepare
 接口；只有 `INSERT ... VALUES` 会从目标列推断参数类型。易失的源表达式会被求值两次
 （一次生成返回行、一次执行写入），因此会被拒绝。

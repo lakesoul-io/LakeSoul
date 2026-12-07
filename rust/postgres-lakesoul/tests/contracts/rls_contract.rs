@@ -526,13 +526,15 @@ async fn column_insert_contract() -> Result<()> {
                 connect_as(h, "rls-colins-alice", &namespace, "alice", &alice_token)
                     .await?;
             alice
-                .batch_execute(&format!("CREATE TABLE {table} (a BIGINT, b BIGINT)"))
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (a BIGINT NOT NULL PRIMARY KEY, b BIGINT)"
+                ))
                 .await?;
             alice
                 .batch_execute(&format!("REVOKE ALL ON {table} FROM PUBLIC"))
                 .await?;
             alice
-                .batch_execute(&format!("GRANT INSERT (a) ON {table} TO bob"))
+                .batch_execute(&format!("GRANT INSERT (a), SELECT (a) ON {table} TO bob"))
                 .await?;
 
             let bob =
@@ -544,6 +546,45 @@ async fn column_insert_contract() -> Result<()> {
                     .await?
                     == "42501",
                 "INSERT on a column without INSERT privilege must be denied"
+            );
+            // DO NOTHING RETURNING needs INSERT on the written columns and
+            // SELECT only on the columns it returns.
+            let rows = bob
+                .query(
+                    &format!(
+                        "INSERT INTO {table} (a) VALUES (1) \
+                         ON CONFLICT (a) DO NOTHING RETURNING a"
+                    ),
+                    &[],
+                )
+                .await
+                .context("do-nothing column conflict")?;
+            ensure!(rows.is_empty(), "a conflicting row must not be returned");
+            let rows = bob
+                .query(
+                    &format!(
+                        "INSERT INTO {table} (a) VALUES (3) \
+                         ON CONFLICT (a) DO NOTHING RETURNING a"
+                    ),
+                    &[],
+                )
+                .await
+                .context("do-nothing column fresh insert")?;
+            ensure!(
+                rows.len() == 1 && rows[0].get::<_, i64>(0) == 3,
+                "a fresh row must be returned: {rows:?}"
+            );
+            ensure!(
+                sqlstate(
+                    &bob,
+                    &format!(
+                        "INSERT INTO {table} (a) VALUES (4) \
+                         ON CONFLICT (a) DO NOTHING RETURNING b"
+                    )
+                )
+                .await?
+                    == "42501",
+                "RETURNING a column without SELECT privilege must be denied"
             );
 
             alice.batch_execute(&format!("DROP TABLE {table}")).await?;
@@ -1883,6 +1924,177 @@ async fn returning_under_rls_and_column_grants_contract() -> Result<()> {
             alice
                 .batch_execute(&format!("DROP TABLE {columns}"))
                 .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// `INSERT ... ON CONFLICT DO NOTHING RETURNING` combines the INSERT policy
+/// with the RETURNING SELECT policy only: every proposed row passes INSERT
+/// `WITH CHECK`, a conflicting row is skipped without the UPDATE policies, and
+/// RETURNING then follows SELECT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn do_nothing_under_rls_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            let table = unique("do_nothing_rls");
+
+            let alice =
+                connect_as(h, "do-nothing-rls-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (\
+                       id BIGINT NOT NULL PRIMARY KEY, \
+                       val BIGINT, \
+                       tenant TEXT NOT NULL)"
+                ))
+                .await
+                .context("do-nothing-rls: create table")?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await
+                .context("do-nothing-rls: enable RLS")?;
+            for policy in [
+                "CREATE POLICY ins ON {table} FOR INSERT \
+                 WITH CHECK (tenant IN ('a', 'b'))",
+                "CREATE POLICY sel ON {table} FOR SELECT USING (tenant = 'a')",
+                "CREATE POLICY upd ON {table} FOR UPDATE \
+                 USING (tenant = 'a') WITH CHECK (tenant = 'a')",
+            ] {
+                alice
+                    .batch_execute(&policy.replace("{table}", &table))
+                    .await
+                    .context("do-nothing-rls: create policy")?;
+            }
+            alice
+                .batch_execute(&format!("GRANT SELECT, INSERT, UPDATE ON {table} TO bob"))
+                .await
+                .context("do-nothing-rls: grant")?;
+            // A row hidden from bob's SELECT but present for conflict testing.
+            alice
+                .batch_execute(&format!("INSERT INTO {table} VALUES (2, 20, 'b')"))
+                .await
+                .context("do-nothing-rls: seed hidden row")?;
+
+            let bob = connect_as(h, "do-nothing-rls-bob", &namespace, "bob", &bob_token)
+                .await?;
+
+            // A fresh visible row is written and returned.
+            let messages = bob
+                .simple_query(&format!(
+                    "INSERT INTO {table} VALUES (1, 10, 'a') \
+                     ON CONFLICT (id) DO NOTHING RETURNING id, val"
+                ))
+                .await
+                .context("do-nothing-rls: fresh insert")?;
+            let mut returned = 0;
+            let mut tag = None;
+            for message in &messages {
+                match message {
+                    tokio_postgres::SimpleQueryMessage::Row(row) => {
+                        returned += 1;
+                        ensure!(
+                            row.get(0) == Some("1") && row.get(1) == Some("10"),
+                            "unexpected returned row: {row:?}"
+                        );
+                    }
+                    tokio_postgres::SimpleQueryMessage::CommandComplete(rows) => {
+                        tag = Some(*rows);
+                    }
+                    _ => {}
+                }
+            }
+            ensure!(returned == 1, "the fresh row must be returned");
+            ensure!(
+                tag == Some(1),
+                "the command tag must count one insert: {tag:?}"
+            );
+
+            // A conflicting visible row is skipped and not returned.
+            let rows = bob
+                .query(
+                    &format!(
+                        "INSERT INTO {table} VALUES (1, 11, 'a') \
+                         ON CONFLICT (id) DO NOTHING RETURNING id"
+                    ),
+                    &[],
+                )
+                .await
+                .context("do-nothing-rls: visible conflict")?;
+            ensure!(
+                rows.is_empty(),
+                "a conflicting row must not be returned: {rows:?}"
+            );
+            let value: i64 = alice
+                .query_one(&format!("SELECT val FROM {table} WHERE id = 1"), &[])
+                .await?
+                .get(0);
+            ensure!(value == 10, "the skipped row changed to {value}");
+
+            // DO NOTHING reads the hidden conflicting row (it must be visible
+            // for conflict detection) without the UPDATE USING policy: the
+            // same key is refused for DO UPDATE above.
+            let rows = bob
+                .query(
+                    &format!(
+                        "INSERT INTO {table} VALUES (2, 999, 'b') \
+                         ON CONFLICT (id) DO NOTHING RETURNING id"
+                    ),
+                    &[],
+                )
+                .await
+                .context("do-nothing-rls: hidden conflict")?;
+            ensure!(
+                rows.is_empty(),
+                "a hidden conflicting row must be skipped, not returned: {rows:?}"
+            );
+            let hidden: i64 = alice
+                .query_one(&format!("SELECT val FROM {table} WHERE id = 2"), &[])
+                .await?
+                .get(0);
+            ensure!(hidden == 20, "the hidden row changed to {hidden}");
+
+            // INSERT WITH CHECK still runs for a conflicting proposed row.
+            ensure!(
+                sqlstate(
+                    &bob,
+                    &format!(
+                        "INSERT INTO {table} VALUES (2, 999, 'c') \
+                         ON CONFLICT (id) DO NOTHING"
+                    )
+                )
+                .await?
+                    == "42501",
+                "INSERT WITH CHECK must reject tenant c on a conflicting row"
+            );
+
+            // A fresh row hidden from SELECT is written but not returned.
+            let rows = bob
+                .query(
+                    &format!(
+                        "INSERT INTO {table} VALUES (5, 50, 'b') \
+                         ON CONFLICT (id) DO NOTHING RETURNING id"
+                    ),
+                    &[],
+                )
+                .await
+                .context("do-nothing-rls: hidden fresh insert")?;
+            ensure!(
+                rows.is_empty(),
+                "a row hidden from SELECT must not be returned: {rows:?}"
+            );
+            let written: i64 = alice
+                .query_one(&format!("SELECT count(*) FROM {table} WHERE id = 5"), &[])
+                .await?
+                .get(0);
+            ensure!(written == 1, "the hidden fresh row must still be written");
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
             Ok(())
         })
     })

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! The sequential per-key state machine of `INSERT ... ON CONFLICT DO UPDATE`.
+//! The sequential per-key state machine of `INSERT ... ON CONFLICT ...`.
 //!
 //! A relational plan cannot express PostgreSQL's rule that a later input row
 //! is rejected with `21000` *before* its own conflict `WHERE` is evaluated,
@@ -10,6 +10,11 @@
 //! source-ordered, joined rows one at a time and keeps exactly one piece of
 //! per-key state: whether this command has already modified the key. It does
 //! not cache old payloads or whole key groups.
+//!
+//! `DO NOTHING` uses the same state: a row whose key the fixed snapshot
+//! already holds is skipped, and the first source row of a repeated key is
+//! written while later ones are skipped (PostgreSQL conflicts them with the
+//! row this command just wrote).
 //!
 //! Input schema: the proposed row (`excluded.<col>`), the live target row
 //! (`<target>.<col>`), an explicit `__lakesoul_matched` marker and the
@@ -50,6 +55,9 @@ use crate::write_mode::{EncodedViolation, WriteViolation};
 pub enum UpsertMode {
     /// General `DO UPDATE`: match, filter on the conflict `WHERE`, merge `SET`.
     Update,
+    /// `DO NOTHING RETURNING`: output only proposed rows without a committed
+    /// match, keeping the first source row for a repeated key.
+    DoNothing,
     /// The legacy full-row `EXCLUDED` form on a CDC/custom-merge table: the
     /// output is the proposed row and a repeated source key is `21000`.
     LegacyInsertOnly,
@@ -269,7 +277,7 @@ impl UpsertExec {
         let distinct = output_columns.iter().collect::<BTreeSet<_>>();
         if key_columns.is_empty()
             || assignments.len() != width
-            || (mode == UpsertMode::Update
+            || (matches!(mode, UpsertMode::Update | UpsertMode::DoNothing)
                 && (old_columns.len() != width || matched_column.is_none()))
             || output_columns.len() != output_schema.fields().len()
             || distinct.len() != output_columns.len()
@@ -661,6 +669,9 @@ impl Machine {
             return Ok(None);
         };
         while row < batch.num_rows() && self.rows < OUTPUT_BATCH_ROWS {
+            // PostgreSQL checks the proposed row's NOT NULL constraints before
+            // conflict resolution, so a DO NOTHING row that conflicts still
+            // reports the violation.
             for (index, column) in &self.not_null_columns {
                 if batch.column(*index).is_null(row) {
                     return Err(DataFusionError::External(Box::new(
@@ -682,21 +693,34 @@ impl Machine {
                 stored.clear();
                 stored.extend_from_slice(key.as_ref());
                 self.modified = false;
-            } else if self.modified {
+            }
+            let duplicate =
+                self.last_key.as_deref() == Some(key.as_ref()) && self.modified;
+            if duplicate && self.mode != UpsertMode::DoNothing {
                 return Err(DataFusionError::External(Box::new(EncodedViolation::new(
                     WriteViolation::DuplicateUpsertRow {
                         table: self.table_name.clone(),
                     },
                 ))));
             }
-            let matched = self.mode == UpsertMode::Update && self.matched(&batch, row)?;
+            let matched =
+                self.mode != UpsertMode::LegacyInsertOnly && self.matched(&batch, row)?;
             let one = matched.then(|| batch.slice(row, 1));
-            let produce = match &one {
-                Some(one) => matches!(
-                    evaluate_scalar(self.where_expr.as_ref(), one)?,
-                    ScalarValue::Boolean(Some(true))
-                ),
-                None => true,
+            let produce = if duplicate {
+                false
+            } else {
+                match self.mode {
+                    // DO NOTHING writes a proposed row only when no committed
+                    // row matched and the source has not already produced it.
+                    UpsertMode::DoNothing => !matched,
+                    _ => match &one {
+                        Some(one) => matches!(
+                            evaluate_scalar(self.where_expr.as_ref(), one)?,
+                            ScalarValue::Boolean(Some(true))
+                        ),
+                        None => true,
+                    },
+                }
             };
             if produce {
                 for (output_index, column_index) in self.output_columns.iter().enumerate()

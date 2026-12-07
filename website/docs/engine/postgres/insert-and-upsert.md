@@ -97,9 +97,9 @@ the same statement maintains the target from the source changelog. See
 
 Plain `INSERT` and `ON CONFLICT DO NOTHING` inside an explicit transaction
 block are staged and published by `COMMIT`; `ROLLBACK` removes them. The general
-`ON CONFLICT ... DO UPDATE` path still uses its own publication path and is
-refused inside a block with `0A000`. Writes inside a multi-statement simple-query
-batch are also refused.
+`ON CONFLICT ... DO UPDATE` path and `ON CONFLICT DO NOTHING ... RETURNING`
+still use their own publication path and are refused inside a block with
+`0A000`. Writes inside a multi-statement simple-query batch are also refused.
 
 `BEGIN` / `COMMIT` are accepted for reads and for the staged insert paths; put
 general upserts in autocommit statements.
@@ -113,14 +113,15 @@ general upserts in autocommit statements.
 | `42601` | Source and target columns do not line up |
 | `42804` | An expression is not assignment-castable to the target column |
 | `22P02` | A string literal does not convert to the target type |
-| `0A000` | `RETURNING` with `ON CONFLICT DO NOTHING`, a `RETURNING` expression, `ON CONFLICT` on a range-partitioned or CDC table, or a general `DO UPDATE` inside a transaction block |
+| `0A000` | A `RETURNING` expression, `ON CONFLICT` on a range-partitioned or CDC table, or a general `DO UPDATE` / `DO NOTHING ... RETURNING` inside a transaction block |
 
-`INSERT ... VALUES ... RETURNING`, `INSERT ... SELECT ... RETURNING` and
-`UPDATE ... RETURNING` and `INSERT ... ON CONFLICT DO UPDATE ... RETURNING`
-return the rows the write consumes. `RETURNING *`, column references and column
-aliases are supported; expressions and `ON CONFLICT DO NOTHING ... RETURNING`
-are not supported yet. `RETURNING` on foreign and external-file tables is also
-refused. A prepared write whose parameters appear
+`INSERT ... VALUES ... RETURNING`, `INSERT ... SELECT ... RETURNING`,
+`UPDATE ... RETURNING`, `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` and
+`INSERT ... ON CONFLICT DO NOTHING ... RETURNING` return the rows the write
+consumes. `DO NOTHING` returns only the proposed rows whose key had no
+committed match, keeping the first source row for a repeated key. `RETURNING *`,
+column references and column aliases are supported; expressions are not.
+`RETURNING` on foreign and external-file tables is also refused. A prepared write whose parameters appear
 in a `SELECT` source or an `UPDATE` assignment must give them explicit types
 (`$1::integer`) or use the driver's typed-prepare API; only `INSERT ... VALUES`
 infers parameter types from the target columns. A volatile source expression

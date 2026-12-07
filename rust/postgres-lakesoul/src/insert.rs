@@ -139,7 +139,7 @@ impl QueryHook for InsertStatementHook {
                         )
                         .await;
                     }
-                    if is_do_update(insert) {
+                    if is_do_update(insert) || is_do_nothing_returning(insert) {
                         run_upsert(
                             insert,
                             session_context,
@@ -184,7 +184,7 @@ impl QueryHook for InsertStatementHook {
                         )
                         .await;
                     }
-                    if is_do_update(insert) {
+                    if is_do_update(insert) || is_do_nothing_returning(insert) {
                         reject_transaction(status, session_context, "INSERT")?;
                         let planned = prepare_upsert(
                             insert,
@@ -238,7 +238,7 @@ impl QueryHook for InsertStatementHook {
                         )
                         .await;
                     }
-                    if is_do_update(insert) {
+                    if is_do_update(insert) || is_do_nothing_returning(insert) {
                         reject_transaction(status, session_context, "INSERT")?;
                         // The Parse-time plan names the table the client prepared.
                         // The planner's own catalog lookup is the authoritative
@@ -365,6 +365,17 @@ pub(crate) fn is_do_update(insert: &Insert) -> bool {
     )
 }
 
+/// `ON CONFLICT DO NOTHING ... RETURNING` needs the conflict-aware planner;
+/// plain `DO NOTHING` without a row stream keeps the sink's skip path.
+fn is_do_nothing_returning(insert: &Insert) -> bool {
+    insert.returning.is_some()
+        && matches!(
+            &insert.on,
+            Some(OnInsert::OnConflict(conflict))
+                if matches!(conflict.action, OnConflictAction::DoNothing)
+        )
+}
+
 pub(crate) async fn prepare_upsert(
     insert: &Insert,
     session_context: &SessionContext,
@@ -376,11 +387,40 @@ pub(crate) async fn prepare_upsert(
         .schema()
         .unwrap_or(lakesoul_metadata::PUBLIC_PG_SCHEMA);
     let table_bare = table_ref.table().to_string();
-    crate::acl::require_table_write(session_context, database, pg_schema, &table_bare)
-        .await?;
     let mut rewritten = insert.clone();
     let mut policy = None;
-    if let Ok(provider) = session_context.table_provider(table_ref.clone()).await {
+    let provider = session_context.table_provider(table_ref.clone()).await.ok();
+    let lakesoul_target = provider.as_ref().is_some_and(|provider| {
+        let any: &dyn std::any::Any = provider.as_ref();
+        any.downcast_ref::<LakeSoulTableProvider>().is_some()
+    });
+    if lakesoul_target && is_do_nothing_returning(insert) {
+        // DO NOTHING only inserts. A table-level `rw` covers every column;
+        // otherwise the INSERT column grants decide, and RETURNING's SELECT
+        // grants are checked separately on the returned rows.
+        let schema = provider.as_ref().expect("checked above").schema();
+        let columns = crate::policy_rules::insert_columns(insert, &schema)?
+            .into_iter()
+            .filter(|column| schema.index_of(column).is_ok())
+            .collect::<Vec<_>>();
+        crate::acl::require_table_insert(
+            session_context,
+            database,
+            pg_schema,
+            &table_bare,
+            &columns,
+        )
+        .await?;
+    } else {
+        crate::acl::require_table_write(
+            session_context,
+            database,
+            pg_schema,
+            &table_bare,
+        )
+        .await?;
+    }
+    if let Some(provider) = provider {
         rewrite_target_literals(&mut rewritten, &provider.schema())?;
         let any: &dyn std::any::Any = provider.as_ref();
         if let Some(lakesoul) = any.downcast_ref::<LakeSoulTableProvider>() {
@@ -493,7 +533,14 @@ pub(crate) async fn run_upsert(
 ) -> PgWireResult<Response> {
     // Upsert publishes through its own executor, which does not stage into the
     // block: refuse it before resolving the target, so a block never runs it.
-    reject_transaction_strict(status, "INSERT ... ON CONFLICT DO UPDATE")?;
+    reject_transaction_strict(
+        status,
+        if is_do_update(insert) {
+            "INSERT ... ON CONFLICT DO UPDATE"
+        } else {
+            "INSERT ... ON CONFLICT DO NOTHING ... RETURNING"
+        },
+    )?;
     let planned = prepare_upsert(
         insert,
         session_context,
@@ -1306,8 +1353,12 @@ fn function_args(args: &FunctionArguments) -> Option<Vec<&Expr>> {
 fn reject_unsupported(insert: &Insert) -> PgWireResult<()> {
     if insert.returning.is_some() {
         if insert.on.is_some() {
+            // Reachable for the JSON-batch shape, which plans its own
+            // source instead of the statement hook's conflict dispatch.
             return Err(feature_not_supported(
-                "INSERT ... RETURNING with ON CONFLICT is not supported yet".to_string(),
+                "INSERT ... RETURNING with ON CONFLICT is not supported for \
+                 this source"
+                    .to_string(),
             ));
         }
         let Some(source) = insert.source.as_deref() else {

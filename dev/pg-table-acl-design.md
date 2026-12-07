@@ -648,8 +648,9 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
 - 受限表上的 `INSERT ... ON CONFLICT DO UPDATE`：待插入行经过 INSERT
   `WITH CHECK`，匹配行经过 UPDATE `USING` / `WITH CHECK`；冲突查找跳过
   分析器的 SELECT 行策略（否则隐藏行会被误判为新键），由显式 assert 检查
-  UPDATE 策略。`DO NOTHING` 允许；CDC / custom-merge 的 legacy 全行 upsert
-  仍拒绝。
+  UPDATE 策略。`DO NOTHING` 允许；`DO NOTHING ... RETURNING` 对每个提议行
+  应用 INSERT `WITH CHECK`，返回行经过 SELECT 策略和列级授权，不应用 UPDATE
+  策略。CDC / custom-merge 的 legacy 全行 upsert 仍拒绝。
 - `lakesoul_vector_search_batch` / `lakesoul_vector_search_batch_from_table`
   在 `--rbac` 下通过 `VectorBatchGuard` 要求表级 SELECT，并拒绝受 RLS 约束的
   目标表或 query 源表（`0A000`）；只有列级授权时返回 `42501`。这些函数的
@@ -715,5 +716,6 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   原始查询也由同一测试覆盖。
 - `policy_columns_need_no_column_grant` 覆盖策略读取的列不需要用户列授权，
   以及显式选择策略列仍然被拒绝。
-- `on_conflict_do_nothing_contract` 覆盖 RLS 表上的 `DO NOTHING` 和继续拒绝的
-  `DO UPDATE`。
+- `on_conflict_do_nothing_contract` 覆盖 RLS 表上的 `DO NOTHING`；
+  `do_nothing_under_rls_contract` 覆盖 `DO NOTHING ... RETURNING` 的 INSERT
+  `WITH CHECK`、SELECT 策略和冲突行跳过。

@@ -862,26 +862,30 @@ def test_returning_from_select_and_update(driver, connector, table_factory):
             assert rows(cursor) == []
 
 
-def test_insert_returning_unsupported_forms(driver, connector, table_factory):
+def test_insert_returning_boundaries(driver, connector, table_factory):
     table = table_factory("id bigint primary key, name text", "client_returning_gap")
     with closing(connector(driver)) as connection:
         with connection.cursor() as cursor:
-            for sql, params in [
-                (
-                    f"INSERT INTO {table} (id, name) VALUES (%s, %s) "
-                    "ON CONFLICT (id) DO NOTHING RETURNING id",
-                    (1, "a"),
-                ),
-                (
+            cursor.execute(
+                f"INSERT INTO {table} (id, name) VALUES (%s, %s) "
+                "ON CONFLICT (id) DO NOTHING RETURNING id",
+                (1, "a"),
+            )
+            assert rows(cursor) == [(1,)]
+            cursor.execute(
+                f"INSERT INTO {table} (id, name) VALUES (%s, %s) "
+                "ON CONFLICT (id) DO NOTHING RETURNING id",
+                (1, "b"),
+            )
+            assert rows(cursor) == []
+            with pytest.raises(Exception) as caught:
+                cursor.execute(
                     f"INSERT INTO {table} (id, name) VALUES (%s, %s) RETURNING id + 1",
                     (2, "b"),
-                ),
-            ]:
-                with pytest.raises(Exception) as caught:
-                    cursor.execute(sql, params)
-                assert sqlstate(caught.value) == "0A000", sql
-                if not connection.autocommit:
-                    connection.rollback()
+                )
+            assert sqlstate(caught.value) == "0A000"
+            if not connection.autocommit:
+                connection.rollback()
 
 
 def test_sqlalchemy_select_and_write(sqlalchemy_url, table_factory):

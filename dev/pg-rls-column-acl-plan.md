@@ -187,8 +187,11 @@ Flight integration and the optional psql `\d` / `information_schema` display.
       `WITH CHECK`，匹配行应用 UPDATE `USING` / `WITH CHECK`；冲突查找跳过
       SELECT 行策略，由显式 assert 检查 UPDATE 策略。CDC/custom-merge 的
       legacy 全行形式仍拒绝。
-- [x] 测试：违规 insert/update/delete、WITH CHECK、COPY、RETURNING（RLS 和
-      列级授权）。
+- [x] `ON CONFLICT DO NOTHING ... RETURNING`（P3-D3）：冲突查找同样跳过
+      SELECT 行策略；每个提议行经过 INSERT `WITH CHECK`，返回行经过 SELECT
+      策略和列级授权。`DO NOTHING` 不读旧行，因此不应用 UPDATE 策略。
+- [x] 测试：违规 insert/update/delete、WITH CHECK、COPY、RETURNING
+      （RLS、列级授权和 `DO NOTHING ... RETURNING`）。
 
 ### Phase E: 直连闸门、Catalog、文档（完成）
 
@@ -214,7 +217,8 @@ Flight integration and the optional psql `\d` / `information_schema` display.
       psql `\dp` 的 `ARRAY(SELECT ...)` 查询，已验证 `\dp` 输出。
 - [x] 策略谓词读取的列不再要求用户的列级 SELECT（`PolicySession::policy_columns`），
       显式引用策略列仍然检查。
-- [x] RLS 表上的 `INSERT ... ON CONFLICT DO NOTHING` 允许；`DO UPDATE` 仍拒绝。
+- [x] RLS 表上的 `INSERT ... ON CONFLICT DO NOTHING` 和 `DO UPDATE`、
+      `DO NOTHING ... RETURNING` 均允许（见 Phase D 的 P3-D2/P3-D3）。
 - [x] 更新 `dev/pg-table-acl-design.md` 的 RLS/列级章节。
 - [x] 测试：S3 proxy 拒绝（`rbac.rs` 单测）、catalog 查询
       （`rls_contract::catalog_compat_contract`，含 psql 原始查询、
