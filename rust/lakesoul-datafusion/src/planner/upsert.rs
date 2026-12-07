@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Planning of SQL `INSERT ... ON CONFLICT ... DO UPDATE` on a LakeSoul table.
+//! Planning of SQL `INSERT ... ON CONFLICT ... DO UPDATE` and
+//! `DO NOTHING ... RETURNING` on a LakeSoul table.
 //!
 //! The statement is planned as an `INSERT ... SELECT` with the replace write
 //! operation. The source is planned once, aliased `excluded`, and left-joined
@@ -23,6 +24,11 @@
 //! casts and volatile source expressions cannot be pruned because the
 //! conflict action skips a row. Incoming NOT NULL checks precede that action.
 //!
+//! `DO NOTHING` reads the same paired snapshot and writes a proposed row only
+//! when its key has no committed match; the first source row of a repeated key
+//! is written and later ones are skipped, because PostgreSQL conflicts them
+//! with the row this command just wrote.
+//!
 //! A `col = EXCLUDED.col` upsert with no conflict `WHERE` is sparse-safe: only
 //! the keys and written columns are emitted, and partial-file merge preserves
 //! the rest. When every written column is a key or an assignment, that form
@@ -42,9 +48,11 @@ use datafusion::common::{Column, DFSchema, DFSchemaRef, ScalarValue, TableRefere
 use datafusion::datasource::{DefaultTableSource, source_as_provider};
 use datafusion::error::DataFusionError;
 use datafusion::execution::FunctionRegistry;
-use datafusion::logical_expr::expr::ScalarFunction;
+use datafusion::functions_window::row_number::row_number_udwf;
+use datafusion::logical_expr::expr::{ScalarFunction, WindowFunction};
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder, TableSource, when,
+    Expr, ExprSchemable, JoinType, LogicalPlan, LogicalPlanBuilder, SortExpr,
+    TableSource, lit, when,
 };
 use datafusion::prelude::SessionContext;
 use datafusion::sql::parser::Statement as DfStatement;
@@ -312,7 +320,8 @@ impl From<arrow::error::ArrowError> for UpsertPlanError {
     }
 }
 
-/// Plan one `INSERT ... ON CONFLICT ... DO UPDATE`.
+/// Plan one `INSERT ... ON CONFLICT ... DO UPDATE` or
+/// `DO NOTHING RETURNING`.
 pub fn plan_upsert<'a>(
     session: &'a SessionContext,
     insert: &'a datafusion::sql::sqlparser::ast::Insert,
@@ -341,6 +350,7 @@ async fn plan_upsert_impl(
     policy: Option<UpsertPolicy>,
 ) -> Result<PlannedUpsert, UpsertPlanError> {
     let conflict = conflict_action(insert)?;
+    let do_nothing = matches!(conflict.action, OnConflictAction::DoNothing);
     reject_upsert_clauses(insert)?;
 
     let (written, _) = written_table_name(&insert.table)?;
@@ -418,12 +428,13 @@ async fn plan_upsert_impl(
         ));
     }
 
-    let legacy = legacy_full_row_excluded(conflict, insert, &schema, &primary_keys);
+    let legacy =
+        !do_nothing && legacy_full_row_excluded(conflict, insert, &schema, &primary_keys);
     // A partial `col = EXCLUDED.col` upsert is sparse-safe when the INSERT
     // supplies every key: no assignment reads the old row, so the file can
     // omit unwritten columns. Any expression that reads the old row stays on
     // the general (full-row, strict CAS) path.
-    let sparse = (!legacy)
+    let sparse = (!do_nothing && !legacy)
         .then(|| sparse_write(conflict, insert, &schema, &primary_keys))
         .flatten();
     let append_only = table_is_append_only(&authoritative);
@@ -437,7 +448,8 @@ async fn plan_upsert_impl(
         provider.has_custom_merge_operators(),
     )
     .or_else(|| provider.update_unsupported());
-    let legacy_mode = legacy
+    let legacy_mode = !do_nothing
+        && legacy
         && matches!(
             &unsupported,
             Some(UpdateUnsupported::Cdc | UpdateUnsupported::CustomMergeOperator)
@@ -468,21 +480,26 @@ async fn plan_upsert_impl(
             if legacy => {}
         Some(reason) => return Err(UpsertPlanError::Table(reason)),
     }
-    validate_conflict_target(conflict, &primary_keys)?;
+    validate_conflict_target(conflict, &primary_keys, do_nothing)?;
 
     let target_qualifier = target_qualifier(insert)?;
     if target_qualifier == EXCLUDED {
         return Err(UpsertPlanError::AmbiguousAlias);
     }
 
-    let assigned =
-        resolve_assignments(conflict, &schema, &primary_keys, &range_partitions)?;
-    validate_conflict_names(
-        conflict,
-        &schema,
-        &target_qualifier,
-        insert.table_alias.is_some(),
-    )?;
+    let assigned = if do_nothing {
+        BTreeMap::new()
+    } else {
+        resolve_assignments(conflict, &schema, &primary_keys, &range_partitions)?
+    };
+    if !do_nothing {
+        validate_conflict_names(
+            conflict,
+            &schema,
+            &target_qualifier,
+            insert.table_alias.is_some(),
+        )?;
+    }
 
     // Analyse the INSERT source (width, literals, assignment casts) with the
     // same rules the plain INSERT path uses, and decide which source position
@@ -530,7 +547,7 @@ async fn plan_upsert_impl(
     // The legacy full-row EXCLUDED form (CDC and custom merge tables) writes
     // the proposed row itself, so RETURNING reads it in source order. The
     // general path replaces this with the conflict action's result below.
-    let mut returning_input = if wants_returning {
+    let mut returning_input = if wants_returning && !do_nothing {
         let projections = schema
             .fields()
             .iter()
@@ -749,9 +766,8 @@ async fn plan_upsert_impl(
                 }
                 None => lit_bool(true),
             },
-            OnConflictAction::DoNothing => {
-                unreachable!("conflict_action checks DO UPDATE")
-            }
+            // DO NOTHING writes every proposed row its key does not match.
+            OnConflictAction::DoNothing => lit_bool(true),
         };
         let mut assignments = Vec::with_capacity(schema.fields().len());
         for (index, field) in schema.fields().iter().enumerate() {
@@ -770,6 +786,65 @@ async fn plan_upsert_impl(
             };
             assignments.push(assignment);
         }
+        if wants_returning && do_nothing {
+            // DO NOTHING writes a proposed row only when its key has no
+            // committed row, and PostgreSQL writes the first source row of a
+            // repeated key and skips the rest. RETURNING reads exactly that
+            // row set from the same paired snapshot, in source order.
+            let first_column = hidden_column(&schema, "__lakesoul_first");
+            let order = Expr::Column(Column::new(
+                Some(internal_ref.clone()),
+                order_column.clone(),
+            ));
+            let mut window = WindowFunction::new(row_number_udwf(), Vec::new());
+            window.params.partition_by = primary_keys
+                .iter()
+                .map(|key| {
+                    let index = schema.index_of(key)?;
+                    Ok(Expr::Column(Column::new(
+                        Some(excluded_ref.clone()),
+                        schema.field(index).name().clone(),
+                    )))
+                })
+                .collect::<Result<Vec<_>, UpsertPlanError>>()?;
+            window.params.order_by = vec![SortExpr::new(order.clone(), true, true)];
+            let windowed = LogicalPlanBuilder::from(paired.clone())
+                .window(vec![
+                    Expr::WindowFunction(Box::new(window)).alias(first_column.clone()),
+                ])
+                .map_err(UpsertPlanError::DataFusion)?
+                .build()
+                .map_err(UpsertPlanError::DataFusion)?;
+            // The paired marker is `IsNotNull(target marker)`, so it is
+            // false (never NULL) for an unmatched row.
+            let unmatched = Expr::Not(Box::new(Expr::Column(Column::new(
+                Some(internal_ref.clone()),
+                marker_column.clone(),
+            ))));
+            let first = Expr::Column(Column::new(None::<TableReference>, first_column))
+                .eq(lit(1_i64));
+            let projections = schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    Expr::Column(Column::new(
+                        Some(excluded_ref.clone()),
+                        field.name().clone(),
+                    ))
+                    .alias(field.name())
+                })
+                .collect::<Vec<_>>();
+            let projected = LogicalPlanBuilder::from(windowed)
+                .filter(unmatched.and(first))
+                .map_err(UpsertPlanError::DataFusion)?
+                .sort(vec![order.sort(true, true)])
+                .map_err(UpsertPlanError::DataFusion)?
+                .project(projections)
+                .map_err(UpsertPlanError::DataFusion)?
+                .build()
+                .map_err(UpsertPlanError::DataFusion)?;
+            returning_input = Some(Arc::new(projected));
+        }
         // RETURNING reports the row the UpsertNode produces for each proposed
         // row, rebuilt from the same paired snapshot: a fresh key returns the
         // proposed row; a matched key returns its assignments over the old
@@ -781,7 +856,7 @@ async fn plan_upsert_impl(
         // the write's `21000`, unless a runtime error in `SET` or `WHERE` for
         // that repeated row fails this plan first, in which case that error
         // is reported instead. Nothing is published or returned either way.
-        if wants_returning {
+        if wants_returning && !do_nothing {
             if crate::pg_plan::reevaluates_differently(&where_expr)
                 || assignments
                     .iter()
@@ -858,7 +933,9 @@ async fn plan_upsert_impl(
         // conflict does not run them. They are added after the RETURNING plan:
         // the write enforces them, and the RETURNING projection only needs the
         // user's conflict WHERE to decide which produced rows it reports.
-        if let Some(policy) = &policy {
+        // DO NOTHING never reads or updates the matched row, so the UPDATE
+        // policies do not apply; only the INSERT WITH CHECK above does.
+        if !do_nothing && let Some(policy) = &policy {
             let using = remap_policy_columns(&policy.update_using, |name| {
                 Some(Expr::Column(Column::new(
                     Some(target_ref.clone()),
@@ -961,7 +1038,11 @@ async fn plan_upsert_impl(
             where_expr,
             assignments,
             table_name.clone(),
-            UpsertMode::Update,
+            if do_nothing {
+                UpsertMode::DoNothing
+            } else {
+                UpsertMode::Update
+            },
         )
     };
 
@@ -1082,13 +1163,13 @@ fn conflict_action(
             "a statement without ON CONFLICT".to_string(),
         ));
     };
-    if !matches!(conflict.action, OnConflictAction::DoUpdate(_)) {
+    if !matches!(
+        conflict.action,
+        OnConflictAction::DoUpdate(_) | OnConflictAction::DoNothing
+    ) {
         return Err(UpsertPlanError::Unsupported(
-            "ON CONFLICT DO NOTHING (handled by the INSERT path)".to_string(),
+            "an unsupported ON CONFLICT action".to_string(),
         ));
-    }
-    if conflict.conflict_target.is_none() {
-        return Err(UpsertPlanError::MissingConflictTarget);
     }
     Ok(conflict)
 }
@@ -1096,12 +1177,14 @@ fn conflict_action(
 fn validate_conflict_target(
     conflict: &OnConflict,
     primary_keys: &[String],
+    allow_missing: bool,
 ) -> Result<(), UpsertPlanError> {
     let keys = primary_keys
         .iter()
         .map(|key| key.to_lowercase())
         .collect::<BTreeSet<_>>();
     match &conflict.conflict_target {
+        None if allow_missing => Ok(()),
         None => Err(UpsertPlanError::MissingConflictTarget),
         Some(ConflictTarget::OnConstraint(name)) => {
             Err(UpsertPlanError::Unsupported(format!(

@@ -414,6 +414,7 @@ pub struct UpsertAssignmentProto {
 pub enum UpsertModeProto {
     Update = 0,
     LegacyInsertOnly = 1,
+    DoNothing = 2,
 }
 
 /// [`PhysicalExtensionCodec`] for [`UpsertExec`].
@@ -533,6 +534,7 @@ impl PhysicalExtensionCodec for UpsertExecCodec {
         let mode = match mode {
             UpsertModeProto::Update => UpsertMode::Update,
             UpsertModeProto::LegacyInsertOnly => UpsertMode::LegacyInsertOnly,
+            UpsertModeProto::DoNothing => UpsertMode::DoNothing,
         };
         let decode = |name: &str, values: &[u64]| {
             values
@@ -634,6 +636,7 @@ impl PhysicalExtensionCodec for UpsertExecCodec {
             mode: match exec.mode() {
                 UpsertMode::Update => UpsertModeProto::Update as i32,
                 UpsertMode::LegacyInsertOnly => UpsertModeProto::LegacyInsertOnly as i32,
+                UpsertMode::DoNothing => UpsertModeProto::DoNothing as i32,
             },
         };
         buf.reserve(proto.encoded_len());

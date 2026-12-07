@@ -45,8 +45,9 @@ downgraded. `INSERT ... RETURNING` covers `INSERT ... VALUES`,
 and the JSON-batch shape, including full-row `ON CONFLICT DO UPDATE`.
 An `INSERT ... SELECT` that reads a table returns `0A000` with `RETURNING`;
 without `RETURNING`, it still inserts rows. `UPDATE ... RETURNING` covers the
-new rows. `*`, column references and aliases are supported. `RETURNING`
-expressions and `ON CONFLICT DO NOTHING RETURNING` return `0A000`.
+new rows, and `ON CONFLICT DO NOTHING RETURNING` returns only inserted rows.
+`*`, column references and aliases are supported. `RETURNING` expressions
+return `0A000`.
 
 If one of these starts working, the test fails and the compatibility contract
 must be updated rather than silently widening the claim.
