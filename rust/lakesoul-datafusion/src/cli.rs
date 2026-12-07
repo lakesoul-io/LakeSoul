@@ -247,8 +247,10 @@ pub struct DistributedArgs {
     pub distributed_target_partitions: usize,
 
     /// Maximum tasks per distributed stage. 0 keeps the library default, the
-    /// number of workers, which runs one task on each worker and leaves its
-    /// other execution threads idle.
+    /// number of workers, raised to at least 2 so a single-worker deployment
+    /// can run scans on the worker instead of falling back to the coordinator.
+    /// A worker has several execution threads, so set this explicitly to let a
+    /// stage fan out over more tasks per worker.
     #[clap(
         long,
         env = "LAKESOUL_DISTRIBUTED_MAX_TASKS_PER_STAGE",

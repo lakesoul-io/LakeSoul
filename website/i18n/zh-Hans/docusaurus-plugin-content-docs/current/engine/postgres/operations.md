@@ -102,6 +102,8 @@ cargo run -p lakesoul -- pg_endpoint --port 5433 \
 
 coordinator 会跨 worker 计划；只有在设置 `--distributed-fallback-to-local` 时才会回退到本地执行。Kubernetes 发现使用 `--discovery kubernetes --k8s-worker-service ... --k8s-namespace ...`。
 
+单 worker 部署会把默认的每 stage task 上限从 1 提升到 2，因为只有一个 task 的 stage 会留在 coordinator。要使用 worker 的更多执行线程，请显式设置 `--distributed-max-tasks-per-stage`；多 worker 部署仍保持每个 worker 一个 task 的默认值。
+
 ## 下一步
 
 - [压缩与清理](compaction-and-cleanup.md)

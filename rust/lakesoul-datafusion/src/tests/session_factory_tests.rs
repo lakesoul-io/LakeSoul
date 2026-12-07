@@ -155,6 +155,36 @@ fn test_target_partitions_is_parameterized() {
     });
 }
 
+/// A single-worker deployment must get at least two tasks per distributed
+/// stage. Otherwise the distributed planner elides the network boundary and a
+/// scan the coordinator could have sent to the worker stays local.
+#[test]
+fn test_single_worker_raises_stage_task_cap() {
+    use datafusion_distributed::DistributedConfig;
+
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        let client = Arc::new(crate::MetaDataClient::from_env().await.unwrap());
+        let factory = new_factory(client).with_distributed(DistributedOptions {
+            discovery: WorkerDiscovery::Static(vec![
+                "http://127.0.0.1:50051".to_string(),
+            ]),
+            fallback_to_local: false,
+            target_partitions: 4,
+            bytes_per_partition: None,
+            max_tasks_per_stage: 0,
+            locality: None,
+        });
+        let ctx = factory
+            .create_session(&LakeSoulSessionOptions::default())
+            .unwrap();
+        let state = ctx.state();
+        let config =
+            DistributedConfig::from_config_options(state.config_options()).unwrap();
+        assert_eq!(config.max_tasks_per_stage, 2);
+    });
+}
+
 #[test]
 fn test_memory_limit_parser() {
     use crate::session::parse_memory_limit;

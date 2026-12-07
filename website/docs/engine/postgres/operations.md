@@ -121,6 +121,12 @@ The coordinator plans across the workers and falls back to local execution only
 when `--distributed-fallback-to-local` is set. Kubernetes discovery is available
 with `--discovery kubernetes --k8s-worker-service ... --k8s-namespace ...`.
 
+A one-worker deployment raises the default per-stage task cap from one to two,
+because a stage with a single task is kept on the coordinator. Set
+`--distributed-max-tasks-per-stage` explicitly to use more of the worker's
+execution threads; the default preserves one task per worker on deployments with
+several workers.
+
 ## Next
 
 - [Compaction and cleanup](compaction-and-cleanup.md)
