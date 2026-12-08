@@ -3,7 +3,7 @@
 use super::IdAndVecBatch;
 use super::IvfRabitqIndex;
 use super::assign_batch_to_centroids_into;
-use super::cluster::{BuildPending, ClusterData};
+use super::cluster::{BuildPending, ClusterData, ExCodeStore};
 use crate::rabitq::key::IndexKey;
 use crate::rabitq::kmeans::KMeansResult;
 use crate::rabitq::quantizer::{
@@ -187,6 +187,15 @@ async fn write_cluster_chunk(
         let len = segment_bytes.len() as u64;
         buffer.extend_from_slice(&segment_bytes);
         drop(buffer);
+        if crate::cache_config::config().index_ssd_bytes() > 0 {
+            let key = format!(
+                "{}#{}:{}",
+                flush.store.full_path(&pack.name),
+                offset,
+                len
+            );
+            crate::rabitq::segment::warm_segment_bytes(&key, &segment_bytes);
+        }
         (pack_segment_ref(&pack.name, offset, len), len)
     } else {
         let filename = segment_filename(cid as u32, version);
@@ -550,8 +559,8 @@ impl IvfRabitqBuilder {
             } => {
                 if !crate::rabitq::is_supported_total_bits(total_bits) {
                     return Err(RabitqError::InvalidConfig(
-                        "total_bits must be 1, 3 or 7: only those RaBitQ widths \
-                         have an estimator kernel",
+                        "total_bits must be in 1..=9: the estimator kernel \
+                         supports ex-code widths 0..=8",
                     ));
                 }
                 use crate::rabitq::kmeans::{KMeansConfig, run_kmeans_on_flat};
@@ -617,7 +626,7 @@ impl IvfRabitqBuilder {
                         ids_version: Vec::new(),
                         ids_birth: Vec::new(),
                         batch_data: Vec::new(),
-                        ex_codes_packed: Vec::new(),
+                        ex_codes_packed: ExCodeStore::default(),
                         f_add_ex: Vec::new(),
                         f_rescale_ex: Vec::new(),
                         delta: Vec::new(),
@@ -912,6 +921,15 @@ impl IvfRabitqBuilder {
                         let bytes = serialize_segment(&seg_data, new_version);
                         let offset = pack_bytes.len() as u64;
                         let len = bytes.len() as u64;
+                        if crate::cache_config::config().index_ssd_bytes() > 0 {
+                            let key = format!(
+                                "{}#{}:{}",
+                                istore.full_path(&pack_name),
+                                offset,
+                                len
+                            );
+                            crate::rabitq::segment::warm_segment_bytes(&key, &bytes);
+                        }
                         pack_bytes.extend_from_slice(&bytes);
                         new_segments.push(SegmentEntry {
                             cluster_id: cid,

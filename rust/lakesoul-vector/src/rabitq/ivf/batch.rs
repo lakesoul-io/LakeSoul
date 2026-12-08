@@ -422,6 +422,19 @@ pub(super) fn search_source_batch_filtered<S: BatchClusterSource>(
         results.extend(output.results);
         diagnostics.merge(output.diagnostics);
     }
+    if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
+        let (ch, cm, cl, resident, max) = super::cluster_cache_stats();
+        eprintln!(
+            "[batch-profile] queries={} cache_hits={} loads={} hits_total={} misses_total={} resident={} max={}",
+            diagnostics.queries,
+            diagnostics.cluster_cache_hits,
+            diagnostics.lazy_cluster_loads,
+            ch,
+            cm,
+            resident,
+            max
+        );
+    }
     BatchSearchOutput {
         results,
         diagnostics,
@@ -502,6 +515,8 @@ fn search_tile<S: BatchClusterSource>(
             let _ = source.prefetch_clusters(&positions, cancel);
         }
     }
+    let mut t_load = std::time::Duration::ZERO;
+    let mut t_scan = std::time::Duration::ZERO;
     loop {
         if is_cancelled(cancel) {
             for slot in &mut slots {
@@ -529,6 +544,7 @@ fn search_tile<S: BatchClusterSource>(
             break;
         };
         diagnostics.cluster_visits += 1;
+        let load_started = std::time::Instant::now();
         let cluster = match source.cluster(position, cancel, &mut diagnostics) {
             Ok(cluster) => cluster,
             Err(error) => {
@@ -550,6 +566,7 @@ fn search_tile<S: BatchClusterSource>(
                 continue;
             }
         };
+        t_load += load_started.elapsed();
         let prepared_mask = match filter {
             Some(KeyFilter::Prepared(plan)) => plan.cluster_mask(
                 position,
@@ -562,7 +579,8 @@ fn search_tile<S: BatchClusterSource>(
             ),
             _ => None,
         };
-        if !scan_cluster_block_major(
+        let scan_started = std::time::Instant::now();
+        let scanned = scan_cluster_block_major(
             selector,
             cluster.data(),
             cluster.invalid_mask(),
@@ -573,7 +591,9 @@ fn search_tile<S: BatchClusterSource>(
             filter,
             prepared_mask.as_deref(),
             &mut diagnostics,
-        ) {
+        );
+        t_scan += scan_started.elapsed();
+        if !scanned {
             continue; // The loop above marks cancelled query slots uniformly.
         }
         diagnostics.query_cluster_visits += query_ids.len();
@@ -582,6 +602,14 @@ fn search_tile<S: BatchClusterSource>(
         }
     }
 
+    if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
+        eprintln!(
+            "[batch-time] clusters={} load_ms={:.1} scan_ms={:.1}",
+            diagnostics.cluster_visits,
+            t_load.as_secs_f64() * 1000.0,
+            t_scan.as_secs_f64() * 1000.0
+        );
+    }
     let results = slots
         .into_iter()
         .map(|slot| {
@@ -752,11 +780,11 @@ fn scan_cluster_block_major(
                 mask &= mask - 1;
                 let position = start + lane;
                 let mut distance = estimates[lane];
-                if index.ex_bits > 0 {
+                if index.ex_bits > 0 && cluster.has_ex_codes() {
                     diagnostics.refinements += 1;
                     distance = crate::rabitq::fastscan_kernel::refine_distance_with_ex(
                         &precomputed.rotated_query,
-                        &cluster.ex_codes_packed[position],
+                        cluster.ex_codes_packed.get(position),
                         index.padded_dim,
                         index.ex_bits,
                         ip[lane],
@@ -827,6 +855,7 @@ fn scan_cluster_block_major(
                     &precomputed.rotated_query,
                     &vector.ex_code_packed,
                     index.padded_dim,
+                    index.ex_bits,
                 );
                 let term = precomputed.binary_scale * binary_dot
                     + ex_dot

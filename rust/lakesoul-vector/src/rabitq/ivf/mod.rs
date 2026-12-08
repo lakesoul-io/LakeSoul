@@ -937,7 +937,7 @@ impl IvfRabitqIndex {
                 ids_version: Vec::new(),
                 ids_birth: Vec::new(),
                 batch_data: Vec::new(),
-                ex_codes_packed: Vec::new(),
+                ex_codes_packed: ExCodeStore::default(),
                 f_add_ex: Vec::new(),
                 f_rescale_ex: Vec::new(),
                 delta: Vec::new(),
@@ -1333,11 +1333,10 @@ impl IvfRabitqIndex {
                 );
 
                 // Extract ex_code (already stored per-vector)
-                let ex_code_packed = &cluster.ex_codes_packed[local_idx];
                 let mut ex_code_unpacked = vec![0u16; self.padded_dim];
-                if ex_bits > 0 {
+                if ex_bits > 0 && cluster.has_ex_codes() {
                     simd::unpack_ex_code(
-                        ex_code_packed,
+                        cluster.ex_codes_packed.get(local_idx),
                         &mut ex_code_unpacked,
                         self.padded_dim,
                         ex_bits as u8,
@@ -1686,7 +1685,11 @@ impl IvfRabitqIndex {
                 "DEBUG LOAD: Cluster {}: Loading {} ex_codes_packed",
                 i, num_vectors
             );
-            let mut ex_codes_packed = Vec::with_capacity(num_vectors);
+            let keep_ex_codes = std::env::var("LAKESOUL_VECTOR_EX_CODES")
+                .ok()
+                .as_deref()
+                != Some("0");
+            let mut ex_codes_packed = ExCodeStore::with_capacity(num_vectors);
             for j in 0..num_vectors {
                 let ex_code_len =
                     usize_from_u64(read_u64(&mut reader, Some(&mut hasher))?)?;
@@ -1714,7 +1717,9 @@ impl IvfRabitqIndex {
                 let mut ex_code_packed = vec![0u8; ex_code_len];
                 reader.read_exact(&mut ex_code_packed)?;
                 hasher.update(&ex_code_packed);
-                ex_codes_packed.push(ex_code_packed);
+                if keep_ex_codes {
+                    ex_codes_packed.push(&ex_code_packed);
+                }
             }
 
             // Load ex parameters
@@ -1740,7 +1745,7 @@ impl IvfRabitqIndex {
                 vl.push(read_f32(&mut reader, Some(&mut hasher))?);
             }
 
-            clusters.push(ClusterData {
+            let mut cluster = ClusterData {
                 centroid,
                 ids_version: vec![0; ids.len()],
                 ids_birth: vec![0; ids.len()],
@@ -1758,7 +1763,9 @@ impl IvfRabitqIndex {
                 pending_ids_version: Vec::new(),
                 pending_vectors: Vec::new(),
                 build_pending: BuildPending::default(),
-            });
+            };
+            cluster.shrink_to_fit();
+            clusters.push(cluster);
         }
 
         let actual_vectors: usize = clusters.iter().map(|c| c.num_vectors).sum();
@@ -2383,14 +2390,14 @@ impl IvfRabitqIndex {
 
                 // Step 3: Compute final distance with ex-codes if available
                 let mut distance = est_distance;
-                if self.ex_bits > 0 {
+                if self.ex_bits > 0 && cluster.has_ex_codes() {
                     if let Some(diag) = diagnostics.as_deref_mut() {
                         diag.extended_evaluations += 1;
                     }
 
                     distance = crate::rabitq::fastscan_kernel::refine_distance_with_ex(
                         &query_precomp.rotated_query,
-                        &cluster.ex_codes_packed[global_idx],
+                        cluster.ex_codes_packed.get(global_idx),
                         self.padded_dim,
                         self.ex_bits,
                         ip_x0_qr,
@@ -2515,6 +2522,7 @@ impl IvfRabitqIndex {
                     &query_precomp.rotated_query,
                     &qvec.ex_code_packed,
                     self.padded_dim,
+                    self.ex_bits,
                 );
                 let total_term = query_precomp.binary_scale * binary_dot
                     + ex_dot
@@ -2632,9 +2640,13 @@ impl IvfRabitqIndex {
 
                 if self.ex_bits > 0 {
                     // Direct SIMD dot product on packed data (C++-style, Phase 3)
-                    let ex_code_packed = &cluster.ex_codes_packed[vec_idx];
-                    let ex_dot =
-                        (self.ip_func)(&rotated_query, ex_code_packed, self.padded_dim);
+                    let ex_code_packed = cluster.ex_codes_packed.get(vec_idx);
+                    let ex_dot = (self.ip_func)(
+                        &rotated_query,
+                        ex_code_packed,
+                        self.padded_dim,
+                        self.ex_bits,
+                    );
                     let total_term = binary_scale * binary_dot + ex_dot + cb * sum_query;
                     distance = cluster.f_add_ex[vec_idx]
                         + g_add
@@ -3078,7 +3090,7 @@ impl crate::rabitq::segment::ClusterSegmentData {
         ex_bits: usize,
         ids: Vec<IndexKey>,
         batch_data: Vec<u8>,
-        ex_codes_packed: Vec<Vec<u8>>,
+        ex_codes_packed: ExCodeStore,
         f_add_ex: Vec<f32>,
         f_rescale_ex: Vec<f32>,
         delta: Vec<f32>,
@@ -3256,11 +3268,11 @@ impl ClusterData {
         if ex_stride > 0 {
             debug_assert_eq!(self.build_pending.ex_codes.len(), count * ex_stride);
             for chunk in self.build_pending.ex_codes.chunks_exact(ex_stride) {
-                self.ex_codes_packed.push(chunk.to_vec());
+                self.ex_codes_packed.push(chunk);
             }
         } else {
             for _ in 0..count {
-                self.ex_codes_packed.push(Vec::new());
+                self.ex_codes_packed.push(&[]);
             }
         }
         for params in &self.build_pending.params {
@@ -3304,7 +3316,7 @@ impl ClusterData {
         QuantizedVector {
             binary_code_packed,
             ex_code_packed: if self.ex_bits > 0 {
-                self.ex_codes_packed[vec_idx].clone()
+                self.ex_codes_packed.get(vec_idx).to_vec()
             } else {
                 Vec::new()
             },
@@ -3417,7 +3429,7 @@ impl ClusterData {
         // The tail vectors already own their per-vector entries; only the new
         // pending vectors append metadata.
         for q in combined.iter().skip(tail) {
-            self.ex_codes_packed.push(q.ex_code_packed.clone());
+            self.ex_codes_packed.push(&q.ex_code_packed);
             self.f_add_ex.push(q.f_add_ex);
             self.f_rescale_ex.push(q.f_rescale_ex);
             self.delta.push(q.delta);
@@ -3522,11 +3534,11 @@ impl ClusterData {
             // Append ex_codes and parameters
             for q in &batch_qvecs {
                 if ex_bits > 0 {
-                    self.ex_codes_packed.push(q.ex_code_packed.clone());
+                    self.ex_codes_packed.push(&q.ex_code_packed);
                     self.f_add_ex.push(q.f_add_ex);
                     self.f_rescale_ex.push(q.f_rescale_ex);
                 } else {
-                    self.ex_codes_packed.push(Vec::new());
+                    self.ex_codes_packed.push(&[]);
                     self.f_add_ex.push(0.0);
                     self.f_rescale_ex.push(0.0);
                 }
@@ -3625,11 +3637,11 @@ impl ClusterData {
             // Append ex_codes and parameters ONLY for actual vectors (not pads).
             for q in batch_qvecs.iter().take(actual_count) {
                 if ex_bits > 0 {
-                    self.ex_codes_packed.push(q.ex_code_packed.clone());
+                    self.ex_codes_packed.push(&q.ex_code_packed);
                     self.f_add_ex.push(q.f_add_ex);
                     self.f_rescale_ex.push(q.f_rescale_ex);
                 } else {
-                    self.ex_codes_packed.push(Vec::new());
+                    self.ex_codes_packed.push(&[]);
                     self.f_add_ex.push(0.0);
                     self.f_rescale_ex.push(0.0);
                 }
@@ -3671,11 +3683,7 @@ impl ClusterData {
             let f_add = self.batch_f_add(batch_idx)[in_batch_idx];
             let f_rescale = self.batch_f_rescale(batch_idx)[in_batch_idx];
             let f_error = self.batch_f_error(batch_idx)[in_batch_idx];
-            let ex_code_packed = self
-                .ex_codes_packed
-                .get(vec_idx)
-                .cloned()
-                .unwrap_or_default();
+            let ex_code_packed = self.ex_codes_packed.get_or_empty(vec_idx).to_vec();
             let f_add_ex = self.f_add_ex.get(vec_idx).copied().unwrap_or(0.0);
             let f_rescale_ex = self.f_rescale_ex.get(vec_idx).copied().unwrap_or(0.0);
             let delta = self.delta.get(vec_idx).copied().unwrap_or(0.0);
@@ -4795,4 +4803,9 @@ mod build_pending_tests {
             );
         }
     }
+}
+
+/// Lazy-cluster cache counters (hits, misses, loads, resident bytes, budget).
+pub fn cluster_cache_stats() -> (u64, u64, u64, usize, usize) {
+    lazy::cluster_cache_stats()
 }

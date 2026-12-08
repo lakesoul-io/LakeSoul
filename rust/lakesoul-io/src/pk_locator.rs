@@ -3763,14 +3763,59 @@ impl BlockSource {
         Some(Arc::from(row))
     }
 
+    /// Read many scattered rows with one `take` per row window.
+    ///
+    /// A candidate set (exact re-rank) is spread over the whole file, so
+    /// reading each row through its decoded block costs one file-level
+    /// `take` per 32-256 row block.  Grouping the rows into windows lets the
+    /// file format resolve all rows of a window in one scan instead.
+    fn take_batch(&self, indices: &[u64]) -> Option<Vec<Arc<[u8]>>> {
+        const WINDOW_ROWS: u64 = u64::MAX / 2;
+        if indices.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut order: Vec<(u64, usize)> = indices
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(position, row)| (row, position))
+            .collect();
+        order.sort_unstable_by_key(|(row, _)| *row);
+        let mut out: Vec<Option<Arc<[u8]>>> = vec![None; indices.len()];
+        let mut start = 0usize;
+        while start < order.len() {
+            let window = order[start].0 / WINDOW_ROWS;
+            let mut end = start + 1;
+            while end < order.len() && order[end].0 / WINDOW_ROWS == window {
+                end += 1;
+            }
+            let rows: Vec<u64> = order[start..end].iter().map(|(row, _)| *row).collect();
+            let bytes = GLOBAL_RUNTIME.block_on(read_vector_block(
+                &self.entry,
+                &self.location,
+                &self.field,
+                self.dim,
+                self.elem,
+                &rows,
+            ))?;
+            if bytes.len() != rows.len() * self.row_bytes {
+                return None;
+            }
+            for (slot, (_, position)) in order[start..end].iter().enumerate() {
+                let begin = slot * self.row_bytes;
+                let chunk = &bytes[begin..begin + self.row_bytes];
+                out[*position] = Some(Arc::from(chunk));
+            }
+            start = end;
+        }
+        out.into_iter().collect()
+    }
+
     fn take(&self, indices: &[u64], field: &FieldRef) -> Option<ArrayRef> {
         if field.data_type() != self.field.data_type() {
             return None;
         }
-        let rows: Vec<Arc<[u8]>> = indices
-            .iter()
-            .map(|row| self.row_bytes(*row))
-            .collect::<Option<_>>()?;
+        let rows = self.take_batch(indices)?;
         block::take_rows_from_bytes(field, self.dim, self.elem, &rows)
     }
 
@@ -3780,10 +3825,7 @@ impl BlockSource {
         query: &[f32],
         ascending: bool,
     ) -> Option<Vec<f32>> {
-        let rows: Vec<Arc<[u8]>> = indices
-            .iter()
-            .map(|row| self.row_bytes(*row))
-            .collect::<Option<_>>()?;
+        let rows = self.take_batch(indices)?;
         block::score_rows_from_bytes(self.dim, self.elem, &rows, query, ascending)
     }
 }

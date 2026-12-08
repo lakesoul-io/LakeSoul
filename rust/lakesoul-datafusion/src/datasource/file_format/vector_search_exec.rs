@@ -329,6 +329,14 @@ pub(crate) fn invalidate_snapshot_prefix(prefix: &str) {
     });
 }
 
+/// Drop cached snapshots (and their read-lease guards) so maintenance can GC
+/// a rebuilt generation in the same process instead of waiting for the TTL.
+pub fn clear_snapshot_cache() {
+    if let Ok(mut cache) = SNAPSHOT_CACHE.lock() {
+        cache.clear();
+    }
+}
+
 fn snapshot_cache_put(entry: Arc<CachedSnapshot>) {
     if entry.bytes > snapshot_cache_bytes() {
         return;
@@ -2073,6 +2081,16 @@ impl LakeSoulVectorSearchExec {
             columns.push(Arc::clone(&decoded[position]));
         }
         if profile {
+            eprintln!(
+                "[index-only] resolve_ms={:.1} load_ms={:.1} probe_ms={:.1} candidates={} shards={} snapshot_cached={} total_ms={:.1}",
+                resolve_ms,
+                load_ms,
+                probe_ms,
+                candidates,
+                shards.len(),
+                snapshot_cached,
+                t_inner.elapsed().as_secs_f64() * 1000.0
+            );
             debug!(
                 resolve_ms,
                 load_ms,
@@ -2582,39 +2600,20 @@ impl LakeSoulVectorSearchExec {
                     let Some(shard) = checked_vector_future(
                         guard.as_ref().expect("snapshot CIDs are pinned"),
                         async {
-                            let loaded = if self.diagnostics_enabled {
-                                let observe =
-                                    |event| self.record_shard_load_diagnostic(event);
-                                load_typed_shard_with_diagnostics_and_strategy(
-                                    store,
-                                    &prefix,
-                                    view.commit_id,
-                                    view.version,
-                                    &view.header,
-                                    &segments,
-                                    view.mutation_head.as_deref(),
-                                    view.mutation_records,
-                                    expected_key_kind,
-                                    &observe,
-                                    prefer_lazy,
-                                )
-                                .await
-                            } else {
-                                load_typed_shard_with_strategy(
-                                    store,
-                                    &prefix,
-                                    view.commit_id,
-                                    view.version,
-                                    &view.header,
-                                    &segments,
-                                    view.mutation_head.as_deref(),
-                                    view.mutation_records,
-                                    expected_key_kind,
-                                    prefer_lazy,
-                                )
-                                .await
-                            };
-                            loaded.map_err(|error| {
+                            load_typed_shard_with_strategy(
+                                store,
+                                &prefix,
+                                view.commit_id,
+                                view.version,
+                                &view.header,
+                                &segments,
+                                view.mutation_head.as_deref(),
+                                view.mutation_records,
+                                expected_key_kind,
+                                prefer_lazy,
+                            )
+                            .await
+                            .map_err(|error| {
                                 DataFusionError::External(error.into_boxed_error())
                             })
                         },
@@ -4484,6 +4483,7 @@ async fn probe_shards_excluding(
         let cancel = Arc::clone(&stop);
         tasks.push(
             lakesoul_io::session::GLOBAL_RUNTIME.spawn_blocking(move || {
+                let shard_started = std::time::Instant::now();
                 if let Some(lease) = &lease {
                     lease
                         .ensure_valid()
@@ -4521,6 +4521,13 @@ async fn probe_shards_excluding(
                     lease
                         .ensure_valid()
                         .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                }
+                if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
+                    eprintln!(
+                        "[probe-shard] shard={} ms={:.1}",
+                        index,
+                        shard_started.elapsed().as_secs_f64() * 1000.0
+                    );
                 }
                 result.map(|queries| queries.into_iter().next().unwrap_or_default())
             }),

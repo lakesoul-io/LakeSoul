@@ -28,7 +28,7 @@ pub use ivf::builder::IvfRabitqBuilder;
 /// the builder, and header deserialisation — must reject the rest up front
 /// instead of panicking deep inside a search.
 pub fn is_supported_total_bits(total_bits: usize) -> bool {
-    matches!(total_bits, 1 | 3 | 7)
+    (1..=9).contains(&total_bits)
 }
 pub use ivf::lazy::LazyIvfIndex;
 pub use ivf::{

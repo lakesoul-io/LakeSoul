@@ -677,17 +677,11 @@ fn lazy_index_enabled(cluster_count: usize, segments: &[SegmentEntry]) -> bool {
     match lakesoul_vector::cache_config::config().lazy_mode() {
         LazyMode::Always => true,
         LazyMode::Never => false,
-        LazyMode::Auto => {
-            let index_bytes: u64 = segments.iter().map(|entry| entry.file_size).sum();
-            let vectors: u64 = segments
-                .iter()
-                .map(|entry| u64::from(entry.num_vectors))
-                .sum();
-            // SIFT/GloVe-class indexes (~<100 MB / ~1M vectors) are faster
-            // eager. Deep-Image's 10M shard is the case lazy loading is for.
-            cluster_count >= 64
-                && (index_bytes >= 1024 * 1024 * 1024 || vectors >= 2_000_000)
-        }
+        // Default to lazy: a decoded shard can exceed the L1 budget even when
+        // the serialized index is small, and eager then reloads the whole
+        // shard per query. `LAKESOUL_VECTOR_LAZY_INDEX=0` remains as an
+        // explicit debug escape hatch.
+        LazyMode::Auto => true,
     }
 }
 
@@ -1310,8 +1304,7 @@ async fn load_typed_shard_impl(
     let use_lazy = match lakesoul_vector::cache_config::config().lazy_mode() {
         lakesoul_vector::LazyMode::Always => true,
         lakesoul_vector::LazyMode::Never => false,
-        lakesoul_vector::LazyMode::Auto => prefer_lazy
-            .unwrap_or_else(|| lazy_index_enabled(cluster_count, segments)),
+        lakesoul_vector::LazyMode::Auto => true,
     };
     if use_lazy
         && let Some(lazy) = load_lazy_shard(
@@ -1479,12 +1472,8 @@ async fn search_matching_shard(
     else {
         return Ok(None);
     };
-    if load_profile {
-        debug!(
-            load_ms = t_load.elapsed().as_secs_f64() * 1000.0,
-            "vector shard load profile"
-        );
-    }
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let t_search = std::time::Instant::now();
     let mut hits = search_loaded_index(
         &entry.index,
         &resolved.index_prefix,
@@ -1493,6 +1482,21 @@ async fn search_matching_shard(
         nprobe,
         parallelism,
     )?;
+    if load_profile {
+        let (ch, cm, cl, resident, max) = lakesoul_vector::cluster_cache_stats();
+        eprintln!(
+            "[cluster-cache] hits={} misses={} loads={} resident={} max={}",
+            ch, cm, cl, resident, max
+        );
+        eprintln!(
+            "[vector-profile] prefix={} load_ms={:.1} search_ms={:.1} nprobe={} hits={}",
+            resolved.index_prefix,
+            load_ms,
+            t_search.elapsed().as_secs_f64() * 1000.0,
+            nprobe,
+            hits.len()
+        );
+    }
 
     // The index is built after each commit, so a commit whose build is
     // deferred or failed leaves newer files outside it.  A row in those files

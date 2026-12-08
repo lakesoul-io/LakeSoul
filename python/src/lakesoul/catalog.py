@@ -3184,12 +3184,13 @@ def _validate_vector_index_configs(
                 f"vector index column '{column}': configured dim {cfg['dim']} "
                 f"does not match schema FixedSizeList size {list_size}"
             )
-        # Only 1/3/7-bit RaBitQ widths have an estimator kernel; the native
-        # builder rejects the rest too, but failing here keeps the error
-        # before any metadata is created.
-        if cfg.get("total_bits", 7) not in (1, 3, 7):
+        # RaBitQ estimator kernels cover 1..=9 total bits (0..=8 ex-code
+        # bits); dedicated SIMD kernels exist for 1/3/7 and the generic
+        # AVX-512 path handles the other widths.
+        total_bits = cfg.get("total_bits", 7)
+        if not isinstance(total_bits, int) or not 1 <= total_bits <= 9:
             raise ValueError(
-                f"vector index column '{column}': total_bits must be 1, 3 or 7 "
+                f"vector index column '{column}': total_bits must be in 1..=9 "
                 f"(got {cfg.get('total_bits')})"
             )
         rotator = str(cfg.get("rotator_type", "FhtKac")).upper()

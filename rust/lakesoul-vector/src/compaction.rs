@@ -496,7 +496,7 @@ impl RunReconstruction {
         let extended = if source.ex_bits == 0 {
             &[][..]
         } else {
-            &source.ex_codes_packed[row]
+            source.ex_codes_packed.get(row)
         };
         destination.append_packed_for_build(
             key.clone(),

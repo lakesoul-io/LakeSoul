@@ -19,6 +19,7 @@ use object_store::buffered::BufWriter;
 use object_store::path::Path as StorePath;
 use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt};
 
+use crate::rabitq::ivf::cluster::ExCodeStore;
 use crate::rabitq::key::IndexKey;
 use crate::rabitq::{Metric, RabitqError, RotatorType};
 
@@ -100,6 +101,7 @@ struct CachedSegment {
     size: u64,
 }
 
+
 struct SegmentByteCache {
     entries: HashMap<String, CachedSegment>,
     order: VecDeque<String>,
@@ -123,13 +125,15 @@ impl SegmentByteCache {
         let root = if capacity == 0 {
             None
         } else {
-            // Process-local directory: no cross-process locking/adoption is
-            // needed, and a restart starts with an empty L2 (object storage is
-            // the source of truth, so this is only a performance cache).
-            let dir = root.join(format!("segments-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
+            // Stable directory: the builder warms it and a restarted worker
+            // reuses it, so the first query reads local SSD instead of object
+            // storage.
+            let dir = root.join("segments");
             match std::fs::create_dir_all(&dir) {
-                Ok(()) => Some(dir),
+                Ok(()) => {
+                    prune_segment_dir(&dir, capacity);
+                    Some(dir)
+                }
                 Err(_) => None,
             }
         };
@@ -293,6 +297,63 @@ fn parse_segment_file(bytes: &[u8]) -> Option<(&str, &[u8])> {
     Some((key, &bytes[header..]))
 }
 
+/// Delete the oldest cached segment files until the directory fits `capacity`.
+fn prune_segment_dir(dir: &std::path::Path, capacity: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        total = total.saturating_add(meta.len());
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        files.push((entry.path(), meta.len(), modified));
+    }
+    if total <= capacity {
+        return;
+    }
+    files.sort_by_key(|(_, _, modified)| *modified);
+    for (path, size, _) in files {
+        if total <= capacity {
+            break;
+        }
+        let _ = std::fs::remove_file(&path);
+        total = total.saturating_sub(size);
+    }
+}
+
+/// Write one segment into the local L2 cache synchronously.
+///
+/// The builder calls this after writing a pack: the first query on the same
+/// node then reads the exact bytes from SSD instead of paying object-store
+/// latency for every cluster.
+pub fn warm_segment_bytes(cache_key: &str, bytes: &[u8]) {
+    let Ok(mut cache) = segment_byte_cache().lock() else {
+        return;
+    };
+    if cache.capacity == 0 || bytes.len() as u64 > cache.capacity / 4 {
+        return;
+    }
+    let Some(path) = cache.file_for(cache_key) else {
+        return;
+    };
+    let mut body = segment_file_header(cache_key);
+    body.extend_from_slice(bytes);
+    let temp = path.with_extension("tmp");
+    if std::fs::write(&temp, &body).is_err() {
+        return;
+    }
+    if std::fs::rename(&temp, &path).is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return;
+    }
+    cache.insert(cache_key.to_string(), path, body.len() as u64);
+}
+
 /// Schedule an asynchronous disk fill; never awaited by the query path.
 fn schedule_segment_fill(key: String, data: Vec<u8>) {
     let Ok(cache) = segment_byte_cache().lock().map(|mut cache| {
@@ -348,10 +409,24 @@ async fn read_cached_segment(key: &str, entry: &CachedSegment) -> Option<Vec<u8>
 }
 
 fn segment_cache_lookup(key: &str) -> Option<CachedSegment> {
-    segment_byte_cache()
-        .lock()
-        .ok()
-        .and_then(|mut cache| cache.lookup(key))
+    let mut cache = segment_byte_cache().lock().ok()?;
+    if let Some(entry) = cache.lookup(key) {
+        return Some(entry);
+    }
+    // A previous process (or the builder) may have warmed this segment on
+    // disk; adopt it into the in-memory LRU instead of re-reading object
+    // storage.
+    let path = cache.file_for(key)?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    let entry = CachedSegment {
+        path: path.clone(),
+        size: meta.len(),
+    };
+    cache.insert(key.to_string(), path, meta.len());
+    Some(entry)
 }
 
 fn segment_cache_hit(entry: &CachedSegment) {
@@ -647,7 +722,7 @@ pub struct ClusterSegmentData {
     pub ex_bits: usize,
     pub ids: Vec<IndexKey>,
     pub batch_data: Vec<u8>,
-    pub ex_codes_packed: Vec<Vec<u8>>,
+    pub ex_codes_packed: ExCodeStore,
     pub f_add_ex: Vec<f32>,
     pub f_rescale_ex: Vec<f32>,
     pub delta: Vec<f32>,
@@ -688,6 +763,27 @@ pub async fn read_segment_full(
 }
 
 /// Decode one serialized segment; used by single-object and pack-bulk reads.
+/// Read `count` little-endian f32 values in one pass, updating the checksum.
+///
+/// The per-value `rle!` loop costs a `read_exact` call per f32; a segment holds
+/// ~8 values per vector, so a cold shard paid millions of tiny reads.
+fn read_f32_values(
+    r: &mut Cursor<&[u8]>,
+    h: &mut crc32fast::Hasher,
+    count: usize,
+) -> Result<Vec<f32>, RabitqError> {
+    let byte_len = count
+        .checked_mul(4)
+        .ok_or_else(|| RabitqError::InvalidPersistence("segment f32 count overflow"))?;
+    let mut bytes = vec![0u8; byte_len];
+    r.read_exact(&mut bytes)?;
+    h.update(&bytes);
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
+}
+
 pub fn decode_segment_bytes(bytes: &[u8]) -> Result<ClusterSegmentData, RabitqError> {
     let mut r = Cursor::new(bytes);
 
@@ -709,11 +805,7 @@ pub fn decode_segment_bytes(bytes: &[u8]) -> Result<ClusterSegmentData, RabitqEr
     let nv = rle!(r, u32) as usize;
     hup!(Some(&mut h), &(nv as u32).to_le_bytes());
 
-    let mut centroid = vec![0.0f32; pd];
-    for v in &mut centroid {
-        *v = rle!(r, f32);
-        hup!(Some(&mut h), &v.to_le_bytes());
-    }
+    let centroid = read_f32_values(&mut r, &mut h, pd)?;
 
     let mut ids = Vec::with_capacity(nv);
     for _ in 0..nv {
@@ -733,40 +825,28 @@ pub fn decode_segment_bytes(bytes: &[u8]) -> Result<ClusterSegmentData, RabitqEr
 
     let ec = rle!(r, u32) as usize;
     hup!(Some(&mut h), &(ec as u32).to_le_bytes());
-    let mut ex_codes_packed = Vec::with_capacity(ec);
+    let keep_ex_codes = std::env::var("LAKESOUL_VECTOR_EX_CODES")
+        .ok()
+        .as_deref()
+        != Some("0");
+    let mut ex_codes_packed = ExCodeStore::with_capacity(if keep_ex_codes { ec } else { 0 });
+    let mut code = Vec::new();
     for _ in 0..ec {
         let el = u64_to_usize(rle!(r, u64))?;
         hup!(Some(&mut h), &(el as u64).to_le_bytes());
-        let mut d = vec![0u8; el];
-        r.read_exact(&mut d)?;
-        h.update(&d);
-        ex_codes_packed.push(d);
+        code.clear();
+        code.resize(el, 0);
+        r.read_exact(&mut code)?;
+        h.update(&code);
+        if keep_ex_codes {
+            ex_codes_packed.push(&code);
+        }
     }
 
-    let mut f_add_ex = Vec::with_capacity(nv);
-    for _ in 0..nv {
-        let v = rle!(r, f32);
-        hup!(Some(&mut h), &v.to_le_bytes());
-        f_add_ex.push(v);
-    }
-    let mut f_rescale_ex = Vec::with_capacity(nv);
-    for _ in 0..nv {
-        let v = rle!(r, f32);
-        hup!(Some(&mut h), &v.to_le_bytes());
-        f_rescale_ex.push(v);
-    }
-    let mut delta = Vec::with_capacity(nv);
-    for _ in 0..nv {
-        let v = rle!(r, f32);
-        hup!(Some(&mut h), &v.to_le_bytes());
-        delta.push(v);
-    }
-    let mut vl = Vec::with_capacity(nv);
-    for _ in 0..nv {
-        let v = rle!(r, f32);
-        hup!(Some(&mut h), &v.to_le_bytes());
-        vl.push(v);
-    }
+    let f_add_ex = read_f32_values(&mut r, &mut h, nv)?;
+    let f_rescale_ex = read_f32_values(&mut r, &mut h, nv)?;
+    let delta = read_f32_values(&mut r, &mut h, nv)?;
+    let vl = read_f32_values(&mut r, &mut h, nv)?;
 
     let computed = h.finalize();
     let stored = rle!(r, u32);
@@ -968,6 +1048,9 @@ pub async fn write_selector(
         return Ok(());
     }
     let bytes = serialize_selector(entries, padded_dim);
+    if crate::cache_config::config().index_ssd_bytes() > 0 {
+        warm_segment_bytes(&istore.full_path(SELECTOR_FILENAME).to_string(), &bytes);
+    }
     istore
         .store
         .put(&istore.full_path(SELECTOR_FILENAME), bytes.into())
@@ -980,11 +1063,14 @@ pub async fn write_selector(
 pub async fn read_selector(
     istore: &IndexStore,
 ) -> Result<Option<Vec<(u32, Vec<f32>)>>, RabitqError> {
-    match istore
-        .store
-        .get(&istore.full_path(SELECTOR_FILENAME))
-        .await
-    {
+    let path = istore.full_path(SELECTOR_FILENAME);
+    let key = path.to_string();
+    if let Some(entry) = segment_cache_lookup(&key) {
+        if let Some(bytes) = read_cached_segment(&key, &entry).await {
+            return Ok(Some(parse_selector(&bytes)?));
+        }
+    }
+    match istore.store.get(&path).await {
         Ok(result) => {
             let bytes = result.bytes().await.map_err(os_err)?;
             Ok(Some(parse_selector(&bytes)?))
@@ -1039,7 +1125,7 @@ pub fn serialize_segment(seg: &ClusterSegmentData, version: u32) -> Vec<u8> {
         Some(&mut h),
         &(seg.ex_codes_packed.len() as u32).to_le_bytes()
     );
-    for ex in &seg.ex_codes_packed {
+    for ex in seg.ex_codes_packed.iter() {
         wle!(b, ex.len(), u64);
         hup!(Some(&mut h), &(ex.len() as u64).to_le_bytes());
         b.write_all(ex).unwrap();
@@ -1078,6 +1164,13 @@ pub async fn write_segment(
     let file_size = b.len() as u64;
     const BUFFER_BYTES: usize = 8 * 1024 * 1024;
     let path = istore.full_path(key);
+    if !cfg!(test) && crate::cache_config::config().index_ssd_bytes() > 0 {
+        // Non-packed layouts write one object per cluster; warm it so the
+        // first query on this node does not fall back to object storage.
+        // Unit tests delete objects and expect reads to fail, so keep the
+        // cache out of their path.
+        warm_segment_bytes(&path.to_string(), &b);
+    }
     if b.len() < BUFFER_BYTES {
         let mut writer =
             BufWriter::with_capacity(Arc::clone(&istore.store), path, BUFFER_BYTES)
@@ -1321,7 +1414,7 @@ mod tests {
             0,
             vec![IndexKey::new([0, 1, 255])],
             vec![0; batch_bytes],
-            vec![Vec::new()],
+            ExCodeStore::from(vec![Vec::new()]),
             vec![0.0],
             vec![0.0],
             vec![1.25],

@@ -51,6 +51,11 @@ pub struct RetiredVectorDeleteReport {
 /// committed. Every name must have a currently owned durable delete claim;
 /// arbitrary orphan paths and caller-supplied generation numbers are refused.
 /// No callback, prefix lock or Native/data-table transaction spans this I/O.
+/// Release the vector snapshot cache (and its read leases) before GC.
+pub fn clear_vector_snapshot_cache() {
+    crate::datasource::file_format::vector_search_exec::clear_snapshot_cache();
+}
+
 pub async fn delete_retired_vector_batch(
     store: &Arc<dyn ObjectStore>,
     catalog: &VectorCatalog,
@@ -162,6 +167,12 @@ fn mutation_generation(path: &str) -> Option<u64> {
 /// List the objects of a shard that may be removed: files of this index kind
 /// that are unreferenced and last modified before the grace cutoff, plus
 /// mutation sidecars of generations this pass dropped.
+/// Retained catalog entries may carry a byte range (`pack_x.seg#0:13724`);
+/// object listings only expose the file name. Compare on the file name.
+fn retained_base(name: &str) -> &str {
+    name.split('#').next().unwrap_or(name)
+}
+
 async fn sweep_shard_objects<F: Fn(&str) -> bool>(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
@@ -216,7 +227,7 @@ async fn sweep_shard_objects<F: Fn(&str) -> bool>(
         } else if !keep_file(&name) {
             continue;
         }
-        if retained.contains(relative) {
+        if retained.contains(retained_base(relative)) {
             continue;
         }
         if meta.last_modified > cutoff {
@@ -303,7 +314,7 @@ async fn sweep_shard_objects_page<F: Fn(&str) -> bool>(
         } else if !keep_file(&name) {
             continue;
         }
-        if retained.contains(relative) || meta.last_modified > cutoff {
+        if retained.contains(retained_base(relative)) || meta.last_modified > cutoff {
             continue;
         }
         deletions.push((meta.location, meta.size));
@@ -366,13 +377,15 @@ pub async fn gc_shard_now<S: CatalogSegment, F: Fn(&str) -> bool>(
                 commits_deleted: plan.deleted_commit_rows,
                 ..Default::default()
             };
-            if plan.deleted_commit_rows == 0
-                && plan.removed_filenames.is_empty()
-                && plan.removed_generations.is_empty()
-            {
-                return Ok(report);
-            }
-            let retained: HashSet<String> = plan.retained_filenames.into_iter().collect();
+            // Always sweep, even when this pass deleted no commit rows: a
+            // previous GC may have removed the superseded commit rows while
+            // keep_generations retained their files.  Returning early here
+            // orphaned those pack/selector objects permanently.
+            let retained: HashSet<String> = plan
+                .retained_filenames
+                .into_iter()
+                .map(|name| retained_base(&name).to_string())
+                .collect();
             let removed_generations: HashSet<u64> =
                 plan.removed_generations.into_iter().collect();
             let retained_generations: HashSet<u64> =
@@ -427,8 +440,11 @@ pub async fn gc_proven_vector_page(
             keep_generations,
             admission,
             |plan| async move {
-                let retained: HashSet<_> =
-                    plan.retained_filenames.iter().map(String::as_str).collect();
+                let retained: HashSet<&str> = plan
+                    .retained_filenames
+                    .iter()
+                    .map(|name| retained_base(name))
+                    .collect();
                 let mut candidates = plan.removed_filenames;
                 candidates.sort();
                 candidates.dedup();
@@ -442,7 +458,7 @@ pub async fn gc_proven_vector_page(
                             (base.starts_with("cluster_") || base.starts_with("pack_")) && base.ends_with(".seg")
                         });
                     valid
-                        && !retained.contains(name.as_str())
+                        && !retained.contains(retained_base(name.as_str()))
                         && !plan.protected_object_prefixes.iter().any(|protected| {
                             name == protected
                                 || name
@@ -543,7 +559,11 @@ pub async fn gc_shard_page<S: CatalogSegment, F: Fn(&str) -> bool>(
                 commits_deleted: plan.deleted_commit_rows,
                 ..Default::default()
             };
-            let retained: HashSet<String> = plan.retained_filenames.into_iter().collect();
+            let retained: HashSet<String> = plan
+                .retained_filenames
+                .into_iter()
+                .map(|name| retained_base(&name).to_string())
+                .collect();
             let removed_generations: HashSet<u64> =
                 plan.removed_generations.into_iter().collect();
             let retained_generations: HashSet<u64> =

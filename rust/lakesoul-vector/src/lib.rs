@@ -22,6 +22,7 @@ pub use compaction::{
     compact_encoded_snapshot,
 };
 pub use config::VectorIndexConfig;
+pub use rabitq::ivf::cluster_cache_stats;
 pub use estimate::{
     auto_should_use_lazy, build_peak_bytes, eager_memory_bytes, index_bytes,
     lazy_query_bytes, per_vector_bytes, query_bytes, selector_bytes,

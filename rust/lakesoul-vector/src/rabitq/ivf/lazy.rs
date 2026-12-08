@@ -52,29 +52,56 @@ impl LoadedCluster {
     }
 }
 
+struct CacheEntry {
+    value: Arc<LoadedCluster>,
+    stamp: u64,
+}
+
 struct ClusterCache {
-    entries: HashMap<ClusterKey, Arc<LoadedCluster>>,
-    order: VecDeque<ClusterKey>,
+    entries: HashMap<ClusterKey, CacheEntry>,
+    /// (key, stamp) queue for clock/LRU eviction; stale stamps are skipped
+    /// lazily so a hit is O(1) instead of scanning the whole order.
+    order: VecDeque<(ClusterKey, u64)>,
     bytes: usize,
     max_bytes: usize,
+    clock: u64,
 }
 
 impl ClusterCache {
-    fn new() -> Self {
-        let max_bytes = crate::cache_config::config().cluster_bytes();
+    fn new(max_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
             bytes: 0,
             max_bytes,
+            clock: 0,
         }
     }
 
     fn get(&mut self, key: &ClusterKey) -> Option<Arc<LoadedCluster>> {
-        let value = self.entries.get(key).cloned()?;
-        self.order.retain(|entry| entry != key);
-        self.order.push_back(key.clone());
+        let stamp = self.clock;
+        self.clock += 1;
+        let entry = self.entries.get_mut(key)?;
+        entry.stamp = stamp;
+        let value = Arc::clone(&entry.value);
+        self.order.push_back((key.clone(), stamp));
+        self.trim_order();
         Some(value)
+    }
+
+    /// Drop stale stamps once the queue outgrows the live entries.
+    ///
+    /// Every hit appends a stamp; with a working set that fits, eviction never
+    /// runs and the queue would otherwise grow with every cache hit (a 10k
+    /// batch at nprobe=512 appends millions of `ClusterKey`s).
+    fn trim_order(&mut self) {
+        let limit = (self.entries.len().saturating_mul(8)).max(1024);
+        if self.order.len() <= limit {
+            return;
+        }
+        let entries = &self.entries;
+        self.order
+            .retain(|(key, stamp)| entries.get(key).map(|entry| entry.stamp) == Some(*stamp));
     }
 
     fn put(&mut self, key: ClusterKey, value: Arc<LoadedCluster>) {
@@ -82,26 +109,77 @@ impl ClusterCache {
         if bytes > self.max_bytes || self.max_bytes == 0 {
             return;
         }
-        if let Some(old) = self.entries.insert(key.clone(), value) {
-            self.bytes = self.bytes.saturating_sub(old.memory_bytes());
-            self.order.retain(|entry| entry != &key);
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.value.memory_bytes());
         }
-        self.order.push_back(key);
+        let stamp = self.clock;
+        self.clock += 1;
+        self.entries.insert(
+            key.clone(),
+            CacheEntry {
+                value,
+                stamp,
+            },
+        );
+        self.order.push_back((key, stamp));
         self.bytes = self.bytes.saturating_add(bytes);
         while self.bytes > self.max_bytes {
-            let Some(oldest) = self.order.pop_front() else {
+            let Some((oldest, seen)) = self.order.pop_front() else {
                 break;
             };
+            let current = self.entries.get(&oldest).map(|entry| entry.stamp);
+            if current != Some(seen) {
+                continue;
+            }
             if let Some(old) = self.entries.remove(&oldest) {
-                self.bytes = self.bytes.saturating_sub(old.memory_bytes());
+                self.bytes = self.bytes.saturating_sub(old.value.memory_bytes());
             }
         }
+        self.trim_order();
     }
 }
 
+static CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CACHE_MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CLUSTER_LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Process-wide lazy-cluster cache counters and resident/max bytes.
+pub fn cluster_cache_stats() -> (u64, u64, u64, usize, usize) {
+    use std::sync::atomic::Ordering;
+    let (resident, max) = CLUSTER_CACHES
+        .iter()
+        .map(|cache| {
+            cache
+                .lock()
+                .map(|cache| (cache.bytes, cache.max_bytes))
+                .unwrap_or((0, 0))
+        })
+        .fold((0usize, 0usize), |acc, item| (acc.0 + item.0, acc.1 + item.1));
+    (
+        CACHE_HITS.load(Ordering::Relaxed),
+        CACHE_MISSES.load(Ordering::Relaxed),
+        CLUSTER_LOADS.load(Ordering::Relaxed),
+        resident,
+        max,
+    )
+}
+
 type ClusterFlight = tokio::sync::OnceCell<Arc<LoadedCluster>>;
-static CLUSTER_CACHE: LazyLock<Mutex<ClusterCache>> =
-    LazyLock::new(|| Mutex::new(ClusterCache::new()));
+const CACHE_SHARDS: usize = 64;
+static CLUSTER_CACHES: LazyLock<Vec<Mutex<ClusterCache>>> = LazyLock::new(|| {
+    let total = crate::cache_config::config().cluster_bytes();
+    let per_shard = (total / CACHE_SHARDS).max(1);
+    (0..CACHE_SHARDS)
+        .map(|_| Mutex::new(ClusterCache::new(per_shard)))
+        .collect()
+});
+
+fn cache_shard(key: &ClusterKey) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    (hasher.finish() as usize) % CACHE_SHARDS
+}
 // Weak references coalesce overlapping reads without retaining evicted payloads.
 static CLUSTER_FLIGHTS: LazyLock<Mutex<HashMap<ClusterKey, Weak<ClusterFlight>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -109,18 +187,19 @@ static CLUSTER_FLIGHTS: LazyLock<Mutex<HashMap<ClusterKey, Weak<ClusterFlight>>>
 /// Drop cached clusters and pending flight registrations for one index prefix.
 pub fn invalidate_prefix(prefix: &str) {
     let prefix = prefix.trim_end_matches('/');
-    if let Ok(mut cache) = CLUSTER_CACHE.lock() {
-        let stale: Vec<_> = cache
-            .entries
-            .keys()
-            .filter(|key| key.prefix == prefix)
-            .cloned()
-            .collect();
-        for key in stale {
-            if let Some(old) = cache.entries.remove(&key) {
-                cache.bytes = cache.bytes.saturating_sub(old.memory_bytes());
+    for shard in CLUSTER_CACHES.iter() {
+        if let Ok(mut cache) = shard.lock() {
+            let stale: Vec<_> = cache
+                .entries
+                .keys()
+                .filter(|key| key.prefix == prefix)
+                .cloned()
+                .collect();
+            for key in stale {
+                if let Some(old) = cache.entries.remove(&key) {
+                    cache.bytes = cache.bytes.saturating_sub(old.value.memory_bytes());
+                }
             }
-            cache.order.retain(|cached| cached != &key);
         }
     }
     if let Ok(mut flights) = CLUSTER_FLIGHTS.lock() {
@@ -203,7 +282,7 @@ impl LazyIvfIndex {
         };
         // Async completion order must not change cluster-ID tie breaking.
         centroids.sort_unstable_by_key(|(cid, _)| *cid);
-        let cluster_ids = centroids.iter().map(|(cid, _)| *cid).collect();
+        let cluster_ids: Vec<u32> = centroids.iter().map(|(cid, _)| *cid).collect();
         let selector = IvfRabitqIndex::from_centroids(
             header,
             centroids
@@ -363,10 +442,12 @@ impl LazyIvfIndex {
             return Err(cancelled_error());
         }
         let key = self.cluster_key(cluster_id);
-        if let Ok(mut cache) = CLUSTER_CACHE.lock()
+        let shard_index = cache_shard(&key);
+        if let Ok(mut cache) = CLUSTER_CACHES[shard_index].lock()
             && let Some(cluster) = cache.get(&key)
         {
             diagnostics.cluster_cache_hits += 1;
+            CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Ok(cluster);
         }
         let flight = {
@@ -387,14 +468,16 @@ impl LazyIvfIndex {
         let future = flight.get_or_try_init(|| async {
             // A preceding flight may have populated the LRU between our first
             // cache lookup and taking the flight registration lock.
-            if let Ok(mut cache) = CLUSTER_CACHE.lock()
+            if let Ok(mut cache) = CLUSTER_CACHES[shard_index].lock()
                 && let Some(cluster) = cache.get(&key)
             {
                 return Ok::<_, RabitqError>(cluster);
             }
             initialized_here.store(true, Ordering::Relaxed);
+            CACHE_MISSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            CLUSTER_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let cluster = self.read_cluster(cluster_id, cancel).await?;
-            if let Ok(mut cache) = CLUSTER_CACHE.lock() {
+            if let Ok(mut cache) = CLUSTER_CACHES[shard_index].lock() {
                 cache.put(key.clone(), Arc::clone(&cluster));
             }
             Ok(cluster)
@@ -554,7 +637,7 @@ impl BatchClusterSource for LazyIvfIndex {
         // loads selected payloads concurrently instead of one network round
         // trip per cluster in the scan loop.
         const MAX_PREFETCH_CLUSTERS: usize = 512;
-        const PREFETCH_CONCURRENCY: usize = 128;
+        const PREFETCH_CONCURRENCY: usize = 512;
         let mut unique = HashSet::new();
         let cluster_ids: Vec<u32> = positions
             .iter()

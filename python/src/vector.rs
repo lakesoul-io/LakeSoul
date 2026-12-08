@@ -931,13 +931,21 @@ fn gc_shard_vector_index(
             ))
         })?;
         let catalog = client.vector_index_catalog();
+        // Drop this process's snapshot-cache guards so the leases they hold are
+        // released; otherwise a rebuild-then-GC call in one process waits for
+        // the 5-minute lease TTL.
+        lakesoul_datafusion::vector_gc_engine::clear_vector_snapshot_cache();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         lakesoul_datafusion::vector_gc_engine::gc_shard_now(
             &store,
             &catalog,
             &index_prefix,
             std::time::Duration::from_secs_f64(grace_seconds),
             keep_generations,
-            &|name: &str| name.starts_with("cluster_") && name.ends_with(".seg"),
+            &|name: &str| {
+                (name.starts_with("cluster_") || name.starts_with("pack_"))
+                    && name.ends_with(".seg")
+            },
         )
         .await
         .map_err(|error| {
@@ -1103,6 +1111,32 @@ fn estimate_vector_key_bytes(
     Ok(layout.fixed_row_width())
 }
 
+/// Snapshot of the process-local vector caches.
+///
+/// Returns a dict with L1 (decoded cluster) and L2 (segment byte) counters:
+/// hits, misses, fills, resident bytes and capacity.
+#[pyfunction]
+fn vector_cache_stats(py: Python<'_>) -> PyResult<Py<PyAny>> {
+    use pyo3::types::PyDict;
+
+    let (l1_hits, l1_misses, l1_loads, l1_resident, l1_capacity) =
+        lakesoul_vector::cluster_cache_stats();
+    let l2 = lakesoul_vector::rabitq::segment::segment_cache_stats();
+    let d = PyDict::new(py);
+    d.set_item("l1_hits", l1_hits)?;
+    d.set_item("l1_misses", l1_misses)?;
+    d.set_item("l1_loads", l1_loads)?;
+    d.set_item("l1_resident_bytes", l1_resident)?;
+    d.set_item("l1_capacity_bytes", l1_capacity)?;
+    d.set_item("l2_hits", l2.hits)?;
+    d.set_item("l2_misses", l2.misses)?;
+    d.set_item("l2_fills", l2.fills)?;
+    d.set_item("l2_hit_bytes", l2.hit_bytes)?;
+    d.set_item("l2_fill_bytes", l2.fill_bytes)?;
+    d.set_item("l2_used_bytes", l2.used_bytes)?;
+    Ok(d.into_any().unbind())
+}
+
 pub fn init(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     let submodule = PyModule::new(m.py(), "vector")?;
     submodule.add_function(wrap_pyfunction!(build_shard_vector_index, &submodule)?)?;
@@ -1117,6 +1151,7 @@ pub fn init(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     submodule.add_function(wrap_pyfunction!(encode_index_keys_base64, &submodule)?)?;
     #[cfg(feature = "ci-unify")]
     submodule.add_function(wrap_pyfunction!(drop_vector_index, &submodule)?)?;
+    submodule.add_function(wrap_pyfunction!(vector_cache_stats, &submodule)?)?;
     #[cfg(feature = "ci-unify")]
     submodule.add_function(wrap_pyfunction!(declare_vector_index, &submodule)?)?;
     #[cfg(feature = "ci-unify")]

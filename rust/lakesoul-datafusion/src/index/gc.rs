@@ -96,6 +96,12 @@ fn mutation_generation(path: &str) -> Option<u64> {
 /// List the objects of a shard that may be removed: files of this index kind
 /// that are unreferenced and last modified before the grace cutoff, plus
 /// mutation sidecars of generations this pass dropped.
+/// Retained catalog entries may carry a byte range (`pack_x.seg#0:13724`);
+/// object listings only expose the file name. Compare on the file name.
+fn retained_base(name: &str) -> &str {
+    name.split('#').next().unwrap_or(name)
+}
+
 async fn sweep_shard_objects<F: Fn(&str) -> bool>(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
@@ -124,7 +130,7 @@ async fn sweep_shard_objects<F: Fn(&str) -> bool>(
         } else if !keep_file(&name) {
             continue;
         }
-        if retained.contains(&name) {
+        if retained.contains(retained_base(&name)) {
             continue;
         }
         if meta.last_modified > cutoff {
@@ -181,7 +187,11 @@ pub async fn gc_shard_now<S: CatalogSegment, F: Fn(&str) -> bool>(
             {
                 return Ok(report);
             }
-            let retained: HashSet<String> = plan.retained_filenames.into_iter().collect();
+            let retained: HashSet<String> = plan
+                .retained_filenames
+                .into_iter()
+                .map(|name| retained_base(&name).to_string())
+                .collect();
             let removed_generations: HashSet<u64> =
                 plan.removed_generations.into_iter().collect();
             let (objects, bytes) = sweep_shard_objects(

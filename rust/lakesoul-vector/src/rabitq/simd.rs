@@ -3995,7 +3995,7 @@ mod cpp_compat_tests {
 ///
 /// # Returns
 /// Inner product sum as f32
-pub type ExIpFunc = fn(&[f32], &[u8], usize) -> f32;
+pub type ExIpFunc = fn(&[f32], &[u8], usize, usize) -> f32;
 
 /// Inner product function for ex_bits=0 (binary-only RaBitQ)
 ///
@@ -4043,16 +4043,518 @@ pub fn ip_packed_ex0_f32(
 /// let result = ip_func(&query, &packed, 960);
 /// assert!((result - 960.0).abs() < 1e-3);
 /// ```
+/// Generic ex-code inner product for widths without a dedicated kernel.
+///
+/// Decodes sixteen codes at a time from the contiguous little-endian bit
+/// stream written by [`pack_ex_code`] and accumulates the dot product with
+/// AVX-512 (or a portable scalar loop).  Total bits 2/4/5/6 map here; the
+/// C++-layout kernels for ex_bits 2/6 stay on their specialized paths.
+pub fn ip_packed_ex_generic_f32(
+    query: &[f32],
+    packed_ex_code: &[u8],
+    padded_dim: usize,
+    ex_bits: usize,
+) -> f32 {
+    debug_assert!((1..=8).contains(&ex_bits));
+    debug_assert_eq!(query.len(), padded_dim);
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if ex_bits == 8 {
+            if is_x86_feature_detected!("avx512f") {
+                return unsafe { ip_generic_u8_avx512(query, packed_ex_code, padded_dim) };
+            }
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                return unsafe { ip_generic_u8_avx2(query, packed_ex_code, padded_dim) };
+            }
+        }
+        if ex_bits == 1 {
+            if is_x86_feature_detected!("avx512f") {
+                return unsafe { ip_ex1_avx512(query, packed_ex_code, padded_dim) };
+            }
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                return unsafe { ip_ex1_avx2(query, packed_ex_code, padded_dim) };
+            }
+        }
+        if ex_bits == 4 {
+            if is_x86_feature_detected!("avx512f") {
+                return unsafe { ip_ex4_avx512(query, packed_ex_code, padded_dim) };
+            }
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                return unsafe { ip_ex4_avx2(query, packed_ex_code, padded_dim) };
+            }
+        }
+        if ex_bits <= 7 && is_x86_feature_detected!("avx512vbmi") {
+            return unsafe { ip_generic_vbmi(query, packed_ex_code, padded_dim, ex_bits) };
+        }
+        // 16 codes of up to 5 bits fit in a 128-bit window plus offset.
+        if ex_bits <= 7 && is_x86_feature_detected!("avx512f") {
+            return unsafe { ip_generic_avx512(query, packed_ex_code, padded_dim, ex_bits) };
+        }
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe { ip_generic_avx2(query, packed_ex_code, padded_dim, ex_bits) };
+        }
+    }
+    ip_generic_scalar(query, packed_ex_code, padded_dim, ex_bits)
+}
+
+#[inline]
+fn packed_window(packed: &[u8], byte: usize) -> u128 {
+    let mut buf = [0u8; 16];
+    if byte < packed.len() {
+        let end = (byte + 16).min(packed.len());
+        buf[..end - byte].copy_from_slice(&packed[byte..end]);
+    }
+    u128::from_le_bytes(buf)
+}
+
+#[inline]
+fn read_u64_window(packed: &[u8], byte: usize) -> u64 {
+    let mut buf = [0u8; 8];
+    if byte < packed.len() {
+        let end = (byte + 8).min(packed.len());
+        buf[..end - byte].copy_from_slice(&packed[byte..end]);
+    }
+    u64::from_le_bytes(buf)
+}
+
+fn ip_generic_scalar(query: &[f32], packed: &[u8], padded_dim: usize, ex_bits: usize) -> f32 {
+    let mut sum = 0.0f32;
+    for (i, &q) in query.iter().enumerate().take(padded_dim) {
+        sum += q * read_bits_lsb(packed, i * ex_bits, ex_bits) as f32;
+    }
+    sum
+}
+
+/// AVX-512 VBMI kernel: 64 dims per iteration.
+///
+/// Eight codes of up to seven bits always occupy a whole number of bytes
+/// (`8 * ex_bits` bits = `ex_bits` bytes), so each 64-bit word at a `ex_bits`
+/// byte stride holds exactly eight codes.  `vpmultishiftqb` extracts them
+/// with one instruction per 64 dims.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx2,fma")]
+unsafe fn ip_generic_vbmi(
+    query: &[f32],
+    packed: &[u8],
+    padded_dim: usize,
+    ex_bits: usize,
+) -> f32 {
+    use std::arch::x86_64::{
+        __m128i, __m512i, _mm512_and_si512, _mm512_cvtepi32_ps, _mm512_cvtepu8_epi32,
+        _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_loadu_si512,
+        _mm512_multishift_epi64_epi8, _mm512_reduce_add_ps, _mm512_set1_epi8,
+        _mm512_setzero_ps, _mm_loadu_si128,
+    };
+
+    let mut control = [0i8; 64];
+    for lane in 0..8 {
+        for j in 0..8 {
+            control[lane * 8 + j] = (j * ex_bits) as i8;
+        }
+    }
+    let control = _mm512_loadu_si512(control.as_ptr() as *const __m512i);
+    let code_mask = _mm512_set1_epi8(((1u16 << ex_bits) - 1) as i8);
+
+    let mut acc = _mm512_setzero_ps();
+    let mut dim = 0usize;
+    let mut byte = 0usize;
+    while dim + 64 <= padded_dim {
+        let mut words = [0u64; 8];
+        for (k, word) in words.iter_mut().enumerate() {
+            *word = read_u64_window(packed, byte + k * ex_bits);
+        }
+        let data = _mm512_loadu_si512(words.as_ptr() as *const __m512i);
+        let shifted = _mm512_multishift_epi64_epi8(control, data);
+        let codes = _mm512_and_si512(shifted, code_mask);
+
+        let bytes = &codes as *const __m512i as *const u8;
+        for chunk in 0..4 {
+            let packed_codes = _mm_loadu_si128(bytes.add(chunk * 16) as *const __m128i);
+            let ints = _mm512_cvtepu8_epi32(packed_codes);
+            let floats = _mm512_cvtepi32_ps(ints);
+            let query_vec = _mm512_loadu_ps(query.as_ptr().add(dim + chunk * 16));
+            acc = _mm512_fmadd_ps(floats, query_vec, acc);
+        }
+        dim += 64;
+        byte += 8 * ex_bits;
+    }
+
+    let mut sum = _mm512_reduce_add_ps(acc);
+    while dim < padded_dim {
+        sum += query[dim] * read_bits_lsb(packed, dim * ex_bits, ex_bits) as f32;
+        dim += 1;
+    }
+    sum
+}
+
+/// 1-bit codes: 64 dims per iteration, bit masks become 0/1 floats.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn ip_ex1_avx512(query: &[f32], packed: &[u8], dim: usize) -> f32 {
+    use std::arch::x86_64::{
+        _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_maskz_mov_ps, _mm512_reduce_add_ps,
+        _mm512_set1_ps, _mm512_setzero_ps,
+    };
+
+    let mut acc = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 64 <= dim {
+        let word = read_u64_window(packed, i / 8);
+        for group in 0..4 {
+            let mask = ((word >> (group * 16)) & 0xFFFF) as u16;
+            let ones = _mm512_maskz_mov_ps(mask, _mm512_set1_ps(1.0));
+            let query_vec = _mm512_loadu_ps(query.as_ptr().add(i + group * 16));
+            acc = _mm512_fmadd_ps(ones, query_vec, acc);
+        }
+        i += 64;
+    }
+    let mut sum = _mm512_reduce_add_ps(acc);
+    while i < dim {
+        if (packed[i / 8] >> (i % 8)) & 1 == 1 {
+            sum += query[i];
+        }
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ip_ex1_avx2(query: &[f32], packed: &[u8], dim: usize) -> f32 {
+    use std::arch::x86_64::{
+        _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
+        _mm256_setzero_ps, _mm_add_ps, _mm_cvtss_f32, _mm_hadd_ps,
+    };
+
+    let mut acc = _mm256_setzero_ps();
+    let mut values = [0f32; 8];
+    let mut i = 0usize;
+    while i + 8 <= dim {
+        let byte = packed[i / 8];
+        for (lane, value) in values.iter_mut().enumerate() {
+            *value = ((byte >> lane) & 1) as f32;
+        }
+        let bits = _mm256_loadu_ps(values.as_ptr());
+        let query_vec = _mm256_loadu_ps(query.as_ptr().add(i));
+        acc = _mm256_fmadd_ps(bits, query_vec, acc);
+        i += 8;
+    }
+    let pair = _mm_add_ps(
+        _mm256_castps256_ps128(acc),
+        _mm256_extractf128_ps(acc, 1),
+    );
+    let pair = _mm_hadd_ps(pair, pair);
+    let pair = _mm_hadd_ps(pair, pair);
+    let mut sum = _mm_cvtss_f32(pair);
+    while i < dim {
+        if (packed[i / 8] >> (i % 8)) & 1 == 1 {
+            sum += query[i];
+        }
+        i += 1;
+    }
+    sum
+}
+
+/// 4-bit codes: two codes per byte, decoded to 16 floats per iteration.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn ip_ex4_avx512(query: &[f32], packed: &[u8], dim: usize) -> f32 {
+    use std::arch::x86_64::{
+        __m128i, _mm512_cvtepi32_ps, _mm512_cvtepu8_epi32, _mm512_fmadd_ps,
+        _mm512_loadu_ps, _mm512_reduce_add_ps, _mm512_setzero_ps, _mm_and_si128,
+        _mm_loadl_epi64, _mm_set1_epi8, _mm_srli_epi16, _mm_unpacklo_epi8,
+    };
+
+    let mut acc = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= dim {
+        let raw = _mm_loadl_epi64(packed.as_ptr().add(i / 2) as *const __m128i);
+        let low = _mm_and_si128(raw, _mm_set1_epi8(0x0F));
+        let high = _mm_and_si128(_mm_srli_epi16(raw, 4), _mm_set1_epi8(0x0F));
+        let codes = _mm_unpacklo_epi8(low, high);
+        let floats = _mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(codes));
+        let query_vec = _mm512_loadu_ps(query.as_ptr().add(i));
+        acc = _mm512_fmadd_ps(floats, query_vec, acc);
+        i += 16;
+    }
+    let mut sum = _mm512_reduce_add_ps(acc);
+    while i < dim {
+        let byte = packed[i / 2];
+        let code = if i % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+        sum += query[i] * code as f32;
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ip_ex4_avx2(query: &[f32], packed: &[u8], dim: usize) -> f32 {
+    use std::arch::x86_64::{
+        __m128i, _mm256_castps256_ps128, _mm256_cvtepu8_epi32, _mm256_cvtepi32_ps,
+        _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps,
+        _mm_add_ps, _mm_cvtss_f32, _mm_cvtsi32_si128, _mm_hadd_ps, _mm_and_si128,
+        _mm_set1_epi8, _mm_srli_epi16, _mm_unpacklo_epi8,
+    };
+
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= dim {
+        let byte = i / 2;
+        let raw32 = u32::from_le_bytes([
+            packed[byte],
+            packed[byte + 1],
+            packed[byte + 2],
+            packed[byte + 3],
+        ]);
+        let raw = _mm_cvtsi32_si128(raw32 as i32);
+        let low = _mm_and_si128(raw, _mm_set1_epi8(0x0F));
+        let high = _mm_and_si128(_mm_srli_epi16(raw, 4), _mm_set1_epi8(0x0F));
+        let codes = _mm_unpacklo_epi8(low, high);
+        let floats = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(codes));
+        let query_vec = _mm256_loadu_ps(query.as_ptr().add(i));
+        acc = _mm256_fmadd_ps(floats, query_vec, acc);
+        i += 8;
+    }
+    let pair = _mm_add_ps(
+        _mm256_castps256_ps128(acc),
+        _mm256_extractf128_ps(acc, 1),
+    );
+    let pair = _mm_hadd_ps(pair, pair);
+    let pair = _mm_hadd_ps(pair, pair);
+    let mut sum = _mm_cvtss_f32(pair);
+    while i < dim {
+        let byte = packed[i / 2];
+        let code = if i % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+        sum += query[i] * code as f32;
+        i += 1;
+    }
+    sum
+}
+
+/// AVX-512 kernel for 8-bit codes (one byte per dimension, 64 dims/iter).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn ip_generic_u8_avx512(query: &[f32], packed: &[u8], dim: usize) -> f32 {
+    use std::arch::x86_64::{
+        __m128i, _mm512_cvtepi32_ps, _mm512_cvtepu8_epi32, _mm512_fmadd_ps,
+        _mm512_loadu_ps, _mm512_reduce_add_ps, _mm512_setzero_ps, _mm_loadu_si128,
+    };
+
+    let mut acc = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 64 <= dim {
+        for chunk in 0..4 {
+            let bytes = _mm_loadu_si128(packed.as_ptr().add(i + chunk * 16) as *const __m128i);
+            let ints = _mm512_cvtepu8_epi32(bytes);
+            let floats = _mm512_cvtepi32_ps(ints);
+            let query_vec = _mm512_loadu_ps(query.as_ptr().add(i + chunk * 16));
+            acc = _mm512_fmadd_ps(floats, query_vec, acc);
+        }
+        i += 64;
+    }
+    let mut sum = _mm512_reduce_add_ps(acc);
+    while i < dim {
+        sum += query[i] * packed[i] as f32;
+        i += 1;
+    }
+    sum
+}
+
+/// AVX2 kernel for 8-bit codes (32 dims/iter).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ip_generic_u8_avx2(query: &[f32], packed: &[u8], dim: usize) -> f32 {
+    use std::arch::x86_64::{
+        __m128i, _mm256_castps256_ps128, _mm256_cvtepu8_epi32, _mm256_cvtepi32_ps,
+        _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps,
+        _mm_add_ps, _mm_cvtss_f32, _mm_hadd_ps, _mm_loadl_epi64,
+    };
+
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 32 <= dim {
+        for chunk in 0..4 {
+            let bytes = _mm_loadl_epi64(packed.as_ptr().add(i + chunk * 8) as *const __m128i);
+            let floats = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(bytes));
+            let query_vec = _mm256_loadu_ps(query.as_ptr().add(i + chunk * 8));
+            acc = _mm256_fmadd_ps(floats, query_vec, acc);
+        }
+        i += 32;
+    }
+    let low = _mm256_castps256_ps128(acc);
+    let high = _mm256_extractf128_ps(acc, 1);
+    let pair = _mm_add_ps(low, high);
+    let pair = _mm_hadd_ps(pair, pair);
+    let pair = _mm_hadd_ps(pair, pair);
+    let mut sum = _mm_cvtss_f32(pair);
+    while i < dim {
+        sum += query[i] * packed[i] as f32;
+        i += 1;
+    }
+    sum
+}
+
+/// AVX2 fallback: eight codes per iteration (8 * ex_bits bits fit in a u64)./// AVX2 fallback: eight codes per iteration (8 * ex_bits bits fit in a u64).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ip_generic_avx2(
+    query: &[f32],
+    packed: &[u8],
+    padded_dim: usize,
+    ex_bits: usize,
+) -> f32 {
+    use std::arch::x86_64::{
+        _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
+        _mm256_setzero_ps, _mm_add_ps, _mm_cvtss_f32, _mm_hadd_ps,
+    };
+
+    let mask = (1u64 << ex_bits) - 1;
+    let mut acc = _mm256_setzero_ps();
+    let mut dim = 0usize;
+    let mut byte = 0usize;
+    let mut codes = [0f32; 8];
+    while dim + 8 <= padded_dim {
+        let window = read_u64_window(packed, byte);
+        for (lane, code) in codes.iter_mut().enumerate() {
+            *code = ((window >> (lane * ex_bits)) & mask) as f32;
+        }
+        let values = _mm256_loadu_ps(codes.as_ptr());
+        let query_vec = _mm256_loadu_ps(query.as_ptr().add(dim));
+        acc = _mm256_fmadd_ps(values, query_vec, acc);
+        dim += 8;
+        byte += ex_bits;
+    }
+
+    let low = _mm256_castps256_ps128(acc);
+    let high = _mm256_extractf128_ps(acc, 1);
+    let pair = _mm_add_ps(low, high);
+    let pair = _mm_hadd_ps(pair, pair);
+    let pair = _mm_hadd_ps(pair, pair);
+    let mut sum = _mm_cvtss_f32(pair);
+    while dim < padded_dim {
+        sum += query[dim] * read_bits_lsb(packed, dim * ex_bits, ex_bits) as f32;
+        dim += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx2,fma")]
+unsafe fn ip_generic_avx512(
+    query: &[f32],
+    packed: &[u8],
+    padded_dim: usize,
+    ex_bits: usize,
+) -> f32 {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_si256, _mm512_cvtepi32_ps, _mm512_cvtepu16_epi32,
+        _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_reduce_add_ps, _mm512_setzero_ps,
+    };
+
+    let mut acc = _mm512_setzero_ps();
+    let mut codes = [0u16; 16];
+    let mut dim = 0usize;
+    let mut bit = 0usize;
+
+    // 16 codes always occupy a whole number of bytes (6/8/10 for 3/4/5 bits),
+    // so aligned chunks never straddle a byte offset.
+    while dim + 16 <= padded_dim {
+        let byte = bit / 8;
+        match ex_bits {
+            4 => unsafe {
+                use std::arch::x86_64::{
+                    __m128i, _mm_and_si128, _mm_loadl_epi64, _mm_set1_epi8, _mm_srli_epi16,
+                    _mm_unpacklo_epi8, _mm256_cvtepu8_epi16,
+                };
+                let raw = _mm_loadl_epi64(packed.as_ptr().add(byte) as *const __m128i);
+                let lo = _mm_and_si128(raw, _mm_set1_epi8(0x0F));
+                let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), _mm_set1_epi8(0x0F));
+                let interleaved = _mm_unpacklo_epi8(lo, hi);
+                let packed_codes = _mm256_cvtepu8_epi16(interleaved);
+                // SAFETY: `packed_codes` holds 16 lanes.
+                let _ = packed_codes;
+                std::arch::x86_64::_mm256_storeu_si256(
+                    codes.as_mut_ptr() as *mut __m256i,
+                    packed_codes,
+                );
+            },
+            3 | 5 => {
+                let window = read_u64_window(packed, byte);
+                let second = if ex_bits == 5 {
+                    read_u64_window(packed, byte + 8)
+                } else {
+                    0
+                };
+                let mask = (1u64 << ex_bits) - 1;
+                for (lane, code) in codes.iter_mut().enumerate() {
+                    let shift = lane * ex_bits;
+                    let raw = if shift >= 64 {
+                        second >> (shift - 64)
+                    } else if shift + ex_bits > 64 {
+                        (window >> shift) | (second << (64 - shift))
+                    } else {
+                        window >> shift
+                    };
+                    *code = (raw & mask) as u16;
+                }
+            }
+            _ => {
+                let code_mask: u128 = (1u128 << ex_bits) - 1;
+                let offset = bit % 8;
+                let window = packed_window(packed, byte);
+                for (lane, code) in codes.iter_mut().enumerate() {
+                    *code = ((window >> (offset + lane * ex_bits)) & code_mask) as u16;
+                }
+            }
+        }
+        let raw = _mm256_loadu_si256(codes.as_ptr() as *const __m256i);
+        let floats = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(raw));
+        let query_vec = _mm512_loadu_ps(query.as_ptr().add(dim));
+        acc = _mm512_fmadd_ps(floats, query_vec, acc);
+        dim += 16;
+        bit += 16 * ex_bits;
+    }
+
+    let mut sum = _mm512_reduce_add_ps(acc);
+    while dim < padded_dim {
+        sum += query[dim] * read_bits_lsb(packed, bit, ex_bits) as f32;
+        dim += 1;
+        bit += ex_bits;
+    }
+    sum
+}
+
+#[inline]
+fn ex0_any(_query: &[f32], _packed: &[u8], _dim: usize, _ex_bits: usize) -> f32 {
+    0.0
+}
+
+#[inline]
+fn ex2_any(query: &[f32], packed: &[u8], dim: usize, _ex_bits: usize) -> f32 {
+    ip_packed_ex2_f32(query, packed, dim)
+}
+
+#[inline]
+fn ex6_any(query: &[f32], packed: &[u8], dim: usize, _ex_bits: usize) -> f32 {
+    ip_packed_ex6_f32(query, packed, dim)
+}
+
+#[inline]
+fn generic_any(query: &[f32], packed: &[u8], dim: usize, ex_bits: usize) -> f32 {
+    ip_packed_ex_generic_f32(query, packed, dim, ex_bits)
+}
+
 pub fn select_excode_ipfunc(ex_bits: usize) -> ExIpFunc {
     match ex_bits {
-        0 => ip_packed_ex0_f32, // 1-bit total (binary only)
-        2 => ip_packed_ex2_f32, // 3-bit total
-        6 => ip_packed_ex6_f32, // 7-bit total
-        // Reachable only if a caller skipped the up-front validation
-        // (`crate::rabitq::is_supported_total_bits`), which every build and
-        // load path enforces.
+        0 => ex0_any,   // 1-bit total (binary only)
+        2 => ex2_any,   // 3-bit total (C++ layout)
+        6 => ex6_any,   // 7-bit total (C++ layout)
+        1 | 3 | 4 | 5 | 7 => generic_any, // 2/4/5/6/8-bit total
+        8 => generic_any, // 9-bit total falls back to the scalar generic path
         _ => panic!(
-            "Unsupported ex_bits: {}. Only 0 (1-bit total), 2 (3-bit total), and 6 (7-bit total) are supported.",
+            "Unsupported ex_bits: {}. Supported total_bits are 1..=9.",
             ex_bits
         ),
     }
@@ -4091,7 +4593,7 @@ mod dispatch_tests {
         let ip_func = select_excode_ipfunc(0);
         let query = vec![1.0f32; 960];
         let packed = vec![0u8; 960 / 16 * 2];
-        let result = ip_func(&query, &packed, 960);
+        let result = ip_func(&query, &packed, 960, 0);
         assert_eq!(result, 0.0, "ex_bits=0 should always return 0.0");
     }
 
@@ -4103,7 +4605,7 @@ mod dispatch_tests {
         let mut packed = vec![0u8; 960 / 16 * 4];
         pack_ex_code_2bit_cpp_compat(&ex_code, &mut packed, 960);
 
-        let result = ip_func(&query, &packed, 960);
+        let result = ip_func(&query, &packed, 960, 2);
         assert!((result - 1920.0).abs() < 1e-3, "ex_bits=2: 960 * 2 = 1920");
     }
 
@@ -4115,14 +4617,102 @@ mod dispatch_tests {
         let mut packed = vec![0u8; 960 / 16 * 12];
         pack_ex_code_6bit_cpp_compat(&ex_code, &mut packed, 960);
 
-        let result = ip_func(&query, &packed, 960);
+        let result = ip_func(&query, &packed, 960, 6);
         assert!((result - 9600.0).abs() < 1e-3, "ex_bits=6: 960 * 10 = 9600");
     }
 
     #[test]
-    #[should_panic(expected = "Unsupported ex_bits: 1")]
+    #[should_panic(expected = "Unsupported ex_bits: 9")]
     fn test_select_excode_ipfunc_unsupported() {
-        select_excode_ipfunc(1); // Should panic
+        select_excode_ipfunc(9); // Should panic
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn generic_avx2_matches_unpacked_dot() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return;
+        }
+        for ex_bits in [1usize, 3, 4, 5, 7, 8] {
+            for dim in [16usize, 200, 960] {
+                let (query, packed, want) = generic_fixture(dim, ex_bits);
+                let got = unsafe { ip_generic_avx2(&query, &packed, dim, ex_bits) };
+                assert!(
+                    (got - want).abs() <= 1e-2 * want.abs().max(1.0),
+                    "avx2 ex_bits={ex_bits} dim={dim}: got {got} want {want}"
+                );
+                let dedicated = match ex_bits {
+                    1 => Some(unsafe { ip_ex1_avx2(&query, &packed, dim) }),
+                    4 => Some(unsafe { ip_ex4_avx2(&query, &packed, dim) }),
+                    _ => None,
+                };
+                if let Some(got) = dedicated {
+                    assert!(
+                        (got - want).abs() <= 1e-2 * want.abs().max(1.0),
+                        "dedicated avx2 ex_bits={ex_bits} dim={dim}: got {got} want {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generic_scalar_matches_unpacked_dot() {
+        for ex_bits in [1usize, 3, 4, 5, 7, 8] {
+            for dim in [16usize, 200, 960] {
+                let (query, packed, want) = generic_fixture(dim, ex_bits);
+                let got = ip_generic_scalar(&query, &packed, dim, ex_bits);
+                assert!(
+                    (got - want).abs() <= 1e-2 * want.abs().max(1.0),
+                    "scalar ex_bits={ex_bits} dim={dim}: got {got} want {want}"
+                );
+            }
+        }
+    }
+
+    fn generic_fixture(dim: usize, ex_bits: usize) -> (Vec<f32>, Vec<u8>, f32) {
+        let query: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.013).sin()).collect();
+        let mask = (1u16 << ex_bits) - 1;
+        let ex_code: Vec<u16> = (0..dim)
+            .map(|i| ((i as u16).wrapping_mul(7).wrapping_add(ex_bits as u16)) & mask)
+            .collect();
+        let mut packed = vec![0u8; (dim * ex_bits).div_ceil(8)];
+        pack_ex_code(&ex_code, &mut packed, dim, ex_bits as u8);
+        let mut unpacked = vec![0u16; dim];
+        unpack_ex_code(&packed, &mut unpacked, dim, ex_bits as u8);
+        let want: f32 = query
+            .iter()
+            .zip(&unpacked)
+            .map(|(q, c)| q * (*c as f32))
+            .sum();
+        (query, packed, want)
+    }
+
+    #[test]
+    fn generic_estimator_matches_unpacked_dot() {
+        for ex_bits in [1usize, 3, 4, 5, 7, 8] {
+            for dim in [16usize, 32, 200, 960] {
+                let query: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.013).sin()).collect();
+                let mask = (1u16 << ex_bits) - 1;
+                let ex_code: Vec<u16> = (0..dim)
+                    .map(|i| ((i as u16).wrapping_mul(7).wrapping_add(ex_bits as u16)) & mask)
+                    .collect();
+                let mut packed = vec![0u8; (dim * ex_bits).div_ceil(8)];
+                pack_ex_code(&ex_code, &mut packed, dim, ex_bits as u8);
+                let mut unpacked = vec![0u16; dim];
+                unpack_ex_code(&packed, &mut unpacked, dim, ex_bits as u8);
+                let want: f32 = query
+                    .iter()
+                    .zip(&unpacked)
+                    .map(|(q, c)| q * (*c as f32))
+                    .sum();
+                let got = ip_packed_ex_generic_f32(&query, &packed, dim, ex_bits);
+                assert!(
+                    (got - want).abs() <= 1e-2 * want.abs().max(1.0),
+                    "ex_bits={ex_bits} dim={dim}: got {got} want {want}"
+                );
+            }
+        }
     }
 
     #[test]

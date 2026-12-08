@@ -51,11 +51,24 @@ pub struct VectorQueryBudget {
 impl VectorQueryBudget {
     fn from_env() -> Self {
         let cache_budget = lakesoul_vector::cache_config::config().memory_bytes() as u64;
+        // The cache switch must not erase the query working-set budget: when
+        // caching is disabled, fall back to the configured memory size (or a
+        // sane 1 GiB) so a cold query can still allocate its scan buffers.
+        let configured_budget = std::env::var("LAKESOUL_VECTOR_MEMORY_BYTES")
+            .ok()
+            .and_then(|value| lakesoul_vector::cache_config::parse_bytes_public(&value))
+            .map(|bytes| bytes as u64)
+            .unwrap_or(1024 * 1024 * 1024);
+        let fallback_budget = if cache_budget > 0 {
+            cache_budget
+        } else {
+            configured_budget
+        };
         let budget_bytes = std::env::var(ENV_QUERY_BUDGET_BYTES)
             .ok()
             .and_then(|value| lakesoul_vector::cache_config::parse_bytes_public(&value))
             .map(|bytes| bytes as u64)
-            .unwrap_or(cache_budget);
+            .unwrap_or(fallback_budget);
         let queue_timeout = Duration::from_millis(
             std::env::var(ENV_QUEUE_TIMEOUT_MS)
                 .ok()

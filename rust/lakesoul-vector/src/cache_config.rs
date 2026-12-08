@@ -46,9 +46,11 @@ const ADAPTIVE_MEMORY_MAX_BYTES: usize = 32 * 1024 * 1024 * 1024;
 /// `snapshot` (pinned whole-table snapshots) hold `Arc` references to the same
 /// objects, so their budgets intentionally overlap: resident memory is bounded
 /// by `max(cluster, snapshot) + block`, not by their sum.
-const CLUSTER_FRACTION: usize = 60;
-const SNAPSHOT_FRACTION: usize = 60;
-const BLOCK_FRACTION: usize = 15;
+// Lazy shards decode the whole selected cluster set; the block cache is
+// unused by index-only queries, so give most of the unified budget to it.
+const CLUSTER_FRACTION: usize = 90;
+const SNAPSHOT_FRACTION: usize = 90;
+const BLOCK_FRACTION: usize = 10;
 const DEFAULT_BLOCK_TARGET_BYTES: usize = 256 * 1024;
 
 /// The effective vector-cache configuration for this process.
@@ -150,11 +152,33 @@ impl VectorCacheConfig {
             .or_else(|| std::env::var("LAKESOUL_INDEX_SSD_DIR").ok())
             .unwrap_or_else(|| "lakesoul_cache_dir".to_string());
         let lazy_mode = match std::env::var(ENV_LAZY_INDEX).ok().as_deref() {
-            Some("0") | Some("false") | Some("off") => LazyMode::Never,
+            // Eager loading is gone: a decoded shard can exceed the L1 budget,
+            // and one oversized shard would reload on every query.  The old
+            // switch is accepted for compatibility but still uses lazy core.
+            Some("0") | Some("false") | Some("off") => {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(
+                        "LAKESOUL_VECTOR_LAZY_INDEX=0 is ignored: vector shards always load lazily"
+                    );
+                }
+                LazyMode::Auto
+            }
             Some("1") | Some("true") | Some("on") => LazyMode::Always,
             _ => LazyMode::Auto,
         };
         let memory_bytes = if enabled { memory } else { 0 };
+        let env_percent = |name: &str| -> Option<usize> {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.trim().trim_end_matches('%').parse::<usize>().ok())
+                .map(|value| value.clamp(1, 100))
+        };
+        let cluster_fraction = env_percent("LAKESOUL_VECTOR_CLUSTER_FRACTION")
+            .unwrap_or(CLUSTER_FRACTION);
+        let block_fraction = env_percent("LAKESOUL_VECTOR_BLOCK_FRACTION")
+            .unwrap_or(BLOCK_FRACTION);
         let legacy_index_memory = env_bytes("LAKESOUL_INDEX_MEMORY_BYTES")
             .or_else(|| env_bytes("LAKESOUL_INDEX_CACHE_BYTES"))
             .or_else(|| env_bytes("LAKESOUL_VECTOR_INDEX_CACHE_BYTES"));
@@ -174,7 +198,7 @@ impl VectorCacheConfig {
                 .or(legacy_index_memory)
                 .unwrap_or_else(|| {
                     if split {
-                        memory_bytes.saturating_mul(CLUSTER_FRACTION) / 100
+                        memory_bytes.saturating_mul(cluster_fraction) / 100
                     } else {
                         DEFAULT_MEMORY_BYTES
                     }
@@ -196,7 +220,7 @@ impl VectorCacheConfig {
         } else {
             expert_bytes("LAKESOUL_VECTOR_BLOCK_CACHE_BYTES").unwrap_or_else(|| {
                 if split {
-                    memory_bytes.saturating_mul(BLOCK_FRACTION) / 100
+                    memory_bytes.saturating_mul(block_fraction) / 100
                 } else {
                     256 * 1024 * 1024
                 }
@@ -213,7 +237,9 @@ impl VectorCacheConfig {
         let index_ssd_bytes = if !enabled {
             0
         } else {
-            expert_bytes("LAKESOUL_INDEX_SSD_BYTES").unwrap_or(0)
+            // Vector L2: cache packed segments on local SSD. Default 1 GiB so
+            // a small L1 does not fall straight through to object storage.
+            expert_bytes("LAKESOUL_INDEX_SSD_BYTES").unwrap_or(1024 * 1024 * 1024)
         };
         // Legacy `LAKESOUL_INDEX_SSD_DIR` was used verbatim; the unified
         // surface puts the index cache under `<LAKESOUL_CACHE_PATH>/index-cache`.
@@ -499,10 +525,10 @@ mod tests {
         let budget = adaptive_memory_bytes(Some(total));
         assert_eq!(config.memory_bytes(), budget);
         assert_eq!(budget, total * 40 / 100);
-        assert_eq!(config.cluster_bytes(), budget * 60 / 100);
-        assert_eq!(config.snapshot_bytes(), budget * 60 / 100);
-        assert_eq!(config.block_bytes(), budget * 15 / 100);
-        assert_eq!(config.index_ssd_bytes(), 0);
+        assert_eq!(config.cluster_bytes(), budget * 90 / 100);
+        assert_eq!(config.snapshot_bytes(), budget * 90 / 100);
+        assert_eq!(config.block_bytes(), budget * 10 / 100);
+        assert_eq!(config.index_ssd_bytes(), 1024 * 1024 * 1024);
         assert_eq!(config.block_rows(128), 256);
         assert!(!config.disk_enabled());
     }
@@ -571,7 +597,7 @@ mod tests {
         }
         let config = VectorCacheConfig::from_env();
         assert!(!config.disk_enabled());
-        assert_eq!(config.index_ssd_bytes(), 0);
+        assert_eq!(config.index_ssd_bytes(), 1024 * 1024 * 1024);
         unsafe {
             std::env::set_var("LAKESOUL_CACHE", "1");
         }
@@ -593,11 +619,11 @@ mod tests {
         let config = VectorCacheConfig::from_env();
         let budget = 1_073_741_824usize;
         assert!(config.disk_enabled());
-        assert_eq!(config.cluster_bytes(), budget * 60 / 100);
-        assert_eq!(config.snapshot_bytes(), budget * 60 / 100);
-        assert_eq!(config.block_bytes(), budget * 15 / 100);
+        assert_eq!(config.cluster_bytes(), budget * 90 / 100);
+        assert_eq!(config.snapshot_bytes(), budget * 90 / 100);
+        assert_eq!(config.block_bytes(), budget * 10 / 100);
         assert_eq!(config.block_disk_bytes(), 8 * 1024 * 1024 * 1024);
-        assert_eq!(config.index_ssd_bytes(), 0);
+        assert_eq!(config.index_ssd_bytes(), 1024 * 1024 * 1024);
         assert_eq!(config.index_ssd_path(), "/tmp/unified-cache/index-cache");
         assert!(config.block_rows(960) > 256);
     }

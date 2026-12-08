@@ -152,9 +152,10 @@ pub fn sanitize_lower_bound(
 /// Get packed ex-code dot-product function when the bit-width is SIMD-supported.
 #[inline]
 pub fn select_ex_ip_func(ex_bits: usize) -> Option<simd::ExIpFunc> {
-    match ex_bits {
-        0 | 2 | 6 => Some(simd::select_excode_ipfunc(ex_bits)),
-        _ => None,
+    if ex_bits <= 8 {
+        Some(simd::select_excode_ipfunc(ex_bits))
+    } else {
+        None
     }
 }
 
@@ -174,7 +175,7 @@ pub fn refine_distance_with_ex(
     ip_func: Option<simd::ExIpFunc>,
 ) -> f32 {
     let ex_dot = if let Some(ipf) = ip_func {
-        ipf(query, ex_code_packed, padded_dim)
+        ipf(query, ex_code_packed, padded_dim, ex_bits)
     } else if ex_code_packed.is_empty() {
         0.0
     } else {
