@@ -214,6 +214,8 @@ Cold reads are measured as ex payload bytes actually fetched by ranges per query
 
 The cold path still has room to improve (threshold pre-seeding, merging ranges per pack, hierarchical bounds); it is aimed at mostly-warm caches with a few cold clusters.
 
+**Two-level IVF prototype (opt-in)**: with `LAKESOUL_VECTOR_COARSE_NPROBE` / `LAKESOUL_VECTOR_COARSE_CLUSTERS`, a query first picks coarse branches and then selects `nprobe` fine clusters inside them. On GIST: np32 + coarse8 gives recall 0.8953 (identical to single-level np32) and np64 + coarse8 gives 0.9564 (identical to single-level np64). Because all centroids are resident and the fine probe count is unchanged, **cold round trips do not decrease**; unlocking the cold benefit needs tiered centroid storage and tree traversal, which is future work.
+
 ## 4. Queries: index vs exact, single vs batch
 
 Format: **single QPS / p50 / p90 / p99 / first_ms; batch QPS (nq); recall; single RSS / batch RSS**.

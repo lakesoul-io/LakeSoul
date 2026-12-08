@@ -214,6 +214,8 @@ Deep-Image-96（nlist=1024，nprobe=32，bits=7，L2=1MiB）：recall **0.9489**
 
 冷路径仍可优化（阈值预热、按 pack 合并 range、层次聚类上界），当前优先用于“L2 大部分命中 + 少量冷簇”的场景。
 
+**两级 IVF 原型（opt-in）**：设置 `LAKESOUL_VECTOR_COARSE_NPROBE` / `LAKESOUL_VECTOR_COARSE_CLUSTERS` 后，查询先在粗中心点上选分支，再在选中分支内选 `nprobe` 个细簇。GIST 实测：np32 + coarse8 recall 0.8953（与单层 np32 完全相同），np64 + coarse8 recall 0.9564（与单层 np64 相同）。当前中心点全部常驻内存、fine nprobe 不变，因此**冷查询往返次数没有下降**；要获得层次结构的冷收益，需要把中心点分层存储并按树遍历读取，这属于后续工作。
+
 ## 4. 查询：index vs exact，单查 vs batch
 
 格式：**单查 QPS / p50 / p90 / p99 / first_ms；batch QPS（nq）；recall；单查 RSS / batch RSS**。
