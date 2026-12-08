@@ -896,15 +896,19 @@ impl LakeSoulSessionFactory {
             ));
         }
         if let (Some(dist), Some(resolver)) = (&distributed, &resolver) {
-            // A single-worker deployment should still be able to run a
-            // federation write stage away from the coordinator. Two tasks are
-            // the minimum that keeps the producer/consumer network boundary
-            // from being elided. Only sessions that opt in to foreign writes
-            // raise the cap; other single-worker sessions keep their existing
-            // coordinator placement.
+            // A stage needs at least two tasks to keep the producer/consumer
+            // network boundary from being elided. The library default caps a
+            // stage at the number of workers, so a single-worker deployment
+            // otherwise leaves every scan on the coordinator even though a
+            // worker is configured. Raise the default to `workers.max(2)` for
+            // reads and federation writes; a multi-worker deployment keeps its
+            // existing per-worker default. An explicit per-stage cap is
+            // respected for reads, except that federation writes still need
+            // the two-task minimum.
+            let workers = resolver.get_urls().map(|urls| urls.len()).unwrap_or(0);
+            let min_tasks = (workers > 0).then(|| workers.max(2));
             let write_tasks = if options.federation_writes {
-                let workers = resolver.get_urls().map(|urls| urls.len()).unwrap_or(0);
-                (workers > 0).then(|| workers.max(2))
+                min_tasks
             } else {
                 None
             };
@@ -980,12 +984,15 @@ impl LakeSoulSessionFactory {
                 .find(|rule| rule.name() == scalar_rewrite.name())
                 .expect("DataFusion's default optimizer has a scalar subquery rule");
             *scalar_rule = scalar_rewrite;
-            if dist.max_tasks_per_stage > 0 {
-                builder = builder
-                    .with_distributed_max_tasks_per_stage(dist.max_tasks_per_stage)?;
+            let mut stage_tasks = dist.max_tasks_per_stage;
+            if stage_tasks == 0 {
+                stage_tasks = min_tasks.unwrap_or(0);
             }
             if let Some(write_tasks) = write_tasks {
-                builder = builder.with_distributed_max_tasks_per_stage(write_tasks)?;
+                stage_tasks = stage_tasks.max(write_tasks);
+            }
+            if stage_tasks > 0 {
+                builder = builder.with_distributed_max_tasks_per_stage(stage_tasks)?;
             }
 
             // Availability policy gate in front of the distributed planner:

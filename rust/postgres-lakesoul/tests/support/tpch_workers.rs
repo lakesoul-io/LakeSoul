@@ -2,11 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Two real Flight workers for the distributed suites.
+//! Real Flight workers for the distributed suites.
 //!
 //! [`Workers::configured`] honours the TPC-H workload switch; the `INSERT`
-//! suite builds the same pair with [`Workers::new`], because a distributed
-//! write must be exercised without turning on the TPC-H fixtures.
+//! suite builds a pair with [`Workers::new`], because a distributed write must
+//! be exercised without turning on the TPC-H fixtures. One worker is also
+//! supported so a single-worker deployment can prove its scans actually reach
+//! the worker.
 
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 
@@ -20,6 +22,7 @@ use tokio_postgres::SimpleQueryMessage;
 use super::{CLEANUP_TIMEOUT, CleanupOutcome, Harness, OPERATION_TIMEOUT, bounded};
 
 pub(super) struct Workers {
+    count: usize,
     addresses: Vec<SocketAddr>,
     tasks: JoinSet<Result<(), String>>,
 }
@@ -27,7 +30,12 @@ pub(super) struct Workers {
 impl Workers {
     /// A worker pair that a suite starts explicitly.
     pub(super) fn new() -> Self {
+        Self::with_count(2)
+    }
+
+    pub(super) fn with_count(count: usize) -> Self {
         Self {
+            count,
             addresses: Vec::new(),
             tasks: JoinSet::new(),
         }
@@ -36,15 +44,16 @@ impl Workers {
     pub(super) fn configured() -> Result<Option<Self>> {
         match std::env::var("LAKESOUL_TPCH_WORKERS").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("0") => Ok(None),
+            Ok("1") => Ok(Some(Self::with_count(1))),
             Ok("2") => Ok(Some(Self::new())),
             _ => bail!(
-                "LAKESOUL_TPCH_WORKERS must be 0 (standalone) or 2 (real Flight workers)"
+                "LAKESOUL_TPCH_WORKERS must be 0 (standalone), 1 or 2 (real Flight workers)"
             ),
         }
     }
 
     pub(super) async fn start(&mut self, warehouse: &str) -> Result<()> {
-        for _ in 0..2 {
+        for _ in 0..self.count {
             // Keep each listener bound: no reserve/release race for worker RPCs.
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await

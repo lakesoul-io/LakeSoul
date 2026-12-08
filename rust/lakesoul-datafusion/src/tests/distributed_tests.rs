@@ -3286,20 +3286,16 @@ async fn test_distribution_matrix_by_table_shape_inner() -> Result<()> {
     Ok(())
 }
 
-/// A single worker cannot host a second task: every stage is capped at one
-/// task, all network boundaries are elided, and even the shapes that distribute
-/// over three workers are planned for the coordinator, with their ranges
-/// packed into a single merge.
-///
-/// This is the planner's own decision, not a fallback for a planning failure:
-/// the availability policy gate is only consulted when the distributed planner
-/// errors.
+/// A single worker gets two tasks per stage by default. Append-only scans
+/// byte-split into those tasks; primary-key scans pack whole work units into
+/// at most two merges. Shapes with one work unit still stay on the coordinator,
+/// because a one-task stage has no network boundary to preserve.
 #[test]
-fn test_single_worker_plans_every_shape_on_the_coordinator() {
-    run_distributed_test(test_single_worker_plans_every_shape_on_the_coordinator_inner());
+fn test_single_worker_gets_two_tasks_for_splittable_shapes() {
+    run_distributed_test(test_single_worker_gets_two_tasks_for_splittable_shapes_inner());
 }
 
-async fn test_single_worker_plans_every_shape_on_the_coordinator_inner() -> Result<()> {
+async fn test_single_worker_gets_two_tasks_for_splittable_shapes_inner() -> Result<()> {
     let client = Arc::new(MetaDataClient::from_env().await?);
     let tables = seed_shape_matrix(client.clone()).await?;
 
@@ -3307,9 +3303,20 @@ async fn test_single_worker_plans_every_shape_on_the_coordinator_inner() -> Resu
     let distributed = distributed_factory(client.clone(), worker_urls, false)?;
     let ctx = distributed.create_session(&LakeSoulSessionOptions::default())?;
     for case in shape_matrix_cases(&tables) {
+        let (distributed, merge_nodes) = match case.shape {
+            "append-only, no range partition" => (true, 0),
+            "primary key, no range partition" => (false, 1),
+            "append-only, range partitioned" => (true, 0),
+            "primary key, range partitioned" => (true, 2),
+            "primary key, range partitioned, range filter" => (false, 1),
+            "primary key, range partitioned, range filter and value filter" => (false, 1),
+            "primary key, range partitioned, single populated partition" => (false, 1),
+            "primary key, empty table" => (false, 0),
+            other => panic!("unexpected shape case {other:?}"),
+        };
         let case = ShapeCase {
-            distributed: false,
-            merge_nodes: case.merge_nodes.min(1),
+            distributed,
+            merge_nodes,
             ..case
         };
         assert_plan_shape(&ctx, &case).await?;
@@ -4015,9 +4022,9 @@ impl datafusion_distributed::WorkerSessionBuilder for RecordingQueryIdBuilder {
 /// tasks, and every worker task must carry its own statement's ID.
 ///
 /// The workers are the point of the test, so it needs `WORKER_COUNT` of them:
-/// with a single worker the distributed planner caps every stage at one task,
-/// no network boundary survives, and the statement runs on the coordinator
-/// without a worker session ever being built.
+/// with fewer workers than the split the planner can make, a stage can collapse
+/// to one task, no network boundary survives, and the statement runs on the
+/// coordinator without a worker session ever being built.
 #[test]
 fn test_two_statements_on_one_session_deliver_distinct_ids_to_workers() {
     run_distributed_test(async {

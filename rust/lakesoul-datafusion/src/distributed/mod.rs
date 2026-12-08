@@ -171,8 +171,13 @@ pub struct DistributedOptions {
     /// Maximum tasks per distributed stage, or 0 for the library default
     /// (the number of workers).
     ///
+    /// The session factory raises that default to `workers.max(2)` on a
+    /// single-worker deployment. A one-task stage is kept on the coordinator,
+    /// so without the minimum a configured worker would otherwise receive no
+    /// scan at all.
+    ///
     /// A worker has several execution threads; keeping the cap at the worker
-    /// count leaves all but one of them idle.  Raising it lets a stage fan a
+    /// count leaves all but one of them idle. Raising it lets a stage fan a
     /// scan or keyed merge out over several tasks per worker.
     pub max_tasks_per_stage: usize,
     /// Cache-locality placement of append-only scan tasks (see

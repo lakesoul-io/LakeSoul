@@ -27,19 +27,30 @@
 //! [`crate::insert::execute_copy_write`], which plans the same `Dml` node an
 //! `INSERT` over the decoded rows would.
 //!
-//! The whole copy is buffered in memory until `CopyDone`, because one
-//! statement must become one commit. Large loads should be split by the
-//! client into several `COPY` statements.
+//! Decoded rows are streamed to that write plan in bounded batches, so a large
+//! COPY does not have to fit in memory before it starts. The statement is
+//! still one commit: the commit happens after the source stream ends at
+//! `CopyDone`. A client that aborts the copy drops its sender and cancels the
+//! write, so staged files are cleaned up instead of published. Splitting a
+//! very large load into several COPY statements is still useful for retry
+//! granularity and for producing several data files, but it is no longer
+//! required to bound memory.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::Timelike;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::{Array, ArrayRef, ListArray, RecordBatch};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use datafusion::catalog::streaming::StreamingTable;
 use datafusion::common::{DFSchema, ScalarValue};
+use datafusion::error::DataFusionError;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{EmptyRelation, LogicalPlan};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
     CopyLegacyCsvOption, CopyLegacyOption, CopyOption, CopySource, CopyTarget, Ident,
@@ -56,16 +67,21 @@ use datafusion_postgres::pgwire::api::results::{CopyResponse, Response, Tag};
 use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use datafusion_postgres::pgwire::messages::PgWireBackendMessage;
 use datafusion_postgres::pgwire::messages::copy::{CopyData, CopyDone, CopyFail};
+use datafusion_postgres::pgwire::messages::response::TransactionStatus;
 use futures::{Sink, SinkExt, stream};
 use lakesoul_datafusion::datasource::table_provider::LakeSoulTableProvider;
+use lakesoul_datafusion::distributed::headers::StatementIdGuard;
 use parking_lot::Mutex;
+use tokio::sync::mpsc;
 
-use crate::cancel::statement_timeout;
+use crate::cancel::{ExecutionState, statement_timeout};
 use crate::ddl::{feature_not_supported, normalize_column_ident};
 use crate::insert::{check_write_target, request_context, target_reference};
 use crate::limits::StatementOutcome;
 use crate::pg_error::user_error;
-use crate::server::{LakeSoulQueryRouter, connection_session, run_under_limit};
+use crate::server::{
+    ConnectionSession, LakeSoulQueryRouter, connection_session, run_under_limit,
+};
 
 /// `22P02 invalid_text_representation` for a column value the target type
 /// cannot parse.
@@ -88,6 +104,13 @@ const UNDEFINED_TABLE: &str = "42P01";
 const INVALID_PARAMETER: &str = "22023";
 /// `57014 query_canceled`, PostgreSQL's SQLSTATE for a client `CopyFail`.
 const QUERY_CANCELED: &str = "57014";
+
+/// Rows decoded into one `RecordBatch` before it is handed to the write plan.
+/// The batch is the unit of backpressure: a large COPY never holds more than
+/// this many decoded rows plus the bounded channel below.
+const COPY_BATCH_ROWS: usize = 8192;
+/// Record batches the decoder may run ahead of the write plan.
+const COPY_CHANNEL_BATCHES: usize = 2;
 
 /// The encodings the copy sub-protocol supports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +184,57 @@ struct CopyRequest {
     options: CopyOptions,
 }
 
+/// A record batch source fed by the COPY decoder.
+///
+/// The write plan pulls batches through the bounded channel; the decoder stops
+/// reading the client once the channel is full. The stream ends normally when
+/// the sender is dropped after `CopyDone`; a client `CopyFail` sets `aborted`
+/// so the write plan fails instead of committing the batches it already read.
+#[derive(Debug)]
+struct CopyPartition {
+    schema: SchemaRef,
+    receiver: Mutex<Option<mpsc::Receiver<RecordBatch>>>,
+    aborted: Arc<AtomicBool>,
+}
+
+impl PartitionStream for CopyPartition {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _context: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let receiver = self
+            .receiver
+            .lock()
+            .take()
+            .expect("COPY source is scanned exactly once");
+        let aborted = Arc::clone(&self.aborted);
+        let batches =
+            futures::stream::unfold(Some((receiver, aborted)), |state| async move {
+                let (mut receiver, aborted) = state?;
+                match receiver.recv().await {
+                    Some(batch) => {
+                        Some((Ok::<_, DataFusionError>(batch), Some((receiver, aborted))))
+                    }
+                    None if aborted.load(Ordering::Acquire) => Some((
+                        Err(DataFusionError::Execution(
+                            "COPY aborted before its data stream ended".to_string(),
+                        )),
+                        None,
+                    )),
+                    None => None,
+                }
+            });
+        Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), batches))
+    }
+}
+
+/// The running write side of one COPY.
+struct CopyWrite {
+    sender: mpsc::Sender<RecordBatch>,
+    task: tokio::task::JoinHandle<PgWireResult<usize>>,
+}
+
 /// The connection-local state of one copy-in.
 struct CopyInState {
     table: ObjectName,
@@ -170,9 +244,20 @@ struct CopyInState {
     schema: SchemaRef,
     format: CopyFormat,
     decoder: RowDecoder,
+    /// Decoded rows waiting for the next batch, never more than
+    /// [`COPY_BATCH_ROWS`].
     rows: Vec<Vec<ScalarValue>>,
     /// The CSV header record is skipped before the first data row.
     header_pending: bool,
+    /// The transaction status captured when the COPY started.
+    status: TransactionStatus,
+    connection: Option<Arc<ConnectionSession>>,
+    execution: Option<Arc<ExecutionState>>,
+    /// Labels distributed worker requests for this statement while the copy
+    /// is open, including the planning that happens on the first batch.
+    statement_guard: Option<StatementIdGuard>,
+    write: Option<CopyWrite>,
+    aborted: Arc<AtomicBool>,
 }
 
 impl CopyInState {
@@ -181,6 +266,7 @@ impl CopyInState {
         target_columns: Vec<String>,
         columns: Vec<CopyColumn>,
         options: &CopyOptions,
+        status: TransactionStatus,
     ) -> Self {
         let schema = Arc::new(Schema::new(
             columns
@@ -206,26 +292,161 @@ impl CopyInState {
             decoder: RowDecoder::new(options, &force_null),
             rows: Vec::new(),
             header_pending: options.header,
+            status,
+            connection: None,
+            execution: None,
+            statement_guard: None,
+            write: None,
+            aborted: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    /// Decodes every complete row in `chunk`.
-    fn push(&mut self, chunk: &[u8]) -> PgWireResult<()> {
+    /// Attach the statement execution started by `begin_copy`.
+    fn activate(
+        &mut self,
+        connection: Arc<ConnectionSession>,
+        execution: Arc<ExecutionState>,
+        statement_guard: Option<StatementIdGuard>,
+    ) {
+        self.connection = Some(connection);
+        self.execution = Some(execution);
+        self.statement_guard = statement_guard;
+    }
+
+    /// Decodes every complete row in `chunk`, flushing full batches to the
+    /// write plan.
+    async fn push(&mut self, chunk: &[u8]) -> PgWireResult<()> {
         let rows = self.decoder.push(chunk)?;
-        self.record(rows)
+        for raw in rows {
+            self.record(raw)?;
+            if self.rows.len() >= COPY_BATCH_ROWS {
+                self.flush_batch().await?;
+            }
+        }
+        Ok(())
     }
 
-    /// Flushes the trailing partial row (if any) and returns the write
-    /// batches. An empty copy produces no batch, so it never commits.
-    fn finish(&mut self) -> PgWireResult<Vec<RecordBatch>> {
+    /// Flushes the trailing partial row (if any), closes the source, and
+    /// returns the `COPY` row count. An empty copy never starts a write, so it
+    /// never commits.
+    async fn finish(&mut self) -> PgWireResult<usize> {
         let rows = self.decoder.finish()?;
-        self.record(rows)?;
-        if self.rows.is_empty() {
-            return Ok(Vec::new());
+        for raw in rows {
+            self.record(raw)?;
+            if self.rows.len() >= COPY_BATCH_ROWS {
+                self.flush_batch().await?;
+            }
         }
+        self.flush_batch().await?;
+        let Some(write) = self.write.take() else {
+            return Ok(0);
+        };
+        drop(write.sender);
+        match write.task.await {
+            Ok(result) => result,
+            Err(error) => Err(internal(format!("COPY write task failed: {error}"))),
+        }
+    }
+
+    /// Aborts a copy that will not commit: stop the write task, remove its
+    /// staged files through the normal cancellation path, and close the
+    /// statement execution.
+    async fn abort(&mut self) {
+        self.aborted.store(true, Ordering::Release);
+        if let Some(write) = self.write.take() {
+            // Do not abort the task here: closing the source with `aborted`
+            // set makes the stream fail after the queued batches, so the write
+            // plan cannot reach its commit. Aborting the task could drop it
+            // while the commit node is already publishing.
+            drop(write.sender);
+            let _ = write.task.await;
+        }
+        if let Some(execution) = self.execution.take() {
+            execution.end_after_send(StatementOutcome::Failed);
+            if let Some(connection) = &self.connection {
+                connection.cancellation.finish_execution(&execution);
+            }
+        }
+        self.statement_guard = None;
+    }
+
+    /// Turns the buffered rows into one batch and hands it to the write plan,
+    /// starting the plan on the first batch.
+    async fn flush_batch(&mut self) -> PgWireResult<()> {
+        let Some(batch) = self.take_batch()? else {
+            return Ok(());
+        };
+        self.start_write()?;
+        let write = self
+            .write
+            .as_ref()
+            .ok_or_else(|| internal("COPY write plan was not started".to_string()))?;
+        if write.sender.send(batch).await.is_err() {
+            let write = self.write.take().expect("COPY write exists");
+            return match write.task.await {
+                Ok(Ok(_)) => Err(internal(
+                    "COPY write stopped before its data stream ended".to_string(),
+                )),
+                Ok(Err(error)) => Err(error),
+                Err(error) => Err(internal(format!("COPY write task failed: {error}"))),
+            };
+        }
+        Ok(())
+    }
+
+    fn start_write(&mut self) -> PgWireResult<()> {
+        if self.write.is_some() {
+            return Ok(());
+        }
+        let connection = self.connection.as_ref().ok_or_else(|| {
+            internal("COPY write started without an active connection".to_string())
+        })?;
+        let execution = self.execution.as_ref().ok_or_else(|| {
+            internal("COPY write started without a statement execution".to_string())
+        })?;
+        let (sender, receiver) = mpsc::channel(COPY_CHANNEL_BATCHES);
+        let partition = Arc::new(CopyPartition {
+            schema: self.schema.clone(),
+            receiver: Mutex::new(Some(receiver)),
+            aborted: Arc::clone(&self.aborted),
+        });
+        let source: Arc<dyn datafusion::catalog::TableProvider> = Arc::new(
+            StreamingTable::try_new(self.schema.clone(), vec![partition]).map_err(
+                |error| internal(format!("COPY source cannot be built: {error}")),
+            )?,
+        );
+        let table = self.table.clone();
+        let target_columns = self.target_columns.clone();
+        let context = Arc::clone(&connection.session.context);
+        let status = self.status;
+        let database = connection.session.identity.database.clone();
+        let execution = Arc::clone(execution);
+        let task = tokio::spawn(async move {
+            run_under_limit(
+                &execution,
+                crate::insert::execute_copy_write(
+                    &table,
+                    &target_columns,
+                    source,
+                    &context,
+                    status,
+                    &database,
+                ),
+            )
+            .await
+        });
+        self.write = Some(CopyWrite { sender, task });
+        Ok(())
+    }
+
+    fn take_batch(&mut self) -> PgWireResult<Option<RecordBatch>> {
+        if self.rows.is_empty() {
+            return Ok(None);
+        }
+        let rows = std::mem::take(&mut self.rows);
         let mut arrays = Vec::with_capacity(self.schema.fields().len());
         for (index, field) in self.schema.fields().iter().enumerate() {
-            let values = self.rows.iter().map(|row| row[index].clone());
+            let values = rows.iter().map(|row| row[index].clone());
             let array: ArrayRef =
                 ScalarValue::iter_to_array(values).map_err(|error| {
                     internal(format!(
@@ -235,37 +456,50 @@ impl CopyInState {
                 })?;
             arrays.push(array);
         }
-        let batch = RecordBatch::try_new(self.schema.clone(), arrays)
-            .map_err(|error| internal(format!("COPY batch cannot be built: {error}")))?;
-        Ok(vec![batch])
+        RecordBatch::try_new(self.schema.clone(), arrays)
+            .map(Some)
+            .map_err(|error| internal(format!("COPY batch cannot be built: {error}")))
     }
 
-    fn record(&mut self, rows: Vec<Vec<Option<Vec<u8>>>>) -> PgWireResult<()> {
-        for raw in rows {
-            if self.header_pending {
-                self.header_pending = false;
-                continue;
-            }
-            check_arity(&raw, &self.columns)?;
-            let mut values = Vec::with_capacity(self.columns.len());
-            for (column, field) in self.columns.iter().zip(raw.iter()) {
-                let value = match field.as_deref() {
-                    None => ScalarValue::try_from(&column.data_type).map_err(|error| {
-                        feature_not_supported(format!(
-                            "COPY into column \"{}\" of type {} is not supported: {error}",
-                            column.name, column.data_type
-                        ))
-                    })?,
-                    Some(bytes) if self.format == CopyFormat::Binary => {
-                        crate::pg_binary::decode_binary_value(column, bytes)?
-                    }
-                    Some(bytes) => decode_value(column, Some(bytes))?,
-                };
-                values.push(value);
-            }
-            self.rows.push(values);
+    fn record(&mut self, raw: Vec<Option<Vec<u8>>>) -> PgWireResult<()> {
+        if self.header_pending {
+            self.header_pending = false;
+            return Ok(());
         }
+        check_arity(&raw, &self.columns)?;
+        let mut values = Vec::with_capacity(self.columns.len());
+        for (column, field) in self.columns.iter().zip(raw.iter()) {
+            let value = match field.as_deref() {
+                None => ScalarValue::try_from(&column.data_type).map_err(|error| {
+                    feature_not_supported(format!(
+                        "COPY into column \"{}\" of type {} is not supported: {error}",
+                        column.name, column.data_type
+                    ))
+                })?,
+                Some(bytes) if self.format == CopyFormat::Binary => {
+                    crate::pg_binary::decode_binary_value(column, bytes)?
+                }
+                Some(bytes) => decode_value(column, Some(bytes))?,
+            };
+            values.push(value);
+        }
+        self.rows.push(values);
         Ok(())
+    }
+}
+
+impl Drop for CopyInState {
+    fn drop(&mut self) {
+        self.aborted.store(true, Ordering::Release);
+        if let Some(write) = self.write.take() {
+            write.task.abort();
+        }
+        if let Some(execution) = self.execution.take() {
+            execution.end_after_send(StatementOutcome::Abandoned);
+            if let Some(connection) = &self.connection {
+                connection.cancellation.finish_execution(&execution);
+            }
+        }
     }
 }
 
@@ -380,7 +614,19 @@ where
     C: ClientInfo + ?Sized,
 {
     let request = parse_copy(statement)?;
-    let state = plan_copy_state(request, session_context, client).await?;
+    let connection = connection_session(client)?;
+    // See the simple-query path: a block the client never learned about must
+    // not receive this write. The write now starts on the first batch, so
+    // reconcile before the COPY can plan it rather than at CopyDone.
+    crate::transaction::reconcile(&connection, client.transaction_status()).await;
+    let mut state = plan_copy_state(request, session_context, client).await?;
+    let execution = connection
+        .cancellation
+        .begin_statement(statement_timeout(client), None)?;
+    let statement_guard = connection
+        .session
+        .label_statement(execution.query_id(), &execution.span());
+    state.activate(connection, execution, statement_guard);
     let columns = state.columns.len();
     // `1` is the binary format code. pgwire appends the `FF FF` trailer to
     // copy-out streams itself; for copy-in it only tells the client which
@@ -499,6 +745,7 @@ where
         target_columns,
         columns,
         options,
+        status,
     ))
 }
 
@@ -2311,28 +2558,32 @@ where
 }
 
 /// Feed one `CopyData` frame into the open copy.
-pub(crate) fn push_copy_data<C>(client: &C, data: &[u8]) -> PgWireResult<()>
+pub(crate) async fn push_copy_data<C>(client: &C, data: &[u8]) -> PgWireResult<()>
 where
     C: ClientInfo + ?Sized,
 {
     let cell = copy_cell(client)?;
-    let mut slot = cell.0.lock();
-    let Some(state) = slot.as_mut() else {
-        return Err(protocol_error(
+    let mut state = cell.0.lock().take().ok_or_else(|| {
+        protocol_error(
             "COPY data received without an active COPY ... FROM STDIN".to_string(),
-        ));
-    };
-    match state.push(data) {
-        Ok(()) => Ok(()),
+        )
+    })?;
+    match state.push(data).await {
+        Ok(()) => {
+            *cell.0.lock() = Some(state);
+            Ok(())
+        }
         Err(error) => {
-            // The stream is unusable now; the error response ends the copy.
-            *slot = None;
+            // The stream is unusable now; abort any partially written files
+            // before the error response ends the copy.
+            state.abort().await;
             Err(error)
         }
     }
 }
 
-/// Run the buffered copy as one write and report `COPY <rows>`.
+/// Finish the copy's source and report `COPY <rows>` once the single write
+/// plan has committed.
 async fn finish_copy<C>(client: &mut C) -> PgWireResult<()>
 where
     C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
@@ -2340,57 +2591,39 @@ where
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
     let mut state = take_state(client)?;
-    let batches = state.finish()?;
-    let connection = connection_session(client)?;
-    // See the simple-query path: a block the client never learned about must
-    // not receive this write.
-    crate::transaction::reconcile(&connection, client.transaction_status()).await;
-    let status = client.transaction_status();
-    let database = connection.session.identity.database.clone();
-    let execution = connection
-        .cancellation
-        .begin_statement(statement_timeout(client), None)?;
-    let _statement = connection
-        .session
-        .label_statement(execution.query_id(), &execution.span());
-    let written = run_under_limit(
-        &execution,
-        crate::insert::execute_copy_write(
-            &state.table,
-            &state.target_columns,
-            batches,
-            &connection.session.context,
-            status,
-            &database,
-        ),
-    )
-    .await;
-    match written {
-        Ok(rows) => {
-            execution.end_after_send(StatementOutcome::Completed);
-            connection.cancellation.finish_execution(&execution);
-            client
-                .send(PgWireBackendMessage::CommandComplete(
-                    Tag::new("COPY").with_rows(rows).into(),
-                ))
-                .await?;
-            Ok(())
-        }
+    let rows = match state.finish().await {
+        Ok(rows) => rows,
         Err(error) => {
-            execution.end_after_send(StatementOutcome::Failed);
+            state.abort().await;
+            return Err(error);
+        }
+    };
+    if let Some(execution) = state.execution.take() {
+        execution.end_after_send(StatementOutcome::Completed);
+        if let Some(connection) = &state.connection {
             connection.cancellation.finish_execution(&execution);
-            Err(error)
         }
     }
+    state.statement_guard = None;
+    client
+        .send(PgWireBackendMessage::CommandComplete(
+            Tag::new("COPY").with_rows(rows).into(),
+        ))
+        .await?;
+    Ok(())
 }
 
 /// Discard the open copy after a client `CopyFail`.
-fn fail_copy<C>(client: &C, message: &str) -> PgWireError
+async fn fail_copy<C>(client: &C, message: &str) -> PgWireError
 where
     C: ClientInfo + ?Sized,
 {
-    if let Some(cell) = client.session_extensions().get::<CopyInCell>() {
-        *cell.0.lock() = None;
+    let state = client
+        .session_extensions()
+        .get::<CopyInCell>()
+        .and_then(|cell| cell.0.lock().take());
+    if let Some(mut state) = state {
+        state.abort().await;
     }
     PgWireError::UserError(Box::new(ErrorInfo::new(
         "ERROR".to_string(),
@@ -2411,7 +2644,7 @@ impl CopyHandler for LakeSoulQueryRouter {
         C::Error: std::fmt::Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        push_copy_data(client, &copy_data.data)
+        push_copy_data(client, &copy_data.data).await
     }
 
     async fn on_copy_done<C>(&self, client: &mut C, _done: CopyDone) -> PgWireResult<()>
@@ -2429,7 +2662,7 @@ impl CopyHandler for LakeSoulQueryRouter {
         C::Error: std::fmt::Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        fail_copy(client, &fail.message)
+        fail_copy(client, &fail.message).await
     }
 }
 

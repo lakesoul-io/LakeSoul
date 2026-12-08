@@ -85,10 +85,14 @@ binary 导出使用相同的 `PGCOPY` 头和 trailer。每行一个 `CopyData`�
 - 空的 COPY 不写入任何内容，返回 `COPY 0`。
 - COPY（任一方向）不能与其他语句共享一个 simple-query batch：batch 在执行前就会
   以 `0A000` 拒绝。
-- 客户端可以用 CopyFail 中止；已缓冲的行被丢弃，语句返回 `57014`，连接仍可继续
-  使用。
-- 行会在内存中缓冲到 `CopyDone`，因为一条语句必须对应一次 commit。超大导入请
-  拆成多条 `COPY` 语句。
+- 客户端可以用 CopyFail 中止；已 staged 的文件被清理，语句返回 `57014`，连接仍可
+  继续使用。
+- 解码后的行会以有界 batch 流式送入写计划；语句仍然只对应一次 commit，commit 在
+  `CopyDone` 后发生。中止 COPY 会取消写并清理已 staged 的文件。
+- 即使配置了分布式 worker，COPY 的写也只在 coordinator 执行：客户端数据流是进程
+  本地的，无法发送到 worker。加载完成后的查询仍会正常使用 worker。
+- 超大导入仍建议拆成多条 `COPY`，以便重试并获得多个数据文件，但不再需要靠拆分
+  来控制内存。
 - 开启 `--rbac` 时，`COPY` 与等价的 `SELECT` / `INSERT` 一样执行行策略和列级
   权限：`COPY ... FROM` 应用 `INSERT` 列检查和 `WITH CHECK` 策略，
   `COPY ... TO` 应用 `SELECT` 列检查和 `USING` 策略。见
