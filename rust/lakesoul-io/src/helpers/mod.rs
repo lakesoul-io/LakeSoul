@@ -281,10 +281,7 @@ pub fn format_scalar_value(v: &ScalarValue) -> String {
             Some(bytes) => hex::encode(bytes),
             None => LAKESOUL_NULL_STRING.to_string(),
         },
-        other => {
-            warn!(other = ?other);
-            other.to_string()
-        }
+        other => other.to_string(),
     }
 }
 
