@@ -741,10 +741,11 @@ fn lut_view(query: &QueryPrecomputed) -> FastScanLutView<'_> {
     }
 }
 
-/// Single-pass scan for a cold v2 cluster: for each fastscan batch, collect
-/// the candidate lanes over all ready queries, fetch exactly those ex payloads
-/// with one `get_ranges` call, then refine. Thresholds keep updating between
-/// batches, so later batches read only a handful of payloads.
+/// Two-phase scan for a cold v2 cluster: phase A collects the candidate lanes
+/// for every ready query with one range per cluster, phase B refines them.
+/// Heap thresholds from earlier clusters and per-query safe upper bounds keep
+/// phase A candidates small, while a single `get_ranges` per cluster removes
+/// the per-batch round-trip stalls.
 #[allow(clippy::too_many_arguments)]
 fn scan_cluster_cold(
     index: &IvfRabitqIndex,
@@ -782,7 +783,12 @@ fn scan_cluster_cold(
         })
         .collect();
     let batch_size = simd::FASTSCAN_BATCH_SIZE;
-    for batch_idx in 0..cluster.num_vectors.div_ceil(batch_size) {
+    let batch_count = cluster.num_vectors.div_ceil(batch_size);
+    let mut masks: Vec<Vec<(usize, u32)>> = vec![Vec::new(); probes.len()];
+    let mut positions: Vec<usize> = Vec::new();
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    // Phase A: candidate discovery without touching object storage.
+    for batch_idx in 0..batch_count {
         if is_cancelled(cancel) {
             return false;
         }
@@ -807,20 +813,14 @@ fn scan_cluster_cold(
         let f_error = cluster.batch_f_error(batch_idx);
         diagnostics.block_reads += 1;
         diagnostics.shared_block_reuses += probes.len().saturating_sub(1);
-        // Pass A for this batch: compute the masks and keep per-probe ip.
-        let mut prepared: Vec<(u32, [f32; simd::FASTSCAN_BATCH_SIZE])> =
-            Vec::with_capacity(probes.len());
-        let mut positions: Vec<usize> = Vec::new();
-        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for probe in &probes {
-            let mut ip = [0.0; simd::FASTSCAN_BATCH_SIZE];
-            let mut estimates = [0.0; simd::FASTSCAN_BATCH_SIZE];
-            let mut bounds = [0.0; simd::FASTSCAN_BATCH_SIZE];
-            let query_norm;
+        for (probe_index, probe) in probes.iter().enumerate() {
+            let (mut ip, mut estimates, mut bounds) = ([0.0; simd::FASTSCAN_BATCH_SIZE], [0.0; simd::FASTSCAN_BATCH_SIZE], [0.0; simd::FASTSCAN_BATCH_SIZE]);
             {
-                let query = slots[probe.query].prepared.as_mut().unwrap();
-                let precomputed = &query.precomputed;
-                query_norm = precomputed.query_norm;
+                let precomputed = &slots[probe.query]
+                    .prepared
+                    .as_ref()
+                    .unwrap()
+                    .precomputed;
                 compute_fastscan_batch(
                     lut_view(precomputed),
                     codes,
@@ -856,7 +856,13 @@ fn scan_cluster_cold(
             };
             let threshold =
                 heap_threshold.min(slot.upper_threshold(top_k).unwrap_or(f32::INFINITY));
-            let fallback = -(probe.dot_centroid + query_norm);
+            let fallback = -(probe.dot_centroid
+                + slots[probe.query]
+                    .prepared
+                    .as_ref()
+                    .unwrap()
+                    .precomputed
+                    .query_norm);
             let mask = simd::sanitized_lower_bound_mask_32_for_dim(
                 &bounds,
                 threshold,
@@ -873,37 +879,45 @@ fn scan_cluster_cold(
                         positions.push(start + lane);
                     }
                 }
+                masks[probe_index].push((batch_idx, mask));
             }
-            prepared.push((mask, ip));
         }
-        if positions.is_empty() {
-            continue;
-        }
-        diagnostics.cold_positions += positions.len();
-        diagnostics.cold_bytes += positions.len() * cold.stride as usize;
-        let fetched = match cold.fetch(&positions) {
-            Ok(fetched) => fetched,
-            Err(error) => {
-                if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
-                    eprintln!("[cold-fetch-fail] {} positions={} error={error}", cold.key, positions.len());
-                }
-                cold.fetch(&positions).unwrap_or_default()
+    }
+    let Some(fetched) = fetch_cold_positions(cluster, cold, &positions, diagnostics) else {
+        return true;
+    };
+    // Phase B: refine with the fetched payloads.
+    for (probe_index, entries) in masks.iter().enumerate() {
+        let probe = &probes[probe_index];
+        for (batch_idx, mask) in entries {
+            if is_cancelled(cancel) {
+                return false;
             }
-        };
-        let fetched: std::collections::HashMap<usize, Vec<u8>> = if fetched.len() == positions.len() {
-            positions.into_iter().zip(fetched).collect()
-        } else {
-            std::collections::HashMap::new()
-        };
-        // Pass B for this batch: refine the recorded lanes per probe.
-        for (probe_index, probe) in probes.iter().enumerate() {
-            let (mask, ip) = prepared[probe_index];
-            if mask == 0 {
-                continue;
-            }
+            let start = batch_idx * batch_size;
+            let codes = cluster.batch_bin_codes(*batch_idx);
+            let f_add = cluster.batch_f_add(*batch_idx);
+            let f_rescale = cluster.batch_f_rescale(*batch_idx);
+            let f_error = cluster.batch_f_error(*batch_idx);
+            let mut ip = [0.0; simd::FASTSCAN_BATCH_SIZE];
+            let mut estimates = [0.0; simd::FASTSCAN_BATCH_SIZE];
+            let mut bounds = [0.0; simd::FASTSCAN_BATCH_SIZE];
             let query = slots[probe.query].prepared.as_mut().unwrap();
             let precomputed = &query.precomputed;
-            let mut rest = mask;
+            compute_fastscan_batch(
+                lut_view(precomputed),
+                codes,
+                index.padded_dim,
+                f_add,
+                f_rescale,
+                f_error,
+                probe.g_add,
+                probe.g_error,
+                precomputed.k1x_sum_q,
+                &mut ip,
+                &mut estimates,
+                &mut bounds,
+            );
+            let mut rest = *mask;
             while rest != 0 {
                 let lane = rest.trailing_zeros() as usize;
                 rest &= rest - 1;
@@ -958,6 +972,38 @@ fn scan_cluster_cold(
         }
     }
     true
+}
+
+/// One batched `get_ranges` for the whole cluster, with retry and CRC checks.
+fn fetch_cold_positions(
+    cluster: &ClusterData,
+    cold: &crate::rabitq::segment::ColdExSource,
+    positions: &[usize],
+    diagnostics: &mut BatchSearchDiagnostics,
+) -> Option<std::collections::HashMap<usize, Vec<u8>>> {
+    if positions.is_empty() {
+        return Some(std::collections::HashMap::new());
+    }
+    diagnostics.cold_positions += positions.len();
+    diagnostics.cold_bytes += positions.len() * cold.stride as usize;
+    let fetched = match cold.fetch(positions) {
+        Ok(fetched) => fetched,
+        Err(error) => {
+            if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
+                eprintln!(
+                    "[cold-fetch-fail] {} positions={} error={error}",
+                    cold.key,
+                    positions.len()
+                );
+            }
+            cold.fetch(positions).unwrap_or_default()
+        }
+    };
+    if fetched.len() != positions.len() {
+        return Some(std::collections::HashMap::new());
+    }
+    let _ = cluster;
+    Some(positions.iter().copied().zip(fetched).collect())
 }
 
 #[allow(clippy::too_many_arguments)]

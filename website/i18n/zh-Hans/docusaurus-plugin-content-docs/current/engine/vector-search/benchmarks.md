@@ -206,9 +206,9 @@ Deep-Image-96（nlist=1024，nprobe=32，L1=512MiB，batch 200；索引 1.54GB�
 |---|---:|---:|---:|
 | v1 split，L2=1GiB | 0.9564 | 150.5 / 5.8ms | 0（mmap） |
 | **v2 split，L2=1GiB** | **0.9564** | **152.2 / 5.7ms** | 0（mmap） |
-| v2 冷路径，L2=1MiB | **0.9564** | 2.9 / 346ms | **约 0.5–0.6MB** |
+| v2 冷路径，L2=1MiB（每簇一次 range） | **0.9564** | 13.5 / 74ms | **约 0.55–0.64MB** |
 
-Deep-Image-96（nlist=1024，nprobe=32，bits=7，L2=1MiB）：recall **0.9489**（与默认一致），单查约 1.08s，每次查询 ex 读取量 **约 0.21–0.24MB**（百 KB 级）。
+Deep-Image-96（nlist=1024，nprobe=32，bits=7，L2=1MiB）：recall **0.9489**（与默认一致），单查 **16.2 QPS / 62ms**（每簇一次 range），每次查询 ex 读取量 **约 0.25–0.29MB**（百 KB 级）。冷簇的候选 ex 读取已改为每簇一次 `get_ranges`（两阶段扫描），相比每 batch 一次往返，GIST 单查从 346ms 降到 74ms、Deep 从 1.08s 降到 62ms。
 
 冷路径读取量按“每查询实际 range 读取的 ex payload 字节”统计；早期按全局计数/查询数估算会被并发 tile 放大，这里已改为逐 tile 统计。
 

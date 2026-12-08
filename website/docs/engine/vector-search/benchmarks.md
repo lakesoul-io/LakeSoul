@@ -206,9 +206,9 @@ Measured on GIST-960 (nlist=1024, nprobe=64, bits=7):
 |---|---:|---:|---:|
 | v1 split, L2=1GiB | 0.9564 | 150.5 / 5.8ms | 0 (mmap) |
 | **v2 split, L2=1GiB** | **0.9564** | **152.2 / 5.7ms** | 0 (mmap) |
-| v2 cold, L2=1MiB | **0.9564** | 2.9 / 346ms | **~0.5–0.6MB** |
+| v2 cold, L2=1MiB (one range per cluster) | **0.9564** | 13.5 / 74ms | **~0.55–0.64MB** |
 
-Deep-Image-96 (nlist=1024, nprobe=32, bits=7, L2=1MiB): recall **0.9489** (same as default), ~1.08s per query, ex reads **~0.21–0.24MB** per query (hundreds of KB).
+Deep-Image-96 (nlist=1024, nprobe=32, bits=7, L2=1MiB): recall **0.9489** (same as default), **16.2 QPS / 62ms** per query with one range per cluster, ex reads **~0.25–0.29MB** per query (hundreds of KB). Cold candidate ex reads now use one `get_ranges` per cluster (two-phase scan): GIST single-query latency drops from 346ms to 74ms and Deep from 1.08s to 62ms.
 
 Cold reads are measured as ex payload bytes actually fetched by ranges per query; earlier global-counter estimates were inflated by concurrent tiles and are replaced by per-tile diagnostics.
 
