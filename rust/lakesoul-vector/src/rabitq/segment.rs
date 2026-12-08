@@ -1359,41 +1359,84 @@ pub fn decode_segment_v2_cached(bytes: &[u8]) -> Result<ClusterSegmentData, Rabi
 }
 
 /// Read only the core section of one v2 segment plus its ex CRC table.
+///
+/// One `get_ranges` call fetches a bounded head (core) and tail (trailer plus
+/// CRC table); oversized clusters fall back to a second ranged read. This
+/// keeps cold cluster loading at one object-store round trip in the common
+/// case instead of three.
 pub async fn read_segment_v2_core(
     istore: &IndexStore,
     key: &str,
 ) -> Result<(ClusterSegmentData, u64, u32, u32, Vec<u32>), RabitqError> {
+    const HEAD_BYTES: u64 = 256 * 1024;
+    const TAIL_BYTES: u64 = 128 * 1024;
     let len = istore.segment_len(key).await?;
     if len < V2_TRAILER_LEN as u64 {
         return Err(RabitqError::InvalidPersistence("segment v2 too short"));
     }
-    let trailer = istore
-        .segment_range(key, len - V2_TRAILER_LEN as u64..len)
+    let head_len = HEAD_BYTES.min(len);
+    let tail_len = TAIL_BYTES.min(len);
+    let tail_start = len - tail_len;
+    let mut parts = istore
+        .segment_ranges(key, vec![0..head_len, tail_start..len])
         .await?;
-    COLD_CORE_BYTES.fetch_add(trailer.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    let mut combined = vec![0u8; V2_TRAILER_LEN];
-    combined.copy_from_slice(&trailer);
-    let trailer_bytes = combined;
-    let (core_len, ex_base, stride, nv, _core_crc, crc_off) = {
-        if trailer_bytes[..8] != V2_TRAILER_MAGIC {
-            return Err(RabitqError::InvalidPersistence("segment v2 trailer missing"));
-        }
-        let u64_at = |o: usize| u64::from_le_bytes(trailer_bytes[o..o + 8].try_into().unwrap());
-        let u32_at = |o: usize| u32::from_le_bytes(trailer_bytes[o..o + 4].try_into().unwrap());
-        (u64_at(8), u64_at(16), u32_at(24), u32_at(28), u32_at(32), u64_at(36))
+    if parts.len() != 2 {
+        return Err(RabitqError::InvalidPersistence("segment v2 range read failed"));
+    }
+    let tail = parts.pop().unwrap();
+    let head = parts.pop().unwrap();
+    COLD_CORE_BYTES.fetch_add(
+        (head.len() + tail.len()) as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    if tail.len() < V2_TRAILER_LEN {
+        return Err(RabitqError::InvalidPersistence("segment v2 trailer missing"));
+    }
+    let trailer = &tail[tail.len() - V2_TRAILER_LEN..];
+    if trailer[..8] != V2_TRAILER_MAGIC {
+        return Err(RabitqError::InvalidPersistence("segment v2 trailer missing"));
+    }
+    let u64_at = |o: usize| u64::from_le_bytes(trailer[o..o + 8].try_into().unwrap());
+    let u32_at = |o: usize| u32::from_le_bytes(trailer[o..o + 4].try_into().unwrap());
+    let core_len = u64_at(8);
+    let ex_base = u64_at(16);
+    let stride = u32_at(24);
+    let nv = u32_at(28);
+    let core_crc = u32_at(32);
+    let crc_off = u64_at(36);
+    if ex_base != core_len {
+        return Err(RabitqError::InvalidPersistence("segment v2 core offset mismatch"));
+    }
+    let core = if core_len <= head.len() as u64 {
+        head[..core_len as usize].to_vec()
+    } else {
+        let mut core = head;
+        let rest = istore.segment_range(key, head_len..core_len).await?;
+        COLD_CORE_BYTES.fetch_add(rest.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        core.extend_from_slice(&rest);
+        core
     };
-    let core = istore.segment_range(key, 0..core_len).await?;
-    COLD_CORE_BYTES.fetch_add(core.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    if crc32fast::hash(&core) != _core_crc {
+    if crc32fast::hash(&core) != core_crc {
         return Err(RabitqError::InvalidPersistence("segment v2 core checksum mismatch"));
     }
+    let crc_len = nv as u64 * 4;
+    let crc_end = crc_off + crc_len;
+    let crcs: Vec<u32> = if crc_off >= tail_start && crc_end <= len {
+        let start = (crc_off - tail_start) as usize;
+        let end = (crc_end - tail_start) as usize;
+        tail[start..end]
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect()
+    } else {
+        let bytes = istore.segment_range(key, crc_off..crc_end).await?;
+        COLD_CORE_BYTES.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        bytes
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect()
+    };
     let data = decode_segment_v2_core(&core)?;
-    let crcs = istore.segment_range(key, crc_off..crc_off + (nv as u64) * 4).await?;
-    COLD_CORE_BYTES.fetch_add(crcs.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    let crcs: Vec<u32> = crcs
-        .chunks_exact(4)
-        .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
-        .collect();
     Ok((data, ex_base, stride, nv, crcs))
 }
 
