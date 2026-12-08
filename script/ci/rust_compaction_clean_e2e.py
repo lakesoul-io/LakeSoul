@@ -62,6 +62,7 @@ ARTIFACT_DIR = Path(
 )
 ROUNDS = int(os.environ.get("E2E_ROUNDS", "12"))
 BATCH_ROWS = 100
+MIRROR_LAG_INITIAL_ROUNDS = 8
 WORKER_PORT = int(os.environ.get("E2E_WORKER_PORT", "50151"))
 WORKER_METRICS_PORT = int(os.environ.get("E2E_WORKER_METRICS_PORT", "19191"))
 TIMEOUT = int(os.environ.get("E2E_TIMEOUT_SECONDS", "180"))
@@ -208,6 +209,30 @@ def stop_process(process: subprocess.Popen | None) -> None:
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
+
+
+def _process_state(process: subprocess.Popen) -> str:
+    try:
+        return Path(f"/proc/{process.pid}/stat").read_text().split()[2]
+    except (OSError, IndexError):
+        return "?"
+
+
+def pause_process(process: subprocess.Popen | None, name: str) -> None:
+    if process is None or process.poll() is not None:
+        raise RuntimeError(f"{name} is not running")
+    process.send_signal(signal.SIGSTOP)
+    deadline = time.time() + 5
+    while time.time() < deadline and _process_state(process) != "T":
+        time.sleep(0.05)
+    log(f"paused {name}")
+
+
+def resume_process(process: subprocess.Popen | None, name: str) -> None:
+    if process is None or process.poll() is not None:
+        raise RuntimeError(f"{name} is not running")
+    process.send_signal(signal.SIGCONT)
+    log(f"resumed {name}")
 
 
 def uuid_string(value) -> str:
@@ -601,6 +626,298 @@ def scenario_blob(catalog, mirror):
     )
 
 
+def scenario_mirror_lag_compaction(catalog, mirror, compaction) -> dict:
+    """Compaction must accept append-only lag between the mirror and source.
+
+    The mirror is seeded at version V, then the source gets one more append
+    without updating the static mirror.  The old pre-check required the mirror
+    version to equal the source head and reported ``stale`` before any worker
+    started.  The publication path can carry the appended commit, so the fixed
+    coordinator must publish and keep the appended rows readable.
+    """
+    name = f"e2e_mirror_lag_{RUN_ID}"
+    base = f"{WAREHOUSE}/{name}"
+    catalog.drop_table(name, namespace="default", if_exists=True)
+    table = catalog.create_table(
+        name,
+        path=base,
+        schema=DEMO_SCHEMA,
+        namespace="default",
+        primary_keys=["id"],
+        hash_bucket_num=4,
+        properties={"file_format": "parquet"},
+    )
+    try:
+        for round_index in range(MIRROR_LAG_INITIAL_ROUNDS):
+            start = round_index * BATCH_ROWS
+            write_rows(
+                table,
+                [
+                    {"id": row_id, "value": f"init-{round_index}", "ts": round_index}
+                    for row_id in range(start, start + BATCH_ROWS)
+                ],
+            )
+        initial_files = scenarios._data_files(scenarios._list_files(base))
+        assert initial_files, "expected initial data files"
+        initial_version = int(
+            psql(f"select max(version) from partition_info where table_id='{table.id}'")
+        )
+        log(f"[mirror-lag] source is at version {initial_version}")
+
+        # Freeze the coordinator while the mirror is seeded and the source
+        # advances; otherwise a tick can compact the pre-append version and the
+        # scenario would not exercise the lag.
+        pause_process(compaction, "compaction")
+        try:
+            seed_mirror(catalog, mirror, name)
+            initial_snapshot = json.loads(
+                psql(
+                    f"select array_to_json(snapshot) from partition_info "
+                    f"where table_id='{table.id}' and version={initial_version}"
+                )
+            )
+            append_rounds = 2
+            for offset in range(append_rounds):
+                round_index = MIRROR_LAG_INITIAL_ROUNDS + offset
+                start = round_index * BATCH_ROWS
+                write_rows(
+                    table,
+                    [
+                        {
+                            "id": row_id,
+                            "value": f"appended-{offset}",
+                            "ts": round_index,
+                        }
+                        for row_id in range(start, start + BATCH_ROWS)
+                    ],
+                )
+            append_version = int(
+                psql(
+                    f"select max(version) from partition_info "
+                    f"where table_id='{table.id}'"
+                )
+            )
+            assert append_version > initial_version, (
+                f"append did not advance the source: {initial_version} -> "
+                f"{append_version}"
+            )
+            append_snapshot = json.loads(
+                psql(
+                    f"select array_to_json(snapshot) from partition_info "
+                    f"where table_id='{table.id}' and version={append_version}"
+                )
+            )
+            assert append_snapshot[: len(initial_snapshot)] == initial_snapshot, (
+                "append did not preserve the initial snapshot prefix"
+            )
+            carried_commits = append_snapshot[len(initial_snapshot) :]
+            assert len(carried_commits) >= append_rounds, (
+                f"expected at least {append_rounds} carried commits, "
+                f"got {carried_commits}"
+            )
+            append_paths: set[str] = set()
+            for commit_id in carried_commits:
+                append_paths.update(
+                    scenarios._s3_path(path)
+                    for path in psql(
+                        "select f.path from data_commit_info d "
+                        "cross join lateral unnest(d.file_ops) f "
+                        f"where d.table_id='{table.id}' "
+                        f"and d.commit_id='{commit_id}' and f.file_op='add'"
+                    ).splitlines()
+                    if path
+                )
+            assert append_paths, "expected the append to produce data files"
+            log(
+                f"[mirror-lag] mirror stays at {initial_version}, source is at "
+                f"{append_version} ({len(carried_commits)} carried commits)"
+            )
+        finally:
+            resume_process(compaction, "compaction")
+
+        def published_head() -> dict | None:
+            row = psql(
+                f"select version, array_to_json(snapshot) from partition_info "
+                f"where table_id='{table.id}' and commit_op='CompactionCommit' "
+                "order by version desc limit 1"
+            )
+            if not row:
+                return None
+            version, snapshot = row.split("|", 1)
+            snapshot = json.loads(snapshot)
+            if not set(carried_commits) <= set(snapshot):
+                return None
+            return {"version": int(version), "snapshot": snapshot}
+
+        scenarios._wait_for(
+            lambda: published_head() is not None,
+            "[mirror-lag] compaction to publish and carry the appended commits",
+            seconds=TIMEOUT,
+        )
+        head = published_head()
+        assert head is not None
+        assert head["version"] > append_version
+        assert head["snapshot"][0] not in carried_commits, (
+            "the compaction output commit must lead the published snapshot"
+        )
+        assert head["snapshot"][1:] == carried_commits, (
+            "published snapshot must be [compaction output] + carried commits "
+            f"in order: {head['snapshot']} vs {carried_commits}"
+        )
+
+        store = s3_store()
+        for path in append_paths:
+            assert s3_exists(store, f"s3://{path}"), (
+                f"appended file disappeared: {path}"
+            )
+        expected_rows = (MIRROR_LAG_INITIAL_ROUNDS + append_rounds) * BATCH_ROWS
+        rows = table.scan().to_arrow_table()
+        assert rows.num_rows == expected_rows, (
+            f"expected {expected_rows} rows, got {rows.num_rows}"
+        )
+        ids = sorted(rows.column("id").to_pylist())
+        assert ids == list(range(expected_rows)), "compaction changed the appended rows"
+        log(
+            f"[mirror-lag] published v{head['version']} with "
+            f"{len(head['snapshot'])} commits; {rows.num_rows} rows readable"
+        )
+        return {
+            "name": name,
+            "table": table,
+            "base": base,
+            "initial_files": initial_files,
+            "carried_commits": carried_commits,
+            "append_paths": append_paths,
+            "append_rounds": append_rounds,
+            "append_version": append_version,
+            "head_version": head["version"],
+            "head_snapshot": head["snapshot"],
+        }
+    except BaseException:
+        catalog.drop_table(name, namespace="default", if_exists=True)
+        raise
+
+
+def scenario_clean_anchor_with_appends(catalog, ctx: dict) -> None:
+    """History cleanup must anchor on a replacement with carried appends.
+
+    Under continuous writes the compaction publication carries concurrent
+    appends, so its snapshot has more than one commit.  The old cleaner only
+    accepted ``snapshot.len() == 1`` and skipped history forever.  Age every
+    version before the multi-commit anchor and verify the cleaner retires them
+    while keeping the carried append commit and its file.
+    """
+    table = ctx["table"]
+    base = ctx["base"]
+    head_version = ctx["head_version"]
+    head_snapshot = ctx["head_snapshot"]
+    carried_commits = ctx["carried_commits"]
+    append_rounds = ctx["append_rounds"]
+    assert len(head_snapshot) >= 2
+    compaction_commit = head_snapshot[0]
+    pg_now_ms = "(extract(epoch from clock_timestamp()) * 1000)::bigint"
+
+    # Age every version before the anchor beyond the 24h history window.  The
+    # carried append has no partition row of its own in the anchor snapshot;
+    # deleting its version row must not delete its commit or files.
+    psql(
+        f"update partition_info set timestamp={pg_now_ms}-172800000 "
+        f"where table_id='{table.id}' and version<{head_version}"
+    )
+
+    def old_versions_gone() -> bool:
+        return (
+            psql(
+                f"select count(*) from partition_info "
+                f"where table_id='{table.id}' and version<{head_version}"
+            )
+            == "0"
+        )
+
+    scenarios._wait_for(
+        old_versions_gone,
+        "[clean-anchor] cleaner to retire versions before the multi-commit anchor",
+        seconds=TIMEOUT,
+    )
+
+    head_after = psql(
+        f"select array_to_json(snapshot) from partition_info "
+        f"where table_id='{table.id}' and version={head_version}"
+    )
+    assert json.loads(head_after) == head_snapshot, "anchor snapshot changed"
+    for commit_id in carried_commits:
+        assert (
+            psql(
+                f"select count(*) from data_commit_info "
+                f"where table_id='{table.id}' and commit_id='{commit_id}'"
+            )
+            == "1"
+        ), f"cleaner deleted the carried append commit {commit_id}"
+    assert (
+        psql(
+            f"select count(*) from data_commit_info where table_id='{table.id}' "
+            f"and commit_id='{compaction_commit}'"
+        )
+        == "1"
+    ), "cleaner deleted the compaction output commit"
+    assert (
+        psql(
+            "select count(*) from data_commit_info d "
+            f"where d.table_id='{table.id}' "
+            "and d.commit_id not in (select unnest(snapshot) from partition_info "
+            f"where table_id='{table.id}' and version={head_version})"
+        )
+        == "0"
+    ), "old commits survived the history cleanup"
+
+    head_files = {
+        scenarios._s3_path(path)
+        for path in psql(
+            "select f.path from data_commit_info d "
+            "cross join lateral unnest(d.file_ops) f "
+            f"where d.table_id='{table.id}' "
+            "and d.commit_id in (select unnest(snapshot) from partition_info "
+            f"where table_id='{table.id}' and version={head_version}) "
+            "and f.file_op='add'"
+        ).splitlines()
+        if path
+    }
+    assert ctx["append_paths"] <= head_files, (
+        "the carried append files are missing from the head snapshot"
+    )
+    replaced = ctx["initial_files"] - head_files
+    assert replaced, "expected the compaction to replace initial files"
+    log(f"[clean-anchor] head keeps {len(head_files)} files, retires {len(replaced)}")
+
+    def replaced_files_gone() -> bool:
+        current = scenarios._list_files(base)
+        return all(path not in current for path in replaced)
+
+    scenarios._wait_for(
+        replaced_files_gone,
+        "[clean-anchor] discard queue to delete the retired history files",
+        seconds=TIMEOUT,
+    )
+    current = scenarios._list_files(base)
+    assert head_files <= current, (
+        f"active files disappeared after cleanup: {head_files - current}"
+    )
+    for path in ctx["append_paths"]:
+        assert path in current, f"carried append file was deleted: {path}"
+
+    expected_rows = (MIRROR_LAG_INITIAL_ROUNDS + append_rounds) * BATCH_ROWS
+    rows = table.scan().to_arrow_table()
+    assert rows.num_rows == expected_rows, (
+        f"expected {expected_rows} rows after history cleanup, got {rows.num_rows}"
+    )
+    ids = sorted(rows.column("id").to_pylist())
+    assert ids == list(range(expected_rows)), "history cleanup changed the table"
+    log(
+        f"[clean-anchor] retired {len(replaced)} files and kept "
+        f"{len(carried_commits)} carried append commits"
+    )
+
+
 def run() -> None:
     os.environ.setdefault("LAKESOUL_PG_URL", PG_URL)
     os.environ.setdefault("LAKESOUL_PG_USERNAME", PG_USER)
@@ -812,8 +1129,14 @@ def run() -> None:
             history_age_ms=2 * 86_400_000,
         )
         scenario_blob(catalog, mirror)
+        mirror_lag = scenario_mirror_lag_compaction(catalog, mirror, compaction)
+        try:
+            scenario_clean_anchor_with_appends(catalog, mirror_lag)
+        finally:
+            catalog.drop_table(mirror_lag["name"], namespace="default", if_exists=True)
         log(
-            "PASS: normal, tag, retained snapshot, update_commit and blob cleanup scenarios"
+            "PASS: normal, tag, retained snapshot, update_commit, blob, "
+            "mirror-lag and clean-anchor scenarios"
         )
     finally:
         stop_process(clean)
