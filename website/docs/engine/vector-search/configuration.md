@@ -211,6 +211,18 @@ export LAKESOUL_INDEX_SSD_DIR=/data/lakesoul/index-cache
 export LAKESOUL_VECTOR_LAZY_INDEX=auto
 ```
 
+### Experimental flags
+
+These are off by default and may change without notice:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LAKESOUL_VECTOR_EX_SPLIT` | off | Demand-read ex codes: L1 keeps only binary codes, ids and scalars; cached segments are memory-mapped and candidate ex bytes are sliced zero-copy, while cold clusters read the core section by ranges and candidate ex payloads once per cluster. Files that are unavailable fall back to the resident layout. |
+| `LAKESOUL_VECTOR_SEGMENT_V2` | off | Write new indexes with the optional v2 segment layout (core section first, fixed-stride ex payloads, per-vector CRCs, core CRC and a fixed trailer). Old v1 indexes keep the original path. **Binaries that predate this flag cannot read v2 segments**, so choose the layout when building and keep readers upgraded before enabling it. |
+| `LAKESOUL_VECTOR_SEARCH_PROFILE` | off | Print batch/cold-path diagnostics to stderr (`[batch-refine]`, `[cold-refine]`, `[cold-fetch-retry]`, `[ex-split]`). Useful for debugging, not for production throughput. |
+
+Cold-path storage failures are reported, not hidden: a failed ranged read is retried once and then surfaced to the affected queries with the segment key, cluster id, position and both underlying causes.
+
 ### Metadata freshness, maintenance and leases
 
 | Variable | Default | Meaning |
