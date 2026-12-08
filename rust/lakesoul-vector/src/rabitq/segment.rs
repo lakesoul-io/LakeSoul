@@ -74,6 +74,36 @@ macro_rules! hup {
 pub const HEADER_MAGIC: [u8; 4] = *b"RBQH";
 pub const HEADER_VERSION: u32 = 2;
 pub const SEGMENT_MAGIC: [u8; 4] = *b"SEG2";
+/// Optional v2 layout: core section first, then fixed-stride ex payloads,
+/// per-vector CRCs, and a fixed trailer. Cold readers fetch only the ranges
+/// they need instead of the whole segment.
+pub const SEGMENT_V2_MAGIC: [u8; 4] = *b"LSV2";
+const V2_TRAILER_MAGIC: [u8; 8] = *b"LSV2TRLR";
+const V2_TRAILER_LEN: usize = 48;
+
+/// Bytes of one packed ex-code entry for a vector of `padded_dim` dimensions.
+pub fn ex_payload_len(padded_dim: usize, ex_bits: usize) -> usize {
+    if ex_bits == 0 {
+        return 0;
+    }
+    if padded_dim.is_multiple_of(16) && ex_bits == 2 {
+        return padded_dim / 16 * 4;
+    }
+    if padded_dim.is_multiple_of(16) && ex_bits == 6 {
+        return padded_dim / 16 * 12;
+    }
+    (padded_dim * ex_bits).div_ceil(8)
+}
+
+pub fn segment_v2_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("LAKESOUL_VECTOR_SEGMENT_V2").ok().as_deref(),
+            Some("1") | Some("true") | Some("on")
+        )
+    })
+}
 
 /// Bundles an [`ObjectStore`] with a path prefix so that all header and
 /// segment files live under a single sub-directory.
@@ -623,6 +653,46 @@ impl IndexStore {
             .to_vec())
     }
 
+    /// Total serialized length of one segment (packed ref length or object size).
+    pub async fn segment_len(&self, key: &str) -> Result<u64, RabitqError> {
+        if let Some((_pack, _offset, len)) = parse_pack_segment_ref(key) {
+            return Ok(len);
+        }
+        Ok(self
+            .store
+            .head(&self.full_path(key))
+            .await
+            .map_err(os_err)?
+            .size as u64)
+    }
+
+    /// Read several byte ranges of one segment in a single object-store call.
+    pub async fn segment_ranges(
+        &self,
+        key: &str,
+        ranges: Vec<Range<u64>>,
+    ) -> Result<Vec<Vec<u8>>, RabitqError> {
+        let _permit = index_io_semaphore()
+            .acquire()
+            .await
+            .map_err(|_| RabitqError::Io("index IO semaphore closed".into()))?;
+        let (path, base) = if let Some((pack, offset, _len)) = parse_pack_segment_ref(key) {
+            (self.full_path(pack), offset)
+        } else {
+            (self.full_path(key), 0)
+        };
+        let absolute: Vec<Range<u64>> = ranges
+            .into_iter()
+            .map(|range| {
+                let start = base.saturating_add(range.start);
+                let end = base.saturating_add(range.end);
+                start..end
+            })
+            .collect();
+        let chunks = self.store.get_ranges(&path, &absolute).await.map_err(os_err)?;
+        Ok(chunks.into_iter().map(|bytes| bytes.to_vec()).collect())
+    }
+
     /// Return a `StorePath` by prepending the prefix to `relative`.
     #[inline]
     pub fn full_path(&self, relative: &str) -> StorePath {
@@ -936,6 +1006,13 @@ fn read_f32_values(
 }
 
 pub fn decode_segment_bytes(bytes: &[u8]) -> Result<ClusterSegmentData, RabitqError> {
+    if bytes.len() >= 4 && bytes[..4] == SEGMENT_V2_MAGIC {
+        let keep = std::env::var("LAKESOUL_VECTOR_EX_CODES")
+            .ok()
+            .as_deref()
+            != Some("0");
+        return decode_segment_v2_full(bytes, keep);
+    }
     let keep = std::env::var("LAKESOUL_VECTOR_EX_CODES")
         .ok()
         .as_deref()
@@ -1043,6 +1120,278 @@ fn decode_segment_bytes_split(
         delta,
         vl,
     })
+}
+
+/// v2 layout: header + centroid + ids + batch_data + scalar arrays, then the
+/// fixed-stride ex payloads, a per-vector CRC table and a fixed trailer.
+pub fn serialize_segment_v2(seg: &ClusterSegmentData, version: u32) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&SEGMENT_V2_MAGIC);
+    b.extend_from_slice(&seg.cluster_id.to_le_bytes());
+    b.extend_from_slice(&version.to_le_bytes());
+    b.extend_from_slice(&(seg.padded_dim as u32).to_le_bytes());
+    b.push(seg.ex_bits as u8);
+    b.extend_from_slice(&(seg.ids.len() as u32).to_le_bytes());
+    for value in &seg.centroid {
+        b.extend_from_slice(&value.to_le_bytes());
+    }
+    for id in &seg.ids {
+        let key = id.as_bytes();
+        b.extend_from_slice(&(key.len() as u32).to_le_bytes());
+        b.extend_from_slice(key);
+    }
+    b.extend_from_slice(&(seg.batch_data.len() as u64).to_le_bytes());
+    b.extend_from_slice(&seg.batch_data);
+    for values in [
+        &seg.f_add_ex,
+        &seg.f_rescale_ex,
+        &seg.delta,
+        &seg.vl,
+    ] {
+        for value in values.iter() {
+            b.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let core_len = b.len();
+    let core_crc = crc32fast::hash(&b);
+    let stride = ex_payload_len(seg.padded_dim, seg.ex_bits);
+    let mut crcs = Vec::with_capacity(seg.ids.len());
+    for ex in seg.ex_codes_packed.iter() {
+        let payload = if seg.ex_bits == 0 { &[][..] } else { ex };
+        if seg.ex_bits > 0 {
+            debug_assert_eq!(payload.len(), stride);
+        }
+        crcs.push(crc32fast::hash(payload));
+        b.extend_from_slice(payload);
+    }
+    let crc_off = b.len();
+    for crc in crcs {
+        b.extend_from_slice(&crc.to_le_bytes());
+    }
+    b.extend_from_slice(&V2_TRAILER_MAGIC);
+    b.extend_from_slice(&(core_len as u64).to_le_bytes());
+    b.extend_from_slice(&(core_len as u64).to_le_bytes()); // ex_base
+    b.extend_from_slice(&(stride as u32).to_le_bytes());
+    b.extend_from_slice(&(seg.ids.len() as u32).to_le_bytes());
+    b.extend_from_slice(&core_crc.to_le_bytes());
+    b.extend_from_slice(&(crc_off as u64).to_le_bytes());
+    b.extend_from_slice(&0u32.to_le_bytes());
+    b
+}
+
+fn parse_v2_trailer(bytes: &[u8]) -> Result<(u64, u64, u32, u32, u32, u64), RabitqError> {
+    if bytes.len() < V2_TRAILER_LEN {
+        return Err(RabitqError::InvalidPersistence("segment v2 too short"));
+    }
+    let t = &bytes[bytes.len() - V2_TRAILER_LEN..];
+    if t[..8] != V2_TRAILER_MAGIC {
+        return Err(RabitqError::InvalidPersistence("segment v2 trailer missing"));
+    }
+    let u64_at = |o: usize| u64::from_le_bytes(t[o..o + 8].try_into().unwrap());
+    let u32_at = |o: usize| u32::from_le_bytes(t[o..o + 4].try_into().unwrap());
+    Ok((u64_at(8), u64_at(16), u32_at(24), u32_at(28), u32_at(32), u64_at(36)))
+}
+
+fn decode_segment_v2_header(r: &mut Cursor<&[u8]>) -> Result<(u32, u32, usize, usize, usize), RabitqError> {
+    r.set_position(4);
+    let cluster_id = rle!(r, u32);
+    let version = rle!(r, u32);
+    let padded_dim = rle!(r, u32) as usize;
+    let mut eb = [0u8; 1];
+    r.read_exact(&mut eb)?;
+    let ex_bits = eb[0] as usize;
+    let num_vectors = rle!(r, u32) as usize;
+    Ok((cluster_id, version, padded_dim, ex_bits, num_vectors))
+}
+
+fn read_core_fields(
+    r: &mut Cursor<&[u8]>,
+    padded_dim: usize,
+    num_vectors: usize,
+) -> Result<(Vec<f32>, Vec<IndexKey>, Vec<u8>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>), RabitqError> {
+    let mut centroid = vec![0f32; padded_dim];
+    for value in &mut centroid {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b)?;
+        *value = f32::from_le_bytes(b);
+    }
+    let mut ids = Vec::with_capacity(num_vectors);
+    for _ in 0..num_vectors {
+        let len = rle!(r, u32) as usize;
+        let mut key = vec![0u8; len];
+        r.read_exact(&mut key)?;
+        ids.push(IndexKey::from(key));
+    }
+    let bdl = u64_to_usize(rle!(r, u64))?;
+    let mut batch_data = vec![0u8; bdl];
+    r.read_exact(&mut batch_data)?;
+    let mut read_f32 = |count: usize| -> Result<Vec<f32>, RabitqError> {
+        let mut values = vec![0f32; count];
+        for value in &mut values {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b)?;
+            *value = f32::from_le_bytes(b);
+        }
+        Ok(values)
+    };
+    let f_add_ex = read_f32(num_vectors)?;
+    let f_rescale_ex = read_f32(num_vectors)?;
+    let delta = read_f32(num_vectors)?;
+    let vl = read_f32(num_vectors)?;
+    Ok((centroid, ids, batch_data, f_add_ex, f_rescale_ex, delta, vl))
+}
+
+/// Decode only the core section of a v2 segment (ex codes stay remote).
+pub fn decode_segment_v2_core(core: &[u8]) -> Result<ClusterSegmentData, RabitqError> {
+    let mut r = Cursor::new(core);
+    let (cluster_id, version, padded_dim, ex_bits, num_vectors) =
+        decode_segment_v2_header(&mut r)?;
+    let (centroid, ids, batch_data, f_add_ex, f_rescale_ex, delta, vl) =
+        read_core_fields(&mut r, padded_dim, num_vectors)?;
+    if r.position() as usize != core.len() {
+        return Err(RabitqError::InvalidPersistence("segment v2 core length mismatch"));
+    }
+    Ok(ClusterSegmentData {
+        cluster_id,
+        version,
+        birth_version: 0,
+        centroid,
+        padded_dim,
+        ex_bits,
+        ids,
+        batch_data,
+        ex_codes_packed: ExCodeStore::default(),
+        ex_base: core.len() as u64,
+        ex_stride: ex_payload_len(padded_dim, ex_bits) as u64,
+        ex_payload: ex_payload_len(padded_dim, ex_bits) as u32,
+        ex_split_key: None,
+        f_add_ex,
+        f_rescale_ex,
+        delta,
+        vl,
+    })
+}
+
+/// Full decode of a v2 segment, verifying the trailer, core CRC and every
+/// per-vector ex CRC.
+pub fn decode_segment_v2_full(bytes: &[u8], keep_ex_codes: bool) -> Result<ClusterSegmentData, RabitqError> {
+    let (core_len, ex_base, stride, nv, core_crc, crc_off) = parse_v2_trailer(bytes)?;
+    let core_len = u64_to_usize(core_len)?;
+    let ex_base = u64_to_usize(ex_base)?;
+    let crc_off = u64_to_usize(crc_off)?;
+    if core_len > bytes.len() || ex_base != core_len {
+        return Err(RabitqError::InvalidPersistence("segment v2 core offset mismatch"));
+    }
+    if crc32fast::hash(&bytes[..core_len]) != core_crc {
+        return Err(RabitqError::InvalidPersistence("segment v2 core checksum mismatch"));
+    }
+    let mut data = decode_segment_v2_core(&bytes[..core_len])?;
+    let stride = stride as usize;
+    let nv = nv as usize;
+    if nv != data.ids.len() || stride != data.ex_stride as usize {
+        return Err(RabitqError::InvalidPersistence("segment v2 ex layout mismatch"));
+    }
+    if crc_off != ex_base + nv * stride {
+        return Err(RabitqError::InvalidPersistence("segment v2 ex crc offset mismatch"));
+    }
+    let mut ex_codes = ExCodeStore::with_capacity(if keep_ex_codes { nv } else { 0 });
+    for index in 0..nv {
+        let start = ex_base + index * stride;
+        let payload = &bytes[start..start + stride];
+        let expected = u32::from_le_bytes(
+            bytes[crc_off + index * 4..crc_off + index * 4 + 4]
+                .try_into()
+                .unwrap(),
+        );
+        if crc32fast::hash(payload) != expected {
+            return Err(RabitqError::InvalidPersistence("segment v2 ex checksum mismatch"));
+        }
+        if keep_ex_codes {
+            ex_codes.push(payload);
+        }
+    }
+    data.ex_codes_packed = ex_codes;
+    Ok(data)
+}
+
+/// Read only the core section of one v2 segment plus its ex CRC table.
+pub async fn read_segment_v2_core(
+    istore: &IndexStore,
+    key: &str,
+) -> Result<(ClusterSegmentData, Arc<ColdExSource>), RabitqError> {
+    let len = istore.segment_len(key).await?;
+    if len < V2_TRAILER_LEN as u64 {
+        return Err(RabitqError::InvalidPersistence("segment v2 too short"));
+    }
+    let trailer = istore
+        .segment_range(key, len - V2_TRAILER_LEN as u64..len)
+        .await?;
+    let mut combined = vec![0u8; V2_TRAILER_LEN];
+    combined.copy_from_slice(&trailer);
+    let trailer_bytes = combined;
+    let (core_len, ex_base, stride, nv, _core_crc, crc_off) = {
+        if trailer_bytes[..8] != V2_TRAILER_MAGIC {
+            return Err(RabitqError::InvalidPersistence("segment v2 trailer missing"));
+        }
+        let u64_at = |o: usize| u64::from_le_bytes(trailer_bytes[o..o + 8].try_into().unwrap());
+        let u32_at = |o: usize| u32::from_le_bytes(trailer_bytes[o..o + 4].try_into().unwrap());
+        (u64_at(8), u64_at(16), u32_at(24), u32_at(28), u32_at(32), u64_at(36))
+    };
+    let core = istore.segment_range(key, 0..core_len).await?;
+    let data = decode_segment_v2_core(&core)?;
+    let crcs = istore.segment_range(key, crc_off..crc_off + (nv as u64) * 4).await?;
+    let crcs: Vec<u32> = crcs
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+        .collect();
+    let source = ColdExSource {
+        key: key.to_string(),
+        ex_base,
+        stride,
+        nv,
+        crcs: Arc::new(crcs),
+    };
+    Ok((data, Arc::new(source)))
+}
+
+/// Remote source of one v2 segment's fixed-stride ex payloads.
+#[derive(Debug)]
+pub struct ColdExSource {
+    pub key: String,
+    pub ex_base: u64,
+    pub stride: u32,
+    pub nv: u32,
+    pub crcs: Arc<Vec<u32>>,
+}
+
+impl ColdExSource {
+    pub fn range_for(&self, position: usize) -> Range<u64> {
+        let start = self.ex_base + position as u64 * self.stride as u64;
+        start..start + self.stride as u64
+    }
+}
+
+/// Batch-fetch and CRC-verify one ex payload per requested vector position.
+pub async fn fetch_ex_positions(
+    istore: &IndexStore,
+    source: &ColdExSource,
+    positions: &[usize],
+) -> Result<Vec<Vec<u8>>, RabitqError> {
+    let ranges: Vec<Range<u64>> = positions.iter().map(|p| source.range_for(*p)).collect();
+    let fetched = istore.segment_ranges(source.key.as_str(), ranges).await?;
+    let mut out = Vec::with_capacity(positions.len());
+    for (bytes, position) in fetched.into_iter().zip(positions) {
+        let expected = source
+            .crcs
+            .get(*position)
+            .copied()
+            .ok_or_else(|| RabitqError::InvalidPersistence("segment v2 crc index out of range"))?;
+        if crc32fast::hash(&bytes) != expected {
+            return Err(RabitqError::InvalidPersistence("segment v2 ex checksum mismatch"));
+        }
+        out.push(bytes);
+    }
+    Ok(out)
 }
 
 /// Read many segments while downloading each pack object only once.
@@ -1334,7 +1683,11 @@ pub async fn write_segment(
     seg: &ClusterSegmentData,
     version: u32,
 ) -> Result<u64, RabitqError> {
-    let b = serialize_segment(seg, version);
+    let b = if segment_v2_enabled() {
+        serialize_segment_v2(seg, version)
+    } else {
+        serialize_segment(seg, version)
+    };
     let file_size = b.len() as u64;
     const BUFFER_BYTES: usize = 8 * 1024 * 1024;
     let path = istore.full_path(key);
@@ -1594,6 +1947,67 @@ mod tests {
             vec![1.25],
             vec![-0.625],
         )
+    }
+
+    fn v2_fixture() -> ClusterSegmentData {
+        let ids = vec![IndexKey::new([1, 2]), IndexKey::new([3, 4])];
+        let ex_a: Vec<u8> = (0..12).map(|i| 0x10 + i as u8).collect();
+        let ex_b: Vec<u8> = (0..12).map(|i| 0x80 + i as u8).collect();
+        ClusterSegmentData::from_cluster_data(
+            7,
+            22,
+            vec![0.5; 32],
+            32,
+            3,
+            ids,
+            vec![9; 64],
+            ExCodeStore::from(vec![ex_a, ex_b]),
+            vec![1.0, 2.0],
+            vec![3.0, 4.0],
+            vec![5.0, 6.0],
+            vec![7.0, 8.0],
+        )
+    }
+
+    #[test]
+    fn v2_roundtrip_preserves_core_and_ex_codes() {
+        let seg = v2_fixture();
+        let bytes = serialize_segment_v2(&seg, 22);
+        assert_eq!(&bytes[..4], &SEGMENT_V2_MAGIC);
+        let decoded = decode_segment_v2_full(&bytes, true).unwrap();
+        assert_eq!(decoded.ids.len(), 2);
+        assert_eq!(decoded.padded_dim, 32);
+        assert_eq!(decoded.ex_bits, 3);
+        assert_eq!(decoded.batch_data, vec![9; 64]);
+        assert_eq!(decoded.f_add_ex, vec![1.0, 2.0]);
+        assert_eq!(decoded.ex_codes_packed.len(), 2);
+        assert_eq!(decoded.ex_codes_packed.get(0), &(0..12).map(|i| 0x10 + i as u8).collect::<Vec<_>>()[..]);
+        assert_eq!(decoded.ex_codes_packed.get(1), &(0..12).map(|i| 0x80 + i as u8).collect::<Vec<_>>()[..]);
+    }
+
+    #[test]
+    fn v2_core_section_decodes_without_ex_codes() {
+        let seg = v2_fixture();
+        let bytes = serialize_segment_v2(&seg, 22);
+        let (core_len, _ex_base, stride, nv, _crc, _off) =
+            parse_v2_trailer(&bytes).unwrap();
+        assert_eq!(nv, 2);
+        assert_eq!(stride, 12); // 32 dims * 3 bits / 8 = 12
+        let core = decode_segment_v2_core(&bytes[..core_len as usize]).unwrap();
+        assert!(core.ex_codes_packed.is_empty());
+        assert_eq!(core.ex_stride, 12);
+        assert_eq!(core.ids.len(), 2);
+        assert_eq!(core.padded_dim, 32);
+    }
+
+    #[test]
+    fn v2_detects_corruption() {
+        let seg = v2_fixture();
+        let mut bytes = serialize_segment_v2(&seg, 22);
+        let (core_len, _ex_base, _stride, _nv, _crc, _off) =
+            parse_v2_trailer(&bytes).unwrap();
+        bytes[core_len as usize] ^= 0xff; // first ex payload byte
+        assert!(decode_segment_v2_full(&bytes, true).is_err());
     }
 
     #[tokio::test]
