@@ -214,6 +214,8 @@ Cold reads are measured as ex payload bytes actually fetched by ranges per query
 
 The cold path still has room to improve (threshold pre-seeding, merging ranges per pack, hierarchical bounds); it is aimed at mostly-warm caches with a few cold clusters.
 
+Cold-path storage failures never degrade silently: a failed `get_ranges` is retried once, and a persistent failure makes the affected queries return an error carrying the segment key, cluster id, position and both underlying causes. CRC mismatches, payload-count mismatches and missing payloads are reported with the same specificity.
+
 ## 4. Queries: index vs exact, single vs batch
 
 Format: **single QPS / p50 / p90 / p99 / first_ms; batch QPS (nq); recall; single RSS / batch RSS**.

@@ -434,14 +434,26 @@ impl LazyIvfIndex {
                     }
                 } else if cold_v2_candidate
                     && crate::rabitq::segment::is_v2_segment(&istore, &entry.segment_filename)
-                        .await?
+                        .await
+                        .map_err(|error| {
+                            RabitqError::Io(format!(
+                                "cold v2 format probe failed: cluster={} segment={} error={error}",
+                                cluster_id, entry.segment_filename
+                            ))
+                        })?
                 {
                     let (mut data, ex_base, stride, nv, crcs) =
                         crate::rabitq::segment::read_segment_v2_core(
                             &istore,
                             &entry.segment_filename,
                         )
-                        .await?;
+                        .await
+                        .map_err(|error| {
+                            RabitqError::Io(format!(
+                                "cold v2 cluster load failed: cluster={} segment={} error={error}",
+                                cluster_id, entry.segment_filename
+                            ))
+                        })?;
                     data.cold_ex = Some(crate::rabitq::segment::make_cold_source(
                         Arc::clone(&self.store),
                         self.index_prefix.clone(),

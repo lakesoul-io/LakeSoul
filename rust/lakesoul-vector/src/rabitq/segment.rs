@@ -1479,19 +1479,36 @@ impl std::fmt::Debug for ColdExSource {
 impl ColdExSource {
     /// Fetch one ex payload per position, batching them into a single
     /// `get_ranges` call and verifying every per-vector CRC.
-    pub fn fetch(&self, positions: &[usize]) -> Result<Vec<Vec<u8>>, RabitqError> {
+    /// Async variant used by tests and by callers already inside a runtime.
+    pub async fn fetch_async(&self, positions: &[usize]) -> Result<Vec<Vec<u8>>, RabitqError> {
         let istore = IndexStore::new(Arc::clone(&self.store), self.prefix.clone());
-        let fut = fetch_ex_positions(&istore, self, positions);
-        block_on_future(&self.handle, fut)
+        fetch_ex_positions(&istore, self, positions).await.map_err(|error| {
+            RabitqError::Io(format!(
+                "cold v2 ex fetch failed: segment={} positions={} stride={} error={error}",
+                self.key,
+                positions.len(),
+                self.stride
+            ))
+        })
+    }
+
+    /// Blocking wrapper for the synchronous scan path.
+    pub fn fetch(&self, positions: &[usize]) -> Result<Vec<Vec<u8>>, RabitqError> {
+        block_on_future(&self.handle, self.fetch_async(positions))
     }
 }
 
 /// Run one object-store future from synchronous scan code.
 pub fn block_on_future<F: std::future::Future>(handle: &tokio::runtime::Handle, fut: F) -> F::Output {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        tokio::task::block_in_place(|| handle.block_on(fut))
-    } else {
-        handle.block_on(fut)
+    match tokio::runtime::Handle::try_current() {
+        // Only a multi-threaded runtime allows block_in_place; a current-thread
+        // runtime (e.g. tokio::test) must be driven directly.
+        Ok(current)
+            if current.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+        {
+            tokio::task::block_in_place(|| handle.block_on(fut))
+        }
+        _ => handle.block_on(fut),
     }
 }
 
@@ -1547,13 +1564,17 @@ pub async fn fetch_ex_positions(
     let fetched = istore.segment_ranges(source.key.as_str(), ranges).await?;
     let mut out = Vec::with_capacity(positions.len());
     for (bytes, position) in fetched.into_iter().zip(positions) {
-        let expected = source
-            .crcs
-            .get(*position)
-            .copied()
-            .ok_or_else(|| RabitqError::InvalidPersistence("segment v2 crc index out of range"))?;
+        let expected = source.crcs.get(*position).copied().ok_or_else(|| {
+            RabitqError::Io(format!(
+                "cold v2 ex crc table missing entry: segment={} position={}",
+                source.key, position
+            ))
+        })?;
         if crc32fast::hash(&bytes) != expected {
-            return Err(RabitqError::InvalidPersistence("segment v2 ex checksum mismatch"));
+            return Err(RabitqError::Io(format!(
+                "cold v2 ex checksum mismatch: segment={} position={}",
+                source.key, position
+            )));
         }
         out.push(bytes);
     }
@@ -2205,6 +2226,27 @@ mod tests {
             parse_v2_trailer(&bytes).unwrap();
         bytes[core_len as usize] ^= 0xff; // first ex payload byte
         assert!(decode_segment_v2_full(&bytes, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn cold_ex_fetch_reports_segment_and_cause() {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let istore = IndexStore::new(Arc::clone(&store), "idx".into());
+        let source = make_cold_source(
+            Arc::clone(&store),
+            "idx".into(),
+            tokio::runtime::Handle::current(),
+            "missing.seg",
+            0,
+            12,
+            2,
+            vec![0, 0],
+        );
+        let error = source.fetch_async(&[0, 1]).await.unwrap_err().to_string();
+        assert!(error.contains("cold v2 ex fetch failed"), "{error}");
+        assert!(error.contains("missing.seg"), "{error}");
+        let _ = istore;
     }
 
     #[tokio::test]

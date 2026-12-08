@@ -214,6 +214,8 @@ Deep-Image-96（nlist=1024，nprobe=32，bits=7，L2=1MiB）：recall **0.9489**
 
 冷路径仍可优化（阈值预热、按 pack 合并 range、层次聚类上界），当前优先用于“L2 大部分命中 + 少量冷簇”的场景。
 
+冷路径的存储异常不会静默降级：`get_ranges` 失败会重试一次，仍失败则直接让相关查询返回错误，信息包含 `segment`、簇 id、`position`、重试前后的具体原因；CRC 不匹配、返回数量不符、缺 payload 同样报具体错误。
+
 ## 4. 查询：index vs exact，单查 vs batch
 
 格式：**单查 QPS / p50 / p90 / p99 / first_ms；batch QPS（nq）；recall；单查 RSS / batch RSS**。

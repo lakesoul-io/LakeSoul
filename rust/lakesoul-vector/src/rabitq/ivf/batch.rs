@@ -883,8 +883,15 @@ fn scan_cluster_cold(
             }
         }
     }
-    let Some(fetched) = fetch_cold_positions(cluster, cold, &positions, diagnostics) else {
-        return true;
+    let fetched = match fetch_cold_positions(cold, &positions, diagnostics) {
+        Ok(fetched) => fetched,
+        Err(error) => {
+            let message = error.to_string();
+            for probe in &probes {
+                slots[probe.query].fail(RabitqError::Io(message.clone()));
+            }
+            return false;
+        }
     };
     // Phase B: refine with the fetched payloads.
     for (probe_index, entries) in masks.iter().enumerate() {
@@ -922,24 +929,19 @@ fn scan_cluster_cold(
                 let lane = rest.trailing_zeros() as usize;
                 rest &= rest - 1;
                 let position = start + lane;
-                let ex_dot = if let Some(ex_bytes) = fetched.get(&position) {
-                    (index.ip_func)(
-                        &precomputed.rotated_query,
-                        ex_bytes,
-                        index.padded_dim,
-                        index.ex_bits,
-                    )
-                } else if let Some(ex_dot) = cluster.ex_dot(
-                    position,
-                    &precomputed.rotated_query,
-                    index.padded_dim,
-                    index.ip_func,
-                    index.ex_bits,
-                ) {
-                    ex_dot
-                } else {
-                    continue;
+                let Some(ex_bytes) = fetched.get(&position) else {
+                    slots[probe.query].fail(RabitqError::Io(format!(
+                        "cold v2 ex payload missing for position {position} after a successful fetch: segment={}",
+                        cold.key
+                    )));
+                    return false;
                 };
+                let ex_dot = (index.ip_func)(
+                    &precomputed.rotated_query,
+                    ex_bytes,
+                    index.padded_dim,
+                    index.ex_bits,
+                );
                 diagnostics.refinements += 1;
                 diagnostics.cold_refined += 1;
                 let total_term =
@@ -975,35 +977,44 @@ fn scan_cluster_cold(
 }
 
 /// One batched `get_ranges` for the whole cluster, with retry and CRC checks.
+/// Persistent failures are surfaced to the caller with the segment key and
+/// range count so the query reports the concrete storage cause.
 fn fetch_cold_positions(
-    cluster: &ClusterData,
     cold: &crate::rabitq::segment::ColdExSource,
     positions: &[usize],
     diagnostics: &mut BatchSearchDiagnostics,
-) -> Option<std::collections::HashMap<usize, Vec<u8>>> {
+) -> Result<std::collections::HashMap<usize, Vec<u8>>, RabitqError> {
     if positions.is_empty() {
-        return Some(std::collections::HashMap::new());
+        return Ok(std::collections::HashMap::new());
     }
     diagnostics.cold_positions += positions.len();
     diagnostics.cold_bytes += positions.len() * cold.stride as usize;
     let fetched = match cold.fetch(positions) {
         Ok(fetched) => fetched,
-        Err(error) => {
+        Err(first) => {
             if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
-                eprintln!(
-                    "[cold-fetch-fail] {} positions={} error={error}",
-                    cold.key,
-                    positions.len()
-                );
+                eprintln!("[cold-fetch-retry] {}", first);
             }
-            cold.fetch(positions).unwrap_or_default()
+            cold.fetch(positions).map_err(|second| {
+                RabitqError::Io(format!(
+                    "cold v2 ex range read failed after retry: segment={} positions={} first={} second={}",
+                    cold.key,
+                    positions.len(),
+                    first,
+                    second
+                ))
+            })?
         }
     };
     if fetched.len() != positions.len() {
-        return Some(std::collections::HashMap::new());
+        return Err(RabitqError::Io(format!(
+            "cold v2 ex range read returned {} payloads for {} positions: segment={}",
+            fetched.len(),
+            positions.len(),
+            cold.key
+        )));
     }
-    let _ = cluster;
-    Some(positions.iter().copied().zip(fetched).collect())
+    Ok(positions.iter().copied().zip(fetched).collect())
 }
 
 #[allow(clippy::too_many_arguments)]
