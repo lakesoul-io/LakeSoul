@@ -15,6 +15,7 @@ use rootcause::Report;
 
 use crate::session::{LakeSoulSessionFactory, LakeSoulSessionOptions};
 
+pub mod background_maintenance;
 pub mod catalog;
 pub mod cli;
 pub mod datasource;

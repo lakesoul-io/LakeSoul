@@ -15,7 +15,7 @@ SPDX-License-Identifier: Apache-2.0
 | Variable | Meaning |
 | --- | --- |
 | `LAKESOUL_PG_URL` | JDBC-style PostgreSQL URL, e.g. `jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtype=unspecified` |
-| `LAKESOUL_PG_SECONDARY_URL` | Optional read-only standby for metadata queries |
+| `LAKESOUL_PG_SECONDARY_URL` | Optional read-only standby for general metadata queries; the metadata mirror uses the primary database |
 | `LAKESOUL_PG_USERNAME` | Metadata user |
 | `LAKESOUL_PG_PASSWORD` | Metadata password |
 | `LAKESOUL_PG_POOL_SIZE` | Metadata connection pool size |

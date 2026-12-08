@@ -211,6 +211,44 @@ indexMaintenance:
     extraArgs: []
     extraEnv: []
 
+backgroundMaintenance:
+  # One Deployment runs compaction and cleanup together. It compacts the
+  # `lakesoul_meta` mirror tables themselves when includeMirrorNamespace is on,
+  # which is required when the mirror lives in the shared metadata database.
+  #
+  # Disabled by default: clusters that share one metadata database must run
+  # background maintenance in exactly one of them. The compaction coordinator
+  # has no cross-cluster lease, so enabling this in several releases would run
+  # duplicate compaction and cleanup loops against the same tables.
+  enabled: false
+  # The compaction coordinator is a single runner; this is validated as 1.
+  replicas: 1
+  compactionPeriodSeconds: 60
+  cleanPeriodSeconds: 60
+  executionTimeoutSeconds: 3600
+  historyRetentionSeconds: 86400
+  discardRetentionSeconds: 3600
+  includeMirrorNamespace: true
+  mirrorNamespace: lakesoul_meta
+  l0FileNumLimit: 4
+  threads: 4
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 4Gi
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+  extraEnv: []
+  extraArgs: []
+  scratch:
+    storageClass: ""
+    size: 20Gi
+
 observability:
   metrics:
     enabled: true

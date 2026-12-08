@@ -12,7 +12,9 @@ One container runs:
 - one `lakesoul worker` (`127.0.0.1:50051`);
 - the `lakesoul pg_endpoint` endpoint on the host at `127.0.0.1:5433`, with one
   supervised `lakesoul index_runner` child for `index_maintenance=deferred`
-  tables.
+  tables;
+- one `lakesoul background_maintenance` process that compacts and cleans the
+  shared metadata database, including the `lakesoul_meta` mirror tables.
 
 JWT authentication and RBAC are off by default. IVM is always installed and
 new connections start with `lakesoul.ivm.enabled = on`. This is a local,
@@ -59,6 +61,12 @@ older LakeSoul release instead of deleting it.
 | `LAKESOUL_PG_INDEX_MAINTENANCE_EXECUTOR` | `local` | deferred-index builder child (`local`, `external`, `off`) |
 | `LAKESOUL_PG_JWT_AUTH` | `false` | JWT authentication |
 | `LAKESOUL_PG_RBAC` | `false` | domain enforcement (requires JWT) |
+| `LAKESOUL_MIRROR_ENABLED` | `true` | create the same-database `lakesoul_meta` mirror |
+| `MAINTENANCE_COMPACTION_PERIOD_SECONDS` | `60` | compaction period |
+| `MAINTENANCE_CLEAN_PERIOD_SECONDS` | `60` | cleanup period |
+| `MAINTENANCE_HISTORY_RETENTION_SECONDS` | `86400` | partition-history retention |
+| `MAINTENANCE_DISCARD_RETENTION_SECONDS` | `3600` | discard-queue retention |
+| `MAINTENANCE_THREADS` | `4` | maintenance Tokio threads |
 | `WORKER_THREADS` | `4` | worker Tokio threads |
 | `WORKER_MEMORY_LIMIT` | `4Gi` | worker DataFusion execution pool |
 | `WORKER_VORTEX_DECODE_BUDGET` | `1Gi` | worker Vortex decode budget |
@@ -76,9 +84,10 @@ The container runs every process as `nobody` (65534) after the entrypoint has
 chowned the bind mounts.
 
 The entrypoint waits for PostgreSQL and the worker before starting the
-coordinator, and exits the container if any of the three processes dies; the
-restart policy then starts a clean supervisor. For an external readiness probe,
-use `pg_isready -h 127.0.0.1 -p 5433`.
+coordinator, starts the maintenance process once the endpoint is listening,
+and exits the container if any of the four processes dies; the restart policy
+then starts a clean supervisor. For an external readiness probe, use
+`pg_isready -h 127.0.0.1 -p 5433`.
 
 ## Verify
 
@@ -98,6 +107,21 @@ sets `LAKESOUL_PG_IVM_DEFAULT=true`.
 Small queries may still run on the coordinator. The distributed planner keeps
 scans below `LAKESOUL_DISTRIBUTED_BYTES_PER_PARTITION * target_partitions` local;
 lower that value or use a larger table to force work onto the worker.
+
+## Metadata mirror and maintenance
+
+The endpoint and the mirror use the **same metadata database**. The entrypoint
+creates the `lakesoul_meta_publication` and, once the database has its first
+commit, the `lakesoul_meta_mirror` subscription. The subscription creates the
+`lakesoul_meta` tables; the maintenance process then compacts and cleans both
+the user tables and the mirror tables (`--include-mirror-namespace`).
+
+The subscription waits for the first metadata commit because an empty
+`data_commit_info` initial snapshot cannot advance the target watermark. Create
+a table and write one row after startup; the entrypoint notices the commit and
+creates the mirror within a few seconds. The endpoint is usable before that;
+only compaction and the mirror wait for the first commit. Set
+`LAKESOUL_MIRROR_ENABLED=false` to skip the mirror entirely.
 
 ## Data safety
 

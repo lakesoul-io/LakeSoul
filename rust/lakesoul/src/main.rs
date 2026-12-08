@@ -6,8 +6,9 @@
 //!
 //! `lakesoul pg_endpoint` is the PostgreSQL wire endpoint, `lakesoul worker`
 //! is the distributed worker, `lakesoul subscribe` is a logical-replication
-//! subscriber, `lakesoul index_runner` builds deferred indexes and
-//! `lakesoul subscription_runner` supervises subscriber processes.
+//! subscriber, `lakesoul index_runner` builds deferred indexes,
+//! `lakesoul subscription_runner` supervises subscriber processes and
+//! `lakesoul background_maintenance` runs compaction and cleanup.
 
 use std::ffi::OsString;
 
@@ -45,6 +46,9 @@ enum Command {
     /// Run only the subscription supervisor.
     #[command(name = "subscription_runner", disable_help_flag = true)]
     SubscriptionRunner(Passthrough),
+    /// Run compaction and cleanup together.
+    #[command(name = "background_maintenance", disable_help_flag = true)]
+    BackgroundMaintenance(Passthrough),
 }
 
 /// Arguments after the role subcommand, passed unchanged to the role's own
@@ -92,6 +96,12 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 ..ChildCommands::default()
             },
         ),
+        Command::BackgroundMaintenance(passthrough) => {
+            lakesoul_datafusion::background_maintenance::run_with_args(
+                "lakesoul background_maintenance",
+                passthrough.args,
+            )
+        }
     }
 }
 

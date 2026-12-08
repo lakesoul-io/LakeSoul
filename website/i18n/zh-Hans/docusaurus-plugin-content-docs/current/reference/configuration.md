@@ -16,7 +16,7 @@ SPDX-License-Identifier: Apache-2.0
 | 变量 | 含义 |
 | --- | --- |
 | `LAKESOUL_PG_URL` | JDBC 风格 PostgreSQL URL，例如 `jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtype=unspecified` |
-| `LAKESOUL_PG_SECONDARY_URL` | 可选的只读 standby，用于元数据查询 |
+| `LAKESOUL_PG_SECONDARY_URL` | 可选的只读 standby，用于一般元数据查询；元数据镜像使用主库 |
 | `LAKESOUL_PG_USERNAME` | 元数据用户 |
 | `LAKESOUL_PG_PASSWORD` | 元数据密码 |
 | `LAKESOUL_PG_POOL_SIZE` | 元数据连接池大小 |

@@ -17,6 +17,10 @@ warehouse:
   pvc:
     size: 20Gi
 
+backgroundMaintenance:
+  # One self-contained cluster, one metadata database: safe to enable here.
+  enabled: true
+
 worker:
   replicas: 1
   resources:
