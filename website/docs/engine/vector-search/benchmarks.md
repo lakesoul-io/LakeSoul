@@ -207,6 +207,7 @@ Measured on GIST-960 (nlist=1024, nprobe=64, bits=7):
 | v1 split, L2=1GiB | 0.9564 | 138.7 / 6.2ms | old layout |
 | **v2 split, L2=1GiB** | **0.9564** | **152.2 / 5.7ms** | mmap path |
 | v2 cold, L2=1MiB | **0.9564** | 3.0 / 341ms | ~3.1MB ex ranges per query |
+| v2 mixed, L2=128MiB | **0.9564** | 3.0 / 341ms | ~1.3MB ex ranges per query |
 
 Deep-Image-96 (nlist=1024, nprobe=32, bits=7, L2=1MiB): recall **0.9489** (same as default), ~1.07s per query, ~1.26MB ex ranges per query.
 
