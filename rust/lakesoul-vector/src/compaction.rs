@@ -21,7 +21,7 @@ use crate::rabitq::mutation::MutationState;
 use crate::rabitq::quantizer::QuantizedParams;
 use crate::rabitq::rotation::DynamicRotator;
 use crate::rabitq::segment::{
-    ClusterSegmentData, IndexHeader, IndexStore, SegmentEntry, read_segment_full, read_segments_bulk,
+    ClusterSegmentData, IndexHeader, IndexStore, SegmentEntry, read_segments_bulk,
     segment_filename, write_segment,
 };
 use crate::rabitq::simd;

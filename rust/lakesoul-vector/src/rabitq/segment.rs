@@ -12,7 +12,6 @@ use std::io::{Cursor, Read, Write};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crc32fast::Hasher;
 use object_store::buffered::BufWriter;

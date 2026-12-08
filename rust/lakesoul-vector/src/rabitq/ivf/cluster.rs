@@ -342,11 +342,6 @@ impl ClusterData {
         !self.ex_codes_packed.is_empty() && self.ex_codes_packed.len() == self.ids.len()
     }
 
-    /// Whether ex-code refinement is possible, resident or demand-read.
-    pub(crate) fn has_ex_data(&self) -> bool {
-        self.has_ex_codes() || !self.ex_spans.is_empty() || self.cold_ex.is_some()
-    }
-
     /// Compute the ex-code part of the distance for one vector, reading the
     /// packed codes from the L2 segment file when they are not resident.
     pub(crate) fn ex_dot(

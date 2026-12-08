@@ -4292,7 +4292,7 @@ unsafe fn ip_ex4_avx512(query: &[f32], packed: &[u8], dim: usize) -> f32 {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn ip_ex4_avx2(query: &[f32], packed: &[u8], dim: usize) -> f32 {
     use std::arch::x86_64::{
-        __m128i, _mm256_castps256_ps128, _mm256_cvtepu8_epi32, _mm256_cvtepi32_ps,
+        _mm256_castps256_ps128, _mm256_cvtepu8_epi32, _mm256_cvtepi32_ps,
         _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps,
         _mm_add_ps, _mm_cvtss_f32, _mm_cvtsi32_si128, _mm_hadd_ps, _mm_and_si128,
         _mm_set1_epi8, _mm_srli_epi16, _mm_unpacklo_epi8,

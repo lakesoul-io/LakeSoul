@@ -454,7 +454,7 @@ pub(super) fn search_source_batch_filtered<S: BatchClusterSource>(
         diagnostics.merge(output.diagnostics);
     }
     if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
-        let (ch, cm, cl, resident, max) = super::cluster_cache_stats();
+        let (ch, cm, _cl, resident, max) = super::cluster_cache_stats();
         eprintln!(
             "[batch-profile] queries={} cache_hits={} loads={} hits_total={} misses_total={} resident={} max={}",
             diagnostics.queries,

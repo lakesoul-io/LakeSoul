@@ -156,7 +156,7 @@ async fn write_cluster_chunk(
     flush: &mut ChunkFlush,
 ) -> Result<(), RabitqError> {
     use crate::rabitq::segment::{
-        ClusterSegmentData, pack_segment_ref, segment_filename, serialize_segment,
+        ClusterSegmentData, pack_segment_ref, segment_filename,
         write_segment,
     };
 
@@ -859,7 +859,7 @@ impl IvfRabitqBuilder {
             } => {
                 use crate::rabitq::segment::{
                     ClusterSegmentData, pack_filename, pack_segment_ref,
-                    segment_filename, serialize_segment, write_segment,
+                    segment_filename, write_segment,
                 };
 
                 index.flush_all_pending();
