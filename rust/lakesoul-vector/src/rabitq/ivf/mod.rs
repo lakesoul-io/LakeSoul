@@ -635,12 +635,6 @@ pub struct IvfRabitqIndex {
     invalid_masks: Vec<InvalidMask>,
     /// Number of physical records not masked by a delete/upsert mutation.
     live_vectors: usize,
-    /// Optional coarse layer over the fine centroids (opt-in, lazy selector).
-    coarse_centroids: Vec<Vec<f32>>,
-    /// Fine cluster ids assigned to each coarse centroid.
-    coarse_members: Vec<Vec<u32>>,
-    /// Number of coarse branches to probe before fine selection (0 = disabled).
-    coarse_nprobe: usize,
 }
 
 // ========================================================================
@@ -1051,9 +1045,6 @@ impl IvfRabitqIndex {
             rotator,
             invalid_masks,
             live_vectors,
-            coarse_centroids: Vec::new(),
-            coarse_members: Vec::new(),
-            coarse_nprobe: 0,
             clusters,
             ex_bits,
             ip_func,
@@ -1189,9 +1180,6 @@ impl IvfRabitqIndex {
             ex_bits,
             ip_func,
             key_kind: 0,
-                    coarse_centroids: Vec::new(),
-            coarse_members: Vec::new(),
-            coarse_nprobe: 0,
         })
     }
 
@@ -1817,9 +1805,6 @@ impl IvfRabitqIndex {
             ex_bits,
             ip_func,
             key_kind: 0,
-                    coarse_centroids: Vec::new(),
-            coarse_members: Vec::new(),
-            coarse_nprobe: 0,
         })
     }
 
@@ -1915,36 +1900,11 @@ impl IvfRabitqIndex {
         header: &IndexHeader,
         centroids: Vec<Vec<f32>>,
     ) -> Result<Self, RabitqError> {
-        let clusters: Vec<ClusterData> = centroids
+        let clusters = centroids
             .into_iter()
             .map(|centroid| ClusterData::new(centroid, header.padded_dim, header.ex_bits))
             .collect();
-        let mut index = Self::assemble(header, clusters, None)?;
-        index.maybe_enable_two_level();
-        Ok(index)
-    }
-
-    /// Opt-in two-level probe selection: coarse centroids are derived from the
-    /// loaded fine centroids, so no index format change is required.
-    fn maybe_enable_two_level(&mut self) {
-        let Ok(raw) = std::env::var("LAKESOUL_VECTOR_COARSE_NPROBE") else {
-            return;
-        };
-        let Ok(coarse_nprobe) = raw.trim().parse::<usize>() else {
-            return;
-        };
-        if coarse_nprobe == 0 || self.clusters.len() < 8 {
-            return;
-        }
-        let requested = std::env::var("LAKESOUL_VECTOR_COARSE_CLUSTERS")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .unwrap_or_else(|| (self.clusters.len() / 32).clamp(8, 64));
-        let coarse_count = requested.clamp(2, self.clusters.len());
-        let (centroids, members) = coarse_kmeans(&self.clusters, coarse_count);
-        self.coarse_centroids = centroids;
-        self.coarse_members = members;
-        self.coarse_nprobe = coarse_nprobe.min(coarse_count);
+        Self::assemble(header, clusters, None)
     }
 
     /// Select the `nprobe` nearest clusters for a query without touching any
@@ -1962,61 +1922,6 @@ impl IvfRabitqIndex {
             });
         }
         let rotated_query = self.rotator.rotate(query);
-        if self.coarse_nprobe > 0 && !self.coarse_members.is_empty() {
-            let mut coarse_scores: Vec<ClusterScore> = self
-                .coarse_centroids
-                .iter()
-                .enumerate()
-                .map(|(cid, centroid)| ClusterScore {
-                    id: cid,
-                    score: match self.metric {
-                        Metric::L2 => l2_distance_sqr(&rotated_query, centroid),
-                        Metric::InnerProduct => dot(&rotated_query, centroid),
-                    },
-                })
-                .collect();
-            let coarse_nprobe = self.coarse_nprobe.min(coarse_scores.len());
-            match self.metric {
-                Metric::L2 => {
-                }
-                Metric::InnerProduct => {
-                }
-            }
-            let mut candidates: Vec<usize> = Vec::new();
-            for score in coarse_scores.iter().take(coarse_nprobe) {
-                candidates.extend(self.coarse_members[score.id()].iter().map(|id| *id as usize));
-            }
-            candidates.sort_unstable();
-            candidates.dedup();
-            let mut cluster_scores: Vec<ClusterScore> = candidates
-                .into_iter()
-                .filter_map(|cid| {
-                    self.clusters.get(cid).map(|cluster| ClusterScore {
-                        id: cid,
-                        score: match self.metric {
-                            Metric::L2 => l2_distance_sqr(&rotated_query, &cluster.centroid),
-                            Metric::InnerProduct => dot(&rotated_query, &cluster.centroid),
-                        },
-                    })
-                })
-                .collect();
-            let nprobe = nprobe.max(1).min(cluster_scores.len());
-            if nprobe < cluster_scores.len() {
-                match self.metric {
-                    Metric::L2 => {
-                        cluster_scores.select_nth_unstable_by(nprobe, ClusterScore::l2_order);
-                    }
-                    Metric::InnerProduct => {
-                        cluster_scores.select_nth_unstable_by(nprobe, ClusterScore::ip_order);
-                    }
-                }
-            }
-            return Ok(cluster_scores
-                .into_iter()
-                .take(nprobe)
-                .map(|score| score.id())
-                .collect());
-        }
         let mut cluster_scores: Vec<ClusterScore> =
             Vec::with_capacity(self.clusters.len());
         for (cid, cluster) in self.clusters.iter().enumerate() {
@@ -3008,9 +2913,6 @@ impl IvfRabitqIndex {
             ip_func,
             key_kind: header.key_kind,
             live_vectors,
-                    coarse_centroids: Vec::new(),
-            coarse_members: Vec::new(),
-            coarse_nprobe: 0,
         })
     }
 
@@ -4099,9 +4001,6 @@ mod batch_search_tests {
             ex_bits,
             ip_func,
             key_kind: 0,
-            coarse_centroids: Vec::new(),
-            coarse_members: Vec::new(),
-            coarse_nprobe: 0,
         };
 
         // Batch search (unified memory layout)
@@ -4221,9 +4120,6 @@ mod batch_search_tests {
             ex_bits,
             ip_func,
             key_kind: 0,
-            coarse_centroids: Vec::new(),
-            coarse_members: Vec::new(),
-            coarse_nprobe: 0,
         };
 
         // Perform batch search
@@ -4596,9 +4492,6 @@ mod parallel_probe_tests {
             rotator,
             invalid_masks,
             live_vectors,
-            coarse_centroids: Vec::new(),
-            coarse_members: Vec::new(),
-            coarse_nprobe: 0,
             clusters,
             ex_bits: 0,
             ip_func: crate::rabitq::simd::select_excode_ipfunc(0),
@@ -4744,9 +4637,6 @@ mod build_pending_tests {
             ex_bits: 0,
             ip_func: crate::rabitq::simd::select_excode_ipfunc(0),
             key_kind: 0,
-            coarse_centroids: Vec::new(),
-            coarse_members: Vec::new(),
-            coarse_nprobe: 0,
         };
         let mut prepared = PreparedInsert::new(&index);
         let rows = 1025usize;
@@ -4824,9 +4714,6 @@ mod build_pending_tests {
                             total_bits - 1,
                         ),
                         key_kind: 0,
-                        coarse_centroids: Vec::new(),
-                        coarse_members: Vec::new(),
-                        coarse_nprobe: 0,
                     }
                 };
                 let mut expected = make_index();
@@ -4931,55 +4818,4 @@ mod build_pending_tests {
 /// Lazy-cluster cache counters (hits, misses, loads, resident bytes, budget).
 pub fn cluster_cache_stats() -> (u64, u64, u64, usize, usize) {
     lazy::cluster_cache_stats()
-}
-
-/// Deterministic k-means over fine centroids for the opt-in coarse layer.
-fn coarse_kmeans(
-    clusters: &[ClusterData],
-    coarse_count: usize,
-) -> (Vec<Vec<f32>>, Vec<Vec<u32>>) {
-    let dim = clusters.first().map_or(0, |cluster| cluster.centroid.len());
-    if dim == 0 || coarse_count == 0 {
-        return (Vec::new(), Vec::new());
-    }
-    let mut centroids: Vec<Vec<f32>> = (0..coarse_count)
-        .map(|index| {
-            let source = index * clusters.len() / coarse_count;
-            clusters[source].centroid.clone()
-        })
-        .collect();
-    let mut assignment = vec![0usize; clusters.len()];
-    for _ in 0..8 {
-        let mut sums = vec![vec![0f32; dim]; coarse_count];
-        let mut counts = vec![0usize; coarse_count];
-        for (cid, cluster) in clusters.iter().enumerate() {
-            let mut best = 0usize;
-            let mut best_distance = f32::INFINITY;
-            for (coarse_id, centroid) in centroids.iter().enumerate() {
-                let distance = l2_distance_sqr(&cluster.centroid, centroid);
-                if distance < best_distance {
-                    best_distance = distance;
-                    best = coarse_id;
-                }
-            }
-            assignment[cid] = best;
-            counts[best] += 1;
-            for (target, value) in sums[best].iter_mut().zip(cluster.centroid.iter()) {
-                *target += *value;
-            }
-        }
-        for (coarse_id, centroid) in centroids.iter_mut().enumerate() {
-            if counts[coarse_id] > 0 {
-                let scale = 1.0 / counts[coarse_id] as f32;
-                for (value, sum) in centroid.iter_mut().zip(sums[coarse_id].iter()) {
-                    *value = *sum * scale;
-                }
-            }
-        }
-    }
-    let mut members = vec![Vec::new(); coarse_count];
-    for (cid, coarse_id) in assignment.into_iter().enumerate() {
-        members[coarse_id].push(cid as u32);
-    }
-    (centroids, members)
 }

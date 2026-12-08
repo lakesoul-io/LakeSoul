@@ -374,9 +374,6 @@ impl IvfRabitqBuilder {
             ip_func,
             key_kind: header.key_kind,
             live_vectors: 0,
-            coarse_centroids: Vec::new(),
-            coarse_members: Vec::new(),
-            coarse_nprobe: 0,
         };
         let prepared = Box::new(super::PreparedInsert::new(&index));
         Ok(Self {
@@ -823,9 +820,6 @@ impl IvfRabitqBuilder {
                     ip_func,
                     key_kind,
                     live_vectors,
-                    coarse_centroids: Vec::new(),
-                    coarse_members: Vec::new(),
-                    coarse_nprobe: 0,
                 })
             }
 
