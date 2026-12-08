@@ -110,6 +110,8 @@ struct SegmentByteCache {
     seen: HashSet<String>,
     /// Keys currently being written/enqueued, to avoid duplicate fills.
     inflight: HashSet<String>,
+    /// Files referenced by demand-read (split) clusters: never evicted.
+    pinned: HashSet<String>,
     used: u64,
     capacity: u64,
     root: Option<PathBuf>,
@@ -142,6 +144,7 @@ impl SegmentByteCache {
             order: VecDeque::new(),
             seen: HashSet::new(),
             inflight: HashSet::new(),
+            pinned: HashSet::new(),
             used: 0,
             capacity,
             root,
@@ -199,6 +202,7 @@ impl SegmentByteCache {
             let _ = std::fs::remove_file(&path);
             return;
         }
+        let cleanup_path = path.clone();
         let old = self.entries.insert(
             key.clone(),
             CachedSegment {
@@ -214,7 +218,17 @@ impl SegmentByteCache {
             }
         }
         while self.used + size > self.capacity {
-            let Some(oldest) = self.order.pop_front() else { break; };
+            let Some(position) = self
+                .order
+                .iter()
+                .position(|candidate| !self.pinned.contains(candidate))
+            else {
+                // Everything left is pinned by split clusters: reject the new
+                // fill instead of evicting bytes the query path depends on.
+                let _ = std::fs::remove_file(&cleanup_path);
+                return;
+            };
+            let oldest = self.order.remove(position).unwrap();
             if let Some(removed) = self.entries.remove(&oldest) {
                 self.used = self.used.saturating_sub(removed.size);
                 let _ = std::fs::remove_file(&removed.path);
@@ -260,6 +274,80 @@ pub struct SegmentCacheStats {
     pub fill_bytes: u64,
     pub used_bytes: u64,
     pub seen: u64,
+}
+
+/// Keep one L2 segment file resident for the lifetime of the process.
+pub fn pin_cached_segment(cache_key: &str) {
+    if let Ok(mut cache) = segment_byte_cache().lock() {
+        cache.pinned.insert(cache_key.to_string());
+    }
+}
+
+/// Atomically verify a cached segment file exists and pin it, so eviction
+/// cannot delete it between the existence check and the first demand read.
+pub fn try_pin_cached_segment(cache_key: &str) -> bool {
+    let Ok(mut cache) = segment_byte_cache().lock() else {
+        return false;
+    };
+    let present = cache.entries.contains_key(cache_key)
+        || cache
+            .file_for(cache_key)
+            .map(|path| path.is_file())
+            .unwrap_or(false);
+    if present {
+        cache.pinned.insert(cache_key.to_string());
+    }
+    present
+}
+
+/// One memory-mapped L2 segment file. The mapping keeps the inode alive, so
+/// an external `rm` of the cache directory cannot break demand reads.
+pub type SegmentMapping = Arc<memmap2::Mmap>;
+
+fn segment_mappings() -> &'static Mutex<HashMap<String, SegmentMapping>> {
+    static MAPS: OnceLock<Mutex<HashMap<String, SegmentMapping>>> = OnceLock::new();
+    MAPS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Memory-map a cached segment and validate the embedded key. Map failures
+/// (missing/short/mismatched file) simply disable demand reads for that file.
+pub fn map_cached_segment(cache_key: &str) -> Option<SegmentMapping> {
+    if let Ok(maps) = segment_mappings().lock()
+        && let Some(mapping) = maps.get(cache_key)
+    {
+        return Some(Arc::clone(mapping));
+    }
+    let path = cached_segment_path(cache_key)?;
+    let file = std::fs::File::open(path).ok()?;
+    let mapping = unsafe { memmap2::Mmap::map(&file).ok()? };
+    let header = 4usize.checked_add(cache_key.len())?;
+    if mapping.len() < header {
+        return None;
+    }
+    let stored_len = u32::from_le_bytes(mapping[..4].try_into().ok()?) as usize;
+    if stored_len != cache_key.len() || &mapping[4..header] != cache_key.as_bytes() {
+        return None;
+    }
+    let mapping = Arc::new(mapping);
+    if let Ok(mut maps) = segment_mappings().lock() {
+        maps.insert(cache_key.to_string(), Arc::clone(&mapping));
+    }
+    Some(mapping)
+}
+
+/// Validate that a mapped segment covers one vector's packed ex bytes.
+pub fn validate_cached_ex(
+    mapping: &SegmentMapping,
+    body_start: u64,
+    ex_base: u64,
+    stride: u64,
+    payload: u32,
+) -> bool {
+    stride >= 8
+        && body_start
+            .saturating_add(ex_base)
+            .saturating_add(8 + u64::from(payload))
+            <= mapping.len() as u64
 }
 
 pub fn segment_cache_stats() -> SegmentCacheStats {
@@ -486,6 +574,15 @@ impl IndexStore {
 
     /// Read one segment's bytes, transparently resolving a packed ref
     /// (`<pack>#<offset>:<len>`) with a ranged GET.
+    /// Stable identity of one segment for the local byte cache.
+    pub fn segment_cache_key(&self, key: &str) -> String {
+        if let Some((pack, offset, len)) = parse_pack_segment_ref(key) {
+            format!("{}#{offset}:{len}", self.full_path(pack))
+        } else {
+            self.full_path(key).to_string()
+        }
+    }
+
     pub async fn segment_bytes(&self, key: &str) -> Result<Vec<u8>, RabitqError> {
         // Cache identity is the exact immutable segment, including the pack
         // object and byte range for packed layouts.
@@ -723,6 +820,11 @@ pub struct ClusterSegmentData {
     pub ids: Vec<IndexKey>,
     pub batch_data: Vec<u8>,
     pub ex_codes_packed: ExCodeStore,
+    /// Demand-read metadata for the ex-code array (packed layout + L2 cache).
+    pub ex_base: u64,
+    pub ex_stride: u64,
+    pub ex_payload: u32,
+    pub ex_split_key: Option<String>,
     pub f_add_ex: Vec<f32>,
     pub f_rescale_ex: Vec<f32>,
     pub delta: Vec<f32>,
@@ -758,8 +860,123 @@ pub async fn read_segment_full(
     istore: &IndexStore,
     key: &str,
 ) -> Result<ClusterSegmentData, RabitqError> {
+    let split = ex_split_enabled()
+        && cached_segment_path(&istore.segment_cache_key(key)).is_some();
+    read_segment_full_with_split(istore, key, split).await
+}
+
+/// Load one segment with an explicit keep/demand decision. Clusters decide
+/// this once, so a cluster is either fully demand-read or fully resident.
+pub async fn read_segment_full_with_split(
+    istore: &IndexStore,
+    key: &str,
+    split: bool,
+) -> Result<ClusterSegmentData, RabitqError> {
+    let cache_key = istore.segment_cache_key(key);
     let bytes = istore.segment_bytes(key).await?;
-    decode_segment_bytes(&bytes)
+    let mut data = decode_segment_bytes_split(&bytes, !split)?;
+    if split {
+        data.ex_split_key = Some(cache_key);
+    }
+    Ok(data)
+}
+
+/// Demand-read ex codes: keep only binary/ids/scalars in RAM and read the
+/// per-candidate packed ex-code bytes from the local L2 segment file.
+pub fn ex_split_enabled() -> bool {
+    #[cfg(not(unix))]
+    {
+        return false;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("LAKESOUL_VECTOR_EX_SPLIT").ok().as_deref(),
+            Some("1") | Some("true") | Some("on")
+        )
+    })
+}
+
+/// Path of one cached segment file inside the local L2 directory.
+pub fn cached_segment_path(cache_key: &str) -> Option<PathBuf> {
+    if crate::cache_config::config().index_ssd_bytes() == 0 {
+        return None;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in cache_key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let root = PathBuf::from(crate::cache_config::config().index_ssd_path());
+    Some(root.join("segments").join(format!("{hash:016x}.seg")))
+}
+
+/// Whether demand-read is safe: every cached segment could be pinned without
+/// exceeding the L2 budget. An index larger than L2 keeps the resident path.
+pub fn ex_split_safe() -> bool {
+    static SAFE: OnceLock<bool> = OnceLock::new();
+    *SAFE.get_or_init(ex_split_safe_uncached)
+}
+
+fn ex_split_safe_uncached() -> bool {
+    let capacity = crate::cache_config::config().index_ssd_bytes() as u64;
+    if capacity == 0 {
+        return false;
+    }
+    let root = PathBuf::from(crate::cache_config::config().index_ssd_path()).join("segments");
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total <= capacity.saturating_mul(9) / 10
+}
+
+/// Read one vector's packed ex-code bytes from a cached segment file.
+pub fn read_cached_ex_sync(cache_key: &str, offset: u64, len: usize, out: &mut Vec<u8>) -> bool {
+    let Some(path) = cached_segment_path(cache_key) else {
+        return false;
+    };
+    thread_local! {
+        static OPEN_FILES: std::cell::RefCell<HashMap<String, std::fs::File>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    OPEN_FILES.with(|files| {
+        let mut files = files.borrow_mut();
+        let file = if let Some(file) = files.get(cache_key) {
+            file
+        } else {
+            // Bound per-thread handles: deep tables touch thousands of
+            // segments, which would otherwise exhaust RLIMIT_NOFILE.
+            if files.len() >= 32 {
+                files.clear();
+            }
+            let Ok(file) = std::fs::File::open(&path) else {
+                return false;
+            };
+            files.insert(cache_key.to_string(), file);
+            files.get(cache_key).unwrap()
+        };
+        let header = 4usize + cache_key.as_bytes().len();
+        out.resize(len, 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            file.read_exact_at(out, header as u64 + offset).is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (file, header, offset);
+            false
+        }
+    })
 }
 
 /// Decode one serialized segment; used by single-object and pack-bulk reads.
@@ -785,6 +1002,17 @@ fn read_f32_values(
 }
 
 pub fn decode_segment_bytes(bytes: &[u8]) -> Result<ClusterSegmentData, RabitqError> {
+    let keep = std::env::var("LAKESOUL_VECTOR_EX_CODES")
+        .ok()
+        .as_deref()
+        != Some("0");
+    decode_segment_bytes_split(bytes, keep)
+}
+
+fn decode_segment_bytes_split(
+    bytes: &[u8],
+    keep_ex_codes: bool,
+) -> Result<ClusterSegmentData, RabitqError> {
     let mut r = Cursor::new(bytes);
 
     let mut magic = [0u8; 4];
@@ -825,15 +1053,21 @@ pub fn decode_segment_bytes(bytes: &[u8]) -> Result<ClusterSegmentData, RabitqEr
 
     let ec = rle!(r, u32) as usize;
     hup!(Some(&mut h), &(ec as u32).to_le_bytes());
-    let keep_ex_codes = std::env::var("LAKESOUL_VECTOR_EX_CODES")
-        .ok()
-        .as_deref()
-        != Some("0");
     let mut ex_codes_packed = ExCodeStore::with_capacity(if keep_ex_codes { ec } else { 0 });
+    let ex_base = r.position();
+    let mut ex_stride = 0u64;
+    let mut ex_payload = 0u32;
+    let mut ex_sizes_equal = true;
     let mut code = Vec::new();
-    for _ in 0..ec {
+    for i in 0..ec {
         let el = u64_to_usize(rle!(r, u64))?;
         hup!(Some(&mut h), &(el as u64).to_le_bytes());
+        if i == 0 {
+            ex_payload = el as u32;
+            ex_stride = (8 + el) as u64;
+        } else if el as u32 != ex_payload {
+            ex_sizes_equal = false;
+        }
         code.clear();
         code.resize(el, 0);
         r.read_exact(&mut code)?;
@@ -842,6 +1076,8 @@ pub fn decode_segment_bytes(bytes: &[u8]) -> Result<ClusterSegmentData, RabitqEr
             ex_codes_packed.push(&code);
         }
     }
+    let ex_stride = if ex_sizes_equal { ex_stride } else { 0 };
+    let ex_payload = if ex_sizes_equal { ex_payload } else { 0 };
 
     let f_add_ex = read_f32_values(&mut r, &mut h, nv)?;
     let f_rescale_ex = read_f32_values(&mut r, &mut h, nv)?;
@@ -864,6 +1100,10 @@ pub fn decode_segment_bytes(bytes: &[u8]) -> Result<ClusterSegmentData, RabitqEr
         ids,
         batch_data,
         ex_codes_packed,
+        ex_base,
+        ex_stride,
+        ex_payload,
+        ex_split_key: None,
         f_add_ex,
         f_rescale_ex,
         delta,

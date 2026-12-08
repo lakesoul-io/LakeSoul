@@ -603,6 +603,12 @@ fn search_tile<S: BatchClusterSource>(
     }
 
     if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
+        let (split_clusters, store_clusters, hits, misses) =
+            crate::rabitq::ivf::cluster::ex_split_stats();
+        eprintln!(
+            "[ex-split] span_clusters={split_clusters} store_clusters={store_clusters} \n\
+             ex_dot_hits={hits} ex_dot_misses={misses}"
+        );
         eprintln!(
             "[batch-time] clusters={} load_ms={:.1} scan_ms={:.1}",
             diagnostics.cluster_visits,
@@ -780,21 +786,21 @@ fn scan_cluster_block_major(
                 mask &= mask - 1;
                 let position = start + lane;
                 let mut distance = estimates[lane];
-                if index.ex_bits > 0 && cluster.has_ex_codes() {
-                    diagnostics.refinements += 1;
-                    distance = crate::rabitq::fastscan_kernel::refine_distance_with_ex(
+                if index.ex_bits > 0
+                    && let Some(ex_dot) = cluster.ex_dot(
+                        position,
                         &precomputed.rotated_query,
-                        cluster.ex_codes_packed.get(position),
                         index.padded_dim,
+                        index.ip_func,
                         index.ex_bits,
-                        ip[lane],
-                        precomputed.binary_scale,
-                        precomputed.kbx_sum_q,
-                        probe.g_add,
-                        cluster.f_add_ex[position],
-                        cluster.f_rescale_ex[position],
-                        Some(index.ip_func),
-                    );
+                    )
+                {
+                    diagnostics.refinements += 1;
+                    let total_term =
+                        precomputed.binary_scale * ip[lane] + ex_dot + precomputed.kbx_sum_q;
+                    distance = cluster.f_add_ex[position]
+                        + probe.g_add
+                        + cluster.f_rescale_ex[position] * total_term;
                 }
                 if !distance.is_finite() {
                     continue;

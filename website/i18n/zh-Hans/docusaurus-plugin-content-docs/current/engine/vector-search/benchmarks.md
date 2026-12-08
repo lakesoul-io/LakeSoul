@@ -160,6 +160,32 @@ PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
 
 `total_bits` 的校验已从 `{1,3,7}` 放宽到 **1..=9**（Python `create_table`、Rust 构建/compaction/reader 一致），旧索引格式不变。
 
+### 3.2 core/ex 拆分（实验特性）
+
+默认关闭，设置 `LAKESOUL_VECTOR_EX_SPLIT=1` 开启。L1 只保留 binary code + ids + 标量（core），ex codes 不再随 cluster 常驻；重排某个候选时按其位置从本地 L2 segment 文件中 `mmap` 读取该向量的 ex bytes。mmap 会保持 inode 存活，外部删除缓存目录也不会让已映射的簇失效；加载时逐簇做 all-or-nothing 校验，任一 segment 无法映射/校验失败就整簇回退为 ex 常驻，保证 recall 不变。索引总量超过 L2 的 90% 时全局回退到原路径（ex 常驻）。
+
+GIST-960（nlist=1024，nprobe=64，L1=512MiB，L2=1GiB，batch 200）：
+
+| 模式 | single QPS / p50 | batch QPS | recall | RSS 单/批 |
+|---|---:|---:|---:|---:|
+| 默认（ex 常驻） | 80.8 / 11.6ms | 372.3 | 0.9564 | 1202/2003 MB |
+| **core/ex 拆分** | **147.0 / 5.7ms** | **1139.1** | **0.9564** | 1335/1468 MB |
+
+Deep-Image-96（nlist=1024，nprobe=32，L1=512MiB，**L2=2GiB**，batch 200）：
+
+| 模式 | single QPS / p50 | batch QPS | recall |
+|---|---:|---:|---:|
+| 默认（ex 常驻） | 57.8 / 16.8ms | 162.2 | 0.9489 |
+| **core/ex 拆分** | **105.2 / 8.6ms** | **224.2** | **0.9489** |
+
+说明：
+
+- 拆分模式下 `VmRSS` 会包含 mmap 的文件页（可回收，非匿名内存），因此 RSS 数字高于 pread 版本；匿名内存和 L1 常驻量实际明显下降；
+- Deep 在 L2=1GiB（索引 1.54GB）时守卫自动禁用拆分，回到默认路径，recall 与默认完全一致；
+- 冷启动（L2 全空）下实测 recall 与默认一致：文件未就绪的簇走 ex 常驻，文件就绪后按簇拆分；
+- 当前为实验开关，默认关闭；非 Unix 平台自动禁用。
+
+
 ## 4. 查询：index vs exact，单查 vs batch
 
 格式：**单查 QPS / p50 / p90 / p99 / first_ms；batch QPS（nq）；recall；单查 RSS / batch RSS**。

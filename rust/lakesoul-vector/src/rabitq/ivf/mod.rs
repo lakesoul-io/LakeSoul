@@ -938,6 +938,7 @@ impl IvfRabitqIndex {
                 ids_birth: Vec::new(),
                 batch_data: Vec::new(),
                 ex_codes_packed: ExCodeStore::default(),
+                ex_spans: Vec::new(),
                 f_add_ex: Vec::new(),
                 f_rescale_ex: Vec::new(),
                 delta: Vec::new(),
@@ -1746,6 +1747,7 @@ impl IvfRabitqIndex {
             }
 
             let mut cluster = ClusterData {
+                ex_spans: Vec::new(),
                 centroid,
                 ids_version: vec![0; ids.len()],
                 ids_birth: vec![0; ids.len()],
@@ -3106,6 +3108,10 @@ impl crate::rabitq::segment::ClusterSegmentData {
             ids,
             batch_data,
             ex_codes_packed,
+            ex_base: 0,
+            ex_stride: 0,
+            ex_payload: 0,
+            ex_split_key: None,
             f_add_ex,
             f_rescale_ex,
             delta,

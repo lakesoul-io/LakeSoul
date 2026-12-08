@@ -627,6 +627,7 @@ impl IvfRabitqBuilder {
                         ids_birth: Vec::new(),
                         batch_data: Vec::new(),
                         ex_codes_packed: ExCodeStore::default(),
+                        ex_spans: Vec::new(),
                         f_add_ex: Vec::new(),
                         f_rescale_ex: Vec::new(),
                         delta: Vec::new(),

@@ -160,6 +160,32 @@ Estimator paths:
 
 `total_bits` validation is relaxed from `{1,3,7}` to **1..=9** in Python `create_table` and the Rust build/compaction/reader paths; existing index formats are unchanged.
 
+### 3.2 core/ex split (experimental)
+
+Off by default; set `LAKESOUL_VECTOR_EX_SPLIT=1` to enable. L1 keeps only binary codes, ids and scalars (core); ex codes are no longer resident and are read per candidate from the local L2 segment file through an `mmap` (the mapping keeps the inode alive, so deleting the cache directory cannot break already-mapped clusters). Each cluster loads all-or-nothing: if any segment cannot be mapped/validated, the whole cluster falls back to resident ex codes. When the index exceeds 90% of the L2 budget the split path is disabled globally.
+
+GIST-960 (nlist=1024, nprobe=64, L1=512MiB, L2=1GiB, batch 200):
+
+| Mode | Single QPS / p50 | Batch QPS | recall |
+|---|---:|---:|---:|
+| default (ex resident) | 80.8 / 11.6ms | 372.3 | 0.9564 |
+| **core/ex split** | **147.0 / 5.7ms** | **1139.1** | **0.9564** |
+
+Deep-Image-96 (nlist=1024, nprobe=32, L1=512MiB, **L2=2GiB**, batch 200):
+
+| Mode | Single QPS / p50 | Batch QPS | recall |
+|---|---:|---:|---:|
+| default (ex resident) | 57.8 / 16.8ms | 162.2 | 0.9489 |
+| **core/ex split** | **105.2 / 8.6ms** | **224.2** | **0.9489** |
+
+Notes:
+
+- Under split, `VmRSS` includes reclaimable file-backed mmap pages, so RSS looks higher than the pread variant while resident anonymous memory drops;
+- With Deep at L2=1GiB (1.54GB index) the guard disables the split path, matching default recall exactly;
+- Cold start (empty L2) has the same recall: unready clusters stay resident and split once files exist;
+- Experimental and off by default; disabled on non-Unix platforms.
+
+
 ## 4. Queries: index vs exact, single vs batch
 
 Format: **single QPS / p50 / p90 / p99 / first_ms; batch QPS (nq); recall; single RSS / batch RSS**.

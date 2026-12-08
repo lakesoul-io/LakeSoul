@@ -27,7 +27,7 @@ use crate::rabitq::key::IndexKey;
 use crate::rabitq::mutation::MutationState;
 use crate::rabitq::segment::{
     IndexHeader, IndexStore, SegmentEntry, group_by_cluster, read_segment_centroid,
-    read_segment_full, read_selector,
+    read_selector,
 };
 
 /// The store guard prevents address reuse while a cached payload is retained.
@@ -402,14 +402,70 @@ impl LazyIvfIndex {
             ));
         };
         let istore = IndexStore::new(self.store.clone(), self.index_prefix.clone());
+        // All-or-nothing demand read: only split a cluster when every one of
+        // its segment files is resident in L2 and can be pinned. Any failure
+        // falls back to the resident layout, so refinement never disappears.
+        let cache_keys: Vec<String> = entries
+            .iter()
+            .map(|entry| istore.segment_cache_key(&entry.segment_filename))
+            .collect();
+        let mut split = crate::rabitq::segment::ex_split_enabled()
+            && crate::rabitq::segment::ex_split_safe()
+            && !cache_keys.is_empty();
+        if split {
+            for key in &cache_keys {
+                if !crate::rabitq::segment::try_pin_cached_segment(key) {
+                    split = false;
+                    break;
+                }
+            }
+        }
         let mut datas = Vec::with_capacity(entries.len());
-        for entry in entries {
+        for (entry, cache_key) in entries.iter().zip(&cache_keys) {
             if is_cancelled(cancel) {
                 return Err(cancelled_error());
             }
-            let mut data = read_segment_full(&istore, &entry.segment_filename).await?;
+            let mut data = crate::rabitq::segment::read_segment_full_with_split(
+                &istore,
+                &entry.segment_filename,
+                split,
+            )
+            .await?;
+            if split {
+                data.ex_split_key = Some(cache_key.clone());
+            }
             data.birth_version = entry.birth_version;
             datas.push(data);
+        }
+        if split
+            && !datas.iter().all(|data| {
+                data.ex_split_key
+                    .as_deref()
+                    .and_then(crate::rabitq::segment::map_cached_segment)
+                    .is_some_and(|mapping| {
+                        let body_start = 4 + data.ex_split_key.as_ref().map_or(0, |k| k.len()) as u64;
+                        crate::rabitq::segment::validate_cached_ex(
+                            &mapping,
+                            body_start,
+                            data.ex_base,
+                            data.ex_stride,
+                            data.ex_payload,
+                        )
+                    })
+            })
+        {
+            let mut repair = Vec::with_capacity(entries.len());
+            for entry in entries.iter() {
+                let mut data = crate::rabitq::segment::read_segment_full_with_split(
+                    &istore,
+                    &entry.segment_filename,
+                    false,
+                )
+                .await?;
+                data.birth_version = entry.birth_version;
+                repair.push(data);
+            }
+            datas = repair;
         }
         if is_cancelled(cancel) {
             return Err(cancelled_error());
