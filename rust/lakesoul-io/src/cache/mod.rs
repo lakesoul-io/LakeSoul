@@ -73,38 +73,102 @@ pub fn lakesoul_cache_stats() -> Option<LakesoulCacheStatsSnapshot> {
     })
 }
 
+/// Default L2 (local disk) cache capacity when `LAKESOUL_CACHE_SIZE` is unset.
+const DEFAULT_CACHE_SIZE_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Parse a human-readable byte size such as `512MiB`, `1GiB`, `1024KiB`,
+/// `1048576` or `0`.
+///
+/// The previous implementation sliced the last three bytes off the string with
+/// `split_off`, which panicked for values shorter than three bytes (for
+/// example `LAKESOUL_CACHE_SIZE=0`) and silently truncated any unit it did not
+/// recognise.  Parse defensively instead: unknown or malformed values yield
+/// `None` and fall back to the documented default.
+fn parse_byte_size(value: &str) -> Option<usize> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let (number, multiplier) = [
+        ("kib", 1024usize),
+        ("mib", 1024 * 1024),
+        ("gib", 1024 * 1024 * 1024),
+        ("tib", 1024usize.pow(4)),
+        ("kb", 1_000),
+        ("mb", 1_000_000),
+        ("gb", 1_000_000_000),
+        ("tb", 1_000_000_000_000),
+        ("b", 1),
+    ]
+    .into_iter()
+    .find_map(|(suffix, multiplier)| {
+        lowered
+            .strip_suffix(suffix)
+            .map(|number| (number, multiplier))
+    })
+    .unwrap_or((lowered.as_str(), 1));
+    let number = number.trim().parse::<usize>().ok()?;
+    number.checked_mul(multiplier)
+}
+
+/// Smallest explicitly configured L2 capacity that behaves well.
+///
+/// The page cache evicts whole 4 MiB pages.  With a capacity that is small
+/// relative to the data files a cold scan of a 10M-row table touches (25 GiB
+/// here), a 512 MiB cache thrashed so badly that the first query spent
+/// 148-352 s in plan setup, while disabling the cache took 8.7 s and a 2 GiB
+/// cache 29.8 s.  An explicit setting below this floor is therefore disabled
+/// with a warning (matching `LAKESOUL_CACHE_SIZE=0` semantics) instead of
+/// silently degrading.  `LAKESOUL_CACHE_MIN_BYTES` overrides the floor.
+const MIN_USEFUL_EXPLICIT_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// Apply the explicit-cache floor: `0` stays disabled, sizes below the floor
+/// are disabled, and the environment can lower the floor for small datasets.
+fn clamp_explicit_cache_size(configured: usize, floor: usize) -> usize {
+    if configured == 0 || configured >= floor {
+        configured
+    } else {
+        0
+    }
+}
+
 /// Get and init Lakesoul Cache
 pub(crate) fn get_lakesoul_cache() -> Arc<DiskCache> {
     LAKESOUL_CACHE
         .get_or_init(|| -> Arc<DiskCache> {
-            let cache_size = {
-                match std::env::var("LAKESOUL_CACHE_SIZE") {
-                    Ok(mut s) => {
-                        info!("LAKESOUL_CACHE_SIZE: {}", s);
-                        match s.split_off(s.len() - 3).as_str() {
-                            "KiB" => s.parse::<usize>().unwrap_or(1) * 1024,
-                            "MiB" => s.parse::<usize>().unwrap_or(1) * 1024 * 1024,
-                            "GiB" => {
-                                info!("LAKESOUL_CACHE_SIZE: {}", s);
-                                s.parse::<usize>().unwrap_or(1) * 1024 * 1024 * 1024
-                            }
-                            "TiB" => {
-                                s.parse::<usize>().unwrap_or(1)
-                                    * 1024
-                                    * 1024
-                                    * 1024
-                                    * 1024
-                            }
-                            _ => {
-                                info!("LAKESOUL_CACHE_SIZE: {}", s);
-                                1024 * 1024 * 1024
-                            }
+            let floor = std::env::var("LAKESOUL_CACHE_MIN_BYTES")
+                .ok()
+                .and_then(|raw| parse_byte_size(&raw))
+                .unwrap_or(MIN_USEFUL_EXPLICIT_CACHE_BYTES);
+            let cache_size = match std::env::var("LAKESOUL_CACHE_SIZE") {
+                Ok(raw) => match parse_byte_size(&raw) {
+                    Some(bytes) => {
+                        let effective = clamp_explicit_cache_size(bytes, floor);
+                        if effective == 0 && bytes > 0 {
+                            warn!(
+                                requested_bytes = bytes,
+                                floor_bytes = floor,
+                                "LAKESOUL_CACHE_SIZE is below the useful floor; \
+                                 disabling the L2 data cache (set \
+                                 LAKESOUL_CACHE_MIN_BYTES to override)"
+                            );
+                            0
+                        } else {
+                            info!("LAKESOUL_CACHE_SIZE: {} ({} bytes)", raw, bytes);
+                            bytes
                         }
                     }
-                    Err(_) => 1024 * 1024 * 1024,
-                }
+                    None => {
+                        warn!(
+                            "ignoring invalid LAKESOUL_CACHE_SIZE={:?}; using {} bytes",
+                            raw, DEFAULT_CACHE_SIZE_BYTES
+                        );
+                        DEFAULT_CACHE_SIZE_BYTES
+                    }
+                },
+                Err(_) => DEFAULT_CACHE_SIZE_BYTES,
             };
-            info!("LAKESOUL_CACHE_SIZE: {}", cache_size);
             Arc::new(DiskCache::new(cache_size, LAKESOUL_CACHE_PAGE_BYTES))
         })
         .clone()
@@ -112,7 +176,24 @@ pub(crate) fn get_lakesoul_cache() -> Arc<DiskCache> {
 
 #[cfg(test)]
 pub mod test {
+    #[test]
+    fn explicit_small_l2_capacity_is_disabled_by_floor() {
+        const GIB: usize = 1024 * 1024 * 1024;
+        // Disabled stays disabled; sizes below the floor become disabled
+        // (measured 512 MiB cold-query plan setup: 148-352 s vs 8.7 s off).
+        assert_eq!(clamp_explicit_cache_size(0, 2 * GIB), 0);
+        assert_eq!(clamp_explicit_cache_size(512 * 1024 * 1024, 2 * GIB), 0);
+        assert_eq!(clamp_explicit_cache_size(2 * GIB, 2 * GIB), 2 * GIB);
+        assert_eq!(clamp_explicit_cache_size(4 * GIB, 2 * GIB), 4 * GIB);
+        // An explicit lower floor (small datasets) keeps a 512 MiB cache.
+        assert_eq!(
+            clamp_explicit_cache_size(512 * 1024 * 1024, 256 * 1024 * 1024),
+            512 * 1024 * 1024
+        );
+    }
+
     use crate::cache::ReadThroughCache;
+    use crate::cache::clamp_explicit_cache_size;
     use crate::cache::disk_cache::DiskCache;
     use crate::cache::paging::PageCache;
     use crate::cache::stats::{AtomicIntCacheStats, CacheReadStats};
@@ -126,6 +207,40 @@ pub mod test {
     use parquet::arrow::ArrowWriter;
     use std::sync::Arc;
     use url::Url;
+
+    /// Regression for the `LAKESOUL_CACHE_SIZE=0` panic: the old parser did
+    /// `s.split_off(s.len() - 3)` and aborted the process for strings shorter
+    /// than three bytes. Every accepted form must parse to the documented
+    /// number of bytes.
+    #[test]
+    fn parses_cache_size_units_and_short_values() {
+        for (input, expected) in [
+            ("0", Some(0)),
+            ("1", Some(1)),
+            ("1024", Some(1024)),
+            ("512MiB", Some(512 * 1024 * 1024)),
+            ("1GiB", Some(1024 * 1024 * 1024)),
+            ("2TiB", Some(2 * 1024usize.pow(4))),
+            ("64KiB", Some(64 * 1024)),
+            ("1KiB", Some(1024)),
+            ("8mb", Some(8_000_000)),
+            ("100b", Some(100)),
+            ("  256 MiB ", Some(256 * 1024 * 1024)),
+        ] {
+            assert_eq!(
+                super::parse_byte_size(input),
+                expected,
+                "unexpected parse for {input:?}"
+            );
+        }
+        for invalid in ["", " ", "abc", "MiB", "1.5GiB", "-1", "12XiB"] {
+            assert_eq!(
+                super::parse_byte_size(invalid),
+                None,
+                "expected {invalid:?} to be rejected"
+            );
+        }
+    }
 
     fn test_parquet_bytes() -> Vec<u8> {
         let schema = Arc::new(Schema::new(vec![

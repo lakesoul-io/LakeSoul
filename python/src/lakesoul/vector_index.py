@@ -26,6 +26,7 @@ Usage::
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from typing import Any
 
 from . import index as _index
@@ -41,6 +42,8 @@ from .index import (
 
 # Re-exported for compatibility with earlier imports.
 __all__ = [
+    "estimate_vector_index_size",
+    "estimate_vector_key_bytes",
     "ShardInfo",
     "build_partition_vector_index",
     "build_table_vector_index",
@@ -48,6 +51,7 @@ __all__ = [
     "drop_vector_index",
     "declare_vector_index",
     "gc_dropped_vector_index_objects",
+    "gc_vector_index_objects",
     "rerank_by_distance",
 ]
 
@@ -75,6 +79,8 @@ def _build_shard(
         rotator_type=config.get("rotator_type", "FhtKac"),
         seed=config.get("seed", 42),
         use_faster_config=config.get("use_faster_config", True),
+        rebuild_mode=config.get("rebuild_mode", "auto"),
+        max_delta_ratio=float(config.get("max_delta_ratio", 1.0)),
     )
 
 
@@ -444,6 +450,103 @@ def declare_vector_index(
     )
 
 
+def gc_vector_index_objects(
+    table_name: str,
+    namespace: str,
+    *,
+    column: str,
+    partitions: Sequence[str] | None = None,
+    grace_seconds: float = 0.0,
+    keep_generations: int = 1,
+    store_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Reclaim superseded vector-index generations of a table.
+
+    Every compaction (automatic drift rebuild or ``rebuild_vector_index``)
+    writes one complete new generation and keeps the previous one, so the
+    index directory grows by one generation per rebuild until these
+    generations are collected. This is the maintenance-side sweep: for each
+    (partition, bucket) shard it drops the generations that the current commit
+    no longer references, respecting current pins/leases, ``keep_generations``
+    and a reader-protection ``grace_seconds``.
+
+    Run it in a maintenance window (or with the object-store GC of the
+    datafusion worker). Use a grace of at least a few minutes when readers may
+    be serving the table concurrently; ``grace_seconds=0`` is appropriate for
+    an offline reclaim.
+
+    Args:
+        table_name: LakeSoul table name.
+        namespace: LakeSoul namespace.
+        column: vector column whose index generations should be swept.
+        partitions: partition descriptors to sweep; ``None`` means every
+            partition of the table.
+        grace_seconds: reader-protection period before objects are deleted.
+        keep_generations: number of recent generations to keep (default 1).
+        store_config: object-store configuration; ``None`` means local storage.
+
+    Returns:
+        Dict with ``status``, ``table_name``, ``namespace``, ``vector_column``
+        and aggregated ``shards_scanned`` / ``commits_deleted`` /
+        ``objects_deleted`` / ``bytes_deleted``, plus per-shard ``details``.
+    """
+    from ._lib.vector import gc_shard_vector_index as _gc_shard
+
+    store_config = dict(store_config) if store_config else {"type": "local"}
+    client = _index.NativeMetadataClient.from_env()
+    table_info = client.get_table_info_by_name(table_name, namespace)
+    _, pk_cols = client.get_partition_and_pk_cols(table_info)
+    if not pk_cols:
+        raise ValueError(f"Table '{table_name}' has no primary key columns defined.")
+    pk_columns = list(pk_cols)
+    if partitions is None:
+        partitions = [
+            pinfo.partition_desc
+            for pinfo in client.get_all_partition_info(table_info.table_id)
+        ]
+    totals = {
+        "status": "ok",
+        "table_name": table_name,
+        "namespace": namespace,
+        "vector_column": column,
+        "shards_scanned": 0,
+        "commits_deleted": 0,
+        "objects_deleted": 0,
+        "bytes_deleted": 0,
+        "orphan_shards_deleted": 0,
+        "details": [],
+    }
+    for partition_desc in sorted(set(partitions)):
+        for shard in _index.group_files_by_shard(
+            client, table_info.table_id, partition_desc, pk_columns
+        ):
+            if not shard.file_paths:
+                continue
+            report = _gc_shard(
+                store_config=store_config,
+                file_paths=list(shard.file_paths),
+                vector_column=column,
+                grace_seconds=float(grace_seconds),
+                keep_generations=int(keep_generations),
+            )
+            totals["shards_scanned"] += 1
+            for key in (
+                "commits_deleted",
+                "objects_deleted",
+                "bytes_deleted",
+                "orphan_shards_deleted",
+            ):
+                totals[key] += int(report.get(key, 0) or 0)
+            totals["details"].append(
+                {
+                    "partition_desc": partition_desc,
+                    "bucket": shard.bucket_id,
+                    **report,
+                }
+            )
+    return totals
+
+
 def gc_dropped_vector_index_objects(
     table_name: str,
     namespace: str,
@@ -527,3 +630,47 @@ def rerank_by_distance(
         raise ValueError(f"Unknown metric: {metric}")
 
     return table.take(pa.array(top_indices.tolist(), type=pa.int64()))
+
+def estimate_vector_index_size(
+    shard_vector_counts: Sequence[int],
+    *,
+    dim: int,
+    total_bits: int,
+    nlist: int,
+    key_bytes: int,
+    delta_ratio: float = 0.1,
+) -> dict[str, Any]:
+    """Estimate serialized index bytes before building, without reading data.
+
+    The formula is calibrated against real builds (dim=768, int64 key,
+    nlist=256: error < 2%).  Use :func:`estimate_vector_key_bytes` to obtain
+    ``key_bytes`` from the table schema; when it returns ``None`` (variable
+    width keys) pass a measured average width instead.
+
+    Returns:
+        ``{"total_bytes": int, "per_shard": list[int], "per_vector_bytes": int,
+        "delta_ratio": float}``.
+    """
+    from ._lib.vector import estimate_vector_index_bytes
+
+    return estimate_vector_index_bytes(
+        list(shard_vector_counts),
+        int(dim),
+        int(total_bits),
+        int(nlist),
+        int(key_bytes),
+        float(delta_ratio),
+    )
+
+
+def estimate_vector_key_bytes(
+    schema: Any, pk_columns: Sequence[str]
+) -> int | None:
+    """Arrow-row encoded primary-key width, for :func:`estimate_vector_index_size`.
+
+    Returns ``None`` for variable-width key columns (strings/binary), where the
+    estimator callers should supply an average width instead.
+    """
+    from ._lib.vector import estimate_vector_key_bytes as _estimate
+
+    return _estimate(schema, list(pk_columns))

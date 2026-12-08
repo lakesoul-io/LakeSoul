@@ -189,6 +189,44 @@ lazy, `0` forces eager. Small shards keep the eager cache, which has lower
 per-query overhead; exact re-rank still reads candidates through the block
 path below.
 
+### 3.6 Run consolidation (compaction)
+
+Incremental writes never rewrite the base: every commit appends a delta run to
+each touched cluster, so a cluster's query path is `base + run₁ + … + runₙ`. The
+consolidation worker rewrites a chosen group of runs into fewer encoded runs
+without changing the visible row set:
+
+```
+cut        pick up to four runs of one cluster that are safe to merge
+proof      prove the candidate's coverage (which data files it stands for)
+definition confirm the cut is still the live definition of the shard
+pin        pin the read views the merge will read
+mutation   check the mutation chain and per-run immutable sizes
+merge      re-encode the selected runs (measured as ~0 ms over the read)
+publish    commit one encoded-run replacement, validated against the cut
+           identity, lease, CAS, staging prefix and metadata budget
+```
+
+A publication replaces the selected runs atomically: readers see either the old
+runs or the replacement. Rows, tombstones and the coverage proof therefore never
+change during compaction — only the physical layout does. The pass is bounded
+(shards per claim, runs per publication, metadata bytes, duration, attempts per
+shard), and a shard that exceeds the budget is skipped until the next pass.
+
+**Trigger.** For each cluster: it is *cuttable* when it holds at least two runs
+with `segment_version > 0`; it *needs merging* when it is cuttable and either its
+run count exceeds `max-segments-per-cluster` (default 8) or a watermark debt
+(segments / bytes / mutations) fired for the shard. A shard with work is visited
+once per claim page.
+
+**Two profiles** (`--profile=online` / `--profile=maintenance`) decide how
+aggressive the worker is: the online profile defers consolidation and keeps a
+50 ms poll; the maintenance profile enables bounded and watermark consolidation,
+lowers the watermark to 2–3 runs per cluster and polls every 20 ms. The
+`remaining` contract — more shards to visit, or this pass had debt and published
+work — is what lets the worker stop deterministically; it is covered by contract
+tests and is not something operators should try to force.
+
 ## 4. Query execution
 
 Entry points are DataFusion SQL (`ORDER BY array_distance(...) LIMIT k` becomes

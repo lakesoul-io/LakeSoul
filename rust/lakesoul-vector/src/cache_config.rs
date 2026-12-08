@@ -34,8 +34,21 @@ pub const ENV_DISK_BYTES: &str = "LAKESOUL_CACHE_SIZE";
 /// Public: lazy-cluster mode (`auto`, `1`, `0`).
 pub const ENV_LAZY_INDEX: &str = "LAKESOUL_VECTOR_LAZY_INDEX";
 
+/// Legacy fixed L1 budget, kept for deployments that opt into the old
+/// per-cache defaults through an explicit legacy variable.
 const DEFAULT_MEMORY_BYTES: usize = 512 * 1024 * 1024;
 const DEFAULT_DISK_BYTES: usize = 1024 * 1024 * 1024;
+/// Adaptive budget: a fraction of the machine/cgroup memory limit.
+const ADAPTIVE_MEMORY_FRACTION: f64 = 0.40;
+const ADAPTIVE_MEMORY_MIN_BYTES: usize = 1024 * 1024 * 1024;
+const ADAPTIVE_MEMORY_MAX_BYTES: usize = 32 * 1024 * 1024 * 1024;
+/// Cache split of the adaptive budget.  `cluster` (loaded shard indexes) and
+/// `snapshot` (pinned whole-table snapshots) hold `Arc` references to the same
+/// objects, so their budgets intentionally overlap: resident memory is bounded
+/// by `max(cluster, snapshot) + block`, not by their sum.
+const CLUSTER_FRACTION: usize = 60;
+const SNAPSHOT_FRACTION: usize = 60;
+const BLOCK_FRACTION: usize = 15;
 const DEFAULT_BLOCK_TARGET_BYTES: usize = 256 * 1024;
 
 /// The effective vector-cache configuration for this process.
@@ -82,12 +95,23 @@ impl LazyMode {
 impl VectorCacheConfig {
     /// Parse the environment once; later changes are intentionally ignored,
     /// matching the process-wide `LazyLock` caches these values configure.
+    ///
+    /// When `LAKESOUL_VECTOR_MEMORY_BYTES` (or a legacy memory variable) is
+    /// absent the budget is derived from the machine/cgroup memory limit
+    /// ([`detect_memory_total`]): 40% clamped to 1 GiB..32 GiB.  This keeps
+    /// large tables usable out of the box without operators sizing caches by
+    /// hand; explicit variables keep overriding it.
     pub fn from_env() -> Self {
-        let memory = env_bytes(ENV_MEMORY_BYTES)
+        Self::from_env_with_total(detect_memory_total())
+    }
+
+    fn from_env_with_total(total_memory: Option<usize>) -> Self {
+        let explicit_memory = env_bytes(ENV_MEMORY_BYTES)
             .or_else(|| env_bytes("LAKESOUL_INDEX_MEMORY_BYTES"))
             .or_else(|| env_bytes("LAKESOUL_INDEX_CACHE_BYTES"))
-            .or_else(|| env_bytes("LAKESOUL_VECTOR_INDEX_CACHE_BYTES"))
-            .unwrap_or(DEFAULT_MEMORY_BYTES);
+            .or_else(|| env_bytes("LAKESOUL_VECTOR_INDEX_CACHE_BYTES"));
+        let adaptive = explicit_memory.is_none();
+        let memory = explicit_memory.unwrap_or_else(|| adaptive_memory_bytes(total_memory));
         let legacy_enabled = std::env::var("LAKESOUL_CACHE").ok();
         let unified =
             std::env::var(ENV_CACHE).is_ok() || std::env::var(ENV_MEMORY_BYTES).is_ok();
@@ -134,19 +158,23 @@ impl VectorCacheConfig {
         let legacy_index_memory = env_bytes("LAKESOUL_INDEX_MEMORY_BYTES")
             .or_else(|| env_bytes("LAKESOUL_INDEX_CACHE_BYTES"))
             .or_else(|| env_bytes("LAKESOUL_VECTOR_INDEX_CACHE_BYTES"));
-        // Legacy deployments keep the historical per-cache defaults:
-        // 512 MiB loaded-index cache, 512 MiB snapshot cache, 256 MiB block
-        // cache, full generic DiskCache capacity and no index-SSD cache.
-        // The unified memory budget only re-partitions when the user opts in
-        // with LAKESOUL_VECTOR_MEMORY_BYTES / LAKESOUL_VECTOR_CACHE.
+        // Adaptive (no explicit memory variable) and unified (opted-in)
+        // deployments use the proportional split below.  The snapshot budget
+        // intentionally equals the cluster budget: snapshot entries hold the
+        // same shard allocations through `Arc`, so the resident footprint is
+        // max(cluster, snapshot) + block rather than the sum of budgets.  The
+        // old 512 MiB snapshot cap is gone: it made whole-table snapshots
+        // impossible to cache for any table larger than 512 MiB, forcing every
+        // query to reload the entire index.
+        let split = unified || adaptive;
         let cluster_bytes = if !enabled {
             0
         } else {
             expert_bytes("LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES")
                 .or(legacy_index_memory)
                 .unwrap_or_else(|| {
-                    if unified {
-                        memory_bytes.saturating_mul(6) / 10
+                    if split {
+                        memory_bytes.saturating_mul(CLUSTER_FRACTION) / 100
                     } else {
                         DEFAULT_MEMORY_BYTES
                     }
@@ -156,8 +184,8 @@ impl VectorCacheConfig {
             0
         } else {
             expert_bytes("LAKESOUL_VECTOR_SNAPSHOT_CACHE_BYTES").unwrap_or_else(|| {
-                if unified {
-                    (memory_bytes / 10).clamp(64 * 1024 * 1024, DEFAULT_MEMORY_BYTES)
+                if split {
+                    memory_bytes.saturating_mul(SNAPSHOT_FRACTION) / 100
                 } else {
                     DEFAULT_MEMORY_BYTES
                 }
@@ -167,8 +195,8 @@ impl VectorCacheConfig {
             0
         } else {
             expert_bytes("LAKESOUL_VECTOR_BLOCK_CACHE_BYTES").unwrap_or_else(|| {
-                if unified {
-                    memory_bytes.saturating_mul(3) / 10
+                if split {
+                    memory_bytes.saturating_mul(BLOCK_FRACTION) / 100
                 } else {
                     256 * 1024 * 1024
                 }
@@ -270,6 +298,16 @@ impl VectorCacheConfig {
         self.cluster_bytes
     }
 
+    /// Budget available for eagerly loaded index bytes: the total vector
+    /// budget minus the block cache reserved for lazy/decoded blocks.
+    ///
+    /// The auto eager/lazy decision uses this instead of the cluster budget so
+    /// a table whose eager footprint fits the configured vector budget can
+    /// stay resident (QPS-optimal) while a bigger table falls back to lazy.
+    pub fn eager_index_budget(&self) -> usize {
+        self.memory_bytes.saturating_sub(self.block_bytes)
+    }
+
     pub fn snapshot_bytes(&self) -> usize {
         self.snapshot_bytes
     }
@@ -305,6 +343,57 @@ static CONFIG: LazyLock<VectorCacheConfig> = LazyLock::new(VectorCacheConfig::fr
 /// Process-wide configuration.
 pub fn config() -> &'static VectorCacheConfig {
     &CONFIG
+}
+
+/// Best-effort machine/cgroup memory limit used for the adaptive budget.
+///
+/// Reads cgroup v2 `memory.max`, then cgroup v1 `memory.limit_in_bytes`, then
+/// `/proc/meminfo`.  Returns `None` when every source is unreadable or reports
+/// the "unlimited" sentinel.
+pub fn detect_memory_total() -> Option<usize> {
+    fn read_limit(path: &str) -> Option<usize> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let raw = raw.trim();
+        if raw == "max" || raw.is_empty() {
+            return None;
+        }
+        let value = raw.parse::<u64>().ok()?;
+        // cgroup v1 reports a huge sentinel for "unlimited".
+        if value >= (1u64 << 60) {
+            return None;
+        }
+        usize::try_from(value).ok()
+    }
+
+    if let Some(limit) = read_limit("/sys/fs/cgroup/memory.max") {
+        return Some(limit);
+    }
+    if let Some(limit) = read_limit("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
+        return Some(limit);
+    }
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kib = rest.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?;
+            return usize::try_from(kib.saturating_mul(1024)).ok();
+        }
+    }
+    None
+}
+
+/// Adaptive L1 budget: 40% of the machine/cgroup limit, clamped.
+pub fn adaptive_memory_bytes(total_memory: Option<usize>) -> usize {
+    let total = total_memory.unwrap_or(8 * 1024 * 1024 * 1024);
+    ((total as f64 * ADAPTIVE_MEMORY_FRACTION) as usize)
+        .clamp(ADAPTIVE_MEMORY_MIN_BYTES, ADAPTIVE_MEMORY_MAX_BYTES)
+}
+
+/// Parse a human-readable byte size (`512MiB`, `1GiB`, `1024`).
+///
+/// Public so sibling crates can parse their own byte-sized environment
+/// variables with the same rules as the vector cache.
+pub fn parse_bytes_public(value: &str) -> Option<usize> {
+    parse_bytes(value)
 }
 
 fn env_bytes(name: &str) -> Option<usize> {
@@ -402,21 +491,60 @@ mod tests {
     }
 
     #[test]
-    fn legacy_defaults_are_preserved() {
-        let _guard = ENV_LOCK.lock().unwrap();
+    fn adaptive_defaults_split_the_machine_budget() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         clear();
-        let config = VectorCacheConfig::from_env();
-        assert_eq!(config.cluster_bytes(), 512 * 1024 * 1024);
-        assert_eq!(config.snapshot_bytes(), 512 * 1024 * 1024);
-        assert_eq!(config.block_bytes(), 256 * 1024 * 1024);
+        let total = 8usize * 1024 * 1024 * 1024;
+        let config = VectorCacheConfig::from_env_with_total(Some(total));
+        let budget = adaptive_memory_bytes(Some(total));
+        assert_eq!(config.memory_bytes(), budget);
+        assert_eq!(budget, total * 40 / 100);
+        assert_eq!(config.cluster_bytes(), budget * 60 / 100);
+        assert_eq!(config.snapshot_bytes(), budget * 60 / 100);
+        assert_eq!(config.block_bytes(), budget * 15 / 100);
         assert_eq!(config.index_ssd_bytes(), 0);
         assert_eq!(config.block_rows(128), 256);
         assert!(!config.disk_enabled());
     }
 
     #[test]
+    fn adaptive_budget_is_clamped_for_tiny_and_huge_machines() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        clear();
+        // 1 GiB machine -> 40% would be 410 MiB, clamped up to 1 GiB.
+        let small = VectorCacheConfig::from_env_with_total(Some(1024 * 1024 * 1024));
+        assert_eq!(small.memory_bytes(), 1024 * 1024 * 1024);
+        // 1 TiB machine -> clamped down to 32 GiB.
+        let huge = VectorCacheConfig::from_env_with_total(Some(1024usize.pow(4)));
+        assert_eq!(huge.memory_bytes(), 32 * 1024 * 1024 * 1024);
+        // Unreadable sources fall back to 8 GiB -> 3.2 GiB.
+        let fallback = VectorCacheConfig::from_env_with_total(None);
+        assert_eq!(fallback.memory_bytes(), (8u64 * 1024 * 1024 * 1024) as usize * 40 / 100);
+    }
+
+    #[test]
+    fn snapshot_budget_is_not_capped_at_512_mib_for_large_tables() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        clear();
+        unsafe {
+            std::env::set_var(ENV_MEMORY_BYTES, "16GiB");
+        }
+        let config = VectorCacheConfig::from_env();
+        // The eager admission rule caps a loaded index at 0.9 * cluster
+        // budget; the snapshot budget must be at least that large, otherwise
+        // every table allowed to load eagerly would still be rejected by the
+        // snapshot cache and reload on every query.
+        assert!(
+            config.snapshot_bytes() >= config.cluster_bytes() * 9 / 10,
+            "snapshot budget {} too small for cluster budget {}",
+            config.snapshot_bytes(),
+            config.cluster_bytes()
+        );
+    }
+
+    #[test]
     fn legacy_index_memory_and_ssd_dir_stay_exact() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         clear();
         unsafe {
             std::env::set_var("LAKESOUL_INDEX_MEMORY_BYTES", "64MiB");
@@ -435,7 +563,7 @@ mod tests {
 
     #[test]
     fn legacy_disk_size_without_switch_is_inert() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         clear();
         unsafe {
             std::env::set_var("LAKESOUL_CACHE_SIZE", "4GiB");
@@ -454,7 +582,7 @@ mod tests {
 
     #[test]
     fn unified_budget_is_split_only_when_opted_in() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         clear();
         unsafe {
             std::env::set_var(ENV_CACHE, "1");
@@ -463,10 +591,11 @@ mod tests {
             std::env::set_var(ENV_DISK_BYTES, "8GiB");
         }
         let config = VectorCacheConfig::from_env();
+        let budget = 1_073_741_824usize;
         assert!(config.disk_enabled());
-        assert_eq!(config.cluster_bytes(), 1_073_741_824 * 6 / 10);
-        assert_eq!(config.snapshot_bytes(), 1_073_741_824 / 10);
-        assert_eq!(config.block_bytes(), 1_073_741_824 * 3 / 10);
+        assert_eq!(config.cluster_bytes(), budget * 60 / 100);
+        assert_eq!(config.snapshot_bytes(), budget * 60 / 100);
+        assert_eq!(config.block_bytes(), budget * 15 / 100);
         assert_eq!(config.block_disk_bytes(), 8 * 1024 * 1024 * 1024);
         assert_eq!(config.index_ssd_bytes(), 0);
         assert_eq!(config.index_ssd_path(), "/tmp/unified-cache/index-cache");

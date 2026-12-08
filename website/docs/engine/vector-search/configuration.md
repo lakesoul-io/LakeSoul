@@ -76,6 +76,54 @@ Related table-level properties:
 `vector_index_columns` itself can be read or set as a raw JSON table property;
 `create_table(vector_index=...)` is the validated shorthand.
 
+## Compaction parameters
+
+Upserts append delta runs; compaction merges them. There are three places to
+configure it: the write-time maintenance switch, the `vector_index_maintenance`
+table property, and the resident maintenance worker.
+
+| Property | Default | Meaning |
+| --- | --- | --- |
+| `vector_index_maintenance` | unset (inline) | Set to `deferred` to commit data only and build pending shards later with `table.build_vector_index()` |
+| `rebuild_mode` (per index entry) | `auto` | `auto` re-clusters a shard when a cluster crosses `max_delta_ratio`; `none` only appends deltas |
+| `max_delta_ratio` (per index entry) | `1.0` | Per-cluster trigger for the rebuild policy: `delta_vectors / base_vectors > max_delta_ratio` |
+
+The worker is configured with a profile; the rest are advanced overrides that
+stay available for individual tuning:
+
+| Setting | `--profile=online` | `--profile=maintenance` | Meaning |
+| --- | --- | --- | --- |
+| `--poll-millis` | `50` | `20` | Queue poll interval (CLI floor 20 ms) |
+| `--bounded-consolidation` | off | on | Merge runs under the per-pass budget |
+| `--watermark-consolidation` | off | on | Discover debt from real watermarks instead of only explicit claims |
+| `--max-segments-per-cluster` | `8` | `2`–`3` | Watermark: a cluster needs merging when its run count exceeds this |
+| Catch-up switches | defer on, lagging publication on, throttle 1000 ms | all off | Whether the online write window also consolidates |
+| Skip over-budget shards | on | on | Do not revisit shards that exceed the metadata budget |
+
+Fixed internal budgets (not user-facing): at most 4 runs per publication, 4 MiB
+metadata per publication, 8 shards per claim, 2 attempts per shard. Whole-claim
+and per-shard durations are bounded as well.
+
+### Recommended operating model
+
+- **Online**: `--profile=online` keeps the write path free of merging — the
+  profile installs the defer / lagging-publication / throttle switches itself;
+  measured drain is about 1.1 s even with ~1000 segments of real debt, with zero
+  merge events.
+- **Maintenance window**: stop deferring and run `--profile=maintenance` during
+  low peak. With a 1008 → 760 segment debt the window converges in about 37 s
+  (runs-per-publication 2 → 4 cut 78.7 s → 52.1 s, and poll 50 → 20 ms cut it
+  further); segment count, `ANN 0.975` and `MOR 1.0` stay unchanged.
+- **After the window**, verify the segment count. About one run in six stops
+  above the target because no cluster exceeds the run threshold
+  (`remaining=false` is the contract); run the window once more instead of
+  loosening thresholds.
+
+Diagnostics (`LAKESOUL_VECTOR_BUCKET_TIMING`, `VECTOR_CONSOLIDATION_PREP/MERGE`,
+`VECTOR_READ_PHASE`, `LAKESOUL_VECTOR_*_TIMING`) are off by default and only
+needed when attributing time; see
+[API](api.md#upsert-compaction-and-automatic-compaction) for the printed fields.
+
 ## Cache tiers
 
 The vector caches are **per process**, in three tiers.  For the exact key layout, budgets,

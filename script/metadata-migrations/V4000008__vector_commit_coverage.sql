@@ -1,0 +1,15 @@
+-- SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Vector commits record their shard-level data-file coverage once per commit
+-- instead of repeating the complete input file list inside every segment
+-- descriptor. A single incremental pass writes one segment per dirty cluster, so
+-- the duplicated lists grew a hot shard's commit metadata into tens of megabytes,
+-- which also blocked the bounded maintenance worker's consolidation budget.
+--
+-- NULL is meaningful and is the default for every existing row: those commits
+-- keep the legacy per-segment lists and readers reconstruct coverage from them.
+-- No backfill, no rewrite, and the text index (same table, other `kind`) is
+-- untouched because only the vector committer populates this column.
+alter table index_commit add column if not exists covered_files jsonb;

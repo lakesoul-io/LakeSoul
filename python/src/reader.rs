@@ -69,16 +69,18 @@ async fn index_catalogs() -> Option<IndexCatalogs> {
 /// catalog access of its own.
 async fn resolve_vector_shards(
     file_urls: &[String],
-    options: &Option<Vec<(String, String)>>,
-) -> (Vec<ResolvedIndex>, Vec<Arc<IndexLease>>) {
+    vector_columns: &[String],
+) -> Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)> {
+    if vector_columns.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let Some(catalogs) = index_catalogs().await else {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
-    crate::index::resolve_index_shards(
-        IndexKind::Vector,
+    crate::index::resolve_pinned_vector_shards(
         &catalogs.vector,
         file_urls,
-        options,
+        vector_columns,
         |view| {
             let segments: Vec<SegmentEntry> = view
                 .segments
@@ -117,16 +119,35 @@ async fn resolve_text_shards(
     .await
 }
 
-/// Resolve the shards of every requested index kind.
+/// Resolve both kinds for a reader with actual vector requests.
 async fn resolve_all_shards(
     file_urls: &[String],
     options: &Option<Vec<(String, String)>>,
-) -> (Vec<ResolvedIndex>, Vec<Arc<IndexLease>>) {
-    let (mut shards, mut leases) = resolve_vector_shards(file_urls, options).await;
+    vector_columns: &[String],
+) -> Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)> {
+    let (mut shards, mut leases) = resolve_vector_shards(file_urls, vector_columns).await?;
     let (text_shards, text_leases) = resolve_text_shards(file_urls, options).await;
     shards.extend(text_shards);
     leases.extend(text_leases);
-    (shards, leases)
+    Ok((shards, leases))
+}
+
+fn resolve_reader_shards(
+    runtime: &tokio::runtime::Runtime,
+    file_urls: &[String],
+    options: &Option<Vec<(String, String)>>,
+    vector_columns: &[String],
+) -> Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)> {
+    if vector_columns.is_empty() {
+        return Ok(runtime.block_on(resolve_text_shards(file_urls, options)));
+    }
+    // Checked vector guards and their database connections must outlive
+    // the per-call Arrow reader, including an FFI close outside Tokio.
+    lakesoul_io::session::GLOBAL_RUNTIME.block_on(resolve_all_shards(
+        file_urls,
+        options,
+        vector_columns,
+    ))
 }
 
 #[pyfunction]
@@ -163,18 +184,35 @@ fn _sync_reader(
         .worker_threads(thread_num)
         .build()?;
 
-    let (shards, leases) = runtime.block_on(resolve_all_shards(&file_urls, &options));
+    let vector_columns = crate::index::vector_search_columns(&options);
+    let (shards, leases) = resolve_reader_shards(&runtime, &file_urls, &options, &vector_columns)
+        .map_err(|error| {
+        PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}"))
+    })?;
+    let checked_vector = leases.iter().any(|lease| lease.is_checked());
+    let _cleanup_context = checked_vector.then(|| lakesoul_io::session::GLOBAL_RUNTIME.enter());
     let config = builder
         .with_resolved_index_shards(shards)
         .with_index_leases(leases)
         .build();
 
     let reader = LakeSoulReader::new(config).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    let mut reader = SyncSendableMutableLakeSoulReader::new(reader, runtime);
+    let mut reader = if checked_vector {
+        SyncSendableMutableLakeSoulReader::new_with_global_runtime(reader)
+    } else {
+        SyncSendableMutableLakeSoulReader::new(reader, runtime)
+    };
     reader
         .start_blocked()
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    Ok(PyArrowType(Box::new(reader)))
+    let reader: Box<dyn RecordBatchReader + Send> = if checked_vector {
+        Box::new(CheckedVectorSyncReader {
+            reader: Some(reader),
+        })
+    } else {
+        Box::new(reader)
+    };
+    Ok(PyArrowType(reader))
 }
 
 #[pyfunction]
@@ -208,6 +246,9 @@ fn _one_reader(
         .worker_threads(thread_num)
         .build()?;
 
+    let vector_columns = crate::index::vector_search_columns(&options);
+    let cleanup_context =
+        (!vector_columns.is_empty()).then(|| lakesoul_io::session::GLOBAL_RUNTIME.enter());
     let readers = file_urls
         .into_iter()
         .zip(primary_keys)
@@ -225,7 +266,10 @@ fn _one_reader(
                 filter.clone(),
                 options.clone(),
             );
-            let (shards, leases) = runtime.block_on(resolve_all_shards(&files, &options));
+            let (shards, leases) =
+                resolve_reader_shards(&runtime, &files, &options, &vector_columns).map_err(
+                    |error| PyRuntimeError::new_err(format!("vector snapshot pin failed: {error}")),
+                )?;
             let config = builder
                 .with_resolved_index_shards(shards)
                 .with_index_leases(leases)
@@ -236,6 +280,7 @@ fn _one_reader(
 
     let one = OneReader::try_new(schema, readers, runtime)
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    drop(cleanup_context);
 
     Ok(PyArrowType(Box::new(one)))
 }
@@ -303,10 +348,39 @@ fn build_io_config_builder(
     builder
 }
 
+struct CheckedVectorSyncReader {
+    reader: Option<SyncSendableMutableLakeSoulReader>,
+}
+
+impl Iterator for CheckedVectorSyncReader {
+    type Item = Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.reader.as_mut()?.next()
+    }
+}
+
+impl RecordBatchReader for CheckedVectorSyncReader {
+    fn schema(&self) -> SchemaRef {
+        self.reader
+            .as_ref()
+            .expect("live checked vector reader")
+            .schema()
+    }
+}
+
+impl Drop for CheckedVectorSyncReader {
+    fn drop(&mut self) {
+        let _entered = lakesoul_io::session::GLOBAL_RUNTIME.enter();
+        drop(self.reader.take());
+    }
+}
+
 struct OneReader {
     schema: SchemaRef,
     runtime: Arc<tokio::runtime::Runtime>,
     stream: SelectAll<SendableRecordBatchStream>,
+    checked_vector: bool,
 }
 
 impl OneReader {
@@ -315,11 +389,21 @@ impl OneReader {
         mut readers: Vec<LakeSoulReader>,
         runtime: tokio::runtime::Runtime,
     ) -> Result<Self> {
+        let checked_vector = readers.iter().any(|reader| {
+            reader
+                .io_config()
+                .index_leases()
+                .iter()
+                .any(|lease| lease.is_checked())
+        });
+        let runtime = if checked_vector {
+            Arc::clone(&lakesoul_io::session::GLOBAL_RUNTIME)
+        } else {
+            Arc::new(runtime)
+        };
         let mut ss = vec![];
         for reader in readers.iter_mut() {
-            // start reader
             runtime.block_on(reader.start())?;
-
             if let Some(s) = reader.stream() {
                 ss.push(s);
             }
@@ -327,10 +411,19 @@ impl OneReader {
         let s = futures::stream::select_all(ss);
         Ok(Self {
             schema,
-            // readers,
-            runtime: Arc::new(runtime),
+            runtime,
             stream: s,
+            checked_vector,
         })
+    }
+}
+
+impl Drop for OneReader {
+    fn drop(&mut self) {
+        if self.checked_vector {
+            let _entered = self.runtime.enter();
+            drop(std::mem::replace(&mut self.stream, SelectAll::new()));
+        }
     }
 }
 

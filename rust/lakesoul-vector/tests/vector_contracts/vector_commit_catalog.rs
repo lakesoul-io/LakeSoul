@@ -64,6 +64,7 @@ async fn commit_delete_and_checkpoint_rollover() -> Result<()> {
         vec![segment("cluster_0000_0000_base.seg")],
         vec![key(1)],
         CommitMode::Rebuild,
+        None,
     )
     .await
     .expect("rebuild commit")
@@ -85,6 +86,7 @@ async fn commit_delete_and_checkpoint_rollover() -> Result<()> {
         vec![segment("cluster_0000_0001_delta.seg")],
         vec![key(1)],
         CommitMode::Delta,
+        Some(&view),
     )
     .await
     .expect("delta commit")
@@ -162,6 +164,7 @@ async fn commit_delete_and_checkpoint_rollover() -> Result<()> {
         vec![segment("cluster_0000_0000_rebuilt.seg")],
         Vec::new(),
         CommitMode::Rebuild,
+        Some(&view),
     )
     .await
     .expect("rebuild commit")
@@ -170,6 +173,186 @@ async fn commit_delete_and_checkpoint_rollover() -> Result<()> {
     assert_eq!(rebuilt.mutation_head, None);
     assert_eq!(rebuilt.mutation_records, 0);
 
+    catalog.delete_shard(&prefix).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_builds_cannot_replace_newer_deltas_or_generations() -> Result<()> {
+    let catalog = catalog().await?;
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let prefix = unique_prefix("stale_build");
+    commit_vector_build(
+        &store,
+        &catalog,
+        &prefix,
+        b"header",
+        vec![segment("base.seg")],
+        Vec::new(),
+        CommitMode::Rebuild,
+        None,
+    )
+    .await
+    .expect("initial build")
+    .expect("published");
+    let original = catalog.resolve(&prefix).await?.expect("initial view");
+
+    // Both builds started from the same immutable view. The delta wins first.
+    commit_vector_build(
+        &store,
+        &catalog,
+        &prefix,
+        b"header",
+        vec![segment("newer_delta.seg")],
+        vec![key(1)],
+        CommitMode::Delta,
+        Some(&original),
+    )
+    .await
+    .expect("newer delta")
+    .expect("published");
+    let after_delta = catalog.resolve(&prefix).await?.expect("delta view");
+    let error = commit_vector_build(
+        &store,
+        &catalog,
+        &prefix,
+        b"stale-retrain",
+        vec![segment("stale_rebuild.seg")],
+        Vec::new(),
+        CommitMode::Rebuild,
+        Some(&original),
+    )
+    .await
+    .expect_err("a stale replacement must not erase the delta");
+    assert!(error.to_string().contains("stale"), "{error}");
+    let current = catalog.resolve(&prefix).await?.expect("preserved delta");
+    assert_eq!(current.commit_id, after_delta.commit_id);
+    assert_eq!(current.mutation_head, after_delta.mutation_head);
+    assert!(
+        current
+            .segments
+            .iter()
+            .any(|s| s.filename == "newer_delta.seg")
+    );
+
+    // A later rebuild changes the codebook generation. An old-centroid delta
+    // cannot simply be restamped and appended to that new generation.
+    commit_vector_build(
+        &store,
+        &catalog,
+        &prefix,
+        b"new-codebook",
+        vec![segment("new_base.seg")],
+        Vec::new(),
+        CommitMode::Rebuild,
+        Some(&after_delta),
+    )
+    .await
+    .expect("new generation")
+    .expect("published");
+    let new_generation = catalog.resolve(&prefix).await?.expect("new view");
+    let error = commit_vector_build(
+        &store,
+        &catalog,
+        &prefix,
+        b"header",
+        vec![segment("old_codebook.seg")],
+        vec![key(2)],
+        CommitMode::Delta,
+        Some(&after_delta),
+    )
+    .await
+    .expect_err("a delta cannot move across a generation switch");
+    assert!(error.to_string().contains("stale"), "{error}");
+    let current = catalog
+        .resolve(&prefix)
+        .await?
+        .expect("preserved generation");
+    assert_eq!(current.commit_id, new_generation.commit_id);
+    assert_eq!(current.header, b"new-codebook");
+    assert!(
+        !current
+            .segments
+            .iter()
+            .any(|s| s.filename == "old_codebook.seg")
+    );
+
+    let error = commit_vector_build(
+        &store,
+        &catalog,
+        &prefix,
+        b"header",
+        vec![segment("unanchored.seg")],
+        vec![key(3)],
+        CommitMode::Delta,
+        None,
+    )
+    .await
+    .expect_err("delta-only output must never be promoted to a replacement");
+    assert!(error.to_string().contains("no captured base"), "{error}");
+    assert_eq!(
+        catalog
+            .resolve(&prefix)
+            .await?
+            .expect("final view")
+            .commit_id,
+        new_generation.commit_id
+    );
+    catalog.delete_shard(&prefix).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn null_vector_update_publishes_a_mask_without_segments() -> Result<()> {
+    let catalog = catalog().await?;
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let prefix = unique_prefix("null_update");
+    commit_vector_build(
+        &store,
+        &catalog,
+        &prefix,
+        b"header",
+        vec![segment("base.seg")],
+        Vec::new(),
+        CommitMode::Rebuild,
+        None,
+    )
+    .await
+    .expect("base")
+    .expect("published");
+    let base = catalog.resolve(&prefix).await?.expect("base view");
+    let changed = commit_vector_build(
+        &store,
+        &catalog,
+        &prefix,
+        b"header",
+        Vec::new(),
+        vec![key(1)],
+        CommitMode::Delta,
+        Some(&base),
+    )
+    .await
+    .expect("null update")
+    .expect("mask-only commit");
+    assert_eq!((changed.generation, changed.version), (1, 2));
+    let view = catalog.resolve(&prefix).await?.expect("null update view");
+    assert_eq!(
+        view.segments.len(),
+        1,
+        "no replacement encoded vector exists"
+    );
+    let state = load_state(
+        &IndexStore::new(store, prefix.clone()),
+        view.mutation_head.as_deref(),
+        view.mutation_records,
+        view.version,
+    )
+    .await
+    .expect("mutation state");
+    assert!(
+        !state.is_valid(&key(1), 1),
+        "previous non-null vector is masked"
+    );
     catalog.delete_shard(&prefix).await?;
     Ok(())
 }

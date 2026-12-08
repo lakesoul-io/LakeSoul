@@ -690,6 +690,23 @@ def test_search_pinned_snapshot_tag_and_as_of() -> None:
         )
         assert latest_count.column("cnt").to_pylist() == [N + extra_rows]
 
+        # A snapshot id that does not exist must fail loudly instead of
+        # registering an empty view (which silently returned zero rows).
+        with pytest.raises(RuntimeError, match="does not exist"):
+            table.search(
+                query,
+                top_k=5,
+                rerank="exact",
+                snapshot=snapshot_id + 10_000_000,
+                session=session,
+            )
+        with pytest.raises(RuntimeError, match="does not exist"):
+            table.sql(
+                f'SELECT count(*) FROM "lakesoul".default.{table_name}',
+                snapshot=snapshot_id + 10_000_000,
+                session=session,
+            )
+
         # The index describes the latest files, so a pinned plan is a plain
         # merge-on-read scan with an exact Sort above it.
         alias = session.register_snapshot(table_name, snapshot=snapshot_id)

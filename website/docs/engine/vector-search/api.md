@@ -153,6 +153,80 @@ build_table_vector_index(
 does **not** delete data rows: delete or update the rows in the table as well,
 otherwise a later rebuild re-indexes them from the data files.
 
+### Upsert compaction and automatic compaction
+
+Every incremental write (upsert or insert) appends **delta segments** to the
+clusters it touched; each publication adds one more *run* per cluster. A query
+merges a cluster's base segment with all of its runs, so a long chain of small
+upserts makes searches and catch-up reads touch more files and more metadata.
+**Compaction** rewrites several runs into fewer segments without changing which
+rows are visible.
+
+| Layer | What accumulates | Who compacts it |
+| --- | --- | --- |
+| Data files | One file per commit | The write format (`vortex-compact`) and the table-level compaction/GC path — not part of the vector index |
+| Index runs | One delta run per commit per touched cluster | The vector maintenance worker, which publishes an **encoded run replacement** in a single metadata transaction |
+
+Two Python-visible maintenance calls follow from that split:
+
+- `table.build_vector_index(...)` — incremental catch-up for shards whose data
+  was committed without an index update (deferred mode);
+- `table.rebuild_vector_index(...)` — re-cluster a shard from all active data
+  files; this replaces superseded runs with fresh base segments.
+
+`lakesoul.index.compact_index(kind=..., table=..., partitions=[...])` only acts
+on index kinds that register drift semantics (the text index); for vectors it
+returns `0`. Vector run consolidation is scheduled by the maintenance worker,
+not by the Python write path.
+
+Automatic compaction has two deployment shapes:
+
+1. **After each write** — `write_arrow` / `write_daft` update the index
+   incrementally, and the native writers apply the `rebuild_mode` policy. Pass
+   `auto_build_vector_index=False` (or set the table property
+   `vector_index_maintenance="deferred"`) to commit data only and build later.
+2. **A resident maintenance worker** — `lakesoul-vector-maintenance` polls the
+   metadata maintenance queue, discovers shards whose runs exceed the watermark,
+   merges up to four runs per publication under a bounded budget (segments,
+   metadata bytes, duration, attempts) and publishes the replacement atomically.
+
+Run the worker in one of two profiles; advanced flags still override an
+individual preset value:
+
+```bash
+# Online write window: catch-up only, consolidation deferred.
+lakesoul-vector-maintenance --profile=online
+
+# Low-peak maintenance window: discover debt and converge it.
+lakesoul-vector-maintenance --profile=maintenance
+```
+
+| Setting | `--profile=online` | `--profile=maintenance` |
+| --- | --- | --- |
+| Poll interval | 50 ms | 20 ms (CLI floor) |
+| Bounded consolidation | off | on |
+| Watermark consolidation | off | on (the worker finds debt by itself) |
+| `max-segments-per-cluster` (watermark) | 8 | 2–3 |
+| Defer consolidation / lagging publication / catch-up throttle | on / on / 1000 ms | off |
+| Skip over-budget shards | on | on |
+
+Observability and acceptance:
+
+- `VECTOR_CONSOLIDATION_RESULT runs= shards= deferred= remaining=` — what a pass
+  merged and whether more work remains;
+- `VECTOR_CONSOLIDATION_PREP ... reason= cut_ms= work_ms= proof_ms= pin_ms= mutation_ms=`
+  — why a shard produced nothing and where prepare time went;
+- `VECTOR_CONSOLIDATION_MERGE runs= in_bytes= out_bytes= merge_ms=` — merge size
+  and cost.
+
+After a maintenance window, re-check the segment count: consolidation stops
+legitimately when no cluster exceeds the run threshold (`remaining=false`), so a
+window can finish above the target; repeat it once if the count is still above
+it. Never relax validation or the `remaining` contract to force a lower count.
+To roll back, drop `--profile` (explicit flags and the previous defaults remain
+available) or turn off `--bounded-consolidation` /
+`--watermark-consolidation` individually.
+
 #### Drop semantics and the drop report
 
 `drop_vector_index` removes the derived index and leaves data files, partitions,

@@ -23,6 +23,7 @@ use lakesoul_datafusion::vector_index::{
     DropGcReport, DropVectorIndexOptions, DropVectorIndexReport, VectorIndexTableConfig,
     declare_vector_index as declare_vector_index_impl, drop_vector_index_with_store,
     gc_dropped_vector_index_objects as gc_dropped_objects_impl,
+    mark_vector_index_available as mark_vector_index_available_impl,
 };
 use lakesoul_io::index::commit::ResolvedIndex;
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
@@ -133,6 +134,8 @@ fn rotator_type_str(rotator: RotatorType) -> &'static str {
     rotator_type = String::from("FhtKac"),
     seed = 42,
     use_faster_config = true,
+    rebuild_mode = String::from("auto"),
+    max_delta_ratio = 1.0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn build_shard_vector_index(
@@ -147,6 +150,8 @@ fn build_shard_vector_index(
     rotator_type: String,
     seed: u64,
     use_faster_config: bool,
+    rebuild_mode: String,
+    max_delta_ratio: f64,
 ) -> PyResult<String> {
     run_shard_vector_index(
         store_config,
@@ -161,6 +166,8 @@ fn build_shard_vector_index(
         seed,
         use_faster_config,
         false,
+        rebuild_mode,
+        max_delta_ratio,
     )
 }
 
@@ -185,6 +192,8 @@ fn build_shard_vector_index(
     rotator_type = String::from("FhtKac"),
     seed = 42,
     use_faster_config = true,
+    rebuild_mode = String::from("auto"),
+    max_delta_ratio = 1.0,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn rebuild_shard_vector_index(
@@ -199,6 +208,8 @@ fn rebuild_shard_vector_index(
     rotator_type: String,
     seed: u64,
     use_faster_config: bool,
+    rebuild_mode: String,
+    max_delta_ratio: f64,
 ) -> PyResult<String> {
     run_shard_vector_index(
         store_config,
@@ -213,7 +224,24 @@ fn rebuild_shard_vector_index(
         seed,
         use_faster_config,
         true,
+        rebuild_mode,
+        max_delta_ratio,
     )
+}
+
+/// Every data file the current index commit certifies it covers.
+///
+/// Commit-level coverage wins; legacy commits carry the file list on their
+/// segments instead.
+fn indexed_coverage(view: &IndexCommitView<VectorSegmentEntry>) -> Vec<String> {
+    match view.covered_files.as_deref() {
+        Some(coverage) => coverage.iter().map(|file| file.path.clone()).collect(),
+        None => view
+            .segments
+            .iter()
+            .flat_map(|segment| segment.data_files.iter().cloned())
+            .collect(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -230,6 +258,8 @@ fn run_shard_vector_index(
     seed: u64,
     use_faster_config: bool,
     force_rebuild: bool,
+    rebuild_mode: String,
+    max_delta_ratio: f64,
 ) -> PyResult<String> {
     let store = create_object_store(&store_config)?;
 
@@ -263,8 +293,8 @@ fn run_shard_vector_index(
         rotator_type,
         seed,
         use_faster_config,
-        rebuild_mode: "auto".to_string(),
-        max_delta_ratio: 1.0,
+        rebuild_mode: rebuild_mode.clone(),
+        max_delta_ratio: max_delta_ratio as f32,
     };
 
     // Build object_store_options for LakeSoulReader (converted from store_config)
@@ -275,15 +305,8 @@ fn run_shard_vector_index(
         .or_else(|| store_config.get("bucket").map(|b| format!("s3://{}", b)));
 
     let index_prefix = shard_index_prefix(&file_paths, IndexKind::Vector, &config.column_name);
-    let covered_files = file_paths.clone();
-    let builder = VectorShardIndexBuilder::new(
-        store.clone(),
-        config,
-        file_paths,
-        pk_columns,
-        SecretMap::from(object_store_options),
-        default_fs,
-    );
+    let new_files = file_paths.clone();
+    let builder_store_options = SecretMap::from(object_store_options);
 
     let runtime = Runtime::new().map_err(|e| {
         PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
@@ -307,49 +330,157 @@ fn run_shard_vector_index(
             ))
         })?;
 
-        let (mode, builder) = match &resolved {
+        // The same drift policy as the datafusion writer paths: once any
+        // cluster's delta/base ratio passes ``max_delta_ratio`` the shard is
+        // retrained from its complete indexed file set instead of appending
+        // another delta. Without this the python write path appended deltas
+        // forever, keeping the first commit's centroids and losing InnerProduct
+        // probe quality on 200+-dimensional data.
+        let make_builder = |files: Vec<String>, config: VectorIndexConfig| {
+            VectorShardIndexBuilder::new(
+                store.clone(),
+                config,
+                files,
+                pk_columns.clone(),
+                builder_store_options.clone(),
+                default_fs.clone(),
+            )
+            .with_index_prefix(index_prefix.clone())
+        };
+        let (mode, builder, base_pin, covered_files) = match &resolved {
             Some(view) if !force_rebuild => {
-                let resolved = to_resolved_shard(&index_prefix, view).map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                        "failed to serialize vector index segments: {e}"
+                let drift = config.rebuild_mode.eq_ignore_ascii_case("auto")
+                    && view
+                        .cluster_stats()
+                        .iter()
+                        .any(|cluster| cluster.delta_ratio() > config.max_delta_ratio);
+                if drift {
+                    let mut all_files = indexed_coverage(view);
+                    all_files.extend(new_files.iter().cloned());
+                    all_files.sort_unstable();
+                    all_files.dedup();
+                    log::info!(
+                        "vector shard '{index_prefix}' drifted past max_delta_ratio={}; rebuilding from {} files",
+                        config.max_delta_ratio,
+                        all_files.len()
+                    );
+                    (
+                        CommitMode::Rebuild,
+                        make_builder(all_files.clone(), config.clone()),
+                        None,
+                        all_files,
+                    )
+                } else {
+                    let resolved = to_resolved_shard(&index_prefix, view).map_err(|e| {
+                        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                            "failed to serialize vector index segments: {e}"
+                        ))
+                    })?;
+                    let pins = [(index_prefix.clone(), view.commit_id)];
+                    let pin = catalog
+                        .acquire_pinned_read_views(&pins, "python-vector-build")
+                        .await
+                        .map_err(|error| {
+                            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "vector index build could not pin captured base at '{index_prefix}': {error}"
+                            ))
+                        })?;
+                    (
+                        CommitMode::Delta,
+                        make_builder(new_files.clone(), config.clone()).with_base(resolved),
+                        Some(pin),
+                        new_files.clone(),
+                    )
+                }
+            }
+            _ => (
+                CommitMode::Rebuild,
+                make_builder(new_files.clone(), config.clone()),
+                None,
+                new_files.clone(),
+            ),
+        };
+        let check_base_pin = || -> PyResult<()> {
+            if let Some(pin) = &base_pin {
+                pin.ensure_valid().map_err(|error| {
+                    pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "vector index build lost its captured base pin at '{index_prefix}': {error}"
                     ))
                 })?;
-                (CommitMode::Delta, builder.with_base(resolved))
             }
-            _ => (CommitMode::Rebuild, builder),
+            Ok(())
         };
-        let outcome = if mode == CommitMode::Rebuild {
-            builder.rebuild().await
-        } else {
-            builder.build().await
-        }
-        .map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "vector index build failed: {:?}",
-                e
-            ))
-        })?;
-
-        if !outcome.new_segments.is_empty() {
-            let segments = to_catalog_segments(&outcome.new_segments, &covered_files);
-            lakesoul_vector::vector_commit::commit_vector_build(
-                &store,
-                &catalog,
-                &outcome.index_prefix,
-                &outcome.header,
-                segments,
-                outcome.upserted_keys,
-                mode,
-            )
-            .await
-            .map_err(|e| {
+        let result = async {
+            check_base_pin()?;
+            // Let the build drain its object-store work before checking the pin again.
+            let build_result = if mode == CommitMode::Rebuild {
+                builder.rebuild().await
+            } else {
+                builder.build().await
+            };
+            if let Err(error) = check_base_pin() {
+                if let Ok(outcome) = &build_result {
+                    discard_unpublished_vector_segments(&store, outcome).await;
+                }
+                return Err(error);
+            }
+            let outcome = build_result.map_err(|e| {
                 PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                    "vector index commit failed: {e}"
+                    "vector index build failed: {e:?}"
                 ))
             })?;
+
+            if !outcome.new_segments.is_empty() || !outcome.upserted_keys.is_empty() {
+                let segments =
+                    to_catalog_segments(&outcome.new_segments, &covered_files);
+                if let Err(error) = check_base_pin() {
+                    discard_unpublished_vector_segments(&store, &outcome).await;
+                    return Err(error);
+                }
+                // Keep the pin until mutation preparation and catalog CAS return.
+                lakesoul_vector::vector_commit::commit_vector_build(
+                    &store,
+                    &catalog,
+                    &outcome.index_prefix,
+                    &outcome.header,
+                    segments,
+                    outcome.upserted_keys,
+                    mode,
+                    resolved.as_ref(),
+                )
+                .await
+                .map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                        "vector index commit failed: {e}"
+                    ))
+                })?;
+            }
+            Ok("ok".to_string())
         }
-        Ok("ok".to_string())
+        .await;
+        // This per-call runtime can shut down before an async Drop release runs.
+        // A release failure must never override the observed publication result.
+        if let Some(pin) = base_pin
+            && let Err(error) = pin.release().await
+        {
+            log::warn!("could not release vector base pin at '{index_prefix}': {error}");
+        }
+        result
     })
+}
+
+async fn discard_unpublished_vector_segments(
+    store: &Arc<dyn ObjectStore>,
+    outcome: &lakesoul_io::vector::builder::ShardBuildOutcome,
+) {
+    use object_store::ObjectStoreExt;
+    let istore = lakesoul_vector::IndexStore::new(store.clone(), outcome.index_prefix.clone());
+    for segment in &outcome.new_segments {
+        let object = istore.full_path(&segment.segment_filename);
+        if let Err(error) = store.delete(&object).await {
+            log::warn!("could not remove unpublished vector segment '{object}': {error}");
+        }
+    }
 }
 
 fn to_resolved_shard(
@@ -734,6 +865,96 @@ fn gc_dropped_vector_index_objects(
     Ok(dict.into_any().unbind())
 }
 
+/// Reclaim superseded generations of one vector-index shard.
+///
+/// A rebuild publishes a complete new generation and leaves the previous one
+/// in the object store (plus the generations left behind by earlier automatic
+/// rebuilds). This call drops the generations that are no longer referenced by
+/// the current commit, deletes the objects they owned, and keeps at least
+/// *keep_generations* generations plus current pins/leases. *grace_seconds*
+/// protects readers that resolved an older commit but have not pinned it yet.
+///
+/// Args:
+///     store_config: object-store configuration (same as
+///         `build_shard_vector_index`; `type` + `fs.s3a.*` keys).
+///     file_paths: active data files of one (partition, bucket) shard; the
+///         index prefix is derived from them.
+///     vector_column: name of the vector column.
+///     grace_seconds: protection period for readers (default 0; a maintenance
+///         job should pass at least a few minutes).
+///     keep_generations: number of recent generations to retain (default 1).
+///
+/// Returns:
+///     Dict with `index_prefix`, `commits_deleted`, `objects_deleted`,
+///     `bytes_deleted` and `orphan_shards_deleted`.
+#[cfg(feature = "ci-unify")]
+#[pyfunction]
+#[pyo3(signature = (
+    store_config,
+    file_paths,
+    vector_column,
+    grace_seconds = 0.0,
+    keep_generations = 1,
+))]
+fn gc_shard_vector_index(
+    py: Python<'_>,
+    store_config: HashMap<String, String>,
+    file_paths: Vec<String>,
+    vector_column: String,
+    grace_seconds: f64,
+    keep_generations: usize,
+) -> PyResult<Py<PyAny>> {
+    use pyo3::types::PyDict;
+
+    if file_paths.is_empty() {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "gc_shard_vector_index requires at least one active data file",
+        ));
+    }
+    if !grace_seconds.is_finite() || grace_seconds < 0.0 {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            "grace_seconds must be a finite non-negative number",
+        ));
+    }
+    let store = create_object_store(&store_config)?;
+    let index_prefix = shard_index_prefix(&file_paths, IndexKind::Vector, &vector_column);
+    let dict_prefix = index_prefix.clone();
+    let runtime = Runtime::new().map_err(|error| {
+        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+            "failed to create tokio runtime: {error}"
+        ))
+    })?;
+    let report = runtime.block_on(async move {
+        let client = MetaDataClient::from_env().await.map_err(|error| {
+            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                "vector index GC requires metadata access: {error}"
+            ))
+        })?;
+        let catalog = client.vector_index_catalog();
+        lakesoul_datafusion::vector_gc_engine::gc_shard_now(
+            &store,
+            &catalog,
+            &index_prefix,
+            std::time::Duration::from_secs_f64(grace_seconds),
+            keep_generations,
+            &|name: &str| name.starts_with("cluster_") && name.ends_with(".seg"),
+        )
+        .await
+        .map_err(|error| {
+            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                "vector index GC failed: {error}"
+            ))
+        })
+    })?;
+    let dict = PyDict::new(py);
+    dict.set_item("index_prefix", dict_prefix)?;
+    dict.set_item("commits_deleted", report.commits_deleted)?;
+    dict.set_item("objects_deleted", report.objects_deleted)?;
+    dict.set_item("bytes_deleted", report.bytes_deleted)?;
+    dict.set_item("orphan_shards_deleted", report.orphan_shards_deleted)?;
+    Ok(dict.into_any().unbind())
+}
+
 #[cfg(feature = "ci-unify")]
 fn fill_drop_gc_report(
     py: Python<'_>,
@@ -771,11 +992,124 @@ fn fill_drop_report(
     Ok(())
 }
 
+/// Publish whether a declared vector index is usable for query planning.
+///
+/// The table property ``vector_index_available`` gates the planner's
+/// vector-search pushdown: while it is false, ``ORDER BY <distance> LIMIT k``
+/// is planned as a plain scan + sort.  Table creation with a deferred index and
+/// the explicit Python build paths (``build_partition_index`` /
+/// ``build_table_index`` / incremental post-write builds) publish the index
+/// commits directly, so they must publish this flag too; otherwise a freshly
+/// built index is never used.
+///
+/// Args:
+///     table_name: LakeSoul table name.
+///     available: value to publish (``True`` after a successful build).
+///     namespace: LakeSoul namespace (defaults to ``"default"``).
+#[cfg(feature = "ci-unify")]
+#[pyfunction]
+#[pyo3(signature = (table_name, available = true, namespace = None))]
+fn mark_vector_index_available(
+    table_name: String,
+    available: bool,
+    namespace: Option<String>,
+) -> PyResult<()> {
+    let namespace = namespace.unwrap_or_else(|| "default".to_string());
+    let runtime = Runtime::new().map_err(|error| {
+        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+            "failed to create tokio runtime: {error}"
+        ))
+    })?;
+    runtime.block_on(async move {
+        let client = MetaDataClient::from_env().await.map_err(|error| {
+            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                "vector index availability update requires metadata access: {error}"
+            ))
+        })?;
+        mark_vector_index_available_impl(&client, &table_name, &namespace, available)
+            .await
+            .map_err(|error| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "failed to mark vector index availability for '{namespace}.{table_name}': {error}"
+                ))
+            })
+    })
+}
+
+/// Estimate the serialized byte size of a vector index before building it.
+///
+/// Args:
+///     shard_vector_counts: number of vectors in each (partition, hash bucket) shard.
+///     dim: vector dimension.
+///     total_bits: RaBitQ code width (1, 3 or 7).
+///     nlist: IVF cluster count.
+///     key_bytes: arrow-row encoded primary-key width; see
+///         ``estimate_vector_key_bytes()``.
+///     delta_ratio: extra fraction reserved for uncompacted delta segments
+///         (default 0.1).
+///
+/// Returns:
+///     dict with ``total_bytes``, ``per_shard`` (list[int]),
+///     ``per_vector_bytes`` and the ``delta_ratio`` used.
+#[pyfunction]
+#[pyo3(signature = (shard_vector_counts, dim, total_bits, nlist, key_bytes, delta_ratio = 0.1))]
+fn estimate_vector_index_bytes(
+    py: Python<'_>,
+    shard_vector_counts: Vec<u64>,
+    dim: usize,
+    total_bits: u8,
+    nlist: usize,
+    key_bytes: usize,
+    delta_ratio: f64,
+) -> PyResult<Py<PyAny>> {
+    use pyo3::types::{PyDict, PyList};
+
+    let per_shard: Vec<u64> = shard_vector_counts
+        .iter()
+        .map(|vectors| {
+            lakesoul_vector::estimate::shard_index_bytes(
+                *vectors,
+                dim,
+                total_bits,
+                nlist,
+                key_bytes,
+            )
+        })
+        .collect();
+    let total = lakesoul_vector::estimate::index_bytes(&per_shard, delta_ratio);
+    let dict = PyDict::new(py);
+    dict.set_item("total_bytes", total)?;
+    dict.set_item("per_shard", PyList::new(py, &per_shard)?)?;
+    dict.set_item(
+        "per_vector_bytes",
+        lakesoul_vector::estimate::per_vector_bytes(dim, total_bits, key_bytes),
+    )?;
+    dict.set_item("delta_ratio", delta_ratio)?;
+    Ok(dict.into())
+}
+
+/// Arrow-row encoded width of the primary key, used by the size estimator.
+///
+/// Returns ``None`` when the key has variable-width columns (strings/binary),
+/// in which case a size heuristic should be used instead.
+#[pyfunction]
+fn estimate_vector_key_bytes(
+    schema: PyArrowType<Schema>,
+    pk_columns: Vec<String>,
+) -> PyResult<Option<usize>> {
+    let layout = KeyLayout::from_schema(&schema.0, &pk_columns).map_err(|error| {
+        PyErr::new::<pyo3::exceptions::PyValueError, _>(error.to_string())
+    })?;
+    Ok(layout.fixed_row_width())
+}
+
 pub fn init(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     let submodule = PyModule::new(m.py(), "vector")?;
     submodule.add_function(wrap_pyfunction!(build_shard_vector_index, &submodule)?)?;
     submodule.add_function(wrap_pyfunction!(rebuild_shard_vector_index, &submodule)?)?;
     submodule.add_function(wrap_pyfunction!(parse_vector_index_configs, &submodule)?)?;
+    submodule.add_function(wrap_pyfunction!(estimate_vector_index_bytes, &submodule)?)?;
+    submodule.add_function(wrap_pyfunction!(estimate_vector_key_bytes, &submodule)?)?;
     submodule.add_function(wrap_pyfunction!(
         delete_vector_index_keys_base64,
         &submodule
@@ -790,6 +1124,10 @@ pub fn init(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
         gc_dropped_vector_index_objects,
         &submodule
     )?)?;
+    #[cfg(feature = "ci-unify")]
+    submodule.add_function(wrap_pyfunction!(gc_shard_vector_index, &submodule)?)?;
+    #[cfg(feature = "ci-unify")]
+    submodule.add_function(wrap_pyfunction!(mark_vector_index_available, &submodule)?)?;
     m.add_submodule(&submodule)?;
     let full_name = format!("{}.vector", m.name()?);
     crate::install_module(&full_name, &submodule)?;

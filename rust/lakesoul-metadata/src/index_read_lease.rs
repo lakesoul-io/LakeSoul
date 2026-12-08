@@ -58,9 +58,53 @@ struct SnapshotAnchor {
     data_files: Vec<String>,
 }
 
+/// True when the current partition frontier still satisfies the snapshot that
+/// is about to be pinned. `Exact` keeps the original verified-maintenance rule.
+/// `AllowAdvance` accepts only an advanced frontier: the same partitions in the
+/// same order, each at the captured version or newer. A rewound version, a
+/// lost/added partition or a reordered frontier is never accepted.
+fn frontier_matches(
+    actual: &[(String, i32)],
+    expected: &[(String, i32)],
+    frontier: SnapshotFrontier,
+) -> bool {
+    match frontier {
+        SnapshotFrontier::Exact => actual == expected,
+        SnapshotFrontier::AllowAdvance => {
+            actual.len() == expected.len()
+                && actual.iter().zip(expected).all(
+                    |(
+                        (actual_desc, actual_version),
+                        (expected_desc, expected_version),
+                    )| {
+                        actual_desc == expected_desc && actual_version >= expected_version
+                    },
+                )
+        }
+    }
+}
+
+/// How strictly a captured snapshot's partition frontier must still match.
+///
+/// An incremental vector catch-up deliberately publishes a delta that covers
+/// only the data files captured in its snapshot; later DATA commits stay
+/// uncovered and are caught up by a following pass. Requiring an exactly equal
+/// frontier made catch-up impossible under continuous writes, which pushed the
+/// whole backlog into the final drain. `AllowAdvance` keeps every other guard
+/// (table definition, retired files, partition identity) and additionally
+/// refuses a frontier that moved backwards or lost a partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SnapshotFrontier {
+    /// The captured frontier must still be the current one.
+    Exact,
+    /// Newer DATA versions are acceptable; a regression is not.
+    AllowAdvance,
+}
+
 async fn validate_table_snapshot(
     tx: &Transaction<'_>,
     snapshot: &crate::VectorBatchMetadata,
+    frontier: SnapshotFrontier,
 ) -> Result<()> {
     let expected = &snapshot.table_info;
     let row = tx
@@ -102,7 +146,7 @@ async fn validate_table_snapshot(
         .map(|partition| (partition.partition_desc.clone(), partition.version))
         .collect();
     expected.sort();
-    if actual != expected {
+    if !frontier_matches(&actual, &expected, frontier) {
         return Err(LakeSoulMetaDataError::CommitConflict(
             "partition snapshots changed before pin acquisition; retry the complete snapshot".into(),
         ));
@@ -382,7 +426,28 @@ impl<S: CatalogSegment> IndexCatalog<S> {
             INDEX_READ_LEASE_TTL,
             INDEX_READ_LEASE_RENEW_INTERVAL,
             None,
-            Some(snapshot),
+            Some((snapshot, SnapshotFrontier::Exact)),
+        )
+        .await
+    }
+
+    /// Pin a captured snapshot for an incremental catch-up that may lag the
+    /// current DATA frontier: the delta it publishes covers exactly the files of
+    /// its snapshot, and the next pass picks up newer commits. Every other
+    /// snapshot guard stays exact.
+    pub async fn acquire_snapshot_read_views_after_data_advance(
+        &self,
+        snapshot: &crate::VectorBatchMetadata,
+        pinned: &[(String, i64)],
+        owner: &str,
+    ) -> Result<IndexReadLeaseGuard> {
+        self.acquire_pinned_read_views_with_timing(
+            pinned,
+            owner,
+            INDEX_READ_LEASE_TTL,
+            INDEX_READ_LEASE_RENEW_INTERVAL,
+            None,
+            Some((snapshot, SnapshotFrontier::AllowAdvance)),
         )
         .await
     }
@@ -415,7 +480,7 @@ impl<S: CatalogSegment> IndexCatalog<S> {
         ttl: Duration,
         renew_interval: Duration,
         parent_lease_id: Option<Uuid>,
-        snapshot: Option<&crate::VectorBatchMetadata>,
+        snapshot: Option<(&crate::VectorBatchMetadata, SnapshotFrontier)>,
     ) -> Result<IndexReadLeaseGuard> {
         self.core.ensure_tables().await?;
         let client = self.core.client.lock().await.primary_only();
@@ -443,9 +508,9 @@ impl<S: CatalogSegment> IndexCatalog<S> {
         ).await?;
         // Table lock precedes all prefix locks, consistently for both
         // coordinator acquisition and worker transfer (no lock-order cycle).
-        let anchor = if let Some(snapshot) = snapshot {
+        let anchor = if let Some((snapshot, frontier)) = snapshot {
             lock_snapshot_table(&tx, &snapshot.table_info.table_id).await?;
-            validate_table_snapshot(&tx, snapshot).await?;
+            validate_table_snapshot(&tx, snapshot, frontier).await?;
             Some(SnapshotAnchor {
                 table_id: snapshot.table_info.table_id.clone(),
                 data_files: snapshot

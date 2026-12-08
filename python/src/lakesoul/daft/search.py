@@ -24,6 +24,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import daft
+import pyarrow as pa
 from daft import col
 
 if TYPE_CHECKING:
@@ -126,7 +127,7 @@ def _native_multi_search_frame(
 ) -> Any | None:
     """Weighted multi-column fusion through the native session, or None."""
     engine = _native_session_engine()
-    if engine is None or with_distance:
+    if engine is None:
         return None
     session_class, table_type = engine
     if not isinstance(table, table_type):
@@ -155,6 +156,10 @@ def _native_multi_search_frame(
                 (pk_column, *[column for column, _, _ in resolved], *extra_columns)
             )
         select_list = ", ".join(table._sql_identifier(name) for name in selected)
+        if with_distance:
+            select_list += (
+                f", ({expr}) AS {table._sql_identifier(_DISTANCE_COLUMN)}"
+            )
         table_ref = (
             f'"lakesoul".{table._sql_identifier(table.namespace)}.'
             f"{table._sql_identifier(table.name)}"
@@ -480,18 +485,23 @@ def multi_vector_search(
     pk_column = primary_keys[0]
 
     # Prefer the native query session (same fusion SQL, all fast paths); the
-    # legacy Daft fusion below stays as fallback.
-    native = _native_multi_search_frame(
-        table,
-        resolved,
-        top_k=top_k,
-        pk_column=pk_column,
-        extra_columns=extra_columns,
-        rerank=rerank,
-        nprobe=nprobe,
-        parallelism=parallelism,
-        with_distance=with_distance,
-    )
+    # legacy Daft fusion below stays as fallback.  A LakeSoulScan carries
+    # partition/projection/filter state the table-level SQL cannot express, so
+    # scan sources stay on the legacy reader path (otherwise a filtered scan
+    # would silently return rows outside its filter).
+    native = None
+    if isinstance(source, LakeSoulTable):
+        native = _native_multi_search_frame(
+            table,
+            resolved,
+            top_k=top_k,
+            pk_column=pk_column,
+            extra_columns=extra_columns,
+            rerank=rerank,
+            nprobe=nprobe,
+            parallelism=parallelism,
+            with_distance=with_distance,
+        )
     if native is not None:
         return native
 
@@ -542,16 +552,42 @@ def multi_vector_search(
         scan = source.scan(columns=tuple(columns)).options(
             reader_options=reader_options
         )
-    dataframe = scan.to_daft()
-    fused = None
+    candidates = scan.to_daft().to_arrow()
+    selected = _dedup_columns(
+        (pk_column, *(column for column, _, _ in resolved), *extra_columns)
+    )
+    if candidates.num_rows == 0:
+        empty = candidates.select(selected)
+        if with_distance:
+            empty = empty.append_column(
+                _DISTANCE_COLUMN, pa.array([], type=pa.float32())
+            )
+        return daft.from_arrow(empty)
+    # Rank the reader's candidate rows here instead of building a lazy Daft
+    # UDF plan above the scan: on a scan source Daft's optimizer inlined the
+    # per-column terms and reported the first column's distance for every
+    # column. The candidate set is already bounded by the reader, so the
+    # exact fusion is a small vectorized pass.
+    import numpy as np
+
+    fused = np.zeros(candidates.num_rows, dtype=np.float64)
     for column, query, weight in resolved:
-        term = _exact_distance_udf(col(column), query, "L2") * weight
-        fused = term if fused is None else fused + term
-    dataframe = dataframe.with_column(_DISTANCE_COLUMN, fused)
-    dataframe = dataframe.sort(_DISTANCE_COLUMN).limit(top_k)
+        values = candidates.column(column).to_pylist()
+        query_array = np.asarray(query, dtype=np.float32)
+        distances = np.full(candidates.num_rows, np.inf, dtype=np.float64)
+        valid = [index for index, value in enumerate(values) if value is not None]
+        if valid:
+            vectors = np.asarray([values[index] for index in valid], dtype=np.float32)
+            distances[valid] = np.linalg.norm(vectors - query_array, axis=1)
+        fused += float(weight) * distances
+    order = np.argsort(fused, kind="stable")[:top_k]
+    chosen = candidates.select(selected).take(pa.array(order.tolist(), type=pa.int64()))
     if with_distance:
-        return dataframe
-    return dataframe.exclude(_DISTANCE_COLUMN)
+        chosen = chosen.append_column(
+            _DISTANCE_COLUMN, pa.array(fused[order].astype(np.float32))
+        )
+    return daft.from_arrow(chosen)
+
 
 
 def _dedup_columns(names: Sequence[str]) -> list[str]:

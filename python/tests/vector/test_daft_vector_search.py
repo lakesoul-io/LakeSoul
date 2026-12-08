@@ -413,8 +413,12 @@ def _two_column_schema() -> pa.Schema:
     )
 
 
-def _create_two_column_table(vectors: np.ndarray) -> tuple[object, object, str]:
+def _create_two_column_table(
+    vectors: np.ndarray, second_vectors: np.ndarray | None = None
+) -> tuple[object, object, str]:
     cat = _catalog()
+    second = vectors if second_vectors is None else second_vectors
+    assert second.shape == vectors.shape
     table_name = "vec_daft_multi"
     table_path = f"/tmp/lakesoul_test/{table_name}"
     try:
@@ -454,7 +458,7 @@ def _create_two_column_table(vectors: np.ndarray) -> tuple[object, object, str]:
                 pa.array(vectors.flatten(), type=pa.float32()), DIM
             ),
             pa.FixedSizeListArray.from_arrays(
-                pa.array(vectors.flatten(), type=pa.float32()), DIM
+                pa.array(second.flatten(), type=pa.float32()), DIM
             ),
         ],
         schema=pa.schema(
@@ -468,6 +472,168 @@ def _create_two_column_table(vectors: np.ndarray) -> tuple[object, object, str]:
     table.write_arrow(batch)
     return cat, table, table_path
 
+
+def test_daft_multi_vector_search_fusion_distinct_columns_distance() -> None:
+    """The fused distance is the weighted sum, not a repeated first term.
+
+    Regression: with ``with_distance=True`` the legacy Daft fusion path used
+    to evaluate several calls of the same distance UDF in one expression;
+    Daft then reused the first call's result, so the reported fused distance
+    became ``(w_a + w_b) * distance(vec_a)``.
+    """
+    from lakesoul.daft import multi_vector_search
+
+    rng = np.random.default_rng(101)
+    train = rng.normal(size=(160, DIM)).astype(np.float32)
+    train_b = rng.normal(size=(160, DIM)).astype(np.float32)
+    query = rng.normal(size=DIM).astype(np.float32)
+    query_b = rng.normal(size=DIM).astype(np.float32)
+    weights = {"vec_a": 0.5, "vec_b": 1.5}
+    _, table, table_path = _create_two_column_table(train, train_b)
+    try:
+        result = (
+            multi_vector_search(
+                table,
+                {"vec_a": query.tolist(), "vec_b": query_b.tolist()},
+                top_k=10,
+                nprobe=8,
+                weights=weights,
+                rerank="exact",
+                with_distance=True,
+            )
+            .collect()
+            .to_arrow()
+        )
+        assert set(result.column_names) == {
+            "id",
+            "vec_a",
+            "vec_b",
+            "vector_distance",
+        }, result.column_names
+        ids = result.column("id").to_pylist()
+        distances = result.column("vector_distance").to_pylist()
+        assert ids, "fusion returned no candidates"
+        assert distances == sorted(distances)
+        for row_id, distance in zip(ids, distances):
+            exact = float(
+                weights["vec_a"] * np.linalg.norm(train[row_id] - query)
+                + weights["vec_b"] * np.linalg.norm(train_b[row_id] - query_b)
+            )
+            assert abs(distance - exact) <= 0.05 * max(exact, 1.0), (
+                row_id,
+                distance,
+                exact,
+            )
+
+        without = (
+            multi_vector_search(
+                table,
+                {"vec_a": query.tolist(), "vec_b": query_b.tolist()},
+                top_k=5,
+                nprobe=8,
+                weights=weights,
+                rerank="exact",
+            )
+            .collect()
+            .to_arrow()
+        )
+        assert without.column_names == ["id", "vec_a", "vec_b"], (
+            "internal fusion term columns must not leak:",
+            without.column_names,
+        )
+    finally:
+        table.drop()
+        shutil.rmtree(table_path, ignore_errors=True)
+
+
+def test_daft_multi_vector_search_fusion_respects_scan_filter() -> None:
+    """A filtered LakeSoulScan source must keep its filter through fusion.
+
+    Regression: fusion used the table-level native SQL for every source, so a
+    scan with a filter silently returned rows outside that filter.  Scan
+    sources fuse on the reader's materialized candidates.
+    """
+    from lakesoul.catalog import LakeSoulCatalog
+    from lakesoul.daft import multi_vector_search
+    from pyarrow import dataset as pads
+
+    rng = np.random.default_rng(77)
+    dim = 16
+    n_rows = 120
+    train = rng.normal(size=(n_rows, dim)).astype(np.float32)
+    train_b = rng.normal(size=(n_rows, dim)).astype(np.float32)
+    tags = np.arange(n_rows, dtype=np.int64)
+    query = rng.normal(size=dim).astype(np.float32)
+    query_b = rng.normal(size=dim).astype(np.float32)
+    cat = _catalog()
+    table_name = "vec_daft_fusion_filter_" + os.urandom(4).hex()
+    table_path = f"/tmp/lakesoul_test/{table_name}"
+    try:
+        cat.drop_table(table_name, if_exists=True)
+    except Exception:
+        pass
+    shutil.rmtree(table_path, ignore_errors=True)
+    list_type = pa.list_(pa.field("item", pa.float32()), dim)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), False),
+            pa.field("tag", pa.int64(), False),
+            pa.field("vec_a", list_type, False),
+            pa.field("vec_b", list_type, False),
+        ]
+    )
+    table = cat.create_table(
+        table_name,
+        path=f"file://{table_path}",
+        schema=schema,
+        primary_keys=["id"],
+        vector_index=[
+            {"column": "vec_a", "dim": dim, "nlist": 8, "total_bits": 7, "metric": "L2"},
+            {"column": "vec_b", "dim": dim, "nlist": 8, "total_bits": 7, "metric": "L2"},
+        ],
+    )
+    try:
+        table.write_arrow(
+            pa.record_batch(
+                [
+                    pa.array(range(n_rows), type=pa.int64()),
+                    pa.array(tags),
+                    pa.array(train.tolist(), type=list_type),
+                    pa.array(train_b.tolist(), type=list_type),
+                ],
+                schema=schema,
+            )
+        )
+        scan = table.scan(filter=pads.field("tag") < 40)
+        result = (
+            multi_vector_search(
+                scan,
+                {"vec_a": query.tolist(), "vec_b": query_b.tolist()},
+                top_k=10,
+                nprobe=8,
+                rerank="exact",
+                with_distance=True,
+            )
+            .collect()
+            .to_arrow()
+        )
+        ids = result.column("id").to_pylist()
+        assert ids, "filtered fusion returned no rows"
+        assert all(int(row_id) < 40 for row_id in ids), ids
+        distances = result.column("vector_distance").to_pylist()
+        for row_id, distance in zip(ids, distances):
+            exact = float(
+                np.linalg.norm(train[int(row_id)] - query)
+                + np.linalg.norm(train_b[int(row_id)] - query_b)
+            )
+            assert abs(distance - exact) <= 0.05 * max(exact, 1.0), (
+                row_id,
+                distance,
+                exact,
+            )
+    finally:
+        table.drop()
+        shutil.rmtree(table_path, ignore_errors=True)
 
 def test_daft_multi_vector_search_fusion() -> None:
     """Two indexed columns: intersected candidates, weighted fused distance."""

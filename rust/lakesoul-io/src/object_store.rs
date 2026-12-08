@@ -77,8 +77,12 @@ pub fn create_s3_store_from_options(
     }
 
     let retry_config = RetryConfig {
-        // First attempt plus at most 3 retries.
-        max_retries: 3,
+        // First attempt plus up to 10 retries: local single-node MinIO under
+        // concurrent vector payload reads sporadically returns 502 for a valid
+        // pack/data GET (the object is readable on retry), and 3 retries left
+        // exact re-rank queries failing. Retries only extend latency on server
+        // errors; healthy reads are unaffected.
+        max_retries: 10,
         backoff: BackoffConfig {
             base: 2.5,
             max_backoff: Duration::from_secs(20),

@@ -7,13 +7,17 @@
 //! current index — lives in the metadata catalog (`lakesoul-metadata`);
 //! this module only reads and writes the files themselves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read, Write};
-use std::sync::Arc;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crc32fast::Hasher;
+use object_store::buffered::BufWriter;
 use object_store::path::Path as StorePath;
-use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
+use object_store::{MultipartUpload, ObjectStore, ObjectStoreExt};
 
 use crate::rabitq::key::IndexKey;
 use crate::rabitq::{Metric, RabitqError, RotatorType};
@@ -78,6 +82,313 @@ pub struct IndexStore {
     prefix: String,
 }
 
+/// Query-driven byte cache for immutable index segments.
+///
+/// This is the turbopuffer-style cache layer: it sits directly on the segment
+/// read path, so a cold read is one ranged GET of exactly the segment bytes.
+/// The first access only records the segment (2Q); the second access schedules
+/// an asynchronous disk fill.  A query never waits for a fill, and a cache hit
+/// reads the exact segment file from local SSD instead of object storage.
+///
+/// Capacity continues to come from `LAKESOUL_INDEX_SSD_BYTES`; `0` disables the
+/// cache, so no new user-facing knob is introduced.  The cache is byte
+/// weighted, evicts LRU, never caches a segment larger than a quarter of the
+/// budget, and grows only with segments that are actually read.
+#[derive(Clone)]
+struct CachedSegment {
+    path: PathBuf,
+    size: u64,
+}
+
+struct SegmentByteCache {
+    entries: HashMap<String, CachedSegment>,
+    order: VecDeque<String>,
+    /// Segments observed once.  The first access reads directly and does not
+    /// fill; the second access admits it to the cache (2Q).
+    seen: HashSet<String>,
+    /// Keys currently being written/enqueued, to avoid duplicate fills.
+    inflight: HashSet<String>,
+    used: u64,
+    capacity: u64,
+    root: Option<PathBuf>,
+    hits: u64,
+    misses: u64,
+    fills: u64,
+    hit_bytes: u64,
+    fill_bytes: u64,
+}
+
+impl SegmentByteCache {
+    fn new(capacity: u64, root: PathBuf) -> Self {
+        let root = if capacity == 0 {
+            None
+        } else {
+            // Process-local directory: no cross-process locking/adoption is
+            // needed, and a restart starts with an empty L2 (object storage is
+            // the source of truth, so this is only a performance cache).
+            let dir = root.join(format!("segments-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            match std::fs::create_dir_all(&dir) {
+                Ok(()) => Some(dir),
+                Err(_) => None,
+            }
+        };
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            seen: HashSet::new(),
+            inflight: HashSet::new(),
+            used: 0,
+            capacity,
+            root,
+            hits: 0,
+            misses: 0,
+            fills: 0,
+            hit_bytes: 0,
+            fill_bytes: 0,
+        }
+    }
+
+    fn lookup(&mut self, key: &str) -> Option<CachedSegment> {
+        let entry = self.entries.get(key).cloned()?;
+        if let Some(position) = self.order.iter().position(|candidate| candidate == key) {
+            self.order.remove(position);
+            self.order.push_back(key.to_string());
+        }
+        Some(entry)
+    }
+
+    fn invalidate(&mut self, key: &str) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.used = self.used.saturating_sub(entry.size);
+            let _ = std::fs::remove_file(&entry.path);
+        }
+        if let Some(position) = self.order.iter().position(|candidate| candidate == key) {
+            self.order.remove(position);
+        }
+    }
+
+    /// Returns true when this key was seen before and may now be filled.
+    fn admit(&mut self, key: &str) -> bool {
+        if self.capacity == 0 || self.root.is_none() {
+            return false;
+        }
+        if self.seen.contains(key) {
+            true
+        } else {
+            // Bound the first-seen set so one-off scans cannot grow memory
+            // without limit; dropping the whole set only loses admission
+            // history, never cached data.
+            if self.seen.len() >= 1_000_000 {
+                self.seen.clear();
+            }
+            self.seen.insert(key.to_string());
+            false
+        }
+    }
+
+    fn insert(&mut self, key: String, path: PathBuf, size: u64) {
+        if self.capacity == 0 {
+            return;
+        }
+        if size == 0 || size > self.capacity / 4 {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let old = self.entries.insert(
+            key.clone(),
+            CachedSegment {
+                path,
+                size,
+            },
+        );
+        if let Some(old) = old {
+            self.used = self.used.saturating_sub(old.size);
+            let _ = std::fs::remove_file(&old.path);
+            if let Some(position) = self.order.iter().position(|candidate| candidate == &key) {
+                self.order.remove(position);
+            }
+        }
+        while self.used + size > self.capacity {
+            let Some(oldest) = self.order.pop_front() else { break; };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.used = self.used.saturating_sub(removed.size);
+                let _ = std::fs::remove_file(&removed.path);
+            }
+            self.seen.remove(&oldest);
+        }
+        self.used += size;
+        self.order.push_back(key);
+    }
+
+    fn file_for(&self, key: &str) -> Option<PathBuf> {
+        let root = self.root.as_ref()?;
+        // FNV-1a: stable, dependency-free, and only used for a filename.  The
+        // key itself is stored inside the file and validated on read.
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in key.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        Some(root.join(format!("{hash:016x}.seg")))
+    }
+}
+
+fn cache_root() -> PathBuf {
+    PathBuf::from(crate::cache_config::config().index_ssd_path())
+}
+
+fn segment_byte_cache() -> &'static Arc<Mutex<SegmentByteCache>> {
+    static CACHE: OnceLock<Arc<Mutex<SegmentByteCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let capacity = crate::cache_config::config().index_ssd_bytes() as u64;
+        Arc::new(Mutex::new(SegmentByteCache::new(capacity, cache_root())))
+    })
+}
+
+/// Stats for diagnostics/tests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SegmentCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub fills: u64,
+    pub hit_bytes: u64,
+    pub fill_bytes: u64,
+    pub used_bytes: u64,
+    pub seen: u64,
+}
+
+pub fn segment_cache_stats() -> SegmentCacheStats {
+    match segment_byte_cache().lock() {
+        Ok(cache) => SegmentCacheStats {
+            hits: cache.hits,
+            misses: cache.misses,
+            fills: cache.fills,
+            hit_bytes: cache.hit_bytes,
+            fill_bytes: cache.fill_bytes,
+            used_bytes: cache.used,
+            seen: cache.seen.len() as u64,
+        },
+        Err(_) => SegmentCacheStats::default(),
+    }
+}
+
+fn segment_file_header(key: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + key.len());
+    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    out.extend_from_slice(key.as_bytes());
+    out
+}
+
+fn parse_segment_file(bytes: &[u8]) -> Option<(&str, &[u8])> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let key_len = u32::from_le_bytes(bytes[..4].try_into().ok()?) as usize;
+    let header = 4usize.checked_add(key_len)?;
+    if bytes.len() < header {
+        return None;
+    }
+    let key = std::str::from_utf8(&bytes[4..header]).ok()?;
+    Some((key, &bytes[header..]))
+}
+
+/// Schedule an asynchronous disk fill; never awaited by the query path.
+fn schedule_segment_fill(key: String, data: Vec<u8>) {
+    let Ok(cache) = segment_byte_cache().lock().map(|mut cache| {
+        if !cache.inflight.insert(key.clone()) {
+            return None;
+        }
+        cache.file_for(&key)
+    }) else {
+        return;
+    };
+    let Some(path) = cache else { return; };
+    tokio::spawn(async move {
+        let temp = path.with_extension("tmp");
+        let mut file_body = segment_file_header(&key);
+        file_body.extend_from_slice(&data);
+        let result = tokio::fs::write(&temp, &file_body)
+            .await
+            .and_then(|_| std::fs::rename(&temp, &path).map_err(std::io::Error::other));
+        let size = file_body.len() as u64;
+        if let Ok(mut cache) = segment_byte_cache().lock() {
+            cache.inflight.remove(&key);
+            if result.is_ok() {
+                cache.fills += 1;
+                cache.fill_bytes += size;
+                cache.insert(key, path, size);
+            } else {
+                let _ = std::fs::remove_file(&temp);
+            }
+        }
+    });
+}
+
+/// Read a cached segment body and validate that the file still belongs to
+/// this key (defends against hash collisions or a stale/partial file).
+async fn read_cached_segment(key: &str, entry: &CachedSegment) -> Option<Vec<u8>> {
+    let bytes = match tokio::fs::read(&entry.path).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            if let Ok(mut cache) = segment_byte_cache().lock() {
+                cache.invalidate(key);
+            }
+            return None;
+        }
+    };
+    let (stored_key, body) = parse_segment_file(&bytes)?;
+    if stored_key != key {
+        if let Ok(mut cache) = segment_byte_cache().lock() {
+            cache.invalidate(key);
+        }
+        return None;
+    }
+    Some(body.to_vec())
+}
+
+fn segment_cache_lookup(key: &str) -> Option<CachedSegment> {
+    segment_byte_cache()
+        .lock()
+        .ok()
+        .and_then(|mut cache| cache.lookup(key))
+}
+
+fn segment_cache_hit(entry: &CachedSegment) {
+    if let Ok(mut cache) = segment_byte_cache().lock() {
+        cache.hits += 1;
+        cache.hit_bytes += entry.size;
+    }
+}
+
+fn segment_cache_miss() {
+    if let Ok(mut cache) = segment_byte_cache().lock() {
+        cache.misses += 1;
+    }
+}
+
+/// Process-wide bound on concurrent index-object requests.
+/// Process-wide bound on concurrent index-object requests.
+///
+/// Lazy shard opening issues up to `shards × 64` centroid range reads at once
+/// (16 shards => 1024 concurrent GETs against MinIO).  On a local single-node
+/// MinIO that burst produced sporadic `502 Bad Gateway` responses under exact
+/// re-rank load; bounding the whole process to a small window keeps latency
+/// per request low and removes the connection storm.  Overridable with
+/// `LAKESOUL_VECTOR_INDEX_IO_CONCURRENCY`.
+fn index_io_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
+        std::sync::LazyLock::new(|| {
+            let permits = std::env::var("LAKESOUL_VECTOR_INDEX_IO_CONCURRENCY")
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|value| *value > 0)
+                .unwrap_or(32);
+            tokio::sync::Semaphore::new(permits)
+        });
+    &SEMAPHORE
+}
+
 impl IndexStore {
     /// Create a new `IndexStore`.
     ///
@@ -96,6 +407,86 @@ impl IndexStore {
     /// The normalized prefix (with trailing slash unless empty).
     pub fn prefix(&self) -> &str {
         &self.prefix
+    }
+
+    /// Read one segment's bytes, transparently resolving a packed ref
+    /// (`<pack>#<offset>:<len>`) with a ranged GET.
+    pub async fn segment_bytes(&self, key: &str) -> Result<Vec<u8>, RabitqError> {
+        // Cache identity is the exact immutable segment, including the pack
+        // object and byte range for packed layouts.
+        let cache_key = if let Some((pack, offset, len)) = parse_pack_segment_ref(key) {
+            format!("{}#{offset}:{len}", self.full_path(pack))
+        } else {
+            self.full_path(key).to_string()
+        };
+        if let Some(entry) = segment_cache_lookup(&cache_key) {
+            if let Some(bytes) = read_cached_segment(&cache_key, &entry).await {
+                segment_cache_hit(&entry);
+                return Ok(bytes);
+            }
+        }
+        segment_cache_miss();
+        let _permit = index_io_semaphore()
+            .acquire()
+            .await
+            .map_err(|_| RabitqError::Io("index IO semaphore closed".into()))?;
+        let bytes = if let Some((pack, offset, len)) = parse_pack_segment_ref(key) {
+            let path = self.full_path(pack);
+            self.store
+                .get_range(&path, offset..offset.saturating_add(len))
+                .await
+                .map_err(os_err)?
+                .to_vec()
+        } else {
+            self.store
+                .get(&self.full_path(key))
+                .await
+                .map_err(os_err)?
+                .bytes()
+                .await
+                .map_err(os_err)?
+                .to_vec()
+        };
+        // 2Q admission: only the second access schedules a fill.  The fill is
+        // asynchronous and never on the query's critical path.
+        let should_cache = segment_byte_cache()
+            .lock()
+            .map(|mut cache| cache.admit(&cache_key))
+            .unwrap_or(false);
+        if should_cache {
+            schedule_segment_fill(cache_key, bytes.clone());
+        }
+        Ok(bytes)
+    }
+
+    /// Read a byte range inside one segment (absolute offsets are translated
+    /// for packed refs).
+    pub async fn segment_range(
+        &self,
+        key: &str,
+        range: Range<u64>,
+    ) -> Result<Vec<u8>, RabitqError> {
+        let _permit = index_io_semaphore()
+            .acquire()
+            .await
+            .map_err(|_| RabitqError::Io("index IO semaphore closed".into()))?;
+        if let Some((pack, offset, _len)) = parse_pack_segment_ref(key) {
+            let path = self.full_path(pack);
+            let start = offset.saturating_add(range.start);
+            let end = offset.saturating_add(range.end);
+            return Ok(self
+                .store
+                .get_range(&path, start..end)
+                .await
+                .map_err(os_err)?
+                .to_vec());
+        }
+        Ok(self
+            .store
+            .get_range(&self.full_path(key), range)
+            .await
+            .map_err(os_err)?
+            .to_vec())
     }
 
     /// Return a `StorePath` by prepending the prefix to `relative`.
@@ -292,13 +683,13 @@ pub async fn read_segment_full(
     istore: &IndexStore,
     key: &str,
 ) -> Result<ClusterSegmentData, RabitqError> {
-    let result = istore
-        .store
-        .get(&istore.full_path(key))
-        .await
-        .map_err(os_err)?;
-    let bytes = result.bytes().await.map_err(os_err)?;
-    let mut r = Cursor::new(bytes.as_ref());
+    let bytes = istore.segment_bytes(key).await?;
+    decode_segment_bytes(&bytes)
+}
+
+/// Decode one serialized segment; used by single-object and pack-bulk reads.
+pub fn decode_segment_bytes(bytes: &[u8]) -> Result<ClusterSegmentData, RabitqError> {
+    let mut r = Cursor::new(bytes);
 
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
@@ -400,6 +791,68 @@ pub async fn read_segment_full(
     })
 }
 
+/// Read many segments while downloading each pack object only once.
+///
+/// Eager loading used to issue one ranged GET per cluster segment even when
+/// they all lived in one pack object. This helper groups the requested
+/// filenames by pack, downloads each pack once, and decodes the requested
+/// slices locally. Non-pack segment filenames fall back to individual reads.
+pub async fn read_segments_bulk(
+    istore: &IndexStore,
+    filenames: &[String],
+) -> Result<Vec<ClusterSegmentData>, RabitqError> {
+    use std::collections::HashMap;
+
+    let mut results: Vec<Option<ClusterSegmentData>> = (0..filenames.len())
+        .map(|_| None)
+        .collect();
+    let mut packs: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut singles: Vec<usize> = Vec::new();
+    for (index, filename) in filenames.iter().enumerate() {
+        if let Some((pack, _, _)) = parse_pack_segment_ref(filename) {
+            packs.entry(pack.to_string()).or_default().push(index);
+        } else {
+            singles.push(index);
+        }
+    }
+    for index in singles {
+        results[index] = Some(read_segment_full(istore, &filenames[index]).await?);
+    }
+    for (pack, indices) in packs {
+        let bytes = istore
+            .store
+            .get(&istore.full_path(&pack))
+            .await
+            .map_err(os_err)?
+            .bytes()
+            .await
+            .map_err(os_err)?;
+        for index in indices {
+            let (_, offset, len) = parse_pack_segment_ref(&filenames[index])
+                .ok_or(RabitqError::InvalidPersistence("pack ref disappeared"))?;
+            let start = usize::try_from(offset)
+                .map_err(|_| RabitqError::InvalidPersistence("pack offset overflow"))?;
+            let length = usize::try_from(len)
+                .map_err(|_| RabitqError::InvalidPersistence("pack length overflow"))?;
+            let end = start
+                .checked_add(length)
+                .ok_or(RabitqError::InvalidPersistence("pack range overflow"))?;
+            let segment = bytes.get(start..end).ok_or_else(|| {
+                RabitqError::InvalidPersistence("pack segment range out of bounds")
+            })?;
+            results[index] = Some(decode_segment_bytes(segment)?);
+        }
+    }
+    results
+        .into_iter()
+        .map(|value| {
+            value.ok_or(RabitqError::InvalidPersistence(
+                "segment was not materialized",
+            ))
+        })
+        .collect()
+}
+
 // ---- segment read (centroid only, range request) ----
 
 /// Read only the centroid from a segment file using a byte-range request.
@@ -418,12 +871,8 @@ pub async fn read_segment_centroid(
     padded_dim: usize,
 ) -> Result<(u32, Vec<f32>), RabitqError> {
     let centroid_end = (21 + padded_dim * 4) as u64;
-    let result = istore
-        .store
-        .get_range(&istore.full_path(key), 0..centroid_end)
-        .await
-        .map_err(os_err)?;
-    let b = result.as_ref();
+    let result = istore.segment_range(key, 0..centroid_end).await?;
+    let b: &[u8] = result.as_slice();
     if b.len() < centroid_end as usize {
         return Err(RabitqError::InvalidPersistence(
             "segment too short for centroid range",
@@ -438,20 +887,121 @@ pub async fn read_segment_centroid(
     Ok((cluster_id, centroid))
 }
 
-// ---- segment write ----
+// ---- selector directory (centroid-only) ----
 
-pub async fn write_segment(
+/// Optional selector artifact: all centroids of one shard in one object.
+///
+/// Lazy opening used to read one small centroid range per cluster (nlist
+/// requests per shard). With pack layouts that meant thousands of tiny ranged
+/// GETs on a cold query, latency-bound rather than bandwidth-bound. The
+/// selector object keeps the same data in one contiguous object so a cold
+/// open is one GET instead of thousands.
+pub const SELECTOR_FILENAME: &str = "selector_v1.bin";
+const SELECTOR_MAGIC: [u8; 4] = *b"RBQS";
+const SELECTOR_VERSION: u32 = 1;
+
+/// Serialize `(cluster_id, centroid)` entries for the selector artifact.
+pub fn serialize_selector(entries: &[(u32, Vec<f32>)], padded_dim: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + entries.len() * (4 + padded_dim * 4));
+    out.extend_from_slice(&SELECTOR_MAGIC);
+    out.extend_from_slice(&SELECTOR_VERSION.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(padded_dim as u32).to_le_bytes());
+    for (cluster_id, centroid) in entries {
+        out.extend_from_slice(&cluster_id.to_le_bytes());
+        for value in centroid.iter().take(padded_dim) {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        // Defensive: malformed centroid shorter than padded_dim is padded
+        // with zeros rather than producing a truncated selector.
+        for _ in centroid.len().min(padded_dim)..padded_dim {
+            out.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Parse a selector artifact. Returns entries in the serialized order.
+pub fn parse_selector(bytes: &[u8]) -> Result<Vec<(u32, Vec<f32>)>, RabitqError> {
+    if bytes.len() < 16 || bytes[..4] != SELECTOR_MAGIC {
+        return Err(RabitqError::InvalidPersistence("not a selector artifact"));
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if version != SELECTOR_VERSION {
+        return Err(RabitqError::InvalidPersistence("unsupported selector version"));
+    }
+    let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let padded_dim = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let entry_bytes = 4usize
+        .checked_add(padded_dim.saturating_mul(4))
+        .ok_or(RabitqError::InvalidPersistence("selector entry size overflow"))?;
+    let expected = 16usize
+        .checked_add(count.saturating_mul(entry_bytes))
+        .ok_or(RabitqError::InvalidPersistence("selector size overflow"))?;
+    if bytes.len() < expected {
+        return Err(RabitqError::InvalidPersistence("truncated selector artifact"));
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut offset = 16;
+    for _ in 0..count {
+        let cluster_id = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        offset += 4;
+        let mut centroid = Vec::with_capacity(padded_dim);
+        for _ in 0..padded_dim {
+            centroid.push(f32::from_le_bytes(
+                bytes[offset..offset + 4].try_into().unwrap(),
+            ));
+            offset += 4;
+        }
+        entries.push((cluster_id, centroid));
+    }
+    Ok(entries)
+}
+
+/// Write the selector artifact for this shard (best effort caller decides).
+pub async fn write_selector(
     istore: &IndexStore,
-    key: &str,
-    seg: &ClusterSegmentData,
-    version: u32,
-) -> Result<u64, RabitqError> {
-    let upload = istore
+    entries: &[(u32, Vec<f32>)],
+    padded_dim: usize,
+) -> Result<(), RabitqError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let bytes = serialize_selector(entries, padded_dim);
+    istore
         .store
-        .put_multipart(&istore.full_path(key))
+        .put(&istore.full_path(SELECTOR_FILENAME), bytes.into())
         .await
         .map_err(os_err)?;
-    let mut w = WriteMultipart::new(upload);
+    Ok(())
+}
+
+/// Read the optional selector artifact; `None` for old indexes.
+pub async fn read_selector(
+    istore: &IndexStore,
+) -> Result<Option<Vec<(u32, Vec<f32>)>>, RabitqError> {
+    match istore
+        .store
+        .get(&istore.full_path(SELECTOR_FILENAME))
+        .await
+    {
+        Ok(result) => {
+            let bytes = result.bytes().await.map_err(os_err)?;
+            Ok(Some(parse_selector(&bytes)?))
+        }
+        Err(object_store::Error::NotFound { .. }) => Ok(None),
+        Err(error) => Err(os_err(error)),
+    }
+}
+
+// ---- segment write ----
+
+/// Serialize one cluster segment into its immutable byte representation.
+///
+/// Exposed so a pack writer can concatenate segments into a single object
+/// without a second serialization pass; [`write_segment`] is the same bytes
+/// uploaded as an individual object.
+pub fn serialize_segment(seg: &ClusterSegmentData, version: u32) -> Vec<u8> {
     let mut h = Hasher::new();
     let mut b = Vec::new();
 
@@ -515,10 +1065,74 @@ pub async fn write_segment(
 
     wle!(b, h.finalize(), u32);
 
+    b
+}
+
+pub async fn write_segment(
+    istore: &IndexStore,
+    key: &str,
+    seg: &ClusterSegmentData,
+    version: u32,
+) -> Result<u64, RabitqError> {
+    let b = serialize_segment(seg, version);
     let file_size = b.len() as u64;
-    w.write(&b);
-    w.finish().await.map_err(os_err)?;
-    Ok(file_size)
+    const BUFFER_BYTES: usize = 8 * 1024 * 1024;
+    let path = istore.full_path(key);
+    if b.len() < BUFFER_BYTES {
+        let mut writer =
+            BufWriter::with_capacity(Arc::clone(&istore.store), path, BUFFER_BYTES)
+                .with_max_concurrency(1);
+        writer.put(b.into()).await.map_err(os_err)?;
+        // flush() alone does not publish BufWriter's small-object buffer.
+        tokio::io::AsyncWriteExt::shutdown(&mut writer).await?;
+        return Ok(file_size);
+    }
+
+    let mut upload = istore.store.put_multipart(&path).await.map_err(os_err)?;
+    for mut bytes in object_store::PutPayload::from(b) {
+        while !bytes.is_empty() {
+            let part = bytes.split_to(bytes.len().min(BUFFER_BYTES));
+            if let Err(error) = upload.put_part(part.into()).await {
+                let _ = upload.abort().await;
+                return Err(os_err(error));
+            }
+        }
+    }
+    match upload.complete().await {
+        Ok(_) => Ok(file_size),
+        Err(error) => {
+            let _ = upload.abort().await;
+            Err(os_err(error))
+        }
+    }
+}
+
+/// Marker separating the pack object name from its byte range in a
+/// `SegmentEntry::segment_filename`.
+const PACK_REF_MARKER: char = '#';
+
+/// Encode a segment stored inside a pack object: `<pack name>#<offset>:<len>`.
+///
+/// Keeping the range in the catalog filename means readers can do a ranged GET
+/// of exactly one cluster segment, while the catalog contract (`SegmentEntry`
+/// fields, `index_commit`/`index_shard` schema) stays unchanged.
+pub fn pack_segment_ref(pack_name: &str, offset: u64, len: u64) -> String {
+    format!("{pack_name}{PACK_REF_MARKER}{offset}:{len}")
+}
+
+/// Split a `SegmentEntry::segment_filename` into `(pack_name, offset, len)`.
+pub fn parse_pack_segment_ref(filename: &str) -> Option<(&str, u64, u64)> {
+    let (pack, range) = filename.rsplit_once(PACK_REF_MARKER)?;
+    if pack.is_empty() {
+        return None;
+    }
+    let (offset, len) = range.split_once(':')?;
+    Some((pack, offset.parse().ok()?, len.parse().ok()?))
+}
+
+/// Unique immutable pack object filename for one fresh shard build.
+pub fn pack_filename() -> String {
+    format!("pack_{}.seg", unique_suffix())
 }
 
 /// Unique, immutable segment filename.
@@ -546,4 +1160,373 @@ pub fn group_by_cluster(segments: &[SegmentEntry]) -> SegmentMap {
             .push(segment.clone());
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::stream::BoxStream;
+    use object_store::memory::InMemory;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn injected_error() -> object_store::Error {
+        object_store::Error::Generic {
+            store: "segment upload test",
+            source: std::io::Error::other("injected upload failure").into(),
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct WriteProbe {
+        inner: InMemory,
+        failure: &'static str,
+        puts: AtomicUsize,
+        uploads: AtomicUsize,
+        active_parts: Arc<AtomicUsize>,
+        peak_parts: Arc<AtomicUsize>,
+        aborts: Arc<AtomicUsize>,
+    }
+
+    impl std::fmt::Display for WriteProbe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("segment write probe")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for WriteProbe {
+        async fn put_opts(
+            &self,
+            path: &StorePath,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.puts.fetch_add(1, Ordering::SeqCst);
+            if self.failure == "put" {
+                return Err(injected_error());
+            }
+            self.inner.put_opts(path, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            path: &StorePath,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.uploads.fetch_add(1, Ordering::SeqCst);
+            if self.failure == "start" {
+                return Err(injected_error());
+            }
+            Ok(Box::new(UploadProbe {
+                inner: self.inner.put_multipart_opts(path, opts).await?,
+                failure: self.failure,
+                active: Arc::clone(&self.active_parts),
+                peak: Arc::clone(&self.peak_parts),
+                aborts: Arc::clone(&self.aborts),
+            }))
+        }
+
+        async fn get_opts(
+            &self,
+            path: &StorePath,
+            opts: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            self.inner.get_opts(path, opts).await
+        }
+
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, object_store::Result<StorePath>>,
+        ) -> BoxStream<'static, object_store::Result<StorePath>> {
+            self.inner.delete_stream(paths)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&StorePath>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&StorePath>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            opts: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    #[derive(Debug)]
+    struct UploadProbe {
+        inner: Box<dyn MultipartUpload>,
+        failure: &'static str,
+        active: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+        aborts: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl MultipartUpload for UploadProbe {
+        fn put_part(&mut self, payload: PutPayload) -> UploadPart {
+            let future = self.inner.put_part(payload);
+            let active = Arc::clone(&self.active);
+            let peak = Arc::clone(&self.peak);
+            let fail = self.failure == "part";
+            Box::pin(async move {
+                let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(count, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                let result = if fail {
+                    Err(injected_error())
+                } else {
+                    future.await
+                };
+                active.fetch_sub(1, Ordering::SeqCst);
+                result
+            })
+        }
+
+        async fn complete(&mut self) -> object_store::Result<PutResult> {
+            if self.failure == "complete" {
+                return Err(injected_error());
+            }
+            self.inner.complete().await
+        }
+
+        async fn abort(&mut self) -> object_store::Result<()> {
+            self.aborts.fetch_add(1, Ordering::SeqCst);
+            self.inner.abort().await
+        }
+    }
+
+    fn segment(batch_bytes: usize) -> ClusterSegmentData {
+        ClusterSegmentData::from_cluster_data(
+            3,
+            11,
+            vec![0.25; 32],
+            32,
+            0,
+            vec![IndexKey::new([0, 1, 255])],
+            vec![0; batch_bytes],
+            vec![Vec::new()],
+            vec![0.0],
+            vec![0.0],
+            vec![1.25],
+            vec![-0.625],
+        )
+    }
+
+    #[tokio::test]
+    async fn small_segment_single_put_preserves_v2_bytes() {
+        let store = Arc::new(WriteProbe::default());
+        let istore = IndexStore::new(store.clone(), "idx".into());
+        let size = write_segment(&istore, "small.seg", &segment(512), 11)
+            .await
+            .unwrap();
+        assert_eq!(store.puts.load(Ordering::SeqCst), 1);
+        assert_eq!(store.uploads.load(Ordering::SeqCst), 0);
+        let body = store
+            .get(&istore.full_path("small.seg"))
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let mut expected = b"SEG2".to_vec();
+        for value in [3u32, 11, 32] {
+            expected.extend_from_slice(&value.to_le_bytes());
+        }
+        expected.push(0);
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        for _ in 0..32 {
+            expected.extend_from_slice(&0.25f32.to_le_bytes());
+        }
+        expected.extend_from_slice(&3u32.to_le_bytes());
+        expected.extend_from_slice(&[0, 1, 255]);
+        expected.extend_from_slice(&512u64.to_le_bytes());
+        expected.extend_from_slice(&[0; 512]);
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        expected.extend_from_slice(&0u64.to_le_bytes());
+        for value in [0.0f32, 0.0, 1.25, -0.625] {
+            expected.extend_from_slice(&value.to_le_bytes());
+        }
+        let checksum = crc32fast::hash(&expected[4..]);
+        expected.extend_from_slice(&checksum.to_le_bytes());
+        assert_eq!(body.as_ref(), expected);
+        assert_eq!(size, expected.len() as u64);
+        let decoded = read_segment_full(&istore, "small.seg").await.unwrap();
+        assert_eq!(decoded.ids, segment(512).ids);
+        assert_eq!(decoded.batch_data.len(), 512);
+    }
+
+    #[tokio::test]
+    async fn multipart_segment_has_one_inflight_part_and_roundtrips() {
+        let store = Arc::new(WriteProbe::default());
+        let istore = IndexStore::new(store.clone(), "idx".into());
+        let seg = segment(16 * 1024 * 1024 + 17);
+        let size = write_segment(&istore, "large.seg", &seg, 11).await.unwrap();
+        assert_eq!(store.puts.load(Ordering::SeqCst), 0);
+        assert_eq!(store.uploads.load(Ordering::SeqCst), 1);
+        assert_eq!(store.peak_parts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store
+                .head(&istore.full_path("large.seg"))
+                .await
+                .unwrap()
+                .size,
+            size
+        );
+        let decoded = read_segment_full(&istore, "large.seg").await.unwrap();
+        assert_eq!(decoded.batch_data, seg.batch_data);
+    }
+
+    #[tokio::test]
+    async fn segment_upload_failures_are_returned() {
+        for failure in ["put", "start", "part", "complete"] {
+            let store = Arc::new(WriteProbe {
+                failure,
+                ..Default::default()
+            });
+            let istore = IndexStore::new(store.clone(), "idx".into());
+            let count = if failure == "put" {
+                512
+            } else {
+                8 * 1024 * 1024 + 17
+            };
+            let error = write_segment(&istore, "failed.seg", &segment(count), 11)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("injected upload failure"),
+                "{failure}: {error}"
+            );
+            let expected_aborts = usize::from(matches!(failure, "part" | "complete"));
+            assert_eq!(
+                store.aborts.load(Ordering::SeqCst),
+                expected_aborts,
+                "{failure}"
+            );
+            assert!(
+                istore
+                    .store
+                    .head(&istore.full_path("failed.seg"))
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn pack_ref_round_trips_and_rejects_plain_names() {
+        let name = pack_filename();
+        let reference = pack_segment_ref(&name, 1234, 567);
+        assert_eq!(
+            parse_pack_segment_ref(&reference),
+            Some((name.as_str(), 1234, 567))
+        );
+        assert!(parse_pack_segment_ref("plain.seg").is_none());
+        assert!(parse_pack_segment_ref("#1:2").is_none());
+        assert!(parse_pack_segment_ref("pack.lspk#x:2").is_none());
+    }
+
+    /// A pack is just concatenated segment bytes, and the catalog filename
+    /// embeds the byte range: readers must ranged-GET one segment without
+    /// listing or downloading the whole pack.
+    #[tokio::test]
+    async fn packed_segments_read_through_catalog_ranges() {
+        let store = Arc::new(InMemory::new());
+        let istore = IndexStore::new(store.clone(), "idx".into());
+        let first = segment(257);
+        let second = segment(311);
+        let first_bytes = serialize_segment(&first, 1);
+        let second_bytes = serialize_segment(&second, 2);
+        let mut pack = first_bytes.clone();
+        let second_offset = pack.len() as u64;
+        pack.extend_from_slice(&second_bytes);
+        let name = "pack_test.lspk";
+        store
+            .put(&istore.full_path(name), pack.into())
+            .await
+            .unwrap();
+        let first_ref = pack_segment_ref(name, 0, first_bytes.len() as u64);
+        let second_ref =
+            pack_segment_ref(name, second_offset, second_bytes.len() as u64);
+
+        let decoded = read_segment_full(&istore, &first_ref).await.unwrap();
+        assert_eq!(decoded.cluster_id, first.cluster_id);
+        assert_eq!(decoded.ids.len(), first.ids.len());
+        assert_eq!(decoded.batch_data, first.batch_data);
+
+        let decoded_second = read_segment_full(&istore, &second_ref).await.unwrap();
+        assert_eq!(decoded_second.batch_data, second.batch_data);
+        let (cluster_id, centroid) =
+            read_segment_centroid(&istore, &second_ref, 32).await.unwrap();
+        assert_eq!(cluster_id, second.cluster_id);
+        assert_eq!(centroid, second.centroid);
+    }
+    #[test]
+    fn segment_cache_2q_only_admits_on_second_access() {
+        let root = std::env::temp_dir().join(format!("lakesoul-segcache-2q-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cache = SegmentByteCache::new(1024 * 1024, root.clone());
+        assert!(!cache.admit("idx/pack.seg#0:10"));
+        assert!(cache.entries.is_empty(), "first access must not fill the cache");
+        assert!(cache.admit("idx/pack.seg#0:10"));
+        assert!(cache.entries.is_empty(), "admission alone does not insert bytes");
+        let path = root.join("a.seg");
+        std::fs::write(&path, b"0123456789").unwrap();
+        cache.insert("idx/pack.seg#0:10".into(), path, 10);
+        assert_eq!(cache.used, 10);
+        assert!(cache.lookup("idx/pack.seg#0:10").is_some());
+    }
+
+    #[test]
+    fn segment_cache_evicts_lru_and_forgets_evicted_seen() {
+        let root = std::env::temp_dir().join(format!("lakesoul-segcache-lru-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // capacity 40, entries of 10 bytes, all below capacity/4.
+        let mut cache = SegmentByteCache::new(40, root.clone());
+        for index in 0..5 {
+            let key = format!("k{index}");
+            let _ = cache.admit(&key);
+            let _ = cache.admit(&key);
+            let path = root.join(format!("{index}.seg"));
+            std::fs::write(&path, [index as u8; 10]).unwrap();
+            cache.insert(key, path, 10);
+        }
+        assert!(cache.used <= 40, "LRU must respect the byte budget");
+        assert!(cache.entries.len() <= 4);
+        assert!(
+            !cache.seen.contains("k0"),
+            "eviction must drop the key from the 2Q seen set so re-admission needs a fresh second access"
+        );
+    }
+
+    #[test]
+    fn segment_cache_skips_oversized_segments() {
+        let root = std::env::temp_dir().join(format!("lakesoul-segcache-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut cache = SegmentByteCache::new(100, root.clone());
+        let _ = cache.admit("big");
+        let _ = cache.admit("big");
+        let path = root.join("big.seg");
+        std::fs::write(&path, [0u8; 50]).unwrap();
+        cache.insert("big".into(), path, 50); // > capacity/4
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.used, 0);
+    }
+
 }

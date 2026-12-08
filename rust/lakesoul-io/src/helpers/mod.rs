@@ -230,7 +230,11 @@ pub fn format_scalar_value(v: &ScalarValue) -> String {
             if s.is_empty() {
                 LAKESOUL_EMPTY_STRING.to_string()
             } else {
-                s.replace(',', LAKESOUL_EQ).replace(',', LAKESOUL_COMMA)
+                // `=` separates the name from the value and `,` separates
+                // partition keys in a descriptor, so both need escaping.
+                // Encoding commas as the `=` sentinel corrupted the value
+                // (and the second replacement was a no-op).
+                s.replace('=', LAKESOUL_EQ).replace(',', LAKESOUL_COMMA)
             }
         }
         ScalarValue::TimestampSecond(Some(s), _) => {
@@ -1211,6 +1215,25 @@ mod tests {
     use super::*;
     use arrow_schema::Field;
     use datafusion::datasource::file_format::parquet::ParquetFormat;
+
+    #[test]
+    fn partition_values_with_separators_round_trip() {
+        for value in ["a,b", "c=d", "a=b,c", "plain", "üñ", "has space"] {
+            let encoded = format_scalar_value(&ScalarValue::Utf8(Some(value.into())));
+            let decoded = into_scalar_value(&encoded, &DataType::Utf8).unwrap();
+            assert_eq!(
+                decoded,
+                ScalarValue::Utf8(Some(value.into())),
+                "value {value:?} encoded as {encoded:?}"
+            );
+        }
+        let encoded = format_scalar_value(&ScalarValue::Utf8(Some("".into())));
+        assert_eq!(encoded, LAKESOUL_EMPTY_STRING);
+        assert_eq!(
+            into_scalar_value(&encoded, &DataType::Utf8).unwrap(),
+            ScalarValue::Utf8(Some("".into()))
+        );
+    }
 
     #[test]
     fn the_null_sentinel_parses_as_a_typed_null_scalar() {

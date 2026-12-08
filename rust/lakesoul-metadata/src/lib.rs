@@ -45,6 +45,8 @@ pub use jwt::{Claims, JwtServer};
 
 pub mod acl;
 pub mod index_catalog;
+pub mod index_source;
+pub mod maintenance;
 mod metadata_client;
 mod metrics;
 mod pooled_client;

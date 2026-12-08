@@ -18,7 +18,7 @@ use arrow_cast::cast;
 use datafusion::{
     common::DFSchema, execution::context::ExecutionProps, logical_expr::Expr,
     logical_expr::physical_planning_context::PhysicalPlanningContext,
-    physical_expr::create_physical_expr,
+    physical_expr::create_physical_expr, scalar::ScalarValue,
 };
 use futures::{StreamExt, TryStreamExt};
 use lakesoul_io::config::{
@@ -163,35 +163,35 @@ pub async fn prune_partitions(
         return Ok(all_partition_info);
     }
 
-    let mut builders: Vec<_> = (0..partition_cols.len())
-        .map(|_| {
-            StringBuilder::with_capacity(
-                all_partition_info.len(),
-                all_partition_info.len() * 10,
-            )
-        })
-        .collect();
-
+    // Descriptor values encode `=` and `,`; decode them before they are
+    // compared with filter literals, otherwise a partition whose value holds a
+    // separator can never match `partition = 'a,b'`.
+    let mut values: Vec<Vec<ScalarValue>> = vec![Vec::new(); partition_cols.len()];
     for partition in &all_partition_info {
         let cols = partition_cols.iter().map(|x| x.0.as_str());
         let parsed = parse_partitions_for_partition_desc(&partition.partition_desc, cols)
             .unwrap_or_default();
-
-        let mut builders = builders.iter_mut();
-        for (p, b) in parsed.iter().zip(&mut builders) {
-            b.append_value(p);
+        for (index, (name, data_type)) in partition_cols.iter().enumerate() {
+            match parsed.get(index).copied() {
+                Some(value) => {
+                    values[index].push(
+                        lakesoul_io::helpers::into_scalar_value(value, data_type).map_err(
+                            |error| {
+                                datafusion::error::DataFusionError::Execution(format!(
+                                    "invalid partition value {value:?} for column {name:?}: {error}"
+                                ))
+                            },
+                        )?,
+                    );
+                }
+                None => values[index].push(ScalarValue::try_from(data_type)?),
+            }
         }
-        builders.for_each(|b| b.append_null());
     }
-
-    let arrays = partition_cols
-        .iter()
-        .zip(builders)
-        .map(|((_, d), mut builder)| {
-            let array = builder.finish();
-            cast(&array, d)
-        })
-        .collect::<Result<_, _>>()?;
+    let arrays = values
+        .into_iter()
+        .map(ScalarValue::iter_to_array)
+        .collect::<Result<Vec<_>, _>>()?;
 
     let fields: Fields = partition_cols
         .iter()

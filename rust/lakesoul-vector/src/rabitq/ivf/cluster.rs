@@ -572,10 +572,12 @@ impl ClusterData {
             delta.append(&mut cd.delta);
             vl.append(&mut cd.vl);
             if cd.num_vectors > 0 {
+                // Keep source payloads aligned with their non-empty row ranges.
+                // Empty centroid anchors must not shift the offset lookup.
                 offsets.push(start);
                 start += cd.num_vectors;
+                cds.push(cd);
             }
-            cds.push(cd);
         }
         let cds = &cds;
         let offsets = &offsets;
@@ -601,7 +603,7 @@ impl ClusterData {
                     let cd = &cds[idx];
                     let src_batch = i / batch;
                     let src_slot = i % batch;
-                    simd::unpack_single_vector(
+                    simd::unpack_fastscan_lane(
                         cd.batch_bin_codes(src_batch),
                         src_slot,
                         dim_bytes,

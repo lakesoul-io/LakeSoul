@@ -21,6 +21,8 @@ use object_store::ObjectStoreExt;
 
 use crate::Result;
 
+pub use crate::vector_gc_engine::{IndexGcPageReport, gc_shard_page};
+
 /// Default grace period before superseded index files may be deleted.
 pub const DEFAULT_GC_GRACE_SECONDS: u64 = 3600;
 
@@ -155,6 +157,18 @@ pub async fn gc_shard_now<S: CatalogSegment, F: Fn(&str) -> bool>(
     keep_generations: usize,
     keep_file: &F,
 ) -> Result<IndexGcReport> {
+    if catalog.kind() == lakesoul_common::IndexKind::Vector {
+        return crate::vector_gc_engine::gc_shard_now(
+            store,
+            catalog,
+            prefix,
+            grace,
+            keep_generations,
+            keep_file,
+        )
+        .await;
+    }
+
     Ok(catalog
         .with_gc_cleanup(prefix, grace, keep_generations, |plan| async move {
             let mut report = IndexGcReport {

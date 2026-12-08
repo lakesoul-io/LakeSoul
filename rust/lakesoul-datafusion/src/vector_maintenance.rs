@@ -1,0 +1,1416 @@
+// SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Verified vector upkeep from one coherent, leased source/index snapshot.
+//! Publication is per shard; conflicts require a fresh invocation. This module
+//! deliberately performs no consolidation, garbage collection, or epoch bumps.
+
+use std::collections::{BTreeMap, HashMap};
+
+use lakesoul_common::IndexKind;
+use lakesoul_common::ser::arrow_java::schema_from_table_info_metadata;
+use lakesoul_io::index::commit::ResolvedIndex;
+use lakesoul_io::index::key::{KeyCodec, KeyLayout};
+use lakesoul_io::index::prefix::canonical_index_prefix;
+use lakesoul_io::vector::builder::VectorShardIndexBuilder;
+use lakesoul_metadata::MetaDataClient;
+use lakesoul_metadata::index_catalog::{
+    CommitMode, IndexCommitView, IndexSourcePublication, VectorSegmentEntry,
+};
+use lakesoul_metadata::index_source::{
+    INDEX_SOURCE_PROTOCOL_VERSION, IndexSourceCapture, IndexSourceSnapshot,
+    IndexSourceStore, canonical_source_path, source_file_bucket,
+};
+use lakesoul_vector::rabitq::segment::IndexHeader;
+use lakesoul_vector::vector_commit::commit_vector_build_with_source;
+use rootcause::{bail, report};
+
+use crate::index::store_for_files;
+use crate::vector_index::{
+    VECTOR_INDEX_EPOCH_KEY, parse_vector_index_from_table_properties,
+    validate_vector_index_configs,
+};
+
+/// Publications include metadata-only acknowledgements, counted as deltas.
+/// Bootstrap and replacement generations are counted as rebuilt shards.
+/// Read-only diagnostic view that combines the durable maintenance queue
+/// watermarks with the physical watermarks of the current vector index shards.
+///
+/// `shard_limit == 0` reports the queue view only. A positive limit requires a
+/// concrete `table_id`; the shard query is capped at 4096 shards and never
+/// claims, leases, or mutates anything.
+pub async fn vector_maintenance_stats(
+    client: &MetaDataClient,
+    table_id: Option<&str>,
+    shard_limit: usize,
+) -> crate::Result<serde_json::Value> {
+    let mut stats = client.vector_maintenance_watermarks(table_id).await?;
+    if shard_limit == 0 {
+        return Ok(stats);
+    }
+    let table_id =
+        table_id.ok_or_else(|| report!("shard statistics require a table id"))?;
+    let snapshot = client
+        .vector_batch_metadata(table_id)
+        .await?
+        .ok_or_else(|| report!("maintenance table '{table_id}' disappeared"))?;
+    let configs =
+        parse_vector_index_from_table_properties(&snapshot.table_info.properties)?;
+    if configs.is_empty() {
+        bail!("table '{table_id}' has no vector index");
+    }
+    let mut prefixes: Vec<String> = Vec::new();
+    for partition in &snapshot.partitions {
+        for config in &configs {
+            let prefix = canonical_index_prefix(
+                &snapshot.table_info.table_path,
+                &partition.partition_desc,
+                0,
+                IndexKind::Vector,
+                &config.column,
+            )?;
+            let directory = prefix
+                .strip_suffix("/0")
+                .map(|path| format!("{path}/"))
+                .ok_or_else(|| report!("invalid vector shard directory"))?;
+            if !prefixes.contains(&directory) {
+                prefixes.push(directory);
+            }
+        }
+    }
+    stats["table_id"] = serde_json::json!(table_id);
+    stats["shards"] = client
+        .vector_shard_watermarks(&prefixes, shard_limit)
+        .await?;
+    Ok(stats)
+}
+
+/// One shard publication observed by the vector module. `covered_data_files`
+/// is the exact source-proof file count of the published shard, and
+/// `published_unix_ms` is the wall clock right after the catalog accepted the
+/// publication. Together they let callers compute commit -> index-visible lag
+/// without any extra metadata read or Native write-path change.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PublishedShard {
+    pub partition: String,
+    pub bucket: u32,
+    pub covered_data_files: usize,
+    /// Exact source version certified by this publication. Missing in older
+    /// diagnostic records; never infer a version from file counts.
+    #[serde(default)]
+    pub source_partition_version: Option<i32>,
+    pub published_unix_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VerifiedMaintenanceReport {
+    pub published: usize,
+    pub rebuilt: usize,
+    pub delta: usize,
+    pub noop: usize,
+    /// Per-shard publication observations for freshness measurement.
+    pub shards: Vec<PublishedShard>,
+}
+
+/// Explicit vector-only opt in. The flat scalar survives native engines' existing
+/// string-valued property maps. The earlier typed object remains supported;
+/// missing/invalid policy and string-encoded objects keep the legacy default.
+pub fn balanced_policy_enabled(properties: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(properties) else {
+        return false;
+    };
+    if let Some(mode) = value.get("vector_maintenance_mode") {
+        return mode.as_str() == Some("balanced");
+    }
+    value
+        .get("vector_maintenance")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|policy| policy.get("mode"))
+        .and_then(serde_json::Value::as_str)
+        == Some("balanced")
+}
+
+/// How the write callback treats the vector maintenance it just queued.
+enum InlineAdmission {
+    /// Existing behavior: claim and build inside the write call.
+    Always,
+    /// Trial bound: never claim here, a worker owns the queue.
+    DeferAll,
+    /// Defer only while the queued work is younger than this freshness budget;
+    /// once exceeded the write call claims inline so an absent worker cannot
+    /// leave the index arbitrarily stale.
+    LagBound(std::time::Duration),
+}
+
+fn defer_all_policy() -> Option<(Option<String>, Option<String>)> {
+    let exact = std::env::var("LAKESOUL_TRIAL_VECTOR_DEFER_INLINE_TABLE").ok();
+    let prefix = std::env::var("LAKESOUL_TRIAL_VECTOR_DEFER_INLINE_TABLE_PREFIX")
+        .ok()
+        .filter(|prefix| prefix.len() >= 8);
+    (exact.is_some() || prefix.is_some()).then_some((exact, prefix))
+}
+
+fn lag_policy() -> Option<(String, std::time::Duration)> {
+    let prefix =
+        std::env::var("LAKESOUL_TRIAL_VECTOR_MAX_INDEX_LAG_TABLE_PREFIX").ok()?;
+    let millis = std::env::var("LAKESOUL_TRIAL_VECTOR_MAX_INDEX_LAG_MS")
+        .ok()?
+        .parse::<u64>()
+        .ok()?;
+    if prefix.len() < 8 || millis == 0 {
+        return None;
+    }
+    Some((prefix, std::time::Duration::from_millis(millis)))
+}
+
+fn deferred_since()
+-> &'static std::sync::Mutex<HashMap<(String, String), std::time::Instant>> {
+    static STATE: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<(String, String), std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn clear_deferred(table_id: &str, partition: &str) -> bool {
+    deferred_since()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&(table_id.to_string(), partition.to_string()))
+        .is_some()
+}
+
+/// Resolves a table name only while a trial variable is set, so the default
+/// path performs no extra metadata read.
+async fn trial_table_name(
+    pool: &lakesoul_metadata::PooledClient,
+    table_id: &str,
+) -> Option<String> {
+    pool.query_opt(
+        "select table_name from table_info where table_id=$1",
+        lakesoul_metadata::QueryType::RW,
+        &[&table_id],
+    )
+    .await
+    .ok()
+    .flatten()
+    .and_then(|row| row.try_get::<_, String>(0).ok())
+}
+
+/// Table property (default off): `vector_inline_admission = {"mode": "lag",
+/// "max_index_lag_ms": N}` defers queued vector work inside the write call
+/// while the partition window is younger than N, then claims inline.
+/// `{"mode": "defer"}` defers unconditionally and is intended for trials with
+/// an independent worker. Missing or invalid values keep the inline path.
+fn admission_from_properties(properties: &serde_json::Value) -> InlineAdmission {
+    let Some(policy) = properties
+        .get("vector_inline_admission")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return InlineAdmission::Always;
+    };
+    match policy.get("mode").and_then(serde_json::Value::as_str) {
+        Some("defer") => InlineAdmission::DeferAll,
+        Some("lag") => {
+            let millis = policy
+                .get("max_index_lag_ms")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            if millis == 0 {
+                InlineAdmission::Always
+            } else {
+                InlineAdmission::LagBound(std::time::Duration::from_millis(millis))
+            }
+        }
+        _ => InlineAdmission::Always,
+    }
+}
+
+/// True when the per-partition deferral window has reached `max_lag`. The
+/// entry is left in place; the caller clears it once the partition is served.
+fn lag_window_exceeded(
+    state: &mut HashMap<(String, String), std::time::Instant>,
+    key: (String, String),
+    now: std::time::Instant,
+    max_lag: std::time::Duration,
+) -> bool {
+    let first = *state.entry(key).or_insert(now);
+    now.duration_since(first) >= max_lag
+}
+
+/// Chooses whether this write call claims the vector work it just queued.
+/// Trial environment variables override the table property for experiments;
+/// by default the property decides and unset/absent values keep the existing
+/// inline path with no extra metadata read.
+async fn inline_admission(
+    pool: &lakesoul_metadata::PooledClient,
+    table_id: &str,
+    properties: &serde_json::Value,
+) -> InlineAdmission {
+    let defer = defer_all_policy();
+    let lag = lag_policy();
+    let property = admission_from_properties(properties);
+    if defer.is_none() && lag.is_none() {
+        return property;
+    }
+    let name = trial_table_name(pool, table_id).await;
+    if let Some((exact, prefix)) = defer {
+        if exact.as_deref() == Some(table_id)
+            || name.as_deref().is_some_and(|name| {
+                prefix.as_deref().is_some_and(|p| name.starts_with(p))
+            })
+        {
+            return InlineAdmission::DeferAll;
+        }
+    }
+    if let Some((prefix, max_lag)) = lag {
+        if name
+            .as_deref()
+            .is_some_and(|name| name.starts_with(&prefix))
+        {
+            return InlineAdmission::LagBound(max_lag);
+        }
+    }
+    property
+}
+
+/// Build complete MOR shards or proven pending suffixes and publish exact source
+/// proofs. Never rebase build artifacts after a source/index publication race.
+pub async fn maintain_verified_vector_indexes(
+    client: &MetaDataClient,
+    table_id: &str,
+    primary_keys: &[String],
+    object_store_options: &HashMap<String, String>,
+) -> crate::Result<VerifiedMaintenanceReport> {
+    maintain_verified_vector_partitions_inner(
+        client,
+        table_id,
+        primary_keys,
+        object_store_options,
+        None,
+    )
+    .await
+}
+
+/// Best-effort catch-up limited to the vector write callback's touched partitions.
+/// An already-owned partition stays queued; this never waits on another builder.
+pub async fn maintain_verified_vector_partitions(
+    client: &MetaDataClient,
+    table_id: &str,
+    primary_keys: &[String],
+    object_store_options: &HashMap<String, String>,
+    partitions: &[String],
+) -> crate::Result<VerifiedMaintenanceReport> {
+    maintain_verified_vector_partitions_inner(
+        client,
+        table_id,
+        primary_keys,
+        object_store_options,
+        Some(partitions),
+    )
+    .await
+}
+
+async fn maintain_verified_vector_partitions_inner(
+    client: &MetaDataClient,
+    table_id: &str,
+    primary_keys: &[String],
+    object_store_options: &HashMap<String, String>,
+    wanted: Option<&[String]>,
+) -> crate::Result<VerifiedMaintenanceReport> {
+    use lakesoul_metadata::maintenance::{MaintenanceActions, MaintenanceRequest};
+    use std::time::Duration;
+    let pool = client.pooled_client().lock().await.clone();
+    let properties: serde_json::Value = pool
+        .query_opt(
+            "select properties from table_info where table_id=$1",
+            lakesoul_metadata::QueryType::RW,
+            &[&table_id],
+        )
+        .await?
+        .ok_or_else(|| report!("vector maintenance table disappeared"))?
+        .try_get(0)?;
+    reject_unsupported_visibility(&properties)?;
+    let epoch = source_index_epoch(&properties)?;
+    let partitions = pool.query("select distinct on(partition_desc) partition_desc,version from partition_info where table_id=$1 order by partition_desc,version desc", lakesoul_metadata::QueryType::RW, &[&table_id]).await?;
+    let mut report = VerifiedMaintenanceReport::default();
+    let owner = format!("inline-vector-{}", uuid::Uuid::new_v4().simple());
+    for partition in partitions {
+        let part: String = partition.try_get(0)?;
+        if wanted.is_some_and(|partitions| !partitions.contains(&part)) {
+            continue;
+        }
+        let version: i32 = partition.try_get(1)?;
+        client
+            .enqueue_maintenance(&MaintenanceRequest::new(
+                table_id,
+                &part,
+                version,
+                epoch,
+                MaintenanceActions::INDEX_CATCHUP | MaintenanceActions::CONSOLIDATE,
+                0,
+            )?)
+            .await?;
+        // Trial-only admission for measuring the upsert critical path.
+        // Unset by default, so the existing inline path is unchanged.
+        let admission = inline_admission(&pool, table_id, &properties).await;
+        let lag_bound = matches!(admission, InlineAdmission::LagBound(_));
+        match admission {
+            InlineAdmission::Always => {}
+            InlineAdmission::DeferAll => {
+                report.noop += 1;
+                continue;
+            }
+            InlineAdmission::LagBound(max_lag) => {
+                let key = (table_id.to_string(), part.clone());
+                let exceeded = {
+                    let mut state = deferred_since()
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    lag_window_exceeded(
+                        &mut state,
+                        key,
+                        std::time::Instant::now(),
+                        max_lag,
+                    )
+                };
+                if !exceeded {
+                    report.noop += 1;
+                    continue;
+                }
+                // Freshness budget exhausted: claim inline below and restart
+                // the window once this partition is served.
+                clear_deferred(table_id, &part);
+            }
+        }
+        let Some(claim) = client
+            .claim_maintenance_actions_for_partition(
+                &owner,
+                table_id,
+                &part,
+                Duration::from_secs(120),
+                MaintenanceActions::INDEX_CATCHUP,
+            )
+            .await?
+        else {
+            // Another vector worker may own the row, or may already have served
+            // it between enqueue and claim. Do not poll an idle row for five
+            // seconds; exact query proof checks decide whether the index is ready.
+            if lag_bound {
+                clear_deferred(table_id, &part);
+            }
+            tracing::debug!(table_id, partition = %part, "vector catch-up left to the independent worker");
+            report.noop += 1;
+            continue;
+        };
+        if lag_bound {
+            clear_deferred(table_id, &part);
+        }
+        if !client.prune_vector_maintenance_progress(&claim, 32).await? {
+            bail!("inline maintenance claim expired before build");
+        }
+        let heartbeat = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(40)).await;
+                if !client
+                    .heartbeat_maintenance(&claim, Duration::from_secs(120))
+                    .await?
+                {
+                    return Err(report!(
+                        "inline vector maintenance lost its publication lease"
+                    ));
+                }
+            }
+        };
+        let result = tokio::select! {
+            result = maintain_claimed_vector_indexes(client, &claim, primary_keys, object_store_options) => result,
+            result = heartbeat => result,
+        };
+        match result {
+            Ok(done) => {
+                if !client.complete_maintenance(&claim).await? {
+                    bail!("inline vector maintenance completion was fenced");
+                }
+                report.published += done.published;
+                report.rebuilt += done.rebuilt;
+                report.delta += done.delta;
+                report.noop += done.noop;
+                report.shards.extend(done.shards);
+            }
+            Err(error) => {
+                let _ = client.fail_maintenance(&claim, &error.to_string()).await;
+                return Err(error);
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Env-gated per-bucket build timing used to evaluate parallel catch-up.
+/// Disabled by default; it never changes build or publication behaviour.
+fn trace_bucket_timing(
+    mode: &str,
+    partition_desc: &str,
+    bucket_id: u32,
+    started: std::time::Instant,
+) {
+    if std::env::var_os("LAKESOUL_VECTOR_BUCKET_TIMING").is_none() {
+        return;
+    }
+    println!(
+        "VECTOR_BUCKET_TIMING mode={mode} partition={partition_desc} bucket={bucket_id} ms={}",
+        started.elapsed().as_millis()
+    );
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+}
+
+/// Build one durable claim's logical partition using protected output namespaces.
+pub async fn maintain_claimed_vector_indexes(
+    client: &MetaDataClient,
+    claim: &lakesoul_metadata::maintenance::MaintenanceClaim,
+    primary_keys: &[String],
+    object_store_options: &HashMap<String, String>,
+) -> crate::Result<VerifiedMaintenanceReport> {
+    maintain_source_snapshot(
+        client,
+        &claim.table_id,
+        primary_keys,
+        object_store_options,
+        Some(claim),
+    )
+    .await
+}
+
+/// Publication-admission interval for the background catch-up, in milliseconds.
+///
+/// Zero or unset disables the throttle, so the default (strict proof) path is
+/// unchanged. The lag-tolerant publication path is the one whose extra catalog
+/// transactions were measured to regress the write tail, so it defaults to a
+/// bounded cadence when enabled through the same knob.
+fn catchup_min_publish_interval_millis() -> Option<i64> {
+    std::env::var("LAKESOUL_VECTOR_CATCHUP_MIN_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .filter(|millis| *millis > 0)
+}
+
+async fn maintain_source_snapshot(
+    client: &MetaDataClient,
+    table_id: &str,
+    primary_keys: &[String],
+    object_store_options: &HashMap<String, String>,
+    claim: Option<&lakesoul_metadata::maintenance::MaintenanceClaim>,
+) -> crate::Result<VerifiedMaintenanceReport> {
+    let snapshot = client
+        .vector_batch_metadata(table_id)
+        .await?
+        .ok_or_else(|| report!("vector maintenance table '{table_id}' was not found"))?;
+    let table = &snapshot.table_info;
+    let properties: serde_json::Value = serde_json::from_str(&table.properties)?;
+    let configs = parse_vector_index_from_table_properties(&table.properties)?;
+    let mut report = VerifiedMaintenanceReport::default();
+    if configs.is_empty() {
+        return Ok(report);
+    }
+    reject_unsupported_visibility(&properties)?;
+    let (_, metadata_keys) = table.partitions.split_once(';').ok_or_else(|| {
+        report!("unknown table primary-key metadata; refusing vector source proof")
+    })?;
+    let metadata_keys = metadata_keys
+        .split(',')
+        .filter(|key| !key.is_empty())
+        .collect::<Vec<_>>();
+    if primary_keys.is_empty()
+        || metadata_keys != primary_keys.iter().map(String::as_str).collect::<Vec<_>>()
+    {
+        bail!("vector maintenance primary keys differ from the captured table keys")
+    }
+    let schema = schema_from_table_info_metadata(
+        &table.table_schema,
+        &table.table_schema_arrow_ipc,
+        &table.table_schema_arrow_ipc_json_hash,
+    )?;
+    validate_vector_index_configs(&configs, &schema, primary_keys)?;
+    let key_kind =
+        KeyCodec::new(KeyLayout::from_schema(&schema, primary_keys)?)?.kind_hash();
+    if configs
+        .iter()
+        .any(|config| config.params.dim == 0 || config.params.nlist == 0)
+    {
+        bail!("vector dimension and nlist must be positive")
+    }
+    let schema_identity = if table.table_schema_arrow_ipc_json_hash.is_empty() {
+        serde_json::to_string(&serde_json::from_str::<serde_json::Value>(
+            &table.table_schema,
+        )?)?
+    } else {
+        table.table_schema_arrow_ipc_json_hash.clone()
+    };
+    let index_epoch = source_index_epoch(&properties)?;
+    if let Some(claim) = claim {
+        let version = snapshot
+            .partitions
+            .iter()
+            .find(|part| part.partition_desc == claim.partition_desc)
+            .map(|part| part.version);
+        if claim.table_id != table_id
+            || claim.index_epoch > index_epoch
+            || version.is_none_or(|version| version < claim.source_version)
+        {
+            bail!(
+                "maintenance claim source frontier or partition lifetime no longer exists"
+            );
+        }
+    }
+    let catalog = client.vector_index_catalog();
+    let pins = snapshot
+        .index_views
+        .iter()
+        .map(|(prefix, view)| (prefix.clone(), view.commit_id))
+        .collect::<Vec<_>>();
+    // A catch-up that lags the DATA frontier is the normal case under
+    // continuous writes: the delta it publishes covers exactly the files of this
+    // snapshot and the following pass picks up newer commits. Pinning the lagging
+    // snapshot is therefore required, not a race to retry.
+    let read_views = catalog
+        .acquire_snapshot_read_views_after_data_advance(
+            &snapshot,
+            &pins,
+            "verified-vector-maintenance",
+        )
+        .await
+        .map_err(|error| {
+            report!("vector catch-up could not pin the source snapshot: {error}")
+        })?;
+    let source_store = IndexSourceStore::new(client.pooled_client().lock().await.clone());
+    let mut store_options = object_store_options.clone();
+    infer_s3_bucket(&table.table_path, &mut store_options);
+    let store = store_for_files(&table.table_path, &store_options)?;
+
+    // Keep both reader paths and canonical proof identities in metadata order.
+    let mut groups: BTreeMap<(String, u32), (Vec<String>, Vec<String>, Vec<String>)> =
+        BTreeMap::new();
+    for file in &snapshot.data_files {
+        if claim.is_some_and(|claim| claim.partition_desc != file.partition_desc) {
+            continue;
+        }
+        let canonical = canonical_source_path(&file.path)?;
+        let bucket = source_file_bucket(&canonical)?;
+        let group = groups
+            .entry((file.partition_desc.clone(), bucket))
+            .or_default();
+        group.0.push(file.path.clone());
+        group.1.push(canonical);
+        group.2.push(file.file_exist_cols.clone());
+    }
+    for table_config in configs {
+        let config = table_config.to_vector_index_config()?;
+        for ((partition_desc, bucket_id), (raw_files, canonical_files, file_columns)) in
+            &groups
+        {
+            let group_started = std::time::Instant::now();
+            let prefix = canonical_index_prefix(
+                &table.table_path,
+                partition_desc,
+                *bucket_id,
+                IndexKind::Vector,
+                &config.column_name,
+            )?;
+            let base = snapshot.index_views.get(&prefix);
+            let old = match base {
+                Some(view) => source_store.lookup(view.commit_id).await?,
+                None => None,
+            };
+            let old_guard_current = if let Some(base) = base {
+                let token = source_store.head_token(&prefix).await?;
+                if token
+                    .as_ref()
+                    .is_some_and(|token| token.commit_id != base.commit_id)
+                {
+                    bail!(
+                        "verified vector snapshot changed during preparation; retry the complete source snapshot"
+                    );
+                }
+                token.is_some_and(|token| token.table_guard_current)
+            } else {
+                false
+            };
+            let mut proof = IndexSourceSnapshot::capture(
+                &snapshot,
+                canonical_files,
+                IndexSourceCapture {
+                    partition_desc: partition_desc.clone(),
+                    column: config.column_name.clone(),
+                    bucket_id: *bucket_id,
+                    index_epoch,
+                    schema_identity: schema_identity.clone(),
+                    codebook_id: uuid::Uuid::new_v4().to_string(),
+                    visibility_complete: true,
+                },
+            )?;
+            let reusable = old.as_ref().filter(|old| {
+                old_guard_current
+                    && proof_allows_delta(old, &proof)
+                    && base.is_some_and(|view| {
+                        IndexHeader::deserialize(&view.header).is_ok_and(|header| {
+                            header.key_kind == key_kind
+                                && header.dim == config.dim
+                                && header.metric == config.metric
+                                && header.total_bits == config.total_bits
+                                && header.rotator_type == config.rotator_type
+                        })
+                    })
+            });
+            let pending_start =
+                reusable.map(|old| old.source_files.len()).filter(|start| {
+                    file_columns[*start..].iter().all(|columns| {
+                        let fields =
+                            columns.split(',').collect::<std::collections::HashSet<_>>();
+                        fields.contains(config.column_name.as_str())
+                            && primary_keys
+                                .iter()
+                                .all(|key| fields.contains(key.as_str()))
+                    })
+                });
+            if let Some(old) = reusable {
+                proof.codebook_id = old.codebook_id.clone();
+                if old.source_files == proof.source_files {
+                    read_views.ensure_valid()?;
+                    if old.source_partition_version == proof.source_partition_version
+                        && old.metadata_snapshot == proof.metadata_snapshot
+                    {
+                        report.noop += 1;
+                        trace_bucket_timing(
+                            "noop",
+                            partition_desc,
+                            *bucket_id,
+                            group_started,
+                        );
+                        continue;
+                    }
+                    let base = base
+                        .ok_or_else(|| report!("verified delta lacks captured base"))?;
+                    let publication = IndexSourcePublication {
+                        mode: CommitMode::Delta,
+                        expected: (base.generation, base.version),
+                        mutation_head: base.mutation_head.clone(),
+                        mutation_records: base.mutation_records,
+                        source: &proof,
+                    };
+                    if let Some(claim) = claim {
+                        catalog
+                            .commit_claimed_source(
+                                &prefix,
+                                &base.header,
+                                &[],
+                                publication,
+                                claim,
+                            )
+                            .await?;
+                    } else {
+                        catalog
+                            .commit_with_source(&prefix, &base.header, &[], publication)
+                            .await?;
+                    }
+                    read_views.ensure_valid()?;
+                    report.published += 1;
+                    report.delta += 1;
+                    report.shards.push(PublishedShard {
+                        partition: partition_desc.clone(),
+                        bucket: *bucket_id,
+                        covered_data_files: proof.source_files.len(),
+                        source_partition_version: Some(proof.source_partition_version),
+                        published_unix_ms: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |elapsed| elapsed.as_millis() as i64),
+                    });
+                    trace_bucket_timing(
+                        "delta",
+                        partition_desc,
+                        *bucket_id,
+                        group_started,
+                    );
+                    continue;
+                }
+            }
+
+            let staging = if let Some(claim) = claim {
+                let staging = format!(
+                    "_builds/{}-{}",
+                    claim.lease_token,
+                    uuid::Uuid::new_v4().simple()
+                );
+                if !client
+                    .register_index_staging(claim, &prefix, &staging)
+                    .await?
+                {
+                    bail!("maintenance claim was lost before registering vector outputs");
+                }
+                Some(staging)
+            } else {
+                None
+            };
+            let builder = |files: Vec<String>| -> crate::Result<VectorShardIndexBuilder> {
+                let builder = VectorShardIndexBuilder::new(
+                    store.clone(),
+                    config.clone(),
+                    files,
+                    primary_keys.to_vec(),
+                    store_options.clone().into(),
+                    None,
+                )
+                .with_index_prefix(prefix.clone());
+                Ok(if let Some(staging) = &staging {
+                    builder.with_output_subprefix(staging.clone())?
+                } else {
+                    builder
+                })
+            };
+            let build_started = std::time::Instant::now();
+            let mut mode = CommitMode::Rebuild;
+            let mut built = None;
+            // Apply the same drift policy as the inline writer. The background
+            // catch-up used to append deltas forever, so an incrementally
+            // loaded index kept its first commit's centroids and its probe
+            // quality decayed with every commit (large for InnerProduct at
+            // 200+ dimensions). Once any cluster's delta/base ratio passes the
+            // configured threshold, retrain from the complete captured shard
+            // snapshot instead of appending another delta.
+            let should_rebuild = config.rebuild_mode.eq_ignore_ascii_case("auto")
+                && base.is_some_and(|view| {
+                    view.cluster_stats()
+                        .iter()
+                        .any(|cluster| cluster.delta_ratio() > config.max_delta_ratio)
+                });
+            if !should_rebuild && let (Some(start), Some(base)) = (pending_start, base) {
+                // Publication-admission throttle: the background catch-up may
+                // publish a proof that lags the live DATA frontier, and each such
+                // publication costs a mutation object write plus a catalog
+                // transaction that competes with the writer. Bounding the cadence
+                // per shard keeps the freshness benefit without the write-tail
+                // regression. Disabled unless a positive interval is configured.
+                if let Some(min_interval) = catchup_min_publish_interval_millis() {
+                    let age = catalog
+                        .head_commit_age_millis(&prefix)
+                        .await
+                        .map_err(|error| {
+                            report!("vector catch-up could not read the head commit age: {error}")
+                        })?;
+                    if let Some(age) = age {
+                        if age < min_interval {
+                            if std::env::var_os("LAKESOUL_VECTOR_BUCKET_TIMING").is_some()
+                            {
+                                println!(
+                                    "VECTOR_CATCHUP_THROTTLED bucket={bucket_id} age_ms={age} min_interval_ms={min_interval}"
+                                );
+                            }
+                            continue;
+                        }
+                    }
+                }
+                read_views.ensure_valid()?;
+                let delta = builder(raw_files[start..].to_vec())?
+                    .with_base(to_resolved_index(&prefix, base)?);
+                let result = tokio::select! {
+                    result = delta.build() => result,
+                    _ = read_views.cancelled() => bail!("vector build lease expired; retry a fresh snapshot"),
+                };
+                read_views.ensure_valid()?;
+                if let Ok(outcome) = result {
+                    mode = CommitMode::Delta;
+                    built = Some(outcome);
+                }
+                // Sparse/missing-vector suffixes and incompatible persisted
+                // artifacts recover only from the complete captured MOR shard.
+            }
+            let built = match built {
+                Some(built) => built,
+                None => {
+                    proof.codebook_id = uuid::Uuid::new_v4().to_string();
+                    read_views.ensure_valid()?;
+                    let rebuild = builder(raw_files.clone())?;
+                    let result = tokio::select! {
+                        result = rebuild.rebuild() => result,
+                        _ = read_views.cancelled() => bail!("vector rebuild lease expired; retry a fresh snapshot"),
+                    };
+                    read_views.ensure_valid()?;
+                    let rebuilt = result.map_err(|error| report!(
+                        "RequiresRebuild: complete MOR rebuild for '{prefix}' failed: {error}"
+                    ))?;
+                    if !rebuilt
+                        .new_segments
+                        .iter()
+                        .any(|segment| segment.num_vectors > 0)
+                    {
+                        bail!(
+                            "RequiresRebuild: '{prefix}' has no non-null vector anchors"
+                        )
+                    }
+                    rebuilt
+                }
+            };
+            read_views
+                .ensure_valid()
+                .map_err(|error| report!("vector catch-up lost its read pin after building bucket {bucket_id}: {error}"))?;
+            let build_ms = build_started.elapsed().as_millis();
+            let publish_started = std::time::Instant::now();
+            let segments = to_catalog_segments(&built.new_segments);
+            let published = if let Some(claim) = claim {
+                lakesoul_vector::vector_commit::commit_claimed_vector_build(
+                    &store,
+                    &catalog,
+                    &prefix,
+                    &built.header,
+                    segments,
+                    built.upserted_keys,
+                    mode,
+                    base,
+                    &proof,
+                    claim,
+                )
+                .await
+                .map_err(|error| {
+                    report!(
+                        "vector catch-up could not publish bucket {bucket_id}: {error}"
+                    )
+                })?
+            } else {
+                commit_vector_build_with_source(
+                    &store,
+                    &catalog,
+                    &prefix,
+                    &built.header,
+                    segments,
+                    built.upserted_keys,
+                    mode,
+                    base,
+                    &proof,
+                )
+                .await
+                .map_err(|error| {
+                    report!(
+                        "vector catch-up could not publish bucket {bucket_id}: {error}"
+                    )
+                })?
+            };
+            read_views.ensure_valid().map_err(|error| {
+                report!("vector catch-up lost its read pin after publishing bucket {bucket_id}: {error}")
+            })?;
+            if published.is_none() {
+                bail!(
+                    "vector shard '{prefix}' was not published; retry a fresh source/index snapshot"
+                )
+            }
+            if std::env::var_os("LAKESOUL_VECTOR_BUCKET_TIMING").is_some() {
+                println!(
+                    "VECTOR_CATCHUP_PHASE bucket={bucket_id} mode={:?} suffix_files={} build_ms={build_ms} publish_ms={}",
+                    mode,
+                    proof.source_files.len(),
+                    publish_started.elapsed().as_millis(),
+                );
+            }
+            report.published += 1;
+            report.shards.push(PublishedShard {
+                partition: partition_desc.clone(),
+                bucket: *bucket_id,
+                covered_data_files: proof.source_files.len(),
+                source_partition_version: Some(proof.source_partition_version),
+                published_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_millis() as i64),
+            });
+            match mode {
+                CommitMode::Rebuild => report.rebuilt += 1,
+                CommitMode::Delta => report.delta += 1,
+            }
+            trace_bucket_timing(
+                match mode {
+                    CommitMode::Delta => "delta",
+                    CommitMode::Rebuild => "rebuild",
+                },
+                partition_desc,
+                *bucket_id,
+                group_started,
+            );
+        }
+    }
+    read_views.ensure_valid()?;
+    Ok(report)
+}
+
+pub(crate) fn proof_allows_delta(
+    old: &IndexSourceSnapshot,
+    current: &IndexSourceSnapshot,
+) -> bool {
+    old.protocol_version == INDEX_SOURCE_PROTOCOL_VERSION
+        && old.visibility_complete
+        && old.table_id == current.table_id
+        && old.table_path == current.table_path
+        && old.partition_desc == current.partition_desc
+        && old.column == current.column
+        && old.bucket_id == current.bucket_id
+        && old.index_epoch == current.index_epoch
+        && old.schema_identity == current.schema_identity
+        && old.schema == current.schema
+        && old.table_properties == current.table_properties
+        && old.source_partition_version <= current.source_partition_version
+        && current.source_files.starts_with(&old.source_files)
+        && current
+            .metadata_snapshot
+            .starts_with(&old.metadata_snapshot)
+        && (old.source_partition_version < current.source_partition_version
+            || (old.metadata_snapshot == current.metadata_snapshot
+                && old.source_files == current.source_files))
+}
+
+/// Eligibility for the optional balanced optimizer, never a restriction on
+/// LakeSoul table creation or its underlying CDC/MOR write/read semantics.
+pub fn balanced_visibility_supported(properties: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(properties)
+        .is_ok_and(|value| reject_unsupported_visibility(&value).is_ok())
+}
+
+fn reject_unsupported_visibility(properties: &serde_json::Value) -> crate::Result<()> {
+    if !properties.is_object() {
+        bail!("table properties must be a JSON object")
+    }
+    let cdc = match properties.get("use_cdc") {
+        None | Some(serde_json::Value::Bool(false)) => false,
+        Some(serde_json::Value::Bool(true)) => true,
+        Some(serde_json::Value::String(value)) if value == "false" => false,
+        Some(serde_json::Value::String(value)) if value == "true" => true,
+        Some(_) => bail!("unknown use_cdc value; refusing vector source proof"),
+    };
+    let change_column = match properties.get("lakesoul_cdc_change_column") {
+        None => false,
+        Some(serde_json::Value::String(value)) => !value.is_empty(),
+        Some(_) => bail!("unknown CDC change column; refusing vector source proof"),
+    };
+    if cdc || change_column {
+        bail!(
+            "verified vector maintenance does not publish for CDC tables; CDC-aware MOR is required"
+        )
+    }
+    Ok(())
+}
+
+pub(crate) fn source_index_epoch(properties: &serde_json::Value) -> crate::Result<i64> {
+    let epoch = match properties.get(VECTOR_INDEX_EPOCH_KEY) {
+        None => 0,
+        Some(serde_json::Value::String(value)) => value
+            .parse::<i64>()
+            .map_err(|_| report!("invalid vector_index_epoch"))?,
+        Some(value) => value
+            .as_i64()
+            .ok_or_else(|| report!("invalid vector_index_epoch"))?,
+    };
+    if epoch < 0 {
+        bail!("negative vector_index_epoch")
+    }
+    Ok(epoch)
+}
+
+fn to_resolved_index(
+    prefix: &str,
+    view: &IndexCommitView<VectorSegmentEntry>,
+) -> crate::Result<ResolvedIndex> {
+    let segments = view
+        .segments
+        .iter()
+        .map(|segment| lakesoul_vector::SegmentEntry {
+            cluster_id: segment.cluster_id,
+            segment_version: segment.segment_version,
+            segment_filename: segment.filename.clone(),
+            num_vectors: segment.num_vectors,
+            file_size: segment.file_size,
+            data_files: segment.data_files.clone(),
+            birth_version: segment.birth_version,
+        })
+        .collect::<Vec<_>>();
+    Ok(ResolvedIndex {
+        kind: IndexKind::Vector,
+        index_prefix: prefix.to_string(),
+        commit_id: view.commit_id,
+        generation: view.generation,
+        version: view.version,
+        header: view.header.clone(),
+        segments: serde_json::to_value(segments)?,
+        mutation_head: view.mutation_head.clone(),
+        mutation_records: view.mutation_records,
+    })
+}
+
+fn to_catalog_segments(
+    segments: &[lakesoul_vector::SegmentEntry],
+) -> Vec<VectorSegmentEntry> {
+    segments
+        .iter()
+        .map(|segment| VectorSegmentEntry {
+            cluster_id: segment.cluster_id,
+            segment_version: segment.segment_version,
+            filename: segment.segment_filename.clone(),
+            num_vectors: segment.num_vectors,
+            file_size: segment.file_size,
+            data_files: segment.data_files.clone(),
+            birth_version: segment.birth_version,
+        })
+        .collect()
+}
+
+fn infer_s3_bucket(table_path: &str, options: &mut HashMap<String, String>) {
+    if !options.contains_key("fs.s3a.bucket")
+        && let Some(rest) = table_path
+            .strip_prefix("s3://")
+            .or_else(|| table_path.strip_prefix("s3a://"))
+    {
+        let bucket = rest.split('/').next().unwrap_or_default();
+        if !bucket.is_empty() {
+            options.insert("fs.s3a.bucket".to_string(), bucket.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::balanced_policy_enabled;
+
+    #[test]
+    fn policy_requires_canonical_typed_object() {
+        assert!(balanced_policy_enabled(
+            r#"{"vector_maintenance":{"mode":"balanced"}}"#
+        ));
+        for invalid in [
+            "{}",
+            "not-json",
+            r#"{"vector_maintenance":"balanced"}"#,
+            r#"{"vector_maintenance":{"mode":"other"}}"#,
+            r#"{"vector_maintenance":{"mode":true}}"#,
+        ] {
+            assert!(!balanced_policy_enabled(invalid));
+        }
+    }
+}
+
+/// Consolidate a complete proven shard using its existing encoded codebook.
+/// Source/index changes reject the prepared output; the queue retries a fresh
+/// snapshot and never promotes stale codes across a different source lineage.
+pub async fn consolidate_claimed_vector_indexes(
+    client: &MetaDataClient,
+    claim: &lakesoul_metadata::maintenance::MaintenanceClaim,
+    object_store_options: &HashMap<String, String>,
+    max_segments_per_cluster: usize,
+) -> crate::Result<usize> {
+    use lakesoul_vector::rabitq::mutation::load_state;
+    use lakesoul_vector::rabitq::segment::IndexStore;
+    if max_segments_per_cluster == 0 {
+        bail!("vector segment budget must be positive");
+    }
+    let snapshot = client
+        .vector_batch_metadata(&claim.table_id)
+        .await?
+        .ok_or_else(|| report!("maintenance table no longer exists"))?;
+    let table = &snapshot.table_info;
+    if !balanced_policy_enabled(&table.properties) {
+        bail!("vector worker requires balanced table policy");
+    }
+    let properties: serde_json::Value = serde_json::from_str(&table.properties)?;
+    reject_unsupported_visibility(&properties)?;
+    let epoch = source_index_epoch(&properties)?;
+    if epoch < claim.index_epoch {
+        bail!("maintenance epoch is ahead of the source table");
+    }
+    let partition = snapshot
+        .partitions
+        .iter()
+        .find(|part| part.partition_desc == claim.partition_desc)
+        .ok_or_else(|| report!("maintenance partition lifetime ended"))?;
+    if partition.version < claim.source_version {
+        bail!("maintenance source version was reset");
+    }
+    let configs = parse_vector_index_from_table_properties(&table.properties)?;
+    let catalog = client.vector_index_catalog();
+    let pins: Vec<_> = snapshot
+        .index_views
+        .iter()
+        .map(|(prefix, view)| (prefix.clone(), view.commit_id))
+        .collect();
+    let read_views = catalog
+        .acquire_snapshot_read_views(&snapshot, &pins, "encoded-vector-maintenance")
+        .await?;
+    let source_store = catalog.source_store().await;
+    let mut options = object_store_options.clone();
+    infer_s3_bucket(&table.table_path, &mut options);
+    let store = store_for_files(&table.table_path, &options)?;
+    let mut groups: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for file in &snapshot.data_files {
+        if file.partition_desc != claim.partition_desc {
+            continue;
+        }
+        let path = canonical_source_path(&file.path)?;
+        groups
+            .entry(source_file_bucket(&path)?)
+            .or_default()
+            .push(path);
+    }
+    let mut published = 0;
+    for config in configs {
+        for (bucket, files) in &groups {
+            let prefix = canonical_index_prefix(
+                &table.table_path,
+                &claim.partition_desc,
+                *bucket,
+                IndexKind::Vector,
+                &config.column,
+            )?;
+            let view = snapshot
+                .index_views
+                .get(&prefix)
+                .ok_or_else(|| report!("catch up vector shard before consolidation"))?;
+            let mut counts = BTreeMap::new();
+            for segment in &view.segments {
+                *counts.entry(segment.cluster_id).or_insert(0usize) += 1;
+            }
+            if counts
+                .values()
+                .all(|count| *count <= max_segments_per_cluster)
+                && u64::from(view.mutation_records) < max_segments_per_cluster as u64
+            {
+                continue;
+            }
+            let max_input = match properties
+                .get("vector_maintenance")
+                .and_then(|policy| policy.get("max_compaction_input_bytes"))
+            {
+                Some(value) => {
+                    value.as_u64().filter(|value| *value > 0).ok_or_else(|| {
+                        report!("max_compaction_input_bytes must be a positive integer")
+                    })?
+                }
+                None => 2 * 1024 * 1024 * 1024,
+            };
+            let input_bytes = view
+                .segments
+                .iter()
+                .try_fold(0u64, |total, segment| total.checked_add(segment.file_size))
+                .ok_or_else(|| report!("encoded compaction byte count overflow"))?;
+            if input_bytes > max_input {
+                bail!(
+                    "encoded compaction needs {input_bytes} input bytes, above the configured {max_input} byte budget; split the shard or raise the worker budget"
+                );
+            }
+            let proof = source_store.lookup(view.commit_id).await?.ok_or_else(|| {
+                report!("consolidation requires a verified source snapshot")
+            })?;
+            if !proof.visibility_complete {
+                bail!("consolidation cannot infer visibility from legacy segments");
+            }
+            let expected = IndexSourceSnapshot::capture(
+                &snapshot,
+                files,
+                IndexSourceCapture {
+                    partition_desc: claim.partition_desc.clone(),
+                    column: config.column.clone(),
+                    bucket_id: *bucket,
+                    index_epoch: epoch,
+                    schema_identity: proof.schema_identity.clone(),
+                    codebook_id: proof.codebook_id.clone(),
+                    visibility_complete: true,
+                },
+            )?;
+            let token = source_store
+                .head_token(&prefix)
+                .await?
+                .ok_or_else(|| report!("consolidation head disappeared"))?;
+            if expected != proof
+                || !token.table_guard_current
+                || token.commit_id != view.commit_id
+            {
+                bail!("consolidation source proof changed; catch up a fresh snapshot");
+            }
+            let staging = format!(
+                "_builds/{}-{}",
+                claim.lease_token,
+                uuid::Uuid::new_v4().simple()
+            );
+            if !client
+                .register_index_staging(claim, &prefix, &staging)
+                .await?
+            {
+                bail!("maintenance claim expired before encoded output registration");
+            }
+            let source = IndexStore::new(store.clone(), prefix.clone());
+            let output = IndexStore::new(
+                store.clone(),
+                format!("{}/{staging}", prefix.trim_end_matches('/')),
+            );
+            let segments = crate::vector_batch::segment_entries(view);
+            let header = IndexHeader::deserialize(&view.header)?;
+            read_views.ensure_valid()?;
+            let mutation = load_state(
+                &source,
+                view.mutation_head.as_deref(),
+                view.mutation_records,
+                view.version,
+            )
+            .await?;
+            let compacted = tokio::select! {
+                result = lakesoul_vector::compaction::compact_encoded_snapshot(&source, &output, &header, &segments, Some(&mutation)) => result?,
+                _ = read_views.cancelled() => bail!("encoded compaction lost its pinned source lease"),
+            };
+            read_views.ensure_valid()?;
+            if compacted.header.serialize() != view.header {
+                bail!("encoded compaction changed the codebook header");
+            }
+            let mut segments = compacted.segments;
+            for segment in &mut segments {
+                segment.segment_filename =
+                    format!("{staging}/{}", segment.segment_filename);
+            }
+            let committed = lakesoul_vector::vector_commit::commit_claimed_vector_build(
+                &store,
+                &catalog,
+                &prefix,
+                &view.header,
+                to_catalog_segments(&segments),
+                Vec::new(),
+                CommitMode::Rebuild,
+                Some(view),
+                &proof,
+                claim,
+            )
+            .await?;
+            read_views.ensure_valid()?;
+            if committed.is_none() {
+                bail!("encoded compaction publication was discarded");
+            }
+            crate::datasource::file_format::vector_search_exec::invalidate_snapshot_prefix(&prefix);
+            published += 1;
+        }
+    }
+    Ok(published)
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::balanced_policy_enabled;
+
+    #[test]
+    fn explicit_scalar_policy_survives_string_property_roundtrip() {
+        let native_properties = std::collections::HashMap::from([
+            ("file_format".to_owned(), "vortex".to_owned()),
+            ("index_maintenance".to_owned(), "deferred".to_owned()),
+            ("vector_maintenance_mode".to_owned(), "balanced".to_owned()),
+        ]);
+        let stored = serde_json::to_string(&native_properties).unwrap();
+        assert!(balanced_policy_enabled(&stored));
+        assert!(balanced_policy_enabled(
+            r#"{"vector_maintenance":{"mode":"balanced"}}"#
+        ));
+    }
+
+    #[test]
+    fn absent_invalid_and_string_encoded_legacy_policies_stay_disabled() {
+        for raw in [
+            r#"{}"#,
+            r#"{"vector_maintenance":"balanced"}"#,
+            r#"{"vector_maintenance":"{mode=balanced}"}"#,
+            r#"{"vector_maintenance":"{\"mode\":\"balanced\"}"}"#,
+            r#"{"vector_maintenance_mode":true}"#,
+            r#"{"vector_maintenance_mode":"unknown"}"#,
+            r#"{"vector_maintenance_mode":"legacy","vector_maintenance":{"mode":"balanced"}}"#,
+        ] {
+            assert!(!balanced_policy_enabled(raw), "{raw}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::{InlineAdmission, admission_from_properties, lag_window_exceeded};
+    use serde_json::json;
+
+    #[test]
+    fn property_policy_defaults_to_inline() {
+        assert!(matches!(
+            admission_from_properties(&json!({})),
+            InlineAdmission::Always
+        ));
+        assert!(matches!(
+            admission_from_properties(&json!({"vector_inline_admission": {}})),
+            InlineAdmission::Always
+        ));
+        assert!(matches!(
+            admission_from_properties(
+                &json!({"vector_inline_admission": {"mode": "lag"}})
+            ),
+            InlineAdmission::Always
+        ));
+        assert!(matches!(
+            admission_from_properties(
+                &json!({"vector_inline_admission": {"mode": "lag", "max_index_lag_ms": 0}})
+            ),
+            InlineAdmission::Always
+        ));
+    }
+
+    #[test]
+    fn property_policy_parses_modes() {
+        assert!(matches!(
+            admission_from_properties(
+                &json!({"vector_inline_admission": {"mode": "defer"}})
+            ),
+            InlineAdmission::DeferAll
+        ));
+        match admission_from_properties(
+            &json!({"vector_inline_admission": {"mode": "lag", "max_index_lag_ms": 2500}}),
+        ) {
+            InlineAdmission::LagBound(max) => {
+                assert_eq!(max, std::time::Duration::from_millis(2500))
+            }
+            _ => panic!("expected a lag bound"),
+        }
+    }
+
+    #[test]
+    fn lag_window_expires_and_restarts() {
+        let key = ("table".to_string(), "part=1".to_string());
+        let mut state = std::collections::HashMap::new();
+        let start = std::time::Instant::now();
+        assert!(!lag_window_exceeded(
+            &mut state,
+            key.clone(),
+            start,
+            std::time::Duration::from_secs(60)
+        ));
+        // The window is anchored at the first deferral, not at the latest call.
+        assert!(!lag_window_exceeded(
+            &mut state,
+            key.clone(),
+            start + std::time::Duration::from_millis(10),
+            std::time::Duration::from_secs(60)
+        ));
+        assert!(lag_window_exceeded(
+            &mut state,
+            key.clone(),
+            start + std::time::Duration::from_secs(61),
+            std::time::Duration::from_secs(60)
+        ));
+        // Serving the partition clears the anchor, so the next burst starts
+        // a fresh window instead of claiming on every write.
+        state.remove(&key);
+        let fresh = start + std::time::Duration::from_secs(62);
+        assert!(!lag_window_exceeded(
+            &mut state,
+            key.clone(),
+            fresh,
+            std::time::Duration::from_secs(60)
+        ));
+        assert!(lag_window_exceeded(
+            &mut state,
+            key,
+            fresh + std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(60)
+        ));
+    }
+}

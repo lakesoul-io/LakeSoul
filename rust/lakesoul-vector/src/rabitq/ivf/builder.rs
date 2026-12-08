@@ -10,8 +10,9 @@ use crate::rabitq::quantizer::{
     QuantizeScratch, RabitqConfig, quantize_with_centroid_parts_into,
 };
 use crate::rabitq::rotation::{DynamicRotator, RotatorType};
-use crate::rabitq::segment::{IndexHeader, IndexStore, SegmentEntry};
+use crate::rabitq::segment::{IndexHeader, IndexStore, SegmentEntry, read_selector};
 use crate::rabitq::{Metric, RabitqError};
+use object_store::ObjectStoreExt;
 use rand::prelude::*;
 use rand::rngs::StdRng;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -37,6 +38,7 @@ enum BuilderState {
     },
     Loaded {
         index: IvfRabitqIndex,
+        prepared: Box<super::PreparedInsert>,
         /// Segment files of the resolved view, grouped by cluster; used
         /// to pick the next delta version for each dirty cluster.
         cluster_map: crate::rabitq::segment::SegmentMap,
@@ -61,26 +63,63 @@ struct ChunkFlush {
     /// Next segment version for each cluster.
     versions: Vec<u32>,
     entries: Arc<Mutex<Vec<SegmentEntry>>>,
+    /// When set, fresh-build cluster segments are concatenated into one pack
+    /// object instead of being uploaded as individual objects.
+    pack: Option<PackSink>,
+}
+
+/// Buffers one fresh build's cluster segments for a single pack object.
+struct PackSink {
+    name: String,
+    bytes: Arc<Mutex<Vec<u8>>>,
 }
 
 /// Keep the last occurrence of every key inside one input batch.
 fn dedup_batch_last_wins(batch: IdAndVecBatch, dim: usize) -> IdAndVecBatch {
     let mut last = HashMap::with_capacity(batch.ids.len());
     for (index, id) in batch.ids.iter().enumerate() {
-        last.insert(id.clone(), index);
+        last.insert(id, index);
     }
     if last.len() == batch.ids.len() {
         return batch;
     }
+    let keep: Vec<bool> = batch
+        .ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| last.get(id) == Some(&index))
+        .collect();
     let mut ids = Vec::with_capacity(last.len());
     let mut vectors = Vec::with_capacity(last.len() * dim);
-    for (index, id) in batch.ids.iter().enumerate() {
-        if last.get(id) == Some(&index) {
-            ids.push(id.clone());
+    drop(last);
+    for (index, id) in batch.ids.into_iter().enumerate() {
+        if keep[index] {
+            ids.push(id);
             vectors.extend_from_slice(&batch.vectors[index * dim..(index + 1) * dim]);
         }
     }
     IdAndVecBatch { ids, vectors }
+}
+
+/// Finish each admitted batch before inspecting errors. Upload writers do not
+/// abort on drop, so a failing sibling must never cancel in-flight writes.
+async fn collect_segment_writes<I, F, T>(mut writes: I) -> Result<Vec<T>, RabitqError>
+where
+    I: Iterator<Item = F>,
+    F: std::future::Future<Output = Result<T, RabitqError>>,
+{
+    let mut completed = Vec::new();
+    loop {
+        let batch: Vec<_> = writes.by_ref().take(8).collect();
+        if batch.is_empty() {
+            return Ok(completed);
+        }
+        // join_all drains admitted siblings even when one returns an error,
+        // and retains cluster order for both entries and the first error.
+        for result in futures::future::join_all(batch).await {
+            completed.push(result?);
+        }
+    }
 }
 
 async fn flush_ready_clusters(
@@ -100,15 +139,29 @@ async fn flush_cluster(
     cluster: &mut ClusterData,
     flush: &mut ChunkFlush,
 ) -> Result<(), RabitqError> {
-    use crate::rabitq::segment::{ClusterSegmentData, segment_filename, write_segment};
-
     cluster.flush_pending();
     if cluster.num_vectors == 0 && cluster.ids.is_empty() {
         return Ok(());
     }
+    write_cluster_chunk(cid, cluster, flush).await
+}
+
+/// Write an admitted fresh-build cluster chunk, including a centroid-only v0
+/// when finalizing a cluster which never received any vectors. Normal chunk
+/// flushing keeps skipping empty buffers; only fresh-generation finalization
+/// calls this helper for empty anchors.
+async fn write_cluster_chunk(
+    cid: usize,
+    cluster: &mut ClusterData,
+    flush: &mut ChunkFlush,
+) -> Result<(), RabitqError> {
+    use crate::rabitq::segment::{
+        ClusterSegmentData, pack_segment_ref, segment_filename, serialize_segment,
+        write_segment,
+    };
+
     let version = flush.versions[cid];
     flush.versions[cid] = version.saturating_add(1);
-    let filename = segment_filename(cid as u32, version);
     let num_vectors = cluster.num_vectors as u32;
     let data = ClusterSegmentData::from_cluster_data(
         cid as u32,
@@ -124,7 +177,22 @@ async fn flush_cluster(
         std::mem::take(&mut cluster.delta),
         std::mem::take(&mut cluster.vl),
     );
-    let file_size = write_segment(&flush.store, &filename, &data, version).await?;
+    let (filename, file_size) = if let Some(pack) = &flush.pack {
+        // Concatenate the serialized segment into the shard pack and record
+        // its byte range in the filename so readers can ranged-GET exactly
+        // this cluster.
+        let segment_bytes = serialize_segment(&data, version);
+        let mut buffer = pack.bytes.lock().expect("pack buffer lock");
+        let offset = buffer.len() as u64;
+        let len = segment_bytes.len() as u64;
+        buffer.extend_from_slice(&segment_bytes);
+        drop(buffer);
+        (pack_segment_ref(&pack.name, offset, len), len)
+    } else {
+        let filename = segment_filename(cid as u32, version);
+        let size = write_segment(&flush.store, &filename, &data, version).await?;
+        (filename, size)
+    };
     cluster.ids_version.clear();
     cluster.ids_birth.clear();
     cluster.num_vectors = 0;
@@ -214,43 +282,71 @@ impl IvfRabitqBuilder {
         header: &IndexHeader,
         segments: &[SegmentEntry],
     ) -> Result<Self, RabitqError> {
+        use futures::{StreamExt, TryStreamExt};
+
         let cluster_map = crate::rabitq::segment::group_by_cluster(segments);
-        let mut clusters = Vec::with_capacity(cluster_map.len());
-        for entries in cluster_map.values() {
-            // Cluster ids are dense (0..nlist) and the map is ordered, so
-            // the vector position is the cluster id.
-            let base = entries
-                .iter()
-                .find(|segment| segment.segment_version == 0)
-                .ok_or(RabitqError::InvalidPersistence(
-                    "cluster has no base segment",
-                ))?;
-            let (_, centroid) = crate::rabitq::segment::read_segment_centroid(
-                istore,
-                &base.segment_filename,
-                header.padded_dim,
-            )
-            .await?;
-            clusters.push(ClusterData {
-                centroid,
-                ids: Vec::new(),
-                ids_version: Vec::new(),
-                ids_birth: Vec::new(),
-                batch_data: Vec::new(),
-                ex_codes_packed: Vec::new(),
-                f_add_ex: Vec::new(),
-                f_rescale_ex: Vec::new(),
-                delta: Vec::new(),
-                vl: Vec::new(),
-                num_vectors: 0,
-                padded_dim: header.padded_dim,
-                ex_bits: header.ex_bits,
-                pending_ids: Vec::new(),
-                pending_ids_version: Vec::new(),
-                pending_vectors: Vec::new(),
-                build_pending: BuildPending::default(),
-            });
+        // Insert/flush uses the cluster Vec position as its persistent cid.
+        // Compacting a sparse cid map into that Vec would silently relabel
+        // centroids and write updates into the wrong cluster. Refuse the old
+        // incomplete artifact; callers can rebuild from their full MOR source.
+        if cluster_map
+            .keys()
+            .copied()
+            .enumerate()
+            .any(|(position, cid)| usize::try_from(cid).ok() != Some(position))
+        {
+            return Err(RabitqError::InvalidPersistence(
+                "cluster ids are not contiguous from zero",
+            ));
         }
+        // One selector GET replaces one centroid range GET per cluster for
+        // indexes built with the optional selector artifact. Old indexes fall
+        // back to the per-cluster reads.
+        let selector = match read_selector(istore).await {
+            Ok(Some(entries))
+                if entries.len() == cluster_map.len()
+                    && entries
+                        .iter()
+                        .enumerate()
+                        .all(|(position, (cid, _))| usize::try_from(*cid).ok() == Some(position)) =>
+            {
+                Some(entries)
+            }
+            _ => None,
+        };
+        let clusters: Vec<ClusterData> = if let Some(entries) = selector {
+            entries
+                .into_iter()
+                .map(|(_, centroid)| {
+                    ClusterData::new(centroid, header.padded_dim, header.ex_bits)
+                })
+                .collect()
+        } else {
+            // buffered preserves the map's sorted cluster order while bounding IO.
+            futures::stream::iter(cluster_map.values())
+                .map(|entries| async move {
+                    let base = entries
+                        .iter()
+                        .find(|segment| segment.segment_version == 0)
+                        .ok_or(RabitqError::InvalidPersistence(
+                            "cluster has no base segment",
+                        ))?;
+                    let (_, centroid) = crate::rabitq::segment::read_segment_centroid(
+                        istore,
+                        &base.segment_filename,
+                        header.padded_dim,
+                    )
+                    .await?;
+                    Ok::<_, RabitqError>(ClusterData::new(
+                        centroid,
+                        header.padded_dim,
+                        header.ex_bits,
+                    ))
+                })
+                .buffered(32)
+                .try_collect()
+                .await?
+        };
         let rotator = DynamicRotator::deserialize(
             header.dim,
             header.padded_dim,
@@ -270,10 +366,12 @@ impl IvfRabitqBuilder {
             key_kind: header.key_kind,
             live_vectors: 0,
         };
+        let prepared = Box::new(super::PreparedInsert::new(&index));
         Ok(Self {
             chunk_flush: None,
             state: BuilderState::Loaded {
                 index,
+                prepared,
                 cluster_map,
                 pending_keys: HashSet::new(),
                 inserted_keys: BTreeSet::new(),
@@ -320,32 +418,28 @@ impl IvfRabitqBuilder {
             }
             BuilderState::Loaded {
                 index,
+                prepared,
                 pending_keys,
                 inserted_keys,
                 ..
             } => {
                 let dim = index.dim();
                 let batch = dedup_batch_last_wins(batch, dim);
-                // Only a cross-batch duplicate needs the pending repack;
-                // ordinary appends stay allocation-light.
-                let duplicate_cross_batch =
-                    batch.ids.iter().any(|id| pending_keys.contains(id));
-                let ids = batch.ids.clone();
-                index.insert_batch(batch)?;
-                for id in ids {
+                // Scan old buffers only when this batch overlaps a pending key.
+                // Filtering before append makes last-wins independent of cluster.
+                if batch.ids.iter().any(|id| pending_keys.contains(id)) {
+                    let duplicates: HashSet<&IndexKey> = batch
+                        .ids
+                        .iter()
+                        .filter(|id| pending_keys.contains(*id))
+                        .collect();
+                    index.remove_pending_keys(&duplicates);
+                }
+                for id in &batch.ids {
                     pending_keys.insert(id.clone());
-                    inserted_keys.insert(id);
+                    inserted_keys.insert(id.clone());
                 }
-                if duplicate_cross_batch {
-                    index.dedupe_pending_last_wins();
-                    pending_keys.clear();
-                    pending_keys.extend(
-                        index
-                            .clusters
-                            .iter()
-                            .flat_map(|cluster| cluster.ids.iter().cloned()),
-                    );
-                }
+                prepared.insert(index, batch);
                 Ok(())
             }
         }
@@ -377,13 +471,50 @@ impl IvfRabitqBuilder {
     {
         let entries = Arc::new(Mutex::new(Vec::new()));
         let nlist = self.cluster_count();
+        // Fresh builds default to one pack object per shard (catalog keeps one
+        // SegmentEntry per cluster whose filename embeds the byte range), which
+        // cuts object count ~32x without changing metadata or query results.
+        // `LAKESOUL_VECTOR_INDEX_FORMAT=segments` is the rollback switch; a
+        // delta build keeps writing individual segment objects and readers
+        // handle both forms.
+        let pack = (!matches!(
+            std::env::var("LAKESOUL_VECTOR_INDEX_FORMAT").ok().as_deref(),
+            Some("segments")
+        ))
+        .then(|| {
+            use crate::rabitq::segment::pack_filename;
+            PackSink {
+                name: pack_filename(),
+                bytes: Arc::new(Mutex::new(Vec::new())),
+            }
+        });
+        let pack_upload = pack.as_ref().map(|sink| {
+            (
+                sink.name.clone(),
+                Arc::clone(&sink.bytes),
+                Arc::clone(&istore.store),
+                istore.full_path(&sink.name),
+            )
+        });
         self.chunk_flush = Some(ChunkFlush {
             store: istore,
             max_bytes: max_chunk_bytes,
             versions: vec![0; nlist],
             entries: Arc::clone(&entries),
+            pack,
         });
         let index = self.build(make_stream).await?;
+        if let Some((_name, bytes, store, path)) = pack_upload {
+            let data = std::mem::take(
+                &mut *bytes.lock().expect("pack buffer lock"),
+            );
+            if !data.is_empty() {
+                store
+                    .put(&path, data.into())
+                    .await
+                    .map_err(|error| RabitqError::Io(error.to_string()))?;
+            }
+        }
         let entries = entries.lock().expect("chunk entries lock").clone();
         Ok((index, entries))
     }
@@ -631,8 +762,14 @@ impl IvfRabitqBuilder {
                     }
                 }
                 if let Some(flush) = chunk_flush.as_mut() {
-                    for cid in 0..clusters.len() {
-                        flush_cluster(cid, &mut clusters[cid], flush).await?;
+                    for (cid, cluster) in clusters.iter_mut().enumerate() {
+                        flush_cluster(cid, cluster, flush).await?;
+                        // An empty cluster still owns a centroid and a stable
+                        // cid. Emit its first base anchor exactly once, matching
+                        // write_base_segments without materializing all rows.
+                        if flush.versions[cid] == 0 {
+                            write_cluster_chunk(cid, cluster, flush).await?;
+                        }
                     }
                 }
                 let t_flush = Instant::now();
@@ -686,9 +823,8 @@ impl IvfRabitqBuilder {
     ///
     /// Returns the index header and the newly written segments; the caller
     /// publishes them through the metadata catalog.  No existing segment
-    /// file is read, modified or deleted.  Clusters with no new vectors are
-    /// left untouched, and the in-memory index is reset to centroid-only
-    /// state afterwards.
+    /// file is read, modified or deleted. Clusters with no new vectors are
+    /// left untouched; this consumes the builder and its new cluster payloads.
     pub async fn flush(
         self,
         istore: &IndexStore,
@@ -711,102 +847,140 @@ impl IvfRabitqBuilder {
                 ..
             } => {
                 use crate::rabitq::segment::{
-                    ClusterSegmentData, segment_filename, write_segment,
+                    ClusterSegmentData, pack_filename, pack_segment_ref,
+                    segment_filename, serialize_segment, write_segment,
                 };
 
                 index.flush_all_pending();
-
-                let dirty_cids: Vec<u32> = index
-                    .clusters
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.num_vectors > 0)
-                    .map(|(i, _)| i as u32)
-                    .collect();
-
                 let header = index.index_header();
                 let inserted_keys: Vec<IndexKey> = inserted_keys.into_iter().collect();
-                if dirty_cids.is_empty() {
+                let total_new: usize = index.clusters.iter().map(|c| c.num_vectors).sum();
+                let dirty_count =
+                    index.clusters.iter().filter(|c| c.num_vectors > 0).count();
+                if dirty_count == 0 {
                     println!("Flush: no dirty clusters, nothing to commit.");
                     return Ok((header, Vec::new(), inserted_keys));
                 }
-
                 println!(
                     "Flush: {} dirty / {} total clusters (delta segments)",
-                    dirty_cids.len(),
+                    dirty_count,
                     index.clusters.len()
                 );
-
-                let mut total_new: usize = 0;
-                let mut new_segments = Vec::with_capacity(dirty_cids.len());
-
-                for &cid_u32 in &dirty_cids {
-                    let cid = cid_u32 as usize;
-                    let cluster = &index.clusters[cid];
-
-                    let latest_version = cluster_map
-                        .get(&cid_u32)
-                        .and_then(|segments| {
-                            segments.iter().map(|s| s.segment_version).max()
-                        })
-                        .unwrap_or(0);
-                    let new_version = latest_version + 1;
-                    let n_new = cluster.num_vectors;
-                    total_new += n_new;
-
-                    let fname = segment_filename(cid_u32, new_version);
-                    let seg_data = ClusterSegmentData::from_cluster_data(
-                        cid_u32,
-                        new_version,
-                        cluster.centroid.clone(),
-                        cluster.padded_dim,
-                        cluster.ex_bits,
-                        cluster.ids.clone(),
-                        cluster.batch_data.clone(),
-                        cluster.ex_codes_packed.clone(),
-                        cluster.f_add_ex.clone(),
-                        cluster.f_rescale_ex.clone(),
-                        cluster.delta.clone(),
-                        cluster.vl.clone(),
-                    );
-                    let file_size =
-                        write_segment(istore, &fname, &seg_data, new_version).await?;
-
-                    new_segments.push(SegmentEntry {
-                        cluster_id: cid_u32,
-                        segment_version: new_version,
-                        segment_filename: fname,
-                        num_vectors: n_new as u32,
-                        file_size,
-                        // The core builder works on vectors, not files; the
-                        // shard builder records which data files a build read.
-                        data_files: Vec::new(),
-                        // Stamped by the catalog committer.
-                        birth_version: 0,
-                    });
+                // Build delta segments. Default: concatenate every dirty
+                // cluster's segment into one pack object per shard (catalog
+                // keeps one SegmentEntry per cluster with an embedded byte
+                // range). `LAKESOUL_VECTOR_INDEX_FORMAT=segments` keeps the
+                // historical one-object-per-cluster layout for rollback.
+                // Packing removes the per-delta object fan-out that dominated
+                // write amplification (measured ~32x object growth for one
+                // small append) while the bytes written stay the same.
+                let pack_mode = !matches!(
+                    std::env::var("LAKESOUL_VECTOR_INDEX_FORMAT").ok().as_deref(),
+                    Some("segments")
+                );
+                let mut new_segments: Vec<SegmentEntry> = Vec::with_capacity(dirty_count);
+                if pack_mode {
+                    let pack_name = pack_filename();
+                    let mut pack_bytes: Vec<u8> = Vec::new();
+                    for (cid, cluster) in index.clusters.into_iter().enumerate() {
+                        if cluster.num_vectors == 0 {
+                            continue;
+                        }
+                        let cid = cid as u32;
+                        let new_version = cluster_map
+                            .get(&cid)
+                            .and_then(|segments| {
+                                segments.iter().map(|s| s.segment_version).max()
+                            })
+                            .unwrap_or(0)
+                            + 1;
+                        let n_new = cluster.num_vectors;
+                        let seg_data = ClusterSegmentData::from_cluster_data(
+                            cid,
+                            new_version,
+                            cluster.centroid,
+                            cluster.padded_dim,
+                            cluster.ex_bits,
+                            cluster.ids,
+                            cluster.batch_data,
+                            cluster.ex_codes_packed,
+                            cluster.f_add_ex,
+                            cluster.f_rescale_ex,
+                            cluster.delta,
+                            cluster.vl,
+                        );
+                        let bytes = serialize_segment(&seg_data, new_version);
+                        let offset = pack_bytes.len() as u64;
+                        let len = bytes.len() as u64;
+                        pack_bytes.extend_from_slice(&bytes);
+                        new_segments.push(SegmentEntry {
+                            cluster_id: cid,
+                            segment_version: new_version,
+                            segment_filename: pack_segment_ref(&pack_name, offset, len),
+                            num_vectors: n_new as u32,
+                            file_size: len,
+                            data_files: Vec::new(),
+                            // Stamped by the catalog committer.
+                            birth_version: 0,
+                        });
+                    }
+                    if !pack_bytes.is_empty() {
+                        istore
+                            .store
+                            .put(&istore.full_path(&pack_name), pack_bytes.into())
+                            .await
+                            .map_err(|error| RabitqError::Io(error.to_string()))?;
+                    }
+                } else {
+                    let writes = index
+                        .clusters
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.num_vectors > 0)
+                        .map(|(cid, cluster)| {
+                            let cid = cid as u32;
+                            let new_version = cluster_map
+                                .get(&cid)
+                                .and_then(|segments| {
+                                    segments.iter().map(|s| s.segment_version).max()
+                                })
+                                .unwrap_or(0)
+                                + 1;
+                            async move {
+                                let n_new = cluster.num_vectors;
+                                let fname = segment_filename(cid, new_version);
+                                let seg_data = ClusterSegmentData::from_cluster_data(
+                                    cid,
+                                    new_version,
+                                    cluster.centroid,
+                                    cluster.padded_dim,
+                                    cluster.ex_bits,
+                                    cluster.ids,
+                                    cluster.batch_data,
+                                    cluster.ex_codes_packed,
+                                    cluster.f_add_ex,
+                                    cluster.f_rescale_ex,
+                                    cluster.delta,
+                                    cluster.vl,
+                                );
+                                let file_size = write_segment(
+                                    istore, &fname, &seg_data, new_version,
+                                )
+                                .await?;
+                                Ok::<_, RabitqError>(SegmentEntry {
+                                    cluster_id: cid,
+                                    segment_version: new_version,
+                                    segment_filename: fname,
+                                    num_vectors: n_new as u32,
+                                    file_size,
+                                    data_files: Vec::new(),
+                                    // Stamped by the catalog committer.
+                                    birth_version: 0,
+                                })
+                            }
+                        });
+                    new_segments = collect_segment_writes(writes).await?;
                 }
-
-                // Reset clusters to centroid-only state for the next cycle.
-                for &cid_u32 in &dirty_cids {
-                    let c = &mut index.clusters[cid_u32 as usize];
-                    c.ids.clear();
-                    c.ids_version.clear();
-                    c.ids_birth.clear();
-                    c.batch_data.clear();
-                    c.ex_codes_packed.clear();
-                    c.f_add_ex.clear();
-                    c.f_rescale_ex.clear();
-                    c.delta.clear();
-                    c.vl.clear();
-                    c.pending_ids.clear();
-                    c.pending_ids_version.clear();
-                    c.pending_vectors.clear();
-                    c.num_vectors = 0;
-                }
-                index.invalid_masks =
-                    vec![super::InvalidMask::None; index.clusters.len()];
-                index.live_vectors = 0;
-
                 println!(
                     "Flush complete: {} delta segments ({} new vectors)",
                     new_segments.len(),
@@ -820,3 +994,146 @@ impl IvfRabitqBuilder {
         }
     }
 }
+
+#[cfg(test)]
+mod upload_scheduler_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::{Barrier, Notify, Semaphore};
+    use tokio::time::{Duration, timeout};
+
+    #[derive(Default)]
+    struct WriteCounts {
+        admitted: AtomicUsize,
+        started: AtomicUsize,
+        active: AtomicUsize,
+        peak: AtomicUsize,
+        settled: AtomicUsize,
+        cancelled: AtomicUsize,
+    }
+
+    struct WriteGuard {
+        counts: Arc<WriteCounts>,
+        settled: bool,
+    }
+
+    impl WriteGuard {
+        fn start(counts: Arc<WriteCounts>) -> Self {
+            counts.started.fetch_add(1, Ordering::SeqCst);
+            let active = counts.active.fetch_add(1, Ordering::SeqCst) + 1;
+            counts.peak.fetch_max(active, Ordering::SeqCst);
+            Self {
+                counts,
+                settled: false,
+            }
+        }
+    }
+
+    impl Drop for WriteGuard {
+        fn drop(&mut self) {
+            self.counts.active.fetch_sub(1, Ordering::SeqCst);
+            let counter = if self.settled {
+                &self.counts.settled
+            } else {
+                &self.counts.cancelled
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_error_drains_admitted_siblings_without_starting_more() {
+        let counts = Arc::new(WriteCounts::default());
+        let barrier = Arc::new(Barrier::new(8));
+        let release = Arc::new(Semaphore::new(0));
+        let failure = Arc::new(Notify::new());
+        let writes = (0..24).map({
+            let counts = Arc::clone(&counts);
+            let barrier = Arc::clone(&barrier);
+            let release = Arc::clone(&release);
+            let failure = Arc::clone(&failure);
+            move |cid| {
+                counts.admitted.fetch_add(1, Ordering::SeqCst);
+                let counts = Arc::clone(&counts);
+                let barrier = Arc::clone(&barrier);
+                let release = Arc::clone(&release);
+                let failure = Arc::clone(&failure);
+                async move {
+                    let mut guard = WriteGuard::start(counts);
+                    barrier.wait().await;
+                    if cid == 0 {
+                        guard.settled = true;
+                        drop(guard);
+                        failure.notify_one();
+                        return Err(RabitqError::Io("first cluster failed".into()));
+                    }
+                    release.acquire().await.expect("release siblings").forget();
+                    guard.settled = true;
+                    Ok(cid)
+                }
+            }
+        });
+        let task = tokio::spawn(collect_segment_writes(writes));
+        timeout(Duration::from_secs(5), failure.notified())
+            .await
+            .expect("all eight writes must start and the first must fail");
+        assert_eq!(counts.admitted.load(Ordering::SeqCst), 8);
+        assert_eq!(counts.started.load(Ordering::SeqCst), 8);
+        assert_eq!(counts.settled.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.active.load(Ordering::SeqCst), 7);
+        assert_eq!(counts.cancelled.load(Ordering::SeqCst), 0);
+        assert!(
+            !task.is_finished(),
+            "failure must wait for admitted siblings"
+        );
+
+        release.add_permits(7);
+        let error = timeout(Duration::from_secs(5), task)
+            .await
+            .expect("drain admitted writes")
+            .expect("scheduler task")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "I/O error: first cluster failed");
+        assert_eq!(counts.admitted.load(Ordering::SeqCst), 8);
+        assert_eq!(counts.started.load(Ordering::SeqCst), 8);
+        assert_eq!(counts.settled.load(Ordering::SeqCst), 8);
+        assert_eq!(counts.active.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.cancelled.load(Ordering::SeqCst), 0);
+        assert_eq!(counts.peak.load(Ordering::SeqCst), 8);
+    }
+
+    #[tokio::test]
+    async fn upload_batches_preserve_order_and_first_cluster_error() {
+        let completion_order = Arc::new(Mutex::new(Vec::new()));
+        let writes = (0..19).map(|cid| {
+            let completion_order = Arc::clone(&completion_order);
+            async move {
+                for _ in 0..7 - cid % 8 {
+                    tokio::task::yield_now().await;
+                }
+                completion_order.lock().unwrap().push(cid);
+                Ok(cid)
+            }
+        });
+        let output = collect_segment_writes(writes).await.unwrap();
+        assert_eq!(output, (0..19).collect::<Vec<_>>());
+        assert_ne!(*completion_order.lock().unwrap(), output);
+
+        let writes = (0..19).map(|cid| async move {
+            if cid == 0 {
+                tokio::task::yield_now().await;
+            }
+            if cid == 0 || cid == 3 {
+                Err(RabitqError::Io(format!("cluster {cid} failed")))
+            } else {
+                Ok(cid)
+            }
+        });
+        let error = collect_segment_writes(writes).await.unwrap_err();
+        assert_eq!(error.to_string(), "I/O error: cluster 0 failed");
+    }
+}
+
+#[cfg(test)]
+#[path = "incremental_metric_tests.rs"]
+mod incremental_metric_tests;

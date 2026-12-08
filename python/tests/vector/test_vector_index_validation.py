@@ -420,3 +420,185 @@ def test_sparse_write_preserves_omitted_vector_and_text_indexes(
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_create_table_folds_mixed_case_vector_index_column(tmp_path) -> None:
+    """A mixed-case schema field also works in the vector_index column name.
+
+    Table/column identifiers are case-folded before the schema is stored; the
+    index configuration must be folded the same way, otherwise create_table
+    reports the column as missing even though the (folded) schema has it.
+    """
+    cat = _catalog()
+    name = "vec_val_mixed_case_" + uuid4().hex[:8]
+    path = str(tmp_path / name)
+    schema = pa.schema(
+        [
+            pa.field("id", pa.uint64(), False),
+            pa.field("Vec", pa.list_(pa.field("item", pa.float32()), DIM), False),
+        ]
+    )
+    try:
+        table = cat.create_table(
+            name,
+            path=path,
+            schema=schema,
+            primary_keys=["ID"],
+            vector_index=[
+                {"column": "Vec", "dim": DIM, "nlist": 8, "total_bits": 7, "metric": "L2"}
+            ],
+        )
+        assert table.vector_index_columns == ("vec",)
+        rng = np.random.default_rng(7)
+        vectors = rng.random((20, DIM), dtype=np.float32)
+        table.write_arrow(
+            pa.record_batch(
+                [
+                    pa.array(range(20), type=pa.uint64()),
+                    pa.FixedSizeListArray.from_arrays(
+                        pa.array(vectors.flatten(), type=pa.float32()), DIM
+                    ),
+                ],
+                schema=pa.schema(
+                    [
+                        pa.field("id", pa.uint64(), False),
+                        pa.field(
+                            "vec", pa.list_(pa.field("item", pa.float32()), DIM), False
+                        ),
+                    ]
+                ),
+            )
+        )
+        import time
+
+        time.sleep(4)
+        table.rebuild_vector_index()
+        result = table.search(vectors[0], column="vec", top_k=5, rerank="exact")
+        assert result.num_rows == 5
+    finally:
+        cat.drop_table(name, if_exists=True)
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_recreate_vector_index_preserves_configuration(tmp_path) -> None:
+    """Recreating an index keeps its metric/build parameters unless overridden."""
+    cat = _catalog()
+    name = "vec_recreate_preserve_" + uuid4().hex[:8]
+    path = str(tmp_path / name)
+    dim = 16
+    schema = pa.schema(
+        [
+            pa.field("id", pa.uint64(), False),
+            pa.field("vec", pa.list_(pa.field("item", pa.float32()), dim), False),
+        ]
+    )
+    try:
+        table = cat.create_table(
+            name,
+            path=path,
+            schema=schema,
+            primary_keys=["id"],
+            vector_index=[
+                {
+                    "column": "vec",
+                    "dim": dim,
+                    "nlist": 8,
+                    "total_bits": 3,
+                    "metric": "IP",
+                    "rotator_type": "Matrix",
+                    "seed": 7,
+                    "use_faster_config": False,
+                }
+            ],
+        )
+        rng = np.random.default_rng(11)
+        values = rng.random((20, dim), dtype=np.float32)
+        table.write_arrow(
+            pa.record_batch(
+                [
+                    pa.array(range(20), type=pa.uint64()),
+                    pa.FixedSizeListArray.from_arrays(
+                        pa.array(values.flatten(), type=pa.float32()), dim
+                    ),
+                ],
+                schema=schema,
+            )
+        )
+        import time
+
+        time.sleep(4)
+        table.rebuild_vector_index()
+        before = table._vector_configs()[0]
+
+        table.recreate_vector_index(column="vec", dim=dim)
+        preserved = table._vector_configs()[0]
+        assert preserved["metric"] == "IP", preserved
+        assert preserved["total_bits"] == 3, preserved
+        assert preserved["rotator_type"] == "Matrix", preserved
+        assert preserved["seed"] == 7, preserved
+        assert preserved["use_faster_config"] is False, preserved
+        assert preserved["nlist"] == before["nlist"], preserved
+
+        table.recreate_vector_index(
+            column="vec", dim=dim, nlist=8, metric="L2", total_bits=7
+        )
+        overridden = table._vector_configs()[0]
+        assert overridden["metric"] == "L2", overridden
+        assert overridden["total_bits"] == 7, overridden
+    finally:
+        cat.drop_table(name, if_exists=True)
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_create_table_rejects_matrix_rotator_with_unaligned_dim(tmp_path) -> None:
+    """The Matrix rotator needs dim % 16 == 0; fail before build/panic."""
+    cat = _catalog()
+    name = "vec_val_matrix_dim_" + uuid4().hex[:8]
+    path = str(tmp_path / name)
+    dim = 8
+    schema = pa.schema(
+        [
+            pa.field("id", pa.uint64(), False),
+            pa.field("vec", pa.list_(pa.field("item", pa.float32()), dim), False),
+        ]
+    )
+    try:
+        with pytest.raises(ValueError, match="multiple of 16"):
+            cat.create_table(
+                name,
+                path=path,
+                schema=schema,
+                primary_keys=["id"],
+                vector_index=[
+                    {
+                        "column": "vec",
+                        "dim": dim,
+                        "nlist": 8,
+                        "total_bits": 7,
+                        "metric": "L2",
+                        "rotator_type": "Matrix",
+                    }
+                ],
+            )
+        _assert_not_created(cat, name)
+        with pytest.raises(ValueError, match="rotator_type"):
+            cat.create_table(
+                name,
+                path=path,
+                schema=schema,
+                primary_keys=["id"],
+                vector_index=[
+                    {
+                        "column": "vec",
+                        "dim": dim,
+                        "nlist": 8,
+                        "total_bits": 7,
+                        "metric": "L2",
+                        "rotator_type": "Bogus",
+                    }
+                ],
+            )
+        _assert_not_created(cat, name)
+    finally:
+        cat.drop_table(name, if_exists=True)
+        shutil.rmtree(path, ignore_errors=True)

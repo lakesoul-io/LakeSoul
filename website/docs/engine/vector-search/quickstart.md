@@ -194,6 +194,30 @@ searches keep being served while the rebuild runs. `drop_vector_index()`
 removes only the derived index, never data files, partitions or snapshots.
 Both accept `column=` and `partition_desc=`.
 
+### Upserts and compaction
+
+Each incremental write appends a delta run per touched cluster; too many runs
+slow queries and grow the index metadata. Two ways to keep it compact:
+
+```python
+# Defer index work for bulk imports, then catch up once.
+catalog.create_table(..., properties={"vector_index_maintenance": "deferred"})
+table.write_arrow(batch, auto_build_vector_index=False)
+table.build_vector_index()
+
+# Run the resident worker: catch-up during the day, consolidate at low peak.
+#   lakesoul-vector-maintenance --profile=online
+#   lakesoul-vector-maintenance --profile=maintenance
+```
+
+`table.rebuild_vector_index()` re-clusters a shard and replaces superseded runs;
+the `--profile=maintenance` worker merges runs under a bounded budget and
+publishes encoded-run replacements. See
+[Upsert compaction and automatic compaction](api.md#upsert-compaction-and-automatic-compaction)
+for the API surface and
+[Compaction parameters](configuration.md#compaction-parameters) for the worker
+profiles, watermarks and rollback switches.
+
 ## Clean up
 
 ```python

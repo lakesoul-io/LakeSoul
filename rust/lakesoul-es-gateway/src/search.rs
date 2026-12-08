@@ -2513,6 +2513,52 @@ async fn collect_candidates(
     Ok((merged, config, shards, stats))
 }
 
+async fn pinned_vector_views(
+    catalog: &lakesoul_metadata::index_catalog::VectorCatalog,
+    prefixes: &[String],
+) -> Result<
+    (
+        HashMap<String, Option<Arc<IndexCommitView<VectorSegmentEntry>>>>,
+        Arc<lakesoul_metadata::index_catalog::IndexReadLeaseGuard>,
+    ),
+    EsError,
+> {
+    for attempt in 0..2 {
+        let views = if attempt == 0 {
+            catalog
+                .resolve_cached_many(prefixes)
+                .await
+                .map_err(crate::error::internal)?
+        } else {
+            let mut fresh = HashMap::new();
+            for prefix in prefixes {
+                let view = catalog
+                    .resolve_vector_primary(prefix)
+                    .await
+                    .map_err(crate::error::internal)?;
+                fresh.insert(prefix.clone(), view.map(Arc::new));
+            }
+            fresh
+        };
+        let pins = views
+            .iter()
+            .filter_map(|(prefix, view)| {
+                view.as_ref().map(|view| (prefix.clone(), view.commit_id))
+            })
+            .collect::<Vec<_>>();
+        match catalog
+            .acquire_pinned_read_views(&pins, &lease_owner())
+            .await
+        {
+            Ok(guard) => return Ok((views, Arc::new(guard))),
+            Err(lakesoul_metadata::LakeSoulMetaDataError::CommitConflict(_))
+                if attempt == 0 => {}
+            Err(error) => return Err(crate::error::internal(error)),
+        }
+    }
+    unreachable!("bounded vector snapshot pin retry")
+}
+
 /// Search every shard's vector index and merge the candidate distances.
 ///
 /// Shards whose data files are not fully covered by the index commit also
@@ -2546,6 +2592,13 @@ async fn collect_vector_candidates(
     let key_codec = Arc::new(index_key_codec(runtime.schema.as_ref())?);
 
     let catalog = state.client.vector_index_catalog();
+    let prefixes = groups
+        .iter()
+        .map(|(prefix, _)| prefix.clone())
+        .collect::<Vec<_>>();
+    let pin_started = Instant::now();
+    let (views, guard) = pinned_vector_views(&catalog, &prefixes).await?;
+    let pin_ms = pin_started.elapsed().as_secs_f64() * 1000.0;
     let shards = groups.len();
     let nprobe = runtime.nprobe(&state.config.defaults);
     let concurrency = shards.clamp(1, SHARD_CONCURRENCY);
@@ -2553,60 +2606,33 @@ async fn collect_vector_candidates(
         futures::stream::iter(groups)
             .map(|(prefix, shard_files)| {
                 let store = Arc::clone(&store);
-                let catalog = &catalog;
+                let view = views.get(&prefix).cloned().flatten();
+                let guard = Arc::clone(&guard);
                 let query = query.as_slice();
                 let column = column.clone();
                 let key_codec = Arc::clone(&key_codec);
                 async move {
-                    let resolve_started = Instant::now();
-                    let view = catalog
-                        .resolve_cached(&prefix)
-                        .await
-                        .map_err(crate::error::internal)?;
-                    let resolve_ms = resolve_started.elapsed().as_secs_f64() * 1000.0;
+                    guard.ensure_valid().map_err(crate::error::internal)?;
+                    let resolve_ms = pin_ms;
                     let lease_started = Instant::now();
-                    let mut lease = None;
+                    let lease = Some(IndexLease::new(Arc::clone(&guard)));
                     let mut hits = Vec::new();
                     let mut search_ms = 0.0;
                     let mut index_unusable = false;
                     if let Some(view) = &view {
-                        if !lakesoul_io::index::cache::is_loaded(
-                            IndexKind::Vector,
-                            &prefix,
-                            view.commit_id,
-                        )
-                        .await
-                        {
-                            match catalog
-                                .acquire_lease(&prefix, lease_ttl(), &lease_owner())
-                                .await
-                            {
-                                Ok(Some(handle)) => lease = Some(IndexLease::new(handle)),
-                                Ok(None) => {}
-                                Err(error) => {
-                                    tracing::warn!(
-                                        index = %prefix,
-                                        "failed to lease vector index: {error}"
-                                    );
-                                }
-                            }
-                        }
                         let resolved = vector_resolved(&prefix, view)?;
                         let search_started = Instant::now();
-                        match search_vector_shard(
-                            &store,
-                            &resolved,
-                            query,
-                            top_k,
-                            nprobe,
-                            // The gateway serves many concurrent searches from
-                            // one thread pool; keep each search sequential.
-                            1,
-                            expected_key_kind,
-                        )
-                        .await
-                        .map_err(crate::error::internal)?
-                        {
+                        let searching = search_vector_shard(
+                            &store, &resolved, query, top_k, nprobe,
+                            // Keep one shard's CPU search sequential.
+                            1, expected_key_kind,
+                        );
+                        let searched = tokio::select! {
+                            result = searching => result.map_err(crate::error::internal)?,
+                            _ = guard.cancelled() => return Err(EsError::internal("vector index read lease was lost")),
+                        };
+                        guard.ensure_valid().map_err(crate::error::internal)?;
+                        match searched {
                             Some(vector_hits) => {
                                 let keys: Vec<IndexKey> = vector_hits
                                     .iter()
@@ -2636,11 +2662,14 @@ async fn collect_vector_candidates(
                     let tail_started = Instant::now();
                     let mut tail_hits = Vec::new();
                     if !pending.is_empty() {
-                        tail_hits =
-                            vector_tail_candidates(&pending, &column, query, dim).await?;
+                        tail_hits = tokio::select! {
+                            result = vector_tail_candidates(&pending, &column, query, dim) => result?,
+                            _ = guard.cancelled() => return Err(EsError::internal("vector index read lease was lost")),
+                        };
                     }
                     let tail_ms = tail_started.elapsed().as_secs_f64() * 1000.0;
                     hits.extend(tail_hits);
+                    guard.ensure_valid().map_err(crate::error::internal)?;
 
                     Ok(VectorShardOutcome {
                         hits,
@@ -2687,6 +2716,7 @@ async fn collect_vector_candidates(
 
     // The provisioned gateway indexes use the IP metric, where a higher
     // score is closer.
+    guard.ensure_valid().map_err(crate::error::internal)?;
     Ok((merge_candidates(candidates, top_k), shards))
 }
 

@@ -98,3 +98,19 @@ impl From<serde_json::Error> for RabitqError {
         RabitqError::JsonError(e)
     }
 }
+
+/// Offset between the user-facing inner product and the raw score the
+/// IVF+RaBitQ resolver reports for the [`Metric::InnerProduct`] metric.
+///
+/// The resolver accumulates `1 - dot` as its inner "distance" (see the
+/// `1.0` term in the one-bit / extended factor computation), so a search hit's
+/// raw score is `dot - 1` (larger is closer, mirroring how L2 reports a squared
+/// distance where smaller is closer).  Exact re-scoring paths that merge their
+/// results with index hits must apply the same offset, otherwise exact rows
+/// always outrank indexed rows.
+pub const IP_INDEX_SCORE_OFFSET: f32 = 1.0;
+
+/// Convert an exact inner product into the raw IP index score convention.
+pub fn ip_index_score(dot: f32) -> f32 {
+    dot - IP_INDEX_SCORE_OFFSET
+}

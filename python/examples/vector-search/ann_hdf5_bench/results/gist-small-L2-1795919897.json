@@ -1,0 +1,79 @@
+{
+  "dataset": "gist",
+  "group": "small",
+  "nlist": 64,
+  "nprobe": 8,
+  "base_size": 50000,
+  "batch": 2000,
+  "rounds": 5,
+  "dim": 960,
+  "metric": "L2",
+  "filesystem": "local",
+  "create_table_ms": 1.7,
+  "load": {
+    "chunks": 25,
+    "total_ms": 17101.3,
+    "p50_ms": 594.9,
+    "p95_ms": 1083.2,
+    "rows_per_s": 2923.8
+  },
+  "search_after_load": {
+    "queries": 200,
+    "p50_ms": 5.31,
+    "p95_ms": 5.56,
+    "qps": 165.02,
+    "recall_at_10": 0.932
+  },
+  "upsert": {
+    "rounds": 5,
+    "batch": 2000,
+    "p50_ms": 637.4,
+    "p95_ms": 817.8,
+    "total_ms": 3413.2,
+    "rows_per_s": 2929.8
+  },
+  "search_after_upserts": {
+    "queries": 200,
+    "p50_ms": 5.46,
+    "p95_ms": 6.75,
+    "qps": 155.44,
+    "recall_at_10": 0.925
+  },
+  "rebuild": {
+    "elapsed_ms": 1839.7,
+    "summary": {
+      "status": "ok",
+      "table_name": "ann_bench_gist_small_l2",
+      "columns": [
+        "vec"
+      ],
+      "results": [
+        {
+          "status": "ok",
+          "table_name": "ann_bench_gist_small_l2",
+          "partitions_total": 1,
+          "partitions_processed": 1,
+          "details": [
+            {
+              "status": "ok",
+              "shards_total": 4,
+              "shards_succeeded": 4,
+              "table_path": "/tmp/lakesoul-ann-bench/gist-small-L2-1795919897",
+              "partition_desc": "-5",
+              "vector_column": "vec"
+            }
+          ],
+          "vector_column": "vec"
+        }
+      ]
+    }
+  },
+  "search_after_rebuild": {
+    "queries": 200,
+    "p50_ms": 5.58,
+    "p95_ms": 6.4,
+    "qps": 176.05,
+    "recall_at_10": 0.925
+  },
+  "cleaned": true
+}

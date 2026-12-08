@@ -36,7 +36,16 @@ pub mod text_index;
 pub mod tpch;
 pub mod udf;
 pub mod vector_batch;
+pub mod vector_budget;
+pub mod vector_consolidation;
+pub mod vector_gc;
+pub mod vector_gc_engine;
 pub mod vector_index;
+pub mod vector_maintenance;
+pub mod vector_microbatch;
+pub mod vector_pending_tail;
+pub mod vector_query_source;
+pub mod vector_worker;
 pub mod write_mode;
 
 // re export

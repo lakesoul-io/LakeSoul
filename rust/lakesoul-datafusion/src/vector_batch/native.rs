@@ -12,13 +12,15 @@ use arrow::datatypes::{DataType, Schema};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionState;
 use futures::{StreamExt, TryStreamExt};
-use lakesoul_common::IndexKind;
 use lakesoul_io::file_format::PhysicalFormat;
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
 use lakesoul_io::pk_locator::{PrefixMatch, VectorBlockSource};
-use lakesoul_io::vector::search::{LoadedShard, VectorHit, load_typed_shard};
+use lakesoul_io::vector::search::{
+    LoadedShard, VectorHit, VectorShardIdentity, load_typed_shard_with_strategy,
+};
 use lakesoul_metadata::error::LakeSoulMetaDataError;
 use lakesoul_metadata::index_catalog::{IndexReadLeaseGuard, VectorCatalog};
+use lakesoul_metadata::transfusion::DataFileInfo;
 use lakesoul_vector::rabitq::segment::IndexHeader;
 use lakesoul_vector::{IndexKey, SegmentEntry};
 use object_store::ObjectStore;
@@ -54,7 +56,7 @@ impl Default for NativeBatchOptions {
             top_k: 10,
             nprobe: 64,
             exact: false,
-            exact_overfetch: 10,
+            exact_overfetch: 2,
             parallelism: 0,
             io_concurrency: 8,
             memory_bytes: DEFAULT_WORK_MEMORY,
@@ -208,6 +210,53 @@ fn validate_coverage(active: &[String], segments: &[SegmentEntry]) -> Result<()>
     Ok(())
 }
 
+/// Group the coherent metadata view by logical partition and bucket. Append
+/// files in snapshot order so merge/file precedence is independent of paths.
+fn snapshot_shard_files(
+    table_root: &str,
+    files: &[DataFileInfo],
+    column: &str,
+) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
+    let mut groups: BTreeMap<(String, u32), Vec<String>> = BTreeMap::new();
+    for file in files {
+        let bucket_id = file
+            .bucket_id
+            .and_then(|bucket| u32::try_from(bucket).ok())
+            .or_else(|| lakesoul_io::helpers::extract_hash_bucket_id(&file.path))
+            .ok_or_else(|| {
+                DataFusionError::NotImplemented(
+                    "batch files need hash bucket identities".into(),
+                )
+            })?;
+        groups
+            .entry((file.partition_desc.clone(), bucket_id))
+            .or_default()
+            .push(file.path.clone());
+    }
+    let mut shards = groups
+        .into_iter()
+        .map(|((partition_desc, bucket_id), files)| {
+            let identity = VectorShardIdentity {
+                table_root: table_root.to_string(),
+                partition_desc,
+                bucket_id,
+            };
+            let canonical = identity
+                .prefix_for_column(column)
+                .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+            // A partition whose index was built by the file-derived layout
+            // (Python writes one directory per data partition) lives under
+            // `<root>/<partition>/_vector_index/...`, not under the canonical
+            // `<root>/_vector_index/.../<partition>`.  Keep both candidates so
+            // the batch snapshot resolves whichever layout is committed.
+            let legacy = identity.legacy_prefix_for_column(column).ok();
+            Ok((canonical, legacy, files))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    shards.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(shards)
+}
+
 impl NativeBatchSnapshot {
     pub async fn prepare(
         provider: &LakeSoulTableProvider,
@@ -220,6 +269,12 @@ impl NativeBatchSnapshot {
         {
             return Err(DataFusionError::NotImplemented(
                 "native vector batch does not support time-travel views".into(),
+            ));
+        }
+        if provider.has_custom_merge_operators() {
+            return Err(DataFusionError::NotImplemented(
+                "native vector batch does not override custom LakeSoul merge semantics"
+                    .into(),
             ));
         }
         if provider.primary_keys != ["id"]
@@ -302,23 +357,25 @@ impl NativeBatchSnapshot {
                     "batch metric does not match target index".into(),
                 ));
             }
-            let files: Vec<String> =
-                metadata.data_files.iter().map(|f| f.path.clone()).collect();
-            let mut groups: Vec<_> = crate::index::build::group_files_by_shard(
-                &files,
-                IndexKind::Vector,
+            let groups = snapshot_shard_files(
+                &metadata.table_info.table_path,
+                &metadata.data_files,
                 column,
-            )
-            .into_iter()
-            .collect();
-            groups.sort_by(|a, b| a.0.cmp(&b.0));
-            if groups.iter().map(|(_, files)| files.len()).sum::<usize>() != files.len() {
-                return Err(DataFusionError::NotImplemented(
-                    "batch files need hash bucket identities".into(),
-                ));
-            }
+            )?;
             let mut shards = Vec::with_capacity(groups.len());
-            for (prefix, files) in groups {
+            for (canonical, legacy, files) in groups {
+                let resolved = if metadata.index_views.contains_key(&canonical) {
+                    canonical
+                } else if let Some(legacy) =
+                    legacy.filter(|legacy| metadata.index_views.contains_key(legacy))
+                {
+                    legacy
+                } else {
+                    return Err(DataFusionError::Execution(format!(
+                        "missing batch index shard {canonical:?}"
+                    )));
+                };
+                let prefix = resolved;
                 let view = metadata.index_views.get(&prefix).ok_or_else(|| {
                     DataFusionError::Execution(format!(
                         "missing batch index shard {prefix:?}"
@@ -483,6 +540,35 @@ impl NativeBatchSnapshot {
         let store = Arc::clone(&self.store);
         let lease = Arc::clone(&self.lease);
         let key_kind = self.key_kind;
+        // One strategy for the whole batch snapshot: eager only when the total
+        // index fits the L1 budget. Result-neutral (same probes/rows).  A
+        // 10M/16-bucket packed index is ~1.5 GB: eager here materialised every
+        // shard (~33 s per search_batch call on MinIO) and bypassed the lazy
+        // shard cache the single-query path fills.  Above 768 MiB prefer lazy
+        // even when the budget nominally fits, and reuse the process-wide
+        // cached shard (eager or lazy) before loading.
+        let total_index_bytes: u64 = self
+            .descriptor
+            .shards
+            .iter()
+            .flat_map(|shard| shard.segments.iter())
+            .map(|segment| segment.file_size)
+            .sum();
+        let prefer_lazy = if total_index_bytes > 768 * 1024 * 1024 {
+            Some(true)
+        } else {
+            crate::vector_batch::prefer_lazy_for_total(total_index_bytes)
+        };
+        if let Some(cached) = lakesoul_io::vector::search::cached_typed_shard_for_store(
+            &store,
+            &descriptor.index_prefix,
+            descriptor.commit_id,
+            key_kind,
+        )
+        .await
+        {
+            return Ok(cached);
+        }
         self.loaded[index]
             .get_or_try_init(|| async move {
                 tokio::task::spawn_blocking(move || {
@@ -491,10 +577,10 @@ impl NativeBatchSnapshot {
                         // even if its consumer drops the waiting future.
                         let _lease = lease;
                         tokio::select! {
-                            result = load_typed_shard(
+                            result = load_typed_shard_with_strategy(
                                 &store, &descriptor.index_prefix, descriptor.commit_id,
                                 descriptor.version, &descriptor.header, &descriptor.segments,
-                                None, 0, key_kind,
+                                None, 0, key_kind, prefer_lazy,
                             ) => result.map_err(|e| DataFusionError::External(e.into_boxed_error()))?
                                 .ok_or_else(|| DataFusionError::Execution("pinned batch shard cannot load".into())),
                             _ = cancellation_requested(&cancel) => Err(DataFusionError::Execution("batch shard load cancelled".into())),
@@ -514,6 +600,107 @@ impl NativeBatchSnapshot {
         cancel: Arc<AtomicBool>,
     ) -> Result<Vec<Vec<NativeBatchHit>>> {
         options.validate()?;
+        self.lease.ensure_valid().map_err(metadata_error)?;
+        cancelled(&cancel)?;
+        if queries.len() > MAX_BATCH_QUERIES
+            || queries
+                .iter()
+                .any(|q| q.len() != self.dim() || q.iter().any(|v| !v.is_finite()))
+        {
+            return Err(DataFusionError::Plan(
+                "invalid batch query dimensions/values/count".into(),
+            ));
+        }
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let work = self.estimated_work_bytes(queries.len(), options)?;
+        if work > options.memory_bytes {
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "batch window needs {work} bytes; budget {}: reduce query_window",
+                options.memory_bytes
+            )));
+        }
+        self.metrics.windows.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .queries
+            .fetch_add(queries.len() as u64, Ordering::Relaxed);
+        let mut per_query: Vec<Vec<(usize, VectorHit)>> = vec![Vec::new(); queries.len()];
+        // Probe shards concurrently: a lazy 10M batch that touches ~half the
+        // clusters used to serialize 16 shard loads, so the first batch call
+        // paid the whole 1.5 GB decode sequentially (~25 s). Shards are
+        // independent, so bounded concurrency only changes wall time; the
+        // per-query merge below keeps the same ranking.
+        let shard_concurrency = std::env::var("LAKESOUL_VECTOR_BATCH_SHARD_CONCURRENCY")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(8)
+            .min(self.descriptor.shards.len().max(1));
+        let shard_results: Vec<(
+            usize,
+            Vec<Vec<VectorHit>>,
+            lakesoul_vector::rabitq::ivf::BatchSearchDiagnostics,
+        )> = futures::stream::iter(0..self.descriptor.shards.len())
+            .map(|i| {
+              let cancel = Arc::clone(&cancel);
+              async move {
+                cancelled(&cancel)?;
+                let shard = self.shard(i, Arc::clone(&cancel)).await?;
+                let input = queries.to_vec();
+                let opts = options.clone();
+                let stop = Arc::clone(&cancel);
+                let lease = Arc::clone(&self.lease);
+                let mut task = tokio::task::spawn_blocking(move || {
+                    let _lease = lease;
+                    let refs: Vec<_> = input.iter().map(Vec::as_slice).collect();
+                    shard
+                        .search_batch_with_options(
+                            &refs,
+                            opts.candidates()?,
+                            opts.nprobe,
+                            &lakesoul_vector::rabitq::ivf::BatchSearchOptions {
+                                query_tile_size: 16,
+                                parallelism: opts.effective_parallelism(),
+                                cancellation: Some(stop),
+                            },
+                        )
+                        .map_err(|e| DataFusionError::External(e.into_boxed_error()))
+                });
+                let (hits, diagnostics) = tokio::select! {
+                    result = &mut task => result.map_err(|e| DataFusionError::Execution(format!("batch probe task: {e}")))??,
+                    _ = self.lease.cancelled() => {
+                        cancel.store(true,Ordering::Release);
+                        let _ = task.await;
+                        return Err(DataFusionError::Execution("batch read lease lost".into()));
+                    }
+                };
+                if hits.len() != queries.len() {
+                    return Err(DataFusionError::Internal(
+                        "batch kernel query count mismatch".into(),
+                    ));
+                }
+                Ok::<_, DataFusionError>((i, hits, diagnostics))
+              }
+            })
+            .buffer_unordered(shard_concurrency)
+            .try_collect()
+            .await?;
+        for (i, hits, diagnostics) in shard_results {
+            self.metrics
+                .cluster_loads
+                .fetch_add(diagnostics.lazy_cluster_loads as u64, Ordering::Relaxed);
+            self.metrics
+                .shared_block_reuses
+                .fetch_add(diagnostics.shared_block_reuses as u64, Ordering::Relaxed);
+            self.metrics
+                .peak_workers
+                .fetch_max(diagnostics.workers as u64, Ordering::Relaxed);
+            self.metrics.shard_probes.fetch_add(1, Ordering::Relaxed);
+            for (out, values) in per_query.iter_mut().zip(hits) {
+                out.extend(values.into_iter().map(|hit| (i, hit)));
+            }
+        }
         self.lease.ensure_valid().map_err(metadata_error)?;
         cancelled(&cancel)?;
         if queries.len() > MAX_BATCH_QUERIES
@@ -862,6 +1049,61 @@ fn finalize_hits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_groups_use_metadata_identity_and_keep_file_order() {
+        let file = |partition: &str, path: &str, bucket| DataFileInfo {
+            partition_desc: partition.into(),
+            path: path.into(),
+            bucket_id: Some(bucket),
+            ..Default::default()
+        };
+        let files = vec![
+            file(
+                "p=compactdir1,q=2",
+                "s3://bucket/table/compactdir9/p=ignored/part-a_3.vortex",
+                3,
+            ),
+            file(
+                "p=other,q=2",
+                "s3://bucket/table/compactdir1/part-b_3.vortex",
+                3,
+            ),
+            file(
+                "p=compactdir1,q=2",
+                "s3://bucket/table/compactdir10/part-c_3.vortex",
+                3,
+            ),
+        ];
+        let groups = snapshot_shard_files("s3://bucket/table", &files, "vec").unwrap();
+        assert_eq!(
+            groups,
+            vec![
+                (
+                    "table/_vector_index/vec/p=compactdir1/q=2/3".into(),
+                    Some("table/p=compactdir1/q=2/_vector_index/vec/-5/3".into()),
+                    vec![files[0].path.clone(), files[2].path.clone()]
+                ),
+                (
+                    "table/_vector_index/vec/p=other/q=2/3".into(),
+                    Some("table/p=other/q=2/_vector_index/vec/-5/3".into()),
+                    vec![files[1].path.clone()]
+                ),
+            ]
+        );
+        assert!(
+            snapshot_shard_files(
+                "/tmp/table",
+                &[DataFileInfo {
+                    partition_desc: "-5".into(),
+                    path: "/tmp/table/no_bucket.vortex".into(),
+                    ..Default::default()
+                }],
+                "vec"
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn work_parameters_cannot_overflow_or_disable_budget() {
         assert!(

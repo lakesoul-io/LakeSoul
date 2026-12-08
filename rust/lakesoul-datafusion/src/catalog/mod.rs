@@ -59,6 +59,19 @@ where
     }
 }
 
+/// An optional vector-only mode must not make ordinary table metadata unreadable.
+/// SQL validates the new option; malformed values from other property writers
+/// retain the old unknown-property behavior instead of failing Native decoding.
+fn deserialize_vector_index_maintenance<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| value.as_str().map(str::to_owned)))
+}
+
 /// The metadata property for the LakeSoul table.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LakeSoulTableProperty {
@@ -104,6 +117,17 @@ pub struct LakeSoulTableProperty {
         skip_serializing_if = "Option::is_none"
     )]
     pub index_maintenance: Option<String>,
+    /// Vector-only postcommit mode. Unlike `index_maintenance`, deferring this
+    /// derived work does not defer Text index maintenance.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_vector_index_maintenance"
+    )]
+    pub vector_index_maintenance: Option<String>,
+    /// Opt-in typed policy for source-verified vector maintenance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vector_maintenance: Option<serde_json::Value>,
     /// Vector index configurations (JSON array of
     /// [`VectorIndexTableConfig`](crate::vector_index::VectorIndexTableConfig)
     /// entries), matching the Python SDK's `vector_index_columns` property.

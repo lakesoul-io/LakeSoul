@@ -336,3 +336,318 @@ async fn missing_lazy_segment_returns_error_in_each_query_slot() {
     lazy.search(&queries[0], 10, 4, 1).unwrap();
     invalidate_prefix(prefix);
 }
+
+#[derive(Debug, Default)]
+struct PreparedReadProbe {
+    inner: InMemory,
+    gets: std::sync::atomic::AtomicUsize,
+}
+
+impl std::fmt::Display for PreparedReadProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("prepared read probe")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for PreparedReadProbe {
+    async fn put_opts(
+        &self,
+        path: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(path, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        path: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(path, opts).await
+    }
+    async fn get_opts(
+        &self,
+        path: &object_store::path::Path,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        self.inner.get_opts(path, opts).await
+    }
+    fn delete_stream(
+        &self,
+        paths: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(paths)
+    }
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, opts).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_lazy_merged_masks_have_no_extra_reads_or_warm_hashes_and_reload_safely()
+{
+    use crate::rabitq::ivf::PreparedIvfExclusions;
+    use crate::rabitq::segment::{segment_filename, write_segment};
+    for metric in [Metric::L2, Metric::InnerProduct] {
+        for bits in [1, 3, 7] {
+            let (index, queries) = fixture(metric, bits, 33);
+            let probe = Arc::new(PreparedReadProbe::default());
+            let store: Arc<dyn ObjectStore> = probe.clone();
+            let prefix = format!("prepared-lazy-{}", uuid::Uuid::new_v4());
+            let istore = IndexStore::new(Arc::clone(&store), prefix.clone());
+            let (header, mut segments) =
+                persist(Arc::clone(&store), &prefix, &index).await;
+            for entry in segments.clone() {
+                let mut data = read_segment_full(&istore, &entry.segment_filename)
+                    .await
+                    .unwrap();
+                data.version = 1;
+                let filename = segment_filename(entry.cluster_id, 1);
+                let size = write_segment(&istore, &filename, &data, 1).await.unwrap();
+                let mut delta = entry;
+                delta.segment_filename = filename;
+                delta.segment_version = 1;
+                delta.birth_version = 9;
+                delta.file_size = size;
+                segments.push(delta);
+            }
+            let mutation = MutationState::new(
+                8,
+                1,
+                (0usize..268)
+                    .map(|id| (IndexKey::new(id.to_le_bytes()), 8))
+                    .collect(),
+            );
+            let lazy = Arc::new(
+                LazyIvfIndex::open(
+                    Arc::clone(&store),
+                    &prefix,
+                    1,
+                    &header,
+                    &segments,
+                    Some(mutation),
+                )
+                .await
+                .unwrap(),
+            );
+            let keys = Arc::new(
+                (0usize..268)
+                    .filter(|id| id % 4 == 0)
+                    .chain([17, 999_999])
+                    .map(|id| IndexKey::new(id.to_le_bytes()))
+                    .collect::<HashSet<_>>(),
+            );
+            let before = probe.gets.load(Ordering::Relaxed);
+            assert!(
+                PreparedIvfExclusions::for_lazy(Arc::clone(&lazy), Arc::clone(&keys), 0)
+                    .is_none()
+            );
+            let plan = PreparedIvfExclusions::for_lazy(
+                Arc::clone(&lazy),
+                Arc::clone(&keys),
+                usize::MAX,
+            )
+            .unwrap();
+            assert_eq!(
+                probe.gets.load(Ordering::Relaxed),
+                before,
+                "admission reads metadata only"
+            );
+            let cancel = || Arc::new(AtomicBool::new(false));
+            let refs: Vec<_> = queries.iter().map(Vec::as_slice).collect();
+            let full = SearchParams::new(11, 100).with_parallelism(2);
+            let expected: Vec<_> = lazy
+                .search_batch_excluding_controlled(&refs, full, &keys, cancel())
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+            let reads = probe.gets.load(Ordering::Relaxed);
+            for (got, want) in plan
+                .search_batch_controlled(&refs, full, cancel())
+                .into_iter()
+                .zip(&expected)
+            {
+                assert_eq!(&got.unwrap(), want);
+            }
+            assert_eq!(probe.gets.load(Ordering::Relaxed), reads);
+            let warm = plan.stats();
+            assert_eq!(warm.preparations, 4);
+            for nprobe in [1, 3, 100] {
+                let params = SearchParams::new(11, nprobe).with_parallelism(2);
+                let expected = lazy.search_batch_excluding_controlled(
+                    &refs,
+                    params,
+                    &keys,
+                    cancel(),
+                );
+                for (got, want) in plan
+                    .search_batch_controlled(&refs, params, cancel())
+                    .into_iter()
+                    .zip(expected)
+                {
+                    assert_eq!(got.unwrap(), want.unwrap());
+                }
+            }
+            assert_eq!(
+                probe.gets.load(Ordering::Relaxed),
+                reads,
+                "warm masks add no payload reads"
+            );
+            let after = plan.stats();
+            assert_eq!(after.preparations, warm.preparations);
+            assert_eq!(
+                after.keyed_fallbacks, warm.keyed_fallbacks,
+                "warm masks never fall back to keyed hashing"
+            );
+            assert!(after.mask_hits > warm.mask_hits);
+            invalidate_prefix(&prefix);
+            assert!(
+                plan.slots.iter().all(|slot| slot
+                    .mask
+                    .get()
+                    .unwrap()
+                    .lazy_payload
+                    .as_ref()
+                    .unwrap()
+                    .upgrade()
+                    .is_none()),
+                "prepared masks cannot pin lazy payloads"
+            );
+            for (got, want) in plan
+                .search_batch_controlled(&refs, full, cancel())
+                .into_iter()
+                .zip(&expected)
+            {
+                assert_eq!(&got.unwrap(), want);
+            }
+            assert!(probe.gets.load(Ordering::Relaxed) > reads);
+            assert_eq!(plan.stats().preparations, warm.preparations);
+            assert!(plan.stats().keyed_fallbacks > warm.keyed_fallbacks);
+            invalidate_prefix(&prefix);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_lazy_cancel_retry_and_store_commit_tail_identity_are_isolated() {
+    use crate::rabitq::ivf::PreparedIvfExclusions;
+    let (index, queries) = fixture(Metric::L2, 3, 33);
+    let prefix = format!("prepared-isolation-{}", uuid::Uuid::new_v4());
+    let first_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let second_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (header, segments) = persist(Arc::clone(&first_store), &prefix, &index).await;
+    let mut second_index = index.clone();
+    for cluster in &mut second_index.clusters {
+        for id in &mut cluster.ids {
+            *id = IndexKey::new(
+                (u64::from_le_bytes(id.as_bytes().try_into().unwrap()) + 10_000)
+                    .to_le_bytes(),
+            );
+        }
+    }
+    let (second_header, second_segments) =
+        persist(Arc::clone(&second_store), &prefix, &second_index).await;
+    let sources = [
+        Arc::new(
+            LazyIvfIndex::open(
+                Arc::clone(&first_store),
+                &prefix,
+                1,
+                &header,
+                &segments,
+                None,
+            )
+            .await
+            .unwrap(),
+        ),
+        Arc::new(
+            LazyIvfIndex::open(first_store, &prefix, 2, &header, &segments, None)
+                .await
+                .unwrap(),
+        ),
+        Arc::new(
+            LazyIvfIndex::open(
+                second_store,
+                &prefix,
+                1,
+                &second_header,
+                &second_segments,
+                None,
+            )
+            .await
+            .unwrap(),
+        ),
+    ];
+    let params = SearchParams::new(11, 4).with_parallelism(2);
+    let refs = [queries[0].as_slice(), queries[1].as_slice()];
+    for (position, source) in sources.iter().enumerate() {
+        for tail in [vec![0usize, 7], vec![1, 17, 10_000, 10_007]] {
+            let keys = Arc::new(
+                tail.into_iter()
+                    .map(|id| IndexKey::new(id.to_le_bytes()))
+                    .collect(),
+            );
+            let plan = PreparedIvfExclusions::for_lazy(
+                Arc::clone(source),
+                Arc::clone(&keys),
+                usize::MAX,
+            )
+            .unwrap();
+            assert!(
+                plan.search_batch_controlled(
+                    &refs,
+                    params,
+                    Arc::new(AtomicBool::new(true))
+                )
+                .into_iter()
+                .all(|result| result.is_err())
+            );
+            assert!(plan.slots.iter().all(|slot| slot.mask.get().is_none()));
+            let actual = plan.search_batch_controlled(
+                &refs,
+                params,
+                Arc::new(AtomicBool::new(false)),
+            );
+            let expected = source.search_batch_excluding_controlled(
+                &refs,
+                params,
+                &keys,
+                Arc::new(AtomicBool::new(false)),
+            );
+            for (got, want) in actual.into_iter().zip(expected) {
+                let got = got.unwrap();
+                assert_eq!(got, want.unwrap());
+                if position == 2 {
+                    assert!(got.iter().all(|hit| u64::from_le_bytes(
+                        hit.id.as_bytes().try_into().unwrap()
+                    ) >= 10_000));
+                }
+            }
+        }
+    }
+    invalidate_prefix(&prefix);
+}

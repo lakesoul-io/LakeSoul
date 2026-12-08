@@ -63,6 +63,7 @@ use crate::{
         collect_or_conjunctive_filter_expressions, compute_scalar_hash,
         extract_hash_bucket_id, extract_scalar_value_from_expr,
     },
+    index::options::{SearchRequest, parse_search_requests},
     session::LakeSoulIOSession,
 };
 
@@ -335,8 +336,11 @@ impl LakeSoulReader {
         };
         let filters_ms = t_phase.elapsed().as_secs_f64() * 1000.0;
         let t_phase = std::time::Instant::now();
+        let io_config = self.io_session.io_config();
+        let requests = parse_search_requests(io_config);
+        let vector_pins = checked_vector_pins(io_config, &requests);
         let (filters, text_candidate_scores, key_candidates, vector_distances) = self
-            .inject_index_search_filters(filters, &table_schema)
+            .inject_index_search_filters(filters, &table_schema, requests, &vector_pins)
             .await?;
         let index_ms = t_phase.elapsed().as_secs_f64() * 1000.0;
         // An IVM keyed lookup already holds the exact contribution tuples.
@@ -506,7 +510,11 @@ impl LakeSoulReader {
                     None => stream,
                 };
             let prefetch_size = self.io_session.io_config().prefetch_size();
-            let stream = maybe_prefetch(stream, prefetch_size);
+            let stream = if vector_pins.is_empty() {
+                maybe_prefetch(stream, prefetch_size)
+            } else {
+                stream
+            };
             exec_ms = t_phase.elapsed().as_secs_f64() * 1000.0;
             stream
         };
@@ -544,6 +552,17 @@ impl LakeSoulReader {
             ),
             None => stream,
         };
+        // Only vector requests with explicit checked pins gain a wrapper. It
+        // owns the pins even when `stream()` detaches the output from this reader.
+        let stream = if vector_pins.is_empty() {
+            stream
+        } else {
+            checked_vector_stream(
+                stream,
+                vector_pins,
+                self.io_session.io_config().prefetch_size(),
+            )
+        };
         let schema = stream.schema();
         debug!("reader schema: {}", schema);
         self.schema = Some(schema);
@@ -575,6 +594,8 @@ impl LakeSoulReader {
         &self,
         filters: Vec<datafusion_expr::Expr>,
         table_schema: &datafusion_datasource::TableSchema,
+        requests: Vec<SearchRequest>,
+        vector_pins: &[Arc<crate::index::IndexLease>],
     ) -> Result<(
         Vec<datafusion_expr::Expr>,
         std::collections::HashMap<u64, f32>,
@@ -584,9 +605,7 @@ impl LakeSoulReader {
         use lakesoul_common::IndexKind;
 
         use crate::index::key::{KeyCodec, KeyLayout};
-        use crate::index::options::parse_search_requests;
 
-        let requests = parse_search_requests(self.io_session.io_config());
         if requests.is_empty() {
             return Ok((filters, std::collections::HashMap::new(), None, None));
         }
@@ -654,15 +673,18 @@ impl LakeSoulReader {
         for request in requests {
             match request.kind {
                 IndexKind::Vector => {
-                    let hits = crate::vector::search::search_request(
-                        self.io_session.io_config(),
-                        &store,
-                        &request,
-                        table_path,
-                        expected_key_kind,
+                    let result = with_checked_vector_pins(
+                        vector_pins,
+                        crate::vector::search::search_request(
+                            self.io_session.io_config(),
+                            &store,
+                            &request,
+                            table_path,
+                            expected_key_kind,
+                        ),
                     )
                     .await?;
-                    let Some(hits) = hits else {
+                    let Some((hits, index_metric)) = result else {
                         tracing::warn!(
                             "vector index on '{}' cannot be used for this table; \
                              scanning without index narrowing",
@@ -698,34 +720,25 @@ impl LakeSoulReader {
                     }
                     let keys: Vec<lakesoul_vector::IndexKey> =
                         ordered.keys().cloned().collect();
-                    // Narrow the file scans to these keys exactly as the
-                    // pre-key-generalization code did; the key locator (when
-                    // available) fetches the rows directly instead.
-                    filters = crate::index::candidate::inject_key_candidates(
-                        filters,
-                        io_config.primary_keys_slice(),
-                        &key_codec,
-                        &keys,
-                    )?;
+                    // Fusion (several searched columns) needs every column's
+                    // candidates: the weighted order can only be computed on
+                    // the union, and intersecting would leave only the (often
+                    // tiny) set of rows ranked highly by every column.  The
+                    // narrowing filter is injected once after the loop for
+                    // exactly that reason.
                     vector_keys = Some(match vector_keys {
                         None => keys,
-                        Some(previous) => intersect_keys(previous, keys),
+                        Some(previous) => union_keys(previous, keys),
                     });
-                    let metric = request.metric.clone().unwrap_or_else(|| {
-                        io_config
-                            .option(&crate::index::options::option_key(
-                                IndexKind::Vector,
-                                "metric",
-                            ))
-                            .unwrap_or_else(|| "L2".to_string())
-                    });
-                    let is_l2 =
-                        !matches!(metric.to_uppercase().as_str(), "IP" | "INNERPRODUCT");
                     // Convert every per-request score into a caller-facing
                     // distance ("smaller is better"), so the weighted fusion
                     // below and the index-only ordering work for both metrics:
                     // L2 reports a squared distance (take its sqrt) and IP
-                    // reports a dot product (negate it).
+                    // reports the dot product (negate it), as vector_batch
+                    // consumers expect the raw index score.  The metric comes
+                    // from the resolved index header, never from an option
+                    // guess (an `IP` table may not carry the option at all).
+                    let is_l2 = matches!(index_metric, lakesoul_vector::Metric::L2);
                     vector_scores.push((
                         request.weight,
                         ordered
@@ -760,6 +773,19 @@ impl LakeSoulReader {
                     );
                 }
             }
+        }
+        // Vector requests narrow the scan to the union of their candidates:
+        // for one column this is its candidate set, for several columns it is
+        // the input the fused ordering must rank.  Text candidates were
+        // injected above, so a mixed text+vector scan still intersects both
+        // kinds while fusing only within the vector part.
+        if let Some(keys) = vector_keys.as_ref() {
+            filters = crate::index::candidate::inject_key_candidates(
+                filters,
+                io_config.primary_keys_slice(),
+                &key_codec,
+                keys,
+            )?;
         }
         // Index-only ordering: the reserved column carries the per-request
         // distance (one request) or the weighted fusion over the candidate
@@ -824,16 +850,201 @@ impl LakeSoulReader {
     }
 }
 
+fn checked_vector_pins(
+    config: &LakeSoulIOConfig,
+    requests: &[SearchRequest],
+) -> Vec<Arc<crate::index::IndexLease>> {
+    let leases = config.index_leases();
+    if !leases.iter().any(|pin| pin.is_checked())
+        || !requests
+            .iter()
+            .any(|request| request.kind == lakesoul_common::IndexKind::Vector)
+    {
+        return Vec::new();
+    }
+    leases
+        .iter()
+        .filter(|pin| pin.is_checked())
+        .cloned()
+        .collect()
+}
+
+fn validate_vector_pins(pins: &[Arc<crate::index::IndexLease>]) -> Result<()> {
+    pins.iter().try_for_each(|pin| pin.ensure_valid())
+}
+
+async fn vector_pin_cancelled(pins: &[Arc<crate::index::IndexLease>]) {
+    if pins.is_empty() {
+        std::future::pending::<()>().await;
+    }
+    futures::future::select_all(pins.iter().map(|pin| Box::pin(pin.cancelled()))).await;
+}
+
+async fn with_checked_vector_pins<T>(
+    pins: &[Arc<crate::index::IndexLease>],
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    if pins.is_empty() {
+        return future.await;
+    }
+    validate_vector_pins(pins)?;
+    let result = tokio::select! {
+        result = future => result,
+        _ = vector_pin_cancelled(pins) => {
+            validate_vector_pins(pins)?;
+            bail!("vector index read lease was lost");
+        }
+    };
+    validate_vector_pins(pins)?;
+    result
+}
+
+fn checked_vector_stream(
+    mut stream: SendableRecordBatchStream,
+    pins: Vec<Arc<crate::index::IndexLease>>,
+    prefetch_size: usize,
+) -> SendableRecordBatchStream {
+    let schema = stream.schema();
+    let (tx, receiver) = tokio::sync::mpsc::channel(prefetch_size.max(1));
+    let source_pins = pins.clone();
+    let producer = GLOBAL_RUNTIME.spawn(
+        async move {
+            loop {
+                // Receiver close must interrupt a pending source pull, not wait
+                // for the source to produce another batch before noticing close.
+                let next = tokio::select! {
+                    biased;
+                    _ = tx.closed() => break,
+                    next = with_checked_vector_pins(&source_pins, async {
+                        stream.next().await.transpose().map_err(Into::into)
+                    }) => next,
+                };
+                let item = match next {
+                    Ok(Some(batch)) => Ok(batch),
+                    Ok(None) => break,
+                    Err(error) => {
+                        Err(DataFusionError::External(error.into_boxed_error()))
+                    }
+                };
+                let failed = item.is_err();
+                if tx.send(item).await.is_err() || failed {
+                    break;
+                }
+            }
+            // Drop the source under a live runtime: its owned producers can cancel
+            // their work and release any config-held checked pins here as well.
+            drop(stream);
+            drop(source_pins);
+        }
+        .in_current_span(),
+    );
+    Box::pin(CheckedVectorStream {
+        schema,
+        receiver,
+        producer: Some(producer),
+        pins: Some(pins),
+    })
+}
+
+struct CheckedVectorStream {
+    schema: SchemaRef,
+    receiver: tokio::sync::mpsc::Receiver<datafusion_common::Result<RecordBatch>>,
+    producer: Option<JoinHandle<()>>,
+    // Keep the consumer pin until EOF is observed, even when all result rows
+    // fit in the first batch and the producer has already reached EOF.
+    pins: Option<Vec<Arc<crate::index::IndexLease>>>,
+}
+
+impl CheckedVectorStream {
+    fn finish(&mut self) {
+        self.receiver.close();
+        if let Some(pins) = self.pins.take() {
+            let producer = self.producer.take();
+            // Arrow's C stream release can run outside Tokio. Join admitted
+            // work and drop the final pins on a persistent runtime, where the
+            // existing metadata guard destructor can schedule row deletion.
+            GLOBAL_RUNTIME.spawn(async move {
+                if let Some(producer) = producer {
+                    let _ = producer.await;
+                }
+                drop(pins);
+            });
+        }
+    }
+}
+
+impl futures::Stream for CheckedVectorStream {
+    type Item = datafusion_common::Result<RecordBatch>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let Some(pins) = this.pins.as_ref() else {
+            return std::task::Poll::Ready(None);
+        };
+        if let Err(error) = validate_vector_pins(pins) {
+            this.finish();
+            return std::task::Poll::Ready(Some(Err(DataFusionError::External(
+                error.into_boxed_error(),
+            ))));
+        }
+        match this.receiver.poll_recv(cx) {
+            std::task::Poll::Ready(None) => {
+                let outcome = match this.producer.as_mut() {
+                    Some(producer) => {
+                        match std::future::Future::poll(std::pin::Pin::new(producer), cx)
+                        {
+                            std::task::Poll::Pending => return std::task::Poll::Pending,
+                            std::task::Poll::Ready(outcome) => outcome,
+                        }
+                    }
+                    None => Ok(()),
+                };
+                this.producer.take();
+                this.finish();
+                std::task::Poll::Ready(outcome.err().map(|error| {
+                    Err(DataFusionError::Execution(format!(
+                        "checked vector source task failed: {error}"
+                    )))
+                }))
+            }
+            std::task::Poll::Ready(Some(Err(error))) => {
+                this.finish();
+                std::task::Poll::Ready(Some(Err(error)))
+            }
+            other => other,
+        }
+    }
+}
+
+impl datafusion_physical_plan::RecordBatchStream for CheckedVectorStream {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+}
+
+impl Drop for CheckedVectorStream {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 /// Keep only the keys shared by two candidate sets (multi-index AND).
-fn intersect_keys(
+fn union_keys(
     previous: Vec<lakesoul_vector::IndexKey>,
     incoming: Vec<lakesoul_vector::IndexKey>,
 ) -> Vec<lakesoul_vector::IndexKey> {
-    let set: std::collections::HashSet<_> = previous.into_iter().collect();
-    incoming
-        .into_iter()
-        .filter(|key| set.contains(key))
-        .collect()
+    let mut set: std::collections::HashSet<lakesoul_vector::IndexKey> =
+        previous.into_iter().collect();
+    let mut result: Vec<lakesoul_vector::IndexKey> = set.iter().cloned().collect();
+    for key in incoming {
+        if set.insert(key.clone()) {
+            result.push(key);
+        }
+    }
+    result
 }
 
 /// A thread-safe wrapper for LakeSoulReader that can be used in synchronous contexts.
@@ -1010,6 +1221,27 @@ mod tests {
     use arrow::util::pretty::print_batches;
 
     use rand::Rng;
+
+    #[test]
+    fn fused_search_keeps_the_union_of_every_columns_candidates() {
+        let first = vec![
+            lakesoul_vector::IndexKey::new([1u8]),
+            lakesoul_vector::IndexKey::new([2u8]),
+            lakesoul_vector::IndexKey::new([3u8]),
+        ];
+        let second = vec![
+            lakesoul_vector::IndexKey::new([3u8]),
+            lakesoul_vector::IndexKey::new([4u8]),
+        ];
+        let union = union_keys(first.clone(), second.clone());
+        assert_eq!(union.len(), 4);
+        assert!(union.contains(&lakesoul_vector::IndexKey::new([1u8])));
+        assert!(union.contains(&lakesoul_vector::IndexKey::new([4u8])));
+        // Repeating an existing key must not duplicate the candidate row.
+        assert_eq!(union_keys(first.clone(), first).len(), 3);
+        // The first call (no previous candidates) is the normal append path.
+        assert_eq!(union_keys(Vec::new(), second).len(), 2);
+    }
 
     #[test]
     fn test_reader_local_blocked() -> Result<()> {
@@ -1352,6 +1584,221 @@ mod prefetch_tests {
         let first = stream.next().await.unwrap().unwrap();
         assert_eq!(first.num_rows(), 1);
         assert!(stream.next().await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod checked_vector_pin_tests {
+    use super::*;
+    use crate::config::LakeSoulIOConfigBuilder;
+    use crate::index::IndexLease;
+    use arrow_schema::Schema;
+
+    fn pin() -> (
+        Arc<IndexLease>,
+        tokio::sync::watch::Sender<bool>,
+        std::sync::Weak<()>,
+    ) {
+        let owner = Arc::new(());
+        let weak = Arc::downgrade(&owner);
+        let (failed, rx) = tokio::sync::watch::channel(false);
+        let validate = rx.clone();
+        let lease = IndexLease::new_checked(
+            owner,
+            move || {
+                if *validate.borrow() {
+                    bail!("test vector pin was lost")
+                }
+                Ok(())
+            },
+            move || {
+                let mut rx = rx.clone();
+                async move {
+                    loop {
+                        if *rx.borrow() {
+                            break;
+                        }
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            },
+        );
+        (Arc::new(lease), failed, weak)
+    }
+
+    #[test]
+    fn unchecked_and_text_only_readers_have_no_vector_hook() {
+        let legacy = Arc::new(IndexLease::new(()));
+        assert!(!legacy.is_checked());
+        assert!(legacy.ensure_valid().is_ok());
+        let (checked, _, _) = pin();
+        let config = LakeSoulIOConfigBuilder::new()
+            .with_index_leases(vec![legacy, checked])
+            .with_option("text_search_column", "text")
+            .with_option("text_search_query", "hello")
+            .build();
+        let requests = parse_search_requests(&config);
+        assert!(checked_vector_pins(&config, &requests).is_empty());
+    }
+
+    #[test]
+    fn checked_pins_follow_native_vector_request_selection() {
+        let (pin, _, _) = pin();
+        for (raw, has_vector) in [
+            ("invalid json", false),
+            (r#"[{"column":"vec"}]"#, false),
+            ("[]", false),
+            (r#"[{"column":"vec","query":"1,2"}]"#, true),
+        ] {
+            let builder = LakeSoulIOConfigBuilder::new()
+                .with_option("vector_search_requests", raw)
+                .with_option("text_search_column", "body")
+                .with_option("text_search_query", "fox");
+            let unchecked = builder
+                .clone()
+                .with_index_leases(vec![Arc::new(IndexLease::new(()))])
+                .build();
+            let requests = parse_search_requests(&unchecked);
+            assert!(checked_vector_pins(&unchecked, &requests).is_empty());
+
+            let checked = builder.with_index_leases(vec![Arc::clone(&pin)]).build();
+            let pins = checked_vector_pins(&checked, &requests);
+            assert_eq!(pins.len(), usize::from(has_vector), "{raw}");
+            if has_vector {
+                assert!(Arc::ptr_eq(&pins[0], &pin));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_vector_search_observes_pin_cancellation() {
+        let (pin, failed, _) = pin();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let search = tokio::spawn(async move {
+            let _ = started.send(());
+            with_checked_vector_pins(&[pin], std::future::pending::<Result<()>>()).await
+        });
+        ready.await.unwrap();
+        tokio::task::yield_now().await;
+        failed.send_replace(true);
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), search)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("test vector pin was lost"));
+    }
+
+    #[tokio::test]
+    async fn detached_vector_stream_holds_pin_and_rejects_cancelled_results() {
+        let (pin, failed, weak) = pin();
+        let schema = Arc::new(Schema::empty());
+        let input =
+            futures::stream::iter(vec![Ok(RecordBatch::new_empty(Arc::clone(&schema)))])
+                .chain(futures::stream::pending());
+        let input = Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), input));
+        let output = checked_vector_stream(input, vec![Arc::clone(&pin)], 1);
+        let session =
+            LakeSoulIOSession::try_new(LakeSoulIOConfigBuilder::new().build()).unwrap();
+        let mut reader = LakeSoulReader {
+            io_session: session,
+            stream: Some(output),
+            schema: Some(schema),
+        };
+        let mut detached = reader.stream().unwrap();
+        drop(reader);
+        drop(pin);
+        assert!(
+            weak.upgrade().is_some(),
+            "detaching must not release the pin"
+        );
+        assert!(detached.next().await.unwrap().is_ok());
+        failed.send_replace(true);
+        let error = detached.next().await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("test vector pin was lost"));
+        assert!(detached.next().await.is_none());
+        drop(detached);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn early_close_wakes_pending_source_and_releases_pin_on_live_runtime() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct SourceDropped(Arc<AtomicBool>);
+        impl Drop for SourceDropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        struct PinDropped {
+            source_done: Arc<AtomicBool>,
+            released: Option<tokio::sync::oneshot::Sender<(bool, bool)>>,
+        }
+        impl Drop for PinDropped {
+            fn drop(&mut self) {
+                if let Some(released) = self.released.take() {
+                    let _ = released.send((
+                        tokio::runtime::Handle::try_current().is_ok(),
+                        self.source_done.load(Ordering::Acquire),
+                    ));
+                }
+            }
+        }
+        for capacity in [0, 1, 3] {
+            let source_done = Arc::new(AtomicBool::new(false));
+            let (released, observed) = tokio::sync::oneshot::channel();
+            let pin = Arc::new(IndexLease::new_checked(
+                PinDropped {
+                    source_done: Arc::clone(&source_done),
+                    released: Some(released),
+                },
+                || Ok(()),
+                std::future::pending::<()>,
+            ));
+            let (pull_started, pulling) = tokio::sync::oneshot::channel();
+            let schema = Arc::new(Schema::empty());
+            let source = async_stream::stream! {
+                let _drop = SourceDropped(source_done);
+                yield Ok(RecordBatch::new_empty(Arc::new(Schema::empty())));
+                let _ = pull_started.send(());
+                std::future::pending::<()>().await;
+            };
+            let input = Box::pin(RecordBatchStreamAdapter::new(schema, source));
+            let mut output =
+                checked_vector_stream(input, vec![Arc::clone(&pin)], capacity);
+            drop(pin);
+            assert!(output.next().await.unwrap().is_ok());
+            pulling.await.unwrap();
+            // Arrow's release callback runs on a foreign thread with no Tokio
+            // handle; source work must still cancel and drain without a new row.
+            std::thread::spawn(move || {
+                assert!(tokio::runtime::Handle::try_current().is_err());
+                drop(output);
+            })
+            .join()
+            .unwrap();
+            let (live_runtime, source_drained) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), observed)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(
+                source_drained,
+                "pins must survive until owned source teardown"
+            );
+            assert!(
+                live_runtime,
+                "pin release must be able to schedule metadata cleanup"
+            );
+        }
     }
 }
 

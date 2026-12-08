@@ -24,6 +24,7 @@ stay thin: they only map configs onto their native builder.
 from __future__ import annotations
 
 import collections
+import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -35,6 +36,41 @@ from .metadata.native_client import NativeMetadataClient
 
 #: Suffix of the table property declaring a kind's configurations.
 INDEX_PROPERTY_SUFFIX = "_index_columns"
+
+_LOG = logging.getLogger(__name__)
+
+
+def mark_vector_index_available(
+    table_name: str, namespace: str, available: bool = True
+) -> None:
+    """Publish whether the table's declared vector index is usable.
+
+    ``vector_index_available`` gates the planner's vector-search pushdown; while
+    it is false an ``ORDER BY <distance> LIMIT k`` query is planned as a plain
+    scan + sort.  Table creation with a deferred index starts with it false and
+    the native post-write maintenance path flips it after building the pending
+    shards, but the explicit Python build drivers publish index commits without
+    touching the flag, so a freshly built index would never be used.  Publish it
+    after a successful build.
+
+    Best-effort: a failure here only logs, because the index commit itself is
+    already durable and the planner's fallback (full scan) stays correct.
+    """
+    try:
+        from ._lib.vector import mark_vector_index_available as _mark
+    except ImportError:  # pragma: no cover - feature-off build
+        return
+    try:
+        _mark(table_name=table_name, namespace=namespace, available=available)
+    except Exception as error:  # noqa: BLE001 - never fail a committed build
+        _LOG.warning(
+            "built the vector index of '%s.%s' but could not publish "
+            "vector_index_available=%s: %s",
+            namespace,
+            table_name,
+            available,
+            error,
+        )
 
 
 @dataclass
@@ -376,6 +412,15 @@ def build_partition_index(
             f"of partition '{partition_desc}'"
         )
 
+    if kind == "vector":
+        # The availability flag is table-wide, so it may only become true once
+        # every partition has an index.  A single-partition table is fully
+        # covered by this build; multi-partition tables are published by
+        # ``build_table_index`` after the last partition.
+        with_partitions = client.get_all_partition_info(table_info.table_id)
+        if len(with_partitions) == 1:
+            mark_vector_index_available(table_name, namespace)
+
     return {
         "status": "ok",
         "shards_total": len(shards),
@@ -419,6 +464,9 @@ def build_table_index(
                     rebuild=rebuild,
                 )
             )
+
+    if kind == "vector" and results:
+        mark_vector_index_available(table_name, namespace)
 
     return {
         "status": "ok",
@@ -494,6 +542,8 @@ def incremental_build_index(
         partitions=[file_info.partition for file_info in file_infos],
         column=column,
     )
+    if kind == "vector" and succeeded > 0:
+        mark_vector_index_available(table.name, table.namespace)
     return succeeded
 
 

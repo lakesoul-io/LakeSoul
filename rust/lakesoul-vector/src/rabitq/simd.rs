@@ -1081,6 +1081,43 @@ const KPOS: [usize; 16] = [3, 3, 2, 3, 1, 3, 2, 3, 0, 3, 2, 3, 1, 3, 2, 3];
 /// Permutation for code packing
 const KPERM0: [usize; 16] = [0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15];
 
+const KPERM0_INVERSE: [usize; 16] = {
+    let mut inverse = [0; 16];
+    let mut slot = 0;
+    while slot < KPERM0.len() {
+        inverse[KPERM0[slot]] = slot;
+        slot += 1;
+    }
+    inverse
+};
+
+/// Extract the binary code for one lane from a packed FastScan batch.
+/// Both nibbles use the same lane permutation in separate half-columns.
+pub(crate) fn unpack_fastscan_lane(
+    packed_codes: &[u8],
+    lane: usize,
+    dim_bytes: usize,
+    binary_code: &mut [u8],
+) {
+    assert!(lane < FASTSCAN_BATCH_SIZE);
+    assert_eq!(binary_code.len(), dim_bytes * 8);
+    assert_eq!(packed_codes.len(), dim_bytes * FASTSCAN_BATCH_SIZE);
+    let half = KPERM0.len();
+    let slot = KPERM0_INVERSE[lane % half];
+    let shift = 4 * (lane / half);
+    for (column, bits) in packed_codes
+        .chunks_exact(FASTSCAN_BATCH_SIZE)
+        .zip(binary_code.chunks_exact_mut(8))
+    {
+        let high = (column[slot] >> shift) & 15;
+        let low = (column[slot + half] >> shift) & 15;
+        let byte = (high << 4) | low;
+        for (bit, output) in bits.iter_mut().enumerate() {
+            *output = (byte >> (7 - bit)) & 1;
+        }
+    }
+}
+
 /// Get the position of the lowest set bit (LOWBIT macro from C++)
 #[inline]
 fn lowbit(x: usize) -> usize {
@@ -2952,6 +2989,36 @@ unsafe fn compute_batch_distances_i32_avx2(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compaction_lane_matches_full_batch_unpack() {
+        for dim in [16, 64, 128, 768, 1024, 1536] {
+            let dim_bytes = dim / 8;
+            let mut batch = vec![0; FASTSCAN_BATCH_SIZE * dim_bytes];
+            let mut reference = vec![0; dim];
+            let mut selected = vec![0; dim];
+            let mut seed = 0xbd56_147e_a442_1793u64 ^ dim as u64;
+            for row_count in 1..=FASTSCAN_BATCH_SIZE {
+                let codes: Vec<_> = (0..row_count * dim_bytes)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        seed as u8
+                    })
+                    .collect();
+                pack_codes(&codes, row_count, dim_bytes, &mut batch);
+                for lane in 0..FASTSCAN_BATCH_SIZE {
+                    unpack_single_vector(&batch, lane, dim_bytes, &mut reference);
+                    unpack_fastscan_lane(&batch, lane, dim_bytes, &mut selected);
+                    assert_eq!(
+                        selected, reference,
+                        "{dim} dimensions, {row_count} rows, lane {lane}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_pack_unpack_binary_code() {
