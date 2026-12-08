@@ -564,18 +564,13 @@ impl CompactionCoordinator {
         if runs.is_empty() {
             return Ok("no_work");
         }
-        // The source may already have published a version the mirror has yet
-        // to receive. Avoid sending that stale input back to workers.
-        let latest = source
-            .get_partition_info_by_table_id_and_partition_list(
-                &partition.table_id,
-                std::slice::from_ref(&partition.partition_desc),
-            )
+        // The source may already have published versions the mirror has yet
+        // to receive. Append-only lag is safe: publication carries those
+        // files forward. A replacing commit invalidates this read.
+        if !source
+            .compaction_read_is_current(partition)
             .await
-            .map_err(execution_error)?;
-        if !latest
-            .iter()
-            .any(|p| p.version == partition.version && p.snapshot == partition.snapshot)
+            .map_err(execution_error)?
         {
             return Ok("stale");
         }

@@ -3469,6 +3469,49 @@ impl MetaDataClient {
         .await
     }
 
+    /// Whether a compaction read taken from a possibly lagging mirror is still
+    /// usable. The read stays usable while its version and snapshot are intact
+    /// in the source and only append commits followed it: appends are carried
+    /// forward by [`Self::publish_compacted_snapshot`]. An intervening
+    /// `UpdateCommit` or `CompactionCommit` replaces the files the read was
+    /// built from and invalidates it.
+    pub async fn compaction_read_is_current(&self, read: &PartitionInfo) -> Result<bool> {
+        let expected: Vec<uuid::Uuid> = read
+            .snapshot
+            .iter()
+            .map(|id| uuid::Uuid::from_u64_pair(id.high, id.low))
+            .collect();
+        let pool = self.client.lock().await.clone();
+        let connection = pool.get(QueryType::RO).await?;
+        let Some(row) = connection
+            .query_opt(
+                "select h.version,
+                        (select count(*) from partition_info
+                          where table_id=$1 and partition_desc=$2 and version=$3
+                            and snapshot=$4::uuid[]),
+                        (select count(*) from partition_info
+                          where table_id=$1 and partition_desc=$2 and version>$3
+                            and commit_op in ('UpdateCommit','CompactionCommit'))
+                   from (select version from partition_info
+                          where table_id=$1 and partition_desc=$2
+                          order by version desc limit 1) h",
+                &[
+                    &read.table_id,
+                    &read.partition_desc,
+                    &read.version,
+                    &expected,
+                ],
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        let head: i32 = row.get(0);
+        let matching: i64 = row.get(1);
+        let replacements: i64 = row.get(2);
+        Ok(head >= read.version && matching == 1 && replacements == 0)
+    }
+
     /// Publish a compaction of the mirrored read snapshot, preserving concurrent
     /// commit IDs in head order. As in Spark, an intervening Update/Compaction
     /// supersedes this result; Delete alone does not (even for an empty head).

@@ -27,7 +27,7 @@ fn quote(s: &str) -> String {
 }
 
 #[test]
-fn tick_waits_for_complete_snapshot_compacts_once_and_skips_stale_mirror() {
+fn tick_waits_for_complete_snapshot_compacts_append_lag_and_skips_stale_mirror() {
     run_distributed_test(serial_compaction());
 }
 
@@ -168,6 +168,32 @@ async fn serial_compaction() -> crate::Result<()> {
         vec![read.clone()]
     );
 
+    // Append to the source without mirroring it. Compaction reads the older
+    // mirror snapshot and must carry the appended file into its publication.
+    upsert_pk(&name, vec![4], vec![40]).await?;
+    let appended = source
+        .get_all_partition_info(&table.table_id)
+        .await?
+        .pop()
+        .unwrap();
+    assert_eq!(appended.version, read.version + 1);
+    assert_eq!(appended.commit_op(), CommitOp::AppendCommit);
+    let appended_id = appended
+        .snapshot
+        .last()
+        .map(|id| uuid::Uuid::from_u64_pair(id.high, id.low).to_string())
+        .expect("appended commit id");
+    let appended_commit = source
+        .get_single_data_commit_info(
+            &table.table_id,
+            &appended.partition_desc,
+            &appended_id,
+        )
+        .await?
+        .expect("appended commit");
+    assert_eq!(appended_commit.file_ops.len(), 1);
+    let appended_path = appended_commit.file_ops[0].path.clone();
+
     sql(&mirror, &inserts[1]).await?;
     assert!(
         !coordinator
@@ -179,13 +205,18 @@ async fn serial_compaction() -> crate::Result<()> {
         .await?
         .pop()
         .unwrap();
-    assert_eq!(head.version, read.version + 1);
+    assert_eq!(head.version, read.version + 2);
     assert_eq!(head.commit_op(), CommitOp::CompactionCommit);
     let files = source
         .get_data_file_infos_of_single_partition(&head)
         .await?;
-    assert_eq!(files.len(), 1);
-    assert!(inputs.iter().all(|f| f.path != files[0].path));
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().any(|file| file.path == appended_path));
+    let output = files
+        .iter()
+        .find(|file| file.path != appended_path)
+        .expect("compaction output file");
+    assert!(inputs.iter().all(|input| input.path != output.path));
     let session = LakeSoulSessionFactory::new(source.clone(), &Default::default())?
         .create_local_session()?;
     let rows = session
@@ -208,7 +239,7 @@ async fn serial_compaction() -> crate::Result<()> {
         actual
             .extend((0..batch.num_rows()).map(|row| (ids.value(row), values.value(row))));
     }
-    assert_eq!(actual, [(1, 10), (2, 200), (3, 30)]);
+    assert_eq!(actual, [(1, 10), (2, 200), (3, 30), (4, 40)]);
 
     // The mirror still references the two original commits.
     assert!(
