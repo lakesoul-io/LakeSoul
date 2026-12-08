@@ -282,6 +282,7 @@ fn index_failure_is_not_reported_as_a_commit_failure() {
     // the native builder rejects this metric.
     let vector_index_configs = vec![VectorIndexTableConfig {
         column: "vec".to_string(),
+        name: None,
         params: VectorIndexParams {
             dim: 4,
             nlist: 4,

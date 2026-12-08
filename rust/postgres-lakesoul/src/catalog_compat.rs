@@ -49,6 +49,9 @@ use lakesoul_metadata::acl::{
 };
 
 use crate::comment::CommentCatalog;
+use crate::pg_index::{
+    PgClassWithIndexes, PgGetIndexDef, PgIndexCatalog, PgIndexTable, PgIndexesTable,
+};
 use crate::policy_rules::PolicySession;
 use crate::view_catalog::ViewCatalog;
 
@@ -72,6 +75,7 @@ pub(crate) fn register_udfs(
     policy: Option<Arc<PolicySession>>,
     comments: Arc<CommentCatalog>,
     views: Arc<ViewCatalog>,
+    indexes: Arc<PgIndexCatalog>,
 ) {
     context.register_udf(ScalarUDF::from(PgClassRls::new(
         "lakesoul_pg_relrowsecurity",
@@ -107,6 +111,7 @@ pub(crate) fn register_udfs(
     context.register_udf(ScalarUDF::from(PgViewDefinition::new(Arc::clone(&views))));
     context.register_udf(ScalarUDF::from(PgViewOwner::new(Arc::clone(&views))));
     context.register_udf(ScalarUDF::from(PgGetViewDef::new(views)));
+    context.register_udf(ScalarUDF::from(PgGetIndexDef::new(indexes)));
     context.register_udf(ScalarUDF::from(PolicyRolesText::new(policy.clone())));
     context.register_udf(ScalarUDF::from(RoleMemberOf::new(policy)));
     context.register_udf(ScalarUDF::from(PgGetExprPassthrough));
@@ -2288,6 +2293,7 @@ pub(crate) struct PgCatalogAclPlanner {
     policy: Option<Arc<PolicySession>>,
     comments: Arc<CommentCatalog>,
     views: Arc<ViewCatalog>,
+    indexes: Arc<PgIndexCatalog>,
 }
 
 impl PgCatalogAclPlanner {
@@ -2295,11 +2301,13 @@ impl PgCatalogAclPlanner {
         policy: Option<Arc<PolicySession>>,
         comments: Arc<CommentCatalog>,
         views: Arc<ViewCatalog>,
+        indexes: Arc<PgIndexCatalog>,
     ) -> Self {
         Self {
             policy,
             comments,
             views,
+            indexes,
         }
     }
 }
@@ -2356,7 +2364,36 @@ impl RelationPlanner for PgCatalogAclPlanner {
                         self.policy.as_ref(),
                         &self.comments,
                         &self.views,
+                        &self.indexes,
                     )?;
+                    return Ok(RelationPlanning::Planned(Box::new(
+                        PlannedRelation::new(plan, alias.clone()),
+                    )));
+                }
+                "pg_index" => {
+                    let table_ref = TableReference::Partial {
+                        schema: PG_CATALOG.into(),
+                        table: "pg_index".into(),
+                    };
+                    let source = context
+                        .context_provider()
+                        .get_table_source(table_ref.clone())?;
+                    let provider = table_provider_of(&source)?;
+                    let table: Arc<dyn TableProvider> =
+                        Arc::new(PgIndexTable::new(provider, Arc::clone(&self.indexes)));
+                    let plan = virtual_table_plan(table, table_ref)?;
+                    return Ok(RelationPlanning::Planned(Box::new(
+                        PlannedRelation::new(plan, alias.clone()),
+                    )));
+                }
+                "pg_indexes" => {
+                    let table_ref = TableReference::Partial {
+                        schema: PG_CATALOG.into(),
+                        table: "pg_indexes".into(),
+                    };
+                    let table: Arc<dyn TableProvider> =
+                        Arc::new(PgIndexesTable::new(Arc::clone(&self.indexes)));
+                    let plan = virtual_table_plan(table, table_ref)?;
                     return Ok(RelationPlanning::Planned(Box::new(
                         PlannedRelation::new(plan, alias.clone()),
                     )));
@@ -2470,6 +2507,19 @@ fn virtual_table_plan(
     LogicalPlanBuilder::scan(table_ref.clone(), source, None)?
         .alias(table_ref)?
         .build()
+}
+
+/// The provider behind a `TableSource` returned by the catalog context.
+fn table_provider_of(source: &Arc<dyn TableSource>) -> DFResult<Arc<dyn TableProvider>> {
+    let source: &dyn std::any::Any = source.as_ref();
+    source
+        .downcast_ref::<DefaultTableSource>()
+        .map(|source| Arc::clone(&source.table_provider))
+        .ok_or_else(|| {
+            DataFusionError::Plan(
+                "catalog relation source is not a table provider".to_string(),
+            )
+        })
 }
 
 /// PostgreSQL's `information_schema.views` shape.
@@ -2630,15 +2680,22 @@ fn pg_views_plan(
 }
 
 /// Wrap the stock `pg_class` scan so comments are read from the Arrow
-/// schema/table properties and, under `--rbac`, the RLS/ACL columns come from
-/// the connection's ACL view.
+/// schema/table properties, index relations are appended, and, under
+/// `--rbac`, the RLS/ACL columns come from the connection's ACL view.
 fn pg_class_plan(
     source: Arc<dyn TableSource>,
     table_ref: TableReference,
     policy: Option<&Arc<PolicySession>>,
     comments: &Arc<CommentCatalog>,
     views: &Arc<ViewCatalog>,
+    indexes: &Arc<PgIndexCatalog>,
 ) -> DFResult<LogicalPlan> {
+    // Add the synthetic `relkind = 'i'` rows before the comment/ACL
+    // projection so every consumer of the planned `pg_class` sees them.
+    let class_provider = table_provider_of(&source)?;
+    let source: Arc<dyn TableSource> = Arc::new(DefaultTableSource::new(Arc::new(
+        PgClassWithIndexes::new(class_provider, Arc::clone(indexes)),
+    )));
     let scan = LogicalPlanBuilder::scan(table_ref.clone(), source, None)?.build()?;
     let schema = scan.schema().clone();
     // `pg_class.relnamespace` is the namespace OID. Join the stock
@@ -3566,7 +3623,9 @@ fn policies_batch(policy: &PolicySession) -> DFResult<RecordBatch> {
 /// There is no public name-to-OID accessor in the pinned catalog; the OID
 /// cache is private. Scanning `pg_class` reads the same cache the client's
 /// earlier catalog query used, so the values agree.
-async fn relation_oids(state: &dyn Session) -> DFResult<HashMap<(String, String), i32>> {
+pub(crate) async fn relation_oids(
+    state: &dyn Session,
+) -> DFResult<HashMap<(String, String), i32>> {
     let Some(provider) = catalog_table(state, PG_CATALOG, "pg_class").await? else {
         return Ok(HashMap::new());
     };
@@ -3639,7 +3698,7 @@ async fn relation_oids(state: &dyn Session) -> DFResult<HashMap<(String, String)
     Ok(oids)
 }
 
-async fn catalog_table(
+pub(crate) async fn catalog_table(
     state: &dyn Session,
     schema_name: &str,
     table: &str,

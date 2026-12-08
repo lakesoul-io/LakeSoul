@@ -233,6 +233,76 @@ pub async fn gc_index_shards<S: CatalogSegment, F: Fn(&str) -> bool>(
     Ok(report)
 }
 
+/// Delete every object stored under one shard prefix.
+///
+/// Object-store list is a raw string prefix match, so the exact prefix and
+/// its children are checked explicitly: a shard `_vector_index/vec` must not
+/// delete a sibling `_vector_index/vec_v2`.
+pub async fn delete_prefix_objects(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+) -> Result<(u64, u64)> {
+    use futures::StreamExt;
+    let path = object_store::path::Path::from(prefix.trim_end_matches('/'));
+    let exact = path.as_ref().trim_end_matches('/').to_string();
+    let child_prefix = format!("{exact}/");
+    let mut stream = store.list(Some(&path));
+    let mut objects = 0u64;
+    let mut bytes = 0u64;
+    while let Some(meta) = stream.next().await {
+        let meta = meta?;
+        let location = meta.location.as_ref();
+        if location != exact && !location.starts_with(&child_prefix) {
+            continue;
+        }
+        bytes = bytes.saturating_add(meta.size);
+        let mut last_error = None;
+        for attempt in 0..3 {
+            match store.delete(&meta.location).await {
+                Ok(()) => {
+                    last_error = None;
+                    break;
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(
+                            100 * (attempt + 1) as u64,
+                        ))
+                        .await;
+                    }
+                }
+            }
+        }
+        if let Some(error) = last_error {
+            return Err(error.into());
+        }
+        objects += 1;
+    }
+    Ok((objects, bytes))
+}
+
+/// Delete the objects of a prefix that already carries a drop tombstone.
+///
+/// The tombstone blocks new readers; the prefix lock is held across the
+/// sweep, so a rebuild cannot clear it and publish new files between the
+/// lease check and object deletion.  Shared by every index kind.
+pub async fn delete_dropped_prefix_objects<S: CatalogSegment>(
+    store: &Arc<dyn ObjectStore>,
+    catalog: &IndexCatalog<S>,
+    prefix: &str,
+) -> Result<(u64, u64)> {
+    Ok(catalog
+        .with_drop_cleanup(prefix, || async {
+            delete_prefix_objects(store, prefix).await.map_err(|error| {
+                lakesoul_metadata::LakeSoulMetaDataError::Internal(format!(
+                    "physical index cleanup failed: {error}"
+                ))
+            })
+        })
+        .await?)
+}
+
 #[cfg(test)]
 mod read_lease_tests {
     use super::*;

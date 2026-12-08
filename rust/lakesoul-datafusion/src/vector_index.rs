@@ -30,6 +30,7 @@
 use futures::future::LocalBoxFuture;
 use lakesoul_common::misc::SecretMap;
 use object_store::ObjectStore;
+#[cfg(test)]
 use object_store::ObjectStoreExt;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -434,6 +435,17 @@ fn properties_with_vector_configs(
             .get(VECTOR_INDEX_COLUMNS_KEY)
             .and_then(serde_json::Value::as_str),
     )?;
+    // A re-declaration from Spark/Flink/Python carries no PostgreSQL index
+    // name; keep the name already assigned to the same column.
+    let existing_names: HashMap<String, String> = existing
+        .iter()
+        .filter_map(|config| {
+            config
+                .name
+                .clone()
+                .map(|name| (config.column.clone(), name))
+        })
+        .collect();
     let replace: BTreeSet<&str> = configs
         .iter()
         .map(|config| config.column.as_str())
@@ -443,6 +455,11 @@ fn properties_with_vector_configs(
         .filter(|config| !replace.contains(config.column.as_str()))
         .collect();
     merged.extend(configs.iter().cloned());
+    for config in &mut merged {
+        if config.name.is_none() {
+            config.name = existing_names.get(&config.column).cloned();
+        }
+    }
     object.insert(
         VECTOR_INDEX_COLUMNS_KEY.to_string(),
         serde_json::Value::String(vector_index_columns_to_json(&merged)),
@@ -647,71 +664,6 @@ pub async fn declare_vector_index_for_table(
         }
     }
     Ok(())
-}
-
-async fn delete_prefix_objects(
-    store: &Arc<dyn ObjectStore>,
-    prefix: &str,
-) -> Result<(u64, u64)> {
-    use futures::StreamExt;
-    let path = object_store::path::Path::from(prefix.trim_end_matches('/'));
-    let exact = path.as_ref().trim_end_matches('/').to_string();
-    let child_prefix = format!("{exact}/");
-    let mut stream = store.list(Some(&path));
-    let mut objects = 0u64;
-    let mut bytes = 0u64;
-    while let Some(meta) = stream.next().await {
-        let meta = meta?;
-        // Object-store list is a raw string prefix match.  Do not let a
-        // shard `_vector_index/vec` delete a sibling `_vector_index/vec_v2`.
-        let location = meta.location.as_ref();
-        if location != exact && !location.starts_with(&child_prefix) {
-            continue;
-        }
-        bytes = bytes.saturating_add(meta.size);
-        let mut last_error = None;
-        for attempt in 0..3 {
-            match store.delete(&meta.location).await {
-                Ok(()) => {
-                    last_error = None;
-                    break;
-                }
-                Err(error) => {
-                    last_error = Some(error);
-                    if attempt < 2 {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            100 * (attempt + 1) as u64,
-                        ))
-                        .await;
-                    }
-                }
-            }
-        }
-        if let Some(error) = last_error {
-            return Err(error.into());
-        }
-        objects += 1;
-    }
-    Ok((objects, bytes))
-}
-
-async fn delete_dropped_prefix_objects(
-    store: &Arc<dyn ObjectStore>,
-    catalog: &VectorCatalog,
-    prefix: &str,
-) -> Result<(u64, u64)> {
-    // Logical drop already blocks new unprotected readers. Keep the prefix
-    // lock across the sweep as well, so rebuild cannot clear the tombstone
-    // and publish new files between the lease check and object deletion.
-    Ok(catalog
-        .with_drop_cleanup(prefix, || async {
-            delete_prefix_objects(store, prefix).await.map_err(|error| {
-                lakesoul_metadata::LakeSoulMetaDataError::Internal(format!(
-                    "physical index cleanup failed: {error}"
-                ))
-            })
-        })
-        .await?)
 }
 
 /// Drop a vector index for a table.
@@ -998,7 +950,11 @@ async fn drop_vector_index_inner(
     let mut failures = Vec::new();
     for prefix in &shards {
         if options.purge_files {
-            match delete_dropped_prefix_objects(&store, &catalog, prefix).await {
+            match crate::index::gc::delete_dropped_prefix_objects(
+                &store, &catalog, prefix,
+            )
+            .await
+            {
                 Ok((objects, bytes)) => {
                     report.objects_deleted =
                         report.objects_deleted.saturating_add(objects);
@@ -1051,7 +1007,7 @@ fn spawn_drop_cleanup(
             tokio::time::sleep(grace).await;
         }
         for prefix in prefixes {
-            match delete_dropped_prefix_objects(&store, &catalog, &prefix).await {
+            match crate::index::gc::delete_dropped_prefix_objects(&store, &catalog, &prefix).await {
                 Ok(_) => {
                     if keep_declaration {
                         let _ = catalog.clear_dropped(&prefix).await;
@@ -1416,11 +1372,31 @@ pub fn rebuild_vector_index_for_table<'a>(
     primary_keys: &'a [String],
     object_store_options: SecretMap,
 ) -> LocalBoxFuture<'a, Result<usize>> {
+    rebuild_vector_index_columns_for_table(
+        client,
+        table_info,
+        primary_keys,
+        None,
+        object_store_options,
+    )
+}
+
+/// Rebuild only the vector indexes on `columns` (`None` means every declared
+/// column).  `REINDEX INDEX` uses this to leave the table's other vector
+/// indexes untouched.
+pub fn rebuild_vector_index_columns_for_table<'a>(
+    client: &'a lakesoul_metadata::MetaDataClient,
+    table_info: &'a TableInfo,
+    primary_keys: &'a [String],
+    columns: Option<Vec<String>>,
+    object_store_options: SecretMap,
+) -> LocalBoxFuture<'a, Result<usize>> {
     let future: LocalBoxFuture<'a, Result<usize>> =
         Box::pin(rebuild_vector_index_for_table_impl(
             client,
             table_info.table_id.clone(),
             primary_keys,
+            columns.map(|columns| columns.into_iter().collect()),
             object_store_options,
         ));
     future
@@ -1430,6 +1406,7 @@ async fn rebuild_vector_index_for_table_impl(
     client: &lakesoul_metadata::MetaDataClient,
     table_id: String,
     primary_keys: &[String],
+    columns: Option<BTreeSet<String>>,
     object_store_options: SecretMap,
 ) -> Result<usize> {
     let Some(table_info) = client.get_table_info_by_table_id(&table_id).await? else {
@@ -1440,7 +1417,14 @@ async fn rebuild_vector_index_for_table_impl(
     } else {
         table_info.properties.as_str()
     };
-    let configs = parse_vector_index_from_table_properties(properties_json)?;
+    let configs = parse_vector_index_from_table_properties(properties_json)?
+        .into_iter()
+        .filter(|config| {
+            columns
+                .as_ref()
+                .is_none_or(|columns| columns.contains(&config.column))
+        })
+        .collect::<Vec<_>>();
     if configs.is_empty() {
         return Ok(0);
     }
@@ -1614,7 +1598,8 @@ pub async fn gc_dropped_vector_index_objects(
     };
     for prefix in prefixes {
         let (objects, bytes) =
-            delete_dropped_prefix_objects(&store, &catalog, &prefix).await?;
+            crate::index::gc::delete_dropped_prefix_objects(&store, &catalog, &prefix)
+                .await?;
         report.objects_deleted = report.objects_deleted.saturating_add(objects);
         report.bytes_deleted = report.bytes_deleted.saturating_add(bytes);
         // Terminal for the drop state machine; the tombstone remains the
@@ -1707,7 +1692,7 @@ mod tests {
         let cleanup_catalog = catalog.clone();
         let cleanup_prefix = prefix.clone();
         let mut cleanup = tokio::spawn(async move {
-            delete_dropped_prefix_objects(
+            crate::index::gc::delete_dropped_prefix_objects(
                 &cleanup_store,
                 &cleanup_catalog,
                 &cleanup_prefix,
@@ -1749,6 +1734,7 @@ mod tests {
     fn config(rebuild_mode: &str, max_delta_ratio: f32) -> VectorIndexTableConfig {
         VectorIndexTableConfig {
             column: "vec".to_string(),
+            name: None,
             params: VectorIndexParams {
                 dim: 8,
                 nlist: 4,
@@ -1764,6 +1750,18 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn redeclaring_keeps_the_postgres_index_name() {
+        let properties = r#"{"vector_index_columns":"[{\"column\":\"vec\",\"dim\":8,\"name\":\"docs_vec_idx\"}]"}"#;
+        let mut config = config("auto", 1.0);
+        config.name = None;
+        let updated = properties_with_vector_configs(properties, &[config]).unwrap();
+        assert!(
+            updated.contains("docs_vec_idx"),
+            "the name must survive a re-declaration: {updated}"
+        );
     }
 
     #[test]

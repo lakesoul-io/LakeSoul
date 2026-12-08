@@ -596,6 +596,11 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
 - `pg_views` 从 view catalog 合成 `schemaname`/`viewname`/`viewowner`/
   `definition`；`pg_get_viewdef` 的 OID 形式改写为 `pg_class.relviewdef` 或
   `pg_class` 子查询，text 名称形式由 UDF 直接从 view catalog 返回。
+- `pg_index`/`pg_indexes` 从 `{kind}_index_columns` 声明合成；索引名保存在
+  声明条目的 `name` 字段（其他引擎创建的声明没有名字，按
+  `<table>_<column>_idx` 报告）。`pg_class` 追加 `relkind='i'` 行并在所属表上
+  置 `relhasindex`；`pg_get_indexdef` 按合成 OID 查同一份 catalog。
+  `DROP INDEX`/`REINDEX INDEX` 按名字解析，权限仍走表的 DDL 授权。
 - 表/列 comment 直接复用已有元数据：表 comment 在
   `table_info.properties.comment`，列 comment 在 Arrow field metadata 的
   `spark_comment`。`pg_class`/`pg_attribute` planner 追加

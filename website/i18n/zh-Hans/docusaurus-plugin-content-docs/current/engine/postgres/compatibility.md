@@ -27,12 +27,12 @@ LakeSoul 是 **PostgreSQL-native，不是 drop-in 的 PostgreSQL**。wire protoc
 | 领域 | 语句 |
 | --- | --- |
 | 查询 | 带 join、聚合、窗口、CTE、`UNION`/`INTERSECT`/`EXCEPT`、子查询的 `SELECT` |
-| DDL | `CREATE SCHEMA [IF NOT EXISTS]`、空 schema 的 `DROP SCHEMA [IF EXISTS]`、`CREATE TABLE`、`CREATE TABLE AS`、会话级 `CREATE TEMP TABLE [AS]`、`CREATE [OR REPLACE] VIEW`、`ALTER VIEW ... AS`、`DROP TABLE`/`DROP VIEW`、视图 rename、`ALTER TABLE` schema evolution（加列/加宽列、`SET`/`RESET` 支持的选项）、`COMMENT ON TABLE/COLUMN`、`CREATE TABLE ... COMMENT`、`ADD COLUMN ... COMMENT`、向量/文本索引的 `CREATE INDEX`、`REINDEX TABLE`、主键、`PARTITIONED BY`、`WITH (...)` |
+| DDL | `CREATE SCHEMA [IF NOT EXISTS]`、空 schema 的 `DROP SCHEMA [IF EXISTS]`、`CREATE TABLE`、`CREATE TABLE AS`、会话级 `CREATE TEMP TABLE [AS]`、`CREATE [OR REPLACE] VIEW`、`ALTER VIEW ... AS`、`DROP TABLE`/`DROP VIEW`、视图 rename、`ALTER TABLE` schema evolution（加列/加宽列、`SET`/`RESET` 支持的选项）、`COMMENT ON TABLE/COLUMN`、`CREATE TABLE ... COMMENT`、`ADD COLUMN ... COMMENT`、向量/文本索引的 `CREATE INDEX`、`DROP INDEX`、`REINDEX TABLE`/`REINDEX INDEX`、主键、`PARTITIONED BY`、`WITH (...)` |
 | 写入 | `INSERT ... VALUES` 与 `INSERT ... SELECT`（均支持 `RETURNING *`/列引用）、`COPY ... FROM STDIN`（TEXT、CSV 和 binary）和 `COPY ... TO STDOUT`（TEXT、CSV 和 binary）、主键表上的 `UPDATE`（CDC 写 tombstone 加新行）、dbt snapshot 使用的单源等值 `UPDATE ... FROM`（其他形态会被拒绝）、`DELETE`（CDC tombstone、分区清空或分区重写）和 `TRUNCATE`（含 `PARTITION (...)`）、`ON CONFLICT DO NOTHING`、通用 `ON CONFLICT ... DO UPDATE`（部分列、表达式和 conflict `WHERE`） |
 | 安全 | 行级安全（`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`）、`CREATE`/`ALTER`/`DROP POLICY`、列级 `GRANT`/`REVOKE`、`pg_policy`/`pg_policies`、`pg_class.relacl`、`information_schema.table_privileges`/`column_privileges` 和 `has_*_privilege` 函数；需要 `--rbac` |
 | 订阅 | `CREATE SUBSCRIPTION`、`ALTER SUBSCRIPTION ... ENABLE/DISABLE`、`DROP SUBSCRIPTION`，把源 PostgreSQL 逻辑复制到 LakeSoul CDC 表 |
 | 事务 | Autocommit、`READ COMMITTED`；LakeSoul 写入使用 deferred publication 的 `BEGIN`/`COMMIT`/`ROLLBACK` |
-| 目录 | `pg_catalog`、`information_schema`、`psql \d`/`\dt`/`\l`/`\dn`、`pg_cursors`、`pg_settings`、`pg_roles`、`pg_description`、`pg_views`、`pg_get_viewdef`、`current_database()`、`current_user`/`session_user`、`to_regtype`、`current_setting`/`set_config`、`psycopg2` dialect 下的 SQLAlchemy reflection |
+| 目录 | `pg_catalog`、`information_schema`、`psql \d`/`\dt`/`\l`/`\dn`、`pg_cursors`、`pg_settings`、`pg_roles`、`pg_description`、`pg_views`、`pg_get_viewdef`、`pg_index`、`pg_indexes`、`pg_get_indexdef`、psql `\di`/`\d` 的索引段、`current_database()`、`current_user`/`session_user`、`to_regtype`、`current_setting`/`set_config`、`psycopg2` dialect 下的 SQLAlchemy reflection |
 | 会话 | `SHOW`/`SHOW ALL`、`SET TIME ZONE`、`statement_timeout`、`search_path`、`ivfflat.probes`、`RESET`、`DISCARD ALL` |
 | 报表 | `date_trunc`、`date_part`/`extract`、PostgreSQL 日期/时间 pattern 的 `to_char`、`generate_series`、`DISTINCT ON`、`ROLLUP`/`GROUPING SETS`/`CUBE` |
 | 向量 | `vector(n)`、`<->`、`<#>`、`<=>`、`ORDER BY ... LIMIT k`、精确回退、ANN |
@@ -59,6 +59,18 @@ public 与自定义 schema 表各自报告 ACL/RLS 状态；`information_schema.
 `ADD COLUMN ... COMMENT` 会写入；`col_description`/`obj_description` 读取。
 view 和 schema comment 尚未存储。relation/schema 名不能包含 `.`（会让
 `schema.table` key 产生歧义），以 `pg_` 开头的 schema 名保留。
+
+向量/文本索引是带名字的 PostgreSQL relation。`CREATE INDEX name` 把名字写进
+`{kind}_index_columns` 的声明条目；Spark、Flink 或 Python SDK 创建的声明没有
+名字，按 PostgreSQL 默认名 `<table>_<column>_idx` 报告。`DROP INDEX` 和
+`REINDEX INDEX` 按该名字解析；`pg_class` 为每个索引报告 `relkind = 'i'`，并
+把所属表的 `relhasindex` 置为 true；`pg_index`/`pg_indexes` 提供 catalog 行，
+`pg_get_indexdef` 提供定义。psql `\di` 可以列出索引，`\d table` 显示
+`Indexes:` 段；直接用 `\d index_name` 描述索引本身尚未实现。`CREATE INDEX`
+会检查索引名与同一 schema 的表、视图和索引是否冲突；其他连接并发创建、或
+直接在声明里写 `name` 仍可能绕过检查。其他引擎创建的索引保留默认名，需要
+自定义名字时先 DROP 再重建。用 `ALTER TABLE ... SET (text_index_columns =
+'[]')` 删除文本声明不会清理索引文件；请改用 `DROP INDEX`。
 
 自定义 schema 会记录创建者与所属 domain。namespace 的读者可以使用该
 schema，但只有 owner 或所属 domain 的管理员可以在其中建对象或删除它；
@@ -89,9 +101,9 @@ schema，但只有 owner 或所属 domain 的管理员可以在其中建对象�
 - `REPEATABLE READ` 和 `SERIALIZABLE`
 - `LIKE`、`CLONE`、`INHERITS`
 - 列默认值、`UNIQUE`、`CHECK`、`FOREIGN KEY` 约束
-- btree/hash/GiST/BRIN 索引、表达式/多列/部分索引
-- `DROP INDEX`、`REINDEX INDEX/SCHEMA/DATABASE`（改用
-  `lakesoul_drop_vector_index` 和 `REINDEX TABLE`）
+- btree/hash/GiST/BRIN 索引、表达式/多列/部分索引、`REINDEX SCHEMA/DATABASE`
+  和 `ALTER INDEX ... RENAME`；已声明的 vector/text 索引请用 `REINDEX TABLE`
+  或 `REINDEX INDEX`
 - `CREATE SCHEMA AUTHORIZATION`、`DROP SCHEMA ... CASCADE`、`ALTER SCHEMA`、
   `COMMENT ON SCHEMA`、`COMMENT ON VIEW`；需要先用 `DROP TABLE`/`DROP VIEW`
   清空 schema

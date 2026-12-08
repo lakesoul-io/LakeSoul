@@ -162,7 +162,9 @@ Seeds use dbt's agate inference with `text`, `bigint`, `double precision`,
 The endpoint's `information_schema.columns` describes Arrow physical types.
 The adapter reads `pg_class`/`pg_attribute` and `pg_catalog.format_type`
 instead, so `dbt docs generate` shows PostgreSQL types and schema-change
-detection sees stable names.
+detection sees stable names. `pg_index`/`pg_indexes` list the vector/text
+indexes; dbt's `show indexes` macro itself stays empty because it uses array
+operators the endpoint does not implement.
 
 ## Try it
 

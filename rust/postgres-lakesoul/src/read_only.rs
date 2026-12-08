@@ -558,7 +558,10 @@ impl ReadOnlyStatementGuard {
             Statement::Drop { object_type, .. } => {
                 matches!(
                     object_type,
-                    ObjectType::Table | ObjectType::View | ObjectType::Schema
+                    ObjectType::Table
+                        | ObjectType::View
+                        | ObjectType::Schema
+                        | ObjectType::Index
                 )
             }
             Statement::Discard { object_type } => {
@@ -811,9 +814,10 @@ mod tests {
         }
     }
 
-    /// `CREATE TABLE`/`DROP TABLE` are answered by `DdlStatementHook`, which
-    /// refuses the unsupported clauses itself, so the guard must not claim
-    /// them; every other DDL statement stays rejected.
+    /// `CREATE TABLE`/`DROP TABLE` are answered by `DdlStatementHook` and
+    /// `DROP INDEX` by `IndexStatementHook`; they refuse the unsupported
+    /// clauses themselves, so the guard must not claim them; every other DDL
+    /// statement stays rejected.
     #[test]
     fn ddl_is_left_to_the_ddl_hook() {
         use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
@@ -826,7 +830,7 @@ mod tests {
             ("DROP TABLE IF EXISTS t", true),
             ("DROP VIEW v", true),
             ("CREATE VIEW v AS SELECT 1", true),
-            ("DROP INDEX i", false),
+            ("DROP INDEX i", true),
             ("ALTER TABLE t ADD COLUMN b INT", false),
             ("CREATE SCHEMA s", true),
         ] {

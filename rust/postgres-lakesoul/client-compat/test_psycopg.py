@@ -380,6 +380,41 @@ def test_psql_describe_table(table_factory, pg_env):
     assert table in result.stdout
 
 
+def test_psql_lists_indexes(table_factory, pg_env):
+    r"""psql \di and \d read the synthesized pg_class/pg_index rows."""
+    table = table_factory("id bigint primary key, body text", "client_psql_idx")
+    if shutil.which("psql") is None:
+        pytest.skip("psql is not installed")
+    index = f"{table}_body"
+    environment = {**os.environ, **pg_env}
+
+    def psql(*arguments):
+        return subprocess.run(
+            ["psql", "-X", "-v", "ON_ERROR_STOP=1", *arguments],
+            env=environment,
+            text=True,
+            capture_output=True,
+        )
+
+    created = psql("-c", f"CREATE INDEX {index} ON {table} USING gin (body)")
+    assert created.returncode == 0, created.stderr
+
+    listed = psql("-c", f"\\di {index}")
+    assert listed.returncode == 0, listed.stderr
+    assert index in listed.stdout, listed.stdout
+
+    described = psql("-c", f"\\d {table}")
+    assert described.returncode == 0, described.stderr
+    assert "Indexes:" in described.stdout, described.stdout
+    assert index in described.stdout, described.stdout
+    assert "gin" in described.stdout, described.stdout
+
+    dropped = psql("-c", f"DROP INDEX {index}")
+    assert dropped.returncode == 0, dropped.stderr
+    missing = psql("-c", f"\\di {index}")
+    assert index not in missing.stdout, missing.stdout
+
+
 def test_session_parameters_and_catalog(driver, connector):
     """BI tools read session state before a report: the PostgreSQL version,
     `SHOW` values, `current_setting`, `pg_settings` and the role list. The

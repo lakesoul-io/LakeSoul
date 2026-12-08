@@ -813,6 +813,7 @@ fn default_args() -> CoreArgs {
 fn vector_configs() -> Vec<crate::vector_index::VectorIndexTableConfig> {
     vec![crate::vector_index::VectorIndexTableConfig {
         column: "vec".to_string(),
+        name: None,
         params: crate::vector_index::VectorIndexParams {
             dim: DIM,
             nlist: 4,

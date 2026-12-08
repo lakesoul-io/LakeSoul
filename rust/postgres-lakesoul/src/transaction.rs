@@ -1168,6 +1168,13 @@ impl LakeSoulTransactionHook {
                         {
                             warn!(%error, "reloading comments after COMMIT failed");
                         }
+                        if has_ddl
+                            && let Some(catalog) =
+                                crate::pg_index::index_catalog(&session.session.context)
+                            && let Err(error) = catalog.refresh().await
+                        {
+                            warn!(%error, "reloading the index catalog after COMMIT failed");
+                        }
                         if has_ddl {
                             session.settings.bump();
                         }

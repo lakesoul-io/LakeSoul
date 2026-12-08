@@ -338,8 +338,9 @@ Override dbt-postgres catalog macros so dbt does not query unsupported views:
 - `get_columns_in_relation`: use `information_schema.columns` with the
   connection's current database and `public` schema, avoiding a three-part
   relation name.
-- `get_show_indexes`: return empty; LakeSoul has no btree indexes and vector/text
-  indexes are not PostgreSQL index objects.
+- `get_show_indexes`: return empty; the macro uses `array_agg`/`ANY(indkey)`,
+  which the endpoint does not support. `pg_index`/`pg_indexes` now describe the
+  vector/text indexes, so users can query them directly.
 - `get_relation`: table-only.
 - `list_schemas`, `check_schema_exists`, `create_schema`, `drop_schema`: public
   only as above.
@@ -357,7 +358,7 @@ These remain server TODOs and are not part of the adapter's first version:
 5. `ALTER TABLE ... RENAME TO`
 6. `MERGE`
 7. `CREATE SCHEMA` / `DROP SCHEMA`
-8. btree / unique indexes and `DROP INDEX`
+8. btree / unique indexes
 10. `ALTER TABLE DROP/RENAME COLUMN`
 11. multi-statement implicit transactions (Phase 3; not required if adapter
     issues separate statements)

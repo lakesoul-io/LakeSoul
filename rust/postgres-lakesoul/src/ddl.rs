@@ -1132,7 +1132,10 @@ impl DdlStatementHook {
         table: &PgName,
         context: &SessionContext,
     ) -> PgWireResult<()> {
-        if self.views(context)?.exists(&table.schema, &table.table) {
+        if self.views(context)?.exists(&table.schema, &table.table)
+            || crate::pg_index::index_catalog(context)
+                .is_some_and(|indexes| indexes.name_in_use(&table.schema, &table.table))
+        {
             return Err(user_error(
                 DUPLICATE_TABLE,
                 format!("relation \"{table}\" already exists"),
@@ -1347,7 +1350,11 @@ impl DdlStatementHook {
                 .await
                 .or(pending_view)
         };
-        if schema_provider.table_exist(table.bare()) && existing.is_none() {
+        let index_name_taken = crate::pg_index::index_catalog(context)
+            .is_some_and(|indexes| indexes.name_in_use(&table.schema, &table.table));
+        if (schema_provider.table_exist(table.bare()) || index_name_taken)
+            && existing.is_none()
+        {
             return Err(user_error(
                 DUPLICATE_TABLE,
                 format!("relation \"{table}\" already exists"),
@@ -1598,6 +1605,9 @@ impl DdlStatementHook {
         if schema_provider.table_exist(new_table.bare())
             || (catalog.exists(&new_table.schema, &new_table.table) && !new_hidden)
             || pending_new.is_some()
+            || crate::pg_index::index_catalog(context).is_some_and(|indexes| {
+                indexes.name_in_use(&new_table.schema, &new_table.table)
+            })
         {
             return Err(user_error(
                 DUPLICATE_TABLE,
@@ -1964,10 +1974,17 @@ impl DdlStatementHook {
         if let Some(catalog) = crate::comment::comment_catalog(context) {
             catalog.upsert_table(info);
         }
+        // Index names and declarations live in the same table properties.
+        if let Some(catalog) = crate::pg_index::index_catalog(context) {
+            catalog.upsert_table(info);
+        }
     }
 
     fn remove_table_comments(&self, context: &SessionContext, table: &PgName) {
         if let Some(catalog) = crate::comment::comment_catalog(context) {
+            catalog.remove_relation(&table.schema, &table.table);
+        }
+        if let Some(catalog) = crate::pg_index::index_catalog(context) {
             catalog.remove_relation(&table.schema, &table.table);
         }
     }
@@ -3271,7 +3288,10 @@ pub(crate) fn is_ddl(statement: &Statement) -> bool {
             | Statement::AlterView { .. }
             | Statement::AlterTable(_)
             | Statement::Drop {
-                object_type: ObjectType::Table | ObjectType::View | ObjectType::Schema,
+                object_type: ObjectType::Table
+                    | ObjectType::View
+                    | ObjectType::Schema
+                    | ObjectType::Index,
                 ..
             }
     )
