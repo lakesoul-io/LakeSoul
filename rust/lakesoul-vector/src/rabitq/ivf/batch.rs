@@ -66,6 +66,10 @@ pub struct BatchSearchDiagnostics {
     pub pending_vector_reads: usize,
     pub refinements: usize,
     pub candidates: usize,
+    /// Cold-path positions fetched, payloads refined and payload bytes.
+    pub cold_positions: usize,
+    pub cold_refined: usize,
+    pub cold_bytes: usize,
     pub lazy_cluster_loads: usize,
     pub cluster_cache_hits: usize,
     pub singleflight_waits: usize,
@@ -85,6 +89,9 @@ impl BatchSearchDiagnostics {
         self.pending_vector_reads += other.pending_vector_reads;
         self.refinements += other.refinements;
         self.candidates += other.candidates;
+        self.cold_positions += other.cold_positions;
+        self.cold_refined += other.cold_refined;
+        self.cold_bytes += other.cold_bytes;
         self.lazy_cluster_loads += other.lazy_cluster_loads;
         self.cluster_cache_hits += other.cluster_cache_hits;
         self.singleflight_waits += other.singleflight_waits;
@@ -240,12 +247,36 @@ struct PreparedQuery {
 struct QuerySlot {
     prepared: Option<PreparedQuery>,
     error: Option<RabitqError>,
+    /// K smallest safe upper bounds seen so far (ascending). Their last entry
+    /// is a threshold no true top-k distance can exceed, so pruning with it
+    /// stays exact even before the refined heap fills.
+    upper_bounds: Vec<f32>,
 }
 
 impl QuerySlot {
     fn fail(&mut self, error: RabitqError) {
         self.prepared = None;
         self.error = Some(error);
+    }
+
+    /// Insert one safe upper bound, keeping the `top_k` smallest.
+    fn seed_upper_bound(&mut self, upper: f32, top_k: usize) {
+        if !upper.is_finite() {
+            return;
+        }
+        let bounds = &mut self.upper_bounds;
+        if bounds.len() >= top_k {
+            if upper >= bounds[bounds.len() - 1] {
+                return;
+            }
+            bounds.pop();
+        }
+        let position = bounds.partition_point(|value| *value <= upper);
+        bounds.insert(position, upper);
+    }
+
+    fn upper_threshold(&self, top_k: usize) -> Option<f32> {
+        (self.upper_bounds.len() >= top_k).then(|| self.upper_bounds[self.upper_bounds.len() - 1])
     }
 }
 
@@ -491,10 +522,12 @@ fn search_tile<S: BatchClusterSource>(
                 Ok(prepared) => QuerySlot {
                     prepared: Some(prepared),
                     error: None,
+                    upper_bounds: Vec::new(),
                 },
                 Err(error) => QuerySlot {
                     prepared: None,
                     error: Some(error),
+                    upper_bounds: Vec::new(),
                 },
             }
         })
@@ -619,6 +652,21 @@ fn search_tile<S: BatchClusterSource>(
              cold_ranges={cold_ranges} cold_ex_kb_per_query={:.1} cold_core_kb_per_query={:.1}",
             cold_ex_bytes as f64 / 1024.0 / queries as f64,
             cold_core_bytes as f64 / 1024.0 / queries as f64
+        );
+        eprintln!(
+            "[batch-refine] queries={} refinements={} candidates={} block_reads={} ref_per_query={:.1}",
+            diagnostics.queries,
+            diagnostics.refinements,
+            diagnostics.candidates,
+            diagnostics.block_reads,
+            diagnostics.refinements as f64 / diagnostics.queries.max(1) as f64,
+        );
+        eprintln!(
+            "[cold-refine] positions={} refined={} bytes={} kb_per_query={:.1}",
+            diagnostics.cold_positions,
+            diagnostics.cold_refined,
+            diagnostics.cold_bytes,
+            diagnostics.cold_bytes as f64 / 1024.0 / diagnostics.queries.max(1) as f64,
         );
         eprintln!(
             "[batch-time] clusters={} load_ms={:.1} scan_ms={:.1}",
@@ -765,32 +813,50 @@ fn scan_cluster_cold(
         let mut positions: Vec<usize> = Vec::new();
         let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for probe in &probes {
-            let query = slots[probe.query].prepared.as_mut().unwrap();
-            let precomputed = &query.precomputed;
             let mut ip = [0.0; simd::FASTSCAN_BATCH_SIZE];
             let mut estimates = [0.0; simd::FASTSCAN_BATCH_SIZE];
             let mut bounds = [0.0; simd::FASTSCAN_BATCH_SIZE];
-            compute_fastscan_batch(
-                lut_view(precomputed),
-                codes,
-                index.padded_dim,
-                f_add,
-                f_rescale,
-                f_error,
-                probe.g_add,
-                probe.g_error,
-                precomputed.k1x_sum_q,
-                &mut ip,
-                &mut estimates,
-                &mut bounds,
-            );
+            let query_norm;
+            {
+                let query = slots[probe.query].prepared.as_mut().unwrap();
+                let precomputed = &query.precomputed;
+                query_norm = precomputed.query_norm;
+                compute_fastscan_batch(
+                    lut_view(precomputed),
+                    codes,
+                    index.padded_dim,
+                    f_add,
+                    f_rescale,
+                    f_error,
+                    probe.g_add,
+                    probe.g_error,
+                    precomputed.k1x_sum_q,
+                    &mut ip,
+                    &mut estimates,
+                    &mut bounds,
+                );
+            }
             diagnostics.query_block_evaluations += 1;
-            let threshold = if query.heap.len() < top_k {
-                f32::INFINITY
-            } else {
-                query.heap.peek().unwrap().candidate.distance
+            {
+                let slot = &mut slots[probe.query];
+                for lane in 0..simd::FASTSCAN_BATCH_SIZE {
+                    if valid & (1 << lane) == 0 || !estimates[lane].is_finite() {
+                        continue;
+                    }
+                    let upper = 2.0 * estimates[lane] - bounds[lane];
+                    slot.seed_upper_bound(upper, top_k);
+                }
+            }
+            let slot = &slots[probe.query];
+            let heap_threshold = match slot.prepared.as_ref() {
+                Some(prepared) if prepared.heap.len() >= top_k => {
+                    prepared.heap.peek().unwrap().candidate.distance
+                }
+                _ => f32::INFINITY,
             };
-            let fallback = -(probe.dot_centroid + precomputed.query_norm);
+            let threshold =
+                heap_threshold.min(slot.upper_threshold(top_k).unwrap_or(f32::INFINITY));
+            let fallback = -(probe.dot_centroid + query_norm);
             let mask = simd::sanitized_lower_bound_mask_32_for_dim(
                 &bounds,
                 threshold,
@@ -813,10 +879,17 @@ fn scan_cluster_cold(
         if positions.is_empty() {
             continue;
         }
-        let fetched = cold
-            .fetch(&positions)
-            .or_else(|_| cold.fetch(&positions))
-            .unwrap_or_default();
+        diagnostics.cold_positions += positions.len();
+        diagnostics.cold_bytes += positions.len() * cold.stride as usize;
+        let fetched = match cold.fetch(&positions) {
+            Ok(fetched) => fetched,
+            Err(error) => {
+                if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
+                    eprintln!("[cold-fetch-fail] {} positions={} error={error}", cold.key, positions.len());
+                }
+                cold.fetch(&positions).unwrap_or_default()
+            }
+        };
         let fetched: std::collections::HashMap<usize, Vec<u8>> = if fetched.len() == positions.len() {
             positions.into_iter().zip(fetched).collect()
         } else {
@@ -854,6 +927,7 @@ fn scan_cluster_cold(
                     continue;
                 };
                 diagnostics.refinements += 1;
+                diagnostics.cold_refined += 1;
                 let total_term =
                     precomputed.binary_scale * ip[lane] + ex_dot + precomputed.kbx_sum_q;
                 let mut distance = cluster.f_add_ex[position]

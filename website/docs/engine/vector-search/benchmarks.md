@@ -202,14 +202,15 @@ With `LAKESOUL_VECTOR_SEGMENT_V2=1` new indexes use v2 segments: the core sectio
 
 Measured on GIST-960 (nlist=1024, nprobe=64, bits=7):
 
-| Path | recall | single QPS / p50 | Note |
-|---|---:|---:|---|
-| v1 split, L2=1GiB | 0.9564 | 138.7 / 6.2ms | old layout |
-| **v2 split, L2=1GiB** | **0.9564** | **152.2 / 5.7ms** | mmap path |
-| v2 cold, L2=1MiB | **0.9564** | 3.0 / 341ms | ~3.1MB ex ranges per query |
-| v2 mixed, L2=128MiB | **0.9564** | 3.0 / 341ms | ~1.3MB ex ranges per query |
+| Path | recall | single QPS / p50 | ex bytes per query |
+|---|---:|---:|---:|
+| v1 split, L2=1GiB | 0.9564 | 150.5 / 5.8ms | 0 (mmap) |
+| **v2 split, L2=1GiB** | **0.9564** | **152.2 / 5.7ms** | 0 (mmap) |
+| v2 cold, L2=1MiB | **0.9564** | 2.9 / 346ms | **~0.5–0.6MB** |
 
-Deep-Image-96 (nlist=1024, nprobe=32, bits=7, L2=1MiB): recall **0.9489** (same as default), ~1.07s per query, ~1.26MB ex ranges per query.
+Deep-Image-96 (nlist=1024, nprobe=32, bits=7, L2=1MiB): recall **0.9489** (same as default), ~1.08s per query, ex reads **~0.21–0.24MB** per query (hundreds of KB).
+
+Cold reads are measured as ex payload bytes actually fetched by ranges per query; earlier global-counter estimates were inflated by concurrent tiles and are replaced by per-tile diagnostics.
 
 The cold path still has room to improve (threshold pre-seeding, merging ranges per pack, hierarchical bounds); it is aimed at mostly-warm caches with a few cold clusters.
 

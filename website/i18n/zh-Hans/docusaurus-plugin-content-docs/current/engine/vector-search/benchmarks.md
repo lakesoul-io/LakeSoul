@@ -202,14 +202,15 @@ Deep-Image-96（nlist=1024，nprobe=32，L1=512MiB，batch 200；索引 1.54GB�
 
 实测（GIST-960，nlist=1024，nprobe=64，bits=7）：
 
-| 路径 | recall | single QPS / p50 | 备注 |
-|---|---:|---:|---|
-| v1 split，L2=1GiB | 0.9564 | 138.7 / 6.2ms | 旧格式 |
-| **v2 split，L2=1GiB** | **0.9564** | **152.2 / 5.7ms** | mmap 路径 |
-| v2 冷路径，L2=1MiB | **0.9564** | 3.0 / 341ms | 每次查询约 3.1MB ex range 读 |
-| v2 混合路径，L2=128MiB | **0.9564** | 3.0 / 341ms | 每次查询约 1.3MB ex range 读 |
+| 路径 | recall | single QPS / p50 | 每次查询 ex 读取量 |
+|---|---:|---:|---:|
+| v1 split，L2=1GiB | 0.9564 | 150.5 / 5.8ms | 0（mmap） |
+| **v2 split，L2=1GiB** | **0.9564** | **152.2 / 5.7ms** | 0（mmap） |
+| v2 冷路径，L2=1MiB | **0.9564** | 2.9 / 346ms | **约 0.5–0.6MB** |
 
-Deep-Image-96（nlist=1024，nprobe=32，bits=7，L2=1MiB）：recall **0.9489**（与默认一致），单查约 1.07s，每次查询约 1.26MB ex range 读。
+Deep-Image-96（nlist=1024，nprobe=32，bits=7，L2=1MiB）：recall **0.9489**（与默认一致），单查约 1.08s，每次查询 ex 读取量 **约 0.21–0.24MB**（百 KB 级）。
+
+冷路径读取量按“每查询实际 range 读取的 ex payload 字节”统计；早期按全局计数/查询数估算会被并发 tile 放大，这里已改为逐 tile 统计。
 
 冷路径仍可优化（阈值预热、按 pack 合并 range、层次聚类上界），当前优先用于“L2 大部分命中 + 少量冷簇”的场景。
 
