@@ -110,8 +110,6 @@ struct SegmentByteCache {
     seen: HashSet<String>,
     /// Keys currently being written/enqueued, to avoid duplicate fills.
     inflight: HashSet<String>,
-    /// Files referenced by demand-read (split) clusters: never evicted.
-    pinned: HashSet<String>,
     used: u64,
     capacity: u64,
     root: Option<PathBuf>,
@@ -144,7 +142,6 @@ impl SegmentByteCache {
             order: VecDeque::new(),
             seen: HashSet::new(),
             inflight: HashSet::new(),
-            pinned: HashSet::new(),
             used: 0,
             capacity,
             root,
@@ -202,7 +199,6 @@ impl SegmentByteCache {
             let _ = std::fs::remove_file(&path);
             return;
         }
-        let cleanup_path = path.clone();
         let old = self.entries.insert(
             key.clone(),
             CachedSegment {
@@ -218,17 +214,7 @@ impl SegmentByteCache {
             }
         }
         while self.used + size > self.capacity {
-            let Some(position) = self
-                .order
-                .iter()
-                .position(|candidate| !self.pinned.contains(candidate))
-            else {
-                // Everything left is pinned by split clusters: reject the new
-                // fill instead of evicting bytes the query path depends on.
-                let _ = std::fs::remove_file(&cleanup_path);
-                return;
-            };
-            let oldest = self.order.remove(position).unwrap();
+            let Some(oldest) = self.order.pop_front() else { break; };
             if let Some(removed) = self.entries.remove(&oldest) {
                 self.used = self.used.saturating_sub(removed.size);
                 let _ = std::fs::remove_file(&removed.path);
@@ -274,30 +260,6 @@ pub struct SegmentCacheStats {
     pub fill_bytes: u64,
     pub used_bytes: u64,
     pub seen: u64,
-}
-
-/// Keep one L2 segment file resident for the lifetime of the process.
-pub fn pin_cached_segment(cache_key: &str) {
-    if let Ok(mut cache) = segment_byte_cache().lock() {
-        cache.pinned.insert(cache_key.to_string());
-    }
-}
-
-/// Atomically verify a cached segment file exists and pin it, so eviction
-/// cannot delete it between the existence check and the first demand read.
-pub fn try_pin_cached_segment(cache_key: &str) -> bool {
-    let Ok(mut cache) = segment_byte_cache().lock() else {
-        return false;
-    };
-    let present = cache.entries.contains_key(cache_key)
-        || cache
-            .file_for(cache_key)
-            .map(|path| path.is_file())
-            .unwrap_or(false);
-    if present {
-        cache.pinned.insert(cache_key.to_string());
-    }
-    present
 }
 
 /// One memory-mapped L2 segment file. The mapping keeps the inode alive, so
@@ -909,34 +871,6 @@ pub fn cached_segment_path(cache_key: &str) -> Option<PathBuf> {
     }
     let root = PathBuf::from(crate::cache_config::config().index_ssd_path());
     Some(root.join("segments").join(format!("{hash:016x}.seg")))
-}
-
-/// Whether demand-read is safe: every cached segment could be pinned without
-/// exceeding the L2 budget. An index larger than L2 keeps the resident path.
-pub fn ex_split_safe() -> bool {
-    static SAFE: OnceLock<bool> = OnceLock::new();
-    *SAFE.get_or_init(ex_split_safe_uncached)
-}
-
-fn ex_split_safe_uncached() -> bool {
-    let capacity = crate::cache_config::config().index_ssd_bytes() as u64;
-    if capacity == 0 {
-        return false;
-    }
-    let root = PathBuf::from(crate::cache_config::config().index_ssd_path()).join("segments");
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return false;
-    };
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_file() {
-            total = total.saturating_add(meta.len());
-        }
-    }
-    total <= capacity.saturating_mul(9) / 10
 }
 
 /// Read one vector's packed ex-code bytes from a cached segment file.

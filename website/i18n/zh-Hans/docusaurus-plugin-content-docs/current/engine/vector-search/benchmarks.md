@@ -160,30 +160,37 @@ PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
 
 `total_bits` 的校验已从 `{1,3,7}` 放宽到 **1..=9**（Python `create_table`、Rust 构建/compaction/reader 一致），旧索引格式不变。
 
-### 3.2 core/ex 拆分（实验特性）
+### 3.2 core/ex 拆分（实验特性，按需加载）
 
-默认关闭，设置 `LAKESOUL_VECTOR_EX_SPLIT=1` 开启。L1 只保留 binary code + ids + 标量（core），ex codes 不再随 cluster 常驻；重排某个候选时按其位置从本地 L2 segment 文件中 `mmap` 读取该向量的 ex bytes。mmap 会保持 inode 存活，外部删除缓存目录也不会让已映射的簇失效；加载时逐簇做 all-or-nothing 校验，任一 segment 无法映射/校验失败就整簇回退为 ex 常驻，保证 recall 不变。索引总量超过 L2 的 90% 时全局回退到原路径（ex 常驻）。
+默认关闭，设置 `LAKESOUL_VECTOR_EX_SPLIT=1` 开启。语义是**逐簇按需**：
+
+- 簇的所有 segment 文件当前能从本地 L2 映射（`mmap`）时：L1 只常驻 binary code + ids + 标量，ex codes 不常驻；重排候选时按该向量在段内的偏移零拷贝读取；
+- 任一文件不在 L2：该簇直接从对象存储按原格式加载（ex 常驻），**不依赖缓存命中**，因此 L2 可以远小于索引；
+- 不 pin 任何文件：映射会保持 inode 存活，后续缓存淘汰不影响已加载簇；新簇文件缺失时自动走常驻回退；
+- 冷启动（L2 全空）同样正确：未就绪的簇常驻，缓存就绪后的簇拆分。
 
 GIST-960（nlist=1024，nprobe=64，L1=512MiB，L2=1GiB，batch 200）：
 
-| 模式 | single QPS / p50 | batch QPS | recall | RSS 单/批 |
-|---|---:|---:|---:|---:|
-| 默认（ex 常驻） | 80.8 / 11.6ms | 372.3 | 0.9564 | 1202/2003 MB |
-| **core/ex 拆分** | **147.0 / 5.7ms** | **1139.1** | **0.9564** | 1335/1468 MB |
-
-Deep-Image-96（nlist=1024，nprobe=32，L1=512MiB，**L2=2GiB**，batch 200）：
-
 | 模式 | single QPS / p50 | batch QPS | recall |
 |---|---:|---:|---:|
-| 默认（ex 常驻） | 57.8 / 16.8ms | 162.2 | 0.9489 |
-| **core/ex 拆分** | **105.2 / 8.6ms** | **224.2** | **0.9489** |
+| 默认（ex 常驻） | 80.8 / 11.6ms | 372.3 | 0.9564 |
+| **core/ex 拆分** | **138.7 / 6.2ms** | **1091.8** | **0.9564** |
+
+Deep-Image-96（nlist=1024，nprobe=32，L1=512MiB，batch 200；索引 1.54GB，可大于 L2）：
+
+| L2 | 模式 | single QPS / p50 | batch QPS | recall |
+|---:|---|---:|---:|---:|
+| 512MiB | core/ex 拆分（混合：部分簇常驻） | 45.5 / 21.5ms | 58.3 | 0.9489 |
+| 1GiB | 默认 | 48.0 / 20.3ms | 61.4 | 0.9489 |
+| 1GiB | **core/ex 拆分** | **62.6 / 14.6ms** | **84.2** | **0.9489** |
+| 2GiB | 默认 | 57.8 / 16.8ms | 162.2 | 0.9489 |
+| 2GiB | **core/ex 拆分** | **96.4 / 9.2ms** | **197.5** | **0.9489** |
 
 说明：
 
-- 拆分模式下 `VmRSS` 会包含 mmap 的文件页（可回收，非匿名内存），因此 RSS 数字高于 pread 版本；匿名内存和 L1 常驻量实际明显下降；
-- Deep 在 L2=1GiB（索引 1.54GB）时守卫自动禁用拆分，回到默认路径，recall 与默认完全一致；
-- 冷启动（L2 全空）下实测 recall 与默认一致：文件未就绪的簇走 ex 常驻，文件就绪后按簇拆分；
-- 当前为实验开关，默认关闭；非 Unix 平台自动禁用。
+- 所有配置 recall 与默认路径完全一致（`ex_dot_misses=0`），缓存大小只影响命中率和吞吐；
+- 拆分模式下 `VmRSS` 会包含 mmap 的文件页（可回收，非匿名内存）；
+- 当前为实验开关，默认关闭；非 Unix 平台自动禁用；无全局容量守卫、无 pin。
 
 
 ## 4. 查询：index vs exact，单查 vs batch

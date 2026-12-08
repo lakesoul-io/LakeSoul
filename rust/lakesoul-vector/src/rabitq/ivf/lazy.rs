@@ -402,23 +402,29 @@ impl LazyIvfIndex {
             ));
         };
         let istore = IndexStore::new(self.store.clone(), self.index_prefix.clone());
-        // All-or-nothing demand read: only split a cluster when every one of
-        // its segment files is resident in L2 and can be pinned. Any failure
-        // falls back to the resident layout, so refinement never disappears.
+        // On-demand split: map every segment file of this cluster from L2
+        // when available. No pinning — a mapped file survives later cache
+        // eviction, while a cluster whose files are not cached loads the
+        // resident layout from object storage and stays correct.
         let cache_keys: Vec<String> = entries
             .iter()
             .map(|entry| istore.segment_cache_key(&entry.segment_filename))
             .collect();
-        let mut split = crate::rabitq::segment::ex_split_enabled()
-            && crate::rabitq::segment::ex_split_safe()
-            && !cache_keys.is_empty();
+        let mut mappings = Vec::with_capacity(cache_keys.len());
+        let mut split = crate::rabitq::segment::ex_split_enabled() && !cache_keys.is_empty();
         if split {
             for key in &cache_keys {
-                if !crate::rabitq::segment::try_pin_cached_segment(key) {
-                    split = false;
-                    break;
+                match crate::rabitq::segment::map_cached_segment(key) {
+                    Some(mapping) => mappings.push(mapping),
+                    None => {
+                        split = false;
+                        break;
+                    }
                 }
             }
+        }
+        if !split {
+            mappings.clear();
         }
         let mut datas = Vec::with_capacity(entries.len());
         for (entry, cache_key) in entries.iter().zip(&cache_keys) {
@@ -438,23 +444,21 @@ impl LazyIvfIndex {
             datas.push(data);
         }
         if split
-            && !datas.iter().all(|data| {
-                data.ex_split_key
-                    .as_deref()
-                    .and_then(crate::rabitq::segment::map_cached_segment)
-                    .is_some_and(|mapping| {
-                        let body_start = 4 + data.ex_split_key.as_ref().map_or(0, |k| k.len()) as u64;
-                        crate::rabitq::segment::validate_cached_ex(
-                            &mapping,
-                            body_start,
-                            data.ex_base,
-                            data.ex_stride,
-                            data.ex_payload,
-                        )
-                    })
+            && !datas.iter().enumerate().all(|(index, data)| {
+                let (Some(mapping), Some(_key)) = (mappings.get(index), data.ex_split_key.as_deref()) else {
+                    return false;
+                };
+                let body_start = 4 + data.ex_split_key.as_ref().map_or(0, |key| key.len()) as u64;
+                crate::rabitq::segment::validate_cached_ex(
+                    mapping,
+                    body_start,
+                    data.ex_base,
+                    data.ex_stride,
+                    data.ex_payload,
+                )
             })
         {
-            let mut repair = Vec::with_capacity(entries.len());
+        let mut repair = Vec::with_capacity(entries.len());
             for entry in entries.iter() {
                 let mut data = crate::rabitq::segment::read_segment_full_with_split(
                     &istore,

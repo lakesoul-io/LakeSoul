@@ -1,5 +1,6 @@
 use super::*;
 use crate::rabitq::Metric;
+use crate::rabitq::segment::read_segment_full;
 use crate::rabitq::ivf::batch::tests::fixture;
 use crate::rabitq::key::IndexKey;
 use object_store::memory::InMemory;
