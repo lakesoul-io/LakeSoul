@@ -192,6 +192,26 @@ Deep-Image-96（nlist=1024，nprobe=32，L1=512MiB，batch 200；索引 1.54GB�
 - 拆分模式下 `VmRSS` 会包含 mmap 的文件页（可回收，非匿名内存）；
 - 当前为实验开关，默认关闭；非 Unix 平台自动禁用；无全局容量守卫、无 pin。
 
+### 3.3 可选 v2 格式与冷路径（实验）
+
+设置 `LAKESOUL_VECTOR_SEGMENT_V2=1` 时新索引写成 v2 段：core 区（header/centroid/ids/batch/标量）在前，ex 载荷按固定 stride 存放，带每向量 CRC、每段 core CRC 和固定 trailer。旧 v1 索引仍走原路径，可混合读取。
+
+- **L2 命中**：mmap 整个 v2 段文件，按候选零拷贝切片 ex；
+- **冷簇**（文件不在 L2）：只按范围读 trailer/core/CRC 表（3 次 range 读），扫描时按 fastscan batch 批量 `get_ranges` 取候选 ex 并逐条校验；
+- 读取失败/校验失败自动回退到整段 resident 解码，recall 不受影响。
+
+实测（GIST-960，nlist=1024，nprobe=64，bits=7）：
+
+| 路径 | recall | single QPS / p50 | 备注 |
+|---|---:|---:|---|
+| v1 split，L2=1GiB | 0.9564 | 138.7 / 6.2ms | 旧格式 |
+| **v2 split，L2=1GiB** | **0.9564** | **152.2 / 5.7ms** | mmap 路径 |
+| v2 冷路径，L2=1MiB | **0.9564** | 3.0 / 341ms | 每次查询约 3.1MB ex range 读 |
+| v2 混合路径，L2=128MiB | **0.9564** | 3.0 / 341ms | 每次查询约 1.3MB ex range 读 |
+
+Deep-Image-96（nlist=1024，nprobe=32，bits=7，L2=1MiB）：recall **0.9489**（与默认一致），单查约 1.07s，每次查询约 1.26MB ex range 读。
+
+冷路径仍可优化（阈值预热、按 pack 合并 range、层次聚类上界），当前优先用于“L2 大部分命中 + 少量冷簇”的场景。
 
 ## 4. 查询：index vs exact，单查 vs batch
 
