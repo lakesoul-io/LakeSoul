@@ -331,14 +331,16 @@ pub fn map_cached_segment(cache_key: &str) -> Option<SegmentMapping> {
 pub fn validate_cached_ex(
     mapping: &SegmentMapping,
     body_start: u64,
+    len_prefix: bool,
     ex_base: u64,
     stride: u64,
     payload: u32,
 ) -> bool {
+    let prefix = if len_prefix { 8 } else { 0 };
     stride >= 8
         && body_start
             .saturating_add(ex_base)
-            .saturating_add(8 + u64::from(payload))
+            .saturating_add(prefix + u64::from(payload))
             <= mapping.len() as u64
 }
 
@@ -857,6 +859,10 @@ pub struct ClusterSegmentData {
     pub ex_stride: u64,
     pub ex_payload: u32,
     pub ex_split_key: Option<String>,
+    /// v2 ex payloads carry no per-entry length prefix (fixed stride).
+    pub ex_len_prefix: bool,
+    /// Cold v2 cluster: ex bytes live only in object storage.
+    pub cold_ex: Option<Arc<ColdExSource>>,
     pub f_add_ex: Vec<f32>,
     pub f_rescale_ex: Vec<f32>,
     pub delta: Vec<f32>,
@@ -1020,7 +1026,7 @@ pub fn decode_segment_bytes(bytes: &[u8]) -> Result<ClusterSegmentData, RabitqEr
     decode_segment_bytes_split(bytes, keep)
 }
 
-fn decode_segment_bytes_split(
+pub(crate) fn decode_segment_bytes_split(
     bytes: &[u8],
     keep_ex_codes: bool,
 ) -> Result<ClusterSegmentData, RabitqError> {
@@ -1115,11 +1121,22 @@ fn decode_segment_bytes_split(
         ex_stride,
         ex_payload,
         ex_split_key: None,
+        ex_len_prefix: true,
+        cold_ex: None,
         f_add_ex,
         f_rescale_ex,
         delta,
         vl,
     })
+}
+
+/// Serialize using the configured layout (opt-in v2 via env).
+pub fn serialize_segment_auto(seg: &ClusterSegmentData, version: u32) -> Vec<u8> {
+    if segment_v2_enabled() {
+        serialize_segment_v2(seg, version)
+    } else {
+        serialize_segment(seg, version)
+    }
 }
 
 /// v2 layout: header + centroid + ids + batch_data + scalar arrays, then the
@@ -1265,6 +1282,8 @@ pub fn decode_segment_v2_core(core: &[u8]) -> Result<ClusterSegmentData, RabitqE
         ex_stride: ex_payload_len(padded_dim, ex_bits) as u64,
         ex_payload: ex_payload_len(padded_dim, ex_bits) as u32,
         ex_split_key: None,
+        ex_len_prefix: false,
+        cold_ex: None,
         f_add_ex,
         f_rescale_ex,
         delta,
@@ -1314,11 +1333,36 @@ pub fn decode_segment_v2_full(bytes: &[u8], keep_ex_codes: bool) -> Result<Clust
     Ok(data)
 }
 
+/// True when the byte slice starts with the v2 segment magic.
+pub fn is_v2_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[..4] == SEGMENT_V2_MAGIC
+}
+
+/// Decode a cached full v2 segment while keeping only its core section: the
+/// trailer is validated and the core CRC checked, ex bytes stay in the file.
+pub fn decode_segment_v2_cached(bytes: &[u8]) -> Result<ClusterSegmentData, RabitqError> {
+    let (core_len, ex_base, stride, nv, core_crc, _crc_off) = parse_v2_trailer(bytes)?;
+    let core_len = u64_to_usize(core_len)?;
+    let ex_base = u64_to_usize(ex_base)?;
+    if core_len > bytes.len() || ex_base != core_len {
+        return Err(RabitqError::InvalidPersistence("segment v2 core offset mismatch"));
+    }
+    if crc32fast::hash(&bytes[..core_len]) != core_crc {
+        return Err(RabitqError::InvalidPersistence("segment v2 core checksum mismatch"));
+    }
+    let mut data = decode_segment_v2_core(&bytes[..core_len])?;
+    if data.ids.len() != nv as usize || data.ex_stride != stride as u64 {
+        return Err(RabitqError::InvalidPersistence("segment v2 layout mismatch"));
+    }
+    data.ex_base = ex_base as u64;
+    Ok(data)
+}
+
 /// Read only the core section of one v2 segment plus its ex CRC table.
 pub async fn read_segment_v2_core(
     istore: &IndexStore,
     key: &str,
-) -> Result<(ClusterSegmentData, Arc<ColdExSource>), RabitqError> {
+) -> Result<(ClusterSegmentData, u64, u32, u32, Vec<u32>), RabitqError> {
     let len = istore.segment_len(key).await?;
     if len < V2_TRAILER_LEN as u64 {
         return Err(RabitqError::InvalidPersistence("segment v2 too short"));
@@ -1326,6 +1370,7 @@ pub async fn read_segment_v2_core(
     let trailer = istore
         .segment_range(key, len - V2_TRAILER_LEN as u64..len)
         .await?;
+    COLD_CORE_BYTES.fetch_add(trailer.len() as u64, std::sync::atomic::Ordering::Relaxed);
     let mut combined = vec![0u8; V2_TRAILER_LEN];
     combined.copy_from_slice(&trailer);
     let trailer_bytes = combined;
@@ -1338,30 +1383,73 @@ pub async fn read_segment_v2_core(
         (u64_at(8), u64_at(16), u32_at(24), u32_at(28), u32_at(32), u64_at(36))
     };
     let core = istore.segment_range(key, 0..core_len).await?;
+    COLD_CORE_BYTES.fetch_add(core.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    if crc32fast::hash(&core) != _core_crc {
+        return Err(RabitqError::InvalidPersistence("segment v2 core checksum mismatch"));
+    }
     let data = decode_segment_v2_core(&core)?;
     let crcs = istore.segment_range(key, crc_off..crc_off + (nv as u64) * 4).await?;
+    COLD_CORE_BYTES.fetch_add(crcs.len() as u64, std::sync::atomic::Ordering::Relaxed);
     let crcs: Vec<u32> = crcs
         .chunks_exact(4)
         .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
         .collect();
-    let source = ColdExSource {
-        key: key.to_string(),
-        ex_base,
-        stride,
-        nv,
-        crcs: Arc::new(crcs),
-    };
-    Ok((data, Arc::new(source)))
+    Ok((data, ex_base, stride, nv, crcs))
+}
+
+pub static COLD_EX_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static COLD_EX_RANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static COLD_CORE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (ex bytes, ex ranges, core bytes) fetched through the cold v2 path.
+pub fn cold_read_stats() -> (u64, u64, u64) {
+    (
+        COLD_EX_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+        COLD_EX_RANGES.load(std::sync::atomic::Ordering::Relaxed),
+        COLD_CORE_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// Remote source of one v2 segment's fixed-stride ex payloads.
-#[derive(Debug)]
 pub struct ColdExSource {
     pub key: String,
     pub ex_base: u64,
     pub stride: u32,
     pub nv: u32,
     pub crcs: Arc<Vec<u32>>,
+    pub store: Arc<dyn ObjectStore>,
+    pub prefix: String,
+    pub handle: tokio::runtime::Handle,
+}
+
+impl std::fmt::Debug for ColdExSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ColdExSource")
+            .field("key", &self.key)
+            .field("ex_base", &self.ex_base)
+            .field("stride", &self.stride)
+            .field("nv", &self.nv)
+            .finish()
+    }
+}
+
+impl ColdExSource {
+    /// Fetch one ex payload per position, batching them into a single
+    /// `get_ranges` call and verifying every per-vector CRC.
+    pub fn fetch(&self, positions: &[usize]) -> Result<Vec<Vec<u8>>, RabitqError> {
+        let istore = IndexStore::new(Arc::clone(&self.store), self.prefix.clone());
+        let fut = fetch_ex_positions(&istore, self, positions);
+        block_on_future(&self.handle, fut)
+    }
+}
+
+/// Run one object-store future from synchronous scan code.
+pub fn block_on_future<F: std::future::Future>(handle: &tokio::runtime::Handle, fut: F) -> F::Output {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::block_in_place(|| handle.block_on(fut))
+    } else {
+        handle.block_on(fut)
+    }
 }
 
 impl ColdExSource {
@@ -1371,6 +1459,36 @@ impl ColdExSource {
     }
 }
 
+/// Build the cold source for one v2 segment.
+#[allow(clippy::too_many_arguments)]
+pub fn make_cold_source(
+    store: Arc<dyn ObjectStore>,
+    prefix: String,
+    handle: tokio::runtime::Handle,
+    key: &str,
+    ex_base: u64,
+    stride: u32,
+    nv: u32,
+    crcs: Vec<u32>,
+) -> Arc<ColdExSource> {
+    Arc::new(ColdExSource {
+        key: key.to_string(),
+        ex_base,
+        stride,
+        nv,
+        crcs: Arc::new(crcs),
+        store,
+        prefix,
+        handle,
+    })
+}
+
+/// Whether the object starts with the v2 magic (cheap 4-byte range read).
+pub async fn is_v2_segment(istore: &IndexStore, key: &str) -> Result<bool, RabitqError> {
+    let head = istore.segment_range(key, 0..4).await?;
+    Ok(head.len() >= 4 && head[..4] == SEGMENT_V2_MAGIC)
+}
+
 /// Batch-fetch and CRC-verify one ex payload per requested vector position.
 pub async fn fetch_ex_positions(
     istore: &IndexStore,
@@ -1378,6 +1496,11 @@ pub async fn fetch_ex_positions(
     positions: &[usize],
 ) -> Result<Vec<Vec<u8>>, RabitqError> {
     let ranges: Vec<Range<u64>> = positions.iter().map(|p| source.range_for(*p)).collect();
+    COLD_EX_BYTES.fetch_add(
+        positions.len() as u64 * source.stride as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    COLD_EX_RANGES.fetch_add(positions.len() as u64, std::sync::atomic::Ordering::Relaxed);
     let fetched = istore.segment_ranges(source.key.as_str(), ranges).await?;
     let mut out = Vec::with_capacity(positions.len());
     for (bytes, position) in fetched.into_iter().zip(positions) {
@@ -1683,11 +1806,7 @@ pub async fn write_segment(
     seg: &ClusterSegmentData,
     version: u32,
 ) -> Result<u64, RabitqError> {
-    let b = if segment_v2_enabled() {
-        serialize_segment_v2(seg, version)
-    } else {
-        serialize_segment(seg, version)
-    };
+    let b = serialize_segment_auto(seg, version);
     let file_size = b.len() as u64;
     const BUFFER_BYTES: usize = 8 * 1024 * 1024;
     let path = istore.full_path(key);
@@ -1967,6 +2086,41 @@ mod tests {
             vec![5.0, 6.0],
             vec![7.0, 8.0],
         )
+    }
+
+    #[test]
+    fn v2_layout_supports_every_ex_bit_width() {
+        for ex_bits in 0usize..=8 {
+            let stride = ex_payload_len(32, ex_bits);
+            let payload = |salt: u8| -> Vec<u8> {
+                (0..stride).map(|i| salt.wrapping_add(i as u8)).collect()
+            };
+            let seg = ClusterSegmentData::from_cluster_data(
+                9,
+                23,
+                vec![0.5; 32],
+                32,
+                ex_bits,
+                vec![IndexKey::new([1]), IndexKey::new([2])],
+                vec![7; 64],
+                ExCodeStore::from(vec![payload(1), payload(2)]),
+                vec![0.0; 2],
+                vec![1.0; 2],
+                vec![0.0; 2],
+                vec![0.0; 2],
+            );
+            let bytes = serialize_segment_v2(&seg, 23);
+            let decoded = decode_segment_v2_full(&bytes, true).unwrap();
+            assert_eq!(decoded.ex_payload as usize, stride, "ex_bits={ex_bits}");
+            assert_eq!(decoded.ex_stride as usize, stride, "ex_bits={ex_bits}");
+            if ex_bits > 0 {
+                assert_eq!(decoded.ex_codes_packed.get(0), &payload(1)[..]);
+                assert_eq!(decoded.ex_codes_packed.get(1), &payload(2)[..]);
+            }
+            let (core_len, _, _, _, _, _) = parse_v2_trailer(&bytes).unwrap();
+            let core = decode_segment_v2_core(&bytes[..core_len as usize]).unwrap();
+            assert_eq!(core.ex_stride as usize, stride, "core ex_bits={ex_bits}");
+        }
     }
 
     #[test]

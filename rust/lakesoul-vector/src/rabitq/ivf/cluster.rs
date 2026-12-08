@@ -259,6 +259,8 @@ pub(crate) static EX_DOT_MISSES: std::sync::atomic::AtomicU64 =
 pub(crate) struct ExSpan {
     pub mapping: crate::rabitq::segment::SegmentMapping,
     pub body_start: u64,
+    /// v1 entries carry an 8-byte length prefix; v2 entries are fixed stride.
+    pub len_prefix: bool,
     pub start: usize,
     pub count: usize,
     pub base: u64,
@@ -295,6 +297,8 @@ pub struct ClusterData {
     pub(crate) ex_codes_packed: ExCodeStore,
     /// Non-resident ex-code locations (demand read from the L2 segment file).
     pub(crate) ex_spans: Vec<ExSpan>,
+    /// Cold v2 cluster: ex codes are fetched from object storage on demand.
+    pub(crate) cold_ex: Option<Arc<crate::rabitq::segment::ColdExSource>>,
     /// Per-vector ex parameters
     pub(crate) f_add_ex: Vec<f32>,
     pub(crate) f_rescale_ex: Vec<f32>,
@@ -340,7 +344,7 @@ impl ClusterData {
 
     /// Whether ex-code refinement is possible, resident or demand-read.
     pub(crate) fn has_ex_data(&self) -> bool {
-        self.has_ex_codes() || !self.ex_spans.is_empty()
+        self.has_ex_codes() || !self.ex_spans.is_empty() || self.cold_ex.is_some()
     }
 
     /// Compute the ex-code part of the distance for one vector, reading the
@@ -362,12 +366,21 @@ impl ClusterData {
                 ex_bits,
             ));
         }
+        if let Some(cold) = self.cold_ex.as_ref() {
+            let mut bytes = cold.fetch(&[position]).ok()?;
+            let payload = bytes.pop()?;
+            EX_DOT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(ip_func(query, &payload, padded_dim, ex_bits));
+        }
         let span = self
             .ex_spans
             .iter()
             .find(|span| position >= span.start && position < span.start + span.count)?;
-        let offset =
-            span.body_start + span.base + (position - span.start) as u64 * span.stride + 8;
+        let prefix = if span.len_prefix { 8 } else { 0 };
+        let offset = span.body_start
+            + span.base
+            + (position - span.start) as u64 * span.stride
+            + prefix;
         let end = offset.checked_add(u64::from(span.payload))?;
         let bytes = span.mapping.get(offset as usize..end as usize)?;
         EX_DOT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -578,6 +591,7 @@ impl ClusterData {
                     if crate::rabitq::segment::validate_cached_ex(
                         &mapping,
                         body_start,
+                        seg.ex_len_prefix,
                         seg.ex_base,
                         seg.ex_stride,
                         seg.ex_payload,
@@ -585,6 +599,7 @@ impl ClusterData {
                         ex_spans.push(ExSpan {
                             mapping,
                             body_start,
+                            len_prefix: seg.ex_len_prefix,
                             start: 0,
                             count: nv,
                             base: seg.ex_base,
@@ -608,6 +623,7 @@ impl ClusterData {
             batch_data: seg.batch_data,
             ex_codes_packed: seg.ex_codes_packed,
             ex_spans,
+            cold_ex: seg.cold_ex.clone(),
             f_add_ex: seg.f_add_ex,
             f_rescale_ex: seg.f_rescale_ex,
             delta: seg.delta,
@@ -704,6 +720,7 @@ impl ClusterData {
                         if crate::rabitq::segment::validate_cached_ex(
                             &mapping,
                             body_start,
+                            seg.ex_len_prefix,
                             seg.ex_base,
                             seg.ex_stride,
                             seg.ex_payload,
@@ -711,6 +728,7 @@ impl ClusterData {
                             merged.ex_spans.push(ExSpan {
                                 mapping,
                                 body_start,
+                                len_prefix: seg.ex_len_prefix,
                                 start: span_start,
                                 count,
                                 base: seg.ex_base,
@@ -785,6 +803,7 @@ impl ClusterData {
                 ex_spans.push(ExSpan {
                     mapping: Arc::clone(&span.mapping),
                     body_start: span.body_start,
+                    len_prefix: span.len_prefix,
                     start: start + span.start,
                     count: span.count,
                     base: span.base,
@@ -900,6 +919,7 @@ impl ClusterData {
             batch_data,
             ex_codes_packed,
             ex_spans,
+            cold_ex: None,
             f_add_ex,
             f_rescale_ex,
             delta,
@@ -925,6 +945,7 @@ impl ClusterData {
             batch_data: Vec::new(),
             ex_codes_packed: ExCodeStore::default(),
             ex_spans: Vec::new(),
+            cold_ex: None,
             f_add_ex: Vec::new(),
             f_rescale_ex: Vec::new(),
             delta: Vec::new(),
@@ -1060,6 +1081,7 @@ impl ClusterData {
             batch_data,
             ex_codes_packed,
             ex_spans: Vec::new(),
+            cold_ex: None,
             f_add_ex,
             f_rescale_ex,
             delta,

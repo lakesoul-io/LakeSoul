@@ -192,6 +192,25 @@ Notes:
 - Under split, `VmRSS` includes reclaimable file-backed mmap pages;
 - Experimental and off by default; disabled on non-Unix platforms; no global capacity guard and no pinning.
 
+### 3.3 Optional v2 layout and cold path (experimental)
+
+With `LAKESOUL_VECTOR_SEGMENT_V2=1` new indexes use v2 segments: the core section (header, centroid, ids, batch data, scalars) comes first, ex payloads use a fixed stride, and each segment carries per-vector CRCs, a core CRC and a fixed trailer. Old v1 segments keep their original path and can be mixed.
+
+- **L2 hit**: the whole v2 segment file is memory-mapped and candidate ex bytes are sliced zero-copy;
+- **Cold cluster** (file not in L2): only the trailer, core and CRC table are read by ranges (3 reads), then candidate ex payloads are fetched per fastscan batch with one `get_ranges` call and verified;
+- Missing/unreadable ranges fall back to the resident layout, so recall is unaffected.
+
+Measured on GIST-960 (nlist=1024, nprobe=64, bits=7):
+
+| Path | recall | single QPS / p50 | Note |
+|---|---:|---:|---|
+| v1 split, L2=1GiB | 0.9564 | 138.7 / 6.2ms | old layout |
+| **v2 split, L2=1GiB** | **0.9564** | **152.2 / 5.7ms** | mmap path |
+| v2 cold, L2=1MiB | **0.9564** | 3.0 / 341ms | ~3.1MB ex ranges per query |
+
+Deep-Image-96 (nlist=1024, nprobe=32, bits=7, L2=1MiB): recall **0.9489** (same as default), ~1.07s per query, ~1.26MB ex ranges per query.
+
+The cold path still has room to improve (threshold pre-seeding, merging ranges per pack, hierarchical bounds); it is aimed at mostly-warm caches with a few cold clusters.
 
 ## 4. Queries: index vs exact, single vs batch
 

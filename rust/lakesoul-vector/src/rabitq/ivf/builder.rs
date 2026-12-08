@@ -181,7 +181,7 @@ async fn write_cluster_chunk(
         // Concatenate the serialized segment into the shard pack and record
         // its byte range in the filename so readers can ranged-GET exactly
         // this cluster.
-        let segment_bytes = serialize_segment(&data, version);
+        let segment_bytes = crate::rabitq::segment::serialize_segment_auto(&data, version);
         let mut buffer = pack.bytes.lock().expect("pack buffer lock");
         let offset = buffer.len() as u64;
         let len = segment_bytes.len() as u64;
@@ -628,6 +628,7 @@ impl IvfRabitqBuilder {
                         batch_data: Vec::new(),
                         ex_codes_packed: ExCodeStore::default(),
                         ex_spans: Vec::new(),
+                        cold_ex: None,
                         f_add_ex: Vec::new(),
                         f_rescale_ex: Vec::new(),
                         delta: Vec::new(),
@@ -919,7 +920,7 @@ impl IvfRabitqBuilder {
                             cluster.delta,
                             cluster.vl,
                         );
-                        let bytes = serialize_segment(&seg_data, new_version);
+                        let bytes = crate::rabitq::segment::serialize_segment_auto(&seg_data, new_version);
                         let offset = pack_bytes.len() as u64;
                         let len = bytes.len() as u64;
                         if crate::cache_config::config().index_ssd_bytes() > 0 {

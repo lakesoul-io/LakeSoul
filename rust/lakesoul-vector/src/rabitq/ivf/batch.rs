@@ -449,6 +449,7 @@ fn search_tile<S: BatchClusterSource>(
     filter: Option<KeyFilter<'_>>,
 ) -> BatchSearchOutput {
     let selector = source.selector();
+    let cold_start = crate::rabitq::segment::cold_read_stats();
     let mut diagnostics = BatchSearchDiagnostics {
         queries: queries.len(),
         query_tiles: 1,
@@ -605,9 +606,19 @@ fn search_tile<S: BatchClusterSource>(
     if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
         let (split_clusters, store_clusters, hits, misses) =
             crate::rabitq::ivf::cluster::ex_split_stats();
+        let (cold_ex_bytes, cold_ranges, cold_core_bytes) =
+            crate::rabitq::segment::cold_read_stats();
+        let cold_ex_bytes = cold_ex_bytes.saturating_sub(cold_start.0);
+        let cold_ranges = cold_ranges.saturating_sub(cold_start.1);
+        let cold_core_bytes = cold_core_bytes.saturating_sub(cold_start.2);
+        let queries = diagnostics.queries.max(1) as u64;
         eprintln!(
             "[ex-split] span_clusters={split_clusters} store_clusters={store_clusters} \n\
-             ex_dot_hits={hits} ex_dot_misses={misses}"
+             ex_dot_hits={hits} ex_dot_misses={misses} \n\
+             cold_core_bytes={cold_core_bytes} cold_ex_bytes={cold_ex_bytes} \n\
+             cold_ranges={cold_ranges} cold_ex_kb_per_query={:.1} cold_core_kb_per_query={:.1}",
+            cold_ex_bytes as f64 / 1024.0 / queries as f64,
+            cold_core_bytes as f64 / 1024.0 / queries as f64
         );
         eprintln!(
             "[batch-time] clusters={} load_ms={:.1} scan_ms={:.1}",
@@ -682,6 +693,199 @@ fn lut_view(query: &QueryPrecomputed) -> FastScanLutView<'_> {
     }
 }
 
+/// Single-pass scan for a cold v2 cluster: for each fastscan batch, collect
+/// the candidate lanes over all ready queries, fetch exactly those ex payloads
+/// with one `get_ranges` call, then refine. Thresholds keep updating between
+/// batches, so later batches read only a handful of payloads.
+#[allow(clippy::too_many_arguments)]
+fn scan_cluster_cold(
+    index: &IvfRabitqIndex,
+    cluster: &ClusterData,
+    cold: &crate::rabitq::segment::ColdExSource,
+    invalid: &InvalidMask,
+    query_ids: &[usize],
+    slots: &mut [QuerySlot],
+    top_k: usize,
+    cancel: Option<&AtomicBool>,
+    filter: Option<KeyFilter<'_>>,
+    prepared_mask: Option<&super::PreparedClusterMask>,
+    diagnostics: &mut BatchSearchDiagnostics,
+) -> bool {
+    let probes: Vec<_> = query_ids
+        .iter()
+        .map(|&query| {
+            let rotated = &slots[query]
+                .prepared
+                .as_ref()
+                .unwrap()
+                .precomputed
+                .rotated_query;
+            let centroid_distance = l2_distance_sqr(rotated, &cluster.centroid);
+            let dot_centroid = dot(rotated, &cluster.centroid);
+            ProbeConstants {
+                query,
+                g_add: match index.metric {
+                    Metric::L2 => centroid_distance,
+                    Metric::InnerProduct => -dot_centroid,
+                },
+                g_error: centroid_distance.sqrt(),
+                dot_centroid,
+            }
+        })
+        .collect();
+    let batch_size = simd::FASTSCAN_BATCH_SIZE;
+    for batch_idx in 0..cluster.num_vectors.div_ceil(batch_size) {
+        if is_cancelled(cancel) {
+            return false;
+        }
+        let start = batch_idx * batch_size;
+        let actual = (cluster.num_vectors - start).min(batch_size);
+        let live = u32::MAX >> (batch_size - actual);
+        let request = prepared_mask.map_or_else(
+            || {
+                filter.map_or(u32::MAX, |filter| {
+                    filter.lane_mask(&cluster.ids[start..start + actual])
+                })
+            },
+            |mask| !mask.deny[batch_idx],
+        );
+        let valid = live & !invalid.lane_mask(batch_idx) & request;
+        if valid == 0 {
+            continue;
+        }
+        let codes = cluster.batch_bin_codes(batch_idx);
+        let f_add = cluster.batch_f_add(batch_idx);
+        let f_rescale = cluster.batch_f_rescale(batch_idx);
+        let f_error = cluster.batch_f_error(batch_idx);
+        diagnostics.block_reads += 1;
+        diagnostics.shared_block_reuses += probes.len().saturating_sub(1);
+        // Pass A for this batch: compute the masks and keep per-probe ip.
+        let mut prepared: Vec<(u32, [f32; simd::FASTSCAN_BATCH_SIZE])> =
+            Vec::with_capacity(probes.len());
+        let mut positions: Vec<usize> = Vec::new();
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for probe in &probes {
+            let query = slots[probe.query].prepared.as_mut().unwrap();
+            let precomputed = &query.precomputed;
+            let mut ip = [0.0; simd::FASTSCAN_BATCH_SIZE];
+            let mut estimates = [0.0; simd::FASTSCAN_BATCH_SIZE];
+            let mut bounds = [0.0; simd::FASTSCAN_BATCH_SIZE];
+            compute_fastscan_batch(
+                lut_view(precomputed),
+                codes,
+                index.padded_dim,
+                f_add,
+                f_rescale,
+                f_error,
+                probe.g_add,
+                probe.g_error,
+                precomputed.k1x_sum_q,
+                &mut ip,
+                &mut estimates,
+                &mut bounds,
+            );
+            diagnostics.query_block_evaluations += 1;
+            let threshold = if query.heap.len() < top_k {
+                f32::INFINITY
+            } else {
+                query.heap.peek().unwrap().candidate.distance
+            };
+            let fallback = -(probe.dot_centroid + precomputed.query_norm);
+            let mask = simd::sanitized_lower_bound_mask_32_for_dim(
+                &bounds,
+                threshold,
+                index.metric,
+                fallback,
+                index.padded_dim,
+            ) & valid;
+            if mask != 0 {
+                let mut rest = mask;
+                while rest != 0 {
+                    let lane = rest.trailing_zeros() as usize;
+                    rest &= rest - 1;
+                    if seen.insert(start + lane) {
+                        positions.push(start + lane);
+                    }
+                }
+            }
+            prepared.push((mask, ip));
+        }
+        if positions.is_empty() {
+            continue;
+        }
+        let fetched = cold
+            .fetch(&positions)
+            .or_else(|_| cold.fetch(&positions))
+            .unwrap_or_default();
+        let fetched: std::collections::HashMap<usize, Vec<u8>> = if fetched.len() == positions.len() {
+            positions.into_iter().zip(fetched).collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+        // Pass B for this batch: refine the recorded lanes per probe.
+        for (probe_index, probe) in probes.iter().enumerate() {
+            let (mask, ip) = prepared[probe_index];
+            if mask == 0 {
+                continue;
+            }
+            let query = slots[probe.query].prepared.as_mut().unwrap();
+            let precomputed = &query.precomputed;
+            let mut rest = mask;
+            while rest != 0 {
+                let lane = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                let position = start + lane;
+                let ex_dot = if let Some(ex_bytes) = fetched.get(&position) {
+                    (index.ip_func)(
+                        &precomputed.rotated_query,
+                        ex_bytes,
+                        index.padded_dim,
+                        index.ex_bits,
+                    )
+                } else if let Some(ex_dot) = cluster.ex_dot(
+                    position,
+                    &precomputed.rotated_query,
+                    index.padded_dim,
+                    index.ip_func,
+                    index.ex_bits,
+                ) {
+                    ex_dot
+                } else {
+                    continue;
+                };
+                diagnostics.refinements += 1;
+                let total_term =
+                    precomputed.binary_scale * ip[lane] + ex_dot + precomputed.kbx_sum_q;
+                let mut distance = cluster.f_add_ex[position]
+                    + probe.g_add
+                    + cluster.f_rescale_ex[position] * total_term;
+                if !distance.is_finite() {
+                    continue;
+                }
+                if index.metric == Metric::L2 {
+                    distance = distance.max(0.0);
+                }
+                diagnostics.candidates += 1;
+                push_top_k(
+                    &mut query.heap,
+                    top_k,
+                    HeapCandidate {
+                        id: cluster.ids[position].clone(),
+                        version: cluster.ids_version[position],
+                        birth_version: cluster.ids_birth[position],
+                        distance,
+                        score: match index.metric {
+                            Metric::L2 => distance,
+                            Metric::InnerProduct => -distance,
+                        },
+                    },
+                );
+            }
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_cluster_block_major(
     index: &IvfRabitqIndex,
@@ -695,6 +899,21 @@ fn scan_cluster_block_major(
     prepared_mask: Option<&super::PreparedClusterMask>,
     diagnostics: &mut BatchSearchDiagnostics,
 ) -> bool {
+    if let Some(cold) = cluster.cold_ex.as_ref() {
+        return scan_cluster_cold(
+            index,
+            cluster,
+            cold,
+            invalid,
+            query_ids,
+            slots,
+            top_k,
+            cancel,
+            filter,
+            prepared_mask,
+            diagnostics,
+        );
+    }
     let probes: Vec<_> = query_ids
         .iter()
         .map(|&query| {
