@@ -200,8 +200,11 @@ async fn read_plan(
             return Ok(PlanResult::Deferred("protected partition"));
         }
     }
+    // A replacement row stays an anchor when the publisher carried concurrent
+    // appends into its snapshot: those appends follow the replacement commit
+    // and the retained set below keeps their commits and files.
     let is_anchor = |v: &Version| {
-        v.snapshot.len() == 1
+        !v.snapshot.is_empty()
             && matches!(v.op.as_str(), "UpdateCommit" | "CompactionCommit")
     };
     let anchor = versions.iter().rev().find(|v| is_anchor(v));
@@ -623,6 +626,37 @@ mod tests {
         let result = read_plan(&tx, &key, 90_000_000, 100, None).await?;
         tx.commit().await?;
         Ok(result)
+    }
+
+    #[tokio::test]
+    async fn history_anchors_on_replacement_with_carried_appends() -> Result<()> {
+        let mut db = fixture().await?;
+        db.batch_execute(
+            r#"insert into data_commit_info(table_id,partition_desc,commit_id,file_ops) values
+                  ('cleanup-test','p','00000000-0000-0000-0000-000000000003',
+                    array[row('late','add',10,'')::public.data_file_op]);
+               update data_commit_info
+                 set file_ops = array[row('compact_2','add',10,'')::public.data_file_op]
+                 where commit_id='00000000-0000-0000-0000-000000000002';
+               update partition_info
+                 set snapshot=array['00000000-0000-0000-0000-000000000002'::uuid,
+                                '00000000-0000-0000-0000-000000000003'::uuid],
+                     commit_op='CompactionCommit'
+                 where version=2;
+               insert into partition_info(table_id,partition_desc,version,timestamp,snapshot,commit_op)
+                 values ('cleanup-test','p',3,4,
+                         array['00000000-0000-0000-0000-000000000002'::uuid,
+                               '00000000-0000-0000-0000-000000000003'::uuid],
+                         'AppendCommit');"#,
+        )
+        .await?;
+        let PlanResult::Ready(plan) = plan(&mut db, CleanupKind::History).await? else {
+            panic!("expected history plan")
+        };
+        assert_eq!(plan.versions(), &[1]);
+        assert_eq!(plan.commits(), &[Uuid::from_u128(1)]);
+        assert_eq!(plan.paths(), &["old".to_string(), "shared".to_string()]);
+        Ok(())
     }
 
     #[tokio::test]
