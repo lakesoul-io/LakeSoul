@@ -551,8 +551,10 @@ fn search_tile<S: BatchClusterSource>(
     }
     let mut t_load = std::time::Duration::ZERO;
     let mut t_scan = std::time::Duration::ZERO;
+    let mut pending_cold: Vec<PendingCold> = Vec::new();
     loop {
         if is_cancelled(cancel) {
+            pending_cold.clear();
             for slot in &mut slots {
                 if slot.prepared.is_some() {
                     slot.fail(cancelled_error());
@@ -575,6 +577,14 @@ fn search_tile<S: BatchClusterSource>(
             .into_iter()
             .max_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| b.0.cmp(&a.0)))
         else {
+            let _ = flush_pending_cold(
+                source,
+                &mut pending_cold,
+                &mut slots,
+                params.top_k,
+                cancel,
+                &mut diagnostics,
+            );
             break;
         };
         diagnostics.cluster_visits += 1;
@@ -613,6 +623,56 @@ fn search_tile<S: BatchClusterSource>(
             ),
             _ => None,
         };
+        if selector.ex_bits > 0
+            && let Some(cold) = cluster.data().cold_ex.as_ref()
+        {
+            let collect_started = std::time::Instant::now();
+            let plan = match collect_cold_plan(
+                selector,
+                cluster.data(),
+                cluster.invalid_mask(),
+                &query_ids,
+                &mut slots,
+                params.top_k,
+                cancel,
+                filter,
+                prepared_mask.as_deref(),
+                &mut diagnostics,
+            ) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    let message = error.to_string();
+                    for &index in &query_ids {
+                        slots[index].fail(RabitqError::Io(message.clone()));
+                    }
+                    continue;
+                }
+            };
+            t_scan += collect_started.elapsed();
+            diagnostics.query_cluster_visits += query_ids.len();
+            for &index in &query_ids {
+                slots[index].prepared.as_mut().unwrap().next_cluster += 1;
+            }
+            pending_cold.push(PendingCold {
+                position,
+                query_ids,
+                cold: Arc::clone(cold),
+                plan,
+            });
+            if pending_cold.len() >= COLD_GROUP
+                && !flush_pending_cold(
+                    source,
+                    &mut pending_cold,
+                    &mut slots,
+                    params.top_k,
+                    cancel,
+                    &mut diagnostics,
+                )
+            {
+                break;
+            }
+            continue;
+        }
         let scan_started = std::time::Instant::now();
         let scanned = scan_cluster_block_major(
             selector,
@@ -716,6 +776,7 @@ fn search_tile<S: BatchClusterSource>(
     }
 }
 
+#[derive(Clone, Copy)]
 struct ProbeConstants {
     query: usize,
     g_add: f32,
@@ -741,26 +802,29 @@ fn lut_view(query: &QueryPrecomputed) -> FastScanLutView<'_> {
     }
 }
 
-/// Two-phase scan for a cold v2 cluster: phase A collects the candidate lanes
-/// for every ready query with one range per cluster, phase B refines them.
-/// Heap thresholds from earlier clusters and per-query safe upper bounds keep
-/// phase A candidates small, while a single `get_ranges` per cluster removes
-/// the per-batch round-trip stalls.
-#[allow(clippy::too_many_arguments)]
-fn scan_cluster_cold(
+/// Collected cold-cluster candidate plan: per-query lane masks plus the union
+/// of candidate vector positions to fetch in one fused range call.
+struct ColdPlan {
+    masks: Vec<Vec<(usize, u32)>>,
+    positions: Vec<usize>,
+}
+
+struct PendingCold {
+    position: usize,
+    query_ids: Vec<usize>,
+    cold: Arc<crate::rabitq::segment::ColdExSource>,
+    plan: ColdPlan,
+}
+
+const COLD_GROUP: usize = 8;
+
+fn cold_probes(
     index: &IvfRabitqIndex,
     cluster: &ClusterData,
-    cold: &crate::rabitq::segment::ColdExSource,
-    invalid: &InvalidMask,
+    slots: &[QuerySlot],
     query_ids: &[usize],
-    slots: &mut [QuerySlot],
-    top_k: usize,
-    cancel: Option<&AtomicBool>,
-    filter: Option<KeyFilter<'_>>,
-    prepared_mask: Option<&super::PreparedClusterMask>,
-    diagnostics: &mut BatchSearchDiagnostics,
-) -> bool {
-    let probes: Vec<_> = query_ids
+) -> Vec<ProbeConstants> {
+    query_ids
         .iter()
         .map(|&query| {
             let rotated = &slots[query]
@@ -781,16 +845,31 @@ fn scan_cluster_cold(
                 dot_centroid,
             }
         })
-        .collect();
+        .collect()
+}
+
+/// Phase A for one cold cluster: scan binary codes, seed safe upper bounds and
+/// collect candidate lanes/positions without touching object storage.
+fn collect_cold_plan(
+    index: &IvfRabitqIndex,
+    cluster: &ClusterData,
+    invalid: &InvalidMask,
+    query_ids: &[usize],
+    slots: &mut [QuerySlot],
+    top_k: usize,
+    cancel: Option<&AtomicBool>,
+    filter: Option<KeyFilter<'_>>,
+    prepared_mask: Option<&super::PreparedClusterMask>,
+    diagnostics: &mut BatchSearchDiagnostics,
+) -> Result<ColdPlan, RabitqError> {
+    let probes = cold_probes(index, cluster, slots, query_ids);
     let batch_size = simd::FASTSCAN_BATCH_SIZE;
-    let batch_count = cluster.num_vectors.div_ceil(batch_size);
     let mut masks: Vec<Vec<(usize, u32)>> = vec![Vec::new(); probes.len()];
     let mut positions: Vec<usize> = Vec::new();
     let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    // Phase A: candidate discovery without touching object storage.
-    for batch_idx in 0..batch_count {
+    for batch_idx in 0..cluster.num_vectors.div_ceil(batch_size) {
         if is_cancelled(cancel) {
-            return false;
+            return Err(cancelled_error());
         }
         let start = batch_idx * batch_size;
         let actual = (cluster.num_vectors - start).min(batch_size);
@@ -814,7 +893,9 @@ fn scan_cluster_cold(
         diagnostics.block_reads += 1;
         diagnostics.shared_block_reuses += probes.len().saturating_sub(1);
         for (probe_index, probe) in probes.iter().enumerate() {
-            let (mut ip, mut estimates, mut bounds) = ([0.0; simd::FASTSCAN_BATCH_SIZE], [0.0; simd::FASTSCAN_BATCH_SIZE], [0.0; simd::FASTSCAN_BATCH_SIZE]);
+            let mut ip = [0.0; simd::FASTSCAN_BATCH_SIZE];
+            let mut estimates = [0.0; simd::FASTSCAN_BATCH_SIZE];
+            let mut bounds = [0.0; simd::FASTSCAN_BATCH_SIZE];
             {
                 let precomputed = &slots[probe.query]
                     .prepared
@@ -883,18 +964,25 @@ fn scan_cluster_cold(
             }
         }
     }
-    let fetched = match fetch_cold_positions(cold, &positions, diagnostics) {
-        Ok(fetched) => fetched,
-        Err(error) => {
-            let message = error.to_string();
-            for probe in &probes {
-                slots[probe.query].fail(RabitqError::Io(message.clone()));
-            }
-            return false;
-        }
-    };
-    // Phase B: refine with the fetched payloads.
-    for (probe_index, entries) in masks.iter().enumerate() {
+    Ok(ColdPlan { masks, positions })
+}
+
+/// Phase B: recompute the fastscan values for the recorded masks and refine
+/// with the fetched ex payloads.
+fn refine_cold_plan(
+    index: &IvfRabitqIndex,
+    cluster: &ClusterData,
+    query_ids: &[usize],
+    plan: &ColdPlan,
+    fetched: &std::collections::HashMap<usize, Vec<u8>>,
+    slots: &mut [QuerySlot],
+    top_k: usize,
+    cancel: Option<&AtomicBool>,
+    diagnostics: &mut BatchSearchDiagnostics,
+) -> bool {
+    let probes = cold_probes(index, cluster, slots, query_ids);
+    let batch_size = simd::FASTSCAN_BATCH_SIZE;
+    for (probe_index, entries) in plan.masks.iter().enumerate() {
         let probe = &probes[probe_index];
         for (batch_idx, mask) in entries {
             if is_cancelled(cancel) {
@@ -930,10 +1018,13 @@ fn scan_cluster_cold(
                 rest &= rest - 1;
                 let position = start + lane;
                 let Some(ex_bytes) = fetched.get(&position) else {
-                    slots[probe.query].fail(RabitqError::Io(format!(
-                        "cold v2 ex payload missing for position {position} after a successful fetch: segment={}",
-                        cold.key
-                    )));
+                    let message = format!(
+                        "cold v2 ex payload missing for position {position} after a successful fused fetch"
+                    );
+                    for &index in query_ids {
+                        slots[index]
+                            .fail(RabitqError::Io(message.clone()));
+                    }
                     return false;
                 };
                 let ex_dot = (index.ip_func)(
@@ -976,45 +1067,80 @@ fn scan_cluster_cold(
     true
 }
 
-/// One batched `get_ranges` for the whole cluster, with retry and CRC checks.
-/// Persistent failures are surfaced to the caller with the segment key and
-/// range count so the query reports the concrete storage cause.
-fn fetch_cold_positions(
-    cold: &crate::rabitq::segment::ColdExSource,
-    positions: &[usize],
+/// Fetch all pending plans with one fused range call per pack object, then
+/// refine each cluster. Errors are surfaced to every affected query.
+fn flush_pending_cold<S: BatchClusterSource>(
+    source: &S,
+    pending: &mut Vec<PendingCold>,
+    slots: &mut [QuerySlot],
+    top_k: usize,
+    cancel: Option<&AtomicBool>,
     diagnostics: &mut BatchSearchDiagnostics,
-) -> Result<std::collections::HashMap<usize, Vec<u8>>, RabitqError> {
-    if positions.is_empty() {
-        return Ok(std::collections::HashMap::new());
+) -> bool {
+    if pending.is_empty() {
+        return true;
     }
-    diagnostics.cold_positions += positions.len();
-    diagnostics.cold_bytes += positions.len() * cold.stride as usize;
-    let fetched = match cold.fetch(positions) {
-        Ok(fetched) => fetched,
-        Err(first) => {
-            if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
-                eprintln!("[cold-fetch-retry] {}", first);
+    let index = source.selector();
+    let requests: Vec<_> = pending
+        .iter()
+        .map(|pending| (Arc::clone(&pending.cold), pending.plan.positions.clone()))
+        .collect();
+    let handle = pending[0].cold.handle.clone();
+    let fetched = crate::rabitq::segment::block_on_future(
+        &handle,
+        crate::rabitq::segment::fetch_cold_many(&requests),
+    );
+    let mut maps = match fetched {
+        Ok(maps) => maps,
+        Err(error) => {
+            let message = error.to_string();
+            for item in pending.iter() {
+                for &query in &item.query_ids {
+                    slots[query].fail(RabitqError::Io(message.clone()));
+                }
             }
-            cold.fetch(positions).map_err(|second| {
-                RabitqError::Io(format!(
-                    "cold v2 ex range read failed after retry: segment={} positions={} first={} second={}",
-                    cold.key,
-                    positions.len(),
-                    first,
-                    second
-                ))
-            })?
+            pending.clear();
+            return false;
         }
     };
-    if fetched.len() != positions.len() {
-        return Err(RabitqError::Io(format!(
-            "cold v2 ex range read returned {} payloads for {} positions: segment={}",
-            fetched.len(),
-            positions.len(),
-            cold.key
-        )));
+    for (position_index, item) in pending.iter().enumerate() {
+        let Some(map) = maps.get_mut(position_index) else {
+            continue;
+        };
+        let cold = Arc::clone(&item.cold);
+        let bytes = item.plan.positions.len();
+        diagnostics.cold_positions += bytes;
+        diagnostics.cold_bytes += bytes * cold.stride as usize;
+        let view = match source.cluster(item.position, cancel, diagnostics) {
+            Ok(view) => view,
+            Err(error) => {
+                let message = error.to_string();
+                for &query in &item.query_ids {
+                    slots[query].fail(RabitqError::Io(format!(
+                        "cold v2 cluster reload failed: cluster_position={} error={message}",
+                        item.position
+                    )));
+                }
+                continue;
+            }
+        };
+        if !refine_cold_plan(
+            index,
+            view.data(),
+            &item.query_ids,
+            &item.plan,
+            map,
+            slots,
+            top_k,
+            cancel,
+            diagnostics,
+        ) {
+            pending.clear();
+            return false;
+        }
     }
-    Ok(positions.iter().copied().zip(fetched).collect())
+    pending.clear();
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1030,21 +1156,6 @@ fn scan_cluster_block_major(
     prepared_mask: Option<&super::PreparedClusterMask>,
     diagnostics: &mut BatchSearchDiagnostics,
 ) -> bool {
-    if let Some(cold) = cluster.cold_ex.as_ref() {
-        return scan_cluster_cold(
-            index,
-            cluster,
-            cold,
-            invalid,
-            query_ids,
-            slots,
-            top_k,
-            cancel,
-            filter,
-            prepared_mask,
-            diagnostics,
-        );
-    }
     let probes: Vec<_> = query_ids
         .iter()
         .map(|&query| {

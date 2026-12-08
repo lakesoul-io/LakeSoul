@@ -206,9 +206,20 @@ Measured on GIST-960 (nlist=1024, nprobe=64, bits=7):
 |---|---:|---:|---:|
 | v1 split, L2=1GiB | 0.9564 | 150.5 / 5.8ms | 0 (mmap) |
 | **v2 split, L2=1GiB** | **0.9564** | **152.2 / 5.7ms** | 0 (mmap) |
-| v2 cold, L2=1MiB (one range per cluster) | **0.9564** | 13.5 / 74ms | **~0.55–0.64MB** |
+| v2 cold, L2=1MiB (one range per cluster) | **0.9564** | 13.5 / 74ms | ~0.55–0.64MB |
+| v2 cold, fused ranges per pack (group 8) | **0.9564** | **22.7 / 40.8ms** | ~0.63–0.69MB |
 
-Deep-Image-96 (nlist=1024, nprobe=32, bits=7, L2=1MiB): recall **0.9489** (same as default), **16.2 QPS / 62ms** per query with one range per cluster, ex reads **~0.25–0.29MB** per query (hundreds of KB). Cold candidate ex reads now use one `get_ranges` per cluster (two-phase scan): GIST single-query latency drops from 346ms to 74ms and Deep from 1.08s to 62ms.
+Deep-Image-96 (nlist=1024, nprobe=32, bits=7, L2=1MiB): recall **0.9489** (same as default), **27.0 QPS / 36.4ms** per query with fused pack ranges, ex reads ~0.25–0.29MB per query (hundreds of KB). Cold candidate ex reads moved from one range per batch to one range per cluster, then fuse the candidate ranges of a group (default 8) of clusters per pack object into a single `get_ranges`: GIST single-query latency 346ms -> 74ms -> **40.8ms**, Deep 1.08s -> 62ms -> **36.4ms**.
+
+Coverage (v2 + split, cold path at L2=1MiB or warm path at L2=1GiB, nlist=1024):
+
+| Dataset / bits | Path | recall |
+|---|---|---:|
+| GIST-960 / bits=3 | cold (L2=1MiB, nprobe=64) | 0.9161 (same as default) |
+| GloVe-200 / bits=7 | cold (L2=1MiB, nprobe=512) | 0.9718 (same as default) |
+| GIST-960 / bits=1 | warm (L2=1GiB, nprobe=64) | 0.7459 (same as default) |
+| GIST-960 / bits=5 | warm (L2=1GiB, nprobe=64) | 0.9507 |
+| GIST-960 / bits=9 | warm (L2=1GiB, nprobe=64) | 0.9563 |
 
 Cold reads are measured as ex payload bytes actually fetched by ranges per query; earlier global-counter estimates were inflated by concurrent tiles and are replaced by per-tile diagnostics.
 

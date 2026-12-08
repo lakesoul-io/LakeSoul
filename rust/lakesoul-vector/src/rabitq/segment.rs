@@ -336,7 +336,7 @@ pub fn validate_cached_ex(
     payload: u32,
 ) -> bool {
     let prefix = if len_prefix { 8 } else { 0 };
-    stride >= 8
+    (stride == 0 || stride >= 8)
         && body_start
             .saturating_add(ex_base)
             .saturating_add(prefix + u64::from(payload))
@@ -911,7 +911,11 @@ pub async fn read_segment_full_with_split(
 ) -> Result<ClusterSegmentData, RabitqError> {
     let cache_key = istore.segment_cache_key(key);
     let bytes = istore.segment_bytes(key).await?;
-    let mut data = decode_segment_bytes_split(&bytes, !split)?;
+    let mut data = if is_v2_bytes(&bytes) {
+        decode_segment_v2_full(&bytes, !split)?
+    } else {
+        decode_segment_bytes_split(&bytes, !split)?
+    };
     if split {
         data.ex_split_key = Some(cache_key);
     }
@@ -1516,6 +1520,92 @@ impl ColdExSource {
         let start = self.ex_base + position as u64 * self.stride as u64;
         start..start + self.stride as u64
     }
+}
+
+/// Fused cold fetch for several segments: ranges are grouped per pack object
+/// and issued as one `get_ranges` call per object, cutting the per-cluster
+/// round trips. Every payload is CRC-verified before being returned.
+pub async fn fetch_cold_many(
+    requests: &[(Arc<ColdExSource>, Vec<usize>)],
+) -> Result<Vec<std::collections::HashMap<usize, Vec<u8>>>, RabitqError> {
+    use std::collections::HashMap;
+    struct Group {
+        path: object_store::path::Path,
+        store: Arc<dyn ObjectStore>,
+        ranges: Vec<Range<u64>>,
+        checks: Vec<(usize, usize, usize)>,
+    }
+    let mut groups: HashMap<String, Group> = HashMap::new();
+    for (request_index, (source, positions)) in requests.iter().enumerate() {
+        if positions.is_empty() {
+            continue;
+        }
+        let istore = IndexStore::new(Arc::clone(&source.store), source.prefix.clone());
+        let (path, base) = if let Some((pack, offset, _len)) =
+            parse_pack_segment_ref(&source.key)
+        {
+            (istore.full_path(pack), offset)
+        } else {
+            (istore.full_path(&source.key), 0)
+        };
+        let key = path.to_string();
+        let group = groups.entry(key).or_insert_with(|| Group {
+            path,
+            store: Arc::clone(&source.store),
+            ranges: Vec::new(),
+            checks: Vec::new(),
+        });
+        for &position in positions {
+            let relative = source.ex_base + position as u64 * source.stride as u64;
+            let start = base.saturating_add(relative);
+            let range_index = group.ranges.len();
+            group.ranges.push(start..start + source.stride as u64);
+            group.checks.push((request_index, position, range_index));
+        }
+    }
+    let mut results: Vec<std::collections::HashMap<usize, Vec<u8>>> =
+        (0..requests.len()).map(|_| std::collections::HashMap::new()).collect();
+    for (key, group) in groups {
+        let chunks = group
+            .store
+            .get_ranges(&group.path, &group.ranges)
+            .await
+            .map_err(|error| {
+                RabitqError::Io(format!(
+                    "cold v2 fused ex fetch failed: object={} ranges={} error={error}",
+                    key,
+                    group.ranges.len()
+                ))
+            })?;
+        if chunks.len() != group.ranges.len() {
+            return Err(RabitqError::Io(format!(
+                "cold v2 fused ex fetch returned {} payloads for {} ranges: object={}",
+                chunks.len(),
+                group.ranges.len(),
+                key
+            )));
+        }
+        for ((request_index, position, range_index), bytes) in
+            group.checks.into_iter().zip(chunks)
+        {
+            let source = &requests[request_index].0;
+            let expected = source.crcs.get(position).copied().ok_or_else(|| {
+                RabitqError::Io(format!(
+                    "cold v2 ex crc table missing entry: segment={} position={}",
+                    source.key, position
+                ))
+            })?;
+            if crc32fast::hash(&bytes) != expected {
+                return Err(RabitqError::Io(format!(
+                    "cold v2 ex checksum mismatch: segment={} position={} object={}",
+                    source.key, position, key
+                )));
+            }
+            let _ = range_index;
+            results[request_index].insert(position, bytes.to_vec());
+        }
+    }
+    Ok(results)
 }
 
 /// Build the cold source for one v2 segment.
