@@ -507,6 +507,7 @@ async fn seed(
         .build();
     let index = crate::vector_index::VectorIndexTableConfig {
         column: "vec".into(),
+        name: None,
         params: crate::vector_index::VectorIndexParams {
             dim: 8,
             nlist: 4,

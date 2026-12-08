@@ -103,6 +103,14 @@ impl IndexManagementConfig {
 pub struct IndexTableConfig<S> {
     /// Indexed column name (must exist in the table schema).
     pub column: String,
+    /// PostgreSQL index name assigned by `CREATE INDEX`.
+    ///
+    /// LakeSoul identifies an index by `(kind, column)`; the name is only a
+    /// catalog identity.  Declarations created by Spark, Flink or the Python
+    /// SDK leave it unset, and the PostgreSQL front end reports the default
+    /// `<table>_<column>_idx` name for them.  Other engines ignore the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Kind-specific parameters (dim/nlist/... or tokenizer/...).
     #[serde(flatten)]
     pub params: S,
@@ -194,6 +202,7 @@ mod tests {
     fn roundtrips_through_the_property_value() {
         let configs = vec![IndexTableConfig {
             column: "vec".to_string(),
+            name: None,
             params: TestParams { dim: 4 },
             management: IndexManagementConfig {
                 rebuild_mode: "none".to_string(),

@@ -32,6 +32,7 @@ fn text_schema() -> SchemaRef {
 fn text_configs() -> Vec<crate::text_index::TextIndexTableConfig> {
     vec![crate::text_index::TextIndexTableConfig {
         column: "body".to_string(),
+        name: None,
         params: crate::text_index::TextIndexParams {
             tokenizer: "jieba".to_string(),
             with_positions: true,

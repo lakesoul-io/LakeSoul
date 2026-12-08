@@ -209,21 +209,35 @@ def test_pgvector_index_ddl_refusals(connector):
                 f"CREATE TABLE {table} (id bigint primary key, embedding vector(3))"
             )
             statements = [
-                f"CREATE INDEX {table}_btree ON {table} USING btree (embedding)",
-                f"CREATE INDEX {table}_cosine ON {table} "
-                "USING hnsw (embedding vector_cosine_ops)",
-                f"CREATE INDEX {table}_multi ON {table} "
-                "USING hnsw (embedding, embedding)",
-                f"DROP INDEX {table}_missing",
-                f"ALTER TABLE {table} SET (vector_index_columns = '[]')",
+                (
+                    f"CREATE INDEX {table}_btree ON {table} USING btree (embedding)",
+                    "0A000",
+                ),
+                (
+                    f"CREATE INDEX {table}_cosine ON {table} "
+                    "USING hnsw (embedding vector_cosine_ops)",
+                    "0A000",
+                ),
+                (
+                    f"CREATE INDEX {table}_multi ON {table} "
+                    "USING hnsw (embedding, embedding)",
+                    "0A000",
+                ),
+                # DROP INDEX is supported now; a missing name keeps
+                # PostgreSQL's undefined_object.
+                (f"DROP INDEX {table}_missing", "42704"),
+                (
+                    f"ALTER TABLE {table} SET (vector_index_columns = '[]')",
+                    "0A000",
+                ),
             ]
             try:
-                for sql in statements:
+                for sql, expected in statements:
                     try:
                         cursor.execute(sql)
                         raise AssertionError(f"must be refused: {sql}")
                     except Exception as error:
-                        assert_sqlstate("0A000", error)
+                        assert_sqlstate(expected, error)
             finally:
                 cursor.execute(f"DROP TABLE IF EXISTS {table}")
 

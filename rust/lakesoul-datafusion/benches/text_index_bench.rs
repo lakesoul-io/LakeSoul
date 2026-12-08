@@ -724,6 +724,7 @@ fn text_config(args: &Args) -> TextIndexConfig {
 fn table_config(args: &Args, rebuild_mode: &str, ratio: f32) -> TextIndexTableConfig {
     TextIndexTableConfig {
         column: DOC_COLUMN.to_string(),
+        name: None,
         params: TextIndexParams {
             tokenizer: args.tokenizer.clone(),
             with_positions: args.with_positions,

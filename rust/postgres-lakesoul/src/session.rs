@@ -765,6 +765,13 @@ impl PgSessionFactory {
             Arc::clone(&self.meta_client),
             identity.database.clone(),
         ));
+        // Index declarations live in `{kind}_index_columns`; the PostgreSQL
+        // catalog derives `pg_class`/`pg_index`/`pg_indexes` rows from the
+        // same session-local snapshot.
+        let index_catalog = Arc::new(crate::pg_index::PgIndexCatalog::new(
+            Arc::clone(&self.meta_client),
+            identity.database.clone(),
+        ));
 
         // Report the table's vector columns as the pgvector `vector` type on
         // the wire.  The provider tags the declared vector columns with this
@@ -881,6 +888,9 @@ impl PgSessionFactory {
         config.set_extension(Arc::new(crate::comment::PgCommentCatalog(Arc::clone(
             &comment_catalog,
         ))));
+        config.set_extension(Arc::new(crate::pg_index::PgIndexCatalogExtension(
+            Arc::clone(&index_catalog),
+        )));
         let mut builder =
             SessionStateBuilder::new_from_existing(state).with_config(config);
         let mut planners = builder.relation_planners().take().unwrap_or_default();
@@ -891,6 +901,7 @@ impl PgSessionFactory {
             policy.clone(),
             Arc::clone(&comment_catalog),
             Arc::clone(&view_catalog),
+            Arc::clone(&index_catalog),
         )));
         builder = builder.with_relation_planners(planners);
         if let Some(policy) = &policy {
@@ -939,6 +950,7 @@ impl PgSessionFactory {
                         .push((table.table_name.clone(), table.domain.clone()));
                 }
                 comment_catalog.replace_tables(&tables);
+                index_catalog.replace_tables(&tables);
             }
             Err(error) => tracing::warn!(
                 database = %identity.database,
@@ -1026,6 +1038,7 @@ impl PgSessionFactory {
             policy.clone(),
             Arc::clone(&comment_catalog),
             Arc::clone(&view_catalog),
+            Arc::clone(&index_catalog),
         );
         // pgvector syntax (`<->`, `<#>`, `<=>` and `'[...]'` literals).  The
         // install rebuilds the state from the existing one, so the LakeSoul

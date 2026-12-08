@@ -588,7 +588,10 @@ pub(crate) fn plan_alter(
         };
         properties.insert(
             VECTOR_INDEX_COLUMNS_KEY.to_string(),
-            serde_json::Value::String(canonical),
+            serde_json::Value::String(crate::index_ddl::inherit_index_names(
+                &canonical,
+                vector_before.as_deref(),
+            )),
         );
         let next =
             vector_index_epoch(&serde_json::to_string(&properties).unwrap_or_default())
@@ -616,7 +619,10 @@ pub(crate) fn plan_alter(
             Some(canonical) => {
                 properties.insert(
                     TEXT_INDEX_COLUMNS_KEY.to_string(),
-                    serde_json::Value::String(canonical),
+                    serde_json::Value::String(crate::index_ddl::inherit_index_names(
+                        &canonical,
+                        text_before.as_deref(),
+                    )),
                 );
             }
             None => {

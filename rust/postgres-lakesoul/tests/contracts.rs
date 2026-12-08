@@ -68,6 +68,9 @@ mod dropped_identity_contract;
 #[path = "contracts/harness_cleanup_contract.rs"]
 mod harness_cleanup_contract;
 
+#[path = "contracts/index_catalog_contract.rs"]
+mod index_catalog_contract;
+
 #[path = "contracts/index_ddl_contract.rs"]
 mod index_ddl_contract;
 

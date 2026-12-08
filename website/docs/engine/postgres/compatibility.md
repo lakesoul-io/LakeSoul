@@ -28,12 +28,12 @@ covered today.
 | Area | Statements |
 | --- | --- |
 | Queries | `SELECT` with joins, aggregates, windows, CTEs, `UNION`/`INTERSECT`/`EXCEPT`, subqueries |
-| DDL | `CREATE DATABASE [IF NOT EXISTS]` for LakeSoul namespaces, `CREATE SCHEMA [IF NOT EXISTS]`, `DROP SCHEMA [IF EXISTS]` for empty schemas, `CREATE TABLE`, `CREATE TABLE AS`, session-local `CREATE TEMP TABLE [AS]`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW ... AS`, `DROP TABLE`/`DROP VIEW`, view rename, `ALTER TABLE` schema evolution (add/widen columns, `SET`/`RESET` supported options), `COMMENT ON TABLE/COLUMN`, `CREATE TABLE ... COMMENT`, `ADD COLUMN ... COMMENT`, `CREATE INDEX` for vector/text declarations, `REINDEX TABLE`, primary keys, `PARTITIONED BY`, `WITH (...)` |
+| DDL | `CREATE DATABASE [IF NOT EXISTS]` for LakeSoul namespaces, `CREATE SCHEMA [IF NOT EXISTS]`, `DROP SCHEMA [IF EXISTS]` for empty schemas, `CREATE TABLE`, `CREATE TABLE AS`, session-local `CREATE TEMP TABLE [AS]`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW ... AS`, `DROP TABLE`/`DROP VIEW`, view rename, `ALTER TABLE` schema evolution (add/widen columns, `SET`/`RESET` supported options), `COMMENT ON TABLE/COLUMN`, `CREATE TABLE ... COMMENT`, `ADD COLUMN ... COMMENT`, `CREATE INDEX` for vector/text declarations, `DROP INDEX`, `REINDEX TABLE`/`REINDEX INDEX`, primary keys, `PARTITIONED BY`, `WITH (...)` |
 | Writes | `INSERT ... VALUES` and `INSERT ... SELECT` (both with `RETURNING *`/column references), `COPY ... FROM STDIN` (TEXT, CSV and binary) and `COPY ... TO STDOUT` (TEXT, CSV and binary), `UPDATE` on primary-key tables (CDC writes a tombstone plus a new row version), the single-source equality form of `UPDATE ... FROM` that dbt snapshots use (other shapes are refused), `DELETE` (CDC tombstone, partition clear or partition rewrite) and `TRUNCATE` (including `PARTITION (...)`), `ON CONFLICT DO NOTHING`, general `ON CONFLICT ... DO UPDATE` (partial column lists, expressions and conflict `WHERE`) |
 | Security | Row-level security (`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`), `CREATE`/`ALTER`/`DROP POLICY`, column-level `GRANT`/`REVOKE`, `pg_policy`/`pg_policies`, `pg_class.relacl`, `information_schema.table_privileges`/`column_privileges` and the `has_*_privilege` functions; requires `--rbac` |
 | Subscriptions | `CREATE SUBSCRIPTION`, `ALTER SUBSCRIPTION ... ENABLE/DISABLE`, `DROP SUBSCRIPTION` for logical replication into a LakeSoul CDC table |
 | Transactions | Autocommit and `READ COMMITTED`; `BEGIN`/`COMMIT`/`ROLLBACK` with deferred publication for LakeSoul writes |
-| Catalog | `pg_catalog`, `information_schema`, `psql \d`/`\dt`/`\l`/`\dn`, `pg_cursors`, `pg_settings`, `pg_roles`, `pg_description`, `pg_views`, `pg_get_viewdef`, `current_database()`, `current_user`/`session_user`, `to_regtype`, `current_setting`/`set_config`, SQLAlchemy reflection through the `psycopg2` dialect |
+| Catalog | `pg_catalog`, `information_schema`, `psql \d`/`\dt`/`\l`/`\dn`, `pg_cursors`, `pg_settings`, `pg_roles`, `pg_description`, `pg_views`, `pg_get_viewdef`, `pg_index`, `pg_indexes`, `pg_get_indexdef`, psql `\di`/`\d` index sections, `current_database()`, `current_user`/`session_user`, `to_regtype`, `current_setting`/`set_config`, SQLAlchemy reflection through the `psycopg2` dialect |
 | Session | `SHOW`/`SHOW ALL`, `SET TIME ZONE`, `statement_timeout`, `search_path`, `ivfflat.probes`, `RESET`, `DISCARD ALL` |
 | Reporting | `date_trunc`, `date_part`/`extract`, `to_char` with PostgreSQL date/time patterns, `generate_series`, `DISTINCT ON`, `ROLLUP`/`GROUPING SETS`/`CUBE` |
 | Vector | `vector(n)`, `<->`, `<#>`, `<=>`, `ORDER BY ... LIMIT k`, exact fallback, ANN |
@@ -64,6 +64,22 @@ PostgreSQL. `COMMENT ON TABLE`/`COLUMN`, `CREATE TABLE ... COMMENT` and
 read them. View and schema comments are not stored. Relation and schema names
 may not contain `.` (it would make `schema.table` keys ambiguous), and schema
 names starting with `pg_` are reserved.
+
+Vector and text indexes are named PostgreSQL relations. `CREATE INDEX name`
+stores the name in the `{kind}_index_columns` declaration entry; declarations
+created by Spark, Flink or the Python SDK carry no name and are reported under
+PostgreSQL's default `<table>_<column>_idx` name. `DROP INDEX` and
+`REINDEX INDEX` resolve that name, `pg_class` reports each index with
+`relkind = 'i'` and sets `relhasindex` on its table, `pg_index`/`pg_indexes`
+expose the catalog rows and `pg_get_indexdef` the definition. psql `\di`
+lists them and `\d table` shows the `Indexes:` section; describing an index
+itself with `\d index_name` is not implemented. `CREATE INDEX`
+enforces index-name uniqueness against the schema's tables, views and
+indexes; a concurrent create in another connection, or a name embedded
+directly in a declaration, can still bypass that check. An index created by
+another engine keeps its default name; drop and recreate it to choose one.
+Removing a text declaration with `ALTER TABLE ... SET (text_index_columns =
+'[]')` does not delete its files; use `DROP INDEX`.
 
 A custom schema records the creating user and domain. Namespace readers may
 use it, but only its owner or a domain administrator may create objects in it
@@ -104,9 +120,9 @@ These return SQLSTATE `0A000` rather than being silently ignored:
 - `REPEATABLE READ` and `SERIALIZABLE`
 - `LIKE`, `CLONE`, `INHERITS`
 - Column defaults, `UNIQUE`, `CHECK` and `FOREIGN KEY` constraints
-- btree/hash/GiST/BRIN indexes, expression, multi-column and partial indexes
-- `DROP INDEX`, `REINDEX INDEX/SCHEMA/DATABASE` (use the per-column
-  `lakesoul_drop_vector_index` function and `REINDEX TABLE`)
+- btree/hash/GiST/BRIN indexes, expression, multi-column and partial indexes,
+  `REINDEX SCHEMA/DATABASE` and `ALTER INDEX ... RENAME`; use `REINDEX TABLE`
+  or `REINDEX INDEX` for the declared vector/text indexes
 - `CREATE SCHEMA AUTHORIZATION`, `DROP SCHEMA ... CASCADE`, `ALTER SCHEMA`,
   `COMMENT ON SCHEMA` and `COMMENT ON VIEW`; empty the schema with
   `DROP TABLE`/`DROP VIEW` first

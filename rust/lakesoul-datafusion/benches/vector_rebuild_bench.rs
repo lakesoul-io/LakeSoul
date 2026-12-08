@@ -2028,6 +2028,7 @@ fn table_config(
 ) -> VectorIndexTableConfig {
     VectorIndexTableConfig {
         column: VEC_COLUMN.to_string(),
+        name: None,
         params: VectorIndexParams {
             dim,
             nlist: args.nlist,
@@ -2802,6 +2803,7 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
     //    explicit Arrow schema is what lets the same scenario store `Float16`.
     let config = VectorIndexTableConfig {
         column: VEC_COLUMN.to_string(),
+        name: None,
         params: VectorIndexParams {
             dim,
             nlist: args.nlist,

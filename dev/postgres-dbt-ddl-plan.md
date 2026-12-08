@@ -172,6 +172,13 @@ create table if not exists pg.views
   `viewowner`, `definition`); `pg_get_viewdef` supports the OID and text
   overloads. The adapter still lists relations through `pg_class`, which also
   keeps view columns available through `pg_attribute`.
+- `pg_index`/`pg_indexes`/`pg_get_indexdef` are synthesized from the
+  `{kind}_index_columns` declarations. The PostgreSQL name is stored in the
+  declaration entry (`"name"`); declarations from Spark/Flink/Python have no
+  name and are reported as `<table>_<column>_idx`. `pg_class` appends
+  `relkind = 'i'` rows and sets `relhasindex` on the owning table; `DROP INDEX`
+  and `REINDEX INDEX` resolve the same names. The adapter still returns empty
+  from `get_show_indexes` because its macro uses array operators.
 - Adapter changes:
   - `list_relations_without_caching` uses `pg_class`/`pg_namespace` and reports
     `view` for `relkind = 'v'`;
@@ -303,6 +310,9 @@ LakeSoul's `ALTER COLUMN TYPE` supports lossless widening.
 - View ACL is namespace-level; base-table ACLs still apply at scan time.
 - `pg_views`/`pg_get_viewdef` are available; dbt still lists relations through
   `pg_class`.
+- `pg_index`/`pg_indexes`/`pg_get_indexdef` are available; dbt's
+  `get_show_indexes` macro remains empty (array operators), but the catalog can
+  be queried directly.
 - Temp tables use local disk; capacity and stale-directory cleanup are
   operational concerns.
 - `sql_header` with test/snapshot CTAS is not supported.

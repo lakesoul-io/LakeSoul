@@ -114,6 +114,17 @@ fn properties_with_text_configs(
         other => other.to_string(),
     });
     let existing = parse_text_index_columns(existing.as_deref())?;
+    // A re-declaration from Spark/Flink/Python carries no PostgreSQL index
+    // name; keep the name already assigned to the same column.
+    let existing_names: HashMap<String, String> = existing
+        .iter()
+        .filter_map(|config| {
+            config
+                .name
+                .clone()
+                .map(|name| (config.column.clone(), name))
+        })
+        .collect();
     let replace: BTreeSet<&str> = configs
         .iter()
         .map(|config| config.column.as_str())
@@ -123,6 +134,11 @@ fn properties_with_text_configs(
         .filter(|config| !replace.contains(config.column.as_str()))
         .collect();
     merged.extend(configs.iter().cloned());
+    for config in &mut merged {
+        if config.name.is_none() {
+            config.name = existing_names.get(&config.column).cloned();
+        }
+    }
     object.insert(
         TEXT_INDEX_COLUMNS_KEY.to_string(),
         serde_json::Value::String(text_index_columns_to_json(&merged)),
@@ -193,6 +209,27 @@ pub async fn declare_text_index_for_table(
         );
     }
     crate::catalog::metadata_cache::invalidate_table(&namespace, &table_name);
+    // An explicit declaration claims its shards: clear a tombstone left by a
+    // previous DROP INDEX so the build can publish again.
+    let catalog = client.index_catalog::<TextSplitEntry>(IndexKind::Text);
+    let columns: BTreeSet<&str> = configs
+        .iter()
+        .map(|config| config.column.as_str())
+        .collect();
+    let index_root = format!(
+        "{}/_text_index/",
+        lakesoul_metadata::index_catalog::normalize_index_prefix(&table_info.table_path)
+            .trim_end_matches('/')
+    );
+    for prefix in catalog.list_dropped_under(&table_info.table_path).await? {
+        let Some(rest) = prefix.strip_prefix(index_root.as_str()) else {
+            continue;
+        };
+        let column = rest.split('/').next().unwrap_or_default();
+        if columns.contains(column) {
+            catalog.clear_dropped(&prefix).await?;
+        }
+    }
     Ok(())
 }
 
@@ -534,11 +571,31 @@ pub fn rebuild_text_index_for_table<'a>(
     primary_keys: &'a [String],
     object_store_options: SecretMap,
 ) -> LocalBoxFuture<'a, Result<usize>> {
+    rebuild_text_index_columns_for_table(
+        client,
+        table_info,
+        primary_keys,
+        None,
+        object_store_options,
+    )
+}
+
+/// Rebuild only the text indexes on `columns` (`None` means every declared
+/// column).  `REINDEX INDEX` uses this to leave the table's other text
+/// indexes untouched.
+pub fn rebuild_text_index_columns_for_table<'a>(
+    client: &'a lakesoul_metadata::MetaDataClient,
+    table_info: &'a TableInfo,
+    primary_keys: &'a [String],
+    columns: Option<Vec<String>>,
+    object_store_options: SecretMap,
+) -> LocalBoxFuture<'a, Result<usize>> {
     let future: LocalBoxFuture<'a, Result<usize>> =
         Box::pin(rebuild_text_index_for_table_impl(
             client,
             table_info.table_id.clone(),
             primary_keys,
+            columns.map(|columns| columns.into_iter().collect()),
             object_store_options,
         ));
     future
@@ -548,12 +605,20 @@ async fn rebuild_text_index_for_table_impl(
     client: &lakesoul_metadata::MetaDataClient,
     table_id: String,
     primary_keys: &[String],
+    columns: Option<BTreeSet<String>>,
     object_store_options: SecretMap,
 ) -> Result<usize> {
     let Some(table_info) = client.get_table_info_by_table_id(&table_id).await? else {
         bail!("table '{table_id}' not found");
     };
-    let configs = parse_text_index_from_table_properties(&table_info.properties)?;
+    let configs = parse_text_index_from_table_properties(&table_info.properties)?
+        .into_iter()
+        .filter(|config| {
+            columns
+                .as_ref()
+                .is_none_or(|columns| columns.contains(&config.column))
+        })
+        .collect::<Vec<_>>();
     if configs.is_empty() {
         return Ok(0);
     }
@@ -578,6 +643,9 @@ async fn rebuild_text_index_for_table_impl(
                 .collect();
         shards.sort_by(|a, b| a.0.cmp(&b.0));
         for (prefix, files) in shards {
+            // An explicit rebuild claims the shard: clear a pending drop
+            // tombstone before publishing a new generation.
+            catalog.clear_dropped(&prefix).await?;
             let result = lakesoul_io::text::builder::TextShardIndexBuilder::new(
                 store.clone(),
                 config.to_text_index_config(),
@@ -617,6 +685,245 @@ async fn rebuild_text_index_for_table_impl(
     Ok(rebuilt)
 }
 
+// ---------------------------------------------------------------------------
+// Dropping
+// ---------------------------------------------------------------------------
+
+/// Knobs for dropping one or more text indexes of a table.
+#[derive(Debug, Clone)]
+pub struct DropTextIndexOptions {
+    /// Columns whose `text_index_columns` entry should be removed.
+    pub columns: Vec<String>,
+    /// Delete the `_text_index/...` objects as well as the control plane.
+    pub purge_files: bool,
+    /// Protection period before deleting index objects.  The control plane
+    /// and caches are invalidated immediately; objects are kept this long so
+    /// readers that already resolved the old commit can finish.
+    pub grace: Duration,
+}
+
+impl Default for DropTextIndexOptions {
+    fn default() -> Self {
+        Self {
+            columns: Vec::new(),
+            purge_files: true,
+            grace: Duration::ZERO,
+        }
+    }
+}
+
+/// Result of [`drop_text_index_for_table`].
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct DropTextIndexReport {
+    pub table_name: String,
+    pub namespace: String,
+    pub columns: Vec<String>,
+    pub shards_dropped: usize,
+    pub objects_deleted: u64,
+    pub bytes_deleted: u64,
+    pub declaration_removed: bool,
+}
+
+/// Drop text indexes for a table the caller already resolved.
+///
+/// This is the counterpart of
+/// [`crate::vector_index::drop_vector_index_for_table`]: it removes the
+/// declaration entries, tombstones every shard of the dropped columns,
+/// deletes the control plane and (optionally) the index objects.  The
+/// tombstone is kept after the drop, like the vector drop, so a writer that
+/// still carries the old table properties cannot recreate a shard.
+pub async fn drop_text_index_for_table(
+    client: &lakesoul_metadata::MetaDataClient,
+    table_info: &TableInfo,
+    object_store_options: &HashMap<String, String>,
+    options: DropTextIndexOptions,
+) -> Result<DropTextIndexReport> {
+    let Some(table_info) = client
+        .get_table_info_by_table_id(&table_info.table_id)
+        .await?
+    else {
+        bail!("table '{}' not found", table_info.table_id);
+    };
+    let configured: BTreeSet<String> =
+        parse_text_index_from_table_properties(&table_info.properties)?
+            .into_iter()
+            .map(|config| config.column)
+            .collect();
+    if options.columns.is_empty() {
+        bail!("at least one column is required to drop a text index");
+    }
+    let missing: Vec<&String> = options
+        .columns
+        .iter()
+        .filter(|column| !configured.contains(*column))
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "column(s) {} are not text-indexed",
+            missing
+                .iter()
+                .map(|column| format!("'{column}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let column_set: BTreeSet<String> = options.columns.iter().cloned().collect();
+    let mut report = DropTextIndexReport {
+        table_name: table_info.table_name.clone(),
+        namespace: table_info.table_namespace.clone(),
+        columns: options.columns.clone(),
+        ..Default::default()
+    };
+
+    let catalog = client.index_catalog::<TextSplitEntry>(IndexKind::Text);
+    let index_root = format!(
+        "{}/_text_index/",
+        lakesoul_metadata::index_catalog::normalize_index_prefix(&table_info.table_path)
+            .trim_end_matches('/')
+    );
+    let mut shards = Vec::new();
+    for prefix in catalog.list_shards_under(&table_info.table_path).await? {
+        let Some(rest) = prefix.strip_prefix(index_root.as_str()) else {
+            continue;
+        };
+        let column = rest.split('/').next().unwrap_or_default();
+        if column_set.contains(column) {
+            shards.push(prefix);
+        }
+    }
+    report.shards_dropped = shards.len();
+
+    let store = if shards.is_empty() || !options.purge_files {
+        None
+    } else {
+        let mut store_options = object_store_options.clone();
+        if (table_info.table_path.starts_with("s3://")
+            || table_info.table_path.starts_with("s3a://"))
+            && !store_options.contains_key("fs.s3a.bucket")
+            && let Some(rest) = table_info
+                .table_path
+                .split_once("://")
+                .map(|(_, rest)| rest)
+            && let Some((bucket, _)) = rest.split_once('/')
+        {
+            store_options.insert("fs.s3a.bucket".to_string(), bucket.to_string());
+        }
+        Some(store_for_files(&table_info.table_path, &store_options)?)
+    };
+
+    // Phase 1: block new readers and builds before touching the declaration.
+    for prefix in &shards {
+        catalog.mark_dropped(prefix, "drop_text_index").await?;
+    }
+    // Phase 2: remove the declarations.  If this fails, roll the tombstones
+    // back so the index remains usable.
+    match remove_text_declarations(client, &table_info, &column_set).await {
+        Ok(removed) => report.declaration_removed = removed,
+        Err(error) => {
+            for prefix in &shards {
+                let _ = catalog.clear_dropped(prefix).await;
+            }
+            return Err(error);
+        }
+    }
+    crate::catalog::metadata_cache::invalidate_table(
+        &table_info.table_namespace,
+        &table_info.table_name,
+    );
+
+    // Phase 3: control plane and process-local caches.
+    for prefix in &shards {
+        catalog.delete_shard(prefix).await?;
+        lakesoul_io::index::cache::invalidate(IndexKind::Text, prefix).await;
+    }
+
+    if let Some(store) = store {
+        if !options.grace.is_zero() {
+            tokio::time::sleep(options.grace).await;
+        }
+        for prefix in &shards {
+            let (objects, bytes) =
+                crate::index::gc::delete_dropped_prefix_objects(&store, &catalog, prefix)
+                    .await?;
+            report.objects_deleted = report.objects_deleted.saturating_add(objects);
+            report.bytes_deleted = report.bytes_deleted.saturating_add(bytes);
+        }
+    }
+    Ok(report)
+}
+
+fn properties_without_text_columns(
+    properties: &str,
+    columns: &BTreeSet<String>,
+) -> Result<Option<String>> {
+    let mut properties: serde_json::Value = if properties.trim().is_empty() {
+        serde_json::Value::Object(serde_json::Map::new())
+    } else {
+        serde_json::from_str(properties)?
+    };
+    let Some(object) = properties.as_object_mut() else {
+        bail!("table properties are not a JSON object")
+    };
+    let Some(raw) = object.get(TEXT_INDEX_COLUMNS_KEY) else {
+        return Ok(None);
+    };
+    let mut configs: Vec<serde_json::Value> = match raw {
+        serde_json::Value::String(raw) => serde_json::from_str(raw)?,
+        value => serde_json::from_value(value.clone())?,
+    };
+    let before = configs.len();
+    configs.retain(|config| {
+        !config
+            .get("column")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|column| columns.contains(column))
+    });
+    if configs.len() == before {
+        return Ok(None);
+    }
+    if configs.is_empty() {
+        object.remove(TEXT_INDEX_COLUMNS_KEY);
+    } else {
+        object.insert(
+            TEXT_INDEX_COLUMNS_KEY.to_string(),
+            serde_json::Value::String(serde_json::to_string(&configs)?),
+        );
+    }
+    Ok(Some(serde_json::to_string(&properties)?))
+}
+
+async fn remove_text_declarations(
+    client: &lakesoul_metadata::MetaDataClient,
+    table_info: &TableInfo,
+    columns: &BTreeSet<String>,
+) -> Result<bool> {
+    let table_id = table_info.table_id.clone();
+    let mut expected = table_info.properties.clone();
+    for _ in 0..3 {
+        let Some(properties) = properties_without_text_columns(&expected, columns)?
+        else {
+            return Ok(false);
+        };
+        if client
+            .update_table_properties_if_unchanged(&table_id, &expected, &properties)
+            .await?
+        {
+            return Ok(true);
+        }
+        expected = client
+            .get_table_info_by_table_id(&table_id)
+            .await?
+            .ok_or_else(|| {
+                report!("table '{table_id}' disappeared while dropping text index")
+            })?
+            .properties;
+    }
+    bail!(
+        "table '{table_id}' properties kept changing while dropping the text \
+         index; retry"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,6 +934,22 @@ mod tests {
             Field::new("id", DataType::UInt64, false),
             Field::new("body", DataType::Utf8, true),
         ])
+    }
+
+    #[test]
+    fn redeclaring_keeps_the_postgres_index_name() {
+        let properties = r#"{"text_index_columns":"[{\"column\":\"body\",\"name\":\"docs_body_idx\"}]"}"#;
+        let config = TextIndexTableConfig {
+            column: "body".to_string(),
+            name: None,
+            params: TextIndexParams::default(),
+            management: crate::index::IndexManagementConfig::default(),
+        };
+        let updated = properties_with_text_configs(properties, &[config]).unwrap();
+        assert!(
+            updated.contains("docs_body_idx"),
+            "the name must survive a re-declaration: {updated}"
+        );
     }
 
     #[test]

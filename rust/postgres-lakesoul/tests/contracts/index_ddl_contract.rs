@@ -236,15 +236,10 @@ async fn index_ddl_creates_and_rebuilds() -> Result<()> {
                 format!("{error:?}").contains("0A000"),
                 "unexpected btree error: {error:?}"
             );
-            let error = h
-                .lake
+            // Named REINDEX rebuilds just that index.
+            h.lake
                 .execute("REINDEX INDEX index_ddl_late_vec", &[])
-                .await
-                .expect_err("named REINDEX must be refused");
-            ensure!(
-                format!("{error:?}").contains("0A000"),
-                "unexpected REINDEX error: {error:?}"
-            );
+                .await?;
             let error = h
                 .lake
                 .execute(
@@ -325,6 +320,34 @@ async fn index_udfs_require_table_ownership() -> Result<()> {
                     .is_some_and(|db| db.message().contains("permission denied")),
                 "unexpected drop-index error: {error}"
             );
+
+            // DROP INDEX / REINDEX INDEX use the same table DDL privilege.
+            alice
+                .batch_execute(&format!(
+                    "CREATE INDEX {table}_vec ON {table} USING hnsw (embedding)"
+                ))
+                .await?;
+            for sql in [
+                format!("DROP INDEX {table}_vec"),
+                format!("REINDEX INDEX {table}_vec"),
+            ] {
+                let error = bob
+                    .execute(&sql, &[])
+                    .await
+                    .expect_err("a read-only user must not change another table's index");
+                ensure!(
+                    error
+                        .as_db_error()
+                        .is_some_and(|db| db.message().contains("permission denied")),
+                    "unexpected index DDL error for {sql}: {error}"
+                );
+            }
+            alice
+                .batch_execute(&format!("REINDEX INDEX {table}_vec"))
+                .await?;
+            alice
+                .batch_execute(&format!("DROP INDEX {table}_vec"))
+                .await?;
 
             alice.batch_execute(&format!("DROP TABLE {table}")).await?;
             Ok(())

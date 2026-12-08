@@ -15,12 +15,16 @@
 //! * `CREATE INDEX ... USING gin (body)` declares a text index;
 //! * `REINDEX TABLE t` (rewritten to a sentinel by [`rewrite`]) rebuilds
 //!   every declared index of the table;
-//! * `SELECT lakesoul_rebuild_index('t', 'all')` is the same operation from
+//! * `REINDEX INDEX name` rebuilds one declared index;
+//! * `DROP INDEX name` removes one declaration and its index data;
+//! * `SELECT lakesoul_rebuild_index('t', 'all')` is the same rebuild from
 //!   SQL.
 //!
-//! Index names are PostgreSQL syntax compatibility only: LakeSoul identifies
-//! an index by `(table, column)`, so this module deliberately does not store
-//! the name (and `DROP INDEX` / `REINDEX INDEX` stay unsupported).
+//! LakeSoul identifies an index by `(table, kind, column)`.  The PostgreSQL
+//! name is stored in the declaration entry (`"name"` in the JSON array), so
+//! `DROP INDEX` / `REINDEX INDEX` can resolve a name back to that identity.
+//! Declarations created by Spark/Flink/Python carry no name and are reported
+//! under PostgreSQL's default `<table>_<column>_idx` name.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -36,25 +40,28 @@ use datafusion::logical_expr::{
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
     CreateIndex, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Ident,
-    IndexOption, IndexType, ObjectName, SelectItem, SetExpr, Statement, Value,
+    IndexOption, IndexType, ObjectName, ObjectType, SelectItem, SetExpr, Statement,
+    Value,
 };
 use datafusion_postgres::QueryHook;
 use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire;
+use lakesoul_common::IndexKind;
 use lakesoul_common::misc::SecretMap;
 use lakesoul_datafusion::datasource::table_provider::LakeSoulTableProvider;
 use lakesoul_datafusion::index_maintenance::build_pending_indices_for_table_with_options;
 use lakesoul_datafusion::text_index::{
-    TextIndexTableConfig, declare_text_index_for_table, parse_text_index_columns,
-    rebuild_text_index_for_table, text_index_columns_to_json,
-    validate_text_index_configs,
+    DropTextIndexOptions, TextIndexTableConfig, declare_text_index_for_table,
+    drop_text_index_for_table, parse_text_index_columns,
+    rebuild_text_index_columns_for_table, rebuild_text_index_for_table,
+    text_index_columns_to_json, validate_text_index_configs,
 };
 use lakesoul_datafusion::vector_index::{
     DropVectorIndexOptions, VECTOR_INDEX_COLUMNS_KEY, VectorIndexTableConfig,
     declare_vector_index_for_table, drop_vector_index_for_table,
     mark_vector_index_available_for_table, parse_vector_index_columns,
-    rebuild_vector_index_for_table, validate_vector_index_configs,
-    vector_index_columns_to_json,
+    rebuild_vector_index_columns_for_table, rebuild_vector_index_for_table,
+    validate_vector_index_configs, vector_index_columns_to_json,
 };
 use lakesoul_metadata::MetaDataClientRef;
 use lakesoul_metadata_proto::entity::TableInfo;
@@ -68,8 +75,11 @@ use crate::pg_error::user_error;
 
 const FEATURE_NOT_SUPPORTED: &str = "0A000";
 const UNDEFINED_TABLE: &str = "42P01";
+const UNDEFINED_OBJECT: &str = "42704";
 const UNDEFINED_COLUMN: &str = "42703";
 const DUPLICATE_OBJECT: &str = "42710";
+const DUPLICATE_TABLE: &str = "42P07";
+const WRONG_OBJECT_TYPE: &str = "42809";
 const INVALID_TABLE_DEFINITION: &str = "42P16";
 const INVALID_PARAMETER_VALUE: &str = "22023";
 const INTERNAL_ERROR: &str = "XX000";
@@ -138,6 +148,11 @@ pub(crate) fn canonical_index_property(
             if configs.is_empty() {
                 return Ok(None);
             }
+            for config in &configs {
+                if let Some(name) = &config.name {
+                    validate_index_name(name)?;
+                }
+            }
             validate_vector_index_configs(&configs, schema, primary_keys)
                 .map_err(|error| index_definition_error(table, error.to_string()))?;
             Ok(Some(vector_index_columns_to_json(&configs)))
@@ -152,6 +167,11 @@ pub(crate) fn canonical_index_property(
             if configs.is_empty() {
                 return Ok(None);
             }
+            for config in &configs {
+                if let Some(name) = &config.name {
+                    validate_index_name(name)?;
+                }
+            }
             validate_text_index_configs(&configs, schema, primary_keys)
                 .map_err(|error| index_definition_error(table, error.to_string()))?;
             Ok(Some(text_index_columns_to_json(&configs)))
@@ -161,6 +181,69 @@ pub(crate) fn canonical_index_property(
             format!("unknown index property \"{other}\""),
         )),
     }
+}
+
+/// Keep the PostgreSQL name of an unchanged declaration when a rewritten
+/// `{kind}_index_columns` value omits it.
+///
+/// `ALTER TABLE ... SET` and the Python/Spark re-declaration paths rebuild the
+/// JSON from column/kind parameters; the name is a PostgreSQL-only field and
+/// must not be dropped by a writer that does not know about it.
+pub(crate) fn inherit_index_names(canonical: &str, previous: Option<&str>) -> String {
+    let Some(previous) = previous else {
+        return canonical.to_string();
+    };
+    let parse = |raw: &str| -> Vec<serde_json::Value> {
+        let value = match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(value) => value,
+            Err(_) => return Vec::new(),
+        };
+        match value {
+            serde_json::Value::String(inner) => {
+                serde_json::from_str::<Vec<serde_json::Value>>(&inner).unwrap_or_default()
+            }
+            serde_json::Value::Array(entries) => entries,
+            _ => Vec::new(),
+        }
+    };
+    let names: HashMap<String, String> = parse(previous)
+        .into_iter()
+        .filter_map(|entry| {
+            Some((
+                entry.get("column")?.as_str()?.to_string(),
+                entry.get("name")?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    if names.is_empty() {
+        return canonical.to_string();
+    }
+    let mut entries = parse(canonical);
+    for entry in &mut entries {
+        if entry.get("name").is_some() {
+            continue;
+        }
+        let Some(column) = entry.get("column").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if let Some(name) = names.get(column) {
+            entry["name"] = serde_json::Value::String(name.clone());
+        }
+    }
+    serde_json::Value::Array(entries).to_string()
+}
+
+fn validate_index_name(name: &str) -> PgWireResult<()> {
+    if name.is_empty() || name.contains('.') || name.chars().any(|ch| ch.is_control()) {
+        return Err(user_error(
+            INVALID_PARAMETER_VALUE,
+            format!(
+                "index name \"{name}\" is not valid: it must be non-empty and \
+                 must not contain '.'"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn index_definition_error(table: &str, message: String) -> PgWireError {
@@ -326,15 +409,11 @@ where
 // CREATE INDEX
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IndexKind {
-    Vector,
-    Text,
-}
-
 struct IndexSpec {
     kind: IndexKind,
     column: String,
+    /// PostgreSQL index name (explicit, or the generated default).
+    name: String,
     dim: Option<usize>,
     metric: Option<String>,
 }
@@ -372,6 +451,25 @@ impl IndexStatementHook {
                 return Some(Err(error));
             }
             let result = self.create_index(create, context, client).await;
+            if result.is_ok()
+                && let Ok(settings) = crate::session_settings::settings_generation(client)
+            {
+                settings.bump();
+            }
+            return Some(result);
+        }
+        if let Statement::Drop {
+            object_type: ObjectType::Index,
+            ..
+        } = statement
+        {
+            if let Err(error) = crate::ddl::reject_in_transaction(
+                client.transaction_status(),
+                "DROP INDEX",
+            ) {
+                return Some(Err(error));
+            }
+            let result = self.drop_index(statement, context, client).await;
             if result.is_ok()
                 && let Ok(settings) = crate::session_settings::settings_generation(client)
             {
@@ -437,7 +535,45 @@ impl IndexStatementHook {
         }
         let schema = provider.schema();
         let primary_keys = provider.primary_key_columns().to_vec();
-        let spec = index_spec(create, &schema, &primary_keys)?;
+        let spec = index_spec(create, table.bare(), &schema, &primary_keys)?;
+
+        // The index name is a relation name: it must not collide with a
+        // table, a view or another index in the same schema.  Refresh first
+        // so indexes created by other connections are considered.
+        let indexes = crate::pg_index::index_catalog(context);
+        if let Some(indexes) = &indexes {
+            let _ = indexes.refresh().await;
+        }
+        let index_name_taken = indexes.as_ref().is_some_and(|indexes| {
+            indexes
+                .lookup(&table.schema, &spec.name)
+                .is_some_and(|entry| {
+                    entry.kind != spec.kind
+                        || entry.column != spec.column
+                        || entry.available
+                })
+        });
+        let relation_name_taken = schema_provider
+            .table(&spec.name)
+            .await
+            .map_err(|error| PgWireError::ApiError(Box::new(error)))?
+            .is_some()
+            || crate::view_catalog::view_catalog(context)
+                .is_some_and(|views| views.exists(&table.schema, &spec.name));
+        if index_name_taken || relation_name_taken {
+            if create.if_not_exists {
+                crate::alter::notice(
+                    client,
+                    format!("relation \"{}\" already exists, skipping", spec.name),
+                )
+                .await?;
+                return Ok(Response::Execution(Tag::new("CREATE INDEX")));
+            }
+            return Err(user_error(
+                DUPLICATE_TABLE,
+                format!("relation \"{}.{}\" already exists", table.schema, spec.name),
+            ));
+        }
 
         let snapshot = |key: &str| -> Vec<serde_json::Value> {
             parse_declared_entries(&table_info.properties, key)
@@ -513,6 +649,11 @@ impl IndexStatementHook {
                 })?;
             }
         }
+        if let Some(indexes) = &indexes
+            && let Err(error) = indexes.refresh().await
+        {
+            tracing::warn!(%error, "reloading the index catalog after CREATE INDEX failed");
+        }
 
         if deferred {
             if spec.kind == IndexKind::Vector {
@@ -528,6 +669,11 @@ impl IndexStatementHook {
                         format!("marking the deferred vector index unavailable failed: {error}"),
                     )
                 })?;
+            }
+            if let Some(indexes) = &indexes
+                && let Err(error) = indexes.refresh().await
+            {
+                tracing::warn!(%error, "reloading the index catalog after CREATE INDEX failed");
             }
             crate::alter::notice(
                 client,
@@ -567,6 +713,11 @@ impl IndexStatementHook {
                     )
                     .await;
                 }
+                if let Some(indexes) = &indexes
+                    && let Err(error) = indexes.refresh().await
+                {
+                    tracing::warn!(%error, "reloading the index catalog after CREATE INDEX failed");
+                }
                 return Err(user_error(
                     INTERNAL_ERROR,
                     format!(
@@ -586,14 +737,201 @@ impl IndexStatementHook {
         Ok(Response::Execution(Tag::new("CREATE INDEX")))
     }
 
+    async fn drop_index(
+        &self,
+        statement: &Statement,
+        context: &SessionContext,
+        client: &mut dyn HookClient,
+    ) -> PgWireResult<Response> {
+        let Statement::Drop {
+            object_type: ObjectType::Index,
+            if_exists,
+            names,
+            table,
+            ..
+        } = statement
+        else {
+            return Err(user_error(
+                INTERNAL_ERROR,
+                "DROP INDEX hook received another statement".to_string(),
+            ));
+        };
+        if table.is_some() {
+            return Err(feature_not_supported(
+                "DROP INDEX ... ON table is MySQL syntax; name the index directly"
+                    .to_string(),
+            ));
+        }
+        let indexes = crate::pg_index::index_catalog(context);
+        if let Some(indexes) = &indexes {
+            // Consider indexes created by other connections.
+            let _ = indexes.refresh().await;
+        }
+        // Resolve every name before dropping anything: a missing index must
+        // not leave the earlier names of the statement already dropped.
+        let mut resolved = Vec::with_capacity(names.len());
+        for name in names {
+            let (schema, index_name) = target_index(&self.database, name)?;
+            let Some(entry) = indexes
+                .as_ref()
+                .and_then(|catalog| catalog.lookup(&schema, &index_name))
+            else {
+                if self.relation_exists(context, &schema, &index_name).await? {
+                    return Err(user_error(
+                        WRONG_OBJECT_TYPE,
+                        format!("\"{schema}.{index_name}\" is not an index"),
+                    ));
+                }
+                if *if_exists {
+                    crate::alter::notice(
+                        client,
+                        format!(
+                            "index \"{schema}.{index_name}\" does not exist, skipping"
+                        ),
+                    )
+                    .await?;
+                    continue;
+                }
+                return Err(user_error(
+                    UNDEFINED_OBJECT,
+                    format!("index \"{schema}.{index_name}\" does not exist"),
+                ));
+            };
+            resolved.push(entry);
+        }
+        for entry in resolved {
+            crate::acl::require_table_ddl(
+                context,
+                &self.database,
+                &entry.schema,
+                &entry.table,
+            )?;
+            let table_info = self
+                .client
+                .get_table_info_by_schema_and_table_name(
+                    &entry.table,
+                    &self.database,
+                    &entry.schema,
+                )
+                .await
+                .map_err(|error| {
+                    user_error(
+                        INTERNAL_ERROR,
+                        format!("reading table metadata failed: {error}"),
+                    )
+                })?
+                .ok_or_else(|| {
+                    user_error(
+                        UNDEFINED_TABLE,
+                        format!(
+                            "relation \"{}.{}\" does not exist",
+                            entry.schema, entry.table
+                        ),
+                    )
+                })?;
+            if is_ivm_managed(&table_info.properties) {
+                return Err(feature_not_supported(format!(
+                    "DROP INDEX on \"{}.{}\" is not supported: incremental view \
+                     maintenance owns the table's definition",
+                    entry.schema, entry.table
+                )));
+            }
+            match entry.kind {
+                IndexKind::Vector => {
+                    drop_vector_index_for_table(
+                        self.client.as_ref(),
+                        &table_info,
+                        &self.object_store_options,
+                        DropVectorIndexOptions {
+                            columns: Some(vec![entry.column.clone()]),
+                            partition_desc: None,
+                            keep_declaration: false,
+                            purge_files: true,
+                            dry_run: false,
+                            grace: std::time::Duration::ZERO,
+                            wait_for_cleanup: true,
+                            if_exists: false,
+                        },
+                    )
+                    .await
+                    .map_err(|error| {
+                        user_error(
+                            INTERNAL_ERROR,
+                            format!("dropping the vector index failed: {error}"),
+                        )
+                    })?;
+                }
+                IndexKind::Text => {
+                    drop_text_index_for_table(
+                        self.client.as_ref(),
+                        &table_info,
+                        &self.object_store_options,
+                        DropTextIndexOptions {
+                            columns: vec![entry.column.clone()],
+                            purge_files: true,
+                            grace: std::time::Duration::ZERO,
+                        },
+                    )
+                    .await
+                    .map_err(|error| {
+                        user_error(
+                            INTERNAL_ERROR,
+                            format!("dropping the text index failed: {error}"),
+                        )
+                    })?;
+                }
+            }
+        }
+        if let Some(indexes) = &indexes
+            && let Err(error) = indexes.refresh().await
+        {
+            tracing::warn!(%error, "reloading the index catalog after DROP INDEX failed");
+        }
+        Ok(Response::Execution(Tag::new("DROP INDEX")))
+    }
+
+    async fn relation_exists(
+        &self,
+        context: &SessionContext,
+        schema: &str,
+        name: &str,
+    ) -> PgWireResult<bool> {
+        let provider = crate::ddl::schema_for(context, &self.database, schema)?;
+        if provider
+            .table(name)
+            .await
+            .map_err(|error| PgWireError::ApiError(Box::new(error)))?
+            .is_some()
+        {
+            return Ok(true);
+        }
+        Ok(crate::view_catalog::view_catalog(context)
+            .is_some_and(|views| views.exists(schema, name)))
+    }
+
     async fn execute_reindex(
         &self,
         original: &str,
         context: &SessionContext,
         client: &mut dyn HookClient,
     ) -> PgWireResult<Response> {
-        let table = parse_reindex(original)?;
-        let table = target_table(&self.database, &table)?;
+        match parse_reindex(original)? {
+            ReindexTarget::Table(name) => {
+                self.reindex_table(&name, context, client).await
+            }
+            ReindexTarget::Index(name) => {
+                self.reindex_index(&name, context, client).await
+            }
+        }
+    }
+
+    async fn reindex_table(
+        &self,
+        name: &ObjectName,
+        context: &SessionContext,
+        client: &mut dyn HookClient,
+    ) -> PgWireResult<Response> {
+        let table = target_table(&self.database, name)?;
         let schema_provider =
             crate::ddl::schema_for(context, &self.database, &table.schema)?;
         let Some(provider) = schema_provider
@@ -640,6 +978,136 @@ impl IndexStatementHook {
         .await?;
         Ok(Response::Execution(Tag::new("REINDEX")))
     }
+
+    async fn reindex_index(
+        &self,
+        name: &ObjectName,
+        context: &SessionContext,
+        client: &mut dyn HookClient,
+    ) -> PgWireResult<Response> {
+        let (schema, index_name) = target_index(&self.database, name)?;
+        let indexes = crate::pg_index::index_catalog(context);
+        if let Some(indexes) = &indexes {
+            // Consider indexes created by other connections.
+            let _ = indexes.refresh().await;
+        }
+        let Some(entry) = indexes
+            .as_ref()
+            .and_then(|catalog| catalog.lookup(&schema, &index_name))
+        else {
+            if self.relation_exists(context, &schema, &index_name).await? {
+                return Err(user_error(
+                    WRONG_OBJECT_TYPE,
+                    format!("\"{schema}.{index_name}\" is not an index"),
+                ));
+            }
+            return Err(user_error(
+                UNDEFINED_OBJECT,
+                format!("index \"{schema}.{index_name}\" does not exist"),
+            ));
+        };
+        crate::acl::require_table_ddl(
+            context,
+            &self.database,
+            &entry.schema,
+            &entry.table,
+        )?;
+        let table_info = self
+            .client
+            .get_table_info_by_schema_and_table_name(
+                &entry.table,
+                &self.database,
+                &entry.schema,
+            )
+            .await
+            .map_err(|error| {
+                user_error(
+                    INTERNAL_ERROR,
+                    format!("reading table metadata failed: {error}"),
+                )
+            })?
+            .ok_or_else(|| {
+                user_error(
+                    UNDEFINED_TABLE,
+                    format!(
+                        "relation \"{}.{}\" does not exist",
+                        entry.schema, entry.table
+                    ),
+                )
+            })?;
+        if is_ivm_managed(&table_info.properties) {
+            return Err(feature_not_supported(format!(
+                "REINDEX INDEX on \"{}.{}\" is not supported: incremental view \
+                 maintenance owns the table's definition",
+                entry.schema, entry.table
+            )));
+        }
+        let primary_keys =
+            lakesoul_common::schema_evolution::TableLayout::from_partitions(
+                &table_info.partitions,
+                None,
+            )
+            .primary_keys;
+        let columns = Some(vec![entry.column.clone()]);
+        let built = match entry.kind {
+            IndexKind::Vector => {
+                let client = Arc::clone(&self.client);
+                let table_info = table_info.clone();
+                let object_store_options = self.object_store_options.clone();
+                let primary_keys = primary_keys.clone();
+                run_index_build(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| rootcause::report!("create runtime: {error}"))?;
+                    runtime.block_on(rebuild_vector_index_columns_for_table(
+                        client.as_ref(),
+                        &table_info,
+                        &primary_keys,
+                        columns,
+                        object_store_options,
+                    ))
+                })
+                .await?
+            }
+            IndexKind::Text => {
+                let client = Arc::clone(&self.client);
+                let table_info = table_info.clone();
+                let object_store_options = self.object_store_options.clone();
+                let primary_keys = primary_keys.clone();
+                run_index_build(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| rootcause::report!("create runtime: {error}"))?;
+                    runtime.block_on(rebuild_text_index_columns_for_table(
+                        client.as_ref(),
+                        &table_info,
+                        &primary_keys,
+                        columns,
+                        object_store_options,
+                    ))
+                })
+                .await?
+            }
+        };
+        crate::alter::notice(
+            client,
+            format!(
+                "rebuilt {built} {} shard(s) for \"{}.{}\"",
+                kind_name(entry.kind),
+                entry.schema,
+                entry.table
+            ),
+        )
+        .await?;
+        if let Some(indexes) = &indexes
+            && let Err(error) = indexes.refresh().await
+        {
+            tracing::warn!(%error, "reloading the index catalog after REINDEX failed");
+        }
+        Ok(Response::Execution(Tag::new("REINDEX")))
+    }
 }
 
 impl QueryHook for IndexStatementHook {
@@ -663,6 +1131,24 @@ impl QueryHook for IndexStatementHook {
                 validate_create_index_shape(create).and_then(|()| {
                     target_table(&self.database, &create.table_name).map(|_| ())
                 })
+            } else if let Statement::Drop {
+                object_type: ObjectType::Index,
+                names,
+                table,
+                ..
+            } = statement
+            {
+                if table.is_some() {
+                    Err(feature_not_supported(
+                        "DROP INDEX ... ON table is MySQL syntax; name the index \
+                         directly"
+                            .to_string(),
+                    ))
+                } else {
+                    names.iter().try_for_each(|name| {
+                        target_index(&self.database, name).map(|_| ())
+                    })
+                }
             } else {
                 match original_reindex(statement) {
                     Ok(Some(original)) => parse_reindex(&original).map(|_| ()),
@@ -762,8 +1248,45 @@ fn validate_create_index_shape(create: &CreateIndex) -> PgWireResult<()> {
     Ok(())
 }
 
+/// Resolve the PostgreSQL name of a `CREATE INDEX`.
+///
+/// PostgreSQL forbids a schema-qualified name here (the index always lives in
+/// the table's schema) and generates `<table>_<column>_idx` when the name is
+/// omitted.
+fn index_name(create: &CreateIndex, table: &str, column: &str) -> PgWireResult<String> {
+    let Some(name) = &create.name else {
+        return Ok(format!(
+            "{}_{}_idx",
+            table.to_ascii_lowercase(),
+            column.to_ascii_lowercase()
+        ));
+    };
+    let parts = crate::ddl::name_parts(name)?;
+    let [index] = parts.as_slice() else {
+        return Err(user_error(
+            SYNTAX_ERROR,
+            "CREATE INDEX does not accept a schema-qualified index name: the              index is created in the table's schema"
+                .to_string(),
+        ));
+    };
+    if index.contains('.') {
+        return Err(user_error(
+            SYNTAX_ERROR,
+            format!("index name \"{index}\" must not contain \".\""),
+        ));
+    }
+    Ok(index.clone())
+}
+
+/// Resolve a schema-qualified index name for DROP INDEX / REINDEX INDEX.
+fn target_index(database: &str, name: &ObjectName) -> PgWireResult<(String, String)> {
+    let resolved = target_table(database, name)?;
+    Ok((resolved.schema, resolved.table))
+}
+
 fn index_spec(
     create: &CreateIndex,
+    table: &str,
     schema: &Schema,
     primary_keys: &[String],
 ) -> PgWireResult<IndexSpec> {
@@ -822,6 +1345,7 @@ fn index_spec(
         }
     };
 
+    let name = index_name(create, table, &column)?;
     let options = index_with_options(create, kind)?;
     let metric = match column_def.operator_class.as_ref() {
         Some(operator_class) => metric_from_operator_class(operator_class, kind)?,
@@ -860,12 +1384,12 @@ fn index_spec(
     match kind {
         IndexKind::Vector => {
             let config =
-                vector_index_config(&column, dim.unwrap_or(0), metric.as_deref())?;
+                vector_index_config(&column, dim.unwrap_or(0), metric.as_deref(), &name)?;
             validate_vector_index_configs(&[config], schema, primary_keys)
                 .map_err(|error| index_definition_error("index", error.to_string()))?;
         }
         IndexKind::Text => {
-            let config = text_index_config(&column)?;
+            let config = text_index_config(&column, &name)?;
             validate_text_index_configs(&[config], schema, primary_keys)
                 .map_err(|error| index_definition_error("index", error.to_string()))?;
         }
@@ -874,6 +1398,7 @@ fn index_spec(
     Ok(IndexSpec {
         kind,
         column,
+        name,
         dim,
         metric,
     })
@@ -1064,6 +1589,7 @@ fn vector_config(spec: &IndexSpec) -> PgWireResult<VectorIndexTableConfig> {
         &spec.column,
         spec.dim.unwrap_or_default(),
         spec.metric.as_deref(),
+        &spec.name,
     )
 }
 
@@ -1071,10 +1597,12 @@ fn vector_index_config(
     column: &str,
     dim: usize,
     metric: Option<&str>,
+    name: &str,
 ) -> PgWireResult<VectorIndexTableConfig> {
     let mut value = serde_json::json!({
         "column": column,
         "dim": dim,
+        "name": name,
     });
     if let Some(metric) = metric {
         value["metric"] = serde_json::Value::String(metric.to_string());
@@ -1098,11 +1626,13 @@ fn vector_index_config(
 }
 
 fn text_config(spec: &IndexSpec) -> PgWireResult<TextIndexTableConfig> {
-    text_index_config(&spec.column)
+    text_index_config(&spec.column, &spec.name)
 }
 
-fn text_index_config(column: &str) -> PgWireResult<TextIndexTableConfig> {
-    let value = serde_json::Value::Array(vec![serde_json::json!({ "column": column })]);
+fn text_index_config(column: &str, name: &str) -> PgWireResult<TextIndexTableConfig> {
+    let value = serde_json::Value::Array(vec![
+        serde_json::json!({ "column": column, "name": name }),
+    ]);
     parse_text_index_columns(Some(&value.to_string()))
         .map_err(|error| {
             user_error(
@@ -1170,6 +1700,9 @@ fn index_maintenance(properties: &str) -> Option<String> {
 /// claims.  sqlparser 0.62 has no REINDEX AST; a batch that contains one is
 /// refused here because LakeSoul index metadata cannot be rolled back.
 pub(crate) fn rewrite(sql: &str) -> PgWireResult<Option<String>> {
+    if let Some(rewritten) = rewrite_drop_index_concurrently(sql) {
+        return Ok(Some(rewritten));
+    }
     if !mentions_reindex(sql) {
         return Ok(None);
     }
@@ -1189,7 +1722,7 @@ pub(crate) fn rewrite(sql: &str) -> PgWireResult<Option<String>> {
     if !starts_with_reindex(&statements[0]) {
         return Ok(None);
     }
-    // Validate the form before rewriting so `REINDEX INDEX`/`SCHEMA` fail
+    // Validate the form before rewriting so `REINDEX SCHEMA`/`DATABASE` fail
     // with the same message whether the statement arrives through the
     // simple or the extended protocol.
     parse_reindex(sql)?;
@@ -1197,6 +1730,49 @@ pub(crate) fn rewrite(sql: &str) -> PgWireResult<Option<String>> {
     Ok(Some(format!(
         "SELECT pg_catalog.{REINDEX_SENTINEL}({tag}{sql}{tag})"
     )))
+}
+
+/// Drop the `CONCURRENTLY` keyword from `DROP INDEX`, which sqlparser 0.62
+/// does not accept.  LakeSoul's drop does not lock the table, so the keyword
+/// has no further meaning.
+fn rewrite_drop_index_concurrently(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut position = 0;
+    let word = |position: &mut usize| -> &str {
+        let start = *position;
+        while *position < bytes.len() && bytes[*position].is_ascii_alphabetic() {
+            *position += 1;
+        }
+        &sql[start..*position]
+    };
+    let whitespace = |position: &mut usize| -> bool {
+        let start = *position;
+        while *position < bytes.len() && bytes[*position].is_ascii_whitespace() {
+            *position += 1;
+        }
+        *position != start
+    };
+    while position < bytes.len() && bytes[position].is_ascii_whitespace() {
+        position += 1;
+    }
+    if !word(&mut position).eq_ignore_ascii_case("drop") || !whitespace(&mut position) {
+        return None;
+    }
+    let index_end = position + "index".len();
+    if !word(&mut position).eq_ignore_ascii_case("index") || !whitespace(&mut position) {
+        return None;
+    }
+    if !word(&mut position).eq_ignore_ascii_case("concurrently") {
+        return None;
+    }
+    if position < bytes.len() && !bytes[position].is_ascii_whitespace() {
+        return None;
+    }
+    let mut rewritten = String::with_capacity(sql.len());
+    rewritten.push_str(&sql[..index_end]);
+    rewritten.push(' ');
+    rewritten.push_str(sql[position..].trim_start());
+    Some(rewritten)
 }
 
 fn mentions_reindex(sql: &str) -> bool {
@@ -1295,7 +1871,14 @@ fn original_reindex(statement: &Statement) -> PgWireResult<Option<String>> {
         .ok_or_else(|| syntax_error("invalid REINDEX sentinel"))
 }
 
-fn parse_reindex(sql: &str) -> PgWireResult<ObjectName> {
+/// The object a `REINDEX` statement addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReindexTarget {
+    Table(ObjectName),
+    Index(ObjectName),
+}
+
+fn parse_reindex(sql: &str) -> PgWireResult<ReindexTarget> {
     use datafusion::sql::sqlparser::tokenizer::Token;
     let statements = split_statements(sql)?;
     if statements.len() != 1 {
@@ -1317,34 +1900,44 @@ fn parse_reindex(sql: &str) -> PgWireResult<ObjectName> {
     }
     let object = match tokens.get(position) {
         Some(Token::Word(word)) => word.value.to_ascii_uppercase(),
-        _ => return Err(syntax_error("REINDEX expects TABLE name")),
+        _ => return Err(syntax_error("REINDEX expects TABLE or INDEX name")),
     };
     position += 1;
-    if object != "TABLE" {
-        return Err(feature_not_supported(format!(
-            "REINDEX {object} is not supported: LakeSoul indexes are identified \
-             by table and column, so use REINDEX TABLE"
-        )));
-    }
+    let table = match object.as_str() {
+        "TABLE" => true,
+        "INDEX" => false,
+        other => {
+            return Err(feature_not_supported(format!(
+                "REINDEX {other} is not supported: LakeSoul rebuilds one table \
+                 or one named index; use REINDEX TABLE or REINDEX INDEX"
+            )));
+        }
+    };
     if matches!(
         tokens.get(position),
         Some(Token::Word(word)) if word.value.eq_ignore_ascii_case("CONCURRENTLY")
     ) {
         position += 1;
     }
-    if matches!(
-        tokens.get(position),
-        Some(Token::Word(word)) if word.value.eq_ignore_ascii_case("ONLY")
-    ) {
+    if table
+        && matches!(
+            tokens.get(position),
+            Some(Token::Word(word)) if word.value.eq_ignore_ascii_case("ONLY")
+        )
+    {
         position += 1;
     }
     let (name, next) = parse_object_name(tokens, position)?;
     if next != tokens.len() {
         return Err(syntax_error(
-            "unexpected tokens after the REINDEX table name",
+            "unexpected tokens after the REINDEX object name",
         ));
     }
-    Ok(name)
+    Ok(if table {
+        ReindexTarget::Table(name)
+    } else {
+        ReindexTarget::Index(name)
+    })
 }
 
 fn expect_word(
@@ -1967,7 +2560,7 @@ mod tests {
     fn vector_dimension_comes_from_the_column_and_with_clause() {
         let schema = vector_schema(8);
         let create = parse_create("CREATE INDEX i ON t USING hnsw (embedding)");
-        let spec = index_spec(&create, &schema, &["id".to_string()]).unwrap();
+        let spec = index_spec(&create, "t", &schema, &["id".to_string()]).unwrap();
         assert_eq!(spec.kind, IndexKind::Vector);
         assert_eq!(spec.column, "embedding");
         assert_eq!(spec.dim, Some(8));
@@ -1982,26 +2575,54 @@ mod tests {
         ]);
         let create =
             parse_create("CREATE INDEX i ON t USING hnsw (embedding) WITH (dim = 4)");
-        let spec = index_spec(&create, &schema, &["id".to_string()]).unwrap();
+        let spec = index_spec(&create, "t", &schema, &["id".to_string()]).unwrap();
         assert_eq!(spec.dim, Some(4));
+    }
+
+    #[test]
+    fn drop_index_concurrently_is_rewritten() {
+        assert_eq!(
+            rewrite("DROP INDEX CONCURRENTLY public.i")
+                .unwrap()
+                .unwrap(),
+            "DROP INDEX public.i"
+        );
+        assert_eq!(rewrite("DROP INDEX IF EXISTS i").unwrap(), None);
+        assert_eq!(
+            rewrite("SELECT 'DROP INDEX CONCURRENTLY i'").unwrap(),
+            None,
+            "a string literal is not a DROP INDEX"
+        );
     }
 
     #[test]
     fn reindex_rewrites_to_the_sentinel_and_parses_table() {
         let rewritten = rewrite("REINDEX TABLE public.t").unwrap().unwrap();
         assert!(rewritten.contains(REINDEX_SENTINEL), "{rewritten}");
-        let name =
+        let target =
             parse_reindex("REINDEX (VERBOSE) TABLE CONCURRENTLY public.t").unwrap();
+        let ReindexTarget::Table(name) = target else {
+            panic!("expected a table target");
+        };
         assert_eq!(name.to_string(), "public.t");
     }
 
     #[test]
-    fn reindex_index_and_mixed_batches_are_refused() {
-        for sql in [
-            "REINDEX INDEX i",
-            "REINDEX SCHEMA public",
-            "REINDEX TABLE t; SELECT 1",
-        ] {
+    fn reindex_index_rewrites_to_the_sentinel() {
+        let rewritten = rewrite("REINDEX INDEX public.docs_vec").unwrap().unwrap();
+        assert!(rewritten.contains(REINDEX_SENTINEL), "{rewritten}");
+        let target =
+            parse_reindex("REINDEX (VERBOSE) INDEX CONCURRENTLY public.docs_vec")
+                .unwrap();
+        let ReindexTarget::Index(name) = target else {
+            panic!("expected an index target");
+        };
+        assert_eq!(name.to_string(), "public.docs_vec");
+    }
+
+    #[test]
+    fn reindex_schema_and_mixed_batches_are_refused() {
+        for sql in ["REINDEX SCHEMA public", "REINDEX TABLE t; SELECT 1"] {
             let error = rewrite(sql).expect_err(sql);
             assert_eq!(code(&error), "0A000", "{sql}");
         }

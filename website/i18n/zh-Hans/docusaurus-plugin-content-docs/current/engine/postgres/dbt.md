@@ -162,9 +162,10 @@ LakeSoul 的 `information_schema.columns` 描述的是 Arrow 物理类型
 `pg_catalog.format_type`，因此 `dbt docs generate` 展示的是 PostgreSQL 类型，
 schema change 检测也能看到稳定的类型名。
 
-catalog 也通过 `pg_class` 列出视图；index 元数据仍为空，表和列 comment 由
-`persist_docs` 通过 `COMMENT ON` 写入，并可通过
-`obj_description`/`col_description` 读取。
+catalog 也通过 `pg_class` 列出视图；`pg_index`/`pg_indexes` 会列出
+vector/text 索引，但 dbt 的 `show indexes` macro 仍为空（它使用 endpoint
+不支持的数组算子）。表和列 comment 由 `persist_docs` 通过 `COMMENT ON`
+写入，并可通过 `obj_description`/`col_description` 读取。
 
 ## 试用
 
