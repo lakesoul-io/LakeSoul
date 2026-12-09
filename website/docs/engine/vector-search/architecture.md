@@ -445,43 +445,6 @@ the whole budget is never retained. The index segment directory is safe to share
 each process its own directory when capacity should be per process.
 
 
-### 5.5 Design comparison: bandwidth-bound ANN and ANN v3
-
-turbopuffer's ANN v3 bounds cold object-store round trips with a **hierarchical
-clustering tree** and compresses vectors with **binary quantization + RaBitQ**:
-upper-level quantized centroids stay in DRAM/L3, and only the full-precision
-vectors needed for reranking are fetched with concurrent scatter-gather (under
-1% of candidates in their paper). LakeSoul keeps the same approximate-then-rerank
-structure but with a simpler index hierarchy:
-
-| Dimension | ANN v3 | LakeSoul today |
-|---|---|---|
-| Index structure | SPFresh + multi-level tree | single-level IVF with nlist clusters; selector resident in L1 |
-| Cold round trips | bounded by tree height | worst case: resident reads for nprobe clusters |
-| Quantization | 1-bit quantized + full precision | RaBitQ 1-9 bits + optional ex payload |
-| Hot path | L3/DRAM hits + SSD rerank | L1 core resident + L2 mmap ex zero-copy |
-| Hot/cold boundary | SSD covers the whole index | set by L2 capacity; default 0 keeps everything resident |
-
-Measured L2-hit vs cold queries (nlist=1024, bits=7, L1=512MiB, per-dataset default nprobe):
-
-| Dataset | L2 hit: QPS / p50 / p99 | Cold (L2=0): QPS / p50 / p99 |
-|---|---|---|
-| GloVe-200 | 129.3 / 7.1 / 18.3 ms | 97.4 / 7.2 / 80.7 ms |
-| SIFT-128 | 298.0 / 2.8 / 4.1 ms | 188.3 / 2.8 / 50.8 ms |
-| GIST-960 | **152.0 / 5.8 / 14.2 ms** | 44.2 / 21.3 / 50.5 ms |
-| Deep-Image-96 | **99.1 / 8.4 / 25.7 ms** | 40.0 / 25.2 / 43.0 ms |
-
-Directions we can borrow next:
-
-1. **Hierarchical centroids**: extend the single-level IVF into a two-level tree
-   so cold round trips become "tree height + a few clusters per level", matching
-   the cold bound of ANN v3.
-2. **Prefetch/read-ahead**: during FastScan, predict the next batch of clusters
-   and pull their v2 segments into L2 ahead of time.
-3. **Cache-size rule of thumb**: `L2 >= index bytes` is required for full
-   zero-copy; `L1 >= nprobe * per-cluster core bytes * buckets` keeps hot queries
-   from falling back to L2.
-
 ## 6. Concurrency, consistency and garbage collection
 
 **Commit concurrency.** The unique `(shard_id, generation, version)` constraint

@@ -321,33 +321,6 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 进程内缓存命中统计（hits/misses/evictions）通过 metrics 暴露；L2 的读写/命中统计在缓存实例内累计。
 
 
-### 5.5 设计对照：bandwidth-bound ANN 与 ANN v3
-
-turbopuffer 的 ANN v3 用**层次聚类**把冷查询的对象存储往返限制在树高，再用**二值量化 + RaBitQ** 把向量压到 1 bit/维：上层量化索引常驻 DRAM/L3，full-precision 只在 rerank 阶段通过高并发 scatter-gather 读取（论文中不足 1% 的候选）。LakeSoul 采用相同的“近似 + 精排”结构，但在索引层次上更简单：
-
-| 维度 | ANN v3 | LakeSoul 当前设计 |
-|---|---|---|
-| 索引结构 | SPFresh + 多级层次树 | 单层 IVF，nlist 个簇；selector 常驻 L1 |
-| 冷查询往返 | 上界 = 树高 | 最坏 = nprobe 个簇的 resident 读取 |
-| 量化 | 1-bit 量化 + full precision 分离 | RaBitQ 1–9 bit + 可选 ex 载荷（ex_bits） |
-| 热路径 | L3/DRAM 命中 + SSD rerank | L1 core 常驻 + L2 mmap ex 零拷贝 |
-| 冷热分界 | SSD 覆盖全索引 | L2 容量决定；默认 0 时全部 resident |
-
-L2 命中与冷查询的实测对比（nlist=1024，bits=7，L1=512MiB，nprobe 取各数据集默认值）：
-
-| 数据集 | L2 命中：QPS / p50 / p99 | 冷查询（L2=0）：QPS / p50 / p99 |
-|---|---|---|
-| GloVe-200 | 129.3 / 7.1 / 18.3 ms | 97.4 / 7.2 / 80.7 ms |
-| SIFT-128 | 298.0 / 2.8 / 4.1 ms | 188.3 / 2.8 / 50.8 ms |
-| GIST-960 | **152.0 / 5.8 / 14.2 ms** | 44.2 / 21.3 / 50.5 ms |
-| Deep-Image-96 | **99.1 / 8.4 / 25.7 ms** | 40.0 / 25.2 / 43.0 ms |
-
-后续可借鉴的方向：
-
-1. **层次化质心**：把单层 IVF 扩展为两级树，把冷查询的对象存储往返从 `nprobe` 降到“树高 + 每层少量簇”，与 ANN v3 的冷查询上界一致；
-2. **预取与 read-ahead**：在 FastScan 阶段按簇预测下一批候选，提前把 v2 segment 拉入 L2；
-3. **缓存预算公式**：`L2 ≥ 索引字节数` 才可能全部零拷贝；`L1 ≥ nprobe × 每簇 core 字节 × bucket` 时热查询不再回 L2。
-
 ## 6. 并发、一致性与 GC
 
 - **提交并发**：`index_commit` 有 `unique(shard_id, generation, version)`；提交校验 `expected`，冲突时调用方重写 sidecar 并重试；segment 随机后缀避免覆盖。
