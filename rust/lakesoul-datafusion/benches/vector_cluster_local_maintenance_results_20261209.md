@@ -52,6 +52,7 @@
 | 能力 | 状态 | 结论 |
 |---|---|---|
 | delta run local rewrite | 已实现（`--bounded-consolidation` / `--profile=maintenance`） | 成本约为 rebuild 的 40%，p99 有改善但不能替代 rebuild |
+| 整簇 base+delta 重写 | `compact_encoded_cluster`（库）+ `commit_vector_cluster_replacement`（catalog）已实现并有单簇测试；worker 接线待做 | 把锚段 + 全部 delta 合成一个新 v0 base，不改 centroid；为 worker 的 cluster rewrite 提供原语 |
 | split / merge 算法 | 原型完成（模块 + 10 测试 + 成本 benchmark） | CPU/写放大比 rebuild 低 2–3 个数量级；待 selector 版本化 + 发布 API 集成 |
 | 边界 reassign | 设计完成（append + tombstone 复用 merge-on-read） | 待 P2 实现 |
 | 端到端 p99（split/merge 后） | 未验证 | 需要 P1 集成后，用 100k/1M SIFT/GIST 对比 rebuild |

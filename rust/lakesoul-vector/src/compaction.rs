@@ -244,6 +244,179 @@ pub async fn compact_encoded_snapshot(
     })
 }
 
+/// Rewrite one whole cluster (its v0 anchor plus every delta) into a single new
+/// v0 base segment without changing its centroid or the shard codebook.
+///
+/// This is the local-rewrite primitive a cluster-maintenance worker needs when
+/// a hot cluster has accumulated too many runs / masked rows: unlike
+/// [`compact_encoded_run`], the input includes the v0 anchor and the output is a
+/// new v0 segment whose rows are stamped with `cut_revision`. The caller pins
+/// the exact cut, supplies the complete mutation state as of `cut_revision`,
+/// stages immutable output objects and publishes them atomically; this helper
+/// touches no catalog or source object.
+pub async fn compact_encoded_cluster(
+    source: &IndexStore,
+    output: &IndexStore,
+    header: &IndexHeader,
+    cluster_id: u32,
+    selected: &[SegmentEntry],
+    mutation: &MutationState,
+    cut_revision: u64,
+) -> Result<EncodedCompactionResult, EncodedCompactionError> {
+    if selected.is_empty() || cut_revision == 0 {
+        return Err(RabitqError::InvalidPersistence(
+            "encoded cluster rewrite requires a nonempty cluster and a nonzero cut revision",
+        )
+        .into());
+    }
+    validate_run_header(header)?;
+    let mut anchors = 0usize;
+    let mut bytes_before = 0u64;
+    let mut physical_before = 0usize;
+    for entry in selected {
+        if entry.cluster_id != cluster_id {
+            return Err(RabitqError::InvalidPersistence(
+                "encoded cluster rewrite selection spans multiple clusters",
+            )
+            .into());
+        }
+        if entry.segment_version == 0 {
+            anchors += 1;
+        }
+        if entry.birth_version == 0 || entry.birth_version > cut_revision {
+            return Err(RabitqError::InvalidPersistence(
+                "encoded cluster segment birth is unknown or newer than the cut",
+            )
+            .into());
+        }
+        bytes_before = bytes_before.checked_add(entry.file_size).ok_or(
+            RabitqError::InvalidPersistence("encoded cluster byte total overflows"),
+        )?;
+        physical_before = physical_before
+            .checked_add(entry.num_vectors as usize)
+            .ok_or(RabitqError::InvalidPersistence(
+                "encoded cluster row total overflows",
+            ))?;
+    }
+    if anchors != 1 {
+        return Err(RabitqError::InvalidPersistence(
+            "encoded cluster rewrite requires exactly one v0 anchor",
+        )
+        .into());
+    }
+    let mut ordered: Vec<_> = selected.iter().collect();
+    ordered.sort_unstable_by_key(|entry| entry.segment_version);
+    if ordered[0].segment_version != 0
+        || ordered
+            .windows(2)
+            .any(|pair| pair[0].segment_version == pair[1].segment_version)
+    {
+        return Err(RabitqError::InvalidPersistence(
+            "encoded cluster rewrite requires unique ordered segment versions",
+        )
+        .into());
+    }
+    let filenames: Vec<String> = ordered
+        .iter()
+        .map(|entry| entry.segment_filename.clone())
+        .collect();
+    let mut bulk: std::collections::HashMap<String, ClusterSegmentData> =
+        read_segments_bulk(source, &filenames)
+            .await?
+            .into_iter()
+            .zip(filenames.iter().cloned())
+            .map(|(data, filename)| (filename, data))
+            .collect();
+    let mut segment_data = Vec::with_capacity(ordered.len());
+    let mut reference_centroid: Option<Vec<f32>> = None;
+    for entry in ordered {
+        let mut data = bulk.remove(&entry.segment_filename).ok_or(
+            RabitqError::InvalidPersistence("encoded cluster source segment missing"),
+        )?;
+        validate_segment_data(&data, entry, header, reference_centroid.as_deref())?;
+        if reference_centroid.is_none() {
+            reference_centroid = Some(data.centroid.clone());
+        }
+        data.birth_version = entry.birth_version;
+        segment_data.push(data);
+    }
+    let source_cluster = ClusterData::merge_segments_sequential(segment_data)?;
+    let mut compacted = ClusterData::new(
+        source_cluster.centroid.clone(),
+        header.padded_dim,
+        header.ex_bits,
+    );
+    let mut live_keys = HashSet::<IndexKey>::new();
+    for row in 0..source_cluster.num_vectors {
+        let key = &source_cluster.ids[row];
+        let birth = source_cluster.ids_birth[row];
+        if !mutation.is_valid(key, birth) {
+            continue;
+        }
+        if !live_keys.insert(key.clone()) {
+            return Err(EncodedCompactionError::AmbiguousLiveKey);
+        }
+        let quantized = source_cluster.reconstruct_packed_vector(row);
+        compacted.append_packed_for_build(
+            key.clone(),
+            &quantized.binary_code_packed,
+            &quantized.ex_code_packed,
+            QuantizedParams {
+                f_add: quantized.f_add,
+                f_rescale: quantized.f_rescale,
+                f_error: quantized.f_error,
+                delta: quantized.delta,
+                vl: quantized.vl,
+                f_add_ex: quantized.f_add_ex,
+                f_rescale_ex: quantized.f_rescale_ex,
+            },
+        );
+    }
+    compacted.flush_build_pending();
+    let live_after = compacted.num_vectors;
+    let segment_version = 0;
+    let filename = segment_filename(cluster_id, segment_version);
+    let num_vectors = u32::try_from(live_after).map_err(|_| {
+        RabitqError::InvalidPersistence("rewritten cluster row count exceeds u32")
+    })?;
+    let coverage = known_coverage_union(selected);
+    let data = ClusterSegmentData::from_cluster_data(
+        cluster_id,
+        segment_version,
+        compacted.centroid,
+        header.padded_dim,
+        header.ex_bits,
+        compacted.ids,
+        compacted.batch_data,
+        compacted.ex_codes_packed,
+        compacted.f_add_ex,
+        compacted.f_rescale_ex,
+        compacted.delta,
+        compacted.vl,
+    );
+    let file_size = write_segment(output, &filename, &data, segment_version).await?;
+    Ok(EncodedCompactionResult {
+        header: header.clone(),
+        segments: vec![SegmentEntry {
+            cluster_id,
+            segment_version,
+            segment_filename: filename,
+            num_vectors,
+            file_size,
+            data_files: coverage,
+            birth_version: cut_revision,
+        }],
+        stats: EncodedCompactionStats {
+            physical_before,
+            live_after,
+            bytes_before,
+            bytes_after: file_size,
+            segments_before: selected.len(),
+            segments_after: 1,
+        },
+    })
+}
+
 /// Compact one selected run of at least two immutable delta segments in a
 /// single cluster. The caller pins the exact cut, proves compatible codebook
 /// lineage and supplies the complete shard mutation state as of `cut_revision`,
