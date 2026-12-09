@@ -1535,6 +1535,13 @@ pub async fn consolidate_claimed_vector_clusters(
             {
                 let source = IndexStore::new(store.clone(), prefix.clone());
                 let header = IndexHeader::deserialize(&view.header)?;
+                let mutation = load_state(
+                    &source,
+                    view.mutation_head.as_deref(),
+                    view.mutation_records,
+                    view.version,
+                )
+                .await?;
                 let staging = format!(
                     "_builds/{}-{}",
                     claim.lease_token,
@@ -1551,30 +1558,19 @@ pub async fn consolidate_claimed_vector_clusters(
                     format!("{}/{staging}", prefix.trim_end_matches('/')),
                 );
                 let core_segments = crate::vector_batch::segment_entries(view);
-                let (repacked, _bytes) = repack_encoded_shard(
+                let (repacked, _bytes) = lakesoul_vector::compaction::repack_compacted_shard(
                     &source,
                     &output,
                     &header,
                     &core_segments,
+                    &mutation,
+                    view.version,
                 )
                 .await
                 .map_err(|error| report!("repack shard: {error}"))?;
                 let mut replacements = to_catalog_segments(&repacked);
                 for segment in &mut replacements {
                     segment.filename = format!("{staging}/{}", segment.filename);
-                    segment.birth_version = view.version;
-                }
-                let coverage: Vec<String> = view
-                    .segments
-                    .iter()
-                    .flat_map(|segment| segment.data_files.iter().cloned())
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                for segment in &mut replacements {
-                    if segment.data_files.is_empty() {
-                        segment.data_files = coverage.clone();
-                    }
                 }
                 read_views.ensure_valid()?;
                 if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
@@ -1584,21 +1580,27 @@ pub async fn consolidate_claimed_vector_clusters(
                         replacements.len()
                     );
                 }
-                let committed = catalog
-                    .commit_vector_cluster_repack(
-                        &prefix,
-                        lakesoul_metadata::index_catalog::VectorClusterRepack {
-                            cut: view,
-                            cut_lease_id: read_views.lease_id,
-                            selected: &view.segments,
-                            replacements: &replacements,
-                            staging_prefix: &staging,
-                        },
-                        claim,
-                    )
-                    .await?;
+                // Generation-bump encoded rebuild: mutation is applied and the
+                // chain cleared, so vector GC can reclaim the old generation.
+                let proof = source_store.lookup(view.commit_id).await?.ok_or_else(|| {
+                    report!("repack requires a verified source snapshot")
+                })?;
+                let committed = lakesoul_vector::vector_commit::commit_claimed_vector_build(
+                    &store,
+                    &catalog,
+                    &prefix,
+                    &view.header,
+                    replacements.clone(),
+                    Vec::new(),
+                    CommitMode::Rebuild,
+                    Some(view),
+                    &proof,
+                    claim,
+                )
+                .await?
+                .ok_or_else(|| report!("repack produced no publishable segments"))?;
                 read_views.ensure_valid()?;
-                if committed.version <= view.version {
+                if committed.generation <= view.generation {
                     bail!("repack publication was discarded");
                 }
                 crate::datasource::file_format::vector_search_exec::invalidate_snapshot_prefix(

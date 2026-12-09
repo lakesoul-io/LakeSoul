@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use lakesoul_vector::compaction::repack_encoded_shard;
-use lakesoul_vector::{IndexStore, IvfRabitqIndex, Metric, RotatorType, SearchParams};
+use lakesoul_vector::{IndexKey, IndexStore, IvfRabitqIndex, Metric, RotatorType, SearchParams};
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
 
@@ -112,4 +112,74 @@ fn build_cluster_segments_rejects_rotated_selector_centroid() {
     // rotator deserialization or centroid-dimension validation; both are
     // errors and must never produce a segment.
     assert!(build_cluster_segments(&header, &[(0, rotated_centroid, rows)]).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repack_applies_mutation_and_drops_deleted_rows() {
+    use lakesoul_vector::compaction::repack_compacted_shard;
+    use lakesoul_vector::rabitq::mutation::MutationState;
+    let n = 256usize;
+    let nlist = 8usize;
+    let data: Vec<Vec<f32>> = (0..n)
+        .map(|row| {
+            (0..DIM)
+                .map(|d| ((row * 17 + d * 11) % 97) as f32 / 97.0 - 0.5)
+                .collect()
+        })
+        .collect();
+    let centroids: Vec<Vec<f32>> = (0..nlist)
+        .map(|c| {
+            (0..DIM)
+                .map(|d| ((c * 23 + d * 7) % 89) as f32 / 89.0 - 0.5)
+                .collect()
+        })
+        .collect();
+    let assignment: Vec<usize> = data
+        .iter()
+        .map(|vector| {
+            centroids
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let d: f32 =
+                        c.iter().zip(vector).map(|(x, y)| (x - y) * (x - y)).sum();
+                    (i, d)
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .unwrap()
+                .0
+        })
+        .collect();
+    let index = IvfRabitqIndex::train_with_clusters(
+        &data, &centroids, &assignment, 7, Metric::L2, RotatorType::FhtKacRotator, 42, false,
+    )
+    .unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let source = IndexStore::new(Arc::clone(&store), "repack-mut-source".into());
+    let output = IndexStore::new(Arc::clone(&store), "repack-mut-output".into());
+    let (header, mut segments) = index.write_base_segments(&source).await.unwrap();
+    for segment in &mut segments {
+        segment.birth_version = 1;
+    }
+    let deleted = IndexKey::new(0u64.to_le_bytes());
+    let mutation = MutationState::new(2, 1, vec![(deleted.clone(), 2)]);
+    let (repacked, _bytes) = repack_compacted_shard(
+        &source,
+        &output,
+        &header,
+        &segments,
+        &mutation,
+        2,
+    )
+    .await
+    .unwrap();
+    let loaded = IvfRabitqIndex::load_from_segments(&output, &header, &repacked)
+        .await
+        .unwrap();
+    assert_eq!(loaded.len(), n - 1);
+    let params = SearchParams::new(20, 8);
+    for query in data.iter().take(8) {
+        let hits = loaded.search(query, params.clone()).unwrap();
+        assert!(!hits.iter().any(|hit| hit.id == deleted));
+    }
 }

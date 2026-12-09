@@ -1019,3 +1019,188 @@ pub async fn repack_encoded_shard(
     }
     Ok((out, total))
 }
+
+/// Compact one cluster's segments into an in-memory `ClusterSegmentData`
+/// (mutation applied) without writing an object. Used by the generation-bump
+/// repack path, which concatenates all cluster payloads into one pack.
+pub async fn compact_cluster_data(
+    source: &IndexStore,
+    header: &IndexHeader,
+    cluster_id: u32,
+    selected: &[SegmentEntry],
+    mutation: &MutationState,
+    cut_revision: u64,
+) -> Result<(ClusterSegmentData, Vec<String>, u64, usize, usize), EncodedCompactionError> {
+    if selected.is_empty() || cut_revision == 0 {
+        return Err(RabitqError::InvalidPersistence(
+            "encoded cluster rewrite requires a nonempty cluster and a nonzero cut revision",
+        )
+        .into());
+    }
+    validate_run_header(header)?;
+    let mut anchors = 0usize;
+    let mut bytes_before = 0u64;
+    let mut physical_before = 0usize;
+    for entry in selected {
+        if entry.cluster_id != cluster_id {
+            return Err(RabitqError::InvalidPersistence(
+                "encoded cluster rewrite selection spans multiple clusters",
+            )
+            .into());
+        }
+        if entry.segment_version == 0 {
+            anchors += 1;
+        }
+        if entry.birth_version == 0 || entry.birth_version > cut_revision {
+            return Err(RabitqError::InvalidPersistence(
+                "encoded cluster segment birth is unknown or newer than the cut",
+            )
+            .into());
+        }
+        bytes_before = bytes_before.checked_add(entry.file_size).ok_or(
+            RabitqError::InvalidPersistence("encoded cluster byte total overflows"),
+        )?;
+        physical_before = physical_before
+            .checked_add(entry.num_vectors as usize)
+            .ok_or(RabitqError::InvalidPersistence(
+                "encoded cluster row total overflows",
+            ))?;
+    }
+    if anchors != 1 {
+        return Err(RabitqError::InvalidPersistence(
+            "encoded cluster rewrite requires exactly one v0 anchor",
+        )
+        .into());
+    }
+    let mut ordered: Vec<_> = selected.iter().collect();
+    ordered.sort_unstable_by_key(|entry| entry.segment_version);
+    let filenames: Vec<String> = ordered
+        .iter()
+        .map(|entry| entry.segment_filename.clone())
+        .collect();
+    let mut bulk = read_segments_bulk(source, &filenames)
+        .await?
+        .into_iter()
+        .zip(filenames.iter().cloned())
+        .map(|(data, filename)| (filename, data))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut segment_data = Vec::with_capacity(ordered.len());
+    let mut reference_centroid: Option<Vec<f32>> = None;
+    for entry in ordered {
+        let mut data = bulk.remove(&entry.segment_filename).ok_or(
+            RabitqError::InvalidPersistence("encoded cluster source segment missing"),
+        )?;
+        validate_segment_data(&data, entry, header, reference_centroid.as_deref())?;
+        if reference_centroid.is_none() {
+            reference_centroid = Some(data.centroid.clone());
+        }
+        data.birth_version = entry.birth_version;
+        segment_data.push(data);
+    }
+    let source_cluster = ClusterData::merge_segments_sequential(segment_data)?;
+    let coverage = known_coverage_union(selected);
+    let mut compacted = ClusterData::new(
+        source_cluster.centroid.clone(),
+        header.padded_dim,
+        header.ex_bits,
+    );
+    let mut live_keys = HashSet::<IndexKey>::new();
+    for row in 0..source_cluster.num_vectors {
+        let key = &source_cluster.ids[row];
+        let birth = source_cluster.ids_birth[row];
+        if !mutation.is_valid(key, birth) {
+            continue;
+        }
+        if !live_keys.insert(key.clone()) {
+            return Err(EncodedCompactionError::AmbiguousLiveKey);
+        }
+        let quantized = source_cluster.reconstruct_packed_vector(row);
+        compacted.append_packed_for_build(
+            key.clone(),
+            &quantized.binary_code_packed,
+            &quantized.ex_code_packed,
+            QuantizedParams {
+                f_add: quantized.f_add,
+                f_rescale: quantized.f_rescale,
+                f_error: quantized.f_error,
+                delta: quantized.delta,
+                vl: quantized.vl,
+                f_add_ex: quantized.f_add_ex,
+                f_rescale_ex: quantized.f_rescale_ex,
+            },
+        );
+    }
+    compacted.flush_build_pending();
+    let live_after = compacted.num_vectors;
+    let data = ClusterSegmentData::from_cluster_data(
+        cluster_id,
+        0,
+        compacted.centroid,
+        header.padded_dim,
+        header.ex_bits,
+        compacted.ids,
+        compacted.batch_data,
+        compacted.ex_codes_packed,
+        compacted.f_add_ex,
+        compacted.f_rescale_ex,
+        compacted.delta,
+        compacted.vl,
+    );
+    Ok((data, coverage, bytes_before, physical_before, live_after))
+}
+
+/// Generation-bump repack: compact every cluster (apply mutation) and
+/// concatenate the resulting v0 payloads into one pack object. The caller
+/// publishes the entries through the rebuild commit path, which starts a new
+/// generation so vector GC can reclaim the old generation.
+pub async fn repack_compacted_shard(
+    source: &IndexStore,
+    output: &IndexStore,
+    header: &IndexHeader,
+    segments: &[SegmentEntry],
+    mutation: &MutationState,
+    cut_revision: u64,
+) -> Result<(Vec<SegmentEntry>, u64), EncodedCompactionError> {
+    use crate::rabitq::segment::{
+        pack_filename, pack_segment_ref, serialize_segment_auto,
+    };
+    if segments.is_empty() {
+        return Err(RabitqError::InvalidPersistence("no segments to repack").into());
+    }
+    let mut by_cluster: std::collections::BTreeMap<u32, Vec<SegmentEntry>> =
+        std::collections::BTreeMap::new();
+    for segment in segments {
+        by_cluster
+            .entry(segment.cluster_id)
+            .or_default()
+            .push(segment.clone());
+    }
+    let pack_name = pack_filename();
+    let mut bytes = Vec::new();
+    let mut entries = Vec::with_capacity(by_cluster.len());
+    for (cluster_id, cluster_segments) in by_cluster {
+        let (data, coverage, _bytes_before, _physical_before, live_after) =
+            compact_cluster_data(source, header, cluster_id, &cluster_segments, mutation, cut_revision)
+                .await?;
+        let serialized = serialize_segment_auto(&data, 0);
+        let offset = bytes.len() as u64;
+        let len = serialized.len() as u64;
+        bytes.extend_from_slice(&serialized);
+        entries.push(SegmentEntry {
+            cluster_id,
+            segment_version: 0,
+            segment_filename: pack_segment_ref(&pack_name, offset, len),
+            num_vectors: live_after as u32,
+            file_size: len,
+            data_files: coverage,
+            birth_version: 0,
+        });
+    }
+    let total = bytes.len() as u64;
+    output
+        .store
+        .put(&output.full_path(&pack_name), bytes.into())
+        .await
+        .map_err(|error| RabitqError::Io(error.to_string()))?;
+    Ok((entries, total))
+}

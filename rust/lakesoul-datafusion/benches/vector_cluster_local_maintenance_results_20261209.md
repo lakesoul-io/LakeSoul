@@ -349,3 +349,26 @@ split 80 次后执行**一次** repack（worker 一个 claim 内处理全部 4 �
 3. 无论哪种，都必须保持：旧 commit pin 可读、mutation 可见性不变、原生数据/事务路径不变。
 
 推荐 A：split/merge 仍走 same-generation layout 发布；**repack 作为 generation bump 的 encoded rebuild** 负责回收与打包，二者分工明确。
+
+## 22. repack 改为 generation-bump encoded rebuild（本轮）
+
+实现：
+
+- `compact_cluster_data`：把一个簇的 v0+delta 在内存中应用 mutation、合并成紧凑的 `ClusterSegmentData`；
+- `repack_compacted_shard`：对 shard 所有簇调用它，把紧凑 payload 串成一个 pack；
+- worker repack 改用 `commit_claimed_vector_build(..., CommitMode::Rebuild, ...)`：
+  - 应用 mutation、清空 mutation 链；
+  - **generation+1, version=1**，旧 generation 标记 superseded；
+  - 旧 generation 到期后由现有 GC 回收。
+
+30k SIFT（split 80 次后、276 catalog 条目/shard）：
+
+| 阶段 | worker 时间 | S3 对象 | S3 字节 | recall@100 | p99 |
+|---|---:|---:|---:|---:|---:|
+| split 后 | — | 164 | 18.77 MB | 0.9998 | ~52 ms |
+| gen-bump repack | **1.6 s（4 shard）** | 258 | 27.53 MB | 0.9998 | 73.5 ms（cold） |
+| GC（等待 300s grace 后） | 6 × ~0.1 s | 258 | 27.53 MB | 0.9998 | — |
+
+GC 现在**能扫描到 160 个旧对象**（不再全 shard deferred），但 `objects_deleted=0`：还需要继续定位 GC 的 `removed_filenames`/`retained_filenames` 计算（旧 generation 已 superseded，但 candidate 未被判定可删）。这说明 generation-bump 方向正确，GC 仍差最后一步准入/候选条件。
+
+附带发现：split/merge 每次 retry 都会 bump generation，本探测因早期 repack 校验 bug 重试产生 gen2/3/4；生产上应保证每个 shard 一次 repack，或把历史 generation 收敛留给 GC。
