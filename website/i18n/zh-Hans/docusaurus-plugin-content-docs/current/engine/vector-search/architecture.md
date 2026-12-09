@@ -231,13 +231,13 @@ if pending 非空:
 | 层 | 内容 | 介质 | 作用 |
 |---|---|---|---|
 | L1 | 已解析索引、lazy cluster、查询快照、decoded block、block source / 文件句柄 | 进程内存 | 热查询零解析/零 IO |
-| L2 | 通用 DiskCache（数据页 / PK key index / decoded block），即原 LakeSoul L2 缓存 | 本地 SSD | 冷进程避免重复下载 |
-| L2+ | 索引段缓存 IndexSsdCache（不可变 v2 segment 字节，启用 core/ex 拆分） | 本地 SSD（独立目录/预算） | 索引段命中后 mmap 零拷贝；不计入通用 L2 容量 |
+| L2 | **索引段缓存 IndexSsdCache**（不可变 v2 segment 字节，启用 core/ex 拆分） | 本地 SSD（默认 `<LAKESOUL_CACHE_PATH>/index-cache`） | 向量 L2：索引段命中后 mmap，core 常驻 + ex 零拷贝 |
+| （独立） | LakeSoul 通用 DiskCache（数据页 / PK key index / decoded block） | 本地 SSD | 数据湖读穿缓存，**不是向量索引 L2**；exact 的 decoded block 也在这里 |
 | L3 | 数据文件与 `_vector_index/` 对象 | 对象存储 | source of truth |
 
 L1 / L2 只影响速度，对象存储是唯一事实来源；所有缓存条目都可以在任意时刻丢弃并从 L3 重新构建。
 
-> 注意术语：通常说的 **L2** 指通用 DiskCache（原 LakeSoul 缓存，`LAKESOUL_CACHE_SIZE`）。索引段缓存 IndexSsdCache 是本地 SSD 上的**另一个独立缓存**，目录和预算都独立（`LAKESOUL_INDEX_SSD_DIR` / `LAKESOUL_INDEX_SSD_BYTES`），不计入 L2 容量，也不是第三级缓存。
+> 术语：**向量检索的两级缓存 = L1（进程内存）+ L2（索引段缓存，`LAKESOUL_INDEX_SSD_BYTES`）**。`LAKESOUL_CACHE_*` 配置的 LakeSoul 通用 DiskCache 是数据湖（数据页 / PK index / exact decoded block）的缓存，与向量 L2 相互独立、容量独立，不要混淆。
 
 ### 缓存设计原则：带宽受限与缓存局部性
 
@@ -248,11 +248,11 @@ L1 / L2 只影响速度，对象存储是唯一事实来源；所有缓存条目
 - **带宽压缩**：ex 载荷留在 L2（不可变 v2 segment 文件，`mmap` 零拷贝），只有候选向量才读取；full-precision 行只在 exact rerank 时按 block 读取；
 - **逐层回退**：L1 未命中先查 L2 本地文件（`mmap`），再回源对象存储；任何一层缺失都不影响正确性。
 
-![向量检索三级缓存：L1 进程内存、L2 本地 SSD（两个独立预算的子缓存）、L3 对象存储](/img/vector-cache-tiers.zh.svg)
+![向量检索缓存：L1 进程内存、L2 索引段缓存（本地 SSD），以及独立的 LakeSoul 通用 DiskCache](/img/vector-cache-tiers.zh.svg)
 
 单次查询的簇加载路径：
 
-![单次查询的簇加载路径：L2 命中走 mmap 零拷贝，未命中回退 resident](/img/vector-cache-load-path.zh.svg)
+![单次查询的簇加载路径：L2（索引段缓存）命中走 mmap 零拷贝，未命中回退 resident](/img/vector-cache-load-path.zh.svg)
 
 ### 5.1 L1：eager parsed index cache
 
@@ -284,7 +284,20 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 
 旧配置面（只设置旧变量、未启用统一配置面）保持历史默认：512 MiB 已解析索引、512 MiB snapshot、256 MiB block cache。L1 总量由进程内各缓存实例共享，`LAKESOUL_VECTOR_CACHE=0` 会关闭 L1 向量缓存（index-only 变慢，exact 回退普通 reader 路径）。
 
-### 5.4 L2：共享 DiskCache
+### 5.4 L2：索引段缓存（生产建议启用）
+
+索引段是不可变整文件；缓存在本地 SSD 后，lazy 模式下的 cluster 可以直接 mmap，而不必每次从对象存储整段下载。这是“core 常驻 + ex 零拷贝”的前提，也是向量检索的 L2。
+
+- 缓存粒度是**整个索引文件**（segment / mutation），不是 4 MiB 数据页；
+- `LAKESOUL_INDEX_SSD_BYTES` 是 L2 容量：向量缓存开启时默认 **1GiB**（未显式设置时），设 `0` 关闭；目录 `LAKESOUL_INDEX_SSD_DIR` 默认 `<LAKESOUL_CACHE_PATH>/index-cache`；
+- build 阶段会把 segment 同步写入该缓存；读取时优先 mmap 本地文件，命中失败再回源对象存储；
+- 单 segment 簇且文件命中：L1 只保留 core（binary/ids/标量），候选 ex 按偏移从 mmap 零拷贝切片；多 segment（base + delta）簇或文件未命中：整段 resident 解码；
+- 写入流程：临时文件 → `fsync` → 原子 `rename`；eviction 删除本地文件；启动时惰性 adopt，按预算裁剪；
+- 容量建议 ≥ 索引字节数（GIST 883MB、Deep 1.50GB）。不足时超出部分走 resident，QPS 会下降。
+
+缓存只影响读取路径，不影响正确性：文件缺失、损坏或校验失败都会回退 resident 解码。
+
+### 5.5 通用 DiskCache（数据湖缓存，非向量 L2）
 
 通用本地盘缓存（read-through page cache + decoded block + PK key index 共用）：
 
@@ -299,28 +312,12 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 
 同一进程内重建缓存实例仍能命中已有 L2 文件，因为同一 `ObjectStore` 分配期间 token 稳定。
 
-### 5.5 索引段本地缓存（生产建议启用）
-
-索引段是不可变整文件；把它缓存在本地 SSD 后，lazy 模式下的 cluster 可以直接 mmap，而不必每次从对象存储整段下载。这是“core 常驻 + ex 零拷贝”的前提。
-
-> 它**不是 L2 DiskCache 的一部分**：`LAKESOUL_INDEX_SSD_BYTES` 与 `LAKESOUL_CACHE_SIZE` 独立计量，目录默认放在 `<LAKESOUL_CACHE_PATH>/index-cache`。
-
-- 缓存粒度是**整个索引文件**（segment / mutation），不是 4 MiB 数据页；
-- `LAKESOUL_INDEX_SSD_BYTES` 设置容量后启用（默认 0 = 关闭；预算独立于通用 L2）。**这是 fast path 的前提，生产环境应启用**；关闭时所有簇走 resident。
-- 目录 `LAKESOUL_INDEX_SSD_DIR`，默认 `<LAKESOUL_CACHE_PATH>/index-cache`；
-- build 阶段会把 segment 同步写入该缓存；读取时优先 mmap 本地文件，命中失败再回源对象存储；
-- 单 segment 簇且文件命中：L1 只保留 core（binary/ids/标量），候选 ex 按偏移从 mmap 零拷贝切片；多 segment（base + delta）簇或文件未命中：整段 resident 解码；
-- 写入流程：临时文件 → `fsync` → 原子 `rename`；eviction 删除本地文件；启动时惰性 adopt，按预算裁剪；
-- 容量建议 ≥ 索引字节数（GIST 883MB、Deep 1.50GB）。不足时超出部分走 resident，QPS 会下降。
-
-缓存只影响读取路径，不影响正确性：文件缺失、损坏或校验失败都会回退 resident 解码。
-
 ### 5.6 L3：对象存储与 page cache 旁路
 
-对象存储是唯一事实来源。为了不污染共享 L2：
+对象存储是唯一事实来源。为了不污染通用 DiskCache 与 L2：
 
-- `_vector_index/` 下的索引段读取**绕过 read-through page cache**（按路径段匹配），直接走 inner store：这些对象每个冷 shard 只读一次，缓存它们只会增加一次 HEAD + 一次本地页写；需要本地持久缓存时用上节的 `IndexSsdCache`；
-- exact 候选行读取走 **raw store alias**：候选是大量一次性小 range 读，直接读对象存储、不做页缓存记账；解码后的候选 block 进入 L1 decoded-block 缓存和共享 L2（`vector-blocks/...` 独立 key 空间，设置 `LAKESOUL_CACHE` 后启用）；
+- `_vector_index/` 下的索引段读取**绕过 read-through page cache**（按路径段匹配），直接走 inner store：这些对象每个冷 shard 只读一次，缓存它们只会增加一次 HEAD + 一次本地页写；需要本地持久缓存时用上节的 L2 索引段缓存（`IndexSsdCache`）；
+- exact 候选行读取走 **raw store alias**：候选是大量一次性小 range 读，直接读对象存储、不做页缓存记账；解码后的候选 block 进入 L1 decoded-block 缓存和通用 DiskCache（`vector-blocks/...` 独立 key 空间，设置 `LAKESOUL_CACHE` 后启用）；
 - 普通（非向量）数据文件的读取仍走通用 page cache，向量索引的旁路不会影响湖仓其他查询的缓存预算。
 
 ### 5.7 生命周期与失效
@@ -330,7 +327,7 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 | 命中 | 直接返回，不访问 L2/L3 | 读本地文件/页并回填 L1 |
 | commit 前进（增量/rebuild） | 新 commit 不命中旧条目，下次查询重新加载 | 旧文件由 LRU 淘汰；新 commit 是新文件 |
 | drop index | 按 prefix 清理 L1 index、lazy shard、snapshot 缓存 | 旧对象由 GC / LRU 回收 |
-| 进程重启 | 全部丢失 | **全部重建**：disk key 含 process nonce，两个 L2（含 IndexSsdCache）都不跨进程复用；旧目录内容只在首次访问时被惰性扫描、按 mtime 与预算采用/淘汰 |
+| 进程重启 | 全部丢失 | **全部重建**：索引段缓存（L2）与通用 DiskCache 都不跨进程复用；旧目录内容只在首次访问时被惰性扫描、按 mtime 与预算采用/淘汰 |
 | 内存/磁盘超预算 | 按字节 LRU 淘汰 | 按字节 LRU 淘汰并删除本地文件 |
 
 进程内缓存命中统计（hits/misses/evictions）通过 metrics 暴露；L2 的读写/命中统计在缓存实例内累计。

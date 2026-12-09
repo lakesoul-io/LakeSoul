@@ -38,18 +38,18 @@
 
   <!-- L2 -->
   <rect x="30" y="220" width="600" height="196" rx="14" fill="#eefaf2" stroke="#5fae82" stroke-width="1.5"/>
-  <text class="title" x="52" y="250">本地 SSD · L2 与索引段缓存</text>
-  <text class="t" x="182" y="249">（两个独立缓存，各有独立预算；索引段缓存不计入 L2 容量）</text>
+  <text class="title" x="52" y="250">本地 SSD（L2 = 索引段缓存）</text>
+  <text class="t" x="182" y="249">（向量 L2 = 索引段缓存；通用 DiskCache 独立）</text>
   <g>
     <rect x="52" y="268" width="266" height="126" rx="10" fill="#ffffff" stroke="#bfe3cd"/>
-    <text class="h" x="68" y="293">shared DiskCache（LakeSoul L2）</text>
+    <text class="h" x="68" y="293">LakeSoul 通用 DiskCache（非向量 L2）</text>
     <text class="t" x="68" y="316">数据页 / PK key index /</text>
     <text class="t" x="68" y="336">decoded blocks</text>
     <text class="mono" x="68" y="366">LAKESOUL_CACHE_SIZE</text>
   </g>
   <g>
     <rect x="336" y="268" width="272" height="126" rx="10" fill="#ffffff" stroke="#bfe3cd"/>
-    <text class="h" x="352" y="293">index segment cache（独立预算）</text>
+    <text class="h" x="352" y="293">index segment cache（向量 L2）</text>
     <text class="t" x="352" y="316">不可变 v2 segment 文件</text>
     <text class="t" x="352" y="336">命中后 mmap，core 常驻 + ex 零拷贝</text>
     <text class="mono" x="352" y="366">LAKESOUL_INDEX_SSD_BYTES</text>

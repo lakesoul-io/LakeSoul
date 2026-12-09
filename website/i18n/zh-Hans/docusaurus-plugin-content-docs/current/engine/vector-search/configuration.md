@@ -57,26 +57,29 @@ L1 Memory（进程内）
   └─ decoded block（exact 候选块）
 
 L2 Local SSD
-  ├─ 通用 DiskCache（数据页 / PK key index / decoded block）
-  └─ IndexSsdCache（索引 segment / mutation 文件，可选）
+  └─ 索引段缓存（IndexSsdCache：不可变 v2 segment / mutation 文件，
+      mmap 后 core 常驻 + ex 零拷贝；LAKESOUL_INDEX_SSD_BYTES，默认 1GiB）
+
+（独立）LakeSoul 通用 DiskCache（LAKESOUL_CACHE_*）
+  └─ 数据页 / PK key index / decoded block：数据湖缓存，不是向量索引 L2
 
 L3 Object Storage（source of truth）
   └─ 数据文件 + _vector_index/...
 ```
 
-L1 / L2 只影响速度，对象存储是唯一事实来源。缓存键包含实际 `ObjectStore` 的身份（display 形式 + 存储选项）：不同 bucket / endpoint 的同名路径不会复用 PK locator、decoded block、parsed vector shard 或 index SSD 内容，避免把另一个 store 的数据当成同一份索引。
+L1 / L2 只影响速度，对象存储是唯一事实来源。缓存键包含实际 `ObjectStore` 的身份（display 形式 + 存储选项）：不同 bucket / endpoint 的同名路径不会复用 PK locator、decoded block、parsed vector shard 或索引段缓存内容，避免把另一个 store 的数据当成同一份索引。
 
 ### 生命周期
 
-- **同一进程内**重建缓存实例（`IndexSsdCache` / decoded block / PK index）仍能命中已写入的 L2 文件：同一个 `ObjectStore` 分配期间缓存身份（含进程 nonce）保持稳定；
-- **进程重启后两类 L2 都从零重建**（包括 `IndexSsdCache`）：旧目录内容只在首次访问时被惰性扫描、按 mtime 与当前预算采用/淘汰，随后按需重建；跨进程不盲目复用旧后端的同路径缓存；
+- **同一进程内**重建缓存实例仍能命中已写入的本地文件：同一个 `ObjectStore` 分配期间缓存身份（含进程 nonce）保持稳定；
+- **进程重启后索引段缓存（L2）与通用 DiskCache 都从零重建**：旧目录内容只在首次访问时被惰性扫描、按 mtime 与当前预算采用/淘汰，随后按需重建；
 - 实际收益：同进程内热查询命中 L1/L2；冷启动首查仍需从对象存储加载索引段或候选 block。
 
 ### 与通用 page cache 的关系
 
-`_vector_index/` 下的索引段是不可变对象、每个冷 shard 只读一次，因此索引段读取**绕过通用 read-through page cache**（直接走 inner store），避免"一次 HEAD + 一次本地页写"的额外开销，也避免挤占共享的 L2 预算；需要本地持久缓存时显式开启 `LAKESOUL_INDEX_SSD_BYTES` 的 `IndexSsdCache`。
+`_vector_index/` 下的索引段是不可变对象、每个冷 shard 只读一次，因此索引段读取**绕过通用 read-through page cache**（直接走 inner store），避免"一次 HEAD + 一次本地页写"的额外开销，也避免挤占通用 DiskCache 的容量；索引段的本地持久缓存由 L2 索引段缓存（`LAKESOUL_INDEX_SSD_BYTES`）负责。
 
-exact 路径的候选行读取同样不经过 read-through page cache：候选行通过 raw store alias 发出大量一次性小 range 读（避免每次读的页缓存记账与重复缓存），解码后的候选 block 进入 decoded-block 缓存——L1 是独立的 block cache（`LAKESOUL_VECTOR_BLOCK_CACHE_BYTES`，默认约占 L1 的 30%），L2 与数据页共享 `LAKESOUL_CACHE_SIZE` 的 DiskCache（使用 `vector-blocks/...` 独立 key 空间，设置 `LAKESOUL_CACHE` 后启用）。因此 exact 工作集大时要为 block 预留足够的 L2 容量，否则会与数据页互相挤出。
+exact 路径的候选行读取同样不经过 read-through page cache：候选行通过 raw store alias 发出大量一次性小 range 读（避免每次读的页缓存记账与重复缓存），解码后的候选 block 进入 decoded-block 缓存——L1 是独立的 block cache（`LAKESOUL_VECTOR_BLOCK_CACHE_BYTES`，默认约占 L1 的 30%）；decoded block 与数据页共享通用 DiskCache（`LAKESOUL_CACHE_SIZE`，`vector-blocks/...` 独立 key 空间，设置 `LAKESOUL_CACHE` 后启用），而不是索引段缓存。因此 exact 工作集大时要为 block 预留足够的 `LAKESOUL_CACHE_SIZE`，否则会与数据页互相挤出。
 
 ## 运行时配置
 
@@ -86,16 +89,16 @@ exact 路径的候选行读取同样不经过 read-through page cache：候选�
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
-| `LAKESOUL_VECTOR_CACHE` | 开 | 向量缓存总开关；`0` / `false` 关闭 L1/L2（index-only 变慢，exact 回退 reader） |
+| `LAKESOUL_VECTOR_CACHE` | 开 | 向量缓存总开关；`0` / `false` 关闭 L1 与 L2 索引段缓存（index-only 变慢，exact 回退 reader） |
 | `LAKESOUL_VECTOR_MEMORY_BYTES` | `512MiB` | L1 总预算，内部按 cluster / snapshot / block 分配 |
 | `LAKESOUL_CACHE` | 未设置 | 本地盘缓存（read-through page cache、decoded block L2、PK locator 缓存）的启用开关；设置任意值即启用，容量由 `LAKESOUL_CACHE_SIZE` 决定。exact 路径的 decoded-block L2 与原生 batch exact 快速路径依赖它 |
-| `LAKESOUL_CACHE_PATH` | `lakesoul_cache_dir` | L2 根目录：数据页、PK index、decoded block 共用 |
-| `LAKESOUL_CACHE_SIZE` | `1GiB`（L2 启用时） | 通用 DiskCache 容量；`0` 关闭 L2 |
-| `LAKESOUL_INDEX_SSD_BYTES` | `0`（关闭） | 索引文件专用缓存（`IndexSsdCache`）容量；显式设置后启用，预算独立于通用 L2 |
+| `LAKESOUL_CACHE_PATH` | `lakesoul_cache_dir` | 通用 DiskCache 根目录（数据页、PK index、decoded block），不是向量 L2 |
+| `LAKESOUL_CACHE_SIZE` | `1GiB`（启用 `LAKESOUL_CACHE` 时） | 通用 DiskCache 容量；`0` 关闭该缓存 |
+| `LAKESOUL_INDEX_SSD_BYTES` | `1GiB`（向量缓存开启时；`0` 关闭） | **向量 L2 索引段缓存容量**；目录与预算独立于通用 DiskCache |
 | `LAKESOUL_INDEX_SSD_DIR` | `<LAKESOUL_CACHE_PATH>/index-cache` | `IndexSsdCache` 目录 |
 | `LAKESOUL_VECTOR_LAZY_INDEX` | `auto` | cluster-lazy 模式：`auto` 在 shard cluster 数 ≥64 时只加载 probe 的 cluster；`0` 强制 eager；`1` 总是 lazy |
 
-L2 默认不启用：设置 `LAKESOUL_CACHE`（如 `LAKESOUL_CACHE=1`）打开本地盘缓存，容量由 `LAKESOUL_CACHE_SIZE` 控制（默认 1 GiB），目录由 `LAKESOUL_CACHE_PATH` 指定；三者配合使用。
+向量 L2（索引段缓存）在向量缓存开启时默认 **1 GiB**，可用 `LAKESOUL_INDEX_SSD_BYTES` 调整或设 `0` 关闭。通用 DiskCache 默认不启用：设置 `LAKESOUL_CACHE`（如 `LAKESOUL_CACHE=1`）打开数据页/PK/decoded-block 缓存，容量由 `LAKESOUL_CACHE_SIZE` 控制。
 
 ```bash
 export LAKESOUL_VECTOR_CACHE=1
@@ -194,7 +197,7 @@ pgwire 的 `ivfflat.probes` 是连接本地设置，默认 64，`0` 会被拒绝
 
 ```bash
 rm -rf "$LAKESOUL_CACHE_PATH"      # 通用 DiskCache、decoded block、PK index
-rm -rf "$LAKESOUL_INDEX_SSD_DIR"   # 索引文件专用缓存
+rm -rf "$LAKESOUL_INDEX_SSD_DIR"   # 向量 L2：索引段缓存
 ```
 
 没有独立的 payload 目录（exact 路径不再生成整文件 payload）。

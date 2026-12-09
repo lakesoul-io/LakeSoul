@@ -28,7 +28,7 @@
   <text class="h" x="590" y="152" text-anchor="middle">in local cache?</text>
 
   <rect x="140" y="230" width="286" height="104" rx="10" fill="#eefaf2" stroke="#5fae82"/>
-  <text class="h" x="158" y="256">mmap (local cache hit)</text>
+  <text class="h" x="158" y="256">mmap (L2 index segment cache hit)</text>
   <text class="t" x="158" y="278">single-segment cluster: core-only resident</text>
   <text class="t" x="158" y="298">candidate ex sliced zero-copy from local file</text>
   <text class="t" x="158" y="318">no object-store IO</text>

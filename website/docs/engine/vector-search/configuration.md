@@ -133,25 +133,29 @@ eviction order and invalidation rules see [Architecture and caching §5](archite
 L1  process memory
     parsed index / lazy clusters / query snapshot / decoded vector blocks
 L2  local SSD
-    generic DiskCache (data pages, primary-key index, decoded blocks)
-    optional index segment cache (whole _vector_index segments)
+    index segment cache (immutable v2 segments; mmap -> core resident + zero-copy ex)
+    LAKESOUL_INDEX_SSD_BYTES, default 1GiB when the vector cache is on
+
+(separate) LakeSoul shared DiskCache (LAKESOUL_CACHE_*)
+    data pages / PK key index / decoded blocks - NOT the vector L2
 L3  object store
     data files + _vector_index/...   (source of truth)
 ```
 
 Only latency depends on L1/L2; the object store is always authoritative. A
-miss re-reads from L3 and refills the upper tiers. Cache entries are keyed by
+miss re-reads from L3 and refills the upper tiers. In vector context **L2 means
+the index segment cache** (`LAKESOUL_INDEX_SSD_BYTES`), not the shared DiskCache. Cache entries are keyed by
 the object store's allocation identity as well as the path, so two buckets or
 endpoints that serve the same relative path never share entries.
 
 ### Lifetime and process boundaries
 
 - **Same process: reuse works.** Rebuilding a cache instance inside a running
-  process keeps hitting the files already written to L2, because the
+  process keeps hitting the files already written to the local caches, because the
   object-store allocation (and its token in the cache key) stays stable.
-- **Process restart: L2 is rebuilt, not reused.** Neither the generic
-  `DiskCache` nor the index segment cache hits entries written by a previous
-  process — this includes the `IndexSsdCache`. Contents left in the cache
+- **Process restart: the caches are rebuilt, not reused.** Neither the index
+  segment cache (L2) nor the generic `DiskCache` hits entries written by a
+  previous process. Contents left in the cache
   directories are lazily scanned, adopted or evicted by modification time and
   the current budget, and entries are rewritten on demand. Plan for a cold
   first query after every restart unless you warm the cache.
@@ -160,15 +164,17 @@ endpoints that serve the same relative path never share entries.
   cache directory, or accept that entries are duplicated on disk.
 - **Vector search does not take the generic page cache by storm.**
   `_vector_index` segments are read through the index segment cache, which has
-  its own opt-in budget and does not consume the shared L2 capacity. Exact
+  its own budget (`LAKESOUL_INDEX_SSD_BYTES`). Exact
   candidate vectors are decoded block by block on demand instead of reading
   whole columns or going through the generic page cache; the decoded blocks are
-  admitted to the shared DiskCache, so size L2 for the exact working set.
+  admitted to the shared DiskCache, so size `LAKESOUL_CACHE_SIZE` for the
+  exact working set.
 
 The L1 budget is split internally between the cluster cache (about 60%), the
 decoded-block cache (about 30%, when exact re-rank is active) and snapshot and
 query buffers. Index-segment caching is a separate, explicitly sized layer
-(`LAKESOUL_INDEX_SSD_BYTES`); it is not carved out of the L2 capacity.
+(`LAKESOUL_INDEX_SSD_BYTES`, default 1 GiB); it is the vector L2 and is not
+carved out of the shared DiskCache capacity.
 
 Environment variables are read once per process, when the cache is first
 initialized. Set them before importing the Python package or starting the
@@ -180,11 +186,11 @@ server; changing them later has no effect.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `LAKESOUL_VECTOR_CACHE` | on | Master switch for the vector caches; `0`/`false` disables L1 and L2 (queries still work, but cold; exact falls back to the reader path) |
+| `LAKESOUL_VECTOR_CACHE` | on | Master switch for the vector caches; `0`/`false` disables L1 and the L2 index segment cache (queries still work, but cold; exact falls back to the reader path) |
 | `LAKESOUL_VECTOR_MEMORY_BYTES` | `512MiB` | L1 total budget (parsed index, lazy clusters, snapshot, decoded blocks, query buffers) |
-| `LAKESOUL_CACHE_PATH` | `lakesoul_cache_dir` | L2 root; holds the generic DiskCache (and the index cache unless overridden) |
-| `LAKESOUL_CACHE_SIZE` | `1GiB` when L2 is enabled | L2 capacity for the generic DiskCache; `0` disables L2. Setting the path or size (together with the unified switch) enables L2 |
-| `LAKESOUL_INDEX_SSD_BYTES` | `0` (disabled) | Optional dedicated budget for the index segment cache. Enabling it does not reduce `LAKESOUL_CACHE_SIZE` |
+| `LAKESOUL_CACHE_PATH` | `lakesoul_cache_dir` | root of the shared DiskCache (data pages, PK index, decoded blocks); not the vector L2 |
+| `LAKESOUL_CACHE_SIZE` | `1GiB` when `LAKESOUL_CACHE` is enabled | capacity of the shared DiskCache; `0` disables it |
+| `LAKESOUL_INDEX_SSD_BYTES` | `1GiB` when the vector cache is on; `0` disables it | **vector L2**: index segment cache capacity. Independent of `LAKESOUL_CACHE_SIZE` |
 | `LAKESOUL_INDEX_SSD_DIR` | `<LAKESOUL_CACHE_PATH>/index-cache` | Directory of the index segment cache |
 | `LAKESOUL_VECTOR_LAZY_INDEX` | `auto` | `auto`: lazy cluster loading for shards with at least 64 clusters; `1` always lazy; `0` always eager |
 
@@ -219,7 +225,7 @@ The vector index has one production format; there are no experimental layout fla
 - Single-segment clusters whose segment file is present in the local L2 cache keep only the core resident and slice candidate ex bytes zero-copy from a memory map.
 - Multi-segment clusters (base + delta) and clusters whose files are not in L2 decode resident in one read; correctness never depends on the cache.
 
-Size the optional index cache with `LAKESOUL_INDEX_SSD_BYTES` (default `0`, disabled). With it enabled, warm indexes get the zero-copy layout; without it every cluster loads resident. `LAKESOUL_VECTOR_SEARCH_PROFILE` still prints batch diagnostics (`[batch-refine]`, `[ex-split]`) to stderr.
+Size the vector L2 index cache with `LAKESOUL_INDEX_SSD_BYTES` (default `1GiB` when the vector cache is on; `0` disables it). With it enabled, warm indexes get the zero-copy layout; without it every cluster loads resident. `LAKESOUL_VECTOR_SEARCH_PROFILE` still prints batch diagnostics (`[batch-refine]`, `[ex-split]`) to stderr.
 
 ### Metadata freshness, maintenance and leases
 

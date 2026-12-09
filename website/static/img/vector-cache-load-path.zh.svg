@@ -28,7 +28,7 @@
   <text class="h" x="590" y="152" text-anchor="middle">在本地缓存？</text>
 
   <rect x="140" y="230" width="286" height="104" rx="10" fill="#eefaf2" stroke="#5fae82"/>
-  <text class="h" x="158" y="256">mmap（本地缓存命中）</text>
+  <text class="h" x="158" y="256">mmap（L2 索引段缓存命中）</text>
   <text class="t" x="158" y="278">单 segment 簇：只常驻 core</text>
   <text class="t" x="158" y="298">候选 ex 从本地文件零拷贝切片</text>
   <text class="t" x="158" y="318">不产生对象存储 IO</text>
