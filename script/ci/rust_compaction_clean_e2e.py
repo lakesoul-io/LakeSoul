@@ -5,9 +5,9 @@
 """End-to-end test for the Rust compaction -> discard -> clean chain.
 
 The test builds a scratch table and a self-contained metadata mirror in the
-metadata database, runs ``lakesoul worker`` and ``lakesoul-compaction`` until
-the table is compacted, then runs ``lakesoul-clean`` and checks that the files
-retired by compaction are deleted while the table still reads.
+metadata database, runs ``lakesoul worker`` and ``lakesoul
+background_maintenance`` until the table is compacted and the cleaner deletes
+the retired files, then checks that the table still reads.
 
 It expects the in-tree Python package (``python/src`` plus the built
 ``_lib.abi3.so``), PostgreSQL initialized with ``meta_init.sql`` and a RustFS
@@ -49,12 +49,8 @@ BUCKET = os.environ.get("LAKESOUL_TEST_S3_BUCKET", "lakesoul-test-bucket")
 WORKER_BIN = os.environ.get(
     "LAKESOUL_WORKER_BIN", str(ROOT / "rust/target/test-fast/lakesoul")
 )
-COMPACTION_BIN = os.environ.get(
-    "LAKESOUL_COMPACTION_BIN",
-    str(ROOT / "rust/target/test-fast/lakesoul-compaction"),
-)
-CLEAN_BIN = os.environ.get(
-    "LAKESOUL_CLEAN_BIN", str(ROOT / "rust/target/test-fast/lakesoul-clean")
+MAINTENANCE_BIN = os.environ.get(
+    "LAKESOUL_MAINTENANCE_BIN", str(ROOT / "rust/target/test-fast/lakesoul")
 )
 
 ARTIFACT_DIR = Path(
@@ -394,7 +390,7 @@ def s3_exists(store, uri: str) -> bool:
 
 def fail(message: str) -> None:
     print(f"[rust-compaction-clean-e2e] FAIL: {message}", file=sys.stderr, flush=True)
-    for name in ("worker", "compaction", "clean"):
+    for name in ("worker", "maintenance"):
         text = read_log(name)
         if text:
             print(f"--- {name}.log (last 80 lines) ---", file=sys.stderr)
@@ -528,9 +524,9 @@ def scenario_protected_discard(catalog, mirror, *, use_tag):
             tag_created = False
             # A tag only names a snapshot. The snapshot still pins the file, so
             # the cleaner must keep it until the snapshot itself is dropped.
-            ticks = read_log("clean").count("cleanup tick finished")
+            ticks = read_log("maintenance").count("cleanup tick finished")
             scenarios._wait_for(
-                lambda: read_log("clean").count("cleanup tick finished") > ticks,
+                lambda: read_log("maintenance").count("cleanup tick finished") > ticks,
                 f"{protection}: cleaner tick after drop_tag",
                 seconds=TIMEOUT,
             )
@@ -634,7 +630,7 @@ def scenario_blob(catalog, mirror, file_format):
     )
 
 
-def scenario_mirror_lag_compaction(catalog, mirror, compaction) -> dict:
+def scenario_mirror_lag_compaction(catalog, mirror, maintenance) -> dict:
     """Compaction must accept append-only lag between the mirror and source.
 
     The mirror is seeded at version V, then the source gets one more append
@@ -675,7 +671,7 @@ def scenario_mirror_lag_compaction(catalog, mirror, compaction) -> dict:
         # Freeze the coordinator while the mirror is seeded and the source
         # advances; otherwise a tick can compact the pre-append version and the
         # scenario would not exercise the lag.
-        pause_process(compaction, "compaction")
+        pause_process(maintenance, "maintenance")
         try:
             seed_mirror(catalog, mirror, name)
             initial_snapshot = json.loads(
@@ -741,7 +737,7 @@ def scenario_mirror_lag_compaction(catalog, mirror, compaction) -> dict:
                 f"{append_version} ({len(carried_commits)} carried commits)"
             )
         finally:
-            resume_process(compaction, "compaction")
+            resume_process(maintenance, "maintenance")
 
         def published_head() -> dict | None:
             row = psql(
@@ -986,8 +982,12 @@ def run() -> None:
     # cannot protect the retired files through a retained snapshot.
     time.sleep(2)
 
-    worker = compaction = clean = None
-    worker_log = compaction_log = clean_log = None
+    before = scenarios._data_files(
+        scenarios._list_files(f"s3://{BUCKET}/{PREFIX}/default/clean_demo")
+    )
+
+    worker = maintenance = None
+    worker_log = maintenance_log = None
     try:
         worker, worker_log = start_process(
             [
@@ -1016,15 +1016,22 @@ def run() -> None:
         )
         wait_port("127.0.0.1", WORKER_PORT)
 
-        compaction, compaction_log = start_process(
+        maintenance, maintenance_log = start_process(
             [
-                COMPACTION_BIN,
+                MAINTENANCE_BIN,
+                "background_maintenance",
                 "--discovery",
                 "static",
                 "--distributed-workers",
                 f"http://127.0.0.1:{WORKER_PORT}",
-                "--period-seconds",
+                "--compaction-period-seconds",
                 "2",
+                "--clean-period-seconds",
+                "2",
+                "--history-retention-seconds",
+                "86400",
+                "--discard-retention-seconds",
+                "1",
                 "--mirror-namespace",
                 "lakesoul_meta",
                 "--warehouse-prefix",
@@ -1038,75 +1045,72 @@ def run() -> None:
                 "--s3-secret-key",
                 SECRET_KEY,
             ],
-            "compaction",
+            "maintenance",
         )
 
         deadline = time.time() + TIMEOUT
-        retired: list[str] = []
+        compactions = 0
         while time.time() < deadline:
             if worker.poll() is not None:
                 fail(f"worker exited with {worker.returncode}")
-            if compaction.poll() is not None:
-                fail(f"compaction exited with {compaction.returncode}")
-            count = discard_count()
-            if count:
-                retired = [
-                    line
-                    for line in psql(
-                        "select file_path from discard_compressed_file_info "
-                        "order by file_path;"
-                    ).splitlines()
-                    if line
-                ]
+            if maintenance.poll() is not None:
+                fail(f"maintenance exited with {maintenance.returncode}")
+            compactions = int(
+                psql(
+                    "select count(*) from partition_info "
+                    f"where table_id = '{table_id}' and "
+                    "commit_op = 'CompactionCommit';"
+                )
+            )
+            if compactions:
                 break
             time.sleep(1)
+        if not compactions:
+            fail("compaction did not publish in time")
+
+        published = psql(
+            "select f.path from (select snapshot, table_id, partition_desc "
+            "from partition_info where table_id = "
+            f"'{table_id}' and commit_op = 'CompactionCommit' "
+            "order by version desc limit 1) p "
+            "join data_commit_info d on d.table_id = p.table_id "
+            "and d.partition_desc = p.partition_desc and d.commit_id = any(p.snapshot) "
+            "cross join lateral unnest(d.file_ops) f where f.file_op = 'add'"
+        )
+        active = {scenarios._s3_path(path) for path in published.splitlines() if path}
+        retired = before - active
         if not retired:
-            fail("compaction did not enqueue any discard rows in time")
+            fail("compaction did not retire any files")
         log(f"compaction retired {len(retired)} files")
 
-        clean, clean_log = start_process(
-            [
-                CLEAN_BIN,
-                "--period-seconds",
-                "2",
-                "--history-retention-seconds",
-                "86400",
-                "--discard-retention-seconds",
-                "1",
-                "--warehouse-prefix",
-                WAREHOUSE,
-                "--endpoint",
-                ENDPOINT,
-                "--s3-bucket",
-                BUCKET,
-                "--s3-access-key",
-                ACCESS_KEY,
-                "--s3-secret-key",
-                SECRET_KEY,
-            ],
-            "clean",
-        )
+        store = s3_store()
+        deadline = time.time() + TIMEOUT
+        leftovers = sorted(retired)
+        while time.time() < deadline:
+            if maintenance.poll() is not None:
+                fail(f"maintenance exited with {maintenance.returncode}")
+            leftovers = [
+                path
+                for path in retired
+                if s3_exists(store, path) or s3_exists(store, f"{path}.blobref")
+            ]
+            if not leftovers:
+                break
+            time.sleep(1)
+        if leftovers:
+            fail(f"{len(leftovers)} retired objects still exist: {leftovers[:3]}")
 
         deadline = time.time() + TIMEOUT
         while time.time() < deadline:
-            if clean.poll() is not None:
-                fail(f"clean exited with {clean.returncode}")
+            if maintenance.poll() is not None:
+                fail(f"maintenance exited with {maintenance.returncode}")
             if discard_count() == 0:
                 break
             time.sleep(1)
         if discard_count() != 0:
             fail("clean did not acknowledge the discard rows in time")
-        if "discard delete failed" in read_log("clean"):
-            fail("clean reported a discard delete failure")
-
-        store = s3_store()
-        leftovers = [
-            path
-            for path in retired
-            if s3_exists(store, path) or s3_exists(store, f"{path}.blobref")
-        ]
-        if leftovers:
-            fail(f"{len(leftovers)} retired objects still exist: {leftovers[:3]}")
+        if "discard delete failed" in read_log("maintenance"):
+            fail("maintenance reported a discard delete failure")
 
         rows = catalog.table("clean_demo", namespace="default").scan().to_arrow_table()
         if rows.num_rows != ROUNDS * BATCH_ROWS:
@@ -1138,7 +1142,7 @@ def run() -> None:
         )
         for file_format in ("parquet", "vortex", "vortex-compact"):
             scenario_blob(catalog, mirror, file_format)
-        mirror_lag = scenario_mirror_lag_compaction(catalog, mirror, compaction)
+        mirror_lag = scenario_mirror_lag_compaction(catalog, mirror, maintenance)
         try:
             scenario_clean_anchor_with_appends(catalog, mirror_lag)
         finally:
@@ -1148,10 +1152,9 @@ def run() -> None:
             "mirror-lag and clean-anchor scenarios"
         )
     finally:
-        stop_process(clean)
-        stop_process(compaction)
+        stop_process(maintenance)
         stop_process(worker)
-        for handle in (clean_log, compaction_log, worker_log):
+        for handle in (maintenance_log, worker_log):
             if handle is not None:
                 handle.close()
 
@@ -1162,6 +1165,9 @@ def main() -> None:
     except SystemExit:
         raise
     except Exception as error:  # noqa: BLE001
+        import traceback
+
+        traceback.print_exc()
         fail(str(error))
 
 

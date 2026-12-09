@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 lakesoul-build-info = { path = "../lakesoul-build-info" }
+lakesoul-datafusion = { path = "../lakesoul-datafusion", features = ["ivm"] }
 lakesoul-observability = { path = "../lakesoul-observability" }
 lakesoul-worker = { path = "../lakesoul-worker" }
 postgres-lakesoul = { path = "../postgres-lakesoul", default-features = false }

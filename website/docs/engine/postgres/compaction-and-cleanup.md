@@ -10,14 +10,16 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-`lakesoul-compaction` and `lakesoul-clean` are long-running Rust services that
-keep table storage healthy. They use the same metadata PostgreSQL database and
-object store as `postgres-lakesoul` and the workers; neither serves SQL.
+`lakesoul background_maintenance` is a long-running subcommand of the
+`lakesoul` binary that keeps table storage healthy. One process runs the
+compaction coordinator and the cleanup loop against the same metadata
+PostgreSQL database and object store as the `pg_endpoint` and `worker`
+subcommands. It does not serve SQL.
 
-| Service | What it does | Deletes objects |
+| Loop | What it does | Deletes objects |
 | --- | --- | --- |
-| `lakesoul-compaction` | Merges small files written by batch and streaming jobs | No; it enqueues replaced files in the discard queue |
-| `lakesoul-clean` | Retires old partition history, applies `partition.ttl`, and deletes expired discard entries | Yes |
+| Compaction | Merges small files written by batch and streaming jobs | No; it enqueues replaced files in the discard queue |
+| Cleanup | Retires old partition history, applies `partition.ttl`, and deletes expired discard entries | Yes |
 
 ## Before you start
 
@@ -29,41 +31,37 @@ object store as `postgres-lakesoul` and the workers; neither serves SQL.
   bucket and credentials. Every process that reads or deletes table files must
   use the same values.
 - Compaction discovers candidates from a metadata mirror in the
-  `lakesoul_meta` namespace. Set up the mirror as described in
-  `script/metadata-mirror/README.md`: point `LAKESOUL_PG_URL` at the source
-  metadata database and `LAKESOUL_PG_SECONDARY_URL` at the mirror database.
-  For a single-node test, both can point at one database that contains the
-  `lakesoul_meta` tables.
-- Compaction needs at least one worker (`lakesoul worker`). The coordinator exits at
-  startup when worker discovery is not configured.
+  `lakesoul_meta` namespace. The mirror lives in the same metadata database:
+  point `LAKESOUL_PG_URL` at that database and follow
+  `script/metadata-mirror/README.md`.
+- Compaction needs at least one worker (`lakesoul worker`). The process exits
+  at startup when worker discovery is not configured.
 
-## Build the binaries
+## Build
 
 Run these commands from the repository root:
 
 ```bash
-# Compaction coordinator and cleaner (one crate, two binaries)
-cargo build --release -p lakesoul-datafusion --features ivm \
-  --bin lakesoul-compaction --bin lakesoul-clean
-
-# Compaction worker (execution side, unified binary)
+# Worker, endpoint, subscriber and background maintenance (one binary)
 cargo build --release -p lakesoul --bin lakesoul
 ```
 
-The binaries are in `rust/target/release/`. Add that directory to `PATH` in every shell that starts a service:
+The binary is in `rust/target/release/`. Add that directory to `PATH` in every
+shell that starts a service:
 
 ```bash
 export PATH="$PWD/rust/target/release:$PATH"
 ```
 
-- `lakesoul-compaction`: the compaction coordinator. It requires at least one discoverable worker (`lakesoul worker`), and must be built with the `ivm` feature.
-- `lakesoul-clean`: the cleaner. It does not need a worker; to run only cleanup, build just `--bin lakesoul-clean` and skip the worker.
-- `lakesoul worker`: the compaction execution side, provided by the unified `lakesoul` binary. It always enables IVM. Build or reuse the binary, but its protocol version must match the coordinator; otherwise the coordinator drops every worker.
+`lakesoul background_maintenance` enables the `ivm` feature of the execution
+layer, so its protocol version matches `lakesoul worker`. If the worker and
+maintenance binaries come from different builds, the coordinator drops every
+worker.
 
-## Compaction
+## Background maintenance
 
-Start one or more workers. They must see the source metadata database and the
-table data:
+Start one or more workers. They must see the metadata database and the table
+data:
 
 ```bash
 lakesoul worker \
@@ -75,15 +73,19 @@ lakesoul worker \
   --s3-secret-key "$AWS_SECRET_ACCESS_KEY"
 ```
 
-Start the coordinator with the workers' addresses:
+Start one maintenance process with the workers' addresses:
 
 ```bash
-lakesoul-compaction \
+lakesoul background_maintenance \
   --discovery static \
   --distributed-workers http://worker-0:50051,http://worker-1:50051 \
-  --period-seconds 60 \
+  --compaction-period-seconds 60 \
+  --clean-period-seconds 60 \
+  --execution-timeout-seconds 3600 \
+  --history-retention-seconds 86400 \
+  --discard-retention-seconds 3600 \
   --mirror-namespace lakesoul_meta \
-  --exclude-namespace czods,lakesoul_meta_pq \
+  --exclude-namespace czods \
   --exclude-table default.legacy_table \
   --warehouse-prefix s3://bucket/warehouse \
   --endpoint http://s3:9000 \
@@ -94,62 +96,54 @@ lakesoul-compaction \
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--period-seconds` | `60` | Scan and execute period |
-| `--execution-timeout-seconds` | `3600` | Maximum seconds to dispatch and collect worker results for one partition. Discovery and PostgreSQL publication run outside this timeout. |
+| `--compaction-period-seconds` | `60` | Compaction scan and execute period |
+| `--clean-period-seconds` | `60` | Cleanup period |
+| `--execution-timeout-seconds` | `3600` | Maximum seconds to dispatch and collect worker results for one compaction partition. Discovery and PostgreSQL publication run outside this timeout. |
+| `--history-retention-seconds` | `86400` | Age before historical partition versions may be retired, measured on the database clock |
+| `--discard-retention-seconds` | `3600` | Grace period for discard entries, and the retained-snapshot protection window |
 | `--mirror-namespace` | `lakesoul_meta` | Namespace holding the mirrored source metadata |
+| `--include-mirror-namespace` | on | Also compact and clean the mirror tables. |
 | `--exclude-namespace` | — | Comma-separated namespaces to skip |
 | `--exclude-table` | — | Comma-separated `namespace.table` pairs to skip |
-| `--metrics-addr` | — | Prometheus listener (`LAKESOUL_COMPACTION_METRICS_ADDR`) |
+| `--l0-file-num-limit` | `4` | L0 file count that triggers compaction |
+| `--discard-page-size` | `100` | Maximum discard rows per page. A tick can process several pages. |
+| `--partitions-per-tick` | `100` | Maximum distinct partitions processed per cleanup tick |
+| `--partition-ttl` | off | Also drop partitions whose table property `partition.ttl` has expired |
+| `--shadow` | off | Preview cleanup decisions and skip compaction; no metadata or objects change |
+| `--metrics-addr` | — | Prometheus listener (`LAKESOUL_MAINTENANCE_METRICS_ADDR`) |
 | `--discovery` | inferred | `static` or `kubernetes`; inferred from `--distributed-workers` |
 
-Every period the coordinator reads the latest partition version per
+The two loops run concurrently in one process. A SIGTERM cancels both: cleanup
+finishes its in-flight page or partition, and compaction stops at the next
+partition boundary.
+
+## Compaction
+
+Every compaction period the coordinator reads the latest partition version per
 `(table_id, partition_desc)` from the mirror and rotates through the
 candidates. Partitions that meet the compaction policy are compacted through
 the workers; the result is published to the source metadata database as a
 `CompactionCommit`, and the replaced files are inserted into
 `discard_compressed_file_info`. Compaction does not delete files.
 
+A candidate whose source version was replaced by a newer `UpdateCommit` or
+`CompactionCommit` is skipped and retried on a later scan. Append-only lag is
+safe: publication carries the commits that landed after the mirror read
+forward, so a mirror that is a few commits behind still compacts.
+
 The coordinator uses a built-in policy. L0 processing starts at four L0 files in a bucket. Rolling is enabled for all eligible tables by default, with a 256 MiB input target for L1 merges. The CLI has no flag for a per-table rolling list or for changing that target. When migrating from Spark, account for any tables you previously left out of rolling.
 
 Rust compaction supports hash-bucketed tables with default merge semantics. Parquet and Vortex (including vortex-compact) blob compaction preserves tagged values and existing packs. Each new data file receives a `.blobref` listing the packs referenced by its input bucket. Every input in a selected blob bucket must have a readable sidecar with a JSON `packs` array, including `[]` for inline-only data. A missing sidecar fails compaction of that partition before the bucket writes any files. Exclude tables that require a custom merge operator with `--exclude-table`.
 
-Use `--exclude-namespace` and `--exclude-table` to keep internal, mirror or
-test tables out of discovery. A candidate that is already stale in the source
-database is skipped and retried on a later scan.
-
-Workers can also be discovered from Kubernetes EndpointSlices; see
-[distributed execution](operations.md#distributed-execution) for the shared
-discovery flags.
+Use `--exclude-namespace` and `--exclude-table` to keep internal or test
+tables out of discovery. Workers can also be discovered from Kubernetes
+EndpointSlices; see [distributed execution](operations.md#distributed-execution)
+for the shared discovery flags.
 
 ## Cleanup
 
-```bash
-lakesoul-clean \
-  --period-seconds 60 \
-  --history-retention-seconds 86400 \
-  --discard-retention-seconds 3600 \
-  --discard-page-size 100 \
-  --partitions-per-tick 100 \
-  --warehouse-prefix s3://bucket/warehouse \
-  --endpoint http://s3:9000 \
-  --s3-bucket bucket \
-  --s3-access-key "$AWS_ACCESS_KEY_ID" \
-  --s3-secret-key "$AWS_SECRET_ACCESS_KEY"
-```
-
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--period-seconds` | `60` | Cleanup period |
-| `--history-retention-seconds` | required | Age before historical partition versions may be retired, measured on the database clock |
-| `--discard-retention-seconds` | required | Grace period for discard entries, and the retained-snapshot protection window |
-| `--discard-page-size` | `100` | Maximum discard rows per page. A tick can process several pages. |
-| `--partitions-per-tick` | `100` | Maximum distinct partitions processed per tick. TTL and history for the same partition count once. |
-| `--partition-ttl` | off | Also drop partitions whose table property `partition.ttl` has expired |
-| `--shadow` | off | Preview decisions without changing metadata or object storage |
-| `--metrics-addr` | — | Prometheus listener |
-
-Each tick runs the discard and partition phases, alternating which goes first
-so neither starves.
+Each cleanup tick runs the discard and partition phases, alternating which goes
+first so neither starves.
 
 **Discard phase.** A row is eligible for deletion checks when its age, measured from
 `discard_compressed_file_info.timestamp` on the source PostgreSQL clock, reaches
@@ -163,8 +157,8 @@ queue row; a failed delete leaves the row queued for the next tick.
 **Partition phase.** The cleaner checks the age of each historical version using
 `partition_info.timestamp`. It can retire unprotected versions older than the
 history window that precede a qualifying `UpdateCommit` or `CompactionCommit`.
-In the same transaction it enqueues eligible file paths and removes the retired
-metadata. Existing discard rows keep their original timestamps.
+In the same transaction the cleaner enqueues eligible file paths and removes
+the retired metadata. Existing discard rows keep their original timestamps.
 
 **Partition TTL.** With `--partition-ttl`, a partition whose latest version is
 older than its table property `partition.ttl` (days) is dropped as a whole.
@@ -174,11 +168,12 @@ finishes that partition for the tick. A skipped or deferred TTL plan still
 allows history cleanup to be considered.
 
 **Preview.** `--shadow` runs the same discovery and protection checks but does
-not delete, fence, sweep leases or acknowledge. Each discard path is logged as
-`WouldDelete` or `Protected("reason")`, and partition plans are logged without
-being applied. Preview reflects the cleaner's own judgment at one point in
-time; it is not an independent safety proof and does not cover changes that
-land between the protection check and the physical delete.
+not delete, fence, sweep leases or acknowledge, and it disables compaction.
+Each discard path is logged as `WouldDelete` or `Protected("reason")`, and
+partition plans are logged without being applied. Preview reflects the
+cleaner's own judgment at one point in time; it is not an independent safety
+proof and does not cover changes that land between the protection check and
+the physical delete.
 
 :::warning
 Execute mode needs the object-store flags. Without `--warehouse-prefix` and the
@@ -189,11 +184,9 @@ does not exercise deletion, so it cannot detect a missing object-store
 configuration.
 :::
 
-Run one `lakesoul-clean` per metadata database. The process handles SIGTERM by
-finishing the in-flight page or partition and then exiting.
-
-Do not run the Rust cleaner and the Flink async clean service against the same
-discard queue at the same time; choose one cleaner per database. See
+Run one background maintenance process per metadata database. Do not run the
+Rust cleaner and the Flink async clean service against the same discard queue
+at the same time; choose one cleaner per database. See
 [Async clean service](../../operations/async-clean-service.md) for the Flink
 job.
 
@@ -218,18 +211,18 @@ Deletion happens on a subsequent eligible scan after protection checks pass. A q
 
 ## Observability
 
-`lakesoul-compaction` exposes:
+The process registers as `lakesoul-background-maintenance` and exposes:
 
 - `lakesoul_compaction_candidates_total`
 - `lakesoul_compaction_partitions_total{outcome}`
 - `lakesoul_compaction_scan_errors_total`
 - `lakesoul_compaction_scan_duration_seconds`
 - `lakesoul_compaction_tick_duration_seconds`
+- `lakesoul_clean_tick_errors_total`
 
-`lakesoul-clean` exposes `lakesoul_clean_tick_errors_total` and logs individual
-delete failures and shadow decisions. A successful compaction is logged as
-`published compaction`; a failed one is logged per partition. Set `RUST_LOG` to
-change the log filter.
+A successful compaction is logged as `published compaction`; a failed one is
+logged per partition. Cleanup logs individual delete failures and shadow
+decisions. Set `RUST_LOG` to change the log filter.
 
 ## Next
 

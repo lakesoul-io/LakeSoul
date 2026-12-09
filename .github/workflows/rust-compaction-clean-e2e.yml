@@ -191,9 +191,6 @@ jobs:
 
       - name: Build Rust binaries and Python extension
         run: |
-          cargo build --profile test-fast -p lakesoul-datafusion \
-            --features lakesoul-datafusion/ivm \
-            --bin lakesoul-compaction --bin lakesoul-clean
           cargo build --profile test-fast -p lakesoul --bin lakesoul
           cargo build --profile test-fast -p lakesoul-python \
             --features lakesoul-python/ci-unify

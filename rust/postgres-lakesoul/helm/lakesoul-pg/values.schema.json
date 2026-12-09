@@ -68,6 +68,29 @@
         }
       }
     },
+    "backgroundMaintenance": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Enable in exactly one release that shares the metadata database; the coordinator has no cross-cluster lease."
+        },
+        "replicas": {
+          "type": "integer",
+          "enum": [1],
+          "description": "The compaction coordinator is a single runner."
+        },
+        "compactionPeriodSeconds": { "type": "integer", "minimum": 1 },
+        "cleanPeriodSeconds": { "type": "integer", "minimum": 1 },
+        "executionTimeoutSeconds": { "type": "integer", "minimum": 1 },
+        "historyRetentionSeconds": { "type": "integer", "minimum": 1 },
+        "discardRetentionSeconds": { "type": "integer", "minimum": 1 },
+        "includeMirrorNamespace": { "type": "boolean" },
+        "mirrorNamespace": { "type": "string" },
+        "l0FileNumLimit": { "type": "integer", "minimum": 1 },
+        "threads": { "type": "integer", "minimum": 2 }
+      }
+    },
     "auth": {
       "type": "object",
       "properties": {

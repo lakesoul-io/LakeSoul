@@ -14,6 +14,7 @@ pub struct PartitionCleaner {
     source: MetaDataClientRef,
     retention_ms: i64,
     ttl_enabled: bool,
+    include_mirror_namespace: bool,
 }
 
 impl PartitionCleaner {
@@ -26,12 +27,21 @@ impl PartitionCleaner {
             source,
             retention_ms,
             ttl_enabled: false,
+            include_mirror_namespace: false,
         })
     }
 
     pub fn with_partition_ttl(mut self) -> Result<Self> {
         self.ttl_enabled = true;
         Ok(self)
+    }
+
+    /// Also clean the mirror tables themselves. Required when the mirror
+    /// lives in the shared metadata database and its own metadata must be
+    /// retired to keep discovery cheap.
+    pub fn with_include_mirror_namespace(mut self) -> Self {
+        self.include_mirror_namespace = true;
+        self
     }
 
     pub async fn scan_cleanup_candidates(
@@ -43,6 +53,7 @@ impl PartitionCleaner {
                 now_ms,
                 self.retention_ms,
                 self.ttl_enabled,
+                self.include_mirror_namespace,
             )
             .await
             .map_err(external)

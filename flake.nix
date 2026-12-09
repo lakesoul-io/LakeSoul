@@ -324,6 +324,8 @@
         cp ${./docker/lakesoul-all-in-one/entrypoint.sh} app/entrypoint.sh
         chmod +x app/entrypoint.sh
         cp ${./script/meta_init.sql} app/meta_init.sql
+        cp ${./script/metadata-mirror/source.sql} app/source.sql
+        cp ${./script/metadata-mirror/subscribe.sql} app/subscribe.sql
         ln -s ${lakesoulBins}/bin/lakesoul app/lakesoul
       '';
       config = {

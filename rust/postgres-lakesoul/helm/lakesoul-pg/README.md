@@ -104,6 +104,31 @@ The runner takes a lease in `maintenance.lease`, so a rolling update or two
 runners never build the same table at once. The metadata schema must include
 that table (`script/meta_init.sql` or `script/metadata_migrate.py`).
 
+## Background maintenance
+
+`backgroundMaintenance.enabled` (default `false`) deploys one
+`lakesoul background_maintenance` process. It runs the compaction coordinator
+and the cleanup loop together against the same metadata PostgreSQL and
+warehouse as the coordinator, and uses the existing worker Service for
+distributed compaction.
+
+Enable it in exactly one release/cluster that shares the metadata database.
+The coordinator has no cross-cluster lease: two enabled deployments would run
+duplicate compaction and cleanup loops against the same tables. The chart
+keeps one replica inside a release, but it cannot coordinate across clusters.
+All other releases that point at the same metadata database must leave
+`backgroundMaintenance.enabled` off. The `values-dev.yaml` single-node profile
+enables it explicitly.
+
+`includeMirrorNamespace` (default `true`) also compacts and cleans the
+`lakesoul_meta` mirror tables. `mirrorNamespace` names that namespace.
+
+The Deployment is a single runner (`replicas` is validated as `1`). It uses
+the coordinator ServiceAccount, which already has EndpointSlice read access
+for Kubernetes worker discovery. `historyRetentionSeconds` and
+`discardRetentionSeconds` default to one day and one hour; set them to the
+retention policy of the deployment.
+
 ## Values worth checking
 
 - `coordinator.replicas` is fixed at `1`.

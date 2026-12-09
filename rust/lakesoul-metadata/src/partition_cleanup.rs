@@ -335,6 +335,7 @@ async fn scan_candidates(
     now_ms: i64,
     retention_ms: i64,
     ttl_enabled: bool,
+    include_mirror_namespace: bool,
 ) -> Result<Vec<CleanupCandidate>> {
     if retention_ms < 0 {
         return Err(LakeSoulMetaDataError::Internal(
@@ -356,7 +357,8 @@ async fn scan_candidates(
                 when (properties->>'partition.ttl') ~ '^-0+$' then 0
                 else substring(properties->>'partition.ttl' from '^[+]?0*([0-9]{1,10})$')::bigint
                 end as ttl_days
-            from table_info where table_namespace <> 'lakesoul_meta'
+            from table_info
+            where $4::boolean or table_namespace <> 'lakesoul_meta'
          ), candidates as (
             select s.table_id, s.partition_desc, 'history' as kind
             from stats s join policies p using (table_id)
@@ -369,7 +371,7 @@ async fn scan_candidates(
          )
          select table_id, partition_desc, kind from candidates
          order by table_id, partition_desc, kind",
-        &[&cutoff, &now_ms, &ttl_enabled],
+        &[&cutoff, &now_ms, &ttl_enabled, &include_mirror_namespace],
     ).await?;
     rows.into_iter()
         .map(|row| {
@@ -397,10 +399,18 @@ impl MetaDataClient {
         now_ms: i64,
         retention_ms: i64,
         ttl_enabled: bool,
+        include_mirror_namespace: bool,
     ) -> Result<Vec<CleanupCandidate>> {
         let pool = self.pooled_client().lock().await.clone();
         let conn = pool.get(QueryType::RW).await?;
-        scan_candidates(&conn, now_ms, retention_ms, ttl_enabled).await
+        scan_candidates(
+            &conn,
+            now_ms,
+            retention_ms,
+            ttl_enabled,
+            include_mirror_namespace,
+        )
+        .await
     }
 
     pub async fn plan_partition_cleanup(
@@ -582,17 +592,24 @@ mod tests {
         };
         let now = 86_400_003;
         assert_eq!(
-            scan_candidates(&db, now, 100, false).await?,
+            scan_candidates(&db, now, 100, false, false).await?,
             [history.clone()]
         );
         assert_eq!(
-            scan_candidates(&db, now - 1, 100, true).await?,
+            scan_candidates(&db, now - 1, 100, true, false).await?,
             [history.clone()]
         );
-        assert_eq!(scan_candidates(&db, now, 100, true).await?, [history, ttl]);
+        assert_eq!(
+            scan_candidates(&db, now, 100, true, false).await?,
+            [history, ttl]
+        );
         db.execute("update table_info set table_namespace='lakesoul_meta'", &[])
             .await?;
-        assert!(scan_candidates(&db, now, 100, true).await?.is_empty());
+        assert!(
+            scan_candidates(&db, now, 100, true, false)
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -604,7 +621,7 @@ mod tests {
             &[],
         )
         .await?;
-        let candidates = scan_candidates(&db, 3, 100, true).await?;
+        let candidates = scan_candidates(&db, 3, 100, true, false).await?;
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].kind, CleanupKind::PartitionTtl);
         let tx = db.transaction().await?;

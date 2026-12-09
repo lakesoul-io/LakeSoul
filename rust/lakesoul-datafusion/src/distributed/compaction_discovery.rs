@@ -32,6 +32,10 @@ pub struct DiscoveryConfig {
     pub mirror_namespace: String,
     pub excluded_namespaces: BTreeSet<String>,
     pub excluded_tables: BTreeSet<(String, String)>,
+    /// Also discover the mirror tables themselves. Required when the mirror
+    /// lives in the shared metadata database and its own metadata must be
+    /// compacted to keep discovery cheap.
+    pub include_mirror_namespace: bool,
 }
 
 impl Default for DiscoveryConfig {
@@ -40,6 +44,7 @@ impl Default for DiscoveryConfig {
             mirror_namespace: DEFAULT_MIRROR_NAMESPACE.to_string(),
             excluded_namespaces: BTreeSet::new(),
             excluded_tables: BTreeSet::new(),
+            include_mirror_namespace: false,
         }
     }
 }
@@ -263,11 +268,13 @@ impl CompactionCoordinator {
              WHERE h.r=1"
         )).await?;
         let ns = col("table_namespace");
-        df = df.filter(
-            ns.clone()
-                .is_null()
-                .or(ns.clone().not_eq(lit(mirror_namespace))),
-        )?;
+        if !self.config.include_mirror_namespace {
+            df = df.filter(
+                ns.clone()
+                    .is_null()
+                    .or(ns.clone().not_eq(lit(mirror_namespace))),
+            )?;
+        }
         let name = col("table_name");
         for excluded in &self.config.excluded_namespaces {
             df = df.filter(

@@ -33,9 +33,18 @@ runs:
           PYTHON_SYS_EXECUTABLE VIRTUAL_ENV CONDA_PREFIX
         sudo ln -sfn "$JAVA_HOME" /opt/lakesoul-jdk
         export JAVA_HOME=/opt/lakesoul-jdk
+        # Keep the extension in the shared build, but turn off the console's
+        # default jemalloc feature for this test-only graph. With jemalloc on,
+        # feature unification gives the extension's lakesoul-observability
+        # copy jemalloc's 2632-byte initial-exec tsd_tls, adding STATIC_TLS
+        # (3592 bytes total). That exceeds glibc's 1664-byte dlopen surplus,
+        # so every import fails with "cannot allocate memory in static TLS
+        # block". jemalloc is the only default feature among the selected
+        # packages; production binaries still enable it.
         cargo zigbuild --profile test-fast --target x86_64-unknown-linux-gnu.2.17 \
           --package lakesoul-io-c --package lakesoul-metadata-c \
           --package lakesoul-console --package lakesoul-python \
           --package lakesoul-datafusion \
           --features lakesoul-io-c/hdfs,lakesoul-python/ci-unify,lakesoul-datafusion/ci \
+          --no-default-features \
           --all-targets

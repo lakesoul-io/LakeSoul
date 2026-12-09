@@ -299,6 +299,16 @@ only. `shared-key` separates the streams that produce different artifacts:
   complete when every producer compiles the same graph. Every workflow also
   saves on `main` because their path filters fire independently.
 
+  The superset keeps the Python extension in the same cargo invocation but
+  passes `--no-default-features` to disable `lakesoul-console`'s default
+  `jemalloc` feature for this test graph. With jemalloc on, feature unification
+  gives the extension's `lakesoul-observability` copy jemalloc's 2632-byte
+  initial-exec `tsd_tls`, adding `STATIC_TLS` and pushing `_lib.abi3.so` past
+  glibc's 1664-byte dlopen surplus ("cannot allocate memory in static TLS
+  block"). `jemalloc` is the only default feature among the selected packages;
+  production binaries still enable it. Recheck this if a selected package
+  gains a default feature.
+
 `native-build` and the release jobs keep the release profile and the
 `native-glibc217-v2` entry because they produce shipped artifacts. GitHub CI no
 longer uses sccache: restoring a target directory lets cargo skip compilation
