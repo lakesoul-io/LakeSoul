@@ -257,3 +257,10 @@ worker split 现在支持按 shard 内簇大小水位触发（`LAKESOUL_VECTOR_S
 - 只有显著大于平均的 hot cluster 才值得 split，避免对均衡 shard 做无意义写放大。
 
 这使 split 不再只由“最大簇”隐式决定，而是可由 watermark 策略控制（与 LIRE 的 hot-cluster 触发一致）。merge 的 watermark 选对（按 centroid 距离）已在 §14 用测试固化；worker merge 尚未接入。
+
+### 真实 SIFT 100k 的 merge（本轮补充）
+
+`cluster_split_recall::sift_merge_closest_pair_recall`：生产 k-means 建索引后，合并**最近 centroid 对**（目标 centroid 由原始行均值给出；selector 中存的是 rotated centroid，不能直接传给 `build_cluster_segments`）：
+
+- baseline recall@10 = **0.9650**，merge 后 recall@10 = **0.9650**，完全一致；
+- 该测试同时暴露并固化了一个实现约束：**selector 存 rotated centroid，merge/编码必须使用 raw-space centroid**。
