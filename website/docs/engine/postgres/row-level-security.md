@@ -360,7 +360,14 @@ the transfer.
   subject to RLS; `INSERT ... RETURNING` is also refused with only column-level
   `SELECT` access.
 - `INSERT ... ON CONFLICT DO UPDATE` is refused on a table subject to RLS;
-  `DO NOTHING` is supported.
+  `DO NOTHING` is supported. An upsert can only be emulated as
+  `INSERT ... ON CONFLICT DO NOTHING` followed by `UPDATE`, and those two
+  statements are not atomic: a row inserted concurrently in between is left
+  alone by the `UPDATE`.
+- A unique violation still reports `23505` when the conflicting row is hidden
+  by a policy, so a writer can learn that a key exists. PostgreSQL infers the
+  same thing: the constraint has to check rows the policy hides. Treat it as a
+  documented boundary, not as "not found".
 - Policy expressions cannot contain subqueries, aggregates, window functions,
   set-returning functions or volatile functions.
 - `row_security = force` is not accepted; use `ALTER TABLE ... FORCE ROW LEVEL

@@ -318,6 +318,11 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
 - 受 RLS 约束的表上拒绝 `INSERT ... RETURNING` 和 `UPDATE ... RETURNING`；
   只有列级 `SELECT` 权限时也拒绝 `INSERT ... RETURNING`。
 - 受 RLS 约束的表上拒绝 `INSERT ... ON CONFLICT DO UPDATE`；`DO NOTHING` 支持。
+  upsert 只能拿 `INSERT ... ON CONFLICT DO NOTHING` 加一条 `UPDATE` 来模拟，
+  这两条语句并不原子：中间并发插入的行不会被这条 `UPDATE` 碰到。
+- 冲突行被策略隐藏时，唯一约束违反仍报 `23505`，写者据此可以推断某个 key
+  存在。PostgreSQL 也有同样的推断：唯一约束必须检查策略隐藏掉的行。这属于需要
+  记录下来的边界，而不是“查无此 key”。
 - 策略表达式不能包含子查询、聚合、窗口函数、集合返回函数或 volatile 函数。
 - 不接受 `row_security = force`；请使用 `ALTER TABLE ... FORCE ROW LEVEL SECURITY`。
 - 未实现角色成员和 `SET ROLE`：连接以 token 中的用户身份执行，域也来自 token。
