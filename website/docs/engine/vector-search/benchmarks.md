@@ -148,26 +148,27 @@ Notes:
 
 ### 3.2 core/ex split (experimental, on-demand)
 
-With `LAKESOUL_VECTOR_EX_SPLIT=1`, when all segment files of a cluster can be mapped from L2, L1 keeps only the core (binary codes, ids, scalars) and candidate ex bytes are sliced zero-copy; cold clusters fall back to resident. Off by default.
+**Enabled by default on Unix** (set `LAKESOUL_VECTOR_EX_SPLIT=0` to disable): for single-segment clusters whose files can be mapped from L2, L1 keeps only the core (binary codes, ids, scalars) and candidate ex bytes are sliced zero-copy. Multi-segment (base + delta) clusters and unavailable files fall back to the resident layout, so correctness never depends on the cache.
 
 GIST-960 (nlist=1024, nprobe=64, L1=512MiB, L2=1GiB, batch 1000):
 
 | Mode | single QPS / p50 | batch QPS | recall |
 |---|---:|---:|---:|
-| Default (resident ex) | 76.1 / 12.5ms | 377.0 | 0.9564 |
-| v1 core/ex split | 148.9 / 5.8ms | 1104.7 | 0.9564 |
+| Split off (`EX_SPLIT=0`, resident ex) | 76.1 / 12.5ms | 377.0 | 0.9564 |
+| v1 core/ex split (**default**) | 148.9 / 5.8ms | 1104.7 | 0.9564 |
 | **v2 core/ex split** | **152.3 / 5.8ms** | **1111.7** | **0.9564** |
 
 Deep-Image-96 (nlist=1024, nprobe=32, L1=512MiB, batch 200):
 
 | Configuration | single QPS / p50 | batch QPS | recall |
 |---|---:|---:|---:|
-| Default, L2=1GiB | 48.6 / 20.6ms | 65.6 | 0.9489 |
+| Split off (`EX_SPLIT=0`), L2=1GiB | 48.6 / 20.6ms | 65.6 | 0.9489 |
+| v1 split (**default**), L2=1GiB, L1=512MiB | **73.0 / 11.9ms** | **521.0** | 0.9489 |
 | v2 split, L2=1GiB | 49.8 / 19.5ms | 79.1 | 0.9489 |
 | **v2 split, L1=2GiB** (default path at the same capacity) | 122.9 / 5.2ms(default) | 614.7(default) | 0.9489 |
 | v2 cold path, L2=1MiB | 27.8 / 35.9ms | 24.4 | 0.9489 |
 
-Recall matches the default path in every configuration; cache sizing only affects throughput.
+Recall matches the default path in every configuration; split is now the Unix default (set `LAKESOUL_VECTOR_EX_SPLIT=0` to force the resident path), and cache sizing only affects throughput.
 
 ### 3.3 Optional v2 layout and cold path (experimental)
 

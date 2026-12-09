@@ -407,8 +407,12 @@ impl LazyIvfIndex {
         // and slice per candidate. Cached v2 files are mmap-ed, cold v2
         // clusters decode the core by ranged reads, everything else loads the
         // resident layout so correctness never depends on the cache.
-        let split_enabled = crate::rabitq::segment::ex_split_enabled();
-        let cold_v2_candidate = split_enabled && entries.len() == 1;
+        // Multi-segment clusters (base + delta) are decoded resident: their
+        // merged span bookkeeping is more involved than an unmoving index and
+        // correctness must not depend on the cache.
+        let split_enabled =
+            crate::rabitq::segment::ex_split_enabled() && entries.len() == 1;
+        let cold_v2_candidate = split_enabled;
         let mut datas = Vec::with_capacity(entries.len());
         for entry in entries.iter() {
             if is_cancelled(cancel) {

@@ -897,9 +897,10 @@ pub async fn read_segment_full(
     istore: &IndexStore,
     key: &str,
 ) -> Result<ClusterSegmentData, RabitqError> {
-    let split = ex_split_enabled()
-        && cached_segment_path(&istore.segment_cache_key(key)).is_some();
-    read_segment_full_with_split(istore, key, split).await
+    // Eager indexes have no demand-read/demand-slice plumbing, so they always
+    // decode the resident layout. The lazy path decides per cluster and calls
+    // `read_segment_full_with_split` with the appropriate flag.
+    read_segment_full_with_split(istore, key, false).await
 }
 
 /// Load one segment with an explicit keep/demand decision. Clusters decide
@@ -924,17 +925,20 @@ pub async fn read_segment_full_with_split(
 
 /// Demand-read ex codes: keep only binary/ids/scalars in RAM and read the
 /// per-candidate packed ex-code bytes from the local L2 segment file.
+///
+/// Enabled by default on Unix (clusters whose segment files are not in L2 fall
+/// back to the resident layout per cluster, so correctness never depends on
+/// the cache). Set `LAKESOUL_VECTOR_EX_SPLIT=0` to force the legacy resident
+/// path; `1`/`true`/`on`/`auto` keep it enabled explicitly.
 pub fn ex_split_enabled() -> bool {
     #[cfg(not(unix))]
     {
         return false;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        matches!(
-            std::env::var("LAKESOUL_VECTOR_EX_SPLIT").ok().as_deref(),
-            Some("1") | Some("true") | Some("on")
-        )
+    *ENABLED.get_or_init(|| match std::env::var("LAKESOUL_VECTOR_EX_SPLIT").ok().as_deref() {
+        None => true,
+        Some(value) => matches!(value, "1" | "true" | "on" | "auto"),
     })
 }
 

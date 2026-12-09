@@ -143,7 +143,7 @@ exact 路径按 block 解码候选行（不是整文件 payload）。以下变�
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `LAKESOUL_VECTOR_EX_SPLIT` | 关闭 | ex codes 按需读取：L1 只保留 binary codes、ids 与标量；已缓存的 segment 用 mmap 零拷贝切片候选 ex，冷簇按范围读 core、每簇一次读取候选 ex payload；文件不可用时回退 resident 布局。 |
+| `LAKESOUL_VECTOR_EX_SPLIT` | **Unix 默认开启** | ex codes 按需读取：L1 只保留 binary codes、ids 与标量；已缓存的 segment 用 mmap 零拷贝切片候选 ex；多 segment（base + delta）簇保持 resident，文件不可用时也回退 resident 布局。设 `0` 强制旧 resident 路径；`1`/`true`/`on`/`auto` 显式开启。 |
 | `LAKESOUL_VECTOR_SEGMENT_V2` | 关闭 | 新建索引写出可选 v2 段格式（core 区在前、固定 stride 的 ex payload、每向量 CRC、core CRC 与固定 trailer）。旧 v1 索引仍走原路径。**启用前生成的旧二进制无法读取 v2 段**，请在构建时选定布局，并先升级读端再开启。 |
 | `LAKESOUL_VECTOR_SEARCH_PROFILE` | 关闭 | 向 stderr 打印 batch/冷路径诊断（`[batch-refine]`、`[cold-refine]`、`[cold-fetch-retry]`、`[ex-split]`），仅用于排障。 |
 

@@ -148,26 +148,27 @@ PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
 
 ### 3.2 core/ex 拆分（实验特性，按需加载）
 
-设置 `LAKESOUL_VECTOR_EX_SPLIT=1`：簇的所有 segment 文件都能从 L2 映射时，L1 只常驻 core（binary + ids + 标量），候选 ex 零拷贝切片；冷簇回退 resident。默认关闭。
+**Unix 默认开启**（`LAKESOUL_VECTOR_EX_SPLIT=0` 可关闭）：单 segment 簇的所有文件都能从 L2 映射时，L1 只常驻 core（binary + ids + 标量），候选 ex 零拷贝切片；多 segment（base + delta）簇和文件不可用的簇回退 resident，正确性不依赖缓存。
 
 GIST-960（nlist=1024，nprobe=64，L1=512MiB，L2=1GiB，batch 1000）：
 
 | 模式 | single QPS / p50 | batch QPS | recall |
 |---|---:|---:|---:|
-| 默认（ex 常驻） | 76.1 / 12.5ms | 377.0 | 0.9564 |
-| v1 core/ex 拆分 | 148.9 / 5.8ms | 1104.7 | 0.9564 |
+| 关闭拆分（`EX_SPLIT=0`，ex 常驻） | 76.1 / 12.5ms | 377.0 | 0.9564 |
+| v1 core/ex 拆分（**默认**） | 148.9 / 5.8ms | 1104.7 | 0.9564 |
 | **v2 core/ex 拆分** | **152.3 / 5.8ms** | **1111.7** | **0.9564** |
 
 Deep-Image-96（nlist=1024，nprobe=32，L1=512MiB，batch 200）：
 
 | 配置 | single QPS / p50 | batch QPS | recall |
 |---|---:|---:|---:|
-| 默认，L2=1GiB | 48.6 / 20.6ms | 65.6 | 0.9489 |
+| 关闭拆分（`EX_SPLIT=0`），L2=1GiB | 48.6 / 20.6ms | 65.6 | 0.9489 |
+| v1 拆分（**默认**），L2=1GiB，L1=512MiB | **73.0 / 11.9ms** | **521.0** | 0.9489 |
 | v2 拆分，L2=1GiB | 49.8 / 19.5ms | 79.1 | 0.9489 |
 | **v2 拆分，L1=2GiB**（默认路径同容量） | 122.9 / 5.2ms（默认） | 614.7（默认） | 0.9489 |
 | v2 冷路径，L2=1MiB | 27.8 / 35.9ms | 24.4 | 0.9489 |
 
-所有配置 recall 与默认路径一致；缓存大小只影响吞吐。
+所有配置 recall 与默认路径一致；拆分现在是 Unix 默认，关闭拆分需显式设 `LAKESOUL_VECTOR_EX_SPLIT=0`。
 
 ### 3.3 可选 v2 格式与冷路径（实验）
 
