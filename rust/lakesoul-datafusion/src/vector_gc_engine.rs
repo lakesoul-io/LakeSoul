@@ -187,6 +187,12 @@ fn vector_gc_removable_filename(name: &str) -> bool {
         })
 }
 
+/// Stored object name for a catalog filename: packed references keep the
+/// range in the catalog but the object itself has no `#<off>:<len>` suffix.
+fn vector_gc_object_name(name: &str) -> &str {
+    name.split('#').next().unwrap_or(name)
+}
+
 fn retained_base(name: &str) -> &str {
     name.split('#').next().unwrap_or(name)
 }
@@ -502,10 +508,13 @@ pub async fn gc_proven_vector_page(
                     // staging-scoped names (_builds/<lease>/cluster_*.seg) would
                     // resolve to a literal %2F key and never be found. Build the
                     // key by string concatenation instead.
+                    // Pack references carry a byte range suffix; the stored
+                    // object is the pack itself, without `#<off>:<len>`.
+                    let object_name = vector_gc_object_name(name);
                     let key = object_store::path::Path::from(format!(
                         "{}/{}",
                         prefix.trim_end_matches('/'),
-                        name
+                        object_name
                     ));
                     let _ = &root;
                     if std::env::var("LAKESOUL_VECTOR_GC_TRACE").is_ok() {
@@ -1042,5 +1051,6 @@ mod filename_tests {
         assert!(!vector_gc_removable_filename("_selectors/abc.bin"));
         assert!(!vector_gc_removable_filename("_mutations/g1/x.delta"));
         assert!(!vector_gc_removable_filename("../cluster_1_0000_x.seg"));
+        assert_eq!(super::vector_gc_object_name("pack_1.seg#10:20"), "pack_1.seg");
     }
 }

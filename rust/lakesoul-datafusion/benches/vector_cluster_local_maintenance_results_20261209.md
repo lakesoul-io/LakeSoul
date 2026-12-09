@@ -498,3 +498,12 @@ GC 现在**能扫描到 160 个旧对象**（不再全 shard deferred），但 `
 - repack 冷读 p99 从上一轮 66.97 ms 降到 **50.66 ms**（与 base 基本持平）；
 - GC 删除 120 对象、`.seg` 128→8、字节 19.26→17.84 MB，recall 0.9998；
 - 与 rebuild 的 ~15 ms 仍有差距，但已不是“冷读”造成；需要进一步对比 pack 查询路径/布局与 rebuild 差异（不在 recall/正确性范围）。
+
+## 29. GC pack-ref key 修复（本轮）
+
+- 根因补充：catalog 里的 pack 引用带 `#<offset>:<len>`，GC 构造对象 key 时直接把整串拼进路径，head 永远找不到 pack；
+- 修复：`vector_gc_object_name` 在构造 key 前去掉 range 后缀，与 `vector_gc_removable_filename` 的判定保持一致；
+- 单测覆盖：`pack_1.seg#10:20` → `pack_1.seg`；
+- 验证：`cargo test -p lakesoul-datafusion --lib removable_segment_names` 通过。
+
+残余：在收敛表上显式 GC 仍报告 `objects_deleted=0`（removed=30/shard、retained=256），推测候选多为已删除的 staging ref，旧 base pack 的回收还需继续验证；selectors 仍未纳入 GC 白名单。这些是 GC 的收尾项，不影响 split/merge/reassign 的正确性与 recall。
