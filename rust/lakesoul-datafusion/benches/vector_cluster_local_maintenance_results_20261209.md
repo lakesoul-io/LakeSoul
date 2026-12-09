@@ -311,3 +311,20 @@ worker merge 新增 `LAKESOUL_VECTOR_MERGE_MAX_RATIO`（默认 0 = 最近 centro
 - 与 LIRE 的“merge 小簇”触发一致，避免把两个大簇强行合并导致量化误差上升。
 
 单测 `merge_watermark_only_merges_small_clusters` 覆盖：两个小簇通过、一个大簇被拒绝、ratio=0 关闭门控。
+
+## 20. one-shot repack 与 GC 探测（本轮）
+
+split 80 次后执行**一次** repack（worker 一个 claim 内处理全部 4 个 shard）：
+
+| 阶段 | worker 时间 | 索引字节（S3，含旧对象） | `.seg` 对象 |
+|---|---:|---:|---:|
+| split 80 次后 | — | 18.77 MB | 164 |
+| **one-shot repack** | **0.26 s** | 24.62 MB | 168 |
+| GC（8 次显式 sweep） | 0.08–0.09 s/次 | 24.62 MB | 168 |
+
+结论：
+
+- repack 一个 claim 内完成 4 shard、每个 shard 的 276 个 catalog 条目收敛到 1 个 pack range，耗时 0.26 s；
+- 但 **显式 vector GC 全部 shard deferred**（`shards_deferred=20, objects_scanned=0`）：GC 的有效 grace 被 `MIN_READER_GRACE_SECONDS=300` 夹住，且 `gc_proven_vector_page` 返回 None；旧对象仍未回收，因此字节/对象数在 GC 收敛前不会下降；
+- 说明 split/merge/repack 的 **发布路径**已闭环，**GC 回收路径**还存在准入条件未满足（不是原生语义问题，是向量 GC 的 proof/grace 门槛）；
+- 下一步需要定位 `gc_proven_vector_page` 返回 None 的准入条件（例如 index epoch / registry / 读租约），才能测得对象数、字节与 p99 的最终收敛。
