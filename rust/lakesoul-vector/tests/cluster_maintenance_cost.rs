@@ -15,7 +15,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use lakesoul_vector::rabitq::cluster_maintenance::{merge_clusters, split_cluster};
+use lakesoul_vector::rabitq::cluster_maintenance::{
+    merge_clusters, plan_split_reassign, split_cluster,
+};
 use lakesoul_vector::{IndexStore, IvfRabitqIndex, Metric, RotatorType};
 use object_store::memory::InMemory;
 
@@ -133,6 +135,32 @@ async fn cluster_split_merge_cost_vs_full_build() {
         let split_s = started.elapsed().as_secs_f64();
         let split_bytes = bytes_per_row * cluster_rows as f64 * 1.02;
 
+        // Boundary reassignment plan for the split: old posting plus one
+        // neighbouring posting.
+        let mean = |rows: &[Vec<f32>]| -> Vec<f32> {
+            let mut sum = vec![0.0f64; DIM];
+            for row in rows {
+                for (acc, value) in sum.iter_mut().zip(row.iter()) {
+                    *acc += f64::from(*value);
+                }
+            }
+            let inv = 1.0 / rows.len() as f64;
+            sum.iter().map(|value| (value * inv) as f32).collect()
+        };
+        let old_centroid = mean(&synthetic.cluster0);
+        let neighbor_centroid = mean(&synthetic.cluster1);
+        let started = Instant::now();
+        let reassign = plan_split_reassign(
+            0,
+            &synthetic.cluster0,
+            &old_centroid,
+            &split.centroids,
+            &[(1, synthetic.cluster1.clone(), neighbor_centroid)],
+        )
+        .expect("reassign plan");
+        let reassign_s = started.elapsed().as_secs_f64();
+        let reassign_bytes = bytes_per_row * reassign.moves.len() as f64 * 1.02;
+
         let mut merged = synthetic.cluster0.clone();
         merged.extend(synthetic.cluster1.iter().cloned());
         let started = Instant::now();
@@ -161,6 +189,12 @@ async fn cluster_split_merge_cost_vs_full_build() {
             "merge_rows": merge_rows,
             "merge_output_bytes_est": merge_bytes,
             "merge_time_vs_full": merge_s / build_s,
+            "reassign_s": reassign_s,
+            "reassign_moves": reassign.moves.len(),
+            "reassign_old_candidates": reassign.old_candidates,
+            "reassign_neighbor_candidates": reassign.neighbor_candidates,
+            "reassign_bytes_est": reassign_bytes,
+            "reassign_time_vs_full": reassign_s / build_s,
         }));
     }
 }

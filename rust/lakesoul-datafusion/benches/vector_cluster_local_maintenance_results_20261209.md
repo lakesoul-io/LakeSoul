@@ -29,10 +29,10 @@
 
 新增模块 `rust/lakesoul-vector/src/rabitq/cluster_maintenance.rs`（纯计算，10 个单元测试）：balanced 2-means split（`min/max ≥ 0.4`）、加权 merge、SPFresh LIRE 的两条 NPA 必要条件判定。`rust/lakesoul-vector/tests/cluster_maintenance_cost.rs` 在真实 IVF+RaBitQ 构建流程上测量：
 
-| n | nlist | 全 shard build | 索引字节 | 单簇行数 | split 耗时 | split 平衡度 | split 输出（估） | 占索引 | merge 耗时 |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 100k | 256 | 0.37 s | 15.86 MB | 391 | 0.48 ms | 0.945 | 63 KB | 0.40% | 0.10 ms |
-| 1M | 1024 | 4.86 s | 157.06 MB | 977 | 1.21 ms | 0.931 | 157 KB | 0.10% | 0.25 ms |
+| n | nlist | 全 shard build | 索引字节 | 单簇行数 | split 耗时 | split 平衡度 | split 输出（估） | 占索引 | merge 耗时 | reassign 规划耗时 | reassign 移动数 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100k | 256 | 0.36 s | 15.86 MB | 391 | 0.50 ms | 0.945 | 63 KB | 0.40% | 0.09 ms | 0.49 ms | 391 |
+| 1M | 1024 | 4.70 s | 157.06 MB | 977 | 1.21 ms | 0.931 | 157 KB | 0.10% | 0.23 ms | 1.35 ms | 977 |
 
 与仓库已有全量 rebuild 实测对比（SIFT-128，MinIO）：
 
@@ -43,6 +43,7 @@
 
 说明：
 
+- reassign 规划使用 `plan_split_reassign`（Eq1/Eq2 + 最近的邻居质心），100k/1M 分别为 0.49/1.35 ms；移动数为合成数据下界，边界比例取决于真实聚类；
 - 上表 split/merge 只计**纯 CPU 重聚类**，不含经 PK locator 读原始向量（约 `4·d·R_c` = 100k/GIST 约 4 MB、1M/SIFT 约 0.5 MB）、selector 重写（`4·p·K`）与 PG/对象存储发布；即使加上这些，预期仍是百毫秒以内；
 - 合成数据验证的是算法成本与平衡度，**不验证 recall**；split 后 ANN 结果与全量 rebuild 的一致性需要 P1 集成后实测；
 - 与 local rewrite 相比，split/merge 的写放大极小（<0.4% 索引），但需要 selector 版本化与新的 catalog 发布 API（见设计文档 §3）。

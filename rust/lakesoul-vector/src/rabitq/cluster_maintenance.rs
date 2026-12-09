@@ -468,6 +468,162 @@ pub fn neighbor_needs_check(
         .any(|new_centroid| sq_l2(v, new_centroid) <= old_distance)
 }
 
+// ---------------------------------------------------------------------------
+// Split reassignment plan
+// ---------------------------------------------------------------------------
+
+/// Destination of a reassigned vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReassignTarget {
+    /// One of the two new centroids produced by the split.
+    NewCentroid(u8),
+    /// Another existing cluster (`cluster_id`).
+    Cluster(u32),
+}
+
+/// One vector that LIRE moves after a split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReassignMove {
+    pub from_cluster: u32,
+    /// Row index inside the source posting's vector slice.
+    pub vector_index: usize,
+    pub target: ReassignTarget,
+}
+
+/// Result of [`plan_split_reassign`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReassignPlan {
+    pub moves: Vec<ReassignMove>,
+    /// Vectors in the split posting that passed equation 1.
+    pub old_candidates: usize,
+    /// Neighbour-posting vectors that passed equation 2.
+    pub neighbor_candidates: usize,
+}
+
+/// Plan the boundary reassignment after splitting `old_cluster` into
+/// `new_centroids`, following the LIRE necessary conditions.
+///
+/// * every vector of the split posting is assigned to its nearest new
+///   centroid; it moves to a neighbouring cluster only when that neighbour is
+///   strictly closer than both new centroids (equation 2 makes those neighbours
+///   worth checking);
+/// * a neighbour-posting vector is moved only when equation 2 holds and one of
+///   the new centroids is strictly closer than the vector's current centroid.
+///
+/// This is a pure planning function: it returns row indices and targets, not
+/// encoded segments or catalog changes.
+pub fn plan_split_reassign(
+    old_cluster: u32,
+    old_vectors: &[Vec<f32>],
+    old_centroid: &[f32],
+    new_centroids: &[Vec<f32>],
+    neighbors: &[(u32, Vec<Vec<f32>>, Vec<f32>)],
+) -> Result<ReassignPlan, String> {
+    const CONTEXT: &str = "plan_split_reassign";
+    if new_centroids.len() != 2 {
+        return Err(format!(
+            "{CONTEXT}: split planning needs exactly two new centroids, got {}",
+            new_centroids.len()
+        ));
+    }
+    if old_vectors.is_empty() {
+        return Err(format!("{CONTEXT}: split posting must not be empty"));
+    }
+    let dim = validate_vectors(CONTEXT, old_vectors)?;
+    if old_centroid.len() != dim
+        || new_centroids.iter().any(|centroid| centroid.len() != dim)
+    {
+        return Err(format!(
+            "{CONTEXT}: centroid dimension must match the vectors"
+        ));
+    }
+    for (cluster, vectors, centroid) in neighbors {
+        if centroid.len() != dim {
+            return Err(format!(
+                "{CONTEXT}: neighbour cluster {cluster} centroid dimension mismatch"
+            ));
+        }
+        for vector in vectors {
+            if vector.len() != dim {
+                return Err(format!(
+                    "{CONTEXT}: neighbour cluster {cluster} vector dimension mismatch"
+                ));
+            }
+        }
+    }
+
+    let mut moves = Vec::new();
+    let mut old_candidates = 0usize;
+    for (index, vector) in old_vectors.iter().enumerate() {
+        if !old_posting_needs_check(vector, old_centroid, new_centroids) {
+            continue;
+        }
+        old_candidates += 1;
+        let (slot, new_distance) = nearest_centroid(vector, new_centroids)
+            .expect("two new centroids are non-empty");
+        // A split posting is deleted, so every vector needs a new home; only a
+        // strictly better neighbour can pull it out of the two new clusters.
+        let mut best_cluster = None;
+        let mut best_distance = new_distance;
+        for (cluster, vectors, centroid) in neighbors {
+            if vectors.is_empty() {
+                continue;
+            }
+            let distance = sq_l2(vector, centroid);
+            if distance < best_distance {
+                best_distance = distance;
+                best_cluster = Some(*cluster);
+            }
+        }
+        moves.push(ReassignMove {
+            from_cluster: old_cluster,
+            vector_index: index,
+            target: match best_cluster {
+                Some(cluster) => ReassignTarget::Cluster(cluster),
+                None => ReassignTarget::NewCentroid(slot as u8),
+            },
+        });
+    }
+
+    let mut neighbor_candidates = 0usize;
+    for (cluster, vectors, current_centroid) in neighbors {
+        for (index, vector) in vectors.iter().enumerate() {
+            if !neighbor_needs_check(
+                vector,
+                current_centroid,
+                old_centroid,
+                new_centroids,
+            ) {
+                continue;
+            }
+            neighbor_candidates += 1;
+            let (slot, new_distance) = nearest_centroid(vector, new_centroids)
+                .expect("two new centroids are non-empty");
+            if new_distance < sq_l2(vector, current_centroid) {
+                moves.push(ReassignMove {
+                    from_cluster: *cluster,
+                    vector_index: index,
+                    target: ReassignTarget::NewCentroid(slot as u8),
+                });
+            }
+        }
+    }
+
+    Ok(ReassignPlan {
+        moves,
+        old_candidates,
+        neighbor_candidates,
+    })
+}
+
+fn nearest_centroid(vector: &[f32], centroids: &[Vec<f32>]) -> Option<(usize, f64)> {
+    centroids
+        .iter()
+        .enumerate()
+        .map(|(index, centroid)| (index, sq_l2(vector, centroid)))
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,5 +849,63 @@ mod tests {
         assert!(merge_clusters(&[vec![0.0, 1.0]], &[vec![0.0]]).is_err());
         assert!(merge_clusters(&[vec![0.0]], &[vec![0.0, 1.0]]).is_err());
         assert!(merge_clusters(&[vec![]], &[vec![]]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod reassign_tests {
+    use super::*;
+
+    #[test]
+    fn split_reassign_moves_boundary_vectors_with_npa() {
+        // Old posting around the origin; split into x=-1 and x=+1.
+        let old_vectors = vec![vec![-1.1, 0.0], vec![1.1, 0.0], vec![5.0, 0.0]];
+        let old_centroid = vec![0.0, 0.0];
+        let new_centroids = vec![vec![-1.0, 0.0], vec![1.0, 0.0]];
+        // Neighbour posting around x=5 with a vector that should now go to +1.
+        let neighbor_vectors = vec![vec![1.2, 0.0], vec![9.0, 0.0]];
+        let neighbor_centroid = vec![5.0, 0.0];
+        let plan = plan_split_reassign(
+            7,
+            &old_vectors,
+            &old_centroid,
+            &new_centroids,
+            &[(9, neighbor_vectors, neighbor_centroid)],
+        )
+        .unwrap();
+        assert_eq!(plan.old_candidates, 3);
+        // The x=5 old-posting vector moves to the neighbour; x=-1.1/+1.1 stay
+        // in their new half.
+        assert!(plan.moves.iter().any(|m| m.from_cluster == 7
+            && m.vector_index == 2
+            && m.target == ReassignTarget::Cluster(9)));
+        // Neighbour's x=1.2 vector is closer to the new +1 centroid.
+        assert!(plan.moves.iter().any(|m| m.from_cluster == 9
+            && m.vector_index == 0
+            && m.target == ReassignTarget::NewCentroid(1)));
+        // The far neighbour vector stays.
+        assert!(
+            !plan
+                .moves
+                .iter()
+                .any(|m| m.from_cluster == 9 && m.vector_index == 1)
+        );
+    }
+
+    #[test]
+    fn split_reassign_rejects_bad_shapes() {
+        assert!(
+            plan_split_reassign(0, &[], &[0.0], &[vec![0.0], vec![1.0]], &[]).is_err()
+        );
+        assert!(
+            plan_split_reassign(
+                0,
+                &[vec![0.0]],
+                &[0.0],
+                &[vec![0.0]], // one new centroid
+                &[]
+            )
+            .is_err()
+        );
     }
 }
