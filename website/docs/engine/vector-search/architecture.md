@@ -314,6 +314,57 @@ source of truth.
 
 > L2 is **not a single cache**: the shared disk cache (`LAKESOUL_CACHE_SIZE`) and the index segment cache (`LAKESOUL_INDEX_SSD_BYTES`) both belong to L2 with independent budgets; the index cache is not a third tier.
 
+### Cache design principles: bandwidth-bound ANN and locality
+
+Each element of a distance computation is used once, so vector search has low
+arithmetic intensity and its throughput is usually limited by memory bandwidth,
+not FLOPs. turbopuffer's [ANN v3](https://turbopuffer.com/blog/ann-v3) builds on
+this: data is cached tier by tier according to the bandwidth/capacity ratio of
+DRAM, SSD and object storage, and clustering provides spatial and temporal
+locality. LakeSoul follows the same principles:
+
+- **Temporal locality**: the centroid selector and cluster metadata are touched
+  by every query and stay resident in L1.
+- **Spatial locality**: vectors inside an IVF cluster are contiguous; the
+  selected cluster's binary core is only 1/4-1/8 of the raw vectors and stays in
+  L1.
+- **Bandwidth compression**: ex payloads stay in L2 (immutable v2 segment files,
+  `mmap` zero-copy) and are read only for candidates; full-precision rows are
+  read block-wise during exact rerank.
+- **Tiered fallback**: an L1 miss checks the local L2 file (`mmap`) before the
+  object store; correctness never depends on any cache tier.
+
+```mermaid
+flowchart TB
+  subgraph L1["L1 process memory · LAKESOUL_VECTOR_MEMORY_BYTES"]
+    A["centroid selector (resident)"]
+    B["cluster core: binary codes + ids + scalars"]
+    C["decoded blocks (exact rerank)"]
+  end
+  subgraph L2["L2 local SSD"]
+    D["shared DiskCache<br/>data pages / PK index / decoded blocks<br/>LAKESOUL_CACHE_SIZE"]
+    E["index segment cache<br/>immutable v2 segment files<br/>LAKESOUL_INDEX_SSD_BYTES"]
+  end
+  F[("L3 object storage<br/>source of truth")]
+  A -.-> D
+  B -.-> E
+  C -.-> D
+  D --> F
+  E --> F
+```
+
+Cluster load path for one query:
+
+```mermaid
+flowchart LR
+  Q[query] --> S["L1: select nprobe clusters<br/>centroid selector resident"]
+  S --> T{"segment in L2?"}
+  T -->|single segment, hit| M["mmap: core-only resident<br/>candidate ex zero-copy"]
+  T -->|miss / base+delta| R["object store: full segment read<br/>resident decode"]
+  M --> X[FastScan + rerank]
+  R --> X
+```
+
 ```text
 L1 process memory : parsed index, lazy clusters, snapshots, decoded blocks
 L2 local SSD      : shared DiskCache + index segment cache (independent budgets)
@@ -432,6 +483,44 @@ process; both tiers evict by LRU under memory pressure, and an entry larger than
 the whole budget is never retained. The index segment directory is safe to share
 (immutable files, atomic rename) but does not create cross-process hits; give
 each process its own directory when capacity should be per process.
+
+
+### 5.7 Design comparison: bandwidth-bound ANN and ANN v3
+
+turbopuffer's ANN v3 bounds cold object-store round trips with a **hierarchical
+clustering tree** and compresses vectors with **binary quantization + RaBitQ**:
+upper-level quantized centroids stay in DRAM/L3, and only the full-precision
+vectors needed for reranking are fetched with concurrent scatter-gather (under
+1% of candidates in their paper). LakeSoul keeps the same approximate-then-rerank
+structure but with a simpler index hierarchy:
+
+| Dimension | ANN v3 | LakeSoul today |
+|---|---|---|
+| Index structure | SPFresh + multi-level tree | single-level IVF with nlist clusters; selector resident in L1 |
+| Cold round trips | bounded by tree height | worst case: resident reads for nprobe clusters |
+| Quantization | 1-bit quantized + full precision | RaBitQ 1-9 bits + optional ex payload |
+| Hot path | L3/DRAM hits + SSD rerank | L1 core resident + L2 mmap ex zero-copy |
+| Hot/cold boundary | SSD covers the whole index | set by L2 capacity; default 0 keeps everything resident |
+
+Measured L2-hit vs cold queries (nlist=1024, bits=7, L1=512MiB, per-dataset default nprobe):
+
+| Dataset | L2 hit: QPS / p50 / p99 | Cold (L2=0): QPS / p50 / p99 |
+|---|---|---|
+| GloVe-200 | 129.3 / 7.1 / 18.3 ms | 97.4 / 7.2 / 80.7 ms |
+| SIFT-128 | 298.0 / 2.8 / 4.1 ms | 188.3 / 2.8 / 50.8 ms |
+| GIST-960 | **152.0 / 5.8 / 14.2 ms** | 44.2 / 21.3 / 50.5 ms |
+| Deep-Image-96 | **99.1 / 8.4 / 25.7 ms** | 40.0 / 25.2 / 43.0 ms |
+
+Directions we can borrow next:
+
+1. **Hierarchical centroids**: extend the single-level IVF into a two-level tree
+   so cold round trips become "tree height + a few clusters per level", matching
+   the cold bound of ANN v3.
+2. **Prefetch/read-ahead**: during FastScan, predict the next batch of clusters
+   and pull their v2 segments into L2 ahead of time.
+3. **Cache-size rule of thumb**: `L2 >= index bytes` is required for full
+   zero-copy; `L1 >= nprobe * per-cluster core bytes * buckets` keeps hot queries
+   from falling back to L2.
 
 ## 6. Concurrency, consistency and garbage collection
 

@@ -238,6 +238,46 @@ L1 / L2 只影响速度，对象存储是唯一事实来源；所有缓存条目
 
 > L2 **不是单一缓存**：通用 DiskCache（`LAKESOUL_CACHE_SIZE`）与索引段缓存（`LAKESOUL_INDEX_SSD_BYTES`）同属 L2、各有独立预算，不是第三级缓存。
 
+### 缓存设计原则：带宽受限与缓存局部性
+
+向量检索的每次距离计算只使用每个元素一次，**算术强度低**，因此吞吐通常由内存带宽而不是算力决定。turbopuffer 的 [ANN v3](https://turbopuffer.com/blog/ann-v3) 把这一点作为设计起点：按照 DRAM / SSD / 对象存储的带宽-容量比逐层缓存，并用聚类提供空间局部性与时间局部性。LakeSoul 的缓存设计遵循同一套原则：
+
+- **时间局部性**：centroid selector 与 cluster 元数据被所有查询访问，常驻 L1；
+- **空间局部性**：IVF 簇内向量连续存放，选中簇的 binary core 只占原始向量的 1/4–1/8，常驻 L1；
+- **带宽压缩**：ex 载荷留在 L2（不可变 v2 segment 文件，`mmap` 零拷贝），只有候选向量才读取；full-precision 行只在 exact rerank 时按 block 读取；
+- **逐层回退**：L1 未命中先查 L2 本地文件（`mmap`），再回源对象存储；任何一层缺失都不影响正确性。
+
+```mermaid
+flowchart TB
+  subgraph L1["L1 进程内存 · LAKESOUL_VECTOR_MEMORY_BYTES"]
+    A["centroid selector（常驻）"]
+    B["cluster core：binary code + ids + 标量"]
+    C["decoded block（exact rerank）"]
+  end
+  subgraph L2["L2 本地 SSD"]
+    D["shared DiskCache<br/>数据页 / PK key index / decoded block<br/>LAKESOUL_CACHE_SIZE"]
+    E["index segment cache<br/>不可变 v2 segment 文件<br/>LAKESOUL_INDEX_SSD_BYTES"]
+  end
+  F[("L3 对象存储<br/>唯一事实来源")]
+  A -.-> D
+  B -.-> E
+  C -.-> D
+  D --> F
+  E --> F
+```
+
+单次查询的簇加载路径：
+
+```mermaid
+flowchart LR
+  Q[query] --> S["L1：select nprobe clusters<br/>centroid 常驻"]
+  S --> T{"该簇 segment 在 L2?"}
+  T -->|单 segment 且命中| M["mmap：只常驻 core<br/>候选 ex 零拷贝切片"]
+  T -->|未命中 / base+delta 多段| R["对象存储整段读取<br/>resident 解码"]
+  M --> X[FastScan + rerank]
+  R --> X
+```
+
 ### 5.1 L1：eager parsed index cache
 
 - 进程级 `moka` 加权 LRU（按条目 `memory_bytes` 计权），容量来自 L1 cluster 预算；
@@ -316,6 +356,34 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 | 内存/磁盘超预算 | 按字节 LRU 淘汰 | 按字节 LRU 淘汰并删除本地文件 |
 
 进程内缓存命中统计（hits/misses/evictions）通过 metrics 暴露；L2 的读写/命中统计在缓存实例内累计。
+
+
+### 5.8 设计对照：bandwidth-bound ANN 与 ANN v3
+
+turbopuffer 的 ANN v3 用**层次聚类**把冷查询的对象存储往返限制在树高，再用**二值量化 + RaBitQ** 把向量压到 1 bit/维：上层量化索引常驻 DRAM/L3，full-precision 只在 rerank 阶段通过高并发 scatter-gather 读取（论文中不足 1% 的候选）。LakeSoul 采用相同的“近似 + 精排”结构，但在索引层次上更简单：
+
+| 维度 | ANN v3 | LakeSoul 当前设计 |
+|---|---|---|
+| 索引结构 | SPFresh + 多级层次树 | 单层 IVF，nlist 个簇；selector 常驻 L1 |
+| 冷查询往返 | 上界 = 树高 | 最坏 = nprobe 个簇的 resident 读取 |
+| 量化 | 1-bit 量化 + full precision 分离 | RaBitQ 1–9 bit + 可选 ex 载荷（ex_bits） |
+| 热路径 | L3/DRAM 命中 + SSD rerank | L1 core 常驻 + L2 mmap ex 零拷贝 |
+| 冷热分界 | SSD 覆盖全索引 | L2 容量决定；默认 0 时全部 resident |
+
+L2 命中与冷查询的实测对比（nlist=1024，bits=7，L1=512MiB，nprobe 取各数据集默认值）：
+
+| 数据集 | L2 命中：QPS / p50 / p99 | 冷查询（L2=0）：QPS / p50 / p99 |
+|---|---|---|
+| GloVe-200 | 129.3 / 7.1 / 18.3 ms | 97.4 / 7.2 / 80.7 ms |
+| SIFT-128 | 298.0 / 2.8 / 4.1 ms | 188.3 / 2.8 / 50.8 ms |
+| GIST-960 | **152.0 / 5.8 / 14.2 ms** | 44.2 / 21.3 / 50.5 ms |
+| Deep-Image-96 | **99.1 / 8.4 / 25.7 ms** | 40.0 / 25.2 / 43.0 ms |
+
+后续可借鉴的方向：
+
+1. **层次化质心**：把单层 IVF 扩展为两级树，把冷查询的对象存储往返从 `nprobe` 降到“树高 + 每层少量簇”，与 ANN v3 的冷查询上界一致；
+2. **预取与 read-ahead**：在 FastScan 阶段按簇预测下一批候选，提前把 v2 segment 拉入 L2；
+3. **缓存预算公式**：`L2 ≥ 索引字节数` 才可能全部零拷贝；`L1 ≥ nprobe × 每簇 core 字节 × bucket` 时热查询不再回 L2。
 
 ## 6. 并发、一致性与 GC
 
