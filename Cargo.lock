@@ -5832,6 +5832,7 @@ dependencies = [
  "rootcause",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "smallvec",
  "tempfile",
  "thiserror 1.0.69",

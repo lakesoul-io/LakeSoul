@@ -87,6 +87,10 @@ parallel and one shard can be rebuilt or dropped independently.
   keeps only the core resident and slices candidate ex bytes zero-copy from a
   memory map; multi-segment (base + delta) clusters and clusters whose files
   are not in L2 decode resident. Correctness never depends on the cache.
+- The shard-wide centroid directory (selector) is written as a
+  content-addressed `_selectors/<sha256>.bin` object referenced by the index
+  header (format v3); headers without the reference fall back to the fixed
+  `selector_v1.bin`.
 - A **mutation sidecar** records updates/deletes without rewriting segments: a
   delta is a sorted key set plus a revision and a parent link; a checkpoint
   merges them into a `(key, revision)` table and bounds the chain.

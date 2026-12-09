@@ -1520,6 +1520,7 @@ mod chooser_fairness_tests {
             ex_bits: 0,
             total_bits: 1,
             key_kind: 1,
+            selector_path: None,
         }
     }
 

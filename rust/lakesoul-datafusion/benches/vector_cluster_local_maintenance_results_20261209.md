@@ -127,3 +127,11 @@
 - split + reassign 的规划和重编码成本合计 **约 2–4 ms**，是 100k/1M 全量 rebuild（0.365 s / 4.76 s）的 **0.05%–0.5%**；
 - 实际写放大 **0.099%–0.40%**（而不是模型估算），与全量 rebuild 的 100% 索引重写差距 2–3 个数量级；
 - 这是“单簇 split 的编码与写字节”实测；catalog 发布/selector 版本化仍是 P0/P1，端到端对象存储 p99 尚未测量（§6 给出 in-memory 布局 p99 模拟）。
+
+## 8. P0 selector 版本化（本轮实现）
+
+- `IndexHeader.selector_path`（HEADER_VERSION=3，兼容 v2）+ `_selectors/<sha256>.bin` content-addressed 对象；
+- 读路径按 header 读取，旧索引回退 `selector_v1.bin`；
+- build/rebuild 发布带 selector_path 的 header；不含任何原生表/事务/CDC/snapshot 改动；
+- 测试：`selector_versioning` 4 项通过，其中 **versioned vs legacy selector 的 top-k 结果逐位一致**，recall 不退化；
+- `cargo test -p lakesoul-vector --lib` 160 passed（原有）+ 新集成测试通过。

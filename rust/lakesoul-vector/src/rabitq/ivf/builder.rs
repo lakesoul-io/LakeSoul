@@ -10,7 +10,9 @@ use crate::rabitq::quantizer::{
     QuantizeScratch, RabitqConfig, quantize_with_centroid_parts_into,
 };
 use crate::rabitq::rotation::{DynamicRotator, RotatorType};
-use crate::rabitq::segment::{IndexHeader, IndexStore, SegmentEntry, read_selector};
+use crate::rabitq::segment::{
+    IndexHeader, IndexStore, SegmentEntry, read_selector_for_header,
+};
 use crate::rabitq::{Metric, RabitqError};
 use object_store::ObjectStoreExt;
 use rand::prelude::*;
@@ -311,7 +313,7 @@ impl IvfRabitqBuilder {
         // One selector GET replaces one centroid range GET per cluster for
         // indexes built with the optional selector artifact. Old indexes fall
         // back to the per-cluster reads.
-        let selector = match read_selector(istore).await {
+        let selector = match read_selector_for_header(istore, header).await {
             Ok(Some(entries))
                 if entries.len() == cluster_map.len()
                     && entries

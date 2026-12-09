@@ -681,7 +681,9 @@ impl VectorShardIndexBuilder {
         // subprefix; the selector lives at the canonical root.
         let selector_store = IndexStore::new(self.store.clone(), index_prefix.clone());
         index.write_selector(&selector_store).await?;
-        let header = index.index_header();
+        let selector_path = index.write_selector_versioned(&selector_store).await?;
+        let mut header = index.index_header();
+        header.selector_path = Some(selector_path);
         for segment in &mut new_segments {
             segment.data_files = self.file_paths.clone();
         }
@@ -763,6 +765,9 @@ impl VectorShardIndexBuilder {
             })?;
         let selector_store = IndexStore::new(self.store.clone(), index_prefix.clone());
         index.write_selector(&selector_store).await?;
+        let selector_path = index.write_selector_versioned(&selector_store).await?;
+        let mut header = index.index_header();
+        header.selector_path = Some(selector_path);
         // Record the data files this build read, so a later search can tell
         // which active files the commit covers (and exact-scan the rest).
         for segment in &mut new_segments {

@@ -2703,6 +2703,7 @@ impl IvfRabitqIndex {
             ex_bits: self.ex_bits,
             total_bits: self.ex_bits + 1,
             key_kind: self.key_kind,
+            selector_path: None,
         }
     }
 
@@ -2765,6 +2766,22 @@ impl IvfRabitqIndex {
             .map(|(cluster_id, cluster)| (cluster_id as u32, cluster.centroid.clone()))
             .collect();
         crate::rabitq::segment::write_selector(istore, &entries, self.padded_dim).await
+    }
+
+    /// Write the selector to a content-addressed path and return it. Callers
+    /// set [`IndexHeader::selector_path`] before publishing the commit.
+    pub async fn write_selector_versioned(
+        &self,
+        istore: &IndexStore,
+    ) -> Result<String, RabitqError> {
+        let entries: Vec<(u32, Vec<f32>)> = self
+            .clusters
+            .iter()
+            .enumerate()
+            .map(|(cluster_id, cluster)| (cluster_id as u32, cluster.centroid.clone()))
+            .collect();
+        crate::rabitq::segment::write_selector_versioned(istore, &entries, self.padded_dim)
+            .await
     }
 
     /// Load only the requested clusters from the index segments.

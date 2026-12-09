@@ -63,7 +63,7 @@ macro_rules! wle {
 }
 
 pub const HEADER_MAGIC: [u8; 4] = *b"RBQH";
-pub const HEADER_VERSION: u32 = 2;
+pub const HEADER_VERSION: u32 = 3;
 /// Optional v2 layout: core section first, then fixed-stride ex payloads,
 /// per-vector CRCs, and a fixed trailer. Cold readers fetch only the ranges
 /// they need instead of the whole segment.
@@ -710,6 +710,9 @@ pub struct IndexHeader {
     /// `arrow-row` encoding of the primary-key columns).  Callers compare it
     /// against the current table schema before reusing the index.
     pub key_kind: u64,
+    /// Versioned selector artifact path (relative to the index prefix).
+    /// `None` for legacy indexes that use the fixed `selector_v1.bin`.
+    pub selector_path: Option<String>,
 }
 
 impl IndexHeader {
@@ -737,6 +740,20 @@ impl IndexHeader {
         h.update(&(self.rotator_data.len() as u64).to_le_bytes());
         b.write_all(&self.rotator_data).unwrap();
         h.update(&self.rotator_data);
+        match &self.selector_path {
+            Some(path) => {
+                wle!(b, 1u8, u8);
+                h.update(&[1u8]);
+                wle!(b, path.len(), u32);
+                h.update(&(path.len() as u32).to_le_bytes());
+                b.write_all(path.as_bytes()).unwrap();
+                h.update(path.as_bytes());
+            }
+            None => {
+                wle!(b, 0u8, u8);
+                h.update(&[0u8]);
+            }
+        }
         wle!(b, h.finalize(), u32);
         b
     }
@@ -750,7 +767,7 @@ impl IndexHeader {
             return Err(RabitqError::InvalidPersistence("not an index header"));
         }
         let version = rle!(r, u32);
-        if version != HEADER_VERSION {
+        if version != 2 && version != HEADER_VERSION {
             return Err(RabitqError::InvalidPersistence(
                 "unsupported index header version",
             ));
@@ -775,6 +792,28 @@ impl IndexHeader {
         let mut rotator_data = vec![0u8; rdl];
         r.read_exact(&mut rotator_data)?;
         h.update(&rotator_data);
+        let selector_path = if version >= 3 {
+            let present = rle!(r, u8);
+            h.update(&[present]);
+            if present == 0 {
+                None
+            } else if present == 1 {
+                let len = u64_to_usize(rle!(r, u32) as u64)?;
+                h.update(&(len as u32).to_le_bytes());
+                let mut bytes = vec![0u8; len];
+                r.read_exact(&mut bytes)?;
+                h.update(&bytes);
+                Some(String::from_utf8(bytes).map_err(|_| {
+                    RabitqError::InvalidPersistence("selector path is not UTF-8")
+                })?)
+            } else {
+                return Err(RabitqError::InvalidPersistence(
+                    "invalid selector path marker",
+                ));
+            }
+        } else {
+            None
+        };
         let computed = h.finalize();
         let stored = rle!(r, u32);
         if computed != stored {
@@ -794,6 +833,7 @@ impl IndexHeader {
             ex_bits,
             total_bits,
             key_kind,
+            selector_path,
         })
     }
 }
@@ -1374,6 +1414,70 @@ pub async fn write_selector(
         .await
         .map_err(os_err)?;
     Ok(())
+}
+
+/// Write a content-addressed selector artifact and return its path relative
+/// to the index prefix. The path is stable for the same centroids, so repeated
+/// rewrites do not create new objects.
+pub async fn write_selector_versioned(
+    istore: &IndexStore,
+    entries: &[(u32, Vec<f32>)],
+    padded_dim: usize,
+) -> Result<String, RabitqError> {
+    use sha2::{Digest, Sha256};
+    if entries.is_empty() {
+        return Err(RabitqError::InvalidPersistence(
+            "cannot write an empty selector",
+        ));
+    }
+    let bytes = serialize_selector(entries, padded_dim);
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let digest = hasher.finalize();
+    let mut name = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut name, "{byte:02x}");
+    }
+    let relative = format!("_selectors/{name}.bin");
+    let path = istore.full_path(&relative);
+    if crate::cache_config::config().index_ssd_bytes() > 0 {
+        warm_segment_bytes(&path.to_string(), &bytes);
+    }
+    istore
+        .store
+        .put(&path, bytes.into())
+        .await
+        .map_err(os_err)?;
+    Ok(relative)
+}
+
+/// Read the selector referenced by a header, falling back to the legacy fixed
+/// path when the header predates selector versioning.
+pub async fn read_selector_for_header(
+    istore: &IndexStore,
+    header: &IndexHeader,
+) -> Result<Option<Vec<(u32, Vec<f32>)>>, RabitqError> {
+    if let Some(relative) = &header.selector_path {
+        let path = istore.full_path(relative);
+        let key = path.to_string();
+        if let Some(entry) = segment_cache_lookup(&key) {
+            if let Some(bytes) = read_cached_segment(&key, &entry).await {
+                return Ok(Some(parse_selector(&bytes)?));
+            }
+        }
+        match istore.store.get(&path).await {
+            Ok(result) => {
+                let bytes = result.bytes().await.map_err(os_err)?;
+                return Ok(Some(parse_selector(&bytes)?));
+            }
+            Err(object_store::Error::NotFound { .. }) => {
+                // Fall through to the legacy artifact below.
+            }
+            Err(error) => return Err(os_err(error)),
+        }
+    }
+    read_selector(istore).await
 }
 
 /// Read the optional selector artifact; `None` for old indexes.

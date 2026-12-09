@@ -27,7 +27,7 @@ use crate::rabitq::key::IndexKey;
 use crate::rabitq::mutation::MutationState;
 use crate::rabitq::segment::{
     IndexHeader, IndexStore, SegmentEntry, group_by_cluster, read_segment_centroid,
-    read_selector,
+    read_selector_for_header,
 };
 
 /// The store guard prevents address reuse while a cached payload is retained.
@@ -250,7 +250,7 @@ impl LazyIvfIndex {
         // One GET for the whole centroid directory when the index was built
         // with the optional selector artifact; old indexes fall back to the
         // per-cluster ranged reads below.
-        let selector = match read_selector(&istore).await {
+        let selector = match read_selector_for_header(&istore, header).await {
             Ok(Some(entries)) if entries.len() == entry_list.len() => Some(entries),
             Ok(_) => None,
             Err(error) => {

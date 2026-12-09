@@ -405,6 +405,7 @@ mod tests {
             ex_bits: 6,
             total_bits: 7,
             key_kind: 1,
+            selector_path: None,
         }
     }
     fn anchor() -> VectorSegmentEntry {

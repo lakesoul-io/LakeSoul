@@ -113,7 +113,8 @@ IndexKey = arrow_row_encode(pk_col_1, pk_col_2, ...)
 
 segment 只有一种生产格式 **v2**（不可变，magic `LSV2`）：core 区（cluster id/version、`padded_dim`、质心、ids、每向量 1-bit code、标量与量化因子）在前，ex payload 按固定 stride 存放，末尾是每向量 CRC 表、core CRC 与固定 trailer；`birth_version` 不在 segment 内，而是记录在 catalog 的 segment JSON 中。索引 header 单独序列化（magic `RBQH`，含 `dim`、`metric`、`rotator`、`total_bits`、`key_kind`）。
 
-读取时自动选择布局：单 segment 簇且文件在本机 L2 中时，L1 只常驻 core，候选 ex 从 mmap 零拷贝切片；多 segment（base + delta）簇或文件不在 L2 时整段 resident 解码。正确性不依赖缓存。
+读取时自动选择布局：单 segment 簇且文件在本机 L2 中时，L1 只常驻 core，候选 ex 从 mmap 零拷贝切片；多 segment（base + delta）簇或文件不在 L2 时整段 resident 解码。正确性不依赖缓存。 全 shard 的 centroid 目录（selector）写入 content-addressed `_selectors/<sha256>.bin`，由索引 header（v3）引用；旧索引 header 没有该引用时回退固定 `selector_v1.bin`。
+
 
 提交协议：
 

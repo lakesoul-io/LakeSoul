@@ -267,3 +267,15 @@ merge（两簇合并）：100k 0.097 ms / 126 KB，1M 0.235 ms / 313 KB。
 6. **召回与 nlist 增长**：split 使 nlist 增长，nprobe 固定时每簇行数下降、召回结构改变；merge 空簇不改变 selector，但空簇仍可能被 probe（浪费一个 nprobe 名额）。P1 只保留空 anchor，P2 才通过稀疏 id 真正移除；期间需要用 recall 指标验证，不能只看簇大小。
 7. **固定成本与冷缓存**：PK locator 首次打开数据文件要建/载 per-file key 索引，冷缓存下行数虽小但请求数可能不低；`VectorBlockSource` 受 `LAKESOUL_VECTOR_CACHE` 与格式能力限制。未决：是否需要在维护 worker 里预热 block source，还是接受 defer。
 8. **对象存储差异**：本设计假定无 rename / 无原子目录；selector 与段都按唯一路径直接写，发布只改 DB。若未来使用支持条件写的对象存储，可把 selector 写入改为条件 put 以进一步减少孤儿，但不是正确性前提。
+
+## 8. P0 实现修订（2026-12-09）
+
+设计初稿建议给 `index_commit` 增加 `selector_path` 列。实现时采用更小侵入的等价方案：**把 selector 引用放进 `IndexHeader`**（catalog 的 `header` 本来就是 opaque bytea，不涉及原生表数据/事务）：
+
+- `IndexHeader` 增加 `selector_path: Option<String>`，HEADER_VERSION 升到 3，同时兼容解析 v2（selector_path=None）；
+- selector 写入 content-addressed 对象 `_selectors/<sha256>.bin`（相同 centroid 集合得到同一对象，可安全重复写），header 引用该相对路径；
+- 读路径 `read_selector_for_header` 优先按 header 的版本化路径读，缺失/旧索引回退固定 `selector_v1.bin`；
+- build/rebuild 在写 selector 后设置 header.selector_path，再发布 commit；
+- 新增 `selector_versioning` 测试：content-addressed 路径稳定性、旧 header 回退、header round-trip、**versioned vs legacy selector 的搜索结果逐位一致（recall 不退化）**。
+
+这样 split/merge 发布只需提交带新 selector_path 的新 header；旧读者按旧 commit header 读旧 selector，新读者读新 selector，无需改原生湖仓元数据。
