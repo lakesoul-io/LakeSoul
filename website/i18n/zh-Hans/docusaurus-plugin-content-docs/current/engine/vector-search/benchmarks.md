@@ -97,7 +97,7 @@ PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
 
 ## 3. 构建：nlist × total_bits
 
-2026-12-09 重测，单一 v2 生产格式（自动 core/ex 拆分）；L1=512MiB、L2=1GiB：
+2026-12-09 重测；L1=512MiB、L2=1GiB：
 
 | 数据集 | nlist | bits | 构建 s | 构建 RSS MiB | 索引 MiB | 索引对象数 |
 |---|---:|---:|---:|---:|---:|---:|

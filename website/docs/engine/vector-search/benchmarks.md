@@ -97,7 +97,7 @@ PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
 
 ## 3. Build: nlist x total_bits
 
-Re-measured on 2026-12-09 with the single v2 production format (automatic core/ex split); L1=512MiB, L2=1GiB:
+Re-measured on 2026-12-09; L1=512MiB, L2=1GiB:
 
 | Dataset | nlist | bits | Build s | Build RSS MiB | Index MiB | Objects |
 |---|---:|---:|---:|---:|---:|---:|
