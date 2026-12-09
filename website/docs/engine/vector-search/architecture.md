@@ -312,7 +312,7 @@ correct): missing index, `key_kind` mismatch, exact-only metric, or unknown shap
 All caches are **per process**: they reduce latency, and the object store is the
 source of truth.
 
-> Terminology: the vector two-level cache is **L1 (process memory) + L2 (index segment cache, `LAKESOUL_INDEX_SSD_BYTES`)**. The LakeSoul shared DiskCache configured by `LAKESOUL_CACHE_*` caches data pages / PK index / decoded exact blocks and is independent of the vector L2.
+> Terminology: the vector two-level cache is **L1 (process memory) + L2 (index segment cache, `LAKESOUL_INDEX_SSD_BYTES`)**. LakeSoul's own data-lake cache (`LAKESOUL_CACHE_*`) is out of scope here; see [Configuration](configuration.md).
 
 ### Cache design principles: bandwidth-bound ANN and locality
 
@@ -334,7 +334,7 @@ locality. LakeSoul follows the same principles:
 - **Tiered fallback**: an L1 miss checks the local L2 file (`mmap`) before the
   object store; correctness never depends on any cache tier.
 
-![Vector caches: L1 process memory, L2 index segment cache on local SSD, plus the separate LakeSoul shared DiskCache](/img/vector-cache-tiers.en.svg)
+![Vector two-level cache: L1 process memory, L2 index segment cache on local SSD, L3 object storage](/img/vector-cache-tiers.en.svg)
 
 Cluster load path for one query:
 
@@ -344,8 +344,6 @@ Cluster load path for one query:
 L1 process memory : parsed index, lazy clusters, snapshots, decoded blocks
 L2 local SSD      : index segment cache (LAKESOUL_INDEX_SSD_BYTES; default 1 GiB)
                     immutable v2 segment bytes -> mmap, core-only + zero-copy ex
-(separate)        : LakeSoul shared DiskCache (LAKESOUL_CACHE_*; data pages,
-                    PK key index, decoded blocks) - NOT the vector L2
 L3 object store   : data files + _vector_index/...  (source of truth)
 ```
 
@@ -382,7 +380,7 @@ available). Only fixed-size list columns take this path.
 opened Vortex files are kept to amortize footer/row planning
 (`LAKESOUL_VECTOR_BLOCK_SOURCE_CACHE=0` disables the former).
 
-### 5.2 L1 budget
+**L1 budget**
 
 `LAKESOUL_VECTOR_MEMORY_BYTES` sets the L1 budget (default 512 MiB);
 `LAKESOUL_VECTOR_CACHE=0` disables the vector caches. With a unified budget:
@@ -397,7 +395,7 @@ opened Vortex files are kept to amortize footer/row planning
 expert overrides too). Values are read at first cache use, so set them before
 starting the process or importing the SDK.
 
-### 5.3 L2: index segment cache (enable in production)
+### 5.2 L2: index segment cache (enable in production)
 
 Index segments are immutable whole files. Caching them on local SSD lets a lazy
 cluster load them through `mmap` instead of downloading the whole segment from
@@ -414,23 +412,10 @@ layout.
 The cache only affects the read path, never correctness: missing, corrupt or
 checksum-failing files fall back to resident decoding.
 
-### 5.4 LakeSoul shared DiskCache (not the vector L2)
-
-The vector L2 is the index segment cache above; the shared LakeSoul read-through
-disk cache is a separate cache for table data:
-
-- Reads are stored in file-aligned **4 MiB pages** (`LAKESOUL_CACHE_PAGE_BYTES`), so two reads share an entry exactly when they touch the same pages.
-- Capacity and path are `LAKESOUL_CACHE_SIZE` (default 1 GiB when enabled) and `LAKESOUL_CACHE_PATH` (default `lakesoul_cache_dir`).
-- It holds table data pages, PK locator key indexes and decoded blocks; decoded blocks are block-sized entries, not 4 MiB pages, but share the capacity and LRU.
-- It is the generic LakeSoul cache, enabled with `LAKESOUL_CACHE`, and is independent of `LAKESOUL_INDEX_SSD_BYTES`.
-
-Capacity is enforced per process with weighted LRU eviction (not a global quota);
-keys carry the object-store identity token, so endpoints never share entries.
-
-### 5.5 L3 object store and the read-through bypass
+### 5.3 L3 object store and the read-through bypass
 
 The object store is authoritative; L1/L2 only reduce latency. Two vector IO
-paths deliberately avoid the generic read-through cache:
+paths deliberately avoid the data-lake read-through cache:
 
 - **Index segment reads.** The vector index directory is a **bypass path** in
   the read-through cache: reads under `_vector_index/` go straight to the inner
@@ -438,18 +423,18 @@ paths deliberately avoid the generic read-through cache:
   page-caching them adds a HEAD and a page-sized write for no reuse.
 - **Exact candidate reads.** The block source issues many small one-shot range
   reads per query and takes the **raw inner store** instead of the read-through
-  wrapper, avoiding per-read bookkeeping. Decoded blocks are admitted to L1 and
-  to the shared DiskCache as block-sized entries.
+  wrapper, avoiding per-read bookkeeping. Decoded blocks are admitted to the L1
+  block cache; see [Configuration](configuration.md) for the data-lake cache.
 
 Non-vector data keeps the read-through page cache; vector search does not fill
-the shared DiskCache with 4 MiB data pages or evict table pages through it.
+it with 4 MiB data pages or evict table pages through it.
 
-### 5.6 Lifetime and invalidation
+### 5.4 Lifetime and invalidation
 
 | Event | L1 | L2 |
 | --- | --- | --- |
 | Cache instance recreated in one process | Rebuilt; L2 hits still work (store token stable within the process) | Serves entries written earlier by the same process |
-| Process restart | Empty | **No reuse.** Disk keys carry a process nonce, so the index segment cache and the shared DiskCache do not reuse entries; the persistent index directory is lazily scanned for bookkeeping and refetched |
+| Process restart | Empty | **No reuse.** Disk keys carry a process nonce, so the index segment cache does not reuse entries; the persistent index directory is lazily scanned for bookkeeping and refetched |
 | Delta commit or rebuild | Eager entry mismatches `commit_id` and reloads; lazy shards/snapshots are keyed by commit/epoch | Immutable files are keyed by path: new commits reference new files (fetched on demand); old files age out by LRU |
 | `drop_vector_index` | Eager index, lazy shards, snapshots and PK-locator entries for the prefix are invalidated; `vector_index_epoch` is bumped | Objects are deleted after the drop's grace period |
 
@@ -460,7 +445,7 @@ the whole budget is never retained. The index segment directory is safe to share
 each process its own directory when capacity should be per process.
 
 
-### 5.7 Design comparison: bandwidth-bound ANN and ANN v3
+### 5.5 Design comparison: bandwidth-bound ANN and ANN v3
 
 turbopuffer's ANN v3 bounds cold object-store round trips with a **hierarchical
 clustering tree** and compresses vectors with **binary quantization + RaBitQ**:

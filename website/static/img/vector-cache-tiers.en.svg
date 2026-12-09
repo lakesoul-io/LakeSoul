@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="560" viewBox="0 0 960 560" role="img" aria-label="向量检索缓存分层">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="560" viewBox="0 0 960 560" role="img" aria-label="vector two-level cache">
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 0 L 10 5 L 0 10 z" fill="#5b6573"/>
@@ -13,7 +13,6 @@
     </style>
   </defs>
 
-  <!-- L1 -->
   <rect x="30" y="28" width="600" height="164" rx="14" fill="#eef4ff" stroke="#6b9bd2" stroke-width="1.5"/>
   <text class="title" x="52" y="58">L1 · process memory</text>
   <text class="mono" x="220" y="57">LAKESOUL_VECTOR_MEMORY_BYTES</text>
@@ -26,7 +25,7 @@
   <g>
     <rect x="244" y="76" width="172" height="94" rx="10" fill="#ffffff" stroke="#c7d9f2"/>
     <text class="h" x="260" y="101">cluster core</text>
-    <text class="t" x="260" y="124">binary codes + ids + 标量</text>
+    <text class="t" x="260" y="124">binary codes + ids + scalars</text>
     <text class="t" x="260" y="146">about 1/4-1/8 of raw vectors</text>
   </g>
   <g>
@@ -36,60 +35,46 @@
     <text class="t" x="452" y="146">decoded blocks, LRU</text>
   </g>
 
-  <!-- L2 -->
-  <rect x="30" y="220" width="600" height="196" rx="14" fill="#eefaf2" stroke="#5fae82" stroke-width="1.5"/>
-  <text class="title" x="52" y="250">local SSD (L2 = index segment cache) (separate budget)</text>
-  <text class="t" x="182" y="249">(vector L2 = index segment cache; shared DiskCache is separate)</text>
+  <rect x="30" y="220" width="600" height="180" rx="14" fill="#eefaf2" stroke="#5fae82" stroke-width="1.5"/>
+  <text class="title" x="52" y="250">L2 · local SSD (index segment cache)</text>
   <g>
-    <rect x="52" y="268" width="266" height="126" rx="10" fill="#ffffff" stroke="#bfe3cd"/>
-    <text class="h" x="68" y="293">LakeSoul shared DiskCache (not the vector L2)</text>
-    <text class="t" x="68" y="316">data pages / PK key index /</text>
-    <text class="t" x="68" y="336">decoded blocks</text>
-    <text class="mono" x="68" y="366">LAKESOUL_CACHE_SIZE</text>
-  </g>
-  <g>
-    <rect x="336" y="268" width="272" height="126" rx="10" fill="#ffffff" stroke="#bfe3cd"/>
-    <text class="h" x="352" y="293">index segment cache (vector L2)</text>
-    <text class="t" x="352" y="316">immutable v2 segment files</text>
-    <text class="t" x="352" y="336">hit -> mmap: core resident + zero-copy ex</text>
-    <text class="mono" x="352" y="366">LAKESOUL_INDEX_SSD_BYTES</text>
+    <rect x="52" y="268" width="556" height="112" rx="10" fill="#ffffff" stroke="#bfe3cd"/>
+    <text class="h" x="70" y="294">index segment cache</text>
+    <text class="t" x="70" y="318">immutable v2 segment / mutation files; mmap on hit, L1 keeps core only, ex zero-copy</text>
+    <text class="t" x="70" y="340">miss: decode the whole segment resident; build warms the cache</text>
+    <text class="mono" x="70" y="366">LAKESOUL_INDEX_SSD_BYTES(default 1GiB)</text>
   </g>
 
-  <!-- L3 -->
-  <rect x="30" y="446" width="600" height="86" rx="14" fill="#f4f4f6" stroke="#9aa1ab" stroke-width="1.5"/>
-  <text class="title" x="52" y="476">L3 · object storage</text>
-  <text class="t" x="196" y="475">source of truth</text>
-  <text class="t" x="52" y="500">data files + _vector_index; a miss reads the whole segment resident</text>
+  <rect x="30" y="430" width="600" height="86" rx="14" fill="#f4f4f6" stroke="#9aa1ab" stroke-width="1.5"/>
+  <text class="title" x="52" y="460">L3 · object storage</text>
+  <text class="t" x="196" y="459">source of truth</text>
+  <text class="t" x="52" y="484">data files + _vector_index; an L2 miss reads the whole segment resident</text>
 
-  <!-- flows -->
   <line x1="330" y1="192" x2="330" y2="218" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
   <text class="edge" x="342" y="210">L1 miss</text>
-  <line x1="330" y1="416" x2="330" y2="444" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
-  <text class="edge" x="342" y="436">L2 miss</text>
+  <line x1="330" y1="400" x2="330" y2="428" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text class="edge" x="342" y="420">L2 miss</text>
 
-  <!-- right panel -->
-  <rect x="656" y="28" width="272" height="504" rx="14" fill="#fbfbfd" stroke="#d5d9e0"/>
+  <rect x="656" y="28" width="272" height="488" rx="14" fill="#fbfbfd" stroke="#d5d9e0"/>
   <text class="title" x="678" y="58">Memory hierarchy (bandwidth)</text>
-  <g>
-    <text class="h" x="678" y="92">DRAM</text>
-    <text class="t" x="678" y="112">100s GB/s</text>
-    <text class="s" x="678" y="132">L1 hit: no IO</text>
-    <line x1="678" y1="146" x2="906" y2="146" stroke="#e5e7eb"/>
-    <text class="h" x="678" y="172">NVMe SSD</text>
-    <text class="t" x="678" y="192">1–30 GB/s</text>
-    <text class="s" x="678" y="212">L2 hit: mmap / local read</text>
-    <line x1="678" y1="226" x2="906" y2="226" stroke="#e5e7eb"/>
-    <text class="h" x="678" y="252">对象存储</text>
-    <text class="t" x="678" y="272">1–10 GB/s</text>
-    <text class="s" x="678" y="292">miss: full segment read + decode</text>
-    <line x1="678" y1="306" x2="906" y2="306" stroke="#e5e7eb"/>
-  </g>
+  <text class="h" x="678" y="92">DRAM</text>
+  <text class="t" x="678" y="112">100s GB/s</text>
+  <text class="s" x="678" y="132">L1 hit: no IO</text>
+  <line x1="678" y1="146" x2="906" y2="146" stroke="#e5e7eb"/>
+  <text class="h" x="678" y="172">NVMe SSD</text>
+  <text class="t" x="678" y="192">1–30 GB/s</text>
+  <text class="s" x="678" y="212">L2 hit: mmap / local read</text>
+  <line x1="678" y1="226" x2="906" y2="226" stroke="#e5e7eb"/>
+  <text class="h" x="678" y="252">object storage</text>
+  <text class="t" x="678" y="272">1–10 GB/s</text>
+  <text class="s" x="678" y="292">miss: full segment read + decode</text>
+  <line x1="678" y1="306" x2="906" y2="306" stroke="#e5e7eb"/>
   <text class="h" x="678" y="340">Design notes</text>
   <text class="t" x="678" y="364">• contiguous vectors -> spatial locality</text>
-  <text class="t" x="678" y="386">• 质心常驻 → temporal locality</text>
+  <text class="t" x="678" y="386">• resident centroids -> temporal locality</text>
   <text class="t" x="678" y="408">• ex payloads read for candidates only</text>
   <text class="t" x="678" y="430">• quantization cuts bandwidth</text>
   <text class="t" x="678" y="452">• every tier falls back; correctness is unaffected</text>
-  <text class="s" x="678" y="486">Rule of thumb: L2 >= index bytes;</text>
-  <text class="s" x="678" y="504">L1 >= nprobe x per-cluster core x buckets</text>
+  <text class="s" x="678" y="482">Rule of thumb: L2 >= index bytes;</text>
+  <text class="s" x="678" y="500">L1 >= nprobe x per-cluster core x buckets</text>
 </svg>
