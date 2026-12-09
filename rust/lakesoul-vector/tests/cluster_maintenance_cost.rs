@@ -18,7 +18,7 @@ use std::time::Instant;
 use lakesoul_vector::rabitq::cluster_maintenance::{
     merge_clusters, plan_split_reassign, split_cluster,
 };
-use lakesoul_vector::{IndexStore, IvfRabitqIndex, Metric, RotatorType};
+use lakesoul_vector::{IndexStore, IvfRabitqIndex, Metric, RotatorType, SearchParams};
 use object_store::memory::InMemory;
 
 const DIM: usize = 128;
@@ -195,6 +195,148 @@ async fn cluster_split_merge_cost_vs_full_build() {
             "reassign_neighbor_candidates": reassign.neighbor_candidates,
             "reassign_bytes_est": reassign_bytes,
             "reassign_time_vs_full": reassign_s / build_s,
+        }));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Split-layout prototype: build a baseline index whose hot cluster is
+// oversized, split it with the prototype planner, rebuild the *same data* with
+// the refined layout, and compare in-memory query p50/p99. The split CPU cost
+// itself is reported separately by the main cost test; this measures the
+// layout benefit a future catalog publication would expose.
+// ---------------------------------------------------------------------------
+
+fn skewed_data(n: usize, nlist: usize) -> (Vec<Vec<f32>>, Vec<Vec<f32>>, Vec<usize>) {
+    let centroids: Vec<Vec<f32>> = (0..nlist).map(centroid).collect();
+    let mut data = Vec::with_capacity(n);
+    let mut assignment = Vec::with_capacity(n);
+    // 40% of rows land in cluster 0, the rest spread over the other clusters.
+    let hot = n * 2 / 5;
+    for row in 0..n {
+        let cluster = if row < hot {
+            0
+        } else {
+            1 + ((row - hot) % (nlist - 1))
+        };
+        let c = &centroids[cluster];
+        let mut v = Vec::with_capacity(DIM);
+        for d in 0..DIM {
+            v.push(c[d] + deterministic_noise(row, d));
+        }
+        data.push(v);
+        assignment.push(cluster);
+    }
+    (data, centroids, assignment)
+}
+
+fn p50_p99(index: &IvfRabitqIndex, queries: &[Vec<f32>], nprobe: usize) -> (f64, f64) {
+    let mut latencies = Vec::with_capacity(queries.len());
+    for query in queries {
+        let started = Instant::now();
+        index
+            .search(query, SearchParams::new(10, nprobe))
+            .expect("search");
+        latencies.push(started.elapsed().as_secs_f64() * 1e6);
+    }
+    latencies.sort_by(|a, b| a.total_cmp(b));
+    let p50 = latencies[latencies.len() / 2];
+    let p99 = latencies[(latencies.len() * 99 / 100).min(latencies.len() - 1)];
+    (p50, p99)
+}
+
+#[test]
+#[ignore = "prototype layout simulation; run explicitly with --ignored"]
+fn split_layout_improves_hot_cluster_p99() {
+    for &(n, nlist) in &[(100_000usize, 256usize), (1_000_000usize, 1024usize)] {
+        let (data, centroids, assignment) = skewed_data(n, nlist);
+
+        // Baseline layout: the hot cluster keeps all 40% of the rows.
+        let started = Instant::now();
+        let baseline = IvfRabitqIndex::train_with_clusters(
+            &data,
+            &centroids,
+            &assignment,
+            BITS,
+            Metric::L2,
+            RotatorType::FhtKacRotator,
+            42,
+            false,
+        )
+        .expect("baseline index");
+        let baseline_build_s = started.elapsed().as_secs_f64();
+
+        let mut queries: Vec<Vec<f32>> = (0..200)
+            .map(|q| {
+                let c = &centroids[q % nlist];
+                (0..DIM)
+                    .map(|d| c[d] + deterministic_noise(1_000_000 + q, d))
+                    .collect()
+            })
+            .collect();
+        // Half the queries target the hot region.
+        for q in queries.iter_mut().take(100) {
+            for (d, value) in q.iter_mut().enumerate() {
+                *value = centroids[0][d] + deterministic_noise(2_000_000 + d, d);
+            }
+        }
+        let (baseline_p50, baseline_p99) = p50_p99(&baseline, &queries, 32);
+
+        // Split the hot cluster with the prototype planner.
+        let hot_rows = data[..n * 2 / 5].to_vec();
+        let started = Instant::now();
+        let split = split_cluster(&hot_rows, 50).expect("split hot cluster");
+        let split_s = started.elapsed().as_secs_f64();
+
+        // Refined layout: replace centroid 0 by the two split centroids.
+        let mut refined_centroids =
+            vec![split.centroids[0].clone(), split.centroids[1].clone()];
+        refined_centroids.extend(centroids[1..].iter().cloned());
+        let refined_assignment: Vec<usize> = data
+            .iter()
+            .map(|vector| {
+                refined_centroids
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        let da: f32 =
+                            a.iter().zip(vector).map(|(x, y)| (x - y) * (x - y)).sum();
+                        let db: f32 =
+                            b.iter().zip(vector).map(|(x, y)| (x - y) * (x - y)).sum();
+                        da.total_cmp(&db)
+                    })
+                    .expect("non-empty centroids")
+                    .0
+            })
+            .collect();
+        let started = Instant::now();
+        let refined = IvfRabitqIndex::train_with_clusters(
+            &data,
+            &refined_centroids,
+            &refined_assignment,
+            BITS,
+            Metric::L2,
+            RotatorType::FhtKacRotator,
+            42,
+            false,
+        )
+        .expect("refined index");
+        let refined_build_s = started.elapsed().as_secs_f64();
+        let (refined_p50, refined_p99) = p50_p99(&refined, &queries, 32);
+
+        report_json(serde_json::json!({
+            "case": "split_layout_p99",
+            "n": n,
+            "nlist": nlist,
+            "hot_rows": hot_rows.len(),
+            "baseline_build_s": baseline_build_s,
+            "refined_build_s": refined_build_s,
+            "split_plan_s": split_s,
+            "baseline_p50_us": baseline_p50,
+            "baseline_p99_us": baseline_p99,
+            "refined_p50_us": refined_p50,
+            "refined_p99_us": refined_p99,
+            "p99_improvement": (baseline_p99 - refined_p99) / baseline_p99,
         }));
     }
 }

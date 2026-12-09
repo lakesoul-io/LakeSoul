@@ -92,3 +92,23 @@
 - 因此 split/merge（改 centroid、重排归属）才是下一步，且必须在 selector 版本化后集成（P0/P1）。
 
 > 注：本节与 §4 的 rebuild 行来自同配置的独立 deferred-table run，因本轮脚本跳过 rebuild 未重复测量。
+
+## 6. split 布局的 p99 原型模拟（100k / 1M，in-memory）
+
+由于 selector 版本化与 catalog 发布尚未集成（P0/P1），这里用一个 **standalone 模拟**评估“split 布局本身能给查询带来多少收益”：
+
+- 生成倾斜数据：40% 行落在 cluster 0（hot cluster），其余 60% 均匀分布在其它 cluster；
+- baseline：直接以原 centroid/assignment 构建真实 IVF+RaBitQ 索引；
+- refined：用 `split_cluster` 把 hot cluster 拆成两个 centroid，其余不变，按最近 centroid 重算 assignment 后重新构建同一份数据（full build，仅作布局对照）；
+- 每组的 200 条 query 中一半打向 hot 区域，`top_k=10, nprobe=32`，测 in-memory p50/p99。
+
+| n | nlist | hot rows | baseline build | refined build | split 规划 | baseline p99 | refined p99 | p99 改善 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100k | 256 | 40k | 0.26 s | 0.20 s | 61 ms | 2.22 ms | 2.05 ms | **7.7%** |
+| 1M | 1024 | 400k | 2.42 s | 2.15 s | 0.65 s | 15.52 ms | 15.23 ms | **1.9%** |
+
+说明：
+
+- 这是 **in-memory 布局模拟**，不是对象存储端到端 p99；refined build 成本是“重新构建”的成本，split 原型本身的规划成本只有 61 ms / 0.65 s；
+- 改善幅度受 hot cluster 占比与 nprobe 影响；本模拟故意把 40% 数据压在一个簇，仍只有 1.9–7.7%，说明 **split 的收益需要配合更大的 nprobe/更严重的倾斜**，且必须在真实对象存储路径上验证；
+- 端到端 split p99 仍依赖 P0 selector 版本化 + P1 发布集成（见 §3/§6 后续）。
