@@ -311,14 +311,13 @@ source of truth.
 
 > Terminology: the vector two-level cache is **L1 (process memory) + L2 (index segment cache, `LAKESOUL_INDEX_SSD_BYTES`)**. LakeSoul's own data-lake cache (`LAKESOUL_CACHE_*`) is out of scope here; see [Configuration](configuration.md).
 
-### Cache design principles: bandwidth-bound ANN and locality
+### Cache design principles: bandwidth-bound locality
 
 Each element of a distance computation is used once, so vector search has low
 arithmetic intensity and its throughput is usually limited by memory bandwidth,
-not FLOPs. turbopuffer's [ANN v3](https://turbopuffer.com/blog/ann-v3) builds on
-this: data is cached tier by tier according to the bandwidth/capacity ratio of
+not FLOPs. The cache hierarchy is organised by the bandwidth/capacity ratio of
 DRAM, SSD and object storage, and clustering provides spatial and temporal
-locality. LakeSoul follows the same principles:
+locality. LakeSoul follows these principles:
 
 - **Temporal locality**: the centroid selector and cluster metadata are touched
   by every query and stay resident in L1.
