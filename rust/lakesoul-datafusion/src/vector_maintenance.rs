@@ -1041,6 +1041,19 @@ fn to_resolved_index(
     })
 }
 
+fn split_watermark_allows(
+    largest_cluster_rows: u64,
+    total_rows: u64,
+    cluster_count: usize,
+    ratio: f64,
+) -> bool {
+    if ratio <= 0.0 || cluster_count == 0 {
+        return true;
+    }
+    let average = total_rows as f64 / cluster_count as f64;
+    largest_cluster_rows as f64 >= ratio * average
+}
+
 fn to_catalog_segments(
     segments: &[lakesoul_vector::SegmentEntry],
 ) -> Vec<VectorSegmentEntry> {
@@ -1517,17 +1530,15 @@ pub async fn consolidate_claimed_vector_clusters(
                     .ok()
                     .and_then(|value| value.parse::<f64>().ok())
                     .unwrap_or(0.0);
-                if split_ratio > 0.0 {
-                    let total: u64 = sizes.values().sum();
-                    let average = total as f64 / sizes.len().max(1) as f64;
-                    if (target_rows as f64) < split_ratio * average {
-                        if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
-                            println!(
-                                "SPLIT_SKIP_WATERMARK prefix={prefix} rows={target_rows} avg={average:.1} ratio={split_ratio}"
-                            );
-                        }
-                        continue;
+                let total_rows: u64 = sizes.values().sum();
+                if !split_watermark_allows(target_rows, total_rows, sizes.len(), split_ratio) {
+                    let average = total_rows as f64 / sizes.len().max(1) as f64;
+                    if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                        println!(
+                            "SPLIT_SKIP_WATERMARK prefix={prefix} rows={target_rows} avg={average:.1} ratio={split_ratio}"
+                        );
                     }
+                    continue;
                 }
                 let selected: Vec<VectorSegmentEntry> = view
                     .segments
@@ -1883,7 +1894,15 @@ pub async fn consolidate_claimed_vector_clusters(
 
 #[cfg(test)]
 mod policy_tests {
-    use super::balanced_policy_enabled;
+    use super::{balanced_policy_enabled, split_watermark_allows};
+
+    #[test]
+    fn split_watermark_ignores_balanced_shards() {
+        assert!(!split_watermark_allows(100, 1_000, 10, 2.0));
+        assert!(split_watermark_allows(200, 1_000, 10, 2.0));
+        // Ratio 0 keeps the explicit-trigger behaviour.
+        assert!(split_watermark_allows(1, 1_000, 10, 0.0));
+    }
 
     #[test]
     fn explicit_scalar_policy_survives_string_property_roundtrip() {
