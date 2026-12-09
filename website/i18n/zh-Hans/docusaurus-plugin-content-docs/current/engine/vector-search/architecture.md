@@ -159,7 +159,7 @@ segment 只有一种生产格式 **v2**（不可变，magic `LSV2`）：core 区
 
 `rebuild_mode = "auto"`（默认）时，每次写入前检查**任一 cluster** 的 `delta_vectors / base_vectors` 是否超过 `max_delta_ratio`（默认 1.0）；超过则对该 shard 全量 rebuild，重新训练质心并压缩 mutation。`rebuild_mode = "none"` 只追加 delta。
 
-**cluster-lazy**：`LAKESOUL_VECTOR_LAZY_INDEX=auto`（默认）时，cluster 数 ≥64 的 shard 只加载查询实际 probe 到的 cluster（质心常驻、cluster 数据按需读取），避免为每个查询加载完整索引；小 shard 仍 eager 加载。
+**cluster-lazy**：`LAKESOUL_VECTOR_LAZY_INDEX=auto`（默认）时，cluster 数 ≥64 的 shard 只加载查询实际 probe 到的 cluster（质心常驻、cluster 数据按需读取），避免为每个查询加载完整索引；小 shard 仍 eager 加载。 lazy 模式下，单 segment 簇的文件若已在本机索引缓存（IndexSsdCache）中，cluster 只常驻 core（binary/ids/标量），候选 ex 从 mmap 零拷贝读取；多 segment（base + delta）簇或未命中缓存的簇整段 resident 解码。
 
 ## 4. 查询执行
 
@@ -281,16 +281,19 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 
 同一进程内重建缓存实例仍能命中已有 L2 文件，因为同一 `ObjectStore` 分配期间 token 稳定。
 
-### 5.5 可选：IndexSsdCache（索引整文件缓存）
+### 5.5 可选：IndexSsdCache（索引段本地缓存）
 
-索引段是**不可变整文件**，与通用数据页缓存的需求不同，因此提供可选的独立缓存：
+索引段是不可变整文件；把它缓存在本地 SSD 后，lazy 模式下的 cluster 可以直接 mmap，而不必每次从对象存储整段下载。这是“core 常驻 + ex 零拷贝”的前提。
 
-- 缓存粒度是**整个索引文件**（segment / mutation），不是 16 KiB 或 4 MiB 页；
-- `LAKESOUL_INDEX_SSD_BYTES` 设置容量后启用（默认 0 = 关闭；属于专家级 override，预算独立于通用 L2）；
+- 缓存粒度是**整个索引文件**（segment / mutation），不是 4 MiB 数据页；
+- `LAKESOUL_INDEX_SSD_BYTES` 设置容量后启用（默认 0 = 关闭；预算独立于通用 L2）；
 - 目录 `LAKESOUL_INDEX_SSD_DIR`，默认 `<LAKESOUL_CACHE_PATH>/index-cache`；
-- 写入流程：临时文件 → `fsync` → 原子 `rename`，不会读到半写文件；eviction 时删除本地文件；
-- 启动时**惰性 adopt**：首次访问扫描目录里格式正确的 16 位十六进制 `.bin` 条目，按 mtime 和当前预算采用/淘汰，未知文件、符号链接、活动临时文件不删除；进程内用 moka 维持精确 LRU；
-- 通过 `IndexCachedStore` 包装 object store，**只对索引加载生效**；HEAD / 条件 GET 直接委托 inner store，避免为元数据下载整文件。
+- build 阶段会把 segment 同步写入该缓存；读取时优先 mmap 本地文件，命中失败再回源对象存储；
+- 单 segment 簇且文件命中：L1 只保留 core（binary/ids/标量），候选 ex 按偏移从 mmap 零拷贝切片；多 segment（base + delta）簇或文件未命中：整段 resident 解码；
+- 写入流程：临时文件 → `fsync` → 原子 `rename`；eviction 删除本地文件；启动时惰性 adopt，按预算裁剪；
+- 容量建议 ≥ 索引字节数（GIST 883MB、Deep 1.50GB）。不足时超出部分走 resident，QPS 会下降；默认 0 时全部 resident。
+
+缓存只影响读取路径，不影响正确性：文件缺失、损坏或校验失败都会回退 resident 解码。
 
 ### 5.6 L3：对象存储与 page cache 旁路
 
@@ -330,7 +333,29 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 | 全局 revision + birth_version + mutation | 跨 cluster 的 upsert/delete 可见性正确，删除无需重写 segment | 查询加载时多一步掩码；链损坏需回退精确扫描 |
 | 默认 index-only（`rerank='index'`），exact 可选 | 默认查询不读向量列，延迟低、吞吐高 | 距离是量化值；高召回场景需切到 exact |
 | IndexKey 用 arrow-Row 编码 | 顺序保持、支持复合主键、与 LakeSoul 文件布局一致 | 主键 schema 变化导致 `key_kind` 不匹配，需要 rebuild |
+| v2 段 + core/ex 按需加载 | L1 只常驻 core，候选 ex 从本地 L2 mmap 零拷贝；热查询吞吐约 2× | 需要本机索引缓存覆盖索引；多 segment 簇仍 resident |
 | 三级缓存 + `_vector_index`/候选块 IO 旁路 page cache | 无重复缓存、不挤占共享 L2 预算，冷启动与热查询行为可预期 | 缓存是进程内的，多节点/多进程不共享；重启后需要重新预热 |
+
+## 8. 部署与调优建议
+
+### 8.1 缓存容量
+
+| 缓存 | 建议 | 理由 |
+|---|---|---|
+| L2 IndexSsdCache（`LAKESOUL_INDEX_SSD_BYTES`） | ≥ 索引字节数（GIST 883MB、Deep 1.50GB），至少覆盖热 shard | 只有文件命中才走 core 常驻 + ex 零拷贝；不配时全部 resident，GIST 从 154 降到 44 QPS |
+| L1（`LAKESOUL_VECTOR_MEMORY_BYTES`） | 默认 512MiB 够用；Deep 建议 ≥1GiB | GIST 的 core 很小，256MiB 已约 151 QPS；Deep 256MiB 87.6 → 1GiB 128.0 → 2GiB 145.8 QPS |
+| 冷启动 | 预热代表查询或提前填充索引缓存 | 首次查询按 resident 读取，冷启动延迟显著更高 |
+
+### 8.2 索引参数
+
+- `total_bits`：1 bit 最快但 recall 低；3 是空间/召回拐点；7 为生产默认；8/9 收益递减、索引更大（Deep 9 bit 1.8GB 超过 L2）。
+- `nprobe`：recall 主旋钮。GloVe 512、SIFT 64、GIST 64、Deep 32 可作为起点；batch 场景可用更小 nprobe 换吞吐。
+- `exact`：需要更高 recall 时开启；回表使单查约 48–57ms，是 index-only 的 3–10 倍。
+
+### 8.3 查询形态
+
+- batch 一次提交整批 query，摊薄 shard 解析和调度；单查复用 session 可让 snapshot 与缓存保持温热。
+- index-only 默认不读向量列；exact 的 `exact_overfetch` 越大 recall 越高、候选行读取越多。
 
 ## 相关文档
 

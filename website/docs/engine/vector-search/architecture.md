@@ -193,7 +193,7 @@ byte-budgeted LRU; concurrent misses share one cancellation-aware load.
 least 64 clusters and either a ~1 GiB index or ≥2 million vectors); `1` forces
 lazy, `0` forces eager. Small shards keep the eager cache, which has lower
 per-query overhead; exact re-rank still reads candidates through the block
-path below.
+path below. In lazy mode, a single-segment cluster whose segment file is already in the local index cache is loaded core-only (binary codes, ids, scalars) and candidate ex bytes are sliced zero-copy from the mmap; multi-segment (base + delta) clusters and cache misses decode resident.
 
 ### 3.6 Run consolidation (compaction)
 
@@ -383,25 +383,20 @@ keys carry the object-store identity token, so endpoints never share entries.
 
 ### 5.4 L2: optional index segment cache
 
-The eager cache only helps while a parsed shard fits in memory. The optional
-`IndexSsdCache` keeps **whole immutable index files** (segments, mutation
-sidecars) on local disk, so a cold process pays a local read plus parse instead
-of an object-store fetch:
+Index segments are immutable whole files. Caching them on local SSD lets a lazy
+cluster load them through `mmap` instead of downloading the whole segment from
+object storage; this is what enables the core-only layout.
 
-- `LAKESOUL_INDEX_SSD_BYTES` — byte budget; `0`/unset disables it (an expert
-  override).
-- `LAKESOUL_INDEX_SSD_DIR` — directory, default
-  `<LAKESOUL_CACHE_PATH>/index-cache` (or a temporary `lakesoul-index-cache`);
-  `LAKESOUL_INDEX_SSD_KIND` names the namespace (default `index-v1`).
+- Granularity is a **whole index file** (segment / mutation sidecar), not a 4 MiB data page.
+- `LAKESOUL_INDEX_SSD_BYTES` sets the budget; `0`/unset disables it (expert override, independent of the shared L2).
+- `LAKESOUL_INDEX_SSD_DIR` defaults to `<LAKESOUL_CACHE_PATH>/index-cache`.
+- Build writes segments into this cache; reads `mmap` the local file when present and fall back to the object store otherwise.
+- Single-segment cluster with a cache hit: L1 keeps only the core (binary codes, ids, scalars) and candidate ex bytes are sliced zero-copy; multi-segment (base + delta) clusters or cache misses decode resident.
+- Writes go through a temporary file, `fsync` and atomic `rename`; eviction unlinks the file; after a restart the directory is adopted lazily and trimmed to the budget.
+- Size it to at least the index size (GIST 883MB, Deep 1.50GB). Under-sizing leaves the excess clusters resident and lowers throughput; the default `0` disables it entirely.
 
-Entries are downloaded to a temporary file, `fsync`-ed and atomically renamed,
-so readers never see half-written files; eviction unlinks the file after
-in-flight readers release it; capacity is a `moka` weighted LRU over whole
-files. After a restart the cache lazily scans its directory and adopts
-format-valid entries for eviction bookkeeping (mtime approximates recency),
-trimming it to the budget. It is installed only for index loading; writes and
-listings delegate to the inner store and HEAD/conditional GETs are delegated.
-Its budget is independent of L2.
+The cache only affects the read path, never correctness: missing, corrupt or
+checksum-failing files fall back to resident decoding.
 
 ### 5.5 L3 object store and the read-through bypass
 
@@ -484,8 +479,33 @@ generations' sidecars. The write path amortizes a shard GC every
 - **`arrow-row` keys** — match table ordering, support composite keys and let
   the PK locator reuse the layout; a primary-key schema change invalidates the
   index.
+- **v2 segments + on-demand core/ex** — L1 keeps only the core and slices
+  candidate ex bytes zero-copy from the local L2 file, roughly doubling hot
+  throughput; the cost is that the index cache must cover the index, and
+  multi-segment (base + delta) clusters stay resident.
 - **Per-process caches** — no external cache service or network hop; there is no
   cross-process sharing and L2 is rebuilt after a restart.
+
+## 8. Deployment and tuning guidance
+
+### 8.1 Cache sizing
+
+| Cache | Recommendation | Why |
+|---|---|---|
+| L2 index cache (`LAKESOUL_INDEX_SSD_BYTES`) | At least the index size (GIST 883MB, Deep 1.50GB), covering the hot shards | Only cache hits get the core-only + zero-copy layout; without it every cluster is resident and GIST drops from 154 to 44 QPS |
+| L1 (`LAKESOUL_VECTOR_MEMORY_BYTES`) | 512MiB default is enough; ≥1GiB for Deep | GIST's resident core is small (256MiB already ~151 QPS); Deep: 87.6 (256MiB) -> 128.0 (1GiB) -> 145.8 (2GiB) QPS |
+| Cold start | Warm with representative queries or pre-fill the index cache | The first query loads resident segments; cold latency is much higher |
+
+### 8.2 Index parameters
+
+- `total_bits`: 1 bit is fastest with the lowest recall, 3 is the space/recall knee, 7 is the production default, 8/9 add little recall but larger indexes (Deep 9-bit is 1.8GB, above L2).
+- `nprobe`: the main recall knob. Starting points: GloVe 512, SIFT 64, GIST 64, Deep 32; batch workloads can trade nprobe for throughput.
+- `exact`: enable for higher recall; the payload re-read costs ~48-57ms per single query, 3-10x the index-only path.
+
+### 8.3 Query shape
+
+- Submit batches in one call to amortise shard resolution and scheduling; reuse the session for single queries so snapshots and caches stay warm.
+- index-only never reads vector columns; a larger `exact_overfetch` raises recall and candidate-row reads.
 
 ## Next
 
