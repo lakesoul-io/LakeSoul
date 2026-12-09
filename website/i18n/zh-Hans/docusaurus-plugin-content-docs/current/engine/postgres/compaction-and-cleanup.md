@@ -11,7 +11,7 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-`lakesoul background_maintenance` 是长期运行的 Rust 角色，用于维护表的存储状态。一个进程同时运行压缩协调器和清理循环，和 `postgres-lakesoul`、worker 使用同一个元数据 PostgreSQL 库和对象存储，本身不提供 SQL 服务。
+`lakesoul background_maintenance` 是 `lakesoul` 二进制的长期运行子命令，用于维护表的存储状态。一个进程同时运行压缩协调器和清理循环，与 `pg_endpoint`、`worker` 子命令使用同一个元数据 PostgreSQL 库和对象存储，本身不提供 SQL 服务。
 
 | 循环 | 作用 | 是否删除对象 |
 | --- | --- | --- |
@@ -23,8 +23,7 @@ SPDX-License-Identifier: Apache-2.0
 - 用仓库已有的 `script/meta_init.sql` 或 `script/metadata_migrate.py` 初始化元数据 schema，详见[元数据存储](../../operations/metadata-postgres.md)。
 - 设置 `LAKESOUL_PG_URL`、`LAKESOUL_PG_USERNAME`、`LAKESOUL_PG_PASSWORD` 指向元数据库；下面的示例省略了这些环境变量。
 - 配置对象存储：`--warehouse-prefix` 以及 S3 endpoint、bucket 和密钥。所有读写表文件的进程必须使用相同配置。
-- 压缩的候选来自 `lakesoul_meta` 命名空间下的元数据镜像。镜像现在放在**同一个元数据库**里：把 `LAKESOUL_PG_URL` 指向共享库，不要再为镜像配置 `LAKESOUL_PG_SECONDARY_URL`。具体步骤见 `script/metadata-mirror/README.md`。
-- 保持 `--include-mirror-namespace` 开启。镜像提交会写入新的元数据行，这些行又会被订阅镜像一次；只有把镜像表自身也压缩和清理，这个反馈循环才会收敛。关闭后镜像自身的元数据会无限增长，发现会越来越慢。
+- 压缩的候选来自 `lakesoul_meta` 命名空间下的元数据镜像。镜像放在同一个元数据库里：把 `LAKESOUL_PG_URL` 指向该库，具体步骤见 `script/metadata-mirror/README.md`。
 - 压缩至少需要一个 worker（`lakesoul worker`）；没有配置 worker discovery 时，进程启动会直接报错退出。
 
 ## 构建二进制
@@ -70,7 +69,6 @@ lakesoul background_maintenance \
   --history-retention-seconds 86400 \
   --discard-retention-seconds 3600 \
   --mirror-namespace lakesoul_meta \
-  --include-mirror-namespace \
   --exclude-namespace czods \
   --exclude-table default.legacy_table \
   --warehouse-prefix s3://bucket/warehouse \
@@ -88,7 +86,7 @@ lakesoul background_maintenance \
 | `--history-retention-seconds` | `86400` | 历史分区版本可以退休的年龄，按数据库时钟计算 |
 | `--discard-retention-seconds` | `3600` | discard 行的宽限期，同时也是保留快照的保护窗口 |
 | `--mirror-namespace` | `lakesoul_meta` | 存放源元数据镜像的命名空间 |
-| `--include-mirror-namespace` | 关闭 | 同时压缩和清理镜像表。镜像放在共享元数据库时必须开启。 |
+| `--include-mirror-namespace` | 开启 | 同时压缩和清理镜像表。 |
 | `--exclude-namespace` | — | 逗号分隔的跳过命名空间 |
 | `--exclude-table` | — | 逗号分隔的 `namespace.table` 跳过列表 |
 | `--l0-file-num-limit` | `4` | 触发压缩的 L0 文件数 |
@@ -119,7 +117,7 @@ Rust 压缩支持使用默认合并语义的 hash 分桶表。Parquet 和 Vortex
 
 **discard 阶段。** 按源 PG 时钟计算，从 `discard_compressed_file_info.timestamp` 起经过 `--discard-retention-seconds`，该行就进入删除检查。候选若被以下任一项保护，就不会删除：pinned commit；保留的分区快照（pinned、时间未知、在 retention 窗口内、最新版本、或 IVM cursor/pending 引用）；以及 vector 表上未过期的 reader lease。通过检查的路径会删除对象和 `.blobref` sidecar，成功后 ack 对应的队列行；删除失败的行留在队列里，下一轮重试。
 
-**partition 阶段。** cleaner 使用 `partition_info.timestamp` 判断历史版本的年龄。版本超过历史保留窗口、早于符合清理条件的 `UpdateCommit` 或 `CompactionCommit`，并通过保护检查后，才可以清理。带并发 append 的替换提交同样可以作为 anchor，携带的 append 及其文件会被保留。cleaner 在同一事务中将需要清理的文件路径加入 discard 队列，并删除已淘汰的元数据。路径已在队列中时，保留原队列时间。
+**partition 阶段。** cleaner 使用 `partition_info.timestamp` 判断历史版本的年龄。版本超过历史保留窗口、早于符合清理条件的 `UpdateCommit` 或 `CompactionCommit`，并通过保护检查后，才可以清理。cleaner 在同一事务中将需要清理的文件路径加入 discard 队列，并删除已淘汰的元数据。路径已在队列中时，保留原队列时间。
 
 **分区 TTL。** 开启 `--partition-ttl` 后，如果分区最新版本的时间早于表属性 `partition.ttl`（天），整个分区会被删除。文件同样进入 discard 队列并延迟删除。同一分区优先检查 TTL。执行模式成功应用 TTL 计划，或预览模式得到可执行的 TTL 计划后，本轮结束该分区的处理。TTL 跳过或延期时，仍会检查该分区的历史版本。
 

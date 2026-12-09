@@ -60,9 +60,7 @@ spec:
             - {{ .Values.backgroundMaintenance.mirrorNamespace | quote }}
             - --l0-file-num-limit
             - {{ .Values.backgroundMaintenance.l0FileNumLimit | quote }}
-            {{- if .Values.backgroundMaintenance.includeMirrorNamespace }}
-            - --include-mirror-namespace
-            {{- end }}
+            - --include-mirror-namespace={{ .Values.backgroundMaintenance.includeMirrorNamespace }}
             - --worker-threads
             - {{ .Values.backgroundMaintenance.threads | quote }}
             - --metrics-addr

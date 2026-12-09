@@ -10,10 +10,11 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-`lakesoul background_maintenance` is a long-running Rust role that keeps table
-storage healthy. One process runs the compaction coordinator and the cleanup
-loop against the same metadata PostgreSQL database and object store as
-`postgres-lakesoul` and the workers. It does not serve SQL.
+`lakesoul background_maintenance` is a long-running subcommand of the
+`lakesoul` binary that keeps table storage healthy. One process runs the
+compaction coordinator and the cleanup loop against the same metadata
+PostgreSQL database and object store as the `pg_endpoint` and `worker`
+subcommands. It does not serve SQL.
 
 | Loop | What it does | Deletes objects |
 | --- | --- | --- |
@@ -30,14 +31,9 @@ loop against the same metadata PostgreSQL database and object store as
   bucket and credentials. Every process that reads or deletes table files must
   use the same values.
 - Compaction discovers candidates from a metadata mirror in the
-  `lakesoul_meta` namespace. The mirror lives in the **same metadata
-  database**: point `LAKESOUL_PG_URL` at the shared database and do not set
-  `LAKESOUL_PG_SECONDARY_URL` for the mirror. See
+  `lakesoul_meta` namespace. The mirror lives in the same metadata database:
+  point `LAKESOUL_PG_URL` at that database and follow
   `script/metadata-mirror/README.md`.
-- Keep `--include-mirror-namespace` on. Mirror commits add metadata rows that
-  the subscription mirrors again; compacting and cleaning the mirror tables
-  themselves is what keeps that feedback loop bounded. Without it the mirror's
-  own metadata grows without bound and discovery slows down.
 - Compaction needs at least one worker (`lakesoul worker`). The process exits
   at startup when worker discovery is not configured.
 
@@ -89,7 +85,6 @@ lakesoul background_maintenance \
   --history-retention-seconds 86400 \
   --discard-retention-seconds 3600 \
   --mirror-namespace lakesoul_meta \
-  --include-mirror-namespace \
   --exclude-namespace czods \
   --exclude-table default.legacy_table \
   --warehouse-prefix s3://bucket/warehouse \
@@ -107,7 +102,7 @@ lakesoul background_maintenance \
 | `--history-retention-seconds` | `86400` | Age before historical partition versions may be retired, measured on the database clock |
 | `--discard-retention-seconds` | `3600` | Grace period for discard entries, and the retained-snapshot protection window |
 | `--mirror-namespace` | `lakesoul_meta` | Namespace holding the mirrored source metadata |
-| `--include-mirror-namespace` | off | Also compact and clean the mirror tables. Required when the mirror lives in the shared metadata database. |
+| `--include-mirror-namespace` | on | Also compact and clean the mirror tables. |
 | `--exclude-namespace` | — | Comma-separated namespaces to skip |
 | `--exclude-table` | — | Comma-separated `namespace.table` pairs to skip |
 | `--l0-file-num-limit` | `4` | L0 file count that triggers compaction |
@@ -162,10 +157,8 @@ queue row; a failed delete leaves the row queued for the next tick.
 **Partition phase.** The cleaner checks the age of each historical version using
 `partition_info.timestamp`. It can retire unprotected versions older than the
 history window that precede a qualifying `UpdateCommit` or `CompactionCommit`.
-A replacement that carried concurrent appends in its snapshot still qualifies
-as an anchor; the carried appends and their files are retained. In the same
-transaction the cleaner enqueues eligible file paths and removes the retired
-metadata. Existing discard rows keep their original timestamps.
+In the same transaction the cleaner enqueues eligible file paths and removes
+the retired metadata. Existing discard rows keep their original timestamps.
 
 **Partition TTL.** With `--partition-ttl`, a partition whose latest version is
 older than its table property `partition.ttl` (days) is dropped as a whole.

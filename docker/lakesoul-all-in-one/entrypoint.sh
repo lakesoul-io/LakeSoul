@@ -255,7 +255,6 @@ run_as "${APP_DIR}/lakesoul" background_maintenance \
     --history-retention-seconds "${MAINTENANCE_HISTORY_RETENTION_SECONDS}" \
     --discard-retention-seconds "${MAINTENANCE_DISCARD_RETENTION_SECONDS}" \
     --execution-timeout-seconds "${MAINTENANCE_EXECUTION_TIMEOUT_SECONDS}" \
-    --include-mirror-namespace \
     --worker-threads "${MAINTENANCE_THREADS}" \
     --metrics-addr "${LAKESOUL_MAINTENANCE_METRICS_ADDR}" &
 MAINTENANCE_PID=$!

@@ -97,9 +97,15 @@ pub struct BackgroundMaintenanceArgs {
     exclude_namespace: Vec<String>,
     #[arg(long, value_delimiter = ',', value_parser = qualified_table)]
     exclude_table: Vec<(String, String)>,
-    /// Also compact and clean the mirror tables themselves. Required when the
-    /// mirror lives in the shared metadata database.
-    #[arg(long)]
+    /// Also compact and clean the mirror tables themselves.
+    #[arg(
+        long,
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true
+    )]
     include_mirror_namespace: bool,
     /// L0 file count that triggers compaction.
     #[arg(

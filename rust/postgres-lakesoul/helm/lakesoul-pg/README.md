@@ -121,9 +121,7 @@ All other releases that point at the same metadata database must leave
 enables it explicitly.
 
 `includeMirrorNamespace` (default `true`) also compacts and cleans the
-`lakesoul_meta` mirror tables. Keep it on when the metadata mirror lives in
-the same PostgreSQL database: the mirror's own metadata otherwise grows
-without bound and slows discovery. `mirrorNamespace` names that namespace.
+`lakesoul_meta` mirror tables. `mirrorNamespace` names that namespace.
 
 The Deployment is a single runner (`replicas` is validated as `1`). It uses
 the coordinator ServiceAccount, which already has EndpointSlice read access

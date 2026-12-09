@@ -114,7 +114,7 @@ The endpoint and the mirror use the **same metadata database**. The entrypoint
 creates the `lakesoul_meta_publication` and, once the database has its first
 commit, the `lakesoul_meta_mirror` subscription. The subscription creates the
 `lakesoul_meta` tables; the maintenance process then compacts and cleans both
-the user tables and the mirror tables (`--include-mirror-namespace`).
+the user tables and the mirror tables.
 
 The subscription waits for the first metadata commit because an empty
 `data_commit_info` initial snapshot cannot advance the target watermark. Create

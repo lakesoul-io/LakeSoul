@@ -1,19 +1,15 @@
 # Mirror LakeSoul metadata
 
 Use a PostgreSQL source with the LakeSoul metadata schema, logical WAL and a
-replication user that can read the three source tables. The destination
-`postgres-lakesoul` endpoint **uses the same metadata database**: point its
-`LAKESOUL_PG_URL` at the source database and do not configure
-`LAKESOUL_PG_SECONDARY_URL` for the mirror. The `lakesoul_meta` namespace is a
+replication user that can read the three source tables. The
+`lakesoul pg_endpoint` subcommand uses the same metadata database: point its
+`LAKESOUL_PG_URL` at the source database. The `lakesoul_meta` namespace is a
 virtual database in the endpoint, but the mirror tables' metadata rows live in
 the shared metadata database.
 
-Mirror commits write new rows into the three source metadata tables, so the
-subscription sees its own writes. This feedback loop is bounded when
-compaction and cleanup run against the same database: start
-`lakesoul background_maintenance --include-mirror-namespace` so the mirror
-tables are compacted and their old history is retired. Without it the mirror's
-own metadata grows without bound and discovery slows down.
+`lakesoul background_maintenance` maintains the mirror tables together with
+the user tables. The all-in-one image creates the publication, subscription
+and maintenance process automatically.
 
 Run the scripts from the repository root. Use the existing
 `LAKESOUL_PG_URL`, `LAKESOUL_PG_USERNAME` and `LAKESOUL_PG_PASSWORD`
@@ -61,8 +57,8 @@ referenced commit rows have arrived and are marked committed.
 For an end-to-end smoke test, point the same environment variables at a
 **fresh disposable** database and use an existing namespace such as `default`
 in the destination endpoint URL. Initialize the database with the
-repository's metadata setup and use a `postgres-lakesoul` build that includes
-the metadata array decoders and `CREATE DATABASE` support. The test connects
+repository's metadata setup and use a `lakesoul` build that includes the
+metadata array decoders and `CREATE DATABASE` support. The test connects
 to `lakesoul_meta` to verify the data after creating the subscription.
 
 The smoke test creates the publication and subscription and verifies the
