@@ -328,3 +328,24 @@ split 80 次后执行**一次** repack（worker 一个 claim 内处理全部 4 �
 - 但 **显式 vector GC 全部 shard deferred**（`shards_deferred=20, objects_scanned=0`）：GC 的有效 grace 被 `MIN_READER_GRACE_SECONDS=300` 夹住，且 `gc_proven_vector_page` 返回 None；旧对象仍未回收，因此字节/对象数在 GC 收敛前不会下降；
 - 说明 split/merge/repack 的 **发布路径**已闭环，**GC 回收路径**还存在准入条件未满足（不是原生语义问题，是向量 GC 的 proof/grace 门槛）；
 - 下一步需要定位 `gc_proven_vector_page` 返回 None 的准入条件（例如 index epoch / registry / 读租约），才能测得对象数、字节与 p99 的最终收敛。
+
+## 21. GC 准入条件的根因：同 generation 的旧 segment 不在回收范围（本轮分析）
+
+代码路径（`lakesoul-metadata/src/index_catalog.rs::with_vector_gc_cleanup`）：
+
+- GC 只删除 **旧 generation** 的 commit/objects：
+  - `vector_gc_current_owner` 返回当前 generation；
+  - `removable` 查询要求 `c.generation < cutoff = current_generation - keep + 1` 且 `superseded_at` 已超过 grace；
+  - `removed_filenames` 只从这些旧 generation 的 commit 里取文件名；
+- 本设计的 split/merge/repack 都通过 **same generation, version+1** 发布（保证 reader pin 与 mutation 链不被打断）；
+- 因此 split/merge 替换掉的旧 segment 属于**同一 generation 的旧 version**，GC 查询不会把它们列为 `removed_filenames`，`gc_proven_vector_page` 对每个 shard 返回 `None`（表现为 `shards_deferred`）。
+
+这就是 one-shot repack 后 `objects_scanned=0`、旧对象不回收的根因。
+
+结论/下一步：
+
+1. 方案 A：repack 时顺带**提升 generation**（把 repack 视为 encoded rebuild：应用 mutation、清 mutation 链、`CommitMode::Rebuild`），旧 generation 到期后由现有 GC 删除；
+2. 方案 B：扩展 GC 支持“同 generation 被替换的 version”，需要额外证明旧 version 不再被任何 reader pin，风险更高；
+3. 无论哪种，都必须保持：旧 commit pin 可读、mutation 可见性不变、原生数据/事务路径不变。
+
+推荐 A：split/merge 仍走 same-generation layout 发布；**repack 作为 generation bump 的 encoded rebuild** 负责回收与打包，二者分工明确。
