@@ -213,6 +213,9 @@ create table if not exists domain_user
     created_by   text not null,
     created_at   timestamptz not null default now(),
     disabled     boolean not null default false,
+    bypass_rls   boolean not null default false,
+    bypass_rls_by text,
+    bypass_rls_at timestamptz,
     primary key (domain, user_name)
 );
 CREATE INDEX CONCURRENTLY IF NOT EXISTS domain_user_user_index

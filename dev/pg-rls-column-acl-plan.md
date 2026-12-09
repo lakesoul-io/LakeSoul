@@ -274,20 +274,23 @@ pg-wire 内闭环的项；Flight 和直连引擎继续只做边界约束。
 
 ### P0-2 角色属性与用户生命周期
 
-- [ ] 明确并实现 `BYPASSRLS`、`SUPERUSER`、`NOINHERIT`、`VALID UNTIL`、
-      `CONNECTION LIMIT`、`CREATEDB` 的语义：要么在 ACL/RLS/认证层生效，
-      要么不在 `pg_roles` 中暴露并在文档中说明。
-- [ ] `ALTER USER`（改密、`NOLOGIN`、`VALID UNTIL`）和 `DROP USER`
-      （禁用、ACL/ownership 清理或拒绝）。
+- [x] `BYPASSRLS` / `SUPERUSER`：`rolsuper` / `rolbypassrls` /
+      `base_super_admin_role` 成员作为全局 RLS bypass；域管理员可通过
+      `ALTER USER ... BYPASSRLS/NOBYPASSRLS` 授予域级 bypass，审计字段
+      `domain_user.bypass_rls_by/at`。只 bypass RLS，不绕过表/列 ACL。
+- [ ] `NOINHERIT`、`CONNECTION LIMIT`、`rolconfig`：仍未执行。
+- [x] `VALID UNTIL` / `NOLOGIN`：域级 `ALTER USER ... NOLOGIN/LOGIN`、
+      新建 `--rbac` 连接的真实 role 检查；`ALTER USER ... PASSWORD` /
+      `DROP USER` 返回 `0A000`，由 metadata 超级管理员处理真实 role。
 - [ ] token/连接撤销：至少给出轮换流程；如果实现，补 `pg_stat_activity`
       和强制断开路径。
 
 ### P0-3 database 级权限
 
-- [ ] `CREATE DATABASE` 要求 `CREATEDB`、domain admin 或明确的
-      namespace 管理员；与 `CREATE SCHEMA` 的 namespace write 规则对齐。
-- [ ] `has_database_privilege` 按 namespace/database ACL 返回，
-      `pg_database.datdba`/`datacl` 反映真实 owner 和授权。
+- [x] `CREATE DATABASE` 要求 `CREATEDB`、superuser 或 domain admin；
+      namespace `ro/rw` 不覆盖建库。
+- [x] `has_database_privilege` 按 namespace ACL 返回。
+- [ ] `pg_database.datdba`/`datacl` 反映真实 owner 和授权。
 - [ ] `GRANT/REVOKE ON DATABASE`（可后置；先做 `CREATE` 闸门）。
 
 ### P0-4 边界（暂不在本分支）

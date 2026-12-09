@@ -231,6 +231,10 @@ CREATE USER IF NOT EXISTS alice WITH PASSWORD 'secret';
 - `ALTER USER <name> NOLOGIN|LOGIN` 可以在当前域禁用/恢复用户。它修改的是
   `domain_user.disabled`，不是全局 PostgreSQL role，因此用户仍可属于其他域。
   新连接会在 5 秒目录缓存内被拒绝；已经建立的连接不会被断开。
+- `ALTER USER <name> BYPASSRLS|NOBYPASSRLS` 在调用者的域内授予/回收域级 RLS
+  bypass，并记录到 `domain_user.bypass_rls_by` / `bypass_rls_at`；它不是全局
+  PostgreSQL role 属性。全局 bypass 来自真实 role 的 `rolsuper` /
+  `rolbypassrls` 或 `base_super_admin_role` 成员；两者都不会绕过表/列权限。
 - pg-wire 暂不支持 `ALTER USER ... PASSWORD` / `VALID UNTIL`；改密码不会影响
   token 认证。metadata 超级管理员可以直接改 role 属性。真实 PostgreSQL role
   的 `NOLOGIN` / `VALID UNTIL` 会在新的 `--rbac` 连接上生效。
@@ -265,8 +269,10 @@ python3 script/metadata_migrate.py migrate
 - HS256 是对称密钥：任何能读到 metadata 凭据的服务，都能为任意用户和 group 签出 token。域隔离的强度取决于持有该凭据的最弱组件。
 - `public` 和 `lake-public` 的对象对所有连接可见，并且（与 JVM 引擎的行级安全一致）可写。
 - 真实 PostgreSQL role 的 `NOLOGIN` / `VALID UNTIL` 会在新的 `--rbac` 连接上生效；
-  `BYPASSRLS`、`NOINHERIT`、`CONNECTION LIMIT` 和 `rolconfig` 仍未强制执行，
-  暂不要把它们作为访问控制手段。
+  `BYPASSRLS` 已强制执行：`rolsuper`、`rolbypassrls` 和
+  `base_super_admin_role` 成员全局绕过行策略，`ALTER USER ... BYPASSRLS`
+  授予域级 bypass。`NOINHERIT`、`CONNECTION LIMIT` 和 `rolconfig` 仍未强制
+  执行，暂不要把它们作为访问控制手段。
 
 ## 下一步
 

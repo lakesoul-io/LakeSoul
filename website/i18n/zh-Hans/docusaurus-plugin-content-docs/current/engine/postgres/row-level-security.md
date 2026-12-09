@@ -55,9 +55,12 @@ DDL 一样不能在显式事务块内执行。
 | --- | --- |
 | 表 owner | 否，除非表设置了 `FORCE` |
 | 空间管理员 | 永远不受约束，相当于超级用户 |
+| 全局 RLS bypass（`rolsuper`、`rolbypassrls`、`base_super_admin_role` 成员） | 永远不受约束 |
+| 域级 bypass（`ALTER USER ... BYPASSRLS`） | 该 domain 的表不受约束 |
 | 其他能看到该表的用户 | 是 |
 
-`FORCE` 让 owner 也受策略约束；空间管理员仍然绕过。
+`FORCE` 让 owner 也受策略约束；空间管理员、全局 bypass 和域级 bypass 仍然绕过。
+`BYPASSRLS` 只跳过行策略，表/列权限仍然生效。
 
 ### 策略
 
@@ -156,8 +159,8 @@ RESET row_security;
 
 - `on`（默认）正常求值策略。
 - 只有当前语句不会应用任何策略时，`off` 才被允许，例如调用者是表 owner 且表没有
-  `FORCE`。如果确实有策略要应用，语句会以 `42501` 拒绝，而不是悄悄返回未过滤的
-  行，与 PostgreSQL 一致。
+  `FORCE`，或调用者具有全局/域级 RLS bypass。如果确实有策略要应用，语句会以
+  `42501` 拒绝，而不是悄悄返回未过滤的行，与 PostgreSQL 一致。
 - 不接受 `force`；`FORCE` 是表属性。`SET LOCAL row_security` 会被拒绝；请使用
   `SET row_security`。
 
@@ -339,8 +342,8 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
   CDC / custom-merge 表的 legacy 全行 upsert 在 RLS 下仍拒绝。
 - `lakesoul_vector_search_batch` 和
   `lakesoul_vector_search_batch_from_table` 要求表级 `SELECT`；受 RLS 约束的表
-  返回 `0A000`，因为它们的物理索引 scan 无法应用行策略。只有列级授权时返回
-  `42501`。普通的 `ORDER BY vector_distance(...)` 路径仍走行/列检查。
+  返回 `0A000`，因为它们的物理索引 scan 无法应用行策略；bypass RLS 且有表级
+  `SELECT` 的调用者可以使用。只有列级授权时仍返回 `42501`。普通的 `ORDER BY vector_distance(...)` 路径仍走行/列检查。
 - 策略表达式不能包含子查询、聚合、窗口函数、集合返回函数或 volatile 函数。
 - 不接受 `row_security = force`；请使用 `ALTER TABLE ... FORCE ROW LEVEL SECURITY`。
 - 角色成员关系通过 `pg_roles` / `pg_auth_members` 暴露（带真实 PostgreSQL OID 和
@@ -351,9 +354,18 @@ Parquet 文件会绕过这两层控制。使用这些功能的部署必须：
   会被拒绝。
 - `ALTER USER ... NOLOGIN|LOGIN` 通过 `domain_user.disabled` 在调用者的域内
   禁用/恢复用户；新连接在 5 秒目录缓存内被拒绝，已建立的连接不会断开。
+  `ALTER USER ... BYPASSRLS|NOBYPASSRLS` 在调用者的域内授予/回收域级 RLS
+  bypass，并将 `bypass_rls_by` / `bypass_rls_at` 记录到 `domain_user`。
   `DROP USER` 返回 `0A000`；pg-wire 不处理 `PASSWORD` 和 `VALID UNTIL`。真实
   PostgreSQL role 的 `NOLOGIN` / `VALID UNTIL` 在新建 `--rbac` 连接时检查。
-  `BYPASSRLS`、`NOINHERIT`、`CONNECTION LIMIT` 和 `rolconfig` 仍只出现在
+- RLS bypass 按 effective user 判定。全局 bypass 对所有表生效：真实
+  PostgreSQL role 的 `rolsuper` / `rolbypassrls`，或 `base_super_admin_role`
+  成员（`meta_rbac_init.sql` 以 `BYPASSRLS` 创建）。域级 bypass 只对该 domain
+  中的表生效。Bypass 同时跳过读和写的行策略（包括 `FORCE ROW LEVEL
+  SECURITY`），但不绕过表/列权限；只有列级授权的直连仍然 fail-closed。
+  `SET ROLE` 按 effective role 的属性判断。域级 flag 不会出现在
+  `pg_roles.rolbypassrls` 中；需要由 metadata 管理员查看 `domain_user`
+  （及其审计列）。`NOINHERIT`、`CONNECTION LIMIT` 和 `rolconfig` 仍只出现在
   `pg_roles` 中，尚未强制执行。
 - `information_schema.role_table_grants` 和 `role_column_grants` 镜像当前用户的
   表/列权限；`applicable_roles` 列出直接成员关系，`enabled_roles` 列出当前 role

@@ -63,10 +63,11 @@ On a table subject to row-level security, `ON CONFLICT DO UPDATE` checks the
 proposed rows against the INSERT `WITH CHECK` policies and a matched row
 against the UPDATE `USING` and `WITH CHECK` policies (a failure is `42501`);
 `DO NOTHING` is allowed. The legacy full-row form on CDC or custom-merge tables
-is still refused under RLS. `INSERT ... RETURNING` and `UPDATE ... RETURNING`
-are allowed: the returned rows are filtered by the `SELECT` policies, and every
-returned column needs `SELECT` (a column-only grant works for the columns it
-covers). See [Row-level security and column privileges](row-level-security.md).
+is still refused under RLS unless the caller has a global or domain-scoped RLS
+bypass (see [Row-level security and column privileges](row-level-security.md)).
+`INSERT ... RETURNING` and `UPDATE ... RETURNING` are allowed: the returned
+rows are filtered by the `SELECT` policies, and every returned column needs
+`SELECT` (a column-only grant works for the columns it covers). See [Row-level security and column privileges](row-level-security.md).
 
 ## Insert from a query
 

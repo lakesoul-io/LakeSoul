@@ -48,7 +48,8 @@ SET day = EXCLUDED.day,
 
 受行级安全约束的表上，`ON CONFLICT DO UPDATE` 会检查待插入行的 INSERT
 `WITH CHECK`，以及匹配行的 UPDATE `USING` / `WITH CHECK`（不满足返回
-`42501`）；`DO NOTHING` 允许。CDC / custom-merge 表的 legacy 全行形式仍拒绝。
+`42501`）；`DO NOTHING` 允许。CDC / custom-merge 表的 legacy 全行形式在调用者
+受 RLS 约束时仍拒绝；全局或域级 RLS bypass 的调用者可以使用。
 `INSERT ... RETURNING` 和 `UPDATE ... RETURNING` 允许：返回行经过 `SELECT`
 策略过滤，每个返回列都需要 `SELECT`（列级授权只覆盖对应列）。见
 [行级安全与列级权限](row-level-security.md)。

@@ -374,6 +374,7 @@ fn fallback_access(policy: &PolicySession, info: &TableInfo) -> Option<TableAcce
         internal: lakesoul_metadata::acl::ivm_internal(&info.properties),
         rls_enabled: false,
         rls_forced: false,
+        bypass_rls: false,
         policies: Vec::new(),
         columns: Default::default(),
         table_grants: Vec::new(),

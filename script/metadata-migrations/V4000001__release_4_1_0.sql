@@ -865,8 +865,18 @@ create table if not exists domain_user
     created_by   text not null,
     created_at   timestamptz not null default now(),
     disabled     boolean not null default false,
+    bypass_rls   boolean not null default false,
+    bypass_rls_by text,
+    bypass_rls_at timestamptz,
     primary key (domain, user_name)
 );
+
+alter table domain_user
+    add column if not exists bypass_rls boolean not null default false;
+alter table domain_user
+    add column if not exists bypass_rls_by text;
+alter table domain_user
+    add column if not exists bypass_rls_at timestamptz;
 
 create index if not exists domain_user_user_index
     on domain_user (user_name, domain);
