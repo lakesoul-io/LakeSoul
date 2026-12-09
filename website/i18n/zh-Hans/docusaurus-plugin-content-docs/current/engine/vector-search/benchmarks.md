@@ -481,3 +481,18 @@ segment 级 split 原型把一个簇的原始行按两个新 centroid 重编码
 - split 原型在进程内、segment 层评估，尚未由 maintenance worker 调度，因此这些不是对象存储端到端查询数字；
 - 三次实测 recall 都在 0.5pt 预算内（SIFT 完全一致，GIST 恰好 0.5pt）；
 - 不涉及任何原生表、事务、merge-on-read、CDC 或 snapshot 代码：只改向量 segment、向量 header 和向量专属 catalog 字段。
+
+### maintenance worker 控制项（原型）
+
+向量维护 worker 可以在正常维护队列中执行 cluster 局部 split 与 repack：
+
+| 配置 | 含义 |
+| --- | --- |
+| `LAKESOUL_VECTOR_CLUSTER_REWRITE=1` | 让 consolidation claim 走 cluster 局部维护路径，而不是 run 合并 |
+| `LAKESOUL_VECTOR_CLUSTER_SPLIT=1` | 配合上一项，拆分 shard 中 live 行最多的簇 |
+| `LAKESOUL_VECTOR_SPLIT_MAX_RATIO=<r>` | 仅当最大簇行数 ≥ r × shard 平均值时才 split（0 = 显式触发即拆分） |
+| `LAKESOUL_VECTOR_CLUSTER_REPACK=1` | 把 shard 当前全部 segment 用相同 cluster id 重新打包成一个 pack 对象 |
+
+每次执行都先写 staging，再通过既有 generation/version catalog 事务发布，并让查询侧 snapshot 失效；source proof 会复制，因此后续派生维护还能继续发布。实现不修改原生湖仓数据、事务、merge-on-read、CDC 或 snapshot 代码，只动向量 segment、向量 header 与向量 catalog 元数据。
+
+当前限制：merge 与边界 reassign 已在库/segment 层验证，但尚未由 worker 调度；repack 后的旧对象在实测窗口内尚未被 vector GC 回收，split 较多的 shard 在 GC/repack 收敛工作完成前对象数仍会增长。

@@ -488,3 +488,27 @@ Notes:
 - no native table, transaction, merge-on-read, CDC or snapshot code is involved:
   only vector segments, the vector header and vector-specific catalog fields
   change.
+
+### Maintenance-worker controls (prototype)
+
+The vector maintenance worker can run cluster-local split and repack passes from
+the normal maintenance queue:
+
+| Setting | Meaning |
+| --- | --- |
+| `LAKESOUL_VECTOR_CLUSTER_REWRITE=1` | route consolidation claims to the cluster-local maintenance path instead of run merging |
+| `LAKESOUL_VECTOR_CLUSTER_SPLIT=1` | with the switch above, split the largest live cluster of a shard |
+| `LAKESOUL_VECTOR_SPLIT_MAX_RATIO=<r>` | only split when the largest cluster is at least `r` times the shard average (`0` = explicit split trigger) |
+| `LAKESOUL_VECTOR_CLUSTER_REPACK=1` | repack all current segments of a shard into one packed object with the same cluster ids |
+
+Every pass stages its writes, publishes through the existing generation/version
+catalog transaction, and invalidates the query-side snapshot; source proofs are
+copied so later derived maintenance can publish again. The implementation keeps
+native lakehouse data, transactions, merge-on-read, CDC and snapshot code
+unchanged; only vector segments, the vector header and vector catalog metadata
+move.
+
+Current limits: merge and boundary reassignment are validated at the
+library/segment level but not yet scheduled by the worker; repacked objects are
+not reclaimed by vector GC in the measured window, so a split-heavy shard still
+grows its object count until the GC/repack convergence work lands.
