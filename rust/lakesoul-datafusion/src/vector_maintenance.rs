@@ -1819,6 +1819,267 @@ pub async fn consolidate_claimed_vector_clusters(
                 published += 1;
                 continue;
             }
+            if std::env::var("LAKESOUL_VECTOR_CLUSTER_REASSIGN")
+                .is_ok_and(|value| value == "1")
+            {
+                // LIRE boundary reassignment: split the hot cluster and let its
+                // two new centroids compete with the nearest existing clusters;
+                // every affected row is re-encoded under its nearest centroid.
+                let source = IndexStore::new(store.clone(), prefix.clone());
+                let header = IndexHeader::deserialize(&view.header)?;
+                let mutation = load_state(
+                    &source,
+                    view.mutation_head.as_deref(),
+                    view.mutation_records,
+                    view.version,
+                )
+                .await?;
+                let selector = read_selector_for_header(&source, &header)
+                    .await?
+                    .ok_or_else(|| report!("reassign requires a selector artifact"))?;
+                let rows_per_cluster: BTreeMap<u32, u64> = {
+                    let mut map = BTreeMap::new();
+                    for segment in &view.segments {
+                        *map.entry(segment.cluster_id).or_insert(0) +=
+                            u64::from(segment.num_vectors);
+                    }
+                    map
+                };
+                let Some((hot, _)) = rows_per_cluster
+                    .iter()
+                    .max_by_key(|(_, rows)| **rows)
+                    .map(|(cluster, rows)| (*cluster, *rows))
+                else {
+                    continue;
+                };
+                let hot_centroid = selector
+                    .iter()
+                    .find(|(cluster, _)| *cluster == hot)
+                    .map(|(_, centroid)| centroid.clone())
+                    .ok_or_else(|| report!("reassign hot cluster missing from selector"))?;
+                let mut neighbors: Vec<(f32, u32, Vec<f32>)> = selector
+                    .iter()
+                    .filter(|(cluster, _)| {
+                        *cluster != hot && rows_per_cluster.get(cluster).copied().unwrap_or(0) > 0
+                    })
+                    .map(|(cluster, centroid)| {
+                        let distance: f32 = centroid
+                            .iter()
+                            .zip(&hot_centroid)
+                            .map(|(x, y)| (x - y) * (x - y))
+                            .sum();
+                        (distance, *cluster, centroid.clone())
+                    })
+                    .collect::<Vec<_>>();
+                neighbors.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let neighbors: Vec<(u32, Vec<f32>)> = neighbors
+                    .into_iter()
+                    .take(2)
+                    .map(|(_, cluster, centroid)| (cluster, centroid))
+                    .collect();
+                let mut selected_ids = vec![hot];
+                selected_ids.extend(neighbors.iter().map(|(cluster, _)| *cluster));
+                let selected: Vec<VectorSegmentEntry> = view
+                    .segments
+                    .iter()
+                    .filter(|segment| selected_ids.contains(&segment.cluster_id))
+                    .cloned()
+                    .collect();
+                let bucket_name = options
+                    .get("fs.s3a.bucket")
+                    .cloned()
+                    .unwrap_or_default();
+                let mut raw_by_cluster: Vec<(u32, Vec<(lakesoul_vector::IndexKey, Vec<f32>)>)> =
+                    Vec::new();
+                for cluster in &selected_ids {
+                    let mut keys = Vec::new();
+                    for segment in selected.iter().filter(|s| s.cluster_id == *cluster) {
+                        let data = read_segment_full(&source, &segment.filename).await?;
+                        for key in &data.ids {
+                            if mutation.is_valid(key, segment.birth_version) {
+                                keys.push(key.clone());
+                            }
+                        }
+                    }
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    let rows = load_raw_vectors_for_keys(
+                        &store,
+                        &raw_groups[bucket],
+                        &bucket_name,
+                        &schema,
+                        &config.column,
+                        config.params.dim,
+                        &primary_keys,
+                        &keys,
+                    )
+                    .await?;
+                    raw_by_cluster.push((*cluster, keys.into_iter().zip(rows).collect()));
+                }
+                let Some(hot_rows) = raw_by_cluster
+                    .iter()
+                    .find(|(cluster, _)| *cluster == hot)
+                    .map(|(_, rows)| rows.clone())
+                else {
+                    continue;
+                };
+                if hot_rows.len() < 4 {
+                    continue;
+                }
+                let hot_vectors: Vec<Vec<f32>> =
+                    hot_rows.iter().map(|(_, row)| row.clone()).collect();
+                let plan = split_cluster(&hot_vectors, 50)
+                    .map_err(|error| report!("reassign split: {error}"))?;
+                let mut centroids: Vec<Vec<f32>> = plan.centroids.to_vec();
+                for (_, rows) in raw_by_cluster.iter().filter(|(cluster, _)| *cluster != hot) {
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let mut mean = vec![0.0f64; config.params.dim];
+                    for (_, row) in rows {
+                        for (value, slot) in row.iter().zip(mean.iter_mut()) {
+                            *slot += f64::from(*value);
+                        }
+                    }
+                    let inv = 1.0 / rows.len() as f64;
+                    centroids.push(mean.iter().map(|value| (value * inv) as f32).collect());
+                }
+                let nearest = |row: &[f32]| -> usize {
+                    let mut best = (f32::INFINITY, 0usize);
+                    for (index, centroid) in centroids.iter().enumerate() {
+                        let distance: f32 = centroid
+                            .iter()
+                            .zip(row)
+                            .map(|(x, y)| (x - y) * (x - y))
+                            .sum();
+                        if distance < best.0 {
+                            best = (distance, index);
+                        }
+                    }
+                    best.1
+                };
+                let mut groups: Vec<Vec<(lakesoul_vector::IndexKey, Vec<f32>)>> =
+                    vec![Vec::new(); centroids.len()];
+                for (_, rows) in raw_by_cluster {
+                    for (key, row) in rows {
+                        let index = nearest(&row);
+                        groups[index].push((key, row));
+                    }
+                }
+                groups.retain(|rows| !rows.is_empty());
+                if groups.len() < 2 {
+                    continue;
+                }
+                let next_id = view
+                    .segments
+                    .iter()
+                    .map(|segment| segment.cluster_id)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let specs: Vec<(u32, Vec<f32>, Vec<(lakesoul_vector::IndexKey, Vec<f32>)>)> = groups
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, rows)| {
+                        let mean = {
+                            let mut sum = vec![0.0f64; config.params.dim];
+                            for (_, row) in &rows {
+                                for (value, slot) in row.iter().zip(sum.iter_mut()) {
+                                    *slot += f64::from(*value);
+                                }
+                            }
+                            let inv = 1.0 / rows.len() as f64;
+                            sum.iter().map(|value| (value * inv) as f32).collect()
+                        };
+                        (next_id + index as u32, mean, rows)
+                    })
+                    .collect();
+                let built = build_cluster_segments(&header, &specs)
+                    .map_err(|error| report!("reassign encode: {error}"))?;
+                let mut new_selector: Vec<(u32, Vec<f32>)> = selector
+                    .iter()
+                    .filter(|(cluster, _)| !selected_ids.contains(cluster))
+                    .cloned()
+                    .collect();
+                for data in &built {
+                    new_selector.push((data.cluster_id, data.centroid.clone()));
+                }
+                let selector_path =
+                    write_selector_versioned(&source, &new_selector, header.padded_dim).await?;
+                let mut new_header = header.clone();
+                new_header.selector_path = Some(selector_path);
+                let header_bytes = new_header.serialize();
+                let staging = format!(
+                    "_builds/{}-{}",
+                    claim.lease_token,
+                    uuid::Uuid::new_v4().simple()
+                );
+                if !client
+                    .register_index_staging(claim, &prefix, &staging)
+                    .await?
+                {
+                    bail!("reassign claim expired before staging registration");
+                }
+                let output = IndexStore::new(
+                    store.clone(),
+                    format!("{}/{staging}", prefix.trim_end_matches('/')),
+                );
+                let coverage: Vec<String> = selected
+                    .iter()
+                    .flat_map(|segment| segment.data_files.iter().cloned())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let mut replacements = Vec::with_capacity(built.len());
+                for data in built {
+                    let filename = segment_filename(data.cluster_id, 0);
+                    let file_size = lakesoul_vector::rabitq::segment::write_segment(
+                        &output, &filename, &data, 0,
+                    )
+                    .await?;
+                    replacements.push(VectorSegmentEntry {
+                        cluster_id: data.cluster_id,
+                        segment_version: 0,
+                        filename: format!("{staging}/{filename}"),
+                        num_vectors: data.ids.len() as u32,
+                        file_size,
+                        data_files: coverage.clone(),
+                        birth_version: view.version,
+                    });
+                }
+                read_views.ensure_valid()?;
+                if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                    println!(
+                        "REASSIGN_COMMIT_TRY prefix={prefix} hot={hot} neighbors={} groups={}",
+                        neighbors.len(),
+                        replacements.len()
+                    );
+                }
+                let committed = catalog
+                    .commit_vector_cluster_layout_replacement(
+                        &prefix,
+                        VectorClusterLayoutReplacement {
+                            cut: view,
+                            cut_lease_id: read_views.lease_id,
+                            header: &header_bytes,
+                            selected: &selected,
+                            replacements: &replacements,
+                            staging_prefix: &staging,
+                        },
+                        claim,
+                    )
+                    .await?;
+                read_views.ensure_valid()?;
+                if committed.version <= view.version {
+                    bail!("reassign publication was discarded");
+                }
+                crate::datasource::file_format::vector_search_exec::invalidate_snapshot_prefix(
+                    &prefix,
+                );
+                published += 1;
+                continue;
+            }
             if split_mode {
                 // ---- split the largest cluster of this shard ----
                 let source = IndexStore::new(store.clone(), prefix.clone());

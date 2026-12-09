@@ -420,3 +420,26 @@ GC 现在**能扫描到 160 个旧对象**（不再全 shard deferred），但 `
 - SIFT 100k/1M：recall 完全一致（0.9650 / 0.9500）；
 - GIST 100k/1M：recall 分别 -0.5pt（0.9700→0.9650、0.9000→0.8950），均在 0.5pt 预算内；
 - 高维下 split 重编码成本显著（1M GIST 0.97 s vs SIFT 1M ~96 ms），但写放大仍 <0.6%。
+
+## 25. worker 边界 reassign 端到端（本轮）
+
+`LAKESOUL_VECTOR_CLUSTER_REWRITE=1 LAKESOUL_VECTOR_CLUSTER_REASSIGN=1`：
+
+1. 选 hot cluster，取 selector 中最近的 2 个邻居 cluster；
+2. 回读 hot + 邻居的 live 原始向量；
+3. `split_cluster` 把 hot 拆成两个 raw centroid，邻居用各自 raw 均值作为 centroid；
+4. 所有受影响行按**原始空间最近 centroid** 重新分配（LIRE 边界迁移）；
+5. 每个新分组编码为 v0 segment（新 cluster id），更新 selector/header 后原子 layout 发布。
+
+30k SIFT、20 轮 reassign：
+
+| 阶段 | QPS / p50 / p99 | recall@100 | 索引字节 | S3 `.seg` 对象 |
+|---|---:|---:|---:|---:|
+| base | 20.4 / 48.8 / **54.78 ms** | **0.9998** | 6.81 MB | 4 |
+| 20 轮 reassign | 21.2 / 47.2 / **50.55 ms** | **0.9998** | 20.01 MB（+194%） | 324 |
+| 全量 rebuild（前序同配置） | ~80 / 12.3 / ~15.1 ms | 0.9852 | — | — |
+
+- **recall 保持 0.9998**，边界迁移未降低质量；
+- p99 从 54.8 降到 50.6 ms（热簇拆分 + 邻居重排生效）；
+- 对象数增长到 324（每次 reassign 输出 2–4 个 segment、旧对象保留），后续可用 gen-bump repack + 已修复的 GC 回收；
+- 与 rebuild 仍有差距，需要 pack 预热/更好调度策略。
