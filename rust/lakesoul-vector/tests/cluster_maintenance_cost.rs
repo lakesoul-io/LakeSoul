@@ -340,3 +340,159 @@ fn split_layout_improves_hot_cluster_p99() {
         }));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Real SIFT vectors: the same split/merge/reassign cost, measured on the
+// benchmark dataset (SIFT-128 f32 dump). Skipped when the dump is absent.
+// ---------------------------------------------------------------------------
+
+fn load_sift(n: usize) -> Option<Vec<Vec<f32>>> {
+    let path = std::env::var("SIFT_F32").unwrap_or_else(|_| "/tmp/sift-1m.f32".into());
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < n * DIM * 4 {
+        return None;
+    }
+    let mut data = Vec::with_capacity(n);
+    for row in 0..n {
+        let mut vector = Vec::with_capacity(DIM);
+        for d in 0..DIM {
+            let offset = (row * DIM + d) * 4;
+            vector.push(f32::from_le_bytes(
+                bytes[offset..offset + 4].try_into().ok()?,
+            ));
+        }
+        data.push(vector);
+    }
+    Some(data)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires /tmp/sift-1m.f32; run explicitly with --ignored"]
+async fn sift_dataset_split_merge_cost() {
+    for &(n, nlist) in &[(100_000usize, 256usize), (1_000_000usize, 1024usize)] {
+        let Some(data) = load_sift(n) else {
+            eprintln!("SIFT dump missing or short; skipping n={n}");
+            continue;
+        };
+        // The full index build is the rebuild baseline measured on real data.
+        let batches: Vec<Vec<f32>> = data
+            .chunks(65_536)
+            .map(|chunk| chunk.iter().flatten().copied().collect())
+            .collect();
+        let started = Instant::now();
+        let index = IvfRabitqIndex::train_from_batches(
+            &batches,
+            DIM,
+            n,
+            nlist,
+            BITS,
+            Metric::L2,
+            RotatorType::FhtKacRotator,
+            42,
+            false,
+        )
+        .expect("train SIFT index");
+        let build_s = started.elapsed().as_secs_f64();
+        // Actual full-index serialized bytes (real write amplification basis).
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let istore = IndexStore::new(Arc::clone(&store), format!("sift-{n}"));
+        let (header, segments) = index
+            .write_base_segments(&istore)
+            .await
+            .expect("write SIFT base");
+        let index_bytes: u64 = segments.iter().map(|segment| segment.file_size).sum();
+
+        let cluster_rows = (n / nlist).max(2);
+        let hot: Vec<Vec<f32>> = data[..cluster_rows].to_vec();
+        let neighbor: Vec<Vec<f32>> = data[cluster_rows..2 * cluster_rows].to_vec();
+        let mean = |rows: &[Vec<f32>]| -> Vec<f32> {
+            let mut sum = vec![0.0f64; DIM];
+            for row in rows {
+                for (acc, value) in sum.iter_mut().zip(row.iter()) {
+                    *acc += f64::from(*value);
+                }
+            }
+            let inv = 1.0 / rows.len() as f64;
+            sum.iter().map(|value| (value * inv) as f32).collect()
+        };
+        let started = Instant::now();
+        let split = split_cluster(&hot, 50).expect("split SIFT cluster");
+        let split_s = started.elapsed().as_secs_f64();
+        let old_centroid = mean(&hot);
+        let neighbor_centroid = mean(&neighbor);
+        let started = Instant::now();
+        let reassign = plan_split_reassign(
+            0,
+            &hot,
+            &old_centroid,
+            &split.centroids,
+            &[(1, neighbor.clone(), neighbor_centroid)],
+        )
+        .expect("reassign SIFT cluster");
+        let reassign_s = started.elapsed().as_secs_f64();
+        let started = Instant::now();
+        let merge = merge_clusters(&hot, &neighbor).expect("merge SIFT cluster");
+        let merge_s = started.elapsed().as_secs_f64();
+
+        // Re-encode the split rows with the two new centroids and serialize
+        // them: this is the actual split output size, not a per-row estimate.
+        let split_assignment: Vec<usize> = hot
+            .iter()
+            .map(|vector| {
+                let d0: f32 = split.centroids[0]
+                    .iter()
+                    .zip(vector)
+                    .map(|(x, y)| (x - y) * (x - y))
+                    .sum();
+                let d1: f32 = split.centroids[1]
+                    .iter()
+                    .zip(vector)
+                    .map(|(x, y)| (x - y) * (x - y))
+                    .sum();
+                usize::from(d1 < d0)
+            })
+            .collect();
+        let started = Instant::now();
+        let split_index = IvfRabitqIndex::train_with_clusters(
+            &hot,
+            &split.centroids,
+            &split_assignment,
+            BITS,
+            Metric::L2,
+            RotatorType::FhtKacRotator,
+            42,
+            false,
+        )
+        .expect("split-only index");
+        let split_build_s = started.elapsed().as_secs_f64();
+        let split_store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let split_istore =
+            IndexStore::new(Arc::clone(&split_store), format!("split-{n}"));
+        let (_split_header, split_segments) = split_index
+            .write_base_segments(&split_istore)
+            .await
+            .expect("write split segments");
+        let split_bytes: u64 =
+            split_segments.iter().map(|segment| segment.file_size).sum();
+
+        report_json(serde_json::json!({
+            "case": "sift_split_merge",
+            "n": n,
+            "nlist": nlist,
+            "build_s": build_s,
+            "cluster_rows": cluster_rows,
+            "split_s": split_s,
+            "split_balance": split.balance,
+            "reassign_s": reassign_s,
+            "reassign_moves": reassign.moves.len(),
+            "merge_s": merge_s,
+            "merge_balance": merge.balance,
+            "split_time_vs_build": split_s / build_s,
+            "reassign_time_vs_build": reassign_s / build_s,
+            "index_bytes": index_bytes,
+            "split_build_s": split_build_s,
+            "split_bytes": split_bytes,
+            "split_bytes_vs_index": split_bytes as f64 / index_bytes as f64,
+        }));
+    }
+}

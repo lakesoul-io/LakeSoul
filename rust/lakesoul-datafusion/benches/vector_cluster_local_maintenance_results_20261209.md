@@ -112,3 +112,18 @@
 - 这是 **in-memory 布局模拟**，不是对象存储端到端 p99；refined build 成本是“重新构建”的成本，split 原型本身的规划成本只有 61 ms / 0.65 s；
 - 改善幅度受 hot cluster 占比与 nprobe 影响；本模拟故意把 40% 数据压在一个簇，仍只有 1.9–7.7%，说明 **split 的收益需要配合更大的 nprobe/更严重的倾斜**，且必须在真实对象存储路径上验证；
 - 端到端 split p99 仍依赖 P0 selector 版本化 + P1 发布集成（见 §3/§6 后续）。
+
+## 7. 真实 SIFT 数据（100k / 1M）的 split 实测
+
+`cluster_maintenance_cost.rs` 新增 `sift_dataset_split_merge_cost`：读取 `/tmp/sift-1m.f32`（SIFT-128，前 100k/1M 行），构建真实 IVF+RaBitQ 索引作为 rebuild 基线；取 hot cluster 行（n/nlist 行）执行 split、用两个新 centroid 重新编码并写出真实 segment，测实际写字节：
+
+| n | nlist | 全 index build | index bytes | 簇行数 | split 规划 | split 重编码+写 segment | split 写字节 | 写放大 | reassign 规划 | merge |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100k | 256 | 0.365 s | 15.86 MB | 390 | 0.34 ms | **1.23 ms** | **62.7 KB** | **0.40%** | 0.46 ms（777 移动） | 0.13 ms |
+| 1M | 1024 | 4.76 s | 157.04 MB | 976 | 0.91 ms | **2.55 ms** | **154.8 KB** | **0.099%** | 1.36 ms（1930 移动） | 0.28 ms |
+
+结论（真实数据）：
+
+- split + reassign 的规划和重编码成本合计 **约 2–4 ms**，是 100k/1M 全量 rebuild（0.365 s / 4.76 s）的 **0.05%–0.5%**；
+- 实际写放大 **0.099%–0.40%**（而不是模型估算），与全量 rebuild 的 100% 索引重写差距 2–3 个数量级；
+- 这是“单簇 split 的编码与写字节”实测；catalog 发布/selector 版本化仍是 P0/P1，端到端对象存储 p99 尚未测量（§6 给出 in-memory 布局 p99 模拟）。
