@@ -1,0 +1,59 @@
+# Cluster 局部维护原型：实测结果（2026-12-09）
+
+本文记录 cluster 局部维护原型的两部分验证：
+
+1. **bounded run consolidation（local rewrite，已实现）** 的端到端成本与 p99 观测；
+2. **split / merge 算法原型**（新增 `cluster_maintenance` 模块）的 CPU 与写放大成本。
+
+设计见 `vector_cluster_local_maintenance_design.md`。所有数字均为单机 MinIO + PostgreSQL、非生产 SLO，只用于量级判断。
+
+## 1. local rewrite 端到端（30k SIFT，3 轮 × 2000 upsert）
+
+环境与配置：SIFT-128、30k base、4 buckets、nlist=256、bits=7、nprobe=64、L1=512MiB（未配 L2）；3 轮 upsert 共 6000 行（每轮 1000 覆盖 + 1000 新增）；随后用 `lakesoul-vector-maintenance --trigger-consolidation` + `--once --profile=maintenance`（默认 `max-segments-per-cluster=8`）做有界 run 合并。
+
+| 阶段 | 单查 QPS / p50 / p99 | 索引字节 | 段数 | mutations | 备注 |
+|---|---:|---:|---:|---:|---|
+| base 构建后 | 81.9 / 12.0 / 14.7 ms | 7.32 MB | 16 | 0 | build 1.34 s |
+| 3 轮 upsert 后 | 19.5 / 40.7 / 161.9 ms | 7.32 MB | 16 | 12 | delta 链 + mutation 累积 |
+| **local rewrite 后** | **13.3 / 74.6 / 111.7 ms** | 10.45 MB | 18 | 12 | worker 3 次 `--once`：0.05 / 0.32 / 0.34 s |
+| 全量 rebuild 后 | 58.0 / 16.9 / 20.9 ms | 16.71 MB | 22 | 12 | rebuild 0.78 s |
+
+解读：
+
+- local rewrite 只重写 delta run、**不触碰 base 与 centroid**：worker 耗时 0.3 s 量级（含 claim/PG/对象存储），约为全量 rebuild 0.78 s 的 40%；但本次每个 query 的 p99 只从 161.9 ms 降到 111.7 ms，**没有恢复到 rebuild 后的 20.9 ms**；
+- 原因是 run 合并只减少 delta 段数，不修复 base 碎片、cluster 大小失衡与 centroid 漂移，也不清 mutation 链（mutations 仍为 12）；base + mutation 的 merge-on-read 成本仍在；
+- local rewrite 后索引字节从 7.32 MB 增到 10.45 MB，因为旧段尚未 GC（worker 的 automatic GC 本次未执行）；全量 rebuild 后 16.71 MB（新 base + 旧段待 GC）。写放大应结合 GC 后稳定态统计；
+- 结论：local rewrite 是**低成本的 delta 整理**，能降低部分尾延迟，但不能替代 rebuild；要修复漂移与簇失衡，需要 split/merge（§2）。
+
+## 2. split / merge 算法原型成本（100k / 1M，dim=128，bits=7）
+
+新增模块 `rust/lakesoul-vector/src/rabitq/cluster_maintenance.rs`（纯计算，10 个单元测试）：balanced 2-means split（`min/max ≥ 0.4`）、加权 merge、SPFresh LIRE 的两条 NPA 必要条件判定。`rust/lakesoul-vector/tests/cluster_maintenance_cost.rs` 在真实 IVF+RaBitQ 构建流程上测量：
+
+| n | nlist | 全 shard build | 索引字节 | 单簇行数 | split 耗时 | split 平衡度 | split 输出（估） | 占索引 | merge 耗时 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100k | 256 | 0.37 s | 15.86 MB | 391 | 0.48 ms | 0.945 | 63 KB | 0.40% | 0.10 ms |
+| 1M | 1024 | 4.86 s | 157.06 MB | 977 | 1.21 ms | 0.931 | 157 KB | 0.10% | 0.25 ms |
+
+与仓库已有全量 rebuild 实测对比（SIFT-128，MinIO）：
+
+| 场景 | 全量 rebuild | 原型 split（CPU） | 比例 |
+|---|---:|---:|---:|
+| 100k SIFT upsert 表（4 buckets，nlist=256） | 0.835 s | ~0.5 ms | ~0.06% |
+| 1M SIFT（单 shard 构建） | 4.4–7.6 s | ~1.2 ms | ~0.02% |
+
+说明：
+
+- 上表 split/merge 只计**纯 CPU 重聚类**，不含经 PK locator 读原始向量（约 `4·d·R_c` = 100k/GIST 约 4 MB、1M/SIFT 约 0.5 MB）、selector 重写（`4·p·K`）与 PG/对象存储发布；即使加上这些，预期仍是百毫秒以内；
+- 合成数据验证的是算法成本与平衡度，**不验证 recall**；split 后 ANN 结果与全量 rebuild 的一致性需要 P1 集成后实测；
+- 与 local rewrite 相比，split/merge 的写放大极小（<0.4% 索引），但需要 selector 版本化与新的 catalog 发布 API（见设计文档 §3）。
+
+## 3. 结论与后续
+
+| 能力 | 状态 | 结论 |
+|---|---|---|
+| delta run local rewrite | 已实现（`--bounded-consolidation` / `--profile=maintenance`） | 成本约为 rebuild 的 40%，p99 有改善但不能替代 rebuild |
+| split / merge 算法 | 原型完成（模块 + 10 测试 + 成本 benchmark） | CPU/写放大比 rebuild 低 2–3 个数量级；待 selector 版本化 + 发布 API 集成 |
+| 边界 reassign | 设计完成（append + tombstone 复用 merge-on-read） | 待 P2 实现 |
+| 端到端 p99（split/merge 后） | 未验证 | 需要 P1 集成后，用 100k/1M SIFT/GIST 对比 rebuild |
+
+下一步按设计文档 §6：P0 selector 版本化 + `commit_vector_cluster_replacement`；P1 单簇 split/merge 原型集成；P2 边界 reassign 与稀疏 cluster id；P3 异步调度与阈值校准。

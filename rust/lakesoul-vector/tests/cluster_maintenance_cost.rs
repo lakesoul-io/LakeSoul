@@ -1,0 +1,166 @@
+// SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Cost model for cluster-local split/merge versus a full shard build.
+//!
+//! This is a prototype benchmark: it builds a real IVF+RaBitQ index from
+//! synthetic clustered data, then times `split_cluster`/`merge_clusters` on
+//! the raw vectors of one cluster and estimates the bytes a local rewrite
+//! would publish. It does not touch an object store or the catalog.
+//!
+//! Run with:
+//! `cargo test -p lakesoul-vector --test cluster_maintenance_cost -- --ignored --nocapture`
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use lakesoul_vector::rabitq::cluster_maintenance::{merge_clusters, split_cluster};
+use lakesoul_vector::{IndexStore, IvfRabitqIndex, Metric, RotatorType};
+use object_store::memory::InMemory;
+
+const DIM: usize = 128;
+const BITS: usize = 7;
+
+struct Synthetic {
+    batches: Vec<Vec<f32>>,
+    /// Raw vectors belonging to cluster 0 (rows are generated cluster-major).
+    cluster0: Vec<Vec<f32>>,
+    /// Raw vectors belonging to cluster 1.
+    cluster1: Vec<Vec<f32>>,
+}
+
+fn deterministic_noise(row: usize, d: usize) -> f32 {
+    // Cheap deterministic pseudo-noise in [-0.05, 0.05]; no RNG dependency.
+    let mixed = (row as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add((d as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    (((mixed >> 40) & 0xffff) as f32 / 65535.0 - 0.5) * 0.1
+}
+
+fn centroid(cluster: usize) -> Vec<f32> {
+    (0..DIM)
+        .map(|d| ((cluster * 37 + d * 11) % 97) as f32 / 97.0 - 0.5)
+        .collect()
+}
+
+fn build_synthetic(n: usize, nlist: usize) -> Synthetic {
+    let centroids: Vec<Vec<f32>> = (0..nlist).map(centroid).collect();
+    let mut batches = Vec::new();
+    let mut cluster0 = Vec::new();
+    let mut cluster1 = Vec::new();
+    let mut batch = Vec::with_capacity(65_536 * DIM);
+    for row in 0..n {
+        let cluster = row % nlist;
+        let c = &centroids[cluster];
+        for d in 0..DIM {
+            batch.push(c[d] + deterministic_noise(row, d));
+        }
+        if cluster == 0 {
+            let mut vector = Vec::with_capacity(DIM);
+            for d in 0..DIM {
+                vector.push(c[d] + deterministic_noise(row, d));
+            }
+            cluster0.push(vector);
+        } else if cluster == 1 {
+            let mut vector = Vec::with_capacity(DIM);
+            for d in 0..DIM {
+                vector.push(c[d] + deterministic_noise(row, d));
+            }
+            cluster1.push(vector);
+        }
+        if batch.len() == 65_536 * DIM {
+            batches.push(std::mem::take(&mut batch));
+            batch = Vec::with_capacity(65_536 * DIM);
+        }
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    Synthetic {
+        batches,
+        cluster0,
+        cluster1,
+    }
+}
+
+fn report_json(value: serde_json::Value) {
+    println!(
+        "{}",
+        serde_json::to_string(&value).expect("serialize report")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "prototype cost model; run explicitly with --ignored"]
+async fn cluster_split_merge_cost_vs_full_build() {
+    for &(n, nlist) in &[(100_000usize, 256usize), (1_000_000usize, 1024usize)] {
+        let synthetic = build_synthetic(n, nlist);
+        let cluster_rows = synthetic.cluster0.len();
+        assert!(cluster_rows > 2, "cluster must be splittable");
+
+        // Full shard build, measured the same way the production builder is used.
+        let started = Instant::now();
+        let index = IvfRabitqIndex::train_from_batches(
+            &synthetic.batches,
+            DIM,
+            n,
+            nlist,
+            BITS,
+            Metric::L2,
+            RotatorType::FhtKacRotator,
+            42,
+            false,
+        )
+        .expect("train index");
+        let build_s = started.elapsed().as_secs_f64();
+
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let istore = IndexStore::new(store, format!("cost-{n}"));
+        let started = Instant::now();
+        let (_header, segments) = index
+            .write_base_segments(&istore)
+            .await
+            .expect("write base segments");
+        let serialize_s = started.elapsed().as_secs_f64();
+        let index_bytes: u64 = segments.iter().map(|segment| segment.file_size).sum();
+        let bytes_per_row = index_bytes as f64 / n as f64;
+
+        // Local split of one cluster's raw vectors (the operations a cluster
+        // maintenance job would run after reading those rows via the locator).
+        let started = Instant::now();
+        let split = split_cluster(&synthetic.cluster0, 50).expect("split cluster");
+        let split_s = started.elapsed().as_secs_f64();
+        let split_bytes = bytes_per_row * cluster_rows as f64 * 1.02;
+
+        let mut merged = synthetic.cluster0.clone();
+        merged.extend(synthetic.cluster1.iter().cloned());
+        let started = Instant::now();
+        let merge =
+            merge_clusters(&synthetic.cluster0, &synthetic.cluster1).expect("merge");
+        let merge_s = started.elapsed().as_secs_f64();
+        let merge_rows = synthetic.cluster0.len() + synthetic.cluster1.len();
+        let merge_bytes = bytes_per_row * merge_rows as f64 * 1.02;
+
+        report_json(serde_json::json!({
+            "n": n,
+            "dim": DIM,
+            "nlist": nlist,
+            "full_build_s": build_s,
+            "serialize_s": serialize_s,
+            "index_bytes": index_bytes,
+            "cluster_rows": cluster_rows,
+            "split_s": split_s,
+            "split_balance": split.balance,
+            "split_iterations": split.iterations,
+            "split_output_bytes_est": split_bytes,
+            "split_bytes_vs_full": split_bytes / index_bytes as f64,
+            "split_time_vs_full": split_s / build_s,
+            "merge_s": merge_s,
+            "merge_balance": merge.balance,
+            "merge_rows": merge_rows,
+            "merge_output_bytes_est": merge_bytes,
+            "merge_time_vs_full": merge_s / build_s,
+        }));
+    }
+}

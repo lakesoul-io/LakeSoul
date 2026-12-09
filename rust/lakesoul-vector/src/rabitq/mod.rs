@@ -4,6 +4,7 @@
 //! MSTG, brute-force, HNSW, and Python bindings are excluded.
 
 mod assignment;
+pub mod cluster_maintenance;
 pub mod ivf;
 pub mod key;
 pub mod math;
