@@ -174,3 +174,26 @@
 - split 总成本（规划+重编码）0.35 s，仍远低于全量 rebuild 1.885 s；写放大 1.65%；
 - 高维下 split 重编码成本明显高于 SIFT（0.18 s vs 9.5 ms/100k），符合 O(dim) 预期；
 - 仍为 segment 级 in-memory 原型，尚未接 worker 原始向量读取与对象存储端到端 p99。
+
+## 12. worker 端到端 split（对象存储，verified proof 表，本轮）
+
+`LAKESOUL_VECTOR_CLUSTER_REWRITE=1 LAKESOUL_VECTOR_CLUSTER_SPLIT=1` 让 maintenance worker 在 claim 内执行：
+
+1. 从 index segment 读目标簇 ids + mutation 过滤 live 行；
+2. 用 `VectorBlockSource` 按 PK 从数据文件回读原始向量（`spawn_blocking` 调用，避免阻塞 runtime）；
+3. `split_cluster` 两个新 centroid + `build_cluster_segments` 重编码；
+4. 写 staging segment + content-addressed 新 selector + 新 header；
+5. `commit_vector_cluster_layout_replacement` 原子发布（同代 version+1），然后 invalidate snapshot。
+
+30k SIFT、4 shard、deferred verified 表，20 次 `--trigger-consolidation` + `--once --profile=maintenance`：
+
+| 阶段 | QPS / p50 / p99 | recall@100 vs exact | 索引字节 | S3 `.seg` 对象 |
+|---|---:|---:|---:|---:|
+| base catch-up | 20.9 / 47.9 / **50.0 ms** | **1.0000** | 6.81 MB | 4 |
+| 20 次 split 后 | 21.2 / 47.1 / **48.75 ms** | **1.0000** | 7.24 MB（+6.3%） | 44 |
+| 全量 rebuild 后 | 79.6 / 12.4 / **15.91 ms** | 0.9852 | — | — |
+
+- split 总 worker 时间 **2.6 s**（20 次），包含回读原始向量、重编码、staging 与发布；
+- **recall 保持 1.0000**，满足“不退化”；
+- 索引字节仅 +6.3%，但 **`.seg` 对象数 4→44**（每个 split 新增 2 个对象，旧对象在 GC 前仍在 S3），p99 略降但远不如 rebuild 的 15.9 ms：说明 split 解决布局，但 base 仍是旧布局、且小对象变多，需要后续 merge/compact 与对象打包；
+- 第二次对 split 产生的派生 commit 继续 split 会被 “encoded replacement cut has no complete current-protocol source proof” 拒绝——派生发布的 source proof 链仍需补齐（已知限制，不涉及原生语义）。

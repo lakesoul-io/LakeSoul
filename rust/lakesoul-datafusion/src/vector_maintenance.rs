@@ -1102,7 +1102,10 @@ pub async fn consolidate_claimed_vector_indexes(
     max_segments_per_cluster: usize,
 ) -> crate::Result<usize> {
     use lakesoul_vector::rabitq::mutation::load_state;
-    use lakesoul_vector::rabitq::segment::IndexStore;
+    use lakesoul_vector::rabitq::segment::{
+        IndexStore, read_segment_full, read_selector_for_header,
+        write_selector_versioned,
+    };
     if max_segments_per_cluster == 0 {
         bail!("vector segment budget must be positive");
     }
@@ -1142,6 +1145,7 @@ pub async fn consolidate_claimed_vector_indexes(
     let mut options = object_store_options.clone();
     infer_s3_bucket(&table.table_path, &mut options);
     let store = store_for_files(&table.table_path, &options)?;
+    let mut groups: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     let mut groups: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     for file in &snapshot.data_files {
         if file.partition_desc != claim.partition_desc {
@@ -1305,8 +1309,24 @@ pub async fn consolidate_claimed_vector_clusters(
     object_store_options: &HashMap<String, String>,
     max_segments_per_cluster: usize,
 ) -> crate::Result<usize> {
-    use lakesoul_metadata::index_catalog::VectorRunReplacement;
+    use std::sync::Arc;
+
+    use arrow::array::{Array as _, FixedSizeListArray};
+    use arrow::datatypes::DataType;
+    use lakesoul_io::file_format::PhysicalFormat;
+    use lakesoul_io::pk_locator::{VectorBlockSource, take_multi_file_ranked};
+    use lakesoul_metadata::index_catalog::{
+        VectorClusterLayoutReplacement, VectorRunReplacement,
+    };
     use lakesoul_vector::compaction::compact_encoded_cluster;
+    use lakesoul_vector::rabitq::cluster_maintenance::{
+        build_cluster_segments, split_cluster,
+    };
+    use lakesoul_vector::rabitq::segment::{
+        read_segment_full, read_selector_for_header, segment_filename,
+        write_selector_versioned,
+    };
+    use object_store::path::Path as StorePath;
     use lakesoul_vector::rabitq::mutation::load_state;
     use lakesoul_vector::rabitq::segment::IndexStore;
     if max_segments_per_cluster == 0 {
@@ -1349,16 +1369,34 @@ pub async fn consolidate_claimed_vector_clusters(
     infer_s3_bucket(&table.table_path, &mut options);
     let store = store_for_files(&table.table_path, &options)?;
     let mut groups: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    let mut raw_groups: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     for file in &snapshot.data_files {
         if file.partition_desc != claim.partition_desc {
             continue;
         }
         let path = canonical_source_path(&file.path)?;
-        groups
-            .entry(source_file_bucket(&path)?)
-            .or_default()
-            .push(path);
+        let bucket = source_file_bucket(&path)?;
+        groups.entry(bucket).or_default().push(path);
+        raw_groups.entry(bucket).or_default().push(file.path.clone());
     }
+    // Split maintenance needs the captured table schema and raw vectors; the
+    // rewrite path never touches either.
+    let split_mode = std::env::var("LAKESOUL_VECTOR_CLUSTER_SPLIT")
+        .is_ok_and(|value| value == "1");
+    let (_, metadata_keys) = table
+        .partitions
+        .split_once(';')
+        .ok_or_else(|| report!("unknown table primary-key metadata; refusing vector split"))?;
+    let primary_keys: Vec<String> = metadata_keys
+        .split(',')
+        .filter(|key| !key.is_empty())
+        .map(str::to_string)
+        .collect();
+    let schema = schema_from_table_info_metadata(
+        &table.table_schema,
+        &table.table_schema_arrow_ipc,
+        &table.table_schema_arrow_ipc_json_hash,
+    )?;
     let mut published = 0usize;
     for config in configs {
         for (bucket, files) in &groups {
@@ -1372,6 +1410,242 @@ pub async fn consolidate_claimed_vector_clusters(
             let Some(view) = snapshot.index_views.get(&prefix) else {
                 continue;
             };
+            if split_mode {
+                // ---- split the largest cluster of this shard ----
+                let source = IndexStore::new(store.clone(), prefix.clone());
+                let header = IndexHeader::deserialize(&view.header)?;
+                let mutation = load_state(
+                    &source,
+                    view.mutation_head.as_deref(),
+                    view.mutation_records,
+                    view.version,
+                )
+                .await?;
+                let mut sizes: BTreeMap<u32, u64> = BTreeMap::new();
+                for segment in &view.segments {
+                    *sizes.entry(segment.cluster_id).or_insert(0) +=
+                        u64::from(segment.num_vectors);
+                }
+                let Some((target_cluster, _)) = sizes
+                    .iter()
+                    .max_by_key(|(_, rows)| **rows)
+                    .map(|(cluster, rows)| (*cluster, *rows))
+                else {
+                    continue;
+                };
+                let selected: Vec<VectorSegmentEntry> = view
+                    .segments
+                    .iter()
+                    .filter(|segment| segment.cluster_id == target_cluster)
+                    .cloned()
+                    .collect();
+                let mut keys = Vec::new();
+                let mut raw_rows = Vec::new();
+                for segment in &selected {
+                    let data = read_segment_full(&source, &segment.filename).await?;
+                    for key in &data.ids {
+                        if mutation.is_valid(key, segment.birth_version) {
+                            keys.push(key.clone());
+                        }
+                    }
+                }
+                if keys.len() < 4 {
+                    if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                        println!(
+                            "SPLIT_SKIP prefix={prefix} cluster={target_cluster} live={}",
+                            keys.len()
+                        );
+                    }
+                    continue;
+                }
+                let vector_field = Arc::new(
+                    schema
+                        .field_with_name(&config.column)
+                        .map_err(|error| report!("split vector column: {error}"))?
+                        .clone(),
+                );
+                let key_types = primary_keys
+                    .iter()
+                    .map(|key| {
+                        schema
+                            .field_with_name(key)
+                            .map(|field| field.data_type().clone())
+                            .map_err(|error| report!("split key column: {error}"))
+                    })
+                    .collect::<crate::Result<Vec<DataType>>>()?;
+                let bucket = bucket;
+                let raw_files = &raw_groups[bucket];
+                let bucket_name = options
+                    .get("fs.s3a.bucket")
+                    .cloned()
+                    .unwrap_or_default();
+                let mut sources = Vec::with_capacity(raw_files.len());
+                let mut ranks = Vec::with_capacity(raw_files.len());
+                for (rank, raw) in raw_files.iter().enumerate() {
+                    let location = if let Some(rest) = raw
+                        .strip_prefix("s3://")
+                        .or_else(|| raw.strip_prefix("s3a://"))
+                    {
+                        let path = rest
+                            .strip_prefix(&format!("{bucket_name}/"))
+                            .unwrap_or(rest);
+                        StorePath::from(path)
+                    } else {
+                        StorePath::from(raw.trim_start_matches("file://").trim_start_matches('/'))
+                    };
+                    let format = PhysicalFormat::from_extension(location.as_ref())
+                        .map_err(|error| report!("split source format: {error}"))?;
+                    let source_item = VectorBlockSource::open_cached(
+                        Arc::clone(&store),
+                        &location,
+                        format,
+                        &primary_keys,
+                        &key_types,
+                        &vector_field,
+                    )
+                    .await
+                    .ok_or_else(|| report!("split cannot open source {raw}"))?;
+                    sources.push(source_item);
+                    ranks.push(rank as u64);
+                }
+                let keys_for_read = keys.clone();
+                let (sources_for_read, ranks_for_read) = (sources, ranks);
+                let array = tokio::task::spawn_blocking(move || {
+                    take_multi_file_ranked(
+                        &sources_for_read,
+                        &ranks_for_read,
+                        &keys_for_read,
+                    )
+                })
+                .await
+                .map_err(|error| report!("split raw-read task failed: {error}"))?
+                .ok_or_else(|| report!("split cannot resolve all cluster keys uniquely"))?;
+                let list = array
+                    .as_any()
+                    .downcast_ref::<FixedSizeListArray>()
+                    .ok_or_else(|| report!("split vector column is not FixedSizeList"))?;
+                let values = list
+                    .values()
+                    .as_any()
+                    .downcast_ref::<arrow::array::Float32Array>()
+                    .ok_or_else(|| report!("split vector values are not Float32"))?
+                    .values();
+                let width = config.params.dim;
+                if list.len() != keys.len() || list.value_length() as usize != width {
+                    bail!("split source rows do not match the index rows");
+                }
+                for row in 0..list.len() {
+                    let start = list.value_offset(row) as usize;
+                    raw_rows.push(values[start..start + width].to_vec());
+                }
+                let plan = split_cluster(&raw_rows, 50)
+                    .map_err(|error| report!("split cluster: {error}"))?;
+                let mut halves: Vec<Vec<(lakesoul_vector::IndexKey, Vec<f32>)>> =
+                    vec![Vec::new(), Vec::new()];
+                for (position, key) in keys.iter().enumerate() {
+                    halves[plan.assignment[position] as usize]
+                        .push((key.clone(), raw_rows[position].clone()));
+                }
+                let next_id = view
+                    .segments
+                    .iter()
+                    .map(|segment| segment.cluster_id)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let built = build_cluster_segments(
+                    &header,
+                    &[
+                        (next_id, plan.centroids[0].clone(), halves[0].clone()),
+                        (next_id + 1, plan.centroids[1].clone(), halves[1].clone()),
+                    ],
+                )
+                .map_err(|error| report!("split encode: {error}"))?;
+                let staging = format!(
+                    "_builds/{}-{}",
+                    claim.lease_token,
+                    uuid::Uuid::new_v4().simple()
+                );
+                if !client
+                    .register_index_staging(claim, &prefix, &staging)
+                    .await?
+                {
+                    bail!("split claim expired before staging registration");
+                }
+                let output = IndexStore::new(
+                    store.clone(),
+                    format!("{}/{staging}", prefix.trim_end_matches('/')),
+                );
+                let coverage: Vec<String> = selected
+                    .iter()
+                    .flat_map(|segment| segment.data_files.iter().cloned())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let mut replacements = Vec::with_capacity(2);
+                for data in built {
+                    let filename = segment_filename(data.cluster_id, 0);
+                    let file_size = lakesoul_vector::rabitq::segment::write_segment(
+                        &output, &filename, &data, 0,
+                    )
+                    .await?;
+                    replacements.push(VectorSegmentEntry {
+                        cluster_id: data.cluster_id,
+                        segment_version: 0,
+                        filename: format!("{staging}/{filename}"),
+                        num_vectors: data.ids.len() as u32,
+                        file_size,
+                        data_files: coverage.clone(),
+                        birth_version: view.version,
+                    });
+                }
+                let mut selector = read_selector_for_header(&source, &header)
+                    .await?
+                    .ok_or_else(|| report!("split requires a selector artifact"))?;
+                selector.retain(|(cluster, _)| *cluster != target_cluster);
+                selector.push((next_id, plan.centroids[0].clone()));
+                selector.push((next_id + 1, plan.centroids[1].clone()));
+                let selector_path = write_selector_versioned(
+                    &source,
+                    &selector,
+                    header.padded_dim,
+                )
+                .await?;
+                let mut new_header = header.clone();
+                new_header.selector_path = Some(selector_path);
+                let header_bytes = new_header.serialize();
+                read_views.ensure_valid()?;
+                if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                    println!(
+                        "SPLIT_COMMIT_TRY prefix={prefix} cluster={target_cluster} rows={} new_ids={next_id},{}",
+                        keys.len(),
+                        next_id + 1
+                    );
+                }
+                let committed = catalog
+                    .commit_vector_cluster_layout_replacement(
+                        &prefix,
+                        VectorClusterLayoutReplacement {
+                            cut: view,
+                            cut_lease_id: read_views.lease_id,
+                            header: &header_bytes,
+                            selected: &selected,
+                            replacements: &replacements,
+                            staging_prefix: &staging,
+                        },
+                        claim,
+                    )
+                    .await?;
+                read_views.ensure_valid()?;
+                if committed.version <= view.version {
+                    bail!("split publication was discarded");
+                }
+                crate::datasource::file_format::vector_search_exec::invalidate_snapshot_prefix(
+                    &prefix,
+                );
+                published += 1;
+                continue;
+            }
             let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
             for segment in &view.segments {
                 *counts.entry(segment.cluster_id).or_insert(0) += 1;
