@@ -439,7 +439,8 @@ GC 现在**能扫描到 160 个旧对象**（不再全 shard deferred），但 `
 | 20 轮 reassign | 21.2 / 47.2 / **50.55 ms** | **0.9998** | 20.01 MB（+194%） | 324 |
 | 全量 rebuild（前序同配置） | ~80 / 12.3 / ~15.1 ms | 0.9852 | — | — |
 
-- 初版 reassign 让 nlist 从 256 增到 276，固定 nprobe 下后续复测 **recall 降到 0.9837（-1.6pt）**，超出 0.5pt 预算；
-- 已修正：reassign 内把多余分组按最近 centroid 合并回 `selected_ids.len()`，**保持 nlist 不变**；
-- 修正后 20 轮复测：recall **0.9998 不变**，p99 52.7→53.4 ms（本 workload 无延迟收益），对象 244、字节 +197%；
-- 结论：边界 reassign 本身不降低 recall，但也不自动降低 p99；需要 repack + GC + pack 查询预热才可能接近 rebuild。
+- 初版 reassign 会让 nlist 从 256 膨胀到 276；后续一次复测读到 0.9837，但事后确认那次查询实际发生在脚本末尾的 **Python 全量 rebuild 之后**（gen2、无 source proof），不是 reassign 状态，因此不能作为 recall 退化证据；
+- 仍保留修正：reassign 内把多余分组按最近 centroid 合并回 `selected_ids.len()`，**保持 nlist 不变**，避免固定 nprobe 下探测比例被稀释；
+- 修正后 20 轮 worker 探测（rebuild 之前）recall **0.9998 不变**，p99 52.7→53.4 ms（本 workload 无延迟收益），对象 244、字节 +197%；
+- 结论：边界 reassign 本身不降低 recall，但也不自动降低 p99；需要 repack + GC + pack 查询预热才可能接近 rebuild；
+- 另：reassign 表在 Python rebuild 之后失去 source proof，导致 repack 报 `repack requires a verified source snapshot`——这是 Python rebuild 路径不写 proof 的既有问题，不是 reassign 的缺陷。
