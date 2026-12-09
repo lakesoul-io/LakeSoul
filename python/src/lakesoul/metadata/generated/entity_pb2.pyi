@@ -37,7 +37,7 @@ class MetaInfo(_message.Message):
     def __init__(self, list_partition: _Optional[_Iterable[_Union[PartitionInfo, _Mapping]]] = ..., table_info: _Optional[_Union[TableInfo, _Mapping]] = ..., read_partition_info: _Optional[_Iterable[_Union[PartitionInfo, _Mapping]]] = ...) -> None: ...
 
 class TableInfo(_message.Message):
-    __slots__ = ("table_id", "table_namespace", "table_name", "table_path", "table_schema", "table_schema_arrow_ipc", "table_schema_arrow_ipc_json_hash", "properties", "partitions", "domain", "creator")
+    __slots__ = ("table_id", "table_namespace", "table_name", "table_path", "table_schema", "table_schema_arrow_ipc", "table_schema_arrow_ipc_json_hash", "properties", "partitions", "domain", "creator", "pg_schema")
     TABLE_ID_FIELD_NUMBER: _ClassVar[int]
     TABLE_NAMESPACE_FIELD_NUMBER: _ClassVar[int]
     TABLE_NAME_FIELD_NUMBER: _ClassVar[int]
@@ -49,6 +49,7 @@ class TableInfo(_message.Message):
     PARTITIONS_FIELD_NUMBER: _ClassVar[int]
     DOMAIN_FIELD_NUMBER: _ClassVar[int]
     CREATOR_FIELD_NUMBER: _ClassVar[int]
+    PG_SCHEMA_FIELD_NUMBER: _ClassVar[int]
     table_id: str
     table_namespace: str
     table_name: str
@@ -60,7 +61,8 @@ class TableInfo(_message.Message):
     partitions: str
     domain: str
     creator: str
-    def __init__(self, table_id: _Optional[str] = ..., table_namespace: _Optional[str] = ..., table_name: _Optional[str] = ..., table_path: _Optional[str] = ..., table_schema: _Optional[str] = ..., table_schema_arrow_ipc: _Optional[bytes] = ..., table_schema_arrow_ipc_json_hash: _Optional[str] = ..., properties: _Optional[str] = ..., partitions: _Optional[str] = ..., domain: _Optional[str] = ..., creator: _Optional[str] = ...) -> None: ...
+    pg_schema: str
+    def __init__(self, table_id: _Optional[str] = ..., table_namespace: _Optional[str] = ..., table_name: _Optional[str] = ..., table_path: _Optional[str] = ..., table_schema: _Optional[str] = ..., table_schema_arrow_ipc: _Optional[bytes] = ..., table_schema_arrow_ipc_json_hash: _Optional[str] = ..., properties: _Optional[str] = ..., partitions: _Optional[str] = ..., domain: _Optional[str] = ..., creator: _Optional[str] = ..., pg_schema: _Optional[str] = ...) -> None: ...
 
 class PartitionInfo(_message.Message):
     __slots__ = ("table_id", "partition_desc", "version", "commit_op", "timestamp", "snapshot", "expression", "domain", "pinned")
