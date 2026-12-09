@@ -500,6 +500,9 @@ the normal maintenance queue:
 | `LAKESOUL_VECTOR_CLUSTER_SPLIT=1` | with the switch above, split the largest live cluster of a shard |
 | `LAKESOUL_VECTOR_SPLIT_MAX_RATIO=<r>` | only split when the largest cluster is at least `r` times the shard average (`0` = explicit split trigger) |
 | `LAKESOUL_VECTOR_CLUSTER_REPACK=1` | repack all current segments of a shard into one packed object with the same cluster ids |
+| `LAKESOUL_VECTOR_CLUSTER_MERGE=1` | merge the closest small-compaction pair of a shard |
+| `LAKESOUL_VECTOR_MERGE_MAX_RATIO=<r>` | only merge when both clusters are below `r` times the shard average |
+| `LAKESOUL_VECTOR_CLUSTER_REASSIGN=1` | split the hot cluster and re-assign boundary rows among its nearest neighbours, keeping the cluster count stable |
 
 Every pass stages its writes, publishes through the existing generation/version
 catalog transaction, and invalidates the query-side snapshot; source proofs are

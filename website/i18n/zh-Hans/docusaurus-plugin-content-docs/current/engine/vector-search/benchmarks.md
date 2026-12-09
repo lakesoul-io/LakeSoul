@@ -492,6 +492,9 @@ segment 级 split 原型把一个簇的原始行按两个新 centroid 重编码
 | `LAKESOUL_VECTOR_CLUSTER_SPLIT=1` | 配合上一项，拆分 shard 中 live 行最多的簇 |
 | `LAKESOUL_VECTOR_SPLIT_MAX_RATIO=<r>` | 仅当最大簇行数 ≥ r × shard 平均值时才 split（0 = 显式触发即拆分） |
 | `LAKESOUL_VECTOR_CLUSTER_REPACK=1` | 把 shard 当前全部 segment 用相同 cluster id 重新打包成一个 pack 对象 |
+| `LAKESOUL_VECTOR_CLUSTER_MERGE=1` | 合并 shard 中最近 centroid 的小簇对 |
+| `LAKESOUL_VECTOR_MERGE_MAX_RATIO=<r>` | 两个簇都小于 r × shard 平均行数时才 merge |
+| `LAKESOUL_VECTOR_CLUSTER_REASSIGN=1` | 拆分 hot cluster，并把边界行重分配到最近邻居，保持 cluster 数不变 |
 
 每次执行都先写 staging，再通过既有 generation/version catalog 事务发布，并让查询侧 snapshot 失效；source proof 会复制，因此后续派生维护还能继续发布。实现不修改原生湖仓数据、事务、merge-on-read、CDC 或 snapshot 代码，只动向量 segment、向量 header 与向量 catalog 元数据。
 
