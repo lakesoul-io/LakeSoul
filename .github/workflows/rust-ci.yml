@@ -57,18 +57,8 @@ jobs:
       LAKESOUL_PG_USERNAME: lakesoul_test
       LAKESOUL_PG_PASSWORD: lakesoul_test
       TZ: UTC
-      # One package selection and feature set for every cargo invocation in
-      # this job, shared by all three suites. Cargo resolves features per
-      # invocation, and the selected packages' dev-deps take part in that
-      # unification; a different selection recompiles shared crates and makes
-      # the target cache incomplete. IVM features are part of the superset
-      # (production runs with them enabled).
-      TEST_ARGS: >-
-        -p lakesoul-build-info -p lakesoul-metadata-proto -p lakesoul-metadata
-        -p lakesoul-common -p lakesoul-io -p lakesoul-vector
-        -p lakesoul-datafusion -p lakesoul-console -p lakesoul-worker
-        -p postgres-lakesoul -p lakesoul-ivm -p lakesoul
-        --features lakesoul-ivm/distributed,lakesoul-datafusion/ivm
+      # TEST_ARGS is defined by the shared build-host-testfast-superset action
+      # below, so every consumer compiles the same package/feature graph.
     services:
       # Label used to access the service container
       postgres:
@@ -167,17 +157,13 @@ jobs:
           ./script/meta_init_for_local_test.sh -j 1
       - name: Install Protoc
         uses: ./.github/actions/setup-protoc
-      # The merged contracts binary runs every PG-wire suite in one process;
-      # cap libtest threads so the shared metadata PG server is not exhausted
-      # on runners with many cores.
       # Compile every test target with the one shared TEST_ARGS so the target
       # cache is complete for all suites. Running subsets below reuses these
       # artifacts; --tests is avoided on legacy/v2 because it would also run
-      # ivm_contracts (owned by the ivm suite).
-      - name: Build all test targets
-        run: |
-          read -r -a test_args <<< "$TEST_ARGS"
-          cargo test --profile test-fast "${test_args[@]}" --lib --bins --tests --jobs 4 --no-run
+      # ivm_contracts (owned by the ivm suite). The contracts binary runs every
+      # PG-wire suite in one process, so the test steps below cap libtest
+      # threads to avoid exhausting the shared metadata server.
+      - uses: ./.github/actions/build-host-testfast-superset
       - name: Test legacy merge
         if: matrix.suite == 'legacy'
         env:
