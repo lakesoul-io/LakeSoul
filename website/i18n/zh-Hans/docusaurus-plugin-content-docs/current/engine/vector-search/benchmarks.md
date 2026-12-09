@@ -458,3 +458,26 @@ Deep exact：nprobe=32 16.0 QPS / 56.9ms / batch 29.7 / recall 0.9664 / first 10
 - SIFT 的 pgwire 已包含在上表（本次重测前已恢复 HDF5）。
 
 存储说明：本节与前面所有结果都是 **MinIO（`s3://lakesoul-bench2`）+ PostgreSQL 元数据**。
+
+## Cluster 局部维护（原型）
+
+索引把 centroid 目录写入 content-addressed selector 对象
+（`_selectors/<sha256>.bin`），由索引 header 引用；旧版本写出的 header 回退到固定
+`selector_v1.bin`，因此升级不重写已有索引，也不修改湖仓原生元数据。
+
+segment 级 split 原型把一个簇的原始行按两个新 centroid 重编码
+（`build_cluster_segments`），替换旧 cluster id，并复用现有的 generation/version
+事务发布（`commit_vector_cluster_layout_replacement`）。与同一份数据的生产 k-means
+构建对比（20 条 query，top-10，nprobe=32）：
+
+| 数据集 | n | 维度 | nlist | hot rows | 索引构建 | split 规划+重编码 | split 写字节 | 写放大 | baseline recall | split recall | baseline p99 | split p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| SIFT | 100k | 128 | 256 | 1739 | 0.184 s | 11.4 ms | 175 KB | 1.72% | 0.9650 | 0.9650 | 226.6 us | 213.7 us |
+| SIFT | 1M | 128 | 1024 | 8014 | 3.197 s | 95.8 ms | 802 KB | 0.80% | 0.9500 | 0.9500 | 690.8 us | 693.1 us |
+| GIST | 100k | 960 | 256 | 1662 | 1.885 s | 0.353 s | 1.48 MB | 1.65% | 0.9700 | 0.9650 | 796.5 us | 733.9 us |
+
+说明：
+
+- split 原型在进程内、segment 层评估，尚未由 maintenance worker 调度，因此这些不是对象存储端到端查询数字；
+- 三次实测 recall 都在 0.5pt 预算内（SIFT 完全一致，GIST 恰好 0.5pt）；
+- 不涉及任何原生表、事务、merge-on-read、CDC 或 snapshot 代码：只改向量 segment、向量 header 和向量专属 catalog 字段。

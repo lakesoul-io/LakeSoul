@@ -458,3 +458,33 @@ Notes:
 - SIFT over pgwire is included in the table above (the HDF5 file was restored for this rerun).
 
 Storage note: this section and all previous ones use **MinIO (`s3://lakesoul-bench2`) + PostgreSQL metadata**.
+
+## Cluster-local maintenance (prototype)
+
+The index stores centroids in a content-addressed selector object
+(`_selectors/<sha256>.bin`) referenced by the index header; headers written by
+older versions fall back to the fixed `selector_v1.bin`, so upgrading does not
+rewrite existing indexes and does not touch native lakehouse metadata.
+
+A segment-level split prototype re-encodes one cluster's raw rows under two new
+centroids (`build_cluster_segments`), replaces the old cluster ids, and
+publishes the result with the existing generation/version transaction
+(`commit_vector_cluster_layout_replacement`).  Measured against the production
+k-means build of the same data (20 queries, top-10, nprobe=32):
+
+| Dataset | n | dim | nlist | hot rows | index build | split plan + re-encode | split write | write amp | baseline recall | split recall | baseline p99 | split p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| SIFT | 100k | 128 | 256 | 1739 | 0.184 s | 11.4 ms | 175 KB | 1.72% | 0.9650 | 0.9650 | 226.6 us | 213.7 us |
+| SIFT | 1M | 128 | 1024 | 8014 | 3.197 s | 95.8 ms | 802 KB | 0.80% | 0.9500 | 0.9500 | 690.8 us | 693.1 us |
+| GIST | 100k | 960 | 256 | 1662 | 1.885 s | 0.353 s | 1.48 MB | 1.65% | 0.9700 | 0.9650 | 796.5 us | 733.9 us |
+
+Notes:
+
+- the split prototype is evaluated in-process on the segment layer; it is not
+  yet scheduled by the maintenance worker, so these are not end-to-end
+  object-store query numbers;
+- recall stays within the 0.5-point budget on all three runs (SIFT is exact,
+  GIST is exactly 0.5 points);
+- no native table, transaction, merge-on-read, CDC or snapshot code is involved:
+  only vector segments, the vector header and vector-specific catalog fields
+  change.
