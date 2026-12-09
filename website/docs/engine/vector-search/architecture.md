@@ -312,9 +312,11 @@ correct): missing index, `key_kind` mismatch, exact-only metric, or unknown shap
 All caches are **per process**: they reduce latency, and the object store is the
 source of truth.
 
+> L2 is **not a single cache**: the shared disk cache (`LAKESOUL_CACHE_SIZE`) and the index segment cache (`LAKESOUL_INDEX_SSD_BYTES`) both belong to L2 with independent budgets; the index cache is not a third tier.
+
 ```text
 L1 process memory : parsed index, lazy clusters, snapshots, decoded blocks
-L2 local SSD      : shared DiskCache + optional whole-file index cache
+L2 local SSD      : shared DiskCache + index segment cache (independent budgets)
 L3 object store   : data files + _vector_index/...  (source of truth)
 ```
 
@@ -381,19 +383,19 @@ cache.
 Capacity is enforced per process with weighted LRU eviction (not a global quota);
 keys carry the object-store identity token, so endpoints never share entries.
 
-### 5.4 L2: optional index segment cache
+### 5.4 L2: index segment cache (enable in production)
 
 Index segments are immutable whole files. Caching them on local SSD lets a lazy
 cluster load them through `mmap` instead of downloading the whole segment from
 object storage; this is what enables the core-only layout.
 
 - Granularity is a **whole index file** (segment / mutation sidecar), not a 4 MiB data page.
-- `LAKESOUL_INDEX_SSD_BYTES` sets the budget; `0`/unset disables it (expert override, independent of the shared L2).
+- `LAKESOUL_INDEX_SSD_BYTES` sets the budget; `0`/unset disables it (independent of the shared L2). **This cache is the prerequisite for the fast path and should be enabled in production**; without it every cluster decodes resident.
 - `LAKESOUL_INDEX_SSD_DIR` defaults to `<LAKESOUL_CACHE_PATH>/index-cache`.
 - Build writes segments into this cache; reads `mmap` the local file when present and fall back to the object store otherwise.
 - Single-segment cluster with a cache hit: L1 keeps only the core (binary codes, ids, scalars) and candidate ex bytes are sliced zero-copy; multi-segment (base + delta) clusters or cache misses decode resident.
 - Writes go through a temporary file, `fsync` and atomic `rename`; eviction unlinks the file; after a restart the directory is adopted lazily and trimmed to the budget.
-- Size it to at least the index size (GIST 883MB, Deep 1.50GB). Under-sizing leaves the excess clusters resident and lowers throughput; the default `0` disables it entirely.
+- Size it to at least the index size (GIST 883MB, Deep 1.50GB). Under-sizing leaves the excess clusters resident and lowers throughput.
 
 The cache only affects the read path, never correctness: missing, corrupt or
 checksum-failing files fall back to resident decoding.

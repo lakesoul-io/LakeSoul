@@ -170,7 +170,7 @@ SQL / Python / pgwire / batch
   → 规划器识别 ORDER BY 距离 LIMIT k（或 batch 入口）
   → resolve shard 得到 ResolvedIndex（commit_id / header / segments / mutation）
   → 取读租约（索引不在进程缓存时）
-  → 加载索引（L1/L2/IndexSsdCache，miss 时读对象存储）
+  → 加载索引（L1/L2，L2 含索引段缓存；miss 时读对象存储）
   → ANN 探测 nprobe 个 cluster → 候选 IndexKey + 索引距离
   → 未覆盖文件精确补算
   → 按 (key, birth_version) 去重，过滤 mutation 掩码
@@ -231,10 +231,12 @@ if pending 非空:
 | 层 | 内容 | 介质 | 作用 |
 |---|---|---|---|
 | L1 | 已解析索引、lazy cluster、查询快照、decoded block、block source / 文件句柄 | 进程内存 | 热查询零解析/零 IO |
-| L2 | 通用 DiskCache（数据页 / PK key index / decoded block）+ 可选 IndexSsdCache（索引整文件） | 本地 SSD | 冷进程避免重复下载 |
+| L2 | 两个独立预算的子缓存：通用 DiskCache（数据页 / PK key index / decoded block）+ 索引段缓存（v2 segment 字节，启用 core/ex 拆分） | 本地 SSD | 冷进程避免重复下载；索引段命中后可 mmap 零拷贝 |
 | L3 | 数据文件与 `_vector_index/` 对象 | 对象存储 | source of truth |
 
 L1 / L2 只影响速度，对象存储是唯一事实来源；所有缓存条目都可以在任意时刻丢弃并从 L3 重新构建。
+
+> L2 **不是单一缓存**：通用 DiskCache（`LAKESOUL_CACHE_SIZE`）与索引段缓存（`LAKESOUL_INDEX_SSD_BYTES`）同属 L2、各有独立预算，不是第三级缓存。
 
 ### 5.1 L1：eager parsed index cache
 
@@ -281,17 +283,17 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 
 同一进程内重建缓存实例仍能命中已有 L2 文件，因为同一 `ObjectStore` 分配期间 token 稳定。
 
-### 5.5 可选：IndexSsdCache（索引段本地缓存）
+### 5.5 索引段本地缓存（生产建议启用）
 
 索引段是不可变整文件；把它缓存在本地 SSD 后，lazy 模式下的 cluster 可以直接 mmap，而不必每次从对象存储整段下载。这是“core 常驻 + ex 零拷贝”的前提。
 
 - 缓存粒度是**整个索引文件**（segment / mutation），不是 4 MiB 数据页；
-- `LAKESOUL_INDEX_SSD_BYTES` 设置容量后启用（默认 0 = 关闭；预算独立于通用 L2）；
+- `LAKESOUL_INDEX_SSD_BYTES` 设置容量后启用（默认 0 = 关闭；预算独立于通用 L2）。**这是 fast path 的前提，生产环境应启用**；关闭时所有簇走 resident。
 - 目录 `LAKESOUL_INDEX_SSD_DIR`，默认 `<LAKESOUL_CACHE_PATH>/index-cache`；
 - build 阶段会把 segment 同步写入该缓存；读取时优先 mmap 本地文件，命中失败再回源对象存储；
 - 单 segment 簇且文件命中：L1 只保留 core（binary/ids/标量），候选 ex 按偏移从 mmap 零拷贝切片；多 segment（base + delta）簇或文件未命中：整段 resident 解码；
 - 写入流程：临时文件 → `fsync` → 原子 `rename`；eviction 删除本地文件；启动时惰性 adopt，按预算裁剪；
-- 容量建议 ≥ 索引字节数（GIST 883MB、Deep 1.50GB）。不足时超出部分走 resident，QPS 会下降；默认 0 时全部 resident。
+- 容量建议 ≥ 索引字节数（GIST 883MB、Deep 1.50GB）。不足时超出部分走 resident，QPS 会下降。
 
 缓存只影响读取路径，不影响正确性：文件缺失、损坏或校验失败都会回退 resident 解码。
 
