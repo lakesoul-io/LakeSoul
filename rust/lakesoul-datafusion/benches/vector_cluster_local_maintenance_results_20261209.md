@@ -444,3 +444,22 @@ GC 现在**能扫描到 160 个旧对象**（不再全 shard deferred），但 `
 - 修正后 20 轮 worker 探测（rebuild 之前）recall **0.9998 不变**，p99 52.7→53.4 ms（本 workload 无延迟收益），对象 244、字节 +197%；
 - 结论：边界 reassign 本身不降低 recall，但也不自动降低 p99；需要 repack + GC + pack 查询预热才可能接近 rebuild；
 - 另：reassign 表在 Python rebuild 之后失去 source proof，导致 repack 报 `repack requires a verified source snapshot`——这是 Python rebuild 路径不写 proof 的既有问题，不是 reassign 的缺陷。
+
+## 26. 纯 worker 路径的 reassign → repack → GC 收敛探测（本轮）
+
+**不经 Python rebuild**，30k SIFT、deferred verified 表：
+
+| 阶段 | QPS / p50 / p99 | recall@100 | S3 字节 | `.seg` 对象 |
+|---|---:|---:|---:|---:|
+| base | 20.8 / 48.0 / **51.75 ms** | **1.0000** | 6.81 MB | 4 |
+| 10 轮 reassign | 21.0 / 47.3 / **51.84 ms** | **1.0000** | 13.51 MB | 124 |
+| 1 次 gen-bump repack | 20.7 / 47.0 / **65.06 ms（cold）** | **1.0000** | 19.26 MB | 128 |
+| 等待 300s 后 GC（6 次） | 21.1 / 47.2 / **52.48 ms** | **1.0000** | 19.26 MB | 176（探测脚本口径） |
+
+结论：
+
+- **纯 worker 路径 recall 保持 1.0000**；
+- repack 的 catalog 发布成功（worker 1.64 s，4 shard）、recall 不变；
+- p99 在 repack 后冷读升到 65 ms，GC 后回到 52.5 ms；
+- **GC 仍未删除旧 generation 对象**（`objects_deleted=0`）：本表 gen2 当前、gen1 superseded 且 `gc_keep_generations` 默认 1，理论上应可删；但显式 sweep 扫描数为 0，说明 `collect_gc_targets`/admission 在表属性变更后没有把该 shard 列为 target（前一张 gen4 表曾成功删除 160 个对象）；
+- 需要单独排查 GC target/admission 的表属性/指纹条件，之后再验证最终对象/字节收敛。
