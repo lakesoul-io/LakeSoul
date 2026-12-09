@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::mem::size_of;
 
+use object_store::ObjectStoreExt;
 use object_store::path::Path;
 use thiserror::Error;
 
@@ -953,4 +954,68 @@ fn known_coverage_union(source_segments: &[SegmentEntry]) -> Vec<String> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// Repack every encoded segment of one shard into a single pack object.
+///
+/// The centroid/codebook layout is unchanged: segments are read (individual
+/// objects or existing pack refs), re-serialized and concatenated into one new
+/// pack. Catalog entries point at `<pack>#<offset>:<len>` ranges, so a shard
+/// with many split-created segments collapses back to one data object without
+/// retraining. The caller publishes the returned entries through the repack
+/// layout mode; old objects become garbage only after that commit.
+pub async fn repack_encoded_shard(
+    source: &IndexStore,
+    output: &IndexStore,
+    header: &IndexHeader,
+    segments: &[SegmentEntry],
+) -> Result<(Vec<SegmentEntry>, u64), String> {
+    use crate::rabitq::segment::{
+        pack_filename, pack_segment_ref, read_segment_full, serialize_segment_auto,
+    };
+    const CONTEXT: &str = "repack_encoded_shard";
+    if segments.is_empty() {
+        return Err(format!("{CONTEXT}: no segments to repack"));
+    }
+    let pack_name = pack_filename();
+    let mut bytes = Vec::new();
+    let mut out = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let data = read_segment_full(source, &segment.segment_filename)
+            .await
+            .map_err(|error| format!("{CONTEXT}: read {}: {error}", segment.segment_filename))?;
+        if data.cluster_id != segment.cluster_id
+            || data.ids.len() != segment.num_vectors as usize
+        {
+            return Err(format!(
+                "{CONTEXT}: segment {} does not match its catalog entry",
+                segment.segment_filename
+            ));
+        }
+        let serialized = serialize_segment_auto(&data, 0);
+        let offset = bytes.len() as u64;
+        let len = serialized.len() as u64;
+        bytes.extend_from_slice(&serialized);
+        out.push(SegmentEntry {
+            cluster_id: segment.cluster_id,
+            segment_version: 0,
+            segment_filename: pack_segment_ref(&pack_name, offset, len),
+            num_vectors: data.ids.len() as u32,
+            file_size: len,
+            data_files: segment.data_files.clone(),
+            birth_version: segment.birth_version,
+        });
+    }
+    let total = bytes.len() as u64;
+    output
+        .store
+        .put(&output.full_path(&pack_name), bytes.into())
+        .await
+        .map_err(|error| format!("{CONTEXT}: write pack: {error}"))?;
+    if crate::cache_config::config().index_ssd_bytes() > 0 {
+        // The pack is large; warm it lazily on the first query instead of
+        // copying every byte into the SSD cache now.
+        let _ = header;
+    }
+    Ok((out, total))
 }

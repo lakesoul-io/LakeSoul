@@ -197,3 +197,24 @@
 - **recall 保持 0.9998**，满足“不退化”；
 - **`.seg` 对象数 4→164、索引字节 +175%**：每个 split 新增 2 个对象、旧对象在 GC 前仍在 S3，说明 split 解决布局但会放大对象数与写放大；p99 略降（52.9→50.5 ms），仍远不如 rebuild 的 17.7 ms，因此 split 之后必须配合 **merge/compact 与对象打包**；
 - 派生 publication 的 source proof 链已修复（layout 模式允许 header 变化，仍校验 codebook/schema 一致），连续 split 可发布。
+
+## 13. split 后 repack（同一 codebook，重新打包）本轮实现
+
+- `repack_encoded_shard`：读取 shard 当前全部 segment（含 split 产生的小对象与已有 pack ref），不重训、不改变 centroid，把序列化 bytes 串成一个新 pack，catalog 用 `<pack>#<offset>:<len>` 引用；
+- `commit_vector_cluster_repack`：`Repack` 发布模式，选中当前全部 segment，输出同一 cluster id 集合的 v0 条目，原子 version+1；
+- worker `LAKESOUL_VECTOR_CLUSTER_REPACK=1` 触发。
+
+30k SIFT、split 80 次后（来自 §12）再执行 12 轮 repack：
+
+| 阶段 | QPS / p50 / p99 | recall@100 | 索引字节（S3，含未 GC 旧对象） | S3 `.seg` 对象 |
+|---|---:|---:|---:|---:|
+| base | 20.9 / 48.0 / 49.89 ms | 0.9998 | 6.81 MB | 4 |
+| 80 次 split 后 | 21.2 / 46.9 / 52.56 ms | 0.9998 | 18.77 MB | 164 |
+| 12 轮 repack 后 | 20.8 / 47.6 / 57.91 ms | 0.9998 | 36.23 MB | 176 |
+| 全量 rebuild 后 | 73.8 / 13.4 / 15.81 ms | 0.9852 | — | — |
+
+结论与限制：
+
+- repack **catalog 层成功**：每个 shard 的 276 个 catalog 条目收敛到 1 个 pack 对象内的字节区间，recall 保持 0.9998；
+- 但因为 **旧 segment/ pack 尚未 GC**，S3 字节与对象数继续增长，且本探测连续 repack 同一 shard 12 次（`--once` 每轮只处理一个 shard/claim），p99 反而升到 57.9 ms（旧对象冷读 + nlist 从 256 增至 276 + repack 后 L2 未预热）；
+- 需要 **one-shot repack + vector GC** 才能验证对象数/字节/p99 的收敛；本轮只证明 repack 发布路径与 recall 正确性，尚不足以宣称性能收益。

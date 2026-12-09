@@ -1318,7 +1318,7 @@ pub async fn consolidate_claimed_vector_clusters(
     use lakesoul_metadata::index_catalog::{
         VectorClusterLayoutReplacement, VectorRunReplacement,
     };
-    use lakesoul_vector::compaction::compact_encoded_cluster;
+    use lakesoul_vector::compaction::{compact_encoded_cluster, repack_encoded_shard};
     use lakesoul_vector::rabitq::cluster_maintenance::{
         build_cluster_segments, split_cluster,
     };
@@ -1410,6 +1410,83 @@ pub async fn consolidate_claimed_vector_clusters(
             let Some(view) = snapshot.index_views.get(&prefix) else {
                 continue;
             };
+            if std::env::var("LAKESOUL_VECTOR_CLUSTER_REPACK")
+                .is_ok_and(|value| value == "1")
+            {
+                let source = IndexStore::new(store.clone(), prefix.clone());
+                let header = IndexHeader::deserialize(&view.header)?;
+                let staging = format!(
+                    "_builds/{}-{}",
+                    claim.lease_token,
+                    uuid::Uuid::new_v4().simple()
+                );
+                if !client
+                    .register_index_staging(claim, &prefix, &staging)
+                    .await?
+                {
+                    bail!("repack claim expired before staging registration");
+                }
+                let output = IndexStore::new(
+                    store.clone(),
+                    format!("{}/{staging}", prefix.trim_end_matches('/')),
+                );
+                let core_segments = crate::vector_batch::segment_entries(view);
+                let (repacked, _bytes) = repack_encoded_shard(
+                    &source,
+                    &output,
+                    &header,
+                    &core_segments,
+                )
+                .await
+                .map_err(|error| report!("repack shard: {error}"))?;
+                let mut replacements = to_catalog_segments(&repacked);
+                for segment in &mut replacements {
+                    segment.filename = format!("{staging}/{}", segment.filename);
+                    segment.birth_version = view.version;
+                }
+                let coverage: Vec<String> = view
+                    .segments
+                    .iter()
+                    .flat_map(|segment| segment.data_files.iter().cloned())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                for segment in &mut replacements {
+                    if segment.data_files.is_empty() {
+                        segment.data_files = coverage.clone();
+                    }
+                }
+                read_views.ensure_valid()?;
+                if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                    println!(
+                        "REPACK_COMMIT_TRY prefix={prefix} selected={} outputs={}",
+                        view.segments.len(),
+                        replacements.len()
+                    );
+                }
+                let committed = catalog
+                    .commit_vector_cluster_repack(
+                        &prefix,
+                        lakesoul_metadata::index_catalog::VectorClusterRepack {
+                            cut: view,
+                            cut_lease_id: read_views.lease_id,
+                            selected: &view.segments,
+                            replacements: &replacements,
+                            staging_prefix: &staging,
+                        },
+                        claim,
+                    )
+                    .await?;
+                read_views.ensure_valid()?;
+                if committed.version <= view.version {
+                    bail!("repack publication was discarded");
+                }
+                crate::datasource::file_format::vector_search_exec::invalidate_snapshot_prefix(
+                    &prefix,
+                );
+                published += 1;
+                continue;
+            }
             if split_mode {
                 // ---- split the largest cluster of this shard ----
                 let source = IndexStore::new(store.clone(), prefix.clone());
