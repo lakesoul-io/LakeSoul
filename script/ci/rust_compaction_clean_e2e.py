@@ -560,11 +560,14 @@ def scenario_protected_discard(catalog, mirror, *, use_tag):
         catalog.drop_table(name, if_exists=True)
 
 
-def scenario_blob(catalog, mirror):
+def scenario_blob(catalog, mirror, file_format):
+    suffix = ".parquet" if file_format == "parquet" else ".vortex"
+
     def check_rust_blob(table, name, base, before):
         original = scenarios._data_files(before)
         packs = {path for path in before if path.endswith(".blob")}
-        assert original and packs
+        assert original and all(path.endswith(suffix) for path in original)
+        assert packs
         assert all(f"{path}.blobref" in before for path in original)
         seed_mirror(catalog, mirror, name)
         scenarios._wait_for(
@@ -599,6 +602,8 @@ def scenario_blob(catalog, mirror):
             f"expected a rewrite: active={active}, original={original}"
         )
 
+        assert all(path.endswith(suffix) for path in outputs), outputs
+
         def retired_pairs_removed():
             current = scenarios._list_files(base)
             return all(
@@ -622,7 +627,10 @@ def scenario_blob(catalog, mirror):
             )
 
     scenarios.scenario_blob(
-        catalog, warehouse=WAREHOUSE, rust_blob_check=check_rust_blob
+        catalog,
+        warehouse=WAREHOUSE,
+        rust_blob_check=check_rust_blob,
+        file_format=file_format,
     )
 
 
@@ -1128,7 +1136,8 @@ def run() -> None:
             wait_for_broadcast=False,
             history_age_ms=2 * 86_400_000,
         )
-        scenario_blob(catalog, mirror)
+        for file_format in ("parquet", "vortex", "vortex-compact"):
+            scenario_blob(catalog, mirror, file_format)
         mirror_lag = scenario_mirror_lag_compaction(catalog, mirror, compaction)
         try:
             scenario_clean_anchor_with_appends(catalog, mirror_lag)
