@@ -60,10 +60,13 @@ inside an explicit transaction block.
 | --- | --- |
 | Table owner | No, unless the table is `FORCE` |
 | Space administrator | Never; the administrator is the superuser analogue |
+| Global RLS bypass (`rolsuper`, `rolbypassrls`, `base_super_admin_role` member) | Never |
+| Domain-scoped bypass (`ALTER USER ... BYPASSRLS`) | Never, for tables in that domain |
 | Any other user who can see the table | Yes |
 
 `FORCE` makes the owner subject to the table's policies too. A space
-administrator still bypasses them.
+administrator, a global bypass and a domain-scoped bypass still bypass them.
+`BYPASSRLS` skips row policies only; table and column privileges still apply.
 
 ### Policies
 
@@ -125,7 +128,8 @@ Evaluation follows PostgreSQL:
 the proposed rows pass the `INSERT` `WITH CHECK` policies, a matched row must
 pass the `UPDATE` `USING` and `WITH CHECK` policies, and a row that fails
 either returns `42501`. The legacy full-row form on CDC or custom-merge tables
-is still refused. `DO NOTHING` is allowed: it needs no `SELECT` or `UPDATE`
+is still refused unless the caller bypasses RLS (see below). `DO NOTHING` is
+allowed: it needs no `SELECT` or `UPDATE`
 policy, the proposed rows still pass the `INSERT` `WITH CHECK` policies, and a
 conflicting row is skipped. `INSERT ... RETURNING` and `UPDATE ... RETURNING`
 are allowed; the write itself is still governed by the command policies, and
@@ -168,9 +172,10 @@ RESET row_security;
 
 - `on` (the default) evaluates policies.
 - `off` is allowed only when no policy would be applied to the statement, for
-  example because the caller owns the table and the table is not `FORCE`. When a
-  policy *would* apply, the statement is refused with `42501` instead of
-  silently returning unfiltered rows, matching PostgreSQL.
+  example because the caller owns the table and the table is not `FORCE`, or
+  because the caller has a global or domain-scoped RLS bypass. When a policy
+  *would* apply, the statement is refused with `42501` instead of silently
+  returning unfiltered rows, matching PostgreSQL.
 - `force` is not accepted; `FORCE` is a table property. `SET LOCAL
   row_security` is refused; use `SET row_security`.
 
@@ -385,12 +390,12 @@ the transfer.
 - `INSERT ... ON CONFLICT DO UPDATE` applies the INSERT `WITH CHECK` and the
   UPDATE `USING`/`WITH CHECK` policies; a matched row that fails either returns
   `42501`. `DO NOTHING` is supported. The legacy full-row upsert on CDC or
-  custom-merge tables is still refused under RLS.
+  custom-merge tables is still refused under RLS unless the caller bypasses RLS.
 - `lakesoul_vector_search_batch` and
   `lakesoul_vector_search_batch_from_table` require table-level `SELECT` and
   are refused with `0A000` on a table subject to RLS, because their physical
-  index scan cannot apply row policies. A column-only grant is also refused
-  (`42501`). The ordinary `ORDER BY vector_distance(...)` path keeps the normal
+  index scan cannot apply row policies; a caller who bypasses RLS and holds
+  table-level `SELECT` is allowed. A column-only grant is refused (`42501`). The ordinary `ORDER BY vector_distance(...)` path keeps the normal
   row and column checks.
 - Policy expressions cannot contain subqueries, aggregates, window functions,
   set-returning functions or volatile functions.
@@ -406,11 +411,22 @@ the transfer.
 - `ALTER USER ... NOLOGIN|LOGIN` disables or re-enables a user in the
   caller's domain through `domain_user.disabled`; a new connection stops within
   the five-second directory cache, while existing connections are not closed.
-  `DROP USER` is refused with `0A000`; `PASSWORD` and `VALID UNTIL` are not
-  handled by pg-wire. A real PostgreSQL role's `NOLOGIN` and `VALID UNTIL` are
-  checked when a new `--rbac` connection is established. `BYPASSRLS`,
-  `NOINHERIT`, `CONNECTION LIMIT` and `rolconfig` are exposed in `pg_roles` but
-  are not enforced yet.
+  `ALTER USER ... BYPASSRLS|NOBYPASSRLS` grants or revokes a domain-scoped RLS
+  bypass in the caller's domain and records `bypass_rls_by` / `bypass_rls_at`
+  in `domain_user`. `DROP USER` is refused with `0A000`; `PASSWORD` and
+  `VALID UNTIL` are not handled by pg-wire. A real PostgreSQL role's `NOLOGIN`
+  and `VALID UNTIL` are checked when a new `--rbac` connection is established.
+- RLS bypass is enforced for the effective user. A global bypass applies to
+  every table: a real PostgreSQL `rolsuper` / `rolbypassrls`, or membership in
+  `base_super_admin_role` (created `WITH BYPASSRLS` by `meta_rbac_init.sql`).
+  A domain-scoped bypass applies only to tables in that domain. Bypass skips
+  row policies for both reads and writes, including `FORCE ROW LEVEL SECURITY`,
+  but does not bypass table or column privileges, and column-only direct file
+  access stays fail-closed. `SET ROLE` uses the effective role's attributes.
+  The domain flag is not shown by `pg_roles.rolbypassrls`; inspect
+  `domain_user` (or its audit columns) as a metadata administrator.
+  `NOINHERIT`, `CONNECTION LIMIT` and `rolconfig` are still exposed in
+  `pg_roles` but are not enforced.
 - `information_schema.role_table_grants` and `role_column_grants` mirror the
   session user's table/column privileges; `applicable_roles` lists direct
   memberships and `enabled_roles` the current role plus inherited roles. The

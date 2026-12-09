@@ -336,7 +336,7 @@ pg-wire 增加逻辑用户目录，同时 `CREATE USER` 创建真实 PostgreSQL 
 ```text
 domain(domain, creator, ...)
 lakesoul_user(user_name, created_by_domain, ...)
-domain_user(domain, user_name, disabled, ...)
+domain_user(domain, user_name, disabled, bypass_rls, bypass_rls_by, bypass_rls_at, ...)
 ```
 
 - `CREATE USER [IF NOT EXISTS] name [WITH] PASSWORD '...'` 只由 cluster 写入
@@ -354,8 +354,11 @@ domain_user(domain, user_name, disabled, ...)
   新连接在 5 秒目录缓存内生效，已建立的连接不会主动断开。
 - `ALTER USER ... PASSWORD` / `VALID UNTIL` 不由 pg-wire 处理；`DROP USER`
   返回 `0A000`。真实 role 的 `NOLOGIN` / `VALID UNTIL` 会在新建 `--rbac`
-  连接时检查；`BYPASSRLS` / `NOINHERIT` / `CONNECTION LIMIT` / `rolconfig`
-  仍未执行。
+  连接时检查。`ALTER USER ... BYPASSRLS/NOBYPASSRLS` 由域管理员在调用者的域内
+  授予/回收域级 RLS bypass，并把 `bypass_rls_by` / `bypass_rls_at` 写入
+  `domain_user`。全局 RLS bypass 来自真实 role 的 `rolsuper` /
+  `rolbypassrls` 或 `base_super_admin_role` 成员；表/列 ACL 仍生效。
+  `NOINHERIT` / `CONNECTION LIMIT` / `rolconfig` 仍未执行。
 
 ### 5.3 Federation ACL
 
@@ -655,7 +658,14 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   分析器的 SELECT 行策略（否则隐藏行会被误判为新键），由显式 assert 检查
   UPDATE 策略。`DO NOTHING` 允许；`DO NOTHING ... RETURNING` 对每个提议行
   应用 INSERT `WITH CHECK`，返回行经过 SELECT 策略和列级授权，不应用 UPDATE
-  策略。CDC / custom-merge 的 legacy 全行 upsert 仍拒绝。
+  策略。CDC / custom-merge 的 legacy 全行 upsert 在调用者受 RLS 约束时仍
+  拒绝；调用者具备全局或该域的 RLS bypass 时按 owner/admin 同类放行。
+- RLS bypass 按 effective user 判定：`rolsuper` / `rolbypassrls` /
+  `base_super_admin_role` 成员为全局 bypass；`domain_user.bypass_rls` 只对
+  该 domain 的表生效。它跳过读写的行策略（含 `FORCE`），但不绕过表/列
+  ACL，列级直连仍 fail-closed。域级 flag 不出现在 `pg_roles`，审计字段
+  `bypass_rls_by` / `bypass_rls_at` 记录授权人和时间；`NOINHERIT`、
+  `CONNECTION LIMIT`、`rolconfig` 仍未执行。
 - `lakesoul_vector_search_batch` / `lakesoul_vector_search_batch_from_table`
   在 `--rbac` 下通过 `VectorBatchGuard` 要求表级 SELECT，并拒绝受 RLS 约束的
   目标表或 query 源表（`0A000`）；只有列级授权时返回 `42501`。这些函数的
@@ -708,6 +718,10 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
 - 升级时先执行 metadata 迁移（`meta_init.sql` 或
   `script/metadata-migrations/V4000001__release_4_1_0.sql`），再重跑
   `script/meta_rbac_init.sql`；存量表默认 RLS 关闭，无需数据迁移。
+- 本分支给 `domain_user` 增加 `bypass_rls` / `bypass_rls_by` /
+  `bypass_rls_at`。已有 4.1 预发布库如果已经执行过 V4000001，需要单独执行该文件
+  里的 `alter table domain_user add column if not exists ...`（或重建测试库），
+  再重跑 `meta_rbac_init.sql` 安装新的 bypass 函数。
 - `rust/postgres-lakesoul/tests/contracts/rls_contract.rs` 覆盖读策略、
   FORCE/owner、`row_security=off`、permissive/restrictive 角色、列级
   SELECT/INSERT/UPDATE、UPDATE/DELETE 策略、COPY FROM、prepared plan
@@ -724,3 +738,6 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
 - `on_conflict_do_nothing_contract` 覆盖 RLS 表上的 `DO NOTHING`；
   `do_nothing_under_rls_contract` 覆盖 `DO NOTHING ... RETURNING` 的 INSERT
   `WITH CHECK`、SELECT 策略和冲突行跳过。
+- `domain_bypass_rls_contract` 覆盖域管理员授权/撤销、`bypass_rls_by/at`
+  审计、CDC legacy upsert 放行和 S3 proxy 直连判断；
+  `global_bypass_rls_contract` 覆盖 `base_super_admin_role` 成员的全局 bypass。

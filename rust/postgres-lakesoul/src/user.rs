@@ -225,10 +225,13 @@ impl UserStatementHook {
     ) -> PgWireResult<Option<ParsedAlterUser>> {
         let AlterRoleOperation::WithOptions { options } = operation else {
             return Err(feature_not_supported(
-                "ALTER USER only supports LOGIN and NOLOGIN".to_string(),
+                "ALTER USER only supports LOGIN/NOLOGIN and \
+                 BYPASSRLS/NOBYPASSRLS"
+                    .to_string(),
             ));
         };
         let mut login = None;
+        let mut bypass_rls = None;
         for option in options {
             match option {
                 RoleOption::Login(value) => {
@@ -239,22 +242,32 @@ impl UserStatementHook {
                         ));
                     }
                 }
+                RoleOption::BypassRLS(value) => {
+                    if bypass_rls.replace(*value).is_some() {
+                        return Err(feature_not_supported(
+                            "ALTER USER specifies BYPASSRLS or NOBYPASSRLS more \
+                             than once"
+                                .to_string(),
+                        ));
+                    }
+                }
                 other => {
                     return Err(feature_not_supported(format!(
-                        "ALTER USER option {other} is not supported; use LOGIN \
-                         or NOLOGIN"
+                        "ALTER USER option {other} is not supported; use \
+                         LOGIN/NOLOGIN or BYPASSRLS/NOBYPASSRLS"
                     )));
                 }
             }
         }
-        let Some(login) = login else {
+        if login.is_none() && bypass_rls.is_none() {
             return Err(feature_not_supported(
-                "ALTER USER requires LOGIN or NOLOGIN".to_string(),
+                "ALTER USER requires LOGIN/NOLOGIN or BYPASSRLS/NOBYPASSRLS".to_string(),
             ));
-        };
+        }
         Ok(Some(ParsedAlterUser {
             user: normalize_ident(name)?,
             login,
+            bypass_rls,
         }))
     }
 
@@ -348,11 +361,21 @@ impl UserStatementHook {
     ) -> PgWireResult<Response> {
         reject_in_transaction(client.transaction_status(), "ALTER USER")?;
         let domain = self.manage_domain(session_context, "ALTER USER")?;
-        // This is a domain-scoped disable, not a PostgreSQL `ALTER ROLE
-        // NOLOGIN`: the same user may belong to other domains and their role
-        // may own objects. The directory row is what authentication checks.
+        // These are domain-scoped attributes, not PostgreSQL `ALTER ROLE
+        // NOLOGIN` / `BYPASSRLS`: the same user may belong to other domains and
+        // their role may own objects. The directory row is what authentication
+        // checks; `BYPASSRLS` here only affects the caller's domain.
+        let changed_by = crate::policy_rules::policy_session(session_context)
+            .map(|policy| policy.current_user())
+            .unwrap_or_else(|| self.user.clone());
         self.client
-            .set_domain_user_disabled(&domain, &parsed.user, !parsed.login)
+            .set_domain_user_attributes(
+                &domain,
+                &parsed.user,
+                parsed.login.map(|login| !login),
+                parsed.bypass_rls,
+                &changed_by,
+            )
             .await
             .map_err(|error| user_statement_error("ALTER USER", error))?;
         Ok(Response::Execution(Tag::new("ALTER ROLE")))
@@ -397,7 +420,8 @@ struct ParsedCreateUser {
 #[derive(Debug)]
 struct ParsedAlterUser {
     user: String,
-    login: bool,
+    login: Option<bool>,
+    bypass_rls: Option<bool>,
 }
 
 fn single_name(name: &ObjectName) -> PgWireResult<String> {

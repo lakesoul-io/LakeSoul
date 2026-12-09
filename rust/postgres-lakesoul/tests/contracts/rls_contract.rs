@@ -2101,6 +2101,475 @@ async fn do_nothing_under_rls_contract() -> Result<()> {
     .await
 }
 
+/// A domain administrator can grant a user a domain-scoped RLS bypass. The
+/// grant bypasses read and write policies in that domain only, records the
+/// grantor and timestamp, and leaves table/column ACLs in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn domain_bypass_rls_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            // Dedicated identities keep this fixture from changing a shared
+            // test user while other suites run in parallel.
+            let admin = unique("bypass_admin");
+            let target = unique("bypass_target");
+            let admin_token = h.token(&admin, RBAC_TEAM_A)?;
+            let target_token = h.token(&target, RBAC_TEAM_A)?;
+            let namespace = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            h.ensure_token_user(&admin_token).await?;
+            h.ensure_token_user(&target_token).await?;
+            let reference = h.connect_reference().await?;
+            reference
+                .execute(
+                    "INSERT INTO public.domain_admin(domain, user_name)
+                     VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    &[&RBAC_TEAM_A, &admin],
+                )
+                .await
+                .context("bypass-rls: make the fixture user a domain admin")?;
+
+            let alice =
+                connect_as(h, "bypass-rls-admin", &namespace, &admin, &admin_token)
+                    .await?;
+            let table = unique("bypass_rls");
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (\
+                       id BIGINT NOT NULL, \
+                       val BIGINT, \
+                       tenant TEXT NOT NULL, \
+                       op TEXT, \
+                       PRIMARY KEY (id)) \
+                     WITH (use_cdc = true, lakesoul_cdc_change_column = 'op')"
+                ))
+                .await
+                .context("bypass-rls: create CDC table")?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await
+                .context("bypass-rls: enable RLS")?;
+            for policy in [
+                format!(
+                    "CREATE POLICY ins ON {table} FOR INSERT \
+                     WITH CHECK (tenant IN ('alice', '{target}'))"
+                ),
+                format!(
+                    "CREATE POLICY sel ON {table} FOR SELECT \
+                     USING (tenant = current_user)"
+                ),
+                format!(
+                    "CREATE POLICY upd ON {table} FOR UPDATE \
+                     USING (tenant = current_user) \
+                     WITH CHECK (tenant = current_user)"
+                ),
+            ] {
+                alice
+                    .batch_execute(&policy)
+                    .await
+                    .context("bypass-rls: create policy")?;
+            }
+            alice
+                .batch_execute(&format!(
+                    "INSERT INTO {table} VALUES \
+                     (1, 10, 'alice', 'insert'), (3, 30, 'alice', 'insert')"
+                ))
+                .await
+                .context("bypass-rls: seed hidden rows")?;
+            alice
+                .batch_execute(&format!(
+                    "GRANT SELECT, INSERT, UPDATE ON {table} TO {target}"
+                ))
+                .await
+                .context("bypass-rls: grant the target rw")?;
+
+            let legacy = format!(
+                "INSERT INTO {table} VALUES (1, 20, '{target}', 'insert') \
+                 ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, \
+                 tenant = EXCLUDED.tenant, op = EXCLUDED.op"
+            );
+            let target_client =
+                connect_as(h, "bypass-rls-target", &namespace, &target, &target_token)
+                    .await?;
+            ensure!(
+                sqlstate(&target_client, &format!("ALTER USER {target} BYPASSRLS"))
+                    .await?
+                    == "42501",
+                "a non-administrator must not grant BYPASSRLS"
+            );
+            let ghost = unique("bypass_ghost");
+            ensure!(
+                sqlstate(&alice, &format!("ALTER USER {ghost} BYPASSRLS")).await?
+                    == "42704",
+                "the target must be a member of the caller's domain"
+            );
+            ensure!(
+                count(&target_client, &table).await? == 0,
+                "the target must not see the hidden rows before the bypass"
+            );
+            ensure!(
+                sqlstate(&target_client, &legacy).await? == "0A000",
+                "a legacy full-row upsert under RLS must be refused"
+            );
+            let before = alice
+                .query_one(
+                    &format!("SELECT val, tenant FROM {table} WHERE id = 1"),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                before.get::<_, i64>(0) == 10 && before.get::<_, String>(1) == "alice",
+                "a refused legacy upsert must not change the row: {before:?}"
+            );
+
+            // The direct-access predicate used by the S3 proxy sees the same
+            // RLS and bypass state as the pg-wire planner.
+            let table_path: String = reference
+                .query_one(
+                    "SELECT p.table_path
+                     FROM public.table_path_id p
+                     JOIN public.table_info ti ON ti.table_id = p.table_id
+                     WHERE ti.table_namespace = $1 AND ti.table_name = $2
+                     LIMIT 1",
+                    &[&namespace, &table],
+                )
+                .await
+                .context("bypass-rls: resolve the table path")?
+                .get(0);
+            let restricted = |user: &str| {
+                let reference = &reference;
+                let table_path = table_path.clone();
+                let user = user.to_string();
+                async move {
+                    reference
+                        .query_one(
+                            "SELECT public.lakesoul_direct_access_restricted_by_path(
+                                 $1, $2, $3)",
+                            &[&table_path, &user, &RBAC_TEAM_A],
+                        )
+                        .await
+                        .map(|row| row.get::<_, bool>(0))
+                }
+            };
+            ensure!(
+                restricted(&target)
+                    .await
+                    .context("bypass-rls: direct access before")?,
+                "the S3 proxy must fail closed before the bypass"
+            );
+
+            // The domain administrator grants the bypass; the audit records
+            // who changed it and when.
+            alice
+                .batch_execute(&format!("ALTER USER {target} BYPASSRLS"))
+                .await
+                .context("bypass-rls: grant BYPASSRLS")?;
+            ensure!(
+                !restricted(&target)
+                    .await
+                    .context("bypass-rls: direct access after")?,
+                "the S3 proxy should allow a bypassing table-level reader"
+            );
+            let audit = reference
+                .query_one(
+                    "SELECT bypass_rls, bypass_rls_by, bypass_rls_at IS NOT NULL
+                     FROM public.domain_user
+                     WHERE domain = $1 AND user_name = $2",
+                    &[&RBAC_TEAM_A, &target],
+                )
+                .await
+                .context("bypass-rls: read the audit fields")?;
+            ensure!(audit.get::<_, bool>(0), "the target should have bypass_rls");
+            ensure!(
+                audit.get::<_, String>(1) == admin,
+                "the audit should name the granting administrator: {audit:?}"
+            );
+            ensure!(
+                audit.get::<_, bool>(2),
+                "the audit should record the grant timestamp"
+            );
+
+            // A new connection refreshes the shared ACL entry immediately.
+            let target_bypass =
+                connect_as(h, "bypass-rls-target-2", &namespace, &target, &target_token)
+                    .await?;
+            ensure!(
+                count(&target_bypass, &table).await? == 2,
+                "the domain bypass should expose both hidden rows"
+            );
+            target_bypass
+                .batch_execute("SET row_security = off")
+                .await
+                .context("bypass-rls: row_security=off with bypass")?;
+            ensure!(
+                count(&target_bypass, &table).await? == 2,
+                "row_security=off must not error for a bypassing user"
+            );
+            target_bypass
+                .batch_execute("SET row_security = on")
+                .await
+                .context("bypass-rls: restore row_security")?;
+            ensure!(
+                target_bypass
+                    .execute(&legacy, &[])
+                    .await
+                    .context("bypass-rls: legacy upsert with bypass")?
+                    == 1,
+                "the legacy upsert should update the hidden row"
+            );
+            let after = alice
+                .query_one(
+                    &format!("SELECT val, tenant FROM {table} WHERE id = 1"),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                after.get::<_, i64>(0) == 20 && after.get::<_, String>(1) == target,
+                "the bypassed legacy upsert should replace the row: {after:?}"
+            );
+
+            // Revocation is audited too and a new connection is subject again.
+            alice
+                .batch_execute(&format!("ALTER USER {target} NOBYPASSRLS"))
+                .await
+                .context("bypass-rls: revoke BYPASSRLS")?;
+            let audit = reference
+                .query_one(
+                    "SELECT bypass_rls, bypass_rls_by
+                     FROM public.domain_user
+                     WHERE domain = $1 AND user_name = $2",
+                    &[&RBAC_TEAM_A, &target],
+                )
+                .await
+                .context("bypass-rls: read the revoke audit")?;
+            ensure!(
+                !audit.get::<_, bool>(0),
+                "the revoke should clear bypass_rls: {audit:?}"
+            );
+            ensure!(
+                audit.get::<_, String>(1) == admin,
+                "the revoke audit should keep the administrator: {audit:?}"
+            );
+            ensure!(
+                restricted(&target)
+                    .await
+                    .context("bypass-rls: direct access revoked")?,
+                "the S3 proxy must fail closed again after the revoke"
+            );
+            let target_revoked =
+                connect_as(h, "bypass-rls-target-3", &namespace, &target, &target_token)
+                    .await?;
+            ensure!(
+                count(&target_revoked, &table).await? == 1,
+                "after the revoke the target should only see its own row"
+            );
+            ensure!(
+                sqlstate(
+                    &target_revoked,
+                    &format!(
+                        "INSERT INTO {table} VALUES (3, 33, '{target}', 'insert') \
+                         ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, \
+                         tenant = EXCLUDED.tenant, op = EXCLUDED.op"
+                    )
+                )
+                .await?
+                    == "0A000",
+                "the revoked user must be refused the legacy upsert again"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            reference
+                .execute(
+                    "DELETE FROM public.domain_admin
+                     WHERE domain = $1 AND user_name = $2",
+                    &[&RBAC_TEAM_A, &admin],
+                )
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// A member of `base_super_admin_role` bypasses RLS globally. The bypass is
+/// resolved from the real PostgreSQL role directory, not from a domain flag,
+/// and still leaves table/column ACLs in force.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn global_bypass_rls_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let admin = unique("global_admin");
+            let admin_token = h.token(&admin, RBAC_TEAM_A)?;
+            let namespace = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            h.ensure_token_user(&admin_token).await?;
+            let reference = h.connect_reference().await?;
+            reference
+                .execute(
+                    "INSERT INTO public.domain_admin(domain, user_name)
+                     VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    &[&RBAC_TEAM_A, &admin],
+                )
+                .await
+                .context("global-bypass: make the fixture user a domain admin")?;
+
+            // The bypass is a real PostgreSQL role membership. The role must
+            // be LOGIN so the pg-wire authentication check accepts the token
+            // user.
+            let global_user = unique("global_bypass");
+            reference
+                .batch_execute(&format!("CREATE ROLE \"{global_user}\" LOGIN"))
+                .await
+                .context("global-bypass: create the real role")?;
+            reference
+                .batch_execute(&format!(
+                    "GRANT base_super_admin_role TO \"{global_user}\""
+                ))
+                .await
+                .context("global-bypass: grant the cluster super-admin role")?;
+            h.ensure_domain_user(RBAC_TEAM_A, &global_user).await?;
+            let global_token = h.token(&global_user, RBAC_TEAM_A)?;
+
+            let alice =
+                connect_as(h, "global-bypass-admin", &namespace, &admin, &admin_token)
+                    .await?;
+            let table = unique("global_bypass_rls");
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {table} (\
+                       id BIGINT NOT NULL, \
+                       val BIGINT, \
+                       tenant TEXT NOT NULL, \
+                       op TEXT, \
+                       PRIMARY KEY (id)) \
+                     WITH (use_cdc = true, lakesoul_cdc_change_column = 'op')"
+                ))
+                .await
+                .context("global-bypass: create CDC table")?;
+            alice
+                .batch_execute(&format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"))
+                .await
+                .context("global-bypass: enable RLS")?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE POLICY sel ON {table} FOR SELECT \
+                     USING (tenant = current_user)"
+                ))
+                .await
+                .context("global-bypass: create policy")?;
+            alice
+                .batch_execute(&format!(
+                    "INSERT INTO {table} VALUES (1, 10, 'alice', 'insert')"
+                ))
+                .await
+                .context("global-bypass: seed hidden row")?;
+            alice
+                .batch_execute(&format!(
+                    "GRANT SELECT, INSERT, UPDATE ON {table} TO \"{global_user}\""
+                ))
+                .await
+                .context("global-bypass: grant table rw")?;
+
+            let global = connect_as(
+                h,
+                "global-bypass-user",
+                &namespace,
+                &global_user,
+                &global_token,
+            )
+            .await?;
+            ensure!(
+                count(&global, &table).await? == 1,
+                "the cluster super-admin member should see the hidden row"
+            );
+            let table_path: String = reference
+                .query_one(
+                    "SELECT p.table_path
+                     FROM public.table_path_id p
+                     JOIN public.table_info ti ON ti.table_id = p.table_id
+                     WHERE ti.table_namespace = $1 AND ti.table_name = $2
+                     LIMIT 1",
+                    &[&namespace, &table],
+                )
+                .await
+                .context("global-bypass: resolve the table path")?
+                .get(0);
+            ensure!(
+                !reference
+                    .query_one(
+                        "SELECT public.lakesoul_direct_access_restricted_by_path(
+                             $1, $2, $3)",
+                        &[&table_path, &global_user, &RBAC_TEAM_A],
+                    )
+                    .await
+                    .context("global-bypass: direct access")?
+                    .get::<_, bool>(0),
+                "the cluster super-admin member should pass the direct-access check"
+            );
+            ensure!(
+                global
+                    .execute(
+                        &format!(
+                            "INSERT INTO {table} VALUES (1, 20, 'global', 'insert') \
+                             ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, \
+                             tenant = EXCLUDED.tenant, op = EXCLUDED.op"
+                        ),
+                        &[],
+                    )
+                    .await
+                    .context("global-bypass: legacy upsert")?
+                    == 1,
+                "the cluster super-admin member should use the legacy upsert"
+            );
+
+            // Removing the role membership removes the bypass on a fresh
+            // connection.
+            reference
+                .batch_execute(&format!(
+                    "REVOKE base_super_admin_role FROM \"{global_user}\""
+                ))
+                .await
+                .context("global-bypass: revoke the cluster super-admin role")?;
+            let revoked = connect_as(
+                h,
+                "global-bypass-user-2",
+                &namespace,
+                &global_user,
+                &global_token,
+            )
+            .await?;
+            ensure!(
+                count(&revoked, &table).await? == 0,
+                "the revoked member should not see the hidden row"
+            );
+            ensure!(
+                reference
+                    .query_one(
+                        "SELECT public.lakesoul_direct_access_restricted_by_path(
+                             $1, $2, $3)",
+                        &[&table_path, &global_user, &RBAC_TEAM_A],
+                    )
+                    .await
+                    .context("global-bypass: direct access after revoke")?
+                    .get::<_, bool>(0),
+                "the revoked member should fail the direct-access check"
+            );
+
+            alice.batch_execute(&format!("DROP TABLE {table}")).await?;
+            reference
+                .execute(
+                    "DELETE FROM public.domain_admin
+                     WHERE domain = $1 AND user_name = $2",
+                    &[&RBAC_TEAM_A, &admin],
+                )
+                .await?;
+            reference
+                .batch_execute(&format!("DROP ROLE \"{global_user}\""))
+                .await
+                .context("global-bypass: drop the real role")?;
+            Ok(())
+        })
+    })
+    .await
+}
+
 /// `INSERT ... ON CONFLICT DO UPDATE` combines INSERT, UPDATE and SELECT
 /// policies. Proposed rows pass INSERT `WITH CHECK`; a matched row must pass
 /// UPDATE `USING` and UPDATE `WITH CHECK`; RETURNING then follows SELECT.

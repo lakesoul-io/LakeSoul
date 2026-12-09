@@ -368,6 +368,56 @@ $$;
 
 -- Whether a direct (file-level) read of this table would bypass row or column
 -- restrictions. The S3 proxy uses it to refuse direct access to tables whose
+-- Whether the effective PostgreSQL role has a global row-security bypass:
+-- superuser, BYPASSRLS, or membership in the cluster super-admin role.
+CREATE OR REPLACE FUNCTION lakesoul_user_globally_bypasses_rls(p_user TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+    SELECT coalesce((
+        SELECT r.rolsuper OR r.rolbypassrls
+        FROM pg_roles r
+        WHERE r.rolname = p_user
+    ), false)
+    OR lakesoul_user_is_role(p_user, 'base_super_admin_role');
+$$;
+
+-- Domain-scoped bypass from the pg-wire user directory. A legacy JWT-only
+-- deployment may not have the directory, so the lookup is guarded.
+CREATE OR REPLACE FUNCTION lakesoul_domain_user_bypasses_rls(
+    p_user TEXT, p_domain TEXT
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+    -- A legacy JWT-only deployment may not have the directory, and a
+    -- pre-release 4.1 database may not have run the column migration yet.
+    IF NOT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'domain_user'
+          AND column_name = 'bypass_rls'
+    ) THEN
+        RETURN false;
+    END IF;
+    RETURN EXISTS (
+        SELECT 1
+        FROM domain_user du
+        WHERE du.user_name = p_user
+          AND du.domain = p_domain
+          AND du.bypass_rls
+    );
+END
+$$;
+
 -- rows/columns are only enforced by the SQL gateway. `privilege` is the
 -- effective table-level value: a column-only grant resolves to `none` and is
 -- treated as restricted, because a file contains every column.
@@ -410,6 +460,14 @@ AS $$
             -- aggregate state; they are never user-facing relations.
             WHEN (t.properties ->> 'lakesoul.ivm.internal') = 'true'
                 THEN true
+            WHEN t.privilege IS NULL OR t.privilege = 'none' THEN true
+            -- A global bypass applies everywhere; a domain bypass only to
+            -- tables in the acting domain. The privilege check above keeps a
+            -- column-only grant fail-closed.
+            WHEN lakesoul_user_globally_bypasses_rls(p_user)
+                 OR (t.domain = p_domain
+                     AND lakesoul_domain_user_bypasses_rls(p_user, p_domain))
+                THEN false
             WHEN coalesce(r.enabled, false)
                  AND NOT EXISTS (
                      SELECT 1 FROM domain_admin da
@@ -424,7 +482,6 @@ AS $$
                       OR t.domain <> p_domain
                       OR coalesce(r.forced, false))
                 THEN true
-            WHEN t.privilege IS NULL OR t.privilege = 'none' THEN true
             ELSE false
         END)
         FROM target t
@@ -1283,6 +1340,8 @@ GRANT EXECUTE ON FUNCTION lakesoul_table_privilege(TEXT, TEXT, TEXT) TO base_sup
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege_by_path(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege_by_path(TEXT, TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_table_privilege_by_prefix(TEXT, TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT EXECUTE ON FUNCTION lakesoul_user_globally_bypasses_rls(TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
+GRANT EXECUTE ON FUNCTION lakesoul_domain_user_bypasses_rls(TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_direct_access_restricted_by_path(TEXT, TEXT, TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_normalized_path(TEXT) TO base_super_admin_role, base_admin_role, base_user_role;
 GRANT EXECUTE ON FUNCTION lakesoul_object_path(TEXT) TO base_super_admin_role, base_admin_role, base_user_role;

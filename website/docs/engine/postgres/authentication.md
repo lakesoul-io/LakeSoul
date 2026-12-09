@@ -325,6 +325,12 @@ CREATE USER IF NOT EXISTS alice WITH PASSWORD 'secret';
   PostgreSQL role, so the user can still belong to other domains. A new
   connection stops within the five-second directory cache; existing
   connections are not closed.
+- `ALTER USER <name> BYPASSRLS|NOBYPASSRLS` grants or revokes a domain-scoped
+  RLS bypass in the caller's domain. It is recorded in
+  `domain_user.bypass_rls_by` / `bypass_rls_at` and is not the global
+  PostgreSQL role attribute. A global bypass comes from a real
+  `rolsuper`/`rolbypassrls` role or membership in `base_super_admin_role`;
+  neither bypasses table or column privileges.
 - `ALTER USER ... PASSWORD` and `VALID UNTIL` are not supported through
   pg-wire; password changes do not affect token authentication. A metadata
   administrator can set the role attributes directly. `NOLOGIN` and
@@ -389,8 +395,11 @@ connections still work while new ones cannot authenticate.
 - `public` and `lake-public` objects are visible to every connection, and (as
   under the JVM engines' row-level security) writable.
 - `NOLOGIN` and `VALID UNTIL` are enforced for new `--rbac` connections.
-  `BYPASSRLS`, `NOINHERIT`, `CONNECTION LIMIT` and per-role `rolconfig` are
-  still not enforced; do not rely on them for access control yet.
+  `BYPASSRLS` is enforced: `rolsuper`, `rolbypassrls` and
+  `base_super_admin_role` membership bypass row policies globally, and
+  `ALTER USER ... BYPASSRLS` grants a domain-scoped bypass. `NOINHERIT`,
+  `CONNECTION LIMIT` and per-role `rolconfig` are still not enforced; do not
+  rely on them for access control yet.
 
 ## Next
 

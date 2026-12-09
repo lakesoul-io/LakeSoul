@@ -110,6 +110,7 @@ but their conclusions are not cited.
 | U20 | UPSERT with an empty source, or every conflict `WHERE` false/NULL | `INSERT 0 0`, no new data file, no metadata publication; keys without a conflict are not filtered |
 | U21 | Two coordinators UPSERTing the same key absent from their snapshot | No silent "key absent" branch overwriting; CAS conflict `40001`, whole-statement retry re-branches on the new snapshot |
 | U22 | `ON CONFLICT DO NOTHING ... RETURNING` | Returns only inserted rows in source order: a key the snapshot already holds returns nothing, a repeated source key returns its first row once, and the command tag counts inserted rows. INSERT `WITH CHECK` applies to every proposed row, `UPDATE` policies do not; RETURNING follows the SELECT policy and column grants (`do_nothing_returning_rows`, `do_nothing_under_rls_contract`, `column_insert_contract`) |
+| U23 | Legacy full-row upsert on a CDC/custom-merge table under RLS | Refused with `0A000` for an RLS-subject writer; allowed for a global (`rolsuper`/`rolbypassrls`/`base_super_admin_role`) or domain-scoped bypass user, which may overwrite a row hidden from SELECT. Bypass skips the row policies only; table and column ACLs still apply (`domain_bypass_rls_contract`, `global_bypass_rls_contract`) |
 
 Rejections and failures are checked not only by SQLSTATE but by reading primary
 metadata, the actual files and the current relation. Concurrency tests use row

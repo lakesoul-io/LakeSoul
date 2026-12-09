@@ -30,7 +30,7 @@ use chrono::{DateTime, Utc};
 use crate::PUBLIC_PG_SCHEMA;
 use crate::error::{LakeSoulMetaDataError, Result};
 use crate::metadata_client::MetaDataClient;
-use crate::pooled_client::QueryType;
+use crate::pooled_client::{PgConnection, QueryType};
 
 /// Effective permission of one object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -694,6 +694,10 @@ pub struct TableAccess {
     pub internal: bool,
     pub rls_enabled: bool,
     pub rls_forced: bool,
+    /// The effective user bypasses row-level security for this table: a
+    /// global superuser/BYPASSRLS/`base_super_admin_role` identity, or a
+    /// domain-scoped bypass for the table's domain.
+    pub bypass_rls: bool,
     pub policies: Vec<RowPolicy>,
     /// The column grants this user holds. Empty when the table-level grant
     /// already covers every column of every command.
@@ -749,7 +753,10 @@ impl TableAccess {
     /// the table is forced; a space admin is the superuser analogue and always
     /// bypasses.
     pub fn subject_to_rls(&self) -> bool {
-        self.rls_enabled && !self.admin && (!self.owner || self.rls_forced)
+        self.rls_enabled
+            && !self.admin
+            && !self.bypass_rls
+            && (!self.owner || self.rls_forced)
     }
 
     /// Whether `column` is usable for `kind`. A table-level `rw` covers every
@@ -887,6 +894,80 @@ pub struct AclView {
     domain_admins: HashSet<String>,
 }
 
+/// The effective user's row-security bypass, resolved before the per-table
+/// view is built.
+#[derive(Debug, Clone, Default)]
+struct UserBypass {
+    /// `rolsuper`, `rolbypassrls`, or membership in `base_super_admin_role`.
+    global: bool,
+    /// Domains in which `domain_user.bypass_rls` is set.
+    domains: HashSet<String>,
+}
+
+impl UserBypass {
+    fn applies(&self, domain: &str) -> bool {
+        self.global || self.domains.contains(domain)
+    }
+}
+
+/// Resolve the RLS bypass that applies to `user` in `domains`.
+///
+/// The global attributes come from the real PostgreSQL role; the domain flag
+/// is the LakeSoul directory's per-domain grant. The directory may be absent
+/// in a legacy JWT-only deployment, in which case only global attributes
+/// apply.
+async fn load_user_bypass(
+    connection: &PgConnection<'_>,
+    user: &str,
+    domains: &[String],
+) -> Result<UserBypass> {
+    const BASE_SUPER_ADMIN: &str = "base_super_admin_role";
+    let global: bool = connection
+        .query_opt(
+            "select coalesce(r.rolsuper, false)
+                    or coalesce(r.rolbypassrls, false)
+                    or lakesoul_user_is_role($1, $2)
+             from (select 1) one
+             left join pg_roles r on r.rolname = $1",
+            &[&user, &BASE_SUPER_ADMIN],
+        )
+        .await?
+        .map(|row| row.get(0))
+        .unwrap_or(false);
+    // A legacy JWT-only deployment may not have the directory, and a
+    // pre-release 4.1 database may not have run the column migration yet.
+    // Treat both as "no domain bypass" instead of failing every ACL load.
+    let has_directory: bool = connection
+        .query_one(
+            "select exists (
+                 select 1 from information_schema.columns
+                 where table_schema = 'public'
+                   and table_name = 'domain_user'
+                   and column_name = 'bypass_rls'
+             )",
+            &[],
+        )
+        .await?
+        .get(0);
+    let mut bypass_domains = HashSet::new();
+    if has_directory {
+        for row in connection
+            .query(
+                "select domain from domain_user
+                 where user_name = $1 and bypass_rls and domain = any($2)",
+                &[&user, &domains],
+            )
+            .await?
+        {
+            bypass_domains.insert(row.get(0));
+        }
+    }
+    Ok(UserBypass {
+        global,
+        domains: bypass_domains,
+    })
+}
+
 impl AclView {
     /// Load namespaces, tables, grants and domain admins for one user.
     ///
@@ -901,6 +982,7 @@ impl AclView {
         let locked = pooled.lock().await;
         let connection = locked.get(QueryType::RW).await?;
         let session_domains: HashSet<String> = domains.iter().cloned().collect();
+        let user_bypass = load_user_bypass(&connection, user, domains).await?;
 
         let namespace_rows = connection
             .query(
@@ -1078,6 +1160,7 @@ impl AclView {
                     same_domain,
                 },
             );
+            let bypass_rls = user_bypass.applies(&domain);
             tables.insert(
                 (
                     namespace.clone(),
@@ -1099,6 +1182,7 @@ impl AclView {
                     internal: ivm_internal(&properties),
                     rls_enabled: false,
                     rls_forced: false,
+                    bypass_rls,
                     policies: Vec::new(),
                     columns: ColumnPrivileges::default(),
                     table_grants: Vec::new(),
@@ -1441,6 +1525,7 @@ impl AclView {
         let Some(row) = row else {
             return Ok(None);
         };
+        let user_bypass = load_user_bypass(&connection, user, domains).await?;
         let table_id: String = row.get(0);
         let namespace: String = row.get(1);
         let table: String = row.get(2);
@@ -1467,6 +1552,7 @@ impl AclView {
             select_grant_option,
             write_grant_option,
         );
+        let bypass_rls = user_bypass.applies(&domain);
         let mut access = TableAccess {
             table_id,
             namespace,
@@ -1482,6 +1568,7 @@ impl AclView {
             internal: ivm_internal(&properties),
             rls_enabled: false,
             rls_forced: false,
+            bypass_rls,
             policies: Vec::new(),
             columns: ColumnPrivileges::default(),
             table_grants: Vec::new(),
@@ -1571,6 +1658,7 @@ impl AclView {
         let Some(row) = row else {
             return Ok(None);
         };
+        let user_bypass = load_user_bypass(&connection, user, domains).await?;
         let table_id: String = row.get(0);
         let namespace: String = row.get(1);
         let table: String = row.get(2);
@@ -1597,6 +1685,7 @@ impl AclView {
             select_grant_option,
             write_grant_option,
         );
+        let bypass_rls = user_bypass.applies(&domain);
         let mut access = TableAccess {
             table_id,
             namespace,
@@ -1612,6 +1701,7 @@ impl AclView {
             internal: ivm_internal(&properties),
             rls_enabled: false,
             rls_forced: false,
+            bypass_rls,
             policies: Vec::new(),
             columns: ColumnPrivileges::default(),
             table_grants: Vec::new(),
@@ -1876,6 +1966,7 @@ impl AclView {
             access.write_grant_option.hash(&mut hasher);
             access.rls_enabled.hash(&mut hasher);
             access.rls_forced.hash(&mut hasher);
+            access.bypass_rls.hash(&mut hasher);
             access.columns.domain_explicit().hash(&mut hasher);
             let mut policies: Vec<&RowPolicy> = access.policies.iter().collect();
             policies.sort_by(|left, right| left.name.cmp(&right.name));
@@ -2190,18 +2281,21 @@ impl MetaDataClient {
         Ok(row.get(0))
     }
 
-    /// Enable or disable one user's membership in a domain.
+    /// Change one user's domain-scoped attributes in one update.
     ///
-    /// This is the domain-scoped switch behind `ALTER USER ... NOLOGIN` /
-    /// `LOGIN`. It deliberately does not change the global PostgreSQL role:
-    /// the same user may belong to other domains, and their role still owns
-    /// tables and grants. New connections and token checks stop using the row
-    /// within the five-second directory cache.
-    pub async fn set_domain_user_disabled(
+    /// `disabled` is the `NOLOGIN` switch; `bypass_rls` is the domain-scoped
+    /// row-security bypass. The bypass grant records who changed it and when.
+    /// It deliberately does not change the global PostgreSQL role: the same
+    /// user may belong to other domains, and their role still owns tables and
+    /// grants. New connections and token checks stop using the row within the
+    /// five-second directory cache.
+    pub async fn set_domain_user_attributes(
         &self,
         domain: &str,
         user: &str,
-        disabled: bool,
+        disabled: Option<bool>,
+        bypass_rls: Option<bool>,
+        changed_by: &str,
     ) -> Result<()> {
         // The update is parameterized; unlike CREATE USER this does not build
         // SQL from the names, so JWT identities with hyphens or other
@@ -2221,9 +2315,18 @@ impl MetaDataClient {
         let updated = connection
             .execute(
                 "update domain_user
-                    set disabled = $3
+                    set disabled = coalesce($3::BOOLEAN, disabled),
+                        bypass_rls = coalesce($4::BOOLEAN, bypass_rls),
+                        bypass_rls_by = case
+                            when $4::BOOLEAN is null then bypass_rls_by
+                            else $5::TEXT
+                        end,
+                        bypass_rls_at = case
+                            when $4::BOOLEAN is null then bypass_rls_at
+                            else now()
+                        end
                   where domain = $1::TEXT and user_name = $2::TEXT",
-                &[&domain, &user, &disabled],
+                &[&domain, &user, &disabled, &bypass_rls, &changed_by],
             )
             .await?;
         if updated == 0 {
@@ -2232,6 +2335,17 @@ impl MetaDataClient {
             )));
         }
         Ok(())
+    }
+
+    /// Enable or disable one user's membership in a domain.
+    pub async fn set_domain_user_disabled(
+        &self,
+        domain: &str,
+        user: &str,
+        disabled: bool,
+    ) -> Result<()> {
+        self.set_domain_user_attributes(domain, user, Some(disabled), None, "")
+            .await
     }
 
     /// Create a PostgreSQL login role and its LakeSoul directory entry.
