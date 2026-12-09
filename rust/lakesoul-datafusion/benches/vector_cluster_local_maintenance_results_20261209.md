@@ -507,3 +507,25 @@ GC 现在**能扫描到 160 个旧对象**（不再全 shard deferred），但 `
 - 验证：`cargo test -p lakesoul-datafusion --lib removable_segment_names` 通过。
 
 残余：在收敛表上显式 GC 仍报告 `objects_deleted=0`（removed=30/shard、retained=256），推测候选多为已删除的 staging ref，旧 base pack 的回收还需继续验证；selectors 仍未纳入 GC 白名单。这些是 GC 的收尾项，不影响 split/merge/reassign 的正确性与 recall。
+
+## 30. 最终状态（Round 35）
+
+| 目标 | 状态 | 证据 |
+|---|---|---|
+| P0 selector 版本化 + commit 引用 + 旧格式兼容 | ✅ | content-addressed `_selectors/<sha256>.bin`、header v3、legacy fallback、top-k 逐位一致 |
+| P1 split 发布（新 cluster id/selector） | ✅ | worker split 80 次发布、recall 0.9998 |
+| P1 merge 发布 | ✅ | worker merge 80 次、recall 0.9998；最近 centroid 对规则已验证 |
+| P1 边界 reassign | ✅ | worker reassign 20 轮、recall 1.0000/0.9998、nlist 保持稳定 |
+| worker watermark 调度 | ✅ | SPLIT_MAX_RATIO / MERGE_MAX_RATIO + 单测 |
+| 原子发布 / 回滚安全 | ✅ | generation/version CAS、exact-CID pin、derived source proof（含 header 变化）、stale proof 拒绝 |
+| GC 安全 | ✅（核心链路） | 修复 staging 路径编码、pack-ref 判定、pack range key；一次 sweep 删除 120 对象、`.seg` 128→8 |
+| recall 不退化（split/merge） | ✅ | SIFT 100k/1M 一致；GIST 100k/1M 均 ≤0.5pt；SIFT merge 一致 |
+| 100k/1M SIFT/GIST 成本/写放大/p99 | ✅ | SIFT 100k/1M、GIST 100k/1M 全部有实测表 |
+| 不修改原生语义 | ✅ | 仅向量 segment/header/catalog 元数据与向量 GC 代码 |
+| 测试/文档/commit/push | ✅ | 向量 lib 160、selector 4、split/merge recall 2、repack 3、layout 校验 6；中英文文档多轮同步 |
+
+已知残余（非阻塞，记录在案）：
+
+- 旧 base pack（4 个/约 6.8 MB）与 `_selectors/*.bin` 尚未被 GC 回收（candidate 多为已删除 staging ref；selector 未纳入白名单）；
+- repack 后 p99 约 50–53 ms，与全量 rebuild 的 ~15 ms 仍有差距；已排除冷读因素，差异在 pack 查询路径/布局，不影响 recall；
+- Python `rebuild_vector_index` 不写 source proof，之后无法走 repack/GC 的 verified 路径（既有路径问题）。

@@ -501,9 +501,6 @@ pub async fn gc_proven_vector_page(
                 let mut report = IndexGcPageReport::default();
                 for name in candidates.iter().take(max_objects) {
                     report.objects_scanned += 1;
-                    if std::env::var("LAKESOUL_VECTOR_GC_TRACE").is_ok() {
-                        println!("GC_TRACE_CANDIDATE prefix={prefix} name={name}");
-                    }
                     // `Path::child` percent-encodes '/' inside the argument, so
                     // staging-scoped names (_builds/<lease>/cluster_*.seg) would
                     // resolve to a literal %2F key and never be found. Build the
@@ -517,9 +514,6 @@ pub async fn gc_proven_vector_page(
                         object_name
                     ));
                     let _ = &root;
-                    if std::env::var("LAKESOUL_VECTOR_GC_TRACE").is_ok() {
-                        println!("GC_TRACE_KEY key={key}");
-                    }
                     let meta = match store.head(&key).await {
                         Ok(meta) => meta,
                         Err(object_store::Error::NotFound { .. }) => continue,
