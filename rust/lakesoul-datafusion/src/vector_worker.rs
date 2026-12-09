@@ -1231,14 +1231,41 @@ async fn execute_vector_claim(
                 bail!("bounded claim lost after deferred consolidation");
             }
         } else {
-            let result = consolidate_claimed_vector_runs(
-                client.as_ref(),
-                claim,
-                options,
-                max_segments_per_cluster,
-                &budget,
-            )
-            .await?;
+            let result = if std::env::var("LAKESOUL_VECTOR_CLUSTER_REWRITE")
+                .is_ok_and(|value| value == "1")
+            {
+                let published =
+                    match crate::vector_maintenance::consolidate_claimed_vector_clusters(
+                        client.as_ref(),
+                        claim,
+                        options,
+                        max_segments_per_cluster,
+                    )
+                    .await
+                    {
+                        Ok(published) => published,
+                        Err(error) => {
+                            if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                                eprintln!("CLUSTER_REWRITE_ERROR: {error:#?}");
+                            }
+                            return Err(error);
+                        }
+                    };
+                let mut report =
+                    crate::vector_consolidation::BoundedConsolidationReport::default();
+                report.published_shards = published;
+                report.published_runs = published;
+                report
+            } else {
+                consolidate_claimed_vector_runs(
+                    client.as_ref(),
+                    claim,
+                    options,
+                    max_segments_per_cluster,
+                    &budget,
+                )
+                .await?
+            };
             work.report.consolidation_elapsed = started.elapsed();
             work.report.consolidated_shards = result.published_shards;
             work.report.consolidated_runs = result.published_runs;

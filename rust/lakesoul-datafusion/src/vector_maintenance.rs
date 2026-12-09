@@ -1228,6 +1228,9 @@ pub async fn consolidate_claimed_vector_indexes(
             {
                 bail!("consolidation source proof changed; catch up a fresh snapshot");
             }
+            if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                println!("CLUSTER_REWRITE_PROOF_OK prefix={prefix} bytes={input_bytes}");
+            }
             let staging = format!(
                 "_builds/{}-{}",
                 claim.lease_token,
@@ -1283,6 +1286,246 @@ pub async fn consolidate_claimed_vector_indexes(
             read_views.ensure_valid()?;
             if committed.is_none() {
                 bail!("encoded compaction publication was discarded");
+            }
+            crate::datasource::file_format::vector_search_exec::invalidate_snapshot_prefix(&prefix);
+            published += 1;
+        }
+    }
+    Ok(published)
+}
+
+/// Rewrite one whole cluster (anchor + all deltas) into a new v0 base segment
+/// without changing the centroid, then publish it atomically in the same
+/// generation. This is the worker-level local-rewrite prototype; it is enabled
+/// with `LAKESOUL_VECTOR_CLUSTER_REWRITE=1` and reuses the CONSOLIDATE claim,
+/// exact-CID pins and staging registration of the bounded consolidation path.
+pub async fn consolidate_claimed_vector_clusters(
+    client: &MetaDataClient,
+    claim: &lakesoul_metadata::maintenance::MaintenanceClaim,
+    object_store_options: &HashMap<String, String>,
+    max_segments_per_cluster: usize,
+) -> crate::Result<usize> {
+    use lakesoul_metadata::index_catalog::VectorRunReplacement;
+    use lakesoul_vector::compaction::compact_encoded_cluster;
+    use lakesoul_vector::rabitq::mutation::load_state;
+    use lakesoul_vector::rabitq::segment::IndexStore;
+    if max_segments_per_cluster == 0 {
+        bail!("vector cluster rewrite requires a positive segment target");
+    }
+    let snapshot = client
+        .vector_batch_metadata(&claim.table_id)
+        .await?
+        .ok_or_else(|| report!("maintenance table no longer exists"))?;
+    let table = &snapshot.table_info;
+    if !balanced_policy_enabled(&table.properties) {
+        bail!("vector worker requires balanced table policy");
+    }
+    let properties: serde_json::Value = serde_json::from_str(&table.properties)?;
+    reject_unsupported_visibility(&properties)?;
+    let epoch = source_index_epoch(&properties)?;
+    if epoch < claim.index_epoch {
+        bail!("maintenance epoch is ahead of the source table");
+    }
+    let partition = snapshot
+        .partitions
+        .iter()
+        .find(|part| part.partition_desc == claim.partition_desc)
+        .ok_or_else(|| report!("maintenance partition lifetime ended"))?;
+    if partition.version < claim.source_version {
+        bail!("maintenance source version was reset");
+    }
+    let configs = parse_vector_index_from_table_properties(&table.properties)?;
+    let catalog = client.vector_index_catalog();
+    let pins: Vec<_> = snapshot
+        .index_views
+        .iter()
+        .map(|(prefix, view)| (prefix.clone(), view.commit_id))
+        .collect();
+    let read_views = catalog
+        .acquire_snapshot_read_views(&snapshot, &pins, "cluster-vector-maintenance")
+        .await?;
+    let source_store = catalog.source_store().await;
+    let mut options = object_store_options.clone();
+    infer_s3_bucket(&table.table_path, &mut options);
+    let store = store_for_files(&table.table_path, &options)?;
+    let mut groups: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for file in &snapshot.data_files {
+        if file.partition_desc != claim.partition_desc {
+            continue;
+        }
+        let path = canonical_source_path(&file.path)?;
+        groups
+            .entry(source_file_bucket(&path)?)
+            .or_default()
+            .push(path);
+    }
+    let mut published = 0usize;
+    for config in configs {
+        for (bucket, files) in &groups {
+            let prefix = canonical_index_prefix(
+                &table.table_path,
+                &claim.partition_desc,
+                *bucket,
+                IndexKind::Vector,
+                &config.column,
+            )?;
+            let Some(view) = snapshot.index_views.get(&prefix) else {
+                continue;
+            };
+            let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+            for segment in &view.segments {
+                *counts.entry(segment.cluster_id).or_insert(0) += 1;
+            }
+            let Some((target_cluster, target_runs)) = counts
+                .iter()
+                .max_by_key(|(_, count)| **count)
+                .map(|(cluster, count)| (*cluster, *count))
+            else {
+                continue;
+            };
+            if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                println!(
+                    "CLUSTER_REWRITE prefix={} clusters={} max_runs={} target={}",
+                    prefix,
+                    counts.len(),
+                    target_runs,
+                    max_segments_per_cluster
+                );
+            }
+            if target_runs < max_segments_per_cluster {
+                continue;
+            }
+            let input_bytes = view
+                .segments
+                .iter()
+                .filter(|segment| segment.cluster_id == target_cluster)
+                .try_fold(0u64, |total, segment| total.checked_add(segment.file_size))
+                .ok_or_else(|| report!("cluster rewrite byte count overflow"))?;
+            if input_bytes > 512 * 1024 * 1024 {
+                bail!(
+                    "cluster rewrite needs {input_bytes} input bytes, above the 512MiB prototype budget"
+                );
+            }
+            // Prototype: tables created by the Python builder path may not have
+            // a verified IndexSource proof. When one exists, re-validate it;
+            // otherwise rely on the claim/pin and catalog CAS during publish.
+            if let Some(proof) = source_store.lookup(view.commit_id).await? {
+                if !proof.visibility_complete {
+                    bail!("cluster rewrite cannot infer visibility from legacy segments");
+                }
+                let expected = IndexSourceSnapshot::capture(
+                    &snapshot,
+                    files,
+                    IndexSourceCapture {
+                        partition_desc: claim.partition_desc.clone(),
+                        column: config.column.clone(),
+                        bucket_id: *bucket,
+                        index_epoch: epoch,
+                        schema_identity: proof.schema_identity.clone(),
+                        codebook_id: proof.codebook_id.clone(),
+                        visibility_complete: true,
+                    },
+                )?;
+                let token = source_store
+                    .head_token(&prefix)
+                    .await?
+                    .ok_or_else(|| report!("cluster rewrite head disappeared"))?;
+                if expected != proof
+                    || !token.table_guard_current
+                    || token.commit_id != view.commit_id
+                {
+                    bail!(
+                        "cluster rewrite source proof changed; catch up a fresh snapshot"
+                    );
+                }
+            }
+            let staging = format!(
+                "_builds/{}-{}",
+                claim.lease_token,
+                uuid::Uuid::new_v4().simple()
+            );
+            if !client
+                .register_index_staging(claim, &prefix, &staging)
+                .await?
+            {
+                bail!("cluster rewrite claim expired before staging registration");
+            }
+            let source = IndexStore::new(store.clone(), prefix.clone());
+            let output = IndexStore::new(
+                store.clone(),
+                format!("{}/{staging}", prefix.trim_end_matches('/')),
+            );
+            let header = IndexHeader::deserialize(&view.header)?;
+            let mutation = load_state(
+                &source,
+                view.mutation_head.as_deref(),
+                view.mutation_records,
+                view.version,
+            )
+            .await?;
+            if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                println!("CLUSTER_REWRITE_STAGED prefix={prefix} staging={staging}");
+            }
+            let selected: Vec<VectorSegmentEntry> = view
+                .segments
+                .iter()
+                .filter(|segment| segment.cluster_id == target_cluster)
+                .cloned()
+                .collect();
+            let core_selected = crate::vector_batch::segment_entries(view)
+                .into_iter()
+                .filter(|segment| segment.cluster_id == target_cluster)
+                .collect::<Vec<_>>();
+            if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                println!(
+                    "CLUSTER_REWRITE_MUTATION_OK prefix={prefix} records={}",
+                    view.mutation_records
+                );
+            }
+            read_views.ensure_valid()?;
+            let compacted = compact_encoded_cluster(
+                &source,
+                &output,
+                &header,
+                target_cluster,
+                &core_selected,
+                &mutation,
+                view.version,
+            )
+            .await?;
+            if compacted.header.serialize() != view.header {
+                bail!("cluster rewrite changed the codebook header");
+            }
+            if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                println!(
+                    "CLUSTER_REWRITE_COMPACT_OK prefix={prefix} rows={} bytes={}",
+                    compacted.stats.live_after, compacted.stats.bytes_after
+                );
+            }
+            let mut replacements = to_catalog_segments(&compacted.segments);
+            for segment in &mut replacements {
+                segment.filename = format!("{staging}/{}", segment.filename);
+            }
+            read_views.ensure_valid()?;
+            if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                println!("CLUSTER_REWRITE_COMMIT_TRY prefix={prefix}");
+            }
+            let committed = catalog
+                .commit_vector_cluster_replacement(
+                    &prefix,
+                    VectorRunReplacement {
+                        cut: view,
+                        cut_lease_id: read_views.lease_id,
+                        selected: &selected,
+                        replacements: &replacements,
+                        staging_prefix: &staging,
+                    },
+                    claim,
+                )
+                .await?;
+            read_views.ensure_valid()?;
+            if committed.version <= view.version {
+                bail!("cluster rewrite publication was discarded");
             }
             crate::datasource::file_format::vector_search_exec::invalidate_snapshot_prefix(&prefix);
             published += 1;
