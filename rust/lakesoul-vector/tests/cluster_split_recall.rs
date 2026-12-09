@@ -171,3 +171,200 @@ async fn split_cluster_segments_preserve_or_improve_recall() {
         "split must not regress recall: baseline {baseline_recall}, split {split_recall}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Real SIFT data: build with the production k-means path, split its hottest
+// cluster at the segment layer, and compare recall and in-memory latency.
+// ---------------------------------------------------------------------------
+
+fn load_sift(n: usize) -> Option<Vec<Vec<f32>>> {
+    let path = std::env::var("SIFT_F32").unwrap_or_else(|_| "/tmp/sift-1m.f32".into());
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < n * DIM * 4 {
+        return None;
+    }
+    let mut data = Vec::with_capacity(n);
+    for row in 0..n {
+        let mut vector = Vec::with_capacity(DIM);
+        for d in 0..DIM {
+            let offset = (row * DIM + d) * 4;
+            vector.push(f32::from_le_bytes(
+                bytes[offset..offset + 4].try_into().ok()?,
+            ));
+        }
+        data.push(vector);
+    }
+    Some(data)
+}
+
+fn exact_top_k(data: &[Vec<f32>], query: &[f32], k: usize) -> Vec<usize> {
+    let mut scored: Vec<(f32, usize)> = data
+        .iter()
+        .enumerate()
+        .map(|(row, vector)| {
+            let distance: f32 = vector
+                .iter()
+                .zip(query)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum();
+            (distance, row)
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+    scored.iter().take(k).map(|(_, row)| *row).collect()
+}
+
+fn latency_p50_p99<F: FnMut(&[f32])>(queries: &[Vec<f32>], mut search: F) -> (f64, f64) {
+    let mut latencies = Vec::with_capacity(queries.len());
+    for query in queries {
+        let started = std::time::Instant::now();
+        search(query);
+        latencies.push(started.elapsed().as_secs_f64() * 1e6);
+    }
+    latencies.sort_by(|a, b| a.total_cmp(b));
+    (
+        latencies[latencies.len() / 2],
+        latencies[(latencies.len() * 99 / 100).min(latencies.len() - 1)],
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "requires /tmp/sift-1m.f32; run explicitly with --ignored"]
+async fn sift_split_cluster_recall_and_latency() {
+    for &(n, nlist) in &[(100_000usize, 256usize), (1_000_000usize, 1024usize)] {
+        let Some(data) = load_sift(n) else {
+            eprintln!("SIFT dump missing; skipping n={n}");
+            continue;
+        };
+        let batches: Vec<Vec<f32>> = data
+            .chunks(65_536)
+            .map(|chunk| chunk.iter().flatten().copied().collect())
+            .collect();
+        let started = std::time::Instant::now();
+        let baseline = IvfRabitqIndex::train_from_batches(
+            &batches,
+            DIM,
+            n,
+            nlist,
+            7,
+            Metric::L2,
+            RotatorType::FhtKacRotator,
+            42,
+            false,
+        )
+        .unwrap();
+        let build_s = started.elapsed().as_secs_f64();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let istore = IndexStore::new(Arc::clone(&store), format!("sift-split-{n}"));
+        let (header, segments) = baseline.write_base_segments(&istore).await.unwrap();
+        let index_bytes: u64 = segments.iter().map(|segment| segment.file_size).sum();
+
+        // Hottest cluster from its segment data.
+        let hot = segments
+            .iter()
+            .max_by_key(|segment| segment.num_vectors)
+            .expect("segments");
+        let hot_data = lakesoul_vector::rabitq::segment::read_segment_full(
+            &istore,
+            &hot.segment_filename,
+        )
+        .await
+        .unwrap();
+        let hot_rows: Vec<usize> = hot_data
+            .ids
+            .iter()
+            .map(|key| u64::from_le_bytes(key.as_bytes().try_into().unwrap()) as usize)
+            .collect();
+        assert!(hot_rows.len() >= 4);
+        let hot_vectors: Vec<Vec<f32>> = hot_rows.iter().map(|row| data[*row].clone()).collect();
+        let started = std::time::Instant::now();
+        let plan = split_cluster(&hot_vectors, 50).unwrap();
+        let split_s = started.elapsed().as_secs_f64();
+        let mut halves: Vec<Vec<(IndexKey, Vec<f32>)>> = vec![Vec::new(), Vec::new()];
+        for (position, row) in hot_rows.iter().enumerate() {
+            let half = plan.assignment[position] as usize;
+            halves[half].push((
+                IndexKey::new((*row as u64).to_le_bytes()),
+                data[*row].clone(),
+            ));
+        }
+        let new_id = nlist as u32;
+        let started = std::time::Instant::now();
+        let new_segments = build_cluster_segments(
+            &header,
+            &[
+                (new_id, plan.centroids[0].clone(), halves[0].clone()),
+                (new_id + 1, plan.centroids[1].clone(), halves[1].clone()),
+            ],
+        )
+        .unwrap();
+        let mut rebuilt: Vec<SegmentEntry> = segments
+            .iter()
+            .filter(|segment| segment.cluster_id != hot.cluster_id)
+            .cloned()
+            .collect();
+        let mut split_bytes = 0u64;
+        for data in new_segments {
+            let filename = segment_filename(data.cluster_id, 0);
+            let file_size =
+                lakesoul_vector::rabitq::segment::write_segment(&istore, &filename, &data, 0)
+                    .await
+                    .unwrap();
+            split_bytes += file_size;
+            rebuilt.push(SegmentEntry {
+                cluster_id: data.cluster_id,
+                segment_version: 0,
+                segment_filename: filename,
+                num_vectors: data.ids.len() as u32,
+                file_size,
+                data_files: Vec::new(),
+                birth_version: 1,
+            });
+        }
+        let encode_s = started.elapsed().as_secs_f64();
+        let split_index = IvfRabitqIndex::load_from_segments(&istore, &header, &rebuilt)
+            .await
+            .unwrap();
+        assert_eq!(split_index.len(), n);
+
+        let queries: Vec<Vec<f32>> = (0..20)
+            .map(|i| data[(i * (n / 20)).min(n - 1)].clone())
+            .collect();
+        let params = SearchParams::new(10, 32);
+        let mut baseline_recall = 0.0f64;
+        let mut split_recall = 0.0f64;
+        for query in &queries {
+            let truth = exact_top_k(&data, query, 10);
+            let a = baseline.search(query, params.clone()).unwrap();
+            let b = split_index.search(query, params.clone()).unwrap();
+            assert_eq!(a.len(), b.len());
+            baseline_recall += recall(
+                &a.iter().map(|hit| hit.id.clone()).collect::<Vec<_>>(),
+                &truth,
+                10,
+            );
+            split_recall += recall(
+                &b.iter().map(|hit| hit.id.clone()).collect::<Vec<_>>(),
+                &truth,
+                10,
+            );
+        }
+        baseline_recall /= queries.len() as f64;
+        split_recall /= queries.len() as f64;
+        let (baseline_p50, baseline_p99) = latency_p50_p99(&queries, |query| {
+            baseline.search(query, params.clone()).unwrap();
+        });
+        let (split_p50, split_p99) = latency_p50_p99(&queries, |query| {
+            split_index.search(query, params.clone()).unwrap();
+        });
+        println!(
+            "{{\"case\":\"sift_split_real\",\"n\":{n},\"nlist\":{nlist},\"hot_rows\":{},\"build_s\":{build_s:.3},\"split_s\":{split_s:.6},\"encode_s\":{encode_s:.6},\"index_bytes\":{index_bytes},\"split_bytes\":{split_bytes},\"split_bytes_vs_index\":{:.6},\"baseline_recall\":{baseline_recall:.4},\"split_recall\":{split_recall:.4},\"baseline_p50_us\":{baseline_p50:.1},\"baseline_p99_us\":{baseline_p99:.1},\"split_p50_us\":{split_p50:.1},\"split_p99_us\":{split_p99:.1}}}",
+            hot_rows.len(),
+            split_bytes as f64 / index_bytes as f64,
+        );
+        assert!(
+            split_recall + 0.005 >= baseline_recall,
+            "split regressed recall: baseline {baseline_recall}, split {split_recall}"
+        );
+    }
+}

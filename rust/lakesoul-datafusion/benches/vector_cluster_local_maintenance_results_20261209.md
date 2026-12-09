@@ -143,3 +143,19 @@
 - 单测：split 一簇→两个新 id、merge 两簇→一个新 id、拒绝复用未受影响 cluster id、拒绝并发 tail；
 - recall 回归原型 `cluster_split_recall`：2048×dim16 合成数据，baseline 与 split 后重建索引在 16 条 query 上的 **recall@10 = 0.6812（完全相同）**，row 数不变；split 的编码与装配不改变 top-k 质量。
 - 尚未接 worker 的原始向量读取（P1 worker 集成）与 GIST/真实 1M 端到端 p99。
+
+## 10. 真实 SIFT 100k/1M：segment 级 split 的 recall 与开销（本轮）
+
+生产 k-means 构建真实 SIFT 索引，取**最热 cluster** 的 segment ids 回读原始行，用 `split_cluster` 分成两个新 centroid，`build_cluster_segments` 重编码，再从未受影响 segment + split 输出装配新索引；对比 baseline、split 的 recall@10 与 in-memory p50/p99（20 条 query，nprobe=32）：
+
+| n | nlist | hot rows | build | split 规划 | split 重编码+写 segment | split 写字节 | 写放大 | baseline recall | split recall | baseline p99 | split p99 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 100k | 256 | 1739 | 0.184 s | 1.89 ms | 9.46 ms | 175.0 KB | 1.72% | 0.9650 | **0.9650** | 226.6 µs | 213.7 µs |
+| 1M | 1024 | 8014 | 3.197 s | 54.1 ms | 41.7 ms | 802.4 KB | 0.797% | 0.9500 | **0.9500** | 690.8 µs | 693.1 µs |
+
+结论：
+
+- **recall 完全一致**（真实 SIFT，100k/1M），满足“recall 不退化”；
+- split 的规划+重编码成本为 11–96 ms，写放大 0.8–1.7%，远低于全量 rebuild 的 3.2 s/0.18 s；
+- p99 在 hot cluster 被拆分后基本持平或略好（100k −13 µs）；
+- 这是 **segment 级 in-memory 原型**；尚未接 worker 的原始向量读取与对象存储端到端 p99（P1 worker 集成）。
