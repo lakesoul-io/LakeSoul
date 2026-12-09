@@ -169,6 +169,24 @@ fn mutation_generation(path: &str) -> Option<u64> {
 /// mutation sidecars of generations this pass dropped.
 /// Retained catalog entries may carry a byte range (`pack_x.seg#0:13724`);
 /// object listings only expose the file name. Compare on the file name.
+/// Whether a vector-object name is a removable segment payload.
+///
+/// Staging-scoped names (`_builds/<lease>/cluster_*.seg`) and packed references
+/// (`pack_*.seg#<off>:<len>`) are both valid; selector and mutation objects are
+/// not.
+fn vector_gc_removable_filename(name: &str) -> bool {
+    object_store::path::Path::parse(name)
+        .is_ok_and(|path| path.as_ref() == name)
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+        && name.rsplit('/').next().is_some_and(|base| {
+            let base = base.split('#').next().unwrap_or(base);
+            (base.starts_with("cluster_") || base.starts_with("pack_"))
+                && base.ends_with(".seg")
+        })
+}
+
 fn retained_base(name: &str) -> &str {
     name.split('#').next().unwrap_or(name)
 }
@@ -449,15 +467,7 @@ pub async fn gc_proven_vector_page(
                 candidates.sort();
                 candidates.dedup();
                 let eligible = |name: &String| {
-                    let valid = object_store::path::Path::parse(name)
-                        .is_ok_and(|path| path.as_ref() == name.as_str())
-                        && name
-                            .split('/')
-                            .all(|part| !part.is_empty() && part != "." && part != "..")
-                        && name.rsplit('/').next().is_some_and(|base| {
-                            (base.starts_with("cluster_") || base.starts_with("pack_")) && base.ends_with(".seg")
-                        });
-                    valid
+                    vector_gc_removable_filename(name)
                         && !retained.contains(retained_base(name.as_str()))
                         && !plan.protected_object_prefixes.iter().any(|protected| {
                             name == protected
@@ -485,7 +495,22 @@ pub async fn gc_proven_vector_page(
                 let mut report = IndexGcPageReport::default();
                 for name in candidates.iter().take(max_objects) {
                     report.objects_scanned += 1;
-                    let key = root.child(name.as_str());
+                    if std::env::var("LAKESOUL_VECTOR_GC_TRACE").is_ok() {
+                        println!("GC_TRACE_CANDIDATE prefix={prefix} name={name}");
+                    }
+                    // `Path::child` percent-encodes '/' inside the argument, so
+                    // staging-scoped names (_builds/<lease>/cluster_*.seg) would
+                    // resolve to a literal %2F key and never be found. Build the
+                    // key by string concatenation instead.
+                    let key = object_store::path::Path::from(format!(
+                        "{}/{}",
+                        prefix.trim_end_matches('/'),
+                        name
+                    ));
+                    let _ = &root;
+                    if std::env::var("LAKESOUL_VECTOR_GC_TRACE").is_ok() {
+                        println!("GC_TRACE_KEY key={key}");
+                    }
                     let meta = match store.head(&key).await {
                         Ok(meta) => meta,
                         Err(object_store::Error::NotFound { .. }) => continue,
@@ -999,5 +1024,23 @@ mod read_lease_tests {
         assert!(store.get(&old).await.is_err());
         assert!(store.get(&new).await.is_ok());
         catalog.delete_shard(&prefix).await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod filename_tests {
+    use super::vector_gc_removable_filename;
+
+    #[test]
+    fn removable_segment_names_include_staging_and_pack_refs() {
+        assert!(vector_gc_removable_filename(
+            "_builds/224-abc/cluster_0256_0000_deadbeef.seg"
+        ));
+        assert!(vector_gc_removable_filename("pack_1234.seg#0:4096"));
+        assert!(vector_gc_removable_filename("pack_1234.seg"));
+        assert!(!vector_gc_removable_filename("selector_v1.bin"));
+        assert!(!vector_gc_removable_filename("_selectors/abc.bin"));
+        assert!(!vector_gc_removable_filename("_mutations/g1/x.delta"));
+        assert!(!vector_gc_removable_filename("../cluster_1_0000_x.seg"));
     }
 }

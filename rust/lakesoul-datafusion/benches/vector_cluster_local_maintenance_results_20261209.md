@@ -372,3 +372,27 @@ split 80 次后执行**一次** repack（worker 一个 claim 内处理全部 4 �
 GC 现在**能扫描到 160 个旧对象**（不再全 shard deferred），但 `objects_deleted=0`：还需要继续定位 GC 的 `removed_filenames`/`retained_filenames` 计算（旧 generation 已 superseded，但 candidate 未被判定可删）。这说明 generation-bump 方向正确，GC 仍差最后一步准入/候选条件。
 
 附带发现：split/merge 每次 retry 都会 bump generation，本探测因早期 repack 校验 bug 重试产生 gen2/3/4；生产上应保证每个 shard 一次 repack，或把历史 generation 收敛留给 GC。
+
+## 23. 修复 vector GC 的两个真实 bug（本轮关键）
+
+在 generation-bump repack 之后，GC 仍 `objects_deleted=0`。加 trace 定位到两个 bug（均只影响向量 GC，不涉及原生数据）：
+
+1. **staging 路径被 percent-encode**：`root.child(name)` 会把 `name` 中的 `/` 编码成 `%2F`，而 split/merge 的 segment 名带有 `_builds/<lease>/...`，于是 head 永远 NotFound；
+   - 修复：用字符串拼接构造 `Path::from(format!("{}/{}", prefix, name))`；
+2. **pack ref 不被视为可删对象**：`name` 形如 `pack_xxx.seg#0:4096`，`ends_with(".seg")` 判断失败，导致旧 pack 对象永远不被回收；
+   - 修复：提取 `vector_gc_removable_filename`，先去掉 `#offset:len` 再判断 `cluster_`/`pack_` + `.seg`，并新增单测覆盖 staging/pack-ref/selector/mutation 名字。
+
+修复后对同一张 split+repack 表执行显式 GC：
+
+| 指标 | 修复前 | 修复后 |
+|---|---:|---:|
+| objects_scanned | 160 | 160 |
+| objects_deleted | **0** | **160** |
+| bytes_deleted | 0 | **0.96 MB** |
+| S3 对象总数 | 258 | **98** |
+| recall@100 | 0.9998 | **0.9997** |
+
+剩余问题：
+
+- 旧 base pack（约 6 MB）与 `_selectors/*.bin` 仍未被回收（GC 只处理 `cluster_*`/`pack_*.seg`；selector 需要单独的回收策略）；
+- 本表 p99 在 gen-bump repack 后约 73 ms（repack pack 冷读/布局变化），尚未回到 rebuild 的 15 ms 水平，需要继续做 pack 查询预热/基线对比。
