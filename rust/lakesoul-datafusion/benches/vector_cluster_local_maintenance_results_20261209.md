@@ -218,3 +218,8 @@
 - repack **catalog 层成功**：每个 shard 的 276 个 catalog 条目收敛到 1 个 pack 对象内的字节区间，recall 保持 0.9998；
 - 但因为 **旧 segment/ pack 尚未 GC**，S3 字节与对象数继续增长，且本探测连续 repack 同一 shard 12 次（`--once` 每轮只处理一个 shard/claim），p99 反而升到 57.9 ms（旧对象冷读 + nlist 从 256 增至 276 + repack 后 L2 未预热）；
 - 需要 **one-shot repack + vector GC** 才能验证对象数/字节/p99 的收敛；本轮只证明 repack 发布路径与 recall 正确性，尚不足以宣称性能收益。
+
+### repack 回归测试（本轮补充）
+
+- `repack_shard`：同一个 IVF+RaBitQ 索引，repack 前 vs repack 后从 pack 加载，8 条 query 的 top-10 id 与 score bits **完全一致**；
+- metadata `replace_vector_repack` 校验：全量选中 + 同 cluster id pack range 通过；部分选中被拒绝；6 个布局测试全部通过。

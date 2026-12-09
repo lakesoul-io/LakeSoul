@@ -2298,6 +2298,17 @@ fn vector_replacement_conflict(message: &str) -> LakeSoulMetaDataError {
     LakeSoulMetaDataError::CommitConflict(message.to_owned())
 }
 
+fn safe_vector_staging_reference(key: &str) -> bool {
+    // Packed segment references append `#<offset>:<len>` to the object name.
+    !key.is_empty()
+        && key
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+        && key.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'#' | b':')
+        })
+}
+
 fn safe_vector_staging_key(key: &str) -> bool {
     !key.is_empty()
         && key
@@ -2576,7 +2587,7 @@ fn replace_vector_repack(
         if output.segment_version != 0
             || output.birth_version != cut_version
             || output.file_size == 0
-            || !safe_vector_staging_key(&output.filename)
+            || !safe_vector_staging_reference(&output.filename)
             || !output.filename.starts_with(&format!("{staging}/"))
             || !out_names.insert(output.filename.as_str())
             || !out_clusters.insert(output.cluster_id)
@@ -3470,6 +3481,34 @@ mod vector_layout_replacement_tests {
         assert_eq!(merged.len(), 2);
         assert!(merged.iter().any(|entry| entry.cluster_id == 2));
         assert!(merged.iter().any(|entry| entry.cluster_id == 20));
+    }
+
+    #[test]
+    fn repack_accepts_same_ids_as_pack_ranges() {
+        let cut = vec![
+            entry(0, 0, "base-0.seg", 1),
+            entry(1, 0, "base-1.seg", 1),
+        ];
+        let current = cut.clone();
+        let outputs = vec![
+            entry(0, 0, "stage/pack.segpack#0:100", 4),
+            entry(1, 0, "stage/pack.segpack#100:100", 4),
+        ];
+        let merged = replace_vector_repack(&cut, &current, &cut, &outputs, 4, "stage").unwrap();
+        assert_eq!(merged, outputs);
+    }
+
+    #[test]
+    fn repack_rejects_partial_selection() {
+        let cut = vec![
+            entry(0, 0, "base-0.seg", 1),
+            entry(1, 0, "base-1.seg", 1),
+        ];
+        let current = cut.clone();
+        let outputs = vec![entry(0, 0, "stage/pack.segpack#0:100", 4)];
+        assert!(
+            replace_vector_repack(&cut, &current, &cut[..1], &outputs, 4, "stage").is_err()
+        );
     }
 
     #[test]
