@@ -1077,9 +1077,7 @@ def run() -> None:
             "and d.partition_desc = p.partition_desc and d.commit_id = any(p.snapshot) "
             "cross join lateral unnest(d.file_ops) f where f.file_op = 'add'"
         )
-        active = {
-            scenarios._s3_path(path) for path in published.splitlines() if path
-        }
+        active = {scenarios._s3_path(path) for path in published.splitlines() if path}
         retired = before - active
         if not retired:
             fail("compaction did not retire any files")
