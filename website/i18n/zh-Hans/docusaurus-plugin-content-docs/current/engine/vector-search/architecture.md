@@ -155,11 +155,11 @@ segment 只有一种生产格式 **v2**（不可变，magic `LSV2`）：core 区
 - **incremental build**：只读 base 质心，新向量 rotate → 找最近质心 → 量化 → flush 为 delta；
 - **rebuild**：重读 shard 全部活跃文件、重新训练质心、写全新 base、进入新 generation、清空 mutation 链，旧 generation 由 GC 回收。
 
-### 3.4 自动 rebuild 与 lazy cluster
+### 3.4 自动 rebuild 与 cluster 按需加载
 
 `rebuild_mode = "auto"`（默认）时，每次写入前检查**任一 cluster** 的 `delta_vectors / base_vectors` 是否超过 `max_delta_ratio`（默认 1.0）；超过则对该 shard 全量 rebuild，重新训练质心并压缩 mutation。`rebuild_mode = "none"` 只追加 delta。
 
-**cluster-lazy**：`LAKESOUL_VECTOR_LAZY_INDEX=auto`（默认）时，cluster 数 ≥64 的 shard 只加载查询实际 probe 到的 cluster（质心常驻、cluster 数据按需读取），避免为每个查询加载完整索引；小 shard 仍 eager 加载。 lazy 模式下，单 segment 簇的文件若已在本机索引缓存（IndexSsdCache）中，cluster 只常驻 core（binary/ids/标量），候选 ex 从 mmap 零拷贝读取；多 segment（base + delta）簇或未命中缓存的簇整段 resident 解码。
+**cluster 按需加载**：查询只加载实际 probe 到的 cluster（质心常驻、cluster 数据按需读取），避免为每个查询加载完整索引。该行为没有 eager/lazy 开关，旧 `LAKESOUL_VECTOR_LAZY_INDEX` 已移除。单 segment 簇的文件若已在本机索引缓存（IndexSsdCache）中，cluster 只常驻 core（binary/ids/标量），候选 ex 从 mmap 零拷贝读取；多 segment（base + delta）簇或未命中缓存的簇整段 resident 解码。
 
 ## 4. 查询执行
 
@@ -230,7 +230,7 @@ if pending 非空:
 
 | 层 | 内容 | 介质 | 作用 |
 |---|---|---|---|
-| L1 | 已解析索引、lazy cluster、查询快照、decoded block、block source / 文件句柄 | 进程内存 | 热查询零解析/零 IO |
+| L1 | cluster 缓存（按需加载的簇）、查询快照、decoded block、block source / 文件句柄 | 进程内存 | 热查询零解析/零 IO |
 | L2 | **索引段缓存 IndexSsdCache**（不可变 v2 segment 字节，启用 core/ex 拆分） | 本地 SSD（默认 `<LAKESOUL_CACHE_PATH>/index-cache`） | 向量 L2：索引段命中后 mmap，core 常驻 + ex 零拷贝 |
 | L3 | 数据文件与 `_vector_index/` 对象 | 对象存储 | source of truth |
 
@@ -257,18 +257,17 @@ L1 / L2 只影响速度，对象存储是唯一事实来源；所有缓存条目
 
 L1 由多个子缓存组成，全部位于进程内，共享 `LAKESOUL_VECTOR_MEMORY_BYTES` 预算（默认 `512MiB`），按字节加权 LRU 淘汰：
 
-**eager parsed index cache**
+**cluster cache**
 
-- 进程级 `moka` 加权 LRU（按条目 `memory_bytes` 计权），容量来自 L1 cluster 预算；
-- key 为 `(kind, store 身份, index prefix)`。store 身份有两种来源：通用索引路径按 store 配置推导（同一 store 的不同 handle 得到同一身份，不同 endpoint/bucket/本地 root 不会互相复用）；向量路径使用进程内 store namespace token（同一 `ObjectStore` 分配期间稳定，不同 store 不复用）；
+- 每个 shard 一个 `moka` 加权 LRU（按条目 `memory_bytes` 计权），只缓存查询实际 probe 到的 cluster 的已解码数据；容量来自 L1 cluster 预算；
+- key 为 `(kind, store 身份, index prefix, cluster id)`。store 身份按 store 配置推导（同一 store 的不同 handle 得到同一身份，不同 endpoint/bucket/本地 root 不会互相复用）；向量路径使用进程内 store namespace token（同一 `ObjectStore` 分配期间稳定，不同 store 不复用）；
 - 复用前校验 `commit_id`：commit 前进（增量提交、rebuild、drop 后重建）时旧条目不再命中，按新 commit 重新加载并替换；
 - 并发 miss 使用 singleflight（`try_get_with`），同一 key 的并发查询只加载一次；
 - 条目超过预算时不会被保留（moka 立即淘汰），之后每次查询重新加载并告警；eviction 计入 `lakesoul_index_cache_evictions_total`；
 - 命中时不需要读对象存储，也不需要 reader lease。
 
-**lazy cluster、snapshot、decoded block 与句柄**
+**snapshot、decoded block 与句柄**
 
-- **lazy cluster**：单独的进程级映射（key 含 prefix、store 身份、commit、key_kind），只保存质心选择器和共享 cluster cache 的引用；条目数有上限，超限整体清空后重建；
 - **查询快照 / provider**：DataFusion 侧的 snapshot shard 缓存（最多 2 份）复用同一查询计划内的解析结果；表元数据另有 `LAKESOUL_METADATA_TTL_MS` 控制的新鲜度窗口（默认关闭）；`LAKESOUL_VECTOR_SNAPSHOT_CACHE=0` 可关闭快照缓存；
 - **decoded block L1**：exact 候选块，key 为 `(source_hash, field_hash, block_id)`，其中 `source_hash` 含 store 身份，容量为 L1 block 预算；
 - **block source / 文件句柄**：`VectorBlockSource` 打开结果按数据文件+列布局缓存（最多 16 个，`LAKESOUL_VECTOR_BLOCK_SOURCE_CACHE=0` 关闭）；Vortex 文件句柄与主键行索引按 `(store 身份, 文件路径)` 缓存，数据文件不可变，因此不需要失效。
@@ -279,17 +278,17 @@ L1 由多个子缓存组成，全部位于进程内，共享 `LAKESOUL_VECTOR_ME
 
 ```text
 LAKESOUL_VECTOR_MEMORY_BYTES
-  ├─ cluster cache（eager parsed index）  ≈60%   （LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES 可覆盖）
+  ├─ cluster cache（按需加载的簇）       ≈60%   （LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES 可覆盖）
   ├─ decoded block cache                ≈30%   （LAKESOUL_VECTOR_BLOCK_CACHE_BYTES 可覆盖）
   ├─ snapshot                           ≈10%，clamp 到 64MiB–512MiB
   └─ query / Arrow 缓冲                  剩余
 ```
 
-旧配置面（只设置旧变量、未启用统一配置面）保持历史默认：512 MiB 已解析索引、512 MiB snapshot、256 MiB block cache。L1 总量由进程内各缓存实例共享，`LAKESOUL_VECTOR_CACHE=0` 会关闭 L1 向量缓存（index-only 变慢，exact 回退普通 reader 路径）。
+旧配置面（只设置旧变量、未启用统一配置面）保持历史默认：512 MiB cluster 缓存、512 MiB snapshot、256 MiB block cache。L1 总量由进程内各缓存实例共享，`LAKESOUL_VECTOR_CACHE=0` 会关闭 L1 向量缓存（index-only 变慢，exact 回退普通 reader 路径）。
 
 ### 5.2 L2：索引段缓存（生产建议启用）
 
-索引段是不可变整文件；缓存在本地 SSD 后，lazy 模式下的 cluster 可以直接 mmap，而不必每次从对象存储整段下载。这是“core 常驻 + ex 零拷贝”的前提，也是向量检索的 L2。
+索引段是不可变整文件；缓存在本地 SSD 后，按需加载的 cluster 可以直接 mmap，而不必每次从对象存储整段下载。这是“core 常驻 + ex 零拷贝”的前提，也是向量检索的 L2。
 
 - 缓存粒度是**整个索引文件**（segment / mutation），不是 4 MiB 数据页；
 - `LAKESOUL_INDEX_SSD_BYTES` 是 L2 容量：向量缓存开启时默认 **1GiB**（未显式设置时），设 `0` 关闭；目录 `LAKESOUL_INDEX_SSD_DIR` 默认 `<LAKESOUL_CACHE_PATH>/index-cache`；

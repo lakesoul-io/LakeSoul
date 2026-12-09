@@ -183,17 +183,14 @@ append deltas and use an explicit rebuild. A table with
 `index_maintenance = 'deferred'` commits data only and builds pending shards
 later.
 
-### 3.5 Lazy cluster loading
+### 3.5 Cluster loading
 
 A query probes only `nprobe` of `nlist` clusters, so loading all payloads
-eagerly is wasteful for very large shards. In lazy mode the index keeps only
-the centroid selector and loads a cluster payload on first probe into a
-byte-budgeted LRU; concurrent misses share one cancellation-aware load.
-`LAKESOUL_VECTOR_LAZY_INDEX=auto` (default) enables it for large shards (at
-least 64 clusters and either a ~1 GiB index or ≥2 million vectors); `1` forces
-lazy, `0` forces eager. Small shards keep the eager cache, which has lower
-per-query overhead; exact re-rank still reads candidates through the block
-path below. In lazy mode, a single-segment cluster whose segment file is already in the local index cache is loaded core-only (binary codes, ids, scalars) and candidate ex bytes are sliced zero-copy from the mmap; multi-segment (base + delta) clusters and cache misses decode resident.
+eagerly is wasteful. The index keeps only the centroid selector and loads a
+cluster payload on first probe into a byte-budgeted LRU; concurrent misses
+share one cancellation-aware load. This is the only loading path and there is
+no eager/lazy switch (the legacy `LAKESOUL_VECTOR_LAZY_INDEX` variable is
+removed); exact re-rank still reads candidates through the block path below. In lazy mode, a single-segment cluster whose segment file is already in the local index cache is loaded core-only (binary codes, ids, scalars) and candidate ex bytes are sliced zero-copy from the mmap; multi-segment (base + delta) clusters and cache misses decode resident.
 
 ### 3.6 Run consolidation (compaction)
 
@@ -341,7 +338,7 @@ Cluster load path for one query:
 ![Cluster load path for one query: an L2 (index segment cache) hit uses mmap zero-copy, a miss falls back to resident decoding](/img/vector-cache-load-path.en.svg)
 
 ```text
-L1 process memory : parsed index, lazy clusters, snapshots, decoded blocks
+L1 process memory : cluster cache (probed clusters), snapshots, decoded blocks
 L2 local SSD      : index segment cache (LAKESOUL_INDEX_SSD_BYTES; default 1 GiB)
                     immutable v2 segment bytes -> mmap, core-only + zero-copy ex
 L3 object store   : data files + _vector_index/...  (source of truth)
@@ -349,24 +346,21 @@ L3 object store   : data files + _vector_index/...  (source of truth)
 
 ### 5.1 L1: process memory
 
-**Eager parsed index cache.** A process-wide `moka` weighted LRU keyed by
-`(index kind, store identity, index prefix)`; each entry records the catalog
-`commit_id` and is reused only when it matches, so a commit or rebuild
-invalidates the shard next query. Concurrent misses share one load; an
-oversized entry is served once and not retained. Store identity derives from the
-store's configuration, not the handle, so SQL and native readers share an entry;
-other endpoints get a duplicate, never a wrong one.
-
-**Lazy cluster cache.** For lazy shards, payloads live in a byte-budgeted LRU
-keyed by store identity, prefix, commit id and cluster id; loads are
-single-flight and cancellation-aware, and payloads/mutation masks are `Arc`
-views, never copied.
+**Cluster cache.** One `moka` weighted LRU per shard (weighted by entry
+`memory_bytes`) holding only the decoded clusters a query actually probes;
+capacity comes from the L1 cluster budget. The key is `(kind, store identity,
+index prefix, cluster id)`. Store identity derives from the store configuration,
+not the handle, so SQL and native readers share an entry; other endpoints get a
+duplicate, never a wrong one. Each entry records the catalog `commit_id` and is
+reused only when it matches, so a commit or rebuild invalidates it on the next
+query. Concurrent misses share one single-flight load; an oversized entry is
+served once and not retained, and evictions are counted.
 
 **Snapshot cache.** The provider/executor caches the resolved shard list of a
 query snapshot, so repeated statements skip the catalog lookup. At most two
 snapshots are kept within the snapshot budget; the key includes table/index
-prefixes, `vector_index_epoch`, store identity and the file set. Entries pin
-index shards the eager cache may evict, hence the separate budget; a metadata
+prefixes, `vector_index_epoch`, store identity and the file set. Entries share
+the same shard allocations through `Arc`, hence the separate budget; a metadata
 refresh or dropped index invalidates them.
 
 **Decoded block cache.** Exact re-rank reads only candidate rows' vectors. The
@@ -387,7 +381,7 @@ opened Vortex files are kept to amortize footer/row planning
 
 | Share | Unified | Legacy default |
 | --- | --- | --- |
-| Cluster cache (eager index + lazy payloads) | 60% | 512 MiB |
+| Cluster cache (probed clusters only) | 60% | 512 MiB |
 | Snapshot cache | 10% (clamped 64–512 MiB) | 512 MiB |
 | Decoded-block cache | 30% | 256 MiB |
 
@@ -435,8 +429,8 @@ it with 4 MiB data pages or evict table pages through it.
 | --- | --- | --- |
 | Cache instance recreated in one process | Rebuilt; L2 hits still work (store token stable within the process) | Serves entries written earlier by the same process |
 | Process restart | Empty | **No reuse.** Disk keys carry a process nonce, so the index segment cache does not reuse entries; the persistent index directory is lazily scanned for bookkeeping and refetched |
-| Delta commit or rebuild | Eager entry mismatches `commit_id` and reloads; lazy shards/snapshots are keyed by commit/epoch | Immutable files are keyed by path: new commits reference new files (fetched on demand); old files age out by LRU |
-| `drop_vector_index` | Eager index, lazy shards, snapshots and PK-locator entries for the prefix are invalidated; `vector_index_epoch` is bumped | Objects are deleted after the drop's grace period |
+| Delta commit or rebuild | Cluster entries mismatch `commit_id` and reload; snapshots are keyed by commit/epoch | Immutable files are keyed by path: new commits reference new files (fetched on demand); old files age out by LRU |
+| `drop_vector_index` | Cluster cache entries, snapshots and PK-locator entries for the prefix are invalidated; `vector_index_epoch` is bumped | Objects are deleted after the drop's grace period |
 
 Caches are process-local: processes do not share hits and capacity is per
 process; both tiers evict by LRU under memory pressure, and an entry larger than

@@ -131,7 +131,7 @@ eviction order and invalidation rules see [Architecture and caching §5](archite
 
 ```text
 L1  process memory
-    parsed index / lazy clusters / query snapshot / decoded vector blocks
+    cluster cache (probed clusters) / query snapshot / decoded vector blocks
 L2  local SSD
     index segment cache (immutable v2 segments; mmap -> core resident + zero-copy ex)
     LAKESOUL_INDEX_SSD_BYTES, default 1GiB when the vector cache is on
@@ -141,6 +141,9 @@ L2  local SSD
 L3  object store
     data files + _vector_index/...   (source of truth)
 ```
+
+Clusters always load on demand: the old eager mode and the
+`LAKESOUL_VECTOR_LAZY_INDEX` switch are removed.
 
 Only latency depends on L1/L2; the object store is always authoritative. A
 miss re-reads from L3 and refills the upper tiers. In vector context **L2 means
@@ -192,7 +195,6 @@ server; changing them later has no effect.
 | `LAKESOUL_CACHE_SIZE` | `1GiB` when `LAKESOUL_CACHE` is enabled | capacity of the shared DiskCache; `0` disables it |
 | `LAKESOUL_INDEX_SSD_BYTES` | `1GiB` when the vector cache is on; `0` disables it | **vector L2**: index segment cache capacity. Independent of `LAKESOUL_CACHE_SIZE` |
 | `LAKESOUL_INDEX_SSD_DIR` | `<LAKESOUL_CACHE_PATH>/index-cache` | Directory of the index segment cache |
-| `LAKESOUL_VECTOR_LAZY_INDEX` | `auto` | `auto`: lazy cluster loading for shards with at least 64 clusters; `1` always lazy; `0` always eager |
 
 Block tunables (expert overrides; the defaults are derived from the L1 budget
 and rarely need changing):
@@ -214,7 +216,6 @@ export LAKESOUL_CACHE_PATH=/data/lakesoul/cache
 export LAKESOUL_CACHE_SIZE=100GiB
 export LAKESOUL_INDEX_SSD_BYTES=20GiB
 export LAKESOUL_INDEX_SSD_DIR=/data/lakesoul/index-cache
-export LAKESOUL_VECTOR_LAZY_INDEX=auto
 ```
 
 ### Segment format and layout

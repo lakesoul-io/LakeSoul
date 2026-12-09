@@ -51,8 +51,7 @@ SPDX-License-Identifier: Apache-2.0
 
 ```text
 L1 Memory（进程内）
-  ├─ 已解析索引（eager index cache）
-  ├─ lazy cluster（只加载 probe 的 cluster）
+  ├─ cluster 缓存（只加载 probe 的 cluster，按需解码）
   ├─ snapshot（DataFusion 查询快照）
   └─ decoded block（exact 候选块）
 
@@ -66,6 +65,8 @@ L2 Local SSD
 L3 Object Storage（source of truth）
   └─ 数据文件 + _vector_index/...
 ```
+
+cluster 始终按需加载：旧的 eager 模式与 `LAKESOUL_VECTOR_LAZY_INDEX` 开关已移除。
 
 L1 / L2 只影响速度，对象存储是唯一事实来源。缓存键包含实际 `ObjectStore` 的身份（display 形式 + 存储选项）：不同 bucket / endpoint 的同名路径不会复用 PK locator、decoded block、parsed vector shard 或索引段缓存内容，避免把另一个 store 的数据当成同一份索引。
 
@@ -96,7 +97,6 @@ exact 路径的候选行读取同样不经过 read-through page cache：候选�
 | `LAKESOUL_CACHE_SIZE` | `1GiB`（启用 `LAKESOUL_CACHE` 时） | 通用 DiskCache 容量；`0` 关闭该缓存 |
 | `LAKESOUL_INDEX_SSD_BYTES` | `1GiB`（向量缓存开启时；`0` 关闭） | **向量 L2 索引段缓存容量**；目录与预算独立于通用 DiskCache |
 | `LAKESOUL_INDEX_SSD_DIR` | `<LAKESOUL_CACHE_PATH>/index-cache` | `IndexSsdCache` 目录 |
-| `LAKESOUL_VECTOR_LAZY_INDEX` | `auto` | cluster-lazy 模式：`auto` 在 shard cluster 数 ≥64 时只加载 probe 的 cluster；`0` 强制 eager；`1` 总是 lazy |
 
 向量 L2（索引段缓存）在向量缓存开启时默认 **1 GiB**，可用 `LAKESOUL_INDEX_SSD_BYTES` 调整或设 `0` 关闭。通用 DiskCache 默认不启用：设置 `LAKESOUL_CACHE`（如 `LAKESOUL_CACHE=1`）打开数据页/PK/decoded-block 缓存，容量由 `LAKESOUL_CACHE_SIZE` 控制。
 
@@ -106,7 +106,6 @@ export LAKESOUL_VECTOR_MEMORY_BYTES=8GiB
 export LAKESOUL_CACHE=1
 export LAKESOUL_CACHE_PATH=/data/lakesoul/cache
 export LAKESOUL_CACHE_SIZE=100GiB
-export LAKESOUL_VECTOR_LAZY_INDEX=auto
 
 # 可选：索引文件独立持久缓存
 export LAKESOUL_INDEX_SSD_BYTES=20GiB
