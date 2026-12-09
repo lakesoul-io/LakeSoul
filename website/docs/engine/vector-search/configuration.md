@@ -211,17 +211,15 @@ export LAKESOUL_INDEX_SSD_DIR=/data/lakesoul/index-cache
 export LAKESOUL_VECTOR_LAZY_INDEX=auto
 ```
 
-### Experimental flags
+### Segment format and layout
 
-These are off by default and may change without notice:
+The vector index has one production format; there are no experimental layout flags:
 
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `LAKESOUL_VECTOR_EX_SPLIT` | **on (Unix)** | Demand-read ex codes: L1 keeps only binary codes, ids and scalars; cached segments are memory-mapped and candidate ex bytes are sliced zero-copy. Multi-segment (base + delta) clusters stay resident, and files that are unavailable fall back to the resident layout. Set `0` to force the legacy resident path; `1`/`true`/`on`/`auto` keep it enabled. |
-| `LAKESOUL_VECTOR_SEGMENT_V2` | off | Write new indexes with the optional v2 segment layout (core section first, fixed-stride ex payloads, per-vector CRCs, core CRC and a fixed trailer). Old v1 indexes keep the original path. **Binaries that predate this flag cannot read v2 segments**, so choose the layout when building and keep readers upgraded before enabling it. |
-| `LAKESOUL_VECTOR_SEARCH_PROFILE` | off | Print batch/cold-path diagnostics to stderr (`[batch-refine]`, `[cold-refine]`, `[cold-fetch-retry]`, `[ex-split]`). Useful for debugging, not for production throughput. |
+- New indexes always write **v2 segments**: a core section (header, centroid, ids, batch data, scalars) first, fixed-stride ex payloads, per-vector CRCs, a core CRC and a fixed trailer.
+- Single-segment clusters whose segment file is present in the local L2 cache keep only the core resident and slice candidate ex bytes zero-copy from a memory map.
+- Multi-segment clusters (base + delta) and clusters whose files are not in L2 decode resident in one read; correctness never depends on the cache.
 
-Cold-path storage failures are reported, not hidden: a failed ranged read is retried once and then surfaced to the affected queries with the segment key, cluster id, position and both underlying causes.
+Size the optional index cache with `LAKESOUL_INDEX_SSD_BYTES` (default `0`, disabled). With it enabled, warm indexes get the zero-copy layout; without it every cluster loads resident. `LAKESOUL_VECTOR_SEARCH_PROFILE` still prints batch diagnostics (`[batch-refine]`, `[ex-split]`) to stderr.
 
 ### Metadata freshness, maintenance and leases
 

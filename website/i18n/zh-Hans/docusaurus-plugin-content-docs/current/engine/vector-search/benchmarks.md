@@ -21,14 +21,14 @@ SPDX-License-Identifier: Apache-2.0
 
 | 数据集 | 推荐配置（本页主线） | index 单查 | p50 | index batch | recall | exact 单查 | exact recall |
 |---|---|---:|---:|---:|---:|---:|---:|
-| GloVe-200 | nlist=1024, bits=7, nprobe=512 | 122.6 QPS | 7.2 ms | 319.6 QPS（200） | 0.9718 | 19.8 QPS / 48.5 ms | 0.9917 |
-| SIFT-128 | nlist=1024, bits=7, nprobe=64 | 288.5 QPS | 2.8 ms | 1,278 QPS（200） | 0.9723 | 46.4 QPS / 20.0 ms | 0.9913 |
-| GIST-960 | nlist=1024, bits=7, nprobe=64，L1=1GiB | 133.8 QPS | 6.2 ms | 898.9 QPS（1k） | 0.9564 | 17.8 QPS / 54.3 ms | 0.9655 |
-| Deep-Image-96 | nlist=1024, bits=7, nprobe=32，L1=2GiB | 122.9 QPS | 5.2 ms | 614.7 QPS（200） | 0.9489 | 14.2 QPS / 66.3 ms | 0.9664 |
+| GloVe-200 | nlist=1024, bits=7, nprobe=512 | 127.5 QPS | 7.1 ms | 329.3 QPS（200） | 0.9718 | 19.8 QPS / 48.5 ms | 0.9917 |
+| SIFT-128 | nlist=1024, bits=7, nprobe=64 | 196.0 QPS | 2.8 ms | 1,307.7 QPS（200） | 0.9723 | 46.4 QPS / 20.0 ms | 0.9913 |
+| GIST-960 | nlist=1024, bits=7, nprobe=64 | 148.6 QPS | 5.9 ms | 1,119.2 QPS（1k） | 0.9564 | 17.8 QPS / 54.3 ms | 0.9655 |
+| Deep-Image-96 | nlist=1024, bits=7, nprobe=32 | 92.5 QPS | 9.0 ms | 437.2 QPS（200） | 0.9489 | 14.2 QPS / 66.3 ms | 0.9664 |
 
 主要结论：
 
-- **L1 是按 cluster 缓存的，但随机 query 流的热集接近整个索引**：单查实际只需要 `nprobe × 每簇解码大小 × bucket`（GIST 约 55MB、Deep 约 48MB），单看一条查询 512MiB 足够；但 200 条随机 query 会覆盖几乎全部 cluster，L1 装不下整个索引时命中率下降，miss 回 L2/SSD。GIST（887MiB）从 79.5→133.8 QPS、Deep（1.54GiB）从 48.6→122.9 QPS 是把 L1 提到 1GiB/2GiB 后；如果 query 集中（重复/相似查询）或 nprobe 很小，512MiB 也可能足够。
+- **L1 是按 cluster 缓存的，但随机 query 流的热集接近整个索引**：单查实际只需要 `nprobe × 每簇解码大小 × bucket`（GIST 约 55MB、Deep 约 48MB），单看一条查询 512MiB 足够；但 200 条随机 query 会覆盖几乎全部 cluster，L1 装不下整个索引时命中率下降，miss 回 L2/SSD。GIST（883MiB）从 79.5→148.6 QPS、Deep（1.50GiB）从 48.6→92.5 QPS 是把 L1 提到 1GiB/2GiB 后；如果 query 集中（重复/相似查询）或 nprobe 很小，512MiB 也可能足够。
 - **total_bits 现在支持 1–9**（此前只有 1/3/7）：索引约 +36MB/bit（GloVe），recall 单调上升；bits 1→9 单查 QPS 从 176 降到 111 附近。详细曲线见 3.1。
 - **nprobe 是 recall 的主旋钮**：GloVe nprobe 16→512，recall 0.7323→0.9718，单查 254.8→120.2 QPS；SIFT 64 就能到 0.9723，继续加 nprobe 几乎不涨 recall。
 - **index-only 明显快于 exact**：exact 需要回表读取原始向量，单查约慢 2–5 倍；GloVe exact 49ms 仍是本页的主要性能缺口。
@@ -146,57 +146,25 @@ PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
 - 1 bit 单查 176 QPS，7–9 bit 在 111–122 QPS 附近；
 - 生产推荐仍是 1/3/7（专用 C++ 兼容格式）；4/5/6/8/9 已可用，适合做“空间-召回”实验。
 
-### 3.2 core/ex 拆分（实验特性，按需加载）
+### 3.2 存储格式与 core/ex 拆分（唯一生产路径）
 
-**Unix 默认开启**（`LAKESOUL_VECTOR_EX_SPLIT=0` 可关闭）：单 segment 簇的所有文件都能从 L2 映射时，L1 只常驻 core（binary + ids + 标量），候选 ex 零拷贝切片；多 segment（base + delta）簇和文件不可用的簇回退 resident，正确性不依赖缓存。
+索引只写 **v2 段**：core 区（header/centroid/ids/batch/标量）在前，ex payload 按固定 stride 存放，带每向量 CRC、core CRC 与固定 trailer；读端只接受 v2 段。
 
-GIST-960（nlist=1024，nprobe=64，L1=512MiB，L2=1GiB，batch 1000）：
+簇的加载方式自动选择，无开关：
 
-| 模式 | single QPS / p50 | batch QPS | recall |
-|---|---:|---:|---:|
-| 关闭拆分（`EX_SPLIT=0`，ex 常驻） | 76.1 / 12.5ms | 377.0 | 0.9564 |
-| v1 core/ex 拆分（**默认**） | 148.9 / 5.8ms | 1104.7 | 0.9564 |
-| **v2 core/ex 拆分** | **152.3 / 5.8ms** | **1111.7** | **0.9564** |
+- 单 segment 簇且它的 segment 文件在本机 L2 中 → L1 只常驻 core（binary/ids/标量），候选 ex 从 mmap 零拷贝切片；
+- 多 segment（base + delta）簇、或文件不在 L2 → 整段 resident 解码（一次读取），正确性不依赖缓存。
 
-Deep-Image-96（nlist=1024，nprobe=32，L1=512MiB，batch 200）：
+实测（nlist=1024，bits=7，L1=512MiB，L2=1GiB）：
 
-| 配置 | single QPS / p50 | batch QPS | recall |
-|---|---:|---:|---:|
-| 关闭拆分（`EX_SPLIT=0`），L2=1GiB | 48.6 / 20.6ms | 65.6 | 0.9489 |
-| v1 拆分（**默认**），L2=1GiB，L1=512MiB | **73.0 / 11.9ms** | **521.0** | 0.9489 |
-| v2 拆分，L2=1GiB | 49.8 / 19.5ms | 79.1 | 0.9489 |
-| **v2 拆分，L1=2GiB**（默认路径同容量） | 122.9 / 5.2ms（默认） | 614.7（默认） | 0.9489 |
-| v2 冷路径，L2=1MiB | 27.8 / 35.9ms | 24.4 | 0.9489 |
+| 数据集 | nprobe | 单查 QPS / p50 | batch QPS | recall |
+|---|---:|---:|---:|---:|
+| GloVe-200 | 512 | 127.5 / 7.1ms | 329.3（200） | 0.9718 |
+| SIFT-128 | 64 | 196.0 / 2.8ms | 1307.7（200） | 0.9723 |
+| GIST-960 | 64 | **148.6 / 5.9ms** | **1119.2（1000）** | 0.9564 |
+| Deep-Image-96 | 32 | **92.5 / 9.0ms** | **437.2（200）** | 0.9489 |
 
-所有配置 recall 与默认路径一致；拆分现在是 Unix 默认，关闭拆分需显式设 `LAKESOUL_VECTOR_EX_SPLIT=0`。
-
-### 3.3 可选 v2 格式与冷路径（实验）
-
-`LAKESOUL_VECTOR_SEGMENT_V2=1` 时新索引写成 v2 段（core 区在前、固定 stride ex、每向量 CRC、core CRC、固定 trailer）；旧 v1 索引仍走原路径。
-
-- L2 命中：mmap 整段，候选 ex 零拷贝切片；
-- 冷簇：core/trailer/CRC 合并为一次 `get_ranges`；候选 ex 按 pack 对象融合成一次 `get_ranges`（默认 8 簇一组）并逐条 CRC 校验；
-- 读取失败/校验失败：重试一次后向查询返回具体原因（segment/cluster/position），不静默降级。
-
-GIST-960（nlist=1024，nprobe=64，L1=512MiB，batch 1000）：
-
-| 路径 | recall | single QPS / p50 | batch QPS |
-|---|---:|---:|---:|
-| 默认 | 0.9564 | 76.1 / 12.5ms | 377.0 |
-| v2 拆分，L2=1GiB | 0.9564 | **152.3 / 5.8ms** | **1111.7** |
-| v2 冷路径，L2=1MiB | 0.9564 | 25.2 / 37.3ms | 23.9 |
-
-Deep-Image-96（nlist=1024，nprobe=32，L1=512MiB，batch 200）：v2 冷路径 recall 0.9489，single 27.8 QPS / 35.9ms；v2 拆分 L2=1GiB recall 0.9489，single 49.8 QPS / 19.5ms。
-
-覆盖验证（v2 + split）：
-
-| 数据集 / bits（路径） | recall |
-|---|---:|
-| GloVe-200 / bits=7，冷路径 L2=1MiB | 0.9718 |
-| GIST-960 / bits=3，冷路径 L2=1MiB | 0.9161 |
-| GIST-960 / bits=1，热路径 L2=1GiB | 0.7459 |
-| GIST-960 / bits=5，热路径 L2=1GiB | 0.9507 |
-| GIST-960 / bits=9，热路径 L2=1GiB | 0.9563 |
+不配置 L2（`LAKESOUL_INDEX_SSD_BYTES=0`，默认）时所有簇 resident：GIST 约 76–80 QPS / 11.7ms、Deep 约 48.6 QPS / 20.6ms，recall 不变。索引对象数固定 8（4 bucket × pack + selector）。
 
 ## 4. 查询：index vs exact，单查 vs batch
 
@@ -394,7 +362,7 @@ L2 开/关对照（本机 MinIO 与查询进程同机，OS page cache 很大）�
 1. **exact 仍慢**：GloVe 48.5ms、GIST 54.3ms；400 个候选命中约 100 个 Vortex 行组（约 0.4ms/组），不新增索引文件的前提下属于结构性成本。
 2. **exact 冷启动**：GloVe/GIST exact 首查 293–331ms，Deep-Image 达 1002ms；payload 行不在 segment 预热范围。
 3. **GIST/Deep 的大索引需要匹配 L1**：GIST 887MB、Deep 1.54GB；L1 不足时单查 QPS 塌陷且 RSS 升高。
-4. **L2 的收益未被本机实验证明**：MinIO 同机 + OS page cache 掩盖了 L2；L2=0 时热/冷都与 L2=1GiB 基本相同。要验证 L2 需要远端对象存储、冷 page cache 或独立节点。
+4. **L2 现在决定是否启用零拷贝拆分**：L2 命中时 GIST 148.6 QPS，L2 关闭（默认）时全部 resident 只有约 76–80 QPS；recall 不变。生产环境应为索引配置足够的 `LAKESOUL_INDEX_SSD_BYTES`。
 4. **auto rebuild 的代价**：更新型 upsert 可能触发整索引重建（GIST 约 5s、瞬时 2× 字节），需要按负载调整 `rebuild_mode`/`max_delta_ratio`。
 5. **batch 分位数**：本页 batch 只记录 QPS/recall；p50/p90/p99 是单查指标。
 6. **环境非独占**：宿主机有其他负载时单查 QPS 会在 ±10% 左右波动（例如 GloVe 256/7 在 51.8–81.4 QPS），batch/recall 稳定。

@@ -297,8 +297,6 @@ pub struct ClusterData {
     pub(crate) ex_codes_packed: ExCodeStore,
     /// Non-resident ex-code locations (demand read from the L2 segment file).
     pub(crate) ex_spans: Vec<ExSpan>,
-    /// Cold v2 cluster: ex codes are fetched from object storage on demand.
-    pub(crate) cold_ex: Option<Arc<crate::rabitq::segment::ColdExSource>>,
     /// Per-vector ex parameters
     pub(crate) f_add_ex: Vec<f32>,
     pub(crate) f_rescale_ex: Vec<f32>,
@@ -360,12 +358,6 @@ impl ClusterData {
                 padded_dim,
                 ex_bits,
             ));
-        }
-        if let Some(cold) = self.cold_ex.as_ref() {
-            let mut bytes = cold.fetch(&[position]).ok()?;
-            let payload = bytes.pop()?;
-            EX_DOT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Some(ip_func(query, &payload, padded_dim, ex_bits));
         }
         let span = self
             .ex_spans
@@ -618,8 +610,7 @@ impl ClusterData {
             batch_data: seg.batch_data,
             ex_codes_packed: seg.ex_codes_packed,
             ex_spans,
-            cold_ex: seg.cold_ex.clone(),
-            f_add_ex: seg.f_add_ex,
+                        f_add_ex: seg.f_add_ex,
             f_rescale_ex: seg.f_rescale_ex,
             delta: seg.delta,
             vl: seg.vl,
@@ -914,8 +905,7 @@ impl ClusterData {
             batch_data,
             ex_codes_packed,
             ex_spans,
-            cold_ex: None,
-            f_add_ex,
+                        f_add_ex,
             f_rescale_ex,
             delta,
             vl,
@@ -940,8 +930,7 @@ impl ClusterData {
             batch_data: Vec::new(),
             ex_codes_packed: ExCodeStore::default(),
             ex_spans: Vec::new(),
-            cold_ex: None,
-            f_add_ex: Vec::new(),
+                        f_add_ex: Vec::new(),
             f_rescale_ex: Vec::new(),
             delta: Vec::new(),
             vl: Vec::new(),
@@ -1076,8 +1065,7 @@ impl ClusterData {
             batch_data,
             ex_codes_packed,
             ex_spans: Vec::new(),
-            cold_ex: None,
-            f_add_ex,
+                        f_add_ex,
             f_rescale_ex,
             delta,
             vl,

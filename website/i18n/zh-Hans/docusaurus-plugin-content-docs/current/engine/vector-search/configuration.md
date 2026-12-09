@@ -137,17 +137,15 @@ exact 路径按 block 解码候选行（不是整文件 payload）。以下变�
 | `LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES` | L1 预算的 ~60% | L1 cluster 缓存容量 |
 | `LAKESOUL_VECTOR_SNAPSHOT_CACHE_BYTES` | L1 预算的 ~10% | L1 snapshot 缓存容量 |
 
-### 实验开关
+### 存储格式与布局
 
-以下开关默认关闭，可能随版本调整：
+向量索引只有一种生产格式，没有实验性布局开关：
 
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `LAKESOUL_VECTOR_EX_SPLIT` | **Unix 默认开启** | ex codes 按需读取：L1 只保留 binary codes、ids 与标量；已缓存的 segment 用 mmap 零拷贝切片候选 ex；多 segment（base + delta）簇保持 resident，文件不可用时也回退 resident 布局。设 `0` 强制旧 resident 路径；`1`/`true`/`on`/`auto` 显式开启。 |
-| `LAKESOUL_VECTOR_SEGMENT_V2` | 关闭 | 新建索引写出可选 v2 段格式（core 区在前、固定 stride 的 ex payload、每向量 CRC、core CRC 与固定 trailer）。旧 v1 索引仍走原路径。**启用前生成的旧二进制无法读取 v2 段**，请在构建时选定布局，并先升级读端再开启。 |
-| `LAKESOUL_VECTOR_SEARCH_PROFILE` | 关闭 | 向 stderr 打印 batch/冷路径诊断（`[batch-refine]`、`[cold-refine]`、`[cold-fetch-retry]`、`[ex-split]`），仅用于排障。 |
+- 新索引一律写 **v2 段**：core 区（header、centroid、ids、batch data、标量）在前，ex payload 固定 stride，带每向量 CRC、core CRC 和固定 trailer；
+- 单 segment 簇且 segment 文件在本机 L2 中时，L1 只常驻 core，候选 ex 从 mmap 零拷贝切片；
+- 多 segment（base + delta）簇、或文件不在 L2 的簇整段 resident 解码（一次读取），正确性不依赖缓存。
 
-冷路径的存储异常会显式上报：`get_ranges` 失败重试一次后，相关查询返回的具体错误包含 segment、cluster id、position 以及两次失败原因，不会静默丢候选。
+本机索引缓存用 `LAKESOUL_INDEX_SSD_BYTES` 配置（默认 `0`，关闭）。开启后热索引走零拷贝布局；不开则所有簇 resident 加载。`LAKESOUL_VECTOR_SEARCH_PROFILE` 仍会向 stderr 打印 batch 诊断（`[batch-refine]`、`[ex-split]`）。
 
 ### 元数据新鲜度
 

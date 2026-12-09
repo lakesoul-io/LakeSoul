@@ -21,14 +21,14 @@ All numbers were produced on a local MinIO + PostgreSQL setup through the Python
 
 | Dataset | Main configuration | index single | p50 | index batch | recall | exact single | exact recall |
 |---|---|---:|---:|---:|---:|---:|---:|
-| GloVe-200 | nlist=1024, bits=7, nprobe=512 | 122.6 QPS | 7.2 ms | 319.6 QPS (200) | 0.9718 | 19.8 QPS / 48.5 ms | 0.9917 |
-| SIFT-128 | nlist=1024, bits=7, nprobe=64 | 288.5 QPS | 2.8 ms | 1,278 QPS (200) | 0.9723 | 46.4 QPS / 20.0 ms | 0.9913 |
-| GIST-960 | nlist=1024, bits=7, nprobe=64, L1=1GiB | 133.8 QPS | 6.2 ms | 898.9 QPS (1k) | 0.9564 | 17.8 QPS / 54.3 ms | 0.9655 |
-| Deep-Image-96 | nlist=1024, bits=7, nprobe=32, L1=2GiB | 122.9 QPS | 5.2 ms | 614.7 QPS (200) | 0.9489 | 14.2 QPS / 66.3 ms | 0.9664 |
+| GloVe-200 | nlist=1024, bits=7, nprobe=512 | 127.5 QPS | 7.1 ms | 329.3 QPS (200) | 0.9718 | 19.8 QPS / 48.5 ms | 0.9917 |
+| SIFT-128 | nlist=1024, bits=7, nprobe=64 | 196.0 QPS | 2.8 ms | 1,307.7 QPS (200) | 0.9723 | 46.4 QPS / 20.0 ms | 0.9913 |
+| GIST-960 | nlist=1024, bits=7, nprobe=64 | 148.6 QPS | 5.9 ms | 1,119.2 QPS (1k) | 0.9564 | 17.8 QPS / 54.3 ms | 0.9655 |
+| Deep-Image-96 | nlist=1024, bits=7, nprobe=32 | 92.5 QPS | 9.0 ms | 437.2 QPS (200) | 0.9489 | 14.2 QPS / 66.3 ms | 0.9664 |
 
 Key takeaways:
 
-- **L1 caches whole clusters, but the hot set of a random query stream is close to the whole index**: one query only touches `nprobe × decoded cluster size × buckets` (≈55MB for GIST, ≈48MB for Deep), so 512MiB is enough for a single query; over 200 random queries almost every cluster is touched, and when L1 cannot hold the decoded index the hit rate drops and misses reload from L2/SSD. GIST (887MB) improves 79.5→133.8 QPS and Deep (1.54GB) 48.6→122.9 QPS after raising L1 to 1GiB/2GiB. With locality (repeated/similar queries) or tiny nprobe, 512MiB can still be sufficient.
+- **L1 caches whole clusters, but the hot set of a random query stream is close to the whole index**: one query only touches `nprobe × decoded cluster size × buckets` (≈55MB for GIST, ≈48MB for Deep), so 512MiB is enough for a single query; over 200 random queries almost every cluster is touched, and when L1 cannot hold the decoded index the hit rate drops and misses reload from L2/SSD. GIST (883MB) improves 79.5→148.6 QPS and Deep (1.50GB) 48.6→92.5 QPS after raising L1 to 1GiB/2GiB. With locality (repeated/similar queries) or tiny nprobe, 512MiB can still be sufficient.
 - **total_bits now supports 1–9** (previously only 1/3/7): each bit adds ~36MB on GloVe and recall rises monotonically; single-query QPS falls from ~176 (1 bit) to ~111 (9 bit). See 3.1 for the full curve.
 - **nprobe is the main recall knob**: GloVe nprobe 16→512 raises recall 0.7323→0.9718 while single-query throughput drops 254.8→120.2 QPS; SIFT already reaches 0.9723 at nprobe=64.
 - **index-only is much faster than exact**: exact reads the original payload, 2–5× slower per query; GloVe exact at 49 ms remains the main gap.
@@ -146,57 +146,25 @@ Notes:
 - 1 bit reaches 176 single-query QPS; 7-9 bits stay around 111-122 QPS.
 - Production recommendations remain 1/3/7 (dedicated C++-compatible kernels); 4/5/6/8/9 are available for space-recall experiments.
 
-### 3.2 core/ex split (experimental, on-demand)
+### 3.2 Segment format and core/ex split (single production path)
 
-**Enabled by default on Unix** (set `LAKESOUL_VECTOR_EX_SPLIT=0` to disable): for single-segment clusters whose files can be mapped from L2, L1 keeps only the core (binary codes, ids, scalars) and candidate ex bytes are sliced zero-copy. Multi-segment (base + delta) clusters and unavailable files fall back to the resident layout, so correctness never depends on the cache.
+Indexes are always written as **v2 segments**: a core section (header, centroid, ids, batch data, scalars) first, fixed-stride ex payloads, per-vector CRCs, a core CRC and a fixed trailer. The reader accepts only v2 segments.
 
-GIST-960 (nlist=1024, nprobe=64, L1=512MiB, L2=1GiB, batch 1000):
+Cluster loading is automatic, with no flags:
 
-| Mode | single QPS / p50 | batch QPS | recall |
-|---|---:|---:|---:|
-| Split off (`EX_SPLIT=0`, resident ex) | 76.1 / 12.5ms | 377.0 | 0.9564 |
-| v1 core/ex split (**default**) | 148.9 / 5.8ms | 1104.7 | 0.9564 |
-| **v2 core/ex split** | **152.3 / 5.8ms** | **1111.7** | **0.9564** |
+- A single-segment cluster whose segment file is in local L2 keeps only the core resident and slices candidate ex bytes zero-copy from a memory map.
+- Multi-segment (base + delta) clusters and clusters whose files are not in L2 decode resident in one read; correctness never depends on the cache.
 
-Deep-Image-96 (nlist=1024, nprobe=32, L1=512MiB, batch 200):
+Measured (nlist=1024, bits=7, L1=512MiB, L2=1GiB):
 
-| Configuration | single QPS / p50 | batch QPS | recall |
-|---|---:|---:|---:|
-| Split off (`EX_SPLIT=0`), L2=1GiB | 48.6 / 20.6ms | 65.6 | 0.9489 |
-| v1 split (**default**), L2=1GiB, L1=512MiB | **73.0 / 11.9ms** | **521.0** | 0.9489 |
-| v2 split, L2=1GiB | 49.8 / 19.5ms | 79.1 | 0.9489 |
-| **v2 split, L1=2GiB** (default path at the same capacity) | 122.9 / 5.2ms(default) | 614.7(default) | 0.9489 |
-| v2 cold path, L2=1MiB | 27.8 / 35.9ms | 24.4 | 0.9489 |
+| Dataset | nprobe | single QPS / p50 | batch QPS | recall |
+|---|---:|---:|---:|---:|
+| GloVe-200 | 512 | 127.5 / 7.1ms | 329.3 (200) | 0.9718 |
+| SIFT-128 | 64 | 196.0 / 2.8ms | 1307.7 (200) | 0.9723 |
+| GIST-960 | 64 | **148.6 / 5.9ms** | **1119.2 (1000)** | 0.9564 |
+| Deep-Image-96 | 32 | **92.5 / 9.0ms** | **437.2 (200)** | 0.9489 |
 
-Recall matches the default path in every configuration; split is now the Unix default (set `LAKESOUL_VECTOR_EX_SPLIT=0` to force the resident path), and cache sizing only affects throughput.
-
-### 3.3 Optional v2 layout and cold path (experimental)
-
-With `LAKESOUL_VECTOR_SEGMENT_V2=1`, new indexes use v2 segments (core first, fixed-stride ex payloads, per-vector CRCs, core CRC, fixed trailer); v1 indexes keep their original path.
-
-- L2 hit: mmap the whole segment and slice candidate ex bytes zero-copy.
-- Cold cluster: core/trailer/CRC in one `get_ranges`; candidate ex ranges are fused per pack object (groups of 8 clusters) with per-payload CRC checks.
-- Read/CRC failures are retried once and then returned to the affected queries with the concrete cause (segment/cluster/position) instead of degrading silently.
-
-GIST-960（nlist=1024，nprobe=64，L1=512MiB，batch 1000）：
-
-| Path | recall | single QPS / p50 | batch QPS |
-|---|---:|---:|---:|
-| Default | 0.9564 | 76.1 / 12.5ms | 377.0 |
-| v2 split, L2=1GiB | 0.9564 | **152.3 / 5.8ms** | **1111.7** |
-| v2 cold path, L2=1MiB | 0.9564 | 25.2 / 37.3ms | 23.9 |
-
-Deep-Image-96 (nlist=1024, nprobe=32, L1=512MiB, batch 200): v2 cold path recall 0.9489, 27.8 QPS / 35.9ms single; v2 split at L2=1GiB recall 0.9489, 49.8 QPS / 19.5ms single.
-
-Coverage (v2 + split):
-
-| Dataset / bits (path) | recall |
-|---|---|---:|
-| GloVe-200 / bits=7, cold path L2=1MiB | 0.9718 |
-| GIST-960 / bits=3, cold path L2=1MiB | 0.9161 |
-| GIST-960 / bits=1, warm path L2=1GiB | 0.7459 |
-| GIST-960 / bits=5, warm path L2=1GiB | 0.9507 |
-| GIST-960 / bits=9, warm path L2=1GiB | 0.9563 |
+Without L2 (`LAKESOUL_INDEX_SSD_BYTES=0`, the default) every cluster loads resident: GIST ~76-80 QPS / 11.7ms and Deep ~48.6 QPS / 20.6ms, with the same recall. Every index still has 8 objects (4 buckets x pack + selector).
 
 ## 4. Queries: index vs exact, single vs batch
 
@@ -394,7 +362,7 @@ Notes:
 1. **exact is still slow**: GloVe 48.5 ms, GIST 54.3 ms; 400 candidates hit ~100 Vortex row groups (~0.4 ms each), a structural cost without adding an index file.
 2. **exact cold start**: GloVe/GIST exact first queries are 293–331 ms and Deep-Image reaches 1002 ms; payload rows are not part of segment warming.
 3. **Large GIST/Deep indexes need matching L1**: 887MB and 1.54GB; under-sized L1 collapses single-query throughput and raises RSS.
-4. **The L2 benefit is not demonstrated on this host**: a co-located MinIO plus the OS page cache mask it; L2=0 matches L2=1GiB for both hot and cold runs. Verifying L2 needs a remote object store, a cold page cache, or a separate node.
+4. **L2 now decides whether zero-copy split is available**: with L2 hits GIST reaches 148.6 QPS; without L2 (default) every cluster loads resident at ~76-80 QPS. Production deployments should size `LAKESOUL_INDEX_SSD_BYTES` for the index.
 4. **Auto rebuild cost**: update-heavy upserts can trigger a full rebuild (GIST ~5s, transient 2× bytes); tune `rebuild_mode`/`max_delta_ratio`.
 5. **Batch percentiles**: batch rows report QPS/recall only; p50/p90/p99 are single-query metrics.
 6. **Non-exclusive host**: single-query QPS fluctuates by roughly ±10% between runs (e.g., GloVe 256/7 ranged 51.8–81.4 QPS), while batch/recall stayed stable.

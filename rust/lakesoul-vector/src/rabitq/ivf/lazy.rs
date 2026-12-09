@@ -410,83 +410,36 @@ impl LazyIvfIndex {
         // Multi-segment clusters (base + delta) are decoded resident: their
         // merged span bookkeeping is more involved than an unmoving index and
         // correctness must not depend on the cache.
-        let split_enabled =
-            crate::rabitq::segment::ex_split_enabled() && entries.len() == 1;
-        let cold_v2_candidate = split_enabled;
+        // The production layout is v2. A single-segment cluster whose L2 file
+        // is mapped keeps only the core resident and slices candidate ex bytes
+        // zero-copy; every other cluster decodes resident. Correctness never
+        // depends on the cache.
+        let split_enabled = entries.len() == 1;
         let mut datas = Vec::with_capacity(entries.len());
         for entry in entries.iter() {
             if is_cancelled(cancel) {
                 return Err(cancelled_error());
             }
             let cache_key = istore.segment_cache_key(&entry.segment_filename);
-            let mut data = if split_enabled {
-                if let Some(mapping) = crate::rabitq::segment::map_cached_segment(&cache_key) {
-                    let header = 4 + cache_key.len();
-                    let segment_bytes = &mapping[header..];
-                    if crate::rabitq::segment::is_v2_bytes(segment_bytes) {
-                        let mut data =
-                            crate::rabitq::segment::decode_segment_v2_cached(segment_bytes)?;
-                        data.ex_split_key = Some(cache_key.clone());
-                        data
-                    } else {
-                        let mut data = crate::rabitq::segment::decode_segment_bytes_split(
-                            segment_bytes,
-                            false,
-                        )?;
-                        data.ex_split_key = Some(cache_key.clone());
-                        data
-                    }
-                } else if cold_v2_candidate
-                    && crate::rabitq::segment::is_v2_segment(&istore, &entry.segment_filename)
-                        .await
-                        .map_err(|error| {
-                            RabitqError::Io(format!(
-                                "cold v2 format probe failed: cluster={} segment={} error={error}",
-                                cluster_id, entry.segment_filename
-                            ))
-                        })?
-                {
-                    let (mut data, ex_base, stride, nv, crcs) =
-                        crate::rabitq::segment::read_segment_v2_core(
-                            &istore,
-                            &entry.segment_filename,
-                        )
-                        .await
-                        .map_err(|error| {
-                            RabitqError::Io(format!(
-                                "cold v2 cluster load failed: cluster={} segment={} error={error}",
-                                cluster_id, entry.segment_filename
-                            ))
-                        })?;
-                    data.cold_ex = Some(crate::rabitq::segment::make_cold_source(
-                        Arc::clone(&self.store),
-                        self.index_prefix.clone(),
-                        tokio::runtime::Handle::current(),
-                        &entry.segment_filename,
-                        ex_base,
-                        stride,
-                        nv,
-                        crcs,
-                    ));
-                    data
-                } else {
-                    crate::rabitq::segment::read_segment_full_with_split(
-                        &istore,
-                        &entry.segment_filename,
-                        false,
-                    )
-                    .await?
-                }
+            let mut data = if split_enabled
+                && let Some(mapping) = crate::rabitq::segment::map_cached_segment(&cache_key)
+            {
+                let header = 4 + cache_key.len();
+                let segment_bytes = &mapping[header..];
+                let mut data =
+                    crate::rabitq::segment::decode_segment_v2_cached(segment_bytes)?;
+                data.ex_split_key = Some(cache_key.clone());
+                data
             } else {
-                crate::rabitq::segment::read_segment_full(&istore, &entry.segment_filename).await?
+                crate::rabitq::segment::read_segment_full(&istore, &entry.segment_filename)
+                    .await?
             };
             data.birth_version = entry.birth_version;
             datas.push(data);
         }
         // Validate mapped spans; any failure re-reads the resident layout so a
         // candidate can never silently lose its ex refinement.
-        if split_enabled
-            && datas.iter().any(|data| data.ex_split_key.is_some())
+        if datas.iter().any(|data| data.ex_split_key.is_some())
             && !datas.iter().all(|data| {
                 let Some(key) = data.ex_split_key.as_deref() else {
                     return true;
@@ -506,10 +459,9 @@ impl LazyIvfIndex {
         {
             let mut repair = Vec::with_capacity(entries.len());
             for entry in entries.iter() {
-                let mut data = crate::rabitq::segment::read_segment_full_with_split(
+                let mut data = crate::rabitq::segment::read_segment_full(
                     &istore,
                     &entry.segment_filename,
-                    false,
                 )
                 .await?;
                 data.birth_version = entry.birth_version;
@@ -839,6 +791,16 @@ mod tests {
             .search(&query, SearchParams::new(10, 8).with_parallelism(1))
             .unwrap();
         let actual = lazy.search(&query, 10, 8, 1).unwrap();
-        assert_eq!(expected, actual);
+        // Equal scores may be emitted in a different order by the lazy tile
+        // scheduler; canonicalise ties before comparing.
+        let canonical = |mut hits: Vec<SearchResult>| {
+            hits.sort_by(|a, b| {
+                a.score
+                    .total_cmp(&b.score)
+                    .then_with(|| a.id.as_bytes().cmp(b.id.as_bytes()))
+            });
+            hits
+        };
+        assert_eq!(canonical(expected), canonical(actual));
     }
 }
