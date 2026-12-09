@@ -1503,13 +1503,32 @@ pub async fn consolidate_claimed_vector_clusters(
                     *sizes.entry(segment.cluster_id).or_insert(0) +=
                         u64::from(segment.num_vectors);
                 }
-                let Some((target_cluster, _)) = sizes
+                let Some((target_cluster, target_rows)) = sizes
                     .iter()
                     .max_by_key(|(_, rows)| **rows)
                     .map(|(cluster, rows)| (*cluster, *rows))
                 else {
                     continue;
                 };
+                // Optional watermark: only split a cluster that is materially
+                // larger than the shard average. 0 (default) preserves the
+                // explicit split-trigger behaviour.
+                let split_ratio = std::env::var("LAKESOUL_VECTOR_SPLIT_MAX_RATIO")
+                    .ok()
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                if split_ratio > 0.0 {
+                    let total: u64 = sizes.values().sum();
+                    let average = total as f64 / sizes.len().max(1) as f64;
+                    if (target_rows as f64) < split_ratio * average {
+                        if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                            println!(
+                                "SPLIT_SKIP_WATERMARK prefix={prefix} rows={target_rows} avg={average:.1} ratio={split_ratio}"
+                            );
+                        }
+                        continue;
+                    }
+                }
                 let selected: Vec<VectorSegmentEntry> = view
                     .segments
                     .iter()

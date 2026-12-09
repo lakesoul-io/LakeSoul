@@ -247,3 +247,13 @@
 - 所有改动仅在 `lakesoul-vector`、`lakesoul-metadata`（向量索引 header/catalog）、`lakesoul-datafusion` 向量维护路径与测试；
 - 未触碰原生表数据、事务、MOR/CDC/snapshot/time-travel 代码；
 - recall 回归覆盖 split（SIFT/GIST/合成）与 merge（合成最近对），均不退化（merge 最近对完全一致；split SIFT 完全一致、GIST 恰在 0.5pt 预算内）。
+
+## 16. split 的 watermark 调度门（本轮）
+
+worker split 现在支持按 shard 内簇大小水位触发（`LAKESOUL_VECTOR_SPLIT_MAX_RATIO`，默认 0 = 显式触发即拆分）：
+
+- 统计 shard 当前各簇行数，取最大簇；
+- 若 `max_rows < ratio × average(cluster rows)`，跳过本 shard（trace 输出 `SPLIT_SKIP_WATERMARK`）；
+- 只有显著大于平均的 hot cluster 才值得 split，避免对均衡 shard 做无意义写放大。
+
+这使 split 不再只由“最大簇”隐式决定，而是可由 watermark 策略控制（与 LIRE 的 hot-cluster 触发一致）。merge 的 watermark 选对（按 centroid 距离）已在 §14 用测试固化；worker merge 尚未接入。
