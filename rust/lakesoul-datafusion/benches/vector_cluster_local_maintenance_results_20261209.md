@@ -74,3 +74,21 @@
 - worker 单次 `--once` 耗时 **0.64 s**，4 个 shard 各重写 1 个簇，发布成功（`VECTOR_CONSOLIDATION_RESULT runs=4 shards=4`）；
 - p99 基本不变：每 shard 仅重写 1 个簇，对 256 簇的 shard 影响 <0.4%；索引字节/段数暂时上升是因为新旧对象并存、GC 尚未执行；
 - 该实验验证了**带 proof 的原子发布路径**；要看到 p99 收益，需要按 watermark 重写全部热点簇，或实现 split/merge 修复布局（P1）。
+
+## 5. 全簇 local rewrite 与 rebuild 的 p99 对比（30k SIFT，verified proof 表）
+
+为观察 local rewrite 能走多远，在 deferred 表（4 轮 upsert）上反复 `--trigger-consolidation` + `--once --max-segments-per-cluster 2`，每轮 worker 重写各 shard 段数最多的簇，直到索引不再变化（5 轮，合计 0.55 s）：
+
+| 阶段 | QPS / p50 / p99 | 索引字节 | 段数 | mutations |
+|---|---:|---:|---:|---:|
+| 4 轮 upsert 后 | 18.2 / 54.9 / **60.5 ms** | 6.63 MB | 8 | 4 |
+| 多次 local rewrite 后 | 18.2 / 54.7 / **59.7 ms** | 6.97 MB | 14 | 4 |
+| 全量 rebuild（同配置对照，前序 run） | 53.8 / 18.6 / **19.5 ms** | 14.30 MB | 20 | 8 |
+
+结论：
+
+- local rewrite 只能覆盖“一个 shard 中段数最多的簇”；本 workload 中大多数簇只有 1 个 delta，5 轮后已无 ≥2 段的簇，p99 基本不变；
+- 真正把 p99 降到 rebuild 水平的不是 run 合并，而是 **重建 base + 重新训练/重排布局 + 清空 mutation 链**；
+- 因此 split/merge（改 centroid、重排归属）才是下一步，且必须在 selector 版本化后集成（P0/P1）。
+
+> 注：本节与 §4 的 rebuild 行来自同配置的独立 deferred-table run，因本轮脚本跳过 rebuild 未重复测量。
