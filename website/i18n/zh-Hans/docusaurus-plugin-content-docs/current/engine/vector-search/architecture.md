@@ -231,12 +231,13 @@ if pending 非空:
 | 层 | 内容 | 介质 | 作用 |
 |---|---|---|---|
 | L1 | 已解析索引、lazy cluster、查询快照、decoded block、block source / 文件句柄 | 进程内存 | 热查询零解析/零 IO |
-| L2 | 两个独立预算的子缓存：通用 DiskCache（数据页 / PK key index / decoded block）+ 索引段缓存（v2 segment 字节，启用 core/ex 拆分） | 本地 SSD | 冷进程避免重复下载；索引段命中后可 mmap 零拷贝 |
+| L2 | 通用 DiskCache（数据页 / PK key index / decoded block），即原 LakeSoul L2 缓存 | 本地 SSD | 冷进程避免重复下载 |
+| L2+ | 索引段缓存 IndexSsdCache（不可变 v2 segment 字节，启用 core/ex 拆分） | 本地 SSD（独立目录/预算） | 索引段命中后 mmap 零拷贝；不计入通用 L2 容量 |
 | L3 | 数据文件与 `_vector_index/` 对象 | 对象存储 | source of truth |
 
 L1 / L2 只影响速度，对象存储是唯一事实来源；所有缓存条目都可以在任意时刻丢弃并从 L3 重新构建。
 
-> L2 **不是单一缓存**：通用 DiskCache（`LAKESOUL_CACHE_SIZE`）与索引段缓存（`LAKESOUL_INDEX_SSD_BYTES`）同属 L2、各有独立预算，不是第三级缓存。
+> 注意术语：通常说的 **L2** 指通用 DiskCache（原 LakeSoul 缓存，`LAKESOUL_CACHE_SIZE`）。索引段缓存 IndexSsdCache 是本地 SSD 上的**另一个独立缓存**，目录和预算都独立（`LAKESOUL_INDEX_SSD_DIR` / `LAKESOUL_INDEX_SSD_BYTES`），不计入 L2 容量，也不是第三级缓存。
 
 ### 缓存设计原则：带宽受限与缓存局部性
 
@@ -247,36 +248,11 @@ L1 / L2 只影响速度，对象存储是唯一事实来源；所有缓存条目
 - **带宽压缩**：ex 载荷留在 L2（不可变 v2 segment 文件，`mmap` 零拷贝），只有候选向量才读取；full-precision 行只在 exact rerank 时按 block 读取；
 - **逐层回退**：L1 未命中先查 L2 本地文件（`mmap`），再回源对象存储；任何一层缺失都不影响正确性。
 
-```mermaid
-flowchart TB
-  subgraph L1["L1 进程内存 · LAKESOUL_VECTOR_MEMORY_BYTES"]
-    A["centroid selector（常驻）"]
-    B["cluster core：binary code + ids + 标量"]
-    C["decoded block（exact rerank）"]
-  end
-  subgraph L2["L2 本地 SSD"]
-    D["shared DiskCache<br/>数据页 / PK key index / decoded block<br/>LAKESOUL_CACHE_SIZE"]
-    E["index segment cache<br/>不可变 v2 segment 文件<br/>LAKESOUL_INDEX_SSD_BYTES"]
-  end
-  F[("L3 对象存储<br/>唯一事实来源")]
-  A -.-> D
-  B -.-> E
-  C -.-> D
-  D --> F
-  E --> F
-```
+![向量检索三级缓存：L1 进程内存、L2 本地 SSD（两个独立预算的子缓存）、L3 对象存储](/img/vector-cache-tiers.zh.svg)
 
 单次查询的簇加载路径：
 
-```mermaid
-flowchart LR
-  Q[query] --> S["L1：select nprobe clusters<br/>centroid 常驻"]
-  S --> T{"该簇 segment 在 L2?"}
-  T -->|单 segment 且命中| M["mmap：只常驻 core<br/>候选 ex 零拷贝切片"]
-  T -->|未命中 / base+delta 多段| R["对象存储整段读取<br/>resident 解码"]
-  M --> X[FastScan + rerank]
-  R --> X
-```
+![单次查询的簇加载路径：L2 命中走 mmap 零拷贝，未命中回退 resident](/img/vector-cache-load-path.zh.svg)
 
 ### 5.1 L1：eager parsed index cache
 
@@ -326,6 +302,8 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 ### 5.5 索引段本地缓存（生产建议启用）
 
 索引段是不可变整文件；把它缓存在本地 SSD 后，lazy 模式下的 cluster 可以直接 mmap，而不必每次从对象存储整段下载。这是“core 常驻 + ex 零拷贝”的前提。
+
+> 它**不是 L2 DiskCache 的一部分**：`LAKESOUL_INDEX_SSD_BYTES` 与 `LAKESOUL_CACHE_SIZE` 独立计量，目录默认放在 `<LAKESOUL_CACHE_PATH>/index-cache`。
 
 - 缓存粒度是**整个索引文件**（segment / mutation），不是 4 MiB 数据页；
 - `LAKESOUL_INDEX_SSD_BYTES` 设置容量后启用（默认 0 = 关闭；预算独立于通用 L2）。**这是 fast path 的前提，生产环境应启用**；关闭时所有簇走 resident。
@@ -412,7 +390,7 @@ L2 命中与冷查询的实测对比（nlist=1024，bits=7，L1=512MiB，nprobe 
 
 | 缓存 | 建议 | 理由 |
 |---|---|---|
-| L2 IndexSsdCache（`LAKESOUL_INDEX_SSD_BYTES`） | ≥ 索引字节数（GIST 883MB、Deep 1.50GB），至少覆盖热 shard | 只有文件命中才走 core 常驻 + ex 零拷贝；不配时全部 resident，GIST 从 154 降到 44 QPS |
+| 索引段缓存（`LAKESOUL_INDEX_SSD_BYTES`，独立预算） | ≥ 索引字节数（GIST 883MB、Deep 1.50GB），至少覆盖热 shard | 只有文件命中才走 core 常驻 + ex 零拷贝；不配时全部 resident，GIST 从 154 降到 44 QPS |
 | L1（`LAKESOUL_VECTOR_MEMORY_BYTES`） | 默认 512MiB 够用；Deep 建议 ≥1GiB | GIST 的 core 很小，256MiB 已约 151 QPS；Deep 256MiB 87.6 → 1GiB 128.0 → 2GiB 145.8 QPS |
 | 冷启动 | 预热代表查询或提前填充索引缓存 | 首次查询按 resident 读取，冷启动延迟显著更高 |
 

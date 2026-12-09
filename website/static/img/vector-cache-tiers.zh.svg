@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="560" viewBox="0 0 960 560" role="img" aria-label="向量检索缓存分层">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#5b6573"/>
+    </marker>
+    <style>
+      .title { font: 600 17px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2937; }
+      .h { font: 600 15px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2937; }
+      .t { font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #374151; }
+      .s { font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #5b6573; }
+      .mono { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #5b6573; }
+      .edge { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #4b5563; }
+    </style>
+  </defs>
+
+  <!-- L1 -->
+  <rect x="30" y="28" width="600" height="164" rx="14" fill="#eef4ff" stroke="#6b9bd2" stroke-width="1.5"/>
+  <text class="title" x="52" y="58">L1 · 进程内存</text>
+  <text class="mono" x="220" y="57">LAKESOUL_VECTOR_MEMORY_BYTES</text>
+  <g>
+    <rect x="52" y="76" width="172" height="94" rx="10" fill="#ffffff" stroke="#c7d9f2"/>
+    <text class="h" x="68" y="101">centroid selector</text>
+    <text class="t" x="68" y="124">导航簇常驻，所有查询命中</text>
+    <text class="t" x="68" y="146">时间局部性</text>
+  </g>
+  <g>
+    <rect x="244" y="76" width="172" height="94" rx="10" fill="#ffffff" stroke="#c7d9f2"/>
+    <text class="h" x="260" y="101">cluster core</text>
+    <text class="t" x="260" y="124">binary codes + ids + 标量</text>
+    <text class="t" x="260" y="146">约为原始向量的 1/4–1/8</text>
+  </g>
+  <g>
+    <rect x="436" y="76" width="172" height="94" rx="10" fill="#ffffff" stroke="#c7d9f2"/>
+    <text class="h" x="452" y="101">decoded blocks</text>
+    <text class="t" x="452" y="124">exact rerank 的候选行</text>
+    <text class="t" x="452" y="146">按 block 解码，LRU</text>
+  </g>
+
+  <!-- L2 -->
+  <rect x="30" y="220" width="600" height="196" rx="14" fill="#eefaf2" stroke="#5fae82" stroke-width="1.5"/>
+  <text class="title" x="52" y="250">本地 SSD · L2 与索引段缓存</text>
+  <text class="t" x="182" y="249">（两个独立缓存，各有独立预算；索引段缓存不计入 L2 容量）</text>
+  <g>
+    <rect x="52" y="268" width="266" height="126" rx="10" fill="#ffffff" stroke="#bfe3cd"/>
+    <text class="h" x="68" y="293">shared DiskCache（LakeSoul L2）</text>
+    <text class="t" x="68" y="316">数据页 / PK key index /</text>
+    <text class="t" x="68" y="336">decoded blocks</text>
+    <text class="mono" x="68" y="366">LAKESOUL_CACHE_SIZE</text>
+  </g>
+  <g>
+    <rect x="336" y="268" width="272" height="126" rx="10" fill="#ffffff" stroke="#bfe3cd"/>
+    <text class="h" x="352" y="293">index segment cache（独立预算）</text>
+    <text class="t" x="352" y="316">不可变 v2 segment 文件</text>
+    <text class="t" x="352" y="336">命中后 mmap，core 常驻 + ex 零拷贝</text>
+    <text class="mono" x="352" y="366">LAKESOUL_INDEX_SSD_BYTES</text>
+  </g>
+
+  <!-- L3 -->
+  <rect x="30" y="446" width="600" height="86" rx="14" fill="#f4f4f6" stroke="#9aa1ab" stroke-width="1.5"/>
+  <text class="title" x="52" y="476">L3 · 对象存储</text>
+  <text class="t" x="196" y="475">唯一事实来源（source of truth）</text>
+  <text class="t" x="52" y="500">数据文件 + _vector_index 段；缓存缺失时按整段 resident 读取</text>
+
+  <!-- flows -->
+  <line x1="330" y1="192" x2="330" y2="218" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text class="edge" x="342" y="210">L1 miss</text>
+  <line x1="330" y1="416" x2="330" y2="444" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <text class="edge" x="342" y="436">L2 miss</text>
+
+  <!-- right panel -->
+  <rect x="656" y="28" width="272" height="504" rx="14" fill="#fbfbfd" stroke="#d5d9e0"/>
+  <text class="title" x="678" y="58">内存层级（带宽参考）</text>
+  <g>
+    <text class="h" x="678" y="92">DRAM</text>
+    <text class="t" x="678" y="112">100s GB/s</text>
+    <text class="s" x="678" y="132">L1 命中：零 IO</text>
+    <line x1="678" y1="146" x2="906" y2="146" stroke="#e5e7eb"/>
+    <text class="h" x="678" y="172">NVMe SSD</text>
+    <text class="t" x="678" y="192">1–30 GB/s</text>
+    <text class="s" x="678" y="212">L2 命中：mmap / 本地读</text>
+    <line x1="678" y1="226" x2="906" y2="226" stroke="#e5e7eb"/>
+    <text class="h" x="678" y="252">对象存储</text>
+    <text class="t" x="678" y="272">1–10 GB/s</text>
+    <text class="s" x="678" y="292">未命中：整段读 + 反序列化</text>
+    <line x1="678" y1="306" x2="906" y2="306" stroke="#e5e7eb"/>
+  </g>
+  <text class="h" x="678" y="340">设计要点</text>
+  <text class="t" x="678" y="364">• 簇内向量连续 → 空间局部性</text>
+  <text class="t" x="678" y="386">• 质心常驻 → 时间局部性</text>
+  <text class="t" x="678" y="408">• ex 载荷只在候选时读取</text>
+  <text class="t" x="678" y="430">• 量化降低带宽需求</text>
+  <text class="t" x="678" y="452">• 每层缺失都回退，不影响正确性</text>
+  <text class="s" x="678" y="486">容量经验：L2 ≥ 索引字节；</text>
+  <text class="s" x="678" y="504">L1 ≥ nprobe × 每簇 core × bucket</text>
+</svg>

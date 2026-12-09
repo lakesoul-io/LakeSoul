@@ -312,7 +312,7 @@ correct): missing index, `key_kind` mismatch, exact-only metric, or unknown shap
 All caches are **per process**: they reduce latency, and the object store is the
 source of truth.
 
-> L2 is **not a single cache**: the shared disk cache (`LAKESOUL_CACHE_SIZE`) and the index segment cache (`LAKESOUL_INDEX_SSD_BYTES`) both belong to L2 with independent budgets; the index cache is not a third tier.
+> Terminology: **L2** means the shared DiskCache (the original LakeSoul cache, `LAKESOUL_CACHE_SIZE`). The index segment cache (IndexSsdCache) is a **separate local-SSD cache** with its own directory and budget (`LAKESOUL_INDEX_SSD_DIR` / `LAKESOUL_INDEX_SSD_BYTES`); it does not consume L2 capacity and is not a third tier.
 
 ### Cache design principles: bandwidth-bound ANN and locality
 
@@ -334,36 +334,11 @@ locality. LakeSoul follows the same principles:
 - **Tiered fallback**: an L1 miss checks the local L2 file (`mmap`) before the
   object store; correctness never depends on any cache tier.
 
-```mermaid
-flowchart TB
-  subgraph L1["L1 process memory · LAKESOUL_VECTOR_MEMORY_BYTES"]
-    A["centroid selector (resident)"]
-    B["cluster core: binary codes + ids + scalars"]
-    C["decoded blocks (exact rerank)"]
-  end
-  subgraph L2["L2 local SSD"]
-    D["shared DiskCache<br/>data pages / PK index / decoded blocks<br/>LAKESOUL_CACHE_SIZE"]
-    E["index segment cache<br/>immutable v2 segment files<br/>LAKESOUL_INDEX_SSD_BYTES"]
-  end
-  F[("L3 object storage<br/>source of truth")]
-  A -.-> D
-  B -.-> E
-  C -.-> D
-  D --> F
-  E --> F
-```
+![Three cache tiers: L1 process memory, L2 local SSD with two independently budgeted sub-caches, L3 object storage](/img/vector-cache-tiers.en.svg)
 
 Cluster load path for one query:
 
-```mermaid
-flowchart LR
-  Q[query] --> S["L1: select nprobe clusters<br/>centroid selector resident"]
-  S --> T{"segment in L2?"}
-  T -->|single segment, hit| M["mmap: core-only resident<br/>candidate ex zero-copy"]
-  T -->|miss / base+delta| R["object store: full segment read<br/>resident decode"]
-  M --> X[FastScan + rerank]
-  R --> X
-```
+![Cluster load path for one query: an L2 hit uses mmap zero-copy, a miss falls back to resident decoding](/img/vector-cache-load-path.en.svg)
 
 ```text
 L1 process memory : parsed index, lazy clusters, snapshots, decoded blocks
@@ -439,6 +414,8 @@ keys carry the object-store identity token, so endpoints never share entries.
 Index segments are immutable whole files. Caching them on local SSD lets a lazy
 cluster load them through `mmap` instead of downloading the whole segment from
 object storage; this is what enables the core-only layout.
+
+> It is **not part of the L2 DiskCache**: `LAKESOUL_INDEX_SSD_BYTES` and `LAKESOUL_CACHE_SIZE` are accounted separately, and the directory defaults to `<LAKESOUL_CACHE_PATH>/index-cache`.
 
 - Granularity is a **whole index file** (segment / mutation sidecar), not a 4 MiB data page.
 - `LAKESOUL_INDEX_SSD_BYTES` sets the budget; `0`/unset disables it (independent of the shared L2). **This cache is the prerequisite for the fast path and should be enabled in production**; without it every cluster decodes resident.
@@ -583,7 +560,7 @@ generations' sidecars. The write path amortizes a shard GC every
 
 | Cache | Recommendation | Why |
 |---|---|---|
-| L2 index cache (`LAKESOUL_INDEX_SSD_BYTES`) | At least the index size (GIST 883MB, Deep 1.50GB), covering the hot shards | Only cache hits get the core-only + zero-copy layout; without it every cluster is resident and GIST drops from 154 to 44 QPS |
+| Index segment cache (`LAKESOUL_INDEX_SSD_BYTES`, separate budget) | At least the index size (GIST 883MB, Deep 1.50GB), covering the hot shards | Only cache hits get the core-only + zero-copy layout; without it every cluster is resident and GIST drops from 154 to 44 QPS |
 | L1 (`LAKESOUL_VECTOR_MEMORY_BYTES`) | 512MiB default is enough; ≥1GiB for Deep | GIST's resident core is small (256MiB already ~151 QPS); Deep: 87.6 (256MiB) -> 128.0 (1GiB) -> 145.8 (2GiB) QPS |
 | Cold start | Warm with representative queries or pre-fill the index cache | The first query loads resident segments; cold latency is much higher |
 
