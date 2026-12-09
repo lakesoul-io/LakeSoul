@@ -189,11 +189,11 @@
 
 | 阶段 | QPS / p50 / p99 | recall@100 vs exact | 索引字节 | S3 `.seg` 对象 |
 |---|---:|---:|---:|---:|
-| base catch-up | 20.9 / 47.9 / **50.0 ms** | **1.0000** | 6.81 MB | 4 |
-| 20 次 split 后 | 21.2 / 47.1 / **48.75 ms** | **1.0000** | 7.24 MB（+6.3%） | 44 |
-| 全量 rebuild 后 | 79.6 / 12.4 / **15.91 ms** | 0.9852 | — | — |
+| base catch-up | 21.2 / 47.0 / **52.94 ms** | **0.9998** | 6.81 MB | 4 |
+| 20 轮 split（每轮 4 shard，共 80 次） | 21.1 / 47.1 / **50.49 ms** | **0.9998** | 18.77 MB（+175%） | 164 |
+| 全量 rebuild 后 | 76.6 / 12.5 / **17.69 ms** | 0.9852 | — | — |
 
-- split 总 worker 时间 **2.6 s**（20 次），包含回读原始向量、重编码、staging 与发布；
-- **recall 保持 1.0000**，满足“不退化”；
-- 索引字节仅 +6.3%，但 **`.seg` 对象数 4→44**（每个 split 新增 2 个对象，旧对象在 GC 前仍在 S3），p99 略降但远不如 rebuild 的 15.9 ms：说明 split 解决布局，但 base 仍是旧布局、且小对象变多，需要后续 merge/compact 与对象打包；
-- 第二次对 split 产生的派生 commit 继续 split 会被 “encoded replacement cut has no complete current-protocol source proof” 拒绝——派生发布的 source proof 链仍需补齐（已知限制，不涉及原生语义）。
+- split 总 worker 时间 **6.71 s**（20 轮、80 次 split），包含回读原始向量、重编码、staging 与发布；
+- **recall 保持 0.9998**，满足“不退化”；
+- **`.seg` 对象数 4→164、索引字节 +175%**：每个 split 新增 2 个对象、旧对象在 GC 前仍在 S3，说明 split 解决布局但会放大对象数与写放大；p99 略降（52.9→50.5 ms），仍远不如 rebuild 的 17.7 ms，因此 split 之后必须配合 **merge/compact 与对象打包**；
+- 派生 publication 的 source proof 链已修复（layout 模式允许 header 变化，仍校验 codebook/schema 一致），连续 split 可发布。

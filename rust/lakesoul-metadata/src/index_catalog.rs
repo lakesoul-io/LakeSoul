@@ -1983,6 +1983,7 @@ impl IndexCatalog<VectorSegmentEntry> {
             &claim.partition_desc,
             &prefix,
             claim.index_epoch,
+            mode == VectorReplacementMode::Layout,
         )
         .await?;
         if !crate::maintenance::validate_claim_in_transaction(&tx, claim).await?

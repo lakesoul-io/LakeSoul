@@ -852,6 +852,7 @@ pub(crate) async fn record_derived_source_from_current(
     partition_desc: &str,
     index_prefix: &str,
     epoch: i64,
+    allow_header_change: bool,
 ) -> Result<()> {
     require_vector_metadata_writer(tx, VectorMetadataRelation::Source).await?;
     let rows=tx.query(
@@ -921,10 +922,10 @@ pub(crate) async fn record_derived_source_from_current(
     let valid:bool=tx.query_one(
         "select exists(select 1 from public.index_commit n join public.index_commit p on p.shard_id=n.shard_id \
          where n.commit_id=$1 and p.commit_id=$2 and n.generation=p.generation \
-         and n.version=p.version+1 and n.header=p.header and not exists( \
+         and n.version=p.version+1 and ($3 or n.header=p.header) and not exists( \
           select 1 from public.index_commit later where later.shard_id=n.shard_id \
            and(later.generation,later.version)>(n.generation,n.version)))",
-        &[&new_id,&predecessor_id],
+        &[&new_id,&predecessor_id,&allow_header_change],
     ).await?.try_get(0)?;
     if !valid {
         return Err(conflict(
