@@ -878,7 +878,7 @@ requires-dist = [
     { name = "pandas", marker = "extra == 'pandas'", specifier = ">=1.4" },
     { name = "pillow", marker = "extra == 'all'", specifier = ">=13.0.0" },
     { name = "pillow", marker = "extra == 'embodied'", specifier = ">=13.0.0" },
-    { name = "protobuf", specifier = ">=5.0" },
+    { name = "protobuf", specifier = ">=5.29,<6" },
     { name = "pyarrow", specifier = ">=16,<21" },
     { name = "pyspark", marker = "extra == 'all'", specifier = "==3.5.8" },
     { name = "pyspark", marker = "extra == 'pyspark'", specifier = "==3.5.8" },

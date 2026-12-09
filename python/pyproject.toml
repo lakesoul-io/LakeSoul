@@ -24,7 +24,7 @@ classifiers = [
 dependencies = [
   "pyarrow>=16,<21",
   "numpy",
-  "protobuf>=5.0",
+  "protobuf>=5.29,<6",
   "typing-extensions>=4.8",
   "colorlog>=6",
 ]
