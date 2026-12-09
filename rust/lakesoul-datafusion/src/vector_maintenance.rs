@@ -1041,6 +1041,96 @@ fn to_resolved_index(
     })
 }
 
+/// Read raw vector rows for `keys` from the shard's source data files.
+///
+/// The key order is preserved; any duplicate/unresolvable key is an error so a
+/// maintenance rewrite never silently drops a vector.
+#[allow(clippy::too_many_arguments)]
+async fn load_raw_vectors_for_keys(
+    store: &std::sync::Arc<dyn object_store::ObjectStore>,
+    raw_files: &[String],
+    bucket_name: &str,
+    schema: &arrow::datatypes::Schema,
+    column: &str,
+    dim: usize,
+    primary_keys: &[String],
+    keys: &[lakesoul_vector::IndexKey],
+) -> crate::Result<Vec<Vec<f32>>> {
+    use arrow::array::Array as _;
+    use arrow::datatypes::DataType;
+    use lakesoul_io::file_format::PhysicalFormat;
+    use lakesoul_io::pk_locator::{VectorBlockSource, take_multi_file_ranked};
+    use object_store::path::Path as StorePath;
+
+    let vector_field = std::sync::Arc::new(
+        schema
+            .field_with_name(column)
+            .map_err(|error| report!("maintenance vector column: {error}"))?
+            .clone(),
+    );
+    let key_types = primary_keys
+        .iter()
+        .map(|key| {
+            schema
+                .field_with_name(key)
+                .map(|field| field.data_type().clone())
+                .map_err(|error| report!("maintenance key column: {error}"))
+        })
+        .collect::<crate::Result<Vec<DataType>>>()?;
+    let mut sources = Vec::with_capacity(raw_files.len());
+    let mut ranks = Vec::with_capacity(raw_files.len());
+    for (rank, raw) in raw_files.iter().enumerate() {
+        let location = if let Some(rest) = raw
+            .strip_prefix("s3://")
+            .or_else(|| raw.strip_prefix("s3a://"))
+        {
+            StorePath::from(rest.strip_prefix(&format!("{bucket_name}/")).unwrap_or(rest))
+        } else {
+            StorePath::from(raw.trim_start_matches("file://").trim_start_matches('/'))
+        };
+        let format = PhysicalFormat::from_extension(location.as_ref())
+            .map_err(|error| report!("maintenance source format: {error}"))?;
+        let source = VectorBlockSource::open_cached(
+            std::sync::Arc::clone(store),
+            &location,
+            format,
+            primary_keys,
+            &key_types,
+            &vector_field,
+        )
+        .await
+        .ok_or_else(|| report!("maintenance cannot open source {raw}"))?;
+        sources.push(source);
+        ranks.push(rank as u64);
+    }
+    let keys_for_read = keys.to_vec();
+    let array = tokio::task::spawn_blocking(move || {
+        take_multi_file_ranked(&sources, &ranks, &keys_for_read)
+    })
+    .await
+    .map_err(|error| report!("maintenance raw-read task failed: {error}"))?
+    .ok_or_else(|| report!("maintenance cannot resolve rows uniquely"))?;
+    let list = array
+        .as_any()
+        .downcast_ref::<arrow::array::FixedSizeListArray>()
+        .ok_or_else(|| report!("maintenance vector column is not FixedSizeList"))?;
+    let values = list
+        .values()
+        .as_any()
+        .downcast_ref::<arrow::array::Float32Array>()
+        .ok_or_else(|| report!("maintenance vector values are not Float32"))?
+        .values();
+    if list.len() != keys.len() || list.value_length() as usize != dim {
+        bail!("maintenance source rows do not match the index rows");
+    }
+    Ok((0..list.len())
+        .map(|row| {
+            let start = list.value_offset(row) as usize;
+            values[start..start + dim].to_vec()
+        })
+        .collect())
+}
+
 fn split_watermark_allows(
     largest_cluster_rows: u64,
     total_rows: u64,
@@ -1493,6 +1583,193 @@ pub async fn consolidate_claimed_vector_clusters(
                 read_views.ensure_valid()?;
                 if committed.version <= view.version {
                     bail!("repack publication was discarded");
+                }
+                crate::datasource::file_format::vector_search_exec::invalidate_snapshot_prefix(
+                    &prefix,
+                );
+                published += 1;
+                continue;
+            }
+            if std::env::var("LAKESOUL_VECTOR_CLUSTER_MERGE")
+                .is_ok_and(|value| value == "1")
+            {
+                let source = IndexStore::new(store.clone(), prefix.clone());
+                let header = IndexHeader::deserialize(&view.header)?;
+                let mutation = load_state(
+                    &source,
+                    view.mutation_head.as_deref(),
+                    view.mutation_records,
+                    view.version,
+                )
+                .await?;
+                let selector = read_selector_for_header(&source, &header)
+                    .await?
+                    .ok_or_else(|| report!("merge requires a selector artifact"))?;
+                let rows_per_cluster: BTreeMap<u32, u64> = {
+                    let mut map = BTreeMap::new();
+                    for segment in &view.segments {
+                        *map.entry(segment.cluster_id).or_insert(0) +=
+                            u64::from(segment.num_vectors);
+                    }
+                    map
+                };
+                // LIRE merges the closest centroid pair; distances are
+                // rotation-invariant, so rotated selector centroids are fine.
+                let mut best: Option<(f32, u32, u32)> = None;
+                for (index, (a, ca)) in selector.iter().enumerate() {
+                    if rows_per_cluster.get(a).copied().unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    for (b, cb) in selector.iter().skip(index + 1) {
+                        if rows_per_cluster.get(b).copied().unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let distance: f32 = ca
+                            .iter()
+                            .zip(cb)
+                            .map(|(x, y)| (x - y) * (x - y))
+                            .sum();
+                        if best.is_none_or(|(current, _, _)| distance < current) {
+                            best = Some((distance, *a, *b));
+                        }
+                    }
+                }
+                let Some((_, cluster_a, cluster_b)) = best else {
+                    continue;
+                };
+                let selected: Vec<VectorSegmentEntry> = view
+                    .segments
+                    .iter()
+                    .filter(|segment| {
+                        segment.cluster_id == cluster_a || segment.cluster_id == cluster_b
+                    })
+                    .cloned()
+                    .collect();
+                let mut keys = Vec::new();
+                for segment in &selected {
+                    let data = read_segment_full(&source, &segment.filename).await?;
+                    for key in &data.ids {
+                        if mutation.is_valid(key, segment.birth_version) {
+                            keys.push(key.clone());
+                        }
+                    }
+                }
+                if keys.len() < 4 {
+                    continue;
+                }
+                let bucket_name = options
+                    .get("fs.s3a.bucket")
+                    .cloned()
+                    .unwrap_or_default();
+                let mut raw = load_raw_vectors_for_keys(
+                    &store,
+                    &raw_groups[bucket],
+                    &bucket_name,
+                    &schema,
+                    &config.column,
+                    config.params.dim,
+                    &primary_keys,
+                    &keys,
+                )
+                .await?;
+                let mut centroid = vec![0.0f64; config.params.dim];
+                for row in &raw {
+                    for (value, slot) in row.iter().zip(centroid.iter_mut()) {
+                        *slot += f64::from(*value);
+                    }
+                }
+                let inverse = 1.0 / raw.len().max(1) as f64;
+                let centroid: Vec<f32> =
+                    centroid.iter().map(|value| (value * inverse) as f32).collect();
+                let rows: Vec<(lakesoul_vector::IndexKey, Vec<f32>)> =
+                    keys.iter().cloned().zip(raw).collect();
+                let next_id = view
+                    .segments
+                    .iter()
+                    .map(|segment| segment.cluster_id)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let built = build_cluster_segments(
+                    &header,
+                    &[(next_id, centroid, rows)],
+                )
+                .map_err(|error| report!("merge encode: {error}"))?;
+                let mut new_selector: Vec<(u32, Vec<f32>)> = selector
+                    .iter()
+                    .filter(|(cluster, _)| {
+                        *cluster != cluster_a && *cluster != cluster_b
+                    })
+                    .cloned()
+                    .collect();
+                new_selector.push((next_id, built[0].centroid.clone()));
+                let selector_path =
+                    write_selector_versioned(&source, &new_selector, header.padded_dim).await?;
+                let mut new_header = header.clone();
+                new_header.selector_path = Some(selector_path);
+                let header_bytes = new_header.serialize();
+                let staging = format!(
+                    "_builds/{}-{}",
+                    claim.lease_token,
+                    uuid::Uuid::new_v4().simple()
+                );
+                if !client
+                    .register_index_staging(claim, &prefix, &staging)
+                    .await?
+                {
+                    bail!("merge claim expired before staging registration");
+                }
+                let output = IndexStore::new(
+                    store.clone(),
+                    format!("{}/{staging}", prefix.trim_end_matches('/')),
+                );
+                let coverage: Vec<String> = selected
+                    .iter()
+                    .flat_map(|segment| segment.data_files.iter().cloned())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let mut replacements = Vec::with_capacity(1);
+                for data in built {
+                    let filename = segment_filename(data.cluster_id, 0);
+                    let file_size = lakesoul_vector::rabitq::segment::write_segment(
+                        &output, &filename, &data, 0,
+                    )
+                    .await?;
+                    replacements.push(VectorSegmentEntry {
+                        cluster_id: data.cluster_id,
+                        segment_version: 0,
+                        filename: format!("{staging}/{filename}"),
+                        num_vectors: data.ids.len() as u32,
+                        file_size,
+                        data_files: coverage.clone(),
+                        birth_version: view.version,
+                    });
+                }
+                read_views.ensure_valid()?;
+                if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                    println!(
+                        "MERGE_COMMIT_TRY prefix={prefix} a={cluster_a} b={cluster_b} rows={}",
+                        keys.len()
+                    );
+                }
+                let committed = catalog
+                    .commit_vector_cluster_layout_replacement(
+                        &prefix,
+                        VectorClusterLayoutReplacement {
+                            cut: view,
+                            cut_lease_id: read_views.lease_id,
+                            header: &header_bytes,
+                            selected: &selected,
+                            replacements: &replacements,
+                            staging_prefix: &staging,
+                        },
+                        claim,
+                    )
+                    .await?;
+                read_views.ensure_valid()?;
+                if committed.version <= view.version {
+                    bail!("merge publication was discarded");
                 }
                 crate::datasource::file_format::vector_search_exec::invalidate_snapshot_prefix(
                     &prefix,

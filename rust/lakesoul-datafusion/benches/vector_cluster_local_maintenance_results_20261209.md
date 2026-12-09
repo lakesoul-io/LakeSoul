@@ -283,3 +283,21 @@ worker split 现在支持按 shard 内簇大小水位触发（`LAKESOUL_VECTOR_S
 | 原生语义不变 | ✅ | 只改向量 segment/header/catalog 元数据，无原生表/事务/MOR/CDC/snapshot 改动 |
 
 剩余工作的顺序建议：worker merge → reassign → one-shot repack + GC 收敛 → GIST 1M → 文档收尾。
+
+## 18. worker merge 端到端（本轮，2026-12-09）
+
+`LAKESOUL_VECTOR_CLUSTER_REWRITE=1 LAKESOUL_VECTOR_CLUSTER_MERGE=1`：worker 选择**最近 centroid 对**，回读两簇 live 原始向量，以目标 centroid 新建一个 v0 segment，更新 selector/header 后原子发布。
+
+30k SIFT、4 shard、deferred verified 表，20 轮 `--trigger-consolidation` + `--once --profile=maintenance`：
+
+| 阶段 | QPS / p50 / p99 | recall@100 vs exact | 索引字节 | S3 `.seg` 对象 |
+|---|---:|---:|---:|---:|
+| base catch-up | 20.5 / 48.7 / **56.10 ms** | **0.9998** | 6.81 MB | 4 |
+| 20 轮 merge（80 次） | 21.3 / 46.7 / **53.14 ms** | **0.9998** | 19.02 MB（+179%） | 84 |
+| 全量 rebuild 后 | 80.6 / 12.3 / **15.11 ms** | 0.9852 | — | — |
+
+结论：
+
+- merge 的 worker 发布路径打通，**recall 保持 0.9998**；
+- 对象数与字节继续膨胀（每次 merge 新增 segment，旧对象未 GC），p99 只小幅改善；仍需 **repack + GC** 才能验证对象/延迟收敛；
+- 实现约束：selector 存 rotated centroid，merge 目标 centroid 必须用 raw rows 求均值（已固化在测试与代码中）。
