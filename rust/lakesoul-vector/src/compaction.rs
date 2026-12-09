@@ -1197,6 +1197,12 @@ pub async fn repack_compacted_shard(
         });
     }
     let total = bytes.len() as u64;
+    if crate::cache_config::config().index_ssd_bytes() > 0 {
+        crate::rabitq::segment::warm_segment_bytes(
+            &output.full_path(&pack_name).to_string(),
+            &bytes,
+        );
+    }
     output
         .store
         .put(&output.full_path(&pack_name), bytes.into())

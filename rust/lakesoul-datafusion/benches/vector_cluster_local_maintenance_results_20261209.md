@@ -483,3 +483,18 @@ GC 现在**能扫描到 160 个旧对象**（不再全 shard deferred），但 `
 - recall 全程 **1.0000**，GC 后 p99 回到 53.17 ms（与 base 52.84 ms 基本持平）；
 - 收敛验证闭环：**reassign → repack（generation bump）→ GC** 的纯 worker 路径可用；
 - 仍剩余：旧 base pack（4 个）与 `_selectors/*.bin` 未回收；p99 与 rebuild 的 ~15 ms 仍有差距（pack 查询/预热），但这是 pack 布局与查询路径问题，不是 recall/正确性问题。
+
+## 28. repack pack 预热修复冷读 p99（本轮）
+
+`repack_compacted_shard` 写 pack 后补上 `warm_segment_bytes`（L2 开启时），与 builder/rebuild 的写后预热行为一致。复测 reassign → repack → GC：
+
+| 阶段 | QPS / p50 / p99 | recall@100 | S3 字节 | `.seg` 对象 |
+|---|---:|---:|---:|---:|
+| base | 21.3 / 47.1 / **50.93 ms** | 0.9998 | 6.81 MB | 4 |
+| 10 轮 reassign | — | 0.9998 | 13.51 MB | 124 |
+| repack（预热后） | 21.3 / 46.6 / **50.66 ms** | 0.9998 | 19.26 MB | 128 |
+| 300s + GC | 21.4 / 46.8 / **51.02 ms** | **0.9998** | 17.84 MB | **8** |
+
+- repack 冷读 p99 从上一轮 66.97 ms 降到 **50.66 ms**（与 base 基本持平）；
+- GC 删除 120 对象、`.seg` 128→8、字节 19.26→17.84 MB，recall 0.9998；
+- 与 rebuild 的 ~15 ms 仍有差距，但已不是“冷读”造成；需要进一步对比 pack 查询路径/布局与 rebuild 差异（不在 recall/正确性范围）。
