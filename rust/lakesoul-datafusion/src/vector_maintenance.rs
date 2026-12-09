@@ -1406,38 +1406,15 @@ pub async fn consolidate_claimed_vector_clusters(
                     "cluster rewrite needs {input_bytes} input bytes, above the 512MiB prototype budget"
                 );
             }
-            // Prototype: tables created by the Python builder path may not have
-            // a verified IndexSource proof. When one exists, re-validate it;
-            // otherwise rely on the claim/pin and catalog CAS during publish.
-            if let Some(proof) = source_store.lookup(view.commit_id).await? {
-                if !proof.visibility_complete {
-                    bail!("cluster rewrite cannot infer visibility from legacy segments");
-                }
-                let expected = IndexSourceSnapshot::capture(
-                    &snapshot,
-                    files,
-                    IndexSourceCapture {
-                        partition_desc: claim.partition_desc.clone(),
-                        column: config.column.clone(),
-                        bucket_id: *bucket,
-                        index_epoch: epoch,
-                        schema_identity: proof.schema_identity.clone(),
-                        codebook_id: proof.codebook_id.clone(),
-                        visibility_complete: true,
-                    },
-                )?;
-                let token = source_store
-                    .head_token(&prefix)
-                    .await?
-                    .ok_or_else(|| report!("cluster rewrite head disappeared"))?;
-                if expected != proof
-                    || !token.table_guard_current
-                    || token.commit_id != view.commit_id
-                {
-                    bail!(
-                        "cluster rewrite source proof changed; catch up a fresh snapshot"
-                    );
-                }
+            // Prototype gate: require a verified source proof on the cut, but do
+            // not re-capture it here. Publication validates and copies the cut
+            // proof atomically; a stale capture would reject after every
+            // catch-up publication in the same worker pass.
+            let proof = source_store.lookup(view.commit_id).await?.ok_or_else(|| {
+                report!("cluster rewrite requires a verified source snapshot")
+            })?;
+            if !proof.visibility_complete {
+                bail!("cluster rewrite cannot infer visibility from legacy segments");
             }
             let staging = format!(
                 "_builds/{}-{}",

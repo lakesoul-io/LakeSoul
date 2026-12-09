@@ -52,9 +52,24 @@
 | 能力 | 状态 | 结论 |
 |---|---|---|
 | delta run local rewrite | 已实现（`--bounded-consolidation` / `--profile=maintenance`） | 成本约为 rebuild 的 40%，p99 有改善但不能替代 rebuild |
-| 整簇 base+delta 重写 | `compact_encoded_cluster` + `commit_vector_cluster_replacement` + worker `LAKESOUL_VECTOR_CLUSTER_REWRITE=1` 已实现；单簇库测试通过 | 本地 Python 建表缺少 IndexSource proof，worker 发布被 “no complete current-protocol source proof” 拒绝；生产/测试 fixture 有 proof 时可发布，需补集成测试 |
+| 整簇 base+delta 重写 | `compact_encoded_cluster` + `commit_vector_cluster_replacement` + worker `LAKESOUL_VECTOR_CLUSTER_REWRITE=1` 已实现；带 proof 的 deferred 表端到端发布成功 | 每 shard 只重写段数最多的一个簇；4 个簇重写后 p99 不变（局部维护需要更多热点簇才可见） |
 | split / merge 算法 | 原型完成（模块 + 10 测试 + 成本 benchmark） | CPU/写放大比 rebuild 低 2–3 个数量级；待 selector 版本化 + 发布 API 集成 |
 | 边界 reassign | 设计完成（append + tombstone 复用 merge-on-read） | 待 P2 实现 |
 | 端到端 p99（split/merge 后） | 未验证 | 需要 P1 集成后，用 100k/1M SIFT/GIST 对比 rebuild |
 
 下一步按设计文档 §6：P0 selector 版本化 + `commit_vector_cluster_replacement`；P1 单簇 split/merge 原型集成；P2 边界 reassign 与稀疏 cluster id；P3 异步调度与阈值校准。
+
+## 4. worker 整簇重写端到端（verified proof 表）
+
+用 `index_maintenance=deferred` + `vector_maintenance_mode=balanced` 建表，由 worker catch-up 发布带 `IndexSource` proof 的索引；4 轮 deferred upsert（每轮 worker catch-up），再以 `LAKESOUL_VECTOR_CLUSTER_REWRITE=1 --max-segments-per-cluster 2` 触发整簇重写：
+
+| 阶段 | QPS / p50 / p99 | 索引字节 | 段数 | mutations |
+|---|---:|---:|---:|---:|
+| base catch-up 后 | 21.3 / 46.7 / 48.9 ms | 6.28 MB | 4 | 0 |
+| 4 轮 upsert + catch-up | 18.3 / 54.3 / 60.8 ms | 6.63 MB | 8 | 4 |
+| **整簇重写后** | 18.4 / 54.2 / **59.9 ms** | 7.90 MB | 16 | 8 |
+| 全量 rebuild 后 | 53.8 / 18.6 / **19.5 ms** | 14.30 MB | 20 | 8 |
+
+- worker 单次 `--once` 耗时 **0.64 s**，4 个 shard 各重写 1 个簇，发布成功（`VECTOR_CONSOLIDATION_RESULT runs=4 shards=4`）；
+- p99 基本不变：每 shard 仅重写 1 个簇，对 256 簇的 shard 影响 <0.4%；索引字节/段数暂时上升是因为新旧对象并存、GC 尚未执行；
+- 该实验验证了**带 proof 的原子发布路径**；要看到 p99 收益，需要按 watermark 重写全部热点簇，或实现 split/merge 修复布局（P1）。
