@@ -188,19 +188,6 @@ PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
 - 索引大小按位宽近似线性增长；Deep 9 bit 索引 1.81GB，超过 L2=1GiB，部分簇回退 resident，p99 明显变大；
 - 1-bit（total_bits=1）在四个数据集上都是最快（GIST 166 QPS、SIFT 326、Deep 171、GloVe 178），但 recall 最低；生产推荐 3 或 7 bit。
 
-### 3.2 存储格式与 core/ex 拆分（唯一生产路径）
-
-索引只写 v2 段：core 区在前、ex payload 固定 stride、每向量 CRC、core CRC、固定 trailer。单 segment 簇且文件在 L2 中 → core 常驻 + ex mmap 零拷贝；多 segment 簇或文件不在 L2 → 整段 resident。无布局开关。
-
-| 数据集 | nprobe | 单查 QPS / p50 / p90 / p99 / first | batch QPS | recall |
-|---|---:|---|---:|---:|
-| GloVe-200 | 512 | 129.3 / 7.1 / 8.9 / 18.3 / 103.9 ms | 330.2 | 0.9718 |
-| SIFT-128 | 64 | 298.0 / 2.8 / 3.0 / 4.1 / 61.4 ms | 1295.7 | 0.9723 |
-| GIST-960 | 64 | 152.0 / 5.8 / 7.3 / 14.2 / 76.5 ms | 1122.0 | 0.9564 |
-| Deep-Image-96 | 32 | 99.1 / 8.4 / 17.2 / 25.7 / 78.4 ms | 484.8 | 0.9489 |
-
-不配置 L2（默认 `LAKESOUL_INDEX_SSD_BYTES=0`）时全部 resident（同表冷启动列）：GIST 44.2 QPS / 21.3ms、Deep 40.0 / 25.2ms、GloVe 97.4 / 7.2ms、SIFT 188.3 / 2.8ms，recall 不变。生产环境应为索引配置足够 L2。
-
 ## 4. 查询：index vs exact，单查 vs batch
 
 格式：**单查 QPS / p50 / p90 / p99 / first；batch QPS（nq）；recall**。默认 L1=512MiB、L2=1GiB。

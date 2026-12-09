@@ -188,19 +188,6 @@ Notes:
 - index size grows roughly linearly with bit width; Deep at 9 bits is 1.81GB, above L2=1GiB, so some clusters fall back to resident and p99 grows;
 - 1 bit (total_bits=1) is the fastest on all four datasets (GIST 166 QPS, SIFT 326, Deep 171, GloVe 178) with the lowest recall; production recommendations remain 3 or 7 bits.
 
-### 3.2 Segment format and core/ex split (single production path)
-
-Indexes are always written as v2 segments: core first, fixed-stride ex payloads, per-vector CRCs, core CRC and a fixed trailer. A single-segment cluster whose file is in L2 keeps the core resident and slices ex bytes zero-copy from mmap; multi-segment clusters or clusters not in L2 decode resident. No layout flags.
-
-| Dataset | nprobe | single QPS / p50 / p90 / p99 / first | batch QPS | recall |
-|---|---:|---|---:|---:|
-| GloVe-200 | 512 | 129.3 / 7.1 / 8.9 / 18.3 / 103.9 ms | 330.2 | 0.9718 |
-| SIFT-128 | 64 | 298.0 / 2.8 / 3.0 / 4.1 / 61.4 ms | 1295.7 | 0.9723 |
-| GIST-960 | 64 | 152.0 / 5.8 / 7.3 / 14.2 / 76.5 ms | 1122.0 | 0.9564 |
-| Deep-Image-96 | 32 | 99.1 / 8.4 / 17.2 / 25.7 / 78.4 ms | 484.8 | 0.9489 |
-
-Without L2 (`LAKESOUL_INDEX_SSD_BYTES=0`, the default) every cluster decodes resident (the cold rows below): GIST 44.2 QPS / 21.3ms, Deep 40.0 / 25.2ms, GloVe 97.4 / 7.2ms, SIFT 188.3 / 2.8ms, recall unchanged. Production should size L2 for the index.
-
 ## 4. Queries: index vs exact, single vs batch
 
 Format: **single QPS / p50 / p90 / p99 / first; batch QPS (nq); recall**. Defaults: L1=512MiB, L2=1GiB.
