@@ -264,3 +264,22 @@ worker split 现在支持按 shard 内簇大小水位触发（`LAKESOUL_VECTOR_S
 
 - baseline recall@10 = **0.9650**，merge 后 recall@10 = **0.9650**，完全一致；
 - 该测试同时暴露并固化了一个实现约束：**selector 存 rotated centroid，merge/编码必须使用 raw-space centroid**。
+
+## 17. 实现状态矩阵（Round 20）
+
+| 能力 | 状态 | 证据/限制 |
+|---|---|---|
+| selector 版本化 + 旧格式兼容 | ✅ 完成 | `_selectors/<sha256>.bin`、header v3、legacy fallback、top-k 逐位一致 |
+| catalog layout 发布（新 cluster id/header） | ✅ 完成 | `commit_vector_cluster_layout_replacement`，layout 校验 6 项测试 |
+| worker split | ✅ 完成 | 30k SIFT 80 次发布，recall 0.9998，p99 52.9→50.5 ms |
+| split watermark | ✅ 完成 | `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` + helper 单测 |
+| 派生 publication proof 链 | ✅ 完成 | layout 模式允许 header 变化，连续 split 可发布 |
+| repack（同 codebook 重新打包） | ✅ 发布路径 | `commit_vector_cluster_repack` + roundtrip 测试；未 GC 时对象数仍上升 |
+| split/merge recall 回归 | ✅ 完成 | SIFT 100k/1M split 一致；GIST 100k 差 0.5pt；SIFT 100k merge 一致 |
+| **worker merge** | ❌ 未接入 | 只有库级 merge + recall 测试，未接 claim/watermark |
+| **边界 reassign** | ❌ 未接入 | `plan_split_reassign` 已实现并有单测，未接 publication |
+| **GC 收敛** | ❌ 未验证 | repack 后旧对象未在本轮窗口内回收；需 one-shot repack + GC |
+| GIST 1M | ❌ 未测 | 仅 GIST 100k（临时 dump 受磁盘限制） |
+| 原生语义不变 | ✅ | 只改向量 segment/header/catalog 元数据，无原生表/事务/MOR/CDC/snapshot 改动 |
+
+剩余工作的顺序建议：worker merge → reassign → one-shot repack + GC 收敛 → GIST 1M → 文档收尾。
