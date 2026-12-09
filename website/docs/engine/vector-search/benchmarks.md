@@ -115,31 +115,80 @@ Re-measured on 2026-12-09 with the single v2 production format (automatic core/e
 | GIST-960 | 256 | 7 | 44.5 | 1299 | 853.7 | 8 |
 | GIST-960 | 1024 | 3 | 56.2 | 753 | 425.3 | 8 |
 | GIST-960 | 1024 | 7 | 62.5 | 907 | 883.1 | 8 |
+| Deep-Image-96 | 256 | 3 | 78.5 | 1170 | 892.1 | 8 |
+| Deep-Image-96 | 256 | 7 | 96.2 | 1194 | 1501.8 | 8 |
+| Deep-Image-96 | 1024 | 3 | 78.6 | 1262 | 892.1 | 8 |
 | Deep-Image-96 | 1024 | 7 | 87.9 | 1242 | 1501.8 | 8 |
 
-- Build time is dominated by dimensionality: SIFT 4.4-7.6s, GloVe 10.4-15.1s, GIST 40.9-62.5s, Deep 87.9s.
+- Build time is dominated by dimensionality: SIFT 4.4-7.6s, GloVe 10.4-15.1s, GIST 40.9-62.5s, Deep 78.5-96.2s.
 - Every index has 8 objects (4 buckets x pack + selector); v2 segments are 1-3% smaller than the old v1 layout.
 - nlist 256->1024 grows the index by only 3-6% and build time by 20-40%.
 
-### 3.1 total_bits = 1..9 curve (GloVe-200)
+### 3.1 total_bits = 1..9 curve (all four datasets)
 
-Configuration: nlist=1024, nprobe=512, L1=512MiB, L2=1GiB, batch 200; single run, QPS varies by about +/-10%.
+Common configuration: nlist=1024, L1=512MiB, L2=1GiB; GloVe nprobe=512/batch 200, SIFT nprobe=64/batch 200, GIST nprobe=64/batch 1000, Deep nprobe=32/batch 200. Single run, QPS varies by about +/-10%.
 
-| total_bits | ex_bits | Index MB | Single QPS / p50 / p90 / p99 | Batch QPS | recall@100 | Estimator |
-|---:|---:|---:|---|---:|---:|---|
-| 1 | 0 | 97.9 | 178.5 / 4.9 / 5.5 / 6.7 ms | 496.9 | 0.4555 | binary |
-| 2 | 1 | 134.0 | 143.9 / 6.3 / 7.5 / 8.5 ms | 363.4 | 0.6998 | 1-bit mask |
-| 3 | 2 | 170.1 | 129.3 / 7.0 / 8.4 / 9.4 ms | 336.1 | 0.8372 | ex2 |
-| 4 | 3 | 206.2 | 119.1 / 7.4 / 9.5 / 11.1 ms | 316.4 | 0.9012 | VBMI 3-bit |
-| 5 | 4 | 242.3 | 127.8 / 7.2 / 8.8 / 18.3 ms | 317.0 | 0.9453 | nibble 4-bit |
-| 6 | 5 | 278.5 | 123.1 / 7.5 / 9.4 / 18.6 ms | 311.2 | 0.9644 | VBMI 5-bit |
-| 7 | 6 | 314.6 | 128.5 / 7.1 / 9.1 / 19.3 ms | 332.4 | 0.9718 | ex6 |
-| 8 | 7 | 350.7 | 121.5 / 7.6 / 9.7 / 20.0 ms | 308.7 | 0.9740 | VBMI 7-bit |
-| 9 | 8 | 386.8 | 131.4 / 6.9 / 8.7 / 18.4 ms | 314.2 | 0.9747 | byte 8-bit |
+**GloVe-200**
 
-- recall rises monotonically: 0.4555 → 0.6998 → 0.8372 → 0.9012 → 0.9453 → 0.9644 → 0.9718 → 0.9740 → 0.9747；
-- Each bit adds about 36MB; 1 bit reaches 178.5 QPS and 7-9 bits stay around 120-130 QPS.
-- Recommended: 1/3/7 (dedicated kernels); 4/5/6/8/9 are available for space-recall experiments.
+| total_bits | ex_bits | Index MiB | single QPS / p50 / p90 / p99 | batch QPS | recall@100 |
+|---:|---:|---:|---|---:|---:|
+| 1 | 0 | 97.9 | 178.5 / 4.9 / 5.5 / 6.7 ms | 496.9 | 0.4555 |
+| 2 | 1 | 134.0 | 143.9 / 6.3 / 7.5 / 8.5 ms | 363.4 | 0.6998 |
+| 3 | 2 | 170.1 | 129.3 / 7.0 / 8.4 / 9.4 ms | 336.1 | 0.8372 |
+| 4 | 3 | 206.2 | 119.1 / 7.4 / 9.5 / 11.1 ms | 316.4 | 0.9012 |
+| 5 | 4 | 242.3 | 127.8 / 7.2 / 8.8 / 18.3 ms | 317.0 | 0.9453 |
+| 6 | 5 | 278.5 | 123.1 / 7.5 / 9.4 / 18.6 ms | 311.2 | 0.9644 |
+| 7 | 6 | 314.6 | 128.5 / 7.1 / 9.1 / 19.3 ms | 332.4 | 0.9718 |
+| 8 | 7 | 350.7 | 121.5 / 7.6 / 9.7 / 20.0 ms | 308.7 | 0.9740 |
+| 9 | 8 | 386.8 | 131.4 / 6.9 / 8.7 / 18.4 ms | 314.2 | 0.9747 |
+
+**SIFT-128**
+
+| total_bits | ex_bits | Index MiB | single QPS / p50 / p90 / p99 | batch QPS | recall@100 |
+|---:|---:|---:|---|---:|---:|
+| 1 | 0 | 64.2 | 325.8 / 2.5 / 2.7 / 5.3 ms | 1794.0 | 0.6138 |
+| 2 | 1 | 79.5 | 300.4 / 2.8 / 3.0 / 4.3 ms | 1346.6 | 0.8000 |
+| 3 | 2 | 94.7 | 303.4 / 2.7 / 2.9 / 4.3 ms | 1287.7 | 0.8884 |
+| 4 | 3 | 110.0 | 291.4 / 2.9 / 3.1 / 4.0 ms | 1296.1 | 0.9320 |
+| 5 | 4 | 125.2 | 309.3 / 2.7 / 2.8 / 4.7 ms | 1354.5 | 0.9590 |
+| 6 | 5 | 140.5 | 294.5 / 2.8 / 3.0 / 4.2 ms | 1267.0 | 0.9683 |
+| 7 | 6 | 155.8 | 294.4 / 2.8 / 3.0 / 5.0 ms | 1296.6 | 0.9723 |
+| 8 | 7 | 171.0 | 291.3 / 2.9 / 3.1 / 8.8 ms | 1262.6 | 0.9733 |
+| 9 | 8 | 186.3 | 296.4 / 2.8 / 3.0 / 3.8 ms | 1310.3 | 0.9736 |
+
+**GIST-960**
+
+| total_bits | ex_bits | Index MiB | single QPS / p50 / p90 / p99 | batch QPS | recall@100 |
+|---:|---:|---:|---|---:|---:|
+| 1 | 0 | 196.4 | 166.0 / 5.2 / 5.5 / 7.6 ms | 1394.8 | 0.7459 |
+| 2 | 1 | 310.8 | 156.3 / 5.6 / 7.1 / 13.2 ms | 1199.8 | 0.8629 |
+| 3 | 2 | 425.3 | 155.6 / 5.7 / 7.0 / 13.6 ms | 1181.8 | 0.9161 |
+| 4 | 3 | 539.7 | 143.4 / 6.2 / 7.9 / 13.7 ms | 867.2 | 0.9384 |
+| 5 | 4 | 654.2 | 152.4 / 5.8 / 7.2 / 14.1 ms | 871.8 | 0.9507 |
+| 6 | 5 | 768.6 | 142.7 / 6.3 / 7.6 / 14.1 ms | 975.4 | 0.9542 |
+| 7 | 6 | 883.1 | 152.6 / 5.8 / 7.5 / 14.0 ms | 1135.6 | 0.9564 |
+| 8 | 7 | 997.5 | 143.0 / 6.3 / 7.6 / 13.6 ms | 985.9 | 0.9560 |
+| 9 | 8 | 1111.9 | 145.0 / 5.7 / 8.0 / 18.5 ms | 1149.2 | 0.9563 |
+
+**Deep-Image-96**
+
+| total_bits | ex_bits | Index MiB | single QPS / p50 / p90 / p99 | batch QPS | recall@100 |
+|---:|---:|---:|---|---:|---:|
+| 1 | 0 | 587.2 | 171.4 / 5.3 / 7.4 / 12.8 ms | 699.0 | 0.5167 |
+| 2 | 1 | 739.6 | 152.9 / 5.9 / 8.7 / 13.6 ms | 456.0 | 0.7353 |
+| 3 | 2 | 892.1 | 157.6 / 5.8 / 7.9 / 13.7 ms | 526.1 | 0.8510 |
+| 4 | 3 | 1044.5 | 147.4 / 6.1 / 9.0 / 15.1 ms | 483.0 | 0.9010 |
+| 5 | 4 | 1196.9 | 125.1 / 7.1 / 11.7 / 19.4 ms | 482.8 | 0.9347 |
+| 6 | 5 | 1349.4 | 103.9 / 8.1 / 15.1 / 23.5 ms | 463.8 | 0.9461 |
+| 7 | 6 | 1501.8 | 94.0 / 8.8 / 17.8 / 25.7 ms | 457.9 | 0.9489 |
+| 8 | 7 | 1654.2 | 81.1 / 9.4 / 19.8 / 35.6 ms | 227.8 | 0.9501 |
+| 9 | 8 | 1806.7 | 33.3 / 11.7 / 25.2 / 570.1 ms | 416.8 | 0.9511 |
+
+Notes:
+
+- recall rises monotonically with total_bits: GloVe 0.4555->0.9747, SIFT 0.6138->0.9736, GIST 0.7459->0.9563, Deep 0.5167->0.9511;
+- index size grows roughly linearly with bit width; Deep at 9 bits is 1.81GB, above L2=1GiB, so some clusters fall back to resident and p99 grows;
+- 1 bit (total_bits=1) is the fastest on all four datasets (GIST 166 QPS, SIFT 326, Deep 171, GloVe 178) with the lowest recall; production recommendations remain 3 or 7 bits.
 
 ### 3.2 Segment format and core/ex split (single production path)
 
@@ -189,6 +238,15 @@ Extra: GIST nprobe=256 gives 122.1 QPS / 7.3ms, batch 609.5, recall 0.9817; with
 
 ### 4.4 Deep-Image-96
 
+**nlist x bits (nprobe=32)**
+
+| nlist/bits | index single | batch (nq=200) | index recall | exact single | exact batch | exact recall |
+|---|---|---|---|---|---|---|
+| 256/3 | 156.4 / 5.8 / 8.3 / 13.5 / 62.2 ms | 520.0 | 0.8510 | 16.0 / 56.1 / 62.9 / 95.6 / 1082.9 ms | 29.8 | 0.9664 |
+| 256/7 | 98.9 / 8.6 / 15.7 / 25.9 / 78.1 ms | 464.2 | 0.9489 | 16.2 / 56.3 / 62.7 / 66.5 / 1028.1 ms | 29.8 | 0.9664 |
+| 1024/3 | 157.9 / 5.7 / 7.8 / 13.7 / 60.5 ms | 534.7 | 0.8510 | 16.9 / 54.5 / 61.3 / 65.3 / 1007.1 ms | 29.7 | 0.9664 |
+| 1024/7 | 99.1 / 8.4 / 17.2 / 25.7 / 78.4 ms | 484.8 | 0.9489 | 16.0 / 56.9 / 63.4 / 73.1 / 1045.4 ms | 29.7 | 0.9664 |
+
 | Configuration | nprobe | index single | batch (nq=200) | recall | RSS single/batch MiB |
 |---|---:|---|---:|---:|---|
 | L1=256MiB | 32 | 87.6 / 10.0 / 17.5 / 27.5 / 76.6 ms | 432.6(200) | 0.9489 | 1925 / 2221 |
@@ -228,6 +286,15 @@ Deep exact: nprobe=32 gives 16.0 QPS / 56.9ms, batch 29.7, recall 0.9664, first 
 |---:|---|---:|---:|---|
 | 64 | 146.9 / 6.0 / 7.5 / 13.4 ms | 1064.8(1000) | 0.9564 | 1250 / 1375 |
 | 256 | 122.1 / 7.3 / 8.4 / 20.2 ms | 609.5(1000) | 0.9817 | 1277 / 1385 |
+
+### Deep-Image-96 (nlist=1024, bits=7)
+
+| nprobe | single QPS / p50 / p90 / p99 | batch (200) | recall |
+|---:|---|---:|---:|
+| 16 | 127.6 / 6.9 / 11.1 / 16.5 ms | 467.2（200） | 0.9100 |
+| 32 | 95.3 / 8.7 / 17.7 / 31.1 ms | 468.7（200） | 0.9489 |
+| 64 | 76.5 / 10.5 / 23.7 / 44.6 ms | 468.7（200） | 0.9691 |
+| 128 | 52.4 / 16.3 / 32.9 / 76.1 ms | 413.9（200） | 0.9740 |
 
 ## 6. L1 / L2 cache: cold queries, cache sizes and hit rates
 
