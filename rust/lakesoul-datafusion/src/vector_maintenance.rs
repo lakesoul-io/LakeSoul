@@ -1131,6 +1131,23 @@ async fn load_raw_vectors_for_keys(
         .collect())
 }
 
+/// LIRE only merges small clusters: the two closest clusters must both sit
+/// below the shard average times the configured ratio (0 disables the gate).
+fn merge_watermark_allows(
+    cluster_a_rows: u64,
+    cluster_b_rows: u64,
+    total_rows: u64,
+    cluster_count: usize,
+    ratio: f64,
+) -> bool {
+    if ratio <= 0.0 || cluster_count == 0 {
+        return true;
+    }
+    let average = total_rows as f64 / cluster_count as f64;
+    let limit = ratio * average;
+    (cluster_a_rows as f64) <= limit && (cluster_b_rows as f64) <= limit
+}
+
 fn split_watermark_allows(
     largest_cluster_rows: u64,
     total_rows: u64,
@@ -1637,6 +1654,29 @@ pub async fn consolidate_claimed_vector_clusters(
                 let Some((_, cluster_a, cluster_b)) = best else {
                     continue;
                 };
+                let merge_ratio = std::env::var("LAKESOUL_VECTOR_MERGE_MAX_RATIO")
+                    .ok()
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let total_rows: u64 = rows_per_cluster.values().sum();
+                let cluster_count = rows_per_cluster
+                    .values()
+                    .filter(|rows| **rows > 0)
+                    .count();
+                if !merge_watermark_allows(
+                    rows_per_cluster.get(&cluster_a).copied().unwrap_or(0),
+                    rows_per_cluster.get(&cluster_b).copied().unwrap_or(0),
+                    total_rows,
+                    cluster_count,
+                    merge_ratio,
+                ) {
+                    if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                        println!(
+                            "MERGE_SKIP_WATERMARK prefix={prefix} a={cluster_a} b={cluster_b}"
+                        );
+                    }
+                    continue;
+                }
                 let selected: Vec<VectorSegmentEntry> = view
                     .segments
                     .iter()
@@ -2172,6 +2212,13 @@ pub async fn consolidate_claimed_vector_clusters(
 #[cfg(test)]
 mod policy_tests {
     use super::{balanced_policy_enabled, split_watermark_allows};
+
+    #[test]
+    fn merge_watermark_only_merges_small_clusters() {
+        assert!(super::merge_watermark_allows(10, 10, 1_000, 10, 0.5));
+        assert!(!super::merge_watermark_allows(200, 10, 1_000, 10, 0.5));
+        assert!(super::merge_watermark_allows(200, 10, 1_000, 10, 0.0));
+    }
 
     #[test]
     fn split_watermark_ignores_balanced_shards() {

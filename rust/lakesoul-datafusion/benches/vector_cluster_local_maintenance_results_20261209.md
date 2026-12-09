@@ -301,3 +301,13 @@ worker split 现在支持按 shard 内簇大小水位触发（`LAKESOUL_VECTOR_S
 - merge 的 worker 发布路径打通，**recall 保持 0.9998**；
 - 对象数与字节继续膨胀（每次 merge 新增 segment，旧对象未 GC），p99 只小幅改善；仍需 **repack + GC** 才能验证对象/延迟收敛；
 - 实现约束：selector 存 rotated centroid，merge 目标 centroid 必须用 raw rows 求均值（已固化在测试与代码中）。
+
+## 19. merge 的 watermark 调度门（本轮）
+
+worker merge 新增 `LAKESOUL_VECTOR_MERGE_MAX_RATIO`（默认 0 = 最近 centroid 对直接 merge）：
+
+- 仅当两个簇的行数都 ≤ `ratio × shard 平均簇行数` 时才 merge；
+- 不满足时 trace 输出 `MERGE_SKIP_WATERMARK` 并跳过；
+- 与 LIRE 的“merge 小簇”触发一致，避免把两个大簇强行合并导致量化误差上升。
+
+单测 `merge_watermark_only_merges_small_clusters` 覆盖：两个小簇通过、一个大簇被拒绝、ratio=0 关闭门控。
