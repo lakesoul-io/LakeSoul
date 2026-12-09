@@ -231,3 +231,19 @@
 - baseline recall@10 = **0.6125**，merge 后 recall@10 = **0.6125**，**完全一致**；
 - 反例：若合并的是“最小但不相邻”的两个簇，recall 降到 0.5500（-6.25pt）——说明 merge **必须按 centroid 距离选对**，不能只看簇大小；
 - 该测试已固化为 `cluster_split_recall::merge_two_clusters_preserves_recall`，防止后续 merge 调度选错对。
+
+## 15. 验证矩阵（本轮）
+
+| 测试 | 覆盖内容 | 结果 |
+|---|---|---:|
+| `cargo test -p lakesoul-vector --lib` | 索引/segment/量化/维护算法全部单测 | **160 passed**, 2 ignored |
+| `selector_versioning` | content-addressed selector、旧 header 回退、header roundtrip、versioned vs legacy top-k 逐位一致 | **4 passed** |
+| `cluster_split_recall` | split segment 装配 recall、最近 centroid 对 merge recall | **2 passed**, 1 ignored（SIFT 真实数据） |
+| `repack_shard` | repack 后从 pack range 加载，top-10 id/score bits 完全一致 | **1 passed** |
+| `lakesoul-metadata --lib vector_layout_replacement` | split 1→2、merge 2→1、Repack 全量选中、并发 tail/id 冲突拒绝 | **6 passed** |
+
+约束检查：
+
+- 所有改动仅在 `lakesoul-vector`、`lakesoul-metadata`（向量索引 header/catalog）、`lakesoul-datafusion` 向量维护路径与测试；
+- 未触碰原生表数据、事务、MOR/CDC/snapshot/time-travel 代码；
+- recall 回归覆盖 split（SIFT/GIST/合成）与 merge（合成最近对），均不退化（merge 最近对完全一致；split SIFT 完全一致、GIST 恰在 0.5pt 预算内）。
