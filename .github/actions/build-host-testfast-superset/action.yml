@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: Build host test-fast superset
+description: >-
+  Build the one host test-fast package/feature superset shared by rust-ci and
+  rust-compaction-clean-e2e, and export TEST_ARGS for later test steps.
+
+runs:
+  using: composite
+  steps:
+    - name: Build host test-fast superset
+      shell: bash
+      env:
+        # Keep this selection identical in every caller. Cargo resolves
+        # features per invocation and includes the selected packages'
+        # dev-dependencies, so a different selection recompiles shared crates.
+        # It is not part of the rust-cache key: bump `shared-key` or delete the
+        # cache when this graph changes.
+        TEST_ARGS: >-
+          -p lakesoul-build-info -p lakesoul-metadata-proto -p lakesoul-metadata
+          -p lakesoul-common -p lakesoul-io -p lakesoul-vector
+          -p lakesoul-datafusion -p lakesoul-console -p lakesoul-worker
+          -p postgres-lakesoul -p lakesoul-ivm -p lakesoul
+          --features lakesoul-ivm/distributed,lakesoul-datafusion/ivm
+      run: |
+        read -r -a test_args <<< "$TEST_ARGS"
+        cargo test --profile test-fast "${test_args[@]}" \
+          --lib --bins --tests --jobs 4 --no-run
+        printf 'TEST_ARGS=%s\n' "$TEST_ARGS" >> "$GITHUB_ENV"

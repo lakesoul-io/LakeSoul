@@ -86,9 +86,6 @@ jobs:
       LAKESOUL_PG_URL: "jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtype=unspecified"
       LAKESOUL_PG_USERNAME: lakesoul_test
       LAKESOUL_PG_PASSWORD: lakesoul_test
-      RUSTFS_ENDPOINT: "http://127.0.0.1:9000"
-      RUSTFS_ACCESS_KEY: rustfsadmin
-      RUSTFS_SECRET_KEY: rustfsadmin
       LAKESOUL_TEST_S3_BUCKET: lakesoul-test-bucket
     services:
       postgres:
@@ -176,11 +173,13 @@ jobs:
           sudo apt-get install -y lld
           command -v ld.lld >/dev/null || sudo ln -s "$(command -v lld)" /usr/local/bin/ld.lld
 
+      # rust-ci is the only writer of host-testfast-v2. This job restores the
+      # same superset; its Python extension is built separately below.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: ". -> rust/target"
-          shared-key: "host-testfast"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: "host-testfast-v2"
+          save-if: false
 
       - name: Init PG
         run: |
@@ -189,11 +188,22 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v6
 
-      - name: Build Rust binaries and Python extension
+      # Compile the same package/feature graph as rust-ci so a v2 cache hit
+      # reuses every shared artifact. This also produces the `lakesoul` binary
+      # the e2e runs.
+      - uses: ./.github/actions/build-host-testfast-superset
+
+      - name: Build Python extension
         run: |
-          cargo build --profile test-fast -p lakesoul --bin lakesoul
-          cargo build --profile test-fast -p lakesoul-python \
-            --features lakesoul-python/ci-unify
+          # Add the extension to the same package/feature graph as the superset.
+          # --lib --bins --tests keeps the target set identical, so cargo only
+          # compiles the cdylib. The e2e uses the catalog bindings; native
+          # session coverage lives in python-ci. Without ci-unify, lakesoul and
+          # lakesoul-console's default jemalloc is not unified into the
+          # extension.
+          read -r -a test_args <<< "$TEST_ARGS"
+          cargo build --profile test-fast "${test_args[@]}" -p lakesoul-python \
+            --lib --bins --tests --jobs 4
 
           PY_LIB="$(find rust/target/test-fast -maxdepth 1 -name 'liblakesoul_python.so' -print -quit)"
           test -n "$PY_LIB"
@@ -207,6 +217,11 @@ jobs:
       - name: Run Rust cleanup e2e
         env:
           E2E_ARTIFACT_DIR: ${{ runner.temp }}/rust-compaction-clean-e2e
+          # Keep these out of the job-level env: rust-cache hashes RUST*
+          # variables, and this job must keep the same cache key as rust-ci.
+          RUSTFS_ENDPOINT: "http://127.0.0.1:9000"
+          RUSTFS_ACCESS_KEY: rustfsadmin
+          RUSTFS_SECRET_KEY: rustfsadmin
         run: |
           PYTHONPATH="$PWD/python/src" python/.venv/bin/python script/ci/rust_compaction_clean_e2e.py
 

@@ -274,16 +274,20 @@ sizes are comparable either way. Only `main` saves (`save-if`), PRs restore
 only. `shared-key` separates the streams that produce different artifacts:
 
 - `host-testfast-v2`: host `test-fast` builds (`rust-ci` legacy/v2/ivm,
-  `pg-client-compat`, `tpch-compat`, `ivm-bench`, `release-build`). All
-  `rust-ci` suites use one `TEST_ARGS` (the same packages plus
-  `-p lakesoul-ivm` and the IVM features), so whichever suite saves first on
-  `main` writes a complete cache. IVM features are always enabled — production
-  runs with them on. Only `rust-ci` saves this entry: every other consumer
-  restores it with `save-if: false`. Their cargo selections are not the rust-ci
-  superset, and saving from them replaces the shared entry with a target that
-  makes every rust-ci suite rebuild the dependency graph. The `-v2` suffix
-  retires the old `host-testfast` entry, which the smaller consumers had
-  written.
+  `pg-client-compat`, `tpch-compat`, `ivm-bench`, `release-build`,
+  `rust-compaction-clean-e2e`). `rust-ci` suites and the compaction e2e call
+  `.github/actions/build-host-testfast-superset`, which owns the one
+  `TEST_ARGS` package/feature selection (including `-p lakesoul-ivm` and the
+  IVM features), so whichever suite saves first on `main` writes a complete
+  cache. IVM features are always enabled — production runs with them on. Only
+  `rust-ci` saves this entry; every other consumer restores it with
+  `save-if: false`. Consumers that need extra artifacts build them after the
+  shared action instead of changing the superset: the compaction e2e adds
+  `-p lakesoul-python` to the same `TEST_ARGS` and target set, so cargo only
+  compiles the extension. It builds without `ci-unify`, which the maintenance
+  e2e does not use and which would unify `lakesoul`/console jemalloc into the
+  extension. The `-v2` suffix retires the old `host-testfast` entry;
+  `rust-compaction-clean-e2e` was its last consumer.
 - `host-clippy-testfast`: `rust-ci` clippy only. Clippy finishes first and must
   not save into `host-testfast-v2`: actions/cache will not overwrite an
   existing key, so its clippy-only target directory would leave the test
