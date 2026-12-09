@@ -396,3 +396,27 @@ GC 现在**能扫描到 160 个旧对象**（不再全 shard deferred），但 `
 
 - 旧 base pack（约 6 MB）与 `_selectors/*.bin` 仍未被回收（GC 只处理 `cluster_*`/`pack_*.seg`；selector 需要单独的回收策略）；
 - 本表 p99 在 gen-bump repack 后约 73 ms（repack pack 冷读/布局变化），尚未回到 rebuild 的 15 ms 水平，需要继续做 pack 查询预热/基线对比。
+
+## 24. GIST-960 1M：split recall 与开销（本轮补全 1M）
+
+`GIST_N=1000000 GIST_F32=/tmp/gist-1m.f32`（dim=960，nlist=1024，生产 k-means 构建、最热簇 split）：
+
+| 指标 | 值 |
+|---|---:|
+| hot cluster rows | 5632 |
+| full index build | 21.05 s |
+| index bytes | 890.3 MB |
+| split plan | 0.342 s |
+| split re-encode + write | 0.632 s |
+| split bytes | 4.99 MB |
+| write amp | **0.56%** |
+| baseline recall@10 | 0.9000 |
+| split recall@10 | **0.8950**（-0.5pt，预算内） |
+| baseline p99 | 1999.4 µs |
+| split p99 | **1924.5 µs** |
+
+至此 100k/1M SIFT 与 100k/1M GIST 四个数据点均有 split 真实数据 recall/成本：
+
+- SIFT 100k/1M：recall 完全一致（0.9650 / 0.9500）；
+- GIST 100k/1M：recall 分别 -0.5pt（0.9700→0.9650、0.9000→0.8950），均在 0.5pt 预算内；
+- 高维下 split 重编码成本显著（1M GIST 0.97 s vs SIFT 1M ~96 ms），但写放大仍 <0.6%。

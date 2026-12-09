@@ -18,17 +18,23 @@ use object_store::ObjectStore;
 use object_store::memory::InMemory;
 
 const DIM: usize = 960;
-const N: usize = 100_000;
-const NLIST: usize = 256;
+fn config() -> (usize, usize) {
+    let n = std::env::var("GIST_N")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(100_000);
+    let nlist = if n >= 1_000_000 { 1024 } else { 256 };
+    (n, nlist)
+}
 
-fn load_gist() -> Option<Vec<Vec<f32>>> {
+fn load_gist(n: usize) -> Option<Vec<Vec<f32>>> {
     let path = std::env::var("GIST_F32").unwrap_or_else(|_| "/tmp/gist-100k.f32".into());
     let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < N * DIM * 4 {
+    if bytes.len() < n * DIM * 4 {
         return None;
     }
-    let mut data = Vec::with_capacity(N);
-    for row in 0..N {
+    let mut data = Vec::with_capacity(n);
+    for row in 0..n {
         let mut vector = Vec::with_capacity(DIM);
         for d in 0..DIM {
             let offset = (row * DIM + d) * 4;
@@ -73,7 +79,8 @@ fn recall(found: &[IndexKey], truth: &[usize], k: usize) -> f64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "requires /tmp/gist-100k.f32; run explicitly with --ignored"]
 async fn gist_split_cluster_recall_and_latency() {
-    let Some(data) = load_gist() else {
+    let (n, nlist) = config();
+    let Some(data) = load_gist(n) else {
         eprintln!("GIST dump missing; skipping");
         return;
     };
@@ -85,8 +92,8 @@ async fn gist_split_cluster_recall_and_latency() {
     let baseline = IvfRabitqIndex::train_from_batches(
         &batches,
         DIM,
-        N,
-        NLIST,
+        n,
+        nlist,
         7,
         Metric::L2,
         RotatorType::FhtKacRotator,
@@ -131,9 +138,9 @@ async fn gist_split_cluster_recall_and_latency() {
     let new_segments = build_cluster_segments(
         &header,
         &[
-            (NLIST as u32, plan.centroids[0].clone(), halves[0].clone()),
+            (nlist as u32, plan.centroids[0].clone(), halves[0].clone()),
             (
-                NLIST as u32 + 1,
+                nlist as u32 + 1,
                 plan.centroids[1].clone(),
                 halves[1].clone(),
             ),
@@ -169,7 +176,7 @@ async fn gist_split_cluster_recall_and_latency() {
         .unwrap();
 
     let queries: Vec<Vec<f32>> = (0..20)
-        .map(|i| data[(i * (N / 20)).min(N - 1)].clone())
+        .map(|i| data[(i * (n / 20)).min(n - 1)].clone())
         .collect();
     let params = SearchParams::new(10, 32);
     let mut baseline_recall = 0.0f64;
@@ -200,7 +207,7 @@ async fn gist_split_cluster_recall_and_latency() {
     baseline_recall /= queries.len() as f64;
     split_recall /= queries.len() as f64;
     println!(
-        "{{\"case\":\"gist_split_real\",\"n\":{N},\"dim\":{DIM},\"nlist\":{NLIST},\"hot_rows\":{},\"build_s\":{build_s:.3},\"split_s\":{split_s:.6},\"encode_s\":{encode_s:.6},\"index_bytes\":{index_bytes},\"split_bytes\":{split_bytes},\"split_bytes_vs_index\":{:.6},\"baseline_recall\":{baseline_recall:.4},\"split_recall\":{split_recall:.4},\"baseline_p99_us\":{baseline_p99:.1},\"split_p99_us\":{split_p99:.1}}}",
+        "{{\"case\":\"gist_split_real\",\"n\":{n},\"dim\":{DIM},\"nlist\":{nlist},\"hot_rows\":{},\"build_s\":{build_s:.3},\"split_s\":{split_s:.6},\"encode_s\":{encode_s:.6},\"index_bytes\":{index_bytes},\"split_bytes\":{split_bytes},\"split_bytes_vs_index\":{:.6},\"baseline_recall\":{baseline_recall:.4},\"split_recall\":{split_recall:.4},\"baseline_p99_us\":{baseline_p99:.1},\"split_p99_us\":{split_p99:.1}}}",
         hot_rows.len(),
         split_bytes as f64 / index_bytes as f64,
     );
