@@ -334,7 +334,19 @@ Conclusions:
 | rebuild | 0.796 | — | — | 42.33 MB | 20 | 10 |
 | GC immediately | — | 2107.3 | 0.9700 | 16.71 MB | 4 | 0 |
 
-All three return to 4 segments and near-baseline bytes after GC; GIST still triggers auto rebuild in round 2 (4.6s write, doubled bytes).
+### 8.4 SIFT-128 (dim=128, L2, nprobe=64, L1=512MiB)
+
+| Stage | Write s | QPS | recall | bytes | segments | mutations |
+|---|---:|---:|---:|---|---:|---:|
+| baseline | — | 1566.5 | 0.9826 | 16.48 MB | 4 | 0 |
+| upsert-1 | 0.234 | 362.6 | 0.9826 | — | — | — |
+| upsert-2 | 0.888 | 1703.4 | 0.9792 | — | — | — |
+| upsert-3 | 0.243 | 355.9 | 0.9789 | — | — | — |
+| Before rebuild | — | — | — | 32.94 MB | 16 | 8 |
+| rebuild | 0.835 | — | — | 49.13 MB | 20 | 8 |
+| GC immediately | — | 1783.5 | 0.9828 | 16.70 MB | 4 | 0 |
+
+All four return to 4 segments and near-baseline bytes after GC; GIST still triggers auto rebuild in round 2 (4.6s write, doubled bytes).
 
 ## 9. Differences from the old pages
 
