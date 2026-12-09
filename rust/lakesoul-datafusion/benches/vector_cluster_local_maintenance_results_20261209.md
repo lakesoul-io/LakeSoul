@@ -159,3 +159,18 @@
 - split 的规划+重编码成本为 11–96 ms，写放大 0.8–1.7%，远低于全量 rebuild 的 3.2 s/0.18 s；
 - p99 在 hot cluster 被拆分后基本持平或略好（100k −13 µs）；
 - 这是 **segment 级 in-memory 原型**；尚未接 worker 的原始向量读取与对象存储端到端 p99（P1 worker 集成）。
+
+## 11. GIST-960 100k：split 的 recall 与延迟（本轮）
+
+同样用生产 k-means 构建 GIST 100k（dim=960，nlist=256），取最热簇 split 后装配索引：
+
+| 数据集 | n | dim | nlist | hot rows | build | split 规划 | 重编码+写 segment | split 写字节 | 写放大 | baseline recall | split recall | baseline p99 | split p99 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| GIST | 100k | 960 | 256 | 1662 | 1.885 s | 0.176 s | 0.177 s | 1.48 MB | 1.65% | 0.9700 | **0.9650** | 796.5 µs | 733.9 µs |
+
+结论：
+
+- GIST 960 维下 recall 差 **恰好 0.5pt**（0.9700→0.9650），满足“recall 差 ≤0.5pt”的验收线；p99 从 796.5 µs 降到 733.9 µs；
+- split 总成本（规划+重编码）0.35 s，仍远低于全量 rebuild 1.885 s；写放大 1.65%；
+- 高维下 split 重编码成本明显高于 SIFT（0.18 s vs 9.5 ms/100k），符合 O(dim) 预期；
+- 仍为 segment 级 in-memory 原型，尚未接 worker 原始向量读取与对象存储端到端 p99。
