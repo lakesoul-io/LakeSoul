@@ -279,3 +279,10 @@ merge（两簇合并）：100k 0.097 ms / 126 KB，1M 0.235 ms / 313 KB。
 - 新增 `selector_versioning` 测试：content-addressed 路径稳定性、旧 header 回退、header round-trip、**versioned vs legacy selector 的搜索结果逐位一致（recall 不退化）**。
 
 这样 split/merge 发布只需提交带新 selector_path 的新 header；旧读者按旧 commit header 读旧 selector，新读者读新 selector，无需改原生湖仓元数据。
+
+## 9. P1 实现修订（2026-12-09）
+
+- split/merge 的编码原语：`build_cluster_segments(header, [(cluster_id, centroid, raw_rows)])`，使用现有 rotator/量化参数，不重新训练 codebook；
+- 发布原语：`commit_vector_cluster_layout_replacement` 以**新 header**（携带新 selector_path）在同一 generation version+1 发布，允许删除旧 cluster id、增加新 id；校验选中簇在 cut/current 完整一致（拒绝并发 tail）、新 id 不与保留簇冲突；
+- 边界 reassign 仍按设计：plan 阶段用 `plan_split_reassign`，发布阶段对迁移行采用 append delta + 同 revision mutation，复用 merge-on-read（待 worker 集成）；
+- recall 回归：segment 级 split 原型与 baseline 的 recall@10 完全一致（0.6812）。

@@ -291,6 +291,19 @@ pub struct IndexSourcePublication<'a> {
 enum VectorReplacementMode {
     Runs,
     Clusters,
+    Layout,
+}
+
+/// Cluster-layout replacement: split one cluster into two new ids, or merge
+/// several clusters into one, with a new header/selector reference.
+pub struct VectorClusterLayoutReplacement<'a> {
+    pub cut: &'a IndexCommitView<VectorSegmentEntry>,
+    pub cut_lease_id: Uuid,
+    /// New header bytes (must carry the selector path for the new layout).
+    pub header: &'a [u8],
+    pub selected: &'a [VectorSegmentEntry],
+    pub replacements: &'a [VectorSegmentEntry],
+    pub staging_prefix: &'a str,
 }
 
 pub struct VectorRunReplacement<'a> {
@@ -1710,6 +1723,31 @@ impl IndexCatalog<VectorSegmentEntry> {
             replacement,
             claim,
             VectorReplacementMode::Clusters,
+            None,
+        )
+        .await
+    }
+
+    /// Replace whole cluster layouts (split/merge) with a new header and new
+    /// cluster ids, preserving the mutation chain and unaffected clusters.
+    pub async fn commit_vector_cluster_layout_replacement(
+        &self,
+        index_prefix: &str,
+        replacement: VectorClusterLayoutReplacement<'_>,
+        claim: &crate::maintenance::MaintenanceClaim,
+    ) -> Result<IndexCommitView<VectorSegmentEntry>> {
+        self.commit_vector_replacement_inner(
+            index_prefix,
+            VectorRunReplacement {
+                cut: replacement.cut,
+                cut_lease_id: replacement.cut_lease_id,
+                selected: replacement.selected,
+                replacements: replacement.replacements,
+                staging_prefix: replacement.staging_prefix,
+            },
+            claim,
+            VectorReplacementMode::Layout,
+            Some(replacement.header),
         )
         .await
     }
@@ -1726,6 +1764,7 @@ impl IndexCatalog<VectorSegmentEntry> {
             replacement,
             claim,
             VectorReplacementMode::Runs,
+            None,
         )
         .await
     }
@@ -1736,6 +1775,7 @@ impl IndexCatalog<VectorSegmentEntry> {
         replacement: VectorRunReplacement<'_>,
         claim: &crate::maintenance::MaintenanceClaim,
         mode: VectorReplacementMode,
+        header_override: Option<&[u8]>,
     ) -> Result<IndexCommitView<VectorSegmentEntry>> {
         use crate::maintenance::MaintenanceActions;
         if self.core.kind != IndexKind::Vector
@@ -1876,6 +1916,10 @@ impl IndexCatalog<VectorSegmentEntry> {
                 "encoded replacement crossed generation/header",
             ));
         }
+        let header = match header_override {
+            Some(header) => header.to_vec(),
+            None => header,
+        };
         let version = old_version.checked_add(1).ok_or_else(|| {
             vector_replacement_conflict("encoded catalog revision overflow")
         })?;
@@ -1891,6 +1935,14 @@ impl IndexCatalog<VectorSegmentEntry> {
                 replacement.staging_prefix,
             )?,
             VectorReplacementMode::Clusters => replace_vector_clusters(
+                &cut_segments,
+                &current_segments,
+                replacement.selected,
+                replacement.replacements,
+                cut_version as u64,
+                replacement.staging_prefix,
+            )?,
+            VectorReplacementMode::Layout => replace_vector_layout(
                 &cut_segments,
                 &current_segments,
                 replacement.selected,
@@ -2430,6 +2482,108 @@ fn replace_vector_clusters(
                 .collect::<Vec<_>>()
         };
         if output.data_files != coverage {
+            return Err(bad());
+        }
+    }
+    let mut merged = current
+        .iter()
+        .filter(|entry| !selected_names.contains(entry.filename.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    merged.extend_from_slice(outputs);
+    merged.sort_by_key(CatalogSegment::sort_key);
+    Ok(merged)
+}
+
+fn replace_vector_layout(
+    cut: &[VectorSegmentEntry],
+    current: &[VectorSegmentEntry],
+    selected: &[VectorSegmentEntry],
+    outputs: &[VectorSegmentEntry],
+    cut_version: u64,
+    staging: &str,
+) -> Result<Vec<VectorSegmentEntry>> {
+    let bad = || vector_replacement_conflict("invalid or concurrently replaced vector layout");
+    if selected.is_empty() || outputs.is_empty() || cut_version == 0 {
+        return Err(bad());
+    }
+    let mut names = HashSet::new();
+    let mut versions = HashSet::new();
+    for entry in current {
+        if !names.insert(entry.filename.as_str())
+            || !versions.insert((entry.cluster_id, entry.segment_version))
+        {
+            return Err(bad());
+        }
+    }
+    let mut selected_names = HashSet::new();
+    let mut selected_clusters = HashSet::new();
+    for entry in selected {
+        if entry.birth_version == 0
+            || entry.birth_version > cut_version
+            || !selected_names.insert(entry.filename.as_str())
+            || !cut.contains(entry)
+            || !current.contains(entry)
+        {
+            return Err(bad());
+        }
+        selected_clusters.insert(entry.cluster_id);
+    }
+    // Every selected cluster must be complete at the cut and have no concurrent
+    // tail: rewriting a centroid invalidates any segment encoded with the old one.
+    for cluster in &selected_clusters {
+        let cut_cluster: Vec<&VectorSegmentEntry> =
+            cut.iter().filter(|entry| entry.cluster_id == *cluster).collect();
+        let current_cluster: Vec<&VectorSegmentEntry> =
+            current.iter().filter(|entry| entry.cluster_id == *cluster).collect();
+        if cut_cluster.len() != current_cluster.len()
+            || cut_cluster
+                .iter()
+                .zip(current_cluster.iter())
+                .any(|(a, b)| a != b)
+            || !selected.iter().any(|entry| entry.cluster_id == *cluster)
+                && !cut_cluster.is_empty()
+        {
+            return Err(bad());
+        }
+        let selected_in_cluster = selected
+            .iter()
+            .filter(|entry| entry.cluster_id == *cluster)
+            .count();
+        if selected_in_cluster != cut_cluster.len() {
+            return Err(bad());
+        }
+    }
+    let remaining_clusters: HashSet<u32> = current
+        .iter()
+        .filter(|entry| !selected_names.contains(entry.filename.as_str()))
+        .map(|entry| entry.cluster_id)
+        .collect();
+    let mut out_names = HashSet::new();
+    let mut out_clusters = HashSet::new();
+    let coverage: Vec<String> = if selected.iter().any(|entry| entry.data_files.is_empty()) {
+        Vec::new()
+    } else {
+        selected
+            .iter()
+            .flat_map(|entry| entry.data_files.iter().cloned())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    for output in outputs {
+        if output.segment_version != 0
+            || output.birth_version != cut_version
+            || output.file_size == 0
+            || !safe_vector_staging_key(&output.filename)
+            || !output.filename.starts_with(&format!("{staging}/"))
+            || names.contains(output.filename.as_str())
+            || !out_names.insert(output.filename.as_str())
+            || !out_clusters.insert(output.cluster_id)
+            || selected_clusters.contains(&output.cluster_id)
+            || remaining_clusters.contains(&output.cluster_id)
+            || output.data_files != coverage
+        {
             return Err(bad());
         }
     }
@@ -3158,5 +3312,88 @@ mod tests {
             birth_version: 0,
         };
         assert!(base.sort_key() > delta.sort_key());
+    }
+}
+
+#[cfg(test)]
+mod vector_layout_replacement_tests {
+    use super::*;
+
+    fn entry(
+        cluster_id: u32,
+        segment_version: u32,
+        filename: &str,
+        birth_version: u64,
+    ) -> VectorSegmentEntry {
+        VectorSegmentEntry {
+            cluster_id,
+            segment_version,
+            filename: filename.into(),
+            num_vectors: 10,
+            file_size: 100,
+            data_files: vec!["bucket/file.parquet".into()],
+            birth_version,
+        }
+    }
+
+    #[test]
+    fn split_replaces_one_cluster_with_two_new_ids() {
+        let cut = vec![
+            entry(0, 0, "base-0.seg", 1),
+            entry(1, 0, "base-1.seg", 1),
+        ];
+        let current = cut.clone();
+        let selected = vec![cut[0].clone()];
+        let outputs = vec![
+            entry(10, 0, "stage/split-10.seg", 4),
+            entry(11, 0, "stage/split-11.seg", 4),
+        ];
+        let merged =
+            replace_vector_layout(&cut, &current, &selected, &outputs, 4, "stage").unwrap();
+        assert_eq!(merged.len(), 3);
+        assert!(merged.iter().any(|entry| entry.cluster_id == 1));
+        assert!(merged.iter().any(|entry| entry.cluster_id == 10));
+        assert!(merged.iter().any(|entry| entry.cluster_id == 11));
+        assert!(!merged.iter().any(|entry| entry.cluster_id == 0));
+    }
+
+    #[test]
+    fn merge_replaces_two_clusters_with_one_new_id() {
+        let cut = vec![
+            entry(0, 0, "base-0.seg", 1),
+            entry(1, 0, "base-1.seg", 1),
+            entry(2, 0, "base-2.seg", 1),
+        ];
+        let current = cut.clone();
+        let selected = vec![cut[0].clone(), cut[1].clone()];
+        let outputs = vec![entry(20, 0, "stage/merge-20.seg", 4)];
+        let merged =
+            replace_vector_layout(&cut, &current, &selected, &outputs, 4, "stage").unwrap();
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().any(|entry| entry.cluster_id == 2));
+        assert!(merged.iter().any(|entry| entry.cluster_id == 20));
+    }
+
+    #[test]
+    fn layout_rejects_reused_remaining_cluster_id() {
+        let cut = vec![
+            entry(0, 0, "base-0.seg", 1),
+            entry(1, 0, "base-1.seg", 1),
+        ];
+        let current = cut.clone();
+        let selected = vec![cut[0].clone()];
+        // New id 1 collides with the untouched cluster.
+        let outputs = vec![entry(1, 0, "stage/split-1.seg", 4)];
+        assert!(replace_vector_layout(&cut, &current, &selected, &outputs, 4, "stage").is_err());
+    }
+
+    #[test]
+    fn layout_rejects_concurrent_tail() {
+        let cut = vec![entry(0, 0, "base-0.seg", 1)];
+        let mut current = cut.clone();
+        current.push(entry(0, 2, "delta-0.seg", 3));
+        let selected = vec![cut[0].clone()];
+        let outputs = vec![entry(10, 0, "stage/split-10.seg", 4)];
+        assert!(replace_vector_layout(&cut, &current, &selected, &outputs, 4, "stage").is_err());
     }
 }

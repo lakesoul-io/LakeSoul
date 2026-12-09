@@ -135,3 +135,11 @@
 - build/rebuild 发布带 selector_path 的 header；不含任何原生表/事务/CDC/snapshot 改动；
 - 测试：`selector_versioning` 4 项通过，其中 **versioned vs legacy selector 的 top-k 结果逐位一致**，recall 不退化；
 - `cargo test -p lakesoul-vector --lib` 160 passed（原有）+ 新集成测试通过。
+
+## 9. P1 原型：split segment 构建 + 布局发布 API + recall 不退化（本轮）
+
+- `build_cluster_segments(header, [(cluster_id, centroid, rows)])`：按既有 header 的 rotator/量化参数把原始 float 行重新编码成任意 cluster id 的 v0 segment，供 split/merge 使用；
+- `IndexCatalog::commit_vector_cluster_layout_replacement`：允许一次发布删除若干旧簇、增加若干新 cluster id，并使用**新 header（含新 selector_path）**；校验选中簇完整、拒绝并发 tail、拒绝新 id 冲突，preserve mutation chain/unaffected clusters；
+- 单测：split 一簇→两个新 id、merge 两簇→一个新 id、拒绝复用未受影响 cluster id、拒绝并发 tail；
+- recall 回归原型 `cluster_split_recall`：2048×dim16 合成数据，baseline 与 split 后重建索引在 16 条 query 上的 **recall@10 = 0.6812（完全相同）**，row 数不变；split 的编码与装配不改变 top-k 质量。
+- 尚未接 worker 的原始向量读取（P1 worker 集成）与 GIST/真实 1M 端到端 p99。

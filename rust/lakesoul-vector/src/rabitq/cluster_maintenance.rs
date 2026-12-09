@@ -909,3 +909,87 @@ mod reassign_tests {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Cluster segment construction (split/merge prototype)
+// ---------------------------------------------------------------------------
+
+/// Build v0 `ClusterSegmentData` objects for arbitrary cluster ids and
+/// centroids from raw float rows. This is the encoding half of a split/merge:
+/// the caller provides the rows that move/stay, the existing shard header
+/// (rotator and bit width) and the new centroids; the returned segments can be
+/// written with `write_segment` and published by a catalog transaction.
+///
+/// This helper is deliberately below the catalog layer: no source data, no
+/// metadata and no existing segment is read or modified.
+pub fn build_cluster_segments(
+    header: &crate::rabitq::segment::IndexHeader,
+    clusters: &[(u32, Vec<f32>, Vec<(crate::rabitq::key::IndexKey, Vec<f32>)>)],
+) -> Result<Vec<crate::rabitq::segment::ClusterSegmentData>, String> {
+    use crate::rabitq::ivf::cluster::ClusterData;
+    use crate::rabitq::quantizer::{QuantizeScratch, quantize_with_centroid_parts_into};
+    use crate::rabitq::rotation::DynamicRotator;
+    use crate::rabitq::RabitqConfig;
+
+    const CONTEXT: &str = "build_cluster_segments";
+    if clusters.is_empty() {
+        return Err(format!("{CONTEXT}: no clusters to build"));
+    }
+    let rotator = DynamicRotator::deserialize(
+        header.dim,
+        header.padded_dim,
+        header.rotator_type,
+        &header.rotator_data,
+    )
+    .map_err(|error| format!("{CONTEXT}: rotator: {error}"))?;
+    let config = RabitqConfig::new(header.total_bits);
+
+    let mut out = Vec::with_capacity(clusters.len());
+    for (cluster_id, centroid, rows) in clusters {
+        if centroid.len() != header.dim {
+            return Err(format!(
+                "{CONTEXT}: centroid dimension mismatch for cluster {cluster_id}"
+            ));
+        }
+        let rotated_centroid = rotator.rotate(centroid);
+        let mut cluster = ClusterData::new(rotated_centroid, header.padded_dim, header.ex_bits);
+        let mut scratch = QuantizeScratch::new(header.padded_dim);
+        for (key, raw) in rows {
+            if raw.len() != header.dim {
+                return Err(format!(
+                    "{CONTEXT}: vector dimension mismatch for cluster {cluster_id}"
+                ));
+            }
+            let rotated = rotator.rotate(raw);
+            let params = quantize_with_centroid_parts_into(
+                &rotated,
+                &cluster.centroid,
+                &config,
+                header.metric,
+                &mut scratch,
+            );
+            cluster.append_packed_for_build(
+                key.clone(),
+                &scratch.packed_binary,
+                &scratch.packed_ex,
+                params,
+            );
+        }
+        cluster.flush_build_pending();
+        out.push(crate::rabitq::segment::ClusterSegmentData::from_cluster_data(
+            *cluster_id,
+            0,
+            cluster.centroid,
+            header.padded_dim,
+            header.ex_bits,
+            cluster.ids,
+            cluster.batch_data,
+            cluster.ex_codes_packed,
+            cluster.f_add_ex,
+            cluster.f_rescale_ex,
+            cluster.delta,
+            cluster.vl,
+        ));
+    }
+    Ok(out)
+}
