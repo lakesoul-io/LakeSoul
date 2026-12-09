@@ -135,9 +135,6 @@ L1  process memory
 L2  local SSD
     index segment cache (immutable v2 segments; mmap -> core resident + zero-copy ex)
     LAKESOUL_INDEX_SSD_BYTES, default 1GiB when the vector cache is on
-
-(separate) LakeSoul shared DiskCache (LAKESOUL_CACHE_*)
-    data pages / PK key index / decoded blocks - NOT the vector L2
 L3  object store
     data files + _vector_index/...   (source of truth)
 ```
@@ -156,9 +153,8 @@ endpoints that serve the same relative path never share entries.
 - **Same process: reuse works.** Rebuilding a cache instance inside a running
   process keeps hitting the files already written to the local caches, because the
   object-store allocation (and its token in the cache key) stays stable.
-- **Process restart: the caches are rebuilt, not reused.** Neither the index
-  segment cache (L2) nor the generic `DiskCache` hits entries written by a
-  previous process. Contents left in the cache
+- **Process restart: the caches are rebuilt, not reused.** The index segment
+  cache (L2) does not hit entries written by a previous process. Contents left in the cache
   directories are lazily scanned, adopted or evicted by modification time and
   the current budget, and entries are rewritten on demand. Plan for a cold
   first query after every restart unless you warm the cache.

@@ -59,9 +59,6 @@ L2 Local SSD
   └─ 索引段缓存（IndexSsdCache：不可变 v2 segment / mutation 文件，
       mmap 后 core 常驻 + ex 零拷贝；LAKESOUL_INDEX_SSD_BYTES，默认 1GiB）
 
-（独立）LakeSoul 通用 DiskCache（LAKESOUL_CACHE_*）
-  └─ 数据页 / PK key index / decoded block：数据湖缓存，不是向量索引 L2
-
 L3 Object Storage（source of truth）
   └─ 数据文件 + _vector_index/...
 ```
@@ -73,7 +70,7 @@ L1 / L2 只影响速度，对象存储是唯一事实来源。缓存键包含实
 ### 生命周期
 
 - **同一进程内**重建缓存实例仍能命中已写入的本地文件：同一个 `ObjectStore` 分配期间缓存身份（含进程 nonce）保持稳定；
-- **进程重启后索引段缓存（L2）与通用 DiskCache 都从零重建**：旧目录内容只在首次访问时被惰性扫描、按 mtime 与当前预算采用/淘汰，随后按需重建；
+- **进程重启后索引段缓存（L2）从零重建**：旧目录内容只在首次访问时被惰性扫描、按 mtime 与当前预算采用/淘汰，随后按需重建；
 - 实际收益：同进程内热查询命中 L1/L2；冷启动首查仍需从对象存储加载索引段或候选 block。
 
 ### 与通用 page cache 的关系
