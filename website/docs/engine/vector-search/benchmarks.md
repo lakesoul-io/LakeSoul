@@ -15,8 +15,6 @@ This page consolidates LakeSoul vector-index measurements on four standard ANN d
 
 All numbers were produced on a local MinIO + PostgreSQL setup through the Python native API and the scripts in `python/.venv`. See [configuration](configuration.md) for knobs and [API reference](api.md) for the interfaces.
 
-> This page replaces the earlier `benchmark-local-file`, `benchmark-minio-large-512m1g` and old `benchmarks` pages. Some old numbers used different batch sizes/parameters and are not directly comparable; see section 9.
-
 ## 1. Summary
 
 | Dataset | Main configuration | index single | p50 | index batch | recall | exact single | exact recall |
@@ -417,28 +415,7 @@ The `rebuild` column is the synchronous wall time of `rebuild_vector_index` (wri
 
 All four return to 4 segments and near-baseline bytes after GC; GIST still triggers auto rebuild in round 2 (4.6s write, doubled bytes).
 
-## 9. Differences from the old pages
-
-The old pages came from different rounds and protocols (e.g., 10k batch for SIFT/GloVe/Deep, 1k for GIST; different nprobe/cache settings). They are not directly comparable. Main differences:
-
-| Item | Old docs | This page |
-|---|---|---|
-| GloVe index single | 56.0 QPS / 7.106 ms | 129.3 QPS / 7.1 ms (L1=512MiB) |
-| GloVe index batch | 1204.3 QPS (10k) | 330.2 QPS (200 sampled) |
-| GloVe exact single | 21.4 QPS / 16.724 ms | 20.2 QPS / 48.0 ms |
-| SIFT index single | 204.0 QPS / 3.30 ms | 298.0 QPS / 2.8 ms |
-| SIFT index batch | 4382.6 QPS (10k) | 1295.7 QPS (200) |
-| GIST index single | 9.9–13.0 QPS | 151.3 (L1=256MiB) / 154.1 (default) QPS |
-| Deep index single | 17.5 QPS | 99.6 (default) / 145.8 (L1=2GiB) QPS |
-| Build (GloVe) | 57.99 s / 802.8 MiB | 15.6 s / 855 MiB (this host, warmed L2) |
-
-Notes:
-
-- **Batch QPS depends heavily on batch_nq, parallelism and cache state.** The old 10k batch is a different measurement from this page's 200-query samples; a 10k recheck on this host gives 456 QPS for GloVe, below the old 1204. That is a protocol/hardware difference, not evidence of a regression.
-- **exact 16.7 ms vs 49 ms**: the old value came from a different round/parameters. This page's 400-candidate, single-window take path is stable at 48.8–49.4 ms; the remaining cost is random row-group payload reads.
-- The old GIST/Deep single-query numbers were single-digit to low-teens QPS because L1 was 512MiB while the index was larger; this page adds 1GiB/2GiB results and the index-size/L1 relationship.
-
-## 10. Known limitations
+## 9. Known limitations
 
 1. **exact is still slow**: GloVe 48.0 ms, GIST 51.0 ms; 400 candidates hit ~100 Vortex row groups (~0.4 ms each), a structural cost without adding an index file.
 2. **exact cold start**: GloVe/GIST exact first queries are 284-285 ms and Deep-Image reaches 1002 ms; payload rows are not part of segment warming.
@@ -448,13 +425,13 @@ Notes:
 5. **Batch percentiles**: batch rows report QPS/recall only; p50/p90/p99 are single-query metrics.
 6. **Non-exclusive host**: single-query QPS fluctuates by roughly ±10% between runs (e.g., GloVe 256/7 ranged 51.8–81.4 QPS), while batch/recall stayed stable.
 
-## 11. Raw data
+## 10. Raw data
 
 - Each run writes `results.v2.jsonl` with build data, per-query latencies, batch wall time, recall, RSS and query/truth fingerprints;
 - tables on this page are aggregated from those JSONL files, kept under `/tmp/sweep/*` and `/tmp/bench-final/*` (not published with the repository);
 - every group was cleaned up afterwards: PG tables, `index_shard`/`index_commit`, MinIO prefixes and local caches.
 
-## 12. pgwire (PostgreSQL protocol) variant
+## 11. pgwire (PostgreSQL protocol) variant
 
 Every number above uses **MinIO storage + the Python native API**. This section adds the **pgwire entry point** (LakeSoul's PostgreSQL/pgvector-compatible front end) on the same storage; only the query entry differs, not the storage variant.
 
@@ -491,4 +468,4 @@ Notes:
 - pgwire exact batch (42.8/26.2 QPS) is far below index batch because every candidate row is fetched and encoded row by row;
 - SIFT over pgwire is included in the table above (the HDF5 file was restored for this rerun).
 
-Storage note: this section and all previous ones use **MinIO (`s3://lakesoul-bench2`) + PostgreSQL metadata**; the old "local file" variant was folded into this page and removed.
+Storage note: this section and all previous ones use **MinIO (`s3://lakesoul-bench2`) + PostgreSQL metadata**.

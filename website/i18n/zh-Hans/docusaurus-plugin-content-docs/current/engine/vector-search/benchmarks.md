@@ -15,8 +15,6 @@ SPDX-License-Identifier: Apache-2.0
 
 所有数据都来自本机的 MinIO + PostgreSQL 环境，使用 Python 原生入口和 `python/.venv` 中的基准脚本。配置方法见[配置](configuration.md)，接口见 [API 参考](api.md)。
 
-> 本页替代早期的三份基准文档（`benchmark-local-file`、`benchmark-minio-large-512m1g` 和旧的 `benchmarks`）。旧文档中的部分数字来自不同的 batch 规模/参数，不能与本页逐项混用；差异说明见第 9 节。
-
 ## 1. 结论摘要
 
 | 数据集 | 推荐配置（本页主线） | index 单查 | p50 | index batch | recall | exact 单查 | exact recall |
@@ -417,28 +415,7 @@ Deep exact：nprobe=32 16.0 QPS / 56.9ms / batch 29.7 / recall 0.9664 / first 10
 
 四组 GC 后段数回到 4、字节回到基线附近；GIST 第 2 轮仍触发 auto rebuild（写入 4.6s、字节翻倍）。
 
-## 9. 与旧文档的差异
-
-旧文档的数字来自不同轮次和口径（例如 SIFT/GloVe batch 用 10k 条、Deep 用 10k、GIST 用 1k；部分轮次的 nprobe/缓存配置不同），不能直接逐项对比。本页统一了口径，主要差异：
-
-| 项目 | 旧文档 | 本页 |
-|---|---|---|
-| GloVe index 单查 | 56.0 QPS / 7.106ms | 129.3 QPS / 7.1ms（L1=512MiB） |
-| GloVe index batch | 1204.3 QPS（10k） | 330.2 QPS（本页采样 200） |
-| GloVe exact 单查 | 21.4 QPS / 16.724ms | 20.2 QPS / 48.0ms |
-| SIFT index 单查 | 204.0 QPS / 3.30ms | 298.0 QPS / 2.8ms |
-| SIFT index batch | 4382.6 QPS（10k） | 1295.7 QPS（200） |
-| GIST index 单查 | 9.9–13.0 QPS | 151.3（L1=256MiB）/ 154.1（默认）QPS |
-| Deep index 单查 | 17.5 QPS | 99.6（默认）/ 145.8（L1=2GiB）QPS |
-| 构建 | GloVe 57.99s / 802.8MiB | 15.6s / 855MiB（本机、预热 L2） |
-
-说明：
-
-- **batch QPS 强烈依赖 batch_nq、并行度和缓存状态**。旧文档的 10k batch 与本页 200 条采样不是同一测量；本页在同一台机器上对 GloVe 做 10k 复测得到 456 QPS，低于旧文档 1204，主要是 batch 规模/线程与缓存交互差异，不能据此判断实现回退。
-- **exact 的 16.7ms vs 49ms**：旧值来自不同参数/轮次；本页在“400 候选 × 4 bucket、单窗口 take”下稳定在 48.8–49.4ms，剩余成本是随机行组回表。
-- 旧文档的 GIST/Deep 单查只有个位数~十几 QPS，是因为当时 L1=512MiB 且索引大于 L1；本页补充了 L1=1GiB/2GiB 的结果，并给出索引大小与 L1 的匹配关系。
-
-## 10. 已知限制
+## 9. 已知限制
 
 1. **exact 仍慢**：GloVe 48.0ms、GIST 51.0ms；400 个候选命中约 100 个 Vortex 行组（约 0.4ms/组），不新增索引文件的前提下属于结构性成本。
 2. **exact 冷启动**：GloVe/GIST exact 首查 284–285ms，Deep-Image 达 1002ms；payload 行不在 segment 预热范围。
@@ -448,13 +425,13 @@ Deep exact：nprobe=32 16.0 QPS / 56.9ms / batch 29.7 / recall 0.9664 / first 10
 5. **batch 分位数**：本页 batch 只记录 QPS/recall；p50/p90/p99 是单查指标。
 6. **环境非独占**：宿主机有其他负载时单查 QPS 会在 ±10% 左右波动（例如 GloVe 256/7 在 51.8–81.4 QPS），batch/recall 稳定。
 
-## 11. 原始数据
+## 10. 原始数据
 
 - 每次运行输出 `results.v2.jsonl`（含构建、单查逐条延迟、batch wall 时间、recall、RSS、query/truth 指纹）；
 - 本页表格由这些 JSONL 汇总，原始文件保留在 `/tmp/sweep/*`、`/tmp/bench-final/*`，不随仓库发布；
 - 每组测试后均已清理：PG 表、`index_shard`/`index_commit`、MinIO prefix、本地 cache。
 
-## 12. pgwire（PostgreSQL 协议）版本
+## 11. pgwire（PostgreSQL 协议）版本
 
 前面所有数字都是 **MinIO 存储 + Python 原生入口**。本节是同一存储下的 **pgwire 入口**（LakeSoul PostgreSQL/pgvector 兼容前端）结果；区别只是查询入口，不是存储版本。
 
@@ -491,4 +468,4 @@ Deep exact：nprobe=32 16.0 QPS / 56.9ms / batch 29.7 / recall 0.9664 / first 10
 - pgwire 的 exact batch（42.8/26.2 QPS）明显低于 index batch，因为每条候选行要回表，且结果要逐行编码传输；
 - SIFT 的 pgwire 已包含在上表（本次重测前已恢复 HDF5）。
 
-存储说明：本节与前面所有结果都是 **MinIO（`s3://lakesoul-bench2`）+ PostgreSQL 元数据**；旧文档里的 “local file 版本” 已合并删除，不再单独列出。
+存储说明：本节与前面所有结果都是 **MinIO（`s3://lakesoul-bench2`）+ PostgreSQL 元数据**。
