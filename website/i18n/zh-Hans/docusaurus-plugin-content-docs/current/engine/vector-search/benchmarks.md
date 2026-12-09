@@ -365,6 +365,8 @@ Deep exact：nprobe=32 16.0 QPS / 56.9ms / batch 29.7 / recall 0.9664 / first 10
 
 100k base、nlist=256、3 轮 ×1000 行（800 覆盖 + 200 新增），rebuild 后立即 GC。
 
+`rebuild` 列是 `rebuild_vector_index` 的同步墙钟时间（写入新 segment + 提交 catalog），不含随后的 GC（`gc_s` 约 0.5s）；SIFT 的 0.835s 与首次构建 0.827s 同量级，符合 100k 小数据集的规模。
+
 ### 8.1 GloVe-200（dim=200，IP，nprobe=64，L1=512MiB）
 
 | 阶段 | 写入 s | QPS | recall | bytes | segments | mutations |

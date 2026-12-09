@@ -365,6 +365,8 @@ Conclusions:
 
 100k base, nlist=256, 3 rounds x 1000 rows (800 updates + 200 inserts), GC right after rebuild.
 
+The `rebuild` column is the synchronous wall time of `rebuild_vector_index` (writes the new segments and commits the catalog) and excludes the following GC (`gc_s` is about 0.5s); SIFT's 0.835s matches its initial build (0.827s), which is expected at this 100k scale.
+
 ### 8.1 GloVe-200 (dim=200, IP, nprobe=64, L1=512MiB)
 
 | Stage | Write s | QPS | recall | bytes | segments | mutations |
