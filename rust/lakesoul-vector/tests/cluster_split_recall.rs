@@ -368,3 +368,117 @@ async fn sift_split_cluster_recall_and_latency() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_two_clusters_preserves_recall() {
+    let n = 2048usize;
+    let nlist = 8usize;
+    let data: Vec<Vec<f32>> = (0..n).map(vector).collect();
+    let centroids: Vec<Vec<f32>> = (0..nlist)
+        .map(|c| {
+            (0..DIM)
+                .map(|d| ((c * 41 + d * 19) % 97) as f32 / 97.0 - 0.5)
+                .collect()
+        })
+        .collect();
+    let assignment: Vec<usize> = data.iter().map(|v| nearest(v, &centroids)).collect();
+    let baseline = IvfRabitqIndex::train_with_clusters(
+        &data, &centroids, &assignment, 7, Metric::L2, RotatorType::FhtKacRotator, 42, false,
+    )
+    .unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let istore = IndexStore::new(Arc::clone(&store), "merge-recall".into());
+    let (header, segments) = baseline.write_base_segments(&istore).await.unwrap();
+
+    // Two smallest clusters are merged into one new id; the merge target keeps
+    // the larger cluster's centroid unchanged (LIRE).
+    // LIRE merges the closest centroid pair, not the smallest clusters.
+    let mut best = (f32::INFINITY, 0u32, 1u32);
+    for a in 0..nlist {
+        for b in a + 1..nlist {
+            let d: f32 = centroids[a]
+                .iter()
+                .zip(&centroids[b])
+                .map(|(x, y)| (x - y) * (x - y))
+                .sum();
+            if d < best.0 {
+                best = (d, a as u32, b as u32);
+            }
+        }
+    }
+    let id_a = best.1;
+    let id_b = best.2;
+    let mut rows = Vec::new();
+    for (row, cluster) in assignment.iter().enumerate() {
+        if *cluster as u32 == id_a || *cluster as u32 == id_b {
+            rows.push((IndexKey::new((row as u64).to_le_bytes()), data[row].clone()));
+        }
+    }
+    let target = if assignment.iter().filter(|a| **a == id_a as usize).count()
+        >= assignment.iter().filter(|a| **a == id_b as usize).count()
+    {
+        id_a
+    } else {
+        id_b
+    };
+    let merged_segments = build_cluster_segments(
+        &header,
+        &[(nlist as u32, centroids[target as usize].clone(), rows)],
+    )
+    .unwrap();
+    let mut rebuilt: Vec<SegmentEntry> = segments
+        .iter()
+        .filter(|segment| segment.cluster_id != id_a && segment.cluster_id != id_b)
+        .cloned()
+        .collect();
+    for data in merged_segments {
+        let filename = segment_filename(data.cluster_id, 0);
+        let file_size =
+            lakesoul_vector::rabitq::segment::write_segment(&istore, &filename, &data, 0)
+                .await
+                .unwrap();
+        rebuilt.push(SegmentEntry {
+            cluster_id: data.cluster_id,
+            segment_version: 0,
+            segment_filename: filename,
+            num_vectors: data.ids.len() as u32,
+            file_size,
+            data_files: Vec::new(),
+            birth_version: 1,
+        });
+    }
+    let merged = IvfRabitqIndex::load_from_segments(&istore, &header, &rebuilt)
+        .await
+        .unwrap();
+    assert_eq!(merged.len(), n);
+
+    let queries: Vec<Vec<f32>> = (0..16).map(|q| vector(q * 37 + 5)).collect();
+    let params = SearchParams::new(10, 8);
+    let mut base_recall = 0.0;
+    let mut merge_recall = 0.0;
+    for query in &queries {
+        let truth: Vec<usize> = {
+            let mut scored: Vec<(f32, usize)> = data
+                .iter()
+                .enumerate()
+                .map(|(row, v)| {
+                    let d: f32 = v.iter().zip(query).map(|(x, y)| (x - y) * (x - y)).sum();
+                    (d, row)
+                })
+                .collect();
+            scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+            scored.iter().take(10).map(|(_, row)| *row).collect()
+        };
+        let a = baseline.search(query, params.clone()).unwrap();
+        let b = merged.search(query, params.clone()).unwrap();
+        base_recall += recall(&a.iter().map(|h| h.id.clone()).collect::<Vec<_>>(), &truth, 10);
+        merge_recall += recall(&b.iter().map(|h| h.id.clone()).collect::<Vec<_>>(), &truth, 10);
+    }
+    base_recall /= queries.len() as f64;
+    merge_recall /= queries.len() as f64;
+    println!("merge baseline recall={base_recall:.4} merge recall={merge_recall:.4}");
+    assert!(
+        base_recall - merge_recall <= 0.005,
+        "merge regressed recall: baseline {base_recall}, merge {merge_recall}"
+    );
+}

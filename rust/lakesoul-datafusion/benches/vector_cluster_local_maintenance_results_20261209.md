@@ -223,3 +223,11 @@
 
 - `repack_shard`：同一个 IVF+RaBitQ 索引，repack 前 vs repack 后从 pack 加载，8 条 query 的 top-10 id 与 score bits **完全一致**；
 - metadata `replace_vector_repack` 校验：全量选中 + 同 cluster id pack range 通过；部分选中被拒绝；6 个布局测试全部通过。
+
+## 14. merge 的 recall 回归原型（本轮）
+
+在合成 2048×dim16、nlist=8 的索引上，用 `build_cluster_segments` 把**最近 centroid 对**的两个簇合并成一个新 id（目标簇 centroid 不变，LIRE 规则）：
+
+- baseline recall@10 = **0.6125**，merge 后 recall@10 = **0.6125**，**完全一致**；
+- 反例：若合并的是“最小但不相邻”的两个簇，recall 降到 0.5500（-6.25pt）——说明 merge **必须按 centroid 距离选对**，不能只看簇大小；
+- 该测试已固化为 `cluster_split_recall::merge_two_clusters_preserves_recall`，防止后续 merge 调度选错对。
