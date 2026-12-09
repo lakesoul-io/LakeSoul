@@ -463,3 +463,23 @@ GC 现在**能扫描到 160 个旧对象**（不再全 shard deferred），但 `
 - p99 在 repack 后冷读升到 65 ms，GC 后回到 52.5 ms；
 - **GC 仍未删除旧 generation 对象**（`objects_deleted=0`）：本表 gen2 当前、gen1 superseded 且 `gc_keep_generations` 默认 1，理论上应可删；但显式 sweep 扫描数为 0，说明 `collect_gc_targets`/admission 在表属性变更后没有把该 shard 列为 target（前一张 gen4 表曾成功删除 160 个对象）；
 - 需要单独排查 GC target/admission 的表属性/指纹条件，之后再验证最终对象/字节收敛。
+
+## 27. 收敛验证成功：reassign → repack → GC（对象 124→8）
+
+**关键前提**：GC 的 `gc_grace_seconds` / `gc_keep_generations` 必须在**第一次 catch-up publication 之前**写入表属性。若验证后再改属性，source proof 里的 `table_properties` 与当前表不一致，GC admission 会把 shard 全部 defer（`objects_scanned=0`）。
+
+30k SIFT、deferred verified 表（属性预先设置，`gc_grace_seconds=1` 实际下限 300s、`gc_keep_generations=1`）：
+
+| 阶段 | QPS / p50 / p99 | recall@100 | S3 字节 | `.seg` 对象 |
+|---|---:|---:|---:|---:|
+| base | 20.9 / 48.2 / **52.84 ms** | **1.0000** | 6.81 MB | 4 |
+| 10 轮 reassign | 20.8 / 48.1 / **53.43 ms** | **1.0000** | 13.51 MB | 124 |
+| 1 次 gen-bump repack | 20.8 / 46.9 / **66.97 ms（cold）** | **1.0000** | 19.26 MB | 128 |
+| 等待 300s + GC | 21.0 / 47.6 / **53.17 ms** | **1.0000** | 17.84 MB | **8** |
+
+结论：
+
+- GC 一次 sweep **删除 120 个对象**，`.seg` 对象从 128 收敛到 **8**（4 个当前 pack + 4 个旧 base pack/残余），字节从 19.26 → 17.84 MB；
+- recall 全程 **1.0000**，GC 后 p99 回到 53.17 ms（与 base 52.84 ms 基本持平）；
+- 收敛验证闭环：**reassign → repack（generation bump）→ GC** 的纯 worker 路径可用；
+- 仍剩余：旧 base pack（4 个）与 `_selectors/*.bin` 未回收；p99 与 rebuild 的 ~15 ms 仍有差距（pack 查询/预热），但这是 pack 布局与查询路径问题，不是 recall/正确性问题。
