@@ -93,6 +93,8 @@ binary 导出使用相同的 `PGCOPY` 头和 trailer。每行一个 `CopyData`�
   权限：`COPY ... FROM` 应用 `INSERT` 列检查和 `WITH CHECK` 策略，
   `COPY ... TO` 应用 `SELECT` 列检查和 `USING` 策略。见
   [行级安全与列级权限](row-level-security.md)。
+- 导出永远不会卡住服务端。如果 `COPY ... TO` 之后的语句一直不返回，说明导出流
+  还活着，见[导出后的下一条语句卡住](#导出后的下一条语句卡住)。
 
 ## 导出：COPY TO STDOUT
 
@@ -110,6 +112,26 @@ COPY (SELECT id, amount FROM orders WHERE amount > 0 ORDER BY id)
 导出是一个头加 trailer。TEXT、CSV 和 binary 使用与导入相同的选项。行来自查询
 计划，因此事务块内的表导出能看到本块 staged 的写入，查询导出支持 `ORDER BY`、
 过滤和 join。没有 `ORDER BY` 的表导出不保证行顺序。
+
+### 导出后的下一条语句卡住
+
+驱动可能在 `CopyDone` 处就结束 `CopyOutStream`，却把接收 `COPY` 剩余响应的
+receiver 留着。随后的 `CommandComplete` 和 `ReadyForQuery` 就排在那里，没人取走。
+单看这一点无害，但如果服务端把它们放在另一个读取批次里发出来，下一条语句的响应
+就必须排在它们后面，于是一条服务端早已执行完的语句把客户端堵住：
+
+```
+COPY   -> CopyDone           流返回 None，receiver 仍然活着
+       -> CommandComplete    堆在那个 receiver 里，未被取出
+       -> ReadyForQuery
+SELECT -> Parse / Execute    响应到不了客户端
+       -> stream 被释放      客户端先排空 COPY，然后 SELECT 的响应才到达
+```
+
+在同一条连接上发下一条语句之前，先释放这个流：退出 `with` 块、把迭代器读尽，或者
+drop 掉它。这是客户端侧的协议记账问题，不是服务端 hang：它既与格式无关，也与
+merge 模式无关，而且发作时 `COPY` 本身已经成功。每次导出后复用连接的客户端库
+（例如 ADBC 的 binary 结果集）必须先关闭导出。
 
 ## 不支持
 

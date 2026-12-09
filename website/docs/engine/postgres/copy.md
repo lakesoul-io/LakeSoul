@@ -105,6 +105,9 @@ date/time) instead of writing a different value.
   checks and `WITH CHECK` policies, `COPY ... TO` applies the `SELECT` column
   checks and `USING` policies. See
   [Row-level security and column privileges](row-level-security.md).
+- An export never hangs the server. If the statement after a `COPY ... TO`
+  never returns, the copy stream is still alive on the client; see
+  [Client hangs on the statement after an export](#client-hangs-on-the-statement-after-an-export).
 
 ## Export: COPY TO STDOUT
 
@@ -123,6 +126,30 @@ binary`. TEXT, CSV and binary use the same options as the import direction.
 The rows come from the query plan, so a table copy sees the block's staged
 writes inside a transaction, and a query copy supports `ORDER BY`, filters and
 joins. A table copy without `ORDER BY` has no guaranteed row order.
+
+### Client hangs on the statement after an export
+
+A driver can finish the `CopyOutStream` at `CopyDone` while keeping the
+receiver for the rest of the `COPY` response alive. The trailing
+`CommandComplete` and `ReadyForQuery` are then queued there and never drained.
+That is harmless on its own, but when the server sends them in a separate read
+batch the next statement's reply has to wait behind them, and the client blocks
+on a statement the server has already finished:
+
+```
+COPY   -> CopyDone           stream yields None, receiver stays alive
+       -> CommandComplete    queued in that receiver, not drained
+       -> ReadyForQuery
+SELECT -> Parse / Execute    reply cannot reach the client
+       -> stream dropped     client drains COPY, then the SELECT reply arrives
+```
+
+Release the stream — leave the `with` block, exhaust the iterator, or drop it —
+before issuing the next statement on the same connection. This is client-side
+protocol bookkeeping, not a server hang: it does not depend on the format or
+the merge mode, and `COPY` has already succeeded when it strikes. A client
+library that reuses a connection after each export (ADBC's binary results, for
+one) has to close the export first.
 
 ## Not supported
 
