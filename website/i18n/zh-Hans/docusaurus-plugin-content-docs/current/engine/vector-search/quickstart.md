@@ -157,7 +157,7 @@ pgwire 支持 `vector` 类型、`<->` / `<#>` / `<=>` 三个距离操作符、`$
 
 1. 表必须有**主键**（`primary_keys` / `PRIMARY KEY`），类型 `Int64` 或 `UInt64`；
 2. 向量列必须是 `Float32` 定长列表，且 `dim` 与列长度一致；
-3. `total_bits` 当前支持 `1` / `3` / `7`，`metric` 支持 `L2` 与 `IP`；
+3. `total_bits` 支持 `1`–`9`，`metric` 支持 `L2` 与 `IP`；
 4. 写入后等待索引构建，或手动调用 `table.build_vector_index()` 补建；
 5. SQL 的排序方向必须匹配 metric：L2 升序、IP 降序；
 6. 需要高召回时用 `rerank="exact"`，需要高吞吐时保持默认的 `index-only`。

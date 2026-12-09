@@ -62,19 +62,8 @@ macro_rules! wle {
     };
 }
 
-#[allow(unused_macros)]
-macro_rules! hup {
-    ($h:expr, $d:expr) => {
-        if let Some(h) = $h.as_mut() {
-            h.update($d);
-        }
-    };
-}
-
 pub const HEADER_MAGIC: [u8; 4] = *b"RBQH";
 pub const HEADER_VERSION: u32 = 2;
-#[cfg(test)]
-pub const SEGMENT_MAGIC: [u8; 4] = *b"SEG2";
 /// Optional v2 layout: core section first, then fixed-stride ex payloads,
 /// per-vector CRCs, and a fixed trailer. Cold readers fetch only the ranges
 /// they need instead of the whole segment.
@@ -981,111 +970,7 @@ pub fn decode_segment_bytes(bytes: &[u8]) -> Result<ClusterSegmentData, RabitqEr
     decode_segment_v2_full(bytes, true)
 }
 
-#[cfg(test)]
-pub(crate) fn decode_segment_bytes_split(
-    bytes: &[u8],
-    keep_ex_codes: bool,
-) -> Result<ClusterSegmentData, RabitqError> {
-    let mut r = Cursor::new(bytes);
-
-    let mut magic = [0u8; 4];
-    r.read_exact(&mut magic)?;
-    if magic != SEGMENT_MAGIC {
-        return Err(RabitqError::InvalidPersistence("not an index segment"));
-    }
-    let mut h = Hasher::new();
-
-    let cluster_id = rle!(r, u32);
-    hup!(Some(&mut h), &cluster_id.to_le_bytes());
-    let version = rle!(r, u32);
-    hup!(Some(&mut h), &version.to_le_bytes());
-    let pd = rle!(r, u32) as usize;
-    hup!(Some(&mut h), &(pd as u32).to_le_bytes());
-    let eb = rle!(r, u8) as usize;
-    hup!(Some(&mut h), &[eb as u8]);
-    let nv = rle!(r, u32) as usize;
-    hup!(Some(&mut h), &(nv as u32).to_le_bytes());
-
-    let centroid = read_f32_values(&mut r, &mut h, pd)?;
-
-    let mut ids = Vec::with_capacity(nv);
-    for _ in 0..nv {
-        let len = rle!(r, u32);
-        hup!(Some(&mut h), &len.to_le_bytes());
-        let mut key = vec![0u8; len as usize];
-        r.read_exact(&mut key)?;
-        h.update(&key);
-        ids.push(IndexKey::from(key));
-    }
-
-    let bdl = u64_to_usize(rle!(r, u64))?;
-    hup!(Some(&mut h), &(bdl as u64).to_le_bytes());
-    let mut batch_data = vec![0u8; bdl];
-    r.read_exact(&mut batch_data)?;
-    h.update(&batch_data);
-
-    let ec = rle!(r, u32) as usize;
-    hup!(Some(&mut h), &(ec as u32).to_le_bytes());
-    let mut ex_codes_packed = ExCodeStore::with_capacity(if keep_ex_codes { ec } else { 0 });
-    let ex_base = r.position();
-    let mut ex_stride = 0u64;
-    let mut ex_payload = 0u32;
-    let mut ex_sizes_equal = true;
-    let mut code = Vec::new();
-    for i in 0..ec {
-        let el = u64_to_usize(rle!(r, u64))?;
-        hup!(Some(&mut h), &(el as u64).to_le_bytes());
-        if i == 0 {
-            ex_payload = el as u32;
-            ex_stride = (8 + el) as u64;
-        } else if el as u32 != ex_payload {
-            ex_sizes_equal = false;
-        }
-        code.clear();
-        code.resize(el, 0);
-        r.read_exact(&mut code)?;
-        h.update(&code);
-        if keep_ex_codes {
-            ex_codes_packed.push(&code);
-        }
-    }
-    let ex_stride = if ex_sizes_equal { ex_stride } else { 0 };
-    let ex_payload = if ex_sizes_equal { ex_payload } else { 0 };
-
-    let f_add_ex = read_f32_values(&mut r, &mut h, nv)?;
-    let f_rescale_ex = read_f32_values(&mut r, &mut h, nv)?;
-    let delta = read_f32_values(&mut r, &mut h, nv)?;
-    let vl = read_f32_values(&mut r, &mut h, nv)?;
-
-    let computed = h.finalize();
-    let stored = rle!(r, u32);
-    if computed != stored {
-        return Err(RabitqError::InvalidPersistence("segment checksum mismatch"));
-    }
-
-    Ok(ClusterSegmentData {
-        cluster_id,
-        version,
-        birth_version: 0,
-        centroid,
-        padded_dim: pd,
-        ex_bits: eb,
-        ids,
-        batch_data,
-        ex_codes_packed,
-        ex_base,
-        ex_stride,
-        ex_payload,
-        ex_split_key: None,
-        ex_len_prefix: true,
-                f_add_ex,
-        f_rescale_ex,
-        delta,
-        vl,
-    })
-}
-
-/// Serialize using the configured layout (opt-in v2 via env).
+/// Serialize one segment in the single production layout (v2).
 pub fn serialize_segment_auto(seg: &ClusterSegmentData, version: u32) -> Vec<u8> {
     serialize_segment_v2(seg, version)
 }
@@ -1514,79 +1399,7 @@ pub async fn read_selector(
 
 // ---- segment write ----
 
-/// Serialize one cluster segment into its immutable byte representation.
-///
-/// Exposed so a pack writer can concatenate segments into a single object
-/// without a second serialization pass; [`write_segment`] is the same bytes
-/// uploaded as an individual object.
-#[cfg(test)]
-pub fn serialize_segment(seg: &ClusterSegmentData, version: u32) -> Vec<u8> {
-    let mut h = Hasher::new();
-    let mut b = Vec::new();
-
-    b.write_all(&SEGMENT_MAGIC).unwrap();
-    wle!(b, seg.cluster_id, u32);
-    hup!(Some(&mut h), &seg.cluster_id.to_le_bytes());
-    wle!(b, version, u32);
-    hup!(Some(&mut h), &version.to_le_bytes());
-    wle!(b, seg.padded_dim, u32);
-    hup!(Some(&mut h), &(seg.padded_dim as u32).to_le_bytes());
-    wle!(b, seg.ex_bits, u8);
-    hup!(Some(&mut h), &[seg.ex_bits as u8]);
-    wle!(b, seg.ids.len(), u32);
-    hup!(Some(&mut h), &(seg.ids.len() as u32).to_le_bytes());
-
-    for &v in &seg.centroid {
-        wle!(b, v, f32);
-        hup!(Some(&mut h), &v.to_le_bytes());
-    }
-    for id in &seg.ids {
-        let key = id.as_bytes();
-        wle!(b, key.len(), u32);
-        hup!(Some(&mut h), &(key.len() as u32).to_le_bytes());
-        b.write_all(key).unwrap();
-        h.update(key);
-    }
-
-    wle!(b, seg.batch_data.len(), u64);
-    hup!(Some(&mut h), &(seg.batch_data.len() as u64).to_le_bytes());
-    b.write_all(&seg.batch_data).unwrap();
-    h.update(&seg.batch_data);
-
-    wle!(b, seg.ex_codes_packed.len(), u32);
-    hup!(
-        Some(&mut h),
-        &(seg.ex_codes_packed.len() as u32).to_le_bytes()
-    );
-    for ex in seg.ex_codes_packed.iter() {
-        wle!(b, ex.len(), u64);
-        hup!(Some(&mut h), &(ex.len() as u64).to_le_bytes());
-        b.write_all(ex).unwrap();
-        h.update(ex);
-    }
-
-    for &v in &seg.f_add_ex {
-        wle!(b, v, f32);
-        hup!(Some(&mut h), &v.to_le_bytes());
-    }
-    for &v in &seg.f_rescale_ex {
-        wle!(b, v, f32);
-        hup!(Some(&mut h), &v.to_le_bytes());
-    }
-    for &v in &seg.delta {
-        wle!(b, v, f32);
-        hup!(Some(&mut h), &v.to_le_bytes());
-    }
-    for &v in &seg.vl {
-        wle!(b, v, f32);
-        hup!(Some(&mut h), &v.to_le_bytes());
-    }
-
-    wle!(b, h.finalize(), u32);
-
-    b
-}
-
+/// Write one cluster segment as an immutable object (v2 layout).
 pub async fn write_segment(
     istore: &IndexStore,
     key: &str,
@@ -1949,6 +1762,25 @@ mod tests {
             parse_v2_trailer(&bytes).unwrap();
         bytes[core_len as usize] ^= 0xff; // first ex payload byte
         assert!(decode_segment_v2_full(&bytes, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_v1_object_is_rejected() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let istore = IndexStore::new(Arc::clone(&store), "legacy".into());
+        // A legacy SEG2 header followed by arbitrary bytes: the production
+        // reader must fail loudly instead of decoding a different layout.
+        let mut bytes = b"SEG2".to_vec();
+        bytes.extend_from_slice(&[0u8; 64]);
+        store
+            .put(&istore.full_path("old.seg"), bytes.into())
+            .await
+            .unwrap();
+        let error = read_segment_full(&istore, "old.seg")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("segment v2"), "{error}");
     }
 
     #[tokio::test]

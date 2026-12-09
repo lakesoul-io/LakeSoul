@@ -75,7 +75,7 @@ table = catalog.create_table(
 `vector_index` is serialized into the `vector_index_columns` table property.
 The declaration is validated before any metadata is written: the table must have
 a primary key (the example uses a single `Int64` `id`), the column must be
-`Float32`, `dim` must match its length, and `total_bits` must be `1`, `3` or
+`Float32`, `dim` must match its length, and `total_bits` must be between `1` and
 `7`. Pass a list of entries to declare several vector columns. All parameters
 and their defaults are listed in
 [configuration](configuration.md#index-build-parameters).

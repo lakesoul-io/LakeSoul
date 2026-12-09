@@ -68,7 +68,7 @@ table = catalog.create_table(
   `Int64` column named `id`);
 - every vector column must exist and hold `Float32` values;
 - for a `FixedSizeList` column, the declared `dim` must equal the list size;
-- `total_bits` must be `1`, `3` or `7`.
+- `total_bits` must be between `1` and `9`.
 
 Pass a list of entries to declare several vector columns; each gets its own
 index and its own build parameters. The raw form is the table property
@@ -708,7 +708,7 @@ can contain matching rows:
 | Vector column (Python SDK) | `FixedSizeList<Float32, dim>` or `List<Float32>`; `dim` must match |
 | Vector column (Rust/DataFusion IO) | `Float16`, `Float32` or `Float64` values are widened to `Float32` for the index |
 | Metrics | `L2` and `IP` use the index; cosine (`<=>`, `cosine_distance`) is evaluated exactly |
-| `total_bits` | `1`, `3` or `7` |
+| `total_bits` | `1`–`9` |
 | `nlist` | IVF cluster count, default 256; larger values build slower and need higher `nprobe` |
 | `nprobe` | Default 64; raise it for recall, lower it for latency |
 | `top_k` | Global top-k after merging buckets; ties are not ordered deterministically |

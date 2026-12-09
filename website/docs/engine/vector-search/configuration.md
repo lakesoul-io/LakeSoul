@@ -19,7 +19,7 @@ fields. Only `column` and `dim` are required.
 | `column` | required | Vector column name |
 | `dim` | required | Vector dimension; must match the column's list size |
 | `nlist` | `256` | Number of IVF clusters. Larger is more precise but builds slower and needs a higher `nprobe` |
-| `total_bits` | `7` | RaBitQ bits per dimension; only `1`, `3` and `7` are supported |
+| `total_bits` | `7` | RaBitQ bits per dimension; `1`–`9` are supported |
 | `metric` | `L2` | `L2` (Euclidean) or `IP` (inner product) |
 | `rotator_type` | `FhtKac` | Random rotation: `FhtKac` (fast, default) or `Matrix` |
 | `seed` | `42` | Random seed for the rotation and k-means |

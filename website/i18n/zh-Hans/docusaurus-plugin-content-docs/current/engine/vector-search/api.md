@@ -63,7 +63,7 @@ table = catalog.create_table(
 - 表必须有主键，类型为 `Int64` 或 `UInt64`；
 - 每个向量列必须存在，Python SDK 要求类型为 `FixedSizeList<Float32>`；
 - 声明的 `dim` 必须与 `FixedSizeList` 长度一致；
-- `total_bits` 只支持 `1` / `3` / `7`，`metric` 支持 `L2` / `IP`。
+- `total_bits` 支持 `1`–`9`，`metric` 支持 `L2` / `IP`。
 
 ```python
 schema = pa.schema([
@@ -697,7 +697,7 @@ Python 多列检索通过 Daft 的 `multi_vector_search` 或低层 `vector_searc
 | 向量列 | Python SDK 要求 `FixedSizeList<Float32>`；Rust/DataFusion 读取路径还接受 `List` / `LargeList` 浮点数组以及 `Float16` / `Float64` 的部分路径；exact 的 block 解码只支持固定长度向量列，变长/复杂类型回退 reader |
 | `dim` | 必须与 `FixedSizeList` 长度一致 |
 | `metric` | `L2`、`IP`（`INNERPRODUCT`）；cosine 不走索引 |
-| `total_bits` | `1` / `3` / `7` |
+| `total_bits` | `1`–`9` |
 | 索引模式 | exact（候选精确重排）与 index-only（量化距离，仅 L2） |
 
 ### 7.2 限制
@@ -717,7 +717,7 @@ Python 多列检索通过 Daft 的 `multi_vector_search` 或低层 `vector_searc
 | `a vector index requires an id column` | 没有主键 | 建表时指定 `primary_keys` / `PRIMARY KEY` |
 | `vector index column '...' not found` | 列名拼错 | 检查 schema |
 | `dim ... does not match schema FixedSizeList size` | `dim` 与列长度不一致 | 修正 `dim` |
-| `total_bits must be 1, 3 or 7` | 传了其他位宽 | 改为 1/3/7 |
+| `total_bits must be between 1 and 9` | 传了其他位宽 | 改为 1–9 |
 | `vector column ... must hold Float32` | Python SDK 类型限制 | 用 `Float32` 或改 Rust 路径 |
 | `query vector dimension mismatch` | 查询向量长度不对 | 检查 query 长度 |
 | `vector index at '...' was not resolved by the caller` | 索引未建/未解析 | 先构建索引，或检查 shard 前缀 |

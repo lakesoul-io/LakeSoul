@@ -22,7 +22,7 @@ SPDX-License-Identifier: Apache-2.0
 | `column` | 必填 | 向量列名 |
 | `dim` | 必填 | 向量维度，必须与 `FixedSizeList` 长度一致 |
 | `nlist` | `256` | IVF cluster 数；实际会被 clamp 到 `min(nlist, N)` |
-| `total_bits` | `7` | RaBitQ 总位数，只支持 `1` / `3` / `7` |
+| `total_bits` | `7` | RaBitQ 总位数，支持 `1`–`9` |
 | `metric` | `L2` | 距离度量：`L2` 或 `IP`（内积） |
 | `rotator_type` | `FhtKac` | 旋转方式：`FhtKac` 或 `Matrix` |
 | `seed` | `42` | 随机种子 |

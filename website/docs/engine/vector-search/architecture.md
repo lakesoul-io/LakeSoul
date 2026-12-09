@@ -78,9 +78,15 @@ parallel and one shard can be rebuilt or dropped independently.
 
 - Everything is **immutable**; random suffixes keep concurrent builders from
   overwriting each other.
-- A **segment** is a `SEG2` file with one cluster's centroid, quantized codes
-  and key bytes. The serialized header (`RBQH`, carrying `key_kind`) lives in
-  the catalog.
+- A **segment** has a single production layout, **v2** (magic `LSV2`): a core
+  section (cluster id/version, `padded_dim`, centroid, ids, 1-bit codes,
+  scalars and quantisation factors) first, fixed-stride ex payloads, then a
+  per-vector CRC table, a core CRC and a fixed trailer. The serialized header
+  (`RBQH`, carrying `key_kind`) lives in the catalog.
+- Loading is automatic: a single-segment cluster whose file is in local L2
+  keeps only the core resident and slices candidate ex bytes zero-copy from a
+  memory map; multi-segment (base + delta) clusters and clusters whose files
+  are not in L2 decode resident. Correctness never depends on the cache.
 - A **mutation sidecar** records updates/deletes without rewriting segments: a
   delta is a sorted key set plus a revision and a parent link; a checkpoint
   merges them into a `(key, revision)` table and bounds the chain.
