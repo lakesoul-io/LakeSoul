@@ -289,6 +289,34 @@ async fn merge_fallback(
     .await
 }
 
+/// Resolve the format a merge writes and stamp it onto the writer configuration.
+///
+/// `.vortex` covers both Vortex variants, so the output path alone cannot say
+/// whether a compact encoding was requested; the writer configuration is the
+/// only signal. This also overrides any stale format option carried by the
+/// caller: the output file must be written in its own format.
+fn select_merge_output_format(
+    output_file: &str,
+    writer_config: &mut LakeSoulIOConfig,
+) -> Result<()> {
+    let output_format = PhysicalFormat::from_extension(output_file)
+        .map_err(|error| report!("output file {output_file}: {error}"))?;
+    let output_format = if output_format == PhysicalFormat::Vortex
+        && writer_config
+            .option(OPTION_KEY_PHYSICAL_FORMAT)
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("vortex-compact"))
+    {
+        PhysicalFormat::VortexCompact
+    } else {
+        output_format
+    };
+    writer_config.options.insert(
+        OPTION_KEY_PHYSICAL_FORMAT.to_string(),
+        output_format.to_string(),
+    );
+    Ok(())
+}
+
 /// Object-store capable merge path. File metadata comes from FlushOutput,
 /// never local `stat`, and input files are never moved or deleted.
 async fn merge_to_one_file(
@@ -356,8 +384,6 @@ async fn merge_to_one_file(
         .clone()
         .filter(|schema| !schema.fields().is_empty())
         .ok_or_else(|| report!("merge reader did not resolve a schema"))?;
-    let output_format = PhysicalFormat::from_extension(output_file)
-        .map_err(|error| report!("output file {output_file}: {error}"))?;
     let mut writer_config = options
         .writer_config
         .clone()
@@ -365,10 +391,7 @@ async fn merge_to_one_file(
     writer_config.files = vec![output_file.to_string()];
     writer_config.primary_keys = options.primary_keys.clone();
     writer_config.target_schema = IOSchema(schema);
-    writer_config.options.insert(
-        OPTION_KEY_PHYSICAL_FORMAT.to_string(),
-        output_format.to_string(),
-    );
+    select_merge_output_format(output_file, &mut writer_config)?;
     let mut writer = match &options.task_context {
         Some(context) => {
             crate::writer::create_writer(std::sync::Arc::new(
@@ -421,4 +444,61 @@ async fn merge_to_one_file(
         discarded_files,
         fallback_reason,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_merge_output_format;
+    use crate::config::{
+        LakeSoulIOConfig, LakeSoulIOConfigBuilder, OPTION_KEY_PHYSICAL_FORMAT,
+    };
+
+    fn writer_config(format: Option<&str>) -> LakeSoulIOConfig {
+        let mut builder = LakeSoulIOConfigBuilder::new();
+        if let Some(format) = format {
+            builder = builder.with_option(OPTION_KEY_PHYSICAL_FORMAT, format);
+        }
+        builder.build()
+    }
+
+    #[test]
+    fn merge_keeps_vortex_compact_when_the_writer_requests_it() {
+        // The compact and plain Vortex modes share the .vortex extension; only
+        // the writer option distinguishes them. Both spellings are accepted.
+        for mode in ["vortex-compact", "VORTEX-COMPACT"] {
+            let mut config = writer_config(Some(mode));
+            select_merge_output_format("out.vortex", &mut config).expect("select format");
+            assert_eq!(
+                config.option(OPTION_KEY_PHYSICAL_FORMAT).as_deref(),
+                Some("vortex-compact"),
+                "writer option {mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_uses_the_output_extension_without_a_compact_request() {
+        let mut config = writer_config(Some("vortex"));
+        select_merge_output_format("out.vortex", &mut config).expect("select format");
+        assert_eq!(
+            config.option(OPTION_KEY_PHYSICAL_FORMAT).as_deref(),
+            Some("vortex")
+        );
+
+        let mut config = writer_config(None);
+        select_merge_output_format("out.vortex", &mut config).expect("select format");
+        assert_eq!(
+            config.option(OPTION_KEY_PHYSICAL_FORMAT).as_deref(),
+            Some("vortex")
+        );
+
+        // The output path decides the format; a compact request cannot turn a
+        // Parquet output into a Vortex file.
+        let mut config = writer_config(Some("vortex-compact"));
+        select_merge_output_format("out.parquet", &mut config).expect("select format");
+        assert_eq!(
+            config.option(OPTION_KEY_PHYSICAL_FORMAT).as_deref(),
+            Some("parquet")
+        );
+    }
 }

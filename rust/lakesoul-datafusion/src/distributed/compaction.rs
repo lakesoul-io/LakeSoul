@@ -296,10 +296,11 @@ impl CompactionDescriptor {
         }) {
             return Err(error("compaction writers must preserve tagged blob values"));
         }
-        let blob = self.has_blob_columns();
-        if blob && self.table.physical_format != "parquet" {
-            return Err(error("blob compaction requires Parquet"));
-        }
+        let blob_format = self
+            .has_blob_columns()
+            .then(|| self.table.physical_format.parse::<PhysicalFormat>())
+            .transpose()
+            .map_err(error)?;
         for key in self.reader_options.keys().chain(self.writer_options.keys()) {
             let key = key.to_ascii_lowercase();
             if key == "merge_operators" || key.starts_with("_lakesoul_merge_col_name_") {
@@ -347,11 +348,15 @@ impl CompactionDescriptor {
                         "input files require credential-free s3:// or file:// URIs",
                     ));
                 }
-                if blob
-                    && PhysicalFormat::from_extension(&input.file.path).map_err(error)?
-                        != PhysicalFormat::Parquet
+                if let Some(format) = blob_format
+                    && PhysicalFormat::from_extension(&input.file.path)
+                        .map_err(error)?
+                        .extension()
+                        != format.extension()
                 {
-                    return Err(error("blob compaction requires Parquet inputs"));
+                    return Err(error(
+                        "blob compaction inputs must match the table file format",
+                    ));
                 }
                 if input.file.partition_desc != self.partition_desc
                     || input.file.path.is_empty()
@@ -914,21 +919,30 @@ pub(crate) async fn execute_run_inner(
         .session_config()
         .get_extension::<CompactionWorkerConfig>()
         .ok_or_else(|| error("missing worker-local compaction IO configuration"))?;
+    let writer_config = run_io_config_builder(
+        descriptor,
+        run.bucket_id,
+        &descriptor.writer_options,
+        &local.0,
+    )
+    .with_option(
+        lakesoul_io::config::OPTION_KEY_PHYSICAL_FORMAT,
+        &descriptor.table.physical_format,
+    )
+    .build();
     let options = CompactToOneOptions::new(descriptor.table.primary_keys.clone())
         .with_schema(descriptor.table.schema.clone())
         .with_task_context(context.clone())
-        .with_reader_config(run_io_config(
-            descriptor,
-            run.bucket_id,
-            &descriptor.reader_options,
-            &local.0,
-        ))
-        .with_writer_config(run_io_config(
-            descriptor,
-            run.bucket_id,
-            &descriptor.writer_options,
-            &local.0,
-        ));
+        .with_reader_config(
+            run_io_config_builder(
+                descriptor,
+                run.bucket_id,
+                &descriptor.reader_options,
+                &local.0,
+            )
+            .build(),
+        )
+        .with_writer_config(writer_config);
     // Promotion-only runs also need the bucket store, before any reader is opened.
     let mut storage = local.0.clone();
     lakesoul_io::object_store::register_object_store(
@@ -1415,12 +1429,12 @@ fn now_millis() -> Result<i64> {
     i64::try_from(now.as_millis()).map_err(error)
 }
 
-fn run_io_config(
+fn run_io_config_builder(
     descriptor: &CompactionDescriptor,
     bucket_id: i32,
     settings: &BTreeMap<String, String>,
     local: &LakeSoulIOConfig,
-) -> LakeSoulIOConfig {
+) -> LakeSoulIOConfigBuilder {
     let mut builder = LakeSoulIOConfigBuilder::new_with_object_store_options(
         local.object_store_options().clone().into_inner(),
     )
@@ -1445,9 +1459,7 @@ fn run_io_config(
         builder =
             builder.with_option(lakesoul_io::blob::OPTION_KEY_BLOB_MATERIALIZE, "false");
     }
-    builder
-        .with_option(lakesoul_io::config::OPTION_KEY_HASH_BUCKET_ID, bucket_id)
-        .build()
+    builder.with_option(lakesoul_io::config::OPTION_KEY_HASH_BUCKET_ID, bucket_id)
 }
 
 #[derive(Debug, Default)]

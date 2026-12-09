@@ -277,7 +277,7 @@ fn build_compaction_table_descriptor(
             .map(str::to_owned),
         physical_format: table_file_format(&table.properties)
             .map_err(execution_error)?
-            .extension()
+            .name()
             .to_owned(),
         // TODO(compaction): Spark's `mergeOperatorInfo` is supplied per
         // compaction call and is not recoverable from the mirror. Discovery
@@ -287,11 +287,6 @@ fn build_compaction_table_descriptor(
         merge_operators: BTreeMap::new(),
     };
     descriptor.validate_for_execution()?;
-    if blob_columns.is_some() && descriptor.physical_format != "parquet" {
-        return Err(DataFusionError::NotImplemented(
-            "blob compaction requires Parquet".into(),
-        ));
-    }
     Ok((descriptor, blob_columns))
 }
 

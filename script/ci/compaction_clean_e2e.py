@@ -426,7 +426,11 @@ def scenario_update_commit(
 
 
 def scenario_blob(
-    catalog: LakeSoulCatalog, *, warehouse=WAREHOUSE, rust_blob_check=None
+    catalog: LakeSoulCatalog,
+    *,
+    warehouse=WAREHOUSE,
+    rust_blob_check=None,
+    file_format="parquet",
 ) -> None:
     name = f"e2e_blob_{uuid4().hex[:8]}"
     schema = pa.schema(
@@ -442,7 +446,7 @@ def scenario_blob(
         warehouse=warehouse,
         **({"primary_keys": ["id"], "hash_bucket_num": 1} if rust_blob_check else {}),
         properties={
-            **({"file_format": "parquet"} if rust_blob_check else {}),
+            **({"file_format": file_format} if rust_blob_check else {}),
             "blob_columns": json.dumps({"payload": {"mode": "external"}}),
             "blob_vacuum_interval": "2",
         },
@@ -458,7 +462,7 @@ def scenario_blob(
                     },
                     schema=schema,
                 ),
-                format="parquet",
+                format=file_format,
             )
             time.sleep(0.5)
 
