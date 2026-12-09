@@ -439,7 +439,7 @@ GC 现在**能扫描到 160 个旧对象**（不再全 shard deferred），但 `
 | 20 轮 reassign | 21.2 / 47.2 / **50.55 ms** | **0.9998** | 20.01 MB（+194%） | 324 |
 | 全量 rebuild（前序同配置） | ~80 / 12.3 / ~15.1 ms | 0.9852 | — | — |
 
-- **recall 保持 0.9998**，边界迁移未降低质量；
-- p99 从 54.8 降到 50.6 ms（热簇拆分 + 邻居重排生效）；
-- 对象数增长到 324（每次 reassign 输出 2–4 个 segment、旧对象保留），后续可用 gen-bump repack + 已修复的 GC 回收；
-- 与 rebuild 仍有差距，需要 pack 预热/更好调度策略。
+- 初版 reassign 让 nlist 从 256 增到 276，固定 nprobe 下后续复测 **recall 降到 0.9837（-1.6pt）**，超出 0.5pt 预算；
+- 已修正：reassign 内把多余分组按最近 centroid 合并回 `selected_ids.len()`，**保持 nlist 不变**；
+- 修正后 20 轮复测：recall **0.9998 不变**，p99 52.7→53.4 ms（本 workload 无延迟收益），对象 244、字节 +197%；
+- 结论：边界 reassign 本身不降低 recall，但也不自动降低 p99；需要 repack + GC + pack 查询预热才可能接近 rebuild。

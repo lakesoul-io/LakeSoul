@@ -1971,6 +1971,39 @@ pub async fn consolidate_claimed_vector_clusters(
                 if groups.len() < 2 {
                     continue;
                 }
+                // Keep the shard's cluster count stable: split + boundary
+                // reassignment must not inflate nlist, otherwise a fixed
+                // nprobe silently loses recall. Merge the closest extra
+                // groups until the output count matches the selected count.
+                let mean_of = |rows: &[(lakesoul_vector::IndexKey, Vec<f32>)]| -> Vec<f32> {
+                    let mut sum = vec![0.0f64; config.params.dim];
+                    for (_, row) in rows {
+                        for (value, slot) in row.iter().zip(sum.iter_mut()) {
+                            *slot += f64::from(*value);
+                        }
+                    }
+                    let inv = 1.0 / rows.len().max(1) as f64;
+                    sum.iter().map(|value| (value * inv) as f32).collect()
+                };
+                while groups.len() > selected_ids.len() {
+                    let means: Vec<Vec<f32>> = groups.iter().map(|rows| mean_of(rows)).collect();
+                    let mut best = (f32::INFINITY, 0usize, 1usize);
+                    for a in 0..means.len() {
+                        for b in a + 1..means.len() {
+                            let distance: f32 = means[a]
+                                .iter()
+                                .zip(&means[b])
+                                .map(|(x, y)| (x - y) * (x - y))
+                                .sum();
+                            if distance < best.0 {
+                                best = (distance, a, b);
+                            }
+                        }
+                    }
+                    let (_, a, b) = best;
+                    let moved = groups.remove(b);
+                    groups[a].extend(moved);
+                }
                 let next_id = view
                     .segments
                     .iter()
