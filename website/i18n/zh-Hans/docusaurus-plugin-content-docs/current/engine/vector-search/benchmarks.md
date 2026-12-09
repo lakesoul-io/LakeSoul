@@ -74,6 +74,8 @@ SPDX-License-Identifier: Apache-2.0
 
 `first_ms` 是该进程内的第一条单查延迟，包含 snapshot 解析、segment 加载和首次 probe；它依赖 build 预热是否命中，见第 7 节。
 
+> **缓存口径**：本页的两级缓存指**向量检索的两级缓存**——L1=`LAKESOUL_VECTOR_MEMORY_BYTES`（进程内存）、L2=`LAKESOUL_INDEX_SSD_BYTES`（本地 SSD 索引段缓存）。LakeSoul 通用 DiskCache（`LAKESOUL_CACHE_*`，数据页 / PK key index / decoded block）是 LakeSoul 自身的缓存，不属于向量两级缓存，也不参与这里的 L1/L2 命中统计。
+
 ### 2.4 构建与运行
 
 ```bash
@@ -283,7 +285,7 @@ Deep exact：nprobe=32 16.0 QPS / 56.9ms / batch 29.7 / recall 0.9664 / first 10
 
 ## 6. L1 / L2 缓存：冷查询、缓存大小与命中率
 
-定义：**冷查询**指 L2=0（无本地 segment 缓存），数据全部从 MinIO 读；**L1/L2 命中**来自 `vector_cache_stats()`。拆分模式下命中 L2 的簇走 mmap 零拷贝，不再触发 `SegmentByteCache` 的 hit 计数，因此用 **本地命中率 = 1 − L2 miss / L1 miss** 表示“没有回源对象存储”的比例。
+定义：**冷查询**指 L2=0（向量 L2 索引段缓存关闭），数据全部从 MinIO 读；**L1/L2 命中**来自 `vector_cache_stats()`。拆分模式下命中 L2 的簇走 mmap 零拷贝，不再触发 `SegmentByteCache` 的 hit 计数，因此用 **本地命中率 = 1 − L2 miss / L1 miss** 表示“没有回源对象存储”的比例。
 
 ### 6.1 GloVe-200
 

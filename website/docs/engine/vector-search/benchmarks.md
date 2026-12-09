@@ -74,6 +74,8 @@ Data comes from the [ann-benchmarks](http://ann-benchmarks.com/) HDF5 files. Glo
 
 `first_ms` is the first single query in that process, including snapshot resolution, segment load and the first probe; it depends on whether build warming is visible (section 7).
 
+> **Cache scope**: the two levels on this page are the **vector search caches** - L1=`LAKESOUL_VECTOR_MEMORY_BYTES` (process memory) and L2=`LAKESOUL_INDEX_SSD_BYTES` (local-SSD index segment cache). The LakeSoul shared DiskCache (`LAKESOUL_CACHE_*`, data pages / PK key index / decoded blocks) is LakeSoul's own cache, not part of the vector two-level cache, and is excluded from the L1/L2 hit counters here.
+
 ### 2.4 Build and run
 
 ```bash
@@ -283,7 +285,7 @@ Deep exact: nprobe=32 gives 16.0 QPS / 56.9ms, batch 29.7, recall 0.9664, first 
 
 ## 6. L1 / L2 cache: cold queries, cache sizes and hit rates
 
-Definitions: a **cold query** uses L2=0 (no local segment cache) and reads everything from MinIO; **L1/L2 hits** come from `vector_cache_stats()`. Under split, L2-resident clusters are mmap-ed and do not increment `SegmentByteCache` hits, so **local hit rate = 1 - L2 miss / L1 miss** approximates the fraction that never went back to the object store.
+Definitions: a **cold query** uses L2=0 (the vector L2 index segment cache disabled) and reads everything from MinIO; **L1/L2 hits** come from `vector_cache_stats()`. Under split, L2-resident clusters are mmap-ed and do not increment `SegmentByteCache` hits, so **local hit rate = 1 - L2 miss / L1 miss** approximates the fraction that never went back to the object store.
 
 ### 6.1 GloVe-200
 
