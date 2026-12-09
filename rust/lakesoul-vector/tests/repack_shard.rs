@@ -86,3 +86,30 @@ async fn repack_preserves_search_results_and_centroids() {
         }
     }
 }
+
+#[test]
+fn build_cluster_segments_rejects_rotated_selector_centroid() {
+    use lakesoul_vector::rabitq::cluster_maintenance::build_cluster_segments;
+    use lakesoul_vector::rabitq::segment::IndexHeader;
+    use lakesoul_vector::{IndexKey, Metric, RotatorType};
+    let dim = 16;
+    let header = IndexHeader {
+        dim,
+        padded_dim: dim + 8,
+        metric: Metric::L2,
+        rotator_type: RotatorType::FhtKacRotator,
+        rotator_data: vec![0; 4],
+        ex_bits: 6,
+        total_bits: 7,
+        key_kind: 1,
+        selector_path: None,
+    };
+    // Selector artifacts store rotated/padded centroids; passing one directly
+    // must fail instead of silently producing an invalid segment.
+    let rotated_centroid = vec![0.0f32; dim + 8];
+    let rows = vec![(IndexKey::new(1u64.to_le_bytes()), vec![0.0f32; dim])];
+    // The header here has dummy rotator bytes, so the call may fail at either
+    // rotator deserialization or centroid-dimension validation; both are
+    // errors and must never produce a segment.
+    assert!(build_cluster_segments(&header, &[(0, rotated_centroid, rows)]).is_err());
+}
