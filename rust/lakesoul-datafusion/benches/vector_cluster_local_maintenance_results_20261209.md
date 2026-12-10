@@ -950,3 +950,30 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 - **recall 不退化**：全程 0.9825–0.9841，baseline 0.9830，最终 rebuild 0.9844；
 - **仍存在的退化**：p50 单调上升（28→91 ms，3.2×）。原因是 run 合并只能合并 delta run，不能把 base+delta 折叠成一份 base；一轮内未被 folds 的 cluster 会长期保持“base + 1 delta”两段，probe 到这些 cluster 时多一次对象读 + 解码 + mutation 应用。行数增长（+20%）只能解释其中一小部分。
 - 下一步：把 per-cluster COW rewrite（`compact_encoded_cluster`，已在 worker 中实现但仅 env 显式开启、每次只重写 1 个 cluster）接入 watermark 驱动的默认路径，并让它按预算批量折叠 dirty cluster，才能把 p50 拉平。
+
+## 53. 长跑 p50 的四层根因与已落地修复（本轮）
+
+本轮先用“同样行数、不同文件数/轮次”的对照实验把长跑 p50 退化拆开，再逐层修：
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| 索引已发布、查询却持续走 legacy 精确扫描（p50 数百 ms） | worker 发布后把 `vector_index_available` 置 true 会 bump `vector_index_epoch`，而 source proof 记录的是发布前的 epoch/属性 → 校验必然失败；proof guard 还把向量专属属性算进了 table guard hash | 发布前先标记 available（proof 与表同 epoch）；guard hash 只排除 `vector_index_epoch`/`vector_index_available` 两个向量专属键（`d1cb9fb3`） |
+| 每轮 delta 只合并成 run、base+delta 永不折叠 → 段数与 mutation 链随轮次增长 | CONSOLIDATE 默认只做 run merge，local COW rewrite 仅 env 显式开启 | CONSOLIDATE 默认改为 LIRE 局部 COW：所有收到 delta 的 cluster 折叠成一份 v0 base（同 generation、一次发布一个 pack），未变 cluster 不动（`1b17f7a4`） |
+| 局部折叠把 `delta_vectors` 归零 → shard 级全局重训信号被抹掉，长跑不再重训 centroid | 重训阈值基于 delta 段比例 | 用 durable mutation 链 entry 数（自上次重训以来变更 key，折叠不清链）/存活行数 > `shard_max_delta_ratio` 触发全量重训；纯布局 repack 改为运维显式开关（`7fd3aaee`） |
+| 每次 `search_batch` 调用都重读全量 batch metadata（所有 commit→active files + 每 shard segment JSON）、把 shard 级 coverage 展开进每个 segment 做 O(segments×files) 校验、重取 read lease；开销随数据文件数增长 | native batch prepare 无缓存 | 新增轻量 `vector_batch_heads`（一个只读事务：分区版本 + 各 shard 最新 commit + epoch/available），按 head token 缓存已准备好的 `NativeBatchSnapshot`（2 条、校验 lease、legacy layout 绕过）；coverage 校验改用 commit 级 `covered_files`（O(files)）（`6c9b7a3e`） |
+
+实测（SIFT 100k，warmup 后采 200 query）：
+
+| 指标 | 修复前 | 修复后 |
+|---|---:|---:|
+| baseline warm p50 | 28.1 ms | **5.2 ms** |
+| 每次调用 prepare | 21.7–45.8 ms（6–24 files） | **0.7–1.0 ms**（缓存命中） |
+| 2.25 万行同数据量、少文件 fixture p50 | 24.7 ms | **4.7 ms** |
+| 20k + 5 轮小批量（行数几乎不变）p50 | 37.2 ms（+2.5 ms/轮） | 5.0 → 9.8 ms（10 轮，+0.5 ms/轮） |
+| 100k SIFT 20 轮 profiling：per-round search p50 | — | 4.8 ms（r0）→ 23 ms（r18），miss 率 2%、miss 单次 20–160 ms，其中 lease 抖动 6–103 ms、metadata 12–55 ms |
+
+结论与未完成项：
+
+- 单次查询的**固定开销**（metadata/coverage/lease/每次 prepare）已从数十 ms 降到 ~1 ms，warm baseline 回到 5 ms 量级；这是“长时间 upsert 不放大延迟”的必要条件。
+- 长跑仍有随轮次增长的残差：profiling 显示 **search 自身 p50 从 4.8 ms 涨到 23 ms**，且 p99 出现 100–250 ms 离群。下一步定位方向：pack 碎片化下懒加载/整 pack 读取随轮次增长，以及 settling 检测（harness 已改为等 version/generation 完全稳定再测，避免把后台发布中的 cache miss 计入 p50）。
+- 之后按目标继续：SIFT 100 轮（settled 采样）、1M SIFT 流式、GLOVE/DEEP/GIST 各 20 轮，要求 p50 在扣除行数增长后不随轮次上升、recall 不退化。
