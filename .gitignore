@@ -8,6 +8,7 @@
 /integrations/**/target/
 /benchmark-results/
 /build/
+/.bench
 /.idea/
 /spark-warehouse/
 /integrations/lakesoul-spark-gluten/target/

@@ -17,7 +17,7 @@ SPDX-License-Identifier: Apache-2.0
 
 向量检索不是独立服务，而是 LakeSoul 表上的**旁路二级索引**：数据文件（Parquet / Vortex）和索引对象（`_vector_index/`）都放在表的对象存储上，元数据放在 PostgreSQL。索引只负责召回候选主键，最终行内容仍由表的 merge-on-read、CDC 删除墓碑和快照语义决定。
 
-![LakeSoul 向量检索分层架构：接入层 → DataFusion 编排 → lakesoul-io 索引访问/缓存 → lakesoul-vector 检索引擎 → PostgreSQL/对象存储](/img/vector-search-architecture.zh.svg)
+![LakeSoul 向量检索分层架构：接入层 → DataFusion 编排 → lakesoul-io 索引访问/缓存 → lakesoul-vector 检索引擎 → PostgreSQL/对象存储](./img/vector-search-architecture.zh.svg)
 
 上图是完整的数据流：所有入口（Python、SQL、pgwire、native batch）在编排层汇合到同一条 `LakeSoulReader` 路径；只有 `lakesoul-io` 同时接触 catalog（lease/pin）和对象存储，`lakesoul-vector` 是纯计算引擎，不感知湖仓事务。
 
@@ -53,7 +53,7 @@ table
 
 ### 2.2 对象存储布局
 
-![索引数据模型：表 → (partition, bucket) → shard → cluster/segment，以及对应的对象目录与 index_commit 指针](/img/vector-search-storage-model.zh.svg)
+![索引数据模型：表 → (partition, bucket) → shard → cluster/segment，以及对应的对象目录与 index_commit 指针](./img/vector-search-storage-model.zh.svg)
 
 ```text
 {table_path}/
@@ -359,7 +359,7 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 
 ## 9. 写入、upsert 与 compaction 架构
 
-![写入、upsert 与 compaction 生命周期：数据提交 → 增量构建 → layout 发布 → 按比例触发 rebalance/repack/rebuild → GC](/img/vector-search-upsert-compaction.zh.svg)
+![写入、upsert 与 compaction 生命周期：数据提交 → 增量构建 → layout 发布 → 按比例触发 rebalance/repack/rebuild → GC](./img/vector-search-upsert-compaction.zh.svg)
 
 ### 9.1 一次写入的完整状态机
 
@@ -386,7 +386,13 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 - 同一个 key 的多个物理副本按 `(key, birth_version)` 去重，保留 `birth_version` 更大的副本；
 - mutation 链损坏或不可读时，查询回退精确扫描，绝不返回含已删除 key 的结果。
 
-### 9.3 何时 compaction / rebuild（全部为比例阈值，与数据集大小无关）
+### 9.3 局部维护：split / merge / reassign
+
+![局部维护：hot split、small merge、成对 balance-aware rebalance（2×avg / 0.5×avg，保持 nlist）与边界 reassign](./img/vector-search-maintenance.zh.svg)
+
+局部维护只替换少量 cluster segment，不重写整个 shard：hot cluster 拆分为 2、两个 small cluster 合并为 1，并在同一 layout commit 内保持 nlist；拆分/合并后对旧 posting 与邻居 posting 做边界向量 reassign。三个动作都是**同 generation 的原子 layout replacement**，查询侧完全无感。
+
+### 9.4 何时 compaction / rebuild（全部为比例阈值，与数据集大小无关）
 
 | 触发 | 条件 | 动作 | 影响 |
 |---|---|---|---|
@@ -406,7 +412,7 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 
 ## 10. 查询执行设计：一次查询到底做了什么
 
-![查询执行路径：规划 → shard 解析/lease → native batch 判定 → cluster 加载与 FastScan → 去重/回表 → top-k](/img/vector-search-query-path.zh.svg)
+![查询执行路径：规划 → shard 解析/lease → native batch 判定 → cluster 加载与 FastScan → 去重/回表 → top-k](./img/vector-search-query-path.zh.svg)
 
 ### 10.1 查询入口与参数
 
