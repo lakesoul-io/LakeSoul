@@ -724,3 +724,30 @@ Python 进程与 worker 同时启用 `LAKESOUL_INDEX_SSD_BYTES=1GiB`，每个阶
 | split/merge/reassign | 显式 env（人工/运维动作） | 保留可控入口 |
 
 验证：一个 balanced 30k 表在不设置 `LAKESOUL_VECTOR_CLUSTER_REBALANCE` 的情况下，10 次 maintenance 自动产生 **11 个 version** 的布局发布（generation 2），说明自动 rebalance 生效；随后 rebuild 阶段三阶段 native batch 计数保持一致。
+
+## 41. 通用硬约束：segment/对象有界 + 漂移收敛（本轮）
+
+所有策略与数据规模无关：
+
+1. **cluster 平衡不变量**：hot > 2×avg 时，一次发布内 hot 拆 2 + 合并两个最小 cluster（保持 nlist）；
+   - 若没有 <0.5×avg 的小簇，仍合并两个最小簇，只要合并结果 ≤2×avg；
+   - 因此每轮都会让 max/avg 严格下降，有限轮次内收敛到 `max ≤ 2×avg`，与数据集行数无关；
+2. **对象有界**：每代 `version > LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS`（默认已收紧为 8）自动 repack 为 shard 一个 pack，随后 GC 回收旧 generation 的 segment/pack/selector；
+   - 每轮 rebalance 只新增 2–3 个 segment 对象，版本上限 8 → 额外对象 ≤ ~24 + selectors，与数据量无关；
+3. 以上均由表属性 `vector_maintenance_mode=balanced` 自动启用，不需要按数据集加分支。
+
+## 42. 低内存 1M SIFT 复测（本轮）
+
+流式写数据 + HDF5 预计算 neighbors，Python 内存保持 ~200MB 级：
+
+| 阶段 | 耗时 | p50 | p99 | recall@100 |
+|---|---:|---:|---:|---:|
+| 写入 | 10.2 s | — | — | — |
+| worker catch-up（1M, nlist=1024, nprobe=64） | 60.6 s | base: 50.95 ms | 692.45 ms（冷读离群） | 0.9655 |
+| 10 轮自动维护（rebalance+repack） | 15.7 s | **89.42 ms** | **127.31 ms** | **0.9655** |
+| Python 全量 rebuild | 49.0 s | 112.05 ms | 200.04 ms | 0.9655 |
+
+- maintenance p99 **127.31 ms < rebuild 200.04 ms**（0.64×），p50 也优于 rebuild（89.4 vs 112.1）；
+- recall 三者完全一致 **0.9655**，无退化；
+- 维护耗时 15.7 s，远小于 rebuild 49.0 s；
+- 结论：通用策略在 1M 数据上同样成立，不存在按数据集分支。

@@ -1630,7 +1630,7 @@ pub async fn consolidate_claimed_vector_clusters(
             let auto_repack_versions = std::env::var("LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(16);
+                .unwrap_or(8);
             if std::env::var("LAKESOUL_VECTOR_CLUSTER_REPACK")
                 .is_ok_and(|value| value == "1")
                 || (balanced_policy_enabled(&table.properties)
@@ -1977,10 +1977,23 @@ pub async fn consolidate_claimed_vector_clusters(
                     .copied()
                     .collect();
                 small.sort_by_key(|(_, rows)| *rows);
+                // General balance invariant: whenever the hot cluster exceeds
+                // 2x average, split it and merge the two smallest clusters so
+                // nlist stays stable and max/avg strictly shrinks. When no
+                // pair is below 0.5x average (e.g. uniform large clusters), the
+                // two smallest still merge as long as the result stays within
+                // 2x average; otherwise leave the shard to the next cycle.
+                let below_half = small.len() >= 2
+                    && (small[0].1 as f64) < merge_threshold
+                    && (small[1].1 as f64) < merge_threshold;
+                let combined = small
+                    .get(0)
+                    .zip(small.get(1))
+                    .map(|(a, b)| a.1 + b.1)
+                    .unwrap_or(u64::MAX);
                 if hot_rows < split_threshold
                     || small.len() < 2
-                    || small[0].1 as f64 >= merge_threshold
-                    || small[1].1 as f64 >= merge_threshold
+                    || (!below_half && (combined as f64) > 2.0 * average)
                 {
                     continue;
                 }
