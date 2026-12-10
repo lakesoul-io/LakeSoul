@@ -826,6 +826,7 @@ fn vector_configs() -> Vec<crate::vector_index::VectorIndexTableConfig> {
         management: crate::index::IndexManagementConfig {
             rebuild_mode: "auto".to_string(),
             max_delta_ratio: 1.0,
+            shard_max_delta_ratio: 0.1,
             gc_enabled: true,
             gc_grace_seconds: 3600,
             gc_keep_generations: 1,

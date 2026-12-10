@@ -275,6 +275,35 @@ pub fn parse_vector_index_from_table_properties(
 /// composite keys) — and `FixedSizeList`/`List` of
 /// `Float16`/`Float32`/`Float64` vector columns whose dimension matches the
 /// configured `dim`.
+/// Shard-level delta/base ratio of an already resolved commit.
+fn shard_delta_ratio(stats: &[lakesoul_metadata::index_catalog::ClusterIndexStat]) -> f32 {
+    let base: u64 = stats.iter().map(|c| c.base_vectors as u64).sum();
+    let delta: u64 = stats.iter().map(|c| c.delta_vectors as u64).sum();
+    if base == 0 {
+        0.0
+    } else {
+        delta as f32 / base as f32
+    }
+}
+
+/// Auto-rebuild trigger: a single cluster drifting past `per_cluster_ratio`,
+/// or uniform drift where the whole shard's delta/base ratio exceeds
+/// `shard_ratio`. The shard-level term is size-independent and catches the
+/// random/uniform drift pattern that the per-cluster ratio misses.
+fn rebuild_triggered(
+    stats: &[lakesoul_metadata::index_catalog::ClusterIndexStat],
+    per_cluster_ratio: f32,
+    shard_ratio: f32,
+) -> bool {
+    if stats
+        .iter()
+        .any(|cluster| cluster.delta_ratio() > per_cluster_ratio)
+    {
+        return true;
+    }
+    shard_ratio > 0.0 && shard_delta_ratio(stats) > shard_ratio
+}
+
 pub fn validate_vector_index_configs(
     configs: &[VectorIndexTableConfig],
     schema: &arrow::datatypes::Schema,
@@ -1248,9 +1277,12 @@ async fn auto_build_vector_index_impl(
                     .as_ref()
                     .is_some_and(|files| !files.is_empty())
                 && resolved.as_ref().is_some_and(|view| {
-                    view.cluster_stats()
-                        .iter()
-                        .any(|cluster| cluster.delta_ratio() > management.max_delta_ratio)
+                    let stats = view.cluster_stats();
+                    rebuild_triggered(
+                        &stats,
+                        management.max_delta_ratio,
+                        management.shard_max_delta_ratio,
+                    )
                 });
             let plan = plan_shard_build(
                 resolved.as_ref(),
@@ -2186,6 +2218,38 @@ mod tests {
         assert_eq!(configs[0].management.rebuild_mode, "none");
         assert_eq!(configs[0].management.max_delta_ratio, 0.25);
         validate_vector_index_configs(&configs, &schema(), &["id".to_string()]).unwrap();
+    }
+
+    #[test]
+    fn shard_level_delta_ratio_triggers_uniform_drift_rebuild() {
+        use lakesoul_metadata::index_catalog::ClusterIndexStat;
+        let stats: Vec<ClusterIndexStat> = (0..4)
+            .map(|cluster_id| ClusterIndexStat {
+                cluster_id,
+                base_vectors: 2500,
+                delta_vectors: 300,
+            })
+            .collect();
+        // Per-cluster ratios stay below 1.0, but 1200/10000 = 0.12 exceeds the
+        // shard-level 0.1 trigger, so uniform drift still schedules a rebuild.
+        assert!(!stats.iter().any(|c| c.delta_ratio() > 1.0));
+        assert!(rebuild_triggered(&stats, 1.0, 0.1));
+        assert!(!rebuild_triggered(&stats, 1.0, 0.2));
+        // Disabled shard trigger and no per-cluster drift means no rebuild.
+        let fresh: Vec<ClusterIndexStat> = (0..4)
+            .map(|cluster_id| ClusterIndexStat {
+                cluster_id,
+                base_vectors: 2500,
+                delta_vectors: 0,
+            })
+            .collect();
+        assert!(!rebuild_triggered(&fresh, 1.0, 0.0));
+        // One hot cluster is still caught by the per-cluster term.
+        let hot = vec![
+            ClusterIndexStat { cluster_id: 0, base_vectors: 100, delta_vectors: 500 },
+            ClusterIndexStat { cluster_id: 1, base_vectors: 5000, delta_vectors: 0 },
+        ];
+        assert!(rebuild_triggered(&hot, 1.0, 0.0));
     }
 
     #[test]

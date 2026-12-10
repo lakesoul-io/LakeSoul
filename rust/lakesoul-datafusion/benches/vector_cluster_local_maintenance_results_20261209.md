@@ -778,3 +778,19 @@ Python 进程与 worker 同时启用 `LAKESOUL_INDEX_SSD_BYTES=1GiB`，每个阶
 - GLOVE/GIST 的 delta upsert recall 稳定；**SIFT/DEEP 在 3 轮后出现 0.7–2.1pt 下降**（DEEP 最明显）；
 - 把 DEEP 的 `max_delta_ratio` 收紧到 0.2 再跑 5 轮：仍从 0.9843 降到 0.9683（rebuild 后 0.9824），说明**按 cluster 的 delta 比率**对“随机/均匀漂移”不敏感，auto rebuild 不触发；
 - 通用改进方向：增加 **shard 级全局 delta/base 比率**作为 rebuild 触发（与数据集无关），而不是只依赖 per-cluster 比率；在触发前按 policy 定期 rebuild，避免 SIFT/DEEP 类数据在 upsert 长跑中 recall 缓慢下滑。
+
+## 44. shard 级 delta 触发（本轮，配置已加、运行验证待跟进）
+
+- 新增配置字段 `shard_max_delta_ratio`（默认 **0.1**，0 关闭）：当 shard 的 `sum(delta)/sum(base)` 超过该比例时触发 rebuild，覆盖 per-cluster 比率抓不到的**均匀/随机漂移**；
+- 判定抽取为 `rebuild_triggered(stats, per_cluster_ratio, shard_ratio)` + 单测 `shard_level_delta_ratio_triggers_uniform_drift_rebuild`（通过）；
+- 属性传递已验证：`create_table(..., shard_max_delta_ratio=0.02)` 写出的 `vector_index_columns` 包含该字段。
+
+**运行验证未通过**：DEEP 100k、`shard_max_delta_ratio=0.02`、6 轮 upsert：
+
+| 轮次 | recall |
+|---|---:|
+| baseline | 0.9843 |
+| upsert-1..6 | 0.9836 / 0.9808 / 0.9717 / 0.9704 / 0.9637 / 0.9626 |
+| 最终 rebuild | 0.9820 |
+
+索引段数每轮 +4（8→28），说明 **auto rebuild 在 Python write_arrow 路径没有触发**；猜测是 write 路径的 `all_active_files` 为空或 prefix 匹配不上，导致 `full_shard_files` 检查失败。这需要下一轮排查（通用修复，不按数据集分支），当前不能声称该问题已解决。
