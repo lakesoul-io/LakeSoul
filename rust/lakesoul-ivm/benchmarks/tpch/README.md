@@ -59,25 +59,53 @@ harness. It materializes the TPC-H fixture, creates an incremental and a full
 target per query, applies the same delta to both, and checks the two targets
 with `EXCEPT ALL`.
 
+Run it with the local disk cache enabled:
+
+```sh
+LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtype=unspecified' \
+LAKESOUL_PG_USERNAME=lakesoul_test LAKESOUL_PG_PASSWORD=lakesoul_test \
+LAKESOUL_TPCH_SCALE=1 LAKESOUL_TPCH_CACHE=1 \
+LAKESOUL_TPCH_IVM_ROUNDS=3 LAKESOUL_TPCH_IVM_WARMUP=1 \
+LAKESOUL_TPCH_IVM_CHANGE_ROWS=1000 \
+cargo test --profile test-fast -p postgres-lakesoul --test contracts \
+    tpch_ivm_refresh_benchmark -- --ignored --nocapture
+```
+
+`LAKESOUL_TPCH_CACHE=1` starts the server with `LAKESOUL_CACHE` on a
+per-run temporary directory.  The cache is not optional for a meaningful IVM
+number: the persistent primary-key lookup keeps its per-file index in that
+cache, and without it every keyed probe falls back to a full state-table scan.
+In that fallback the derived join re-reads the whole source per refresh
+(`q03` 9,471 ms, `q01` 8,454 ms instead of the numbers below), so a run
+without the cache measures the fallback, not the keyed refresh.
+
 At SF1, `pk` layout, 1,000 new `lineitem` rows per round, one warmup and three
 measured rounds, on the local RustFS/PostgreSQL setup:
 
 | Query | Incremental p50 | Full p50 | Speedup |
 |---|---|---|---|
-| `q01` | 8,454 ms | 1,477 ms | 0.17x |
-| `q06` | 485 ms | 1,130 ms | 2.33x |
-| `q03` | 9,471 ms | 1,399 ms | 0.15x |
+| `q01` | 6,174 ms | 1,516 ms | 0.25x |
+| `q06` | 522 ms | 1,485 ms | 2.84x |
+| `q03` | 2,726 ms | 1,506 ms | 0.55x |
 
-`q01` is the expected worst case for incremental maintenance: it has only four
-groups, so 1,000 changed rows touch every group and the refresh has to redo
-almost all group state. `q06` is a single global aggregate and still wins
-because the full recompute scans the whole `lineitem` table.
+`q01` is the expected worst case for incremental maintenance.  It mixes `SUM`,
+`AVG` and `COUNT`, so the analyzer keeps it on the row-state multi-aggregate
+view: the state holds one row per source row, and a refresh recomputes every
+affected group from the state rows of that group.  With only four groups, 1,000
+changed rows touch all of them and the recompute reads essentially the whole
+`lineitem` state.  A sum/count state per aggregate (rather than per source row)
+would make this delta-proportional; that is future work.
 
-`q03` is correct now, but the derived join refresh is slower than the full
-recompute at this scale: the join shapes currently read the full current source
-state on every refresh instead of only the changed keys.  Key-filtered reads
-for the derived join are the next performance step; until then `q03` is a
-correctness and coverage query, not a speedup demonstration.
+`q06` is a single global aggregate and wins clearly because the full recompute
+scans the whole `lineitem` table while the incremental refresh only folds the
+new rows.
+
+`q03` is correct, and keyed lookups make its derived join refresh 3.5x faster
+than the uncached run, but it is still slower than the full recompute at this
+scale: the join maintains a per-source join-key index and probes it once per
+changed key, which costs more than one scan of the 6M-row `lineitem` table when
+only 1,000 rows change.  It is a correctness and coverage query in this
+tranche, not a speedup demonstration.
 
 The decimal cast matters: `SUM(CAST(price * (1 - discount) AS DECIMAL(18,2)))`
 rounds each row before the sum.  The analyzer used to drop the cast and sum the

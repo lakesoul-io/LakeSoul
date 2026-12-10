@@ -374,6 +374,9 @@ struct StartupState {
     metrics_addr: Option<SocketAddr>,
     namespace_created: bool,
     ivm: bool,
+    /// Local disk cache directory for the server child, when the fixture
+    /// enables `LAKESOUL_CACHE`.
+    cache_dir: Option<PathBuf>,
     /// Set for a `--jwt-auth` server: signs the harness's own tokens.
     jwt: Option<Arc<JwtServer>>,
     /// Start the server with `--rbac` as well.
@@ -462,6 +465,7 @@ impl StartupState {
             metrics_addr: None,
             namespace_created: false,
             ivm: false,
+            cache_dir: None,
             jwt: None,
             rbac: false,
             domain_namespaces: Vec::new(),
@@ -510,6 +514,17 @@ impl StartupState {
             Fixtures::Catalog => self.create_catalog_fixtures().await?,
             Fixtures::Vector => self.create_vector_fixtures().await?,
             Fixtures::Tpch(config) => {
+                if config.cache {
+                    let dir = self
+                        .temp_dir
+                        .as_ref()
+                        .expect("startup temp dir")
+                        .path()
+                        .join("lakesoul-cache");
+                    std::fs::create_dir_all(&dir)
+                        .with_context(|| format!("create {}", dir.display()))?;
+                    self.cache_dir = Some(dir);
+                }
                 self.workers = tpch_workers::Workers::configured()?;
                 if let Some(workers) = &mut self.workers {
                     ensure!(
@@ -838,6 +853,14 @@ impl StartupState {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(log_err));
+        if let Some(cache_dir) = &self.cache_dir {
+            // The IVM keyed lookups keep their per-file index in this cache;
+            // without it every PK probe is a full state-table scan.
+            command
+                .env("LAKESOUL_CACHE", "1")
+                .env("LAKESOUL_CACHE_PATH", cache_dir)
+                .env("LAKESOUL_CACHE_SIZE", "2GiB");
+        }
         if let Some(workers) = &self.workers {
             command
                 .args(["--discovery", "static", "--distributed-workers"])

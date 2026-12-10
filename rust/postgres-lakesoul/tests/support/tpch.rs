@@ -39,11 +39,19 @@ const FIXTURE_TIMEOUT: Duration = Duration::from_secs(600);
 
 const SCALE_ENV: &str = "LAKESOUL_TPCH_SCALE";
 const LAYOUT_ENV: &str = "LAKESOUL_TPCH_LAYOUT";
+const CACHE_ENV: &str = "LAKESOUL_TPCH_CACHE";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TpchConfig {
     pub scale: &'static str,
     pub layout: &'static str,
+    /// Start the server with the local disk cache (`LAKESOUL_CACHE`).
+    ///
+    /// The IVM keyed lookups are only persistent with the cache enabled:
+    /// without it every PK probe falls back to a full state-table scan, which
+    /// makes an incremental refresh read whole sources.  Off by default so
+    /// the other TPC-H suites keep their current behavior.
+    pub cache: bool,
 }
 
 impl TpchConfig {
@@ -67,7 +75,16 @@ impl TpchConfig {
                 LAYOUT_ENV
             ),
         };
-        Ok(Self { scale, layout })
+        let cache = match env_value(CACHE_ENV)?.as_deref() {
+            None | Some("0") | Some("off") => false,
+            Some("1") | Some("on") => true,
+            Some(other) => bail!("{} must be 0 or 1; got {other:?}", CACHE_ENV),
+        };
+        Ok(Self {
+            scale,
+            layout,
+            cache,
+        })
     }
 }
 

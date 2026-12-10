@@ -89,10 +89,22 @@ async fn tpch_ivm_refresh_benchmark() -> Result<()> {
             let warmup = env_usize("LAKESOUL_TPCH_IVM_WARMUP", 1);
             let change_rows = env_usize("LAKESOUL_TPCH_IVM_CHANGE_ROWS", 1_000);
             eprintln!(
-                "tpch-ivm: scale={} layout={} rounds={} warmup={} change_rows={}",
-                config.scale, config.layout, rounds, warmup, change_rows
+                "tpch-ivm: scale={} layout={} cache={} rounds={} warmup={} \
+                 change_rows={}",
+                config.scale, config.layout, config.cache, rounds, warmup, change_rows
             );
+            let selected = std::env::var("LAKESOUL_TPCH_IVM_QUERIES")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>();
             for (index, query) in QUERIES.iter().enumerate() {
+                if !selected.is_empty() && !selected.iter().any(|name| name == query.name)
+                {
+                    continue;
+                }
                 run_query(
                     &h.lake,
                     h.management(),
