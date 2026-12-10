@@ -568,3 +568,28 @@ reassign 在把多余分组合并回 `selected_ids.len()` 时，原实现只按�
 
 - 仍与 rebuild 的 max 56 / p99 ~15 ms 有差距（rebuild 重新训练了平衡 centroid），但 balance cap 已明显减轻长尾；
 - 下一步可让 split/merge 调度显式以 **2× avg** 为 split 触发/merge 上限，进一步逼近 rebuild 的平衡度。
+
+## 33. balance-aware 成对 rebalance（本轮）
+
+新增 `LAKESOUL_VECTOR_CLUSTER_REBALANCE=1`：每个 shard 选 hot cluster（>2×avg）和两个 small cluster（均 <0.5×avg），**一次发布**内完成：
+
+- hot 拆成 2 个新簇（+1）；
+- 两个 small 合并成 1 个新簇（-1）；
+- 净 cluster 数不变，nlist 稳定。
+
+30k SIFT、20 轮 rebalance（无 Python rebuild）：
+
+| 指标 | base | rebalance 后 | 全量 rebuild 参考 |
+|---|---:|---:|---:|
+| clusters | 1024 | **1024** | 1104 |
+| avg rows/cluster | 29.3 | 29.3 | 27.2 |
+| **max rows/cluster** | 120 | **59** | **56** |
+| min rows/cluster | 1 | 8 | 1 |
+| recall@100 | 1.0000 | **1.0000** | 0.9852 |
+| p99（未 repack） | 50.69 ms | 56.79 ms | ~15 ms |
+
+结论：
+
+- **balance-aware 成对调度成功把 max cluster 压到 59**，接近 rebuild 的 56，且 nlist/cluster 数保持不变；
+- recall 保持 1.0000；
+- 但发布产生 145 个 segment，未 repack 时 p99 反而 56.79 ms；需要 repack+GC 后再测最终 p99（按 §31 的收敛路径）。

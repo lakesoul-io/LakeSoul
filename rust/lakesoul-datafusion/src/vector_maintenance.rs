@@ -1893,6 +1893,247 @@ pub async fn consolidate_claimed_vector_clusters(
                 published += 1;
                 continue;
             }
+            if std::env::var("LAKESOUL_VECTOR_CLUSTER_REBALANCE")
+                .is_ok_and(|value| value == "1")
+            {
+                // Balance-aware paired maintenance: split the hot cluster and
+                // merge two small clusters in one publication, so nlist stays
+                // stable while max/avg tightens toward a rebuild layout.
+                let source = IndexStore::new(store.clone(), prefix.clone());
+                let header = IndexHeader::deserialize(&view.header)?;
+                let mutation = load_state(
+                    &source,
+                    view.mutation_head.as_deref(),
+                    view.mutation_records,
+                    view.version,
+                )
+                .await?;
+                let selector = read_selector_for_header(&source, &header)
+                    .await?
+                    .ok_or_else(|| report!("rebalance requires a selector artifact"))?;
+                let rows_per_cluster: BTreeMap<u32, u64> = {
+                    let mut map = BTreeMap::new();
+                    for segment in &view.segments {
+                        *map.entry(segment.cluster_id).or_insert(0) +=
+                            u64::from(segment.num_vectors);
+                    }
+                    map
+                };
+                let live_clusters: Vec<(u32, u64)> = rows_per_cluster
+                    .iter()
+                    .filter(|(_, rows)| **rows > 0)
+                    .map(|(cluster, rows)| (*cluster, *rows))
+                    .collect();
+                if live_clusters.len() < 4 {
+                    continue;
+                }
+                let total_rows: u64 = live_clusters.iter().map(|(_, rows)| *rows).sum();
+                let average = total_rows as f64 / live_clusters.len() as f64;
+                let split_threshold = 2.0 * average;
+                let merge_threshold = 0.5 * average;
+                let hot = live_clusters
+                    .iter()
+                    .max_by_key(|(_, rows)| *rows)
+                    .map(|(cluster, _)| *cluster)
+                    .expect("live clusters are non-empty");
+                let hot_rows = rows_per_cluster.get(&hot).copied().unwrap_or(0) as f64;
+                let mut small: Vec<(u32, u64)> = live_clusters
+                    .iter()
+                    .filter(|(cluster, _)| *cluster != hot)
+                    .copied()
+                    .collect();
+                small.sort_by_key(|(_, rows)| *rows);
+                if hot_rows < split_threshold
+                    || small.len() < 2
+                    || small[0].1 as f64 >= merge_threshold
+                    || small[1].1 as f64 >= merge_threshold
+                {
+                    continue;
+                }
+                let selected_ids = vec![hot, small[0].0, small[1].0];
+                let selected: Vec<VectorSegmentEntry> = view
+                    .segments
+                    .iter()
+                    .filter(|segment| selected_ids.contains(&segment.cluster_id))
+                    .cloned()
+                    .collect();
+                let bucket_name = options
+                    .get("fs.s3a.bucket")
+                    .cloned()
+                    .unwrap_or_default();
+                let mut raw_by_cluster = Vec::new();
+                for cluster in &selected_ids {
+                    let mut keys = Vec::new();
+                    for segment in selected.iter().filter(|s| s.cluster_id == *cluster) {
+                        let data = read_segment_full(&source, &segment.filename).await?;
+                        for key in &data.ids {
+                            if mutation.is_valid(key, segment.birth_version) {
+                                keys.push(key.clone());
+                            }
+                        }
+                    }
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    let rows = load_raw_vectors_for_keys(
+                        &store,
+                        &raw_groups[bucket],
+                        &bucket_name,
+                        &schema,
+                        &config.column,
+                        config.params.dim,
+                        &primary_keys,
+                        &keys,
+                    )
+                    .await?;
+                    raw_by_cluster.push((*cluster, keys.into_iter().zip(rows).collect::<Vec<_>>()));
+                }
+                if raw_by_cluster.len() != 3 {
+                    continue;
+                }
+                let hot_rows_raw = raw_by_cluster
+                    .iter()
+                    .find(|(cluster, _)| *cluster == hot)
+                    .map(|(_, rows)| rows)
+                    .expect("hot cluster rows captured");
+                if hot_rows_raw.len() < 4 {
+                    continue;
+                }
+                let hot_vectors: Vec<Vec<f32>> =
+                    hot_rows_raw.iter().map(|(_, row)| row.clone()).collect();
+                let plan = split_cluster(&hot_vectors, 50)
+                    .map_err(|error| report!("rebalance split: {error}"))?;
+                let mut hot_halves: Vec<Vec<(lakesoul_vector::IndexKey, Vec<f32>)>> =
+                    vec![Vec::new(), Vec::new()];
+                for (position, (key, row)) in hot_rows_raw.iter().enumerate() {
+                    hot_halves[plan.assignment[position] as usize]
+                        .push((key.clone(), row.clone()));
+                }
+                let mut merged_small: Vec<(lakesoul_vector::IndexKey, Vec<f32>)> = Vec::new();
+                for (cluster, rows) in raw_by_cluster
+                    .iter()
+                    .filter(|(cluster, _)| *cluster != hot)
+                {
+                    let _ = cluster;
+                    merged_small.extend(rows.iter().cloned());
+                }
+                let groups = vec![
+                    hot_halves[0].clone(),
+                    hot_halves[1].clone(),
+                    merged_small,
+                ];
+                if groups.iter().any(|rows| rows.is_empty()) {
+                    continue;
+                }
+                let next_id = view
+                    .segments
+                    .iter()
+                    .map(|segment| segment.cluster_id)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let specs: Vec<(u32, Vec<f32>, Vec<(lakesoul_vector::IndexKey, Vec<f32>)>)> = groups
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, rows)| {
+                        let mut sum = vec![0.0f64; config.params.dim];
+                        for (_, row) in &rows {
+                            for (value, slot) in row.iter().zip(sum.iter_mut()) {
+                                *slot += f64::from(*value);
+                            }
+                        }
+                        let inv = 1.0 / rows.len() as f64;
+                        (
+                            next_id + index as u32,
+                            sum.iter().map(|value| (value * inv) as f32).collect(),
+                            rows,
+                        )
+                    })
+                    .collect();
+                let built = build_cluster_segments(&header, &specs)
+                    .map_err(|error| report!("rebalance encode: {error}"))?;
+                let mut new_selector: Vec<(u32, Vec<f32>)> = selector
+                    .iter()
+                    .filter(|(cluster, _)| !selected_ids.contains(cluster))
+                    .cloned()
+                    .collect();
+                for data in &built {
+                    new_selector.push((data.cluster_id, data.centroid.clone()));
+                }
+                let selector_path =
+                    write_selector_versioned(&source, &new_selector, header.padded_dim).await?;
+                let mut new_header = header.clone();
+                new_header.selector_path = Some(selector_path);
+                let header_bytes = new_header.serialize();
+                let staging = format!(
+                    "_builds/{}-{}",
+                    claim.lease_token,
+                    uuid::Uuid::new_v4().simple()
+                );
+                if !client
+                    .register_index_staging(claim, &prefix, &staging)
+                    .await?
+                {
+                    bail!("rebalance claim expired before staging registration");
+                }
+                let output = IndexStore::new(
+                    store.clone(),
+                    format!("{}/{staging}", prefix.trim_end_matches('/')),
+                );
+                let coverage: Vec<String> = selected
+                    .iter()
+                    .flat_map(|segment| segment.data_files.iter().cloned())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let mut replacements = Vec::with_capacity(built.len());
+                for data in built {
+                    let filename = segment_filename(data.cluster_id, 0);
+                    let file_size = lakesoul_vector::rabitq::segment::write_segment(
+                        &output, &filename, &data, 0,
+                    )
+                    .await?;
+                    replacements.push(VectorSegmentEntry {
+                        cluster_id: data.cluster_id,
+                        segment_version: 0,
+                        filename: format!("{staging}/{filename}"),
+                        num_vectors: data.ids.len() as u32,
+                        file_size,
+                        data_files: coverage.clone(),
+                        birth_version: view.version,
+                    });
+                }
+                read_views.ensure_valid()?;
+                if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                    println!(
+                        "REBALANCE_COMMIT_TRY prefix={prefix} hot={hot} hot_rows={} small_a={} rows_a={} small_b={} rows_b={}",
+                        hot_rows, small[0].0, small[0].1, small[1].0, small[1].1
+                    );
+                }
+                let committed = catalog
+                    .commit_vector_cluster_layout_replacement(
+                        &prefix,
+                        VectorClusterLayoutReplacement {
+                            cut: view,
+                            cut_lease_id: read_views.lease_id,
+                            header: &header_bytes,
+                            selected: &selected,
+                            replacements: &replacements,
+                            staging_prefix: &staging,
+                        },
+                        claim,
+                    )
+                    .await?;
+                read_views.ensure_valid()?;
+                if committed.version <= view.version {
+                    bail!("rebalance publication was discarded");
+                }
+                crate::datasource::file_format::vector_search_exec::invalidate_snapshot_prefix(
+                    &prefix,
+                );
+                published += 1;
+                continue;
+            }
             if std::env::var("LAKESOUL_VECTOR_CLUSTER_REASSIGN")
                 .is_ok_and(|value| value == "1")
             {
