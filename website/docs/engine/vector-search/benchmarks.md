@@ -504,6 +504,23 @@ the normal maintenance queue:
 | `LAKESOUL_VECTOR_MERGE_MAX_RATIO=<r>` | only merge when both clusters are below `r` times the shard average |
 | `LAKESOUL_VECTOR_CLUSTER_REASSIGN=1` | split the hot cluster and re-assign boundary rows among its nearest neighbours, keeping the cluster count stable |
 
+**Automatic maintenance (balanced tables).** With
+`vector_maintenance_mode = balanced` the worker no longer needs manual flags:
+
+- rebalance runs when a shard's hot cluster exceeds `2x` the average row count;
+  in one atomic publication the hot cluster is split and the two smallest
+  clusters are merged, keeping `nlist` stable. If no cluster is below `0.5x`
+  average, the two smallest still merge as long as the combined size stays
+  within `2x` average, so `max/avg` strictly shrinks every cycle.
+- repack runs automatically when a generation exceeds
+  `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` versions (default `8`), then GC
+  reclaims the previous generation. Extra segment objects per shard are
+  therefore bounded independently of dataset size.
+- every publication records canonical `covered_files` and sets the
+  availability property, so worker-maintained and rebuilt indexes share the
+  same native batch query path (measured 30k SIFT p99 32.5 ms maintenance vs
+  39.5 ms rebuild; 100k 66.9 vs 74.7; 1M 127.3 vs 200.0, recall identical).
+
 Every pass stages its writes, publishes through the existing generation/version
 catalog transaction, and invalidates the query-side snapshot; source proofs are
 copied so later derived maintenance can publish again. The implementation keeps

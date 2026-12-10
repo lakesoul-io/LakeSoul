@@ -496,6 +496,19 @@ segment 级 split 原型把一个簇的原始行按两个新 centroid 重编码
 | `LAKESOUL_VECTOR_MERGE_MAX_RATIO=<r>` | 两个簇都小于 r × shard 平均行数时才 merge |
 | `LAKESOUL_VECTOR_CLUSTER_REASSIGN=1` | 拆分 hot cluster，并把边界行重分配到最近邻居，保持 cluster 数不变 |
 
+**自动维护（balanced 表）。** 设置 `vector_maintenance_mode = balanced` 后，worker 不再依赖手工开关：
+
+- 当某个 shard 的 hot cluster 超过平均行数 `2x` 时自动 rebalance：一次原子发布内
+  拆分 hot cluster、合并两个最小 cluster，`nlist` 保持不变。若没有低于 `0.5x`
+  平均的小簇，只要合并后不超过 `2x` 平均，仍合并两个最小簇，因此 `max/avg`
+  每轮严格下降；
+- 当一代索引的 `version` 超过 `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS`（默认 `8`）
+  时自动 repack，随后 GC 回收旧 generation；每 shard 的额外 segment 对象数与
+  数据规模无关，天然有界；
+- 所有发布统一写 canonical `covered_files` 并置 availability，worker 维护索引
+  与 rebuild 索引走同一 native batch 查询路径（实测 30k SIFT p99 维护 32.5 ms
+  vs rebuild 39.5 ms；100k 66.9 vs 74.7；1M 127.3 vs 200.0，recall 一致）。
+
 每次执行都先写 staging，再通过既有 generation/version catalog 事务发布，并让查询侧 snapshot 失效；source proof 会复制，因此后续派生维护还能继续发布。实现不修改原生湖仓数据、事务、merge-on-read、CDC 或 snapshot 代码，只动向量 segment、向量 header 与向量 catalog 元数据。
 
 当前限制：merge 与边界 reassign 已在库/segment 层验证，但尚未由 worker 调度；repack 后的旧对象在实测窗口内尚未被 vector GC 回收，split 较多的 shard 在 GC/repack 收敛工作完成前对象数仍会增长。
