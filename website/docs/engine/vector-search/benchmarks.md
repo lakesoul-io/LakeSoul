@@ -532,3 +532,11 @@ Current limits: merge and boundary reassignment are validated at the
 library/segment level but not yet scheduled by the worker; repacked objects are
 not reclaimed by vector GC in the measured window, so a split-heavy shard still
 grows its object count until the GC/repack convergence work lands.
+
+**Upsert + compaction across datasets.** On SIFT/GLOVE/DEEP/GIST (100k, four
+buckets) repeated upsert rounds keep recall stable once the shard-level
+`shard_max_delta_ratio` trigger is enabled (default 0.1; e.g. 0.02 for dense
+drift): GLOVE/GIST/DEEP stay within ~0.3pt of baseline, SIFT 0.9813-0.9841
+against 0.9842 after rebuilding drift shards from the shard's active data
+files. Automatic rebuilds log generation bumps, and the final explicit
+rebuild + GC returns 4 packed segments with unchanged recall.

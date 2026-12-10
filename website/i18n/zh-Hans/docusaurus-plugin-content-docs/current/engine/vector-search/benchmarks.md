@@ -512,3 +512,9 @@ segment 级 split 原型把一个簇的原始行按两个新 centroid 重编码
 每次执行都先写 staging，再通过既有 generation/version catalog 事务发布，并让查询侧 snapshot 失效；source proof 会复制，因此后续派生维护还能继续发布。实现不修改原生湖仓数据、事务、merge-on-read、CDC 或 snapshot 代码，只动向量 segment、向量 header 与向量 catalog 元数据。
 
 当前限制：merge 与边界 reassign 已在库/segment 层验证，但尚未由 worker 调度；repack 后的旧对象在实测窗口内尚未被 vector GC 回收，split 较多的 shard 在 GC/repack 收敛工作完成前对象数仍会增长。
+
+**四数据集 upsert + compaction。** 在 SIFT/GLOVE/DEEP/GIST（100k、4 bucket）上重复 upsert 时，
+开启 shard 级 `shard_max_delta_ratio` 触发（默认 0.1，稠密漂移可用 0.02）后 recall 保持稳定：
+GLOVE/GIST/DEEP 与 baseline 相差约 0.3pt 以内，SIFT 为 0.9813–0.9841（baseline 0.9842），
+drift rebuild 使用 shard 的 active 文件集。自动重建会产生 generation bump，最终显式 rebuild + GC
+收敛为 4 个 packed segment，recall 不变。
