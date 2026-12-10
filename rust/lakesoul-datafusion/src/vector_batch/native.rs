@@ -119,6 +119,11 @@ pub struct NativeBatchShardDescriptor {
     pub header: Vec<u8>,
     pub segments: Vec<SegmentEntry>,
     pub files: Vec<String>,
+    /// Commit-level index coverage as `(path, birth_version)`, once per shard.
+    /// Kept out of the per-segment descriptors so cloning one shard for a
+    /// query stays O(files) instead of O(segments x files).
+    #[serde(default)]
+    pub coverage: Vec<(String, u64)>,
     /// Index mutation chain head for this commit. Native batch loads the
     /// mutation state so delta-only commits stay on the fast path instead of
     /// falling back to the legacy scan.
@@ -214,21 +219,13 @@ fn object_identity(file: &str) -> String {
 /// the file count grew.
 fn validate_coverage(
     active: &[String],
-    view: &IndexCommitView<VectorSegmentEntry>,
+    coverage: &[(String, u64)],
 ) -> Result<()> {
     let active: HashSet<_> = active.iter().map(|f| object_identity(f)).collect();
-    let covered: HashSet<_> = match view.covered_files.as_deref() {
-        Some(coverage) => coverage
-            .iter()
-            .map(|file| object_identity(&file.path))
-            .collect(),
-        None => view
-            .segments
-            .iter()
-            .flat_map(|s| &s.data_files)
-            .map(|f| object_identity(f))
-            .collect(),
-    };
+    let covered: HashSet<_> = coverage
+        .iter()
+        .map(|(path, _)| object_identity(path))
+        .collect();
     if active.is_empty() || covered != active {
         return Err(DataFusionError::NotImplemented(
             "native SQL batch needs an index whose recorded file set exactly matches the snapshot; rebuild the index".into()));
@@ -525,8 +522,8 @@ impl NativeBatchSnapshot {
                         "index header differs from vector declaration".into(),
                     ));
                 }
-                let segments = super::segment_entries(view);
-                validate_coverage(&files, view)?;
+                let (segments, coverage) = super::segments_with_coverage(view);
+                validate_coverage(&files, &coverage)?;
                 shards.push(NativeBatchShardDescriptor {
                     index_prefix: prefix,
                     commit_id: view.commit_id,
@@ -535,6 +532,7 @@ impl NativeBatchSnapshot {
                     header: view.header.clone(),
                     segments,
                     files,
+                    coverage,
                     mutation_head: view.mutation_head.clone(),
                     mutation_records: view.mutation_records,
                 });
@@ -977,18 +975,29 @@ impl NativeBatchSnapshot {
         let store = Arc::clone(&self.store);
         let mut ranks: BTreeMap<(usize, String), u64> = BTreeMap::new();
         for (shard_index, shard) in self.descriptor.shards.iter().enumerate() {
+            let coverage: HashMap<&str, u64> = shard
+                .coverage
+                .iter()
+                .map(|(path, birth)| (path.as_str(), *birth))
+                .collect();
             for file in &shard.files {
-                let rank = shard
-                    .segments
-                    .iter()
-                    .filter(|s| {
-                        s.data_files
-                            .iter()
-                            .any(|f| object_identity(f) == object_identity(file))
-                    })
-                    .map(|s| s.birth_version)
-                    .max()
-                    .unwrap_or(0);
+                let rank = if shard.coverage.is_empty() {
+                    // Legacy descriptor without a shard-level list: fall back
+                    // to the per-segment copies.
+                    shard
+                        .segments
+                        .iter()
+                        .filter(|s| {
+                            s.data_files.iter().any(|f| {
+                                object_identity(f) == object_identity(file)
+                            })
+                        })
+                        .map(|s| s.birth_version)
+                        .max()
+                        .unwrap_or(0)
+                } else {
+                    coverage.get(file.as_str()).copied().unwrap_or(0)
+                };
                 ranks.insert((shard_index, file.clone()), rank);
             }
         }

@@ -85,6 +85,7 @@ fn descriptor() -> NativeBatchSnapshotDescriptor {
                     files: vec![format!(
                         "/tmp/pinned-table/p={partition}/data_{bucket}.vortex"
                     )],
+                    coverage: Vec::new(),
                     mutation_head: None,
                     mutation_records: 0,
                 })

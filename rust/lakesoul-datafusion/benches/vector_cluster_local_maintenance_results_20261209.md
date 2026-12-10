@@ -977,3 +977,33 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 - 单次查询的**固定开销**（metadata/coverage/lease/每次 prepare）已从数十 ms 降到 ~1 ms，warm baseline 回到 5 ms 量级；这是“长时间 upsert 不放大延迟”的必要条件。
 - 长跑仍有随轮次增长的残差：profiling 显示 **search 自身 p50 从 4.8 ms 涨到 23 ms**，且 p99 出现 100–250 ms 离群。下一步定位方向：pack 碎片化下懒加载/整 pack 读取随轮次增长，以及 settling 检测（harness 已改为等 version/generation 完全稳定再测，避免把后台发布中的 cache miss 计入 p50）。
 - 之后按目标继续：SIFT 100 轮（settled 采样）、1M SIFT 流式、GLOVE/DEEP/GIST 各 20 轮，要求 p50 在扣除行数增长后不随轮次上升、recall 不退化。
+
+## 54. 找到并修复长跑 p50 增长的真正根因：per-segment coverage 膨胀（本轮，已闭环）
+
+上一节把残差定位到“查询内核时间随轮次增长、但 IVF 诊断计数不变”。本轮用同进程 A/B 对照（静态 100k 表 vs 20 轮 120k 表，同查询、交替采样）复现：静态 p50 6.3 ms、20 轮表 p50 23.2 ms，稳定 3 轮，排除机器负载。
+
+根因：`vector_batch::segment_entries()` 会把 shard 级 `covered_files` 展开进**每个** segment 的 `data_files`（4096 个 segment × 22 个数据文件 ≈ 9 万个字符串），而 `NativeBatchSnapshot::shard()` 每次查询都 `clone()` 一份 shard descriptor 交给探测任务 —— 于是**每次查询都在复制 9 万个字符串**。数据文件数每轮 +1，克隆成本线性增长，这就是 p50 每轮 +0.5~1.2 ms 的来源；retrain 重建后 segment 又按“当前全部文件数”重新膨胀，所以 generation bump 不会让延迟回落。
+
+修复（`segments_with_coverage`）：
+- segment descriptor 不再携带 coverage（`data_files` 保持空）；
+- coverage 只以 `(path, birth_version)` 扁平列表每 shard 存一份，prepare 时从 commit 级 `covered_files` 读取，legacy commit 在 prepare 时一次性合并折叠；
+- 校验 O(files)，精确重排的 file rank 直接查扁平表。
+
+实测（SIFT 100k，20 轮，deferred + worker daemon，warmup 后 100 query；settle 同时等 pressure heads 与 maintenance_queue 都空闲）：
+
+| 轮次 | p50 | p99 | recall | max seg/cluster |
+|---:|---:|---:|---:|---:|
+| baseline | 4.11 | 4.77 | 0.9842 | 1 |
+| 1 | 6.29 | 34.91 | 0.9841 | 1 |
+| 5 | 5.20 | 42.20 | 0.9829 | 1 |
+| 10 | 5.23 | 39.65 | 0.9842 | 1 |
+| 15 | 5.58 | 34.19 | 0.9837 | 1 |
+| 20 | 4.82 | 8.95 | 0.9832 | 1 |
+| after rebuild | 5.24 | 9.35 | 0.9853 | 1 |
+| after GC | 5.11 | 9.35 | 0.9853 | 1 |
+
+- p50 不再随轮次增长（4.1→4.8 ms，区间内波动），行数 +20% 也未拉高 p50；
+- recall 全程 0.9826–0.9853，无退化；
+- 每 cluster 查询可见段数始终 = 1（≤ K=2）；
+- p99 偶发 30–50 ms 残差来自后台维护与探针的 cache 失效竞争；已把基准 settle 条件改为“pressure heads 不变 + maintenance_queue 全部 idle”，并让最终 inline rebuild 先停 daemon 再执行（否则 CAS 冲突）。
+- 该修复是通用机制：不再把 shard 级覆盖集复制进段描述符，查询路径的每 shard 克隆成本从 O(segments×files) 降为 O(segments)，与 upsert 轮次/文件数彻底解耦。

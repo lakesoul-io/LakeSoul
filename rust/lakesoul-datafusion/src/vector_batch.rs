@@ -1510,6 +1510,53 @@ pub(crate) fn segment_entries(
         .collect()
 }
 
+/// Segment descriptors for the native batch path, plus the commit-level
+/// coverage list that decides whether the index covers the snapshot files.
+///
+/// Modern commits record the coverage once at commit level (`covered_files`)
+/// and clear the per-segment copies. Expanding that list back into every
+/// segment made every query's per-shard descriptor clone cost
+/// O(segments x files) — a 100k index with 4096 segments and 22 data files
+/// copied ~90k strings per search. The descriptors here keep the per-segment
+/// lists empty and the coverage is carried once per shard instead; legacy
+/// commits whose coverage lives only in the descriptors are folded into the
+/// same shape once at prepare time.
+pub(crate) fn segments_with_coverage(
+    view: &IndexCommitView<VectorSegmentEntry>,
+) -> (Vec<SegmentEntry>, Vec<(String, u64)>) {
+    let coverage: Vec<(String, u64)> = match view.covered_files.as_deref() {
+        Some(files) => files
+            .iter()
+            .map(|file| (file.path.clone(), file.birth_version))
+            .collect(),
+        None => {
+            let mut merged: std::collections::BTreeMap<String, u64> =
+                std::collections::BTreeMap::new();
+            for segment in &view.segments {
+                for file in &segment.data_files {
+                    let rank = merged.entry(file.clone()).or_insert(0);
+                    *rank = (*rank).max(segment.birth_version);
+                }
+            }
+            merged.into_iter().collect()
+        }
+    };
+    let segments = view
+        .segments
+        .iter()
+        .map(|segment| SegmentEntry {
+            cluster_id: segment.cluster_id,
+            segment_version: segment.segment_version,
+            segment_filename: segment.filename.clone(),
+            num_vectors: segment.num_vectors,
+            file_size: segment.file_size,
+            data_files: Vec::new(),
+            birth_version: segment.birth_version,
+        })
+        .collect();
+    (segments, coverage)
+}
+
 /// Read the candidate rows of one bucket and return the keys that still exist
 /// in the snapshot (merge-on-read applied by the native reader).
 #[allow(clippy::too_many_arguments)]
@@ -1718,8 +1765,89 @@ mod tests {
     use super::{
         bucket_files_by_identity, bucket_files_by_prefix,
         can_skip_candidate_verification, can_skip_verification, candidate_files_covered,
+        segments_with_coverage,
+    };
+    use lakesoul_metadata::index_catalog::{
+        CoveredDataFile, IndexCommitView, VectorSegmentEntry,
     };
     use lakesoul_io::vector::search::VectorShardIdentity;
+
+    fn commit_view(
+        segments: Vec<VectorSegmentEntry>,
+        covered: Option<Vec<CoveredDataFile>>,
+    ) -> IndexCommitView<VectorSegmentEntry> {
+        IndexCommitView {
+            shard_id: 1,
+            commit_id: 7,
+            generation: 3,
+            version: 11,
+            header: Vec::new(),
+            segments,
+            covered_files: covered,
+            mutation_head: None,
+            mutation_records: 0,
+        }
+    }
+
+    fn segment(id: u32, data_files: &[&str], birth: u64) -> VectorSegmentEntry {
+        VectorSegmentEntry {
+            cluster_id: id,
+            segment_version: 0,
+            filename: format!("cluster-{id}.seg"),
+            num_vectors: 1,
+            file_size: 16,
+            data_files: data_files.iter().map(|f| f.to_string()).collect(),
+            birth_version: birth,
+        }
+    }
+
+    #[test]
+    fn segments_with_coverage_flattens_commit_and_legacy_lists() {
+        // Commit-level coverage: descriptors stop carrying per-segment copies,
+        // so cloning a shard for a query stays O(files), not O(segments x
+        // files).
+        let view = commit_view(
+            vec![segment(0, &[], 11), segment(1, &[], 11)],
+            Some(vec![
+                CoveredDataFile {
+                    path: "file:///t/a.parquet".into(),
+                    birth_version: 3,
+                },
+                CoveredDataFile {
+                    path: "file:///t/b.parquet".into(),
+                    birth_version: 5,
+                },
+            ]),
+        );
+        let (segments, coverage) = segments_with_coverage(&view);
+        assert!(segments.iter().all(|s| s.data_files.is_empty()));
+        assert_eq!(
+            coverage,
+            vec![
+                ("file:///t/a.parquet".to_string(), 3),
+                ("file:///t/b.parquet".to_string(), 5),
+            ]
+        );
+
+        // Legacy commits: the union of per-segment lists is folded once, with
+        // the newest birth revision per file.
+        let view = commit_view(
+            vec![
+                segment(0, &["file:///t/a.parquet"], 2),
+                segment(1, &["file:///t/a.parquet", "file:///t/b.parquet"], 5),
+            ],
+            None,
+        );
+        let (_segments, coverage) = segments_with_coverage(&view);
+        let mut expected = coverage.clone();
+        expected.sort();
+        let mut want = vec![
+            ("file:///t/a.parquet".to_string(), 5),
+            ("file:///t/b.parquet".to_string(), 5),
+        ];
+        want.sort();
+        assert_eq!(expected, want);
+    }
 
     #[test]
     fn candidate_only_verification_ignores_mutation_chains_but_requires_coverage() {

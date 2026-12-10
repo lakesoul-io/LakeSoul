@@ -1643,19 +1643,8 @@ impl LakeSoulVectorSearchExec {
         let mut shards = Vec::with_capacity(snapshot.shards.len());
         for slot in &snapshot.shards {
             let view = &slot.view;
-            let segments = view
-                .segments
-                .iter()
-                .map(|segment| SegmentEntry {
-                    data_files: segment.data_files.clone(),
-                    cluster_id: segment.cluster_id,
-                    segment_version: segment.segment_version,
-                    segment_filename: segment.filename.clone(),
-                    num_vectors: segment.num_vectors,
-                    file_size: segment.file_size,
-                    birth_version: segment.birth_version,
-                })
-                .collect();
+            let (segments, coverage) =
+                crate::vector_batch::segments_with_coverage(view);
             shards.push(NativeBatchShardDescriptor {
                 index_prefix: slot.prefix.clone(),
                 commit_id: view.commit_id,
@@ -1664,6 +1653,7 @@ impl LakeSoulVectorSearchExec {
                 header: view.header.clone(),
                 segments,
                 files: slot.files.clone(),
+                coverage,
                 mutation_head: view.mutation_head.clone(),
                 mutation_records: view.mutation_records,
             });
