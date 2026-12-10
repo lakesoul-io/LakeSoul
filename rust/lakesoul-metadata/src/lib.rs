@@ -28,8 +28,8 @@ pub use metadata_client::{
     CommitOutcome, IncrementalWindow, MetaDataClient, MetaDataClientRef,
     MetadataChangeSet, PartitionChangelog, PgSchemaChange, PgViewChange, PgViewInfo,
     TableAlteration, TableDefinitionUpdate, TransactionTableCommit, TruncateTarget,
-    VectorBatchMetadata, client_secret_from_config, client_secret_from_env,
-    pg_config_from_env,
+    VectorBatchHeads, VectorBatchMetadata, VectorBatchShardHead,
+    client_secret_from_config, client_secret_from_env, pg_config_from_env,
 };
 
 pub mod transfusion;

@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use arrow::datatypes::{DataType, Schema};
 use datafusion::error::{DataFusionError, Result};
@@ -19,7 +20,9 @@ use lakesoul_io::vector::search::{
     LoadedShard, VectorHit, VectorShardIdentity, load_typed_shard_with_strategy,
 };
 use lakesoul_metadata::error::LakeSoulMetaDataError;
-use lakesoul_metadata::index_catalog::{IndexReadLeaseGuard, VectorCatalog};
+use lakesoul_metadata::index_catalog::{
+    IndexCommitView, IndexReadLeaseGuard, VectorCatalog, VectorSegmentEntry,
+};
 use lakesoul_metadata::transfusion::DataFileInfo;
 use lakesoul_vector::rabitq::segment::IndexHeader;
 use lakesoul_vector::{IndexKey, SegmentEntry};
@@ -203,18 +206,113 @@ fn object_identity(file: &str) -> String {
 }
 /// Equality, not subset coverage: extra superseded files could expose stale
 /// rows on an index-only path. Keep partition directories in the identity.
-fn validate_coverage(active: &[String], segments: &[SegmentEntry]) -> Result<()> {
+/// Both the previous and the new segments may carry the file list: delta
+/// commits record the cumulative coverage once at commit level and leave the
+/// per-segment copies empty. Prefer that list so the check is O(files) instead
+/// of O(segments x files) — long upsert streams add data files, and expanding
+/// the shard-wide list into every segment descriptor made each query slower as
+/// the file count grew.
+fn validate_coverage(
+    active: &[String],
+    view: &IndexCommitView<VectorSegmentEntry>,
+) -> Result<()> {
     let active: HashSet<_> = active.iter().map(|f| object_identity(f)).collect();
-    let covered: HashSet<_> = segments
-        .iter()
-        .flat_map(|s| &s.data_files)
-        .map(|f| object_identity(f))
-        .collect();
+    let covered: HashSet<_> = match view.covered_files.as_deref() {
+        Some(coverage) => coverage
+            .iter()
+            .map(|file| object_identity(&file.path))
+            .collect(),
+        None => view
+            .segments
+            .iter()
+            .flat_map(|s| &s.data_files)
+            .map(|f| object_identity(f))
+            .collect(),
+    };
     if active.is_empty() || covered != active {
         return Err(DataFusionError::NotImplemented(
             "native SQL batch needs an index whose recorded file set exactly matches the snapshot; rebuild the index".into()));
     }
     Ok(())
+}
+
+/// Cache key of a prepared native batch snapshot.
+fn batch_snapshot_cache_key(
+    heads: &lakesoul_metadata::VectorBatchHeads,
+    column: &str,
+) -> String {
+    let mut key = String::with_capacity(256);
+    key.push_str(&heads.table_id);
+    key.push('\u{0}');
+    key.push_str(column);
+    key.push('\u{0}');
+    key.push_str(&heads.table_path);
+    key.push('\u{0}');
+    key.push_str(&heads.schema_identity);
+    key.push('\u{0}');
+    key.push_str(&heads.epoch.to_string());
+    key.push('\u{0}');
+    for (desc, version) in &heads.partitions {
+        key.push_str(desc);
+        key.push('=');
+        key.push_str(&version.to_string());
+        key.push(',');
+    }
+    key.push('\u{0}');
+    for (prefix, shard) in &heads.shards {
+        key.push_str(prefix);
+        key.push('#');
+        key.push_str(&shard.commit_id.to_string());
+        key.push(':');
+        key.push_str(&shard.generation.to_string());
+        key.push(':');
+        key.push_str(&shard.version.to_string());
+        key.push(':');
+        key.push_str(&shard.mutation_records.to_string());
+        key.push(':');
+        key.push_str(shard.mutation_head.as_deref().unwrap_or(""));
+        key.push(',');
+    }
+    key
+}
+
+/// Prepared snapshots are immutable for one head token, so a burst of queries
+/// at the same data/index version reuses one metadata/capture/lease setup
+/// instead of paying it per call. Entries are few and bounded; a lease renewal
+/// failure or an unmatchable key simply falls back to a fresh prepare.
+const BATCH_SNAPSHOT_CACHE_ENTRIES: usize = 2;
+
+static BATCH_SNAPSHOT_CACHE: LazyLock<Mutex<Vec<(String, String, Arc<NativeBatchSnapshot>)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn cached_batch_snapshot(table_id: &str, key: &str) -> Option<Arc<NativeBatchSnapshot>> {
+    let cache = BATCH_SNAPSHOT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = cache
+        .iter()
+        .find(|(cached_table, cached_key, _)| {
+            cached_table == table_id && cached_key == key
+        })?;
+    let snapshot = Arc::clone(&entry.2);
+    drop(cache);
+    if snapshot.lease.ensure_valid().is_err() {
+        return None;
+    }
+    Some(snapshot)
+}
+
+fn remember_batch_snapshot(table_id: &str, key: &str, snapshot: Arc<NativeBatchSnapshot>) {
+    let mut cache = BATCH_SNAPSHOT_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retain(|(cached_table, cached_key, _)| {
+        !(cached_table == table_id && cached_key == key)
+    });
+    cache.push((table_id.to_string(), key.to_string(), snapshot));
+    while cache.len() > BATCH_SNAPSHOT_CACHE_ENTRIES {
+        cache.remove(0);
+    }
 }
 
 /// Group the coherent metadata view by logical partition and bucket. Append
@@ -303,6 +401,34 @@ impl NativeBatchSnapshot {
             .ok_or_else(|| DataFusionError::Plan("target table has no path".into()))?;
         let store = state.runtime_env().object_store(path.object_store())?;
         let catalog = provider.client.vector_index_catalog();
+        // Cheap current-head read first: a burst of queries at one data/index
+        // version reuses the prepared snapshot instead of re-reading the full
+        // segment/file metadata and re-acquiring the read lease per call.
+        let heads = provider
+            .client
+            .vector_batch_heads(&provider.table_info.table_id)
+            .await
+            .map_err(metadata_error)?
+            .ok_or_else(|| {
+                DataFusionError::Execution("batch target no longer exists".into())
+            })?;
+        if !heads.available {
+            return Err(DataFusionError::Execution(
+                "target vector index is unavailable".into(),
+            ));
+        }
+        // Only cache layouts whose shards are visible under the canonical
+        // prefix: a legacy file-derived layout would not be represented in the
+        // head token, so a cache hit could outlive a maintenance publication
+        // without any data-version change to invalidate it.
+        let cacheable = !heads.shards.is_empty();
+        let cache_key = batch_snapshot_cache_key(&heads, column);
+        if cacheable
+            && let Some(snapshot) =
+                cached_batch_snapshot(&heads.table_id, &cache_key)
+        {
+            return Ok(snapshot);
+        }
         for attempt in 0..3 {
             let metadata = provider
                 .client
@@ -400,7 +526,7 @@ impl NativeBatchSnapshot {
                     ));
                 }
                 let segments = super::segment_entries(view);
-                validate_coverage(&files, &segments)?;
+                validate_coverage(&files, view)?;
                 shards.push(NativeBatchShardDescriptor {
                     index_prefix: prefix,
                     commit_id: view.commit_id,
@@ -425,7 +551,7 @@ impl NativeBatchSnapshot {
                 Err(LakeSoulMetaDataError::CommitConflict(_)) if attempt < 2 => continue,
                 Err(error) => return Err(metadata_error(error)),
             };
-            return Self::with_lease(
+            let snapshot = Self::with_lease(
                 NativeBatchSnapshotDescriptor {
                     table_id: metadata.table_info.table_id.clone(),
                     table_path: metadata.table_info.table_path.clone(),
@@ -446,7 +572,15 @@ impl NativeBatchSnapshot {
                 },
                 store,
                 lease,
-            );
+            )?;
+            if cacheable {
+                remember_batch_snapshot(
+                    &heads.table_id,
+                    &cache_key,
+                    Arc::clone(&snapshot),
+                );
+            }
+            return Ok(snapshot);
         }
         unreachable!("bounded snapshot retry loop returns")
     }

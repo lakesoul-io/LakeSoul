@@ -720,6 +720,34 @@ pub struct VectorBatchMetadata {
     >,
 }
 
+/// Lightweight head of one vector batch snapshot.
+///
+/// The native batch path prepares a full snapshot (data file list, index
+/// segment descriptors, read leases) before it can answer a search. Re-reading
+/// that heavy metadata on every query makes the per-query cost grow with the
+/// number of data commits a long upsert stream has produced. This compact view
+/// is the cache key: partitions, per-shard commit identities and the vector
+/// index epoch decide whether a previously prepared snapshot is still current.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VectorBatchHeads {
+    pub table_id: String,
+    pub table_path: String,
+    pub schema_identity: String,
+    pub epoch: i64,
+    pub available: bool,
+    pub partitions: Vec<(String, i32)>,
+    pub shards: std::collections::BTreeMap<String, VectorBatchShardHead>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VectorBatchShardHead {
+    pub commit_id: i64,
+    pub generation: u64,
+    pub version: u64,
+    pub mutation_head: Option<String>,
+    pub mutation_records: u32,
+}
+
 /// Observable result of a metadata commit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CommitOutcome {
@@ -4295,6 +4323,109 @@ impl MetaDataClient {
             partitions,
             data_files,
             index_views,
+        }))
+    }
+
+    /// Read the compact head of a vector batch table (see [`VectorBatchHeads`]).
+    ///
+    /// One short read-only transaction: table identity, partition versions and
+    /// the current commit of every vector shard, without the segment JSON lists
+    /// that make [`Self::vector_batch_metadata`] expensive on long indexes.
+    pub async fn vector_batch_heads(
+        &self,
+        table_id: &str,
+    ) -> Result<Option<VectorBatchHeads>> {
+        let client = self.client.lock().await.primary_only();
+        let mut conn = client.get(QueryType::RO).await?;
+        let tx = conn
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await?;
+        let Some(row) = tx
+            .query_opt(
+                "select table_path, properties, table_schema,                     table_schema_arrow_ipc_json_hash                  from table_info where table_id = $1",
+                &[&table_id],
+            )
+            .await?
+        else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let table_path: String = row.get(0);
+        let properties: serde_json::Value = row.get(1);
+        let table_schema: String = row.get(2);
+        let schema_hash: Option<String> = row.get(3);
+        let epoch = match properties.get("vector_index_epoch") {
+            None => 0,
+            Some(serde_json::Value::Number(number)) => {
+                number.as_i64().unwrap_or_default()
+            }
+            Some(serde_json::Value::String(raw)) => {
+                raw.parse::<i64>().unwrap_or_default()
+            }
+            Some(_) => 0,
+        };
+        let available = match properties
+            .get("vector_index_available")
+            .and_then(serde_json::Value::as_bool)
+        {
+            Some(flag) => flag,
+            None => {
+                let deferred = ["vector_index_maintenance", "index_maintenance"]
+                    .iter()
+                    .filter_map(|key| {
+                        properties.get(*key).and_then(serde_json::Value::as_str)
+                    })
+                    .any(|mode| mode.eq_ignore_ascii_case("deferred"));
+                !deferred
+            }
+        };
+        let partitions = tx
+            .query(
+                "select distinct on (partition_desc) partition_desc, version                  from partition_info where table_id = $1                  order by partition_desc, version desc",
+                &[&table_id],
+            )
+            .await?
+            .into_iter()
+            .map(|row| (row.get::<_, String>(0), row.get::<_, i32>(1)))
+            .collect::<Vec<_>>();
+        let prefix_root = format!(
+            "{}/_vector_index/",
+            crate::index_catalog::normalize_index_prefix(&table_path)
+        );
+        let rows = tx
+            .query(
+                "select s.index_prefix, c.commit_id, c.generation, c.version,                     c.mutation_head, c.mutation_records                  from public.index_shard s join lateral (                     select commit_id, generation, version, mutation_head,                         mutation_records                     from public.index_commit ci                     where ci.shard_id = s.shard_id and ci.superseded_at is null                     order by ci.generation desc, ci.version desc limit 1                  ) c on true                  where s.kind = 'vector'                    and left(s.index_prefix, length($1)) = $1",
+                &[&prefix_root],
+            )
+            .await?;
+        let mut shards = std::collections::BTreeMap::new();
+        for row in rows {
+            shards.insert(
+                row.get::<_, String>(0),
+                VectorBatchShardHead {
+                    commit_id: row.get(1),
+                    generation: u64::try_from(row.get::<_, i64>(2))
+                        .unwrap_or_default(),
+                    version: u64::try_from(row.get::<_, i64>(3))
+                        .unwrap_or_default(),
+                    mutation_head: row.get(4),
+                    mutation_records: u32::try_from(row.get::<_, i32>(5))
+                        .unwrap_or_default(),
+                },
+            );
+        }
+        tx.commit().await?;
+        Ok(Some(VectorBatchHeads {
+            table_id: table_id.to_string(),
+            table_path,
+            schema_identity: schema_hash.unwrap_or(table_schema),
+            epoch,
+            available,
+            partitions,
+            shards,
         }))
     }
 

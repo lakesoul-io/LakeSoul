@@ -121,3 +121,6 @@ agent_export/
 
 # Local benchmark raw data / scripts (not published)
 rust/lakesoul-vector/ann-benchmarks/
+
+# Process-level vector SSD cache (defaults to the working directory)
+/lakesoul_cache_dir/
