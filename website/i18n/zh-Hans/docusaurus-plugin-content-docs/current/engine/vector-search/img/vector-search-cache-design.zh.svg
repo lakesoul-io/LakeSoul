@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="750" viewBox="0 0 1180 750" role="img" aria-label="向量缓存设计 L1/L2/L3 与查找路径">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#5b6573"/></marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#4f7fc4"/></marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#3f8f63"/></marker>
+    <style>
+      .title { font: 600 18px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2937; }
+      .h { font: 600 14.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2937; }
+      .t { font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #374151; }
+      .s { font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #5b6573; }
+      .mono { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #5b6573; }
+      .band { font: 600 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #6b7280; letter-spacing: .08em; }
+    </style>
+  </defs>
+  <text class="title" x="36" y="40">向量缓存设计：L1 / L2 / L3 与一次 cluster 加载的查找路径</text>
+  <text class="s" x="36" y="62">缓存只影响速度，对象存储是唯一事实来源；任何一层缺失都会逐层回退，正确性不变。</text>
+
+  <rect x="36" y="84" width="360" height="300" rx="14" fill="#eef4ff" stroke="#6b9bd2"/>
+  <text class="band" x="54" y="106">L1 · 进程内存</text>
+  <text class="mono" x="54" y="126">LAKESOUL_VECTOR_MEMORY_BYTES ≈ 512MiB</text>
+  <rect x="54" y="138" width="324" height="54" rx="8" fill="#ffffff" stroke="#c7d9f2"/>
+  <text class="h" x="68" y="160">cluster cache（按需加载的簇）</text>
+  <text class="s" x="68" y="180">按 commit_id 失效 · singleflight · 字节 LRU</text>
+  <rect x="54" y="200" width="324" height="54" rx="8" fill="#ffffff" stroke="#c7d9f2"/>
+  <text class="h" x="68" y="222">decoded block（exact 候选）</text>
+  <text class="s" x="68" y="242">(source_hash, field_hash, block_id) · 约 30% 预算</text>
+  <rect x="54" y="262" width="324" height="54" rx="8" fill="#ffffff" stroke="#c7d9f2"/>
+  <text class="h" x="68" y="284">snapshot / block source / 句柄</text>
+  <text class="s" x="68" y="304">查询计划复用 · 不可变文件句柄无需失效</text>
+  <text class="s" x="54" y="340">预算拆分：cluster ≈60% · block ≈30% · snapshot ≈10%</text>
+  <text class="s" x="54" y="360">可用 LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES 等覆盖</text>
+
+  <rect x="410" y="84" width="340" height="300" rx="14" fill="#e8f7ee" stroke="#7fc49a"/>
+  <text class="band" x="428" y="106">L2 · 本地 SSD（IndexSsdCache）</text>
+  <text class="mono" x="428" y="126">LAKESOUL_INDEX_SSD_BYTES ≈ 1GiB</text>
+  <rect x="428" y="138" width="304" height="82" rx="8" fill="#ffffff" stroke="#bfe3cd"/>
+  <text class="h" x="442" y="160">不可变索引文件</text>
+  <text class="s" x="442" y="180">整文件缓存：segment · mutation · selector</text>
+  <text class="s" x="442" y="200">临时文件 → fsync → 原子 rename</text>
+  <rect x="428" y="230" width="304" height="64" rx="8" fill="#ffffff" stroke="#bfe3cd"/>
+  <text class="h" x="442" y="252">命中方式：mmap 零拷贝</text>
+  <text class="s" x="442" y="272">core 常驻 L1，ex 载荷按偏移切片，仅在候选时读取</text>
+  <rect x="428" y="304" width="304" height="58" rx="8" fill="#ffffff" stroke="#bfe3cd"/>
+  <text class="h" x="442" y="326">eviction / 重启</text>
+  <text class="s" x="442" y="346">按字节 LRU 删除本地文件；进程重启后惰性 adopt / 裁剪</text>
+
+  <rect x="764" y="84" width="380" height="300" rx="14" fill="#f8fafc" stroke="#9aa1ab"/>
+  <text class="band" x="782" y="106">L3 · 对象存储（source of truth）</text>
+  <rect x="782" y="138" width="344" height="96" rx="8" fill="#ffffff" stroke="#d5dbe3"/>
+  <text class="h" x="798" y="162">_vector_index 对象</text>
+  <text class="s" x="798" y="184">pack / cluster segment / selector / mutation</text>
+  <text class="s" x="798" y="204">冷 shard 可能只读一次</text>
+  <text class="s" x="798" y="222">需要本地缓存时用 L2，不重复进数据湖 page cache</text>
+  <rect x="782" y="246" width="344" height="76" rx="8" fill="#ffffff" stroke="#d5dbe3"/>
+  <text class="h" x="798" y="270">候选行读取</text>
+  <text class="s" x="798" y="292">exact rerank 走 raw store alias</text>
+  <text class="s" x="798" y="312">大量一次性小 range，不做页缓存记账</text>
+
+  <rect x="36" y="404" width="1108" height="164" rx="14" fill="#fff7e8" stroke="#e2c27a"/>
+  <text class="band" x="54" y="426">一次查询的 cluster 加载路径</text>
+  <rect x="54" y="438" width="196" height="52" rx="8" fill="#ffffff" stroke="#e2c27a"/>
+  <text class="h" x="68" y="460">1 · resolve commit</text><text class="s" x="68" y="478">得到 commit_id</text>
+  <path d="M 250 464 L 286 464" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="292" y="438" width="208" height="52" rx="8" fill="#ffffff" stroke="#e2c27a"/>
+  <text class="h" x="306" y="460">2 · 查 L1 cluster cache</text><text class="s" x="306" y="478">key 含 commit_id</text>
+  <path d="M 500 464 L 536 464" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="542" y="438" width="208" height="52" rx="8" fill="#ffffff" stroke="#e2c27a"/>
+  <text class="h" x="556" y="460">3 · 查 L2 文件</text><text class="s" x="556" y="478">命中 → mmap</text>
+  <path d="M 750 464 L 786 464" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="792" y="438" width="208" height="52" rx="8" fill="#ffffff" stroke="#e2c27a"/>
+  <text class="h" x="806" y="460">4 · 回源 L3</text><text class="s" x="806" y="478">下载并回填 L2</text>
+  <path d="M 1000 464 L 1036 464" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="1042" y="438" width="86" height="52" rx="8" fill="#ffffff" stroke="#e2c27a"/>
+  <text class="h" x="1052" y="460">5 · 解码</text><text class="s" x="1052" y="478">填 L1</text>
+  <text class="t" x="54" y="520">并行 miss 由 singleflight 合并；commit 前进后旧 cluster 条目不再命中，新 commit 重新加载并替换。</text>
+  <text class="t" x="54" y="542">L2 命中：单 segment 簇 core 进 L1、ex 保留 mmap 偏移；未命中或多 segment 簇整段 resident 解码。</text>
+
+  <rect x="36" y="588" width="1108" height="138" rx="14" fill="#f5f0ff" stroke="#a98bd6"/>
+  <text class="band" x="54" y="610">失效与一致性</text>
+  <text class="t" x="54" y="634">commit 前进（增量 / rebalance / rebuild / repack）：L1 按新 commit_id 重新加载；L2 旧文件由 LRU 淘汰（不可变对象，不原地修改）。</text>
+  <text class="t" x="54" y="656">drop index：按 prefix 清理 L1 index / lazy shard / snapshot；旧对象由 GC 与 LRU 回收。</text>
+  <text class="t" x="54" y="678">进程重启：L1 全清；L2 不跨进程复用，首次访问按 mtime 与预算惰性 adopt / 裁剪。</text>
+  <text class="s" x="54" y="700">所有缓存条目都可以随时丢弃并从 L3 重建；缓存未命中/损坏只会变慢，不会改变查询结果。</text>
+</svg>

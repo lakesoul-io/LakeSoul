@@ -228,6 +228,8 @@ if pending 非空:
 | L2 | **索引段缓存 IndexSsdCache**（不可变 v2 segment 字节，启用 core/ex 拆分） | 本地 SSD（默认 `<LAKESOUL_CACHE_PATH>/index-cache`） | 向量 L2：索引段命中后 mmap，core 常驻 + ex 零拷贝 |
 | L3 | 数据文件与 `_vector_index/` 对象 | 对象存储 | source of truth |
 
+![缓存机制总览：L1 cluster/snapshot/decoded block、L2 不可变索引段缓存（mmap）、L3 对象存储，以及一次 cluster 加载的查找/回退路径](./img/vector-search-cache-design.zh.svg)
+
 L1 / L2 只影响速度，对象存储是唯一事实来源；所有缓存条目都可以在任意时刻丢弃并从 L3 重新构建。
 
 > 术语：**向量检索的两级缓存 = L1（进程内存）+ L2（索引段缓存，`LAKESOUL_INDEX_SSD_BYTES`）**。数据湖自身的缓存（`LAKESOUL_CACHE_*`）不在本页范围内，见[配置](configuration.md)。
@@ -241,11 +243,11 @@ L1 / L2 只影响速度，对象存储是唯一事实来源；所有缓存条目
 - **带宽压缩**：ex 载荷留在 L2（不可变 v2 segment 文件，`mmap` 零拷贝），只有候选向量才读取；full-precision 行只在 exact rerank 时按 block 读取；
 - **逐层回退**：L1 未命中先查 L2 本地文件（`mmap`），再回源对象存储；任何一层缺失都不影响正确性。
 
-![向量检索两级缓存：L1 进程内存、L2 索引段缓存（本地 SSD）、L3 对象存储](/img/vector-cache-tiers.zh.svg)
+![向量检索两级缓存：L1 进程内存、L2 索引段缓存（本地 SSD）、L3 对象存储](./img/vector-cache-tiers.zh.svg)
 
 单次查询的簇加载路径：
 
-![单次查询的簇加载路径：L2（索引段缓存）命中走 mmap 零拷贝，未命中回退 resident](/img/vector-cache-load-path.zh.svg)
+![单次查询的簇加载路径：L2（索引段缓存）命中走 mmap 零拷贝，未命中回退 resident](./img/vector-cache-load-path.zh.svg)
 
 ### 5.1 L1：进程内存缓存
 
