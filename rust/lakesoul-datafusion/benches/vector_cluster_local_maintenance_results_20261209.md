@@ -711,3 +711,16 @@ Python 进程与 worker 同时启用 `LAKESOUL_INDEX_SSD_BYTES=1GiB`，每个阶
 - maintenance p99 优于 rebuild（66.89 vs 74.69 ms）；
 - recall 差 **0.1pt**（0.985 vs 0.986），在 0.5pt 预算内；
 - 结论：查询路径修复后，maintenance 在 30k/100k 上不再慢于 rebuild。
+
+## 40. 通用化自动维护策略（本轮）
+
+不再依赖“按数据集/按 probe 加分支”，统一为与数据规模无关的策略：
+
+| 机制 | 触发条件 | 说明 |
+|---|---|---|
+| native batch 可用性 | 任意发布成功后 | 统一写 canonical coverage + `vector_index_available`，catch-up/rebalance/repack/rebuild 无差别 |
+| 自动 rebalance | 表属性 `vector_maintenance_mode=balanced` | 仅当 `max cluster > 2×avg` 且有 `<0.5×avg` 小簇时才成对 split/merge，阈值是比例、与行数无关 |
+| 自动 repack | `version > LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS`（默认 16） | 用 generation 内版本数衡量对象膨胀，与数据集大小无关；可用 env 调整/关闭 |
+| split/merge/reassign | 显式 env（人工/运维动作） | 保留可控入口 |
+
+验证：一个 balanced 30k 表在不设置 `LAKESOUL_VECTOR_CLUSTER_REBALANCE` 的情况下，10 次 maintenance 自动产生 **11 个 version** 的布局发布（generation 2），说明自动 rebalance 生效；随后 rebuild 阶段三阶段 native batch 计数保持一致。

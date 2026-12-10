@@ -1627,8 +1627,15 @@ pub async fn consolidate_claimed_vector_clusters(
             let Some(view) = snapshot.index_views.get(&prefix) else {
                 continue;
             };
+            let auto_repack_versions = std::env::var("LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(16);
             if std::env::var("LAKESOUL_VECTOR_CLUSTER_REPACK")
                 .is_ok_and(|value| value == "1")
+                || (balanced_policy_enabled(&table.properties)
+                    && auto_repack_versions > 0
+                    && view.version > auto_repack_versions)
             {
                 let source = IndexStore::new(store.clone(), prefix.clone());
                 let header = IndexHeader::deserialize(&view.header)?;
@@ -1921,6 +1928,7 @@ pub async fn consolidate_claimed_vector_clusters(
             }
             if std::env::var("LAKESOUL_VECTOR_CLUSTER_REBALANCE")
                 .is_ok_and(|value| value == "1")
+                || balanced_policy_enabled(&table.properties)
             {
                 // Balance-aware paired maintenance: split the hot cluster and
                 // merge two small clusters in one publication, so nlist stays
