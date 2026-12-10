@@ -751,3 +751,30 @@ Python 进程与 worker 同时启用 `LAKESOUL_INDEX_SSD_BYTES=1GiB`，每个阶
 - recall 三者完全一致 **0.9655**，无退化；
 - 维护耗时 15.7 s，远小于 rebuild 49.0 s；
 - 结论：通用策略在 1M 数据上同样成立，不存在按数据集分支。
+
+## 43. 四数据集 upsert + compaction 验证（本轮）
+
+每个数据集 100k base、4 hash bucket、nlist=1024、top-100、3 轮 upsert（每轮 1000 override + 1000 append random）、随后 rebuild（compaction）+ GC。所有表由 harness 自清理。
+
+| 数据集 | dim/metric | baseline recall | upsert 后 recall | rebuild 后 | GC 后 | 索引字节/对象 |
+|---|---|---:|---:|---:|---:|---:|
+| SIFT | 128 / L2 | 0.9842 | 0.9841 / 0.9769 / 0.9773 | **0.9827** | 0.9827 | 28.8 MB / 4 |
+| GLOVE | 200 / IP | 0.8689 | 0.8680 / 0.8682 / 0.8701 | **0.8836** | 0.8836 | 49.0 MB / 4 |
+| DEEP | 96 / IP | 0.9843 | 0.9836 / 0.9799 / **0.9634** | **0.9819** | 0.9819 | 28.8 MB / 4 |
+| GIST | 960 / L2 | 0.9608 | 0.9610 / 0.9625 / 0.9629 | **0.9756** | 0.9756 | 183.0 MB / 4 |
+
+构建/维护耗时（python upsert harness）：
+
+| 数据集 | write | build | rebuild | GC |
+|---|---:|---:|---:|---:|
+| SIFT | 1.1 s | 5.6 s | 6.1 s | 0.66 s |
+| GLOVE | 2.3 s | 7.2 s | 9.5 s | 0.66 s |
+| DEEP | 0.9 s | 2.7 s | 2.4 s | 0.58 s |
+| GIST | 12.3 s | 41.5 s | 43.7 s | 0.69 s |
+
+结论与发现：
+
+- **compaction/rebuild 能恢复甚至提升 recall**：SIFT 回到 0.9827，DEEP 回到 0.9819，GLOVE/GIST 还提升 1.5pt；
+- GLOVE/GIST 的 delta upsert recall 稳定；**SIFT/DEEP 在 3 轮后出现 0.7–2.1pt 下降**（DEEP 最明显）；
+- 把 DEEP 的 `max_delta_ratio` 收紧到 0.2 再跑 5 轮：仍从 0.9843 降到 0.9683（rebuild 后 0.9824），说明**按 cluster 的 delta 比率**对“随机/均匀漂移”不敏感，auto rebuild 不触发；
+- 通用改进方向：增加 **shard 级全局 delta/base 比率**作为 rebuild 触发（与数据集无关），而不是只依赖 per-cluster 比率；在触发前按 policy 定期 rebuild，避免 SIFT/DEEP 类数据在 upsert 长跑中 recall 缓慢下滑。
