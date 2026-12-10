@@ -87,6 +87,8 @@ table property, and the resident maintenance worker.
 | `vector_index_maintenance` | unset (inline) | Set to `deferred` to commit data only and build pending shards later with `table.build_vector_index()` |
 | `rebuild_mode` (per index entry) | `auto` | `auto` re-clusters a shard when a cluster crosses `max_delta_ratio`; `none` only appends deltas |
 | `max_delta_ratio` (per index entry) | `1.0` | Per-cluster trigger for the rebuild policy: `delta_vectors / base_vectors > max_delta_ratio` |
+| `shard_max_delta_ratio` (per index entry) | `0.1` | Shard-level uniform-drift trigger. On worker-managed (`deferred`) balanced tables this is the only whole-shard retrain trigger; `0` disables it |
+| `vector_maintenance_mode` | unset | Set to `balanced` to let the worker enforce the layout invariants below |
 
 The worker is configured with a profile; the rest are advanced overrides that
 stay available for individual tuning:
@@ -103,6 +105,27 @@ stay available for individual tuning:
 Fixed internal budgets (not user-facing): at most 4 runs per publication, 4 MiB
 metadata per publication, 8 shards per claim, 2 attempts per shard. Whole-claim
 and per-shard durations are bounded as well.
+
+### Bounded segments and local rewrites
+
+The maintenance worker keeps a layout invariant instead of rewriting the shard
+on every write batch:
+
+- A cluster's query-visible segments stay at or below `K` (`--max-segments-per-cluster`,
+  `2` in the maintenance profile). When delta runs push a cluster over `K`, the
+  worker compacts that cluster's runs into one new segment and publishes an
+  atomic same-generation layout replacement — LIRE-style local rewrite, not a
+  whole-shard rebuild.
+- `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` (default `8`), `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS`
+  (default `8`) and `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` (default `2`) bound
+  object growth and the mutation patch chain; a repack applies the mutations,
+  clears the chain and bumps the generation so vector GC can reclaim the old one.
+- On a worker-managed table (`vector_index_maintenance=deferred` with
+  `vector_maintenance_mode=balanced`) localized per-cluster drift is handled by
+  that local rewrite phase. The whole shard is retrained only when the
+  shard-level `shard_max_delta_ratio` is exceeded — a periodic, size-independent
+  quality reset. Inline tables keep the per-cluster `max_delta_ratio` rebuild
+  because no worker maintains their layout.
 
 ### Recommended operating model
 

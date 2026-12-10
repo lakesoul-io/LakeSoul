@@ -3012,8 +3012,9 @@ mod policy_tests {
                 delta_vectors: 0,
             })
             .collect();
+        // 10x drift in 5 clusters, still ~4.9% of the shard's base vectors.
         for cluster in stats.iter_mut().take(5) {
-            cluster.delta_vectors = 10_000;
+            cluster.delta_vectors = 1_000;
         }
         assert!(!drift_rebuild_required(&stats, 1.0, 0.1, true));
         // Inline tables keep the per-cluster trigger.

@@ -909,3 +909,44 @@ SIFT 100k、6 轮 upsert、warmup 后统计（一次只跑一个实验）：
 - 修复前 upsert-3 的 p50 2.3 s / p99 7.5 s（mutation 导致 native batch fallback）消失；
 - 现在 p50 45→72 ms、p99 49–108 ms，无秒级尖峰；recall 稳定；
 - 剩余 p50 缓慢上升来自 delta segment 数量随轮次增长——即下一阶段的 **K-segment 有界 + dirty-cluster COW local rewrite** 要解决的问题。
+
+## 52. bounded consolidation 正确性修复 + SIFT 100k 20 轮长跑（本轮）
+
+### 两个会让维护永久失败的正确性 bug
+
+30k 以下从未触发（cluster 段数没超过 K），一旦长跑中出现 `max_cluster_segments > K`，bounded consolidation 会在同一 claim 上反复失败，队列被 drain，索引停止更新，查询**静默 fallback 到精确扫描**：
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| `invalid vector index rotation byte count`，claim 永久失败 | `read_header` 按 v2 计算 header 总长（40+rotator），而当前写入的 header 是 v3（多 1 字节 selector flag + 可选 path） | 只约束 rotator 声明长度，尾部布局交给 `IndexHeader::deserialize` 校验（CRC） |
+| `Object at .../pack_xxx.seg#0:15532 not found` | 对 packed layout 的段引用（`<pack>#<offset>:<len>`）直接 `head` 对象键 | 改用 pack-aware 的 `IndexStore::segment_len`；packed 引用不再当对象键校验 |
+| `encoded run segment size does not match its entry` | `encoded_run_segment_bytes` 仍按 v1 布局估算（少算 48 字节 trailer、per-vector CRC 等） | 按 v2 布局修正常量，并加「估算 == 实际 serialize 长度」的回归测试 |
+
+实测：修复前 SIFT 100k 第 2 轮后 p50 从 14 ms 掉到 **3215 ms**（fallback 精确扫描），且此后每轮都不恢复；修复后同条件 p50 12.5–17.8 ms，无 fallback。
+
+### 局部漂移不再触发整 shard 重训
+
+worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_mode=balanced`）此前只要任一 cluster 的 `delta/base > max_delta_ratio` 就整 shard 重训；长跑中随机 append 会集中落在少数 cluster（实测 5/1024 个 cluster，最大 ratio 103），于是每 1–2 轮就全量重建一次。
+
+现在：局部漂移交给同 claim 内的 bounded local rewrite（同一 generation 原子替换），只有 shard 级 `shard_max_delta_ratio` 被超过才重训全部 centroid（inline 表仍保留 cluster 级重建）。判定抽为 `drift_rebuild_required` / `deferred_worker_owns_index` 并加单测。
+
+### SIFT 100k、20 轮连续 upsert（deferred + worker daemon，profile=maintenance）
+
+参数：nlist=1024、nprobe=128、每轮 1000 override + 1000 append、`shard_max_delta_ratio=0.1`、warmup 后采 200 query。
+
+| 轮次 | p50 | p99 | recall | max seg/cluster | 总段数 | generation |
+|---:|---:|---:|---:|---:|---:|---|
+| baseline | 28.1 | 94.5 | 0.9830 | 1 | 4096 | 2 |
+| 1 | 30.2 | 38.1 | 0.9827 | 2 | 4109 | 2 |
+| 5 | 41.1 | 46.0 | 0.9825 | 2 | 4111 | 2 |
+| 7 | 46.4 | 49.3 | 0.9830 | 1 | 4096 | 3 |
+| 10 | 57.8 | 61.8 | 0.9833 | 2 | 4430 | 3 |
+| 14 | 65.4 | 69.9 | 0.9841 | 1 | 4096 | 4 |
+| 20 | 91.3 | 111.0 | 0.9834 | 3 | 4718 | 4 |
+
+结论：
+
+- **段数上界成立**：每 cluster 查询可见段数始终 ≤ K（K=2，偶发 3 后下一轮被合回），不随 upsert 轮次增长；
+- **recall 不退化**：全程 0.9825–0.9841，baseline 0.9830，最终 rebuild 0.9844；
+- **仍存在的退化**：p50 单调上升（28→91 ms，3.2×）。原因是 run 合并只能合并 delta run，不能把 base+delta 折叠成一份 base；一轮内未被 folds 的 cluster 会长期保持“base + 1 delta”两段，probe 到这些 cluster 时多一次对象读 + 解码 + mutation 应用。行数增长（+20%）只能解释其中一小部分。
+- 下一步：把 per-cluster COW rewrite（`compact_encoded_cluster`，已在 worker 中实现但仅 env 显式开启、每次只重写 1 个 cluster）接入 watermark 驱动的默认路径，并让它按预算批量折叠 dirty cluster，才能把 p50 拉平。

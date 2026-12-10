@@ -74,7 +74,9 @@ catalog.create_table(
 `vector_maintenance_mode=balanced` 的表会由 worker 自动执行：
 
 - **rebalance**：hot cluster > 2×avg 时 split，small cluster < 0.5×avg 时 merge，一次发布内成对完成并保持 nlist；
-- **repack**：generation 内 `version > 8` 时自动把 shard 打包为 1 个 pack（应用 mutation、清空链、generation+1）；
+- **局部重构（默认路径）**：`vector_index_maintenance=deferred` 的表由 worker 发布带 source proof 的索引；当某个 cluster 的段数超过目标 `K`、delta/base 超阈值或 mutation 记录超阈值时，worker 在同一 generation 内把该 cluster 的 delta run 合并为一份新 segment（原子 layout replacement），**不重写整个 shard**；
+- **整 shard 重训只用于全局漂移**：deferred + balanced 的表只有在 shard 级 `shard_max_delta_ratio` 被超过时才重训全部 centroid（周期性质量重置，阈值是比例、与数据量无关）；inline 表仍按 `max_delta_ratio` 的 cluster 级触发重建，因为其布局没有其他维护者；
+- **repack**：generation 内 `version > 8`、`mutation_records > 8` 或任一 cluster 段数 > `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2）时，自动把 shard 打包为 1 个 pack（应用 mutation、清空链、generation+1）；
 - **GC**：回收旧 generation 的 pack/segment/staging 对象与不再被任何 commit 引用的 selector。
 
 ### worker 与显式维护
@@ -110,6 +112,8 @@ lakesoul-vector-maintenance --table-id <table_id> --gc-vector-index-pages \
 | `LAKESOUL_VECTOR_CLUSTER_REWRITE` | 关 | `1`：worker 接管 cluster 局部维护 |
 | `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` / `LAKESOUL_VECTOR_MERGE_MAX_RATIO` | `0`（不限制） | split/merge 的 watermark 比例（相对 shard 平均行数） |
 | `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` | `8` | generation 内 version 超过该值时自动 repack；`0` 关闭 |
+| `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` | `8` | mutation 链记录数超过该值时自动 repack（折叠并清空链）；`0` 关闭 |
+| `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` | `2` | 任一 cluster 的查询可见段数超过 `K` 时自动 repack；`0` 关闭 |
 | `LAKESOUL_VECTOR_WORKER_TRACE` | 关 | `1`：打印维护决策与提交轨迹 |
 
 `split/merge/reassign/rewrite/repack` 是显式开关；balanced 表不需要这些开关也能自动 rebalance + repack，但显式动作仍可用于运维调试。
