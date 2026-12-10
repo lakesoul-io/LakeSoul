@@ -174,6 +174,11 @@ supported for views; table rename is still refused.
 Dropping a base table does not cascade to dependent views; recreate or drop the
 view before dropping its source.
 
+Only a view's creator or a space administrator of its domain may replace, drop
+or rename it. `ALTER TABLE ... OWNER TO` transfers a table or view to another
+enabled user of its domain; the current owner or a space administrator performs
+the transfer.
+
 ## DROP TABLE
 
 ```sql

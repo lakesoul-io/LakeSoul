@@ -11,7 +11,9 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-`postgres-lakesoul` 提供 PostgreSQL wire 协议服务。本页只介绍该服务自身的认证与授权：如何启动服务、如何用 LakeSoul token 连接，以及域隔离、表级 `GRANT` / `REVOKE` 和 `CREATE USER` 的行为。
+`lakesoul pg_endpoint` 命令提供 PostgreSQL wire 协议服务。本页只介绍该服务自身的
+认证与授权：如何启动服务、如何用 LakeSoul token 连接，以及域隔离、表级
+`GRANT` / `REVOKE` 和 `CREATE USER` 的行为。
 
 这些控制背后的租户模型——域是什么、metadata 超级管理员是谁、如何创建域和工作空间管理员——见[工作空间与 RBAC](../../operations/workspace-and-rbac.md)。新部署请先按那一页完成域和管理员初始化。
 
@@ -53,19 +55,19 @@ TLS 用 `--tls-cert`/`--tls-key` 单独配置，见 [TLS](#tls)。
 要求 token：
 
 ```sh
-postgres-lakesoul ... --jwt-auth
+lakesoul pg_endpoint ... --jwt-auth
 ```
 
 要求 token 并隔离租户：
 
 ```sh
-postgres-lakesoul ... --jwt-auth --rbac
+lakesoul pg_endpoint ... --jwt-auth --rbac
 ```
 
 固定共享 cluster 的写入域：
 
 ```sh
-postgres-lakesoul ... --jwt-auth --rbac --rbac-domain team_a
+lakesoul pg_endpoint ... --jwt-auth --rbac --rbac-domain team_a
 ```
 
 ## TLS
@@ -73,7 +75,7 @@ postgres-lakesoul ... --jwt-auth --rbac --rbac-domain team_a
 服务端可以自己终止 TLS。需要同时提供 PEM 证书链和 PEM PKCS#8 私钥：
 
 ```sh
-postgres-lakesoul ... \
+lakesoul pg_endpoint ... \
   --tls-cert /etc/lakesoul/tls/server.crt \
   --tls-key  /etc/lakesoul/tls/server.key \
   --require-tls
@@ -247,11 +249,7 @@ pg-wire 的 metadata 账号需要 `CREATEROLE` 以及对 domain role 的 ADMIN O
 
 federation server 和 foreign table 使用与普通表相同的域默认规则：同域默认只读，public 对所有域只读；creator 和 domain admin 可写。`CREATE SERVER` 的创建者成为 owner；`CREATE FOREIGN TABLE` 需要 server 写权限和当前 namespace 写权限；server/foreign table 的 DDL、user mapping 和 DML 只有 creator/domain admin 可以执行。跨域 foreign table 不可见。
 
-`--rbac` 会把域写进每个后台查询（`job.queries.domain`），`job_key` 的唯一索引也包含域。已有的 4.x 元数据库必须先迁移，服务端才能提交作业：
-
-```sh
-python3 script/metadata_migrate.py migrate
-```
+`--rbac` 会把域写进每个后台查询（`job.queries.domain`），`job_key` 的唯一索引也包含域。
 
 ## Token 有效期
 

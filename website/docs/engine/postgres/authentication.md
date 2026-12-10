@@ -10,10 +10,10 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-`postgres-lakesoul` serves the PostgreSQL wire protocol. This page covers the
-server's own authentication and authorization: how to start the server, how a
-client connects with a LakeSoul token, and how domain isolation, table-level
-`GRANT` / `REVOKE` and `CREATE USER` behave.
+The `lakesoul pg_endpoint` command serves the PostgreSQL wire protocol. This
+page covers the server's own authentication and authorization: how to start the
+server, how a client connects with a LakeSoul token, and how domain isolation,
+table-level `GRANT` / `REVOKE` and `CREATE USER` behave.
 
 The tenant model behind these controls — what a domain is, who the metadata
 super administrator is, and how to create domains and workspace administrators
@@ -68,19 +68,19 @@ TLS is configured separately, with `--tls-cert`/`--tls-key`; see [TLS](#tls).
 Require a token:
 
 ```sh
-postgres-lakesoul ... --jwt-auth
+lakesoul pg_endpoint ... --jwt-auth
 ```
 
 Require a token and isolate tenants:
 
 ```sh
-postgres-lakesoul ... --jwt-auth --rbac
+lakesoul pg_endpoint ... --jwt-auth --rbac
 ```
 
 Pin the write domain of a shared cluster:
 
 ```sh
-postgres-lakesoul ... --jwt-auth --rbac --rbac-domain team_a
+lakesoul pg_endpoint ... --jwt-auth --rbac --rbac-domain team_a
 ```
 
 ## TLS
@@ -89,7 +89,7 @@ The server can terminate TLS itself. Both a PEM certificate chain and a PEM
 PKCS#8 private key are required:
 
 ```sh
-postgres-lakesoul ... \
+lakesoul pg_endpoint ... \
   --tls-cert /etc/lakesoul/tls/server.crt \
   --tls-key  /etc/lakesoul/tls/server.key \
   --require-tls
@@ -356,12 +356,7 @@ outside the domain are invisible, including in `pg_class` and
 `information_schema`.
 
 `--rbac` stores a domain on every detached job, in `job.queries.domain`, and the
-`job_key` unique index includes the domain. An existing 4.x metadata database
-must be migrated before the server starts jobs:
-
-```sh
-python3 script/metadata_migrate.py migrate
-```
+`job_key` unique index includes the domain.
 
 ## Token lifetime
 

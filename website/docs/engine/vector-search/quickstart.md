@@ -164,7 +164,7 @@ print(session.sql(sql).to_pydict())
 print(session.explain(sql))   # look for LakeSoulVectorSearchExec
 ```
 
-Through the `postgres-lakesoul` endpoint, the same query uses pgvector syntax:
+Through the PostgreSQL endpoint (`lakesoul pg_endpoint`), the same query uses pgvector syntax:
 
 ```sql
 SET ivfflat.probes = 2;

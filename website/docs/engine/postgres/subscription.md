@@ -10,7 +10,7 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-`postgres-lakesoul` can consume a PostgreSQL logical replication publication and
+`lakesoul pg_endpoint` can consume a PostgreSQL logical replication publication and
 write the changes into a LakeSoul CDC table. The subscription is
 defined from the PostgreSQL endpoint: `CREATE SUBSCRIPTION` validates the source
 and target, stores the definition and progress in the metadata PostgreSQL, and

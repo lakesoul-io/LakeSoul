@@ -8,7 +8,7 @@ This page is the reference for the LakeSoul vector-search surface. The index is
 an IVF + RaBitQ secondary index on a LakeSoul table; rows remain in the table's
 ordinary data files and are read through merge-on-read. The same table can be
 queried from Python, from DataFusion SQL, and from the pgvector-compatible
-`postgres-lakesoul` endpoint.
+PostgreSQL endpoint (`lakesoul pg_endpoint`).
 
 Start with the [quick start](quickstart.md) if you have not created a table yet.
 Index parameters and cache configuration live in
@@ -445,7 +445,7 @@ SET lakesoul_vector_search.exact_overfetch = 10;
 | `lakesoul_vector_search.deferred_payload` | `true` | Two-phase read of payload columns |
 | `lakesoul_vector_search.exact_overfetch` | `10` | Candidates per bucket in exact mode (`top_k * this`) |
 
-These settings are connection-local. The `postgres-lakesoul` endpoint also
+These settings are connection-local. The PostgreSQL endpoint (`lakesoul pg_endpoint`) also
 accepts pgvector's name for the probe count, `SET ivfflat.probes = N`.
 
 ### Multiple indexed columns in SQL
@@ -472,7 +472,7 @@ only). `EXPLAIN VERBOSE` shows the fused node as
 The table functions `lakesoul_vector_search_batch` and
 `lakesoul_vector_search_batch_from_table` run many queries in one SQL request
 over one table snapshot and one set of read leases, with bounded parallelism.
-Both are registered in DataFusion and in `postgres-lakesoul`.
+Both are registered in DataFusion and in `lakesoul pg_endpoint`.
 
 ```sql
 -- Inline JSON: query_id is the array position, starting at 0.
@@ -545,7 +545,7 @@ subject to the PostgreSQL connection's permissions.
 
 ## PostgreSQL (pgwire) compatibility
 
-`postgres-lakesoul` serves the pgvector SQL dialect over LakeSoul tables.
+`lakesoul pg_endpoint` serves the pgvector SQL dialect over LakeSoul tables.
 Tables can be created, written and indexed through the endpoint. The DDL side —
 `vector(n)`, `vector_index_columns`, `CREATE INDEX`, `ALTER TABLE` declarations,
 `REINDEX TABLE` and deferred maintenance — is collected in
@@ -555,7 +555,7 @@ Tables can be created, written and indexed through the endpoint. The DDL side �
 import psycopg
 
 conn = psycopg.connect("host=127.0.0.1 port=5433 user=lakesoul_test dbname=default")
-# 5433 is the port postgres-lakesoul was started with (see the PostgreSQL quick start)
+# 5433 is the port `lakesoul pg_endpoint` was started with (see the PostgreSQL quick start)
 conn.execute("SET ivfflat.probes = 64")
 rows = conn.execute(
     "SELECT id FROM documents ORDER BY embedding <-> '[1,0,0,0]' LIMIT 3"

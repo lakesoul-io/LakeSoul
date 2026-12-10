@@ -86,9 +86,9 @@ Create the local warehouse directory first:
 mkdir -p warehouse
 ```
 
-The `ghcr.io/lakesoul-io/lakesoul` image contains `postgres-lakesoul` and
-`lakesoul-worker`. It starts the endpoint by default and executes locally
-unless workers are configured.
+The `ghcr.io/lakesoul-io/lakesoul` image contains the `lakesoul` executable
+(endpoint, worker, subscriber and runners). It starts `lakesoul pg_endpoint` by
+default and executes locally unless workers are configured.
 
 ```bash
 docker run -d --name lakesoul-endpoint --network lakesoul \

@@ -143,9 +143,7 @@ deferred 向量声明初始是不可用的。runner 构建完成前，planner �
 返回正确结果。尚未构建的 deferred 文本索引会明确报告索引尚未构建，直到
 runner 完成构建。
 
-租约表由 `script/meta_init.sql` 和 metadata migration
-`V4000001__release_4_1_0.sql` 创建；升级已有 metadata 数据库时运行
-`script/metadata_migrate.py`。
+租约表由 `script/meta_init.sql` 创建。
 
 ## 被拒绝的形式
 

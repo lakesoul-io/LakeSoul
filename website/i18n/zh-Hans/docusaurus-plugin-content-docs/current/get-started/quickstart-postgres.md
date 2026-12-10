@@ -77,8 +77,9 @@ schema 会创建 `default` namespace。如果你已经有 PostgreSQL，直接对
 mkdir -p warehouse
 ```
 
-`ghcr.io/lakesoul-io/lakesoul` 镜像里有 `postgres-lakesoul` 和
-`lakesoul-worker`。默认启动端点；没有配置 worker 时在本地执行。
+`ghcr.io/lakesoul-io/lakesoul` 镜像里有 `lakesoul` 可执行文件（endpoint、worker、
+subscriber 和 runner），默认启动 `lakesoul pg_endpoint`；没有配置 worker 时在本地
+执行。
 
 ```bash
 docker run -d --name lakesoul-endpoint --network lakesoul \
