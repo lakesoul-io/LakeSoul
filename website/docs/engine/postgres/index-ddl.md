@@ -156,9 +156,7 @@ ordering. If a build fails, the declaration stays unavailable and the exact
 scan keeps answering. Text search on a not-yet-built deferred declaration
 reports that the index is not built until the runner has built it.
 
-The lease table is created by `script/meta_init.sql` and the metadata migration
-`V4000001__release_4_1_0.sql`; run `script/metadata_migrate.py` when
-upgrading an existing metadata database.
+The lease table is created by `script/meta_init.sql`.
 
 ## Refused forms
 

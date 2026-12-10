@@ -91,8 +91,10 @@ schema，但只有 owner 或所属 domain 的管理员可以在其中建对象�
   `CREATE INDEX`、`REINDEX`、IVM 维护、订阅、非 CDC `DELETE` 重写和 `TRUNCATE`
 - 显式事务块内的 `CREATE POLICY`、RLS 变更、`GRANT` 和 `REVOKE`；以及没有
   `--rbac` 时的上述语句
-- RLS 表上的 CDC / custom-merge legacy 全行 `INSERT ... ON CONFLICT DO UPDATE`
-  （通用 upsert 会应用 INSERT/UPDATE 策略；`RETURNING` 遵循 SELECT 策略和列级授权）
+- 调用者受 RLS 约束时，CDC 表（或使用 custom merge operator 的表）上的整行
+  `INSERT ... ON CONFLICT DO UPDATE`；owner、空间管理员或具有全局/域级 RLS bypass
+  的用户可以使用。非 CDC 表上的通用 upsert 会应用 INSERT/UPDATE 策略；
+  `RETURNING` 遵循 SELECT 策略和列级授权
 - 策略表达式中的子查询、聚合、窗口函数、集合返回函数和 volatile 函数
 - `GRANTED BY`、`AS GRANTOR`、`CURRENT GRANTS`；role 授权上的 `WITH ADMIN OPTION`
 - 无主键表、append-only 表上的 `UPDATE`，单源等值合并以外的

@@ -247,11 +247,7 @@ pg-wire 的 metadata 账号需要 `CREATEROLE` 以及对 domain role 的 ADMIN O
 
 federation server 和 foreign table 使用与普通表相同的域默认规则：同域默认只读，public 对所有域只读；creator 和 domain admin 可写。`CREATE SERVER` 的创建者成为 owner；`CREATE FOREIGN TABLE` 需要 server 写权限和当前 namespace 写权限；server/foreign table 的 DDL、user mapping 和 DML 只有 creator/domain admin 可以执行。跨域 foreign table 不可见。
 
-`--rbac` 会把域写进每个后台查询（`job.queries.domain`），`job_key` 的唯一索引也包含域。已有的 4.x 元数据库必须先迁移，服务端才能提交作业：
-
-```sh
-python3 script/metadata_migrate.py migrate
-```
+`--rbac` 会把域写进每个后台查询（`job.queries.domain`），`job_key` 的唯一索引也包含域。
 
 ## Token 有效期
 

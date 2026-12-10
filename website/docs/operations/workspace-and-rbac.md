@@ -200,13 +200,7 @@ metadata account to evaluate cross-workspace grants.
 
 ## Existing deployments
 
-For an existing 4.x deployment, apply the metadata migration first:
-
-```sh
-python3 script/metadata_migrate.py migrate
-```
-
-Then backfill the workspace registry and pg-wire user directory from existing
+To backfill the workspace registry and pg-wire user directory from existing
 `<workspace>_users` / `<workspace>_admins` role memberships:
 
 ```sh

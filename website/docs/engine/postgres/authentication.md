@@ -356,12 +356,7 @@ outside the domain are invisible, including in `pg_class` and
 `information_schema`.
 
 `--rbac` stores a domain on every detached job, in `job.queries.domain`, and the
-`job_key` unique index includes the domain. An existing 4.x metadata database
-must be migrated before the server starts jobs:
-
-```sh
-python3 script/metadata_migrate.py migrate
-```
+`job_key` unique index includes the domain.
 
 ## Token lifetime
 

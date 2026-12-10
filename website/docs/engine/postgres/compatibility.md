@@ -104,9 +104,11 @@ These return SQLSTATE `0A000` rather than being silently ignored:
   rewrite and `TRUNCATE` inside an explicit transaction block
 - `CREATE POLICY`, RLS changes, `GRANT` and `REVOKE` inside an explicit
   transaction block, and any of them without `--rbac`
-- the legacy full-row `INSERT ... ON CONFLICT DO UPDATE` on a CDC or
-  custom-merge table subject to RLS (the general upsert applies the INSERT and
-  UPDATE policies; `RETURNING` follows the `SELECT` policies and column grants)
+- the full-row `INSERT ... ON CONFLICT DO UPDATE` on a CDC table (or a table
+  with a custom merge operator) when the caller is subject to RLS; the owner,
+  a space administrator, or a global/domain-scoped RLS bypass user may use it.
+  The general upsert on a non-CDC table applies the INSERT and UPDATE policies;
+  `RETURNING` follows the `SELECT` policies and column grants
 - Policy expressions with subqueries, aggregates, window functions,
   set-returning functions or volatile functions
 - `GRANTED BY`, `AS GRANTOR` and `CURRENT GRANTS`; `WITH ADMIN OPTION` on role

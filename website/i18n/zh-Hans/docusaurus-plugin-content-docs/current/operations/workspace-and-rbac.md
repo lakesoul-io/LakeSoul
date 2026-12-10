@@ -139,13 +139,7 @@ lakesoul.current.domain=test_workspace
 
 ## 存量部署
 
-已有 4.x 部署先执行 metadata 迁移：
-
-```sh
-python3 script/metadata_migrate.py migrate
-```
-
-然后从现有的 `<workspace>_users` / `<workspace>_admins` role 成员关系回填工作空间注册表和 pg-wire 用户目录：
+从现有的 `<workspace>_users` / `<workspace>_admins` role 成员关系回填工作空间注册表和 pg-wire 用户目录：
 
 ```sh
 PGPASSWORD=lakesoul_test psql -h localhost -p 5432 -U lakesoul_test \

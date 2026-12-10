@@ -155,6 +155,10 @@ DROP VIEW large_orders;
 对视图执行 `DROP TABLE`、对表执行 `DROP VIEW` 返回 SQLSTATE `42809`。
 删除基表不会级联删除依赖视图；删除源表前请先删除或重建视图。
 
+只有视图的创建者或视图所在域的空间管理员可以替换、删除或重命名视图。
+`ALTER TABLE ... OWNER TO` 可以把表或视图转给同域的其他启用用户；当前 owner
+或空间管理员可以执行转交。
+
 ## DROP TABLE
 
 ```sql
