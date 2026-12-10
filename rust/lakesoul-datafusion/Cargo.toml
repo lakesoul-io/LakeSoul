@@ -66,13 +66,13 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.11"
 # tpch
-tpchgen = { git = "https://github.com/clflushopt/tpchgen-rs.git", rev = "46f3dca" }
-tpchgen-arrow = { git = "https://github.com/clflushopt/tpchgen-rs.git", rev = "46f3dca" }
+tpchgen = { git = "https://github.com/clflushopt/tpchgen-rs.git", rev = "7490bbd310cff0627a14762013582128d6b629e8" }
+tpchgen-arrow = { git = "https://github.com/clflushopt/tpchgen-rs.git", rev = "7490bbd310cff0627a14762013582128d6b629e8" }
 # federation
-datafusion-table-providers-adbc = { version = "=0.14.0", default-features = false }
-datafusion-table-providers-common = { version = "=0.14.0", default-features = false }
-adbc_core = "0.24"
-adbc_driver_manager = "0.24"
+datafusion-table-providers-adbc = { version = "=0.16.0", default-features = false }
+datafusion-table-providers-common = { version = "=0.16.0", default-features = false }
+adbc_core = "0.25"
+adbc_driver_manager = "0.25"
 r2d2 = "0.8"
 r2d2_adbc = "0.3.0"
 # observability

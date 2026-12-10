@@ -27,10 +27,11 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use tempfile::TempDir;
 use vortex::VortexSessionDefault;
 use vortex::array::VortexSessionExecute;
-use vortex::array::expr::stats::{Precision, Stat};
 use vortex::array::scalar::ScalarValue;
 use vortex::array::serde::SerializedArray;
+use vortex::array::stats::{Precision, Stat};
 use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::session::RuntimeSessionExt;
 use vortex::layout::LayoutRef;
@@ -163,10 +164,7 @@ async fn read_vortex_ids(path: &str) -> Vec<i64> {
     let mut ctx = session.create_execution_ctx();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.expect("chunk");
-        let arrow = session
-            .arrow()
-            .execute_arrow(chunk, None, &mut ctx)
-            .expect("arrow");
+        let arrow = chunk.execute_arrow(None, &mut ctx).expect("arrow");
         let batch = RecordBatch::from(arrow.as_struct().clone());
         let column = batch
             .column_by_name("id")
@@ -420,10 +418,7 @@ async fn read_vortex_id_payload(path: &str) -> Vec<(i64, String)> {
     let mut ctx = session.create_execution_ctx();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.expect("chunk");
-        let arrow = session
-            .arrow()
-            .execute_arrow(chunk, None, &mut ctx)
-            .expect("arrow");
+        let arrow = chunk.execute_arrow(None, &mut ctx).expect("arrow");
         let batch = RecordBatch::from(arrow.as_struct().clone());
         let ids = batch
             .column_by_name("id")
@@ -538,9 +533,8 @@ async fn read_zone_stats(
         )
         .expect("decode zone table");
     let mut ctx = session.create_execution_ctx();
-    let arrow = session
-        .arrow()
-        .execute_arrow(array, None, &mut ctx)
+    let arrow = array
+        .execute_arrow(None, &mut ctx)
         .expect("zone table to arrow");
     RecordBatch::from(arrow.as_struct().clone())
 }
@@ -581,9 +575,9 @@ async fn vortex_raw_copy_preserves_partial_zone_maps_and_file_stats() {
     assert_eq!(id_ranges.len(), 2, "update + partial base");
     for (index, range) in id_ranges.iter().enumerate() {
         let zoned = range.as_opt::<Zoned>().expect("zoned range");
-        assert_eq!(zoned.zone_len(), 512);
+        assert_eq!(zoned.zone_maps()[0].zone_len(), 512);
         let expected_zones = if index == 0 { 2 } else { 4 };
-        assert_eq!(zoned.nzones(), expected_zones);
+        assert_eq!(zoned.children().child_row_count(1) as usize, expected_zones);
         let range_children = range.children().expect("zoned children");
         let zones = read_zone_stats(&file, &range_children[1], &session).await;
         let mins = zones
@@ -608,7 +602,7 @@ async fn vortex_raw_copy_preserves_partial_zone_maps_and_file_stats() {
     }
 
     let statistics = file.footer().statistics().expect("file statistics");
-    let id_stats = &statistics.stats_sets()[0];
+    let id_stats = &statistics.get(0).0.to_stats_set();
     assert_eq!(
         id_stats.get(Stat::Min),
         Precision::Exact(ScalarValue::from(0i64))
@@ -622,7 +616,7 @@ async fn vortex_raw_copy_preserves_partial_zone_maps_and_file_stats() {
         Precision::Exact(ScalarValue::from(0u64))
     );
     assert_eq!(id_stats.get(Stat::Sum), Precision::Absent);
-    let payload_stats = &statistics.stats_sets()[1];
+    let payload_stats = &statistics.get(1).0.to_stats_set();
     assert!(matches!(
         payload_stats.get(Stat::Min),
         Precision::Inexact(_)
@@ -669,8 +663,8 @@ async fn vortex_raw_copy_single_partial_range_keeps_zone_map_and_stats() {
     let root = file.footer().layout();
     let fields = root.children().expect("root fields");
     let zoned = fields[0].as_opt::<Zoned>().expect("zoned partial field");
-    assert_eq!(zoned.zone_len(), 512);
-    assert_eq!(zoned.nzones(), 4);
+    assert_eq!(zoned.zone_maps()[0].zone_len(), 512);
+    assert_eq!(zoned.children().child_row_count(1) as usize, 4);
     let zoned_children = fields[0].children().expect("zoned children");
     let zones = read_zone_stats(&file, &zoned_children[1], &session).await;
     let mins = zones
@@ -689,7 +683,7 @@ async fn vortex_raw_copy_single_partial_range_keeps_zone_map_and_stats() {
     assert_eq!(maxes.values(), &[1_535, 2_047, 2_559, 3_071]);
 
     let statistics = file.footer().statistics().expect("file statistics");
-    let id_stats = &statistics.stats_sets()[0];
+    let id_stats = &statistics.get(0).0.to_stats_set();
     assert_eq!(
         id_stats.get(Stat::Min),
         Precision::Exact(ScalarValue::from(1_024i64))

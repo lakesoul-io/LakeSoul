@@ -413,7 +413,8 @@ impl PgParameters {
                 .options()
                 .execution
                 .time_zone
-                .clone()
+                .as_ref()
+                .map(|time_zone| time_zone.as_str().to_string())
                 .unwrap_or_else(|| "UTC".to_string());
         }
         // A value written by `set_config` is newer than both the startup

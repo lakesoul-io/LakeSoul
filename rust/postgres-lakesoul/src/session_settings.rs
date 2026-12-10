@@ -225,7 +225,8 @@ impl SessionDefaults {
             .options()
             .execution
             .time_zone
-            .as_deref()
+            .as_ref()
+            .map(|time_zone| time_zone.as_str())
             .unwrap_or(DEFAULT_TIME_ZONE)
     }
 
@@ -365,7 +366,8 @@ pub(crate) fn initialize_client_metadata(
         .options()
         .execution
         .time_zone
-        .clone()
+        .as_ref()
+        .map(|time_zone| time_zone.as_str().to_string())
         .unwrap_or_else(|| DEFAULT_TIME_ZONE.to_string());
     metadata.insert(TIMEZONE_METADATA_KEY.to_string(), time_zone.clone());
     let settings = session.settings.read();
@@ -614,6 +616,7 @@ impl SessionSettingsHook {
         if let Some(session) = client.session_extensions().get::<ConnectionSession>() {
             match reset {
                 Reset::ALL => session.session.parameters.reset_all(),
+                Reset::SessionAuthorization => {}
                 Reset::ConfigurationParameter(variable) => {
                     session
                         .session
@@ -639,6 +642,9 @@ impl SessionSettingsHook {
                 defaults.restore_all(context, client.metadata_mut())?;
                 Ok(Response::Execution(Tag::new("RESET")))
             }
+            Reset::SessionAuthorization => Err(crate::ddl::feature_not_supported(
+                "RESET SESSION AUTHORIZATION is not supported".to_string(),
+            )),
             Reset::ConfigurationParameter(variable) => {
                 let name = normalized_parameter(variable);
                 if is_time_zone_parameter(&name) {
@@ -952,7 +958,7 @@ async fn assign_time_zone(
             write_config(context, {
                 let zone = zone.clone();
                 move |current| {
-                    current.options_mut().execution.time_zone = Some(zone);
+                    current.options_mut().execution.time_zone = Some(zone.parse()?);
                     Ok(())
                 }
             })?;
@@ -1532,7 +1538,8 @@ mod tests {
                 .options()
                 .execution
                 .time_zone
-                .as_deref(),
+                .as_ref()
+                .map(|time_zone| time_zone.as_str()),
             Some("America/New_York")
         );
     }
@@ -1564,7 +1571,7 @@ mod tests {
     }
 
     fn set_time_zone(context: &SessionContext, zone: Option<&str>) {
-        let zone = zone.map(str::to_string);
+        let zone = zone.map(|zone| zone.parse().expect("valid time zone"));
         write_config(context, move |config| {
             config.options_mut().execution.time_zone = zone;
             Ok(())
@@ -1600,7 +1607,8 @@ mod tests {
             .time_zone
             .clone();
         write_config(&context, |config| {
-            config.options_mut().execution.time_zone = Some("Asia/Tokyo".into());
+            config.options_mut().execution.time_zone =
+                Some("Asia/Tokyo".parse().unwrap());
             config.options_mut().execution.batch_size =
                 ConfigNonZeroUsize::try_new(7).expect("a non-zero batch size");
             Ok(())
@@ -1641,7 +1649,8 @@ mod tests {
             .clone();
         let startup_batch_size = context.state().config().options().execution.batch_size;
         write_config(&context, |config| {
-            config.options_mut().execution.time_zone = Some("Asia/Tokyo".into());
+            config.options_mut().execution.time_zone =
+                Some("Asia/Tokyo".parse().unwrap());
             config.options_mut().execution.batch_size =
                 ConfigNonZeroUsize::try_new(7).expect("a non-zero batch size");
             Ok(())

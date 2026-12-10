@@ -710,7 +710,6 @@ fn typed_assignment(value: Expr, field: &Field) -> Expr {
         kind: CastKind::Cast,
         expr: Box::new(value),
         data_type,
-        array: false,
         format: None,
     }
 }

@@ -474,7 +474,7 @@ impl From<&FieldRef> for ArrowJavaField {
             data_type,
             nullable,
             children,
-            metadata: Some(field.metadata().clone()),
+            metadata: Some(field.metadata().clone().into()),
         }
     }
 }
@@ -610,7 +610,7 @@ impl From<SchemaRef> for ArrowJavaSchema {
                 .iter()
                 .map(ArrowJavaField::from)
                 .collect::<Vec<_>>(),
-            metadata: Some(schema.metadata().clone()),
+            metadata: Some(schema.metadata().clone().into()),
         }
     }
 }
@@ -623,7 +623,7 @@ impl From<Schema> for ArrowJavaSchema {
                 .iter()
                 .map(ArrowJavaField::from)
                 .collect::<Vec<_>>(),
-            metadata: Some(schema.metadata().clone()),
+            metadata: Some(schema.metadata().clone().into()),
         }
     }
 }

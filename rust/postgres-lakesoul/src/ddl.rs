@@ -3926,7 +3926,7 @@ fn primary_key_index(column: &IndexColumn, names: &[String]) -> PgWireResult<usi
             "primary-key expressions are not supported".to_string(),
         ));
     };
-    if column.column.options.asc.is_some()
+    if column.column.options.sort.is_some()
         || column.column.options.nulls_first.is_some()
         || column.column.with_fill.is_some()
         || column.operator_class.is_some()
@@ -4006,7 +4006,7 @@ pub(crate) fn pg_json_kind(data_type: &SqlDataType) -> Option<&'static str> {
 /// Attach the canonical Arrow JSON extension and the Postgres `json`/`jsonb`
 /// marker to a field, keeping every other metadata entry.
 pub(crate) fn with_json_metadata(field: Field, kind: &str) -> Field {
-    let mut metadata: HashMap<String, String> = field.metadata().clone();
+    let mut metadata = field.metadata().clone();
     metadata.insert(
         "ARROW:extension:name".to_string(),
         ARROW_JSON_EXTENSION_NAME.to_string(),
@@ -4081,7 +4081,7 @@ pub(crate) fn vector_arrow_type(
 /// Attach the `pg.vector` marker so the column is reported as a pgvector
 /// `vector` on the wire, keeping every other metadata entry.
 pub(crate) fn with_vector_metadata(field: Field) -> Field {
-    let mut metadata: HashMap<String, String> = field.metadata().clone();
+    let mut metadata = field.metadata().clone();
     metadata.insert(PG_VECTOR_KEY.to_string(), "vector".to_string());
     field.with_metadata(metadata)
 }

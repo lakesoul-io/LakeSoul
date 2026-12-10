@@ -39,7 +39,7 @@ PROTOCOLS = ("simple", "extended")
 # against the same set instead of silently skipping an unknown or missing file.
 DEFAULT_QUERIES = tuple(f"q{number:02d}" for number in range(1, 23))
 
-GENERATOR = "tpchgen-rs@46f3dca"
+GENERATOR = "tpchgen-rs@7490bbd"
 REFERENCE_ANSWERS = "DuckDB 1.5.6 over tpchgen-rs Parquet"
 COMPARISON = (
     "numeric absolute <= 0.01 or relative <= 1e-6; ORDER BY ties compared "

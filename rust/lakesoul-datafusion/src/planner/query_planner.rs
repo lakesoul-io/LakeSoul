@@ -150,7 +150,7 @@ async fn build_fast_plan_index_only(
     let exec = provider
         .scan(
             session_state,
-            scan.projection.as_ref(),
+            scan.projection.as_deref(),
             &scan.filters,
             Some(fetch),
         )
@@ -248,7 +248,7 @@ async fn build_fast_plan_exact(
     let mut plan: Arc<dyn ExecutionPlan> = provider
         .scan(
             session_state,
-            scan.projection.as_ref(),
+            scan.projection.as_deref(),
             &scan.filters,
             Some(fetch),
         )

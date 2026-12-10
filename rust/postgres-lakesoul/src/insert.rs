@@ -49,7 +49,7 @@
 //! `'[1,2,3]'::vector(3)`) in a `VALUES` row is rewritten to a float array
 //! before this analysis, so it can target a `FixedSizeList` column.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -2049,8 +2049,11 @@ pub(crate) fn returning_projection_from(
         fields.push((None, output_field));
     }
     let output_schema = Arc::new(
-        DFSchema::new_with_metadata(fields, HashMap::new())
-            .map_err(|error| PgWireError::ApiError(Box::new(error)))?,
+        DFSchema::new_with_metadata(
+            fields,
+            datafusion::arrow::datatypes::Metadata::default(),
+        )
+        .map_err(|error| PgWireError::ApiError(Box::new(error)))?,
     );
     let projection = Projection::try_new_with_schema(
         projections,

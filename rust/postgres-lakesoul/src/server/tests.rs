@@ -283,7 +283,8 @@ fn execution_time_zone(context: &SessionContext) -> Option<String> {
         .options()
         .execution
         .time_zone
-        .clone()
+        .as_ref()
+        .map(|time_zone| time_zone.as_str().to_string())
 }
 
 #[tokio::test]

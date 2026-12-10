@@ -658,7 +658,7 @@ pub(crate) fn spool_scan(
     size: u64,
     offset: usize,
     limit: usize,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
 ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
     let url = url::Url::parse(path).map_err(|error| {
         datafusion::common::exec_datafusion_err!("invalid result url '{path}': {error}")
@@ -677,7 +677,7 @@ pub(crate) fn spool_scan(
     let file = PartitionedFile::new(object_path.to_string(), size);
     let config = FileScanConfigBuilder::new(store_url, Arc::new(source))
         .with_file_groups(vec![FileGroup::new(vec![file])])
-        .with_projection_indices(projection.cloned())?
+        .with_projection_indices(projection.map(<[usize]>::to_vec))?
         .build();
     let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
     Ok(Arc::new(SpoolScanExec::new(plan, offset, limit)))
@@ -939,7 +939,7 @@ fn set_time_zone(session: &PgSession, value: &Expr) -> Result<(), ExecError> {
         .ok_or_else(|| ExecError::failed("22023", "the time zone has no IANA name"))?;
     session.settings.write().time_zone = zone;
     write_config(&session.context, |config| {
-        config.options_mut().execution.time_zone = Some(iana);
+        config.options_mut().execution.time_zone = Some(iana.parse()?);
         Ok(())
     })
     .map_err(|error| ExecError::failed("22023", format!("set TimeZone: {error}")))?;

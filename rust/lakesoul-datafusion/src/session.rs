@@ -315,7 +315,12 @@ fn merge_work_unit_single_task(
             .plan
             .downcast_ref::<LakeSoulScanExec>()
             .is_some_and(|scan| scan.is_merge_on_read());
-    merge_on_read.then(|| Ok(DesiredTaskCountEventResponse::maximum(1)))
+    merge_on_read.then(|| {
+        Ok(DesiredTaskCountEventResponse::max(
+            std::num::NonZeroUsize::new(1).expect("nonzero"),
+            1,
+        ))
+    })
 }
 
 /// Metadata publication is coordinator-only. The write stage itself may use
@@ -326,22 +331,23 @@ fn write_task_budget(
 ) -> Option<DataFusionResult<DesiredTaskCountEventResponse>> {
     use crate::datasource::file_format::{LakeSoulCommitExec, LakeSoulWriteExec};
     if ev.plan.is::<LakeSoulCommitExec>() {
-        return Some(Ok(DesiredTaskCountEventResponse::maximum(1)));
+        return Some(Ok(DesiredTaskCountEventResponse::max(
+            std::num::NonZeroUsize::new(1).expect("nonzero"),
+            1,
+        )));
     }
     if let Some(write) = ev
         .plan
         .downcast_ref::<crate::federation::FederationWriteExec>()
     {
-        return Some(Ok(DesiredTaskCountEventResponse::desired(
-            write.parallelism(),
-        )));
+        return Some(Ok(DesiredTaskCountEventResponse::soft(write.parallelism())));
     }
     let write = ev.plan.downcast_ref::<LakeSoulWriteExec>()?;
     // A keyed write must run below a stage boundary: its input is a hash
     // shuffle, and a one-task stage would otherwise absorb the write into the
     // coordinator's head stage.
     (!write.primary_keys().is_empty()).then(|| {
-        Ok(DesiredTaskCountEventResponse::desired(
+        Ok(DesiredTaskCountEventResponse::soft(
             crate::distributed::planner::scan_task_budget(ev.session_config),
         ))
     })
@@ -384,7 +390,12 @@ fn input_distribution_single_task(
             !matches!(required, Distribution::UnspecifiedDistribution)
                 && reaches_leaf_within_stage(child)
         })
-        .then(|| Ok(DesiredTaskCountEventResponse::maximum(1)))
+        .then(|| {
+            Ok(DesiredTaskCountEventResponse::max(
+                std::num::NonZeroUsize::new(1).expect("nonzero"),
+                1,
+            ))
+        })
 }
 
 /// Asks for one distributed task per readable slice of an append-only scan.
@@ -443,7 +454,7 @@ fn lazy_scan_desired_task_count(
             .div_ceil(target_partitions);
         usize::try_from(task_count).unwrap_or(usize::MAX).min(limit)
     };
-    Some(Ok(DesiredTaskCountEventResponse::desired(desired)))
+    Some(Ok(DesiredTaskCountEventResponse::soft(desired)))
 }
 
 /// Splits an append-only scan into one variant per task of its stage.
@@ -502,7 +513,7 @@ fn ivm_scan_desired_task_count(
     ev: DesiredTaskCountEvent<'_>,
 ) -> Option<DataFusionResult<DesiredTaskCountEventResponse>> {
     let groups = lakesoul_ivm::distributed::stream_scan_task_count(ev.plan)?;
-    (groups > 1).then(|| Ok(DesiredTaskCountEventResponse::desired(groups)))
+    (groups > 1).then(|| Ok(DesiredTaskCountEventResponse::soft(groups)))
 }
 
 /// Caps a keyed IVM lookup stage at the number of state buckets.
@@ -511,7 +522,7 @@ fn ivm_lookup_desired_task_count(
     ev: DesiredTaskCountEvent<'_>,
 ) -> Option<DataFusionResult<DesiredTaskCountEventResponse>> {
     let buckets = lakesoul_ivm::distributed::lookup_task_count(ev.plan)?;
-    (buckets > 1).then(|| Ok(DesiredTaskCountEventResponse::desired(buckets)))
+    (buckets > 1).then(|| Ok(DesiredTaskCountEventResponse::soft(buckets)))
 }
 
 /// Asks for one state-merge task per bucket partition.
@@ -520,7 +531,7 @@ fn ivm_state_merge_desired_task_count(
     ev: DesiredTaskCountEvent<'_>,
 ) -> Option<DataFusionResult<DesiredTaskCountEventResponse>> {
     let partitions = lakesoul_ivm::distributed::state_merge_task_count(ev.plan)?;
-    (partitions > 1).then(|| Ok(DesiredTaskCountEventResponse::desired(partitions)))
+    (partitions > 1).then(|| Ok(DesiredTaskCountEventResponse::soft(partitions)))
 }
 
 /// Asks for one sink task per write partition.
@@ -529,7 +540,7 @@ fn ivm_dual_sink_desired_task_count(
     ev: DesiredTaskCountEvent<'_>,
 ) -> Option<DataFusionResult<DesiredTaskCountEventResponse>> {
     let partitions = lakesoul_ivm::distributed::dual_sink_task_count(ev.plan)?;
-    (partitions > 1).then(|| Ok(DesiredTaskCountEventResponse::desired(partitions)))
+    (partitions > 1).then(|| Ok(DesiredTaskCountEventResponse::soft(partitions)))
 }
 
 /// Asks for one sink task per write partition.
@@ -538,7 +549,7 @@ fn ivm_sink_desired_task_count(
     ev: DesiredTaskCountEvent<'_>,
 ) -> Option<DataFusionResult<DesiredTaskCountEventResponse>> {
     let partitions = lakesoul_ivm::distributed::sink_task_count(ev.plan)?;
-    (partitions > 1).then(|| Ok(DesiredTaskCountEventResponse::desired(partitions)))
+    (partitions > 1).then(|| Ok(DesiredTaskCountEventResponse::soft(partitions)))
 }
 
 /// Splits an IVM scan into disjoint task variants.
@@ -772,7 +783,7 @@ impl LakeSoulSessionFactory {
                 options.default_schema.clone(),
             );
         if let Some(time_zone) = &options.time_zone {
-            session_config.options_mut().execution.time_zone = Some(time_zone.clone());
+            session_config.options_mut().execution.time_zone = Some(time_zone.parse()?);
         }
 
         let distributed = self.distributed.clone();
@@ -928,8 +939,9 @@ impl LakeSoulSessionFactory {
                 // Custom routing runs before every builtin; it defers
                 // (`None`) on one-task stages and stages without a split
                 // LakeSoul scan, so the builtin co-location still applies.
-                builder = builder
-                    .with_distributed_route_tasks_handler(locality::locality_route_tasks);
+                builder = builder.with_distributed_route_task_handler(
+                    locality::LocalityRouteTaskHandler,
+                );
             }
             #[cfg(feature = "ivm")]
             {

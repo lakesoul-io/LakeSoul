@@ -29,7 +29,6 @@
 //! `PlannerResult::Original`, so the upstream planner still builds the
 //! distance call.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field};
@@ -238,7 +237,7 @@ fn mark_vector(field: Field) -> Field {
     if is_pg_vector_field(&field) {
         return field;
     }
-    let mut metadata: HashMap<String, String> = field.metadata().clone();
+    let mut metadata = field.metadata().clone();
     metadata.insert(PG_VECTOR_KEY.to_string(), "vector".to_string());
     field.with_metadata(metadata)
 }

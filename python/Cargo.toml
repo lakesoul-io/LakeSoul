@@ -19,12 +19,12 @@ hdfs = ["lakesoul-io-c/hdfs"]
 ci-unify = ["dep:lakesoul-datafusion"]
 
 [dependencies]
-pyo3 = { version = "0.28", features = [
+pyo3 = { version = "0.29", features = [
   "extension-module",
   "experimental-async",
   "abi3-py310",
 ] }
-pyo3-log = "0.13"
+pyo3-log = "0.13.5"
 log = { workspace = true }
 lakesoul-build-info = { path = "../rust/lakesoul-build-info" }
 lakesoul-io = { path = "../rust/lakesoul-io" }

@@ -322,6 +322,7 @@ impl<C: PageCache> ObjectStore for ReadThroughCache<C> {
 
         if options.head {
             return Ok(GetResult {
+                extensions: Default::default(),
                 payload: GetResultPayload::Stream(stream::empty().boxed()),
                 meta,
                 range: 0..0,
@@ -369,6 +370,7 @@ impl<C: PageCache> ObjectStore for ReadThroughCache<C> {
 
         let payload = GetResultPayload::Stream(s);
         Ok(GetResult {
+            extensions: Default::default(),
             payload,
             meta: meta.clone(),
             range,
