@@ -626,6 +626,9 @@ impl NativeBatchSnapshot {
             .queries
             .fetch_add(queries.len() as u64, Ordering::Relaxed);
         let mut per_query: Vec<Vec<(usize, VectorHit)>> = vec![Vec::new(); queries.len()];
+        let trace_queries = std::env::var("LAKESOUL_VECTOR_QUERY_TRACE").is_ok();
+        let (mut trace_clusters, mut trace_query_clusters, mut trace_blocks, mut trace_loads, mut trace_candidates) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
         // Probe shards concurrently: a lazy 10M batch that touches ~half the
         // clusters used to serialize 16 shard loads, so the first batch call
         // paid the whole 1.5 GB decode sequentially (~25 s). Shards are
@@ -687,6 +690,13 @@ impl NativeBatchSnapshot {
             .try_collect()
             .await?;
         for (i, hits, diagnostics) in shard_results {
+            if trace_queries {
+                trace_clusters += diagnostics.cluster_visits;
+                trace_query_clusters += diagnostics.query_cluster_visits;
+                trace_blocks += diagnostics.block_reads;
+                trace_loads += diagnostics.lazy_cluster_loads;
+                trace_candidates += diagnostics.candidates;
+            }
             self.metrics
                 .cluster_loads
                 .fetch_add(diagnostics.lazy_cluster_loads as u64, Ordering::Relaxed);
@@ -778,6 +788,11 @@ impl NativeBatchSnapshot {
             }
         }
         self.lease.ensure_valid().map_err(metadata_error)?;
+        if trace_queries {
+            eprintln!(
+                "VECTOR_QUERY_TRACE clusters={trace_clusters} query_clusters={trace_query_clusters} block_reads={trace_blocks} lazy_loads={trace_loads} candidates={trace_candidates}"
+            );
+        }
         if options.exact {
             self.exact_rerank(queries, per_query, options, cancel).await
         } else {
