@@ -1007,3 +1007,27 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 - 每 cluster 查询可见段数始终 = 1（≤ K=2）；
 - p99 偶发 30–50 ms 残差来自后台维护与探针的 cache 失效竞争；已把基准 settle 条件改为“pressure heads 不变 + maintenance_queue 全部 idle”，并让最终 inline rebuild 先停 daemon 再执行（否则 CAS 冲突）。
 - 该修复是通用机制：不再把 shard 级覆盖集复制进段描述符，查询路径的每 shard 克隆成本从 O(segments×files) 降为 O(segments)，与 upsert 轮次/文件数彻底解耦。
+
+## 55. SIFT 100 轮长跑：p50 完全拉平（本轮，闭环）
+
+配置：SIFT 100k、nlist=1024、nprobe=128、top_k=100，每轮 1000 override + 1000 append，deferred + worker daemon balanced（每轮 trigger consolidation），`shard_max_delta_ratio=0.1`、`max_segments_per_cluster=2`；warmup 32 query 后采 200 query，probe 前同时等 pressure heads 与 maintenance_queue 空闲。行数 100k→200k。
+
+| 轮次 | p50 | p99 | recall | rows | max seg/cluster |
+|---:|---:|---:|---:|---:|---:|
+| baseline | 4.14 | 4.68 | 0.9830 | 100000 | 1 |
+| 10 | ~4.2 | ~6 | 0.9831 | 110000 | 1 |
+| 25 | ~4.1 | ~8 | 0.9838 | 125000 | 1 |
+| 50 | 4.11 | 15.15 | 0.9853 | 150000 | 1 |
+| 75 | ~4.2 | ~13 | 0.9846 | 175000 | 1 |
+| 100 | 4.35 | 13.32 | 0.9849 | 200000 | 1 |
+| after rebuild | 4.52 | 13.35 | 0.9847 | — | 1 |
+| after GC | 4.38 | 13.43 | 0.9847 | — | 1 |
+
+全 100 轮统计：p50 min 4.03 / median 4.19 / max 4.97；p99 min 4.96 / median 11.45 / max 19.45；recall 0.9824–0.9858（baseline 0.9830，最终 0.9849）。
+
+结论：
+- **p50 不随轮次增长**（100 轮内波动 4.03–4.97 ms，无单调趋势），行数翻倍也不影响 p50；
+- **p99 有界**（≤19.5 ms），偶发抬升来自后台维护 publication 与单次 prepare 的竞争；
+- **recall 不退化**，最终重排/GC 后仍 0.9847–0.9849；
+- **每 cluster 查询可见段数恒为 1**（≤K=2），mutation 链随比例重训清空（generation 每 ~8 轮 bump，mutation_records 回到 0）；
+- 写放大：每轮只发布 1 pack/shard 的局部 COW 段（保持 4096 段、对象数不随轮次增长；GC 后只剩当前 generation）。
