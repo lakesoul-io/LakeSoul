@@ -549,3 +549,22 @@ GC 现在**能扫描到 160 个旧对象**（不再全 shard deferred），但 `
 - 旧 base pack 删除 4 个（5.75 MB）；
 - selector 48 → 8（保留当前 + keep 窗口内被引用的 selector）；
 - recall 保持 1.0；p99 对**首次冷读**敏感（无 warmup 时可能 447 ms 单点），预热后回到 ~50 ms，与 pack 查询路径一致。
+
+## 32. reassign 的分组合并加入 balance cap（本轮）
+
+reassign 在把多余分组合并回 `selected_ids.len()` 时，原实现只按最近 centroid 合并，可能形成超大簇（复测 max cluster = 120 rows，avg 29.3），查询 p99 偏高。
+
+修复：合并时优先选择 **combined rows ≤ 2 × target average** 的最近对；没有满足条件的对时才回退到最近对。
+
+30k SIFT、20 轮 reassign：
+
+| 指标 | 修复前 | 修复后 |
+|---|---:|---:|
+| recall@100 | 0.9998 | 0.9998 |
+| p99 | 52.74 ms | **48.73 ms** |
+| clusters | 1024 | 1024 |
+| avg rows/cluster | 29.3 | 29.3 |
+| **max rows/cluster** | **120** | **99** |
+
+- 仍与 rebuild 的 max 56 / p99 ~15 ms 有差距（rebuild 重新训练了平衡 centroid），但 balance cap 已明显减轻长尾；
+- 下一步可让 split/merge 调度显式以 **2× avg** 为 split 触发/merge 上限，进一步逼近 rebuild 的平衡度。

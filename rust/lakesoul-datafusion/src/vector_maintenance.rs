@@ -2059,22 +2059,33 @@ pub async fn consolidate_claimed_vector_clusters(
                     let inv = 1.0 / rows.len().max(1) as f64;
                     sum.iter().map(|value| (value * inv) as f32).collect()
                 };
+                let total_affected: usize = groups.iter().map(Vec::len).sum();
+                let target_rows =
+                    total_affected / groups.len().max(selected_ids.len()).max(1);
+                let balance_cap = target_rows.saturating_mul(2).max(1);
                 while groups.len() > selected_ids.len() {
                     let means: Vec<Vec<f32>> = groups.iter().map(|rows| mean_of(rows)).collect();
-                    let mut best = (f32::INFINITY, 0usize, 1usize);
+                    let mut best: Option<(f32, usize, usize)> = None;
+                    let mut fallback: Option<(f32, usize, usize)> = None;
                     for a in 0..means.len() {
                         for b in a + 1..means.len() {
+                            let combined = groups[a].len() + groups[b].len();
                             let distance: f32 = means[a]
                                 .iter()
                                 .zip(&means[b])
                                 .map(|(x, y)| (x - y) * (x - y))
                                 .sum();
-                            if distance < best.0 {
-                                best = (distance, a, b);
+                            if fallback.is_none_or(|(current, _, _)| distance < current) {
+                                fallback = Some((distance, a, b));
+                            }
+                            if combined <= balance_cap
+                                && best.is_none_or(|(current, _, _)| distance < current)
+                            {
+                                best = Some((distance, a, b));
                             }
                         }
                     }
-                    let (_, a, b) = best;
+                    let (_, a, b) = best.or(fallback).expect("at least two groups remain");
                     let moved = groups.remove(b);
                     groups[a].extend(moved);
                 }
