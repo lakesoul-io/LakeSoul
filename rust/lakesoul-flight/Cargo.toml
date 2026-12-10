@@ -20,7 +20,7 @@ lakesoul-observability = { path = "../lakesoul-observability" }
 datafusion = { workspace = true }
 # arrow
 arrow = { workspace = true }
-arrow-flight = { version = "59", features = ["flight-sql-experimental"] }
+arrow-flight = { version = "60", features = ["flight-sql"] }
 object_store = { workspace = true }
 # async
 futures = { workspace = true }

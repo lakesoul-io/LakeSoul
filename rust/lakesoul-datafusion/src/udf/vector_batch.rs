@@ -355,7 +355,7 @@ impl TableProvider for VectorBatchProvider {
     async fn scan(
         &self,
         session: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -392,7 +392,7 @@ impl TableProvider for VectorBatchProvider {
                     schema.field(vector_index).clone(),
                 ]))?;
                 source
-                    .scan(state, Some(&vec![qid_index, vector_index]), &[], None)
+                    .scan(state, Some(&[qid_index, vector_index]), &[], None)
                     .await?
             }
         };

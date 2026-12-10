@@ -809,6 +809,7 @@ fn changes_identity(statement: &Statement) -> bool {
             // `RESET ALL` restores the captured defaults, including the
             // identity; it is not a spoofing path.
             datafusion::sql::sqlparser::ast::Reset::ALL => false,
+            datafusion::sql::sqlparser::ast::Reset::SessionAuthorization => false,
         },
         _ => false,
     }

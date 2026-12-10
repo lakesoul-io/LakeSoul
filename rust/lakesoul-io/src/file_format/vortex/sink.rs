@@ -8,6 +8,8 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use arrow_schema::DataType;
+use arrow_schema::FieldRef;
+use arrow_schema::Schema;
 use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use datafusion_common::DataFusionError;
@@ -34,14 +36,11 @@ use futures::StreamExt;
 use object_store::ObjectStore;
 use object_store::path::Path;
 use tokio_stream::wrappers::ReceiverStream;
-use vortex::array::ArrayId;
 use vortex::array::ArrayRef;
 use vortex::array::ExecutionCtx;
-use vortex::array::session::ArraySessionExt;
 use vortex::array::stream::ArrayStreamAdapter;
 use vortex::arrow::ArrowSessionExt;
 use vortex::compressor::BtrBlocksCompressorBuilder;
-use vortex::editions::{ComponentKind, EditionSessionExt};
 use vortex::error::VortexResult;
 use vortex::file::Footer as FileFooter;
 use vortex::file::WriteOptionsSessionExt;
@@ -51,25 +50,25 @@ use vortex::io::VortexWrite;
 use vortex::io::object_store::ObjectStoreWrite;
 use vortex::layout::layouts::compressed::CompressorPlugin;
 use vortex::session::VortexSession;
-use vortex::utils::aliases::hash_set::HashSet;
 
 use crate::config::{
     ColumnPolicy, DEFAULT_VECTOR_DATA_BLOCK_TARGET_BYTES, DEFAULT_VECTOR_ROW_BLOCK_SIZE,
 };
 
-/// The array encodings the session's enabled editions permit, derived the same
-/// way the default Vortex file writer does (`vortex-file`'s
-/// `new_array_context`): serialized IDs allowed by the editions, mapped to
-/// their registered in-memory encoding IDs.
-fn allowed_array_encodings(session: &VortexSession) -> HashSet<ArrayId> {
-    let arrays = session.arrays();
-    let registry = arrays.registry();
-    session
-        .enabled_component_ids(ComponentKind::Array)
+/// Drops the Arrow extension marker keys, keeping every other field metadata
+/// (notably the LakeSoul `pg.*` markers).
+fn strip_arrow_extensions(schema: SchemaRef) -> SchemaRef {
+    let fields: Vec<FieldRef> = schema
+        .fields()
         .iter()
-        .filter_map(|serialized_id| registry.get(serialized_id))
-        .map(|plugin| plugin.id())
-        .collect()
+        .map(|field| {
+            let mut metadata = field.metadata().clone();
+            metadata.remove("ARROW:extension:name");
+            metadata.remove("ARROW:extension:metadata");
+            Arc::new(field.as_ref().clone().with_metadata(metadata))
+        })
+        .collect();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
 /// Effective write layout for one column.
@@ -221,16 +220,15 @@ impl VortexSink {
         // the compressor can pick an encoding such as `fastlanes.delta` that
         // the serialization context then rejects with "Serialized array ID
         // ... not permitted by ctx" while writing the file.
-        let allowed = allowed_array_encodings(&self.session);
         let make_builder = || {
             let compressor = if self.is_compact {
                 // use zstd in block level
-                BtrBlocksCompressorBuilder::default().with_compact()
+                BtrBlocksCompressorBuilder::from_session(&self.session).with_compact()
             } else {
-                BtrBlocksCompressorBuilder::default()
+                BtrBlocksCompressorBuilder::from_session(&self.session)
             };
-            let mut builder = WriteStrategyBuilder::default()
-                .with_btrblocks_builder(compressor.retain_allowed_encodings(&allowed));
+            let mut builder = WriteStrategyBuilder::from_session(&self.session)
+                .with_btrblocks_builder(compressor);
             if let Some(row_block_size) = self.row_block_size {
                 builder = builder.with_row_block_size(row_block_size);
             }
@@ -325,7 +323,11 @@ impl FileSink for VortexSink {
     ) -> DFResult<u64> {
         let mut file_write_tasks: JoinSet<DFResult<(Path, WriteSummary)>> =
             JoinSet::new();
-        let writer_schema = get_writer_schema(&self.config);
+        // Vortex 0.97 validates that an Arrow extension marker matches the
+        // file dtype. JSON columns keep their `pg.json` marker for the wire
+        // layer, but the file stores plain UTF-8, so drop the Arrow extension
+        // keys from the schema handed to Vortex.
+        let writer_schema = strip_arrow_extensions(get_writer_schema(&self.config));
         let write_strategy = self.write_strategy();
         let dtype = self
             .session
@@ -358,7 +360,7 @@ impl FileSink for VortexSink {
 
                 let stream_adapter = ArrayStreamAdapter::new(dtype, stream);
 
-                let mut object_writer = ObjectStoreWrite::new(object_store, &path)
+                let mut object_writer = ObjectStoreWrite::new(object_store, &path.path)
                     .await
                     .map_err(|e| {
                         exec_datafusion_err!("Failed to create ObjectStoreWrite: {e}")
@@ -379,7 +381,7 @@ impl FileSink for VortexSink {
                     exec_datafusion_err!("Failed to shutdown Vortex writer: {e}")
                 })?;
 
-                Ok((path, summary))
+                Ok((path.path, summary))
             });
         }
 

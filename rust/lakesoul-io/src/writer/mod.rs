@@ -44,6 +44,7 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion_common::config::TableParquetOptions;
+use datafusion_common::parquet_config::DFParquetCompression;
 use datafusion_datasource::{
     ListingTableUrl,
     file_groups::FileGroup,
@@ -266,7 +267,7 @@ fn parquet_options(io_config: &LakeSoulIOConfig) -> TableParquetOptions {
 
     options.global.write_batch_size = io_config.batch_size;
     options.global.max_row_group_size = max_row_group_size;
-    options.global.compression = Some("zstd(1)".to_string());
+    options.global.compression = Some(DFParquetCompression::Zstd(1));
     options.global.dictionary_enabled = Some(false);
     options
 }

@@ -366,7 +366,7 @@ async fn probe_in_list_vs_row_locator() {
         .unwrap();
     let mut layout_results = Vec::new();
     for block in [1024usize, 256, 64] {
-        let strategy = WriteStrategyBuilder::default()
+        let strategy = WriteStrategyBuilder::from_session(&session)
             .with_row_block_size(block)
             .build();
         let mut buf = ByteBufferMut::empty();

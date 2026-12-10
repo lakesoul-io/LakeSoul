@@ -247,13 +247,13 @@ impl IvmTableProvider {
     /// scan result is then projected back to the requested columns.
     fn reader_projection(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> Result<(Option<SchemaRef>, SchemaRef)> {
         let schema = &self.table.schema;
         let Some(indices) = projection else {
             return Ok((None, schema.clone()));
         };
-        let mut needed = indices.clone();
+        let mut needed = indices.to_vec();
         let mut extras = Vec::new();
         for key in &self.table.primary_keys {
             if let Ok(index) = schema.index_of(key) {
@@ -380,7 +380,7 @@ impl IvmTableProvider {
     pub(crate) fn stream_plan_groups(
         &self,
         groups: Vec<PartitionFiles>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let groups = if !self.merge
@@ -472,7 +472,7 @@ impl TableProvider for IvmTableProvider {
     fn scan<'life0, 'life1, 'life2, 'life3, 'async_trait>(
         &'life0 self,
         _state: &'life1 dyn Session,
-        projection: Option<&'life2 Vec<usize>>,
+        projection: Option<&'life2 [usize]>,
         filters: &'life3 [Expr],
         _limit: Option<usize>,
     ) -> futures::future::BoxFuture<'async_trait, DataFusionResult<Arc<dyn ExecutionPlan>>>

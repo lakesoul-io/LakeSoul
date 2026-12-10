@@ -160,7 +160,7 @@ remains ignored.
 `tests/slt/pg/set_all.slt` checks `INTERSECT ALL` and `EXCEPT ALL` with
 unequal duplicate and NULL counts, several columns, nesting, `0.0`/`-0.0` and
 values equal only after type coercion. PostgreSQL keeps the smaller count for
-intersection and subtracts counts for difference. Upstream DataFusion 55 plans
+intersection and subtracts counts for difference. Upstream DataFusion 56 plans
 both as a membership semi/anti join (apache/datafusion#12955, #12956); the
 workspace patches `datafusion-sql` (lakesoul-io/LakeSoul#1320) to count each
 distinct row per side, join the counts and expand the surviving copies. The
@@ -185,7 +185,7 @@ one merged column per key, as PostgreSQL does: the left key for `INNER` and
 `FULL` joins; `SELECT *` lists the merged keys first; an unqualified key in
 `WHERE`, `GROUP BY`, the select list and a correlated subquery is the merged
 one, a qualified key keeps its side's value, and a chained `FULL` join matches
-on the previous merged key. Upstream DataFusion 55 uses the left key for every
+on the previous merged key. Upstream DataFusion 56 uses the left key for every
 join type (apache/datafusion#22881): right-only rows lost their key and
 `WHERE k = ...` after a `LEFT` or `FULL` join was ambiguous. The workspace
 patches `datafusion-sql`, `datafusion-common` and `datafusion-expr` to project
@@ -442,7 +442,7 @@ These are independent assertions of **LakeSoul vector protocol and index behavio
 
 ### Phase four: strict TPC-H workload
 
-`tpch_contract` creates eight real LakeSoul tables with the native `tpchgen-rs@46f3dca` UDTF and starts the PG service only after all are published. Defaults are SF 0.1/PK/Parquet; region/nation use one generated shard while the other tables use four fixed shards; the PK layout fixes two hash buckets, with one INSERT commit per table. Currency/quantity columns are DECIMAL(15,2), four integer columns are INT, keys are BIGINT, and dates are DATE.
+`tpch_contract` creates eight real LakeSoul tables with the native `tpchgen-rs@7490bbd` UDTF and starts the PG service only after all are published. Defaults are SF 0.1/PK/Parquet; region/nation use one generated shard while the other tables use four fixed shards; the PK layout fixes two hash buckets, with one INSERT commit per table. Currency/quantity columns are DECIMAL(15,2), four integer columns are INT, keys are BIGINT, and dates are DATE.
 
 Fixtures verify file ownership, commit snapshots, row counts, and physical types from authoritative metadata and actual Parquet footers. SF 0.1 has 866,602 rows total and 600,572 in lineitem; `pkmonth` additionally checks orders' 80 monthly partitions, lineitem's 84, and actual file coverage. All data and error-injection files live under this suite's namespace/temporary directory.
 

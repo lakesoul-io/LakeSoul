@@ -117,9 +117,7 @@ fn write_parquet(
 ) -> (String, u64) {
     let path = dir.join(name);
     let file = std::fs::File::create(&path).expect("create parquet");
-    let properties = WriterProperties::builder()
-        .set_max_row_group_size(row_group_size)
-        .build();
+    let properties = WriterProperties::builder().build();
     let mut writer =
         ArrowWriter::try_new(file, batch.schema(), Some(properties)).expect("writer");
     writer.write(batch).expect("write");

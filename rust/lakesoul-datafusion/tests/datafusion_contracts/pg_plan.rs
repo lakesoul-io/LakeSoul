@@ -16,7 +16,10 @@ fn values(fields: Vec<Field>, row: Vec<Expr>) -> Result<LogicalPlan> {
         .map(|field| (None, Arc::new(field)))
         .collect();
     Ok(LogicalPlan::Values(Values {
-        schema: Arc::new(DFSchema::new_with_metadata(fields, Default::default())?),
+        schema: Arc::new(DFSchema::new_with_metadata(
+            fields,
+            datafusion::arrow::datatypes::Metadata::default(),
+        )?),
         values: vec![row],
     }))
 }
@@ -40,8 +43,9 @@ fn insert_source_projection_accepts_null_values() -> Result<()> {
 
 #[test]
 fn list_metadata_cast_accepts_nulls_without_losing_element_metadata() -> Result<()> {
-    let element = Field::new_list_field(DataType::Utf8, true)
-        .with_metadata([("pg.typmod".into(), "14".into())].into());
+    let element = Field::new_list_field(DataType::Utf8, true).with_metadata(
+        datafusion::arrow::datatypes::Metadata::new().with("pg.typmod", "14"),
+    );
     let array = Field::new("column2", DataType::List(Arc::new(element)), false);
     let input = values(
         vec![Field::new("column1", DataType::Int64, false), array.clone()],
@@ -86,7 +90,9 @@ fn union_propagates_nullability_before_type_coercion() -> Result<()> {
     };
     let field = projection.input.schema().field(0);
     assert!(field.is_nullable());
-    assert_eq!(field.data_type(), &DataType::Int32);
+    // DataFusion 56 resolves the common union type; int4 with int8 widens to
+    // int8 as PostgreSQL does.
+    assert_eq!(field.data_type(), &DataType::Int64);
     assert!(projection.schema.field(0).is_nullable());
     Ok(())
 }

@@ -27,7 +27,7 @@ use super::{StartupState, bounded};
 
 /// tpchgen-rs revision pinned by `lakesoul-datafusion`; the checked-in answers
 /// were generated from the same dbgen-identical dataset.
-pub const TPCH_GENERATOR: &str = "tpchgen-rs@46f3dca";
+pub const TPCH_GENERATOR: &str = "tpchgen-rs@7490bbd";
 /// Generator partitions per table for the default PR workload.
 pub const TPCH_GENERATOR_PARTS: usize = 4;
 /// Hash buckets for the primary-key layouts.

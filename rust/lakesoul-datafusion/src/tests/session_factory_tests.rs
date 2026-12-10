@@ -47,11 +47,11 @@ fn test_sessions_are_independent() {
             .config_mut()
             .options_mut()
             .execution
-            .time_zone = Some("UTC".to_string());
+            .time_zone = Some("UTC".parse().unwrap());
 
         assert_eq!(
             ctx_a.state().config_options().execution.time_zone,
-            Some("UTC".to_string())
+            Some("UTC".parse().unwrap())
         );
         assert_eq!(
             ctx_b.state().config_options().execution.time_zone,
@@ -91,7 +91,7 @@ fn test_session_initial_values() {
 
         let options = LakeSoulSessionOptions {
             default_schema: "tenant_a".to_string(),
-            time_zone: Some("UTC".to_string()),
+            time_zone: Some("UTC".parse().unwrap()),
             ..LakeSoulSessionOptions::default()
         };
         let ctx = factory.create_session(&options).unwrap();
@@ -100,7 +100,7 @@ fn test_session_initial_values() {
         let options = state.config_options();
         assert_eq!(options.catalog.default_catalog, "lakesoul");
         assert_eq!(options.catalog.default_schema, "tenant_a");
-        assert_eq!(options.execution.time_zone, Some("UTC".to_string()));
+        assert_eq!(options.execution.time_zone, Some("UTC".parse().unwrap()));
 
         assert_eq!(ctx.catalog_names(), vec!["lakesoul"]);
         let catalog = ctx.state().catalog_list().catalog("lakesoul").unwrap();

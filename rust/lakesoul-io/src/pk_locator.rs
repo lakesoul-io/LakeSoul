@@ -99,7 +99,7 @@ use smallvec::SmallVec;
 use tracing::{debug, warn};
 use vortex::array::VortexSessionExecute;
 use vortex::array::memory::MemorySessionExt;
-use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::buffer::Buffer;
 use vortex::dtype::FieldNames;
 use vortex::expr::{root, select};
@@ -2380,9 +2380,8 @@ async fn build_index_file(
     while let Some(chunk) = stream.next().await {
         let chunk =
             chunk.map_err(|error| BuildError::Read(open_error(location, error)))?;
-        let arrow = session
-            .arrow()
-            .execute_arrow(chunk, None, &mut ctx)
+        let arrow = chunk
+            .execute_arrow(None, &mut ctx)
             .map_err(|error| BuildError::Read(open_error(location, error)))?;
         let batch = RecordBatch::from(arrow.as_struct().clone());
         if batch.num_rows() == 0 {
@@ -3031,9 +3030,8 @@ impl ExecutionPlan for PkLookupExec {
                         while let Some(chunk) = reader.next().await {
                             let chunk =
                                 chunk.map_err(|error| open_error(&location, error)).map_err(locator_error)?;
-                            let arrow = session
-                                .arrow()
-                                .execute_arrow(chunk, None, &mut ctx)
+                            let arrow = chunk
+                                .execute_arrow(None, &mut ctx)
                                 .map_err(|error| open_error(&location, error)).map_err(locator_error)?;
                             let batch = RecordBatch::from(arrow.as_struct().clone());
                             let projected = project_taken_batch(
@@ -3262,9 +3260,8 @@ async fn take_rows(
     let mut batches = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| open_error(location, e))?;
-        let arrow = session
-            .arrow()
-            .execute_arrow(chunk, None, &mut ctx)
+        let arrow = chunk
+            .execute_arrow(None, &mut ctx)
             .map_err(|e| open_error(location, e))?;
         let batch = RecordBatch::from(arrow.as_struct().clone());
         let mut columns = Vec::with_capacity(projection_names.len());
@@ -3434,9 +3431,8 @@ async fn take_rows_block(
     let mut batches = Vec::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| open_error(location, e))?;
-        let arrow = session
-            .arrow()
-            .execute_arrow(chunk, None, &mut ctx)
+        let arrow = chunk
+            .execute_arrow(None, &mut ctx)
             .map_err(|e| open_error(location, e))?;
         let batch = RecordBatch::from(arrow.as_struct().clone());
         let mut columns = Vec::with_capacity(projection_names.len());

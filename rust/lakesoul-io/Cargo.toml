@@ -58,6 +58,7 @@ object_store = { workspace = true }
 # vortex
 vortex = { workspace = true }
 vortex-datafusion = { workspace = true }
+vortex-json = { workspace = true }
 
 # async
 futures = { workspace = true }

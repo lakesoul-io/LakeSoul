@@ -485,6 +485,7 @@ impl ObjectStore for IndexCachedStore {
             source: Box::new(error),
         })?;
         Ok(GetResult {
+            extensions: Default::default(),
             payload: GetResultPayload::File(file, entry.path.clone()),
             // Index loaders only consume the bytes and size; the cached file
             // is content-addressed by its path, so the object's ETag/version

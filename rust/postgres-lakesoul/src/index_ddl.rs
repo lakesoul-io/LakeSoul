@@ -1210,7 +1210,7 @@ fn validate_create_index_shape(create: &CreateIndex) -> PgWireResult<()> {
             "index expressions are not supported: name a column instead".to_string(),
         ));
     }
-    if column.column.options.asc.is_some()
+    if column.column.options.sort.is_some()
         || column.column.options.nulls_first.is_some()
         || column.column.with_fill.is_some()
     {
@@ -1300,7 +1300,7 @@ fn index_spec(
         }
     };
     let column_def = &create.columns[0];
-    if column_def.column.options.asc.is_some()
+    if column_def.column.options.sort.is_some()
         || column_def.column.options.nulls_first.is_some()
         || column_def.column.with_fill.is_some()
     {
