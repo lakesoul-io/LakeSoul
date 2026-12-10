@@ -886,3 +886,26 @@ DEEP 100k、`shard_max_delta_ratio=0.02`、6 轮 upsert 复测：
 - GC 后 4 packs / 31.5 MB，recall 0.9831；
 - 结合前一轮 DEEP/GLOVE/GIST 结果，四数据集的 upsert + compaction 路径均已稳定；
 - 查询 trace：delta 写入窗口内仍有少量 fallback（新文件覆盖尚未发布，属预期），compaction 后索引走 native batch。
+
+## 51. native batch 加载 mutation 后的 6 轮 upsert 验证（SIFT 100k）
+
+修复：`NativeBatchShardDescriptor` 携带 `mutation_head/mutation_records`，shard 加载传入 mutation；worker 增加 `AUTO_REPACK_MUTATIONS`（默认 8）触发 repack。
+
+SIFT 100k、6 轮 upsert、warmup 后统计（一次只跑一个实验）：
+
+| 轮次 | recall | p50 | p99 | generations |
+|---|---:|---:|---:|---|
+| baseline | 0.9824 | 45.7 ms | 108.1 ms | [1] |
+| upsert-1 | 0.9823 | 45.2 ms | 49.2 ms | [1] |
+| upsert-2 | 0.9771 | 57.5 ms | 101.4 ms | [1,2] |
+| upsert-3 | 0.9781 | 58.4 ms | 63.8 ms | [1,2] |
+| upsert-4 | 0.9772 | 64.6 ms | 67.7 ms | [1,2,3] |
+| upsert-5 | 0.9763 | 71.0 ms | 75.2 ms | [1,2,3] |
+| upsert-6 | 0.9768 | 72.0 ms | 89.0 ms | [1,2,3] |
+| rebuild+GC | 0.9817 | — | — | 4 packs / 47 MB |
+
+结论：
+
+- 修复前 upsert-3 的 p50 2.3 s / p99 7.5 s（mutation 导致 native batch fallback）消失；
+- 现在 p50 45→72 ms、p99 49–108 ms，无秒级尖峰；recall 稳定；
+- 剩余 p50 缓慢上升来自 delta segment 数量随轮次增长——即下一阶段的 **K-segment 有界 + dirty-cluster COW local rewrite** 要解决的问题。
