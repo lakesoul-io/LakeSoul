@@ -936,6 +936,20 @@ async fn maintain_source_snapshot(
         }
     }
     read_views.ensure_valid()?;
+    // A successful catch-up/maintenance publication makes the index usable by
+    // the native/planner fast path. Without this the table property stays
+    // false after worker builds and every query silently falls back to the
+    // legacy scan (measured ~4x slower p99).
+    if report.published + report.rebuilt + report.delta > 0 {
+        if let Some(current) = client.get_table_info_by_table_id(table_id).await? {
+            crate::vector_index::mark_vector_index_available_for_table(
+                client,
+                &current,
+                true,
+            )
+            .await?;
+        }
+    }
     Ok(report)
 }
 

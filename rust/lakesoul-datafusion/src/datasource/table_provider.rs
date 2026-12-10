@@ -2022,8 +2022,17 @@ impl LakeSoulTableProvider {
                 }
                 return Ok(results);
             }
-            Err(DataFusionError::NotImplemented(_)) => {}
-            Err(error) => return Err(error),
+            Err(DataFusionError::NotImplemented(reason)) => {
+                if std::env::var("LAKESOUL_VECTOR_QUERY_TRACE").is_ok() {
+                    eprintln!("VECTOR_QUERY_FALLBACK reason={reason}");
+                }
+            }
+            Err(error) => {
+                if std::env::var("LAKESOUL_VECTOR_QUERY_TRACE").is_ok() {
+                    eprintln!("VECTOR_QUERY_FALLBACK error={error}");
+                }
+                return Err(error);
+            }
         }
         let profile = std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok();
         let t_batch = std::time::Instant::now();

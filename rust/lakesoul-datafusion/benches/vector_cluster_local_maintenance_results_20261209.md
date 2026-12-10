@@ -644,3 +644,20 @@ Python 进程与 worker 同时启用 `LAKESOUL_INDEX_SSD_BYTES=1GiB`，每个阶
 
 - 执行 `script/meta_rbac_init.sql` 后：`cargo test -p lakesoul-metadata --lib` → **77 passed, 0 failed**。
 - datafusion 重建相关测试：`manual_rebuild_vector_index_rebuilds_all_shards`、`drop_vector_index_keep_declaration_can_rebuild` 均通过。
+
+## 37. p99 根因定位：worker 索引未标记可用 / 文件集不匹配导致 fallback（本轮）
+
+用 `LAKESOUL_VECTOR_QUERY_TRACE` + `VECTOR_QUERY_FALLBACK` 诊断同一脚本的三个阶段：
+
+| 阶段 | 实际查询路径 | p50/p99 量级 |
+|---|---|---:|
+| base（worker catch-up） | **legacy fallback**：`target vector index is unavailable` | ~50 ms |
+| rebalance + repack | **legacy fallback**：`native SQL batch needs an index whose recorded file set exactly matches the snapshot` | ~50 ms |
+| Python rebuild | native batch（clusters=256, block_reads≈370, candidates≈1500） | **~13 ms** |
+
+两个真因：
+
+1. **worker 发布后没有把 `vector_index_available` 置 true**：只有 Python rebuild 调 `mark_vector_index_available`；worker catch-up/maintenance 必须同样置位（已修复：发布成功后调用 `mark_vector_index_available_for_table`）；
+2. 置位后，native batch 仍要求 **索引记录的 file set 与 snapshot 完全一致**；worker 发布的 `covered_files` 与当前 active data files 不匹配，于是继续 fallback；rebuild 因为从 snapshot 全量 capture proof/coverage，才能走 native 路径。
+
+下一步：让 worker 的 catch-up/repack 发布也记录 **与 snapshot 精确一致的 covered_files**（而不是部分/历史文件集），从而与 rebuild 一样走 native batch。
