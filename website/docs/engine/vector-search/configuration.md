@@ -111,21 +111,35 @@ and per-shard durations are bounded as well.
 The maintenance worker keeps a layout invariant instead of rewriting the shard
 on every write batch:
 
-- A cluster's query-visible segments stay at or below `K` (`--max-segments-per-cluster`,
-  `2` in the maintenance profile). When delta runs push a cluster over `K`, the
-  worker compacts that cluster's runs into one new segment and publishes an
-  atomic same-generation layout replacement — LIRE-style local rewrite, not a
-  whole-shard rebuild.
-- `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` (default `8`), `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS`
-  (default `8`) and `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` (default `2`) bound
-  object growth and the mutation patch chain; a repack applies the mutations,
-  clears the chain and bumps the generation so vector GC can reclaim the old one.
+- The worker's `CONSOLIDATE` action is a LIRE-style local COW rewrite. Every
+  cluster that received delta postings is folded into one new base segment
+  holding the current posting plus the new vectors with the durable mutation
+  state applied, and published as an atomic same-generation layout replacement.
+  One publication packs every cluster folded by that pass into a single object;
+  clusters without deltas keep their current segment, so the work is
+  proportional to the changed rows instead of the shard size. This is the
+  default for worker-managed balanced tables — no extra switch.
+- A cluster's query-visible segments stay at or below `K`
+  (`--max-segments-per-cluster`, `2` in the maintenance profile); after a local
+  fold a cluster holds exactly one segment until the next delta publication.
+- A generation-bump repack runs when the durable mutation chain exceeds
+  `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` records (default `8`). The repack
+  applies the mutations, clears the chain and bumps the generation so vector GC
+  can reclaim the old one. The version dimension
+  (`LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS`) is off by default: same-generation
+  versions grow with every publication, so a positive value would turn the
+  periodic fold into a rewrite per round. `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`
+  overrides `K` for experiments.
 - On a worker-managed table (`vector_index_maintenance=deferred` with
   `vector_maintenance_mode=balanced` and a positive `shard_max_delta_ratio`),
   localized per-cluster drift is delegated to that local rewrite phase and the
   whole shard is retrained only when the shard-level `shard_max_delta_ratio` is
-  exceeded. No extra switch is needed: the table properties already express the
-  intent. Inline tables keep the per-cluster `max_delta_ratio` rebuild.
+  exceeded. Inline tables keep the per-cluster `max_delta_ratio` rebuild.
+- Publishing makes the index usable: the worker marks
+  `vector_index_available` **before** it captures the source proof, so the
+  proof records the same `vector_index_epoch` it is published under. Marking
+  afterwards would bump the epoch and immediately stale the fresh proof, and
+  every query would fall back to the legacy scan.
 
 ### Recommended operating model
 
