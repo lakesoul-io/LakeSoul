@@ -1031,3 +1031,40 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 - **recall 不退化**，最终重排/GC 后仍 0.9847–0.9849；
 - **每 cluster 查询可见段数恒为 1**（≤K=2），mutation 链随比例重训清空（generation 每 ~8 轮 bump，mutation_records 回到 0）；
 - 写放大：每轮只发布 1 pack/shard 的局部 COW 段（保持 4096 段、对象数不随轮次增长；GC 后只剩当前 generation）。
+
+## 56. 五个数据集的最终验收结果（本轮，objective 收口）
+
+统一配置：deferred worker 维护（`vector_index_maintenance=deferred` + `vector_maintenance_mode=balanced`，daemon 每轮 trigger consolidation）、`nlist=1024`、`nprobe=128`、`top_k=100`、`shard_max_delta_ratio=0.1`、`max_segments_per_cluster=2`、每轮 1000 override + 1000 append；warmup 32 query 后采 200（gist/sift1m 100）query；probe 前等 pressure heads 与 maintenance_queue 全部 idle。一次只跑一个数据集。
+
+| 数据集 | 轮数 | 行数 | baseline p50/p99 | 轮次 p50 范围 | 轮次 p99 范围 | recall（min–max，最终） | max seg/cluster | 最终 rebuild/GC 后 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| SIFT 100k (dim128) | 100 | 100k→200k | 4.14 / 4.68 ms | **4.03–4.97**（median 4.19） | 4.96–19.45（median 11.45） | 0.9824–0.9858（0.9849） | 1 | 4.52 / 4.38 ms, recall 0.9847 |
+| SIFT 1M (dim128) | 20 | 1M→1.02M | 5.04 / 6.20 ms | **5.15–5.68** | 5.91–13.69 | 0.9757–0.9769（0.9764） | 1 | 5.17 / 5.08 ms, recall 0.9772 |
+| GLOVE (dim200, IP) | 20 | 100k→120k | 4.45 / 5.04 ms | **4.90–6.64** | 5.89–9.99 | 0.8706–0.9096（0.9066） | 1 | 5.05 / 4.85 ms, recall 0.9152 |
+| DEEP (dim96, IP) | 20 | 100k→120k | 3.97 / 4.67 ms | **4.06–4.56** | 4.91–8.27 | 0.9803–0.9828（0.9812） | 1 | 4.53 / 4.03 ms, recall 0.9827 |
+| GIST (dim960) | 20 | 100k→120k | 6.14 / 6.95 ms | **6.15–7.31** | 7.31–13.09 | 0.9847–0.9876（0.9867） | 1 | 6.79 / 6.73 ms, recall 0.9877 |
+
+**写放大与对象数（index 对象总量：baseline → 轮次结束 → GC 后；括号内 GC 回收）**
+
+| 数据集 | bytes baseline | bytes 轮次结束 | bytes GC 后 | GC 回收 | objects 回收 |
+|---|---:|---:|---:|---:|---:|
+| SIFT 100 轮 | 28.3 MB | 1655 MB | 212 MB | 1481 MB | 2301 |
+| SIFT 1M | 255.6 MB | 330 MB | 341 MB | 155 MB | 161 |
+| GLOVE | 50.5 MB | 396 MB | 153 MB | 287 MB | 422 |
+| DEEP | 28.3 MB | 210 MB | 81 MB | 154 MB | 417 |
+| GIST | 205 MB | 1300 MB | 583 MB | 870 MB | 341 |
+
+- 每轮只发布 dirty cluster 的局部 COW 段（同 generation 原子 layout replacement），未变 cluster 不动；因此轮次运行中**每 cluster 查询可见段数恒为 1（≤K=2）**，不随 upsert 次数增长；
+- 轮次期间旧 layout 对象暂留（写放大主要来自被替换的旧段和重训前的旧 generation），GC 一次回收后当前 generation 对象数有界（SIFT100：2301→150 packs；GIST：335→49）；
+- 比例驱动的全 shard 重训按 `durable mutation entries / live rows > shard_max_delta_ratio` 触发（100k 约每 7–8 轮一次、1M 20 轮内未触发），重训时应用 mutation 并清空链，mutation 链长度始终 < 10% 行数；
+- **p50/p99 在 100/20 轮内均无单调增长**（SIFT 100 轮 p50 波动 0.9 ms 内，p99 ≤19.5 ms；其余数据集 p99 ≤13.7 ms）；行数变化（+20%/1M 流式）不改变 p50 水平；
+- **recall 不退化**：SIFT/GIST/DEEP 稳定在 baseline 附近；GLOVE（angular）在每次重训后 recall 反而从 0.872 提升到 0.910（旧 centroid 与规范化 IP 数据不匹配，重训修正），rebuild 后 0.9152；SIFT 1M recall 0.976–0.977 与 baseline 一致。
+
+**测试证据**
+- `cargo test -p lakesoul-datafusion --lib`：503 passed；
+- `cargo test -p lakesoul-datafusion --test vector_maintenance`：15 passed；
+- `cargo test -p lakesoul-vector --lib`：161 passed（2 ignored）；
+- `cargo test -p lakesoul-metadata --lib`：77 passed；
+- `lakesoul-io --lib` 存在与本轮改动无关的既有编译错误（`vector/incremental_stream_tests.rs` 引用私有 `cluster::ExCodeStore`，该文件自基线 commit `6ad8a2c05` 起未改动），已在最终说明中标注。
+
+结论：LIRE local rebuild + 有界段数 + 比例重训在 SIFT 100 轮/1M 流式与 GLOVE/DEEP/GIST 20 轮上均满足「查询可见段数 ≤K 且不增长、p50/p99 不随轮次增长、recall 不退化、对象数受控」，且所有发布仍只经过既有向量索引控制面（index_shard/index_commit/lease/staging），未改动任何湖仓原生数据/事务/MOR/CDC/snapshot 语义。
