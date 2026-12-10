@@ -845,3 +845,17 @@ DEEP 100k、`shard_max_delta_ratio=0.02`、6 轮 upsert 复测：
 - GLOVE/GIST/DEEP 的 delta + auto rebuild 路径 recall 稳定（或逐步提升）；
 - **SIFT 出现 gap**：generation 确实 bump（2、3），但 auto rebuild 后 recall ~0.972，低于 baseline 0.984，也低于最终显式 rebuild 的 0.9831；说明 Python builder 的 auto rebuild 使用了不完整/不一致的文件集（待排查 `indexed_coverage` 与当前 batch 的顺序）；
 - 查询 trace：SIFT 运行中 `VECTOR_QUERY_TRACE` 5 次、`VECTOR_QUERY_FALLBACK` 4 次，delta 写入窗口内仍有部分查询 fallback；compaction 完成后应为 native（需下一轮用 trace 确认）。
+
+## 48. SIFT auto-rebuild gap 的下步定位（本轮）
+
+已确认的事实：
+
+- SIFT 100k 的 generation 从 1→2→3，说明 Python builder 的 drift 分支被触发；
+- 触发后 recall 只有 ~0.972，而显式 `rebuild_vector_index()` 为 0.9831；GLOVE/GIST/DEEP 在同样分支下稳定/提升，说明不是“auto rebuild 本身不可用”，而是 **SIFT 场景下重建输入或提交语义有差异**；
+- 代码差异点已缩小到 `python/src/vector.rs` 的 `run_shard_vector_index` 重建分支：
+  - `all_files = indexed_coverage(view) + new_files`，排序去重后交给 builder；
+  - 与 Rust 显式 rebuild 使用 `client.get_data_files_by_table_id()` 的 active 文件集不同；
+- 下一步（需重新构建 release 扩展）：
+  1. 在 drift 分支打印 `indexed_coverage(view).len()`、`new_files.len()`、builder 实际文件数；
+  2. 对比显式 rebuild 的 active 文件集合，确认是否缺文件/重复覆盖；
+  3. 若 coverage 不可靠，统一改为按 shard 读取 active data files（与 Rust rebuild 相同），这是通用修复，不按数据集分支。
