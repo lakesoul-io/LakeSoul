@@ -1,45 +1,48 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1180" height="560" viewBox="0 0 1180 560" role="img" aria-label="局部维护 split merge reassign">
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#5b6573"/></marker>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#8aa4bd"/></marker>
     <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#4f7fc4"/></marker>
     <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#3f8f63"/></marker>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M 28 0 L 0 0 0 28" fill="none" stroke="#14243a" stroke-width="1"/></pattern>
     <style>
-      .title { font: 600 18px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2937; }
-      .h { font: 600 14.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2937; }
-      .t { font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #374151; }
-      .s { font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #5b6573; }
-      .mono { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #5b6573; }
-      .band { font: 600 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #6b7280; letter-spacing: .08em; }
+      .title { font: 600 18px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .h { font: 600 14.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .t { font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #bfd3e6; }
+      .s { font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #8aa4bd; }
+      .mono { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #8aa4bd; }
+      .band { font: 600 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #67e8f9; letter-spacing: .08em; }
     </style>
   </defs>
+  <rect width="100%" height="100%" fill="#0a101c"/>
+  <rect width="100%" height="100%" fill="url(#grid)"/>
   <text class="title" x="36" y="40">局部维护：split / merge / reassign 与 balance-aware 成对 rebalance</text>
   <text class="s" x="36" y="62">所有比例阈值与数据规模无关；一次发布内保持 nlist，避免固定 nprobe 下探测预算被稀释。</text>
 
-  <rect x="36" y="84" width="520" height="260" rx="14" fill="#fff7e8" stroke="#e2c27a"/>
+  <rect x="36" y="84" width="520" height="260" rx="14" fill="#2a2110" stroke="#fbbf24"/>
   <text class="band" x="54" y="106">维护前</text>
-  <circle cx="130" cy="180" r="34" fill="#f5f0ff" stroke="#a98bd6"/>
+  <circle cx="130" cy="180" r="34" fill="#1a1330" stroke="#a78bfa"/>
   <text class="h" x="112" y="186">hot</text>
-  <circle cx="250" cy="160" r="30" fill="#e8f7ee" stroke="#7fc49a"/><text class="s" x="238" y="166">small</text>
-  <circle cx="250" cy="250" r="30" fill="#e8f7ee" stroke="#7fc49a"/><text class="s" x="238" y="256">small</text>
-  <circle cx="380" cy="150" r="32" fill="#eef4ff" stroke="#6b9bd2"/><text class="s" x="368" y="156">normal</text>
-  <circle cx="390" cy="250" r="32" fill="#eef4ff" stroke="#6b9bd2"/><text class="s" x="378" y="256">normal</text>
-  <circle cx="480" cy="200" r="10" fill="#d5dbe3" stroke="#9ca3af"/>
+  <circle cx="250" cy="160" r="30" fill="#0b2a22" stroke="#34d399"/><text class="s" x="238" y="166">small</text>
+  <circle cx="250" cy="250" r="30" fill="#0b2a22" stroke="#34d399"/><text class="s" x="238" y="256">small</text>
+  <circle cx="380" cy="150" r="32" fill="#0d2237" stroke="#38bdf8"/><text class="s" x="368" y="156">normal</text>
+  <circle cx="390" cy="250" r="32" fill="#0d2237" stroke="#38bdf8"/><text class="s" x="378" y="256">normal</text>
+  <circle cx="480" cy="200" r="10" fill="#1e3a52" stroke="#64748b"/>
   <text class="t" x="54" y="316">hot 行数 &gt; 2×avg；两个 small 行数 &lt; 0.5×avg；</text>
   <text class="t" x="54" y="336">nlist 固定，固定 nprobe 下 hot 会占用过多候选预算。</text>
 
-  <path d="M 556 214 L 620 214" stroke="#5b6573" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <path d="M 556 214 L 620 214" stroke="#8aa4bd" stroke-width="1.8" marker-end="url(#arrow)"/>
 
-  <rect x="628" y="84" width="516" height="260" rx="14" fill="#e8f7ee" stroke="#7fc49a"/>
+  <rect x="628" y="84" width="516" height="260" rx="14" fill="#0b2a22" stroke="#34d399"/>
   <text class="band" x="646" y="106">一次原子发布后</text>
-  <circle cx="716" cy="176" r="24" fill="#f5f0ff" stroke="#a98bd6"/><text class="s" x="696" y="182">half</text>
-  <circle cx="790" cy="176" r="24" fill="#f5f0ff" stroke="#a98bd6"/><text class="s" x="770" y="182">half</text>
-  <circle cx="900" cy="216" r="28" fill="#e8f7ee" stroke="#7fc49a"/><text class="s" x="884" y="222">merged</text>
-  <circle cx="1010" cy="150" r="30" fill="#eef4ff" stroke="#6b9bd2"/><text class="s" x="996" y="156">normal</text>
-  <circle cx="1010" cy="250" r="30" fill="#eef4ff" stroke="#6b9bd2"/><text class="s" x="996" y="256">normal</text>
+  <circle cx="716" cy="176" r="24" fill="#1a1330" stroke="#a78bfa"/><text class="s" x="696" y="182">half</text>
+  <circle cx="790" cy="176" r="24" fill="#1a1330" stroke="#a78bfa"/><text class="s" x="770" y="182">half</text>
+  <circle cx="900" cy="216" r="28" fill="#0b2a22" stroke="#34d399"/><text class="s" x="884" y="222">merged</text>
+  <circle cx="1010" cy="150" r="30" fill="#0d2237" stroke="#38bdf8"/><text class="s" x="996" y="156">normal</text>
+  <circle cx="1010" cy="250" r="30" fill="#0d2237" stroke="#38bdf8"/><text class="s" x="996" y="256">normal</text>
   <text class="t" x="646" y="316">hot 拆 2（+1）+ 两个 small 合 1（−1）→ nlist 不变；</text>
   <text class="t" x="646" y="336">recall 不降，max/avg 严格缩小直至 ≤ 2×avg。</text>
 
-  <rect x="36" y="372" width="1108" height="150" rx="14" fill="#f8fafc" stroke="#d5dbe3"/>
+  <rect x="36" y="372" width="1108" height="150" rx="14" fill="#0d1727" stroke="#1e3a52"/>
   <text class="h" x="54" y="396">算法要点</text>
   <text class="t" x="54" y="420">1) split：在 hot cluster 内对原始向量做 2-means，生成两个新 cluster id + 新 centroid，更新 selector。</text>
   <text class="t" x="54" y="442">2) merge：两个最近 centroid 的小簇合成一个；若要求保持 nlist，则与 hot split 在同一 layout commit 内完成。</text>

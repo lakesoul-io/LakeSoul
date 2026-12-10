@@ -1,47 +1,50 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1180" height="740" viewBox="0 0 1180 740" role="img" aria-label="向量查询执行路径">
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#5b6573"/></marker>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#8aa4bd"/></marker>
     <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#4f7fc4"/></marker>
     <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#3f8f63"/></marker>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M 28 0 L 0 0 0 28" fill="none" stroke="#14243a" stroke-width="1"/></pattern>
     <style>
-      .title { font: 600 18px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2937; }
-      .h { font: 600 14.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2937; }
-      .t { font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #374151; }
-      .s { font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #5b6573; }
-      .mono { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #5b6573; }
-      .band { font: 600 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #6b7280; letter-spacing: .08em; }
+      .title { font: 600 18px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .h { font: 600 14.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .t { font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #bfd3e6; }
+      .s { font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #8aa4bd; }
+      .mono { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #8aa4bd; }
+      .band { font: 600 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #67e8f9; letter-spacing: .08em; }
     </style>
   </defs>
+  <rect width="100%" height="100%" fill="#0a101c"/>
+  <rect width="100%" height="100%" fill="url(#grid)"/>
   <text class="title" x="36" y="40">查询执行路径：从 SQL/Python 到 top-k</text>
   <text class="s" x="36" y="62">native batch 与 rebuild 索引走同一路径；coverage 不匹配时回退 exact scan，正确性不受影响。</text>
 
-  <rect x="36" y="84" width="1108" height="88" rx="12" fill="#eef4ff" stroke="#6b9bd2"/>
+  <rect x="36" y="84" width="1108" height="88" rx="12" fill="#0d2237" stroke="#38bdf8"/>
   <text class="band" x="54" y="106">1 · 接入与规划</text>
   <text class="t" x="54" y="130">SQL ORDER BY distance LIMIT k / Python search_batch / pgwire → 规划器注入 top-k、nprobe、rerank、parallelism。</text>
   <text class="s" x="54" y="152">批量查询按 window（默认 256）切分，同一快照内复用索引与 FastScan block。</text>
 
-  <path d="M 590 172 L 590 196" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
-  <rect x="36" y="204" width="1108" height="100" rx="12" fill="#fff7e8" stroke="#e2c27a"/>
+  <path d="M 590 172 L 590 196" stroke="#8aa4bd" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="36" y="204" width="1108" height="100" rx="12" fill="#2a2110" stroke="#fbbf24"/>
   <text class="band" x="54" y="226">2 · shard 解析与一致性</text>
   <text class="t" x="54" y="250">resolve (partition, bucket) shard → commit_id / header / segments / mutation；取 lease 或 pinned read view。</text>
   <text class="s" x="54" y="272">加载期间持有 lease，完成后可释放；固定快照查询使用续租 lease，续租失败取消查询。</text>
 
-  <path d="M 590 304 L 590 328" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
-  <rect x="36" y="336" width="1108" height="104" rx="12" fill="#f5f0ff" stroke="#a98bd6"/>
+  <path d="M 590 304 L 590 328" stroke="#8aa4bd" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="36" y="336" width="1108" height="104" rx="12" fill="#1a1330" stroke="#a78bfa"/>
   <text class="band" x="54" y="358">3 · native batch 可行性判定</text>
   <text class="t" x="54" y="382">索引可用（vector_index_available）且 commit 的 covered_files == snapshot 文件集 → 走 native batch。</text>
   <text class="t" x="54" y="404">否则回退 exact scan（例如 delta 刚写入、索引尚未覆盖）；两种路径最终都经过 merge-on-read。</text>
   <text class="s" x="54" y="426">LAKESOUL_VECTOR_QUERY_TRACE=1 可输出每 query 的 clusters / block_reads / candidates / fallback 原因。</text>
 
-  <path d="M 590 440 L 590 464" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
-  <rect x="36" y="472" width="1108" height="108" rx="12" fill="#e8f7ee" stroke="#7fc49a"/>
+  <path d="M 590 440 L 590 464" stroke="#8aa4bd" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="36" y="472" width="1108" height="108" rx="12" fill="#0b2a22" stroke="#34d399"/>
   <text class="band" x="54" y="494">4 · 探测与加载</text>
   <text class="t" x="54" y="518">selector 选 nprobe 个 cluster → 按 cluster 加载：L1 cluster 缓存命中直接使用；否则读 L2（mmap 零拷贝）或 L3 对象存储。</text>
   <text class="t" x="54" y="540">FastScan 32 向量一批粗估 → 下界剪枝 → 候选读 ex-code 精化；单 segment 簇 core 常驻、ex 从 mmap 切片。</text>
   <text class="s" x="54" y="562">多 segment（base+delta）或缓存未命中的簇整段 resident 解码。</text>
 
-  <path d="M 590 580 L 590 604" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
-  <rect x="36" y="612" width="1108" height="112" rx="12" fill="#f8fafc" stroke="#d5dbe3"/>
+  <path d="M 590 580 L 590 604" stroke="#8aa4bd" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="36" y="612" width="1108" height="112" rx="12" fill="#0d1727" stroke="#1e3a52"/>
   <text class="band" x="54" y="634">5 · 合并、去重与回表</text>
   <text class="t" x="54" y="658">每 shard 返回候选 (IndexKey, score, birth_version) → 全局按 key 去重（保留 birth_version 更大者）→ mutation 掩码过滤删除/更新旧副本。</text>
   <text class="t" x="54" y="680">候选主键经 pk locator 二分定位行，或 pk IN 注入 scan → merge-on-read 取最新行 → index-only 排序或 exact 重排 → 全局 top-k。</text>

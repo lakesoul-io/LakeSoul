@@ -137,9 +137,13 @@ segment 只有一种生产格式 **v2**（不可变，magic `LSV2`）：core 区
 
 因此索引距离是量化的：exact 模式会对候选重算精确距离，index-only 模式直接使用量化距离。
 
+![IVF + RaBitQ 索引结构：shard 内的 nlist 个 cluster、base/delta segment，以及 rotate → 最近质心分配 → 1-bit/ex-code 量化流水线](./img/vector-search-ivf-rabitq.zh.svg)
+
 ### 3.2 FastScan 批布局
 
 为 SIMD 友好，每个 cluster 的向量按 **32 个一批**打包：每批包含 binary codes 以及 `f_add`/`f_rescale`/`f_error` 因子的数组，ex-code 单独按向量存放（只对通过下界剪枝的候选读取）。
+
+![FastScan 与 RaBitQ 查询链路：32 向量一批的快速估计、下界剪枝、ex-code 精化，以及 cluster 内 binary core 与 ex-code 的布局](./img/vector-search-fastscan.zh.svg)
 
 ### 3.3 base / delta segment、fresh / incremental / rebuild
 
@@ -228,7 +232,7 @@ if pending 非空:
 | L2 | **索引段缓存 IndexSsdCache**（不可变 v2 segment 字节，启用 core/ex 拆分） | 本地 SSD（默认 `<LAKESOUL_CACHE_PATH>/index-cache`） | 向量 L2：索引段命中后 mmap，core 常驻 + ex 零拷贝 |
 | L3 | 数据文件与 `_vector_index/` 对象 | 对象存储 | source of truth |
 
-![缓存机制总览：L1 cluster/snapshot/decoded block、L2 不可变索引段缓存（mmap）、L3 对象存储，以及一次 cluster 加载的查找/回退路径](./img/vector-search-cache-design.zh.svg)
+![缓存机制总览：L1 进程内存、L2 本地 SSD 索引段缓存、L3 对象存储；容量均通过环境变量配置，图中为默认值；下方为一次 cluster 加载的查找/回退路径](./img/vector-search-cache-design.zh.svg)
 
 L1 / L2 只影响速度，对象存储是唯一事实来源；所有缓存条目都可以在任意时刻丢弃并从 L3 重新构建。
 

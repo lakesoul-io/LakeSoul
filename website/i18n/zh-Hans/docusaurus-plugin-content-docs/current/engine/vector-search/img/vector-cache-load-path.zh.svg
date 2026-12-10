@@ -1,33 +1,36 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="500" viewBox="0 0 960 500" role="img" aria-label="单次查询的簇加载路径">
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 0 L 10 5 L 0 10 z" fill="#5b6573"/>
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#8aa4bd"/>
     </marker>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M 28 0 L 0 0 0 28" fill="none" stroke="#14243a" stroke-width="1"/></pattern>
     <style>
-      .h { font: 600 15px/1.25 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2937; }
-      .t { font: 12.5px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #374151; }
-      .s { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #5b6573; }
-      .edge { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #4b5563; }
+      .h { font: 600 15px/1.25 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .t { font: 12.5px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #bfd3e6; }
+      .s { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #8aa4bd; }
+      .edge { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #94a8bd; }
     </style>
   </defs>
+  <rect width="100%" height="100%" fill="#0a101c"/>
+  <rect width="100%" height="100%" fill="url(#grid)"/>
 
-  <rect x="30" y="42" width="150" height="58" rx="10" fill="#eef4ff" stroke="#6b9bd2"/>
+  <rect x="30" y="42" width="150" height="58" rx="10" fill="#0d2237" stroke="#38bdf8"/>
   <text class="h" x="52" y="68">query</text>
   <text class="t" x="52" y="88">单查 / batch</text>
 
-  <rect x="220" y="32" width="238" height="78" rx="10" fill="#eef4ff" stroke="#6b9bd2"/>
+  <rect x="220" y="32" width="238" height="78" rx="10" fill="#0d2237" stroke="#38bdf8"/>
   <text class="h" x="238" y="58">L1 · centroid selector</text>
   <text class="t" x="238" y="78">选 nprobe 个簇</text>
   <text class="t" x="238" y="96">质心/元数据常驻内存</text>
 
-  <line x1="180" y1="71" x2="218" y2="71" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
-  <line x1="458" y1="78" x2="520" y2="108" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="180" y1="71" x2="218" y2="71" stroke="#8aa4bd" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="458" y1="78" x2="520" y2="108" stroke="#8aa4bd" stroke-width="1.6" marker-end="url(#arrow)"/>
 
   <polygon points="590,90 660,140 590,190 520,140" fill="#fff8ea" stroke="#d9a441" stroke-width="1.5"/>
   <text class="h" x="590" y="134" text-anchor="middle">segment</text>
   <text class="h" x="590" y="152" text-anchor="middle">在本地缓存？</text>
 
-  <rect x="140" y="230" width="286" height="104" rx="10" fill="#eefaf2" stroke="#5fae82"/>
+  <rect x="140" y="230" width="286" height="104" rx="10" fill="#0b2a22" stroke="#5fae82"/>
   <text class="h" x="158" y="256">mmap（L2 索引段缓存命中）</text>
   <text class="t" x="158" y="278">单 segment 簇：只常驻 core</text>
   <text class="t" x="158" y="298">候选 ex 从本地文件零拷贝切片</text>
@@ -39,17 +42,17 @@
   <text class="t" x="518" y="298">base + delta 多 segment 簇</text>
   <text class="t" x="518" y="318">解码后以 resident 形式扫描</text>
 
-  <line x1="560" y1="172" x2="360" y2="228" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="560" y1="172" x2="360" y2="228" stroke="#8aa4bd" stroke-width="1.6" marker-end="url(#arrow)"/>
   <text class="edge" x="410" y="200">命中</text>
-  <line x1="620" y1="190" x2="650" y2="228" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="620" y1="190" x2="650" y2="228" stroke="#8aa4bd" stroke-width="1.6" marker-end="url(#arrow)"/>
   <text class="edge" x="648" y="210">未命中</text>
 
   <rect x="330" y="390" width="270" height="70" rx="10" fill="#f3eefc" stroke="#8b74c9"/>
   <text class="h" x="350" y="416">FastScan + rerank</text>
   <text class="t" x="350" y="438">返回 top-k（index 分数或 exact 距离）</text>
 
-  <line x1="280" y1="334" x2="400" y2="388" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
-  <line x1="640" y1="334" x2="540" y2="388" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="280" y1="334" x2="400" y2="388" stroke="#8aa4bd" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="640" y1="334" x2="540" y2="388" stroke="#8aa4bd" stroke-width="1.6" marker-end="url(#arrow)"/>
 
   <text class="s" x="30" y="470">同一簇的加载方式只决定 IO 路径，不改变结果：索引缓存缺失时回退 resident，正确性不依赖缓存。</text>
 </svg>

@@ -1,71 +1,74 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1180" height="744" viewBox="0 0 1180 744" role="img" aria-label="LakeSoul 向量检索分层架构">
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#5b6573"/></marker>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#8aa4bd"/></marker>
     <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#4f7fc4"/></marker>
     <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#3f8f63"/></marker>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M 28 0 L 0 0 0 28" fill="none" stroke="#14243a" stroke-width="1"/></pattern>
     <style>
-      .title { font: 600 18px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2937; }
-      .h { font: 600 14.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #1f2937; }
-      .t { font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #374151; }
-      .s { font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #5b6573; }
-      .mono { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #5b6573; }
-      .band { font: 600 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #6b7280; letter-spacing: .08em; }
+      .title { font: 600 18px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .h { font: 600 14.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .t { font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #bfd3e6; }
+      .s { font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #8aa4bd; }
+      .mono { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #8aa4bd; }
+      .band { font: 600 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #67e8f9; letter-spacing: .08em; }
     </style>
   </defs>
+  <rect width="100%" height="100%" fill="#0a101c"/>
+  <rect width="100%" height="100%" fill="url(#grid)"/>
   <text class="title" x="36" y="40">LakeSoul 向量检索：分层架构与数据流</text>
   <text class="s" x="36" y="62">旁路二级索引：控制面在 PostgreSQL，索引与数据文件都在对象存储；查询只走同一条 reader 路径。</text>
 
-  <rect x="36" y="84" width="1108" height="104" rx="14" fill="#f8fafc" stroke="#d5dbe3"/>
+  <rect x="36" y="84" width="1108" height="104" rx="14" fill="#0d1727" stroke="#1e3a52"/>
   <text class="band" x="54" y="106">01 · 接入层</text>
-  <rect x="54" y="118" width="248" height="52" rx="10" fill="#eef4ff" stroke="#6b9bd2"/>
+  <rect x="54" y="118" width="248" height="52" rx="10" fill="#0d2237" stroke="#38bdf8"/>
   <text class="h" x="70" y="141">Python SDK</text><text class="s" x="70" y="160">search / search_batch</text>
-  <rect x="318" y="118" width="248" height="52" rx="10" fill="#eef4ff" stroke="#6b9bd2"/>
+  <rect x="318" y="118" width="248" height="52" rx="10" fill="#0d2237" stroke="#38bdf8"/>
   <text class="h" x="334" y="141">DataFusion SQL</text><text class="s" x="334" y="160">ANN 计划 / vector 函数</text>
-  <rect x="582" y="118" width="248" height="52" rx="10" fill="#eef4ff" stroke="#6b9bd2"/>
+  <rect x="582" y="118" width="248" height="52" rx="10" fill="#0d2237" stroke="#38bdf8"/>
   <text class="h" x="598" y="141">pgwire / Arrow Flight</text><text class="s" x="598" y="160">批量查询协议</text>
-  <rect x="846" y="118" width="280" height="52" rx="10" fill="#eef4ff" stroke="#6b9bd2"/>
+  <rect x="846" y="118" width="280" height="52" rx="10" fill="#0d2237" stroke="#38bdf8"/>
   <text class="h" x="862" y="141">Rust native batch</text><text class="s" x="862" y="160">vector_batch_search</text>
 
-  <path d="M 590 188 L 590 214" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
-  <rect x="36" y="222" width="1108" height="128" rx="14" fill="#fff7e8" stroke="#e2c27a"/>
+  <path d="M 590 188 L 590 214" stroke="#8aa4bd" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="36" y="222" width="1108" height="128" rx="14" fill="#2a2110" stroke="#fbbf24"/>
   <text class="band" x="54" y="244">02 · 编排层</text>
-  <rect x="54" y="256" width="520" height="76" rx="10" fill="#fffdf6" stroke="#e2c27a"/>
+  <rect x="54" y="256" width="520" height="76" rx="10" fill="#131b25" stroke="#fbbf24"/>
   <text class="h" x="70" y="280">DataFusion 计划与下推</text>
   <text class="t" x="70" y="302">解析 SQL/批量调用 · 注入 top-k 与 nprobe · 决定 rerank</text>
   <text class="t" x="70" y="322">LakeSoulVectorSearchExec 做 shard 级执行与结果合并</text>
-  <rect x="596" y="256" width="530" height="76" rx="10" fill="#fffdf6" stroke="#e2c27a"/>
+  <rect x="596" y="256" width="530" height="76" rx="10" fill="#131b25" stroke="#fbbf24"/>
   <text class="h" x="612" y="280">LakeSoulReader / VectorShardDescriptor</text>
   <text class="t" x="612" y="302">解析 shard、获取 lease/pin、构造候选预算、合并重复主键</text>
   <text class="t" x="612" y="322">SQL、Python、pgwire 最终落到同一 reader 路径</text>
 
-  <path d="M 300 350 L 300 380" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
-  <path d="M 860 350 L 860 380" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
-  <rect x="36" y="388" width="680" height="172" rx="14" fill="#e8f7ee" stroke="#7fc49a"/>
+  <path d="M 300 350 L 300 380" stroke="#8aa4bd" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 860 350 L 860 380" stroke="#8aa4bd" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="36" y="388" width="680" height="172" rx="14" fill="#0b2a22" stroke="#34d399"/>
   <text class="band" x="54" y="410">03 · 索引访问与缓存层 · lakesoul-io</text>
-  <rect x="54" y="422" width="300" height="56" rx="10" fill="#f7fffa" stroke="#7fc49a"/>
+  <rect x="54" y="422" width="300" height="56" rx="10" fill="#0d1f1a" stroke="#34d399"/>
   <text class="h" x="70" y="445">shard 解析与读租约</text><text class="s" x="70" y="464">resolve commit · pin / lease</text>
-  <rect x="372" y="422" width="322" height="56" rx="10" fill="#f7fffa" stroke="#7fc49a"/>
+  <rect x="372" y="422" width="322" height="56" rx="10" fill="#0d1f1a" stroke="#34d399"/>
   <text class="h" x="388" y="445">索引构建与发布</text><text class="s" x="388" y="464">builder · staging · commit CAS</text>
-  <rect x="54" y="490" width="300" height="56" rx="10" fill="#f7fffa" stroke="#7fc49a"/>
+  <rect x="54" y="490" width="300" height="56" rx="10" fill="#0d1f1a" stroke="#34d399"/>
   <text class="h" x="70" y="513">L1 内存 / L2 SSD 缓存</text><text class="s" x="70" y="532">segment cache · mmap 零拷贝</text>
-  <rect x="372" y="490" width="322" height="56" rx="10" fill="#f7fffa" stroke="#7fc49a"/>
+  <rect x="372" y="490" width="322" height="56" rx="10" fill="#0d1f1a" stroke="#34d399"/>
   <text class="h" x="388" y="513">pk locator / merge-on-read</text><text class="s" x="388" y="532">候选主键 → 行内容</text>
 
-  <rect x="744" y="388" width="400" height="172" rx="14" fill="#f5f0ff" stroke="#a98bd6"/>
+  <rect x="744" y="388" width="400" height="172" rx="14" fill="#1a1330" stroke="#a78bfa"/>
   <text class="band" x="762" y="410">04 · 检索引擎层 · lakesoul-vector</text>
-  <rect x="762" y="422" width="364" height="56" rx="10" fill="#fbf8ff" stroke="#a98bd6"/>
+  <rect x="762" y="422" width="364" height="56" rx="10" fill="#141327" stroke="#a78bfa"/>
   <text class="h" x="778" y="445">IVF 探测 + RaBitQ 距离估计</text><text class="s" x="778" y="464">nprobe · centroid 选择 · 下界剪枝</text>
-  <rect x="762" y="490" width="364" height="56" rx="10" fill="#fbf8ff" stroke="#a98bd6"/>
+  <rect x="762" y="490" width="364" height="56" rx="10" fill="#141327" stroke="#a78bfa"/>
   <text class="h" x="778" y="513">FastScan / ex-code refine / top-k</text><text class="s" x="778" y="532">SIMD 批扫描 · 候选合并 · 精确重排</text>
 
-  <path d="M 590 560 L 590 588" stroke="#5b6573" stroke-width="1.6" marker-end="url(#arrow)"/>
-  <rect x="36" y="596" width="1108" height="124" rx="14" fill="#f8fafc" stroke="#d5dbe3"/>
+  <path d="M 590 560 L 590 588" stroke="#8aa4bd" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="36" y="596" width="1108" height="124" rx="14" fill="#0d1727" stroke="#1e3a52"/>
   <text class="band" x="54" y="618">05 · 存储层</text>
-  <rect x="54" y="630" width="480" height="72" rx="10" fill="#eef4ff" stroke="#6b9bd2"/>
+  <rect x="54" y="630" width="480" height="72" rx="10" fill="#0d2237" stroke="#38bdf8"/>
   <text class="h" x="70" y="654">PostgreSQL 索引控制面</text>
   <text class="s" x="70" y="674">index_shard · index_commit · index_lease</text>
   <text class="s" x="70" y="692">index_source_snapshot（source proof）</text>
-  <rect x="554" y="630" width="572" height="72" rx="10" fill="#eef4ff" stroke="#6b9bd2"/>
+  <rect x="554" y="630" width="572" height="72" rx="10" fill="#0d2237" stroke="#38bdf8"/>
   <text class="h" x="570" y="654">对象存储（不可变对象）</text>
   <text class="s" x="570" y="674">数据文件 · _vector_index/{column}/{partition}/{bucket}/</text>
   <text class="mono" x="570" y="692">pack_*.seg · cluster_*.seg · _selectors/*.bin · _mutations/*</text>
