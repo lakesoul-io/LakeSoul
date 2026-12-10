@@ -668,7 +668,18 @@ fn value_argument(
     let resolved = resolve_hoisted(arg, hoisted);
     let inner = if strip_cast {
         match &resolved {
-            Expr::Cast(cast) => cast.expr.as_ref(),
+            // A decimal cast can round each row before the sum; it is part of
+            // the aggregate's semantics.  A non-decimal cast is the planner's
+            // numeric coercion and the aggregate accumulator applies the same
+            // conversion, so dropping it keeps the existing layout.
+            Expr::Cast(cast)
+                if !matches!(
+                    cast.field.data_type(),
+                    DataType::Decimal128(..) | DataType::Decimal256(..)
+                ) =>
+            {
+                cast.expr.as_ref()
+            }
             other => other,
         }
     } else {
@@ -680,7 +691,12 @@ fn value_argument(
     }
 }
 
-/// A `SUM`/`AVG` argument (numeric coercion casts are dropped).
+/// A `SUM`/`AVG` argument.
+///
+/// A decimal cast is preserved: an explicit `CAST(x AS DECIMAL(p, s))` rounds
+/// each row before the sum, and dropping it changes the result (for example
+/// `SUM(CAST(price * (1 - discount) AS DECIMAL(18,2)))`).  A non-decimal
+/// numeric coercion is idempotent per row and is dropped.
 fn sum_value_argument(arg: &Expr, hoisted: &HashMap<String, Expr>) -> Result<AggValue> {
     value_argument(arg, hoisted, true)
 }
@@ -5602,5 +5618,21 @@ mod tests {
         let resolved = resolve_hoisted(&Expr::Column(Column::from_name("v")), &hoisted);
         let rendered = format!("{resolved}").to_ascii_uppercase();
         assert!(rendered.contains("CAST"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn keeps_a_decimal_sum_cast() {
+        // The cast rounds each row before the sum; dropping it changes the
+        // result (for example `SUM(CAST(price * (1 - discount) AS
+        // DECIMAL(18,2)))`).
+        let analyzed =
+            analyze("select g, sum(cast(v as decimal(18,2))) from src group by g")
+                .await
+                .unwrap();
+        let ViewSpec::SumCount { value_expr, .. } = analyzed.spec else {
+            panic!("expected a sum/count spec");
+        };
+        let value_expr = value_expr.expect("a decimal sum keeps its expression");
+        assert!(value_expr.contains("CAST"), "{value_expr}");
     }
 }

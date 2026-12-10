@@ -64,20 +64,26 @@ measured rounds, on the local RustFS/PostgreSQL setup:
 
 | Query | Incremental p50 | Full p50 | Speedup |
 |---|---|---|---|
-| `q01` | 9,227 ms | 1,568 ms | 0.17x |
-| `q06` | 561 ms | 1,046 ms | 1.86x |
+| `q01` | 8,454 ms | 1,477 ms | 0.17x |
+| `q06` | 485 ms | 1,130 ms | 2.33x |
+| `q03` | 9,471 ms | 1,399 ms | 0.15x |
 
 `q01` is the expected worst case for incremental maintenance: it has only four
 groups, so 1,000 changed rows touch every group and the refresh has to redo
 almost all group state. `q06` is a single global aggregate and still wins
 because the full recompute scans the whole `lineitem` table.
 
-The first join query, `q03`, currently fails the `EXCEPT ALL` check: after a
-delta the incremental target keeps stale revenue for some order groups. The
-executor materializes the join as a derived view; the outer aggregate's
-affected-group computation misses part of the derived delta. The harness keeps
-`q01`/`q06` enabled and `q03` defined as the first query to enable once the
-derived aggregate refresh is fixed.
+`q03` is correct now, but the derived join refresh is slower than the full
+recompute at this scale: the join shapes currently read the full current source
+state on every refresh instead of only the changed keys.  Key-filtered reads
+for the derived join are the next performance step; until then `q03` is a
+correctness and coverage query, not a speedup demonstration.
+
+The decimal cast matters: `SUM(CAST(price * (1 - discount) AS DECIMAL(18,2)))`
+rounds each row before the sum.  The analyzer used to drop the cast and sum the
+4-decimal products, which differed from the full query by 0.01 in 261 order
+groups at SF1.  The analyzer now preserves a decimal cast and drops only the
+planner's non-decimal numeric coercion.
 
 ## Coverage matrix
 

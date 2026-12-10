@@ -24,6 +24,7 @@ use crate::support::tpch::TpchConfig;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
+use datafusion::prelude::SessionContext;
 use tokio_postgres::Client;
 
 /// The user-visible columns and DDL of one benchmark query.
@@ -49,9 +50,7 @@ const Q01: BenchQuery = BenchQuery {
     primary_key: "l_returnflag, l_linestatus",
 };
 
-// Q3 is kept as the first join query to enable once the derived aggregate
-// refresh passes the same `EXCEPT ALL` check as the single-table queries.
-#[allow(dead_code)]
+// The first join query: it exercises the decimal cast and the derived join.
 const Q03: BenchQuery = BenchQuery {
     name: "q03",
     select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q03.sql"),
@@ -75,7 +74,7 @@ const Q06: BenchQuery = BenchQuery {
     primary_key: "id",
 };
 
-const QUERIES: [&BenchQuery; 2] = [&Q01, &Q06];
+const QUERIES: [&BenchQuery; 3] = [&Q01, &Q06, &Q03];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual TPC-H IVM benchmark; materializes the TPC-H fixture"]
@@ -96,6 +95,8 @@ async fn tpch_ivm_refresh_benchmark() -> Result<()> {
             for (index, query) in QUERIES.iter().enumerate() {
                 run_query(
                     &h.lake,
+                    h.management(),
+                    &h.lake_namespace,
                     query,
                     rounds,
                     warmup,
@@ -112,6 +113,8 @@ async fn tpch_ivm_refresh_benchmark() -> Result<()> {
 
 async fn run_query(
     client: &Client,
+    management: &SessionContext,
+    namespace: &str,
     query: &BenchQuery,
     rounds: usize,
     warmup: usize,
@@ -151,9 +154,7 @@ async fn run_query(
     client
         .batch_execute("SET lakesoul.ivm.enabled = off")
         .await?;
-    client
-        .batch_execute(&format!("TRUNCATE TABLE {full}"))
-        .await?;
+    client.batch_execute(&format!("DELETE FROM {full}")).await?;
     client
         .execute(&format!("INSERT INTO {full} {}", query.select), &[])
         .await?;
@@ -166,15 +167,9 @@ async fn run_query(
     let mut incremental = Vec::with_capacity(rounds);
     let mut full_refresh = Vec::with_capacity(rounds);
     for round in 0..warmup + rounds {
-        client
-            .batch_execute("SET lakesoul.ivm.enabled = off")
-            .await?;
         let source_started = Instant::now();
-        apply_delta(client, change_rows, linenumber_base + round).await?;
+        apply_delta(management, namespace, change_rows, linenumber_base + round).await?;
         let source_write = source_started.elapsed();
-        client
-            .batch_execute("SET lakesoul.ivm.enabled = on")
-            .await?;
 
         let started = Instant::now();
         client
@@ -186,9 +181,7 @@ async fn run_query(
             .batch_execute("SET lakesoul.ivm.enabled = off")
             .await?;
         let started = Instant::now();
-        client
-            .batch_execute(&format!("TRUNCATE TABLE {full}"))
-            .await?;
+        client.batch_execute(&format!("DELETE FROM {full}")).await?;
         client
             .execute(&format!("INSERT INTO {full} {}", query.select), &[])
             .await?;
@@ -226,28 +219,33 @@ async fn run_query(
     Ok(())
 }
 
-async fn apply_delta(client: &Client, rows: usize, linenumber: usize) -> Result<()> {
-    client
-        .execute(
-            &format!(
-                "INSERT INTO lineitem \
-                 SELECT o.o_orderkey, 1 AS l_partkey, 1 AS l_suppkey, \
-                        {linenumber} AS l_linenumber, 10.00 AS l_quantity, \
-                        1000.00 AS l_extendedprice, 0.06 AS l_discount, \
-                        0.02 AS l_tax, 'N' AS l_returnflag, 'O' AS l_linestatus, \
-                        DATE '1995-06-01' AS l_shipdate, \
-                        DATE '1995-06-01' AS l_commitdate, \
-                        DATE '1995-06-01' AS l_receiptdate, \
-                        'DELIVER IN PERSON' AS l_shipinstruct, \
-                        'AIR' AS l_shipmode, 'bench' AS l_comment \
-                 FROM (SELECT o.o_orderkey FROM orders o \
-                       JOIN customer c ON c.c_custkey = o.o_custkey \
-                       WHERE c.c_mktsegment = 'BUILDING' \
-                         AND o.o_orderdate < DATE '1995-03-15' \
-                       LIMIT {rows}) o"
-            ),
-            &[],
-        )
+async fn apply_delta(
+    management: &SessionContext,
+    namespace: &str,
+    rows: usize,
+    linenumber: usize,
+) -> Result<()> {
+    let lake = format!("lakesoul.{namespace}");
+    management
+        .sql(&format!(
+            "INSERT INTO {lake}.lineitem \
+             SELECT o.o_orderkey, 1 AS l_partkey, 1 AS l_suppkey, \
+                    {linenumber} AS l_linenumber, 10.00 AS l_quantity, \
+                    1000.00 AS l_extendedprice, 0.06 AS l_discount, \
+                    0.02 AS l_tax, 'N' AS l_returnflag, 'O' AS l_linestatus, \
+                    DATE '1995-06-01' AS l_shipdate, \
+                    DATE '1995-06-01' AS l_commitdate, \
+                    DATE '1995-06-01' AS l_receiptdate, \
+                    'DELIVER IN PERSON' AS l_shipinstruct, \
+                    'AIR' AS l_shipmode, 'bench' AS l_comment \
+             FROM (SELECT o.o_orderkey FROM {lake}.orders o \
+                   JOIN {lake}.customer c ON c.c_custkey = o.o_custkey \
+                   WHERE c.c_mktsegment = 'BUILDING' \
+                     AND o.o_orderdate < DATE '1995-03-15' \
+                   LIMIT {rows}) o"
+        ))
+        .await?
+        .collect()
         .await?;
     Ok(())
 }
