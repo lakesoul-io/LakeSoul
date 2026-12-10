@@ -1664,6 +1664,8 @@ impl LakeSoulVectorSearchExec {
                 header: view.header.clone(),
                 segments,
                 files: slot.files.clone(),
+                mutation_head: view.mutation_head.clone(),
+                mutation_records: view.mutation_records,
             });
         }
         let shard_count = shards.len();

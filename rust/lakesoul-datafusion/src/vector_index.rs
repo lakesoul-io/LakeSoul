@@ -30,7 +30,6 @@
 use futures::future::LocalBoxFuture;
 use lakesoul_common::misc::SecretMap;
 use object_store::ObjectStore;
-#[cfg(test)]
 use object_store::ObjectStoreExt;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};

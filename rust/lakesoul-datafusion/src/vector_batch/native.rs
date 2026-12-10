@@ -116,6 +116,13 @@ pub struct NativeBatchShardDescriptor {
     pub header: Vec<u8>,
     pub segments: Vec<SegmentEntry>,
     pub files: Vec<String>,
+    /// Index mutation chain head for this commit. Native batch loads the
+    /// mutation state so delta-only commits stay on the fast path instead of
+    /// falling back to the legacy scan.
+    #[serde(default)]
+    pub mutation_head: Option<String>,
+    #[serde(default)]
+    pub mutation_records: u32,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeBatchSnapshotDescriptor {
@@ -381,12 +388,6 @@ impl NativeBatchSnapshot {
                         "missing batch index shard {prefix:?}"
                     ))
                 })?;
-                if view.mutation_head.is_some() || view.mutation_records != 0 {
-                    return Err(DataFusionError::NotImplemented(
-                        "native SQL batch needs a snapshot without index mutations"
-                            .into(),
-                    ));
-                }
                 let header = IndexHeader::deserialize(&view.header).map_err(|e| {
                     DataFusionError::Execution(format!("batch header: {e}"))
                 })?;
@@ -408,6 +409,8 @@ impl NativeBatchSnapshot {
                     header: view.header.clone(),
                     segments,
                     files,
+                    mutation_head: view.mutation_head.clone(),
+                    mutation_records: view.mutation_records,
                 });
             }
             let pins: Vec<_> = shards
@@ -580,7 +583,8 @@ impl NativeBatchSnapshot {
                             result = load_typed_shard_with_strategy(
                                 &store, &descriptor.index_prefix, descriptor.commit_id,
                                 descriptor.version, &descriptor.header, &descriptor.segments,
-                                None, 0, key_kind, prefer_lazy,
+                                descriptor.mutation_head.as_deref(), descriptor.mutation_records,
+                                key_kind, prefer_lazy,
                             ) => result.map_err(|e| DataFusionError::External(e.into_boxed_error()))?
                                 .ok_or_else(|| DataFusionError::Execution("pinned batch shard cannot load".into())),
                             _ = cancellation_requested(&cancel) => Err(DataFusionError::Execution("batch shard load cancelled".into())),
