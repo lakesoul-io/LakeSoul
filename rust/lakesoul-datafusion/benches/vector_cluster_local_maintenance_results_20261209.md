@@ -593,3 +593,18 @@ reassign 在把多余分组合并回 `selected_ids.len()` 时，原实现只按�
 - **balance-aware 成对调度成功把 max cluster 压到 59**，接近 rebuild 的 56，且 nlist/cluster 数保持不变；
 - recall 保持 1.0000；
 - 但发布产生 145 个 segment，未 repack 时 p99 反而 56.79 ms；需要 repack+GC 后再测最终 p99（按 §31 的收敛路径）。
+
+## 34. balance-aware rebalance 的收敛验证（本轮）
+
+对 `LAKESOUL_VECTOR_CLUSTER_REBALANCE=1` 的 20 轮结果执行 1 次 gen-bump repack + GC：
+
+| 阶段 | QPS / p50 / p99 | recall@100 | S3 对象 | S3 字节 |
+|---|---:|---:|---:|---:|
+| base | 20.3 / 49.2 / **58.77 ms** | 0.9998 | 4 | 6.81 MB |
+| 20 轮 rebalance | 20.5 / 48.6 / **55.04 ms** | 0.9998 | 124 | 12.72 MB |
+| 1 次 repack（预热） | 20.5 / 48.2 / **54.24 ms** | 0.9998 | 128 | 18.45 MB |
+| 300s + GC | 20.4 / 49.0 / **53.48 ms** | **0.9998** | **4** | **6.79 MB** |
+
+- GC 删除 124 个对象，最终 **4 个 pack / 6.79 MB** 完全收敛；
+- recall 全程 0.9998；
+- rebalance 后 cluster 布局（max 59 / avg 29.3）接近 rebuild（max 56），但 p99 仍 ~53 ms vs rebuild ~15 ms——差距不在对象数或 recall，而在查询路径/缓存测量条件（rebuild 后查询在同一 Python 进程、对象刚写入，MinIO/页缓存更热）。
