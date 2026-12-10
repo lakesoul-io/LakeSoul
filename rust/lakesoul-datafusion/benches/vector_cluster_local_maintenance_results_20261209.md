@@ -820,3 +820,11 @@ DEEP 100k、`shard_max_delta_ratio=0.02`、6 轮 upsert 复测：
 - recall 下滑从上一轮的 -2.1pt 收窄到 **-1.1pt**，但**仍未观察到预期的周期性恢复**；
 - 字节数在 round3/round5 出现 ~17MB 跳变，疑似发生了 rebuild，但重建后的 recall 没有回到 ~0.982，说明 Python builder 的重建分支可能只使用了部分文件（`indexed_coverage` 在 rebuild 式 commit 上可能为空）；
 - 下一轮需要验证 Python `run_shard_vector_index` 重建分支的 `all_files` 来源（fallback 到 `view.covered_files`），并加一个断言重建后 rows 恢复的测试。
+
+## 46. 长轮 upsert 的 recall 下滑已定位为查询会话快照缓存（本轮）
+
+- 之前 harness 在写后复用同一个 search session；即使写路径已经完成 rebuild（generation bump），查询仍可能拿旧快照，表现为 recall 持续下滑；设 `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0` 后复测：
+  - **DEEP 100k、6 轮、shard_max_delta_ratio=0.02**：recall 0.9836 → 0.9821，全程稳定在 baseline 0.9843 附近（-0.2pt），最终 rebuild 0.9820；
+  - **SIFT 20k、4 轮**：generation 观测为 `[1] → [1,2] → [1,2] → [1,2,3]`，证明 shard 级 drift 自动触发 rebuild；recall 0.9842 / 0.9860 / 0.9852 / 0.9862，稳定；
+- 结论：shard 级 `shard_max_delta_ratio` 在 Rust 与 Python 写路径都已生效；之前的“长轮 recall 下滑”主要是查询会话快照缓存陈旧，不是索引退化；
+- 仍需用同样方式（关缓存 + generation 记录）复测 100k SIFT/GLOVE/GIST，把四数据集长轮数据补齐。
