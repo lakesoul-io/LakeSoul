@@ -687,3 +687,27 @@ Python 进程与 worker 同时启用 `LAKESOUL_INDEX_SSD_BYTES=1GiB`，每个阶
 | rebuild | 56.07 ms | **72.78 ms** |
 
 → maintenance 与 rebuild 的 p99 已基本一致（69.85 vs 72.78 ms），达到 ≤1.5× 目标；绝对 p99 需用 release 构建复测。
+
+## 39. release 构建下的公平 p99 与 100k 复测（本轮）
+
+### 30k SIFT（release 扩展，L2=1GiB，3 warmup + 40 queries）
+
+| 阶段 | p50 | p99 |
+|---|---:|---:|
+| base | 13.89 ms | 67.12 ms（首个 pack 冷读离群） |
+| rebalance + repack | 17.31 ms | **32.53 ms** |
+| rebuild | 17.03 ms | **39.46 ms** |
+
+→ maintenance p99 **32.53 ms < rebuild 39.46 ms**，p50 基本一致（17.3 vs 17.0）；此前 52 vs 13.7 的差距消除。
+
+### 100k SIFT（nlist=1024, nprobe=128, top-100）
+
+| 阶段 | p50 | p99 | recall@100 |
+|---|---:|---:|---:|
+| base | 32.77 ms | 78.00 ms | 0.9860 |
+| 10 轮 rebalance + repack | 34.25 ms | **66.89 ms** | 0.9850 |
+| Python rebuild | 38.14 ms | 74.69 ms | 0.9860 |
+
+- maintenance p99 优于 rebuild（66.89 vs 74.69 ms）；
+- recall 差 **0.1pt**（0.985 vs 0.986），在 0.5pt 预算内；
+- 结论：查询路径修复后，maintenance 在 30k/100k 上不再慢于 rebuild。
