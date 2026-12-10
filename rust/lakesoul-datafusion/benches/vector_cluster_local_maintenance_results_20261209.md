@@ -621,3 +621,26 @@ reassign 在把多余分组合并回 `selected_ids.len()` 时，原实现只按�
 - `manual_rebuild_vector_index_rebuilds_all_shards` **通过**；
 - rebuild 产生的新 generation：`generation=2, version=1` 的 **4/4 shard commit 都有 source proof**（`index_source_snapshot`）；
 - 旧 gen1 delta commit 无 proof 是写路径历史行为，不影响 rebuild generation 之后的 repack/GC。
+
+## 36. 同条件 p99 对比与测试库 RBAC（本轮）
+
+### 公平 p99 对比
+
+Python 进程与 worker 同时启用 `LAKESOUL_INDEX_SSD_BYTES=1GiB`，每个阶段 3 条 warmup + 40 条 query，同一 Python 进程：
+
+| 阶段 | p50 | p99 |
+|---|---:|---:|
+| base（catch-up 索引） | 49.57 ms | 91.34 ms |
+| 10 轮 rebalance + repack | 47.37 ms | 52.02 ms |
+| Python 全量 rebuild | **12.58 ms** | **13.73 ms** |
+
+结论：
+
+- 之前的 p99 差距**不是单纯缓存/冷读测量偏差**：同进程、同 L2 配置下 rebuild 仍快约 4×；
+- rebalance 已把布局压到 max 59 / avg 29.3（rebuild max 56），因此差距更可能在**查询候选行数/索引读取路径**（coverage、pack range 读取、selector/cluster 布局）；
+- 下一步应采集查询诊断（每 query 扫描 cluster 数/candidate 数/IO 次数），对比 maintenance vs rebuild 的差异，而不是继续盲调。
+
+### metadata 测试库 RBAC
+
+- 执行 `script/meta_rbac_init.sql` 后：`cargo test -p lakesoul-metadata --lib` → **77 passed, 0 failed**。
+- datafusion 重建相关测试：`manual_rebuild_vector_index_rebuilds_all_shards`、`drop_vector_index_keep_declaration_can_rebuild` 均通过。
