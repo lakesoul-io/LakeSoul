@@ -275,7 +275,9 @@ pub fn parse_vector_index_from_table_properties(
 /// `Float16`/`Float32`/`Float64` vector columns whose dimension matches the
 /// configured `dim`.
 /// Shard-level delta/base ratio of an already resolved commit.
-fn shard_delta_ratio(stats: &[lakesoul_metadata::index_catalog::ClusterIndexStat]) -> f32 {
+pub(crate) fn shard_delta_ratio(
+    stats: &[lakesoul_metadata::index_catalog::ClusterIndexStat],
+) -> f32 {
     let base: u64 = stats.iter().map(|c| c.base_vectors as u64).sum();
     let delta: u64 = stats.iter().map(|c| c.delta_vectors as u64).sum();
     if base == 0 {

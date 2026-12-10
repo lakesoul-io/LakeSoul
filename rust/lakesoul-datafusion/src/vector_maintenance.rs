@@ -29,7 +29,7 @@ use rootcause::{bail, report};
 use crate::index::store_for_files;
 use crate::vector_index::{
     VECTOR_INDEX_EPOCH_KEY, parse_vector_index_from_table_properties,
-    validate_vector_index_configs,
+    shard_delta_ratio, validate_vector_index_configs,
 };
 
 /// Publications include metadata-only acknowledgements, counted as deltas.
@@ -111,6 +111,39 @@ pub struct VerifiedMaintenanceReport {
     pub noop: usize,
     /// Per-shard publication observations for freshness measurement.
     pub shards: Vec<PublishedShard>,
+}
+
+/// Query-visible layout pressure that decides automatic encoded repack.
+///
+/// This is the object-storage analogue of LIRE's local-rebuild threshold: the
+/// shard is rewritten with an atomic same-generation layout replacement when a
+/// single cluster accumulates more segments than the budget `K`, when the
+/// generation accumulated too many versions, or when the durable mutation
+/// chain grew past its bound. Every measure is read from the current commit, so
+/// the trigger is independent of the dataset size and of the upsert count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RepackPressure {
+    /// Same-generation commit versions: a proxy for accumulated objects.
+    pub version: u64,
+    /// Durable mutation records in the shard's patch chain.
+    pub mutation_records: u32,
+    /// Maximum query-visible segments of one cluster.
+    pub max_cluster_segments: u64,
+}
+
+/// Whether the automatic repack trigger fires. A zero threshold disables that
+/// dimension, which keeps the pre-existing behaviour available for rollback.
+pub fn repack_triggered(
+    pressure: RepackPressure,
+    max_cluster_segments: u64,
+    auto_repack_versions: u64,
+    auto_repack_mutations: u32,
+) -> bool {
+    (auto_repack_versions > 0 && pressure.version > auto_repack_versions)
+        || (auto_repack_mutations > 0
+            && pressure.mutation_records > auto_repack_mutations)
+        || (max_cluster_segments > 0
+            && pressure.max_cluster_segments > max_cluster_segments)
 }
 
 /// Explicit vector-only opt in. The flat scalar survives native engines' existing
@@ -777,11 +810,25 @@ async fn maintain_source_snapshot(
             // 200+ dimensions). Once any cluster's delta/base ratio passes the
             // configured threshold, retrain from the complete captured shard
             // snapshot instead of appending another delta.
+            // Localized drift (a few hot clusters) is the LIRE local-rewrite
+            // trigger: the CONSOLIDATE phase of the same worker claim rewrites
+            // those clusters in place. Retraining every centroid is only needed
+            // when drift is global, which the shard-level delta ratio measures.
+            // Worker-managed tables (`vector_index_maintenance=deferred` with the
+            // balanced policy) therefore rebuild on the shard ratio only; inline
+            // tables keep the per-cluster ratio because nothing else maintains
+            // their layout.
+            let local_maintenance = table_config.management.shard_max_delta_ratio > 0.0
+                && deferred_worker_owns_index(&properties)
+                && balanced_policy_enabled(&table.properties);
             let should_rebuild = config.rebuild_mode.eq_ignore_ascii_case("auto")
                 && base.is_some_and(|view| {
-                    view.cluster_stats()
-                        .iter()
-                        .any(|cluster| cluster.delta_ratio() > config.max_delta_ratio)
+                    drift_rebuild_required(
+                        &view.cluster_stats(),
+                        config.max_delta_ratio,
+                        table_config.management.shard_max_delta_ratio,
+                        local_maintenance,
+                    )
                 });
             if !should_rebuild && let (Some(start), Some(base)) = (pending_start, base) {
                 // Publication-admission throttle: the background catch-up may
@@ -985,6 +1032,38 @@ pub(crate) fn proof_allows_delta(
         && (old.source_partition_version < current.source_partition_version
             || (old.metadata_snapshot == current.metadata_snapshot
                 && old.source_files == current.source_files))
+}
+
+/// Whether the whole-shard drift rebuild must run.
+///
+/// Worker-managed balanced tables delegate localized drift to the local rewrite
+/// phase and only retrain when the shard-level delta ratio says the drift is
+/// global. Inline tables keep the per-cluster trigger because nothing else
+/// maintains their cluster layout.
+fn drift_rebuild_required(
+    stats: &[lakesoul_metadata::index_catalog::ClusterIndexStat],
+    per_cluster_ratio: f32,
+    shard_ratio: f32,
+    local_maintenance: bool,
+) -> bool {
+    if local_maintenance {
+        shard_ratio > 0.0 && shard_delta_ratio(stats) > shard_ratio
+    } else {
+        stats
+            .iter()
+            .any(|cluster| cluster.delta_ratio() > per_cluster_ratio)
+    }
+}
+
+/// Whether the table declares worker-owned index maintenance
+/// (`vector_index_maintenance = deferred`). Deferred writes only append data
+/// files, so the durable worker owns catch-up and local layout rewrites; the
+/// inline path must keep its own drift rebuild.
+fn deferred_worker_owns_index(properties: &serde_json::Value) -> bool {
+    properties
+        .get("vector_index_maintenance")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"))
 }
 
 /// Eligibility for the optional balanced optimizer, never a restriction on
@@ -1645,13 +1724,20 @@ pub async fn consolidate_claimed_vector_clusters(
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(8);
+            let pressure = RepackPressure {
+                version: view.version,
+                mutation_records: view.mutation_records,
+                max_cluster_segments: max_segments,
+            };
             if std::env::var("LAKESOUL_VECTOR_CLUSTER_REPACK")
                 .is_ok_and(|value| value == "1")
                 || (balanced_policy_enabled(&table.properties)
-                    && ((auto_repack_versions > 0 && view.version > auto_repack_versions)
-                        || (auto_repack_mutations > 0
-                            && view.mutation_records > auto_repack_mutations)
-                        || (max_cluster_segments > 0 && max_segments > max_cluster_segments)))
+                    && repack_triggered(
+                        pressure,
+                        max_cluster_segments,
+                        auto_repack_versions,
+                        auto_repack_mutations,
+                    ))
             {
                 let source = IndexStore::new(store.clone(), prefix.clone());
                 let header = IndexHeader::deserialize(&view.header)?;
@@ -2911,6 +2997,113 @@ mod policy_tests {
         assert!(split_watermark_allows(200, 1_000, 10, 2.0));
         // Ratio 0 keeps the explicit-trigger behaviour.
         assert!(split_watermark_allows(1, 1_000, 10, 0.0));
+    }
+
+    #[test]
+    fn worker_managed_tables_only_rebuild_on_global_drift() {
+        use super::drift_rebuild_required;
+        use lakesoul_metadata::index_catalog::ClusterIndexStat;
+        // 5 hot clusters out of 1024 with 100x localized drift: the LIRE local
+        // rewrite path owns this, so no whole-shard rebuild is required.
+        let mut stats: Vec<ClusterIndexStat> = (0..1024)
+            .map(|cluster_id| ClusterIndexStat {
+                cluster_id,
+                base_vectors: 100,
+                delta_vectors: 0,
+            })
+            .collect();
+        for cluster in stats.iter_mut().take(5) {
+            cluster.delta_vectors = 10_000;
+        }
+        assert!(!drift_rebuild_required(&stats, 1.0, 0.1, true));
+        // Inline tables keep the per-cluster trigger.
+        assert!(drift_rebuild_required(&stats, 1.0, 0.1, false));
+        // Worker tables still retrain once the whole shard drifted globally.
+        for cluster in stats.iter_mut() {
+            cluster.delta_vectors = 60;
+        }
+        assert!(drift_rebuild_required(&stats, 1.0, 0.1, true));
+        // Ratio 0 disables the global trigger, matching the management default.
+        assert!(!drift_rebuild_required(&stats, 1.0, 0.0, true));
+    }
+
+    #[test]
+    fn deferred_worker_owns_index_only_for_deferred_tables() {
+        use super::deferred_worker_owns_index;
+        assert!(deferred_worker_owns_index(
+            &serde_json::json!({"vector_index_maintenance": "deferred"})
+        ));
+        assert!(deferred_worker_owns_index(
+            &serde_json::json!({"vector_index_maintenance": "DEFERRED"})
+        ));
+        assert!(!deferred_worker_owns_index(
+            &serde_json::json!({"vector_index_maintenance": "inline"})
+        ));
+        assert!(!deferred_worker_owns_index(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn repack_fires_on_cluster_segment_budget() {
+        use super::{RepackPressure, repack_triggered};
+        let at_budget = RepackPressure {
+            version: 1,
+            mutation_records: 0,
+            max_cluster_segments: 2,
+        };
+        // At the budget nothing is rewritten; one extra segment in any cluster
+        // triggers the same-generation layout replacement.
+        assert!(!repack_triggered(at_budget, 2, 8, 8));
+        assert!(repack_triggered(
+            RepackPressure {
+                max_cluster_segments: 3,
+                ..at_budget
+            },
+            2,
+            8,
+            8
+        ));
+        // K = 1 only tolerates a single segment per cluster.
+        assert!(repack_triggered(at_budget, 1, 8, 8));
+    }
+
+    #[test]
+    fn repack_fires_on_version_and_mutation_bounds() {
+        use super::{RepackPressure, repack_triggered};
+        let quiet = RepackPressure {
+            version: 8,
+            mutation_records: 8,
+            max_cluster_segments: 1,
+        };
+        assert!(!repack_triggered(quiet, 2, 8, 8));
+        assert!(repack_triggered(
+            RepackPressure {
+                version: 9,
+                ..quiet
+            },
+            2,
+            8,
+            8
+        ));
+        assert!(repack_triggered(
+            RepackPressure {
+                mutation_records: 9,
+                ..quiet
+            },
+            2,
+            8,
+            8
+        ));
+        // Zero disables a dimension (legacy behaviour for rollback).
+        assert!(!repack_triggered(
+            RepackPressure {
+                version: 100,
+                mutation_records: 100,
+                max_cluster_segments: 1,
+            },
+            0,
+            0,
+            0
+        ));
     }
 
     #[test]

@@ -739,6 +739,14 @@ pub async fn run_vector_maintenance_once(
                     table_id,
                     partition_desc, "vector maintenance claim failed: {error}"
                 );
+                // The daemon installs no tracing subscriber, so a dropped
+                // warning leaves a retrying claim undiagnosable in production
+                // logs. Mirror it to stderr on the trace switch.
+                if std::env::var_os("LAKESOUL_VECTOR_WORKER_TRACE").is_some() {
+                    eprintln!(
+                        "VECTOR_CLAIM_ERROR table_id={table_id} partition={partition_desc} error={error:#} debug={error:?}"
+                    );
+                }
             }
             Err(error) => {
                 report.failed = report.failed.saturating_add(1);
@@ -746,6 +754,11 @@ pub async fn run_vector_maintenance_once(
                     table_id,
                     partition_desc, "vector maintenance coordinator failed: {error}"
                 );
+                if std::env::var_os("LAKESOUL_VECTOR_WORKER_TRACE").is_some() {
+                    eprintln!(
+                        "VECTOR_CLAIM_COORDINATOR_ERROR table_id={table_id} partition={partition_desc} error={error:#} debug={error:?}"
+                    );
+                }
             }
         }
     }
@@ -1389,9 +1402,10 @@ async fn execute_vector_claim(
                 work.report.deferred_catchup = 1;
                 if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
                     eprintln!(
-                        "VECTOR_CATCHUP_DEFERRED rendered=[{}] context=[{}] reports={}",
+                        "VECTOR_CATCHUP_DEFERRED rendered=[{}] context=[{}] debug=[{:?}] reports={}",
                         error,
                         error.format_current_context(),
+                        error,
                         error.iter_reports().count(),
                     );
                 }
