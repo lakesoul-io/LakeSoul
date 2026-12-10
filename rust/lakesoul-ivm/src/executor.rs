@@ -725,7 +725,8 @@ fn derived_scan(table: &IvmTable, runtime: &IvmRuntime) -> Result<LogicalPlan> {
 /// Rename the column references of a rewritten plan: the materialized
 /// column of a derived view can differ from the subplan output it replaces
 /// (the aggregate layouts), so every reference to a subplan field is pointed
-/// at the MV column.  The mapping only holds non-identity entries.
+/// at the MV column.  The mapping covers every source field the derived scan
+/// exposes; identity entries drop a qualifier that the replacement moved.
 fn rename_derived_columns(
     plan: LogicalPlan,
     mapping: &HashMap<String, String>,
@@ -2618,10 +2619,21 @@ impl IvmSqlExecutor {
                     let scan = derived_scan(&table, &self.runtime)?;
                     let uses = plan_occurrences(&plan, &source);
                     plan = replace_plan(&plan, &source, &scan)?;
-                    let renames = mapping
-                        .into_iter()
-                        .filter(|(field, column)| field != column)
-                        .collect::<HashMap<_, _>>();
+                    // Every source field the derived scan exposes is
+                    // rewritten, including the ones that keep their name:
+                    // their qualifier belonged to the replaced subplan and no
+                    // longer resolves against the scan.  Fields the MV does
+                    // not keep stay unmapped so a consumer still fails
+                    // naturally.
+                    let mut renames = mapping.into_iter().collect::<HashMap<_, _>>();
+                    let scan_schema = scan.schema();
+                    for field in source.schema().fields() {
+                        if scan_schema.field_with_name(None, field.name()).is_ok() {
+                            renames
+                                .entry(field.name().clone())
+                                .or_insert_with(|| field.name().clone());
+                        }
+                    }
                     if !renames.is_empty() {
                         plan = rename_derived_columns(plan, &renames)?;
                     }
