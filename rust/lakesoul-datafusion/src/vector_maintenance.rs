@@ -371,6 +371,7 @@ async fn maintain_verified_vector_partitions_inner(
 ) -> crate::Result<VerifiedMaintenanceReport> {
     use lakesoul_metadata::maintenance::{MaintenanceActions, MaintenanceRequest};
     use std::time::Duration;
+    ensure_worker_index_available(client, table_id).await?;
     let pool = client.pooled_client().lock().await.clone();
     let properties: serde_json::Value = pool
         .query_opt(
@@ -516,6 +517,41 @@ fn trace_bucket_timing(
     let _ = std::io::stdout().flush();
 }
 
+/// Mark a worker-owned index usable *before* it captures its source proof.
+///
+/// The availability flag is a table property change that bumps the vector index
+/// epoch, and every source proof records the epoch it was captured under.
+/// Flipping the flag after publication would therefore leave the fresh proof
+/// with an already-stale epoch and send every query back to the legacy scan.
+/// Marking first keeps capture and publication on one epoch; until a later
+/// maintenance pass publishes a complete proof, queries keep falling back.
+async fn ensure_worker_index_available(
+    client: &MetaDataClient,
+    table_id: &str,
+) -> crate::Result<()> {
+    let Some(info) = client.get_table_info_by_table_id(table_id).await? else {
+        bail!("vector maintenance table '{table_id}' disappeared");
+    };
+    let properties: serde_json::Value = serde_json::from_str(&info.properties)?;
+    // Never mark a table with an unsupported visibility model (CDC) available:
+    // maintenance refuses to publish for it just below.
+    reject_unsupported_visibility(&properties)?;
+    // An explicit `true` flag is the steady state. A missing flag is not good
+    // enough even when the effective default reads as available (inline
+    // tables): publication would then record epoch N and the post-publication
+    // marker would write the flag and bump the epoch to N+1, immediately
+    // staling the fresh proof.
+    let explicit = properties
+        .get(crate::vector_index::VECTOR_INDEX_AVAILABLE_KEY)
+        .and_then(serde_json::Value::as_bool);
+    if explicit == Some(true) {
+        return Ok(());
+    }
+    crate::vector_index::mark_vector_index_available_for_table(client, &info, true)
+        .await?;
+    Ok(())
+}
+
 /// Build one durable claim's logical partition using protected output namespaces.
 pub async fn maintain_claimed_vector_indexes(
     client: &MetaDataClient,
@@ -523,6 +559,7 @@ pub async fn maintain_claimed_vector_indexes(
     primary_keys: &[String],
     object_store_options: &HashMap<String, String>,
 ) -> crate::Result<VerifiedMaintenanceReport> {
+    ensure_worker_index_available(client, &claim.table_id).await?;
     maintain_source_snapshot(
         client,
         &claim.table_id,

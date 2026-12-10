@@ -4038,10 +4038,13 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
             );
         }
         // The optimizer removed the distance sort for index-only ordering.
-        // The reader attaches the index distance as a reserved column; when
-        // no index shard was resolvable there is nothing to order by and the
-        // fallback scan would return arbitrary rows. Fail loudly instead.
-        if !self.verified_source_mode
+        // The reader attaches the index distance as a reserved column; when no
+        // index shard was resolvable there is nothing to order by, so order the
+        // candidates here with the exact distance instead. That keeps the
+        // result correct (the reader path returns exactly the same ranking)
+        // for tables whose index is not maintained, e.g. CDC tables where
+        // verified maintenance refuses to publish.
+        let index_unavailable = !self.verified_source_mode
             && self.vector_search.order_by
             && self.vector_search.is_single()
             && candidates.iter().any(|batch| {
@@ -4049,16 +4052,17 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
                     .schema()
                     .field_with_name(lakesoul_io::vector::score::VECTOR_DISTANCE_FIELD)
                     .is_err()
-            })
-        {
-            return Err(DataFusionError::Execution(format!(
-                "vector index is unavailable for column '{}' on this table;                  run vector index maintenance (rebuild_vector_index) first or                  use rerank='exact'",
-                self.vector_search.columns[0].column
-            )));
-        }
-        let batches = if self.verified_source_mode {
+            });
+        let batches = if self.verified_source_mode || index_unavailable {
             datafusion::physical_plan::metrics::MetricBuilder::new(&self.metrics)
-                .counter("verified_source_mor_fallback", 0)
+                .counter(
+                    if self.verified_source_mode {
+                        "verified_source_mor_fallback"
+                    } else {
+                        "vector_search_exact_fallback"
+                    },
+                    0,
+                )
                 .add(1);
             let ranked =
                 rank_by_exact_distance(&self.vector_search, primary_metric, candidates)?;

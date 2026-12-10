@@ -842,17 +842,22 @@ mod read_lease_tests {
                 QueryType::RW, &[&info.table_id, &claim.lease_token],
             ).await.unwrap(), 1);
         }
-        // An ordinary foreground pass remains cheap when no rows were retired.
+        // Every pass sweeps, even when no commit rows were retired: the expired
+        // claim no longer protects its staging prefix, so this ordinary pass
+        // reclaims the staged object that the first pass kept. It also means a
+        // previous GC that retained a superseded commit's files cannot orphan
+        // them forever.
         assert_eq!(
             gc_shard_now(&store, &catalog, &prefix, Duration::ZERO, 1, &keep_file)
                 .await
                 .unwrap()
                 .objects_deleted,
-            0
+            1
         );
+        // The explicit staging sweep now has nothing left to delete.
         assert_eq!(
             force_staging_test_sweep(&store, &catalog, &prefix).await.0,
-            1
+            0
         );
         assert!(store.get(&path("_builds/live/shared.seg")).await.is_err());
         assert!(

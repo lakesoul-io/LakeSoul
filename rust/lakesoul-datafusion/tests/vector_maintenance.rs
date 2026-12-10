@@ -199,6 +199,20 @@ async fn create_vector_table(
     Ok(info)
 }
 
+/// Table properties as the source proof records them.
+///
+/// The proof certifies the native source identity; the vector index's own
+/// availability marker and epoch are published by maintenance after the proof
+/// is captured, so they are not part of the certified table state.
+fn proof_properties(properties: &str) -> Result<serde_json::Value> {
+    let mut value: serde_json::Value = serde_json::from_str(properties)?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("vector_index_epoch");
+        object.remove("vector_index_available");
+    }
+    Ok(value)
+}
+
 async fn assert_proof_matches_source(
     client: &MetaDataClient,
     table_id: &str,
@@ -206,8 +220,8 @@ async fn assert_proof_matches_source(
 ) -> Result<()> {
     let snapshot = client.vector_batch_metadata(table_id).await?.unwrap();
     assert_eq!(
-        proof.table_properties,
-        serde_json::from_str::<serde_json::Value>(&snapshot.table_info.properties)?
+        proof_properties(&proof.table_properties.to_string())?,
+        proof_properties(&snapshot.table_info.properties)?,
     );
     let expected = snapshot
         .data_files

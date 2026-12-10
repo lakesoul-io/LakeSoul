@@ -126,7 +126,7 @@ macro_rules! source_head_token_query {
                     'path',t.table_path,'schema',t.table_schema,'partitions',t.partitions, \
                     'ipc',pg_catalog.encode(coalesce(t.table_schema_arrow_ipc,''::pg_catalog.bytea),'hex'), \
                     'hash',coalesce(t.table_schema_arrow_ipc_json_hash,''), \
-                    'properties',t.properties::pg_catalog.jsonb)::pg_catalog.text,'UTF8')),false) as table_guard_current \
+                    'properties',(t.properties::pg_catalog.jsonb - 'vector_index_epoch' - 'vector_index_available'))::pg_catalog.text,'UTF8')),false) as table_guard_current \
              from public.index_shard s join lateral ( \
                 select ci.commit_id, ci.generation, ci.version from public.index_commit ci \
                 where ci.shard_id = s.shard_id and ci.superseded_at is null \
@@ -828,7 +828,7 @@ pub(crate) async fn record_source_in_transaction(
               'path',t.table_path,'schema',t.table_schema,'partitions',t.partitions, \
               'ipc',pg_catalog.encode(coalesce(t.table_schema_arrow_ipc,''::pg_catalog.bytea),'hex'), \
               'hash',coalesce(t.table_schema_arrow_ipc_json_hash,''), \
-              'properties',t.properties::pg_catalog.jsonb)::pg_catalog.text,'UTF8')) \
+              'properties',(t.properties::pg_catalog.jsonb - 'vector_index_epoch' - 'vector_index_available'))::pg_catalog.text,'UTF8')) \
           from public.table_info t where t.table_id=$2",
         &[&commit_id, &proof.table_id, &proof.partition_desc, &proof.column,
           &i64::from(proof.bucket_id), &proof.source_partition_version, &proof.index_epoch,
@@ -861,7 +861,7 @@ pub(crate) async fn record_derived_source_from_current(
           'path',t.table_path,'schema',t.table_schema,'partitions',t.partitions, \
           'ipc',pg_catalog.encode(coalesce(t.table_schema_arrow_ipc,''::pg_catalog.bytea),'hex'), \
           'hash',coalesce(t.table_schema_arrow_ipc_json_hash,''), \
-          'properties',t.properties::pg_catalog.jsonb)::pg_catalog.text,'UTF8')),false),s.kind,s.index_prefix,pg_catalog.octet_length(p.proof::pg_catalog.text)::pg_catalog.int8 \
+          'properties',(t.properties::pg_catalog.jsonb - 'vector_index_epoch' - 'vector_index_available'))::pg_catalog.text,'UTF8')),false),s.kind,s.index_prefix,pg_catalog.octet_length(p.proof::pg_catalog.text)::pg_catalog.int8 \
          from public.index_source_snapshot p join public.index_commit c on c.commit_id=p.commit_id \
          join public.index_shard s on s.shard_id=c.shard_id join public.table_info t on t.table_id=p.table_id \
          where p.commit_id=any($1::pg_catalog.int8[])",
@@ -1043,7 +1043,7 @@ impl IndexSourceStore {
                    'path',t.table_path,'schema',t.table_schema,'partitions',t.partitions, \
                    'ipc',pg_catalog.encode(coalesce(t.table_schema_arrow_ipc,''::pg_catalog.bytea),'hex'), \
                    'hash',coalesce(t.table_schema_arrow_ipc_json_hash,''), \
-                   'properties',t.properties::pg_catalog.jsonb)::pg_catalog.text,'UTF8'))))"),
+                   'properties',(t.properties::pg_catalog.jsonb - 'vector_index_epoch' - 'vector_index_available'))::pg_catalog.text,'UTF8'))))"),
             QueryType::RW, &[&table_id,&partition_desc,&source_version,&index_epoch,&INDEX_SOURCE_PROTOCOL_VERSION],
         ).await?.map(|row| row.get(0)).unwrap_or(false))
     }
