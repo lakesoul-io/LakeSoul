@@ -828,3 +828,20 @@ DEEP 100k、`shard_max_delta_ratio=0.02`、6 轮 upsert 复测：
   - **SIFT 20k、4 轮**：generation 观测为 `[1] → [1,2] → [1,2] → [1,2,3]`，证明 shard 级 drift 自动触发 rebuild；recall 0.9842 / 0.9860 / 0.9852 / 0.9862，稳定；
 - 结论：shard 级 `shard_max_delta_ratio` 在 Rust 与 Python 写路径都已生效；之前的“长轮 recall 下滑”主要是查询会话快照缓存陈旧，不是索引退化；
 - 仍需用同样方式（关缓存 + generation 记录）复测 100k SIFT/GLOVE/GIST，把四数据集长轮数据补齐。
+
+## 47. 四数据集最终长轮结果（关快照缓存 + shard 触发，本轮）
+
+参数：100k base、4 bucket、nlist=1024、`shard_max_delta_ratio=0.02`、`LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`、每轮 1000 override + 1000 append，记录 generation。
+
+| 数据集 | baseline | 各轮 recall（generation） | 最终 rebuild | GC 后 |
+|---|---:|---|---:|---:|
+| SIFT | 0.9842 | 0.9841(1) / 0.9750(2) / 0.9759(2) / 0.9722(3) / 0.9716(3) / 0.9722(3) | **0.9831** | 0.9831，4 packs / 31.5 MB |
+| GLOVE | 0.8689 | 0.8680(1) / 0.8717(2) / 0.8771(2) / 0.8749(3) | **0.8853** | 0.8853，4 packs / 53.5 MB |
+| DEEP | 0.9843 | 0.9836 / 0.9820 / 0.9814 / 0.9821 / 0.9815 / 0.9821（稳定） | 0.9820 | — |
+| GIST | 0.9608 | 0.9610(1) / 0.9598(2) / 0.9595(2) | **0.9756** | 0.9756，4 packs / 183 MB |
+
+观察：
+
+- GLOVE/GIST/DEEP 的 delta + auto rebuild 路径 recall 稳定（或逐步提升）；
+- **SIFT 出现 gap**：generation 确实 bump（2、3），但 auto rebuild 后 recall ~0.972，低于 baseline 0.984，也低于最终显式 rebuild 的 0.9831；说明 Python builder 的 auto rebuild 使用了不完整/不一致的文件集（待排查 `indexed_coverage` 与当前 batch 的顺序）；
+- 查询 trace：SIFT 运行中 `VECTOR_QUERY_TRACE` 5 次、`VECTOR_QUERY_FALLBACK` 4 次，delta 写入窗口内仍有部分查询 fallback；compaction 完成后应为 native（需下一轮用 trace 确认）。
