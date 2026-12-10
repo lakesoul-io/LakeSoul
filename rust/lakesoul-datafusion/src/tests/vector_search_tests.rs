@@ -322,6 +322,10 @@ fn index_only_context() -> datafusion::optimizer::OptimizerContext {
     let mut options = ConfigOptions::default();
     let config = LakeSoulVectorSearchConfig {
         rerank: "index".to_string(),
+        // The exact-mode candidate margin (top_k * this) is what the filter
+        // case below must fall back to; keep it at the historical 10x so the
+        // assertion distinguishes it from the index-only 2x.
+        exact_overfetch: crate::planner::vector_search_rule::DEFAULT_EXACT_OVERFETCH,
         ..Default::default()
     };
     options.extensions.insert(config);
@@ -796,6 +800,29 @@ async fn use_exact_rerank(ctx: &datafusion::prelude::SessionContext) {
         .unwrap();
 }
 
+/// Exact re-rank session with a wide candidate window.
+///
+/// The production default margin (`exact_overfetch = 2`) is tuned for large
+/// indexes; on the tiny brute-force fixtures the exact top-k needs a wider
+/// window, so these assertions do not depend on the approximate candidate set.
+fn exact_rerank_ctx(client: Arc<MetaDataClient>) -> Arc<datafusion::prelude::SessionContext> {
+    let mut session_config = crate::create_lakesoul_session_config().unwrap();
+    session_config
+        .options_mut()
+        .extensions
+        .insert(LakeSoulVectorSearchConfig {
+            rerank: "exact".to_string(),
+            exact_overfetch: 40,
+            ..Default::default()
+        });
+    crate::create_lakesoul_session_ctx_with_config(
+        client,
+        &default_args(),
+        session_config,
+    )
+    .unwrap()
+}
+
 fn default_args() -> CoreArgs {
     CoreArgs {
         warehouse_prefix: None,
@@ -832,6 +859,17 @@ fn vector_configs() -> Vec<crate::vector_index::VectorIndexTableConfig> {
             gc_keep_generations: 1,
         },
     }]
+}
+
+/// Same configuration with only the shard-level uniform-drift trigger
+/// overridden. Tests that isolate the per-cluster rule use this so a 10%
+/// shard-wide delta cannot mask what they are measuring.
+fn vector_configs_with_shard_ratio(
+    shard_max_delta_ratio: f32,
+) -> Vec<crate::vector_index::VectorIndexTableConfig> {
+    let mut configs = vector_configs();
+    configs[0].management.shard_max_delta_ratio = shard_max_delta_ratio;
+    configs
 }
 
 /// Assert that the table's vector index is committed: the
@@ -1365,14 +1403,14 @@ async fn sql_create_table_declares_vector_index_via_option() {
         "expected an option validation error, got: {err}"
     );
 
-    // Only 1/3/7-bit RaBitQ widths have an estimator kernel: an unsupported
-    // width must be rejected when the table is created instead of panicking
-    // deep inside a later search.
+    // Only widths with an estimator kernel are supported (1..=9): an
+    // unsupported width must be rejected when the table is created instead of
+    // panicking deep inside a later search.
     let table_name3 = "vec_search_sql_create_badbits";
     let _ = client.drop_table(table_name3, "default").await;
     clean_table_dir(table_name3);
     let bad_bits = serde_json::json!([{
-        "column": "vec", "dim": DIM, "nlist": 4, "total_bits": 5, "metric": "L2"
+        "column": "vec", "dim": DIM, "nlist": 4, "total_bits": 12, "metric": "L2"
     }])
     .to_string();
     let bad_sql = format!(
@@ -1385,7 +1423,7 @@ async fn sql_create_table_declares_vector_index_via_option() {
     );
     let err = ctx.sql(&bad_sql).await.unwrap_err();
     assert!(
-        err.to_string().contains("total_bits must be 1, 3 or 7"),
+        err.to_string().contains("total_bits must be between 1 and 9"),
         "expected an unsupported-width error, got: {err}"
     );
 
@@ -2002,11 +2040,14 @@ async fn cluster_skew_triggers_rebuild_even_when_shard_ratio_is_low() {
         .with_schema(vector_schema())
         .with_primary_keys(vec!["id".to_string()])
         .with_hash_bucket_num("1");
+    // The shard-level trigger is set to 1.0 so that it stays below its
+    // threshold throughout this test: only the per-cluster rule can rebuild
+    // here, which is what the test isolates.
     create_table_with_vector_index(
         client.clone(),
         table_name,
         builder.build(),
-        &vector_configs(),
+        &vector_configs_with_shard_ratio(1.0),
     )
     .await
     .unwrap();
@@ -2120,11 +2161,13 @@ async fn uniform_growth_does_not_trigger_per_cluster_rebuild_before_ratio() {
         .with_schema(vector_schema())
         .with_primary_keys(vec!["id".to_string()])
         .with_hash_bucket_num("1");
+    // Disable the shard-level uniform-drift trigger: this test measures the
+    // per-cluster rule, and a shard ratio would fire long before it.
     create_table_with_vector_index(
         client.clone(),
         table_name,
         builder.build(),
-        &vector_configs(),
+        &vector_configs_with_shard_ratio(0.0),
     )
     .await
     .unwrap();
@@ -2235,7 +2278,7 @@ async fn sql_vector_search_non_integer_primary_keys() {
     // Above the locator's MIN_INDEX_ROWS (4096) so the key lookup path is
     // exercised when the locator cache is enabled.
     let n = 5000usize;
-    let vectors = random_vectors(n);
+    let vectors = seeded_vectors(n, 31);
     let tenants: Vec<String> = (0..n).map(|i| format!("tenant-{i:04}")).collect();
     let batch = make_keyed_batch(
         vec![(
@@ -2252,8 +2295,7 @@ async fn sql_vector_search_non_integer_primary_keys() {
         .unwrap();
     assert_vector_index_built(table_name);
 
-    let ctx = crate::create_lakesoul_session_ctx(client, &default_args()).unwrap();
-    use_exact_rerank(&ctx).await;
+    let ctx = exact_rerank_ctx(client);
     let query = [0.1f32, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, 0.8];
     let q = query
         .iter()
@@ -2315,7 +2357,7 @@ async fn sql_vector_search_non_integer_primary_keys() {
     // Above the locator's MIN_INDEX_ROWS (4096) so the key lookup path is
     // exercised when the locator cache is enabled.
     let n = 5000usize;
-    let vectors = random_vectors(n);
+    let vectors = seeded_vectors(n, 31);
     let ids: Vec<u64> = (0..n as u64).collect();
     let tenants: Vec<String> = (0..n).map(|i| format!("group-{:02}", i % 4)).collect();
     let batch = make_keyed_batch(
@@ -2336,8 +2378,7 @@ async fn sql_vector_search_non_integer_primary_keys() {
         .unwrap();
     assert_vector_index_built(table_name);
 
-    let ctx = crate::create_lakesoul_session_ctx(client, &default_args()).unwrap();
-    use_exact_rerank(&ctx).await;
+    let ctx = exact_rerank_ctx(client);
     let query = [0.1f32, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, 0.8];
     let q = query
         .iter()
