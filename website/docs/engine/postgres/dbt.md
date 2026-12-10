@@ -93,8 +93,9 @@ absent from `table_name_id`, so other engines cannot see them.
   schema registry, so an empty schema is visible to every thread's connection.
 - `drop_schema` drops an empty schema; a non-empty schema must be emptied first
   (`DROP SCHEMA CASCADE` is not implemented).
-- Keep model and source names schema-qualified. `search_path` is accepted by
-  the endpoint but does not resolve unqualified names.
+- Unqualified model and source names resolve through the session `search_path`.
+  Keep names schema-qualified when one model must address a table in a
+  different schema regardless of the connection's path.
 - ACLs, grants and row policies are resolved per `(namespace, schema, table)`,
   so `public.t` and `marts.t` have independent access rules.
 

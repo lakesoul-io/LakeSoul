@@ -50,7 +50,7 @@ SPDX-License-Identifier: Apache-2.0
 
 连接一个不是 LakeSoul namespace 的 database，会在启动时以 `FATAL XX000` 失败。快速开始使用 `script/meta_init.sql` 创建的 `default` namespace。
 
-`search_path` 作为会话设置被接受，但目前不用于解析未限定关系名；请使用 schema-qualified 名称。它也不能绕过 database 边界，因为 PostgreSQL schema 不是第二个 namespace。
+`search_path` 会解析未限定的关系名（表、视图和索引），顺序为 `pg_temp`、`pg_catalog` 和 path 中的 schema。它不能绕过 database 边界，因为 PostgreSQL schema 不是第二个 namespace：schema 仍属于当前连接的 database。`SET LOCAL search_path` 会被拒绝；普通 `SET search_path` 是连接状态，不会随 `ROLLBACK` 恢复。
 
 ## 会话设置
 
@@ -60,7 +60,7 @@ SPDX-License-Identifier: Apache-2.0
 | --- | --- |
 | `SET TIME ZONE` / `SET timezone` | 时间戳渲染和解析的会话时区 |
 | `SET statement_timeout` | 每条语句的预算 |
-| `SET search_path` | 接受；不解析未限定关系名，也不跨越 database 边界 |
+| `SET search_path` | 解析未限定关系名；不跨越 database 边界 |
 | `SET ivfflat.probes` | 向量扫描的 ANN probe 数 |
 | `RESET ALL` / `DISCARD ALL` | 恢复连接默认值 |
 

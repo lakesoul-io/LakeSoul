@@ -76,6 +76,39 @@ def test_sslmode_prefer_uses_available_tls(connector):
             assert rows(cursor) == [(1,)]
 
 
+def test_search_path_resolves_unqualified_relations(connector):
+    """A client can select a custom schema and then use bare table names."""
+    schema = f"search_path_{os.getpid()}"
+    with closing(connector("psycopg3")) as connection:
+        with connection.cursor() as cursor:
+            try:
+                cursor.execute(f"DROP SCHEMA IF EXISTS {schema}")
+                cursor.execute(f"CREATE SCHEMA {schema}")
+                cursor.execute(f"CREATE TABLE {schema}.items (id bigint primary key)")
+                cursor.execute(f"INSERT INTO {schema}.items VALUES (1), (2)")
+                cursor.execute("SELECT current_schema()")
+                assert rows(cursor) == [("public",)]
+                cursor.execute(f"SET search_path = {schema}, public")
+                cursor.execute("SHOW search_path")
+                assert rows(cursor) == [(f"{schema}, public",)]
+                cursor.execute("SELECT count(*) FROM items")
+                assert rows(cursor) == [(2,)]
+                cursor.execute("SELECT current_schema()")
+                assert rows(cursor) == [(schema,)]
+                cursor.execute("RESET search_path")
+                cursor.execute("SELECT current_schema()")
+                assert rows(cursor) == [("public",)]
+            finally:
+                try:
+                    cursor.execute(f"DROP TABLE IF EXISTS {schema}.items")
+                    cursor.execute(f"DROP SCHEMA IF EXISTS {schema}")
+                except Exception:
+                    connection.rollback()
+                else:
+                    connection.commit()
+    print(f"search_path={schema}")
+
+
 def test_common_bi_startup_queries(connector):
     """Metabase/DBeaver emit these session statements before their metadata
     query. They must not fail just because the server has no PostgreSQL

@@ -84,7 +84,7 @@ impl TableFunctionImpl for TableScanFunction {
         // resolution is async. Wait on the current multi-thread runtime the
         // same way the metadata write path does (catalog::snapshot::wait_on_runtime).
         let context = Arc::clone(&context);
-        let lookup = table.clone();
+        let lookup = crate::search_path::resolve_written_relation(&context, &table);
         let provider = wait_on_runtime(
             async move { context.table_provider(lookup).await },
         )

@@ -77,9 +77,22 @@ schema，但只有 owner 或所属 domain 的管理员可以在其中建对象�
 `has_schema_privilege(schema, 'USAGE'|'CREATE')` 按此规则返回。`public` 仍
 沿用 namespace 写权限。显式 `GRANT`/`REVOKE ON SCHEMA` 未建模。
 `DROP SCHEMA ... CASCADE`、`ALTER SCHEMA` 和 `COMMENT ON SCHEMA` 返回
-`0A000`，需要先清空 schema。`SET search_path` / `SET SCHEMA` 只接受
-`public` 和 `pg_catalog`：非限定名始终解析到 `public`，因此自定义路径会被
-明确拒绝，而不是接受成误导性的 no-op。
+`0A000`，需要先清空 schema。`SET search_path` / `SET SCHEMA` 按 PostgreSQL
+语义解析未限定关系名：先 `pg_temp`，再 `pg_catalog`（除非 path 显式列出），
+最后按 path 顺序解析。未限定的 `CREATE TABLE`/`CREATE VIEW` 使用
+`current_schema()`；`ALTER`、`DROP`、`COMMENT`、`GRANT`、`TRUNCATE`、`COPY`、
+`CREATE INDEX`、`DROP INDEX` 和 `REINDEX INDEX` 使用 path 中第一个同名关系。
+`current_schema()`、`current_schemas()`、`set_config('search_path', ...)` 以及
+单段 `regclass` 转换也遵循该 path。默认 path 仍是 `public, pg_catalog`，
+名称统一折叠为小写。
+
+`SET LOCAL search_path` 返回 `0A000`：非时区会话设置不参与事务，普通
+`SET search_path` 不会随 `ROLLBACK` 恢复。`pg_table_is_visible` 仍把所有可见
+关系报告为 visible，因此 psql 的 `\dt`/`\d` 列表不会按 path 过滤；同名对象
+较多时请使用限定名。
+
+扩展协议（prepared statement）在 `Parse` 阶段解析关系名；修改 `search_path`
+后需要重新 Parse，才能按新 path 绑定。
 
 ## 拒绝
 
@@ -109,8 +122,8 @@ schema，但只有 owner 或所属 domain 的管理员可以在其中建对象�
   清空 schema
 - `GRANT`/`REVOKE ... ON SCHEMA`；schema 访问由创建者/domain 和 namespace
   权限决定
-- 指向 `public`/`pg_catalog` 以外 schema 的 `SET search_path` / `SET SCHEMA`；
-  请使用 schema 限定名
+- `SET LOCAL search_path` / `SET LOCAL SCHEMA`；请使用 `SET search_path`，
+  它作用于连接的后续语句
 - DDL 里的 `STORED AS` / `LOCATION`（改用 `WITH (file_format = ...)`）
 - PostgreSQL 扩展、PL/pgSQL、`LISTEN`/`NOTIFY`
 

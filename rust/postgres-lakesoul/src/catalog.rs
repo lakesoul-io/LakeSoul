@@ -45,6 +45,12 @@ use crate::pg_settings::{PgParameters, TIME_TRAVEL_PARAMETER};
 /// LakeSoul namespace named by the database connection parameter.
 pub const PUBLIC_SCHEMA: &str = "public";
 
+/// Empty schema used as the rewrite target for an unqualified relation that no
+/// schema of the active `search_path` holds. Resolving it as a real, empty
+/// schema turns the miss into PostgreSQL's `42P01` instead of a catalog miss
+/// or a fallback to `public`.
+pub const SEARCH_PATH_MISS_SCHEMA: &str = "lakesoul_search_path_miss";
+
 /// The real catalog backing one PG database.
 ///
 /// Schemas are fixed: `public` (the mapped LakeSoul namespace) plus whatever
@@ -74,7 +80,6 @@ pub struct PgSchemaFactory {
     acl: Option<Arc<PgAclSession>>,
     parameters: Arc<PgParameters>,
     transaction: crate::transaction::SharedTransaction,
-    temp_tables: Arc<crate::temp_table::TempTableCatalog>,
     view_catalog: Arc<crate::view_catalog::ViewCatalog>,
     snapshot: Arc<CatalogSnapshot>,
 }
@@ -111,7 +116,6 @@ impl PgSchemaFactory {
             self.acl.clone(),
             Arc::clone(&self.parameters),
             self.transaction.clone(),
-            Arc::clone(&self.temp_tables),
             Arc::clone(&self.view_catalog),
         ))
     }
@@ -137,6 +141,10 @@ impl PgLakeSoulCatalog {
         virtual_schemas.insert(
             crate::temp_table::TEMP_SCHEMA.to_string(),
             Arc::clone(&temp_schema) as Arc<dyn SchemaProvider>,
+        );
+        virtual_schemas.insert(
+            SEARCH_PATH_MISS_SCHEMA.to_string(),
+            Arc::new(SearchPathMissSchema) as Arc<dyn SchemaProvider>,
         );
         Self {
             public_schema,
@@ -196,8 +204,6 @@ pub struct PgPublicSchema {
     parameters: Arc<PgParameters>,
     /// Pending DDL of the connection's open transaction block.
     transaction: crate::transaction::SharedTransaction,
-    /// Session-local temporary tables; unqualified names shadow `public`.
-    temp_tables: Arc<crate::temp_table::TempTableCatalog>,
     /// Persistent PostgreSQL views stored in `pg.views`.
     view_catalog: Arc<crate::view_catalog::ViewCatalog>,
 }
@@ -226,7 +232,6 @@ impl PgPublicSchema {
         acl: Option<Arc<PgAclSession>>,
         parameters: Arc<PgParameters>,
         transaction: crate::transaction::SharedTransaction,
-        temp_tables: Arc<crate::temp_table::TempTableCatalog>,
         view_catalog: Arc<crate::view_catalog::ViewCatalog>,
     ) -> Self {
         Self {
@@ -239,7 +244,6 @@ impl PgPublicSchema {
             acl,
             parameters,
             transaction,
-            temp_tables,
             view_catalog,
         }
     }
@@ -392,11 +396,6 @@ impl SchemaProvider for PgPublicSchema {
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
-        if self.schema == PUBLIC_SCHEMA
-            && let Some(temp) = self.temp_tables.get(name)
-        {
-            return Ok(Some(temp as Arc<dyn TableProvider>));
-        }
         if let Some(pending) = self.pending(name) {
             return Ok(pending);
         }
@@ -565,7 +564,8 @@ impl CatalogProvider for PgLakeSoulCatalog {
             .read()
             .keys()
             .filter(|name| {
-                *name != crate::temp_table::TEMP_SCHEMA || self.temp_schema.has_tables()
+                (*name != crate::temp_table::TEMP_SCHEMA || self.temp_schema.has_tables())
+                    && *name != SEARCH_PATH_MISS_SCHEMA
             })
             .cloned()
             .collect();
@@ -637,6 +637,25 @@ impl CatalogProvider for PgLakeSoulCatalog {
         Err(DataFusionError::NotImplemented(
             "cannot drop schemas in a read-only LakeSoul session".to_string(),
         ))
+    }
+}
+
+/// The empty schema [`SEARCH_PATH_MISS_SCHEMA`] resolves to.
+#[derive(Debug)]
+struct SearchPathMissSchema;
+
+#[async_trait::async_trait]
+impl SchemaProvider for SearchPathMissSchema {
+    fn table_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    async fn table(&self, _name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        Ok(None)
+    }
+
+    fn table_exist(&self, _name: &str) -> bool {
+        false
     }
 }
 
@@ -824,7 +843,6 @@ pub fn pg_lakesoul_catalog_with_federation(
         acl: acl.clone(),
         parameters: Arc::clone(&parameters),
         transaction: transaction.clone(),
-        temp_tables: Arc::clone(&temp_tables),
         view_catalog: Arc::clone(&view_catalog),
         snapshot: Arc::clone(&snapshot),
     });
@@ -844,7 +862,6 @@ pub fn pg_lakesoul_catalog_with_federation(
         acl,
         parameters,
         transaction,
-        Arc::clone(&temp_tables),
         Arc::clone(&view_catalog),
     ));
     let custom = custom_schemas

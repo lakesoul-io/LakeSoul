@@ -73,9 +73,12 @@ Connecting to a database that is not a LakeSoul namespace fails at startup with
 `FATAL XX000`. The quick start uses the `default` namespace created by
 `script/meta_init.sql`.
 
-`search_path` is accepted as a session setting but does not resolve unqualified
-relation names yet; use schema-qualified names. It also does not bypass the
-database boundary, because a PostgreSQL schema is not a second namespace.
+`search_path` resolves unqualified relation names (tables, views and indexes)
+through `pg_temp`, `pg_catalog` and the listed schemas. It does not bypass the
+database boundary, because a PostgreSQL schema is not a second namespace:
+a schema name still belongs to the connection's database. `SET LOCAL
+search_path` is refused; a plain `SET search_path` is connection state and is
+not rolled back.
 
 ## Session settings
 
@@ -85,7 +88,7 @@ The endpoint accepts and applies:
 | --- | --- |
 | `SET TIME ZONE` / `SET timezone` | Session time zone for timestamp rendering and parsing |
 | `SET statement_timeout` | Per-statement budget |
-| `SET search_path` | Accepted; does not resolve unqualified relation names or cross the database boundary |
+| `SET search_path` | Resolves unqualified relation names; does not cross the database boundary |
 | `SET ivfflat.probes` | ANN probe count for vector scans |
 | `RESET ALL` / `DISCARD ALL` | Restore the connection defaults |
 

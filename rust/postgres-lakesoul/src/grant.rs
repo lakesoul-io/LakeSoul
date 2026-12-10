@@ -651,7 +651,7 @@ impl QueryHook for AclStatementHook {
             if let Some(parsed) = role {
                 return Some(self.execute_role(parsed, session_context, client).await);
             }
-            let parsed = match parse_acl(statement, &self.namespace)? {
+            let parsed = match parse_acl(statement, &self.namespace, session_context)? {
                 Ok(parsed) => parsed,
                 Err(error) => return Some(Err(error)),
             };
@@ -681,7 +681,7 @@ impl QueryHook for AclStatementHook {
                 );
                 return Some(validated.map(|()| SessionSettingsHook::placeholder_plan()));
             }
-            let parsed = match parse_acl(statement, &self.namespace)? {
+            let parsed = match parse_acl(statement, &self.namespace, session_context)? {
                 Ok(parsed) => parsed,
                 Err(error) => return Some(Err(error)),
             };
@@ -711,7 +711,7 @@ impl QueryHook for AclStatementHook {
             if let Some(parsed) = role {
                 return Some(self.execute_role(parsed, session_context, client).await);
             }
-            let parsed = match parse_acl(statement, &self.namespace)? {
+            let parsed = match parse_acl(statement, &self.namespace, session_context)? {
                 Ok(parsed) => parsed,
                 Err(error) => return Some(Err(error)),
             };
@@ -733,10 +733,14 @@ fn validate_statement(
     reject_in_transaction(transaction_status, verb)
 }
 
-fn parse_acl(statement: &Statement, database: &str) -> Option<PgWireResult<ParsedAcl>> {
+fn parse_acl(
+    statement: &Statement,
+    database: &str,
+    context: &SessionContext,
+) -> Option<PgWireResult<ParsedAcl>> {
     match statement {
-        Statement::Grant(grant) => Some(parse_grant(grant, database)),
-        Statement::Revoke(revoke) => Some(parse_revoke(revoke, database)),
+        Statement::Grant(grant) => Some(parse_grant(grant, database, context)),
+        Statement::Revoke(revoke) => Some(parse_revoke(revoke, database, context)),
         _ => None,
     }
 }
@@ -845,7 +849,11 @@ fn role_members(
     Ok(members)
 }
 
-fn parse_grant(grant: &Grant, database: &str) -> PgWireResult<ParsedAcl> {
+fn parse_grant(
+    grant: &Grant,
+    database: &str,
+    context: &SessionContext,
+) -> PgWireResult<ParsedAcl> {
     if grant.as_grantor.is_some()
         || grant.granted_by.is_some()
         || grant.current_grants.is_some()
@@ -867,7 +875,7 @@ fn parse_grant(grant: &Grant, database: &str) -> PgWireResult<ParsedAcl> {
         grant: true,
         table,
         columns,
-        target: parse_targets(grant.objects.as_ref(), database)?,
+        target: parse_targets(grant.objects.as_ref(), database, context)?,
         grantees: parse_grantees(&grant.grantees)?,
         grant_option: grant.with_grant_option,
         grant_option_only: false,
@@ -875,7 +883,11 @@ fn parse_grant(grant: &Grant, database: &str) -> PgWireResult<ParsedAcl> {
     })
 }
 
-fn parse_revoke(revoke: &Revoke, database: &str) -> PgWireResult<ParsedAcl> {
+fn parse_revoke(
+    revoke: &Revoke,
+    database: &str,
+    context: &SessionContext,
+) -> PgWireResult<ParsedAcl> {
     let grant_option_only = match revoke.granted_by.as_ref() {
         Some(ident) if ident.value == GRANT_OPTION_SENTINEL => true,
         Some(_) => {
@@ -898,7 +910,7 @@ fn parse_revoke(revoke: &Revoke, database: &str) -> PgWireResult<ParsedAcl> {
         grant: false,
         table,
         columns,
-        target: parse_targets(revoke.objects.as_ref(), database)?,
+        target: parse_targets(revoke.objects.as_ref(), database, context)?,
         grantees: parse_grantees(&revoke.grantees)?,
         grant_option: false,
         grant_option_only,
@@ -1040,7 +1052,11 @@ fn unsupported_privilege(action: &Action) -> PgWireError {
     ))
 }
 
-fn parse_targets(objects: Option<&GrantObjects>, database: &str) -> PgWireResult<Target> {
+fn parse_targets(
+    objects: Option<&GrantObjects>,
+    database: &str,
+    context: &SessionContext,
+) -> PgWireResult<Target> {
     let Some(objects) = objects else {
         return Err(feature_not_supported(
             "GRANT/REVOKE requires ON <table> or \
@@ -1053,7 +1069,20 @@ fn parse_targets(objects: Option<&GrantObjects>, database: &str) -> PgWireResult
             let mut tables = Vec::new();
             let mut seen = HashSet::with_capacity(names.len());
             for name in names {
-                let table = target_table(database, name)?;
+                let table = match target_table(
+                    context,
+                    database,
+                    name,
+                    crate::ddl::NameUse::Lookup,
+                )? {
+                    crate::ddl::ResolvedName::Found(table) => table,
+                    crate::ddl::ResolvedName::Missing => {
+                        return Err(user_error(
+                            UNDEFINED_TABLE,
+                            format!("relation \"{name}\" does not exist"),
+                        ));
+                    }
+                };
                 if seen.insert(table.qualified()) {
                     tables.push(table);
                 }
@@ -1472,7 +1501,7 @@ mod tests {
 
     fn parse_acl_test(sql: &str) -> Option<PgWireResult<ParsedAcl>> {
         let sql = rewrite_revoke_grant_option(sql).unwrap_or_else(|| sql.to_string());
-        parse_acl(&parse(&sql), "default")
+        parse_acl(&parse(&sql), "default", &SessionContext::new())
     }
 
     #[test]
@@ -1678,7 +1707,7 @@ mod tests {
             "GRANT SELECT ON DATABASE db TO bob",
         ] {
             let statement = parse(sql);
-            let error = parse_acl(&statement, "default")
+            let error = parse_acl(&statement, "default", &SessionContext::new())
                 .expect("claimed")
                 .expect_err(sql);
             assert!(

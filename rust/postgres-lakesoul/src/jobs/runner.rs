@@ -464,6 +464,10 @@ impl JobRunner {
             self.spool_prefix(handle, attempt)?
         );
         let state = context.state();
+        let mut statement = statement;
+        if let Some(handle) = crate::search_path::handle_from_context(context) {
+            crate::search_path::qualify_statement(&mut statement, &handle.resolver());
+        }
         let plan = state
             .statement_to_plan(DfStatement::Statement(Box::new(statement)))
             .await
@@ -965,47 +969,24 @@ fn apply_assignment(
         .join(", ");
     match key.as_str() {
         "search_path" => {
-            let paths: Vec<String> = values
-                .iter()
-                .filter_map(set_value)
-                .flat_map(|value| {
-                    value
-                        .split(',')
-                        .map(|part| part.trim().to_string())
-                        .collect::<Vec<_>>()
-                })
-                .filter(|part| !part.is_empty())
-                .collect();
-            if paths.is_empty() {
-                return Err(ExecError::failed("22023", "search_path cannot be empty"));
-            }
-            if !crate::session_settings::is_public_search_path(&paths) {
-                return Err(ExecError::failed(
-                    "0A000",
-                    "SET search_path to a custom schema is not supported: use \
-                     schema-qualified names (only public and pg_catalog are \
-                     accepted)",
-                ));
-            }
-            session.settings.write().search_path = paths;
-            // Resolution stays on `public`; do not let a detached job resolve
-            // unqualified DML through a different default schema than an
-            // interactive session.
+            let path = if raw.trim().eq_ignore_ascii_case("default") {
+                crate::search_path::default_search_path()
+            } else {
+                crate::search_path::parse_search_path_text(&raw)
+                    .map_err(|error| ExecError::failed("22023", error.to_string()))?
+            };
+            session.settings.write().search_path = path;
         }
         "schema" => {
             let schema = raw.trim().trim_matches('\'').trim_matches('"');
-            if !matches!(
-                schema.to_ascii_lowercase().as_str(),
-                "public" | "pg_catalog"
-            ) {
-                return Err(ExecError::failed(
-                    "0A000",
-                    "SET SCHEMA to a custom schema is not supported: use \
-                     schema-qualified names",
-                ));
-            }
-            session.settings.write().search_path =
-                vec!["public".to_string(), "pg_catalog".to_string()];
+            let path = if schema.eq_ignore_ascii_case("default") {
+                crate::search_path::default_search_path()
+            } else if schema.is_empty() {
+                return Err(ExecError::failed("22023", "schema cannot be empty"));
+            } else {
+                vec![schema.to_ascii_lowercase()]
+            };
+            session.settings.write().search_path = path;
         }
         "statement_timeout" => {
             let timeout = parse_timeout(&raw).ok_or_else(|| {

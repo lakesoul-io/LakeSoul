@@ -721,7 +721,7 @@ where
             .downcast_ref::<lakesoul_datafusion::federation::external_file::ExternalFileTableProvider>()
             .is_some()
     {
-        crate::acl::require_foreign_table_write(session_context, &database, &table_name)
+        crate::acl::require_foreign_table_write(session_context, &database, &table_bare)
             .await?;
     }
     // A copy is a write of the same kinds `INSERT` supports; a block stages a

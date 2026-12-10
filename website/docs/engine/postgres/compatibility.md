@@ -87,9 +87,23 @@ or drop it; `has_schema_privilege(schema, 'USAGE'|'CREATE')` reports that rule.
 `public` keeps the namespace-write rule. Explicit `GRANT`/`REVOKE ON SCHEMA`
 is not modeled. `DROP SCHEMA ... CASCADE`, `ALTER SCHEMA` and
 `COMMENT ON SCHEMA` are refused with `0A000`; empty the schema first.
-`SET search_path` / `SET SCHEMA` accepts only `public` and `pg_catalog`
-entries: unqualified names always resolve through `public`, so a custom path
-is refused instead of being accepted as a misleading no-op.
+`SET search_path` / `SET SCHEMA` resolve unqualified relation names the way
+PostgreSQL does: `pg_temp`, then `pg_catalog` (unless the path places it
+explicitly), then the path. Unqualified `CREATE TABLE`/`CREATE VIEW` targets use
+`current_schema()`; `ALTER`, `DROP`, `COMMENT`, `GRANT`, `TRUNCATE`, `COPY`,
+`CREATE INDEX`, `DROP INDEX` and `REINDEX INDEX` use the first matching
+relation. `current_schema()`, `current_schemas()`, `set_config('search_path',
+...)` and one-part `regclass` casts follow the same path. The default path stays
+`public, pg_catalog`. Names are folded to lower case.
+
+`SET LOCAL search_path` returns `0A000`: non-time-zone session settings are not
+transactional, and a plain `SET search_path` survives `ROLLBACK`.
+`pg_table_is_visible` still reports every relation it can see as visible, so
+psql's `\dt`/`\d` listings are not filtered by the path; qualify the name when
+a listing contains the same name in several schemas.
+
+An extended-protocol prepared statement resolves its relation names at `Parse`.
+After changing `search_path`, parse the statement again to bind the new path.
 
 ## Refused
 
@@ -128,8 +142,8 @@ These return SQLSTATE `0A000` rather than being silently ignored:
   `DROP TABLE`/`DROP VIEW` first
 - `GRANT`/`REVOKE ... ON SCHEMA`; schema access follows its creator/domain and
   the namespace privilege
-- `SET search_path` / `SET SCHEMA` to anything other than `public`/`pg_catalog`;
-  use schema-qualified names
+- `SET LOCAL search_path` / `SET LOCAL SCHEMA`; use `SET search_path`, which
+  applies to the rest of the connection
 - `STORED AS` / `LOCATION` in DDL (use `WITH (file_format = ...)`)
 - PostgreSQL extensions, PL/pgSQL and `LISTEN`/`NOTIFY`
 
