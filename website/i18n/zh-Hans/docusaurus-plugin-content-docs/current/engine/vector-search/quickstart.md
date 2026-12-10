@@ -53,12 +53,17 @@ table = catalog.create_table(
     schema=schema,
     primary_keys=["id"],
     hash_bucket_num=2,
+    properties={
+        "vector_maintenance_mode": "balanced",  # 自动 rebalance / repack
+    },
     vector_index=[{
         "column": "embedding",
         "dim": 8,
         "nlist": 2,
         "total_bits": 7,
         "metric": "L2",
+        "max_delta_ratio": 1.0,          # cluster 级漂移触发 rebuild
+        "shard_max_delta_ratio": 0.1,    # shard 级均匀漂移触发 rebuild（0 关闭）
     }],
 )
 ```
@@ -91,6 +96,38 @@ table.write_arrow(rows)  # 提交数据，并增量维护索引
 table.write_arrow(rows, auto_build_vector_index=False)
 table.build_vector_index()  # 一次性补建历史数据
 ```
+
+### 2.1 upsert 与自动 compaction
+
+更新同一主键会追加新版本（merge-on-read），索引侧追加 delta segment 并记录 mutation；查询按可见性过滤旧副本。重复 upsert 时不需要手动重建，以下维护会自动发生：
+
+| 触发 | 条件 | 动作 |
+|---|---|---|
+| cluster 级漂移 | 任一 cluster `delta/base > max_delta_ratio`（默认 1.0） | 对该 shard rebuild（新 generation） |
+| shard 级均匀漂移 | `sum(delta)/sum(base) > shard_max_delta_ratio`（默认 0.1，0 关闭） | 对该 shard rebuild |
+| 对象膨胀 | generation 内 `version > LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS`（默认 8） | 自动 repack 为 1 pack/shard + GC |
+
+```python
+# 覆盖 + 追加
+upsert = pa.table({...})
+table.write_arrow(upsert)                       # 数据提交 + 增量维护索引
+
+# 写入/自动 rebuild 后，复用旧 session 可能读到旧快照：
+# 重开 session，或设置 LAKESOUL_VECTOR_SNAPSHOT_CACHE=0 后再做一致性验证
+session = catalog.session(vector_search={"nprobe": 2})
+
+# 需要检查查询是否走 native batch 时：
+# export LAKESOUL_VECTOR_QUERY_TRACE=1
+```
+
+balanced 表由维护 worker 自动执行 rebalance/repack；运维/离线表可以显式调用：
+
+```python
+table.rebuild_vector_index()                    # 质量修复：重训质心、清空 mutation 链
+table.rebuild_vector_index(column="embedding")  # 只重建指定列
+```
+
+`gc_vector_index_objects()` 只清理旧 generation 对象；repack/rebuild 之后的旧对象会在 keep + grace 之后被回收。
 
 ## 3. Python 查询
 
@@ -159,18 +196,23 @@ pgwire 支持 `vector` 类型、`<->` / `<#>` / `<=>` 三个距离操作符、`$
 2. 向量列必须是 `Float32` 定长列表，且 `dim` 与列长度一致；
 3. `total_bits` 支持 `1`–`9`，`metric` 支持 `L2` 与 `IP`；
 4. 写入后等待索引构建，或手动调用 `table.build_vector_index()` 补建；
-5. SQL 的排序方向必须匹配 metric：L2 升序、IP 降序；
-6. 需要高召回时用 `rerank="exact"`，需要高吞吐时保持默认的 `index-only`。
+5. 需要长跑 upsert 时使用 `vector_maintenance_mode=balanced`，并按需设置 `shard_max_delta_ratio`；
+6. SQL 的排序方向必须匹配 metric：L2 升序、IP 降序；
+7. 需要高召回时用 `rerank="exact"`，需要高吞吐时保持默认的 `index-only`。
 
-## 6. 维护：删除 / 重建（一行示例）
+## 6. 维护：自动 / 显式删除与重建
 
 ```python
+# 日常：balanced 表由 worker 自动 rebalance/repack，通常无需手工操作
+# 质量修复或配置变更后：
 table.rebuild_vector_index()                    # 全量重建：重训质心、发布新 generation
 table.drop_vector_index(column="embedding")     # 删除索引，不删除数据行
 table.recreate_vector_index(column="embedding", dim=8, nlist=2)  # 重新声明 + 全量重建
 ```
 
-索引是派生数据：删除索引不影响数据文件、分区、schema、commit 和快照，查询会自动回退普通扫描，只是变慢。`drop_vector_index` 的参数、tombstone、读租约和异步清理语义见 [API 参考](api.md#14-删除索引与-gc)。
+- 自动维护：`vector_maintenance_mode=balanced` 时，worker 自动执行 balance-aware rebalance、version 超阈值的 repack 和 GC；漂移触发由 `max_delta_ratio` / `shard_max_delta_ratio` 决定；
+- 显式维护适合离线任务或运维调试，环境变量见[配置](configuration.md#维护与压缩)；
+- 索引是派生数据：删除索引不影响数据文件、分区、schema、commit 和快照，查询会自动回退普通扫描，只是变慢。`drop_vector_index` 的参数、tombstone、读租约和异步清理语义见 [API 参考](api.md#14-删除索引与-gc)。
 
 ## 7. 使用 S3 / MinIO
 

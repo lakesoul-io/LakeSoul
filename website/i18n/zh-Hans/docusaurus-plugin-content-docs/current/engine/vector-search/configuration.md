@@ -27,8 +27,9 @@ SPDX-License-Identifier: Apache-2.0
 | `rotator_type` | `FhtKac` | 旋转方式：`FhtKac` 或 `Matrix` |
 | `seed` | `42` | 随机种子 |
 | `use_faster_config` | `true` | 快速量化模式（精度损失约 &lt;1%） |
-| `rebuild_mode` | `auto` | 重建策略：`auto` 在 shard 内任一 cluster 的 `delta/base` 超过 `max_delta_ratio` 时全量重建；`none` 只追加 delta segment |
-| `max_delta_ratio` | `1.0` | cluster 级重建触发阈值（`delta_vectors / base_vectors`；无 base 但已有 delta 的 cluster 视为完全漂移） |
+| `rebuild_mode` | `auto` | 重建策略：`auto` 在漂移超过任一阈值时对该 shard 全量 rebuild；`none` 只追加 delta segment |
+| `max_delta_ratio` | `1.0` | **cluster 级**重建触发阈值（`delta_vectors / base_vectors`；无 base 但已有 delta 的 cluster 视为完全漂移） |
+| `shard_max_delta_ratio` | `0.1` | **shard 级**重建触发阈值（`sum(delta)/sum(base)`）；用于均匀/随机漂移，`0` 关闭 |
 | `gc_enabled` | `true` | 写入后是否执行索引文件 GC |
 | `gc_grace_seconds` | `3600` | generation 被取代后的回收宽限期 |
 | `gc_keep_generations` | `1` | 保留的 generation 数 |
@@ -41,7 +42,77 @@ SPDX-License-Identifier: Apache-2.0
 - `hash_bucket_num`（建表选项）：大表 4–16 并行构建，小表 1–2；不是索引 JSON 的字段。
 - `rebuild_mode=auto` 配合 `max_delta_ratio` 适合数据分布会漂移的表；`none` 适合只追加、分布稳定的表。
 
-> Python SDK 的写入路径始终只做增量更新（即使 `rebuild_mode=auto`）；需要自动重建时使用 Rust/DataFusion 引擎写入，或显式调用 `rebuild_vector_index()`。
+> Python SDK 与 Rust/DataFusion 写入路径共享同一套漂移策略：`rebuild_mode=auto` 时可被 per-cluster `max_delta_ratio` 或 shard 级 `shard_max_delta_ratio` 触发，重建时使用该 shard 的完整 active 数据文件。写入/重建后如果复用旧的查询 session，可能读到旧快照；验证时重开 session 或设置 `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`。
+
+## 维护与压缩
+
+索引维护由**表属性 + worker** 共同控制，阈值全部是比例值，不随数据集大小变化。
+
+### balanced 表（推荐）
+
+```python
+catalog.create_table(
+    "docs",
+    path="s3://bucket/docs",
+    schema=schema,
+    primary_keys=["id"],
+    hash_bucket_num=4,
+    properties={
+        "vector_index_maintenance": "deferred",  # 可选：写入只提交数据，由 worker 构建
+        "vector_maintenance_mode": "balanced",   # 开启自动 rebalance / repack
+    },
+    vector_index=[{
+        "column": "embedding",
+        "dim": 768,
+        "nlist": 1024,
+        "max_delta_ratio": 1.0,          # cluster 级漂移
+        "shard_max_delta_ratio": 0.1,    # shard 级均匀漂移（0 关闭）
+    }],
+)
+```
+
+`vector_maintenance_mode=balanced` 的表会由 worker 自动执行：
+
+- **rebalance**：hot cluster > 2×avg 时 split，small cluster < 0.5×avg 时 merge，一次发布内成对完成并保持 nlist；
+- **repack**：generation 内 `version > 8` 时自动把 shard 打包为 1 个 pack（应用 mutation、清空链、generation+1）；
+- **GC**：回收旧 generation 的 pack/segment/staging 对象与不再被任何 commit 引用的 selector。
+
+### worker 与显式维护
+
+worker 入口为 `lakesoul-vector-maintenance`（Rust）：
+
+```bash
+# 追平数据并构建待处理 shard（在线写入后）
+lakesoul-vector-maintenance --table-id <table_id> --once --profile=online \
+  --object-store-options /path/to/options.json
+
+# 执行维护（balanced 表自动 rebalance/repack）
+lakesoul-vector-maintenance --table-id <table_id> --trigger-consolidation
+lakesoul-vector-maintenance --table-id <table_id> --once --profile=maintenance \
+  --object-store-options /path/to/options.json
+
+# 显式 GC（分页扫描，安全删除旧 generation 对象）
+lakesoul-vector-maintenance --table-id <table_id> --gc-vector-index-pages \
+  --apply-vector-gc --gc-pages 20 --gc-page-objects 4096 \
+  --gc-cursor-file /tmp/vector-gc.json \
+  --object-store-options /path/to/options.json
+```
+
+### worker 环境变量
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `LAKESOUL_VECTOR_CLUSTER_SPLIT` | 关 | `1`：显式 split 维护 |
+| `LAKESOUL_VECTOR_CLUSTER_MERGE` | 关 | `1`：显式 merge 维护 |
+| `LAKESOUL_VECTOR_CLUSTER_REASSIGN` | 关 | `1`：边界向量 reassign（保持 nlist） |
+| `LAKESOUL_VECTOR_CLUSTER_REBALANCE` | 关 | `1`：成对 split/merge 的 balance-aware rebalance |
+| `LAKESOUL_VECTOR_CLUSTER_REPACK` | 关 | `1`：generation repack（encoded rebuild） |
+| `LAKESOUL_VECTOR_CLUSTER_REWRITE` | 关 | `1`：worker 接管 cluster 局部维护 |
+| `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` / `LAKESOUL_VECTOR_MERGE_MAX_RATIO` | `0`（不限制） | split/merge 的 watermark 比例（相对 shard 平均行数） |
+| `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` | `8` | generation 内 version 超过该值时自动 repack；`0` 关闭 |
+| `LAKESOUL_VECTOR_WORKER_TRACE` | 关 | `1`：打印维护决策与提交轨迹 |
+
+`split/merge/reassign/rewrite/repack` 是显式开关；balanced 表不需要这些开关也能自动 rebalance + repack，但显式动作仍可用于运维调试。
 
 ## 缓存层级
 
@@ -144,7 +215,7 @@ exact 路径按 block 解码候选行（不是整文件 payload）。以下变�
 - 单 segment 簇且 segment 文件在本机 L2 中时，L1 只常驻 core，候选 ex 从 mmap 零拷贝切片；
 - 多 segment（base + delta）簇、或文件不在 L2 的簇整段 resident 解码（一次读取），正确性不依赖缓存。
 
-本机索引缓存用 `LAKESOUL_INDEX_SSD_BYTES` 配置（默认 `0`，关闭）。开启后热索引走零拷贝布局；不开则所有簇 resident 加载。`LAKESOUL_VECTOR_SEARCH_PROFILE` 仍会向 stderr 打印 batch 诊断（`[batch-refine]`、`[ex-split]`）。
+本机索引缓存用 `LAKESOUL_INDEX_SSD_BYTES` 配置：统一向量缓存面下默认 **1GiB**；显式设 `0` 关闭（旧配置面保持 opt-in 语义）。开启后热索引走零拷贝布局；不开启时所有簇 resident 加载。`LAKESOUL_VECTOR_SEARCH_PROFILE` 仍会向 stderr 打印 batch 诊断（`[batch-refine]`、`[ex-split]`）。
 
 ### 元数据新鲜度
 
@@ -162,6 +233,8 @@ exact 路径按 block 解码候选行（不是整文件 payload）。以下变�
 | `LAKESOUL_VECTOR_EXACT_OVERFETCH` | 取会话设置（10） | 进程级覆盖 exact 模式每 bucket 的候选倍数 |
 | `LAKESOUL_INDEX_GC_EVERY` | `16` | 每 N 次写入摊销执行一次索引文件 GC |
 | `LAKESOUL_VECTOR_SEARCH_PROFILE` | 关闭 | 设置后打印每个 bucket 的耗时（排障） |
+| `LAKESOUL_VECTOR_QUERY_TRACE` | 关闭 | 设置后打印每 query 的 `clusters / block_reads / candidates / lazy_loads` 及 native batch fallback 原因 |
+| `LAKESOUL_VECTOR_SNAPSHOT_CACHE` | 开 | 设为 `0` 关闭查询快照缓存；写入/rebuild 后复用旧 session 时建议关闭或重开 session |
 | `LAKESOUL_READER_PLAN` | 关闭 | 设置后打印 reader 物理计划（排障） |
 | `LAKESOUL_PK_PROFILE` | 关闭 | 设置后打印 pk locator 耗时（排障） |
 
