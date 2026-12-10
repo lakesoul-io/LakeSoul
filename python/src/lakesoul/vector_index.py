@@ -81,6 +81,7 @@ def _build_shard(
         use_faster_config=config.get("use_faster_config", True),
         rebuild_mode=config.get("rebuild_mode", "auto"),
         max_delta_ratio=float(config.get("max_delta_ratio", 1.0)),
+        shard_max_delta_ratio=float(config.get("shard_max_delta_ratio", 0.1)),
     )
 
 
@@ -95,9 +96,25 @@ def _validate(
 
 
 def _parse(raw: str) -> list[dict[str, Any]]:
+    import json
+
     from ._lib.vector import parse_vector_index_configs
 
-    return list(parse_vector_index_configs(raw))
+    configs = list(parse_vector_index_configs(raw))
+    # The shard-level drift knob is newer than the PyO3 config parser; merge it
+    # from the raw property so Python writes use the same rebuild policy.
+    try:
+        raw_configs = json.loads(raw) if raw else []
+        if isinstance(raw_configs, dict):
+            raw_configs = [raw_configs]
+        for config, raw_config in zip(configs, raw_configs):
+            config["shard_max_delta_ratio"] = float(
+                raw_config.get("shard_max_delta_ratio", 0.1)
+            )
+    except (TypeError, ValueError):
+        for config in configs:
+            config.setdefault("shard_max_delta_ratio", 0.1)
+    return configs
 
 
 VECTOR_KIND_SPEC = IndexKindSpec(

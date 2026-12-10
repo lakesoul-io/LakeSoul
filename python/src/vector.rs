@@ -136,6 +136,7 @@ fn rotator_type_str(rotator: RotatorType) -> &'static str {
     use_faster_config = true,
     rebuild_mode = String::from("auto"),
     max_delta_ratio = 1.0,
+    shard_max_delta_ratio = 0.1,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn build_shard_vector_index(
@@ -152,6 +153,7 @@ fn build_shard_vector_index(
     use_faster_config: bool,
     rebuild_mode: String,
     max_delta_ratio: f64,
+    shard_max_delta_ratio: f64,
 ) -> PyResult<String> {
     run_shard_vector_index(
         store_config,
@@ -168,6 +170,7 @@ fn build_shard_vector_index(
         false,
         rebuild_mode,
         max_delta_ratio,
+        shard_max_delta_ratio,
     )
 }
 
@@ -194,6 +197,7 @@ fn build_shard_vector_index(
     use_faster_config = true,
     rebuild_mode = String::from("auto"),
     max_delta_ratio = 1.0,
+    shard_max_delta_ratio = 0.1,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn rebuild_shard_vector_index(
@@ -210,6 +214,7 @@ fn rebuild_shard_vector_index(
     use_faster_config: bool,
     rebuild_mode: String,
     max_delta_ratio: f64,
+    shard_max_delta_ratio: f64,
 ) -> PyResult<String> {
     run_shard_vector_index(
         store_config,
@@ -226,6 +231,7 @@ fn rebuild_shard_vector_index(
         true,
         rebuild_mode,
         max_delta_ratio,
+        shard_max_delta_ratio,
     )
 }
 
@@ -260,6 +266,7 @@ fn run_shard_vector_index(
     force_rebuild: bool,
     rebuild_mode: String,
     max_delta_ratio: f64,
+    shard_max_delta_ratio: f64,
 ) -> PyResult<String> {
     let store = create_object_store(&store_config)?;
 
@@ -349,11 +356,20 @@ fn run_shard_vector_index(
         };
         let (mode, builder, base_pin, covered_files) = match &resolved {
             Some(view) if !force_rebuild => {
+                let stats = view.cluster_stats();
+                let base_rows: u64 = stats.iter().map(|c| c.base_vectors as u64).sum();
+                let delta_rows: u64 = stats.iter().map(|c| c.delta_vectors as u64).sum();
+                let shard_ratio = if base_rows == 0 {
+                    0.0
+                } else {
+                    delta_rows as f32 / base_rows as f32
+                };
                 let drift = config.rebuild_mode.eq_ignore_ascii_case("auto")
-                    && view
-                        .cluster_stats()
+                    && (stats
                         .iter()
-                        .any(|cluster| cluster.delta_ratio() > config.max_delta_ratio);
+                        .any(|cluster| cluster.delta_ratio() > config.max_delta_ratio)
+                        || (shard_max_delta_ratio > 0.0
+                            && shard_ratio > shard_max_delta_ratio as f32));
                 if drift {
                     let mut all_files = indexed_coverage(view);
                     all_files.extend(new_files.iter().cloned());

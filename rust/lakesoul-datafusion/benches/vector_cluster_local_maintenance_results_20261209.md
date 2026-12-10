@@ -794,3 +794,29 @@ Python 进程与 worker 同时启用 `LAKESOUL_INDEX_SSD_BYTES=1GiB`，每个阶
 | 最终 rebuild | 0.9820 |
 
 索引段数每轮 +4（8→28），说明 **auto rebuild 在 Python write_arrow 路径没有触发**；猜测是 write 路径的 `all_active_files` 为空或 prefix 匹配不上，导致 `full_shard_files` 检查失败。这需要下一轮排查（通用修复，不按数据集分支），当前不能声称该问题已解决。
+
+## 45. Python 写入路径接入 shard 级 drift 触发（本轮）
+
+- DataFusion 写入路径：新增集成测试 `incremental_writes_shard_delta_ratio_rebuilds_uniform_drift`（通过），证明 `shard_max_delta_ratio` 在 Rust 写入路径会触发 generation bump；
+- Python 写入路径此前走独立的 PyO3 per-shard builder，只检查 per-cluster 比率。本轮把 `shard_max_delta_ratio` 贯穿：
+  - `_parse` 从原始 `vector_index_columns` JSON 合并字段；
+  - `_build_shard` 传入新 kwarg；
+  - `build_shard_vector_index` / `rebuild_shard_vector_index` 增参并计算 shard 级 delta/base；
+- 属性传递、扩展签名、`_parse` 已在本机验证。
+
+DEEP 100k、`shard_max_delta_ratio=0.02`、6 轮 upsert 复测：
+
+| 轮次 | recall | 索引 bytes | `.seg` 对象 |
+|---|---:|---:|---:|
+| baseline | 0.9843 | 24.9 MB | 8 |
+| 1 | 0.9836 | 25.9 MB | 8 |
+| 2 | 0.9786 | 32.9 MB | 12 |
+| 3 | 0.9767 | 50.0 MB | 16 |
+| 4 | 0.9757 | 56.5 MB | 20 |
+| 5 | 0.9735 | 73.9 MB | 24 |
+| 6 | 0.9733 | 80.6 MB | 28 |
+| 最终 rebuild | 0.9820 | 31.9 MB | 4 |
+
+- recall 下滑从上一轮的 -2.1pt 收窄到 **-1.1pt**，但**仍未观察到预期的周期性恢复**；
+- 字节数在 round3/round5 出现 ~17MB 跳变，疑似发生了 rebuild，但重建后的 recall 没有回到 ~0.982，说明 Python builder 的重建分支可能只使用了部分文件（`indexed_coverage` 在 rebuild 式 commit 上可能为空）；
+- 下一轮需要验证 Python `run_shard_vector_index` 重建分支的 `all_files` 来源（fallback 到 `view.covered_files`），并加一个断言重建后 rows 恢复的测试。

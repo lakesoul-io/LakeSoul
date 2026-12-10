@@ -1728,6 +1728,48 @@ async fn latest_generations(client: &MetaDataClient, table_name: &str) -> Vec<u6
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incremental_writes_shard_delta_ratio_rebuilds_uniform_drift() {
+    use crate::tests::create_table_with_vector_index;
+
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let table_name = "vec_auto_rebuild_shard_ratio";
+    let _ = client.drop_table(table_name, "default").await;
+    clean_table_dir(table_name);
+
+    // Per-cluster drift is effectively disabled; only the shard-level
+    // delta/base ratio can fire.
+    let mut configs = vector_configs();
+    configs[0].management.rebuild_mode = "auto".to_string();
+    configs[0].management.max_delta_ratio = 10.0;
+    configs[0].management.shard_max_delta_ratio = 0.05;
+    let builder = LakeSoulIOConfigBuilder::new()
+        .with_schema(vector_schema())
+        .with_primary_keys(vec!["id".to_string()])
+        .with_hash_bucket_num("4");
+    create_table_with_vector_index(client.clone(), table_name, builder.build(), &configs)
+        .await
+        .unwrap();
+
+    let mut id = 0u64;
+    let mut write = |n: usize| {
+        let vectors = random_vectors(n);
+        let ids: Vec<u64> = (id..id + n as u64).collect();
+        id += n as u64;
+        let batch = make_batch(&ids, &vectors);
+        let table = crate::lakesoul_table::LakeSoulTable::for_name(table_name);
+        Box::pin(async move { table.await.unwrap().execute_upsert(batch).await.unwrap() })
+    };
+    write(100).await;
+    write(10).await;
+    write(10).await;
+    let gens = latest_generations(&client, table_name).await;
+    assert!(
+        gens.iter().any(|g| *g >= 2),
+        "uniform shard-level drift must rebuild (new generation): {gens:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incremental_writes_auto_rebuild_when_delta_ratio_exceeded() {
     use crate::tests::create_table_with_vector_index;
 
