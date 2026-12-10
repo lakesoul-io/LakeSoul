@@ -10,7 +10,7 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-本节记录真正运行在 `postgres-lakesoul` PostgreSQL wire 前端的工具，而不仅仅是语言驱动。每个页面列出配置、工具实际生成的写入语句、认证级别和验证版本。
+本节记录真正运行在 `lakesoul pg_endpoint` PostgreSQL wire 前端的工具，而不仅仅是语言驱动。每个页面列出配置、工具实际生成的写入语句、认证级别和验证版本。
 
 ## 认证级别
 

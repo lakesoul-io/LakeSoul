@@ -216,7 +216,7 @@ DataFusion 的 batch 是 SQL 循环；Python batch 是 native batch 入口。
 | pgvector | index | 22.3 / 44.81 / 63 / 0.971 | 94.0 / 10.64 / 63 / 0.971 | 902 |
 | pgvector | exact | 4.2 / 238.81 / 63 / 0.989 | 11.9 / 84.30 / 63 / 0.989 | 3825 |
 
-pgvector 是独立服务进程（`postgres-lakesoul`，4 worker threads）。
+pgvector 是独立服务进程（`lakesoul pg_endpoint`，4 worker threads）。
 Python/DataFusion 在查询进程内。pgvector exact 重排需要明显更多服务端内存，
 GIST 约 3.9GB、Deep 约 3.8GB。
 

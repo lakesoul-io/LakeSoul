@@ -198,19 +198,6 @@ uses a sidecar forwarding model: it intercepts S3 HTTP requests and checks the
 current user's access to the target table. Its sidecar needs a catalog-reader
 metadata account to evaluate cross-workspace grants.
 
-## Existing deployments
-
-To backfill the workspace registry and pg-wire user directory from existing
-`<workspace>_users` / `<workspace>_admins` role memberships:
-
-```sh
-PGPASSWORD=lakesoul_test psql -h localhost -p 5432 -U lakesoul_test \
-  -f script/migrate_users.sql lakesoul_test
-```
-
-After that, a pg-wire server started with `--rbac` rejects tokens for users
-that are absent from the directory.
-
 ## Table-level access control
 
 Workspace isolation is the outer boundary; table ACL refines access inside a

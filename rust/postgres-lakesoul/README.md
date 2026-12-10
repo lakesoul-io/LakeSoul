@@ -1,6 +1,6 @@
 # PostgreSQL SQL compatibility tests
 
-`postgres-lakesoul` is a LakeSoul service that implements the PostgreSQL protocol: it supports queries, `CREATE TABLE`/`DROP TABLE`, the schema-evolution forms of `ALTER TABLE`, `INSERT`, `UPDATE` on primary-key tables (CDC tables use a tombstone plus a new row version), and the general `INSERT ... ON CONFLICT DO UPDATE` within the boundaries below, but is not a complete PostgreSQL. The matrix below records the concrete evidence for each integration target; it does not treat every DataFusion SQL capability as verified compatibility.
+The `lakesoul pg_endpoint` command (the `postgres-lakesoul` crate) implements the PostgreSQL protocol: it supports queries, `CREATE TABLE`/`DROP TABLE`, the schema-evolution forms of `ALTER TABLE`, `INSERT`, `UPDATE` on primary-key tables (CDC tables use a tombstone plus a new row version), and the general `INSERT ... ON CONFLICT DO UPDATE` within the boundaries below, but is not a complete PostgreSQL. The matrix below records the concrete evidence for each integration target; it does not treat every DataFusion SQL capability as verified compatibility.
 
 > The same binary can run the PostgreSQL logical-replication subscriber with `--subscribe`; the server also supports `CREATE/DROP/ALTER SUBSCRIPTION` and performs synchronization through a local child process (or a separate `lakesoul subscription_runner` with `--subscription-executor external`), see the [subscription design notes](SUBSCRIBE.md). It is not part of the SQL compatibility matrix below.
 
@@ -50,7 +50,7 @@ cleanup also runs on failure (including worker tasks and RPC ports). Missing
 metadata PostgreSQL, invalid scripts and an empty file selection fail the test.
 Use PostgreSQL 18 to match CI for the full target: the imported scripts contain
 syntax such as aliasless `FROM` subqueries that PostgreSQL 14 rejects. No
-separately started `postgres-lakesoul` is needed.
+separately started endpoint is needed.
 
 ```sh
 LAKESOUL_IO_USE_V2_MERGE=false cargo -q test --profile test-fast -p postgres-lakesoul --test sqllogic --jobs 4 -- --nocapture
@@ -817,7 +817,7 @@ non-PKCS#8 key or a certificate/key mismatch. A configured listener never
 silently downgrades.
 
 ```sh
-postgres-lakesoul ... \
+lakesoul pg_endpoint ... \
   --tls-cert /etc/lakesoul/tls/server.crt \
   --tls-key  /etc/lakesoul/tls/server.key \
   --require-tls

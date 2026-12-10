@@ -11,7 +11,7 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-`postgres-lakesoul` 在[认证与权限](authentication.md)介绍的域隔离和表级 ACL 之上，
+`lakesoul pg_endpoint` 在[认证与权限](authentication.md)介绍的域隔离和表级 ACL 之上，
 实现了 PostgreSQL 的行级安全（RLS）和列级权限。
 
 - **行策略（row policy）** 决定一条语句能看到或写入哪些行。策略按表存储，

@@ -17,7 +17,7 @@ that started it. PostgreSQL's asynchronous command API does not help here:
 stays bound to the `PGconn`; PostgreSQL has no query handle that can be used
 from another connection.
 
-`postgres-lakesoul` adds one at the SQL layer instead. A **detached query** is
+`lakesoul pg_endpoint` adds one at the SQL layer instead. A **detached query** is
 a script submitted once; it returns a durable query id and then runs
 independently of the connection. Any later connection can poll it, read its
 results, or cancel it.

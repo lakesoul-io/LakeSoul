@@ -11,7 +11,7 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-`postgres-lakesoul` 可以消费 PostgreSQL 逻辑复制 publication，把变更写入 LakeSoul CDC 表。订阅通过 PostgreSQL 端点定义：`CREATE SUBSCRIPTION` 校验源库和目标表，把定义和进度写入元数据 PostgreSQL，并拉起受监管的本地订阅进程。
+`lakesoul pg_endpoint` 可以消费 PostgreSQL 逻辑复制 publication，把变更写入 LakeSoul CDC 表。订阅通过 PostgreSQL 端点定义：`CREATE SUBSCRIPTION` 校验源库和目标表，把定义和进度写入元数据 PostgreSQL，并拉起受监管的本地订阅进程。
 
 这是把逻辑复制写入 LakeSoul，不是 PostgreSQL 扩展，也不是另一套 CDC 集群。
 

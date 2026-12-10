@@ -11,7 +11,7 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-`postgres-lakesoul` layers PostgreSQL row-level security (RLS) and column-level
+`lakesoul pg_endpoint` layers PostgreSQL row-level security (RLS) and column-level
 privileges on top of the domain isolation and table ACLs described in
 [Authentication and permissions](authentication.md).
 

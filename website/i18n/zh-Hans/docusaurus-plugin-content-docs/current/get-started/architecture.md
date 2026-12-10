@@ -46,14 +46,14 @@ LakeSoul 分三层：上面是客户端，中间是一个引擎，底下是你�
 “PostgreSQL” 会出现在两个不同的位置：
 
 1. **元数据存储。** LakeSoul 用 PostgreSQL 存 catalog 和提交记录。它是基础设施，用户不直接连它查表。
-2. **PostgreSQL 端点。** `postgres-lakesoul` 实现 PostgreSQL wire protocol。它是 LakeSoul 引擎，不是元数据库。
+2. **PostgreSQL 端点。** `lakesoul pg_endpoint` 实现 PostgreSQL wire protocol。它是 LakeSoul 引擎，不是元数据库。
 
 本地环境把两者放在不同端口：元数据用 `5432`，端点用 `5433`。
 
 ## 计算与存储
 
 - **存储是你的。** 表数据在你的 bucket 里，保持开放格式；提交元数据在 PostgreSQL。
-- **计算无状态。** `postgres-lakesoul` 进程可以重启或替换，不需要搬数据。配置分布式 worker 后，查询会跨 worker 计划，同一批表扩展到 PB 级集群。
+- **计算无状态。** `lakesoul pg_endpoint` 进程可以重启或替换，不需要搬数据。配置分布式 worker 后，查询会跨 worker 计划，同一批表扩展到 PB 级集群。
 - **同一份快照。** PostgreSQL 端点、Python SDK 和连接器读取同一个已提交快照。检索和 AI 没有第二份数据。
 
 ## 下一步

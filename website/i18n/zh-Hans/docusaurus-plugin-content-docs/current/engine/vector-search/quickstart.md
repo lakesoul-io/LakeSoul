@@ -137,7 +137,7 @@ print(session.explain(sql))
 
 `EXPLAIN` 输出里出现 `LakeSoulVectorSearchExec` 表示 top-k 已下推到向量索引；如果只看到普通 `TableScan` + `Sort`，说明没有下推（表未声明索引、SQL 形状不匹配、索引不可用或 metric 不一致）。
 
-如果启用了 PostgreSQL 兼容服务（`postgres-lakesoul`，默认只读），同一张表可以用 pgvector 语法查询：
+如果启用了 PostgreSQL 兼容服务（`lakesoul pg_endpoint`，默认只读），同一张表可以用 pgvector 语法查询：
 
 ```python
 import psycopg

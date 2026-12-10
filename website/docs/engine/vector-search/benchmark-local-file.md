@@ -218,7 +218,7 @@ DataFusion batch means a loop of SQL queries; Python batch is the native batch e
 | pgvector | index | 22.3 / 44.81 / 63 / 0.971 | 94.0 / 10.64 / 63 / 0.971 | 902 |
 | pgvector | exact | 4.2 / 238.81 / 63 / 0.989 | 11.9 / 84.30 / 63 / 0.989 | 3825 |
 
-pgvector is a separate service process (`postgres-lakesoul`, 4 worker threads).
+pgvector is a separate service process (`lakesoul pg_endpoint`, 4 worker threads).
 Python and DataFusion are in-process. pgvector exact re-rank needs much more service RSS,
 reaching about 3.9 GB for GIST and 3.8 GB for Deep.
 
