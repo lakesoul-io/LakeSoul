@@ -1627,6 +1627,16 @@ pub async fn consolidate_claimed_vector_clusters(
             let Some(view) = snapshot.index_views.get(&prefix) else {
                 continue;
             };
+            let max_cluster_segments = std::env::var("LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(2);
+            let mut segments_per_cluster: std::collections::HashMap<u32, usize> =
+                std::collections::HashMap::new();
+            for segment in &view.segments {
+                *segments_per_cluster.entry(segment.cluster_id).or_default() += 1;
+            }
+            let max_segments = segments_per_cluster.values().copied().max().unwrap_or(0) as u64;
             let auto_repack_mutations = std::env::var("LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS")
                 .ok()
                 .and_then(|value| value.parse::<u32>().ok())
@@ -1640,7 +1650,8 @@ pub async fn consolidate_claimed_vector_clusters(
                 || (balanced_policy_enabled(&table.properties)
                     && ((auto_repack_versions > 0 && view.version > auto_repack_versions)
                         || (auto_repack_mutations > 0
-                            && view.mutation_records > auto_repack_mutations)))
+                            && view.mutation_records > auto_repack_mutations)
+                        || (max_cluster_segments > 0 && max_segments > max_cluster_segments)))
             {
                 let source = IndexStore::new(store.clone(), prefix.clone());
                 let header = IndexHeader::deserialize(&view.header)?;
