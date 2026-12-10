@@ -1603,7 +1603,7 @@ impl IndexCatalog<VectorSegmentEntry> {
             .await?
             .into_iter()
             .map(|row| row.get::<_, String>(0))
-            .filter(|name| safe_vector_staging_key(name))
+            .filter(|name| safe_vector_staging_reference(name))
             .collect();
         // Keep retirement evidence for the next bounded page. Mutation
         // generations alone do not establish ownership of an exact object.

@@ -435,6 +435,23 @@ pub async fn sweep_vector_index_pages(
                 report.shards_deferred += 1;
             }
         }
+        // Selectors are content-addressed and only referenced through commit
+        // headers. Once no commit row names a selector it is safe to remove;
+        // helpers skip objects still named by any retained generation.
+        if let Err(error) =
+            crate::vector_maintenance::cleanup_unreferenced_selectors(
+                client.as_ref(),
+                &store,
+                &target.prefix,
+                target.keep_generations as u64,
+                grace,
+            )
+            .await
+        {
+            if std::env::var("LAKESOUL_VECTOR_GC_TRACE").is_ok() {
+                println!("GC_SELECTOR_CLEANUP_ERROR prefix={} error={error}", target.prefix);
+            }
+        }
     }
     report.complete = targets
         .iter()

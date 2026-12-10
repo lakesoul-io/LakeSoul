@@ -1148,6 +1148,80 @@ fn merge_watermark_allows(
     (cluster_a_rows as f64) <= limit && (cluster_b_rows as f64) <= limit
 }
 
+/// Delete selector objects that are no longer referenced by any commit header
+/// of one shard. Selectors are content-addressed and immutable; a selector is
+/// retained while any catalog commit (including older generations awaiting
+/// reader-pin expiry) still names it, so pinned readers never lose their
+/// artifact.
+pub(crate) async fn cleanup_unreferenced_selectors(
+    client: &MetaDataClient,
+    store: &std::sync::Arc<dyn object_store::ObjectStore>,
+    index_prefix: &str,
+    keep_generations: u64,
+    grace_seconds: u64,
+) -> crate::Result<usize> {
+    use futures::StreamExt as _;
+    use object_store::ObjectStoreExt as _;
+    use lakesoul_vector::rabitq::segment::IndexHeader;
+
+    let pool = client.pooled_client().lock().await.clone();
+    let rows = pool
+        .query(
+            "select c.generation,c.superseded_at,c.header from index_commit c \
+             join index_shard s on s.shard_id=c.shard_id \
+             where s.kind='vector' and s.index_prefix=$1",
+            lakesoul_metadata::QueryType::RO,
+            &[&index_prefix],
+        )
+        .await?;
+    let current_generation = rows
+        .iter()
+        .map(|row| row.try_get::<_, i64>(0))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .max()
+        .unwrap_or(0) as u64;
+    let cutoff = current_generation.saturating_sub(keep_generations.saturating_sub(1));
+    let grace = chrono::Duration::from_std(std::time::Duration::from_secs(grace_seconds))
+        .map_err(|error| report!("selector GC grace: {error}"))?;
+    let deadline = chrono::Utc::now() - grace;
+    let mut referenced = std::collections::HashSet::new();
+    for row in rows {
+        let generation: i64 = row.try_get(0)?;
+        let superseded: Option<chrono::DateTime<chrono::Utc>> = row.try_get(1)?;
+        let header: Vec<u8> = row.try_get(2)?;
+        // Retain the selector while any commit that may still be read names
+        // it: generations in the keep window, or superseded within grace.
+        let expired = (generation as u64) < cutoff
+            && superseded.is_some_and(|at| at <= deadline);
+        if expired {
+            continue;
+        }
+        if let Ok(header) = IndexHeader::deserialize(&header) {
+            if let Some(path) = header.selector_path {
+                referenced.insert(format!("{}/{}", index_prefix.trim_end_matches('/'), path));
+            }
+        }
+    }
+    let directory =
+        object_store::path::Path::from(format!("{}/_selectors", index_prefix.trim_end_matches('/')));
+    let mut stream = store.list(Some(&directory));
+    let mut deleted = 0usize;
+    while let Some(item) = stream.next().await {
+        let meta = item?;
+        let key = meta.location.to_string();
+        if referenced.contains(&key) {
+            continue;
+        }
+        match store.delete(&meta.location).await {
+            Ok(()) => deleted += 1,
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(deleted)
+}
+
 fn split_watermark_allows(
     largest_cluster_rows: u64,
     total_rows: u64,

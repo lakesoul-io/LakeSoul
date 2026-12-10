@@ -529,3 +529,23 @@ GC 现在**能扫描到 160 个旧对象**（不再全 shard deferred），但 `
 - 旧 base pack（4 个/约 6.8 MB）与 `_selectors/*.bin` 尚未被 GC 回收（candidate 多为已删除 staging ref；selector 未纳入白名单）；
 - repack 后 p99 约 50–53 ms，与全量 rebuild 的 ~15 ms 仍有差距；已排除冷读因素，差异在 pack 查询路径/布局，不影响 recall；
 - Python `rebuild_vector_index` 不写 source proof，之后无法走 repack/GC 的 verified 路径（既有路径问题）。
+
+## 31. 最终回收收敛：128 对象 / 19.26 MB → 12 对象 / 6.81 MB（本轮）
+
+两处收尾修复：
+
+1. **catalog `removed_filenames` 接受 pack ref**：原过滤用 `safe_vector_staging_key`，把带 `#<off>:<len>` 的 pack 引用全部丢弃，旧 base pack 永远不是候选；改用 `safe_vector_staging_reference`；
+2. **selector 回收**：新增 `cleanup_unreferenced_selectors`，按 commit header 收集 selector 引用；仅当引用它的 commit 已超出 keep window **且** superseded 超过 grace 时才删除。接入显式 GC sweep，逐 shard 执行。
+
+对 split+reassign+repack 表执行一次显式 GC 后：
+
+| 指标 | 修复前 | 修复后 |
+|---|---:|---:|
+| S3 对象总数 | 52 | **12**（4 pack + 8 selector） |
+| S3 字节 | — | **6.81 MB** |
+| 对比峰值 | 128 对象 / 19.26 MB | 下降 90%+ |
+| 查询 recall@100 | 1.0000 | **1.0000** |
+
+- 旧 base pack 删除 4 个（5.75 MB）；
+- selector 48 → 8（保留当前 + keep 窗口内被引用的 selector）；
+- recall 保持 1.0；p99 对**首次冷读**敏感（无 warmup 时可能 447 ms 单点），预热后回到 ~50 ms，与 pack 查询路径一致。
