@@ -52,6 +52,33 @@ correlated scalar subqueries in `WHERE`/`HAVING`, aggregate subqueries in
 `q08` needs the same decimal cast and can be added after verification; `q13`
 and `q21` are candidate additions once the derived-view path is exercised.
 
+## First end-to-end results
+
+`postgres-lakesoul/tests/contracts/tpch_ivm_bench.rs` is the manual PG-wire
+harness. It materializes the TPC-H fixture, creates an incremental and a full
+target per query, applies the same delta to both, and checks the two targets
+with `EXCEPT ALL`.
+
+At SF1, `pk` layout, 1,000 new `lineitem` rows per round, one warmup and three
+measured rounds, on the local RustFS/PostgreSQL setup:
+
+| Query | Incremental p50 | Full p50 | Speedup |
+|---|---|---|---|
+| `q01` | 9,227 ms | 1,568 ms | 0.17x |
+| `q06` | 561 ms | 1,046 ms | 1.86x |
+
+`q01` is the expected worst case for incremental maintenance: it has only four
+groups, so 1,000 changed rows touch every group and the refresh has to redo
+almost all group state. `q06` is a single global aggregate and still wins
+because the full recompute scans the whole `lineitem` table.
+
+The first join query, `q03`, currently fails the `EXCEPT ALL` check: after a
+delta the incremental target keeps stale revenue for some order groups. The
+executor materializes the join as a derived view; the outer aggregate's
+affected-group computation misses part of the derived delta. The harness keeps
+`q01`/`q06` enabled and `q03` defined as the first query to enable once the
+derived aggregate refresh is fixed.
+
 ## Coverage matrix
 
 The coverage harness plans each statement, optimizes it, and asks

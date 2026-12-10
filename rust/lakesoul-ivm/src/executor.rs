@@ -788,6 +788,12 @@ fn derived_step_supported(subplan: &LogicalPlan) -> Result<()> {
 
 /// The materialized column of one aggregate output of a sum-count step.
 fn sum_count_column(expr: &Expr) -> Result<&'static str> {
+    // A select alias can survive on the aggregate expression (`SUM(x) AS
+    // revenue`); the mapping cares about the function, not the alias.
+    let mut expr = expr;
+    while let Expr::Alias(alias) = expr {
+        expr = &alias.expr;
+    }
     let Expr::AggregateFunction(function) = expr else {
         return Err(rootcause::report!(
             "a derived view over a non-aggregate output is not materialized yet"
