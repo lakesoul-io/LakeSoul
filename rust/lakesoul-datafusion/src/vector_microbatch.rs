@@ -340,8 +340,11 @@ fn usable_delta_header(
     if bytes.len() > 256 * 1024 || segments.is_empty() || segments.len() > 4096 {
         return None;
     }
+    // v2 headers end after the rotator plus CRC; v3 headers append a selector
+    // flag and an optional path. Only bound the declared rotator here and let
+    // `deserialize` validate the rest, otherwise every v3 header is declined.
     let declared = u64::from_le_bytes(bytes.get(28..36)?.try_into().ok()?);
-    if declared.checked_add(40)? != u64::try_from(bytes.len()).ok()? {
+    if declared.checked_add(40)? > u64::try_from(bytes.len()).ok()? {
         return None;
     }
     let header = IndexHeader::deserialize(bytes).ok()?;

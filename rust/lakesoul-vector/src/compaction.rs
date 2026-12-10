@@ -783,8 +783,10 @@ fn encoded_run_segment_bytes(
     rows: usize,
     key_bytes: u64,
 ) -> Result<u64, RabitqError> {
-    const FIXED_BYTES: u64 = 21 + 8 + 4 + 4;
-    const ROW_FIELDS: u64 = 4 + 8 + 4 * size_of::<f32>() as u64;
+    // v2 segment layout: 21-byte header + centroid + per-row (key length, key,
+    // four f32 factor arrays, per-vector CRC) + batch block + 48-byte trailer.
+    const FIXED_BYTES: u64 = 21 + 8 + 48;
+    const ROW_FIELDS: u64 = 4 + 4 * size_of::<f32>() as u64 + 4;
     let padded_dim = header.padded_dim as u64;
     let ex_bytes = padded_dim * header.ex_bits as u64 / 8;
     let per_row = ROW_FIELDS + ex_bytes;
@@ -1209,4 +1211,83 @@ pub async fn repack_compacted_shard(
         .await
         .map_err(|error| RabitqError::Io(error.to_string()))?;
     Ok((entries, total))
+}
+
+#[cfg(test)]
+mod encoded_size_tests {
+    use super::encoded_run_segment_bytes;
+    use crate::rabitq::fastscan::BatchData;
+    use crate::rabitq::key::IndexKey;
+    use crate::rabitq::ivf::cluster::ExCodeStore;
+    use crate::rabitq::segment::{
+        ClusterSegmentData, IndexHeader, serialize_segment_auto,
+    };
+    use crate::{Metric, RotatorType};
+
+    fn header(padded_dim: usize, ex_bits: usize) -> IndexHeader {
+        IndexHeader {
+            dim: padded_dim,
+            padded_dim,
+            metric: Metric::L2,
+            rotator_type: RotatorType::FhtKacRotator,
+            rotator_data: vec![0u8; 32],
+            ex_bits,
+            total_bits: ex_bits + 1,
+            key_kind: 1,
+            selector_path: None,
+        }
+    }
+
+    fn segment(padded_dim: usize, ex_bits: usize, key_lens: &[usize]) -> ClusterSegmentData {
+        let ids: Vec<IndexKey> = key_lens
+            .iter()
+            .map(|len| IndexKey::from(vec![b'k'; *len]))
+            .collect();
+        let batch_bytes = BatchData::batch_stride(padded_dim) * key_lens.len().div_ceil(32);
+        let stride = crate::rabitq::segment::ex_payload_len(padded_dim, ex_bits);
+        let mut ex_codes_packed = ExCodeStore::default();
+        for _ in key_lens {
+            ex_codes_packed.push(&vec![0u8; stride]);
+        }
+        ClusterSegmentData {
+            cluster_id: 3,
+            version: 0,
+            birth_version: 1,
+            centroid: vec![0.0; padded_dim],
+            padded_dim,
+            ex_bits,
+            ids,
+            batch_data: vec![0u8; batch_bytes],
+            ex_codes_packed,
+            ex_base: 0,
+            ex_stride: 0,
+            ex_payload: 0,
+            ex_split_key: None,
+            ex_len_prefix: false,
+            f_add_ex: vec![0.0; key_lens.len()],
+            f_rescale_ex: vec![0.0; key_lens.len()],
+            delta: vec![0.0; key_lens.len()],
+            vl: vec![0.0; key_lens.len()],
+        }
+    }
+
+    #[test]
+    fn predicted_encoded_run_size_matches_the_serializer() {
+        for (padded_dim, ex_bits) in [(64usize, 0usize), (128, 0), (128, 6)] {
+            for key_lens in [vec![4usize], vec![4, 8, 8, 16], vec![4; 33]] {
+                let data = segment(padded_dim, ex_bits, &key_lens);
+                let serialized = serialize_segment_auto(&data, 0);
+                let key_bytes: u64 = key_lens.iter().map(|len| *len as u64).sum();
+                let predicted =
+                    encoded_run_segment_bytes(&header(padded_dim, ex_bits), key_lens.len(), key_bytes)
+                        .unwrap();
+                assert_eq!(
+                    predicted,
+                    serialized.len() as u64,
+                    "padded_dim={padded_dim} ex_bits={ex_bits} rows={}",
+                    key_lens.len()
+                );
+            }
+        }
+    }
 }

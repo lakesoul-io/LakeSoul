@@ -23,6 +23,7 @@ use lakesoul_vector::compaction::{
     EncodedCompactionError, EncodedCompactionStats, EncodedRunBudget, compact_encoded_run,
 };
 use lakesoul_vector::rabitq::mutation::{MUTATIONS_PREFIX, MutationState, load_state};
+use lakesoul_vector::rabitq::segment::parse_pack_segment_ref;
 use lakesoul_vector::{
     IndexHeader, IndexKey, IndexStore, SegmentEntry, VectorIndexConfig,
 };
@@ -1012,11 +1013,18 @@ async fn prepare_run(
             // Check actual immutable object sizes while the cut is pinned.
             let size_started = std::time::Instant::now();
             for entry in selected_runs.iter().flatten() {
-                let path = Path::parse(&entry.filename)?;
-                if path.as_ref() != entry.filename {
-                    bail!("invalid selected vector segment object key");
+                // A packed layout stores many cluster segments inside one pack
+                // object; only standalone segment names are object keys.
+                if parse_pack_segment_ref(&entry.filename).is_none() {
+                    let path = Path::parse(&entry.filename)?;
+                    if path.as_ref() != entry.filename {
+                        bail!("invalid selected vector segment object key");
+                    }
                 }
-                if source.store.head(&source.full_path(&entry.filename)).await?.size != entry.file_size {
+                // `segment_len` returns the packed byte range length for a pack
+                // reference and the object size otherwise, so the catalog size
+                // check stays valid for both layouts.
+                if source.segment_len(&entry.filename).await? != entry.file_size {
                     bail!("selected vector segment size differs from catalog metadata");
                 }
             }
@@ -1087,13 +1095,20 @@ async fn cut_definition_is_current(
 }
 
 fn read_header(bytes: &[u8]) -> crate::Result<IndexHeader> {
-    // RBQH v2 stores a u64 rotator length at byte 28, followed by a CRC.
-    // Bound that declaration by the byte slice before the decoder allocates.
+    // RBQH v2 ends after the rotator plus CRC; v3 appends a selector flag and an
+    // optional versioned-selector path. Bound the u64 rotator declaration at
+    // byte 28 by the slice length before the decoder allocates, then let
+    // `deserialize` validate the exact trailing layout and CRC. Comparing the
+    // total length against the v2 size would reject every v3 header and make
+    // consolidation retry forever once a cluster exceeds the segment budget.
     let Some(length) = bytes.get(28..36) else {
         bail!("truncated vector index header");
     };
     let rotator_bytes = u64::from_le_bytes(length.try_into().expect("eight bytes"));
-    if rotator_bytes.checked_add(40) != Some(bytes.len() as u64) {
+    if rotator_bytes
+        .checked_add(40)
+        .is_none_or(|minimum| minimum > bytes.len() as u64)
+    {
         bail!("invalid vector index rotation byte count");
     }
     Ok(IndexHeader::deserialize(bytes)?)
@@ -1671,6 +1686,56 @@ mod chooser_fairness_tests {
         let budget = VectorConsolidationBudget::default().run;
         let cut = five_cluster_cut(&header, 16_385, 10);
         assert_eq!(selected_clusters(&cut, &header, &budget), [0, 1, 2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod header_layout_tests {
+    use super::read_header;
+    use lakesoul_vector::rabitq::rotation::DynamicRotator;
+    use lakesoul_vector::rabitq::segment::IndexHeader;
+    use lakesoul_vector::{Metric, RotatorType};
+
+    fn header(selector_path: Option<&str>) -> IndexHeader {
+        let rotator = DynamicRotator::new(64, RotatorType::FhtKacRotator, 42);
+        IndexHeader {
+            dim: rotator.dim(),
+            padded_dim: rotator.padded_dim(),
+            metric: Metric::L2,
+            rotator_type: rotator.rotator_type(),
+            rotator_data: rotator.serialize(),
+            ex_bits: 0,
+            total_bits: 1,
+            key_kind: 1,
+            selector_path: selector_path.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn current_v3_headers_parse_with_and_without_selector_path() {
+        // The catalog stores HEADER_VERSION (v3) bytes, which append a selector
+        // flag after the rotator. Consolidation must accept them or every
+        // cluster above the segment budget retries forever.
+        let legacy = header(None).serialize();
+        assert_eq!(read_header(&legacy).unwrap().serialize(), legacy);
+        let versioned = header(Some("selector/selector_v2.bin")).serialize();
+        let parsed = read_header(&versioned).unwrap();
+        assert_eq!(
+            parsed.selector_path.as_deref(),
+            Some("selector/selector_v2.bin")
+        );
+        assert_eq!(parsed.serialize(), versioned);
+    }
+
+    #[test]
+    fn a_truncated_or_lying_rotator_length_is_still_rejected() {
+        let bytes = header(None).serialize();
+        assert!(read_header(&bytes[..20]).is_err());
+        // Claim a rotator larger than the slice instead of letting the decoder
+        // allocate from an untrusted u64.
+        let mut lying = bytes.clone();
+        lying[28..36].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(read_header(&lying).is_err());
     }
 }
 
