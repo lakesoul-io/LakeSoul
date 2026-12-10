@@ -866,3 +866,23 @@ DEEP 100k、`shard_max_delta_ratio=0.02`、6 轮 upsert 复测：
 - `table_id` 由 Python `incremental_build_index` 从 table 对象传入，经 `build_shard` → `_build_shard` → PyO3 新参数 `table_id`；
 - `cargo check -p lakesoul-python --features ci-unify` 通过；
 - **运行时验证未做**（需重新构建 release 扩展并跑 SIFT 长轮），下一轮补 SIFT/GIST 复测与 trace。
+
+## 50. Python auto-rebuild 修复验证：SIFT 恢复稳定（本轮）
+
+用 `get_data_files_by_table_id` 的 active 文件集重建后，SIFT 100k、6 轮 upsert（关快照缓存、`shard_max_delta_ratio=0.02`）：
+
+| 轮次 | recall | generations |
+|---|---:|---|
+| baseline | 0.9842 | [1] |
+| 1 | 0.9841 | [1] |
+| 2 | 0.9825 | [1,2] |
+| 3 | 0.9835 | [1,2] |
+| 4 | 0.9837 | [1,2] |
+| 5 | 0.9816 | [1,2,3] |
+| 6 | 0.9813 | [1,2,3] |
+| 最终 rebuild | **0.9831** | — |
+
+- recall 全程在 baseline −0.3pt 内，auto rebuild 后 **不再掉到 0.972**；
+- GC 后 4 packs / 31.5 MB，recall 0.9831；
+- 结合前一轮 DEEP/GLOVE/GIST 结果，四数据集的 upsert + compaction 路径均已稳定；
+- 查询 trace：delta 写入窗口内仍有少量 fallback（新文件覆盖尚未发布，属预期），compaction 后索引走 native batch。
