@@ -1484,6 +1484,14 @@ pub(crate) fn prefer_lazy_for_total(total_index_bytes: u64) -> Option<bool> {
 pub(crate) fn segment_entries(
     view: &IndexCommitView<VectorSegmentEntry>,
 ) -> Vec<SegmentEntry> {
+    // Rebuild commits fold coverage into the shard-level `covered_files`
+    // column and clear the per-segment copies. Fall back to that column so the
+    // native batch path can validate the snapshot file set for worker-built
+    // and rebuild indexes alike.
+    let shard_coverage: Option<Vec<String>> = view
+        .covered_files
+        .as_ref()
+        .map(|files| files.iter().map(|file| file.path.clone()).collect());
     view.segments
         .iter()
         .map(|segment| SegmentEntry {
@@ -1492,7 +1500,11 @@ pub(crate) fn segment_entries(
             segment_filename: segment.filename.clone(),
             num_vectors: segment.num_vectors,
             file_size: segment.file_size,
-            data_files: segment.data_files.clone(),
+            data_files: if segment.data_files.is_empty() {
+                shard_coverage.clone().unwrap_or_default()
+            } else {
+                segment.data_files.clone()
+            },
             birth_version: segment.birth_version,
         })
         .collect()

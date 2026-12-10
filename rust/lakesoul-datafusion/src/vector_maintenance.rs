@@ -855,7 +855,16 @@ async fn maintain_source_snapshot(
                 .map_err(|error| report!("vector catch-up lost its read pin after building bucket {bucket_id}: {error}"))?;
             let build_ms = build_started.elapsed().as_millis();
             let publish_started = std::time::Instant::now();
-            let segments = to_catalog_segments(&built.new_segments);
+            let mut segments = to_catalog_segments(&built.new_segments);
+            // The native batch path validates that the union of segment
+            // data_files exactly equals the snapshot's file set. Builder
+            // entries carry raw paths; publish the proof's canonical file set
+            // on full rebuilds so object identities match exactly.
+            if mode == CommitMode::Rebuild {
+                for segment in &mut segments {
+                    segment.data_files = proof.source_files.iter().map(|file| file.path.clone()).collect();
+                }
+            }
             let published = if let Some(claim) = claim {
                 lakesoul_vector::vector_commit::commit_claimed_vector_build(
                     &store,
@@ -1673,6 +1682,9 @@ pub async fn consolidate_claimed_vector_clusters(
                 let proof = source_store.lookup(view.commit_id).await?.ok_or_else(|| {
                     report!("repack requires a verified source snapshot")
                 })?;
+                for segment in &mut replacements {
+                    segment.data_files = proof.source_files.iter().map(|file| file.path.clone()).collect();
+                }
                 let committed = lakesoul_vector::vector_commit::commit_claimed_vector_build(
                     &store,
                     &catalog,

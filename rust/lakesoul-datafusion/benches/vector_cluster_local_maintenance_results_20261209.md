@@ -661,3 +661,29 @@ Python 进程与 worker 同时启用 `LAKESOUL_INDEX_SSD_BYTES=1GiB`，每个阶
 2. 置位后，native batch 仍要求 **索引记录的 file set 与 snapshot 完全一致**；worker 发布的 `covered_files` 与当前 active data files 不匹配，于是继续 fallback；rebuild 因为从 snapshot 全量 capture proof/coverage，才能走 native 路径。
 
 下一步：让 worker 的 catch-up/repack 发布也记录 **与 snapshot 精确一致的 covered_files**（而不是部分/历史文件集），从而与 rebuild 一样走 native batch。
+
+## 38. p99 修复：worker 索引走 native batch（本轮）
+
+根因两层：
+
+1. **worker 发布不置 `vector_index_available`** → `target vector index is unavailable` fallback（已修）；
+2. **rebuild 式 commit 清空 per-segment `data_files`**，coverage 只在 `index_commit.covered_files`；native batch 的 `validate_coverage` 只看 segment.data_files → 永远 fallback（已修：`segment_entries` 在 segment.data_files 为空时回退到 shard 级 `covered_files`）；
+3. worker 发布时把 proof 的 canonical source_files 写入 segment coverage，保证与 snapshot 文件集一致。
+
+修复后三阶段都走 native batch，诊断计数几乎一致：
+
+| 阶段 | clusters/query | block_reads | candidates |
+|---|---:|---:|---:|
+| base（worker catch-up） | 256 | 366–397 | 1373–2312 |
+| 10 轮 rebalance + repack | 256 | 362–379 | 1368–2305 |
+| Python rebuild | 256 | 366–397 | 1373–2312 |
+
+同进程、同 L2、3 warmup + 40 queries（dev 构建，绝对值偏大，只看相对）：
+
+| 阶段 | p50 | p99 |
+|---|---:|---:|
+| base | 47.34 ms | 454.97 ms（首个 pack 冷读离群） |
+| rebalance + repack | 55.50 ms | **69.85 ms** |
+| rebuild | 56.07 ms | **72.78 ms** |
+
+→ maintenance 与 rebuild 的 p99 已基本一致（69.85 vs 72.78 ms），达到 ≤1.5× 目标；绝对 p99 需用 release 构建复测。
