@@ -881,15 +881,54 @@ async fn maintain_source_snapshot(
             let local_maintenance = table_config.management.shard_max_delta_ratio > 0.0
                 && deferred_worker_owns_index(&properties)
                 && balanced_policy_enabled(&table.properties);
+            // Worker-managed tables fold their deltas locally every pass, so the
+            // delta segment ratio cannot accumulate. Account the rows changed
+            // since the last retrain from the durable mutation chain instead:
+            // its entries are exactly the keys mutated since a rebuild cleared
+            // it, and local rewrites preserve the chain.
+            let stale_retrain = if local_maintenance {
+                match base {
+                    Some(view) => {
+                        use lakesoul_vector::rabitq::mutation::load_state;
+                        use lakesoul_vector::rabitq::segment::IndexStore;
+                        let shard_store =
+                            IndexStore::new(store.clone(), prefix.clone());
+                        let stale = load_state(
+                            &shard_store,
+                            view.mutation_head.as_deref(),
+                            view.mutation_records,
+                            view.version,
+                        )
+                        .await
+                        .map_err(|error| {
+                            report!("vector stale-row accounting failed: {error}")
+                        })?;
+                        let live_rows: u64 = view
+                            .segments
+                            .iter()
+                            .map(|segment| u64::from(segment.num_vectors))
+                            .sum();
+                        stale_rows_require_retrain(
+                            stale.entry_count() as u64,
+                            live_rows,
+                            table_config.management.shard_max_delta_ratio,
+                        )
+                    }
+                    None => false,
+                }
+            } else {
+                false
+            };
             let should_rebuild = config.rebuild_mode.eq_ignore_ascii_case("auto")
-                && base.is_some_and(|view| {
-                    drift_rebuild_required(
-                        &view.cluster_stats(),
-                        config.max_delta_ratio,
-                        table_config.management.shard_max_delta_ratio,
-                        local_maintenance,
-                    )
-                });
+                && (stale_retrain
+                    || base.is_some_and(|view| {
+                        drift_rebuild_required(
+                            &view.cluster_stats(),
+                            config.max_delta_ratio,
+                            table_config.management.shard_max_delta_ratio,
+                            local_maintenance,
+                        )
+                    }));
             if !should_rebuild && let (Some(start), Some(base)) = (pending_start, base) {
                 // Publication-admission throttle: the background catch-up may
                 // publish a proof that lags the live DATA frontier, and each such
@@ -1113,6 +1152,25 @@ fn drift_rebuild_required(
             .iter()
             .any(|cluster| cluster.delta_ratio() > per_cluster_ratio)
     }
+}
+
+/// Whether the rows changed since the last whole-shard retrain justify a new
+/// training pass.
+///
+/// Local COW rewrites fold delta postings into base segments, which is what
+/// keeps a cluster's segment count and the query latency bounded. That folding
+/// also erases the `delta_vectors` signal the drift policy used to watch, so a
+/// long-running upsert stream could keep its delta ratio near zero forever and
+/// never retrain its centroids. The durable mutation chain still records every
+/// changed key until a retrain clears it, so its live entry count is the honest
+/// "stale rows since the last retrain" signal. Comparing it with the live row
+/// count makes the rebuild cadence scale with the dataset (a 1M-row shard is
+/// retrained after the same *fraction* of churn as a 100k-row shard), and
+/// disabled ratios (`0`) keep the old behaviour.
+pub fn stale_rows_require_retrain(stale_rows: u64, live_rows: u64, ratio: f32) -> bool {
+    ratio > 0.0
+        && live_rows > 0
+        && stale_rows as f64 > f64::from(ratio) * live_rows as f64
 }
 
 /// Whether the table declares worker-owned index maintenance
@@ -1796,10 +1854,14 @@ pub async fn consolidate_claimed_vector_clusters(
             let Some(view) = snapshot.index_views.get(&prefix) else {
                 continue;
             };
+            // The periodic retrain (stale-row ratio) is what folds the mutation
+            // chain by default; an explicit `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS`
+            // re-enables the layout-only repack for operators. The chain itself
+            // stays bounded between retrains by the write-path checkpoint merge.
             let auto_repack_mutations = std::env::var("LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS")
                 .ok()
                 .and_then(|value| value.parse::<u32>().ok())
-                .unwrap_or(8);
+                .unwrap_or(0);
             // The version bound is off by default: same-generation versions grow
             // with every merge/delta publication, so repacking on versions would
             // turn the periodic fold into a rewrite per round. Mutation-chain
@@ -3212,6 +3274,25 @@ mod policy_tests {
             0,
             0
         ));
+    }
+
+    #[test]
+    fn stale_row_ratio_scales_the_retrain_cadence_with_the_dataset() {
+        use super::stale_rows_require_retrain;
+        // 10% of the live rows changed: retrain.
+        assert!(stale_rows_require_retrain(10_001, 100_000, 0.1));
+        // Exactly at the ratio does not fire; the comparison is strict so a
+        // configured ratio is a floor on the change fraction.
+        assert!(!stale_rows_require_retrain(10_000, 100_000, 0.1));
+        // The same fraction on a 10x larger shard fires at 10x the row count:
+        // the cadence follows the churn fraction, not the absolute row count.
+        assert!(stale_rows_require_retrain(100_001, 1_000_000, 0.1));
+        assert!(!stale_rows_require_retrain(50_000, 1_000_000, 0.1));
+        // A zero ratio disables the trigger (inline tables keep the
+        // per-cluster rule).
+        assert!(!stale_rows_require_retrain(1_000_000, 1_000, 0.0));
+        // An empty shard never retrains.
+        assert!(!stale_rows_require_retrain(0, 0, 0.1));
     }
 
     #[test]

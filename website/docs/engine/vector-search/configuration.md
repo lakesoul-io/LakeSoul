@@ -122,14 +122,22 @@ on every write batch:
 - A cluster's query-visible segments stay at or below `K`
   (`--max-segments-per-cluster`, `2` in the maintenance profile); after a local
   fold a cluster holds exactly one segment until the next delta publication.
-- A generation-bump repack runs when the durable mutation chain exceeds
-  `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` records (default `8`). The repack
-  applies the mutations, clears the chain and bumps the generation so vector GC
-  can reclaim the old one. The version dimension
-  (`LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS`) is off by default: same-generation
-  versions grow with every publication, so a positive value would turn the
-  periodic fold into a rewrite per round. `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`
-  overrides `K` for experiments.
+- A periodic whole-shard **retrain** keeps the centroids current under
+  long-running upserts. Folding deltas locally would hide the delta-segment
+  drift signal forever, so the worker uses the durable mutation chain instead:
+  its entries are exactly the keys changed since the last retrain, and a local
+  fold preserves them. When `changed_rows / live_rows` exceeds
+  `shard_max_delta_ratio` (default `0.1`) the shard is rebuilt with freshly
+  trained centroids in a new generation, which also applies the mutations,
+  clears the chain and resets the object layout. The cadence therefore follows
+  the churn *fraction*, not the absolute row count: ~5 rounds at 2% churn per
+  round on 100k rows, ~50 rounds at 0.2% on 1M rows. Queries keep serving the
+  previous generation until the atomic switch.
+- `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` (default `0`, operator opt-in)
+  re-enables the layout-only repack that reuses the current centroids; the
+  version dimension (`LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS`) stays off by
+  default because same-generation versions grow with every publication.
+  `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` overrides `K` for experiments.
 - On a worker-managed table (`vector_index_maintenance=deferred` with
   `vector_maintenance_mode=balanced` and a positive `shard_max_delta_ratio`),
   localized per-cluster drift is delegated to that local rewrite phase and the
