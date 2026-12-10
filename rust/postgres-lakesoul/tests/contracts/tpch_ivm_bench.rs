@@ -27,6 +27,25 @@ use anyhow::{Result, ensure};
 use datafusion::prelude::SessionContext;
 use tokio_postgres::Client;
 
+/// The source delta one query's refresh is measured against.
+///
+/// A delta has to change the query's result, or the incremental refresh is a
+/// no-op and the comparison measures empty-refresh overhead instead of
+/// maintenance.  Each variant inserts rows that pass one query family's
+/// filters; the full target gets the same statement.
+#[derive(Clone, Copy)]
+enum Delta {
+    /// New `lineitem` rows on orders before 1995-03-15, shipped after it.
+    LineitemAfterMarch1995,
+    /// New `lineitem` rows shipped in 1994 (Q1, Q6 filters).
+    Lineitem1994,
+    /// New `lineitem` rows on 1994 orders in the ASIA region, with a supplier
+    /// from the customer's nation (Q5 filters).
+    LineitemAsia1994,
+    /// New `lineitem` rows on 1993 Q4 orders, returnflag `R` (Q10 filters).
+    LineitemReturning1993,
+}
+
 /// The user-visible columns and DDL of one benchmark query.
 struct BenchQuery {
     name: &'static str,
@@ -34,6 +53,7 @@ struct BenchQuery {
     columns: &'static str,
     ddl: &'static str,
     primary_key: &'static str,
+    delta: Delta,
 }
 
 const Q01: BenchQuery = BenchQuery {
@@ -48,6 +68,7 @@ const Q01: BenchQuery = BenchQuery {
           avg_qty DECIMAL(19,6), avg_price DECIMAL(19,6), \
           avg_disc DECIMAL(19,6), count_order BIGINT NOT NULL",
     primary_key: "l_returnflag, l_linestatus",
+    delta: Delta::Lineitem1994,
 };
 
 // The first join query: it exercises the decimal cast and the derived join.
@@ -58,6 +79,7 @@ const Q03: BenchQuery = BenchQuery {
     ddl: "l_orderkey BIGINT NOT NULL, revenue DECIMAL(28,2), \
           o_orderdate DATE NOT NULL, o_shippriority INTEGER NOT NULL",
     primary_key: "l_orderkey",
+    delta: Delta::LineitemAfterMarch1995,
 };
 
 const Q06: BenchQuery = BenchQuery {
@@ -72,9 +94,38 @@ const Q06: BenchQuery = BenchQuery {
     columns: "id, revenue",
     ddl: "id BIGINT NOT NULL, revenue DECIMAL(28,2)",
     primary_key: "id",
+    delta: Delta::Lineitem1994,
 };
 
-const QUERIES: [&BenchQuery; 3] = [&Q01, &Q06, &Q03];
+const Q05: BenchQuery = BenchQuery {
+    name: "q05",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q05.sql"),
+    columns: "n_name, revenue",
+    ddl: "n_name TEXT NOT NULL, revenue DECIMAL(28,2)",
+    primary_key: "n_name",
+    delta: Delta::LineitemAsia1994,
+};
+
+const Q10: BenchQuery = BenchQuery {
+    name: "q10",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q10.sql"),
+    columns: "c_custkey, c_name, revenue, c_acctbal, n_name, c_address, \
+              c_phone, c_comment",
+    ddl: "c_custkey BIGINT NOT NULL, c_name TEXT NOT NULL, \
+          revenue DECIMAL(28,2), c_acctbal DECIMAL(15,2) NOT NULL, \
+          n_name TEXT NOT NULL, c_address TEXT NOT NULL, \
+          c_phone TEXT NOT NULL, c_comment TEXT NOT NULL",
+    primary_key: "c_custkey",
+    delta: Delta::LineitemReturning1993,
+};
+
+// Q16 is not in the measured set: `NOT IN (SELECT ... FROM supplier ...)`
+// needs a derived anti-join step, and the executor only materializes inner or
+// left joins there, so the statement is a Tier-2 fallback.  Its grouped
+// `p_brand`/`p_type`/`p_size` are nullable in the fallback schema while a
+// target primary key forces NOT NULL, so the fallback target is rejected as
+// well.  See the coverage note in benchmarks/tpch/README.md.
+const QUERIES: [&BenchQuery; 5] = [&Q01, &Q06, &Q03, &Q05, &Q10];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual TPC-H IVM benchmark; materializes the TPC-H fixture"]
@@ -179,8 +230,19 @@ async fn run_query(
     let mut incremental = Vec::with_capacity(rounds);
     let mut full_refresh = Vec::with_capacity(rounds);
     for round in 0..warmup + rounds {
+        // A delta that does not change the result only measures empty-refresh
+        // overhead: the incremental target would pass `EXCEPT ALL` without
+        // maintaining anything.  Snapshot the result and require a change.
+        let before = target_rows(client, query, &full).await?;
         let source_started = Instant::now();
-        apply_delta(management, namespace, change_rows, linenumber_base + round).await?;
+        apply_delta(
+            query,
+            management,
+            namespace,
+            change_rows,
+            linenumber_base + round,
+        )
+        .await?;
         let source_write = source_started.elapsed();
 
         let started = Instant::now();
@@ -203,6 +265,13 @@ async fn run_query(
             .await?;
 
         verify(client, query, &inc, &full).await?;
+        let after = target_rows(client, query, &full).await?;
+        ensure!(
+            before != after,
+            "{}: the round's delta did not change the target; the query would \
+             measure empty-refresh overhead",
+            query.name
+        );
         if round >= warmup {
             incremental.push(incr);
             full_refresh.push(full_time);
@@ -232,34 +301,115 @@ async fn run_query(
 }
 
 async fn apply_delta(
+    query: &BenchQuery,
     management: &SessionContext,
     namespace: &str,
     rows: usize,
-    linenumber: usize,
+    round: usize,
 ) -> Result<()> {
     let lake = format!("lakesoul.{namespace}");
-    management
-        .sql(&format!(
+    let lineitem = |from: &str, orderkey: &str, suppkey: &str, ship: &str| {
+        format!(
             "INSERT INTO {lake}.lineitem \
-             SELECT o.o_orderkey, 1 AS l_partkey, 1 AS l_suppkey, \
-                    {linenumber} AS l_linenumber, 10.00 AS l_quantity, \
-                    1000.00 AS l_extendedprice, 0.06 AS l_discount, \
-                    0.02 AS l_tax, 'N' AS l_returnflag, 'O' AS l_linestatus, \
-                    DATE '1995-06-01' AS l_shipdate, \
-                    DATE '1995-06-01' AS l_commitdate, \
-                    DATE '1995-06-01' AS l_receiptdate, \
-                    'DELIVER IN PERSON' AS l_shipinstruct, \
-                    'AIR' AS l_shipmode, 'bench' AS l_comment \
-             FROM (SELECT o.o_orderkey FROM {lake}.orders o \
+             SELECT {orderkey}, 1 AS l_partkey, {suppkey}, {round} AS l_linenumber, \
+                    10.00 AS l_quantity, 1000.00 AS l_extendedprice, \
+                    0.06 AS l_discount, 0.02 AS l_tax, 'R' AS l_returnflag, \
+                    'F' AS l_linestatus, DATE '{ship}' AS l_shipdate, \
+                    DATE '{ship}' AS l_commitdate, DATE '{ship}' AS l_receiptdate, \
+                    'DELIVER IN PERSON' AS l_shipinstruct, 'AIR' AS l_shipmode, \
+                    'bench' AS l_comment \
+             FROM ({from}) o"
+        )
+    };
+    let sql = match query.delta {
+        Delta::LineitemAfterMarch1995 => lineitem(
+            &format!(
+                "SELECT o.o_orderkey FROM {lake}.orders o \
+                 JOIN {lake}.customer c ON c.c_custkey = o.o_custkey \
+                 WHERE c.c_mktsegment = 'BUILDING' \
+                   AND o.o_orderdate < DATE '1995-03-15' LIMIT {rows}"
+            ),
+            "o.o_orderkey",
+            "1",
+            "1995-06-01",
+        ),
+        Delta::Lineitem1994 => lineitem(
+            &format!(
+                "SELECT o.o_orderkey FROM {lake}.orders o \
+                 WHERE o.o_orderdate < DATE '1995-03-15' LIMIT {rows}"
+            ),
+            "o.o_orderkey",
+            "1",
+            "1994-03-01",
+        ),
+        Delta::LineitemAsia1994 => lineitem(
+            &format!(
+                "SELECT o.o_orderkey, s.s_suppkey FROM (\
+                   SELECT o.o_orderkey, c.c_nationkey FROM {lake}.orders o \
                    JOIN {lake}.customer c ON c.c_custkey = o.o_custkey \
-                   WHERE c.c_mktsegment = 'BUILDING' \
-                     AND o.o_orderdate < DATE '1995-03-15' \
-                   LIMIT {rows}) o"
-        ))
-        .await?
-        .collect()
-        .await?;
+                   JOIN {lake}.nation n ON n.n_nationkey = c.c_nationkey \
+                   JOIN {lake}.region r ON r.r_regionkey = n.n_regionkey \
+                   WHERE r.r_name = 'ASIA' \
+                     AND o.o_orderdate >= DATE '1994-01-01' \
+                     AND o.o_orderdate < DATE '1995-01-01' LIMIT {rows}\
+                 ) o \
+                 JOIN (\
+                   SELECT s_nationkey, min(s_suppkey) AS s_suppkey \
+                   FROM {lake}.supplier GROUP BY s_nationkey\
+                 ) s ON s.s_nationkey = o.c_nationkey"
+            ),
+            "o.o_orderkey",
+            "o.s_suppkey",
+            "1994-03-01",
+        ),
+        Delta::LineitemReturning1993 => lineitem(
+            &format!(
+                "SELECT o.o_orderkey FROM {lake}.orders o \
+                 WHERE o.o_orderdate >= DATE '1993-10-01' \
+                   AND o.o_orderdate < DATE '1994-01-01' LIMIT {rows}"
+            ),
+            "o.o_orderkey",
+            "1",
+            "1994-01-15",
+        ),
+    };
+    management.sql(&sql).await?.collect().await?;
     Ok(())
+}
+
+/// The target's rows as text, sorted, for a "the delta changed something"
+/// comparison between rounds.
+async fn target_rows(
+    client: &Client,
+    query: &BenchQuery,
+    table: &str,
+) -> Result<Vec<Vec<String>>> {
+    let rows = client
+        .query(
+            &format!("SELECT {} FROM {table}", text_projection(query)),
+            &[],
+        )
+        .await?;
+    let mut rows = rows
+        .iter()
+        .map(|row| {
+            (0..row.len())
+                .map(|index| row.get::<_, Option<String>>(index).unwrap_or_default())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    Ok(rows)
+}
+
+/// The select list cast to text, so every value deserializes as a string.
+fn text_projection(query: &BenchQuery) -> String {
+    query
+        .columns
+        .split(',')
+        .map(|column| format!("{}::text", column.trim()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 async fn verify(
@@ -276,12 +426,7 @@ async fn verify(
         );
         let missing: i64 = client.query_one(&sql, &[]).await?.get(0);
         if missing != 0 {
-            let text_columns = query
-                .columns
-                .split(',')
-                .map(|column| format!("{}::text", column.trim()))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let text_columns = text_projection(query);
             let sample = client
                 .query(
                     &format!(
