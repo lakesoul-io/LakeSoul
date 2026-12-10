@@ -39,14 +39,19 @@ use uuid::Uuid;
 
 use lakesoul_common::IndexKind;
 use lakesoul_io::index::commit::ResolvedIndex;
-use lakesoul_io::index::prefix::shard_index_prefix;
+use lakesoul_io::index::prefix::{canonical_index_prefix, shard_index_prefix};
 use lakesoul_io::vector::builder::{ShardBuildOutcome, VectorShardIndexBuilder};
 use lakesoul_metadata::index_catalog::{
     CommitMode, IndexCommitView, VectorCatalog, VectorSegmentEntry,
     normalize_index_prefix,
 };
+use lakesoul_metadata::index_source::{
+    IndexSourceCapture, IndexSourceSnapshot, canonical_source_path, source_file_bucket,
+};
 use lakesoul_metadata_proto::entity::TableInfo;
-use lakesoul_vector::vector_commit::{commit_vector_build, delete_vector_keys};
+use lakesoul_vector::vector_commit::{
+    commit_vector_build, commit_vector_build_with_source, delete_vector_keys,
+};
 use lakesoul_vector::{
     IndexKey, IndexStore, Metric, RabitqError, RotatorType, SegmentEntry,
     VectorIndexConfig,
@@ -1555,11 +1560,52 @@ async fn rebuild_vector_index_for_table_impl(
     };
     let store = store_for_files(first_file, &object_store_options)?;
     let catalog = client.vector_index_catalog();
+    // Rebuild publications carry the same verified source proof as worker
+    // catch-up; otherwise a table rebuilt through this API cannot later use
+    // repack/GC or derived layout maintenance.
+    let snapshot = client
+        .vector_batch_metadata(&table_id)
+        .await?
+        .ok_or_else(|| report!("vector rebuild metadata snapshot disappeared"))?;
+    let table_info = &snapshot.table_info;
+    let properties: serde_json::Value = serde_json::from_str(
+        if table_info.properties.trim().is_empty() {
+            "{}"
+        } else {
+            &table_info.properties
+        },
+    )?;
+    let index_epoch = crate::vector_maintenance::source_index_epoch(&properties)?;
+    let schema_identity = if table_info.table_schema_arrow_ipc_json_hash.is_empty() {
+        serde_json::to_string(&serde_json::from_str::<serde_json::Value>(
+            &table_info.table_schema,
+        )?)?
+    } else {
+        table_info.table_schema_arrow_ipc_json_hash.clone()
+    };
 
     let mut rebuilt = 0usize;
     let mut failures: Vec<String> = Vec::new();
     for config in &configs {
         let vector_config = config.to_vector_index_config()?;
+        let mut capture_by_prefix: HashMap<String, (String, u32, Vec<String>)> =
+            HashMap::new();
+        for file in &snapshot.data_files {
+            let canonical = canonical_source_path(&file.path)?;
+            let bucket_id = source_file_bucket(&canonical)?;
+            let prefix = canonical_index_prefix(
+                &table_info.table_path,
+                &file.partition_desc,
+                bucket_id,
+                IndexKind::Vector,
+                &config.column,
+            )?;
+            capture_by_prefix
+                .entry(prefix)
+                .or_insert_with(|| (file.partition_desc.clone(), bucket_id, Vec::new()))
+                .2
+                .push(canonical);
+        }
         // Group every active file into its shard.
         let mut shards: Vec<(String, Vec<String>)> =
             group_files_by_shard(&all_active_files, IndexKind::Vector, &config.column)
@@ -1589,18 +1635,53 @@ async fn rebuild_vector_index_for_table_impl(
                 Ok(outcome) => {
                     let commit_segments =
                         to_catalog_segments(&outcome.new_segments, &covered_files);
-                    match commit_vector_build(
-                        &store,
-                        &catalog,
-                        &prefix,
-                        &outcome.header,
-                        commit_segments,
-                        Vec::new(),
-                        CommitMode::Rebuild,
-                        build_base.as_ref(),
-                    )
-                    .await
-                    {
+                    let commit_result = match capture_by_prefix.get(&prefix) {
+                        Some((partition_desc, bucket_id, canonical_files)) => {
+                            match IndexSourceSnapshot::capture(
+                                &snapshot,
+                                canonical_files,
+                                IndexSourceCapture {
+                                    partition_desc: partition_desc.clone(),
+                                    column: config.column.clone(),
+                                    bucket_id: *bucket_id,
+                                    index_epoch,
+                                    schema_identity: schema_identity.clone(),
+                                    codebook_id: Uuid::new_v4().to_string(),
+                                    visibility_complete: true,
+                                },
+                            ) {
+                                Ok(proof) => {
+                                    commit_vector_build_with_source(
+                                        &store,
+                                        &catalog,
+                                        &prefix,
+                                        &outcome.header,
+                                        commit_segments,
+                                        Vec::new(),
+                                        CommitMode::Rebuild,
+                                        build_base.as_ref(),
+                                        &proof,
+                                    )
+                                    .await
+                                }
+                                Err(error) => Err(error.into()),
+                            }
+                        }
+                        None => {
+                            commit_vector_build(
+                                &store,
+                                &catalog,
+                                &prefix,
+                                &outcome.header,
+                                commit_segments,
+                                Vec::new(),
+                                CommitMode::Rebuild,
+                                build_base.as_ref(),
+                            )
+                            .await
+                        }
+                    };
+                    match commit_result {
                         Ok(Some(_)) => {
                             crate::datasource::file_format::vector_search_exec::invalidate_snapshot_prefix(&prefix);
                             rebuilt += 1;

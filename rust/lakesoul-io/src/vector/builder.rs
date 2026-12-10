@@ -804,6 +804,7 @@ impl VectorShardIndexBuilder {
             self.file_paths.len()
         );
 
+        let base_selector_path = header.selector_path.clone();
         let timing = std::env::var("LAKESOUL_VECTOR_BUCKET_TIMING")
             .is_ok_and(|value| value == "1");
         let load_started = std::time::Instant::now();
@@ -829,8 +830,12 @@ impl VectorShardIndexBuilder {
 
         let output = self.output_store(&index_prefix);
         let flush_started = std::time::Instant::now();
-        let (header, mut new_segments, upserted_keys) =
+        let (mut header, mut new_segments, upserted_keys) =
             builder.flush_with_mutations(&output).await?;
+        // Delta builds keep the base selector reference; the loaded index
+        // carries no selector path, but the published header must stay
+        // byte-identical to the captured base or the next delta is rejected.
+        header.selector_path = base_selector_path;
         if timing {
             eprintln!(
                 "VECTOR_INCREMENTAL_PHASE load_ms={load_ms} insert_ms={insert_ms} flush_ms={} base_segments={} new_segments={}",

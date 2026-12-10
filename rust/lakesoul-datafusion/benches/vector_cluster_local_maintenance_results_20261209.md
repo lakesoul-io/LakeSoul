@@ -608,3 +608,16 @@ reassign 在把多余分组合并回 `selected_ids.len()` 时，原实现只按�
 - GC 删除 124 个对象，最终 **4 个 pack / 6.79 MB** 完全收敛；
 - recall 全程 0.9998；
 - rebalance 后 cluster 布局（max 59 / avg 29.3）接近 rebuild（max 56），但 p99 仍 ~53 ms vs rebuild ~15 ms——差距不在对象数或 recall，而在查询路径/缓存测量条件（rebuild 后查询在同一 Python 进程、对象刚写入，MinIO/页缓存更热）。
+
+## 35. Python/DataFusion 显式 rebuild 写入 source proof（本轮）
+
+修复两处：
+
+1. **incremental header 丢失 selector 引用**：`VectorShardIndexBuilder` 的增量路径从加载后的 index 生成 header，`selector_path=None`，与 base header 不一致，导致 rebuild 之后的下一次 delta 被 `vector delta header differs from its captured base` 拒绝。修复：增量发布时把 base header 的 `selector_path` 原样保留；
+2. **显式 rebuild 不写 source proof**：`rebuild_vector_index_for_table_impl` 现在从 `vector_batch_metadata` 快照按 shard capture `IndexSourceSnapshot`，并用 `commit_vector_build_with_source` 发布。
+
+验证（干净 bench DB + 清理本地 index 目录）：
+
+- `manual_rebuild_vector_index_rebuilds_all_shards` **通过**；
+- rebuild 产生的新 generation：`generation=2, version=1` 的 **4/4 shard commit 都有 source proof**（`index_source_snapshot`）；
+- 旧 gen1 delta commit 无 proof 是写路径历史行为，不影响 rebuild generation 之后的 repack/GC。
