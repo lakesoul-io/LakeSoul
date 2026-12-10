@@ -719,6 +719,136 @@ async fn claimed_consolidation_preserves_codebook_and_latest_visible_keys() -> R
     Ok(())
 }
 
+/// The default CONSOLIDATE action is a local COW rebuild: every cluster that
+/// received delta postings folds into one new v0 base segment in the same
+/// generation, the durable mutation chain is preserved, and the rows stay
+/// visible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claimed_local_rewrite_folds_dirty_clusters_in_place() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let client = Arc::new(MetaDataClient::from_env().await?);
+    let ctx = create_lakesoul_session_ctx_with_config(
+        Arc::clone(&client),
+        &CoreArgs::default(),
+        create_lakesoul_session_config()?.with_batch_size(256),
+    )?;
+    let name = format!("local_rewrite_{}", uuid::Uuid::new_v4().simple());
+    let info = create_vector_table(&ctx, &client, root.path(), &name, false).await?;
+    let table = LakeSoulTable::try_new_with_client_and_table_info(
+        Arc::clone(&client),
+        info.clone(),
+    )
+    .await?;
+    let keys = vec!["id".to_string()];
+    table
+        .execute_upsert(batch(&(0..64).collect::<Vec<_>>(), false))
+        .await?;
+    vector_maintenance::maintain_verified_vector_indexes(
+        &client,
+        &info.table_id,
+        &keys,
+        &HashMap::new(),
+    )
+    .await?;
+    for updated in [true, false, true] {
+        table.execute_upsert(batch(&[17], updated)).await?;
+        vector_maintenance::maintain_verified_vector_indexes(
+            &client,
+            &info.table_id,
+            &keys,
+            &HashMap::new(),
+        )
+        .await?;
+    }
+    let prefix = lakesoul_io::index::prefix::canonical_index_prefix(
+        &info.table_path,
+        "-5",
+        0,
+        lakesoul_common::IndexKind::Vector,
+        "vec",
+    )?;
+    let catalog = client.vector_index_catalog();
+    let before = catalog.resolve(&prefix).await?.unwrap();
+    assert!(
+        before
+            .segments
+            .iter()
+            .any(|segment| segment.segment_version != 0),
+        "test setup must leave delta segments: {:?}",
+        before.segments
+    );
+    let mut claim = client
+        .claim_maintenance_for_partition(
+            "local-rewrite-test",
+            &info.table_id,
+            "-5",
+            std::time::Duration::from_secs(60),
+        )
+        .await?
+        .expect("maintenance claim");
+    // The write path queued its catch-up; this test drives the consolidation
+    // action directly, exactly like the worker's bounded pass.
+    claim.actions = lakesoul_metadata::maintenance::MaintenanceActions::CONSOLIDATE;
+    let published = vector_maintenance::consolidate_claimed_vector_clusters(
+        &client,
+        &claim,
+        &HashMap::new(),
+        2,
+    )
+    .await?;
+    assert!(published >= 1, "no cluster was locally rewritten");
+    let after = catalog.resolve(&prefix).await?.unwrap();
+    // Same-generation atomic layout replacement: no retrain, no generation bump.
+    assert_eq!(after.generation, before.generation);
+    assert!(after.version > before.version);
+    assert!(
+        after.segments.iter().all(|segment| segment.segment_version == 0),
+        "every dirty cluster must fold into one v0 base segment: {:?}",
+        after
+            .segments
+            .iter()
+            .map(|segment| (segment.cluster_id, segment.segment_version))
+            .collect::<Vec<_>>()
+    );
+    // Folded clusters are published from this claim's staging as packed
+    // references; untouched clusters keep their previous objects.
+    assert_eq!(
+        after
+            .segments
+            .iter()
+            .filter(|segment| segment
+                .filename
+                .starts_with(&format!("_builds/{}-", claim.lease_token)))
+            .count(),
+        1,
+        "one pack object holds every cluster folded by this pass"
+    );
+    assert!(
+        after
+            .segments
+            .iter()
+            .any(|segment| segment.filename.contains('#')),
+        "rewritten clusters are packed in one object"
+    );
+    // The durable mutation chain is preserved; a repack is what clears it.
+    assert_eq!(after.mutation_records, before.mutation_records);
+    assert_eq!(after.mutation_head, before.mutation_head);
+    assert_eq!(nearest_id(&ctx, &name, true).await?, 17);
+    assert!(
+        client
+            .complete_vector_actions(
+                &claim,
+                lakesoul_metadata::maintenance::MaintenanceActions::CONSOLIDATE,
+                false,
+            )
+            .await?
+    );
+    client
+        .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
+        .await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn balanced_index_failure_does_not_fail_the_committed_lakehouse_write() -> Result<()>
 {
@@ -1521,7 +1651,7 @@ async fn vector_owned_defer_preserves_text_parse_errors() -> Result<()> {
     assert!(
         lakesoul_datafusion::datasource::file_format::maintain_indexes(
             &client,
-            &name,
+            &info,
             &["id".to_owned()],
             &Default::default(),
             &index_files,

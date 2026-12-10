@@ -6,7 +6,7 @@
 //! Publication is per shard; conflicts require a fresh invocation. This module
 //! deliberately performs no consolidation, garbage collection, or epoch bumps.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use lakesoul_common::IndexKind;
 use lakesoul_common::ser::arrow_java::schema_from_table_info_metadata;
@@ -113,37 +113,55 @@ pub struct VerifiedMaintenanceReport {
     pub shards: Vec<PublishedShard>,
 }
 
-/// Query-visible layout pressure that decides automatic encoded repack.
+/// Durable shard pressure that decides the automatic generation-bump repack.
 ///
-/// This is the object-storage analogue of LIRE's local-rebuild threshold: the
-/// shard is rewritten with an atomic same-generation layout replacement when a
-/// single cluster accumulates more segments than the budget `K`, when the
-/// generation accumulated too many versions, or when the durable mutation
-/// chain grew past its bound. Every measure is read from the current commit, so
-/// the trigger is independent of the dataset size and of the upsert count.
+/// Per-cluster drift (segments above the budget `K`, delta/base ratio) is folded
+/// by the local rewrite phase instead: a repack rewrites the whole shard and
+/// starts a new generation, so it must stay a periodic operation that folds the
+/// durable mutation chain, never a per-batch rewrite. Both measures are read
+/// from the current commit, so the trigger is independent of dataset size and of
+/// the upsert count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RepackPressure {
     /// Same-generation commit versions: a proxy for accumulated objects.
     pub version: u64,
     /// Durable mutation records in the shard's patch chain.
     pub mutation_records: u32,
-    /// Maximum query-visible segments of one cluster.
-    pub max_cluster_segments: u64,
 }
 
 /// Whether the automatic repack trigger fires. A zero threshold disables that
 /// dimension, which keeps the pre-existing behaviour available for rollback.
 pub fn repack_triggered(
     pressure: RepackPressure,
-    max_cluster_segments: u64,
     auto_repack_versions: u64,
     auto_repack_mutations: u32,
 ) -> bool {
     (auto_repack_versions > 0 && pressure.version > auto_repack_versions)
         || (auto_repack_mutations > 0
             && pressure.mutation_records > auto_repack_mutations)
-        || (max_cluster_segments > 0
-            && pressure.max_cluster_segments > max_cluster_segments)
+}
+
+/// Clusters the local rewrite phase folds into one new base segment.
+///
+/// This is the LIRE local-rebuild decision: a cluster that received delta
+/// postings is rewritten in place (current posting + new vectors + mutation
+/// state) so the query path reads one segment for it instead of an ever-growing
+/// delta stack. Clusters without deltas keep their current segment untouched,
+/// which is what makes the maintenance cost proportional to the changed rows
+/// rather than to the shard size. Larger deltas are folded first, so a bounded
+/// pass prioritizes the clusters that cost the most at query time.
+pub fn local_rewrite_targets(
+    stats: &[lakesoul_metadata::index_catalog::ClusterIndexStat],
+) -> Vec<u32> {
+    let mut targets: Vec<(usize, u32)> = stats
+        .iter()
+        .filter(|cluster| cluster.delta_vectors > 0)
+        .map(|cluster| (cluster.delta_vectors, cluster.cluster_id))
+        .collect();
+    targets.sort_unstable_by(|left, right| {
+        right.0.cmp(&left.0).then(left.1.cmp(&right.1))
+    });
+    targets.into_iter().map(|(_, cluster_id)| cluster_id).collect()
 }
 
 /// Explicit vector-only opt in. The flat scalar survives native engines' existing
@@ -1186,19 +1204,48 @@ async fn load_raw_vectors_for_keys(
         .collect::<crate::Result<Vec<DataType>>>()?;
     let mut sources = Vec::with_capacity(raw_files.len());
     let mut ranks = Vec::with_capacity(raw_files.len());
+    // `store_for_files` roots the local object store at the process CWD, while
+    // a `file://` source path is absolute. Read local sources through a
+    // root-level store so both the test (temp dir) and production layouts
+    // resolve the same bytes.
+    let mut local_root: Option<std::sync::Arc<dyn object_store::ObjectStore>> = None;
     for (rank, raw) in raw_files.iter().enumerate() {
-        let location = if let Some(rest) = raw
+        let (source_store, location) = if let Some(rest) = raw
             .strip_prefix("s3://")
             .or_else(|| raw.strip_prefix("s3a://"))
         {
-            StorePath::from(rest.strip_prefix(&format!("{bucket_name}/")).unwrap_or(rest))
+            (
+                std::sync::Arc::clone(store),
+                StorePath::from(
+                    rest.strip_prefix(&format!("{bucket_name}/")).unwrap_or(rest),
+                ),
+            )
         } else {
-            StorePath::from(raw.trim_start_matches("file://").trim_start_matches('/'))
+            let root = match &local_root {
+                Some(root) => std::sync::Arc::clone(root),
+                None => {
+                    let root: std::sync::Arc<dyn object_store::ObjectStore> =
+                        std::sync::Arc::new(
+                            object_store::local::LocalFileSystem::new_with_prefix("/")
+                                .map_err(|error| {
+                                    report!("maintenance local store: {error}")
+                                })?,
+                        );
+                    local_root = Some(std::sync::Arc::clone(&root));
+                    root
+                }
+            };
+            (
+                root,
+                StorePath::from(
+                    raw.trim_start_matches("file://").trim_start_matches('/'),
+                ),
+            )
         };
         let format = PhysicalFormat::from_extension(location.as_ref())
             .map_err(|error| report!("maintenance source format: {error}"))?;
         let source = VectorBlockSource::open_cached(
-            std::sync::Arc::clone(store),
+            source_store,
             &location,
             format,
             primary_keys,
@@ -1599,11 +1646,13 @@ pub async fn consolidate_claimed_vector_indexes(
     Ok(published)
 }
 
-/// Rewrite one whole cluster (anchor + all deltas) into a new v0 base segment
-/// without changing the centroid, then publish it atomically in the same
-/// generation. This is the worker-level local-rewrite prototype; it is enabled
-/// with `LAKESOUL_VECTOR_CLUSTER_REWRITE=1` and reuses the CONSOLIDATE claim,
-/// exact-CID pins and staging registration of the bounded consolidation path.
+/// Fold the current posting of every dirty cluster (anchor + all deltas, with
+/// the durable mutation state applied) into one new v0 base segment and publish
+/// it atomically in the same generation. This is the default CONSOLIDATE action
+/// for worker-managed balanced tables: localized drift is rewritten locally,
+/// while a generation-bump repack runs only when the durable mutation chain
+/// exceeds its bound. Both reuse the claim, exact-CID pins and staging
+/// registration of the bounded consolidation path.
 pub async fn consolidate_claimed_vector_clusters(
     client: &MetaDataClient,
     claim: &lakesoul_metadata::maintenance::MaintenanceClaim,
@@ -1619,7 +1668,6 @@ pub async fn consolidate_claimed_vector_clusters(
     use lakesoul_metadata::index_catalog::{
         VectorClusterLayoutReplacement, VectorRunReplacement,
     };
-    use lakesoul_vector::compaction::{compact_encoded_cluster, repack_encoded_shard};
     use lakesoul_vector::rabitq::cluster_maintenance::{
         build_cluster_segments, split_cluster,
     };
@@ -1711,35 +1759,28 @@ pub async fn consolidate_claimed_vector_clusters(
             let Some(view) = snapshot.index_views.get(&prefix) else {
                 continue;
             };
-            let max_cluster_segments = std::env::var("LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(2);
-            let mut segments_per_cluster: std::collections::HashMap<u32, usize> =
-                std::collections::HashMap::new();
-            for segment in &view.segments {
-                *segments_per_cluster.entry(segment.cluster_id).or_default() += 1;
-            }
-            let max_segments = segments_per_cluster.values().copied().max().unwrap_or(0) as u64;
             let auto_repack_mutations = std::env::var("LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS")
                 .ok()
                 .and_then(|value| value.parse::<u32>().ok())
                 .unwrap_or(8);
+            // The version bound is off by default: same-generation versions grow
+            // with every merge/delta publication, so repacking on versions would
+            // turn the periodic fold into a rewrite per round. Mutation-chain
+            // growth is the durable query cost; a positive value re-enables the
+            // version dimension for experiments.
             let auto_repack_versions = std::env::var("LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS")
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(8);
+                .unwrap_or(0);
             let pressure = RepackPressure {
                 version: view.version,
                 mutation_records: view.mutation_records,
-                max_cluster_segments: max_segments,
             };
             if std::env::var("LAKESOUL_VECTOR_CLUSTER_REPACK")
                 .is_ok_and(|value| value == "1")
                 || (balanced_policy_enabled(&table.properties)
                     && repack_triggered(
                         pressure,
-                        max_cluster_segments,
                         auto_repack_versions,
                         auto_repack_mutations,
                     ))
@@ -1823,6 +1864,183 @@ pub async fn consolidate_claimed_vector_clusters(
                 published += 1;
                 continue;
             }
+            // LIRE local rebuild: fold every cluster that received delta
+            // postings into one new base segment holding the current posting +
+            // the new vectors with the mutation state applied, published as an
+            // atomic same-generation layout replacement. Clusters that did not
+            // drift keep their current segment, so the work stays proportional
+            // to the changed rows instead of the shard size.
+            let stats = view.cluster_stats();
+            let targets = local_rewrite_targets(&stats);
+            if targets.is_empty() {
+                continue;
+            }
+            if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                println!(
+                    "CLUSTER_REWRITE prefix={prefix} clusters={} dirty={}",
+                    stats.len(),
+                    targets.len()
+                );
+            }
+            let source = IndexStore::new(store.clone(), prefix.clone());
+            let header = IndexHeader::deserialize(&view.header)?;
+            let mutation = load_state(
+                &source,
+                view.mutation_head.as_deref(),
+                view.mutation_records,
+                view.version,
+            )
+            .await?;
+            let core_entries = crate::vector_batch::segment_entries(view);
+            // Bounded pass: a publication folds at most one batch of dirty
+            // clusters, and one claim publishes at most a fixed number of
+            // batches, so a large backlog cannot hold the claim past its lease.
+            let clusters_per_publication =
+                std::env::var("LAKESOUL_VECTOR_CLUSTER_REWRITE_BATCH")
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|value| *value > 0)
+                    .unwrap_or(64);
+            let max_publications =
+                std::env::var("LAKESOUL_VECTOR_CLUSTER_REWRITE_PUBLICATIONS")
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .filter(|value| *value > 0)
+                    .unwrap_or(8);
+            let mut byte_budget: u64 = 256 * 1024 * 1024;
+            let mut publications = 0usize;
+            for chunk in targets.chunks(clusters_per_publication) {
+                if publications >= max_publications || byte_budget == 0 {
+                    break;
+                }
+                let wanted: HashSet<u32> = chunk.iter().copied().collect();
+                let selected: Vec<VectorSegmentEntry> = view
+                    .segments
+                    .iter()
+                    .filter(|segment| wanted.contains(&segment.cluster_id))
+                    .cloned()
+                    .collect();
+                let core_selected: Vec<lakesoul_vector::SegmentEntry> = core_entries
+                    .iter()
+                    .filter(|segment| wanted.contains(&segment.cluster_id))
+                    .cloned()
+                    .collect();
+                // The catalog's cluster replacement requires the complete
+                // selection of every rewritten cluster (anchor plus all deltas).
+                let selected_clusters: HashSet<u32> =
+                    selected.iter().map(|segment| segment.cluster_id).collect();
+                if selected_clusters != wanted || selected.len() < 2 {
+                    continue;
+                }
+                let input_bytes = selected
+                    .iter()
+                    .try_fold(0u64, |total, segment| total.checked_add(segment.file_size))
+                    .ok_or_else(|| report!("cluster rewrite byte count overflow"))?;
+                if input_bytes > byte_budget {
+                    break;
+                }
+                let staging = format!(
+                    "_builds/{}-{}",
+                    claim.lease_token,
+                    uuid::Uuid::new_v4().simple()
+                );
+                if !client
+                    .register_index_staging(claim, &prefix, &staging)
+                    .await?
+                {
+                    bail!("cluster rewrite claim expired before staging registration");
+                }
+                let output = IndexStore::new(
+                    store.clone(),
+                    format!("{}/{staging}", prefix.trim_end_matches('/')),
+                );
+                read_views.ensure_valid()?;
+                let (rewritten, _bytes) =
+                    lakesoul_vector::compaction::repack_compacted_shard(
+                        &source,
+                        &output,
+                        &header,
+                        &core_selected,
+                        &mutation,
+                        view.version,
+                    )
+                    .await
+                    .map_err(|error| report!("local cluster rewrite: {error}"))?;
+                if rewritten.len() != selected_clusters.len() {
+                    bail!(
+                        "local cluster rewrite produced {} segments for {} clusters",
+                        rewritten.len(),
+                        selected_clusters.len()
+                    );
+                }
+                let mut replacements = to_catalog_segments(&rewritten);
+                // Same coverage rule as the catalog: an empty per-segment list
+                // means the shard-level source proof covers this publication.
+                let coverage = if selected
+                    .iter()
+                    .any(|segment| segment.data_files.is_empty())
+                {
+                    Vec::new()
+                } else {
+                    selected
+                        .iter()
+                        .flat_map(|segment| segment.data_files.iter().cloned())
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect()
+                };
+                for segment in &mut replacements {
+                    // Rewritten rows are re-materialized at the cut revision:
+                    // the newest mutation revision no longer masks them.
+                    segment.birth_version = view.version;
+                    segment.filename = format!("{staging}/{}", segment.filename);
+                    segment.data_files = coverage.clone();
+                }
+                read_views.ensure_valid()?;
+                if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                    println!(
+                        "CLUSTER_REWRITE_COMMIT_TRY prefix={prefix} selected={} clusters={}",
+                        selected.len(),
+                        selected_clusters.len()
+                    );
+                }
+                let committed = catalog
+                    .commit_vector_cluster_replacement(
+                        &prefix,
+                        VectorRunReplacement {
+                            cut: view,
+                            cut_lease_id: read_views.lease_id,
+                            selected: &selected,
+                            replacements: &replacements,
+                            staging_prefix: &staging,
+                        },
+                        claim,
+                    )
+                    .await?;
+                read_views.ensure_valid()?;
+                if committed.version <= view.version {
+                    bail!("cluster rewrite publication was discarded");
+                }
+                crate::datasource::file_format::vector_search_exec::invalidate_snapshot_prefix(
+                    &prefix,
+                );
+                published += 1;
+                publications += 1;
+                byte_budget = byte_budget.saturating_sub(input_bytes);
+                if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                    println!(
+                        "CLUSTER_REWRITE_RESULT prefix={prefix} clusters={} version={}",
+                        selected_clusters.len(),
+                        committed.version
+                    );
+                }
+            }
+            // A fold published a real same-generation layout for this shard:
+            // do not stack a balance/split publication on the same cut here.
+            if publications > 0 {
+                continue;
+            }
+
             if std::env::var("LAKESOUL_VECTOR_CLUSTER_MERGE")
                 .is_ok_and(|value| value == "1")
             {
@@ -2846,140 +3064,7 @@ pub async fn consolidate_claimed_vector_clusters(
                 published += 1;
                 continue;
             }
-            let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
-            for segment in &view.segments {
-                *counts.entry(segment.cluster_id).or_insert(0) += 1;
-            }
-            let Some((target_cluster, target_runs)) = counts
-                .iter()
-                .max_by_key(|(_, count)| **count)
-                .map(|(cluster, count)| (*cluster, *count))
-            else {
-                continue;
-            };
-            if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
-                println!(
-                    "CLUSTER_REWRITE prefix={} clusters={} max_runs={} target={}",
-                    prefix,
-                    counts.len(),
-                    target_runs,
-                    max_segments_per_cluster
-                );
-            }
-            if target_runs < max_segments_per_cluster {
-                continue;
-            }
-            let input_bytes = view
-                .segments
-                .iter()
-                .filter(|segment| segment.cluster_id == target_cluster)
-                .try_fold(0u64, |total, segment| total.checked_add(segment.file_size))
-                .ok_or_else(|| report!("cluster rewrite byte count overflow"))?;
-            if input_bytes > 512 * 1024 * 1024 {
-                bail!(
-                    "cluster rewrite needs {input_bytes} input bytes, above the 512MiB prototype budget"
-                );
-            }
-            // Prototype gate: require a verified source proof on the cut, but do
-            // not re-capture it here. Publication validates and copies the cut
-            // proof atomically; a stale capture would reject after every
-            // catch-up publication in the same worker pass.
-            let proof = source_store.lookup(view.commit_id).await?.ok_or_else(|| {
-                report!("cluster rewrite requires a verified source snapshot")
-            })?;
-            if !proof.visibility_complete {
-                bail!("cluster rewrite cannot infer visibility from legacy segments");
-            }
-            let staging = format!(
-                "_builds/{}-{}",
-                claim.lease_token,
-                uuid::Uuid::new_v4().simple()
-            );
-            if !client
-                .register_index_staging(claim, &prefix, &staging)
-                .await?
-            {
-                bail!("cluster rewrite claim expired before staging registration");
-            }
-            let source = IndexStore::new(store.clone(), prefix.clone());
-            let output = IndexStore::new(
-                store.clone(),
-                format!("{}/{staging}", prefix.trim_end_matches('/')),
-            );
-            let header = IndexHeader::deserialize(&view.header)?;
-            let mutation = load_state(
-                &source,
-                view.mutation_head.as_deref(),
-                view.mutation_records,
-                view.version,
-            )
-            .await?;
-            if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
-                println!("CLUSTER_REWRITE_STAGED prefix={prefix} staging={staging}");
-            }
-            let selected: Vec<VectorSegmentEntry> = view
-                .segments
-                .iter()
-                .filter(|segment| segment.cluster_id == target_cluster)
-                .cloned()
-                .collect();
-            let core_selected = crate::vector_batch::segment_entries(view)
-                .into_iter()
-                .filter(|segment| segment.cluster_id == target_cluster)
-                .collect::<Vec<_>>();
-            if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
-                println!(
-                    "CLUSTER_REWRITE_MUTATION_OK prefix={prefix} records={}",
-                    view.mutation_records
-                );
-            }
-            read_views.ensure_valid()?;
-            let compacted = compact_encoded_cluster(
-                &source,
-                &output,
-                &header,
-                target_cluster,
-                &core_selected,
-                &mutation,
-                view.version,
-            )
-            .await?;
-            if compacted.header.serialize() != view.header {
-                bail!("cluster rewrite changed the codebook header");
-            }
-            if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
-                println!(
-                    "CLUSTER_REWRITE_COMPACT_OK prefix={prefix} rows={} bytes={}",
-                    compacted.stats.live_after, compacted.stats.bytes_after
-                );
-            }
-            let mut replacements = to_catalog_segments(&compacted.segments);
-            for segment in &mut replacements {
-                segment.filename = format!("{staging}/{}", segment.filename);
-            }
-            read_views.ensure_valid()?;
-            if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
-                println!("CLUSTER_REWRITE_COMMIT_TRY prefix={prefix}");
-            }
-            let committed = catalog
-                .commit_vector_cluster_replacement(
-                    &prefix,
-                    VectorRunReplacement {
-                        cut: view,
-                        cut_lease_id: read_views.lease_id,
-                        selected: &selected,
-                        replacements: &replacements,
-                        staging_prefix: &staging,
-                    },
-                    claim,
-                )
-                .await?;
-            read_views.ensure_valid()?;
-            if committed.version <= view.version {
-                bail!("cluster rewrite publication was discarded");
-            }
-            crate::datasource::file_format::vector_search_exec::invalidate_snapshot_prefix(&prefix);
-            published += 1;
+
         }
     }
     Ok(published)
@@ -3049,44 +3134,18 @@ mod policy_tests {
     }
 
     #[test]
-    fn repack_fires_on_cluster_segment_budget() {
-        use super::{RepackPressure, repack_triggered};
-        let at_budget = RepackPressure {
-            version: 1,
-            mutation_records: 0,
-            max_cluster_segments: 2,
-        };
-        // At the budget nothing is rewritten; one extra segment in any cluster
-        // triggers the same-generation layout replacement.
-        assert!(!repack_triggered(at_budget, 2, 8, 8));
-        assert!(repack_triggered(
-            RepackPressure {
-                max_cluster_segments: 3,
-                ..at_budget
-            },
-            2,
-            8,
-            8
-        ));
-        // K = 1 only tolerates a single segment per cluster.
-        assert!(repack_triggered(at_budget, 1, 8, 8));
-    }
-
-    #[test]
     fn repack_fires_on_version_and_mutation_bounds() {
         use super::{RepackPressure, repack_triggered};
         let quiet = RepackPressure {
             version: 8,
             mutation_records: 8,
-            max_cluster_segments: 1,
         };
-        assert!(!repack_triggered(quiet, 2, 8, 8));
+        assert!(!repack_triggered(quiet, 8, 8));
         assert!(repack_triggered(
             RepackPressure {
                 version: 9,
                 ..quiet
             },
-            2,
             8,
             8
         ));
@@ -3095,21 +3154,48 @@ mod policy_tests {
                 mutation_records: 9,
                 ..quiet
             },
-            2,
             8,
             8
         ));
-        // Zero disables a dimension (legacy behaviour for rollback).
+        // Zero disables a dimension: the production default keeps the version
+        // dimension off so merge versions cannot force a rewrite per round.
+        assert!(!repack_triggered(
+            RepackPressure {
+                version: 100,
+                mutation_records: 8,
+            },
+            0,
+            8
+        ));
         assert!(!repack_triggered(
             RepackPressure {
                 version: 100,
                 mutation_records: 100,
-                max_cluster_segments: 1,
             },
-            0,
             0,
             0
         ));
+    }
+
+    #[test]
+    fn local_rewrite_folds_every_dirty_cluster_in_delta_order() {
+        use super::local_rewrite_targets;
+        use lakesoul_metadata::index_catalog::ClusterIndexStat;
+        let stat = |cluster_id: u32, base: usize, delta: usize| ClusterIndexStat {
+            cluster_id,
+            base_vectors: base,
+            delta_vectors: delta,
+        };
+        // Only clusters with delta postings are rewritten; a larger delta is
+        // folded first so a bounded pass addresses the most expensive clusters.
+        let stats = vec![
+            stat(7, 40, 0),
+            stat(3, 40, 5),
+            stat(9, 40, 80),
+            stat(1, 40, 0),
+        ];
+        assert_eq!(local_rewrite_targets(&stats), vec![9, 3]);
+        assert!(local_rewrite_targets(&[stat(1, 40, 0), stat(2, 40, 0)]).is_empty());
     }
 
     #[test]

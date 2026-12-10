@@ -2499,7 +2499,10 @@ fn replace_vector_clusters(
             || output.birth_version != cut_version
             || output.num_vectors > entries.iter().map(|entry| entry.num_vectors).sum()
             || output.file_size == 0
-            || !safe_vector_staging_key(&output.filename)
+            // Packed references (`<pack>#<offset>:<len>`) are accepted here:
+            // one local-rewrite publication folds several clusters into a
+            // single pack object, exactly like a repack publication does.
+            || !safe_vector_staging_reference(&output.filename)
             || !output.filename.starts_with(&format!("{staging}/"))
             || names.contains(output.filename.as_str())
             || !out_names.insert(output.filename.as_str())

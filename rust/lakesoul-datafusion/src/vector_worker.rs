@@ -1148,9 +1148,9 @@ async fn execute_vector_claim(
     options: &HashMap<String, String>,
     max_segments_per_cluster: usize,
     bounded: bool,
-    runs_per_publication: usize,
-    aggregate_run_budget: bool,
-    watermark_consolidation: bool,
+    _runs_per_publication: usize,
+    _aggregate_run_budget: bool,
+    _watermark_consolidation: bool,
 ) -> crate::Result<ClaimExecution> {
     if !bounded {
         return Ok(ClaimExecution {
@@ -1165,10 +1165,7 @@ async fn execute_vector_claim(
             advance_source: true,
         });
     }
-    use crate::vector_consolidation::{
-        ConsolidationWatermark, VectorConsolidationBudget,
-        consolidate_claimed_vector_runs,
-    };
+    use crate::vector_consolidation::BoundedConsolidationReport;
     if claim.actions.bits() == 0 || claim.actions.bits() & !VECTOR_ACTION_BITS != 0 {
         bail!("unsupported bounded vector action mask");
     }
@@ -1201,23 +1198,6 @@ async fn execute_vector_claim(
     }
     receipt.as_object_mut().expect("object").remove("staging");
     if claim.actions.contains(MaintenanceActions::CONSOLIDATE) {
-        let mut budget = VectorConsolidationBudget::default();
-        budget.max_runs_per_publication = runs_per_publication;
-        budget.aggregate_run_budget = aggregate_run_budget;
-        if watermark_consolidation {
-            // Automatic mode: merge when real occupancy watermarks exceed their
-            // targets, with larger bounded passes so a debt backlog converges in
-            // fewer rounds. Time/byte caps and the lease/CAS path are unchanged.
-            budget.max_runs = 8;
-            budget.max_shards = 16;
-            budget.watermark = Some(ConsolidationWatermark {
-                target_segments: max_segments_per_cluster,
-                ..ConsolidationWatermark::default()
-            });
-        }
-        let (cursor, debt) = latest_consolidation_checkpoint(claim);
-        budget.prior_page_debt = cursor.is_some() && debt;
-        budget.start_after = cursor;
         let started = Instant::now();
         // Deferred-consolidation mode: automatic compaction must not share the
         // write-path drain lane. On real debt every merge publication kept the
@@ -1244,40 +1224,31 @@ async fn execute_vector_claim(
                 bail!("bounded claim lost after deferred consolidation");
             }
         } else {
-            let result = if std::env::var("LAKESOUL_VECTOR_CLUSTER_REWRITE")
-                .is_ok_and(|value| value == "1")
-            {
-                let published =
-                    match crate::vector_maintenance::consolidate_claimed_vector_clusters(
-                        client.as_ref(),
-                        claim,
-                        options,
-                        max_segments_per_cluster,
-                    )
-                    .await
-                    {
-                        Ok(published) => published,
-                        Err(error) => {
-                            if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
-                                eprintln!("CLUSTER_REWRITE_ERROR: {error:#?}");
-                            }
-                            return Err(error);
-                        }
-                    };
-                let mut report =
-                    crate::vector_consolidation::BoundedConsolidationReport::default();
-                report.published_shards = published;
-                report.published_runs = published;
-                report
-            } else {
-                consolidate_claimed_vector_runs(
+            // Local COW rebuilds are the default CONSOLIDATE action: dirty
+            // clusters are folded in place, and a generation-bump repack runs
+            // only when the mutation chain passes its bound. Both are bounded
+            // by the same claim/pin/staging protocol as before.
+            let published =
+                match crate::vector_maintenance::consolidate_claimed_vector_clusters(
                     client.as_ref(),
                     claim,
                     options,
                     max_segments_per_cluster,
-                    &budget,
                 )
-                .await?
+                .await
+                {
+                    Ok(published) => published,
+                    Err(error) => {
+                        if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                            eprintln!("CLUSTER_REWRITE_ERROR: {error:#?}");
+                        }
+                        return Err(error);
+                    }
+                };
+            let result = BoundedConsolidationReport {
+                published_shards: published,
+                published_runs: published,
+                ..BoundedConsolidationReport::default()
             };
             work.report.consolidation_elapsed = started.elapsed();
             work.report.consolidated_shards = result.published_shards;
