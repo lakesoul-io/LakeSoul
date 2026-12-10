@@ -327,11 +327,19 @@ def build_shard(
     config: Mapping[str, Any],
     *,
     rebuild: bool = False,
+    table_id: str | None = None,
 ) -> str:
     """Build one index shard with the kind's native builder."""
-    return index_kind_spec(kind).build_shard(
-        store_config, list(file_paths), list(pk_columns), config, rebuild
-    )
+    spec = index_kind_spec(kind)
+    try:
+        return spec.build_shard(
+            store_config, list(file_paths), list(pk_columns), config, rebuild,
+            table_id=table_id,
+        )
+    except TypeError:
+        return spec.build_shard(
+            store_config, list(file_paths), list(pk_columns), config, rebuild
+        )
 
 
 def build_partition_index(
@@ -514,7 +522,8 @@ def incremental_build_index(
         for (partition_desc, bucket_id), files in sorted(shards.items()):
             try:
                 result = build_shard(
-                    kind, store_config, sorted(files), pk_columns, config
+                    kind, store_config, sorted(files), pk_columns, config,
+                    table_id=getattr(table, "table_id", None),
                 )
                 if result == "ok":
                     succeeded += 1

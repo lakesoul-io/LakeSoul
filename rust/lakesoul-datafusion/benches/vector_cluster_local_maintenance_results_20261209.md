@@ -859,3 +859,10 @@ DEEP 100k、`shard_max_delta_ratio=0.02`、6 轮 upsert 复测：
   1. 在 drift 分支打印 `indexed_coverage(view).len()`、`new_files.len()`、builder 实际文件数；
   2. 对比显式 rebuild 的 active 文件集合，确认是否缺文件/重复覆盖；
   3. 若 coverage 不可靠，统一改为按 shard 读取 active data files（与 Rust rebuild 相同），这是通用修复，不按数据集分支。
+
+## 49. Python auto-rebuild 改用 shard active 文件集（本轮）
+
+- `run_shard_vector_index` 的 drift rebuild 分支不再只用 `indexed_coverage(view) + new_files`，而是通过可选的 `table_id` 读取 `client.get_data_files_by_table_id()` 并按 `shard_index_prefix` 过滤，得到该 shard 的完整 active 文件集；与 Rust 显式 rebuild 使用同一数据源。取不到时回退旧逻辑。
+- `table_id` 由 Python `incremental_build_index` 从 table 对象传入，经 `build_shard` → `_build_shard` → PyO3 新参数 `table_id`；
+- `cargo check -p lakesoul-python --features ci-unify` 通过；
+- **运行时验证未做**（需重新构建 release 扩展并跑 SIFT 长轮），下一轮补 SIFT/GIST 复测与 trace。

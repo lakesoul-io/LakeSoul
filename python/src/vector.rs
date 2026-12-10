@@ -137,6 +137,7 @@ fn rotator_type_str(rotator: RotatorType) -> &'static str {
     rebuild_mode = String::from("auto"),
     max_delta_ratio = 1.0,
     shard_max_delta_ratio = 0.1,
+    table_id = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn build_shard_vector_index(
@@ -154,6 +155,7 @@ fn build_shard_vector_index(
     rebuild_mode: String,
     max_delta_ratio: f64,
     shard_max_delta_ratio: f64,
+    table_id: Option<String>,
 ) -> PyResult<String> {
     run_shard_vector_index(
         store_config,
@@ -171,6 +173,7 @@ fn build_shard_vector_index(
         rebuild_mode,
         max_delta_ratio,
         shard_max_delta_ratio,
+        table_id,
     )
 }
 
@@ -198,6 +201,7 @@ fn build_shard_vector_index(
     rebuild_mode = String::from("auto"),
     max_delta_ratio = 1.0,
     shard_max_delta_ratio = 0.1,
+    table_id = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn rebuild_shard_vector_index(
@@ -215,6 +219,7 @@ fn rebuild_shard_vector_index(
     rebuild_mode: String,
     max_delta_ratio: f64,
     shard_max_delta_ratio: f64,
+    table_id: Option<String>,
 ) -> PyResult<String> {
     run_shard_vector_index(
         store_config,
@@ -232,6 +237,7 @@ fn rebuild_shard_vector_index(
         rebuild_mode,
         max_delta_ratio,
         shard_max_delta_ratio,
+        table_id,
     )
 }
 
@@ -267,6 +273,7 @@ fn run_shard_vector_index(
     rebuild_mode: String,
     max_delta_ratio: f64,
     shard_max_delta_ratio: f64,
+    table_id: Option<String>,
 ) -> PyResult<String> {
     let store = create_object_store(&store_config)?;
 
@@ -371,8 +378,35 @@ fn run_shard_vector_index(
                         || (shard_max_delta_ratio > 0.0
                             && shard_ratio > shard_max_delta_ratio as f32));
                 if drift {
-                    let mut all_files = indexed_coverage(view);
-                    all_files.extend(new_files.iter().cloned());
+                    // Prefer the shard's current active data files (same
+                    // source as the Rust explicit rebuild). Falling back to
+                    // indexed coverage + new files can miss files after
+                    // compaction and produce a lower-recall rebuild.
+                    let active_files = match &table_id {
+                        Some(id) => client
+                            .get_data_files_by_table_id(id)
+                            .await
+                            .ok()
+                            .map(|files| {
+                                files
+                                    .into_iter()
+                                    .filter(|file| {
+                                        shard_index_prefix(
+                                            std::slice::from_ref(file),
+                                            IndexKind::Vector,
+                                            &config.column_name,
+                                        ) == index_prefix
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .filter(|files: &Vec<String>| !files.is_empty()),
+                        None => None,
+                    };
+                    let mut all_files = active_files.unwrap_or_else(|| {
+                        let mut files = indexed_coverage(view);
+                        files.extend(new_files.iter().cloned());
+                        files
+                    });
                     all_files.sort_unstable();
                     all_files.dedup();
                     log::info!(

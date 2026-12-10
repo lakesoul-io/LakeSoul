@@ -62,6 +62,8 @@ def _build_shard(
     pk_columns: list[str],
     config: Any,
     rebuild: bool,
+    *,
+    table_id: str | None = None,
 ) -> str:
     """Build one vector index shard through the native PyO3 binding."""
     from ._lib.vector import build_shard_vector_index, rebuild_shard_vector_index
@@ -82,6 +84,7 @@ def _build_shard(
         rebuild_mode=config.get("rebuild_mode", "auto"),
         max_delta_ratio=float(config.get("max_delta_ratio", 1.0)),
         shard_max_delta_ratio=float(config.get("shard_max_delta_ratio", 0.1)),
+        table_id=table_id,
     )
 
 
