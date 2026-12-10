@@ -75,7 +75,7 @@ catalog.create_table(
 
 - **rebalance**：hot cluster > 2×avg 时 split，small cluster < 0.5×avg 时 merge，一次发布内成对完成并保持 nlist；
 - **局部重构（默认路径）**：`vector_index_maintenance=deferred` 的表由 worker 发布带 source proof 的索引；当某个 cluster 的段数超过目标 `K`、delta/base 超阈值或 mutation 记录超阈值时，worker 在同一 generation 内把该 cluster 的 delta run 合并为一份新 segment（原子 layout replacement），**不重写整个 shard**；
-- **整 shard 重训只用于全局漂移**：deferred + balanced 的表只有在 shard 级 `shard_max_delta_ratio` 被超过时才重训全部 centroid（周期性质量重置，阈值是比例、与数据量无关）；inline 表仍按 `max_delta_ratio` 的 cluster 级触发重建，因为其布局没有其他维护者；
+- **整 shard 重训只用于全局漂移**：设置 `LAKESOUL_VECTOR_LOCAL_DRIFT_REWRITE=1` 后，deferred + balanced 的表只有在 shard 级 `shard_max_delta_ratio` 被超过时才重训全部 centroid（阈值是比例、与数据量无关）；该开关默认关闭，保持原有 per-cluster `max_delta_ratio` 语义；
 - **repack**：generation 内 `version > 8`、`mutation_records > 8` 或任一 cluster 段数 > `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2）时，自动把 shard 打包为 1 个 pack（应用 mutation、清空链、generation+1）；
 - **GC**：回收旧 generation 的 pack/segment/staging 对象与不再被任何 commit 引用的 selector。
 

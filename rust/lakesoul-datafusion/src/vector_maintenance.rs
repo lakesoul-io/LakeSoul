@@ -818,9 +818,13 @@ async fn maintain_source_snapshot(
             // balanced policy) therefore rebuild on the shard ratio only; inline
             // tables keep the per-cluster ratio because nothing else maintains
             // their layout.
-            let local_maintenance = table_config.management.shard_max_delta_ratio > 0.0
-                && deferred_worker_owns_index(&properties)
-                && balanced_policy_enabled(&table.properties);
+            // Opt-in: default drift semantics keep the per-cluster rebuild
+            // trigger, so existing table behaviour is unchanged.
+            let local_maintenance =
+                std::env::var("LAKESOUL_VECTOR_LOCAL_DRIFT_REWRITE").is_ok_and(|value| value == "1")
+                    && table_config.management.shard_max_delta_ratio > 0.0
+                    && deferred_worker_owns_index(&properties)
+                    && balanced_policy_enabled(&table.properties);
             let should_rebuild = config.rebuild_mode.eq_ignore_ascii_case("auto")
                 && base.is_some_and(|view| {
                     drift_rebuild_required(

@@ -120,12 +120,12 @@ on every write batch:
   (default `8`) and `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` (default `2`) bound
   object growth and the mutation patch chain; a repack applies the mutations,
   clears the chain and bumps the generation so vector GC can reclaim the old one.
-- On a worker-managed table (`vector_index_maintenance=deferred` with
-  `vector_maintenance_mode=balanced`) localized per-cluster drift is handled by
-  that local rewrite phase. The whole shard is retrained only when the
-  shard-level `shard_max_delta_ratio` is exceeded — a periodic, size-independent
-  quality reset. Inline tables keep the per-cluster `max_delta_ratio` rebuild
-  because no worker maintains their layout.
+- With `LAKESOUL_VECTOR_LOCAL_DRIFT_REWRITE=1` on a worker-managed table
+  (`vector_index_maintenance=deferred` with `vector_maintenance_mode=balanced`),
+  localized per-cluster drift is delegated to that local rewrite phase and the
+  whole shard is retrained only when the shard-level `shard_max_delta_ratio` is
+  exceeded. The switch is off by default so existing per-cluster
+  `max_delta_ratio` semantics are unchanged.
 
 ### Recommended operating model
 
