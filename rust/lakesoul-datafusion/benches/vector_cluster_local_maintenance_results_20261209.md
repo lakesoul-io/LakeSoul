@@ -1199,7 +1199,7 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 | 滚动升级兼容（coverage 字段） | **已复核关闭（无需协议改动）**：`coverage` 只在 coordinator 本地 prepare（`validate_coverage`/exact-rank fallback）消费；worker probe（`NativeBatchShardProbeExec`）不读该字段，旧 worker 忽略未知字段后仍按 segments 正常加载检索；旧 coordinator 的 per-segment `data_files` 在新 worker 侧仍保留给 exact-rank fallback。新增双向 wire 兼容单测 `batch_descriptor_wire_format_is_forward_and_backward_compatible`；跨 `CODEC_VERSION` 大版本仍由既有 codec_version 显式报错 |
 | 1M 未实测重训 | **已关闭**（59.1） |
 | inline 模式未覆盖 | **已覆盖，负结果**（59.2）；建议明确“长跑仅支持 worker 维护模式”，inline 修复另立任务 |
-| 全 workspace cargo test | 仍未全跑；仅相关 crate（datafusion 503 / vector_maintenance 15 / lakesoul-vector 161 / lakesoul-metadata 77 / lakesoul-io 276 + io_contracts 109） |
+| 全 workspace cargo test | **已跑**（18 个 lib 目标；除 postgres-lakesoul 外全绿）。postgres-lakesoul 的 3 个失败已闭环：2 个是 TZ 环境依赖（`TZ=UTC` 通过），1 个是 pgwire/`EXPLAIN ANALYZE` 指标翻倍——**根因已找到并修复（§61）**，修复后 `TZ=UTC cargo test -p postgres-lakesoul --lib` = 408 passed / 1 ignored |
 | 基准产物未入库 | **已关闭**（§58，`benches/vector_upsert_bench_artifacts/`） |
 | 写放大近似口径 | 已给出索引对象 churn 指标（§58）；严格 writer 字节级写放大仍需 writer 侧埋点 |
 | 环境遗留测试表 | 复核后已清理（详见提交记录） |
@@ -1221,14 +1221,51 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 对该确定性失败做了独立排查（临时埋点已回退）：
 - 实际执行路径处理的是 **4 个窗口 / 1000 query**（256+256+256+232），`EXPLAIN ANALYZE` 输出却翻倍（8 窗口 / 2000 query），属于 pgwire EXPLAIN ANALYZE 计划的指标重复计数现象；
 - 关闭 native batch 快照缓存（临时 env）后该测试仍以同样方式失败；本会话的 19 个改动文件均不涉及 pgwire EXPLAIN ANALYZE 执行器；
-- **基线对照（本轮完成）**：在 `origin/main`（`24a41ad56`）worktree 上同一测试 **PASS**（`TZ=UTC`，0.22 s）；在本会话首个提交之前的父提交 `887c2e1e7` 上同一测试 **FAIL**；在 HEAD 上 **FAIL**。即该回归由**本分支更早的向量工作**引入，而不是本轮 upsert compaction/coverage 改动（本会话未触碰该路径），也不是 origin/main 既有问题；
-- 结论：这是分支级、向量 UDTF/native-batch 与 pgwire `EXPLAIN ANALYZE` 指标交互的既有回归（涉及文件自 origin/main 未改，因此根因大概率在分支对 datafusion/向量批处理依赖的改动），需要在本分支历史中二分定位（每个候选 worktree 编译约 4–5 分钟，本轮未做）。该测试只覆盖 `lakesoul_vector_search_batch*` 向量函数，不涉及 pgwire 通用协议语义；本轮未修改测试或 pgwire 执行器。
+- **基线对照**：在 `origin/main`（`24a41ad56`）worktree 上同一测试 **PASS**（`TZ=UTC`，0.22 s）；在本会话首个提交之前的父提交 `887c2e1e7` 上同一测试 **FAIL**；在 HEAD 上 **FAIL**。即该回归由**本分支更早的向量工作**引入，而不是本轮 upsert compaction/coverage 改动，也不是 origin/main 既有问题；
+- **根因已定位并修复（§61）**：`NativeBatchSnapshot::search` 里同时存在“并行 shard 探测”实现和旧的“顺序探测”实现，旧实现没有 `return`，导致**每个窗口把每个 shard 探测两遍**：snapshot 的 windows/queries 计数翻倍（EXPLAIN 8 窗口/2K query），实际只处理 4 窗口/1K query，查询成本也约翻倍。该重复代码由分支 squash `6ad8a2c05` 引入（origin/main 的 `search()` 只有顺序实现）。删除重复顺序体后，该测试通过，`TZ=UTC cargo test -p postgres-lakesoul --lib` = 408 passed / 1 ignored，`lakesoul-datafusion --lib` = 504 passed。仅改向量查询执行，不涉及 pgwire 协议实现或湖仓语义。
 
 Python 侧（本轮部分覆盖）：
 - 纯单元测试 `test_native_batch_benchmark.py`/`test_vector_benchmark_runner.py`/`test_vector_optimization_benchmark.py`：**73 passed / 1 skipped / 39 subtests passed**；
 - `tests/vector/test_vector_index_validation.py` + `test_search_option_validation.py`：修复一个**分支早期提交 `bfabf3a85`（total_bits 1..9）遗留的过期断言**后 **29 passed**。该断言原本要求 5-bit 配置被拒（旧契约只支持 1/3/7-bit），已更新为：10-bit 按新错误信息被拒、5-bit 正常创建；改动仅限测试文件，不涉及 Python API 或生产语义；
 - 其余需要完整 catalog/对象存储环境的 Python 集成测试本轮未运行；Java/Spark/Flink Maven 测试本轮未运行。
 
-未覆盖：严格 writer 字节级写放大仍需 writer 侧埋点；分支早期回归（pgwire `EXPLAIN ANALYZE` 指标翻倍测试）仍需在分支历史中二分定位（origin/main PASS、pre-session `887c2e1e7` FAIL、HEAD FAIL，已确认不是本轮维护改动引入）。
+未覆盖：严格 writer 字节级写放大仍需 writer 侧埋点；Java/Spark/Flink Maven 与其余需要完整环境的 Python 集成测试未运行。
 
 清理：本轮 workspace 测试后共享 PG 中新增的 261 张测试表已清理（`table_info` 回到 4 张）。
+
+## 61. 根因修复：native batch `search()` 内置重复顺序探测（本轮闭环）
+
+### 61.1 根因
+
+`NativeBatchSnapshot::search` 中同时存在两套完整实现：
+
+1. 分支新增的**并行 shard 探测**（`shard_results` + `buffer_unordered(shard_concurrency)`，目标实现）；
+2. 旧的**顺序 shard 探测**体（`for i in 0..self.descriptor.shards.len() { ... }`），它没有被删除、也没有 `return` 拦截。
+
+于是每次搜索先并行探测全部 shard（含 `metrics.windows/queries` +1/+N），然后**又顺序探测一遍**（再 +1/+N），最后用第二遍结果返回。后果：
+
+- pgwire 测试 `native_batch_functions_work_in_final_postgres_session` 的 `EXPLAIN ANALYZE` 报 `batch_windows=8` / `batch_queries=2.00K`（实际执行 4 窗口/1000 query，debug 埋点证实每次 `search()` 前后计数 +2/+2N）；
+- 每次查询约 2 倍 shard 探测开销（第一遍结果被丢弃）；
+- 该重复代码由分支 squash `6ad8a2c05` 引入（`git blame` 显示顺序体 860+ 行为该提交；origin/main 的 `search()` 只有顺序实现）。
+
+### 61.2 修复与验证
+
+修复（commit `8fd80335d`）：保留并行实现，删除重复的顺序体（-76 行）。仅向量查询执行路径；探测的行/结果集不变（第二遍只是重复工作）。
+
+- `TZ=UTC cargo test -p postgres-lakesoul --lib`：**408 passed / 1 ignored**（修复前 3 failed，其中 2 个为 TZ 环境依赖、1 个即此 bug）；
+- `cargo test -p lakesoul-datafusion --lib`：**504 passed**；
+- Python 扩展重建后，SIFT 100k 20 轮基准（200 query/轮、deferred worker、settled probe）结果 `benches/vector_upsert_bench_artifacts/sift_20r_post_dedup_fix.json`：
+
+| 指标 | 修复前（同配置，§59.3） | 修复后 |
+|---|---:|---:|
+| baseline p50/p99/recall | 4.19 / 4.77 / 0.9830 | **2.42 / 4.02 / 0.9830** |
+| 轮次 p50 范围 | 4.14–4.44 ms | **2.19–2.42 ms**（median 2.275） |
+| 轮次 p99 范围 | 5.05–9.22 ms | **2.66–6.93 ms**（median 4.075） |
+| recall 范围 | 0.9824–0.984 | 0.9824–0.984 |
+| after rebuild / after GC p50 | 5.24 / 5.11 ms | **2.31 / 2.66 ms** |
+
+约 **1.85×** 的 warm 延迟下降，recall 与段数结论不变（`max_cluster_segments=1`）。§54–§60 中所有此前基线的 p50 均为此修复前测量，属**保守上界**（结论“p50 不随轮次增长”等仍成立）。
+
+### 61.3 100 轮复跑
+
+修复后已重新启动 SIFT 100 轮基准（同配置），用于刷新 §55 的绝对延迟数字；结果将在完成后补入本节（若环境中断则在下次运行补齐）。
