@@ -100,7 +100,7 @@ measured rounds, on the local RustFS/PostgreSQL setup:
 | `q03` | 1,000 ms | 1,223 ms | 1.22x |
 | `q04` | 399 ms | 916 ms | 2.29x |
 | `q05` | 1,137 ms | 1,463 ms | 1.29x |
-| `q06` | 407 ms | 519 ms | 1.27x |
+| `q06` | 102 ms | 504 ms | 4.96x |
 | `q10` | 757 ms | 1,914 ms | 2.53x |
 | `q19` | 797 ms | 2,065 ms | 2.59x |
 
@@ -113,11 +113,11 @@ stores one accumulator row per group (each aggregate's sum and non-null
 count, in the MV itself, bucketed by the group keys), so a refresh folds the
 1,000-row delta into four state rows: 157 ms against a 964 ms full scan.
 
-`q06` still uses the row-state layout (one global group, behind a computed
-projection), so its refresh is linear in the source as well; it wins only
-because the state columns are narrower than the full scan and aggregation.
-Giving global aggregates and computed projections the same accumulator layout
-is the remaining step for it.
+`q06` is a global aggregate behind a computed projection (`SELECT 1 AS id`),
+which used to take the recompute path: a global group over the whole source
+every round.  It now takes the same accumulator layout under a synthesized
+constant group key, so its refresh folds the delta into the single state row
+and stays flat in the table size (see the scale table below).
 
 `q03`/`q05`/`q10` now beat the full recompute at this delta size.  That is the
 effect of the index-cache fix below: before it, their keyed probes rebuilt the
@@ -157,7 +157,7 @@ round (SF10 uses a 16 GiB cache):
 | Query | SF1 | SF10 |
 |---|---|---|
 | `q01` | 6.14x (157 / 964 ms) | 71.05x (146 / 10,392 ms) |
-| `q06` | 1.27x (407 / 519 ms) | 1.61x (2,825 / 4,553 ms) |
+| `q06` | 4.96x (102 / 504 ms) | 38.47x (116 / 4,478 ms) |
 | `q03` | 1.22x (1,000 / 1,223 ms) | 1.64x (4,599 / 7,530 ms) |
 
 `q01` is the scale proof for the accumulator state: its incremental refresh
@@ -170,12 +170,12 @@ full recompute grows to 7.5 s.  Before the index-cache fix below, the same
 SF10 refresh took 21.8 s (0.38x, or 83 s and 0.08x with the 2 GiB cache)
 because every session rebuilt the per-file indexes.
 
-`q06` barely moves.  Its row-state multi-aggregate view re-reads the state
-rows of the affected groups, and with one global group that is the whole
-60M-row state: both sides grow with the table and the refresh wins only by
-scanning narrower columns.  Giving global aggregates (and the computed
-projection in front of them) the same accumulator layout is the remaining
-step.
+`q06` behaves like `q01` at scale: 116 ms at SF10 against 102 ms at SF1,
+because the refresh folds 1,000 rows into the single accumulator row instead
+of re-reading the state of its one global group (the whole source).  A global
+aggregate over an empty source is still exactly one row (NULL sum, zero
+count); the merge writes it as an insert with NULL measures rather than the
+coalesced zero.
 
 The full-recompute baseline at SF10 also uses the lookup cache path only for
 its scan, so the comparison is not biased by the index fix: both targets read
