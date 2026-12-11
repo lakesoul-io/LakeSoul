@@ -239,16 +239,22 @@ Two honest caveats in the numbers above:
   differ (`16.289894711091513` vs `...517` at SF0.1).  The sums are exact;
   only the division rounding differs, so the harness casts both sides to
   `DECIMAL(28,10)` for the comparison, as TPC-H itself tolerates.
-- `q16` is slower incrementally at this delta size (0.34x at SF1, 0.93x at
-  SF10: 2,027 ms against 1,892 ms full).  Profiled by chain step, the
-  anti-join and distinct steps are flat in the table size; the pair-join
-  step is not (423 ms at SF1, 1,754 ms at SF10).  Inside it, the join pair
-  index is fully re-synced every refresh (410 ms at SF10: the staleness
-  check compares global latest timestamps, which a small delta almost
-  always loses), and applying the delta to the two join side-state tables
-  costs another ~1,050 ms.  Fixing the pair-index staleness check is the
-  known next step; it would also benefit `q12`/`q14`, the other pair-join
-  derived steps.
+- `q16` was slower incrementally at this delta size (0.34x at SF1, 0.93x at
+  SF10) before a pair-index fix.  Profiled by chain step, the anti-join and
+  distinct steps are flat in the table size; the pair-join step was not
+  (423 ms at SF1, 1,754 ms at SF10), split between a full pair-index
+  re-sync every refresh (410 ms at SF10) and join side-state delta
+  application (~1,050 ms, mostly the first incremental round's cold
+  indexes; the warm round's side-state work is ~125 ms).  The re-sync was a
+  staleness-check artifact: it compared global latest partition
+  timestamps, but the index is appended just *before* the output in the
+  same refresh, so it always looked older and was judged stale after every
+  successful refresh.  Mirror currency is now judged by epoch watermark
+  (max `__ivm_epoch` over current rows, which a lagging mirror cannot
+  reach).  At SF10 `q16` then measures 947 ms against 1,971 ms full
+  (2.08x; the two measured rounds are 2,278 ms cold and 947 ms warm); at
+  SF1 it remeasures at 682 ms (0.36x), where the full recompute is only
+  242 ms.  `q12`/`q14`, the other pair-join derived steps, share the fix.
 
 ## Coverage matrix
 
