@@ -1530,3 +1530,22 @@ CI 对应：`.github/workflows/maven-test.yml`（构建 Rust `.so` 后跑 Spark/
 - SIFT 100k → 600k（1000 轮 × 1500 upsert，500 append/轮）、deferred+balanced daemon、`--vector-gc-auto=true`、每轮 100 query、nprobe=128、nlist=1024、`shard_max_delta_ratio=0.1`、K=2；
 - 启动前清理旧基准对象/表，运行中每 5 分钟采样磁盘/轮次/daemon；
 - 逐轮 recall/p50/p99、写放大、GC 回收、重训次数将在跑完后补入本节。
+
+### 67.7 长稳测试暴露的两个根因与修复
+
+**A. mmap 数量耗尽（已根因修复）**
+
+- 现象：r3/r4/r5 长跑分别在 ~140 轮失败：numpy 65MB / Rust 16MB 分配失败，进程 RSS 仅 ~3.7GB、机器可用内存 40GB+；不是普通 OOM。
+- 根因：`lakesoul-vector` 的 L2 索引段缓存为每个缓存 segment 文件保留一个 `mmap`（`SegmentMapping = Arc<Mmap>`），且全局 `segment_mappings()` **无上限、永不淘汰**。1GiB 字节预算装 ~15KB 的小段 -> 峰值得 6 万+ 映射，正好耗尽 `vm.max_map_count=65530`；映射耗尽后任何新 mmap（包括 numpy/Rust 大分配）都报 ENOMEM。
+- 实测证据：r5 第 54 轮 maps=27,048；r6 用 `LAKESOUL_INDEX_SSD_BYTES=256MiB` 后 maps 平台在 ~17.7k；r4 第 140 轮失败前 maps 已接近 65k。
+- 修复：`SegmentMappingCache` 改为**有界 LRU**（默认 4096 个映射，`LAKESOUL_SEGMENT_MAPPING_LIMIT` 可覆盖 64..16384），淘汰只丢缓存快路径、不失效查询仍持有的 Arc；新增 `segment_mapping_stats()` 与 LRU 单测。修复后 1GiB 字节缓存也不会再耗尽系统映射数。
+- 验证：`lakesoul-vector --lib` 162 passed（含新增单测）；重编扩展后需用默认 1GiB 缓存跑长稳，确认 maps 平台 ≤ 4096。
+
+**B. auto-GC 在长跑中一直 deferred（已定位，修复方案在验证中）**
+
+- 现象：daemon 的 `VECTOR_GC_AUTO` 每次 `shards=1 deferred_shards=1 objects_deleted=0`，即使过了 1 小时 grace 也不删除。
+- 根因 1：`retire_vector_objects_inner` 里 `vector_gc_history_fits()` 有 **1024 commits / 16 MiB segments-json** 预算；deferred 维护每轮 local fold 写一条含 1k+ segment 描述的 commit，长跑 ~500 commits 后 `octet_length(segments::text)` 达 **124 MB**，直接超预算 -> 每次保守返回 `None`。
+- 根因 2（设计层）：向量 GC 协议**刻意排除 same-generation replacement objects** 与 mutation sidecars；只回收 generation < cutoff 的对象。局部折叠在同一 generation 内产生的旧 pack 必须等 generation 切换后才可回收。因此 auto-GC 只解决“旧 generation”，same-gen churn 依赖重训周期 + 显式 GC。
+- 影响：r6 桶在 128 轮时已 1.4GB+，若完全不回收，1000 轮峰值约 10-15GB（磁盘 34G 仍可容纳，但必须记录并有运维兜底）。
+- 修复方向：worker 周期性执行分页显式 GC（`--gc-vector-index-pages --apply-vector-gc`），并让 auto-GC 在 history 超预算时走 bounded commit 修剪/分页准入，而不是整轮放弃；same-generation 对象需要单独的 retirement proof（更大改动，先以显式 GC/重训回收，文档明确）。
+- 长跑收尾的显式 GC（grace=0, keep_generations=1）仍会删除旧 generation 并给出 after-GC 体积；§67.5 将列 bucket/live/after-GC 三组数字并注明 auto-GC 在此负载下的限制。

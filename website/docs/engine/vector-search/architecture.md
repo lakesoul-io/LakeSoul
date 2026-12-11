@@ -401,6 +401,7 @@ layout.
 
 - Granularity is a **whole index file** (segment / mutation sidecar), not a 4 MiB data page.
 - `LAKESOUL_INDEX_SSD_BYTES` is the L2 budget: it defaults to **1 GiB** when the vector cache is enabled (unless set explicitly); `0` disables it. `LAKESOUL_INDEX_SSD_DIR` defaults to `<LAKESOUL_CACHE_PATH>/index-cache`.
+- Retained `mmap`s are a **bounded LRU** (default 4096 mappings; `LAKESOUL_SEGMENT_MAPPING_LIMIT` overrides 64..16384). The byte budget alone is unsafe: a 1 GiB cache of small (~15 KB) IVF segments would otherwise hold tens of thousands of mappings and hit the process/OS `vm.max_map_count` (commonly 65530), after which unrelated allocations fail. Evicted entries are re-mapped on demand.
 - Build writes segments into this cache; reads `mmap` the local file when present and fall back to the object store otherwise.
 - Single-segment cluster with a cache hit: L1 keeps only the core and candidate ex bytes are sliced zero-copy; multi-segment (base + delta) clusters or cache misses decode resident.
 - Writes go through a temporary file, `fsync` and atomic `rename`; eviction unlinks the file; after a restart the directory is adopted lazily and trimmed to the budget.

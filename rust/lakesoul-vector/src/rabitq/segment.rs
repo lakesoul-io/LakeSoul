@@ -278,18 +278,106 @@ pub struct SegmentCacheStats {
 /// an external `rm` of the cache directory cannot break demand reads.
 pub type SegmentMapping = Arc<memmap2::Mmap>;
 
-fn segment_mappings() -> &'static Mutex<HashMap<String, SegmentMapping>> {
-    static MAPS: OnceLock<Mutex<HashMap<String, SegmentMapping>>> = OnceLock::new();
-    MAPS.get_or_init(|| Mutex::new(HashMap::new()))
+/// Default cap on simultaneously retained segment mappings.
+///
+/// Every cached segment file used to keep one `mmap` for the whole process
+/// lifetime.  Small IVF segments are only a few KB, so a 1 GiB byte cache could
+/// hold tens of thousands of mappings and exhaust the usual
+/// `vm.max_map_count = 65530`; once the map count is exhausted, *any* later
+/// allocation that needs a fresh mapping (including unrelated Rust or NumPy
+/// buffers) fails with an out-of-memory error.  The mapping cache is therefore
+/// bounded by count as well as the byte cache that feeds it; evicted entries
+/// are simply re-mapped on the next demand read.
+const DEFAULT_MAX_SEGMENT_MAPPINGS: usize = 4096;
+
+/// Override the retained-mapping cap with `LAKESOUL_SEGMENT_MAPPING_LIMIT`
+/// (`64..=16384`); other values fall back to the default.
+fn max_segment_mappings() -> usize {
+    std::env::var("LAKESOUL_SEGMENT_MAPPING_LIMIT")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (64..=16384).contains(value))
+        .unwrap_or(DEFAULT_MAX_SEGMENT_MAPPINGS)
+}
+
+/// Bounded LRU of live segment mappings.  The mapping is only a fast path:
+/// dropping the cache entry does not invalidate clones still held by a query.
+struct SegmentMappingCache {
+    maps: HashMap<String, (SegmentMapping, u64)>,
+    tick: u64,
+    limit: usize,
+}
+
+impl SegmentMappingCache {
+    fn new() -> Self {
+        Self {
+            maps: HashMap::new(),
+            tick: 0,
+            limit: max_segment_mappings(),
+        }
+    }
+
+    fn get(&mut self, cache_key: &str) -> Option<SegmentMapping> {
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let (mapping, used) = self.maps.get_mut(cache_key)?;
+        *used = tick;
+        Some(Arc::clone(mapping))
+    }
+
+    fn insert(&mut self, cache_key: String, mapping: SegmentMapping) {
+        self.tick = self.tick.wrapping_add(1);
+        self.maps.insert(cache_key, (mapping, self.tick));
+        while self.maps.len() > self.limit {
+            let Some(oldest) = self
+                .maps
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.maps.remove(&oldest);
+        }
+    }
+
+    fn stats(&self) -> SegmentMappingStats {
+        SegmentMappingStats {
+            cached: self.maps.len(),
+            limit: self.limit,
+        }
+    }
+}
+
+fn segment_mappings() -> &'static Mutex<SegmentMappingCache> {
+    static MAPS: OnceLock<Mutex<SegmentMappingCache>> = OnceLock::new();
+    MAPS.get_or_init(|| Mutex::new(SegmentMappingCache::new()))
+}
+
+/// Diagnostics for the retained-mapping cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SegmentMappingStats {
+    pub cached: usize,
+    pub limit: usize,
+}
+
+/// Current retained-mapping cache size and cap.
+pub fn segment_mapping_stats() -> SegmentMappingStats {
+    match segment_mappings().lock() {
+        Ok(cache) => cache.stats(),
+        Err(poisoned) => poisoned.into_inner().stats(),
+    }
 }
 
 /// Memory-map a cached segment and validate the embedded key. Map failures
 /// (missing/short/mismatched file) simply disable demand reads for that file.
+/// The retained mappings are bounded by `LAKESOUL_SEGMENT_MAPPING_LIMIT`
+/// (default 4096), so a long-running process cannot exhaust the OS map limit.
 pub fn map_cached_segment(cache_key: &str) -> Option<SegmentMapping> {
-    if let Ok(maps) = segment_mappings().lock()
+    if let Ok(mut maps) = segment_mappings().lock()
         && let Some(mapping) = maps.get(cache_key)
     {
-        return Some(Arc::clone(mapping));
+        return Some(mapping);
     }
     let path = cached_segment_path(cache_key)?;
     let file = std::fs::File::open(path).ok()?;
@@ -2069,6 +2157,39 @@ mod tests {
         cache.insert("big".into(), path, 50); // > capacity/4
         assert!(cache.entries.is_empty());
         assert_eq!(cache.used, 0);
+    }
+
+    #[test]
+    fn segment_mapping_cache_is_bounded_lru() {
+        use super::{SegmentMapping, SegmentMappingCache, SegmentMappingStats};
+        use std::io::Write as _;
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"segment-mapping-cache-test").unwrap();
+        file.as_file().sync_all().unwrap();
+        let mapping: SegmentMapping =
+            std::sync::Arc::new(unsafe { memmap2::Mmap::map(file.as_file()).unwrap() });
+        let mut cache = SegmentMappingCache {
+            maps: Default::default(),
+            tick: 0,
+            limit: 2,
+        };
+        cache.insert("a".into(), mapping.clone());
+        cache.insert("b".into(), mapping.clone());
+        // Touch `a` so `b` becomes the least recently used entry.
+        assert!(cache.get("a").is_some());
+        cache.insert("c".into(), mapping);
+        assert_eq!(cache.maps.len(), 2);
+        assert!(cache.get("a").is_some());
+        assert!(cache.get("c").is_some());
+        assert!(cache.get("b").is_none());
+        assert_eq!(
+            cache.stats(),
+            SegmentMappingStats {
+                cached: 2,
+                limit: 2
+            }
+        );
     }
 
 }

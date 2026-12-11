@@ -292,6 +292,7 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 
 - 缓存粒度是**整个索引文件**（segment / mutation），不是 4 MiB 数据页；
 - `LAKESOUL_INDEX_SSD_BYTES` 是 L2 容量：向量缓存开启时默认 **1GiB**（未显式设置时），设 `0` 关闭；目录 `LAKESOUL_INDEX_SSD_DIR` 默认 `<LAKESOUL_CACHE_PATH>/index-cache`；
+- 保留的 `mmap` 数量默认有界（LRU 上限 4096，可用 `LAKESOUL_SEGMENT_MAPPING_LIMIT` 覆盖 64..16384）。只看字节预算不安全：1GiB 缓存装大量小（~15KB）IVF 段会保留数万个映射，可能耗尽 `vm.max_map_count`（常见 65530），之后任何需要新映射的分配都会失败；被淘汰的映射会在下次按需重新建立；
 - build 阶段会把 segment 同步写入该缓存；读取时优先 mmap 本地文件，命中失败再回源对象存储；
 - 单 segment 簇且文件命中：L1 只保留 core（binary/ids/标量），候选 ex 按偏移从 mmap 零拷贝切片；多 segment（base + delta）簇或文件未命中：整段 resident 解码；
 - 写入流程：临时文件 → `fsync` → 原子 `rename`；eviction 删除本地文件；启动时惰性 adopt，按预算裁剪；
