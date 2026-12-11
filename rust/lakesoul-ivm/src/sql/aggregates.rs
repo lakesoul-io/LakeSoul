@@ -613,6 +613,34 @@ fn hoisted_expressions(plan: &LogicalPlan) -> HashMap<String, Expr> {
     exprs
 }
 
+/// The alias a computed grouping key carries when no projection above the
+/// aggregate names it: a hoisted alias whose expression is the key, or the
+/// aggregate output field's own name when it is a plain identifier (an
+/// unaliased key's field name is the expression text, which the identifier
+/// check rejects).
+fn computed_group_key_alias(
+    aggregate: &datafusion::logical_expr::Aggregate,
+    index: usize,
+    expr: &Expr,
+    hoisted: &HashMap<String, Expr>,
+) -> Option<String> {
+    for (name, value) in hoisted {
+        if resolve_hoisted(value, hoisted) == *expr {
+            return Some(name.clone());
+        }
+    }
+    let field = aggregate.schema.fields().get(index)?;
+    let name = field.name();
+    let identifier = name
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_');
+    identifier.then(|| name.clone())
+}
+
 /// Replace the hoisted aliases a predicate refers to by their expressions.
 fn resolve_hoisted(expr: &Expr, hoisted: &HashMap<String, Expr>) -> Expr {
     resolve_hoisted_with(expr, hoisted, &mut std::collections::HashSet::new())
@@ -907,6 +935,18 @@ fn analyze_grouping_sets(
                     .unwrap_or_else(|| column.name.clone()),
                 _ => projection
                     .and_then(|projection| projection_alias(projection, expr))
+                    .or_else(|| {
+                        let index = aggregate
+                            .group_expr
+                            .iter()
+                            .position(|group| strip_alias(group) == strip_alias(expr))?;
+                        computed_group_key_alias(
+                            aggregate,
+                            index,
+                            strip_alias(expr),
+                            &hoisted_expressions(&aggregate.input),
+                        )
+                    })
                     .ok_or_else(|| unsupported("GROUP BY expressions need an alias"))?,
             };
             let rendered = match strip_alias(expr) {
@@ -1227,7 +1267,7 @@ pub(super) fn analyze_aggregate(
 
     let mut group_keys = Vec::with_capacity(aggregate.group_expr.len());
     let mut group_exprs = Vec::with_capacity(aggregate.group_expr.len());
-    for expr in &aggregate.group_expr {
+    for (index, expr) in aggregate.group_expr.iter().enumerate() {
         // The select alias names the materialized key column.
         let alias = projection.and_then(|projection| projection_alias(projection, expr));
         let mut inner = expr;
@@ -1249,7 +1289,14 @@ pub(super) fn analyze_aggregate(
                 group_exprs.push(column.name.clone());
             }
             other => {
+                // The optimizer may substitute a derived projection's
+                // expression into the grouping key, leaving no alias above
+                // the aggregate; the aggregate's own output field still
+                // carries the subquery alias name.
                 let name = alias
+                    .or_else(|| {
+                        computed_group_key_alias(aggregate, index, other, &hoisted_exprs)
+                    })
                     .ok_or_else(|| unsupported("GROUP BY expressions need an alias"))?;
                 let resolved = resolve_hoisted(other, &hoisted_exprs);
                 group_keys.push(name);

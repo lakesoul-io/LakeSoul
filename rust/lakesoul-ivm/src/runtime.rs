@@ -443,6 +443,9 @@ pub enum ViewSpec {
         /// The non-equality pair conditions.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         conditions: Vec<MultiJoinCondition>,
+        /// The residual predicates over the joined rows.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pair_filters: Vec<MultiJoinPairFilter>,
         /// Every key comparison matches NULL with NULL (`IS NOT DISTINCT
         /// FROM`); the optimizer keeps the marker uniform across a chain.
         #[serde(default)]
@@ -2413,6 +2416,67 @@ pub(crate) fn expression_type(
     Ok((data_type, nullable))
 }
 
+/// The type and nullability of a materialized key or row-projection
+/// expression.
+///
+/// [`expression_type`] reports every scalar function's result as nullable,
+/// even a strict one over NOT NULL inputs (`extract(year FROM d)` over a
+/// `NOT NULL` date).  A group key becomes a primary key, and a keyed table
+/// cannot hold a nullable key column, so tighten the nullability when the
+/// expression is provably strict: every referenced column is non-nullable
+/// and the tree contains only strict constructs (casts, binary operators,
+/// `LIKE`, `BETWEEN`, null-safe comparisons and `date_part`).
+pub(crate) fn key_expression_type(
+    source_schema: &Schema,
+    expression: &str,
+) -> Result<(DataType, bool)> {
+    let (data_type, nullable) = expression_type(source_schema, expression)?;
+    if !nullable {
+        return Ok((data_type, nullable));
+    }
+    let context = refresh_session();
+    let df_schema = DFSchema::try_from(source_schema.clone())
+        .map_err(|error| report!("invalid source schema: {error}"))?;
+    let Ok(parsed) = context.state().create_logical_expr(expression, &df_schema) else {
+        return Ok((data_type, nullable));
+    };
+    let mut strict = true;
+    let _ = parsed.apply(|node| {
+        use datafusion::prelude::Expr;
+        match node {
+            Expr::Column(column) => {
+                if !source_schema
+                    .field_with_name(&column.name)
+                    .is_ok_and(|field| !field.is_nullable())
+                {
+                    strict = false;
+                }
+            }
+            Expr::Literal(value, _) => {
+                if value.is_null() {
+                    strict = false;
+                }
+            }
+            Expr::Alias(_)
+            | Expr::Cast(_)
+            | Expr::BinaryExpr(_)
+            | Expr::Like(_)
+            | Expr::Negative(_)
+            | Expr::Between(_) => {}
+            Expr::ScalarFunction(function) => {
+                if function.func.name() != "date_part" {
+                    strict = false;
+                }
+            }
+            _ => {
+                strict = false;
+            }
+        }
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    });
+    Ok((data_type, nullable && !strict))
+}
+
 /// The non-nullable group key fields taken from the source schema.
 fn key_fields(source_schema: &Schema, group_keys: &[String]) -> Result<Vec<Arc<Field>>> {
     group_keys
@@ -2454,7 +2518,7 @@ fn group_key_fields(
             {
                 return Ok(Arc::new(field.clone()) as arrow_schema::FieldRef);
             }
-            let (data_type, nullable) = expression_type(source_schema, expression)?;
+            let (data_type, nullable) = key_expression_type(source_schema, expression)?;
             Ok(Arc::new(Field::new(key, data_type, nullable)) as arrow_schema::FieldRef)
         })
         .collect()
@@ -5164,6 +5228,7 @@ impl IvmRuntime {
                 keys,
                 columns,
                 conditions,
+                pair_filters,
                 null_safe,
             } => {
                 let mut tables = Vec::with_capacity(sources.len());
@@ -5178,6 +5243,7 @@ impl IvmRuntime {
                     keys: keys.clone(),
                     columns: columns.clone(),
                     conditions: conditions.clone(),
+                    pair_filters: pair_filters.clone(),
                     null_safe: *null_safe,
                 })
             }
@@ -7649,6 +7715,44 @@ mod type_encoding_tests {
         .unwrap();
         assert_eq!(fields[0].name(), "spec_name");
         assert_eq!(fields[0].data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn a_strict_key_expression_over_not_null_columns_is_not_nullable() {
+        let schema = Schema::new(vec![
+            Field::new("d", DataType::Date32, false),
+            Field::new("v", DataType::Int64, false),
+        ]);
+        let fields = group_key_fields(
+            &schema,
+            &["yr".to_string()],
+            &["extract(year FROM d)".to_string()],
+        )
+        .unwrap();
+        assert!(!fields[0].is_nullable(), "{fields:?}");
+
+        // A nullable input keeps the key nullable.
+        let schema = Schema::new(vec![
+            Field::new("d", DataType::Date32, true),
+            Field::new("v", DataType::Int64, false),
+        ]);
+        let fields = group_key_fields(
+            &schema,
+            &["yr".to_string()],
+            &["extract(year FROM d)".to_string()],
+        )
+        .unwrap();
+        assert!(fields[0].is_nullable(), "{fields:?}");
+
+        // A CASE can produce NULL, so it stays nullable even over NOT NULL
+        // inputs.
+        let fields = group_key_fields(
+            &schema,
+            &["k".to_string()],
+            &["CASE WHEN v > 0 THEN v END".to_string()],
+        )
+        .unwrap();
+        assert!(fields[0].is_nullable(), "{fields:?}");
     }
 }
 

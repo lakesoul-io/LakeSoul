@@ -5,6 +5,7 @@
 //! The multi-way join analyzer: flattening a join tree into one chain.
 
 use super::*;
+use crate::runtime::MultiJoinPairFilter;
 
 /// Whether the join tree has more than the two sources of a plain pair join.
 pub(super) fn join_tree_has_multiple_sources(join: &Join) -> bool {
@@ -29,6 +30,7 @@ struct FlatJoin<'a> {
     inputs: Vec<JoinInput<'a>>,
     keys: Vec<MultiJoinKey>,
     conditions: Vec<MultiJoinCondition>,
+    pair_filters: Vec<MultiJoinPairFilter>,
     /// The number of computed join keys materialized so far (they are named
     /// by their index, see [`join_key_expression_name`]).
     expression_keys: usize,
@@ -45,6 +47,7 @@ fn flatten_join_tree<'a>(
         inputs: Vec::new(),
         keys: Vec::new(),
         conditions: Vec::new(),
+        pair_filters: Vec::new(),
         expression_keys: 0,
     };
     flatten_join_node(plan, tables, &mut flat)?;
@@ -364,12 +367,16 @@ fn classify_multi_conjunct(
     // Every referenced column must belong to one source.
     let mut referenced: Vec<usize> = Vec::new();
     let mut failure: Option<rootcause::Report> = None;
+    let mut columns: Vec<(Column, usize)> = Vec::new();
     let _ = conjunct.apply(|node| {
         if let Expr::Column(column) = node {
             match source_of_multi(&flat.inputs, column, limit) {
                 Ok(index) => {
                     if !referenced.contains(&index) {
                         referenced.push(index);
+                    }
+                    if !columns.iter().any(|(existing, _)| existing == column) {
+                        columns.push((column.clone(), index));
                     }
                 }
                 Err(error) => failure = Some(error),
@@ -387,9 +394,60 @@ fn classify_multi_conjunct(
             Some(combine_filter(flat.inputs[index].filter.take(), rendered));
         Ok(())
     } else {
-        Err(unsupported(
-            "a three or more table join condition must compare two columns",
-        ))
+        // A residual predicate over several sources becomes a pair filter
+        // over the joined frame (for example Q7's
+        // `(n1 = 'FRANCE' AND n2 = 'GERMANY') OR ...` nation pairing).
+        // Aggregates, windows and subqueries cannot be evaluated there.
+        let mut invalid = false;
+        let _ = conjunct.apply(|node| {
+            if matches!(
+                node,
+                Expr::AggregateFunction(_)
+                    | Expr::WindowFunction(_)
+                    | Expr::ScalarSubquery(_)
+                    | Expr::Exists(_)
+            ) {
+                invalid = true;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        if invalid {
+            return Err(unsupported(
+                "a three or more table join condition is not a plain predicate",
+            ));
+        }
+        let renamed = conjunct
+            .clone()
+            .transform_down(|node| match &node {
+                Expr::Column(column) => {
+                    let alias = columns
+                        .iter()
+                        .find(|(existing, _)| existing == column)
+                        .map(|(_, source)| {
+                            crate::runtime::multi_join_column_alias(*source, &column.name)
+                        });
+                    match alias {
+                        Some(alias) => Ok(Transformed::yes(Expr::Column(
+                            datafusion::common::Column::from_name(alias),
+                        ))),
+                        None => Ok(Transformed::no(node)),
+                    }
+                }
+                _ => Ok(Transformed::no(node)),
+            })
+            .map_err(|error| {
+                unsupported(format!("a join condition predicate: {error}"))
+            })?;
+        let expr = render_filter(&renamed.data)?;
+        let filter_columns = columns
+            .iter()
+            .map(|(column, source)| (*source, column.name.clone()))
+            .collect::<Vec<_>>();
+        flat.pair_filters.push(MultiJoinPairFilter {
+            expr,
+            columns: filter_columns,
+        });
+        Ok(())
     }
 }
 
@@ -428,13 +486,38 @@ pub(super) fn analyze_multi_join(
     }
     let mut columns = Vec::new();
     let mut names = Vec::new();
-    let mut push_column = |source: usize, column: String, name: String| -> Result<()> {
-        if names.contains(&name) {
-            return Err(unsupported(format!(
-                "multi-table join output column {name} is materialized twice; \
-                 add distinct aliases"
-            )));
-        }
+    let mut push_column = |source: usize,
+                           column: String,
+                           name: String,
+                           qualified: Option<String>|
+     -> Result<()> {
+        let name = if names.contains(&name) {
+            // A derived step has no user to alias a collision (two
+            // sources carrying the same column name, like both sides of
+            // a self-join on `nation`): materialize the later one under
+            // its qualified name.  A user statement keeps the error.
+            if !request.derived {
+                return Err(unsupported(format!(
+                    "multi-table join output column {name} is materialized twice; \
+                         add distinct aliases"
+                )));
+            }
+            let mut fallback = match &qualified {
+                Some(qualified) => format!("{qualified}_{name}"),
+                None => format!("{name}_{source}"),
+            };
+            let mut suffix = source;
+            while names.contains(&fallback) {
+                suffix += 1;
+                fallback = match &qualified {
+                    Some(qualified) => format!("{qualified}_{name}_{suffix}"),
+                    None => format!("{name}_{suffix}"),
+                };
+            }
+            fallback
+        } else {
+            name
+        };
         names.push(name.clone());
         columns.push(MultiJoinColumn {
             source,
@@ -454,7 +537,15 @@ pub(super) fn analyze_multi_join(
                     Expr::Alias(alias) => alias.name.clone(),
                     _ => column.name.clone(),
                 };
-                push_column(source, column.name.clone(), name)?;
+                push_column(
+                    source,
+                    column.name.clone(),
+                    name,
+                    column
+                        .relation
+                        .as_ref()
+                        .map(|relation| relation.table().to_string()),
+                )?;
             }
         }
         None => {
@@ -466,7 +557,12 @@ pub(super) fn analyze_multi_join(
                     field.name(),
                 );
                 let source = source_of_multi(&flat.inputs, &column, flat.inputs.len())?;
-                push_column(source, field.name().clone(), field.name().clone())?;
+                push_column(
+                    source,
+                    field.name().clone(),
+                    field.name().clone(),
+                    qualifier.map(|qualifier| qualifier.table().to_string()),
+                )?;
             }
         }
     }
@@ -489,6 +585,7 @@ pub(super) fn analyze_multi_join(
         keys: flat.keys,
         columns,
         conditions: flat.conditions,
+        pair_filters: flat.pair_filters,
         null_safe,
     })
 }
@@ -613,6 +710,15 @@ pub(super) fn analyze_lookup_chain(
     {
         return Err(derived_source_error("a lookup chain step", &outer.left));
     }
+    // A semi/anti join over a compound left side (a decorrelated
+    // `EXISTS`/`NOT IN` over a join tree) is its own derived step: cut the
+    // left side so it materializes first, then the two-source semi/anti
+    // path handles the step over the derived table.
+    if matches!(outer.join_type, JoinType::LeftSemi | JoinType::LeftAnti)
+        && chain_side_is_derived(&outer.left)
+    {
+        return Err(derived_source_error("a semi/anti join side", &outer.left));
+    }
     // Collect the left-deep steps from the outermost join inward.  The
     // aliases are kept: the base alias names its columns in the step keys.
     let mut joins = vec![outer];
@@ -632,6 +738,13 @@ pub(super) fn analyze_lookup_chain(
                 // a left-deep lookup chain: materialize it as a derived step
                 // for the two-source outer-join paths.
                 if matches!(join.join_type, JoinType::Right | JoinType::Full) {
+                    return Err(derived_source_error("a lookup chain step", node));
+                }
+                // A semi/anti step in the middle of the chain likewise
+                // materializes as its own derived step; its compound left
+                // side is cut by the outermost-step rule when it is
+                // analyzed on its own.
+                if matches!(join.join_type, JoinType::LeftSemi | JoinType::LeftAnti) {
                     return Err(derived_source_error("a lookup chain step", node));
                 }
                 joins.push(join);

@@ -736,12 +736,21 @@ fn rename_derived_columns(
         .transform_up(|node| {
             node.map_expressions(|expr| {
                 let renamed = expr.transform_down(|node| match &node {
-                    Expr::Column(column) => match mapping.get(&column.name) {
-                        Some(name) => Ok(Transformed::yes(Expr::Column(
-                            datafusion::common::Column::from_name(name),
-                        ))),
-                        None => Ok(Transformed::no(node)),
-                    },
+                    Expr::Column(column) => {
+                        // A qualified mapping key (`n1.n_name`) wins over the
+                        // bare name, so two sources carrying one column name
+                        // rename to their own materialized columns.
+                        let qualified = column.to_string();
+                        match mapping
+                            .get(&qualified)
+                            .or_else(|| mapping.get(&column.name))
+                        {
+                            Some(name) => Ok(Transformed::yes(Expr::Column(
+                                datafusion::common::Column::from_name(name),
+                            ))),
+                            None => Ok(Transformed::no(node)),
+                        }
+                    }
                     _ => Ok(Transformed::no(node)),
                 })?;
                 Ok(renamed)
@@ -993,6 +1002,82 @@ fn derived_output_mapping(
             }
         }
         return Ok(mapping);
+    }
+    if let ViewSpec::Join {
+        join_keys,
+        right_keys,
+        ..
+    } = spec
+    {
+        // An inner join materializes each key pair once, under the left
+        // name; the right name the subplan carries is the same value on
+        // every matched row, so map it onto the left name's column.
+        let mut mapping = Vec::with_capacity(fields.len());
+        for field in fields.iter() {
+            let name = field.name();
+            let column = match right_keys
+                .iter()
+                .position(|right| right == name)
+                .filter(|_| !join_keys.contains(name))
+            {
+                Some(index) => join_keys
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| name.clone()),
+                None => name.clone(),
+            };
+            mapping.push((name.clone(), column));
+        }
+        return Ok(mapping);
+    }
+    if let ViewSpec::MultiJoin { columns, .. } = spec {
+        // The multi-join materializes the join's fields in order; the
+        // subplan may still carry the computed projection above it (whose
+        // aliased outputs have a different count), so zip against the join
+        // schema when the top schema does not line up.  A field whose
+        // unqualified name collided with an earlier source's carries its
+        // qualified name (`n1.n_name`), which the rename matches on.
+        let mut schemas = vec![subplan.schema().clone()];
+        let mut node = subplan;
+        while let LogicalPlan::Projection(projection) = peel(node) {
+            node = &projection.input;
+        }
+        if let LogicalPlan::Join(join) = peel(node) {
+            schemas.push(join.schema.clone());
+        }
+        for schema in &schemas {
+            // A coincidental length match is not alignment: the columns
+            // must carry each field's name (the projection branch) or its
+            // source column name (the bare-join branch).
+            let aligned = schema.fields().len() == columns.len()
+                && schema.iter().zip(columns).all(|((_, field), column)| {
+                    column.name == *field.name() || column.column == *field.name()
+                });
+            if aligned {
+                // Only a name two sources share needs its qualified key to
+                // disambiguate the rename; every other field keeps the
+                // plain identity mapping, so a collision-free join derives
+                // exactly as before.
+                let mut counts: HashMap<String, usize> = HashMap::new();
+                for (_, field) in schema.iter() {
+                    *counts.entry(field.name().clone()).or_default() += 1;
+                }
+                return Ok(schema
+                    .iter()
+                    .zip(columns)
+                    .map(|((qualifier, field), column)| {
+                        let name = match qualifier {
+                            Some(_) if counts.get(field.name().as_str()) == Some(&1) => {
+                                field.name().clone()
+                            }
+                            Some(qualifier) => format!("{qualifier}.{}", field.name()),
+                            None => field.name().clone(),
+                        };
+                        (name, column.name.clone())
+                    })
+                    .collect());
+            }
+        }
     }
     if let ViewSpec::LookupChain { output_columns, .. } = spec
         && fields.len() == output_columns.len()

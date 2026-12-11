@@ -182,7 +182,7 @@ pub fn row_expr_mv_schema_for(
         }
         let mut fields = Vec::with_capacity(columns.len());
         for (column, expression) in columns.iter().zip(&exprs) {
-            let (data_type, nullable) = expression_type(source_schema, expression)?;
+            let (data_type, nullable) = key_expression_type(source_schema, expression)?;
             fields.push(Arc::new(Field::new(column, data_type, nullable)));
         }
         fields

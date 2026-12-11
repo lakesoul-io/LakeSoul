@@ -71,6 +71,17 @@ pub struct MultiJoinColumn {
     pub name: String,
 }
 
+/// A residual predicate over the joined rows of a multi-way join: rendered
+/// over the intermediate `__c{source}_{column}` aliases, with the columns
+/// it reads so the frame builder projects them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiJoinPairFilter {
+    /// The rendered predicate over the intermediate column aliases.
+    pub expr: String,
+    /// The `(source, column)` pairs the predicate reads.
+    pub columns: Vec<(usize, String)>,
+}
+
 /// One non-equality condition between two sources of a multi-way join.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MultiJoinCondition {
@@ -209,6 +220,8 @@ pub struct MultiJoinView {
     pub columns: Vec<MultiJoinColumn>,
     /// The non-equality pair conditions.
     pub conditions: Vec<MultiJoinCondition>,
+    /// The residual predicates over the joined rows.
+    pub pair_filters: Vec<MultiJoinPairFilter>,
     /// Every key comparison matches NULL with NULL.
     pub null_safe: bool,
 }
@@ -230,6 +243,7 @@ impl MultiJoinView {
             keys,
             columns,
             conditions: Vec::new(),
+            pair_filters: Vec::new(),
             null_safe: false,
         }
     }
@@ -243,6 +257,12 @@ impl MultiJoinView {
     /// The non-equality pair conditions.
     pub fn with_conditions(mut self, conditions: Vec<MultiJoinCondition>) -> Self {
         self.conditions = conditions;
+        self
+    }
+
+    /// The residual predicates over the joined rows.
+    pub fn with_pair_filters(mut self, pair_filters: Vec<MultiJoinPairFilter>) -> Self {
+        self.pair_filters = pair_filters;
         self
     }
 
@@ -267,13 +287,14 @@ impl MultiJoinView {
             keys: self.keys.clone(),
             columns: self.columns.clone(),
             conditions: self.conditions.clone(),
+            pair_filters: self.pair_filters.clone(),
             null_safe: self.null_safe,
         }
     }
 }
 
 /// The intermediate column name of a source column in a multi-way join.
-fn multi_join_column_alias(source: usize, column: &str) -> String {
+pub(crate) fn multi_join_column_alias(source: usize, column: &str) -> String {
     format!("__c{source}_{column}")
 }
 
@@ -288,6 +309,7 @@ fn multi_join_frame(
     primary_keys: &[Vec<String>],
     keys: &[MultiJoinKey],
     conditions: &[MultiJoinCondition],
+    pair_filters: &[MultiJoinPairFilter],
     columns: &[MultiJoinColumn],
     keyed: bool,
     null_safe: bool,
@@ -307,6 +329,11 @@ fn multi_join_frame(
     for condition in conditions {
         push(condition.left_source, &condition.left_column);
         push(condition.right_source, &condition.right_column);
+    }
+    for filter in pair_filters {
+        for (source, column) in &filter.columns {
+            push(*source, column);
+        }
     }
     for column in columns {
         push(column.source, &column.column);
@@ -399,24 +426,25 @@ fn multi_join_frame(
         };
     }
 
-    if !conditions.is_empty() {
-        let clauses = conditions
-            .iter()
-            .map(|condition| {
-                format!(
-                    "{} {} {}",
-                    quote_ident(&multi_join_column_alias(
-                        condition.left_source,
-                        &condition.left_column
-                    )),
-                    crate::sql::compare_op_sql(condition.op),
-                    quote_ident(&multi_join_column_alias(
-                        condition.right_source,
-                        &condition.right_column
-                    ))
-                )
-            })
-            .collect::<Vec<_>>();
+    let mut clauses = conditions
+        .iter()
+        .map(|condition| {
+            format!(
+                "{} {} {}",
+                quote_ident(&multi_join_column_alias(
+                    condition.left_source,
+                    &condition.left_column
+                )),
+                crate::sql::compare_op_sql(condition.op),
+                quote_ident(&multi_join_column_alias(
+                    condition.right_source,
+                    &condition.right_column
+                ))
+            )
+        })
+        .collect::<Vec<_>>();
+    clauses.extend(pair_filters.iter().map(|filter| filter.expr.clone()));
+    if !clauses.is_empty() {
         current = apply_pair_filter(current, Some(&clauses.join(" AND ")))?;
     }
 
@@ -559,6 +587,27 @@ fn validate_multi_join_view(view: &MultiJoinView) -> Result<()> {
             {
                 return Err(report!(
                     "multi join view {}: condition column {column} is not in source {source}",
+                    view.view_id
+                ));
+            }
+        }
+    }
+    for filter in &view.pair_filters {
+        if filter.expr.trim().is_empty() {
+            return Err(report!(
+                "multi join view {}: a pair filter has no expression",
+                view.view_id
+            ));
+        }
+        for (source, column) in &filter.columns {
+            if *source >= source_count
+                || view.sources[*source]
+                    .schema
+                    .field_with_name(column)
+                    .is_err()
+            {
+                return Err(report!(
+                    "multi join view {}: pair filter column {column} is not in source {source}",
                     view.view_id
                 ));
             }
@@ -1118,6 +1167,7 @@ impl IvmRuntime {
             primary_keys,
             &view.keys,
             &view.conditions,
+            &view.pair_filters,
             &view.columns,
             true,
             view.null_safe,
@@ -1465,6 +1515,7 @@ impl IvmRuntime {
                         &primary_keys,
                         &view.keys,
                         &view.conditions,
+                        &view.pair_filters,
                         &view.columns,
                         true,
                         view.null_safe,
@@ -1730,6 +1781,7 @@ impl IvmRuntime {
                     &primary_keys,
                     &view.keys,
                     &view.conditions,
+                    &view.pair_filters,
                     &view.columns,
                     false,
                     view.null_safe,
@@ -1893,6 +1945,7 @@ impl IvmRuntime {
                 &primary_keys,
                 &view.keys,
                 &view.conditions,
+                &view.pair_filters,
                 &view.columns,
                 keyed,
                 view.null_safe,
