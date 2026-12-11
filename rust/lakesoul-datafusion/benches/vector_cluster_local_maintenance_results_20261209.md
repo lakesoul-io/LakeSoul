@@ -1075,7 +1075,7 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 对上述验收结论做独立复核，结论：**验收结论成立**；发现并修正 4 处表述偏差（见下），其中 1 处为数据抄写错误，其余为对「pack 数/对象数/重训节奏」的描述不够精确。
 
 **代码与提交**
-- HEAD `a06073bca` 与远端 `fork/feature/main-merged` 完全一致，工作树干净；
+- 复核对象为 `a06073bca`（复核时 HEAD 与远端 `fork/feature/main-merged` 完全一致、工作树干净）；本复核记录由 `6c6268250` 提交；
 - 本轮窗口 10 个提交（`9cee0f3d3..a06073bca`）均含 `Signed-off-by: beidu555 <239606148@qq.com>` 与 `Co-Authored-By: DeepSeek V4.1 Flash <noreply@deepseek.com>`；
 - 本轮窗口全量 diff（`9cee0f3d3~1..HEAD`）共 19 个文件、+1295/−355：向量模块（`lakesoul-datafusion` 的 vector_batch/native/vector_maintenance/vector_worker/planner/vector_search_exec/测试）、向量专属元数据（`metadata_client` 新增 `vector_batch_heads`；`index_source` guard 仅排除 `vector_index_epoch`/`vector_index_available` 两个向量属性；`index_catalog` 的 vector cluster replacement staging 引用校验）、文档、`.gitignore`；
 - 窗口内没有任何 `rust/lakesoul-io` 改动，也没有原生数据文件写入、事务/CAS、MOR、CDC、snapshot/time travel、分区/catalog 语义改动（满足湖仓语义不变的硬约束）。
