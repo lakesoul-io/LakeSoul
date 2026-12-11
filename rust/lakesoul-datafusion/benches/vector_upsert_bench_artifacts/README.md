@@ -31,6 +31,7 @@ the pressure heads and `maintenance_queue` are idle. One dataset runs at a time.
 | `sift_pre_fix_20r_growth.json` | SIFT 100k, 20 rounds | 20 | before the coverage-flattening fix (§54): p50 grows 6.5 → 32 ms |
 | `sift_1m_20r_forced_retrain.json` | SIFT dim128, 1M, 20 rounds | 20 | `shard_max_delta_ratio=0.02` to force a retrain (§59): retrain at round 12, chain cleared, p50/recall flat |
 | `sift_inline_20r.json` | SIFT 100k, 20 rounds, **inline maintenance** (deferred off) | 20 | negative result (§59): segments grow to 6/cluster and recall drops 0.984 → 0.876; not an accepted mode |
+| `sift_inline_20r_segment_fix.json` | SIFT 100k, 20 rounds, **inline maintenance** (deferred off) | 20 | after the inline rebuild ordering/run-bound fix (§63): recall 0.9824–0.9853, seg/cluster ≤2, p50 2.17–2.71 ms; supersedes the negative result above |
 | `sift_post_fix_20r_p99_check.json` | SIFT 100k, 20 rounds, 200 queries | 20 | p99-spike reproducibility check (§59.4): p50 4.14–4.44 ms, p99 5.05–9.22 ms, no round >25 ms |
 | `sift_20r_post_dedup_fix.json` | SIFT 100k, 20 rounds, 200 queries | 20 | after removing the duplicated sequential probe in native batch search (§61): p50 2.19–2.42 ms, p99 2.66–6.93 ms; every other file predates that fix |
 | `sift_100r_post_dedup_fix.json` | SIFT 100k, 100 rounds, 200 queries | 100 | post-dedup-fix 100-round acceptance (§61.3): p50 2.13–2.58 ms (median 2.26), p99 ≤14.38 ms, recall 0.9824–0.9858, segK=1 |

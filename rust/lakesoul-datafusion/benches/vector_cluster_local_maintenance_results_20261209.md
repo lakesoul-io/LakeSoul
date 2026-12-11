@@ -1186,7 +1186,9 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 - 把 `max_delta_ratio` 从 1.0 调小到 0.2 后 recall 反而更低（round20=0.9158）：更多重建放大该窗口问题，说明“更频繁重建”不是解法；
 - 每 cluster 段数随轮次涨到 6，inline 路径确实没有 LIRE 局部折叠（不做 posting 折叠/mutation 物化），只有 append delta + 偶尔整代重建。
 
-结论：inline 模式的 recall 退化来自「index-only 排序使用的 posting/分数与最新数据不一致，且未做局部折叠」，而候选覆盖本身是完整的（exact rerank 可恢复）。**可行修复**：a) 生产建议不变——长跑走 worker-owned deferred（已满足验收）；b) 若必须支持 inline 长跑，应在 inline 写路径加入同步/异步局部折叠（复用 worker 的 `compact_encoded_cluster` 逻辑），或对 inline 表强制候选重排（exact 验证，性能代价大）；c) 不建议通过调小 `max_delta_ratio` 解决。本轮未实施代码修复，已把上述诊断与方案记录在此。
+**最终根因（已修复，§63）**：Python SDK 的 inline 自动重建在拿到 shard 全部 active 文件后执行了 `all_files.sort_unstable()` 再喂给 builder。builder 按**列表顺序**给每个数据文件分配 source rank，rank 越大表示版本越新；重排序破坏了 commit 顺序，于是旧数据文件里的过期向量可能拿到更高 rank，把最新版本压掉。表现就是：每次 inline 重建后 recall 下降一截（重建越频繁下降越快），而 `index-only` 排序仍基于候选集（候选完整，exact rerank 可恢复）。此外 inline 没有 local COW，delta run 数会无限增长。修复（§63）：重建前不再重排序，改为按 commit 顺序保留并去重（active files + 本次写入文件），同时用 `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 K=2）在 run 数达到 K 时触发 shard 重建。修复后 inline 20 轮 recall 保持 0.9824–0.9853（baseline 0.9842），段数始终 ≤2。
+
+之前记录的“局部折叠/exact 重排”方案不再是必需：排序错误是本次退化的直接原因；生产长跑仍建议 worker-owned deferred。
 
 ### 59.3 p99 尖峰复核：未能复现，判定为共享机器抖动
 
@@ -1297,9 +1299,9 @@ Python 侧（本轮部分覆盖）：
 
 ## 62. 剩余三项复核记录（inline 根因、writer 字节级埋点、Java/Python 测试环境）
 
-### 62.1 inline recall 退化的根因结论
+### 62.1 inline recall 退化的根因结论 —— 已修复（§63）
 
-见 §59.2 末尾“根因诊断”：候选覆盖完整（exact rerank 0.998–0.9995），退化发生在 index-only 排序对陈旧 posting/分数的使用；inline 无 local COW、重建窗口异步且频繁重试会放大问题。修复需在 inline 写路径引入局部折叠或强制候选重排，属于独立设计改动；长跑请使用 worker-owned deferred 模式（已验收）。
+根因是 Python SDK inline 自动重建把 active 文件列表 `sort_unstable()` 重排，破坏了 builder 的文件 source rank（rank 必须按 data commit 顺序递增）；重建后旧版本的向量可能压过新版本，recall 随每次重建下降。修复为保留 commit 顺序（并并入本次写入文件），同时在 cluster 段数达到 `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2）时触发重建；20 轮 inline 实测 recall 0.9824–0.9853、段数 ≤2。详见 §63。
 
 ### 62.2 严格 writer 字节级写放大（未实施）
 
@@ -1312,3 +1314,50 @@ Python 侧（本轮部分覆盖）：
   - `tests/vector/test_catalog_session_options.py` 4 passed；
   - `tests/vector/test_native_session.py` + `tests/vector/test_vector_index_availability.py` 15 passed / 1 skipped；
   - 加上此前的纯单测 73 passed 与 validation 29 passed，Python 向量测试的可运行子集全绿；其余需要完整 catalog/对象存储/服务配置的用例仍未跑。
+
+## 63. inline 长跑 recall 退化修复（本轮闭环）
+
+### 63.1 根因
+
+Python SDK 写路径的 inline 自动重建（`python/src/vector.rs::run_shard_vector_index`）在 drift 分支拿到 shard 的全部 active data files 后执行了：
+
+```rust
+all_files.sort_unstable();   // bug: builder 的 source rank 依赖列表顺序
+all_files.dedup();
+```
+
+`VectorShardIndexBuilder::rebuild` 按文件在**输入列表中的顺序**分配 source rank，rank 越大表示版本越新；reader 用 rank 决定同一主键保留哪个版本。重排序（以及没有把本次写入的文件并入列表）会打乱 rank：旧文件中的过期向量可能拿到更高 rank，把最新版本压掉。于是每次重建后 recall 下降一截、旧版本向量被返回；exact rerank 会重新读取当前 payload，所以能恢复——这解释了此前“候选完整但 index-only recall 下降”的现象。inline 没有 local COW，delta run 数还会持续增长。
+
+### 63.2 修复
+
+`python/src/vector.rs`：
+
+1. 重建列表**不再排序**：保留 metadata 的 commit 顺序，把本次写入的 `new_files` 并到末尾，用 `HashSet` 保持顺序去重；
+2. 新增 run 上界：从 resolved view 统计每 cluster 的 segment 数，达到 `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，已存在于文档的 K 目标）时也触发重建，保证查询可见段数 ≤K；
+3. 回归测试 `python/tests/vector/test_inline_rebuild_ordering.py`：`max_delta_ratio=1e-6` 强制每次写入重建，连续 4 轮覆盖 24 行后逐行用新向量搜索，要求返回自身 id；修复前第 4 轮出现 0/24（旧版本压过新版本），修复后全部通过。
+
+Rust/PG-wire 的 inline `auto_build_vector_index` 未改动（其重建文件列表本来就保持 metadata 顺序）；本轮只修 Python SDK 写路径，避免改变既有 Rust 重建策略测试（`uniform_growth_does_not_trigger_per_cluster_rebuild_before_ratio` 等仍按原语义通过）。
+
+### 63.3 修复后 inline 20 轮实测
+
+同配置重跑 SIFT 100k、20 轮 inline（100k→120k 行、2k upsert/轮、100 query、nprobe=128），结果
+`benches/vector_upsert_bench_artifacts/sift_inline_20r_segment_fix.json`：
+
+| 指标 | 修复前（§59.2） | 修复后 |
+|---|---:|---:|
+| baseline recall | 0.9842 | 0.9842 |
+| 20 轮 recall min–max（最终） | 0.8762–0.9841（0.8762） | **0.9824–0.9853（0.9853）** |
+| max seg/cluster | 1–6（涨到 6） | **1–2（始终 ≤ K=2）** |
+| p50 min–max / median | —（旧 run 含重复探测，未单列） | **2.17–2.71 ms / 2.41 ms** |
+| p99 min–max / median | — | **2.63–6.01 ms / 4.12 ms** |
+| generation / 重建节奏 | 1→6（不定） | 1→11（每 2 轮一次，按 K 上界） |
+| after rebuild / after GC recall | 0.9853 / — | 0.9853 / 0.9853 |
+| 每轮写入耗时 median（含 inline 重建） | 0.65 s | 1.40 s（重建轮约 2.0–2.4 s） |
+
+recall 相对 baseline 最大退化 **0.0018（0.18%）**，满足 ≤0.5% 的目标；代价是 inline 模式每约 2 轮触发一次整 shard 重建（写入侧成本上升）。deferred 模式仍是最优生产路径（局部折叠、写放大更低）；inline 现在可用于长跑，但建议仅在没有维护 worker 的场景使用。
+
+### 63.4 测试清理
+
+- `cargo test -p lakesoul-datafusion --lib`：504 passed（Rust 侧未改策略，原有重建语义测试保持通过）；
+- Python：新增回归测试通过；`test_native_session.py` + `test_vector_index_validation.py` + `test_catalog_session_options.py` 共 39 passed；
+- 基准表已清理。

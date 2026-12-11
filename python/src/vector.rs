@@ -8,7 +8,7 @@
 //! to Python — builds an IVF+RaBitQ vector index for a single shard
 //! (partition + hash bucket) and persists it to object storage.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
@@ -371,10 +371,40 @@ fn run_shard_vector_index(
                 } else {
                     delta_rows as f32 / base_rows as f32
                 };
+                // Python writes append one delta run per shard per write and
+                // have no background worker to fold them.  The native query
+                // kernel ranks candidates from every run, and once a cluster
+                // accumulates several runs the index-only ordering drifts from
+                // the exact ordering (candidates still contain the true
+                // neighbours).  Keep the run count bounded by rebuilding the
+                // shard from its complete active file set, mirroring the
+                // maintenance worker's K target.
+                // `None` means the operator set the documented `0` (disabled).
+                let segment_bound: Option<usize> = match std::env::var(
+                    "LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS",
+                )
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                {
+                    Some(0) => None,
+                    Some(limit) => Some(limit),
+                    None => Some(2),
+                };
+                let max_segments_per_cluster = {
+                    let mut counts: HashMap<u32, usize> = HashMap::new();
+                    for segment in &view.segments {
+                        *counts.entry(segment.cluster_id).or_insert(0) += 1;
+                    }
+                    counts.values().copied().max().unwrap_or(0)
+                };
+                let runs_out_of_bound = config.rebuild_mode.eq_ignore_ascii_case("auto")
+                    && segment_bound
+                        .is_some_and(|limit| max_segments_per_cluster >= limit);
                 let drift = config.rebuild_mode.eq_ignore_ascii_case("auto")
-                    && (stats
-                        .iter()
-                        .any(|cluster| cluster.delta_ratio() > config.max_delta_ratio)
+                    && (runs_out_of_bound
+                        || stats
+                            .iter()
+                            .any(|cluster| cluster.delta_ratio() > config.max_delta_ratio)
                         || (shard_max_delta_ratio > 0.0
                             && shard_ratio > shard_max_delta_ratio as f32));
                 if drift {
@@ -407,8 +437,15 @@ fn run_shard_vector_index(
                         files.extend(new_files.iter().cloned());
                         files
                     });
-                    all_files.sort_unstable();
-                    all_files.dedup();
+                    // The builder assigns per-file source ranks in list order,
+                    // and a later rank must mean a newer version of the same
+                    // primary key.  Never re-sort here: the metadata list is
+                    // commit-ordered, while sorting scrambles the ranks so a
+                    // stale vector can beat the current one (observed as a
+                    // steady recall drop with every inline rebuild).
+                    all_files.extend(new_files.iter().cloned());
+                    let mut seen = HashSet::new();
+                    all_files.retain(|file| seen.insert(file.clone()));
                     log::info!(
                         "vector shard '{index_prefix}' drifted past max_delta_ratio={}; rebuilding from {} files",
                         config.max_delta_ratio,

@@ -90,6 +90,14 @@ table property, and the resident maintenance worker.
 | `shard_max_delta_ratio` (per index entry) | `0.1` | Shard-level uniform-drift trigger. On worker-managed (`deferred`) balanced tables this is the only whole-shard retrain trigger; `0` disables it |
 | `vector_maintenance_mode` | unset | Set to `balanced` to let the worker enforce the layout invariants below |
 
+Inline writes have no background fold. When a shard has a cluster with `K`
+query-visible runs (`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`, default `2`, `0`
+disables the bound) or a drift ratio fires, the inline writer rebuilds the
+shard from its complete active file list. A rebuild must keep the data-commit
+order of that list: the builder assigns per-file source ranks in list order and
+newer ranks win, so sorting the file list makes stale vectors outrank current
+ones and lowers recall with every rebuild.
+
 The worker is configured with a profile; the rest are advanced overrides that
 stay available for individual tuning:
 
