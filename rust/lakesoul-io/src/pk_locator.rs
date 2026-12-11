@@ -112,7 +112,9 @@ use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::session::VortexSession;
 
 use crate::cache::decoded_block::{DecodedBlock, DecodedBlockCache};
-use crate::cache::store_namespace::{StoreCacheNamespace, store_cache_namespace};
+use crate::cache::store_namespace::{
+    StoreCacheNamespace, store_cache_namespace, store_cache_namespace_identified,
+};
 use crate::config::LakeSoulIOConfig;
 use crate::file_format::{
     PhysicalFormat, acquire_metadata_fetch_permit, vortex_scan_session,
@@ -882,6 +884,7 @@ impl LookupSource {
             let Some(entry) = get_or_load_file(
                 store,
                 None,
+                Some(config.object_store_url.as_str()),
                 location.clone(),
                 format,
                 columns,
@@ -1777,6 +1780,7 @@ type BuildResult<T> = std::result::Result<T, BuildError>;
 async fn get_or_load_file(
     store: Arc<dyn ObjectStore>,
     io_store: Option<Arc<dyn ObjectStore>>,
+    identity: Option<&str>,
     location: StorePath,
     format: PhysicalFormat,
     columns: &[String],
@@ -1789,7 +1793,7 @@ async fn get_or_load_file(
         return Ok(None);
     }
     let io_store = io_store.unwrap_or_else(|| Arc::clone(&store));
-    let namespace = store_cache_namespace(&store);
+    let namespace = store_cache_namespace_identified(&store, identity);
     // The handle the take path needs.  Vortex has to open the file; parquet
     // only needs its size for the reader's metadata fetch.
     let source = match format {
@@ -1828,6 +1832,7 @@ async fn get_or_load_file(
     let kind_hash = index_kind_hash(&kind);
     let source_hash = namespaced_index_source_hash(&namespace, &location);
     let disk_location = namespace.path(&location);
+    let index_started = std::time::Instant::now();
     let rejected_key = format!("{disk_location}#{kind}");
     if REJECTED.get(&rejected_key).await.is_some() {
         return Ok(None);
@@ -1841,6 +1846,11 @@ async fn get_or_load_file(
     };
     if let Some((_, _, index)) = lookup_pk_index(&index_path, kind_hash, source_hash) {
         HITS.fetch_add(1, AtomicOrdering::Relaxed);
+        tracing::debug!(
+            location = %location,
+            elapsed_ms = index_started.elapsed().as_millis() as u64,
+            "pk index cache hit"
+        );
         return Ok(Some(Arc::new(CachedFile {
             index: Arc::new(index),
             source,
@@ -1930,6 +1940,12 @@ async fn get_or_load_file(
         warn!("pk index for {location} exceeds the index cache budget");
         return Ok(None);
     }
+    tracing::debug!(
+        location = %location,
+        built_size = actual_size,
+        elapsed_ms = index_started.elapsed().as_millis() as u64,
+        "pk index loaded"
+    );
     MISSES.fetch_add(1, AtomicOrdering::Relaxed);
     Ok(Some(Arc::new(CachedFile {
         index: Arc::new(index),
@@ -2950,6 +2966,7 @@ impl ExecutionPlan for PkLookupExec {
             let entry = get_or_load_file(
                 Arc::clone(&store),
                 Some(crate::object_store::raw_store_alias(&store)),
+                Some(config.object_store_url.as_str()),
                 location.clone(),
                 format,
                 &columns,
@@ -3982,6 +3999,7 @@ impl VectorBlockSource {
         let entry = match get_or_load_file(
             Arc::clone(&store),
             Some(Arc::clone(&io_store)),
+            None,
             location.clone(),
             format,
             key_columns,

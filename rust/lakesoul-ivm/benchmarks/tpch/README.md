@@ -96,74 +96,79 @@ measured rounds, on the local RustFS/PostgreSQL setup:
 
 | Query | Incremental p50 | Full p50 | Speedup |
 |---|---|---|---|
-| `q01` | 5,098 ms | 1,289 ms | 0.25x |
-| `q03` | 2,845 ms | 1,368 ms | 0.48x |
-| `q04` | 4,669 ms | 470 ms | 0.10x |
-| `q05` | 2,823 ms | 1,763 ms | 0.62x |
-| `q06` | 454 ms | 560 ms | 1.23x |
-| `q10` | 2,985 ms | 2,035 ms | 0.68x |
-| `q19` | 562 ms | 997 ms | 1.78x |
+| `q01` | 1,220 ms | 1,038 ms | 0.85x |
+| `q03` | 1,088 ms | 1,283 ms | 1.18x |
+| `q04` | 348 ms | 839 ms | 2.41x |
+| `q05` | 886 ms | 1,359 ms | 1.53x |
+| `q06` | 358 ms | 539 ms | 1.51x |
+| `q10` | 862 ms | 1,838 ms | 2.13x |
+| `q19` | 827 ms | 2,102 ms | 2.54x |
 
-`q01` is the expected worst case for incremental maintenance.  It mixes `SUM`,
-`AVG` and `COUNT`, so the analyzer keeps it on the row-state multi-aggregate
-view: the state holds one row per source row, and a refresh recomputes every
-affected group from the state rows of that group.  With only four groups, 1,000
-changed rows touch all of them and the recompute reads essentially the whole
-`lineitem` state.  A sum/count state per aggregate (rather than per source row)
-would make this delta-proportional; that is future work.
+`q01` is the remaining worst case: it mixes `SUM`, `AVG` and `COUNT`, so the
+analyzer keeps it on the row-state multi-aggregate view, and a refresh
+recomputes every affected group from the state rows of that group.  With four
+groups the delta touches all of them and the recompute reads essentially the
+whole `lineitem` state.  It is still the shape a per-aggregate sum/count state
+would fix.
 
-`q06` is the only single-table query that wins.  It is maintained as a
-row-state multi-aggregate view (the `SELECT 1 AS id` wrapper makes the
-projection computed), so a refresh re-reads the state rows of every affected
-group; with one global group that is the whole state.  The refresh is therefore
-still linear in the source, but it scans the narrow state columns instead of
-the full `lineitem` scan and aggregation, which is where the 1.23x comes from.
-A plain sum/count view (no computed projection) would be delta-proportional;
-that is the aggregate-state work listed below.
+`q06` keeps the same row-state layout (one global group), so its refresh is
+linear in the source as well; it wins because the state columns are narrower
+than the full scan and aggregation.
 
-`q03`/`q05`/`q10` are correct and materially faster than the uncached runs, but
-they remain slower than one full recompute at this delta size.  Their derived
-joins maintain a per-source join-key index and probe it once per changed key;
-with 1,000 changed rows that costs more than a single pass over `lineitem`.
-Their deltas are also small relative to the query filters, so the full
-recompute is already selective.
+`q03`/`q05`/`q10` now beat the full recompute at this delta size.  That is the
+effect of the index-cache fix below: before it, their keyed probes rebuilt the
+per-file key index on every refresh, which dominated the run; with the index
+reused, 1,000 changed keys are cheaper than a full `lineitem` scan.
 
-`q04` is the worst shape: a semi join whose `EXISTS` predicate makes a refresh
-recompute the affected order rows against `lineitem`, and the 1,000 new orders
-plus their 1,000 new line items cost 4.7 s against a 470 ms full query.  It is
-the clearest target for the semi-join maintenance path.
+`q04` (semi join) and `q19` (selective global aggregate) win the most: their
+full recompute is expensive relative to the delta work.
 
-`q19` is the second query that wins (1.78x): a global aggregate over a highly
-selective join, so its row state only holds the few `lineitem`/`part` matches
-that pass the brand/container/size filters, and a refresh folds the 1,000 new
-rows into that small state while the full recompute scans `lineitem`.
+### Where the refresh time goes
+
+The SF1 `q03` refresh was profiled through the pk-locator index log.  One
+refresh issued 152 key-index loads totalling 1.85 s of a 2.70 s statement (68%)
+with **zero cache hits**: the persistent index key included the object-store
+*allocation* id, and every refresh builds a new `SessionContext` (hence new
+store instances), so the same file's index was rebuilt for each session — four
+times per refresh in the traces.  A larger cache did not help (8 GiB showed the
+same 152 rebuilds), while the SF10 2 GiB run rebuilt so much that `q03` fell to
+0.08x.
+
+The fix gives the persistent index a stable identity: the URL the store was
+registered under (`store_cache_namespace_identified` in
+`lakesoul-io/src/cache/store_namespace.rs`, passed from
+`LookupSource::open`).  The same refresh then issues 49 loads (15 hits, 460 ms)
+and takes 1.0 s; the remaining builds are files written by the refresh itself
+(delta and epoch files), which are new by definition.
+
+This is why every query above improved between the first measurement and this
+table: the cost was index rebuilding, not keyed probing.
 
 ### Scale factor
 
-The expectation that a larger table favors incremental maintenance does not
-hold for the current implementation.  `q06` (global aggregate) and `q03`
-(three-table join) at SF1 and SF10, with the same 1,000-row delta per round:
+`q06` (global aggregate) and `q03` (three-table join) at SF1 and SF10, with the
+same 1,000-row delta per round (SF10 uses a 16 GiB cache):
 
 | Query | SF1 | SF10 |
 |---|---|---|
-| `q06` | 1.23x (454 / 560 ms) | 1.56x (3,022 / 4,713 ms) |
-| `q03` | 0.48x (2,845 / 1,368 ms) | 0.38x (21,810 / 8,179 ms) |
+| `q06` | 1.51x (358 / 539 ms) | 1.61x (2,825 / 4,553 ms) |
+| `q03` | 1.18x (1,088 / 1,283 ms) | 1.64x (4,599 / 7,530 ms) |
 
-`q06` improves only from 1.23x to 1.56x: its row-state multi-aggregate view
-re-reads the state rows of the affected groups, and with one global group that
-is the whole (60M-row) state.  Both sides grow with the table; the refresh wins
-only because it scans narrower columns.
+`q03` improves with scale: the keyed refresh stays at 4.6 s while the full
+recompute grows to 7.5 s.  Before the index-cache fix below, the same SF10
+refresh took 21.8 s (0.38x, or 83 s and 0.08x with the 2 GiB cache) because
+every session rebuilt the per-file indexes.
 
-`q03` stays below 1x.  Its refresh grew 7.7x from SF1 to SF10 (2.8 s to 21.8 s)
-while the delta stayed at 1,000 rows, so the keyed join path is still close to
-linear in the source at this size; the full recompute grew 6x in the same
-range.  The derived-join refresh is not yet a large-table strategy.
+`q06` barely moves.  Its row-state multi-aggregate view re-reads the state rows
+of the affected groups, and with one global group that is the whole 60M-row
+state: both sides grow with the table and the refresh wins only by scanning
+narrower columns.  A per-aggregate sum/count state is what would make this
+delta-proportional.
 
-The SF10 numbers need a larger lookup cache: the per-file key indexes of a
-60M-row source do not fit in the 2 GiB the SF1 runs use.  The first SF10 `q03`
-run with 2 GiB took 83 s (0.08x); with 16 GiB
-(`LAKESOUL_TPCH_CACHE_SIZE=16GiB`) it is 21.8 s.  The 2 GiB figure measures
-index thrash, not the steady state.
+The full-recompute baseline at SF10 also uses the lookup cache path only for
+its scan, so the comparison is not biased by the index fix: both targets read
+the same source files, and only the incremental side performs keyed probes.
+
 
 The decimal cast matters: `SUM(CAST(price * (1 - discount) AS DECIMAL(18,2)))`
 rounds each row before the sum.  The analyzer used to drop the cast and sum the

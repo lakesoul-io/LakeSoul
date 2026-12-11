@@ -70,6 +70,41 @@ impl StoreCacheNamespace {
     }
 }
 
+/// Persistent cache identity by registered object-store URL.
+///
+/// A session builds a fresh `RuntimeEnv` (and therefore new `ObjectStore`
+/// allocations) for every query, so an allocation-based namespace makes every
+/// persistent entry invisible to the next session: the same file's key index
+/// is rebuilt on every refresh.  The URL a store was registered under is stable
+/// across sessions and identifies the endpoint and bucket, which is what the
+/// index content depends on.
+static IDENTITIES: LazyLock<Mutex<HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A namespace with a stable identity when one is known, falling back to the
+/// store allocation.
+pub(crate) fn store_cache_namespace_identified(
+    store: &Arc<dyn ObjectStore>,
+    identity: Option<&str>,
+) -> Arc<StoreCacheNamespace> {
+    let Some(identity) = identity else {
+        return store_cache_namespace(store);
+    };
+    let store_id = {
+        let mut identities = IDENTITIES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *identities
+            .entry(identity.to_string())
+            .or_insert_with(|| NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed))
+    };
+    Arc::new(StoreCacheNamespace {
+        store_id,
+        process_nonce: *PROCESS_NONCE,
+        _store: Arc::clone(store),
+    })
+}
+
 pub(crate) fn store_cache_namespace(
     store: &Arc<dyn ObjectStore>,
 ) -> Arc<StoreCacheNamespace> {
@@ -100,4 +135,26 @@ pub(crate) fn store_cache_namespace(
         process_nonce: *PROCESS_NONCE,
         _store: Arc::clone(store),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    #[test]
+    fn a_registered_url_keeps_the_namespace_across_store_instances() {
+        let first: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let second: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let one = store_cache_namespace_identified(&first, Some("s3://bucket-a"));
+        let two = store_cache_namespace_identified(&second, Some("s3://bucket-a"));
+        assert_eq!(one.token(), two.token());
+        assert_ne!(
+            one.token(),
+            store_cache_namespace(&first).token(),
+            "an identity-less store keeps its allocation namespace"
+        );
+        let other = store_cache_namespace_identified(&first, Some("s3://bucket-b"));
+        assert_ne!(one.token(), other.token());
+    }
 }
