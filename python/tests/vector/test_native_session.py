@@ -104,6 +104,9 @@ def _create_table(
         ],
     )
     table.write_arrow(_batch(vectors, titles=titles, uint64_ids=uint64_ids))
+    # Vector maintenance is deferred: publish the index explicitly for tests
+    # that assert the index-only plan or search results.
+    table.build_vector_index(column="vec")
     return catalog, table, table_path
 
 

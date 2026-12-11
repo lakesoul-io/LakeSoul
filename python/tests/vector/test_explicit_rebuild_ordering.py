@@ -2,15 +2,17 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Inline rebuilds must rank newer data files above older versions.
+"""Explicit rebuilds must rank newer data files above older versions.
 
 The LakeSoul vector builder assigns a source rank to every data file in the
 order it receives them, and the reader keeps the highest-rank version of a
-primary key.  The inline write path rebuilds a shard from its active file list
-once the delta/base drift crosses ``max_delta_ratio``; if it re-sorts that list
-before rebuilding, the ranks no longer follow commit order, so stale vectors
-can beat the current ones and recall drops with every rebuild.  Regression for
-the ordering fix in ``lakesoul._lib.vector``.
+primary key.  The explicit build/rebuild path (``build_vector_index``) rebuilds
+a shard from its active file list once the delta/base drift crosses
+``max_delta_ratio``; if it re-sorts that list before rebuilding, the ranks no
+longer follow commit order, so stale vectors can beat the current ones and
+recall drops with every rebuild.  Regression for the ordering fix in
+``lakesoul._lib.vector``.  Writes are deferred-only, so each round publishes
+the index explicitly.
 
 Requires a live PostgreSQL metadata store; the local file:// store keeps the
 test self-contained.
@@ -89,11 +91,13 @@ def test_inline_rebuild_keeps_commit_order() -> None:
     session = catalog.session(vector_search={"nprobe": 8, "rerank": "index"})
     try:
         table.write_arrow(_batch(np.arange(N), vectors))
+        table.build_vector_index(column="vec")
         for round_index in range(ROUNDS):
             updated = rng.choice(N, size=UPDATES, replace=False)
             new_vectors = rng.normal(size=(UPDATES, DIM)).astype(np.float32)
             vectors[updated] = new_vectors
             table.write_arrow(_batch(updated, new_vectors))
+            table.build_vector_index(column="vec")
             hits = [
                 int(
                     table.search(

@@ -122,6 +122,8 @@ def _create_and_write(
         ],
     )
     table.write_arrow(_make_batch(vectors, partition_dt=partition_dt))
+    # Deferred-only maintenance: publish the index explicitly for these tests.
+    table.build_vector_index(column="vec")
     return cat, table, table_path
 
 

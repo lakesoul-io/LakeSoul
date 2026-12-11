@@ -77,35 +77,40 @@ through `properties={"vector_index_columns": json.dumps([...])}`.
 
 A table can also be created from SQL (see [SQL DDL](#creating-tables-in-sql)).
 
-### Write and automatic index maintenance
+### Write (data only) and deferred index maintenance
 
 ```python
-table.write_arrow(batch)                 # commit data, then update the index
-table.write_arrow(batch, auto_build_vector_index=False)   # data only
+table.write_arrow(batch)   # commit data only; the worker (or an explicit build)
+                           # publishes the vector index later
 ```
 
-`write_arrow` and `write_daft` build or update the index after the data commit
-for the affected `(partition, hash bucket)` shards. The native builder detects
-the existing manifest and appends **delta segments** only; it never rewrites
-the base index for an incremental write.
+`write_arrow` and `write_daft` never build or update the vector index: vector
+maintenance is deferred-only, so the write commits its data files and returns
+(measured ~50-63 ms per 1500-row upsert round). The maintenance worker
+(`lakesoul-vector-maintenance`) performs catch-up and LIRE local folding
+afterwards, and queries fall back to the exact scan until a source proof marks
+the index available.
 
-- A failed index build does not roll back the committed data; the index is a
-  derived object.
-- For bulk imports, write with `auto_build_vector_index=False` and call
-  `table.build_vector_index()` once at the end.
-- `write_daft` builds shards in parallel through a Daft actor-pool UDF; tune the
-  per-shard CPU budget with `table.write_daft(rows, vector_index_cpus=2)`.
-- Tables whose property `index_maintenance` is `"deferred"` commit data only;
+- A failed or pending index publication never rolls back the committed data;
+  the index is a derived sidecar.
+- For bulk imports and tests, call `table.build_vector_index()` once at the
+  end when you need the index immediately, or keep the maintenance worker
+  running.
+- `write_daft` still updates configured **text** indexes in its actor pool; only
+  vector maintenance is deferred.
+- Vector writes always commit data only (deferred-only maintenance); tables
+  whose property `index_maintenance` is `"deferred"` also commit data only for
+  text indexes;
   build the missing shards later with `table.build_vector_index()` (or the Rust
   `build_pending_indices` entry point).
 
-After many writes the IVF centroids can become stale. With the default
-`rebuild_mode: "auto"` the writers that run automatic maintenance (the native
-Rust/DataFusion write path and the connectors) rebuild a shard from all of its
-data files once any of its clusters accumulates
-`delta_vectors / base_vectors > max_delta_ratio`. The Python SDK's own writes
-always append delta segments; call `table.rebuild_vector_index()` explicitly to
-re-train from Python.
+After many writes the IVF centroids can become stale. The maintenance worker
+owns that policy: it folds changed clusters locally (LIRE) and retrains a whole
+shard from all of its active data files when the durable mutation chain exceeds
+`shard_max_delta_ratio` (the older per-cluster `max_delta_ratio` still applies
+to explicit incremental builds). The write path never runs this policy because
+vector maintenance is deferred-only; call `table.rebuild_vector_index()` for an
+explicit one-shot retrain.
 
 ### Index maintenance
 
@@ -179,16 +184,18 @@ on index kinds that register drift semantics (the text index); for vectors it
 returns `0`. Vector run consolidation is scheduled by the maintenance worker,
 not by the Python write path.
 
-Automatic compaction has two deployment shapes:
+Vector compaction has exactly one deployment shape now:
 
-1. **After each write** — `write_arrow` / `write_daft` update the index
-   incrementally, and the native writers apply the `rebuild_mode` policy. Pass
-   `auto_build_vector_index=False` (or set the table property
-   `vector_index_maintenance="deferred"`) to commit data only and build later.
-2. **A resident maintenance worker** — `lakesoul-vector-maintenance` polls the
-   metadata maintenance queue, discovers shards whose runs exceed the watermark,
-   merges up to four runs per publication under a bounded budget (segments,
-   metadata bytes, duration, attempts) and publishes the replacement atomically.
+- **A resident maintenance worker (or scheduled `--once`)** —
+  `lakesoul-vector-maintenance` polls the metadata maintenance queue, performs
+  catch-up, discovers shards whose runs exceed the watermark, applies LIRE
+  local folding and bounded run merging (up to four runs per publication under
+  a segments/metadata/duration/attempt budget) and publishes the replacement
+  atomically. Running the worker is what makes vector writes reach the index;
+  without it queries stay on the exact-scan fallback.
+
+Text indexes are still updated inline by `write_arrow` / `write_daft` (unless
+the generic `index_maintenance` property defers them).
 
 Run the worker in one of two profiles; advanced flags still override an
 individual preset value:

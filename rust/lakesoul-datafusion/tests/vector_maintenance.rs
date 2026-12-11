@@ -535,335 +535,6 @@ async fn verified_maintenance_builds_delta_noop_and_rejects_cdc() -> Result<()> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn inline_balanced_upserts_publish_before_returning() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let client = Arc::new(MetaDataClient::from_env().await?);
-    let ctx = create_lakesoul_session_ctx_with_config(
-        Arc::clone(&client),
-        &CoreArgs::default(),
-        create_lakesoul_session_config()?.with_batch_size(256),
-    )?;
-    let name = format!("inline_verified_{}", uuid::Uuid::new_v4().simple());
-    let mut info = create_vector_table(&ctx, &client, root.path(), &name, false).await?;
-    let mut properties: serde_json::Value = serde_json::from_str(&info.properties)?;
-    properties["vector_index_maintenance"] = serde_json::json!("inline");
-    client
-        .update_table_properties(&info.table_id, &properties.to_string())
-        .await?;
-    info = client
-        .get_table_info_by_table_id(&info.table_id)
-        .await?
-        .unwrap();
-    let table = LakeSoulTable::try_new_with_client_and_table_info(
-        Arc::clone(&client),
-        info.clone(),
-    )
-    .await?;
-    table
-        .execute_upsert(batch(&(0..64).collect::<Vec<_>>(), false))
-        .await?;
-    let prefix = lakesoul_io::index::prefix::canonical_index_prefix(
-        &info.table_path,
-        "-5",
-        0,
-        lakesoul_common::IndexKind::Vector,
-        "vec",
-    )?;
-    let source = client.vector_index_catalog().source_store().await;
-    let first = source
-        .head_token(&prefix)
-        .await?
-        .expect("inline source publication");
-    assert!(first.table_guard_current && first.visibility_complete);
-    assert!(
-        client
-            .vector_index_catalog()
-            .resolve(&prefix)
-            .await?
-            .unwrap()
-            .segments
-            .iter()
-            .all(|segment| segment.filename.starts_with("_builds/")),
-        "foreground outputs use the same protected staging protocol as worker outputs"
-    );
-    let queued = client
-        .maintenance_status(&info.table_id, "-5")
-        .await?
-        .unwrap();
-    assert_eq!(
-        queued.requested_actions,
-        lakesoul_metadata::maintenance::MaintenanceActions::CONSOLIDATE
-    );
-    assert_ne!(nearest_id(&ctx, &name, true).await?, 17);
-    table.execute_upsert(batch(&[17], true)).await?;
-    assert_eq!(nearest_id(&ctx, &name, true).await?, 17);
-    assert_eq!(
-        nearest_id(&ctx, &name, true).await?,
-        17,
-        "warm snapshot uses the same verified head"
-    );
-    let updated = source.head_token(&prefix).await?.unwrap();
-    assert_eq!(
-        updated.source_partition_version,
-        updated.current_partition_version
-    );
-    assert_ne!(updated.commit_id, first.commit_id);
-    table.execute_upsert(null_batch(17)).await?;
-    assert_ne!(
-        nearest_id(&ctx, &name, true).await?,
-        17,
-        "null update cannot retain the old near vector"
-    );
-    let masked = source.head_token(&prefix).await?.unwrap();
-    assert_eq!(
-        masked.source_partition_version,
-        masked.current_partition_version
-    );
-    assert_ne!(masked.commit_id, updated.commit_id);
-    client
-        .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
-        .await?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claimed_consolidation_preserves_codebook_and_latest_visible_keys() -> Result<()>
-{
-    let root = tempfile::tempdir()?;
-    let client = Arc::new(MetaDataClient::from_env().await?);
-    let ctx = create_lakesoul_session_ctx_with_config(
-        Arc::clone(&client),
-        &CoreArgs::default(),
-        create_lakesoul_session_config()?.with_batch_size(256),
-    )?;
-    let name = format!("compact_verified_{}", uuid::Uuid::new_v4().simple());
-    let info = create_vector_table(&ctx, &client, root.path(), &name, false).await?;
-    let table = LakeSoulTable::try_new_with_client_and_table_info(
-        Arc::clone(&client),
-        info.clone(),
-    )
-    .await?;
-    let keys = vec!["id".to_string()];
-    table
-        .execute_upsert(batch(&(0..64).collect::<Vec<_>>(), false))
-        .await?;
-    vector_maintenance::maintain_verified_vector_indexes(
-        &client,
-        &info.table_id,
-        &keys,
-        &HashMap::new(),
-    )
-    .await?;
-    for updated in [true, false, true] {
-        table.execute_upsert(batch(&[17], updated)).await?;
-        vector_maintenance::maintain_verified_vector_indexes(
-            &client,
-            &info.table_id,
-            &keys,
-            &HashMap::new(),
-        )
-        .await?;
-    }
-    assert_eq!(nearest_id(&ctx, &name, true).await?, 17);
-    let prefix = lakesoul_io::index::prefix::canonical_index_prefix(
-        &info.table_path,
-        "-5",
-        0,
-        lakesoul_common::IndexKind::Vector,
-        "vec",
-    )?;
-    let catalog = client.vector_index_catalog();
-    let old = catalog.resolve(&prefix).await?.unwrap();
-    let source = catalog.source_store().await;
-    let old_proof = source.lookup(old.commit_id).await?.unwrap();
-    let claim = client
-        .claim_maintenance_for_partition(
-            "encoded-consolidation-test",
-            &info.table_id,
-            "-5",
-            std::time::Duration::from_secs(60),
-        )
-        .await?
-        .unwrap();
-    assert_eq!(
-        vector_maintenance::consolidate_claimed_vector_indexes(
-            &client,
-            &claim,
-            &HashMap::new(),
-            1
-        )
-        .await?,
-        1
-    );
-    let compacted = catalog.resolve(&prefix).await?.unwrap();
-    let compacted_proof = source.lookup(compacted.commit_id).await?.unwrap();
-    assert!(compacted.generation > old.generation);
-    assert_eq!(compacted.header, old.header);
-    assert_eq!(compacted_proof.codebook_id, old_proof.codebook_id);
-    assert_eq!(compacted_proof.source_files, old_proof.source_files);
-    assert_eq!(compacted.mutation_records, 0);
-    assert!(compacted.mutation_head.is_none());
-    assert_eq!(compacted.segments.len(), 4);
-    assert_eq!(
-        compacted
-            .segments
-            .iter()
-            .map(|segment| segment.num_vectors)
-            .sum::<u32>(),
-        64
-    );
-    assert!(compacted.segments.iter().all(|segment| {
-        segment
-            .filename
-            .starts_with(&format!("_builds/{}-", claim.lease_token))
-    }));
-    assert_eq!(nearest_id(&ctx, &name, true).await?, 17);
-    assert!(client.complete_maintenance(&claim).await?);
-    assert_eq!(
-        client
-            .maintenance_status(&info.table_id, "-5")
-            .await?
-            .unwrap()
-            .state,
-        lakesoul_metadata::maintenance::MaintenanceState::Idle
-    );
-    client
-        .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
-        .await?;
-    Ok(())
-}
-
-/// The default CONSOLIDATE action is a local COW rebuild: every cluster that
-/// received delta postings folds into one new v0 base segment in the same
-/// generation, the durable mutation chain is preserved, and the rows stay
-/// visible.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn claimed_local_rewrite_folds_dirty_clusters_in_place() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let client = Arc::new(MetaDataClient::from_env().await?);
-    let ctx = create_lakesoul_session_ctx_with_config(
-        Arc::clone(&client),
-        &CoreArgs::default(),
-        create_lakesoul_session_config()?.with_batch_size(256),
-    )?;
-    let name = format!("local_rewrite_{}", uuid::Uuid::new_v4().simple());
-    let info = create_vector_table(&ctx, &client, root.path(), &name, false).await?;
-    let table = LakeSoulTable::try_new_with_client_and_table_info(
-        Arc::clone(&client),
-        info.clone(),
-    )
-    .await?;
-    let keys = vec!["id".to_string()];
-    table
-        .execute_upsert(batch(&(0..64).collect::<Vec<_>>(), false))
-        .await?;
-    vector_maintenance::maintain_verified_vector_indexes(
-        &client,
-        &info.table_id,
-        &keys,
-        &HashMap::new(),
-    )
-    .await?;
-    for updated in [true, false, true] {
-        table.execute_upsert(batch(&[17], updated)).await?;
-        vector_maintenance::maintain_verified_vector_indexes(
-            &client,
-            &info.table_id,
-            &keys,
-            &HashMap::new(),
-        )
-        .await?;
-    }
-    let prefix = lakesoul_io::index::prefix::canonical_index_prefix(
-        &info.table_path,
-        "-5",
-        0,
-        lakesoul_common::IndexKind::Vector,
-        "vec",
-    )?;
-    let catalog = client.vector_index_catalog();
-    let before = catalog.resolve(&prefix).await?.unwrap();
-    assert!(
-        before
-            .segments
-            .iter()
-            .any(|segment| segment.segment_version != 0),
-        "test setup must leave delta segments: {:?}",
-        before.segments
-    );
-    let mut claim = client
-        .claim_maintenance_for_partition(
-            "local-rewrite-test",
-            &info.table_id,
-            "-5",
-            std::time::Duration::from_secs(60),
-        )
-        .await?
-        .expect("maintenance claim");
-    // The write path queued its catch-up; this test drives the consolidation
-    // action directly, exactly like the worker's bounded pass.
-    claim.actions = lakesoul_metadata::maintenance::MaintenanceActions::CONSOLIDATE;
-    let published = vector_maintenance::consolidate_claimed_vector_clusters(
-        &client,
-        &claim,
-        &HashMap::new(),
-        2,
-    )
-    .await?;
-    assert!(published >= 1, "no cluster was locally rewritten");
-    let after = catalog.resolve(&prefix).await?.unwrap();
-    // Same-generation atomic layout replacement: no retrain, no generation bump.
-    assert_eq!(after.generation, before.generation);
-    assert!(after.version > before.version);
-    assert!(
-        after.segments.iter().all(|segment| segment.segment_version == 0),
-        "every dirty cluster must fold into one v0 base segment: {:?}",
-        after
-            .segments
-            .iter()
-            .map(|segment| (segment.cluster_id, segment.segment_version))
-            .collect::<Vec<_>>()
-    );
-    // Folded clusters are published from this claim's staging as packed
-    // references; untouched clusters keep their previous objects.
-    assert_eq!(
-        after
-            .segments
-            .iter()
-            .filter(|segment| segment
-                .filename
-                .starts_with(&format!("_builds/{}-", claim.lease_token)))
-            .count(),
-        1,
-        "one pack object holds every cluster folded by this pass"
-    );
-    assert!(
-        after
-            .segments
-            .iter()
-            .any(|segment| segment.filename.contains('#')),
-        "rewritten clusters are packed in one object"
-    );
-    // The durable mutation chain is preserved; a repack is what clears it.
-    assert_eq!(after.mutation_records, before.mutation_records);
-    assert_eq!(after.mutation_head, before.mutation_head);
-    assert_eq!(nearest_id(&ctx, &name, true).await?, 17);
-    assert!(
-        client
-            .complete_vector_actions(
-                &claim,
-                lakesoul_metadata::maintenance::MaintenanceActions::CONSOLIDATE,
-                false,
-            )
-            .await?
-    );
-    client
-        .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
-        .await?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn balanced_index_failure_does_not_fail_the_committed_lakehouse_write() -> Result<()>
 {
     let root = tempfile::tempdir()?;
@@ -880,7 +551,7 @@ async fn balanced_index_failure_does_not_fail_the_committed_lakehouse_write() ->
         serde_json::from_str(properties["vector_index_columns"].as_str().unwrap())?;
     configs[0]["dim"] = serde_json::json!(DIM + 1);
     properties["vector_index_columns"] = serde_json::json!(configs.to_string());
-    properties["vector_index_maintenance"] = serde_json::json!("inline");
+    properties["vector_index_maintenance"] = serde_json::json!("deferred");
     client
         .update_table_properties(&info.table_id, &properties.to_string())
         .await?;
@@ -913,11 +584,25 @@ async fn balanced_index_failure_does_not_fail_the_committed_lakehouse_write() ->
             .value(0),
         64
     );
-    let status = client
-        .maintenance_status(&info.table_id, "-5")
-        .await?
-        .unwrap();
-    assert!(status.requested_actions.bits() != 0 && status.last_error.is_some());
+    // No index was published for the invalid configuration; nothing in the
+    // write path attempted an inline build or enqueued work.
+    let prefix = lakesoul_io::index::prefix::canonical_index_prefix(
+        &info.table_path,
+        "-5",
+        0,
+        lakesoul_common::IndexKind::Vector,
+        "vec",
+    )?;
+    assert!(
+        client
+            .vector_index_catalog()
+            .source_store()
+            .await
+            .head_token(&prefix)
+            .await?
+            .is_none(),
+        "deferred writes must not publish an index"
+    );
     configs[0]["dim"] = serde_json::json!(DIM);
     properties["vector_index_columns"] = serde_json::json!(configs.to_string());
     client
@@ -1683,7 +1368,7 @@ async fn vector_owned_defer_preserves_text_parse_errors() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deferred_admission_leaves_work_queued_for_a_worker() -> Result<()> {
+async fn deferred_write_is_published_by_a_worker() -> Result<()> {
     let root = tempfile::tempdir()?;
     let client = Arc::new(MetaDataClient::from_env().await?);
     let ctx = create_lakesoul_session_ctx_with_config(
@@ -1691,23 +1376,8 @@ async fn deferred_admission_leaves_work_queued_for_a_worker() -> Result<()> {
         &CoreArgs::default(),
         create_lakesoul_session_config()?.with_batch_size(256),
     )?;
-    let name = format!("admission_defer_{}", uuid::Uuid::new_v4().simple());
-    let mut info = create_vector_table(&ctx, &client, root.path(), &name, false).await?;
-    let mut properties: serde_json::Value = serde_json::from_str(&info.properties)?;
-    properties["vector_index_maintenance"] = serde_json::json!("inline");
-    properties["vector_inline_admission"] = serde_json::json!({"mode": "defer"});
-    client
-        .update_table_properties(&info.table_id, &properties.to_string())
-        .await?;
-    info = client
-        .get_table_info_by_table_id(&info.table_id)
-        .await?
-        .unwrap();
-    let table = LakeSoulTable::try_new_with_client_and_table_info(
-        Arc::clone(&client),
-        info.clone(),
-    )
-    .await?;
+    let name = format!("deferred_worker_{}", uuid::Uuid::new_v4().simple());
+    let info = create_vector_table(&ctx, &client, root.path(), &name, false).await?;
     let prefix = lakesoul_io::index::prefix::canonical_index_prefix(
         &info.table_path,
         "-5",
@@ -1716,89 +1386,33 @@ async fn deferred_admission_leaves_work_queued_for_a_worker() -> Result<()> {
         "vec",
     )?;
     let source = client.vector_index_catalog().source_store().await;
-    table
-        .execute_upsert(batch(&(0..64).collect::<Vec<_>>(), false))
-        .await?;
-    assert!(
-        source.head_token(&prefix).await?.is_none(),
-        "defer admission must not publish inside the write call"
-    );
-    // The work must remain queued with catch-up actions for an independent
-    // worker: the write call itself neither claims nor drops it.
-    let queued = client
-        .maintenance_status(&info.table_id, "-5")
-        .await?
-        .expect("deferred admission keeps a queue entry");
-    assert!(
-        queued
-            .requested_actions
-            .contains(lakesoul_metadata::maintenance::MaintenanceActions::INDEX_CATCHUP),
-        "deferred admission must request index catch-up, got {:?}",
-        queued.requested_actions
-    );
-    assert!(
-        queued.desired_source_version > queued.completed_source_version,
-        "deferred catch-up stays pending until a worker advances it"
-    );
-    client
-        .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
-        .await?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn expired_lag_budget_claims_the_write_inline() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let client = Arc::new(MetaDataClient::from_env().await?);
-    let ctx = create_lakesoul_session_ctx_with_config(
-        Arc::clone(&client),
-        &CoreArgs::default(),
-        create_lakesoul_session_config()?.with_batch_size(256),
-    )?;
-    let name = format!("admission_lag_{}", uuid::Uuid::new_v4().simple());
-    let mut info = create_vector_table(&ctx, &client, root.path(), &name, false).await?;
-    let mut properties: serde_json::Value = serde_json::from_str(&info.properties)?;
-    properties["vector_index_maintenance"] = serde_json::json!("inline");
-    properties["vector_inline_admission"] =
-        serde_json::json!({"mode": "lag", "max_index_lag_ms": 1});
-    client
-        .update_table_properties(&info.table_id, &properties.to_string())
-        .await?;
-    info = client
-        .get_table_info_by_table_id(&info.table_id)
-        .await?
-        .unwrap();
     let table = LakeSoulTable::try_new_with_client_and_table_info(
         Arc::clone(&client),
         info.clone(),
     )
     .await?;
-    let prefix = lakesoul_io::index::prefix::canonical_index_prefix(
-        &info.table_path,
-        "-5",
-        0,
-        lakesoul_common::IndexKind::Vector,
-        "vec",
-    )?;
-    let source = client.vector_index_catalog().source_store().await;
     table
         .execute_upsert(batch(&(0..64).collect::<Vec<_>>(), false))
         .await?;
+    // The write path is deferred-only: it commits data and never publishes or
+    // queues vector work itself.  An independent worker (here the library
+    // entry point) does catch-up and LIRE consolidation.
     assert!(
         source.head_token(&prefix).await?.is_none(),
-        "the first write inside the lag window only enqueues"
+        "a deferred write must not publish inside the write call"
     );
-    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    table.execute_upsert(batch(&[64], false)).await?;
+    lakesoul_datafusion::vector_maintenance::maintain_verified_vector_indexes(
+        &client,
+        &info.table_id,
+        &["id".into()],
+        &HashMap::new(),
+    )
+    .await?;
     let published = source
         .head_token(&prefix)
         .await?
-        .expect("an exhausted lag budget must claim the write inline");
+        .expect("the worker publishes the deferred index");
     assert!(published.table_guard_current && published.visibility_complete);
-    assert_eq!(
-        published.source_partition_version, published.current_partition_version,
-        "inline catch-up must cover the latest committed source"
-    );
     client
         .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
         .await?;

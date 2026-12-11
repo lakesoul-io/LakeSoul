@@ -88,7 +88,7 @@ table = catalog.create_table(
 )
 ```
 
-`vector_index=` 只是 `index_configs={"vector": ...}` 的简写；声明会序列化为表属性 `vector_index_columns`（JSON 数组），之后写入自动维护索引。也可以直接写属性：
+`vector_index=` 只是 `index_configs={"vector": ...}` 的简写；声明会序列化为表属性 `vector_index_columns`（JSON 数组），之后由维护 worker 维护索引（deferred 单一模式，写入只提交数据）。也可以直接写属性：
 
 ```python
 import json
@@ -119,17 +119,15 @@ table.vector_index_columns# 已声明向量列
 ### 1.2 写入
 
 ```python
-table.write_arrow(batch)                                    # 提交数据 + 增量维护索引
-table.write_arrow(batch, auto_build_vector_index=False)     # 只写数据
-table.write_daft(daft_df, vector_index_cpus=1)              # Daft 分布式写入与建索引
+table.write_arrow(batch)        # 提交数据（向量索引由 worker/显式 build 发布）
+table.write_daft(daft_df)       # Daft 写入：文本索引仍自动维护，向量为 deferred
 ```
 
 - 数据文件和索引文件都不可变；更新通过追加 + merge-on-read 完成；
-- 默认在数据提交后自动增量更新索引（只索引本次新文件，不重写历史 segment）；
-- `rebuild_mode=auto` 时，写入路径也会检查漂移：`max_delta_ratio`（cluster 级）或 `shard_max_delta_ratio`（shard 级）超阈值时触发该 shard 全量 rebuild，重建输入是该 shard 的 **active 数据文件**；Python 与 Rust/DataFusion 路径行为一致；
-- 若表属性 `index_maintenance = 'deferred'`，写入只提交数据，索引由后台任务构建；
-- 写入/rebuild 后复用旧查询 session 可能读到旧快照；做一致性验证时请重开 session 或设置 `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`；
-- SQL `INSERT` / Spark / Flink 写入同一张表时，由引擎在提交后执行同样的自动维护。
+- 向量索引写入始终只提交数据（deferred 单一模式）：索引由维护 worker 做 catch-up + LIRE 局部折叠 + 比例重训后发布；发布前查询回退 exact scan，结果仍正确；
+- `rebuild_mode=auto` / `max_delta_ratio` / `shard_max_delta_ratio` 是维护策略阈值：worker 用 durable mutation 链比例决定整 shard 重训，显式增量构建仍按 per-cluster `max_delta_ratio` 判断；
+- 文本索引仍由 writer 自动维护（除非 `index_maintenance = 'deferred'`）；
+- 写入/rebuild 后复用旧查询 session 可能读到旧快照；做一致性验证时请重开 session 或设置 `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`。
 
 ### 1.3 构建、重建与声明
 

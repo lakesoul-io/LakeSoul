@@ -32,7 +32,7 @@ export LAKESOUL_PG_PASSWORD='lakesoul_test'
 
 ## 1. 建表并声明向量列
 
-向量列必须是 `Float32` 的定长列表，`dim` 必须与列长度一致。`vector_index=` 里的配置会序列化写入表属性 `vector_index_columns`，之后每次写入都会自动维护索引。
+向量列必须是 `Float32` 的定长列表，`dim` 必须与列长度一致。`vector_index=` 里的配置会序列化写入表属性 `vector_index_columns`，之后索引维护为 deferred：写入只提交数据，由维护 worker 发布索引。
 
 ```python
 import numpy as np
@@ -87,10 +87,10 @@ rows = pa.table({
     ),
 })
 
-table.write_arrow(rows)  # 提交数据，并增量维护索引
+table.write_arrow(rows)  # 只提交数据；索引由 worker 发布
 ```
 
-索引构建是异步的：数据提交成功即返回，索引只追加不可变的 delta segment，不重写历史。构建完成前，查询会对未被索引覆盖的文件做精确扫描，结果仍然正确，只是更慢。大批量导入时可以关掉自动构建，最后统一补建：
+索引维护是 deferred：数据提交成功即返回，索引由维护 worker 异步发布（局部折叠 + 比例重训）。索引发布前查询会对未被索引覆盖的文件做精确扫描，结果仍然正确，只是更慢。需要立即生效时可以显式补建：
 
 ```python
 table.write_arrow(rows, auto_build_vector_index=False)
@@ -110,7 +110,7 @@ table.build_vector_index()  # 一次性补建历史数据
 ```python
 # 覆盖 + 追加
 upsert = pa.table({...})
-table.write_arrow(upsert)                       # 数据提交 + 增量维护索引
+table.write_arrow(upsert)                       # 只提交数据
 
 # 写入/自动 rebuild 后，复用旧 session 可能读到旧快照：
 # 重开 session，或设置 LAKESOUL_VECTOR_SNAPSHOT_CACHE=0 后再做一致性验证

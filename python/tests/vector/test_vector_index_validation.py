@@ -275,8 +275,8 @@ def test_create_table_validates_properties_route(tmp_path) -> None:
         cat.drop_table(name, NAMESPACE, if_exists=True)
 
 
-def test_create_table_valid_config_creates_and_auto_builds(tmp_path) -> None:
-    """Happy path: valid config passes validation and write auto-builds."""
+def test_create_table_valid_config_creates_and_explicit_build(tmp_path) -> None:
+    """Happy path: valid config passes validation and explicit build publishes."""
     import glob
 
     cat = _catalog()
@@ -293,8 +293,11 @@ def test_create_table_valid_config_creates_and_auto_builds(tmp_path) -> None:
             vector_index=[{"column": "vec", "dim": DIM, "nlist": 2, "total_bits": 7}],
         )
         table.write_arrow(_random_vectors_table(16))
+        # Deferred-only maintenance: the write no longer builds the index.
+        assert not glob.glob(f"{path}/_vector_index/vec/**/*.seg", recursive=True)
+        table.build_vector_index(column="vec")
         assert glob.glob(f"{path}/_vector_index/vec/**/*.seg", recursive=True), (
-            "valid config should auto-build indexes on write_arrow"
+            "explicit build should publish the index"
         )
     finally:
         try:
@@ -363,6 +366,8 @@ def test_sparse_write_preserves_omitted_vector_and_text_indexes(
         assert all(
             set(file.existing_columns) == set(schema.names) for file in result.files
         )
+        # Vector maintenance is deferred; text indexes are still writer-maintained.
+        table.build_vector_index(column="vec")
         vector_files = index_files("vector")
         text_files = index_files("text")
         assert vector_files and text_files
@@ -419,7 +424,8 @@ def test_sparse_write_preserves_omitted_vector_and_text_indexes(
         assert text_search(table, "apple").collect().to_arrow().num_rows == 0
         text_files = index_files("text")
 
-        # A vector-only contribution must likewise update its own index.
+        # A vector-only contribution must likewise update its own index, but the
+        # update is deferred: publish it explicitly for this assertion.
         replacement = [-2.0] * DIM
         write(
             pa.table(
@@ -429,6 +435,7 @@ def test_sparse_write_preserves_omitted_vector_and_text_indexes(
                 }
             )
         )
+        table.build_vector_index(column="vec")
         assert index_files("vector") != vector_files
         assert index_files("text") == text_files
         nearest = (

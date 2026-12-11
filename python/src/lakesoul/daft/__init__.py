@@ -62,9 +62,10 @@ def write_lakesoul(
 ) -> WriteResult:
     """Write a Daft DataFrame through Daft's distributed DataSink API.
 
-    After the write commits, if the table declares ``*_index_columns``
-    table properties, the configured indexes are built/updated incrementally
-    using a distributed ``@daft.cls`` actor-pool UDF over the new files.
+    After the write commits, configured **text** indexes are built/updated
+    incrementally using a distributed ``@daft.cls`` actor-pool UDF over the new
+    files.  Vector maintenance is deferred-only: the daft writer does not build
+    the vector index; the maintenance worker publishes it later.
     """
     _require_daft()
     del (

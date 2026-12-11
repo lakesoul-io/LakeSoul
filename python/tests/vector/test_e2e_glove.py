@@ -270,6 +270,8 @@ def test_e2e_glove_catalog():
         batch_size=8192,
         thread_num=2,
     )
+    # Deferred-only maintenance: publish the index explicitly.
+    table.build_vector_index(column="vec")
     print(f"[1/7] Table created + {n_train} rows written (4 buckets)")
 
     # 2. write_arrow should have auto-built the index for every bucket.
@@ -328,6 +330,7 @@ def test_e2e_glove_catalog():
     more_train = read_fvecs(TRAIN_PATH, 700)[500:]  # IDs 500-699
     batch2 = _make_record_batch(more_train, dim, id_start=500)
     table.write_arrow(batch2, batch_size=8192, thread_num=2)
+    table.build_vector_index(column="vec")
     print(
         f"[5/7] Incremental write: {len(more_train)} vectors "
         f"(IDs 500-{500 + len(more_train) - 1})"

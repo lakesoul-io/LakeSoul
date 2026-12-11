@@ -1766,20 +1766,16 @@ async fn latest_generations(client: &MetaDataClient, table_name: &str) -> Vec<u6
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn incremental_writes_shard_delta_ratio_rebuilds_uniform_drift() {
+async fn deferred_writes_publish_index_and_stay_queryable() {
     use crate::tests::create_table_with_vector_index;
 
     let client = Arc::new(MetaDataClient::from_env().await.unwrap());
-    let table_name = "vec_auto_rebuild_shard_ratio";
+    let table_name = "vec_deferred_uniform_writes";
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);
 
-    // Per-cluster drift is effectively disabled; only the shard-level
-    // delta/base ratio can fire.
     let mut configs = vector_configs();
     configs[0].management.rebuild_mode = "auto".to_string();
-    configs[0].management.max_delta_ratio = 10.0;
-    configs[0].management.shard_max_delta_ratio = 0.05;
     let builder = LakeSoulIOConfigBuilder::new()
         .with_schema(vector_schema())
         .with_primary_keys(vec!["id".to_string()])
@@ -1788,6 +1784,9 @@ async fn incremental_writes_shard_delta_ratio_rebuilds_uniform_drift() {
         .await
         .unwrap();
 
+    // The unit-test fixture drains the deferred maintenance inline; each write
+    // must leave a published, queryable index instead of relying on the
+    // removed inline auto-build in the writer.
     let mut id = 0u64;
     let mut write = |n: usize| {
         let vectors = random_vectors(n);
@@ -1802,9 +1801,10 @@ async fn incremental_writes_shard_delta_ratio_rebuilds_uniform_drift() {
     write(10).await;
     let gens = latest_generations(&client, table_name).await;
     assert!(
-        gens.iter().any(|g| *g >= 2),
-        "uniform shard-level drift must rebuild (new generation): {gens:?}"
+        !gens.is_empty() && gens.iter().all(|g| *g >= 1),
+        "deferred maintenance must publish an index: {gens:?}"
     );
+    assert_vector_index_built(table_name);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3200,6 +3200,9 @@ async fn sql_vector_search_cdc_drops_tombstones() {
         .execute_upsert(make_cdc_vector_batch(&ids, &vectors, &ops))
         .await
         .unwrap();
+    // CDC tables are not served by the maintenance worker (CDC-aware MOR is
+    // required); build the index explicitly for this query-path test.
+    table.rebuild_vector_index().await.unwrap();
     assert_vector_index_built(table_name);
 
     // Tombstone every tenth row: their vectors stay in the files and in the
@@ -3218,6 +3221,10 @@ async fn sql_vector_search_cdc_drops_tombstones() {
         ))
         .await
         .unwrap();
+    // The explicit build must cover the delete files too: CDC tables are not
+    // served by the maintenance worker, so refresh the explicit index here (it
+    // still keeps the tombstone vectors; the candidate reader drops them).
+    table.rebuild_vector_index().await.unwrap();
 
     let ctx = crate::create_lakesoul_session_ctx(client, &default_args()).unwrap();
     use_exact_rerank(&ctx).await;

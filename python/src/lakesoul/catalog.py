@@ -496,8 +496,10 @@ class LakeSoulCatalog:
         ``column``; ``tokenizer``/``with_positions``/``stored`` default if
         omitted, and ``rebuild_mode``/``max_delta_ratio`` control the
         automatic compaction of the text index (defaults ``"auto"``/``1.0``).
-        When a property is present, ``write_arrow`` automatically
-        builds/updates the index.  An index requires an Int64/UInt64
+        Vector indexes are maintained by the deferred worker (writes only
+        commit data); text indexes are updated by ``write_arrow`` unless the
+        generic ``index_maintenance`` property defers them.  An index requires
+        an Int64/UInt64
         ``primary_keys`` column; vector columns must be Float32 with a
         matching dimension, text columns must be Utf8.  The configuration is
         validated here, before any metadata is created.
@@ -549,6 +551,31 @@ class LakeSoulCatalog:
             props["hashBucketNum"] = str(hash_bucket_num)
         elif normalized_primary_keys and "hashBucketNum" not in props:
             props["hashBucketNum"] = "4"
+
+        # Vector indexes are only maintained by the deferred worker.  A new
+        # declaration therefore defaults to `deferred` and starts unavailable;
+        # the worker (or an explicit build) publishes the availability flag and
+        # source proof once the shards are committed.  `inline` auto-build in
+        # the write path is no longer supported.
+        if "vector_index_columns" in props:
+            maintenance = props.get("vector_index_maintenance")
+            if maintenance is None:
+                props["vector_index_maintenance"] = "deferred"
+            elif not (
+                isinstance(maintenance, str)
+                and maintenance.lower() == "deferred"
+            ):
+                raise ValueError(
+                    "vector_index_maintenance="
+                    f"{maintenance!r} is no longer supported: vector indexes "
+                    "are maintained by the deferred worker; omit the property "
+                    "to use the deferred default"
+                )
+            # The maintenance worker only reconciles balanced tables; making
+            # this the default is what lets a plain deferred declaration be
+            # picked up without an extra table property.
+            if "vector_maintenance_mode" not in props:
+                props["vector_maintenance_mode"] = "balanced"
 
         # A deferred declaration starts without an index.  Mark it explicitly
         # unavailable (as the DataFusion `CREATE TABLE` path does) so the
@@ -1730,10 +1757,9 @@ class LakeSoulTable:
     ) -> WriteResult:
         """Write Arrow data and publish its files.
 
-        Automatic vector index maintenance runs after the data commit. The
-        vector hook logs failures so any remaining index hooks can run. Set the
-        ``vector_index_maintenance`` table property to ``"deferred"`` to
-        defer the automatic vector update.
+        Vector index maintenance is deferred: this call only commits data, and
+        the maintenance worker (or an explicit ``build_vector_index``) publishes
+        the index later.  Configured text indexes are still updated here.
         """
         # ``auto_build_index`` is the generic spelling; the vector-named
         # parameter is kept working for existing callers.
@@ -1802,23 +1828,11 @@ class LakeSoulTable:
             return
         properties = self.properties
         for kind in _index.configured_index_kinds(properties):
-            if kind != "vector":
-                self._auto_build_index_kind(kind, file_infos)
+            if kind == "vector":
+                # Deferred-only: the maintenance worker owns catch-up and
+                # local folding; the write path never builds the vector index.
                 continue
-            mode = properties.get("vector_index_maintenance")
-            if isinstance(mode, str) and mode.lower() == "deferred":
-                continue
-            try:
-                self._auto_build_index_kind(kind, file_infos)
-            except Exception as error:
-                # This stage is optional. The native write has already succeeded.
-                _LOG.warning(
-                    "Data committed for %s.%s but automatic vector index "
-                    "maintenance failed (%s)",
-                    self.namespace,
-                    self.name,
-                    type(error).__name__,
-                )
+            self._auto_build_index_kind(kind, file_infos)
 
     def _auto_build_index_kind(self, kind: str, file_infos: list[FileInfo]) -> None:
         if _index.find_index_kind_spec(kind) is None:
@@ -1885,11 +1899,12 @@ class LakeSoulTable:
     ) -> WriteResult:
         """Write a Daft DataFrame (distributed).
 
-        If the table declares ``*_index_columns`` properties, the configured
-        indexes are built/updated automatically after the write commits via a
-        distributed ``@daft.cls`` actor-pool UDF over the new files, grouped
-        by (partition, hash bucket); drifted shards are compacted afterwards.
-        Pass ``auto_build_vector_index=False`` to skip.
+        If the table declares text index properties, they are updated after
+        the write commits via a distributed ``@daft.cls`` actor-pool UDF over
+        the new files.  Vector maintenance is deferred-only: the daft write
+        never builds the vector index, which the maintenance worker publishes
+        later.  Pass ``auto_build_vector_index=False`` to skip the text
+        actor-pool update.
         """
         from lakesoul.daft import write_lakesoul
 

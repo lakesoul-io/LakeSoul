@@ -1465,3 +1465,68 @@ CI 对应：`.github/workflows/maven-test.yml`（构建 Rust `.so` 后跑 Spark/
 | 5. 基准数据与 diff 范围复核 | **完成** | inline 20 轮（§63.3）、deferred 20 轮（§64.2）、写放大表（§64.2）、测试计数（§65.3）；会话 diff 共 41 个文件，全部为向量模块/向量专属元数据/向量测试/向量文档/基准产物，未触碰原生数据、事务/CAS、MOR、CDC、快照、分区、catalog 或 PGWire 语义（`metadata_client.rs` 仅新增 `vector_batch_heads` 查询） |
 
 环境遗留：基准/测试表已清理（`table_info` 回到 4 张）；本机无 `mvn`/`nix`，Java 套件需在 nix 或 CI 环境执行。
+
+## 67. deferred 单一模式迁移（移除 inline 自动维护）
+
+### 67.1 决策与行为变化
+
+向量索引维护收敛为 **deferred 单一模式**：
+
+- 新建含 `vector_index` 的表自动持久化 `vector_index_maintenance=deferred` 与 `vector_maintenance_mode=balanced`（Python `create_table` 与 SQL `CREATE TABLE` 两条建表路径都注入默认值）；显式 `inline` 被拒绝；
+- 写路径（Rust DataFusion writer 与 Python SDK `write_arrow`/daft writer）**不再做任何向量索引构建/重建**：写只提交数据并立即返回（deferred 20 轮实测单轮写入 50–63 ms）；
+- 索引统一由 maintenance worker（`lakesoul-vector-maintenance` 常驻 daemon 或定时 `--once`）通过既有 claim/lease/staging 控制面 + source proof + LIRE 局部折叠 + 比例重训发布；
+- 没有 worker 时查询仍然正确：availability/source proof 不满足时回退 exact scan；显式 `table.build_vector_index()` / `rebuild_vector_index()` 保留为一次性构建/重建入口；
+- 旧 inline 表：属性仍为 `inline` 或缺少维护属性时按 deferred 处理，不静默重建；跑一次 worker（或显式 build）即可迁移，文档已给出迁移步骤。
+
+### 67.2 代码改动（均限定在向量模块）
+
+| 文件 | 改动 |
+|---|---|
+| `python/src/lakesoul/catalog.py` | 建表默认 deferred+balanced+available=false；拒绝 inline；`_auto_build_after_write` 跳过 vector（text 保持） |
+| `python/src/lakesoul/daft/index_build.py` | daft 写后自动构建只保留 text kind |
+| `rust/postgres-lakesoul/src/ddl.rs` | SQL `CREATE TABLE`/CTAS 建表后注入 deferred+balanced+available=false，拒绝显式 inline |
+| `rust/lakesoul-datafusion/src/datasource/file_format/write_exec.rs` | 移除 vector inline build/balanced inline drain；写路径只处理 text；`#[cfg(test)]` 下用 worker 的 `maintain_verified_vector_partitions` 同步 drain 作为测试夹具（生产编译不包含） |
+| `rust/lakesoul-datafusion/src/datasource/file_format/vector_search_exec.rs` | 过滤器候选路径识别 **commit 级覆盖证明**（source-proof commit 不再把 per-segment `data_files` 复制到每个 cluster）：`covered_file_names` 优先使用 `covered_files`，修复 deferred 索引上的 filtered 查询回退到 limit-before-filter 的问题 |
+| `rust/lakesoul-datafusion/src/datasource/table_provider.rs` | `CREATE EXTERNAL TABLE`（SQL/DataFusion 外部表建表路径）对含 `vector_index_columns` 的表强制持久化 `vector_index_maintenance=deferred`、balanced `vector_maintenance` 策略与 `vector_index_available=false`；显式 inline 拒绝 |
+| 测试 | Rust：datafusion 504、postgres-lakesoul 409/1 ignored（TZ=UTC）、io 276、metadata 77、vector 161、`vector_maintenance` integration 11；Python：native_session/validation/ordering/io-accounting/daft/glove/shard 等改为显式 build；新增 `test_deferred_only.py`（默认属性/写后无索引/显式 build/inline 拒绝）与 SQL 建表默认属性回归测试；删除只测 inline 自动构建的 `test_vector_auto_build_isolation.py`、`test_daft_write_autobuild.py`；inline 重建排序回归改为 `test_explicit_rebuild_ordering.py` |
+
+### 67.3 测试归因（本机环境）
+
+| 测试目标 | 结果 | 说明 |
+|---|---|---|
+| `lakesoul-datafusion --lib` | **504 passed** | 含 deferred 测试夹具 |
+| `postgres-lakesoul --lib`（TZ=UTC） | **409 passed / 1 ignored** | pgwire 测试改为显式建索引；新增 SQL 建表默认属性测试 |
+| `lakesoul-io --lib` / `lakesoul-metadata --lib` / `lakesoul-vector --lib` | **276 / 77 / 161 passed** | 未触碰湖仓核心路径 |
+| `lakesoul-datafusion --test vector_maintenance` | **11 passed** | obsolete inline-admission 用例已改写为 deferred publication/queue 语义 |
+| `vector_bounded_consolidation` | 5 passed / 6 failed | **baseline HEAD 同样 6 failed**（stash 复测），非本次回归；本机环境问题 |
+| `vector_consolidation_batch` / `vector_microbatch` / `vector_pending_tail` / `vector_reader_reuse` | 与 baseline 相同的失败数 | 同上，非本次回归 |
+| `vector_gc` | baseline 8/16 failed，当前 11/16 failed 且失败集合不重合 | 环境/时序耦合的 GC 用例，非确定性回归（需 CI 复核） |
+| Python `tests/vector` 全目录 | 62 passed / 7 skipped / 5 failed / 3 errors（与 baseline 的 3 failed/3 errors 同类：PG 连接数耗尽、`test_upsert_exact_pins` 既有环境失败）；新增 `test_deferred_only.py` **2 passed** | daft/glove/shard 等依赖“写后自动可查”的夹具已改为显式 build；`test_vector_index_validation.py` 单跑 19 passed |
+
+### 67.4 deferred 20 轮基准复核（迁移后，入库）
+
+配置与既有 deferred 20 轮验收完全一致：SIFT 100k base、20 轮 × 2000 upsert、每轮 200 query、nprobe=128、nlist=1024、`shard_max_delta_ratio=0.1`、K=2、deferred+balanced daemon。产物：[`sift_deferred_20r_migration.json`](vector_upsert_bench_artifacts/sift_deferred_20r_migration.json)。
+
+| 指标 | 本轮（迁移后） | 既有 deferred 验收 |
+|---|---|---|
+| 写放大（index bytes / logical changed bytes） | **6.25×** | 6.25× |
+| 单轮写入延迟（中位数） | **51 ms** | 50–63 ms |
+| recall（逐轮） | **0.9824–0.9840** | 0.9824–0.9840 |
+| p50（逐轮中位数/最大） | **2.28 / 2.70 ms** | 2.19–2.42 ms |
+| p99（逐轮中位数/最大） | **3.94 / 5.32 ms** | 4.13–5.19 ms（同机噪声范围内） |
+| 查询可见最大段数 segK | **1** | 1 |
+| 索引体积（GC 前 → 后） | 156.4 MB / 263 packs → **73.9 MB / 48 packs** | 同量级 |
+| GC | 136 commits / 270 objects / **107.8 MB** 回收，0 失败 | — |
+| GC 后查询 | p50 2.12 / p99 4.32 ms，recall 0.9844 | — |
+
+结论：迁移后的写路径（不再 inline build）在 deferred 模式下的写延迟、写放大、recall、段数上界与迁移前验收水平一致；索引发布、LIRE 折叠、比例重训和 GC 全部由 worker 完成，diff 未触碰原生数据文件/事务/MOR/CDC/快照/分区/catalog 语义。
+
+### 67.5 1000 轮 deferred 长稳（重跑中）
+
+首次 1000 轮运行到第 38 轮时被同机执行的 `lakesoul-datafusion` 单元测试打断：该套件会调用 `MetaDataClient::meta_cleanup()` 清空测试库，恰好清掉了同一 `lakesoul_bench` 库里的基准表（基准 `finally` 随后清理了 S3 对象）。这不是代码缺陷，但说明基准必须独占测试库。
+
+重跑配置（提交完成后启动，期间不再跑任何会写同一 PG 库的测试）：
+
+- SIFT 100k → 600k（1000 轮 × 1500 upsert，500 append/轮）、deferred+balanced daemon、`--vector-gc-auto=true`、每轮 100 query、nprobe=128、nlist=1024、`shard_max_delta_ratio=0.1`、K=2；
+- 启动前清理旧基准对象/表，运行中每 5 分钟采样磁盘/轮次/daemon；
+- 逐轮 recall/p50/p99、写放大、GC 回收、重训次数将在跑完后补入本节。

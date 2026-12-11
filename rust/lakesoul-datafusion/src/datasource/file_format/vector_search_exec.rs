@@ -235,12 +235,26 @@ fn verified_source_proof_matches(
 fn covered_file_names(view: &IndexCommitView<VectorSegmentEntry>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut covered = Vec::new();
-    for segment in &view.segments {
-        for file in &segment.data_files {
-            let name = file.rsplit('/').next().unwrap_or(file).to_string();
-            if seen.insert(name.clone()) {
-                covered.push(name);
-            }
+    // Source-proof commits record coverage once at the commit level and clear
+    // the per-segment copies (a rebuild would otherwise duplicate every path
+    // per cluster).  Prefer the commit list; legacy commits only carry the
+    // per-segment lists.
+    let commit_level = view.covered_files.as_deref().unwrap_or(&[]);
+    let file_paths: Vec<&str> = if commit_level.is_empty() {
+        view.segments
+            .iter()
+            .flat_map(|segment| segment.data_files.iter().map(String::as_str))
+            .collect()
+    } else {
+        commit_level
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect()
+    };
+    for file in file_paths {
+        let name = file.rsplit('/').next().unwrap_or(file).to_string();
+        if seen.insert(name.clone()) {
+            covered.push(name);
         }
     }
     covered
@@ -2298,11 +2312,9 @@ impl LakeSoulVectorSearchExec {
                     self.record_diagnostic(VectorDiagnostic::IndexHeadMissing);
                     return Ok(None);
                 };
-                let covered = view
-                    .segments
-                    .iter()
-                    .flat_map(|segment| segment.data_files.iter().map(String::as_str))
-                    .collect::<Vec<_>>();
+                let covered = covered_file_names(view);
+                let covered_refs: Vec<&str> =
+                    covered.iter().map(String::as_str).collect();
                 let proof = if let Some(proofs) = &batch_proofs {
                     proofs.get(&view.commit_id).cloned()
                 } else if let Some(source) = &source_store {
@@ -2434,7 +2446,7 @@ impl LakeSoulVectorSearchExec {
                         crate::vector_batch::can_skip_candidate_verification(
                             self.cdc_column.as_str(),
                             &group.file_uris,
-                            &covered,
+                            &covered_refs,
                         )
                     } else {
                         crate::vector_batch::can_skip_verification(
@@ -2442,13 +2454,13 @@ impl LakeSoulVectorSearchExec {
                             view.mutation_head.is_none(),
                             view.mutation_records,
                             &group.file_uris,
-                            &covered,
+                            &covered_refs,
                         )
                     }
                 } else {
                     crate::vector_batch::candidate_files_covered(
                         &group.file_uris,
-                        &covered,
+                        &covered_refs,
                     )
                 };
                 if !proven {

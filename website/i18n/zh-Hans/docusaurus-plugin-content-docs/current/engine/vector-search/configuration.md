@@ -46,7 +46,9 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 维护与压缩
 
-索引维护由**表属性 + worker** 共同控制，阈值全部是比例值，不随数据集大小变化。
+索引维护是 **deferred 单一模式**：写路径（Rust/DataFusion writer 与 Python SDK）只提交数据，不再构建/重建向量索引；索引由常驻维护 worker（`lakesoul-vector-maintenance`）通过既有 claim/lease/staging 控制面、LIRE 局部折叠与比例重训发布。没有 worker 时查询按 availability 回退 exact scan（或对已覆盖文件走 index+exact 混合），结果正确但无索引加速；`table.build_vector_index()` / `table.rebuild_vector_index()` 只作为运维/测试的一次性构建入口。
+
+阈值全部是比例值，不随数据集大小变化。
 
 ### balanced 表（推荐）
 
@@ -57,10 +59,11 @@ catalog.create_table(
     schema=schema,
     primary_keys=["id"],
     hash_bucket_num=4,
-    properties={
-        "vector_index_maintenance": "deferred",  # 可选：写入只提交数据，由 worker 构建
-        "vector_maintenance_mode": "balanced",   # 开启自动 rebalance / repack
-    },
+    # 新建含 vector_index 的表会自动持久化
+    #   vector_index_maintenance=deferred
+    #   vector_maintenance_mode=balanced
+    # 无需手工设置；worker 会据此接管 catch-up / LIRE 折叠 / 重训。
+    properties={},
     vector_index=[{
         "column": "embedding",
         "dim": 768,
@@ -75,7 +78,7 @@ catalog.create_table(
 
 - **rebalance**：hot cluster > 2×avg 时 split，small cluster < 0.5×avg 时 merge，一次发布内成对完成并保持 nlist；
 - **局部重构（默认路径，CONSOLIDATE 的默认行为）**：`vector_index_maintenance=deferred` 的表由 worker 发布带 source proof 的索引；凡收到 delta posting 的 cluster，worker 会把它当前的 posting + 新向量（应用 durable mutation）折叠成**一份新的 v0 base segment**，在同一 generation 内原子替换该 cluster 的 layout。一次发布把本轮所有被折叠的 cluster 打进同一个 pack 对象；没有 delta 的 cluster 保持原段不动，所以维护成本与**变更行数**成正比、与 shard 大小无关。不需要任何开关；
-- **整 shard 重训只用于全局漂移**：deferred + balanced 且配置了正 `shard_max_delta_ratio` 的表，只有 shard 级比例被超过时才重训全部 centroid（阈值是比例、与数据量无关），局部漂移由同一 claim 内的 local rewrite 处理；不需要额外开关，表属性已表达意图；inline 表在 per-cluster `max_delta_ratio` 触发、或某 cluster 查询可见段数达到 `K`（`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`，默认 2，0 关闭该上界）时重建。inline 重建必须保持 active 文件列表的 data commit 顺序：builder 按列表顺序分配 source rank、rank 越大越新，重排序会让旧版本压过新版本并使 recall 逐轮下降（已修复）；
+- **整 shard 重训只用于全局漂移**：deferred + balanced 且配置了正 `shard_max_delta_ratio` 的表，只有 shard 级比例被超过时才重训全部 centroid（阈值是比例、与数据量无关），局部漂移由同一 claim 内的 local rewrite 处理；不需要额外开关，表属性已表达意图。inline 自动维护已移除：写路径不再重建索引，`K`（`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`，默认 2，0 关闭）现在只约束 worker 的局部重写目标与显式增量构建；显式重建必须保持 active 文件列表的 data commit 顺序（builder 按列表顺序分配 source rank、rank 越大越新，重排序会让旧版本压过新版本并使 recall 下降）；
 - **周期性全量重训（保证长时间 upsert 质量）**：局部折叠会让基于 delta 段的漂移信号永远为 0，因此 worker 改用 durable mutation 链作为信号——链中的 entry 恰好是“自上次重训以来变更的 key”，且局部折叠**不会**清链。当 `变更行数 / 存活行数 > shard_max_delta_ratio`（默认 0.1）时，对该 shard 做全量重训（重新 k-means、新 generation 原子切换；同时应用 mutation、清空链、重置对象布局）。重训节奏因此随**变更比例**而非绝对行数缩放：10 万行、每轮 2% 变更约 5 轮一次；100 万行、每轮 0.2% 变更约 50 轮一次。切换是原子的，查询在切换前继续读旧 generation。
 - `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS`（默认 `0`，运维显式开启）才是“复用当前 centroid 的纯布局 repack”；`LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` 默认仍关闭（同 generation 的 version 随每次发布增长，按 version repack 会退化成每轮全量重写）。`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2）是查询可见段数目标 `K`，只控制局部重写的目标；
 - **GC**：回收旧 generation 的 pack/segment/staging 对象与不再被任何 commit 引用的 selector。
@@ -100,6 +103,22 @@ lakesoul-vector-maintenance --table-id <table_id> --gc-vector-index-pages \
   --gc-cursor-file /tmp/vector-gc.json \
   --object-store-options /path/to/options.json
 ```
+
+### 常驻 daemon（生产推荐）
+
+```bash
+# 一个进程可服务所有表（省略 --table-id）；多进程通过 claim/lease 协同
+lakesoul-vector-maintenance --profile=maintenance --poll-millis 100 \
+  --vector-gc-auto=true --object-store-options /path/to/options.json
+```
+
+`--vector-gc-auto=true` 周期性回收被取代的向量对象；maintenance profile 只保证局部合并有界，垃圾回收仍需显式 GC 或该开关。
+
+### 从 inline 迁移
+
+- 新建表：`create_table(vector_index=...)` 自动持久化 `vector_index_maintenance=deferred` 与 `vector_maintenance_mode=balanced`，无需额外属性；
+- 旧 inline 表：属性仍写 `inline` 或缺少维护属性的表，在下一次写入时按 deferred 处理——写入只提交数据、不再重建索引；查询在 worker 发布 source proof 前回退 exact scan。跑一次 worker（或 `table.build_vector_index()`）即可迁移，之后保持 worker 常驻；
+- 没有 worker：向量查询仍正确（exact fallback），但不会有索引加速；`table.build_vector_index()` 只对当前数据版本发布一次性索引快照。
 
 ### worker 环境变量
 

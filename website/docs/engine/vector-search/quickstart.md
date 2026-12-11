@@ -105,18 +105,17 @@ rows = pa.table({
     ),
 })
 
-table.write_arrow(rows)   # commit data files, then maintain the index
+table.write_arrow(rows)   # commit data files (the worker publishes the index)
 ```
 
-The write commits data files first and then builds or updates the index for the
-affected `(partition, hash bucket)` shards; a failed index build does not roll
-back the committed data. For bulk loads, write with
-`auto_build_vector_index=False` and build once at the end:
+The write commits data files only: vector index maintenance is deferred, so
+the index is published later by the maintenance worker (`lakesoul-vector-maintenance`)
+or by an explicit build. Queries fall back to the exact scan until then.
 
 ```python
 for batch in batches:
-    table.write_arrow(batch, auto_build_vector_index=False)
-table.build_vector_index()
+    table.write_arrow(batch)
+table.build_vector_index()   # one-shot: publish the index for this version
 ```
 
 ## Search
@@ -200,9 +199,10 @@ Each incremental write appends a delta run per touched cluster; too many runs
 slow queries and grow the index metadata. Two ways to keep it compact:
 
 ```python
-# Defer index work for bulk imports, then catch up once.
-catalog.create_table(..., properties={"vector_index_maintenance": "deferred"})
-table.write_arrow(batch, auto_build_vector_index=False)
+# Vector maintenance is deferred by default. Either keep the maintenance
+# worker running, or publish a one-shot index for the current version:
+catalog.create_table(...)
+table.write_arrow(batch)
 table.build_vector_index()
 
 # Run the resident worker: catch-up during the day, consolidate at low peak.

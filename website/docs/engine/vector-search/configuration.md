@@ -60,18 +60,23 @@ OPTIONS (
 )
 ```
 
-`rebuild_mode: "auto"` is enforced by the writers that run automatic index
-maintenance: the native Rust/DataFusion write path and the connectors rebuild a
-shard when any of its clusters crosses the threshold. Writes made through the
-Python SDK append delta segments only; call `table.rebuild_vector_index()`
-explicitly to re-cluster from Python.
+Vector index maintenance is **deferred-only**. Neither the native
+Rust/DataFusion write path nor the Python SDK builds or rebuilds a vector index
+during a write: the write commits data and returns, and the resident
+maintenance worker (`lakesoul-vector-maintenance`) publishes the index later
+through the existing claim/lease/staging control plane. Queries keep returning
+correct results in the meantime by falling back to the exact scan (or an
+index+exact hybrid when a source proof already covers older files).
+`table.build_vector_index()` / `table.rebuild_vector_index()` remain the
+explicit one-shot build/rebuild entry points for operations and tests.
 
 Related table-level properties:
 
 | Property | Default | Meaning |
 | --- | --- | --- |
 | `hash_bucket_num` (create-table argument) | `4` | Hash buckets per partition; each bucket is a separate index shard |
-| `index_maintenance` | unset (inline) | Set to `deferred` to commit data only and build pending shards out of band (`table.build_vector_index()`) |
+| `index_maintenance` | unset | Set to `deferred` to defer text index maintenance as well; vector indexes are always deferred |
+| `vector_index_maintenance` | `deferred` (persisted on table creation) | The only supported vector maintenance mode; `inline` is rejected |
 
 `vector_index_columns` itself can be read or set as a raw JSON table property;
 `create_table(vector_index=...)` is the validated shorthand.
@@ -84,19 +89,19 @@ table property, and the resident maintenance worker.
 
 | Property | Default | Meaning |
 | --- | --- | --- |
-| `vector_index_maintenance` | unset (inline) | Set to `deferred` to commit data only and build pending shards later with `table.build_vector_index()` |
+| `vector_index_maintenance` | `deferred` | Writes commit data only; the worker (or an explicit build) publishes the index. `inline` is no longer supported |
 | `rebuild_mode` (per index entry) | `auto` | `auto` re-clusters a shard when a cluster crosses `max_delta_ratio`; `none` only appends deltas |
 | `max_delta_ratio` (per index entry) | `1.0` | Per-cluster trigger for the rebuild policy: `delta_vectors / base_vectors > max_delta_ratio` |
 | `shard_max_delta_ratio` (per index entry) | `0.1` | Shard-level uniform-drift trigger. On worker-managed (`deferred`) balanced tables this is the only whole-shard retrain trigger; `0` disables it |
-| `vector_maintenance_mode` | unset | Set to `balanced` to let the worker enforce the layout invariants below |
+| `vector_maintenance_mode` | `balanced` (persisted for vector tables) | The worker enforces the layout invariants below. The maintenance worker's reconciliation only picks up balanced tables, so vector tables default to this |
 
-Inline writes have no background fold. When a shard has a cluster with `K`
-query-visible runs (`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`, default `2`, `0`
-disables the bound) or a drift ratio fires, the inline writer rebuilds the
-shard from its complete active file list. A rebuild must keep the data-commit
-order of that list: the builder assigns per-file source ranks in list order and
-newer ranks win, so sorting the file list makes stale vectors outrank current
-ones and lowers recall with every rebuild.
+The writer never folds vector runs. All catch-up, LIRE local folding and
+retraining happens in the maintenance worker, which is why a vector table
+needs a worker (daemon or scheduled `--once`) to get its index updated. An
+explicit `build_vector_index()` rebuild must keep the data-commit order of its
+active file list: the builder assigns per-file source ranks in list order and
+newer ranks win, so sorting the list would make stale vectors outrank current
+ones.
 
 The worker is configured with a profile; the rest are advanced overrides that
 stay available for individual tuning:
@@ -145,12 +150,15 @@ on every write batch:
   re-enables the layout-only repack that reuses the current centroids; the
   version dimension (`LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS`) stays off by
   default because same-generation versions grow with every publication.
-  `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` overrides `K` for experiments.
+  `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` overrides `K` for experiments (`0`
+  disables the bound). Inline auto-building is no longer supported, so this
+  bound now only affects the worker's local rewrite target and explicit
+  incremental builds.
 - On a worker-managed table (`vector_index_maintenance=deferred` with
   `vector_maintenance_mode=balanced` and a positive `shard_max_delta_ratio`),
-  localized per-cluster drift is delegated to that local rewrite phase and the
+  localized per-cluster drift is delegated to the local rewrite phase and the
   whole shard is retrained only when the shard-level `shard_max_delta_ratio` is
-  exceeded. Inline tables keep the per-cluster `max_delta_ratio` rebuild.
+  exceeded. There is no inline maintenance path any more.
 - Publishing makes the index usable: the worker marks
   `vector_index_available` **before** it captures the source proof, so the
   proof records the same `vector_index_epoch` it is published under. Marking
@@ -171,6 +179,36 @@ on every write batch:
   above the target because no cluster exceeds the run threshold
   (`remaining=false` is the contract); run the window once more instead of
   loosening thresholds.
+
+### Deferred-only migration and the maintenance daemon
+
+Vector maintenance has exactly one mode now:
+
+- **New tables**: `create_table(vector_index=...)` persists
+  `vector_index_maintenance=deferred` and `vector_maintenance_mode=balanced`
+  automatically, so a created table is picked up by the worker as soon as one
+  runs against it. Nothing is built inside the write call.
+- **Existing inline tables**: a table whose properties still say `inline` (or
+  that has no maintenance property at all) is treated as deferred on the next
+  write — the write commits data and does not rebuild the index. Queries fall
+  back to the exact scan until a worker publishes a source proof. Run the
+  worker once (or `table.build_vector_index()`) to migrate the table; then keep
+  a worker running.
+- **No worker**: vector search still works but stays on the exact-scan
+  fallback; `table.build_vector_index()` publishes a one-shot index snapshot
+  for the current data version.
+
+Run the daemon (one process can serve every table when `--table-id` is
+omitted; multiple processes coordinate through the claim/lease tables):
+
+```bash
+lakesoul-vector-maintenance --profile=maintenance --poll-millis 100 \
+  --vector-gc-auto=true --object-store-options /path/to/options.json
+```
+
+`--vector-gc-auto=true` periodically reclaims superseded vector objects; the
+maintenance profile alone keeps consolidation bounded but leaves garbage
+reclamation to explicit GC sweeps.
 
 Diagnostics (`LAKESOUL_VECTOR_BUCKET_TIMING`, `VECTOR_CONSOLIDATION_PREP/MERGE`,
 `VECTOR_READ_PHASE`, `LAKESOUL_VECTOR_*_TIMING`) are off by default and only

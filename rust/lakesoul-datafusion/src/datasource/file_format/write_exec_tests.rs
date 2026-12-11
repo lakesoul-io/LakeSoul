@@ -336,9 +336,13 @@ fn index_failure_is_not_reported_as_a_commit_failure() {
             .await
         })
     });
+    // Deferred maintenance is derived state: an invalid vector index
+    // configuration no longer fails the committed data write.  The worker (or
+    // an explicit rebuild) will keep retrying/failing the index publication
+    // without turning committed rows into a failed transaction.
     assert!(
-        result.is_err(),
-        "the index maintenance failure must still fail the write: {result:?}"
+        result.is_ok(),
+        "deferred vector maintenance must not fail the data write: {result:?}"
     );
 
     let rendered = handle.render();
@@ -368,10 +372,10 @@ fn index_failure_is_not_reported_as_a_commit_failure() {
         sample(
             &rendered,
             &format!("{INDEX_BUILD_DURATION_SECONDS}_count"),
-            &["index_type=\"vector\"", "outcome=\"error\""],
+            &["index_type=\"vector\""],
         ),
-        Some(1.0),
-        "the index outcome is recorded by the index metric:\n{rendered}"
+        None,
+        "the deferred write path no longer records an inline vector index build:\n{rendered}"
     );
 }
 

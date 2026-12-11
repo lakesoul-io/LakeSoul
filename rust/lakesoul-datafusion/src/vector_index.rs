@@ -1,31 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 LakeSoul contributors
 
-//! Vector index configuration and the automatic index build for writes.
+//! Vector index configuration and build entry points.
 //!
-//! Like the Python SDK, a table enables vector search by storing a
-//! `vector_index_columns` table property — a JSON array of index
-//! configurations.  After a write commits, the sink reads that property
-//! and builds/updates one IVF+RaBitQ index shard per
-//! `(partition, hash bucket)` from the newly written files; the Rust
-//! builder performs an incremental delta update when the shard index
-//! already exists.
+//! A table enables vector search by storing a `vector_index_columns` table
+//! property — a JSON array of index configurations.  Vector maintenance is
+//! **deferred-only**: the write path commits data and never builds or rebuilds
+//! the index.  A maintenance worker (or the explicit entry points in this
+//! module, e.g. [`auto_build_vector_index`] used for deferred catch-up and
+//! [`rebuild_vector_index`] for a one-shot retrain) builds one IVF+RaBitQ index
+//! shard per `(partition, hash bucket)` from the recorded data files.
 //!
 //! The kind-agnostic parts (config parsing, shard grouping, delta/rebuild
 //! planning, committing and GC) live in [`crate::index`].
 //!
 //! # Rebuilds
 //!
-//! Incremental writes append vectors to the centroids trained at the
-//! initial build, so after enough deltas the centroids no longer match the
-//! (growing) data distribution.  A shard whose
-//! `rebuild_mode == "auto"` config is therefore rebuilt from scratch (fresh
-//! k-means over all of the shard's data files) as part of the write once a
-//! **cluster** of the shard has accumulated
-//! `delta_vectors / base_vectors > max_delta_ratio` — i.e. when new data
-//! has landed in an existing cluster disproportionately, its centroid no
-//! longer represents that cluster's contents.  [`rebuild_vector_index`]
-//! exposes the same operation explicitly.
+//! Incremental builds append vectors to the centroids trained at the initial
+//! build, so after enough deltas the centroids no longer match the (growing)
+//! data distribution.  The maintenance worker tracks durable mutation entries
+//! and retrains a shard (fresh k-means over all of its data files, new
+//! generation) once `changed_rows / live_rows` crosses
+//! `shard_max_delta_ratio`; explicit incremental builds still use the
+//! per-cluster `delta_vectors / base_vectors > max_delta_ratio` rule.
 
 use futures::future::LocalBoxFuture;
 use lakesoul_common::misc::SecretMap;

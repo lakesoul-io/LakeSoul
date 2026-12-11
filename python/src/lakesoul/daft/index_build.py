@@ -77,6 +77,9 @@ def build_index_daft(
         kind
         for kind in configured_index_kinds(table.properties)
         if find_index_kind_spec(kind) is not None
+        # Vector maintenance is deferred-only and owned by the maintenance
+        # worker; the daft writer keeps updating text indexes only.
+        and kind != "vector"
     ]
     if not kinds:
         return

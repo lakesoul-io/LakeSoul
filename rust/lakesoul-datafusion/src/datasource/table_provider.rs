@@ -1277,28 +1277,33 @@ impl LakeSoulTableProvider {
                 ));
             }
         }
-        // For opted-in tables, the vector setting can inherit the shared mode.
-        // The shared option retains its own effect on both index kinds.
-        let vector_index_maintenance = if vector_maintenance.is_some() {
-            let mode = cmd
-                .options
-                .get("format.vector_index_maintenance")
-                .or_else(|| cmd.options.get("vector_index_maintenance"))
-                .map(String::as_str)
-                .or(index_maintenance.as_deref())
-                .map(str::to_ascii_lowercase);
-            if mode
-                .as_ref()
-                .is_some_and(|mode| mode != "inline" && mode != "deferred")
-            {
-                return Err(report!(
-                    "vector_index_maintenance expects inline or deferred"
-                ));
-            }
-            mode
-        } else {
-            None
-        };
+        // Vector maintenance is deferred-only: declaring a vector index always
+        // persists `vector_index_maintenance=deferred` and the balanced worker
+        // policy, regardless of the generic `index_maintenance` mode (which
+        // still controls text indexes).  Explicitly requesting `inline` is
+        // rejected instead of silently degrading to a different mode.
+        let (vector_index_maintenance, vector_maintenance) =
+            if vector_index_columns.is_some() {
+                let requested = cmd
+                    .options
+                    .get("format.vector_index_maintenance")
+                    .or_else(|| cmd.options.get("vector_index_maintenance"))
+                    .map(String::as_str);
+                if requested.is_some_and(|mode| {
+                    !mode.eq_ignore_ascii_case("deferred")
+                }) {
+                    return Err(report!(
+                        "vector_index_maintenance=\"{}\" is no longer supported; \
+                         vector indexes are maintained by the deferred worker",
+                        requested.expect("checked above")
+                    ));
+                }
+                let policy = vector_maintenance
+                    .unwrap_or_else(|| serde_json::json!({"mode": "balanced"}));
+                (Some("deferred".to_string()), Some(policy))
+            } else {
+                (None, vector_maintenance)
+            };
         let (table_schema, table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash) =
             schema_to_metadata_parts(logical_schema.as_ref());
 
@@ -1338,11 +1343,11 @@ impl LakeSoulTableProvider {
                 index_maintenance: index_maintenance
                     .clone()
                     .map(|value| value.to_ascii_lowercase()),
-                vector_index_available: (index_maintenance
-                    .as_deref()
-                    .is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"))
-                    && vector_index_columns.is_some())
-                .then_some(false),
+                // Deferred declarations always start unavailable; the worker
+                // or an explicit build publishes the availability flag.
+                vector_index_available: vector_index_columns
+                    .is_some()
+                    .then_some(false),
                 vector_index_columns,
                 text_index_columns,
                 vector_index_maintenance,
