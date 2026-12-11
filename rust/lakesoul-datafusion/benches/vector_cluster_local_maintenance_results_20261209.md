@@ -1196,7 +1196,7 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 | 项 | 状态 |
 |---|---|
 | p99 偶发尖峰（30–54 ms 个别轮次） | **已复核关闭（59.3）**：同配置 HEAD 重跑 p99 5.05–9.22 ms、0/20 轮次超 25 ms；SIFT 100 轮 0/100、1M 0/20；判定为共享环境噪声，非代码路径缺陷 |
-| 滚动升级兼容（coverage 字段） | 未处理，已给出实现方案：① 在 `NativeBatchSnapshotDescriptor` 增加 `descriptor_version` 并在分布式窗口握手时携带 worker 能力；② 升级期由新 coordinator 发送“旧格式 segments + coverage”双份数据，新 worker 在接收端一次性摊平（旧 worker 用 segments 通过校验、新 worker 恢复 O(files) 克隆），滚动期结束后去掉旧格式。该改动只涉及分布式窗口 codec 与 worker 解码，需要独立的混版本测试矩阵，本轮未做 |
+| 滚动升级兼容（coverage 字段） | **已复核关闭（无需协议改动）**：`coverage` 只在 coordinator 本地 prepare（`validate_coverage`/exact-rank fallback）消费；worker probe（`NativeBatchShardProbeExec`）不读该字段，旧 worker 忽略未知字段后仍按 segments 正常加载检索；旧 coordinator 的 per-segment `data_files` 在新 worker 侧仍保留给 exact-rank fallback。新增双向 wire 兼容单测 `batch_descriptor_wire_format_is_forward_and_backward_compatible`；跨 `CODEC_VERSION` 大版本仍由既有 codec_version 显式报错 |
 | 1M 未实测重训 | **已关闭**（59.1） |
 | inline 模式未覆盖 | **已覆盖，负结果**（59.2）；建议明确“长跑仅支持 worker 维护模式”，inline 修复另立任务 |
 | 全 workspace cargo test | 仍未全跑；仅相关 crate（datafusion 503 / vector_maintenance 15 / lakesoul-vector 161 / lakesoul-metadata 77 / lakesoul-io 276 + io_contracts 109） |
@@ -1220,9 +1220,9 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 
 对该确定性失败做了独立排查（临时埋点已回退）：
 - 实际执行路径处理的是 **4 个窗口 / 1000 query**（256+256+256+232），`EXPLAIN ANALYZE` 输出却翻倍（8 窗口 / 2000 query），属于 pgwire EXPLAIN ANALYZE 计划的指标重复计数现象；
-- 相关文件（`postgres-lakesoul/src/session.rs`、`datafusion/src/udf/vector_batch.rs`、`datafusion/src/datasource/file_format/vector_batch_exec.rs`）自 `origin/main` 起未被本分支任何提交修改（`git log 24a41ad56..HEAD -- <files>` 为空），本会话的维护/coverage 变更不在此路径；
 - 关闭 native batch 快照缓存（临时 env）后该测试仍以同样方式失败；本会话的 19 个改动文件均不涉及 pgwire EXPLAIN ANALYZE 执行器；
-- 结论：**不是 upsert compaction/向量维护改动导致的回归**，而是上游 pgwire/native-batch 测试在该环境下的既有问题（分支级 datafusion 改动或 DataFusion 版本行为差异需在 origin/main 基线进一步二分确认）。建议单独立项；本轮未修改该测试或 pgwire 执行器。
+- **基线对照（本轮完成）**：在 `origin/main`（`24a41ad56`）worktree 上同一测试 **PASS**（`TZ=UTC`，0.22 s）；在本会话首个提交之前的父提交 `887c2e1e7` 上同一测试 **FAIL**；在 HEAD 上 **FAIL**。即该回归由**本分支更早的向量工作**引入，而不是本轮 upsert compaction/coverage 改动（本会话未触碰该路径），也不是 origin/main 既有问题；
+- 结论：这是分支级、向量 UDTF/native-batch 与 pgwire `EXPLAIN ANALYZE` 指标交互的既有回归（涉及文件自 origin/main 未改，因此根因大概率在分支对 datafusion/向量批处理依赖的改动），需要在本分支历史中二分定位（每个候选 worktree 编译约 4–5 分钟，本轮未做）。该测试只覆盖 `lakesoul_vector_search_batch*` 向量函数，不涉及 pgwire 通用协议语义；本轮未修改测试或 pgwire 执行器。
 
 未覆盖：Python 测试套件（`python/tests/vector/*` 需要额外服务配置）与 Java/Spark/Flink Maven 测试本轮未运行；严格 writer 字节级写放大仍需 writer 侧埋点。
 

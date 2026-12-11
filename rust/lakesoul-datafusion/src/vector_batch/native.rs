@@ -1210,6 +1210,117 @@ fn finalize_hits(
 
 #[cfg(test)]
 mod tests {
+    /// The pre-coverage wire shape of one shard, kept only to prove that a new
+    /// coordinator's payload stays readable by an older worker (unknown fields
+    /// are ignored by serde by default). The field list mirrors the released
+    /// descriptor before `coverage` was added.
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct LegacyShardWire {
+        index_prefix: String,
+        commit_id: i64,
+        generation: u64,
+        version: u64,
+        header: Vec<u8>,
+        segments: Vec<SegmentEntry>,
+        files: Vec<String>,
+        mutation_head: Option<String>,
+        mutation_records: u32,
+    }
+
+    #[derive(Debug, serde::Deserialize)]
+    #[allow(dead_code)]
+    struct LegacyDescriptorWire {
+        table_id: String,
+        table_path: String,
+        column: String,
+        epoch: i64,
+        dim: usize,
+        metric: String,
+        schema: arrow::datatypes::Schema,
+        partitions: Vec<(String, i32)>,
+        shards: Vec<LegacyShardWire>,
+        read_lease_id: Option<String>,
+    }
+
+    fn coverage_wire_descriptor() -> NativeBatchSnapshotDescriptor {
+        let segment = SegmentEntry {
+            cluster_id: 7,
+            segment_version: 0,
+            segment_filename: "_builds/lease/pack.seg#0:128".to_string(),
+            num_vectors: 12,
+            file_size: 128,
+            data_files: Vec::new(),
+            birth_version: 5,
+        };
+        NativeBatchSnapshotDescriptor {
+            table_id: "table-1".to_string(),
+            table_path: "file:///tmp/table".to_string(),
+            column: "vec".to_string(),
+            epoch: 3,
+            dim: 2,
+            metric: "L2".to_string(),
+            schema: arrow::datatypes::Schema::new(vec![arrow::datatypes::Field::new(
+                "id",
+                arrow::datatypes::DataType::Int64,
+                false,
+            )]),
+            partitions: vec![("-5".to_string(), 9)],
+            shards: vec![NativeBatchShardDescriptor {
+                index_prefix: "table/_vector_index/vec/-5/0".to_string(),
+                commit_id: 41,
+                generation: 2,
+                version: 9,
+                header: vec![1, 2, 3],
+                segments: vec![segment],
+                files: vec!["table/p/-5/part-0.vortex".to_string()],
+                coverage: vec![("table/p/-5/part-0.vortex".to_string(), 5)],
+                mutation_head: None,
+                mutation_records: 0,
+            }],
+            read_lease_id: Some("lease-1".to_string()),
+        }
+    }
+
+    #[test]
+    fn batch_descriptor_wire_format_is_forward_and_backward_compatible() {
+        let descriptor = coverage_wire_descriptor();
+        let wire = serde_json::to_value(&descriptor).unwrap();
+        // New coordinator payload: coverage is present and segments are bare,
+        // so a new worker keeps the O(files) clone cost.
+        assert!(wire["shards"][0].get("coverage").is_some());
+        assert_eq!(
+            wire["shards"][0]["segments"][0]["data_files"],
+            serde_json::json!([])
+        );
+
+        // New coordinator -> old worker: the extra field is ignored and the
+        // released shard shape still deserializes. Narrowing (empty)
+        // data_files is harmless because native batch workers load shards from
+        // segment references only; coverage/data_files are consumed by the
+        // coordinator's prepare validation and exact re-rank fallback.
+        let legacy: LegacyDescriptorWire = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(legacy.shards.len(), 1);
+
+        // Old coordinator -> new worker: a missing coverage list defaults to
+        // empty, and the legacy per-segment file lists survive for the exact
+        // re-rank fallback. No wire-format change is required.
+        let mut old = wire;
+        old["shards"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("coverage");
+        old["shards"][0]["segments"][0]["data_files"] =
+            serde_json::json!(["table/p/-5/part-0.vortex"]);
+        let parsed: NativeBatchSnapshotDescriptor = serde_json::from_value(old).unwrap();
+        assert!(parsed.shards[0].coverage.is_empty());
+        assert_eq!(
+            parsed.shards[0].segments[0].data_files,
+            vec!["table/p/-5/part-0.vortex".to_string()]
+        );
+    }
+
+
     use super::*;
 
     #[test]
