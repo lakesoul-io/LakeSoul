@@ -1143,3 +1143,50 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 - 冷启动对象数应看各 JSON 的 `index_after_gc`/`gc` 字段，而不是本表的 `index_added`。
 
 该节关闭“基准产物未入库”“写放大为近似口径”两项；严格 writer 字节级写放大仍需在 writer 侧埋点，本轮未做。
+
+## 59. 1M 规模强制重训验证 + inline 维护模式覆盖（复核后的补充实验）
+
+### 59.1 SIFT 1M：强制触发重训（关闭“1M 未实测重训”风险）
+
+配置：BASE=1,000,000、20 轮、每轮 1000 override + 1000 append、`shard_max_delta_ratio=0.02`（强制在 20 轮内触发）、deferred + worker daemon；结果文件
+`benches/vector_upsert_bench_artifacts/sift_1m_20r_forced_retrain.json`。
+
+| 指标 | baseline | 重训前（轮 1–11） | 重训轮（12） | 轮 13–20 |
+|---|---:|---:|---:|---:|
+| p50 | 5.16 ms | 5.29–5.76 ms | 5.41 ms | 5.14–5.51 ms |
+| p99 | 6.13 ms | 6.42–8.85 ms | 8.85 ms | 8.65–11.67 ms |
+| recall | 0.9763 | 0.9761–0.9769 | 0.9765 | 0.9764–0.9769 |
+| mutation_records | 0 | 0→40 递增 | **40 → 0（清链）** | 0→4→…→32 |
+| max seg/cluster | 1 | 1 | 1 | 1 |
+
+结论：1M 规模的「阈值触发 → 全 shard 重训 → 清链 → 新 generation」路径实测通过；重训前后 p50/p99 与 recall 均无退化，mutation 链重新从 0 有界增长。**关闭“1M 规模未实测重训”风险。**
+
+### 59.2 inline（非 deferred）维护模式：不满足长跑验收（负结果）
+
+配置：SIFT 100k、20 轮、每轮 2000 行变更、`DEFERRED=0`（inline 写路径 + `rebuild_mode=auto` 自动重建，无 worker）；结果文件
+`benches/vector_upsert_bench_artifacts/sift_inline_20r.json`。
+
+| 轮次 | p50 | p99 | recall | max seg/cluster | generation |
+|---:|---:|---:|---:|---:|---:|
+| baseline | 4.07 | 4.94 | 0.9842 | 1 | 1 |
+| 5 | 4.55 | 6.23 | 0.9568 | 2 | 3 |
+| 10 | 4.84 | 7.01 | 0.9301 | 4 | 4/5 |
+| 15 | 4.61 | 8.66 | 0.8953 | 5 | 5/6 |
+| 20 | 4.84 | 7.71 | **0.8762** | **6** | 6 |
+
+- p50/p99 仍平稳（4.1–4.8 ms / 5–9.7 ms），但 **recall 单调下降 0.9842 → 0.8762（-11%）**，且 **每 cluster 段数增长到 6（超过 K=2 且随轮次增长）**；
+- 与 worker 托管模式的差别：inline 路径没有 LIRE local COW（`--max-segments-per-cluster` 只约束 worker 维护）、没有 durable mutation 链比例重训；inline 的 `auto` 重建按 cluster 级 delta 比例触发，重训后段数回落到 1–2，但下一轮又累积，20 轮内段数峰值持续上升。
+- 结论：**inline 维护模式不满足本任务的 #1（段数有界）与 #6（recall 不退化）要求**，长跑/生产场景必须使用 worker-owned deferred 模式（`vector_index_maintenance=deferred` + balanced + maintenance worker）；inline 模式目前只适合小规模或短周期写入。recall 下降的根因（多段 + mutation 合并时旧 posting 淘汰/候选校验路径）尚未定位，已列为后续独立任务。
+
+### 59.3 剩余风险项状态（相对复核清单）
+
+| 项 | 状态 |
+|---|---|
+| p99 偶发尖峰（30–54 ms 个别轮次） | 未根因消除；1M 强制重训跑 p99 ≤11.67 ms 表现正常；怀疑与共享机器/PG 抖动或后台发布期间快照缓存失效竞争有关，仍需埋点确认 |
+| 滚动升级兼容（coverage 字段） | 未处理；混版本时旧 worker 会回退 legacy 扫描（正确性保留、性能暂时退化），需要后续加协议版本/兼容层 |
+| 1M 未实测重训 | **已关闭**（59.1） |
+| inline 模式未覆盖 | **已覆盖，负结果**（59.2）；建议明确“长跑仅支持 worker 维护模式”，inline 修复另立任务 |
+| 全 workspace cargo test | 仍未全跑；仅相关 crate（datafusion 503 / vector_maintenance 15 / lakesoul-vector 161 / lakesoul-metadata 77 / lakesoul-io 276 + io_contracts 109） |
+| 基准产物未入库 | **已关闭**（§58，`benches/vector_upsert_bench_artifacts/`） |
+| 写放大近似口径 | 已给出索引对象 churn 指标（§58）；严格 writer 字节级写放大仍需 writer 侧埋点 |
+| 环境遗留测试表 | 复核后已清理（详见提交记录） |
