@@ -49,6 +49,19 @@ enum Delta {
     OrdersWithDelayedLineitem,
     /// New `lineitem` rows on a `Brand#12`/`SM CASE` part (Q19).
     LineitemBrand12,
+    /// New `lineitem` rows shipped 1995 between FRANCE and GERMANY
+    /// customer/supplier nations (Q7).
+    LineitemFranceGermany,
+    /// New `lineitem` rows on a `%green%` part through its partsupp (Q9).
+    LineitemGreenPart,
+    /// New `lineitem` rows in `MAIL` mode with ship < commit < receipt in
+    /// February 1994 (Q12).
+    LineitemMail1994,
+    /// New `lineitem` rows on a `PROMO%` part shipped September 1995 (Q14).
+    LineitemPromoSept1995,
+    /// New parts with complaint-free suppliers in a fresh brand/type/size
+    /// group (Q16).
+    PartSuppBenchGroup,
 }
 
 /// The user-visible columns and DDL of one benchmark query.
@@ -149,23 +162,68 @@ const Q19: BenchQuery = BenchQuery {
     delta: Delta::LineitemBrand12,
 };
 
-// These TPC-H variants are not in the measured set.  The analyzer accepts
-// their shape but the executor cannot materialize it, or the analyzer itself
-// rejects a step:
-//
-// * `q07`   two nation aliases collide in the multi-join output (`n_name`
-//           materialized twice) and the aliased derived projection makes the
-//           group keys nullable, which a keyed target cannot match;
-// * `q09`   `extract(year ...)` needs a derived projection, whose output
-//           columns are nullable;
-// * `q12`   the derived join does not expose `l_orderkey`, which the
-//           conditional aggregate needs for row identity;
-// * `q14`   the derived join does not expose `p_partkey` (the result is also
-//           `Float64`, not a decimal);
-// * `q16`   a derived anti-join step is not materialized.
-//
-// See the coverage note in benchmarks/tpch/README.md.
-const QUERIES: [&BenchQuery; 7] = [&Q01, &Q06, &Q03, &Q04, &Q05, &Q10, &Q19];
+const Q07: BenchQuery = BenchQuery {
+    name: "q07",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q07.sql"),
+    columns: "supp_nation, cust_nation, l_year, revenue",
+    ddl: "supp_nation TEXT NOT NULL, cust_nation TEXT NOT NULL, \
+          l_year INTEGER NOT NULL, revenue DECIMAL(28,2)",
+    primary_key: "supp_nation, cust_nation, l_year",
+    delta: Delta::LineitemFranceGermany,
+};
+
+const Q09: BenchQuery = BenchQuery {
+    name: "q09",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q09.sql"),
+    columns: "nation, o_year, sum_profit",
+    ddl: "nation TEXT NOT NULL, o_year INTEGER NOT NULL, \
+          sum_profit DECIMAL(28,2)",
+    primary_key: "nation, o_year",
+    delta: Delta::LineitemGreenPart,
+};
+
+const Q12: BenchQuery = BenchQuery {
+    name: "q12",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q12.sql"),
+    columns: "l_shipmode, high_line_count, low_line_count",
+    ddl: "l_shipmode TEXT NOT NULL, high_line_count BIGINT NOT NULL, \
+          low_line_count BIGINT NOT NULL",
+    primary_key: "l_shipmode",
+    delta: Delta::LineitemMail1994,
+};
+
+// The division makes the result a float; the constant id keys the target
+// like Q06/Q19.
+const Q14: BenchQuery = BenchQuery {
+    name: "q14",
+    select: concat!(
+        "SELECT 1 AS id, * FROM (",
+        include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q14.sql"),
+        ") q"
+    ),
+    // The division is a Float64: the accumulator evaluates it over
+    // DECIMAL(28,2) measures, the full scan over DECIMAL(38) sums, so the
+    // last bits can differ (16.289894711091513 vs ...517 at SF0.1).  Compare
+    // at 1e-10 instead of bit-exactly, like TPC-H's own tolerance.
+    columns: "id, CAST(promo_revenue AS DECIMAL(28,10)) AS promo_revenue",
+    ddl: "id BIGINT NOT NULL, promo_revenue DOUBLE PRECISION",
+    primary_key: "id",
+    delta: Delta::LineitemPromoSept1995,
+};
+
+const Q16: BenchQuery = BenchQuery {
+    name: "q16",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q16.sql"),
+    columns: "p_brand, p_type, p_size, supplier_cnt",
+    ddl: "p_brand TEXT NOT NULL, p_type TEXT NOT NULL, \
+          p_size INTEGER NOT NULL, supplier_cnt BIGINT NOT NULL",
+    primary_key: "p_brand, p_type, p_size",
+    delta: Delta::PartSuppBenchGroup,
+};
+
+const QUERIES: [&BenchQuery; 12] = [
+    &Q01, &Q06, &Q03, &Q04, &Q05, &Q10, &Q19, &Q07, &Q09, &Q12, &Q14, &Q16,
+];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual TPC-H IVM benchmark; materializes the TPC-H fixture"]
@@ -286,6 +344,7 @@ async fn run_query(
             namespace,
             change_rows,
             linenumber_base + round,
+            round,
         )
         .await?;
         let source_write = source_started.elapsed();
@@ -351,6 +410,7 @@ async fn apply_delta(
     namespace: &str,
     rows: usize,
     round: usize,
+    round_index: usize,
 ) -> Result<()> {
     let lake = format!("lakesoul.{namespace}");
     let dated = |from: &str,
@@ -475,6 +535,47 @@ async fn apply_delta(
             "1995-06-01",
             "1995-06-01",
         )],
+        Delta::LineitemFranceGermany => vec![lineitem(
+            &format!(
+                "SELECT o.o_orderkey, min(s.s_suppkey) AS s_suppkey                  FROM {lake}.orders o                  JOIN {lake}.customer c ON c.c_custkey = o.o_custkey                  JOIN {lake}.nation cn ON cn.n_nationkey = c.c_nationkey                  JOIN {lake}.nation sn ON sn.n_name IN ('FRANCE', 'GERMANY')                  JOIN {lake}.supplier s ON s.s_nationkey = sn.n_nationkey                  WHERE (cn.n_name = 'FRANCE' AND sn.n_name = 'GERMANY')                     OR (cn.n_name = 'GERMANY' AND sn.n_name = 'FRANCE')                  GROUP BY o.o_orderkey LIMIT {rows}"
+            ),
+            "o.o_orderkey",
+            "o.s_suppkey",
+            "1995-06-01",
+        )],
+        Delta::LineitemGreenPart => vec![dated(
+            &format!(
+                "SELECT p.p_partkey, ps.ps_suppkey, o.o_orderkey FROM (SELECT p_partkey FROM {lake}.part WHERE p_name LIKE '%green%' LIMIT 1) p JOIN (SELECT ps_partkey, min(ps_suppkey) AS ps_suppkey FROM {lake}.partsupp GROUP BY ps_partkey) ps ON ps.ps_partkey = p.p_partkey CROSS JOIN (SELECT o_orderkey FROM {lake}.orders LIMIT {rows}) o"
+            ),
+            "o.p_partkey",
+            "o.o_orderkey",
+            "o.ps_suppkey",
+            "1995-06-01",
+            "1995-06-01",
+            "1995-06-01",
+        )],
+        Delta::LineitemMail1994 => vec![format!(
+            "INSERT INTO {lake}.lineitem              SELECT o.o_orderkey, 1 AS l_partkey, 1 AS l_suppkey,                     {round} AS l_linenumber, 10.00 AS l_quantity,                     1000.00 AS l_extendedprice, 0.06 AS l_discount,                     0.02 AS l_tax, 'R' AS l_returnflag, 'F' AS l_linestatus,                     DATE '1994-02-01' AS l_shipdate,                     DATE '1994-02-02' AS l_commitdate,                     DATE '1994-02-03' AS l_receiptdate,                     'DELIVER IN PERSON' AS l_shipinstruct,                     'MAIL' AS l_shipmode, 'bench' AS l_comment              FROM (SELECT o_orderkey FROM {lake}.orders LIMIT {rows}) o"
+        )],
+        Delta::LineitemPromoSept1995 => vec![dated(
+            &format!(
+                "SELECT p.p_partkey, o.o_orderkey                  FROM (SELECT p_partkey FROM {lake}.part                        WHERE p_type LIKE 'PROMO%' LIMIT 1) p                  CROSS JOIN (SELECT o_orderkey FROM {lake}.orders                              LIMIT {rows}) o"
+            ),
+            "o.p_partkey",
+            "o.o_orderkey",
+            "1",
+            "1995-09-15",
+            "1995-09-15",
+            "1995-09-15",
+        )],
+        Delta::PartSuppBenchGroup => vec![
+            format!(
+                "INSERT INTO {lake}.part                  SELECT 900000000 + {round} * 100000 + s_suppkey,                         'bench part', 'Manufacturer#1', 'Brand#99',                         'BENCH TYPE', 49, 'SM BOX', 1.00, 'bench'                  FROM (SELECT s_suppkey FROM {lake}.supplier                        WHERE s_comment NOT LIKE '%Customer%Complaints%'                        ORDER BY s_suppkey LIMIT {rows} OFFSET {rows} * {round_index}) s"
+            ),
+            format!(
+                "INSERT INTO {lake}.partsupp                  SELECT 900000000 + {round} * 100000 + s_suppkey,                         s_suppkey, 1, 1.00, 'bench'                  FROM (SELECT s_suppkey FROM {lake}.supplier                        WHERE s_comment NOT LIKE '%Customer%Complaints%'                        ORDER BY s_suppkey LIMIT {rows} OFFSET {rows} * {round_index}) s"
+            ),
+        ],
     };
     for statement in statements {
         management.sql(&statement).await?.collect().await?;
@@ -508,11 +609,55 @@ async fn target_rows(
 }
 
 /// The select list cast to text, so every value deserializes as a string.
+/// Splits on top-level commas only (a comparison cast may carry its own).
 fn text_projection(query: &BenchQuery) -> String {
-    query
-        .columns
-        .split(',')
-        .map(|column| format!("{}::text", column.trim()))
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    for character in query.columns.chars() {
+        match character {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(current.trim().to_string());
+                current = String::new();
+                continue;
+            }
+            _ => {}
+        }
+        current.push(character);
+    }
+    if !current.trim().is_empty() {
+        parts.push(current.trim().to_string());
+    }
+    parts
+        .iter()
+        .map(|column| {
+            // Drop a top-level trailing alias (`expr AS name`).
+            let mut depth = 0usize;
+            let mut end = column.len();
+            let bytes = column.as_bytes();
+            let mut index = 0;
+            while index < bytes.len() {
+                let character = bytes[index] as char;
+                match character {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    'A' if depth == 0
+                        && index > 0
+                        && bytes[index - 1] == b' '
+                        && column[index..].len() >= 3
+                        && column[index..index + 3].eq_ignore_ascii_case("AS ") =>
+                    {
+                        end = index;
+                        break;
+                    }
+                    _ => {}
+                }
+                index += 1;
+            }
+            format!("({})::text", column[..end].trim())
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }

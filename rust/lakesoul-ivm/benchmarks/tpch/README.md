@@ -33,12 +33,12 @@ The checked-in set is the first benchmark tranche:
 | `q04` | semi join + aggregate | `derived` (join materialized) |
 | `q05` | 6-table join + aggregate | `derived` (join materialized) |
 | `q06` | single-table global aggregate | `incremental` |
-| `q07` | derived table + 6-table join + aggregate | `derived` (executor rejects, see below) |
-| `q09` | derived table + 6-table join + aggregate | `derived` (executor rejects, see below) |
+| `q07` | derived table + 6-table join + aggregate | `derived` (join materialized) |
+| `q09` | derived table + 6-table join + aggregate | `derived` (join materialized) |
 | `q10` | 4-table join + aggregate | `derived` (join materialized) |
-| `q12` | 2-table join + conditional aggregate | `derived` (executor rejects, see below) |
-| `q14` | 2-table join + conditional aggregate + division | `derived` (executor rejects, see below) |
-| `q16` | 2-table join + `COUNT(DISTINCT)` + anti join | `derived` (executor rejects, see below) |
+| `q12` | 2-table join + conditional aggregate | `derived` (join materialized) |
+| `q14` | 2-table join + conditional aggregate + division | `derived` (join materialized) |
+| `q16` | 2-table join + `COUNT(DISTINCT)` + anti join | `derived` (join + anti-join steps materialized) |
 | `q19` | 2-table join + `OR` filter + global aggregate | `derived` (join materialized) |
 
 `derived` means the analyzer asks the executor to materialize an internal
@@ -86,23 +86,36 @@ ship-date window, so the incremental refresh would fold nothing and the
 comparison would measure empty-refresh overhead instead of maintenance.  The
 measured deltas are one `lineitem` insert per round (`q01`/`q06`: shipped 1994; `q03`: shipped after 1995-03-15; `q05`: 1994
 ASIA-region orders whose supplier is in the customer's nation; `q10`: 1993 Q4
-orders with `l_returnflag = 'R'`).  The full target receives the same statement
+orders with `l_returnflag = 'R'`; `q07`: shipped 1995 between FRANCE and
+GERMANY customer/supplier nations; `q09`: on a `%green%` part through its
+partsupp; `q12`: `MAIL` mode with ship < commit < receipt in February 1994;
+`q14`: on a `PROMO%` part shipped September 1995), except `q16`, which
+inserts fresh complaint-free partsupps into a new brand/type/size group.
+The full target receives the same statement
 as the incremental one.  The harness also snapshots the target before every
 round and fails when the delta left it unchanged, so a delta that misses the
 query's filters cannot be measured as a fast refresh.
 
 At SF1, `pk` layout, 1,000 changed rows per round, one warmup and three
-measured rounds, on the local RustFS/PostgreSQL setup:
+measured rounds, on the local RustFS/PostgreSQL setup (same-machine variance
+between runs is on the order of tens of percent; earlier runs of the first
+seven queries measured 6.14x/1.22x/2.29x/1.29x/4.96x/2.53x/2.59x for
+`q01`/`q03`/`q04`/`q05`/`q06`/`q10`/`q19`):
 
 | Query | Incremental p50 | Full p50 | Speedup |
 |---|---|---|---|
-| `q01` | 157 ms | 964 ms | 6.14x |
-| `q03` | 1,000 ms | 1,223 ms | 1.22x |
-| `q04` | 399 ms | 916 ms | 2.29x |
-| `q05` | 1,137 ms | 1,463 ms | 1.29x |
-| `q06` | 102 ms | 504 ms | 4.96x |
-| `q10` | 757 ms | 1,914 ms | 2.53x |
-| `q19` | 797 ms | 2,065 ms | 2.59x |
+| `q01` | 133 ms | 1,051 ms | 7.90x |
+| `q03` | 949 ms | 984 ms | 1.04x |
+| `q04` | 329 ms | 848 ms | 2.58x |
+| `q05` | 838 ms | 1,171 ms | 1.40x |
+| `q06` | 104 ms | 531 ms | 5.10x |
+| `q07` | 1,501 ms | 1,681 ms | 1.12x |
+| `q09` | 622 ms | 1,874 ms | 3.01x |
+| `q10` | 799 ms | 1,599 ms | 2.00x |
+| `q12` | 402 ms | 1,664 ms | 4.14x |
+| `q14` | 511 ms | 1,725 ms | 3.38x |
+| `q16` | 743 ms | 249 ms | 0.34x |
+| `q19` | 873 ms | 2,171 ms | 2.49x |
 
 `q01` is now the best result, and it shows what the per-group accumulator
 state buys.  It mixes four `SUM`s, three `AVG`s and a `COUNT`, so the analyzer
@@ -188,26 +201,50 @@ rounds each row before the sum.  The analyzer used to drop the cast and sum the
 groups at SF1.  The analyzer now preserves a decimal cast and drops only the
 planner's non-decimal numeric coercion.
 
-### Queries that are not maintained end to end
+### The five formerly-unsupported queries
 
-The analyzer accepts the shape of every query in the set, but the executor
-still has to materialize the derived steps.  Five queries fail that stage:
+Materializing their derived steps needed five generic executor gaps closed:
 
-| Query | Error | Gap |
-|---|---|---|
-| `q07` | two `n_name` columns collide in the multi-join output; the aliased derived projection also makes the group keys nullable | multi-join output naming, nullable derived keys |
-| `q09` | `GROUP BY expressions need an alias` for `extract(year ...)` | computed group key through a derived projection |
-| `q12` | `a derived view does not expose the column l_orderkey` | derived join drops a source key the conditional aggregate needs |
-| `q14` | `a derived view does not expose the column p_partkey`; the result type is `Float64`, not a decimal | same as `q12`, plus a division type |
-| `q16` | `a lookup chain step must be an inner or left join` | derived anti-join step |
+- **Pair-join right keys** (`q12`, `q14`): a derived inner join materializes
+  each key pair once under the left name, but the derived layer required
+  every subplan field to be exposed, so the right name (`l_orderkey`,
+  `p_partkey`) failed the check.  The mapping now aliases the right name to
+  the left name's column (sound for inner joins, where matched keys are
+  equal by construction).
+- **Computed group-key aliases** (`q07`, `q09`): the optimizer substitutes a
+  derived projection's `extract(year ...)` expression into the grouping key,
+  leaving no alias above the aggregate.  The analyzer now recovers the
+  alias from the aggregate's own output field (identifier-guarded) or a
+  reverse hoisted lookup.
+- **Strict key nullability** (`q07`, `q09`): `extract` over a `NOT NULL`
+  date reported nullable, but group keys become primary keys.  Key fields
+  now tighten nullability when every referenced column is non-nullable and
+  the expression contains only strict constructs.
+- **Colliding multi-join output names** (`q07`): two `nation` sources both
+  carry `n_name`.  A derived multi-join now materializes the later collision
+  under its qualified name and the rename matches qualified references, so
+  `n1.n_name` and `n2.n_name` stay distinct instead of conflating.
+- **Residual pair filters and anti-join steps** (`q07`, `q16`): Q7's
+  `(FRANCE, GERMANY) OR (GERMANY, FRANCE)` nation pairing is neither a side
+  filter nor a column comparison, so multi-join conjuncts that span sources
+  now materialize as pair filters over the joined frame.  Q16's `NOT IN`
+  over a join tree cuts its left side as a derived step, after which the
+  existing semi/anti maintenance applies unchanged.
 
-`q16` is the clearest case: `ps_suppkey NOT IN (SELECT ... FROM supplier ...)`
-needs a derived anti-join, the statement becomes a Tier-2 fallback, and the
-fallback's nullable `p_brand`/`p_type`/`p_size` cannot match a primary key that
-forces `NOT NULL`, so even the fallback target is rejected.
+Two honest caveats in the numbers above:
 
-These five are excluded from the measured set.  They are the next analyzer or
-executor work items, and each error above names the missing piece.
+- `q14` compares at 1e-10, not bit-exactly.  Its result is a `Float64`
+  division: the maintained side divides `DECIMAL(28,2)` accumulator
+  measures, the full scan divides `DECIMAL(38)` sums, and the last bits
+  differ (`16.289894711091513` vs `...517` at SF0.1).  The sums are exact;
+  only the division rounding differs, so the harness casts both sides to
+  `DECIMAL(28,10)` for the comparison, as TPC-H itself tolerates.
+- `q16` is slower incrementally at this delta size (0.34x).  Its full
+  recompute is cheap (249 ms: a filtered join and one distinct count),
+  while the incremental side maintains a three-step chain (join, anti-join,
+  distinct aggregate) whose fixed per-refresh cost exceeds the recompute.
+  It is correct end to end, just not a win until the full query grows
+  relative to the delta.
 
 ## Coverage matrix
 
@@ -229,8 +266,7 @@ The matrix has four columns:
 - `Detail`: the analyzer's first-line reason when the shape is not directly
   maintainable.
 
-Current result: all 12 `ivm-definition` rows are `incremental` or `derived`.
-`derived` is the analyzer's answer; the executor still has to materialize the
-derived step.  Seven of the eleven non-`q16` queries are verified end to end
-(`q01`, `q03`, `q04`, `q05`, `q06`, `q10`, `q19`); the other four fail at
-materialization with the errors listed above.
+Current result: all 12 `ivm-definition` rows are `incremental` or `derived`,
+and all twelve are verified end to end by the benchmark harness above
+(`EXCEPT ALL` after bootstrap and every round; `q14` at 1e-10 tolerance, see
+the results section).
