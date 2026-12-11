@@ -153,16 +153,15 @@ async fn serial_compaction() -> crate::Result<()> {
             );
     let mut cursor = None;
     let mut shutdown = Box::pin(std::future::pending::<()>());
-    // An expired deadline must still allow the first candidate to make progress.
+    // The mirror snapshot is incomplete (only the first commit arrived), so
+    // the full scan gates the partition out entirely: nothing is visited,
+    // the cursor does not advance, and nothing is published.
     assert!(
         !coordinator
             .tick(&source, Instant::now(), &mut cursor, shutdown.as_mut())
             .await?
     );
-    assert_eq!(
-        cursor.as_ref(),
-        Some(&(read.table_id.clone(), read.partition_desc.clone()))
-    );
+    assert_eq!(cursor, None);
     assert_eq!(
         source.get_all_partition_info(&table.table_id).await?,
         vec![read.clone()]
