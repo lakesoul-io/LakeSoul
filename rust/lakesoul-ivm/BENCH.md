@@ -416,12 +416,12 @@ Incremental refresh per round (median of the printed rounds):
 | scenario | scale | incr | files read | rows scanned | rows written |
 |---|---|---|---|---|---|
 | noop | P=10..10000, H=5..20 | 125–170 ms (flat) | 0 | 0 | 0 |
-| append (Δ=1 commit) | P=10/100/1000, H=20, K=5 | 1.73 s / 1.86 s / 2.71 s | 112 | 2414 | 848 |
-| append | P=10000, H=20, K=5 (~1M joined rows) | 11.6 s | 112 | 2414 | 848 |
+| append (Δ=1 commit) | P=10/100/1000, H=20, K=5 | 1.73 s / 1.86 s / 2.71 s → ~2.0–2.5 s at P=1000 | 112 | 2414 | 848 |
+| append | P=10000, H=20, K=5 (~1M joined rows) | 11.6 s → 7.2 s | 112 | 2414 | 848 |
 | append | P=100, H=100, K=5 | 2.45 s | 112 | 11214 | 4048 |
-| flip (P=1000) | H=20, K=5 | 2.6–2.9 s | 112–140 | ~2500 | ~860 |
-| deletepath (P=1000) | H=20, K=5 | 3.2 s | ~152 | 4218 | 862 |
-| newpartition (P=1000) | H=20, K=5 | 2.5 s | 112 | 201 | 44 |
+| flip (P=1000) | H=20, K=5 | 2.6–2.9 s → 2.1 s | 112–140 | ~2500 | ~860 |
+| deletepath (P=1000) | H=20, K=5 | 3.2 s → 2.5 s | ~152 | 4218 | 862 |
+| newpartition (P=1000) | H=20, K=5 | 2.5 s → 2.0 s | 112 | 201 | 44 |
 
 Readings:
 
@@ -431,14 +431,28 @@ Readings:
   table); a fresh partition scans 201 rows total.
 * **Wall time is not delta-local yet**: at ~1M joined rows one append refresh
   takes ~12 s while scanning 2414 rows. Per-view epochs attribute most of it
-  to `joined` (5.8–6.3 s) and `del_max` (1.6 s): the multi-join refresh is
-  taking its legacy full-frame recompute path instead of the key-index fast
-  path (`multi_join_single_source_terms` returns `None` for this join shape),
-  so its cost tracks MV size. Making the fast path eligible for
-  PK-prefix edge keys (refs→ops on `(table_id, partition_desc, commit_id)`,
-  refs→ready on `(table_id, partition_desc)`) is the recorded follow-up; the
-  fixed ~130 ms zero-delta chain overhead and the per-view epoch machinery
-  dominate small scales.
+  to `joined` (5.8–6.3 s) and `del_max` (1.6 s). (An earlier reading blamed
+  the legacy full-frame recompute path; instrumentation showed the keyed
+  walk *is* taken for every changed source. The actual costs were repeated
+  pk-locator file opens inside the walk: a narrow-index probe plus a PK
+  probe per edge, per-refresh maintenance of four index tables, and an
+  old-tuples MV lookup that could not route by bucket for sources other
+  than source 0, opening every MV file per changed source.)
+* **Multi-join fast-path fixes** (joined epoch at ~1M rows: 5.8 s → ~1.1 s;
+  at P=1000 ~790 ms → ~265 ms): plain edges whose keys are a prefix of the
+  target source's primary key no longer build a narrow join-key index —
+  the walk probes the source PK locator directly (refs→ops, refs→ready),
+  and only the refs-by-`commit_id` edge keeps an index; the old-tuples
+  lookup key is extended with the MV identity columns tied to the changed
+  source by join equalities (every MV tuple satisfies them, so the match
+  is unchanged) so bucket routing applies to every source; binary index
+  probes prune partition groups by the plain key columns when the index
+  is range-partitioned; `IvmTable::has_current_files` short-circuits the
+  index seed check. Remaining chain cost at 1M moves to `del_max`
+  (min/max, ~1.7 s) and `lookup` (~1.1 s), whose refreshes probe the joined
+  MV by payload column names that do not match its `__pk0_*` bucket
+  columns — the same locator-open class, recorded as the next follow-up.
+  The fixed ~130 ms zero-delta chain overhead dominates small scales.
 * Two runtime fixes came out of building this shape: multi-join *rebuild*
   now sorts its output by the identity columns before writing (the writer
   requires PK order; the incremental path already sorted), and semi/anti
