@@ -6087,6 +6087,9 @@ fn test_compaction_ivm_discovery_matches_sql_scan_and_publishes() {
             "compaction_refs_keys",
             "compaction_bad_keys",
             "compaction_ready",
+            "compaction_joined",
+            "compaction_del_max",
+            "compaction_lookup",
             "compaction_active",
         ]) {
             let _ = source.drop_table(stale, "lakesoul_meta").await;

@@ -82,6 +82,10 @@ pub struct CompactionCoordinator {
     /// registered here as providers instead.
     #[cfg(feature = "ivm")]
     pub(super) ivm_session: Option<SessionContext>,
+    /// The del-max view's value column name, derived from its schema at
+    /// ensure time and interpolated into the lookup statement.
+    #[cfg(feature = "ivm")]
+    pub(super) ivm_del_max_column: Option<String>,
 }
 
 impl CompactionCoordinator {
@@ -95,6 +99,8 @@ impl CompactionCoordinator {
             ivm_runtime: None,
             #[cfg(feature = "ivm")]
             ivm_session: None,
+            #[cfg(feature = "ivm")]
+            ivm_del_max_column: None,
         }
     }
 

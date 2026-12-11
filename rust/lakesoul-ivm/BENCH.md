@@ -397,3 +397,51 @@ Two follow-ups from the state-read experiment:
 * Pin the environment (same machine, same PostgreSQL, same RustFS) when
   comparing runs; object-store latency and OS caches dominate small-change
   rounds.
+
+## Compaction discovery chain (compaction shape, 2026-12)
+
+`--shape compaction` seeds synthetic mirror tables (`partition_info`,
+`data_commit_info`, `table_info`) at `P` partitions × `H` commits × `K` ops
+and maintains the coordinator's nine discovery views (heads top-k, refs and
+ops fan-outs, ops projection, readiness anti-join/distinct chain, joined
+multi-join, del-max aggregate, lookup, active row projection) with the
+executor. Each round applies one scenario delta (`noop`, `append`, `flip`,
+`deletepath`, `newpartition`) touching a single partition, refreshes the
+active statement (upstream chain included), and asserts the active view
+agrees row-for-row with the plain-SQL replay. `--profile test-fast`, local
+storage; indicative only.
+
+Incremental refresh per round (median of the printed rounds):
+
+| scenario | scale | incr | files read | rows scanned | rows written |
+|---|---|---|---|---|---|
+| noop | P=10..10000, H=5..20 | 125–170 ms (flat) | 0 | 0 | 0 |
+| append (Δ=1 commit) | P=10/100/1000, H=20, K=5 | 1.73 s / 1.86 s / 2.71 s | 112 | 2414 | 848 |
+| append | P=10000, H=20, K=5 (~1M joined rows) | 11.6 s | 112 | 2414 | 848 |
+| append | P=100, H=100, K=5 | 2.45 s | 112 | 11214 | 4048 |
+| flip (P=1000) | H=20, K=5 | 2.6–2.9 s | 112–140 | ~2500 | ~860 |
+| deletepath (P=1000) | H=20, K=5 | 3.2 s | ~152 | 4218 | 862 |
+| newpartition (P=1000) | H=20, K=5 | 2.5 s | 112 | 201 | 44 |
+
+Readings:
+
+* **IO is delta-local**: files read / rows scanned / rows written are constant
+  abscissa P at fixed delta (scanned and written scale with the *affected
+  partition's* snapshot `H×K` — tuple recompute amplification — not with the
+  table); a fresh partition scans 201 rows total.
+* **Wall time is not delta-local yet**: at ~1M joined rows one append refresh
+  takes ~12 s while scanning 2414 rows. Per-view epochs attribute most of it
+  to `joined` (5.8–6.3 s) and `del_max` (1.6 s): the multi-join refresh is
+  taking its legacy full-frame recompute path instead of the key-index fast
+  path (`multi_join_single_source_terms` returns `None` for this join shape),
+  so its cost tracks MV size. Making the fast path eligible for
+  PK-prefix edge keys (refs→ops on `(table_id, partition_desc, commit_id)`,
+  refs→ready on `(table_id, partition_desc)`) is the recorded follow-up; the
+  fixed ~130 ms zero-delta chain overhead and the per-view epoch machinery
+  dominate small scales.
+* Two runtime fixes came out of building this shape: multi-join *rebuild*
+  now sorts its output by the identity columns before writing (the writer
+  requires PK order; the incremental path already sorted), and semi/anti
+  refresh selects right columns with `column_expr` instead of `col()` (the
+  latter lowercases unquoted identifiers and loses the mixed-case `rowKinds`
+  change column).

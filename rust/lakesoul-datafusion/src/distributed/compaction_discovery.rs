@@ -374,7 +374,7 @@ impl lakesoul_ivm::config::IvmSessionFactory for DiscoverySessionFactory {
                     rootcause::report!("register discovery table {name}: {error}")
                 })?;
         }
-        Ok(context)
+        Ok(lakesoul_ivm::install_keyed_lookup_planner(context))
     }
 }
 
@@ -751,7 +751,7 @@ impl CompactionCoordinator {
     /// statement's refresh (with upstream refresh enabled) replays the
     /// whole chain incrementally.
     #[cfg(feature = "ivm")]
-    fn ivm_statements(&self, ns: &str) -> Vec<String> {
+    fn ivm_statements(&self, ns: &str, del_max_value_column: &str) -> Vec<String> {
         vec![
             format!(
                 "INSERT INTO {ns}.compaction_heads \
@@ -783,7 +783,7 @@ impl CompactionCoordinator {
             ),
             format!(
                 "INSERT INTO {ns}.compaction_bad_refs \
-                 SELECT r.table_id, r.partition_desc, r.commit_id \
+                 SELECT r.table_id, r.partition_desc, r.commit_id, r.__ivm_pos \
                  FROM {ns}.compaction_refs r \
                  WHERE NOT EXISTS (SELECT 1 FROM {ns}.data_commit_info c \
                                    WHERE c.table_id = r.table_id \
@@ -807,25 +807,44 @@ impl CompactionCoordinator {
                                      AND b.partition_desc = k.partition_desc)"
             ),
             format!(
+                "INSERT INTO {ns}.compaction_joined \
+                 SELECT r.table_id AS table_id, r.partition_desc AS partition_desc, \
+                        r.commit_id AS commit_id, r.commit_pos AS commit_pos, \
+                        o.op_pos AS op_pos, o.path AS path, o.size AS size, \
+                        o.file_exist_cols AS file_exist_cols, \
+                        o.timestamp AS commit_ts, o.is_del AS is_del, \
+                        o.file_op AS file_op \
+                 FROM {ns}.compaction_refs r \
+                 JOIN {ns}.compaction_ops o \
+                   ON o.table_id = r.table_id AND o.partition_desc = r.partition_desc \
+                  AND o.commit_id = r.commit_id \
+                 JOIN {ns}.compaction_ready d \
+                   ON d.table_id = r.table_id AND d.partition_desc = r.partition_desc"
+            ),
+            format!(
+                "INSERT INTO {ns}.compaction_del_max \
+                 SELECT table_id, partition_desc, path, \
+                        MAX(commit_pos * 4294967296 + op_pos) AS max_del \
+                 FROM {ns}.compaction_joined WHERE is_del = 1 \
+                 GROUP BY table_id, partition_desc, path"
+            ),
+            format!(
+                "INSERT INTO {ns}.compaction_lookup \
+                 SELECT j.table_id, j.partition_desc, j.commit_id, \
+                        j.commit_pos, j.op_pos, j.size, j.file_exist_cols, \
+                        j.commit_ts, j.is_del, j.file_op, m.{del_max_value_column} AS max_del \
+                 FROM {ns}.compaction_joined j \
+                 LEFT JOIN {ns}.compaction_del_max m \
+                   ON m.table_id = j.table_id AND m.partition_desc = j.partition_desc \
+                  AND m.path = j.path"
+            ),
+            format!(
                 "INSERT INTO {ns}.compaction_active \
-                 SELECT t.table_id, t.partition_desc, t.commit_id, t.commit_pos, \
-                        t.op_pos, t.path, t.size, t.file_exist_cols, t.commit_ts \
-                 FROM (SELECT r.table_id AS table_id, r.partition_desc AS partition_desc, \
-                              r.commit_id AS commit_id, r.commit_pos AS commit_pos, \
-                              o.op_pos AS op_pos, o.path AS path, o.size AS size, \
-                              o.file_exist_cols AS file_exist_cols, \
-                              o.timestamp AS commit_ts, o.is_del AS is_del, \
-                              o.file_op AS file_op, \
-                              SUM(o.is_del) OVER (PARTITION BY r.table_id, r.partition_desc, o.path \
-                                                  ORDER BY r.commit_pos, o.op_pos \
-                                                  ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS later_deletes \
-                       FROM {ns}.compaction_refs r \
-                       JOIN {ns}.compaction_ops o \
-                         ON o.table_id = r.table_id AND o.partition_desc = r.partition_desc \
-                        AND o.commit_id = r.commit_id \
-                       JOIN {ns}.compaction_ready d \
-                         ON d.table_id = r.table_id AND d.partition_desc = r.partition_desc) t \
-                 WHERE t.later_deletes = 0 AND t.file_op = 'add'"
+                 SELECT table_id, partition_desc, commit_id, commit_pos, \
+                        op_pos, path, size, file_exist_cols, commit_ts \
+                 FROM {ns}.compaction_lookup \
+                 WHERE is_del = 0 \
+                   AND (max_del IS NULL OR commit_pos * 4294967296 + op_pos > max_del)"
             ),
         ]
     }
@@ -1015,7 +1034,7 @@ impl CompactionCoordinator {
                 })
                 .cloned()
                 .collect();
-            fields.push(Arc::new(Field::new("is_del", DataType::Int64, true)));
+            fields.push(Arc::new(Field::new("is_del", DataType::Int64, false)));
             fields.push(Arc::new(Field::new(
                 IVM_FANOUT_POS_COLUMN,
                 DataType::Int64,
@@ -1064,19 +1083,167 @@ impl CompactionCoordinator {
             Arc::new(Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false)),
             Arc::new(Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false)),
         ]));
-        let active_schema = Arc::new(Schema::new(vec![
-            text_field(&part_table.schema, "table_id"),
-            text_field(&part_table.schema, "partition_desc"),
-            Arc::new(Field::new("commit_id", DataType::Utf8, true)),
-            Arc::new(Field::new("commit_pos", DataType::Int64, true)),
-            Arc::new(Field::new("op_pos", DataType::Int64, true)),
-            Arc::new(Field::new("path", DataType::Utf8, true)),
-            Arc::new(Field::new("size", DataType::Int64, true)),
-            Arc::new(Field::new("file_exist_cols", DataType::Utf8, true)),
-            Arc::new(Field::new("commit_ts", DataType::Int64, true)),
-            Arc::new(Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false)),
-            Arc::new(Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false)),
-        ]));
+        // Joined refs x ops x ready (multi-way join), del_max (per-path max
+        // delete position), lookup (joined left-joined to del_max) and the
+        // active row projection over the lookup. Schemas are computed with
+        // the same helpers the executor derives its expectations from.
+        let joined_columns: Vec<lakesoul_ivm::MultiJoinColumn> = [
+            (0, "table_id", "table_id"),
+            (0, "partition_desc", "partition_desc"),
+            (0, "commit_id", "commit_id"),
+            (0, "commit_pos", "commit_pos"),
+            (1, "op_pos", "op_pos"),
+            (1, "path", "path"),
+            (1, "size", "size"),
+            (1, "file_exist_cols", "file_exist_cols"),
+            (1, "timestamp", "commit_ts"),
+            (1, "is_del", "is_del"),
+            (1, "file_op", "file_op"),
+        ]
+        .iter()
+        .map(|(source, column, name)| lakesoul_ivm::MultiJoinColumn {
+            source: *source,
+            column: column.to_string(),
+            name: name.to_string(),
+        })
+        .collect();
+        let joined_source_pks: Vec<Vec<String>> = vec![
+            vec![
+                "table_id".to_string(),
+                "partition_desc".to_string(),
+                IVM_FANOUT_POS_COLUMN.to_string(),
+            ],
+            vec![
+                "table_id".to_string(),
+                "partition_desc".to_string(),
+                "commit_id".to_string(),
+                IVM_FANOUT_POS_COLUMN.to_string(),
+            ],
+            vec!["table_id".to_string(), "partition_desc".to_string()],
+        ];
+        let joined_schema = lakesoul_ivm::multi_join_mv_schema_for(
+            &[
+                refs_schema.clone(),
+                ops_schema.clone(),
+                ready_schema.clone(),
+            ],
+            &joined_source_pks,
+            &joined_columns,
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        let joined_pk = lakesoul_ivm::multi_join_primary_keys(&joined_source_pks);
+        let del_max_schema = lakesoul_ivm::min_max_groups_mv_schema_for(
+            &joined_schema,
+            &[
+                "table_id".to_string(),
+                "partition_desc".to_string(),
+                "path".to_string(),
+            ],
+            &[],
+            None,
+            Some("commit_pos * 4294967296 + op_pos"),
+            lakesoul_ivm::MinMaxKind::Max,
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        let del_max_value_column = del_max_schema
+            .fields()
+            .iter()
+            .find(|f| {
+                ![
+                    "table_id",
+                    "partition_desc",
+                    "path",
+                    IVM_ROW_KINDS_COLUMN,
+                    IVM_EPOCH_COLUMN,
+                ]
+                .contains(&f.name().as_str())
+            })
+            .map(|f| f.name().clone())
+            .unwrap_or_else(|| "value".to_string());
+        self.ivm_del_max_column = Some(del_max_value_column.clone());
+        let lookup_output_columns: Vec<lakesoul_ivm::JoinOutputColumn> = [
+            (lakesoul_ivm::JoinSide::Left, "commit_id", "commit_id"),
+            (lakesoul_ivm::JoinSide::Left, "commit_pos", "commit_pos"),
+            (lakesoul_ivm::JoinSide::Left, "op_pos", "op_pos"),
+            (lakesoul_ivm::JoinSide::Left, "size", "size"),
+            (
+                lakesoul_ivm::JoinSide::Left,
+                "file_exist_cols",
+                "file_exist_cols",
+            ),
+            (lakesoul_ivm::JoinSide::Left, "commit_ts", "commit_ts"),
+            (lakesoul_ivm::JoinSide::Left, "is_del", "is_del"),
+            (lakesoul_ivm::JoinSide::Left, "file_op", "file_op"),
+            (
+                lakesoul_ivm::JoinSide::Right,
+                del_max_value_column.as_str(),
+                "max_del",
+            ),
+        ]
+        .iter()
+        .map(|(side, column, name)| lakesoul_ivm::JoinOutputColumn {
+            side: *side,
+            column: column.to_string(),
+            name: name.to_string(),
+        })
+        .collect();
+        let lookup_schema = lakesoul_ivm::wide_lookup_join_view_schema_for(
+            &joined_schema,
+            &del_max_schema,
+            &joined_pk,
+            &[
+                "partition_desc".to_string(),
+                "path".to_string(),
+                "table_id".to_string(),
+            ],
+            &lakesoul_ivm::JoinKeyExprs::default(),
+            &lookup_output_columns,
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        let active_schema = {
+            let selected = [
+                "table_id",
+                "partition_desc",
+                "commit_id",
+                "commit_pos",
+                "op_pos",
+                "path",
+                "size",
+                "file_exist_cols",
+                "commit_ts",
+            ];
+            let mut fields: Vec<Arc<Field>> = selected
+                .iter()
+                .map(|name| {
+                    lookup_schema
+                        .field_with_name(name)
+                        .map(|f| Arc::new(f.clone()))
+                        .unwrap_or_else(|_| {
+                            Arc::new(Field::new(*name, DataType::Utf8, true))
+                        })
+                })
+                .collect();
+            for key in &joined_pk {
+                if !selected.contains(&key.as_str()) {
+                    fields.push(Arc::new(
+                        lookup_schema.field_with_name(key).cloned().unwrap_or_else(
+                            |_| Field::new(key.clone(), DataType::Utf8, true),
+                        ),
+                    ));
+                }
+            }
+            fields.push(Arc::new(Field::new(
+                IVM_ROW_KINDS_COLUMN,
+                DataType::Utf8,
+                false,
+            )));
+            fields.push(Arc::new(Field::new(
+                IVM_EPOCH_COLUMN,
+                DataType::Int64,
+                false,
+            )));
+            Arc::new(Schema::new(fields))
+        };
         let tables: Vec<(&str, SchemaRef, Vec<String>, Vec<String>)> = vec![
             (
                 "compaction_heads",
@@ -1160,19 +1327,44 @@ impl CompactionCoordinator {
                 vec!["table_id".into(), "partition_desc".into()],
             ),
             (
-                "compaction_active",
-                active_schema,
+                "compaction_joined",
+                joined_schema,
+                joined_pk.clone(),
                 vec![
-                    "table_id".into(),
-                    "partition_desc".into(),
-                    "commit_id".into(),
-                    "commit_pos".into(),
-                    "op_pos".into(),
+                    "__pk0_table_id".to_string(),
+                    "__pk0_partition_desc".to_string(),
+                ],
+            ),
+            (
+                "compaction_del_max",
+                del_max_schema,
+                vec![
+                    "table_id".to_string(),
+                    "partition_desc".to_string(),
+                    "path".to_string(),
                 ],
                 vec![
-                    "table_id".into(),
-                    "partition_desc".into(),
-                    "commit_id".into(),
+                    "table_id".to_string(),
+                    "partition_desc".to_string(),
+                    "path".to_string(),
+                ],
+            ),
+            (
+                "compaction_lookup",
+                lookup_schema,
+                joined_pk.clone(),
+                vec![
+                    "__pk0_table_id".to_string(),
+                    "__pk0_partition_desc".to_string(),
+                ],
+            ),
+            (
+                "compaction_active",
+                active_schema,
+                joined_pk,
+                vec![
+                    "__pk0_table_id".to_string(),
+                    "__pk0_partition_desc".to_string(),
                 ],
             ),
         ];
@@ -1244,7 +1436,9 @@ impl CompactionCoordinator {
         self.ivm_runtime = Some(runtime);
         self.ivm_session = Some(session);
         let executor = self.ivm_executor();
-        for statement in self.ivm_statements(&ns) {
+        for statement in self
+            .ivm_statements(&ns, self.ivm_del_max_column.as_deref().unwrap_or("value"))
+        {
             executor
                 .execute(&statement)
                 .await
@@ -1270,7 +1464,8 @@ impl CompactionCoordinator {
     pub async fn scan_ivm_snapshots(&self) -> Result<Vec<LoadedSnapshot>> {
         let ns_name = self.mirror_namespace()?.to_owned();
         let ns = format!("\"{ns_name}\"");
-        let statements = self.ivm_statements(&ns);
+        let statements = self
+            .ivm_statements(&ns, self.ivm_del_max_column.as_deref().unwrap_or("value"));
         self.ivm_executor()
             .execute(statements.last().expect("active statement"))
             .await

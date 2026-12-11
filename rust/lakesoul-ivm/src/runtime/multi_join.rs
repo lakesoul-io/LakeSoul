@@ -1809,6 +1809,18 @@ impl IvmRuntime {
             } else {
                 joined.with_column(IVM_EPOCH_COLUMN, lit(epoch))?
             };
+            // The writer requires rows ordered by the MV primary keys (the
+            // join output order is not); sort by the identity columns like
+            // the incremental path does.
+            let joined = if keyed {
+                let sort_exprs = multi_join_primary_keys(&primary_keys)
+                    .iter()
+                    .map(|name| col(name.as_str()))
+                    .collect::<Vec<_>>();
+                joined.sort_by(sort_exprs)?
+            } else {
+                joined
+            };
             commit_ids.extend(
                 append_dataframe(&view.mv, &self.client, joined)
                     .await?
