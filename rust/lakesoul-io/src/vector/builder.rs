@@ -1308,10 +1308,17 @@ mod tests {
         assert!(!outcome.new_segments.is_empty());
         for segment in &outcome.new_segments {
             assert!(segment.segment_filename.starts_with("_builds/test-build/"));
+            // A staged publication may pack several segments into one object
+            // and reference it as `<pack>#<offset>:<len>`; the file that must
+            // exist is the pack object in both cases.
+            let object = segment
+                .segment_filename
+                .split_once('#')
+                .map(|(pack, _)| pack)
+                .unwrap_or(&segment.segment_filename);
             assert!(
-                std::path::Path::new(&canonical)
-                    .join(&segment.segment_filename)
-                    .is_file()
+                std::path::Path::new(&canonical).join(object).is_file(),
+                "staged object '{object}' must exist under {canonical}",
             );
         }
         let header = IndexHeader::deserialize(&outcome.header).unwrap();

@@ -120,8 +120,15 @@ pub(crate) const PERSIST_VERSION: u32 = 3; // V3: Unified memory layout with Clu
 /// Ensures data is aligned to cache line boundaries for optimal performance
 /// Contiguous storage for packed extended codes: one allocation plus u32 offsets.
 /// Replaces `Vec<Vec<u8>>`, which made one heap allocation per vector.
+///
+/// Public because `ClusterSegmentData` exposes it as a public field (the
+/// segment contract needs exact equality); a crate-private type in a public
+/// field is a `private_interfaces` leak and breaks downstream contract tests
+/// such as `lakesoul-io`'s incremental-stream round-trip comparison. The fields
+/// stay private, so the type can only be built and inspected through the
+/// vector crate itself.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct ExCodeStore {
+pub struct ExCodeStore {
     data: Vec<u8>,
     offsets: Vec<u32>,
 }

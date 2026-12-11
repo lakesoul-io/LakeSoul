@@ -1066,7 +1066,7 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 - `cargo test -p lakesoul-datafusion --test vector_maintenance`：15 passed；
 - `cargo test -p lakesoul-vector --lib`：161 passed（2 ignored）；
 - `cargo test -p lakesoul-metadata --lib`：77 passed；
-- `lakesoul-io --lib` 存在与本轮改动无关的既有编译错误（`vector/incremental_stream_tests.rs` 引用私有 `cluster::ExCodeStore`，该文件自基线 commit `6ad8a2c05` 起未改动），已在最终说明中标注。
+- `lakesoul-io --lib` 曾因本分支向量提交 `bfabf3a85`（2026-12-08，把 `ClusterSegmentData.ex_codes_packed` 从 `Vec<Vec<u8>>` 改为 crate 私有类型 `ExCodeStore`）而无法编译测试目标；复核轮已定位并修复（见 §57），当前 `lakesoul-io --lib` 276 passed，`--test io_contracts` 109 passed。
 
 结论：LIRE local rebuild + 有界段数 + 比例重训在 SIFT 100 轮/1M 流式与 GLOVE/DEEP/GIST 20 轮上均满足「查询可见段数 ≤K 且不增长、p50/p99 不随轮次增长、recall 不退化、对象数受控」，且所有发布仍只经过既有向量索引控制面（index_shard/index_commit/lease/staging），未改动任何湖仓原生数据/事务/MOR/CDC/snapshot 语义。
 
@@ -1083,7 +1083,7 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 **测试复跑（当前 HEAD）**
 - `cargo test --profile test-fast -p lakesoul-datafusion --lib`：**503 passed**（复现）；
 - `--test vector_maintenance`：**15 passed**；`lakesoul-vector --lib`：**161 passed**（2 ignored）；`lakesoul-metadata --lib`：**77 passed**；
-- `lakesoul-io --lib` 仍无法编译其测试目标：`vector/incremental_stream_tests.rs:185` 引用私有的 `cluster::ExCodeStore`。该文件最后一次修改在 commit `6ad8a2c05`，本轮窗口未改动 `rust/lakesoul-io`，判定为**与本任务无关的既有问题**（未修复，建议单独立项）。
+- `lakesoul-io --lib` 曾无法编译其测试目标：`vector/incremental_stream_tests.rs:185` 引用私有的 `cluster::ExCodeStore`。**归属更正**：这不是上游既有问题，而是本任务分支自己的提交引入的——父提交 `6ad8a2c05` 中该字段还是公开类型 `Vec<Vec<u8>>`（io 测试可编译），子提交 `bfabf3a85`（beidu555，2026-12-08，`vector: enable total_bits 1..9 and tune all-width estimators`）把它改成了 crate 私有的 `ExCodeStore`，而 `lakesoul-io` 的向量契约测试未同步更新。最后 10 个提交确实未触碰 `rust/lakesoul-io`，但整体上这属于本任务分支的回归，已在复核轮修复（详见下方“lakesoul-io 回归修复”）。
 
 **基准数据复核（从 `/tmp/bench-*/upsert_compaction.json` 重新计算）**
 - §56 五数据集全部数字（p50/p99/recall 范围、rows、max seg/cluster=1、generation、GC bytes/objects）与 JSON 重算一致；补充核验：五数据集 `total_segments` 恒为 4096（1024/shard）、`strictly_exceeds_k` 恒为 `False`；
@@ -1108,4 +1108,11 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 **兼容性备注（本轮未验证）**
 - `NativeBatchShardDescriptor` 新增 `coverage` 字段（`#[serde(default)]`）：混版本滚动升级时，新 coordinator → 旧 worker 会忽略未知字段（serde 默认允许），但旧 worker 用裸 segments 做 coverage 校验会失败并回退 legacy 扫描（正确性保留、性能暂时退化）；旧 coordinator → 新 worker 走 per-segment fallback。若需滚动升级零回退，应补协议版本或旧 worker 兼容层，本轮未做。
 
-**结论**：§53–§56 的验收结论成立：查询可见段数 ≤K 且不随轮次增长、p50/p99 在 SIFT 100 轮与 1M/其他数据集 20 轮内无单调增长、recall 不退化、对象数经 GC 受控；上述 4 处表述偏差已修正，测试与提交状态复核通过。
+**lakesoul-io 回归修复（复核轮，仍严格限定在向量侧）**
+- 归属：分支提交 `bfabf3a85`（2026-12-08）把 `ClusterSegmentData.ex_codes_packed` 从 `Vec<Vec<u8>>` 改为 crate 私有 `ExCodeStore`（`pub(crate) struct`），导致 `lakesoul-io` 的向量契约测试 `vector/incremental_stream_tests.rs:185`（`assert_eq!(left.ex_codes_packed, right.ex_codes_packed)`）编译报 E0603；该测试此前完全不参与编译，因此问题一直被掩盖。
+- 修复 1（`rust/lakesoul-vector/src/rabitq/ivf/cluster.rs`）：`ExCodeStore` 由 `pub(crate)` 改为 `pub`。**纯可见性改动，无任何行为变化**：字段 `data`/`offsets` 仍私有，外部无法构造或读取内部布局；同时消除 `lakesoul-vector` 的 `private_interfaces`（公开字段携带更私有的类型）警告。
+- 修复 2（`rust/lakesoul-io/src/vector/builder.rs`，`#[cfg(test)] mod tests` 内）：`read_vector_batches_from_vortex_compact` 的“staged 对象存在”断言改为接受打包引用 `<pack>#<offset>:<len>`（校验 `#` 前的 pack 对象存在）。该测试被编译错误掩盖，实际失败原因是分支后续引入的 segment 打包特性与旧断言不一致；**只改测试断言，不涉及任何生产代码路径**。
+- 验证：`cargo test -p lakesoul-io --lib` → 276 passed / 1 ignored；`cargo test -p lakesoul-io --test io_contracts`（原生 IO/MOR/数据文件契约）→ 109 passed / 9 ignored；`cargo test -p lakesoul-vector --lib` → 161 passed / 2 ignored；`lakesoul-io` 全部测试目标可编译（lib + io_contracts）。
+- 湖仓约束确认：两处改动分别是 Rust 可见性与 `#[cfg(test)]` 断言，均不触及原生数据文件写入、事务提交/CAS、merge-on-read 语义、CDC/流式、快照/time travel、分区与 hash bucket、多引擎协议或 catalog 语义；`io_contracts` 全绿即为原生 IO 数据路径行为未变的直接证据。
+
+**结论**：§53–§56 的验收结论成立：查询可见段数 ≤K 且不随轮次增长、p50/p99 在 SIFT 100 轮与 1M/其他数据集 20 轮内无单调增长、recall 不退化、对象数经 GC 受控；上述 4 处表述偏差已修正，测试与提交状态复核通过；复核中发现的 lakesoul-io 回归已修复且未改变湖仓一体特性。
