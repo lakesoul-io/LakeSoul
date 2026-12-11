@@ -8,7 +8,7 @@
 
 use super::*;
 
-use arrow::array::{ArrayRef, Int64Array, StringArray};
+use arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray};
 use datafusion::common::ScalarValue;
 use datafusion::prelude::{col, lit};
 
@@ -406,6 +406,11 @@ pub fn multi_agg_mv_schema_for(
 /// Hidden MV-state column prefix of a 0/1 indicator count.
 pub(crate) const IVM_INDICATOR_COUNT_PREFIX: &str = "__ivm_cnt_";
 
+/// Synthetic group key of a global (no `GROUP BY`) MV-as-state view: the
+/// single accumulator row is keyed by this constant so the keyed state merge
+/// treats it like any other group.
+pub(crate) const IVM_GLOBAL_GROUP_COLUMN: &str = "__ivm_global";
+
 /// A `MIN`/`MAX` over a 0/1 indicator carried as a hidden count in the MV
 /// state.  `max(case ... then 1 else 0 end)` is 1 exactly when the count of
 /// matching rows is positive, and `min` is 1 when every group row matches;
@@ -453,6 +458,9 @@ pub(crate) struct MvStatePlan {
     pub indicators: Vec<MvStateIndicator>,
     /// `AVG` accumulators, carried by hidden sum/count columns.
     pub averages: Vec<MvStateAverage>,
+    /// Measure columns that are `COUNT`s (0 over an empty source, where a
+    /// `SUM` measure is NULL in a global view).
+    pub count_columns: Vec<String>,
 }
 
 impl MvStatePlan {
@@ -585,6 +593,19 @@ pub(crate) fn multi_agg_mv_state_plan(
     {
         return Ok(None);
     }
+    // A global view synthesizes the constant group key below; a source or
+    // output column already using that name would collide with it.
+    let global = group_keys.is_empty();
+    if global
+        && (source_schema
+            .field_with_name(IVM_GLOBAL_GROUP_COLUMN)
+            .is_ok()
+            || aggregates
+                .iter()
+                .any(|(_, output, _)| output == IVM_GLOBAL_GROUP_COLUMN))
+    {
+        return Ok(None);
+    }
     let is_avg = |call: &str| {
         let call = call.trim();
         call.find('(')
@@ -597,7 +618,20 @@ pub(crate) fn multi_agg_mv_state_plan(
             (call.clone(), output.clone(), data_type.clone())
         })
         .collect::<Vec<_>>();
+    // A computed output with no call parentheses is a constant expression
+    // (for example the `1 AS id` of a global aggregate); the partial plan
+    // cannot classify it, so validate it as a scalar here.
+    let constants = base
+        .iter()
+        .filter(|(call, _, _)| !call.contains('('))
+        .cloned()
+        .collect::<Vec<_>>();
+    let base = base
+        .into_iter()
+        .filter(|(call, _, _)| call.contains('('))
+        .collect::<Vec<_>>();
     let mut measures = Vec::new();
+    let mut count_columns = Vec::new();
     let mut scalars = Vec::new();
     let mut indicators = Vec::new();
     if !base.is_empty() {
@@ -652,6 +686,7 @@ pub(crate) fn multi_agg_mv_state_plan(
                             "(case when {inner} is not null then cast(1 as bigint) else cast(0 as bigint) end)"
                         )
                     };
+                    count_columns.push(column.output.clone());
                     measures.push((
                         measure_inner,
                         column.output.clone(),
@@ -695,6 +730,36 @@ pub(crate) fn multi_agg_mv_state_plan(
             }
         }
     }
+    for (call, output, data_type) in &constants {
+        let context = refresh_session_local();
+        let df_schema = DFSchema::try_from(source_schema.clone())
+            .map_err(|error| report!("invalid source schema: {error}"))?;
+        let Ok(expression) = context.state().create_logical_expr(call, &df_schema) else {
+            return Ok(None);
+        };
+        let mut invalid = false;
+        expression
+            .apply(|node| {
+                match node {
+                    datafusion::prelude::Expr::AggregateFunction(_)
+                    | datafusion::prelude::Expr::WindowFunction(_) => {
+                        invalid = true;
+                    }
+                    datafusion::prelude::Expr::Column(column)
+                        if !group_keys.contains(&column.name) =>
+                    {
+                        invalid = true;
+                    }
+                    _ => {}
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+            .map_err(|_| report!("invalid aggregate expression {call:?}"))?;
+        if invalid {
+            return Ok(None);
+        }
+        scalars.push((call.clone(), output.clone(), data_type.clone()));
+    }
     let mut averages = Vec::new();
     for (call, output, result) in aggregates.iter().filter(|(call, _, _)| is_avg(call)) {
         let Some(inner) = call_inner(call) else {
@@ -726,11 +791,29 @@ pub(crate) fn multi_agg_mv_state_plan(
     if measures.is_empty() && indicators.is_empty() && averages.is_empty() {
         return Ok(None);
     }
+    if global {
+        // A global MIN/MAX over an empty source is NULL, which the indicator
+        // merge cannot express; keep those on the recompute path.  Scalars of
+        // a global view are constants (they may not reference any group key)
+        // and are emitted as plain literals, so their types must round-trip
+        // through the contribution casts.
+        if !indicators.is_empty()
+            || scalars.iter().any(|(_, _, data_type)| {
+                !matches!(
+                    data_type,
+                    DataType::Int64 | DataType::Float64 | DataType::Decimal128(..)
+                )
+            })
+        {
+            return Ok(None);
+        }
+    }
     Ok(Some(MvStatePlan {
         measures,
         scalars,
         indicators,
         averages,
+        count_columns,
     }))
 }
 
@@ -750,6 +833,22 @@ pub fn multi_agg_mv_state_schema_for(
         .iter()
         .map(|field| Arc::new(field.as_ref().clone()))
         .collect::<Vec<_>>();
+    // A global view's single accumulator row is keyed by a synthesized
+    // constant so the state merge and merge-on-read treat it like any group.
+    if group_keys.is_empty() && group_exprs.is_empty() {
+        if fields
+            .iter()
+            .any(|field| field.name() == IVM_GLOBAL_GROUP_COLUMN)
+        {
+            return Err(report!(
+                "hidden state column {IVM_GLOBAL_GROUP_COLUMN} collides with the MV schema"
+            ));
+        }
+        fields.insert(
+            0,
+            Arc::new(Field::new(IVM_GLOBAL_GROUP_COLUMN, DataType::Int64, false)),
+        );
+    }
     let mut index = fields
         .iter()
         .position(|field| field.name() == IVM_ROW_KINDS_COLUMN)
@@ -4194,6 +4293,8 @@ impl IvmRuntime {
         group_keys: &[String],
         indicators: &[MvStateIndicator],
         averages: &[MvStateAverage],
+        measure_columns: &[String],
+        count_columns: &[String],
         epoch: i64,
     ) -> DataFusionResult<RecordBatch> {
         let num_rows = batch.num_rows();
@@ -4203,6 +4304,7 @@ impl IvmRuntime {
         let rows = rows.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
             DataFusionError::Execution("d_rows is not bigint".to_string())
         })?;
+        let global = schema.field_with_name(IVM_GLOBAL_GROUP_COLUMN).is_ok();
         let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
         for field in schema.fields() {
             let name = field.name();
@@ -4269,8 +4371,27 @@ impl IvmRuntime {
                 let array = batch.column_by_name(&source).cloned().ok_or_else(|| {
                     DataFusionError::Execution(format!("missing {source}"))
                 })?;
-                arrow::compute::cast(&array, field.data_type())
-                    .map_err(|error| DataFusionError::Execution(error.to_string()))?
+                let array = arrow::compute::cast(&array, field.data_type())
+                    .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+                // A global SUM over an empty source is NULL, not the
+                // coalesced 0 the contribution computed; COUNT stays 0.
+                if global
+                    && measure_columns.iter().any(|measure| measure == name)
+                    && !count_columns.contains(name)
+                {
+                    let mask = BooleanArray::from(
+                        rows.values()
+                            .iter()
+                            .map(|count| *count > 0)
+                            .collect::<Vec<_>>(),
+                    );
+                    let nulls =
+                        arrow::array::new_null_array(field.data_type(), array.len());
+                    arrow::compute::kernels::zip::zip(&mask, &array, &nulls)
+                        .map_err(|error| DataFusionError::Execution(error.to_string()))?
+                } else {
+                    array
+                }
             };
             columns.push(array);
         }
@@ -4725,7 +4846,15 @@ impl IvmRuntime {
             ));
         }
         let mv_state = state.table_id == view.mv.table_id;
-        let (measures, scalars, indicators, averages) = if mv_state {
+        // A global view has no group keys; its single accumulator row is
+        // keyed by the synthesized constant column instead.
+        let synthetic_global = mv_state && view.group_keys.is_empty();
+        let effective_group_keys: Vec<String> = if synthetic_global {
+            vec![IVM_GLOBAL_GROUP_COLUMN.to_string()]
+        } else {
+            view.group_keys.clone()
+        };
+        let (measures, scalars, indicators, averages, count_columns) = if mv_state {
             let Some(plan) = multi_agg_mv_state_plan(
                 &view.group_keys,
                 &view.aggregates,
@@ -4734,7 +4863,13 @@ impl IvmRuntime {
             else {
                 return Err(report!("multi-agg MV state is not eligible"));
             };
-            (plan.measures, plan.scalars, plan.indicators, plan.averages)
+            (
+                plan.measures,
+                plan.scalars,
+                plan.indicators,
+                plan.averages,
+                plan.count_columns,
+            )
         } else {
             let mut measures = Vec::new();
             for (call, column, _) in &view.aggregates {
@@ -4754,7 +4889,7 @@ impl IvmRuntime {
                     view.mv.schema.field_with_name(column)?.data_type().clone();
                 measures.push((inner.to_string(), column.clone(), data_type));
             }
-            (measures, Vec::new(), Vec::new(), Vec::new())
+            (measures, Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
         self.register_multi_agg_view(view).await?;
         if !mv_state {
@@ -4768,7 +4903,18 @@ impl IvmRuntime {
                 view.filter.as_deref(),
             )
             .await?;
-        if window.added_files.is_empty() {
+        // The bootstrap is the whole current source; read it through the
+        // provider instead of materialising every initial file here.  A new
+        // view has no cursors, and `before_versions` still contains the
+        // touched partition with a `None` value, so check the values rather
+        // than the map's emptiness.
+        let bootstrap = window
+            .before_versions
+            .values()
+            .all(|version| version.is_none());
+        // A global view over an empty source still has its one summary row,
+        // so an empty bootstrap window must run instead of returning early.
+        if window.added_files.is_empty() && !(bootstrap && synthetic_global) {
             return Ok(None);
         }
         let identity = window.identity.clone();
@@ -4784,15 +4930,6 @@ impl IvmRuntime {
         };
         let epoch = record.epoch;
         let context = refresh_session();
-        // The bootstrap is the whole current source; read it through the
-        // provider instead of materialising every initial file here.  A new
-        // view has no cursors, and `before_versions` still contains the
-        // touched partition with a `None` value, so check the values rather
-        // than the map's emptiness.
-        let bootstrap = window
-            .before_versions
-            .values()
-            .all(|version| version.is_none());
         let delta = if bootstrap {
             None
         } else {
@@ -4821,6 +4958,7 @@ impl IvmRuntime {
             && view.source.primary_keys.len() == 1
             && scalars.is_empty()
             && averages.is_empty()
+            && !synthetic_global
         {
             let delta = delta
                 .as_ref()
@@ -4959,10 +5097,23 @@ impl IvmRuntime {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        // A global view's scalars are constants (no group key to reference):
+        // emit them as literals so they survive an empty source, where
+        // `max(...)` over zero rows would be NULL.
         contributions.extend(
             scalars
                 .iter()
-                .map(|(call, column, _)| format!("max({call}) as d_{column}")),
+                .map(|(call, column, data_type)| {
+                    if synthetic_global {
+                        Ok(format!(
+                            "cast({call} as {}) as d_{column}",
+                            Self::data_type_sql(data_type)?
+                        ))
+                    } else {
+                        Ok(format!("max({call}) as d_{column}"))
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?,
         );
         contributions.extend(indicators.iter().map(|indicator| {
             format!(
@@ -4993,10 +5144,17 @@ impl IvmRuntime {
         } else {
             format!(", ivm_group_row({keys}) as \"{IVM_GROUP_ROW_COLUMN}\"")
         };
+        let (keys_sql, group_by) = if synthetic_global {
+            (
+                format!("cast(1 as bigint) as \"{IVM_GLOBAL_GROUP_COLUMN}\""),
+                String::new(),
+            )
+        } else {
+            (keys.clone(), format!(" group by {keys}"))
+        };
         let contrib_sql = format!(
-            "select {keys}{group_row}, {contributions} \
-             from (select *, -1 as w from old union all select *, 1 as w from new) t{filter} \
-             group by {keys}",
+            "select {keys_sql}{group_row}, {contributions} \
+             from (select *, -1 as w from old union all select *, 1 as w from new) t{filter}{group_by}",
             contributions = contributions.join(", "),
             filter = filter_where(view.filter.as_deref())
         );
@@ -5014,7 +5172,7 @@ impl IvmRuntime {
             if mv_state {
                 let mut stream = frame.execute_stream().await?;
                 let mv_schema = view.mv.schema.clone();
-                let group_keys = view.group_keys.clone();
+                let group_keys = effective_group_keys.clone();
                 let mut commit_ids: Vec<String> = Vec::new();
                 let mut chunk: Vec<RecordBatch> = Vec::new();
                 let mut chunk_rows = 0usize;
@@ -5032,6 +5190,11 @@ impl IvmRuntime {
                         &group_keys,
                         &indicators,
                         &averages,
+                        &measures
+                            .iter()
+                            .map(|(_, column, _)| column.clone())
+                            .collect::<Vec<_>>(),
+                        &count_columns,
                         epoch,
                     )?;
                     chunk_rows += batch.num_rows();
@@ -5094,6 +5257,8 @@ impl IvmRuntime {
                     &batch,
                     &mv_schema,
                     &group_keys,
+                    &[],
+                    &[],
                     &[],
                     &[],
                     epoch,
@@ -5165,7 +5330,7 @@ impl IvmRuntime {
             state.current_groups(&self.client).await?
         };
         let state_bucket_num = if mv_state {
-            if state.bucket_columns == view.group_keys {
+            if state.bucket_columns == effective_group_keys {
                 state
                     .hash_bucket_num
                     .parse::<usize>()
@@ -5199,8 +5364,8 @@ impl IvmRuntime {
             .collect::<Vec<_>>();
         let key = if mv_state {
             super::keyed_plan::PkLookupKey::Columns {
-                input_columns: view.group_keys.clone(),
-                table_columns: view.group_keys.clone(),
+                input_columns: effective_group_keys.clone(),
+                table_columns: effective_group_keys.clone(),
                 null_safe: true,
             }
         } else {
@@ -5216,11 +5381,12 @@ impl IvmRuntime {
             state.clone(),
             state_groups_by_bucket,
             state_bucket_num,
-            view.group_keys.clone(),
+            effective_group_keys.clone(),
             measure_columns,
             scalar_columns,
             indicators.clone(),
             averages.clone(),
+            count_columns.clone(),
             key,
             epoch,
         )?;

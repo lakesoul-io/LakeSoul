@@ -72,8 +72,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use super::{
-    IVM_EPOCH_COLUMN, IVM_GROUP_ROW_COLUMN, IVM_ROW_COUNT_COLUMN, IVM_ROW_KINDS_COLUMN,
-    MinMaxKind, MvStateAverage, MvStateIndicator,
+    IVM_EPOCH_COLUMN, IVM_GLOBAL_GROUP_COLUMN, IVM_GROUP_ROW_COLUMN,
+    IVM_ROW_COUNT_COLUMN, IVM_ROW_KINDS_COLUMN, MinMaxKind, MvStateAverage,
+    MvStateIndicator,
 };
 use crate::error::Result;
 use crate::table::{IvmTable, PartitionFiles, file_bucket, partition_matches};
@@ -2921,6 +2922,7 @@ pub(crate) struct IvmStateMergeSpec {
     scalar_columns: Vec<String>,
     indicators: Vec<MvStateIndicator>,
     averages: Vec<MvStateAverage>,
+    count_columns: Vec<String>,
     key: PkLookupKey,
     epoch: i64,
 }
@@ -2929,13 +2931,14 @@ impl std::fmt::Debug for IvmStateMergeSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "IvmStateMergeSpec(table={}, buckets={}, measures={}, scalars={}, indicators={}, averages={})",
+            "IvmStateMergeSpec(table={}, buckets={}, measures={}, scalars={}, indicators={}, averages={}, counts={})",
             self.state.table_name,
             self.bucket_count,
             self.measure_columns.join(","),
             self.scalar_columns.join(","),
             self.indicators.len(),
             self.averages.len(),
+            self.count_columns.len(),
         )
     }
 }
@@ -3042,6 +3045,7 @@ pub(crate) fn state_merge_dataframe(
     scalar_columns: Vec<String>,
     indicators: Vec<MvStateIndicator>,
     averages: Vec<MvStateAverage>,
+    count_columns: Vec<String>,
     key: PkLookupKey,
     epoch: i64,
 ) -> DataFusionResult<DataFrame> {
@@ -3056,6 +3060,7 @@ pub(crate) fn state_merge_dataframe(
             scalar_columns,
             indicators,
             averages,
+            count_columns,
             key,
             epoch,
         }),
@@ -3202,6 +3207,7 @@ impl ExtensionPlanner for IvmKeyedLookupExtensionPlanner {
                 spec.scalar_columns.clone(),
                 spec.indicators.clone(),
                 spec.averages.clone(),
+                spec.count_columns.clone(),
                 spec.epoch,
             )?)));
         }
@@ -3264,6 +3270,7 @@ pub(crate) struct IvmStateMergeExec {
     scalar_columns: Vec<String>,
     indicators: Vec<MvStateIndicator>,
     averages: Vec<MvStateAverage>,
+    count_columns: Vec<String>,
     epoch: i64,
     properties: Arc<PlanProperties>,
 }
@@ -3294,6 +3301,10 @@ impl IvmStateMergeExec {
         &self.averages
     }
 
+    pub(crate) fn count_columns(&self) -> &[String] {
+        &self.count_columns
+    }
+
     pub(crate) fn epoch(&self) -> i64 {
         self.epoch
     }
@@ -3311,6 +3322,7 @@ impl IvmStateMergeExec {
         scalar_columns: Vec<String>,
         indicators: Vec<MvStateIndicator>,
         averages: Vec<MvStateAverage>,
+        count_columns: Vec<String>,
         epoch: i64,
     ) -> DataFusionResult<Self> {
         let partitions = input.output_partitioning().partition_count();
@@ -3328,6 +3340,7 @@ impl IvmStateMergeExec {
             scalar_columns,
             indicators,
             averages,
+            count_columns,
             epoch,
             properties,
         })
@@ -3348,11 +3361,12 @@ impl DisplayAs for IvmStateMergeExec {
     ) -> std::fmt::Result {
         write!(
             f,
-            "IvmStateMergeExec measures={} scalars={} indicators={} averages={}",
+            "IvmStateMergeExec measures={} scalars={} indicators={} averages={} counts={}",
             self.measure_columns.join(","),
             self.scalar_columns.join(","),
             self.indicators.len(),
-            self.averages.len()
+            self.averages.len(),
+            self.count_columns.len()
         )
     }
 }
@@ -3420,6 +3434,7 @@ impl ExecutionPlan for IvmStateMergeExec {
             self.scalar_columns.clone(),
             self.indicators.clone(),
             self.averages.clone(),
+            self.count_columns.clone(),
             self.epoch,
         )?))
     }
@@ -3442,6 +3457,7 @@ impl ExecutionPlan for IvmStateMergeExec {
         let scalars = self.scalar_columns.clone();
         let indicators = self.indicators.clone();
         let averages = self.averages.clone();
+        let count_columns = self.count_columns.clone();
         let epoch = self.epoch;
         let output_schema = self.state_schema.clone();
         let stream = input.map(move |batch| {
@@ -3454,6 +3470,7 @@ impl ExecutionPlan for IvmStateMergeExec {
                 &scalars,
                 &indicators,
                 &averages,
+                &count_columns,
                 epoch,
             )
         });
@@ -3760,6 +3777,7 @@ fn merge_state_batch(
     scalars: &[String],
     indicators: &[MvStateIndicator],
     averages: &[MvStateAverage],
+    count_columns: &[String],
     epoch: i64,
 ) -> DataFusionResult<RecordBatch> {
     let rows = batch.num_rows();
@@ -3854,11 +3872,15 @@ fn merge_state_batch(
             Ok::<_, DataFusionError>((average.clone(), sum, count))
         })
         .collect::<DataFusionResult<Vec<_>>>()?;
-    let kinds = StringArray::from_iter_values(
-        counts
-            .iter()
-            .map(|count| if *count > 0 { "insert" } else { "delete" }),
-    );
+    // A global view always has its one row, even over an empty source.
+    let global = group_keys.len() == 1 && group_keys[0] == IVM_GLOBAL_GROUP_COLUMN;
+    let kinds = StringArray::from_iter_values(counts.iter().map(|count| {
+        if global || *count > 0 {
+            "insert"
+        } else {
+            "delete"
+        }
+    }));
     let epochs = Int64Array::from(
         (0..rows)
             .map(|row| {
@@ -3913,13 +3935,25 @@ fn merge_state_batch(
         {
             Arc::clone(count)
         } else if measures.iter().any(|measure| measure == name) {
-            add_accumulator(
+            let merged = add_accumulator(
                 batch,
                 IVM_STATE_COLUMN_PREFIX,
                 name,
                 field.data_type(),
                 &already_applied,
-            )?
+            )?;
+            // A global SUM over an empty source is NULL, not the coalesced
+            // accumulator zero; COUNT measures stay 0.
+            if global && !count_columns.contains(name) {
+                let mask = BooleanArray::from(
+                    counts.iter().map(|count| *count > 0).collect::<Vec<_>>(),
+                );
+                let nulls = new_null_array(field.data_type(), merged.len());
+                arrow::compute::kernels::zip::zip(&mask, &merged, &nulls)
+                    .map_err(|error| DataFusionError::Execution(error.to_string()))?
+            } else {
+                merged
+            }
         } else if scalars.iter().any(|scalar| scalar == name) {
             let old = batch
                 .column_by_name(&format!("{IVM_STATE_COLUMN_PREFIX}{name}"))
@@ -4142,6 +4176,7 @@ mod tests {
             &state_schema,
             &["k".to_string()],
             &["v_sum".to_string()],
+            &[],
             &[],
             &[],
             &[],

@@ -1432,3 +1432,197 @@ async fn count_and_avg_use_the_mv_as_state() {
         vec![("a".to_string(), 7, 7.0, 1, 1)]
     );
 }
+
+async fn read_global_summary(
+    runtime: &IvmRuntime,
+    target: &IvmTable,
+) -> Vec<(i64, Option<i64>, Option<f64>, i64)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(target)))
+        .unwrap();
+    let batches = context
+        .sql("select id, sum_v, avg_v, cnt from mv order by id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let sums = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let avgs = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let counts = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                ids.value(row),
+                if sums.is_null(row) {
+                    None
+                } else {
+                    Some(sums.value(row))
+                },
+                if avgs.is_null(row) {
+                    None
+                } else {
+                    Some(avgs.value(row))
+                },
+                counts.value(row),
+            ));
+        }
+    }
+    rows
+}
+
+/// A global (no `GROUP BY`) computed aggregate is maintained by the
+/// MV-as-state layout under a synthesized constant group key: the refresh
+/// folds the delta into the single accumulator row, and an empty source
+/// still yields exactly one row (NULL sum/average, zero count).
+#[test_log::test(tokio::test)]
+async fn global_aggregate_uses_the_mv_as_state() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let source = source(&runtime, &dir, &format!("mvglobal_src_{suffix}")).await;
+    let target_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("sum_v", DataType::Int64, true),
+        Field::new("avg_v", DataType::Float64, true),
+        Field::new("cnt", DataType::Int64, false),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let target = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_mvglobal_target_{suffix}"),
+                table_path(&dir, "target"),
+                target_schema,
+            )
+            .with_primary_keys(vec!["id".to_string()]),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let statement = format!(
+        "INSERT INTO {} SELECT 1 AS id, SUM(v) AS sum_v, AVG(v) AS avg_v, \
+         COUNT(*) AS cnt FROM {}",
+        target.table_name, source.table_name
+    );
+    let runtime = executor.runtime();
+
+    // Empty source: the global aggregate is still one summary row.
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_global_summary(runtime, &target).await,
+        vec![(1, None, None, 0)]
+    );
+
+    let sink: ViewSpec = serde_json::from_value(
+        runtime
+            .metadata()
+            .get_view_spec(&target.table_id)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let ViewSpec::Sink {
+        source_table_id, ..
+    } = sink
+    else {
+        panic!("expected a sink");
+    };
+    let step_spec: ViewSpec = serde_json::from_value(
+        runtime
+            .metadata()
+            .get_view_spec(&source_table_id)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        step_spec,
+        ViewSpec::MultiAgg { mv_state: true, .. }
+    ));
+    let step = runtime.open_table_by_id(&source_table_id).await.unwrap();
+    assert!(
+        step.schema.field_with_name("__ivm_global").is_ok(),
+        "{:?}",
+        step.schema
+    );
+    let states = runtime.list_states(&source_table_id).await.unwrap();
+    assert!(
+        states.iter().all(|state| state.role == StateRole::Mv),
+        "{states:?}"
+    );
+
+    source
+        .append_batch(
+            runtime.client(),
+            source_batch(&[(1, "a", 10, "insert"), (2, "a", 20, "insert")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_global_summary(runtime, &target).await,
+        vec![(1, Some(30), Some(15.0), 2)]
+    );
+
+    source
+        .append_batch(runtime.client(), source_batch(&[(2, "a", 20, "delete")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_global_summary(runtime, &target).await,
+        vec![(1, Some(10), Some(10.0), 1)]
+    );
+
+    // Deleting the last row returns to the empty summary row, not to zero
+    // rows.
+    source
+        .append_batch(runtime.client(), source_batch(&[(1, "a", 10, "delete")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_global_summary(runtime, &target).await,
+        vec![(1, None, None, 0)]
+    );
+
+    // And the accumulator resumes from there.
+    source
+        .append_batch(runtime.client(), source_batch(&[(3, "a", 7, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_global_summary(runtime, &target).await,
+        vec![(1, Some(7), Some(7.0), 1)]
+    );
+}

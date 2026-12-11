@@ -72,6 +72,8 @@ struct IvmStateMergeExecProto {
     /// average accumulator.
     #[serde(default)]
     averages: Vec<(String, String, String, String, String)>,
+    #[serde(default)]
+    count_columns: Vec<String>,
     epoch: i64,
 }
 
@@ -262,6 +264,7 @@ impl PhysicalExtensionCodec for IvmRefreshCodec {
                             "encode IvmStateMergeExec averages: {error}"
                         ))
                     })?,
+                count_columns: exec.count_columns().to_vec(),
                 epoch: exec.epoch(),
             };
             let bytes = serde_json::to_vec(&IvmExecProto::StateMerge(proto)).map_err(
@@ -660,6 +663,7 @@ fn decode_state_merge(
         proto.scalar_columns,
         proto.indicators,
         averages,
+        proto.count_columns,
         proto.epoch,
     )?))
 }

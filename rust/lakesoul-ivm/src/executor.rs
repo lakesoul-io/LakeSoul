@@ -3067,8 +3067,20 @@ impl IvmSqlExecutor {
             }
             ViewSpec::SumCount { group_keys, .. }
             | ViewSpec::MinMax { group_keys, .. }
-            | ViewSpec::DistinctAgg { group_keys, .. }
-            | ViewSpec::MultiAgg { group_keys, .. } => group_keys.clone(),
+            | ViewSpec::DistinctAgg { group_keys, .. } => group_keys.clone(),
+            ViewSpec::MultiAgg {
+                group_keys,
+                mv_state,
+                ..
+            } => {
+                if *mv_state && group_keys.is_empty() {
+                    // A global MV-as-state view keys its single accumulator
+                    // row by the synthesized constant group column.
+                    vec![crate::runtime::IVM_GLOBAL_GROUP_COLUMN.to_string()]
+                } else {
+                    group_keys.clone()
+                }
+            }
             ViewSpec::LeftJoin {
                 left_table_id,
                 right_table_id,

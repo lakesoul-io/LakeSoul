@@ -3038,8 +3038,9 @@ fn analyze_computed_agg(
 ///
 /// Only derived steps qualify: their MV is internal and can carry the hidden
 /// row count without changing a user target.  The aggregate layout must be
-/// `SUM` plus scalars over the group keys, with plain group keys and a keyed
-/// source so a contribution can subtract the old value.
+/// decomposable into the accumulator plan, with plain group keys (or none,
+/// for a global view) and a keyed source so a contribution can subtract the
+/// old value.
 #[allow(clippy::too_many_arguments)]
 fn multi_agg_mv_state_eligible(
     derived: bool,
@@ -3054,7 +3055,6 @@ fn multi_agg_mv_state_eligible(
         || having.is_some()
         || having_lookup
         || !group_exprs.is_empty()
-        || group_keys.is_empty()
         || source.primary_keys.is_empty()
     {
         return Ok(false);
