@@ -1224,6 +1224,11 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 - **基线对照（本轮完成）**：在 `origin/main`（`24a41ad56`）worktree 上同一测试 **PASS**（`TZ=UTC`，0.22 s）；在本会话首个提交之前的父提交 `887c2e1e7` 上同一测试 **FAIL**；在 HEAD 上 **FAIL**。即该回归由**本分支更早的向量工作**引入，而不是本轮 upsert compaction/coverage 改动（本会话未触碰该路径），也不是 origin/main 既有问题；
 - 结论：这是分支级、向量 UDTF/native-batch 与 pgwire `EXPLAIN ANALYZE` 指标交互的既有回归（涉及文件自 origin/main 未改，因此根因大概率在分支对 datafusion/向量批处理依赖的改动），需要在本分支历史中二分定位（每个候选 worktree 编译约 4–5 分钟，本轮未做）。该测试只覆盖 `lakesoul_vector_search_batch*` 向量函数，不涉及 pgwire 通用协议语义；本轮未修改测试或 pgwire 执行器。
 
-未覆盖：Python 测试套件（`python/tests/vector/*` 需要额外服务配置）与 Java/Spark/Flink Maven 测试本轮未运行；严格 writer 字节级写放大仍需 writer 侧埋点。
+Python 侧（本轮部分覆盖）：
+- 纯单元测试 `test_native_batch_benchmark.py`/`test_vector_benchmark_runner.py`/`test_vector_optimization_benchmark.py`：**73 passed / 1 skipped / 39 subtests passed**；
+- `tests/vector/test_vector_index_validation.py` + `test_search_option_validation.py`：修复一个**分支早期提交 `bfabf3a85`（total_bits 1..9）遗留的过期断言**后 **29 passed**。该断言原本要求 5-bit 配置被拒（旧契约只支持 1/3/7-bit），已更新为：10-bit 按新错误信息被拒、5-bit 正常创建；改动仅限测试文件，不涉及 Python API 或生产语义；
+- 其余需要完整 catalog/对象存储环境的 Python 集成测试本轮未运行；Java/Spark/Flink Maven 测试本轮未运行。
+
+未覆盖：严格 writer 字节级写放大仍需 writer 侧埋点；分支早期回归（pgwire `EXPLAIN ANALYZE` 指标翻倍测试）仍需在分支历史中二分定位（origin/main PASS、pre-session `887c2e1e7` FAIL、HEAD FAIL，已确认不是本轮维护改动引入）。
 
 清理：本轮 workspace 测试后共享 PG 中新增的 261 张测试表已清理（`table_info` 回到 4 张）。

@@ -157,12 +157,12 @@ def test_create_table_rejects_dim_mismatch(tmp_path) -> None:
 
 
 def test_create_table_rejects_unsupported_total_bits(tmp_path) -> None:
-    """Only 1/3/7-bit RaBitQ widths have an estimator kernel."""
+    """RaBitQ widths 1..9 have estimator kernels; outside that range is rejected."""
     cat = _catalog()
     name = "vec_val_bad_bits"
     path = str(tmp_path / name)
     try:
-        with pytest.raises(ValueError, match="total_bits must be 1, 3 or 7"):
+        with pytest.raises(ValueError, match=r"total_bits must be in 1\.\.=9"):
             cat.create_table(
                 name,
                 path=f"file://{path}",
@@ -170,9 +170,33 @@ def test_create_table_rejects_unsupported_total_bits(tmp_path) -> None:
                 primary_keys=["id"],
                 hash_bucket_num=2,
                 vector_index=[
-                    {"column": "vec", "dim": DIM, "nlist": 2, "total_bits": 5}
+                    {"column": "vec", "dim": DIM, "nlist": 2, "total_bits": 10}
                 ],
             )
+    finally:
+        try:
+            cat.drop_table(name, NAMESPACE, if_exists=True)
+        except Exception:
+            pass
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_create_table_accepts_narrow_rabitq_widths(tmp_path) -> None:
+    """5-bit RaBitQ was enabled with the generic all-width estimators."""
+    cat = _catalog()
+    name = "vec_val_bits_five"
+    path = str(tmp_path / name)
+    try:
+        cat.create_table(
+            name,
+            path=f"file://{path}",
+            schema=_table_schema(),
+            primary_keys=["id"],
+            hash_bucket_num=2,
+            vector_index=[
+                {"column": "vec", "dim": DIM, "nlist": 2, "total_bits": 5}
+            ],
+        )
     finally:
         try:
             cat.drop_table(name, NAMESPACE, if_exists=True)
