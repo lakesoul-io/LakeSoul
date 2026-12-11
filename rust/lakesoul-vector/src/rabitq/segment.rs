@@ -274,9 +274,56 @@ pub struct SegmentCacheStats {
     pub seen: u64,
 }
 
-/// One memory-mapped L2 segment file. The mapping keeps the inode alive, so
-/// an external `rm` of the cache directory cannot break demand reads.
-pub type SegmentMapping = Arc<memmap2::Mmap>;
+/// Backing storage for one cached L2 segment file.
+///
+/// Small IVF segments (typically a few KB) are read into process memory instead
+/// of being `mmap`-ed: one mapping per segment would otherwise let a long-lived
+/// query process exhaust `vm.max_map_count` even with a bounded byte cache.
+/// Large segments keep the zero-copy mapping path; both variants dereference to
+/// `[u8]`, so the decode/ex-slice code is unchanged.
+pub enum SegmentBytes {
+    Owned(Box<[u8]>),
+    Mapped(memmap2::Mmap),
+}
+
+impl std::ops::Deref for SegmentBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            SegmentBytes::Owned(bytes) => bytes,
+            SegmentBytes::Mapped(mapping) => mapping,
+        }
+    }
+}
+
+impl std::fmt::Debug for SegmentBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SegmentBytes::Owned(bytes) => {
+                f.debug_struct("SegmentBytes::Owned").field("len", &bytes.len()).finish()
+            }
+            SegmentBytes::Mapped(mapping) => f
+                .debug_struct("SegmentBytes::Mapped")
+                .field("len", &mapping.len())
+                .finish(),
+        }
+    }
+}
+
+/// One cached L2 segment file. An owned buffer or a mapping keeps the data
+/// alive independently of an external `rm` of the cache directory.
+pub type SegmentMapping = Arc<SegmentBytes>;
+
+/// Segment files up to this size are read into memory instead of being mapped
+/// (override with `LAKESOUL_SEGMENT_HEAP_READ_MAX_BYTES`, 0 disables the read
+/// path and maps everything).
+fn heap_read_max_bytes() -> u64 {
+    std::env::var("LAKESOUL_SEGMENT_HEAP_READ_MAX_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(1024 * 1024)
+}
 
 /// Default cap on simultaneously retained segment mappings.
 ///
@@ -380,20 +427,27 @@ pub fn map_cached_segment(cache_key: &str) -> Option<SegmentMapping> {
         return Some(mapping);
     }
     let path = cached_segment_path(cache_key)?;
-    let file = std::fs::File::open(path).ok()?;
-    let mapping = unsafe { memmap2::Mmap::map(&file).ok()? };
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let bytes = if len > 0 && len <= heap_read_max_bytes() {
+        let mut buffer = Vec::with_capacity(len as usize);
+        file.read_to_end(&mut buffer).ok()?;
+        SegmentBytes::Owned(buffer.into_boxed_slice())
+    } else {
+        SegmentBytes::Mapped(unsafe { memmap2::Mmap::map(&file).ok()? })
+    };
     let header = 4usize.checked_add(cache_key.len())?;
-    if mapping.len() < header {
+    if bytes.len() < header {
         return None;
     }
-    let stored_len = u32::from_le_bytes(mapping[..4].try_into().ok()?) as usize;
-    if stored_len != cache_key.len() || &mapping[4..header] != cache_key.as_bytes() {
+    let stored_len = u32::from_le_bytes(bytes[..4].try_into().ok()?) as usize;
+    if stored_len != cache_key.len() || &bytes[4..header] != cache_key.as_bytes() {
         return None;
     }
-    if mapping.len() < header + 4 || mapping[header..header + 4] != SEGMENT_V2_MAGIC {
+    if bytes.len() < header + 4 || bytes[header..header + 4] != SEGMENT_V2_MAGIC {
         return None;
     }
-    let mapping = Arc::new(mapping);
+    let mapping = Arc::new(bytes);
     if let Ok(mut maps) = segment_mappings().lock() {
         maps.insert(cache_key.to_string(), Arc::clone(&mapping));
     }
@@ -2161,14 +2215,13 @@ mod tests {
 
     #[test]
     fn segment_mapping_cache_is_bounded_lru() {
-        use super::{SegmentMapping, SegmentMappingCache, SegmentMappingStats};
-        use std::io::Write as _;
+        use super::{
+            SegmentBytes, SegmentMapping, SegmentMappingCache, SegmentMappingStats,
+        };
 
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(b"segment-mapping-cache-test").unwrap();
-        file.as_file().sync_all().unwrap();
-        let mapping: SegmentMapping =
-            std::sync::Arc::new(unsafe { memmap2::Mmap::map(file.as_file()).unwrap() });
+        let mapping: SegmentMapping = std::sync::Arc::new(SegmentBytes::Owned(
+            b"segment-mapping-cache-test".to_vec().into_boxed_slice(),
+        ));
         let mut cache = SegmentMappingCache {
             maps: Default::default(),
             tick: 0,

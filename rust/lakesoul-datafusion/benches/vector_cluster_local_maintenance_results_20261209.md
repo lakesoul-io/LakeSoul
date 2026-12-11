@@ -1538,8 +1538,10 @@ CI 对应：`.github/workflows/maven-test.yml`（构建 Rust `.so` 后跑 Spark/
 - 现象：r3/r4/r5 长跑分别在 ~140 轮失败：numpy 65MB / Rust 16MB 分配失败，进程 RSS 仅 ~3.7GB、机器可用内存 40GB+；不是普通 OOM。
 - 根因：`lakesoul-vector` 的 L2 索引段缓存为每个缓存 segment 文件保留一个 `mmap`（`SegmentMapping = Arc<Mmap>`），且全局 `segment_mappings()` **无上限、永不淘汰**。1GiB 字节预算装 ~15KB 的小段 -> 峰值得 6 万+ 映射，正好耗尽 `vm.max_map_count=65530`；映射耗尽后任何新 mmap（包括 numpy/Rust 大分配）都报 ENOMEM。
 - 实测证据：r5 第 54 轮 maps=27,048；r6 用 `LAKESOUL_INDEX_SSD_BYTES=256MiB` 后 maps 平台在 ~17.7k；r4 第 140 轮失败前 maps 已接近 65k。
-- 修复：`SegmentMappingCache` 改为**有界 LRU**（默认 4096 个映射，`LAKESOUL_SEGMENT_MAPPING_LIMIT` 可覆盖 64..16384），淘汰只丢缓存快路径、不失效查询仍持有的 Arc；新增 `segment_mapping_stats()` 与 LRU 单测。修复后 1GiB 字节缓存也不会再耗尽系统映射数。
-- 验证：`lakesoul-vector --lib` 162 passed（含新增单测）；重编扩展后需用默认 1GiB 缓存跑长稳，确认 maps 平台 ≤ 4096。
+- 修复分两层：
+  1. `SegmentMappingCache` 改为**有界 LRU**（默认 4096 个映射，`LAKESOUL_SEGMENT_MAPPING_LIMIT` 可覆盖 64..16384），淘汰只丢缓存快路径、不失效查询仍持有的 Arc；新增 `segment_mapping_stats()` 与 LRU 单测；
+  2. 更根本地，**小段不再 mmap**：`SegmentMapping` 改为 `SegmentBytes::{Owned, Mapped}`，≤1MiB 的段文件直接读入进程内存（`LAKESOUL_SEGMENT_HEAP_READ_MAX_BYTES` 可调，0 关闭），只有大段走 mmap + LRU。这样即使加载后的 cluster（`ExSpan` 持有 mapping）长期存在，小段也不消耗 `vm.max_map_count`；实测 r8 第 16 轮 maps 仅 **~1.1k 且平稳**（修复前 r7 同阶段 ~9.3k，r6 第 131 轮 63k）。
+- 验证：`lakesoul-vector --lib` 162 passed（含新增单测）；r8 使用默认 1GiB 字节缓存 + 默认映射上限，maps 保持 ~1k。
 
 **B. auto-GC 在长跑中一直 deferred（已定位，修复方案在验证中）**
 
