@@ -26,6 +26,10 @@ use lakesoul_datafusion::vector_index::{
     mark_vector_index_available as mark_vector_index_available_impl,
 };
 use lakesoul_io::index::commit::ResolvedIndex;
+use lakesoul_io::object_store_metrics::{
+    MonitoredObjectStore, VectorIoSnapshot, vector_io_accounting_enabled,
+    vector_io_snapshot,
+};
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
 use lakesoul_io::index::prefix::shard_index_prefix;
 use lakesoul_io::vector::builder::VectorShardIndexBuilder;
@@ -329,7 +333,11 @@ fn run_shard_vector_index(
         ))
     })?;
 
-    runtime.block_on(async move {
+    let io_before = vector_io_accounting_enabled().then(vector_io_snapshot);
+    let index_prefix_for_log = index_prefix.clone();
+    let published_mode = Arc::new(std::sync::Mutex::new(String::from("none")));
+    let published_mode_writer = Arc::clone(&published_mode);
+    let result = runtime.block_on(async move {
         let client = lakesoul_metadata::MetaDataClient::from_env()
             .await
             .map_err(|error| {
@@ -487,6 +495,12 @@ fn run_shard_vector_index(
                 new_files.clone(),
             ),
         };
+        if let Ok(mut label) = published_mode_writer.lock() {
+            *label = match mode {
+                CommitMode::Rebuild => "rebuild".to_string(),
+                CommitMode::Delta => "delta".to_string(),
+            };
+        }
         let check_base_pin = || -> PyResult<()> {
             if let Some(pin) = &base_pin {
                 pin.ensure_valid().map_err(|error| {
@@ -553,7 +567,19 @@ fn run_shard_vector_index(
             log::warn!("could not release vector base pin at '{index_prefix}': {error}");
         }
         result
-    })
+    });
+    if let Some(before) = io_before {
+        let delta = VectorIoSnapshot::delta(vector_io_snapshot(), before);
+        let mode_label = published_mode
+            .lock()
+            .map(|label| label.clone())
+            .unwrap_or_else(|_| "unknown".to_string());
+        println!(
+            "VECTOR_PUBLISH_IO mode={mode_label} force_rebuild={force_rebuild} puts={} put_bytes={} prefix={}",
+            delta.puts, delta.put_bytes, index_prefix_for_log,
+        );
+    }
+    result
 }
 
 async fn discard_unpublished_vector_segments(
@@ -625,7 +651,10 @@ pub(crate) fn create_object_store(
     let store_type = config.get("type").map(|s| s.as_str()).unwrap_or("s3");
 
     match store_type {
-        "s3" => create_s3_store(config),
+        "s3" => {
+            let store = create_s3_store(config)?;
+            Ok(Arc::new(MonitoredObjectStore::new(store, "s3")))
+        }
         "local" | "file" => {
             let prefix = config.get("prefix").map(|s| s.as_str()).unwrap_or("/");
             let store: object_store::local::LocalFileSystem =
@@ -635,7 +664,10 @@ pub(crate) fn create_object_store(
                         e
                     ))
                 })?;
-            Ok(Arc::new(store))
+            Ok(Arc::new(MonitoredObjectStore::new(
+                Arc::new(store),
+                "local",
+            )))
         }
         other => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
             "unknown store type '{}', expected 's3' or 'local'",
@@ -1198,6 +1230,43 @@ fn estimate_vector_key_bytes(
     Ok(layout.fixed_row_width())
 }
 
+/// Snapshot of the process-local object-store accounting counters.
+///
+/// Counters only advance while ``LAKESOUL_VECTOR_IO_ACCOUNT`` is set; the
+/// snapshot is still returned (mostly zeros) when accounting is off, so a
+/// caller can always take a delta around one publication.  ``put_bytes`` is
+/// the strict writer-side index publication cost used for write-amplification
+/// measurements.
+#[pyfunction]
+fn vector_io_counters(py: Python<'_>) -> PyResult<Py<PyAny>> {
+    use pyo3::types::PyDict;
+
+    let snapshot: VectorIoSnapshot = vector_io_snapshot();
+    let d = PyDict::new(py);
+    d.set_item("gets", snapshot.gets)?;
+    d.set_item("heads", snapshot.heads)?;
+    d.set_item("ranges", snapshot.ranges)?;
+    d.set_item("lists", snapshot.lists)?;
+    d.set_item("puts", snapshot.puts)?;
+    d.set_item("deletes", snapshot.deletes)?;
+    d.set_item("get_bytes", snapshot.get_bytes)?;
+    d.set_item("put_bytes", snapshot.put_bytes)?;
+    d.set_item("segment_gets", snapshot.segment_gets)?;
+    d.set_item("segment_bytes", snapshot.segment_bytes)?;
+    d.set_item("data_gets", snapshot.data_gets)?;
+    d.set_item("data_bytes", snapshot.data_bytes)?;
+    d.set_item("other_gets", snapshot.other_gets)?;
+    d.set_item("other_bytes", snapshot.other_bytes)?;
+    d.set_item("accounting_enabled", vector_io_accounting_enabled())?;
+    Ok(d.into_any().unbind())
+}
+
+/// Reset the process-local object-store accounting counters.
+#[pyfunction]
+fn vector_io_counters_reset() {
+    lakesoul_io::object_store_metrics::vector_io_reset();
+}
+
 /// Snapshot of the process-local vector caches.
 ///
 /// Returns a dict with L1 (decoded cluster) and L2 (segment byte) counters:
@@ -1239,6 +1308,8 @@ pub fn init(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     #[cfg(feature = "ci-unify")]
     submodule.add_function(wrap_pyfunction!(drop_vector_index, &submodule)?)?;
     submodule.add_function(wrap_pyfunction!(vector_cache_stats, &submodule)?)?;
+    submodule.add_function(wrap_pyfunction!(vector_io_counters, &submodule)?)?;
+    submodule.add_function(wrap_pyfunction!(vector_io_counters_reset, &submodule)?)?;
     #[cfg(feature = "ci-unify")]
     submodule.add_function(wrap_pyfunction!(declare_vector_index, &submodule)?)?;
     #[cfg(feature = "ci-unify")]

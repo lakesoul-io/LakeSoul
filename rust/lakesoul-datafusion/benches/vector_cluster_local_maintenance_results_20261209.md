@@ -1361,3 +1361,93 @@ recall 相对 baseline 最大退化 **0.0018（0.18%）**，满足 ≤0.5% 的�
 - `cargo test -p lakesoul-datafusion --lib`：504 passed（Rust 侧未改策略，原有重建语义测试保持通过）；
 - Python：新增回归测试通过；`test_native_session.py` + `test_vector_index_validation.py` + `test_catalog_session_options.py` 共 39 passed；
 - 基准表已清理。
+
+## 64. 严格 writer 字节级写放大（本轮闭环）
+
+### 64.1 埋点方式（复用既有开关，不改变发布行为）
+
+- 既有 `LAKESOUL_VECTOR_IO_ACCOUNT` 开关（`lakesoul-io/src/object_store_metrics.rs`）让 `MonitoredObjectStore` 统计每次 `put` 的对象数与字节数；Rust 向量发布路径（`index/store.rs::store_for_files`）原本就包了该 wrapper，worker 退出时已有 `VECTOR_IO_ACCOUNT {...}` JSON 行，不需要新增参数。
+- Python 绑定的向量写路径此前直接创建裸 store，计数看不到：本轮在 `python/src/vector.rs::create_object_store` 为 s3/local store 包上 `MonitoredObjectStore`，新增 `_lib.vector.vector_io_counters()` / `vector_io_counters_reset()`，并在每次 `build/rebuild shard` 发布后打印 `VECTOR_PUBLISH_IO mode=... puts=... put_bytes=... prefix=...`。这些只是诊断读数，不改变发布逻辑。
+- 独立交叉校验：基准脚本对 `_vector_index/` 前缀做 S3 对象清单差分（每轮新增 key 的 size 之和），对 inline 与 deferred（含 daemon 写对象）都适用；与 `put_bytes` 计数互为印证。
+- 口径：`bytes_written` = 向量索引对象实际写出的字节（segment/pack + selector + mutation sidecar + source proof/staging 等向量专属元数据），**不含原生数据文件**；`logical_changed_bytes` = 每轮 (1000 override + 1000 append) × dim128 × 4 B = **1,024,000 B**；写放大 = `bytes_written / logical_changed_bytes`。
+
+### 64.2 20 轮实测结果（SIFT 100k → 120k，200 query/轮）
+
+原始产物：
+- inline：`benches/vector_upsert_bench_artifacts/sift_inline_20r_io.json`（进程内 `put_bytes`，另有 S3 差分字段）
+- deferred（balanced worker）：`benches/vector_upsert_bench_artifacts/sift_deferred_20r_io.json`（S3 对象差分；daemon 写对象计数来自对象清单）
+
+| 指标 | inline（本轮修复后） | deferred（balanced worker, DAEMON=1） |
+|---|---:|---:|
+| 首轮/基线构建写出 | 24.11 MB（12 puts） | 28.33 MB（14 objects） |
+| 20 轮写出总计 | 267.33 MB | 128.07 MB |
+| 写放大（总计 / 逻辑变更 20.48 MB） | **13.05×** | **6.25×** |
+| 逐轮写放大 min / median / max | 0.34× / **12.48×** / 26.82× | 0.69× / **4.42×** / 22.64× |
+| 重建/重训轮次 | 10 轮（每 2 轮一次 layout 重建，§63） | 第 7、15 轮整 shard 重训 |
+| 20 轮 recall 范围 | 0.9824–0.9853 | 0.9824–0.9840 |
+| 最终显式重建写出 | 27.46 MB | （由 GC/重训覆盖，未单独计） |
+
+解读：
+- **deferred 仍是写放大最低的生产路径**（总 6.25×）；其逐轮 3–9 MB 增量包含局部 COW 折叠 pack、selector、mutation checkpoint 与 source proof 等向量发布对象，不只是新增向量本身。
+- inline 修复后用“每约 2 轮整 shard 重建”换 recall 与段数上界，写放大升到 13.05×；这是 inline 缺少 worker 局部折叠的直接代价，符合“inline 仅适合无维护 worker 场景”的建议。
+- 两者都不含原生数据文件写入；§58 的“索引对象 churn”是对象总字节的差分口径，与本节的“实际写出字节”口径不同，不可直接混用。
+
+### 64.3 测试
+
+- `python/tests/vector/test_vector_io_accounting.py`：`vector_io_counters()` 形状检查 + 本地 file:// 表发布索引时 `put_bytes` 必须增长（需 `LAKESOUL_VECTOR_IO_ACCOUNT=1`，否则该断言用例 skip）；
+- 计数开关关闭时没有行为改动：`MonitoredObjectStore` 的计数在同一开关下才累加；
+- 本轮相关 crate 测试见 §65.2。
+
+## 65. Java/Spark/Flink 与 Python 真实服务测试矩阵（本轮复核）
+
+### 65.1 Java/Spark/Flink：本机环境不可运行（已给出替代命令）
+
+本机只有 JDK 17，`mvn` 与 `nix` 均不存在（项目要求 `nix develop .#jdk11` 提供 Maven/JDK11），因此本机不能执行 Java/Spark/Flink Maven 套件。替代方案（在具备 Nix 的机器或 CI 上执行，本仓库 CI 已有对应 workflow）：
+
+```bash
+# 1) 先构建 Java JNI 依赖的 Rust C FFI
+nix develop .#jdk11 -c cargo -q build --release -p lakesoul-io-c
+nix develop .#jdk11 -c cargo -q build --release -p lakesoul-metadata-c
+
+# 2) 全量构建（跳过测试）
+nix develop .#jdk11 -c mvn -q -B clean package -DskipTests --file pom.xml
+
+# 3) Spark 子集
+nix develop .#jdk11 -c mvn -q -B clean test -pl integrations/lakesoul-spark -am \
+    -Pcross-build -Pparallel-test \
+    -Dtest='UpdateScalaSuite,ReadSuite' -Dsurefire.failIfNoSpecifiedTests=false
+
+# 4) Flink
+nix develop .#jdk11 -c mvn -q -B clean test -pl integrations/lakesoul-flink -am -Pcross-build
+```
+
+CI 对应：`.github/workflows/maven-test.yml`（构建 Rust `.so` 后跑 Spark/Flink），`.github/workflows/python-ci.yml`（Python 构建 + pytest）。AGENTS.md 也明确“bare host 上 Maven/protoc 会失败，应在 nix develop 中运行”，与本机复核一致。
+
+### 65.2 Python 真实服务测试（可运行子集）
+
+本机已用本地 PostgreSQL + MinIO 跑通以下向量相关测试（`LAKESOUL_PG_URL` 指向 `lakesoul_bench`）：
+
+| 用例/文件 | 结果 |
+|---|---|
+| `python/tests/vector/test_native_session.py` | 15 passed（含 SQL/EXPLAIN、search/search_batch、index/exact rerank） |
+| `python/tests/vector/test_vector_index_validation.py` | 18 passed（含 total_bits 1..9 新契约、5-bit 正面用例） |
+| `python/tests/vector/test_search_option_validation.py` | 11 passed |
+| `python/tests/vector/test_catalog_session_options.py` | 4 passed |
+| `python/tests/vector/test_vector_index_availability.py` | 1 skipped（依赖 extension ci-unify/环境），其余通过 |
+| `python/tests/vector/test_inline_rebuild_ordering.py`（本轮新增） | 1 passed |
+| `python/tests/vector/test_vector_io_accounting.py`（本轮新增） | 2 passed（设置 `LAKESOUL_VECTOR_IO_ACCOUNT=1` 时上传断言生效，否则 skip） |
+| 纯单测 `test_native_batch_benchmark.py` 等 3 个文件 | 73 passed / 1 skipped / 39 subtests |
+
+其余 Python 集成用例（Ray/Daft/Spark 分发、分布式 worker、外部服务依赖）本机未全跑；需要在 CI 或具备对应服务的环境执行 `uv run pytest tests/`。
+
+### 65.3 本轮相关 Rust crate 测试（最终门禁）
+
+| crate（lib 目标） | 结果 |
+|---|---|
+| `lakesoul-datafusion` | **504 passed** |
+| `lakesoul-vector` | **161 passed / 2 ignored** |
+| `lakesoul-io` | **276 passed / 1 ignored** |
+| `lakesoul-metadata` | **77 passed** |
+| `postgres-lakesoul`（TZ=UTC，见 §61） | 408 passed / 1 ignored |
+
+命令统一为 `PROTOC=... LAKESOUL_PG_URL=... cargo test --profile test-fast -p <crate> --lib`。测试后共享 PG 中产生的 228 张测试表已清理（`table_info` 回到 4 张）。
