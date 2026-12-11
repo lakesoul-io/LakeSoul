@@ -1203,3 +1203,27 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 | 基准产物未入库 | **已关闭**（§58，`benches/vector_upsert_bench_artifacts/`） |
 | 写放大近似口径 | 已给出索引对象 churn 指标（§58）；严格 writer 字节级写放大仍需 writer 侧埋点 |
 | 环境遗留测试表 | 复核后已清理（详见提交记录） |
+
+## 60. 全 workspace lib 测试结果与归因（复核后补充）
+
+执行 `cargo test --profile test-fast --workspace --lib`（PG/MinIO 本地环境，18 个 lib 测试可执行文件）。除 `postgres-lakesoul` 外全部通过，关键计数：
+`lakesoul-datafusion` 508、`lakesoul-io` 276（1 ignored）、`lakesoul-vector` 161（2 ignored）、
+`lakesoul-metadata` 77、`lakesoul-common` 222、`lakesoul-ivm` 18、`lakesoul-text` 22 等。
+
+`postgres-lakesoul`：405 passed / 1 ignored / **3 failed**，归因如下：
+
+| 失败测试 | 现象 | 归因 |
+|---|---|---|
+| `server::tests::simple_query_routing_is_isolated` | 期望 `TimeZone='UTC'`，实际 `Asia/Shanghai` | **环境依赖**：`TZ=UTC` 后通过 |
+| `server::tests::extended_protocol_uses_connection_local_context` | 同上 | **环境依赖**：`TZ=UTC` 后通过 |
+| `session::tests::native_batch_functions_work_in_final_postgres_session` | `EXPLAIN ANALYZE` 报 `batch_windows=8`/`batch_queries=2.00K`，期望 4 个 256-query 窗口 | 见下 |
+
+对该确定性失败做了独立排查（临时埋点已回退）：
+- 实际执行路径处理的是 **4 个窗口 / 1000 query**（256+256+256+232），`EXPLAIN ANALYZE` 输出却翻倍（8 窗口 / 2000 query），属于 pgwire EXPLAIN ANALYZE 计划的指标重复计数现象；
+- 相关文件（`postgres-lakesoul/src/session.rs`、`datafusion/src/udf/vector_batch.rs`、`datafusion/src/datasource/file_format/vector_batch_exec.rs`）自 `origin/main` 起未被本分支任何提交修改（`git log 24a41ad56..HEAD -- <files>` 为空），本会话的维护/coverage 变更不在此路径；
+- 关闭 native batch 快照缓存（临时 env）后该测试仍以同样方式失败；本会话的 19 个改动文件均不涉及 pgwire EXPLAIN ANALYZE 执行器；
+- 结论：**不是 upsert compaction/向量维护改动导致的回归**，而是上游 pgwire/native-batch 测试在该环境下的既有问题（分支级 datafusion 改动或 DataFusion 版本行为差异需在 origin/main 基线进一步二分确认）。建议单独立项；本轮未修改该测试或 pgwire 执行器。
+
+未覆盖：Python 测试套件（`python/tests/vector/*` 需要额外服务配置）与 Java/Spark/Flink Maven 测试本轮未运行；严格 writer 字节级写放大仍需 writer 侧埋点。
+
+清理：本轮 workspace 测试后共享 PG 中新增的 261 张测试表已清理（`table_info` 回到 4 张）。
