@@ -368,6 +368,7 @@ impl SnapshotDdlHook {
             Ddl::DropTag { table, tag } => (table, Action::Drop { tag }),
             Ddl::DropSnapshot => unreachable!(),
         };
+        let table = crate::search_path::resolve_written_relation(session_context, &table);
 
         // Resolve through the session catalog first: RBAC/ACL visibility is
         // the same as for an ordinary scan, and foreign tables are refused.
@@ -678,11 +679,11 @@ impl TableFunctionImpl for TagsFunction {
                 "{TAGS_FUNCTION}: the table name must be a string literal"
             )));
         };
-        let table = table.clone();
         let context = self
             .context
             .upgrade()
             .ok_or_else(|| DataFusionError::Plan("the session has been closed".into()))?;
+        let table = crate::search_path::resolve_written_relation(&context, table);
         let client = Arc::clone(&self.client);
         let (tags, snapshots) = wait_on_runtime(async move {
             let provider =

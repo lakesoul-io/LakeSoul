@@ -167,7 +167,7 @@ impl PolicyStatementHook {
         context: &SessionContext,
         session_domain: &str,
     ) -> PgWireResult<String> {
-        let table = self.table(&policy.table_name)?;
+        let table = self.table(&policy.table_name, context)?;
         self.manageable(&table, context, session_domain).await?;
         let schema = self.table_schema(&table, context).await?;
         let policy_name = normalize_ident(&policy.name)?;
@@ -219,7 +219,7 @@ impl PolicyStatementHook {
         context: &SessionContext,
         session_domain: &str,
     ) -> PgWireResult<String> {
-        let table = self.table(&policy.table_name)?;
+        let table = self.table(&policy.table_name, context)?;
         self.manageable(&table, context, session_domain).await?;
         let schema = self.table_schema(&table, context).await?;
         let policy_name = normalize_ident(&policy.name)?;
@@ -275,7 +275,7 @@ impl PolicyStatementHook {
         context: &SessionContext,
         session_domain: &str,
     ) -> PgWireResult<String> {
-        let table = self.table(&policy.table_name)?;
+        let table = self.table(&policy.table_name, context)?;
         self.manageable(&table, context, session_domain).await?;
         self.client
             .apply_policy_changes(&[PolicyChange::DropPolicy {
@@ -305,7 +305,15 @@ impl PolicyStatementHook {
                     .to_string(),
             ));
         }
-        let table = self.table(&alter.name)?;
+        let Some(table) = self.find_table(&alter.name, context)? else {
+            if alter.if_exists {
+                return Ok(alter.name.to_string());
+            }
+            return Err(user_error(
+                UNDEFINED_TABLE,
+                format!("relation \"{}\" does not exist", alter.name),
+            ));
+        };
         let Some(access) = self.table_access(&table, context).await? else {
             if alter.if_exists {
                 return Ok(table.to_string());
@@ -350,8 +358,29 @@ impl PolicyStatementHook {
         Ok(table.to_string())
     }
 
-    fn table(&self, name: &ObjectName) -> PgWireResult<crate::ddl::PgName> {
-        target_table(&self.database, name)
+    fn table(
+        &self,
+        name: &ObjectName,
+        context: &SessionContext,
+    ) -> PgWireResult<crate::ddl::PgName> {
+        match target_table(context, &self.database, name, crate::ddl::NameUse::Lookup)? {
+            crate::ddl::ResolvedName::Found(table) => Ok(table),
+            crate::ddl::ResolvedName::Missing => Err(user_error(
+                UNDEFINED_TABLE,
+                format!("relation \"{name}\" does not exist"),
+            )),
+        }
+    }
+
+    fn find_table(
+        &self,
+        name: &ObjectName,
+        context: &SessionContext,
+    ) -> PgWireResult<Option<crate::ddl::PgName>> {
+        match target_table(context, &self.database, name, crate::ddl::NameUse::Lookup)? {
+            crate::ddl::ResolvedName::Found(table) => Ok(Some(table)),
+            crate::ddl::ResolvedName::Missing => Ok(None),
+        }
     }
 
     async fn table_id(

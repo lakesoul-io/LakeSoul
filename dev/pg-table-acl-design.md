@@ -646,8 +646,8 @@ catalog 兼容完全在项目侧完成，没有改 pinned 的 `datafusion-pg-cat
   namespace 读者拥有 `USAGE`，只有 schema 创建者或所属 domain 的管理员拥有
   `CREATE`/`DROP`；`public` 继续沿用 namespace 写权限。显式
   `GRANT/REVOKE ON SCHEMA` 未建模。`DROP SCHEMA ... CASCADE`、`ALTER SCHEMA`、
-  `COMMENT ON SCHEMA` 返回 `0A000`；`SET search_path` / `SET SCHEMA` 只接受
-  `public`/`pg_catalog`，自定义路径被明确拒绝。
+  `COMMENT ON SCHEMA` 返回 `0A000`；`SET search_path` / `SET SCHEMA` 按
+  PostgreSQL 语义解析未限定关系名。`SET LOCAL search_path` 暂不支持。
 - 第一版不支持策略表达式中的子查询、聚合、窗口、volatile 函数。
 - `UPDATE ... RETURNING` / `INSERT ... RETURNING` 已支持：写输入与返回输入分开，
   返回行单独经过 `SELECT` 策略过滤，并按返回列检查列级 `SELECT` 授权；通过写

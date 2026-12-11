@@ -174,15 +174,84 @@ impl std::fmt::Display for PgName {
     }
 }
 
-/// Resolve a PG object name inside the connection's database. Unqualified
-/// names select `public` until the session sets `search_path`; two-part names
-/// select a schema; three-part names must name the connection's database.
-pub(crate) fn target_table(database: &str, name: &ObjectName) -> PgWireResult<PgName> {
+/// Whether an unqualified name is being created or looked up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NameUse {
+    /// `CREATE TABLE` / `CREATE VIEW`: PostgreSQL creates in the first existing
+    /// schema of the search path (`current_schema()`).
+    Create,
+    /// Every other DDL: the first relation of that name anywhere in the path.
+    Lookup,
+}
+
+/// The outcome of [`target_table`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedName {
+    Found(PgName),
+    /// A lookup found no relation in the active search path.
+    Missing,
+}
+
+/// Resolve a PG object name inside the connection's database.
+///
+/// Explicitly qualified names are used verbatim. An unqualified name follows
+/// `search_path`: `Create` selects `current_schema()`, `Lookup` selects the
+/// first relation with that name. A lookup that finds nothing is reported as
+/// [`ResolvedName::Missing`], except when `public` is in the path: the default
+/// schema provider can resolve a relation created by a peer since this
+/// connection's catalog snapshot, so it is the final lookup step.
+pub(crate) fn target_table(
+    context: &SessionContext,
+    database: &str,
+    name: &ObjectName,
+    use_: NameUse,
+) -> PgWireResult<ResolvedName> {
     let parts = name_parts(name)?;
     let (schema, table) = match parts.as_slice() {
         [table] => {
             validate_relation_name(table)?;
-            return Ok(PgName::new(PUBLIC_SCHEMA, table.clone()));
+            let Some(handle) = crate::search_path::handle_from_context(context) else {
+                // Sessions built without the PG catalog (unit tests) keep the
+                // historical public default.
+                return Ok(ResolvedName::Found(PgName::new(
+                    PUBLIC_SCHEMA,
+                    table.clone(),
+                )));
+            };
+            let resolver = handle.resolver();
+            return match use_ {
+                NameUse::Create => {
+                    let Some(schema) = resolver.current_schema() else {
+                        return Err(user_error(
+                            INVALID_SCHEMA_NAME,
+                            "no schema has been selected to create in".to_string(),
+                        ));
+                    };
+                    if matches!(
+                        schema.as_str(),
+                        "pg_catalog" | "information_schema" | "pg_temp"
+                    ) {
+                        return Err(user_error(
+                            "42501",
+                            format!("permission denied to create in schema \"{schema}\""),
+                        ));
+                    }
+                    validate_schema_name(&schema)?;
+                    Ok(ResolvedName::Found(PgName::new(schema, table.clone())))
+                }
+                NameUse::Lookup => Ok(resolver
+                    .resolve_relation(table)
+                    .or_else(|| {
+                        // `public` is DataFusion's default schema: its provider
+                        // resolves a table created by a peer since this
+                        // connection's snapshot live. Falling back to it keeps
+                        // DDL lookups from needing a refresh first; the
+                        // handler still reports a genuinely missing relation.
+                        resolver.public_in_path().then(|| PUBLIC_SCHEMA.to_string())
+                    })
+                    .map(|schema| ResolvedName::Found(PgName::new(schema, table.clone())))
+                    .unwrap_or(ResolvedName::Missing)),
+            };
         }
         [schema, table] => (schema, table),
         [catalog, schema, table] => {
@@ -207,15 +276,36 @@ pub(crate) fn target_table(database: &str, name: &ObjectName) -> PgWireResult<Pg
     };
     validate_schema_name(schema)?;
     validate_relation_name(table)?;
-    Ok(PgName::new(schema.clone(), table.clone()))
+    Ok(ResolvedName::Found(PgName::new(
+        schema.clone(),
+        table.clone(),
+    )))
 }
 
 /// Resolve `COMMENT ON COLUMN`'s two- or three-part name.
-fn comment_column_target(name: &ObjectName) -> PgWireResult<(PgName, String)> {
+fn comment_column_target(
+    context: &SessionContext,
+    database: &str,
+    name: &ObjectName,
+) -> PgWireResult<(PgName, String)> {
     let parts = name_parts(name)?;
-    let (schema, table, column) = match parts.as_slice() {
-        [table, column] => (PUBLIC_SCHEMA, table, column),
-        [schema, table, column] => (schema.as_str(), table, column),
+    let (table, column) = match parts.as_slice() {
+        [table, column] => {
+            let Some(handle) = crate::search_path::handle_from_context(context) else {
+                return Ok((PgName::new(PUBLIC_SCHEMA, table.clone()), column.clone()));
+            };
+            let Some(schema) = handle.resolver().resolve_relation(table) else {
+                return Err(user_error(
+                    UNDEFINED_TABLE,
+                    format!("relation \"{table}\" does not exist"),
+                ));
+            };
+            (PgName::new(schema, table.clone()), column.clone())
+        }
+        [schema, table, column] => {
+            validate_schema_name(schema)?;
+            (PgName::new(schema.clone(), table.clone()), column.clone())
+        }
         _ => {
             return Err(feature_not_supported(
                 "COMMENT ON COLUMN expects table.column or schema.table.column"
@@ -223,10 +313,10 @@ fn comment_column_target(name: &ObjectName) -> PgWireResult<(PgName, String)> {
             ));
         }
     };
-    validate_schema_name(schema)?;
-    validate_relation_name(table)?;
-    validate_name(column)?;
-    Ok((PgName::new(schema, table.clone()), column.clone()))
+    validate_relation_name(&table.table)?;
+    validate_name(&column)?;
+    let _ = database;
+    Ok((table, column))
 }
 
 /// The single identifier of a `CREATE SCHEMA` name.
@@ -402,45 +492,75 @@ impl DdlStatementHook {
         (creator, domain)
     }
 
-    /// Table name from a PG object name.
-    ///
-    /// One part is `public.<name>`; two parts must name the `public` schema;
-    /// three parts would address another database, which this server refuses
-    /// like the query path does.
-    fn target(&self, name: &ObjectName) -> PgWireResult<PgName> {
-        target_table(&self.database, name)
+    /// Table name from a PG object name, resolved through `search_path`.
+    fn target(
+        &self,
+        name: &ObjectName,
+        context: &SessionContext,
+    ) -> PgWireResult<PgName> {
+        match target_table(context, &self.database, name, NameUse::Lookup)? {
+            ResolvedName::Found(table) => Ok(table),
+            ResolvedName::Missing => Err(user_error(
+                UNDEFINED_TABLE,
+                format!("relation \"{name}\" does not exist"),
+            )),
+        }
+    }
+
+    /// An unqualified `CREATE TABLE`/`CREATE VIEW` target: `current_schema()`.
+    fn create_target(
+        &self,
+        name: &ObjectName,
+        context: &SessionContext,
+    ) -> PgWireResult<PgName> {
+        match target_table(context, &self.database, name, NameUse::Create)? {
+            ResolvedName::Found(table) => Ok(table),
+            ResolvedName::Missing => unreachable!("Create never returns Missing"),
+        }
+    }
+
+    /// A lookup target that may be absent (`DROP ... IF EXISTS`).
+    fn lookup_target(
+        &self,
+        name: &ObjectName,
+        context: &SessionContext,
+    ) -> PgWireResult<Option<PgName>> {
+        match target_table(context, &self.database, name, NameUse::Lookup)? {
+            ResolvedName::Found(table) => Ok(Some(table)),
+            ResolvedName::Missing => Ok(None),
+        }
     }
 
     /// Resolve a `DROP TABLE` name. An unqualified name selects a session
-    /// temp table before `public`, matching PostgreSQL's shadowing rule;
-    /// `pg_temp.name` always selects the temp table and `public.name` always
-    /// selects the persistent one.
+    /// temp table before the search path, matching PostgreSQL's shadowing
+    /// rule; `pg_temp.name` always selects the temp table and
+    /// `public.name` always selects the persistent one.
     fn drop_target(
         &self,
         name: &ObjectName,
         context: &SessionContext,
-    ) -> PgWireResult<DropTarget> {
+    ) -> PgWireResult<Option<DropTarget>> {
         let parts = name_parts(name)?;
         let temp = crate::temp_table::temp_catalog(context);
         match parts.as_slice() {
             [table] => {
                 if temp.as_ref().is_some_and(|temp| temp.exists(table)) {
-                    Ok(DropTarget::Temp(table.clone()))
+                    Ok(Some(DropTarget::Temp(table.clone())))
                 } else {
                     validate_relation_name(table)?;
-                    Ok(DropTarget::Table(PgName::new(PUBLIC_SCHEMA, table.clone())))
+                    Ok(self.lookup_target(name, context)?.map(DropTarget::Table))
                 }
             }
             [schema, table] if schema == crate::temp_table::TEMP_SCHEMA => {
-                Ok(DropTarget::Temp(table.clone()))
+                Ok(Some(DropTarget::Temp(table.clone())))
             }
             [schema, table] => {
                 validate_schema_name(schema)?;
                 validate_relation_name(table)?;
-                Ok(DropTarget::Table(PgName::new(
+                Ok(Some(DropTarget::Table(PgName::new(
                     schema.clone(),
                     table.clone(),
-                )))
+                ))))
             }
             _ => Err(feature_not_supported(
                 "cross-database DROP TABLE is not supported: a connection \
@@ -487,7 +607,7 @@ impl DdlStatementHook {
     ) -> PgWireResult<(PgName, LakeSoulTableProvider)> {
         reject_unsupported_create(create)?;
         crate::acl::require_namespace_write(context, &self.database)?;
-        let table = self.target(&create.name)?;
+        let table = self.create_target(&create.name, context)?;
         crate::acl::require_schema_create(context, &self.database, &table.schema)?;
         self.ensure_no_view(&table, context)?;
         let (schema, primary_key) = build_schema(&create.columns, &create.constraints)?;
@@ -744,7 +864,7 @@ impl DdlStatementHook {
     ) -> PgWireResult<(PgName, LakeSoulTableProvider, DataFrame)> {
         reject_unsupported_ctas(create)?;
         crate::acl::require_namespace_write(context, &self.database)?;
-        let table = self.target(&create.name)?;
+        let table = self.create_target(&create.name, context)?;
         crate::acl::require_schema_create(context, &self.database, &table.schema)?;
         self.ensure_no_view(&table, context)?;
         if crate::temp_table::temp_catalog(context)
@@ -1025,7 +1145,15 @@ impl DdlStatementHook {
                     .to_string(),
             ));
         }
-        let table = self.target(&alter.name)?;
+        let Some(table) = self.lookup_target(&alter.name, context)? else {
+            if alter.if_exists {
+                return Ok(Some(Response::Execution(Tag::new("ALTER TABLE"))));
+            }
+            return Err(user_error(
+                UNDEFINED_TABLE,
+                format!("relation \"{}\" does not exist", alter.name),
+            ));
+        };
         let new_owner = match new_owner {
             Owner::Ident(ident) => owner_ident(ident)?,
             Owner::CurrentRole | Owner::CurrentUser | Owner::SessionUser => {
@@ -1328,7 +1456,7 @@ impl DdlStatementHook {
     ) -> PgWireResult<Response> {
         Self::reject_unsupported_view(create)?;
         crate::acl::require_namespace_write(context, &self.database)?;
-        let table = self.target(&create.name)?;
+        let table = self.create_target(&create.name, context)?;
         crate::acl::require_schema_create(context, &self.database, &table.schema)?;
         let catalog = self.views(context)?;
         let schema_provider = self.schema_provider(context, &table.schema)?;
@@ -1464,7 +1592,15 @@ impl DdlStatementHook {
         let catalog = self.views(context)?;
         let mut targets: Vec<(PgName, PgViewInfo)> = Vec::new();
         for name in names {
-            let table = self.target(name)?;
+            let Some(table) = self.lookup_target(name, context)? else {
+                if if_exists {
+                    continue;
+                }
+                return Err(user_error(
+                    UNDEFINED_TABLE,
+                    format!("view \"{name}\" does not exist"),
+                ));
+            };
             if targets.iter().any(|(existing, _)| existing == &table) {
                 continue;
             }
@@ -1551,7 +1687,7 @@ impl DdlStatementHook {
         else {
             return Ok(None);
         };
-        let table = self.target(&alter.name)?;
+        let table = self.target(&alter.name, context)?;
         let catalog = self.views(context)?;
         let key = table.qualified();
         let pending = transaction.and_then(|transaction| {
@@ -2077,7 +2213,15 @@ impl DdlStatementHook {
         // and a metadata delete cannot be undone.
         let mut targets: Vec<DropTarget> = Vec::with_capacity(names.len());
         for name in names {
-            let target = self.drop_target(name, context)?;
+            let Some(target) = self.drop_target(name, context)? else {
+                if if_exists {
+                    continue;
+                }
+                return Err(user_error(
+                    UNDEFINED_TABLE,
+                    format!("table \"{name}\" does not exist"),
+                ));
+            };
             if let DropTarget::Table(table) = &target
                 && self.views(context)?.exists(&table.schema, &table.table)
             {
@@ -2179,7 +2323,16 @@ impl DdlStatementHook {
         let mut table_targets: Vec<StagedDrop> = Vec::with_capacity(names.len());
         let mut temp_targets: Vec<String> = Vec::new();
         for name in names {
-            match self.drop_target(name, context)? {
+            let Some(target) = self.drop_target(name, context)? else {
+                if if_exists {
+                    continue;
+                }
+                return Err(user_error(
+                    UNDEFINED_TABLE,
+                    format!("table \"{name}\" does not exist"),
+                ));
+            };
+            match target {
                 DropTarget::Temp(table) => {
                     if !temp_targets.contains(&table) {
                         temp_targets.push(table);
@@ -2356,7 +2509,7 @@ impl DdlStatementHook {
         context: &SessionContext,
         transaction: Option<&crate::transaction::SharedTransaction>,
     ) -> PgWireResult<Response> {
-        let table = self.target(object_name)?;
+        let table = self.target(object_name, context)?;
         if self.views(context)?.exists(&table.schema, &table.table) {
             return Err(user_error(
                 WRONG_OBJECT_TYPE,
@@ -2423,7 +2576,8 @@ impl DdlStatementHook {
         context: &SessionContext,
         transaction: Option<&crate::transaction::SharedTransaction>,
     ) -> PgWireResult<Response> {
-        let (table, column) = comment_column_target(object_name)?;
+        let (table, column) =
+            comment_column_target(context, &self.database, object_name)?;
         if self.views(context)?.exists(&table.schema, &table.table) {
             return Err(feature_not_supported(format!(
                 "COMMENT ON COLUMN \"{table}.{column}\" is not supported for a \
@@ -2592,7 +2746,20 @@ impl DdlStatementHook {
         transaction: &crate::transaction::SharedTransaction,
     ) -> PgWireResult<Response> {
         let actions = crate::alter::validate_alter(alter)?;
-        let table = self.target(&alter.name)?;
+        let Some(table) = self.lookup_target(&alter.name, context)? else {
+            if alter.if_exists {
+                crate::alter::notice(
+                    client,
+                    format!("relation \"{}\" does not exist, skipping", alter.name),
+                )
+                .await?;
+                return Ok(Response::Execution(Tag::new("ALTER TABLE")));
+            }
+            return Err(user_error(
+                UNDEFINED_TABLE,
+                format!("relation \"{}\" does not exist", alter.name),
+            ));
+        };
         let key = table.qualified();
         let schema_provider = self.schema_provider(context, &table.schema)?;
         let Some(provider) = schema_provider
@@ -2715,7 +2882,20 @@ impl DdlStatementHook {
         client: &mut dyn HookClient,
     ) -> PgWireResult<bool> {
         let actions = crate::alter::validate_alter(alter)?;
-        let table = self.target(&alter.name)?;
+        let Some(table) = self.lookup_target(&alter.name, context)? else {
+            if alter.if_exists {
+                crate::alter::notice(
+                    client,
+                    format!("relation \"{}\" does not exist, skipping", alter.name),
+                )
+                .await?;
+                return Ok(false);
+            }
+            return Err(user_error(
+                UNDEFINED_TABLE,
+                format!("relation \"{}\" does not exist", alter.name),
+            ));
+        };
         let schema_provider = self.schema_provider(context, &table.schema)?;
         let Some(provider) = schema_provider
             .table(table.bare())
@@ -2861,12 +3041,16 @@ impl DdlStatementHook {
                     ));
                 }
                 CommentObject::Table => {
-                    let table = self.target(object_name)?;
+                    let table = self.target(object_name, session_context)?;
                     self.schema_provider(session_context, &table.schema)?;
                     return Ok(());
                 }
                 CommentObject::Column => {
-                    let (table, _) = comment_column_target(object_name)?;
+                    let (table, _) = comment_column_target(
+                        session_context,
+                        &self.database,
+                        object_name,
+                    )?;
                     self.schema_provider(session_context, &table.schema)?;
                     return Ok(());
                 }
@@ -2927,10 +3111,18 @@ impl DdlStatementHook {
             return Ok(());
         }
         if let Statement::AlterTable(alter) = statement {
+            let Some(table) = self.lookup_target(&alter.name, session_context)? else {
+                if alter.if_exists {
+                    return Ok(());
+                }
+                return Err(user_error(
+                    UNDEFINED_TABLE,
+                    format!("relation \"{}\" does not exist", alter.name),
+                ));
+            };
             if let [AlterTableOperation::OwnerTo { new_owner }] =
                 alter.operations.as_slice()
             {
-                let table = self.target(&alter.name)?;
                 self.schema_provider(session_context, &table.schema)?;
                 if let Owner::Ident(ident) = new_owner {
                     owner_ident(ident)?;
@@ -2941,18 +3133,16 @@ impl DdlStatementHook {
                 alter.operations.as_slice(),
                 [AlterTableOperation::RenameTable { .. }]
             ) {
-                let table = self.target(&alter.name)?;
                 self.schema_provider(session_context, &table.schema)?;
                 return Ok(());
             }
             crate::alter::validate_alter(alter)?;
-            let table = self.target(&alter.name)?;
             self.schema_provider(session_context, &table.schema)?;
             return Ok(());
         }
         if let Statement::CreateView(create) = statement {
             Self::reject_unsupported_view(create)?;
-            let table = self.target(&create.name)?;
+            let table = self.create_target(&create.name, session_context)?;
             self.schema_provider(session_context, &table.schema)?;
             return Ok(());
         }
@@ -2970,18 +3160,24 @@ impl DdlStatementHook {
                 with_options,
             )?;
             Self::reject_unsupported_view(&create)?;
-            let table = self.target(&create.name)?;
+            let table = self.target(&create.name, session_context)?;
             self.schema_provider(session_context, &table.schema)?;
             return Ok(());
         }
         if let Statement::Drop {
             object_type: ObjectType::View,
+            if_exists,
             names,
             ..
         } = statement
         {
             for name in names {
-                self.target(name)?;
+                if self.lookup_target(name, session_context)?.is_none() && !if_exists {
+                    return Err(user_error(
+                        UNDEFINED_TABLE,
+                        format!("view \"{name}\" does not exist"),
+                    ));
+                }
             }
             return Ok(());
         }
@@ -2990,18 +3186,29 @@ impl DdlStatementHook {
         };
         if create.temporary {
             reject_unsupported_temp_create(create)?;
-            let table = self.target(&create.name)?;
-            if table.schema != PUBLIC_SCHEMA {
-                return Err(feature_not_supported(
-                    "temporary tables live only in pg_temp".to_string(),
-                ));
-            }
-            self.schema_provider(session_context, &table.schema)?;
+            // Temporary tables live in `pg_temp`, irrespective of the
+            // connection's search path.
+            let parts = name_parts(&create.name)?;
+            let table = match parts.as_slice() {
+                [table] => table,
+                [schema, table] if schema == crate::temp_table::TEMP_SCHEMA => table,
+                [schema, _] => {
+                    return Err(feature_not_supported(format!(
+                        "temporary tables live in pg_temp, not schema \"{schema}\""
+                    )));
+                }
+                _ => {
+                    return Err(feature_not_supported(
+                        "cross-database temporary tables are not supported".to_string(),
+                    ));
+                }
+            };
+            validate_relation_name(table)?;
             return Ok(());
         }
         if create.query.is_some() {
             reject_unsupported_ctas(create)?;
-            let table = self.target(&create.name)?;
+            let table = self.create_target(&create.name, session_context)?;
             self.schema_provider(session_context, &table.schema)?;
             if self.warehouse.is_none() {
                 return Err(feature_not_supported(
@@ -3013,7 +3220,7 @@ impl DdlStatementHook {
             return Ok(());
         }
         reject_unsupported_create(create)?;
-        let table = self.target(&create.name)?;
+        let table = self.create_target(&create.name, session_context)?;
         self.ensure_no_view(&table, session_context)?;
         let (schema, primary_key) = build_schema(&create.columns, &create.constraints)?;
         let primary_keys = primary_key_names(&schema, primary_key.as_deref());

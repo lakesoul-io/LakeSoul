@@ -71,7 +71,7 @@ use datafusion::logical_expr::{EmptyRelation, LogicalPlan};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::sqlparser::ast::{
     ContextModifier, DiscardObject, Expr, Ident, ObjectName, Reset, ResetStatement, Set,
-    Statement, Value,
+    Statement,
 };
 use datafusion_postgres::QueryHook;
 use datafusion_postgres::hooks::HookClient;
@@ -200,6 +200,7 @@ impl SettingsGeneration {
 pub(crate) struct SessionDefaults {
     config: SessionConfig,
     metadata: Vec<(&'static str, Option<String>)>,
+    search_path: Vec<String>,
 }
 
 impl SessionDefaults {
@@ -208,6 +209,7 @@ impl SessionDefaults {
     pub(crate) fn capture(
         context: &SessionContext,
         metadata: &HashMap<String, String>,
+        search_path: Vec<String>,
     ) -> Self {
         Self {
             config: context.state().config().clone(),
@@ -215,6 +217,7 @@ impl SessionDefaults {
                 .iter()
                 .map(|key| (*key, metadata.get(*key).cloned()))
                 .collect(),
+            search_path,
         }
     }
 
@@ -234,6 +237,7 @@ impl SessionDefaults {
     fn restore_all(
         &self,
         context: &SessionContext,
+        settings: &std::sync::Arc<parking_lot::RwLock<crate::session::SessionSettings>>,
         metadata: &mut HashMap<String, String>,
     ) -> PgWireResult<()> {
         let config = self.config.clone();
@@ -241,6 +245,7 @@ impl SessionDefaults {
             *current = config;
             Ok(())
         })?;
+        settings.write().search_path = self.search_path.clone();
         for (key, value) in &self.metadata {
             restore_metadata_key(metadata, key, value.as_deref());
         }
@@ -253,6 +258,7 @@ impl SessionDefaults {
         &self,
         name: &str,
         context: &SessionContext,
+        settings: &std::sync::Arc<parking_lot::RwLock<crate::session::SessionSettings>>,
         metadata: &mut HashMap<String, String>,
     ) -> PgWireResult<bool> {
         let name = name.to_lowercase();
@@ -273,8 +279,13 @@ impl SessionDefaults {
                 self.restore_metadata_key(metadata, STATEMENT_TIMEOUT_KEY);
                 return Ok(false);
             }
-            "search_path" | "datestyle" | "intervalstyle" | "bytea_output"
-            | "extra_float_digits" | "application_name" => {
+            "search_path" => {
+                settings.write().search_path = self.search_path.clone();
+                self.restore_metadata_key(metadata, &name);
+                return Ok(false);
+            }
+            "datestyle" | "intervalstyle" | "bytea_output" | "extra_float_digits"
+            | "application_name" => {
                 self.restore_metadata_key(metadata, &name);
                 return Ok(false);
             }
@@ -504,30 +515,17 @@ impl SessionSettingsHook {
                 Some(assign_time_travel(scope, values, client))
             }
             Set::SingleAssignment {
+                scope,
                 hivevar: false,
                 variable,
                 values,
-                ..
             } if {
                 let name = normalized_parameter(variable);
                 name.eq_ignore_ascii_case("search_path")
                     || name.eq_ignore_ascii_case("schema")
             } =>
             {
-                // Resolution is schema-qualified only. Accepting a custom
-                // search_path while still resolving unqualified names through
-                // `public` silently writes the wrong table; keep the common
-                // public/pg_catalog path working and refuse anything else.
-                if public_search_path(values) {
-                    None
-                } else {
-                    Some(Err(feature_not_supported(
-                        "SET search_path to a custom schema is not supported: \
-                         use schema-qualified names (only public and \
-                         pg_catalog are accepted)"
-                            .to_string(),
-                    )))
-                }
+                Some(assign_search_path(*scope, values, client))
             }
             Set::SingleAssignment {
                 scope,
@@ -594,19 +592,79 @@ impl SessionSettingsHook {
         let session = client.session_extensions().get::<ConnectionSession>()?;
         let parameters = &session.session.parameters;
         if variable.len() == 1 && variable[0].value.eq_ignore_ascii_case("all") {
-            return Some(show_all_response(parameters, client));
+            let search_path = session.session.settings.read().search_path.clone();
+            return Some(show_all_response(parameters, &search_path, client));
         }
         let name = show_name(variable)?;
-        let value = parameters.display_value(client, name);
+        let value = if name.eq_ignore_ascii_case("search_path") {
+            crate::search_path::format_search_path(
+                &session.session.settings.read().search_path,
+            )
+        } else {
+            parameters.display_value(client, name)
+        };
         Some(show_response(name, &value))
     }
+}
 
-    /// `RESET ALL` / `RESET <parameter>`.
+/// Apply `SET search_path` / `SET SCHEMA`.
+///
+/// The path is connection-local state; the outer `SessionSettingsHook` bumps
+/// the settings generation for every `SET`, so prepared statements are
+/// replanned against the new path. `SET LOCAL` is refused instead of claiming
+/// transaction-scoped behaviour this setting does not have yet.
+fn assign_search_path(
+    scope: Option<ContextModifier>,
+    values: &[Expr],
+    client: &mut dyn HookClient,
+) -> PgWireResult<Response> {
+    match scope {
+        Some(ContextModifier::Local) => {
+            return Err(feature_not_supported(
+                "SET LOCAL search_path is not supported yet: use SET search_path, \
+                 which applies to the rest of the connection"
+                    .to_string(),
+            ));
+        }
+        Some(ContextModifier::Global) => {
+            return Err(feature_not_supported(
+                "SET GLOBAL search_path is not supported: use SET or SET SESSION"
+                    .to_string(),
+            ));
+        }
+        None | Some(ContextModifier::Session) => {}
+    }
+    let session = client
+        .session_extensions()
+        .get::<ConnectionSession>()
+        .ok_or_else(session_not_initialized)?;
+    let path = match crate::search_path::parse_search_path_values(values)? {
+        Some(path) => path,
+        None => session.defaults.search_path.clone(),
+    };
+    let display = crate::search_path::format_search_path(&path);
+    session.session.settings.write().search_path = path;
+    session
+        .session
+        .parameters
+        .set("search_path", display.as_str());
+    client
+        .metadata_mut()
+        .insert(SEARCH_PATH_METADATA_KEY.to_string(), display);
+    Ok(Response::Execution(Tag::new("SET")))
+}
+
+impl SessionSettingsHook {
     async fn handle_reset(
         ResetStatement { reset }: &ResetStatement,
         context: &SessionContext,
         client: &mut dyn HookClient,
     ) -> PgWireResult<Response> {
+        let settings = client
+            .session_extensions()
+            .get::<ConnectionSession>()
+            .map(|session| Arc::clone(&session.session.settings))
+            .ok_or_else(crate::server::session_not_initialized)?;
         if let Reset::ConfigurationParameter(variable) = reset
             && normalized_parameter(variable).eq_ignore_ascii_case("role")
         {
@@ -639,7 +697,7 @@ impl SessionSettingsHook {
             Reset::ALL => {
                 note_session_time_zone(client);
                 let defaults = session_defaults(client)?;
-                defaults.restore_all(context, client.metadata_mut())?;
+                defaults.restore_all(context, &settings, client.metadata_mut())?;
                 Ok(Response::Execution(Tag::new("RESET")))
             }
             Reset::SessionAuthorization => Err(crate::ddl::feature_not_supported(
@@ -651,8 +709,12 @@ impl SessionSettingsHook {
                     note_session_time_zone(client);
                 }
                 let defaults = session_defaults(client)?;
-                let time_zone_changed =
-                    defaults.restore_parameter(&name, context, client.metadata_mut())?;
+                let time_zone_changed = defaults.restore_parameter(
+                    &name,
+                    context,
+                    &settings,
+                    client.metadata_mut(),
+                )?;
                 if time_zone_changed {
                     send_time_zone_status(client, defaults.time_zone_value().to_string())
                         .await?;
@@ -668,6 +730,11 @@ impl SessionSettingsHook {
         context: &SessionContext,
         client: &mut dyn HookClient,
     ) -> PgWireResult<Response> {
+        let settings = client
+            .session_extensions()
+            .get::<ConnectionSession>()
+            .map(|session| Arc::clone(&session.session.settings))
+            .ok_or_else(crate::server::session_not_initialized)?;
         match object_type {
             DiscardObject::ALL => {
                 if let Some(session) =
@@ -683,7 +750,7 @@ impl SessionSettingsHook {
                 }
                 reset_row_security(client);
                 let defaults = session_defaults(client)?;
-                defaults.restore_all(context, client.metadata_mut())?;
+                defaults.restore_all(context, &settings, client.metadata_mut())?;
                 crate::cursor::clear_with_portals(client);
                 send_time_zone_status(client, defaults.time_zone_value().to_string())
                     .await?;
@@ -1258,6 +1325,7 @@ impl SessionSettingsHook {
 /// `SHOW ALL`: one row per session parameter.
 fn show_all_response(
     parameters: &PgParameters,
+    search_path: &[String],
     client: &(impl ClientInfo + ?Sized),
 ) -> PgWireResult<Response> {
     let fields = vec![
@@ -1285,7 +1353,11 @@ fn show_all_response(
     ];
     let mut rows = Vec::new();
     for (name, _) in parameters.entries() {
-        let value = parameters.display_value(client, name);
+        let value = if name.eq_ignore_ascii_case("search_path") {
+            crate::search_path::format_search_path(search_path)
+        } else {
+            parameters.display_value(client, name)
+        };
         let mut encoder = DataRowEncoder::new(Arc::new(fields.clone()));
         encoder.encode_field(&Some(name))?;
         encoder.encode_field(&Some(value.as_str()))?;
@@ -1379,49 +1451,6 @@ fn feature_not_supported(message: String) -> PgWireError {
         FEATURE_NOT_SUPPORTED.to_string(),
         message,
     )))
-}
-
-/// Whether a search path only selects schemas this endpoint resolves.
-///
-/// `$user` is accepted because PostgreSQL's built-in default contains it; it
-/// is not materialized here and unqualified names still resolve through
-/// `public`.
-pub(crate) fn is_public_search_path(paths: &[String]) -> bool {
-    let mut seen = false;
-    for path in paths {
-        for part in path.split(',') {
-            let part = part.trim().trim_matches('"').to_ascii_lowercase();
-            if part.is_empty() {
-                continue;
-            }
-            seen = true;
-            if !matches!(part.as_str(), "public" | "pg_catalog" | "$user") {
-                return false;
-            }
-        }
-    }
-    seen
-}
-
-/// Evaluate the VALUES of `SET search_path` / `SET SCHEMA`.
-fn public_search_path(values: &[Expr]) -> bool {
-    let mut paths = Vec::with_capacity(values.len());
-    for value in values {
-        match value {
-            Expr::Identifier(ident) => paths.push(ident.value.clone()),
-            Expr::Value(value) => match &value.value {
-                Value::SingleQuotedString(value)
-                | Value::EscapedStringLiteral(value)
-                | Value::UnicodeStringLiteral(value) => paths.push(value.clone()),
-                Value::Placeholder(value) if value.eq_ignore_ascii_case("DEFAULT") => {
-                    return true;
-                }
-                _ => return false,
-            },
-            _ => return false,
-        }
-    }
-    is_public_search_path(&paths)
 }
 
 /// Rewrite a single-statement `RESET TIME ZONE` into `RESET timezone`.
@@ -1591,7 +1620,11 @@ mod tests {
             SEARCH_PATH_METADATA_KEY.to_string(),
             "public, pg_catalog".to_string(),
         );
-        let defaults = SessionDefaults::capture(&context, &metadata);
+        let defaults = SessionDefaults::capture(
+            &context,
+            &metadata,
+            crate::search_path::default_search_path(),
+        );
         (context, defaults, metadata)
     }
 
@@ -1618,7 +1651,15 @@ mod tests {
         metadata.insert("statement_timeout_ms".to_string(), "1".to_string());
         metadata.insert("search_path".to_string(), "private".to_string());
 
-        defaults.restore_all(&context, &mut metadata).unwrap();
+        defaults
+            .restore_all(
+                &context,
+                &Arc::new(parking_lot::RwLock::new(
+                    crate::session::SessionSettings::default(),
+                )),
+                &mut metadata,
+            )
+            .unwrap();
 
         let options = context.state().config().options().clone();
         assert_eq!(options.execution.time_zone, startup_time_zone);
@@ -1640,6 +1681,9 @@ mod tests {
     #[test]
     fn reset_parameter_restores_one_setting() {
         let (context, defaults, mut metadata) = startup_defaults();
+        let settings = Arc::new(parking_lot::RwLock::new(
+            crate::session::SessionSettings::default(),
+        ));
         let startup_time_zone = context
             .state()
             .config()
@@ -1659,7 +1703,7 @@ mod tests {
         metadata.insert("timezone".to_string(), "Asia/Tokyo".to_string());
 
         let time_zone_changed = defaults
-            .restore_parameter("timezone", &context, &mut metadata)
+            .restore_parameter("timezone", &context, &settings, &mut metadata)
             .unwrap();
         assert!(time_zone_changed);
         assert_eq!(
@@ -1683,7 +1727,12 @@ mod tests {
         );
 
         let time_zone_changed = defaults
-            .restore_parameter("datafusion.execution.batch_size", &context, &mut metadata)
+            .restore_parameter(
+                "datafusion.execution.batch_size",
+                &context,
+                &settings,
+                &mut metadata,
+            )
             .unwrap();
         assert!(!time_zone_changed);
         assert_eq!(
@@ -1692,7 +1741,7 @@ mod tests {
         );
 
         let time_zone_changed = defaults
-            .restore_parameter("statement_timeout", &context, &mut metadata)
+            .restore_parameter("statement_timeout", &context, &settings, &mut metadata)
             .unwrap();
         assert!(!time_zone_changed);
         assert_eq!(
@@ -1704,13 +1753,26 @@ mod tests {
     #[test]
     fn untracked_and_runtime_parameters_are_rejected() {
         let (context, defaults, mut metadata) = startup_defaults();
+        let settings = Arc::new(parking_lot::RwLock::new(
+            crate::session::SessionSettings::default(),
+        ));
         let error = defaults
-            .restore_parameter("definitely_not_a_parameter", &context, &mut metadata)
+            .restore_parameter(
+                "definitely_not_a_parameter",
+                &context,
+                &settings,
+                &mut metadata,
+            )
             .expect_err("an untracked parameter must be rejected");
         assert_eq!(sql_state(&error), Some("42704"));
 
         let error = defaults
-            .restore_parameter("datafusion.runtime.memory_limit", &context, &mut metadata)
+            .restore_parameter(
+                "datafusion.runtime.memory_limit",
+                &context,
+                &settings,
+                &mut metadata,
+            )
             .expect_err("runtime options cannot be restored");
         assert_eq!(sql_state(&error), Some("0A000"));
     }

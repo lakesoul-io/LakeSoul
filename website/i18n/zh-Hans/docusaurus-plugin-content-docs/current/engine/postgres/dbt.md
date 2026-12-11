@@ -92,8 +92,8 @@ your_project:
   registry，因此空 schema 对每个线程的连接都可见。
 - `drop_schema` 只能删除空 schema；非空 schema 需要先清空
   （未实现 `DROP SCHEMA CASCADE`）。
-- 模型和 source 名称请保持 schema-qualified。端点接受 `search_path`，但不会
-  用它解析未限定名称。
+- 未限定的模型和 source 名称会按会话 `search_path` 解析。若某个模型必须
+  与连接 path 无关地访问另一个 schema，仍建议显式写 schema 限定名。
 - ACL、GRANT 和行策略按 `(namespace, schema, table)` 解析，因此 `public.t` 与
   `marts.t` 拥有独立的访问规则。
 
