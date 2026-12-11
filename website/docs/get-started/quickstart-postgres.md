@@ -125,6 +125,22 @@ psql "postgresql://lakesoul_test:lakesoul_test@127.0.0.1:5433/default"
 
 Any PostgreSQL client works: `psql`, JDBC, `pgx`, DBeaver, or a BI tool.
 
+The database is the LakeSoul namespace. Inside it, `public` is the shared
+schema; create another schema (for example `marts`) when tables should stay
+PostgreSQL-only. An unqualified table name resolves through the session
+`search_path`, which defaults to `public, pg_catalog`:
+
+```sql
+CREATE SCHEMA marts;
+CREATE TABLE marts.orders (id bigint primary key);
+SET search_path = marts, public;
+SELECT count(*) FROM orders;   -- marts.orders
+```
+
+The hierarchy, connection defaults, `SET search_path` behaviour and database
+/schema DDL are described in
+[Catalog and schemas](../engine/postgres/catalog.md).
+
 ### 4. Create, insert, query
 
 ```sql
@@ -150,6 +166,8 @@ rejected.
 
 ### 5. Next steps
 
+- [Catalog and schemas](../engine/postgres/catalog.md) — database/schema
+  hierarchy, default resolution, `search_path` and database/schema DDL.
 - [DDL](../engine/postgres/ddl.md) — table options, types, partitioning and the
   clauses LakeSoul refuses.
 - [Insert and upsert](../engine/postgres/insert-and-upsert.md) — `ON CONFLICT`

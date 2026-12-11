@@ -168,7 +168,8 @@ ParameterDescription 会把该占位符报告为 `jsonb`，因此客户端绑定
 
 ## 下一步
 
-- [事务与目录](transactions-and-catalog.md)
+- [目录与 Schema](catalog.md)
+- [事务](transactions-and-catalog.md)
 - [COPY](copy.md)
 - [增量 SQL](../incremental-sql/getting-started.md)
 - [向量检索](../vector-search/quickstart.md)

@@ -188,6 +188,7 @@ for the full behavioural notes and limitations.
 
 ## Next
 
-- [Transactions and catalog](transactions-and-catalog.md)
+- [Catalog and schemas](catalog.md)
+- [Transactions](transactions-and-catalog.md)
 - [DDL](ddl.md)
 - [Compatibility](compatibility.md)

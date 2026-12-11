@@ -186,6 +186,7 @@ LAKESOUL_DBT_PASSWORD=lakesoul_test \
 
 ## 下一步
 
-- [事务与目录](transactions-and-catalog.md)
+- [目录与 Schema](catalog.md)
+- [事务](transactions-and-catalog.md)
 - [DDL](ddl.md)
 - [兼容性](compatibility.md)

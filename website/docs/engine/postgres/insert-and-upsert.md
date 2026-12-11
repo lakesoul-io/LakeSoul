@@ -215,7 +215,8 @@ metadata commit. To ingest high volumes through the PG wire endpoint:
 
 ## Next
 
-- [Transactions and catalog](transactions-and-catalog.md)
+- [Catalog and schemas](catalog.md)
+- [Transactions](transactions-and-catalog.md)
 - [COPY](copy.md)
 - [Incremental SQL](../incremental-sql/getting-started.md)
 - [Vector search](../vector-search/quickstart.md)

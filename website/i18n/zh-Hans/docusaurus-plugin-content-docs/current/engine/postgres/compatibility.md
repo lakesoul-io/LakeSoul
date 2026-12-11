@@ -41,6 +41,9 @@ LakeSoul 是 **PostgreSQL-native，不是 drop-in 的 PostgreSQL**。wire protoc
 `INTERSECT ALL` 为每行保留 `min(m, n)` 份，`EXCEPT ALL` 保留
 `max(m - n, 0)` 份。普通查询和 IVM 维护的视图都遵循此规则。
 
+层级、连接参数、默认 schema 解析和 database/schema DDL 见[目录与 Schema](catalog.md)。
+下面的段落记录兼容性细节。
+
 `public` 是 Spark/Flink 共享层。其他 PostgreSQL schema 是同一 LakeSoul
 namespace 内的 PostgreSQL-only 分组；Spark、Flink 和 S3 路径看不到其中的表。
 `CREATE SCHEMA` 和 `DROP SCHEMA` 参与显式事务块。`DROP SCHEMA` 只接受空
@@ -188,10 +191,11 @@ SQLAlchemy 等驱动初始化 PostgreSQL dialect。后缀标明实际引擎；�
 
 ## 下一步
 
+- [目录与 Schema](catalog.md)
 - [DDL](ddl.md)
 - [写入与 Upsert](insert-and-upsert.md)
 - [DELETE 与 TRUNCATE](delete-and-truncate.md)
 - [COPY](copy.md)
-- [事务与目录](transactions-and-catalog.md)
+- [事务](transactions-and-catalog.md)
 - [dbt](dbt.md)
 - [SQL 错误](../../reference/sql-errors.md)

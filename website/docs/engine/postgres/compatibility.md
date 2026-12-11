@@ -42,6 +42,10 @@ covered today.
 `INTERSECT ALL` returns `min(m, n)` copies of each row; `EXCEPT ALL` returns
 `max(m - n, 0)`. This applies to both plain queries and IVM-maintained views.
 
+The hierarchy, connection fields, default schema resolution and
+database/schema DDL are documented in [Catalog and schemas](catalog.md). The
+paragraphs below record compatibility details.
+
 `public` is the shared Spark/Flink layer. Other PostgreSQL schemas are
 PostgreSQL-only groupings inside the same LakeSoul namespace; Spark, Flink and
 the S3 path do not see their tables. `CREATE SCHEMA` and `DROP SCHEMA`
@@ -218,9 +222,10 @@ Treat the tables above as the contract.
 
 ## Next
 
+- [Catalog and schemas](catalog.md)
 - [DDL](ddl.md)
 - [Insert and upsert](insert-and-upsert.md)
 - [COPY](copy.md)
-- [Transactions and catalog](transactions-and-catalog.md)
+- [Transactions](transactions-and-catalog.md)
 - [dbt](dbt.md)
 - [SQL errors](../../reference/sql-errors.md)

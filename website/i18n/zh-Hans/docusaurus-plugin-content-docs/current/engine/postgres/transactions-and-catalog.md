@@ -1,9 +1,9 @@
 ---
 sidebar_position: 4
-sidebar_label: 事务与目录
+sidebar_label: 事务
 ---
 
-# 事务与目录
+# 事务
 
 <!--
 SPDX-FileCopyrightText: 2026 LakeSoul Contributors
@@ -39,18 +39,11 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 目录
 
-一个 PostgreSQL **database** 精确映射到一个 LakeSoul **namespace**。在一个连接里：
-
-- `public` schema 是 Spark/Flink 共享层。
-- 其他 PostgreSQL schema 是同一 namespace 内的 PostgreSQL-only 分组。它们的表和视图可以通过本端点访问，但 Spark、Flink 和 S3 路径看不到，仍只使用 `public`。
-- `current_database()` 返回 namespace 名。
-- `pg_catalog` 和 `information_schema` 暴露该 namespace 内可见的表、列和类型。
-- `psql \d`、`\dt`、`\dn` 可用。
-- 其他 namespace 会出现在 `pg_database`，但它们的表不能从这个连接读取。跨库读写会被拒绝。
-
-连接一个不是 LakeSoul namespace 的 database，会在启动时以 `FATAL XX000` 失败。快速开始使用 `script/meta_init.sql` 创建的 `default` namespace。
-
-`search_path` 会解析未限定的关系名（表、视图和索引），顺序为 `pg_temp`、`pg_catalog` 和 path 中的 schema。它不能绕过 database 边界，因为 PostgreSQL schema 不是第二个 namespace：schema 仍属于当前连接的 database。`SET LOCAL search_path` 会被拒绝；普通 `SET search_path` 是连接状态，不会随 `ROLLBACK` 恢复。
+PostgreSQL 端点通过专门的目录模型呈现 database、schema 和 relation：一个
+PostgreSQL database 映射一个 LakeSoul namespace，`public` 是 Spark/Flink
+共享层，自定义 schema 是仅 PostgreSQL 可见的分组；未限定 relation 名遵循
+会话 `search_path`。层级、连接参数、默认解析、会话 `SET search_path` 行为以及
+database/schema DDL 见[目录与 Schema](catalog.md)。
 
 ## 会话设置
 
@@ -68,5 +61,6 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 下一步
 
+- [目录与 Schema](catalog.md)
 - [兼容性](compatibility.md)
 - [运维](operations.md)
