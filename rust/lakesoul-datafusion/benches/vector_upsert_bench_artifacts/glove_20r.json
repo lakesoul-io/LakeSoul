@@ -1,0 +1,1442 @@
+{
+  "table": "glove_up_1796932227",
+  "base": 100000,
+  "nlist": 1024,
+  "nprobe": 128,
+  "rounds": [
+    {
+      "stage": "upsert-1",
+      "qps": 178.3,
+      "wall_s": 1.122,
+      "p50_ms": 5.5,
+      "p99_ms": 7.69,
+      "recall": 0.8715,
+      "rss_mb": 672.6,
+      "rows": 101000,
+      "write_s": 0.068,
+      "index": {
+        "bytes": 66071295,
+        "segments": 33,
+        "packs": 33,
+        "mutations": 4
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 5162,
+        "mutation_records": 4,
+        "strictly_exceeds_k": false,
+        "generations": [
+          1
+        ],
+        "versions": [
+          2,
+          2,
+          2,
+          3
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.5
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 4,
+        "strictly_exceeds_k": false,
+        "generations": [
+          1
+        ],
+        "versions": [
+          7,
+          7,
+          7,
+          7
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-2",
+      "qps": 178.1,
+      "wall_s": 1.123,
+      "p50_ms": 5.59,
+      "p99_ms": 6.9,
+      "recall": 0.8711,
+      "rss_mb": 711.1,
+      "rows": 102000,
+      "write_s": 0.065,
+      "index": {
+        "bytes": 82022814,
+        "segments": 61,
+        "packs": 61,
+        "mutations": 8
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 5176,
+        "mutation_records": 8,
+        "strictly_exceeds_k": false,
+        "generations": [
+          1
+        ],
+        "versions": [
+          8,
+          8,
+          8,
+          9
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.5
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 8,
+        "strictly_exceeds_k": false,
+        "generations": [
+          1
+        ],
+        "versions": [
+          13,
+          13,
+          13,
+          13
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-3",
+      "qps": 200.1,
+      "wall_s": 1.0,
+      "p50_ms": 5.01,
+      "p99_ms": 5.89,
+      "recall": 0.8714,
+      "rss_mb": 765.1,
+      "rows": 103000,
+      "write_s": 0.071,
+      "index": {
+        "bytes": 98788663,
+        "segments": 89,
+        "packs": 89,
+        "mutations": 12
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 5212,
+        "mutation_records": 12,
+        "strictly_exceeds_k": false,
+        "generations": [
+          1
+        ],
+        "versions": [
+          14,
+          14,
+          14,
+          15
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.364
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 12,
+        "strictly_exceeds_k": false,
+        "generations": [
+          1
+        ],
+        "versions": [
+          19,
+          19,
+          19,
+          19
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-4",
+      "qps": 204.0,
+      "wall_s": 0.981,
+      "p50_ms": 4.9,
+      "p99_ms": 5.96,
+      "recall": 0.8711,
+      "rss_mb": 816.1,
+      "rows": 104000,
+      "write_s": 0.068,
+      "index": {
+        "bytes": 115707399,
+        "segments": 117,
+        "packs": 117,
+        "mutations": 16
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 5187,
+        "mutation_records": 16,
+        "strictly_exceeds_k": false,
+        "generations": [
+          1
+        ],
+        "versions": [
+          20,
+          20,
+          20,
+          21
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.333
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 16,
+        "strictly_exceeds_k": false,
+        "generations": [
+          1
+        ],
+        "versions": [
+          25,
+          25,
+          25,
+          25
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-5",
+      "qps": 197.3,
+      "wall_s": 1.013,
+      "p50_ms": 5.0,
+      "p99_ms": 6.4,
+      "recall": 0.871,
+      "rss_mb": 857.4,
+      "rows": 105000,
+      "write_s": 0.066,
+      "index": {
+        "bytes": 132525830,
+        "segments": 145,
+        "packs": 145,
+        "mutations": 20
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 5179,
+        "mutation_records": 20,
+        "strictly_exceeds_k": false,
+        "generations": [
+          1
+        ],
+        "versions": [
+          26,
+          26,
+          26,
+          27
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.429
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 20,
+        "strictly_exceeds_k": false,
+        "generations": [
+          1
+        ],
+        "versions": [
+          31,
+          31,
+          31,
+          31
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-6",
+      "qps": 175.1,
+      "wall_s": 1.142,
+      "p50_ms": 5.47,
+      "p99_ms": 9.17,
+      "recall": 0.8706,
+      "rss_mb": 904.1,
+      "rows": 106000,
+      "write_s": 0.068,
+      "index": {
+        "bytes": 149674397,
+        "segments": 173,
+        "packs": 173,
+        "mutations": 24
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 5160,
+        "mutation_records": 24,
+        "strictly_exceeds_k": false,
+        "generations": [
+          1
+        ],
+        "versions": [
+          32,
+          32,
+          32,
+          33
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.333
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 24,
+        "strictly_exceeds_k": false,
+        "generations": [
+          1
+        ],
+        "versions": [
+          37,
+          37,
+          37,
+          37
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-7",
+      "qps": 184.7,
+      "wall_s": 1.083,
+      "p50_ms": 5.36,
+      "p99_ms": 7.08,
+      "recall": 0.8945,
+      "rss_mb": 985.5,
+      "rows": 107000,
+      "write_s": 0.073,
+      "index": {
+        "bytes": 190195541,
+        "segments": 177,
+        "packs": 177,
+        "mutations": 24
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 12,
+        "strictly_exceeds_k": false,
+        "generations": [
+          1,
+          2
+        ],
+        "versions": [
+          1,
+          1,
+          37,
+          37
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 0,
+        "strictly_exceeds_k": false,
+        "generations": [
+          2
+        ],
+        "versions": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-8",
+      "qps": 147.4,
+      "wall_s": 1.357,
+      "p50_ms": 6.64,
+      "p99_ms": 9.99,
+      "recall": 0.894,
+      "rss_mb": 1020.2,
+      "rows": 108000,
+      "write_s": 0.061,
+      "index": {
+        "bytes": 202199335,
+        "segments": 201,
+        "packs": 201,
+        "mutations": 28
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 4953,
+        "mutation_records": 4,
+        "strictly_exceeds_k": false,
+        "generations": [
+          2
+        ],
+        "versions": [
+          2,
+          2,
+          2,
+          3
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.857
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 4,
+        "strictly_exceeds_k": false,
+        "generations": [
+          2
+        ],
+        "versions": [
+          6,
+          6,
+          6,
+          6
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-9",
+      "qps": 188.5,
+      "wall_s": 1.061,
+      "p50_ms": 5.01,
+      "p99_ms": 8.71,
+      "recall": 0.8928,
+      "rss_mb": 1052.6,
+      "rows": 109000,
+      "write_s": 0.065,
+      "index": {
+        "bytes": 214336263,
+        "segments": 226,
+        "packs": 226,
+        "mutations": 32
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 4949,
+        "mutation_records": 8,
+        "strictly_exceeds_k": false,
+        "generations": [
+          2
+        ],
+        "versions": [
+          7,
+          7,
+          7,
+          8
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.438
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 8,
+        "strictly_exceeds_k": false,
+        "generations": [
+          2
+        ],
+        "versions": [
+          11,
+          11,
+          11,
+          12
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-10",
+      "qps": 189.1,
+      "wall_s": 1.058,
+      "p50_ms": 5.11,
+      "p99_ms": 7.83,
+      "recall": 0.8925,
+      "rss_mb": 1087.1,
+      "rows": 110000,
+      "write_s": 0.068,
+      "index": {
+        "bytes": 226822923,
+        "segments": 250,
+        "packs": 250,
+        "mutations": 36
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 4927,
+        "mutation_records": 12,
+        "strictly_exceeds_k": false,
+        "generations": [
+          2
+        ],
+        "versions": [
+          12,
+          12,
+          13,
+          13
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.457
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 12,
+        "strictly_exceeds_k": false,
+        "generations": [
+          2
+        ],
+        "versions": [
+          16,
+          16,
+          16,
+          17
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-11",
+      "qps": 189.0,
+      "wall_s": 1.058,
+      "p50_ms": 5.08,
+      "p99_ms": 7.71,
+      "recall": 0.8923,
+      "rss_mb": 1130.9,
+      "rows": 111000,
+      "write_s": 0.066,
+      "index": {
+        "bytes": 239619683,
+        "segments": 274,
+        "packs": 274,
+        "mutations": 40
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 4938,
+        "mutation_records": 16,
+        "strictly_exceeds_k": false,
+        "generations": [
+          2
+        ],
+        "versions": [
+          17,
+          17,
+          18,
+          18
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.333
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 16,
+        "strictly_exceeds_k": false,
+        "generations": [
+          2
+        ],
+        "versions": [
+          21,
+          21,
+          21,
+          22
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-12",
+      "qps": 184.8,
+      "wall_s": 1.082,
+      "p50_ms": 5.13,
+      "p99_ms": 8.06,
+      "recall": 0.8922,
+      "rss_mb": 1166.4,
+      "rows": 112000,
+      "write_s": 0.069,
+      "index": {
+        "bytes": 253005249,
+        "segments": 298,
+        "packs": 298,
+        "mutations": 44
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 4946,
+        "mutation_records": 20,
+        "strictly_exceeds_k": false,
+        "generations": [
+          2
+        ],
+        "versions": [
+          22,
+          22,
+          23,
+          23
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.333
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 20,
+        "strictly_exceeds_k": false,
+        "generations": [
+          2
+        ],
+        "versions": [
+          26,
+          26,
+          26,
+          27
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-13",
+      "qps": 191.2,
+      "wall_s": 1.046,
+      "p50_ms": 5.0,
+      "p99_ms": 7.49,
+      "recall": 0.8918,
+      "rss_mb": 1206.8,
+      "rows": 113000,
+      "write_s": 0.066,
+      "index": {
+        "bytes": 266501238,
+        "segments": 322,
+        "packs": 322,
+        "mutations": 48
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 4925,
+        "mutation_records": 24,
+        "strictly_exceeds_k": false,
+        "generations": [
+          2
+        ],
+        "versions": [
+          27,
+          27,
+          28,
+          28
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.357
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 24,
+        "strictly_exceeds_k": false,
+        "generations": [
+          2
+        ],
+        "versions": [
+          31,
+          31,
+          31,
+          32
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-14",
+      "qps": 188.1,
+      "wall_s": 1.063,
+      "p50_ms": 5.02,
+      "p99_ms": 8.32,
+      "recall": 0.9096,
+      "rss_mb": 1278.2,
+      "rows": 114000,
+      "write_s": 0.061,
+      "index": {
+        "bytes": 308684678,
+        "segments": 326,
+        "packs": 326,
+        "mutations": 48
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 12,
+        "strictly_exceeds_k": false,
+        "generations": [
+          2,
+          3
+        ],
+        "versions": [
+          1,
+          1,
+          31,
+          31
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 0,
+        "strictly_exceeds_k": false,
+        "generations": [
+          3
+        ],
+        "versions": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-15",
+      "qps": 188.5,
+      "wall_s": 1.061,
+      "p50_ms": 5.06,
+      "p99_ms": 8.14,
+      "recall": 0.9089,
+      "rss_mb": 1321.3,
+      "rows": 115000,
+      "write_s": 0.064,
+      "index": {
+        "bytes": 322278161,
+        "segments": 354,
+        "packs": 354,
+        "mutations": 52
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 5146,
+        "mutation_records": 4,
+        "strictly_exceeds_k": false,
+        "generations": [
+          3
+        ],
+        "versions": [
+          2,
+          2,
+          2,
+          3
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.333
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 4,
+        "strictly_exceeds_k": false,
+        "generations": [
+          3
+        ],
+        "versions": [
+          7,
+          7,
+          7,
+          7
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-16",
+      "qps": 190.3,
+      "wall_s": 1.051,
+      "p50_ms": 4.98,
+      "p99_ms": 7.44,
+      "recall": 0.9086,
+      "rss_mb": 1361.1,
+      "rows": 116000,
+      "write_s": 0.062,
+      "index": {
+        "bytes": 336190234,
+        "segments": 382,
+        "packs": 382,
+        "mutations": 56
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 5113,
+        "mutation_records": 8,
+        "strictly_exceeds_k": false,
+        "generations": [
+          3
+        ],
+        "versions": [
+          8,
+          8,
+          8,
+          9
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.323
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 8,
+        "strictly_exceeds_k": false,
+        "generations": [
+          3
+        ],
+        "versions": [
+          13,
+          13,
+          13,
+          13
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-17",
+      "qps": 183.2,
+      "wall_s": 1.091,
+      "p50_ms": 5.12,
+      "p99_ms": 8.82,
+      "recall": 0.9084,
+      "rss_mb": 1392.6,
+      "rows": 117000,
+      "write_s": 0.07,
+      "index": {
+        "bytes": 350484265,
+        "segments": 410,
+        "packs": 410,
+        "mutations": 60
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 5133,
+        "mutation_records": 12,
+        "strictly_exceeds_k": false,
+        "generations": [
+          3
+        ],
+        "versions": [
+          14,
+          14,
+          14,
+          15
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.308
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 12,
+        "strictly_exceeds_k": false,
+        "generations": [
+          3
+        ],
+        "versions": [
+          19,
+          19,
+          19,
+          19
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-18",
+      "qps": 191.4,
+      "wall_s": 1.045,
+      "p50_ms": 4.96,
+      "p99_ms": 8.93,
+      "recall": 0.9075,
+      "rss_mb": 1429.4,
+      "rows": 118000,
+      "write_s": 0.065,
+      "index": {
+        "bytes": 365214867,
+        "segments": 437,
+        "packs": 437,
+        "mutations": 64
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 5150,
+        "mutation_records": 16,
+        "strictly_exceeds_k": false,
+        "generations": [
+          3
+        ],
+        "versions": [
+          20,
+          20,
+          20,
+          21
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.286
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 16,
+        "strictly_exceeds_k": false,
+        "generations": [
+          3
+        ],
+        "versions": [
+          24,
+          25,
+          25,
+          25
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-19",
+      "qps": 183.6,
+      "wall_s": 1.089,
+      "p50_ms": 5.13,
+      "p99_ms": 8.79,
+      "recall": 0.9073,
+      "rss_mb": 1466.6,
+      "rows": 119000,
+      "write_s": 0.063,
+      "index": {
+        "bytes": 380344119,
+        "segments": 465,
+        "packs": 465,
+        "mutations": 68
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 5141,
+        "mutation_records": 20,
+        "strictly_exceeds_k": false,
+        "generations": [
+          3
+        ],
+        "versions": [
+          26,
+          26,
+          26,
+          26
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.333
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 20,
+        "strictly_exceeds_k": false,
+        "generations": [
+          3
+        ],
+        "versions": [
+          30,
+          31,
+          31,
+          31
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    },
+    {
+      "stage": "upsert-20",
+      "qps": 187.9,
+      "wall_s": 1.064,
+      "p50_ms": 5.0,
+      "p99_ms": 8.99,
+      "recall": 0.9066,
+      "rss_mb": 1503.4,
+      "rows": 120000,
+      "write_s": 0.069,
+      "index": {
+        "bytes": 395647893,
+        "segments": 493,
+        "packs": 493,
+        "mutations": 72
+      },
+      "pressure_before": {
+        "shards": 4,
+        "max_cluster_segments": 2,
+        "total_segments": 5126,
+        "mutation_records": 24,
+        "strictly_exceeds_k": false,
+        "generations": [
+          3
+        ],
+        "versions": [
+          32,
+          32,
+          32,
+          32
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.375
+      },
+      "pressure": {
+        "shards": 4,
+        "max_cluster_segments": 1,
+        "total_segments": 4096,
+        "mutation_records": 24,
+        "strictly_exceeds_k": false,
+        "generations": [
+          3
+        ],
+        "versions": [
+          36,
+          37,
+          37,
+          37
+        ],
+        "clusters": 4096,
+        "clusters_empty_base": 0,
+        "clusters_ratio_over_1": 0,
+        "clusters_ratio_over_1_delta_ge_64": 0,
+        "max_delta_ratio": 0.0
+      },
+      "maint": {
+        "daemon": true
+      }
+    }
+  ],
+  "daemon": {
+    "pid": 3113358,
+    "log": "/tmp/worker-daemon-glove_up_1796932227.log"
+  },
+  "write_s": 1.84,
+  "write_rss_mb": 361.3,
+  "worker_build": {
+    "daemon": true
+  },
+  "pressure_build": {
+    "shards": 4,
+    "max_cluster_segments": 1,
+    "total_segments": 4096,
+    "mutation_records": 0,
+    "strictly_exceeds_k": false,
+    "generations": [
+      1
+    ],
+    "versions": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "clusters": 4096,
+    "clusters_empty_base": 0,
+    "clusters_ratio_over_1": 0,
+    "clusters_ratio_over_1_delta_ge_64": 0,
+    "max_delta_ratio": 0.0
+  },
+  "build_s": 4.356,
+  "build_rss_mb": 365.8,
+  "build_hwm_mb": 409.6,
+  "baseline": {
+    "stage": "baseline",
+    "qps": 223.9,
+    "wall_s": 0.893,
+    "p50_ms": 4.45,
+    "p99_ms": 5.04,
+    "recall": 0.8722,
+    "rss_mb": 620.6,
+    "rows": 100000
+  },
+  "index_baseline": {
+    "bytes": 50504805,
+    "segments": 5,
+    "packs": 5,
+    "mutations": 0
+  },
+  "pressure_baseline": {
+    "shards": 4,
+    "max_cluster_segments": 1,
+    "total_segments": 4096,
+    "mutation_records": 0,
+    "strictly_exceeds_k": false,
+    "generations": [
+      1
+    ],
+    "versions": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "clusters": 4096,
+    "clusters_empty_base": 0,
+    "clusters_ratio_over_1": 0,
+    "clusters_ratio_over_1_delta_ge_64": 0,
+    "max_delta_ratio": 0.0
+  },
+  "worker_baseline": {
+    "s": 0.1,
+    "passes": 2,
+    "claimed": 1,
+    "failures": 0,
+    "consolidated_shards": 0,
+    "modes": [],
+    "trace": [
+      "VECTOR_CONSOLIDATION_RESULT runs=0 shards=0 deferred=0 remaining=false elapsed_ms=26"
+    ],
+    "last": "crobatch_estimate_elapsed: 0ns, microbatch_waiting: 0, microbatch_next_wake: None, ready_consolidation_claims: 0, accelerated_consolidation_polls: 0, garbage: VectorGcReport { shards_scanned: 0, commits_deleted: 0, objects_scanned: 0, objects_deleted: 0, bytes_deleted: 0, shards_deferred: 0, deferred_native_lock_protocol: false }, automatic_gc: AutomaticVectorGcReport { passes: 0, shards_visited: 0, shards_deferred: 0, objects_retired: 0, objects_deleted: 0, bytes_deleted: 0, objects_already_absent: 0, bytes_confirmed_removed: 0, objects_failed: 0, objects_deferred: 0, metadata_failures: 0 } }"
+  },
+  "pressure_after_maintain_baseline": {
+    "shards": 4,
+    "max_cluster_segments": 1,
+    "total_segments": 4096,
+    "mutation_records": 0,
+    "strictly_exceeds_k": false,
+    "generations": [
+      1
+    ],
+    "versions": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "clusters": 4096,
+    "clusters_empty_base": 0,
+    "clusters_ratio_over_1": 0,
+    "clusters_ratio_over_1_delta_ge_64": 0,
+    "max_delta_ratio": 0.0
+  },
+  "index_before_rebuild": {
+    "bytes": 395647893,
+    "segments": 493,
+    "packs": 493,
+    "mutations": 72
+  },
+  "rebuild_s": 3.235,
+  "index_after_rebuild": {
+    "bytes": 439265813,
+    "segments": 497,
+    "packs": 497,
+    "mutations": 72
+  },
+  "after_rebuild": {
+    "stage": "after-rebuild",
+    "qps": 186.0,
+    "wall_s": 1.075,
+    "p50_ms": 5.05,
+    "p99_ms": 8.86,
+    "recall": 0.9152,
+    "rss_mb": 1780.2,
+    "rows": 120000
+  },
+  "gc_s": 0.923,
+  "gc": {
+    "status": "ok",
+    "table_name": "glove_up_1796932227",
+    "namespace": "default",
+    "vector_column": "vec",
+    "shards_scanned": 4,
+    "commits_deleted": 273,
+    "objects_deleted": 422,
+    "bytes_deleted": 286722466,
+    "orphan_shards_deleted": 0,
+    "details": [
+      {
+        "partition_desc": "-5",
+        "bucket": 0,
+        "index_prefix": "upsert/glove_up_1796932227/_vector_index/vec/-5/0",
+        "commits_deleted": 68,
+        "objects_deleted": 106,
+        "bytes_deleted": 76931420,
+        "orphan_shards_deleted": 0
+      },
+      {
+        "partition_desc": "-5",
+        "bucket": 1,
+        "index_prefix": "upsert/glove_up_1796932227/_vector_index/vec/-5/1",
+        "commits_deleted": 69,
+        "objects_deleted": 106,
+        "bytes_deleted": 70949829,
+        "orphan_shards_deleted": 0
+      },
+      {
+        "partition_desc": "-5",
+        "bucket": 2,
+        "index_prefix": "upsert/glove_up_1796932227/_vector_index/vec/-5/2",
+        "commits_deleted": 68,
+        "objects_deleted": 105,
+        "bytes_deleted": 69411771,
+        "orphan_shards_deleted": 0
+      },
+      {
+        "partition_desc": "-5",
+        "bucket": 3,
+        "index_prefix": "upsert/glove_up_1796932227/_vector_index/vec/-5/3",
+        "commits_deleted": 68,
+        "objects_deleted": 105,
+        "bytes_deleted": 69429446,
+        "orphan_shards_deleted": 0
+      }
+    ]
+  },
+  "index_after_gc": {
+    "bytes": 152543347,
+    "segments": 123,
+    "packs": 123,
+    "mutations": 24
+  },
+  "after_gc": {
+    "stage": "after-gc",
+    "qps": 192.6,
+    "wall_s": 1.038,
+    "p50_ms": 4.85,
+    "p99_ms": 8.74,
+    "recall": 0.9152,
+    "rss_mb": 1780.6,
+    "rows": 120000
+  }
+}

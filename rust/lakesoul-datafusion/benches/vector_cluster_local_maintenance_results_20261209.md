@@ -1116,3 +1116,30 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 - 湖仓约束确认：两处改动分别是 Rust 可见性与 `#[cfg(test)]` 断言，均不触及原生数据文件写入、事务提交/CAS、merge-on-read 语义、CDC/流式、快照/time travel、分区与 hash bucket、多引擎协议或 catalog 语义；`io_contracts` 全绿即为原生 IO 数据路径行为未变的直接证据。
 
 **结论**：§53–§56 的验收结论成立：查询可见段数 ≤K 且不随轮次增长、p50/p99 在 SIFT 100 轮与 1M/其他数据集 20 轮内无单调增长、recall 不退化、对象数经 GC 受控；上述 4 处表述偏差已修正，测试与提交状态复核通过；复核中发现的 lakesoul-io 回归已修复且未改变湖仓一体特性。
+
+## 58. 基准产物入库与写放大口径（复核轮补充）
+
+§56 的原始逐轮结果已作为文件提交到
+`rust/lakesoul-datafusion/benches/vector_upsert_bench_artifacts/`（附 README
+说明每份 JSON 的配置、含义与机器负载注意事项），不再只存在于 `/tmp`：
+`sift_100r_100k.json`、`sift_1m_20r.json`、`glove_20r.json`、`deep_20r.json`、
+`gist_20r.json`，以及 §54 的修复前/后对照 `sift_pre_fix_20r_growth.json` /
+`sift_post_fix_20r.json`。
+
+写放大口径说明与派生表（详见该目录 README）：JSON 未记录 writer 内部字节，
+因此给出的是**索引对象写入量指标**而不是严格的 writer 写放大：
+
+| 数据集 | 轮数 | index_added | logical_changed | ratio | after-GC size | churn |
+|---|---:|---:|---:|---:|---:|---:|
+| SIFT 100k | 100 | 1627 MiB | 102 MiB | 15.9× | 213 MiB | 7.7× |
+| SIFT 1M | 20 | 74 MiB | 21 MiB | 3.6× | 341 MiB | 0.22× |
+| GLOVE | 20 | 345 MiB | 32 MiB | 10.8× | 153 MiB | 2.3× |
+| DEEP | 20 | 182 MiB | 15 MiB | 11.8× | 81 MiB | 2.2× |
+| GIST | 20 | 1095 MiB | 154 MiB | 7.1× | 583 MiB | 1.9× |
+
+- `index_added` = 逐轮 `index.bytes` 正增量和（含周期重训的整代重建与 GC 前的旧对象）；
+- `logical_changed` = 轮数 ×（1000 override + 1000 append）× dim × 4B（原始 f32 逻辑字节）；
+- 由于索引行是量化后的（dim128 约 150 B/行），该比率相对编码后数据会低估写放大；重训轮占比越大，比率越高（SIFT 100 轮含 10 次重训，故 15.9×；SIFT 1M 20 轮无重训，仅 3.6×）；
+- 冷启动对象数应看各 JSON 的 `index_after_gc`/`gc` 字段，而不是本表的 `index_added`。
+
+该节关闭“基准产物未入库”“写放大为近似口径”两项；严格 writer 字节级写放大仍需在 writer 侧埋点，本轮未做。

@@ -1,0 +1,59 @@
+# Vector upsert / maintenance benchmark artifacts
+
+Raw result files behind the acceptance numbers in
+`../vector_cluster_local_maintenance_results_20261209.md` (§55–§58).
+Each JSON is the `result` object the benchmark harness prints and is also
+persisted incrementally per round, so a failed run keeps its finished rounds.
+
+Harness: `.bench/upsert_compaction.py` (not committed; local benchmark driver).
+Each run: deferred index maintenance (`vector_index_maintenance=deferred`,
+`vector_maintenance_mode=balanced`), a maintenance daemon triggered once per
+round, `nlist=1024`, `nprobe=128`, `top_k=100`, `shard_max_delta_ratio=0.1`,
+`max_segments_per_cluster=2`; 32 warmup queries are excluded, then 200 (100 for
+`sift_1m_20r` / `gist_20r`) queries are timed per probe; probes start only after
+the pressure heads and `maintenance_queue` are idle. One dataset runs at a time.
+
+| File | Dataset | Rounds | Notes |
+|---|---|---:|---|
+| `sift_100r_100k.json` | SIFT dim128, 100k → 200k rows | 100 | final acceptance, §55 |
+| `sift_1m_20r.json` | SIFT dim128, 1M → 1.02M rows | 20 | 1M streaming, §56 |
+| `glove_20r.json` | GLOVE dim200 (IP, normalized), 100k → 120k | 20 | §56 |
+| `deep_20r.json` | DEEP dim96 (IP, normalized), 100k → 120k | 20 | §56 |
+| `gist_20r.json` | GIST dim960 (L2), 100k → 120k | 20 | §56 |
+| `sift_post_fix_20r.json` | SIFT 100k, 20 rounds | 20 | after the coverage-flattening fix (§54): flat p50 |
+| `sift_pre_fix_20r_growth.json` | SIFT 100k, 20 rounds | 20 | before the coverage-flattening fix (§54): p50 grows 6.5 → 32 ms |
+
+## Derived write-amplification table
+
+These JSONs do not record writer-internal bytes, so the table below is an
+**index-object churn metric**, not a strict bytes-written / logical-bytes
+ratio:
+
+- `index_added`: sum over rounds of positive deltas of `index.bytes`
+  (`index_stats` totals of all index objects; it includes retrain generations
+  and superseded local-rewrite packs that GC reclaims only at the end);
+- `logical_changed`: rounds × (1000 override + 1000 append) × dim × 4 bytes;
+- `ratio = index_added / logical_changed`; `churn = index_added / after-GC bytes`.
+
+| Dataset | Rounds | index_added | logical_changed | ratio | after-GC size | churn |
+|---|---:|---:|---:|---:|---:|---:|
+| SIFT 100k | 100 | 1627 MiB | 102 MiB | 15.9× | 213 MiB | 7.7× |
+| SIFT 1M | 20 | 74 MiB | 21 MiB | 3.6× | 341 MiB | 0.22× |
+| GLOVE | 20 | 345 MiB | 32 MiB | 10.8× | 153 MiB | 2.3× |
+| DEEP | 20 | 182 MiB | 15 MiB | 11.8× | 81 MiB | 2.2× |
+| GIST | 20 | 1095 MiB | 154 MiB | 7.1× | 583 MiB | 1.9× |
+
+Caveats: index entries are quantized (~150 B/row for dim128), so a ratio
+against raw f32 logical bytes understates amplification relative to the
+encoded data; cadence includes the ratio-driven full-shard retrains (10 in the
+SIFT 100-round run) which dominate the total. For cold-start object counts use
+`index_after_gc` / `gc` in each file instead.
+
+## Machine / reproducibility
+
+Measurements were taken on the shared development host (16 cores, load
+roughly 9–14 during the runs), PostgreSQL + MinIO locally; absolute latency is
+therefore environment-dependent. The relative conclusions (flat p50 across
+rounds, bounded p99, stable recall, bounded segment counts) are what the
+acceptance claims rely on. Some earlier profiler-only timings are not backed
+by these files; §57 of the results document marks those with `*`.
