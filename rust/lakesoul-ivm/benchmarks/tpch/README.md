@@ -239,12 +239,16 @@ Two honest caveats in the numbers above:
   differ (`16.289894711091513` vs `...517` at SF0.1).  The sums are exact;
   only the division rounding differs, so the harness casts both sides to
   `DECIMAL(28,10)` for the comparison, as TPC-H itself tolerates.
-- `q16` is slower incrementally at this delta size (0.34x).  Its full
-  recompute is cheap (249 ms: a filtered join and one distinct count),
-  while the incremental side maintains a three-step chain (join, anti-join,
-  distinct aggregate) whose fixed per-refresh cost exceeds the recompute.
-  It is correct end to end, just not a win until the full query grows
-  relative to the delta.
+- `q16` is slower incrementally at this delta size (0.34x at SF1, 0.93x at
+  SF10: 2,027 ms against 1,892 ms full).  Profiled by chain step, the
+  anti-join and distinct steps are flat in the table size; the pair-join
+  step is not (423 ms at SF1, 1,754 ms at SF10).  Inside it, the join pair
+  index is fully re-synced every refresh (410 ms at SF10: the staleness
+  check compares global latest timestamps, which a small delta almost
+  always loses), and applying the delta to the two join side-state tables
+  costs another ~1,050 ms.  Fixing the pair-index staleness check is the
+  known next step; it would also benefit `q12`/`q14`, the other pair-join
+  derived steps.
 
 ## Coverage matrix
 
