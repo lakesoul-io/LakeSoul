@@ -114,6 +114,17 @@ pub struct BackgroundMaintenanceArgs {
         value_parser = clap::value_parser!(u32).range(1..)
     )]
     l0_file_num_limit: u32,
+    /// Compaction discovery backend: `ivm` maintains the expanded mirror
+    /// views incrementally (falling back to `sql`, then to per-partition
+    /// discovery, on any failure); `sql` replays the mirror JSON in one
+    /// full scan per tick.
+    #[arg(
+        long,
+        env = "LAKESOUL_COMPACTION_DISCOVERY",
+        default_value = "ivm",
+        value_parser = ["ivm", "sql"]
+    )]
+    compaction_discovery: String,
     #[arg(long, default_value = "100")]
     discard_page_size: NonZeroUsize,
     #[arg(long, default_value = "100")]
@@ -241,6 +252,7 @@ async fn run(args: BackgroundMaintenanceArgs) -> Result<()> {
             excluded_namespaces: args.exclude_namespace.into_iter().collect(),
             excluded_tables: args.exclude_table.into_iter().collect(),
             include_mirror_namespace: args.include_mirror_namespace,
+            ivm_enabled: args.compaction_discovery == "ivm",
         },
     )
     .with_execution(
@@ -253,10 +265,21 @@ async fn run(args: BackgroundMaintenanceArgs) -> Result<()> {
         },
     );
 
+    if args.compaction_discovery == "ivm" {
+        match coordinator.ensure_ivm_views(&source).await {
+            Ok(()) => info!("IVM compaction discovery views are ready"),
+            Err(error) => {
+                tracing::warn!(%error, "IVM compaction discovery unavailable; using the plain-SQL scan");
+                coordinator.disable_ivm();
+            }
+        }
+    }
+
     info!(
         compaction_period_seconds = args.compaction_period_seconds,
         clean_period_seconds = args.clean_period_seconds,
         include_mirror_namespace = args.include_mirror_namespace,
+        compaction_discovery = args.compaction_discovery.as_str(),
         "background maintenance started"
     );
     let clean = clean_runner.run(shutdown.clone());

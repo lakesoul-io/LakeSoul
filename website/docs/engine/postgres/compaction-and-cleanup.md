@@ -109,6 +109,7 @@ lakesoul background_maintenance \
 | `--discard-page-size` | `100` | Maximum discard rows per page. A tick can process several pages. |
 | `--partitions-per-tick` | `100` | Maximum distinct partitions processed per cleanup tick |
 | `--partition-ttl` | off | Also drop partitions whose table property `partition.ttl` has expired |
+| `--compaction-discovery` | `ivm` | `ivm` maintains expanded mirror views (heads, snapshot refs, file ops, readiness, active files) incrementally and reads candidates from them; `sql` replays the mirror JSON in one full scan per tick. Any IVM failure falls back to `sql`, then to per-partition discovery |
 | `--shadow` | off | Preview cleanup decisions and skip compaction; no metadata or objects change |
 | `--metrics-addr` | — | Prometheus listener (`LAKESOUL_MAINTENANCE_METRICS_ADDR`) |
 | `--discovery` | inferred | `static` or `kubernetes`; inferred from `--distributed-workers` |
@@ -121,7 +122,13 @@ partition boundary.
 
 Every compaction period the coordinator reads the latest partition version per
 `(table_id, partition_desc)` from the mirror and rotates through the
-candidates. Partitions that meet the compaction policy are compacted through
+candidates. By default the mirror expansion (head snapshots expanded to
+commit refs, commit file operations, per-partition readiness and the active
+file set) is maintained incrementally as IVM views in the mirror namespace
+(`compaction_heads`, `compaction_refs`, `compaction_ops`, `compaction_ready`,
+`compaction_active`), so a tick only folds the mirror changelog delta since
+the last refresh; `--compaction-discovery sql` selects the full-scan replay
+instead. Partitions that meet the compaction policy are compacted through
 the workers; the result is published to the source metadata database as a
 `CompactionCommit`, and the replaced files are inserted into
 `discard_compressed_file_info`. Compaction does not delete files.
