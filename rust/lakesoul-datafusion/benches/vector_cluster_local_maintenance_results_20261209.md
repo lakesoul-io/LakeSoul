@@ -1548,6 +1548,13 @@ CI 对应：`.github/workflows/maven-test.yml`（构建 Rust `.so` 后跑 Spark/
 - 现象：daemon 的 `VECTOR_GC_AUTO` 每次 `shards=1 deferred_shards=1 objects_deleted=0`，即使过了 1 小时 grace 也不删除。
 - 根因 1：`retire_vector_objects_inner` 里 `vector_gc_history_fits()` 有 **1024 commits / 16 MiB segments-json** 预算；deferred 维护每轮 local fold 写一条含 1k+ segment 描述的 commit，长跑 ~500 commits 后 `octet_length(segments::text)` 达 **124 MB**，直接超预算 -> 每次保守返回 `None`。
 - 根因 2（设计层）：向量 GC 协议**刻意排除 same-generation replacement objects** 与 mutation sidecars；只回收 generation < cutoff 的对象。局部折叠在同一 generation 内产生的旧 pack 必须等 generation 切换后才可回收。因此 auto-GC 只解决“旧 generation”，same-gen churn 依赖重训周期 + 显式 GC。
-- 影响：r6 桶在 128 轮时已 1.4GB+，若完全不回收，1000 轮峰值约 10-15GB（磁盘 34G 仍可容纳，但必须记录并有运维兜底）。
-- 修复方向：worker 周期性执行分页显式 GC（`--gc-vector-index-pages --apply-vector-gc`），并让 auto-GC 在 history 超预算时走 bounded commit 修剪/分页准入，而不是整轮放弃；same-generation 对象需要单独的 retirement proof（更大改动，先以显式 GC/重训回收，文档明确）。
-- 长跑收尾的显式 GC（grace=0, keep_generations=1）仍会删除旧 generation 并给出 after-GC 体积；§67.5 将列 bucket/live/after-GC 三组数字并注明 auto-GC 在此负载下的限制。
+- 影响：r6 桶在 128 轮时已 1.4GB+；若完全不回收，1000 轮峰值约 10-15GB。
+- **根本方案（已在 r8 实测验证）**：以固定周期（3 分钟）执行**全量显式 GC** `table.gc_vector_index_objects(column="vec", grace_seconds=0.0, keep_generations=1)`。它走 `with_gc_cleanup` 路径，不受 auto-GC 的 16MiB history 预算限制；r8 的 GC 日志显示每 3 分钟回收 60–400 objects / 几十–290MB，把索引桶从 1.8GB 压回 **~240–680MB** 平台，磁盘 26–29G 稳定；期间 recall/p50 不受影响（r8 前 596 轮 recall 0.9823–0.9889、p50 中位 2.5–2.9ms、segK=1）。
+- 限制与后续：显式 GC 的 `grace_seconds` 是运维可调的读保护窗口，`0` 仅适用于可控基准/维护窗口；生产建议在低峰期用维护窗口脚本或（后续）worker 的受控周期任务执行。same-generation 对象仍按协议等 generation 切换后回收（重训每 ~10 轮一次，因此平台高度由 1–2 个 generation 的 churn 决定），不在本次范围内扩大协议。
+- §67.5 将列 bucket/live/after-GC 三组数字，并注明 auto-GC/分页 GC 在此负载下因 history 预算而 deferred 的事实。
+
+### 67.8 逐数据集基准计划（1000 轮结束后执行）
+
+- 顺序：deep-image-96-angular → sift → glove → gist，每次只跑一个数据集（`.bench/bench.py --datasets <one>`）；
+- 覆盖 python/datafusion/pgwire × index/exact，记录 recall、p50/p99、QPS 等 JSON 到 `/tmp/bench-datasets/<dataset>`，并复制关键结果入库；
+- deep 全量为 9.99M×96（HDF5 3.8GB，索引 ~1GB+），若磁盘/时间不足将如实记录裁剪原因（如受限行数或只跑部分 API）。
