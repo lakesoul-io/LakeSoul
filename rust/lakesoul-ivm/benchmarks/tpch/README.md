@@ -33,11 +33,11 @@ The checked-in set is the first benchmark tranche:
 | `q04` | semi join + aggregate | `derived` (join materialized) |
 | `q05` | 6-table join + aggregate | `derived` (join materialized) |
 | `q06` | single-table global aggregate | `incremental` |
-| `q07` | derived table + 6-table join + aggregate | `derived` (subquery materialized) |
-| `q09` | derived table + 6-table join + aggregate | `derived` (subquery materialized) |
+| `q07` | derived table + 6-table join + aggregate | `derived` (executor rejects, see below) |
+| `q09` | derived table + 6-table join + aggregate | `derived` (executor rejects, see below) |
 | `q10` | 4-table join + aggregate | `derived` (join materialized) |
-| `q12` | 2-table join + conditional aggregate | `derived` (join materialized) |
-| `q14` | 2-table join + conditional aggregate + division | `derived` (projection materialized) |
+| `q12` | 2-table join + conditional aggregate | `derived` (executor rejects, see below) |
+| `q14` | 2-table join + conditional aggregate + division | `derived` (executor rejects, see below) |
 | `q16` | 2-table join + `COUNT(DISTINCT)` + anti join | `derived` (executor rejects, see below) |
 | `q19` | 2-table join + `OR` filter + global aggregate | `derived` (join materialized) |
 
@@ -72,7 +72,8 @@ cargo test --profile test-fast -p postgres-lakesoul --test contracts \
 ```
 
 `LAKESOUL_TPCH_CACHE=1` starts the server with `LAKESOUL_CACHE` on a
-per-run temporary directory.  The cache is not optional for a meaningful IVM
+per-run temporary directory (`LAKESOUL_TPCH_CACHE_SIZE` sets its size, default
+`2GiB`; SF10 needs `16GiB` to keep the per-file key indexes resident).  The cache is not optional for a meaningful IVM
 number: the persistent primary-key lookup keeps its per-file index in that
 cache, and without it every keyed probe falls back to a full state-table scan.
 In that fallback the derived join re-reads the whole source per refresh: an
@@ -96,10 +97,12 @@ measured rounds, on the local RustFS/PostgreSQL setup:
 | Query | Incremental p50 | Full p50 | Speedup |
 |---|---|---|---|
 | `q01` | 5,098 ms | 1,289 ms | 0.25x |
-| `q06` | 454 ms | 560 ms | 1.23x |
 | `q03` | 2,845 ms | 1,368 ms | 0.48x |
+| `q04` | 4,669 ms | 470 ms | 0.10x |
 | `q05` | 2,823 ms | 1,763 ms | 0.62x |
+| `q06` | 454 ms | 560 ms | 1.23x |
 | `q10` | 2,985 ms | 2,035 ms | 0.68x |
+| `q19` | 562 ms | 997 ms | 1.78x |
 
 `q01` is the expected worst case for incremental maintenance.  It mixes `SUM`,
 `AVG` and `COUNT`, so the analyzer keeps it on the row-state multi-aggregate
@@ -109,11 +112,14 @@ changed rows touch all of them and the recompute reads essentially the whole
 `lineitem` state.  A sum/count state per aggregate (rather than per source row)
 would make this delta-proportional; that is future work.
 
-`q06` is the only query that wins.  It has a single global aggregate, the delta
-passes its ship-date/discount/quantity filters, and the full recompute has to
-scan the 6M-row `lineitem` table while the incremental refresh folds 1,000
-rows.  The margin is small (1.23x) because the projected columns are narrow and
-the scan is cheap.
+`q06` is the only single-table query that wins.  It is maintained as a
+row-state multi-aggregate view (the `SELECT 1 AS id` wrapper makes the
+projection computed), so a refresh re-reads the state rows of every affected
+group; with one global group that is the whole state.  The refresh is therefore
+still linear in the source, but it scans the narrow state columns instead of
+the full `lineitem` scan and aggregation, which is where the 1.23x comes from.
+A plain sum/count view (no computed projection) would be delta-proportional;
+that is the aggregate-state work listed below.
 
 `q03`/`q05`/`q10` are correct and materially faster than the uncached runs, but
 they remain slower than one full recompute at this delta size.  Their derived
@@ -122,27 +128,69 @@ with 1,000 changed rows that costs more than a single pass over `lineitem`.
 Their deltas are also small relative to the query filters, so the full
 recompute is already selective.
 
+`q04` is the worst shape: a semi join whose `EXISTS` predicate makes a refresh
+recompute the affected order rows against `lineitem`, and the 1,000 new orders
+plus their 1,000 new line items cost 4.7 s against a 470 ms full query.  It is
+the clearest target for the semi-join maintenance path.
+
+`q19` is the second query that wins (1.78x): a global aggregate over a highly
+selective join, so its row state only holds the few `lineitem`/`part` matches
+that pass the brand/container/size filters, and a refresh folds the 1,000 new
+rows into that small state while the full recompute scans `lineitem`.
+
+### Scale factor
+
+The expectation that a larger table favors incremental maintenance does not
+hold for the current implementation.  `q06` (global aggregate) and `q03`
+(three-table join) at SF1 and SF10, with the same 1,000-row delta per round:
+
+| Query | SF1 | SF10 |
+|---|---|---|
+| `q06` | 1.23x (454 / 560 ms) | 1.56x (3,022 / 4,713 ms) |
+| `q03` | 0.48x (2,845 / 1,368 ms) | 0.38x (21,810 / 8,179 ms) |
+
+`q06` improves only from 1.23x to 1.56x: its row-state multi-aggregate view
+re-reads the state rows of the affected groups, and with one global group that
+is the whole (60M-row) state.  Both sides grow with the table; the refresh wins
+only because it scans narrower columns.
+
+`q03` stays below 1x.  Its refresh grew 7.7x from SF1 to SF10 (2.8 s to 21.8 s)
+while the delta stayed at 1,000 rows, so the keyed join path is still close to
+linear in the source at this size; the full recompute grew 6x in the same
+range.  The derived-join refresh is not yet a large-table strategy.
+
+The SF10 numbers need a larger lookup cache: the per-file key indexes of a
+60M-row source do not fit in the 2 GiB the SF1 runs use.  The first SF10 `q03`
+run with 2 GiB took 83 s (0.08x); with 16 GiB
+(`LAKESOUL_TPCH_CACHE_SIZE=16GiB`) it is 21.8 s.  The 2 GiB figure measures
+index thrash, not the steady state.
+
 The decimal cast matters: `SUM(CAST(price * (1 - discount) AS DECIMAL(18,2)))`
 rounds each row before the sum.  The analyzer used to drop the cast and sum the
 4-decimal products, which differed from the full query by 0.01 in 261 order
 groups at SF1.  The analyzer now preserves a decimal cast and drops only the
 planner's non-decimal numeric coercion.
 
-### `q16` is not maintained end to end
+### Queries that are not maintained end to end
 
-`q16`'s `ps_suppkey NOT IN (SELECT ... FROM supplier ...)` needs the executor
-to materialize a derived anti-join step, and `materialize_derived` only accepts
-inner and left joins:
+The analyzer accepts the shape of every query in the set, but the executor
+still has to materialize the derived steps.  Five queries fail that stage:
 
-```text
-a lookup chain step must be an inner or left join
-```
+| Query | Error | Gap |
+|---|---|---|
+| `q07` | two `n_name` columns collide in the multi-join output; the aliased derived projection also makes the group keys nullable | multi-join output naming, nullable derived keys |
+| `q09` | `GROUP BY expressions need an alias` for `extract(year ...)` | computed group key through a derived projection |
+| `q12` | `a derived view does not expose the column l_orderkey` | derived join drops a source key the conditional aggregate needs |
+| `q14` | `a derived view does not expose the column p_partkey`; the result type is `Float64`, not a decimal | same as `q12`, plus a division type |
+| `q16` | `a lookup chain step must be an inner or left join` | derived anti-join step |
 
-The statement therefore becomes a Tier-2 fallback, and the grouped
-`p_brand`/`p_type`/`p_size` are nullable in the fallback schema while a target
-primary key forces `NOT NULL`, so a keyed target is rejected as well.  `q16` is
-excluded from the measured set; it is the first shape to add when a derived
-anti join is supported.
+`q16` is the clearest case: `ps_suppkey NOT IN (SELECT ... FROM supplier ...)`
+needs a derived anti-join, the statement becomes a Tier-2 fallback, and the
+fallback's nullable `p_brand`/`p_type`/`p_size` cannot match a primary key that
+forces `NOT NULL`, so even the fallback target is rejected.
+
+These five are excluded from the measured set.  They are the next analyzer or
+executor work items, and each error above names the missing piece.
 
 ## Coverage matrix
 
@@ -166,6 +214,6 @@ The matrix has four columns:
 
 Current result: all 12 `ivm-definition` rows are `incremental` or `derived`.
 `derived` is the analyzer's answer; the executor still has to materialize the
-derived step.  `q16` is the first case where it cannot, so its end-to-end
-result is a Tier-2 fallback.  The five measured queries above are the
-end-to-end verified subset.
+derived step.  Seven of the eleven non-`q16` queries are verified end to end
+(`q01`, `q03`, `q04`, `q05`, `q06`, `q10`, `q19`); the other four fail at
+materialization with the errors listed above.

@@ -855,11 +855,15 @@ impl StartupState {
             .stderr(Stdio::from(log_err));
         if let Some(cache_dir) = &self.cache_dir {
             // The IVM keyed lookups keep their per-file index in this cache;
-            // without it every PK probe is a full state-table scan.
+            // without it every PK probe is a full state-table scan.  A larger
+            // scale needs a larger cache to keep the per-file indexes
+            // resident.
+            let size = std::env::var("LAKESOUL_TPCH_CACHE_SIZE")
+                .unwrap_or_else(|_| "2GiB".to_string());
             command
                 .env("LAKESOUL_CACHE", "1")
                 .env("LAKESOUL_CACHE_PATH", cache_dir)
-                .env("LAKESOUL_CACHE_SIZE", "2GiB");
+                .env("LAKESOUL_CACHE_SIZE", size);
         }
         if let Some(workers) = &self.workers {
             command

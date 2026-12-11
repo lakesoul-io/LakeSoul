@@ -44,6 +44,11 @@ enum Delta {
     LineitemAsia1994,
     /// New `lineitem` rows on 1993 Q4 orders, returnflag `R` (Q10 filters).
     LineitemReturning1993,
+    /// New orders in the 1993 Q3 window, each with a line item whose commit
+    /// date precedes its receipt date (Q4 `EXISTS`).
+    OrdersWithDelayedLineitem,
+    /// New `lineitem` rows on a `Brand#12`/`SM CASE` part (Q19).
+    LineitemBrand12,
 }
 
 /// The user-visible columns and DDL of one benchmark query.
@@ -119,13 +124,48 @@ const Q10: BenchQuery = BenchQuery {
     delta: Delta::LineitemReturning1993,
 };
 
-// Q16 is not in the measured set: `NOT IN (SELECT ... FROM supplier ...)`
-// needs a derived anti-join step, and the executor only materializes inner or
-// left joins there, so the statement is a Tier-2 fallback.  Its grouped
-// `p_brand`/`p_type`/`p_size` are nullable in the fallback schema while a
-// target primary key forces NOT NULL, so the fallback target is rejected as
-// well.  See the coverage note in benchmarks/tpch/README.md.
-const QUERIES: [&BenchQuery; 5] = [&Q01, &Q06, &Q03, &Q05, &Q10];
+const Q04: BenchQuery = BenchQuery {
+    name: "q04",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q04.sql"),
+    columns: "o_orderpriority, order_count",
+    ddl: "o_orderpriority TEXT NOT NULL, order_count BIGINT NOT NULL",
+    primary_key: "o_orderpriority",
+    delta: Delta::OrdersWithDelayedLineitem,
+};
+
+// A global aggregate has no key of its own; the constant id keeps the target
+// keyed like Q06, so the refresh writes delete/insert rows merge-on-read can
+// resolve.
+const Q19: BenchQuery = BenchQuery {
+    name: "q19",
+    select: concat!(
+        "SELECT 1 AS id, * FROM (",
+        include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q19.sql"),
+        ") q"
+    ),
+    columns: "id, revenue",
+    ddl: "id BIGINT NOT NULL, revenue DECIMAL(28,2)",
+    primary_key: "id",
+    delta: Delta::LineitemBrand12,
+};
+
+// These TPC-H variants are not in the measured set.  The analyzer accepts
+// their shape but the executor cannot materialize it, or the analyzer itself
+// rejects a step:
+//
+// * `q07`   two nation aliases collide in the multi-join output (`n_name`
+//           materialized twice) and the aliased derived projection makes the
+//           group keys nullable, which a keyed target cannot match;
+// * `q09`   `extract(year ...)` needs a derived projection, whose output
+//           columns are nullable;
+// * `q12`   the derived join does not expose `l_orderkey`, which the
+//           conditional aggregate needs for row identity;
+// * `q14`   the derived join does not expose `p_partkey` (the result is also
+//           `Float64`, not a decimal);
+// * `q16`   a derived anti-join step is not materialized.
+//
+// See the coverage note in benchmarks/tpch/README.md.
+const QUERIES: [&BenchQuery; 7] = [&Q01, &Q06, &Q03, &Q04, &Q05, &Q10, &Q19];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual TPC-H IVM benchmark; materializes the TPC-H fixture"]
@@ -136,6 +176,11 @@ async fn tpch_ivm_refresh_benchmark() -> Result<()> {
             h.lake
                 .batch_execute("SET lakesoul.ivm.enabled = on")
                 .await?;
+            // The harness caps statements at 60 s.  A SF10 keyed refresh can
+            // build the per-file lookup indexes on its first window and take
+            // longer than that; the benchmark measures the statement, so keep
+            // it unbounded.
+            h.lake.batch_execute("SET statement_timeout = 0").await?;
             let rounds = env_usize("LAKESOUL_TPCH_IVM_ROUNDS", 5);
             let warmup = env_usize("LAKESOUL_TPCH_IVM_WARMUP", 1);
             let change_rows = env_usize("LAKESOUL_TPCH_IVM_CHANGE_ROWS", 1_000);
@@ -308,21 +353,32 @@ async fn apply_delta(
     round: usize,
 ) -> Result<()> {
     let lake = format!("lakesoul.{namespace}");
-    let lineitem = |from: &str, orderkey: &str, suppkey: &str, ship: &str| {
+    let dated = |from: &str,
+                 partkey: &str,
+                 orderkey: &str,
+                 suppkey: &str,
+                 ship: &str,
+                 commit: &str,
+                 receipt: &str| {
         format!(
             "INSERT INTO {lake}.lineitem \
-             SELECT {orderkey}, 1 AS l_partkey, {suppkey}, {round} AS l_linenumber, \
+             SELECT {orderkey}, {partkey} AS l_partkey, \
+                    {suppkey} AS l_suppkey, {round} AS l_linenumber, \
                     10.00 AS l_quantity, 1000.00 AS l_extendedprice, \
                     0.06 AS l_discount, 0.02 AS l_tax, 'R' AS l_returnflag, \
                     'F' AS l_linestatus, DATE '{ship}' AS l_shipdate, \
-                    DATE '{ship}' AS l_commitdate, DATE '{ship}' AS l_receiptdate, \
+                    DATE '{commit}' AS l_commitdate, \
+                    DATE '{receipt}' AS l_receiptdate, \
                     'DELIVER IN PERSON' AS l_shipinstruct, 'AIR' AS l_shipmode, \
                     'bench' AS l_comment \
              FROM ({from}) o"
         )
     };
-    let sql = match query.delta {
-        Delta::LineitemAfterMarch1995 => lineitem(
+    let lineitem = |from: &str, orderkey: &str, suppkey: &str, ship: &str| {
+        dated(from, "1", orderkey, suppkey, ship, ship, ship)
+    };
+    let statements: Vec<String> = match query.delta {
+        Delta::LineitemAfterMarch1995 => vec![lineitem(
             &format!(
                 "SELECT o.o_orderkey FROM {lake}.orders o \
                  JOIN {lake}.customer c ON c.c_custkey = o.o_custkey \
@@ -332,8 +388,8 @@ async fn apply_delta(
             "o.o_orderkey",
             "1",
             "1995-06-01",
-        ),
-        Delta::Lineitem1994 => lineitem(
+        )],
+        Delta::Lineitem1994 => vec![lineitem(
             &format!(
                 "SELECT o.o_orderkey FROM {lake}.orders o \
                  WHERE o.o_orderdate < DATE '1995-03-15' LIMIT {rows}"
@@ -341,8 +397,8 @@ async fn apply_delta(
             "o.o_orderkey",
             "1",
             "1994-03-01",
-        ),
-        Delta::LineitemAsia1994 => lineitem(
+        )],
+        Delta::LineitemAsia1994 => vec![lineitem(
             &format!(
                 "SELECT o.o_orderkey, s.s_suppkey FROM (\
                    SELECT o.o_orderkey, c.c_nationkey FROM {lake}.orders o \
@@ -361,8 +417,8 @@ async fn apply_delta(
             "o.o_orderkey",
             "o.s_suppkey",
             "1994-03-01",
-        ),
-        Delta::LineitemReturning1993 => lineitem(
+        )],
+        Delta::LineitemReturning1993 => vec![lineitem(
             &format!(
                 "SELECT o.o_orderkey FROM {lake}.orders o \
                  WHERE o.o_orderdate >= DATE '1993-10-01' \
@@ -371,9 +427,58 @@ async fn apply_delta(
             "o.o_orderkey",
             "1",
             "1994-01-15",
-        ),
+        )],
+        Delta::OrdersWithDelayedLineitem => vec![
+            format!(
+                "INSERT INTO {lake}.orders \
+                 SELECT 900000000 + {round} * 100000 \
+                          + row_number() over (order by c_custkey), \
+                        1, 'O', 1000.00, DATE '1993-08-01', '1-URGENT', \
+                        'Clerk#000000001', 0, 'bench' \
+                 FROM (SELECT c_custkey FROM {lake}.customer \
+                       ORDER BY c_custkey LIMIT {rows}) c"
+            ),
+            format!(
+                "INSERT INTO {lake}.lineitem \
+                 SELECT 900000000 + {round} * 100000 \
+                          + row_number() over (order by c_custkey) \
+                          AS l_orderkey, \
+                        1 AS l_partkey, 1 AS l_suppkey, 1 AS l_linenumber, \
+                        10.00 AS l_quantity, 1000.00 AS l_extendedprice, \
+                        0.06 AS l_discount, 0.02 AS l_tax, \
+                        'R' AS l_returnflag, 'F' AS l_linestatus, \
+                        DATE '1993-07-15' AS l_shipdate, \
+                        DATE '1993-07-20' AS l_commitdate, \
+                        DATE '1993-07-25' AS l_receiptdate, \
+                        'DELIVER IN PERSON' AS l_shipinstruct, \
+                        'AIR' AS l_shipmode, 'bench' AS l_comment \
+                 FROM (SELECT c_custkey FROM {lake}.customer \
+                       ORDER BY c_custkey LIMIT {rows}) c"
+            ),
+        ],
+        Delta::LineitemBrand12 => vec![dated(
+            &format!(
+                "SELECT o.o_orderkey, p.p_partkey FROM (\
+                   SELECT p_partkey FROM {lake}.part \
+                   WHERE p_brand = 'Brand#12' \
+                     AND p_container IN ('SM CASE', 'SM BOX', 'SM PACK', 'SM PKG') \
+                     AND p_size BETWEEN 1 AND 5 LIMIT 1\
+                 ) p \
+                 CROSS JOIN (\
+                   SELECT o_orderkey FROM {lake}.orders LIMIT {rows}\
+                 ) o"
+            ),
+            "o.p_partkey",
+            "o.o_orderkey",
+            "1",
+            "1995-06-01",
+            "1995-06-01",
+            "1995-06-01",
+        )],
     };
-    management.sql(&sql).await?.collect().await?;
+    for statement in statements {
+        management.sql(&statement).await?.collect().await?;
+    }
     Ok(())
 }
 
