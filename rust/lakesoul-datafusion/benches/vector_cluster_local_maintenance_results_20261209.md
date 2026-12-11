@@ -1178,6 +1178,16 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 - 与 worker 托管模式的差别：inline 路径没有 LIRE local COW（`--max-segments-per-cluster` 只约束 worker 维护）、没有 durable mutation 链比例重训；inline 的 `auto` 重建按 cluster 级 delta 比例触发，重训后段数回落到 1–2，但下一轮又累积，20 轮内段数峰值持续上升。
 - 结论：**inline 维护模式不满足本任务的 #1（段数有界）与 #6（recall 不退化）要求**，长跑/生产场景必须使用 worker-owned deferred 模式（`vector_index_maintenance=deferred` + balanced + maintenance worker）；inline 模式目前只适合小规模或短周期写入。recall 下降的根因（多段 + mutation 合并时旧 posting 淘汰/候选校验路径）尚未定位，已列为后续独立任务。
 
+**根因诊断（补充实验）**：用独立脚本复现 inline 20 轮（SIFT 100k，同 benchmark 配置），每轮同时测 `rerank=index` 与 `rerank=exact`，并检查返回 id：
+
+- `rerank=index` recall@100 从 0.9830 单调降到 0.9485（`max_delta_ratio=1.0`），而 **`rerank=exact` 全程 0.9980–0.9995** —— 候选集本身就包含正确答案，**退化发生在 index-only 排序所用的向量/分片上，而不是候选召回或覆盖**；
+- 返回结果无重复 id（dup/query=0），appended 新行几乎不出现在 top-100（随机向量不是 SIFT 查询的近邻，符合预期），排除“重复 posting 占位”与“新行未入索引”两种解释；
+- 被 override 的行的 `self_hit`（用其新向量查询应返回自身 id）在**重建轮**（write_s≈2–3 s）临时跌到 0–8/20，下一轮恢复 20/20 —— inline 的异步重建窗口内 index-only 视图与最新数据不一致；每轮 override 的旧向量在后续轮次仍可能以陈旧分数参与排序，导致 recall 缓慢累积下降；
+- 把 `max_delta_ratio` 从 1.0 调小到 0.2 后 recall 反而更低（round20=0.9158）：更多重建放大该窗口问题，说明“更频繁重建”不是解法；
+- 每 cluster 段数随轮次涨到 6，inline 路径确实没有 LIRE 局部折叠（不做 posting 折叠/mutation 物化），只有 append delta + 偶尔整代重建。
+
+结论：inline 模式的 recall 退化来自「index-only 排序使用的 posting/分数与最新数据不一致，且未做局部折叠」，而候选覆盖本身是完整的（exact rerank 可恢复）。**可行修复**：a) 生产建议不变——长跑走 worker-owned deferred（已满足验收）；b) 若必须支持 inline 长跑，应在 inline 写路径加入同步/异步局部折叠（复用 worker 的 `compact_encoded_cluster` 逻辑），或对 inline 表强制候选重排（exact 验证，性能代价大）；c) 不建议通过调小 `max_delta_ratio` 解决。本轮未实施代码修复，已把上述诊断与方案记录在此。
+
 ### 59.3 p99 尖峰复核：未能复现，判定为共享机器抖动
 
 同配置（SIFT 100k、20 轮、200 query/轮、deferred + worker、settle 等 pressure + maintenance_queue）在当前 HEAD 重跑，结果
@@ -1284,3 +1294,21 @@ Python 侧（本轮部分覆盖）：
 | GC 回收 / 当前 generation packs | 1.48 GB / 2301 objects / 150 packs | 1.48 GB / 2301 objects / 150 packs |
 
 结论：重复探测修复后 **100 轮 p50 全程 2.13–2.58 ms（median 2.26，约为修复前的一半）**、p99 median 7.04 ms（≤14.38 ms），recall/段数/重训节奏与修复前完全一致；同时 `lakesoul-datafusion` 504 个、`postgres-lakesoul`（TZ=UTC）408 个 lib 测试全绿，pgwire `EXPLAIN ANALYZE` 窗口/指标翻倍问题消失。§55 的绝对延迟数字保留为修复前基线，最终数字以本节为准。
+
+## 62. 剩余三项复核记录（inline 根因、writer 字节级埋点、Java/Python 测试环境）
+
+### 62.1 inline recall 退化的根因结论
+
+见 §59.2 末尾“根因诊断”：候选覆盖完整（exact rerank 0.998–0.9995），退化发生在 index-only 排序对陈旧 posting/分数的使用；inline 无 local COW、重建窗口异步且频繁重试会放大问题。修复需在 inline 写路径引入局部折叠或强制候选重排，属于独立设计改动；长跑请使用 worker-owned deferred 模式（已验收）。
+
+### 62.2 严格 writer 字节级写放大（未实施）
+
+现有 §58 的 churn 指标基于 `index_stats` 的对象字节差分。严格口径应统计 writer 实际写出的对象字节（segment + selector + mutation + staging 元数据），可在 vector 发布路径（`vector_index.rs`/`vector_commit.rs` 的 commit 前后）按 `LAKESOUL_VECTOR_PUBLISH_TRACE` 输出累计 `bytes_written`，再由基准脚本按轮汇总。该埋点只增加诊断输出、不改行为，但需要改 writer 代码并重跑基准，本轮未做。
+
+### 62.3 Java/Spark/Flink Maven 与 Python 集成测试环境
+
+- Maven 套件：本机 `mvn` **不存在**，`nix` 不可用（项目文档要求 `nix develop .#jdk11` 提供 Maven/JDK11；当前仅有 JDK17）。因此 Java/Spark/Flink Maven 测试在本环境**无法执行**，不是跳过，而是环境缺失；需要在 nix 环境或 CI 上跑。
+- Python 集成测试：本轮补充运行了无外部服务依赖的向量测试：
+  - `tests/vector/test_catalog_session_options.py` 4 passed；
+  - `tests/vector/test_native_session.py` + `tests/vector/test_vector_index_availability.py` 15 passed / 1 skipped；
+  - 加上此前的纯单测 73 passed 与 validation 29 passed，Python 向量测试的可运行子集全绿；其余需要完整 catalog/对象存储/服务配置的用例仍未跑。
