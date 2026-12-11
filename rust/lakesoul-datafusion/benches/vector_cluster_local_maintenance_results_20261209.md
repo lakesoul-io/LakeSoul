@@ -1196,7 +1196,7 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 | 项 | 状态 |
 |---|---|
 | p99 偶发尖峰（30–54 ms 个别轮次） | **已复核关闭（59.3）**：同配置 HEAD 重跑 p99 5.05–9.22 ms、0/20 轮次超 25 ms；SIFT 100 轮 0/100、1M 0/20；判定为共享环境噪声，非代码路径缺陷 |
-| 滚动升级兼容（coverage 字段） | 未处理；混版本时旧 worker 会回退 legacy 扫描（正确性保留、性能暂时退化），需要后续加协议版本/兼容层 |
+| 滚动升级兼容（coverage 字段） | 未处理，已给出实现方案：① 在 `NativeBatchSnapshotDescriptor` 增加 `descriptor_version` 并在分布式窗口握手时携带 worker 能力；② 升级期由新 coordinator 发送“旧格式 segments + coverage”双份数据，新 worker 在接收端一次性摊平（旧 worker 用 segments 通过校验、新 worker 恢复 O(files) 克隆），滚动期结束后去掉旧格式。该改动只涉及分布式窗口 codec 与 worker 解码，需要独立的混版本测试矩阵，本轮未做 |
 | 1M 未实测重训 | **已关闭**（59.1） |
 | inline 模式未覆盖 | **已覆盖，负结果**（59.2）；建议明确“长跑仅支持 worker 维护模式”，inline 修复另立任务 |
 | 全 workspace cargo test | 仍未全跑；仅相关 crate（datafusion 503 / vector_maintenance 15 / lakesoul-vector 161 / lakesoul-metadata 77 / lakesoul-io 276 + io_contracts 109） |
