@@ -49,11 +49,12 @@ use crate::runtime::{
     approx_distinct_groups_mv_schema_for, approx_percentile_groups_mv_schema_for,
     array_agg_groups_mv_schema_for, bool_agg_groups_mv_schema_for,
     computed_agg_mv_schema_for, cross_join_view_schema_for, decode_data_type,
-    distinct_agg_groups_mv_schema_for, encode_data_type, full_join_view_schema_with_keys,
-    grouping_sets_mv_schema_for, join_view_schema_with_keys,
-    keyed_join_output_primary_keys, keyed_join_view_schema_with_keys,
-    left_aggregate_mv_schema_with_outputs, left_join_view_schema_with_keys,
-    lookup_chain_mv_schema_for, lookup_chain_step_id_column, lookup_join_view_schema_for,
+    distinct_agg_groups_mv_schema_for, encode_data_type, fanout_mv_schema_for,
+    full_join_view_schema_with_keys, grouping_sets_mv_schema_for,
+    join_view_schema_with_keys, keyed_join_output_primary_keys,
+    keyed_join_view_schema_with_keys, left_aggregate_mv_schema_with_outputs,
+    left_join_view_schema_with_keys, lookup_chain_mv_schema_for,
+    lookup_chain_step_id_column, lookup_join_view_schema_for,
     median_groups_mv_schema_for, min_max_groups_mv_schema_for, multi_agg_mv_schema_for,
     multi_agg_mv_state_plan, multi_agg_mv_state_schema_for, multi_agg_partial_plan,
     multi_agg_rows_state_schema_for, multi_agg_state_schema_for,
@@ -2962,6 +2963,9 @@ impl IvmSqlExecutor {
             ViewSpec::Row {
                 source_table_id, ..
             }
+            | ViewSpec::FanOut {
+                source_table_id, ..
+            }
             | ViewSpec::MultiAgg {
                 source_table_id, ..
             } => self.runtime.open_table_by_id(source_table_id).await?.schema,
@@ -3188,6 +3192,20 @@ impl IvmSqlExecutor {
                 .await?
                 .primary_keys
                 .clone(),
+            // A fan-out row's identity is its parent's key plus its
+            // position in the parent's list.
+            ViewSpec::FanOut {
+                source_table_id, ..
+            } => {
+                let mut keys = self
+                    .runtime
+                    .open_table_by_id(source_table_id)
+                    .await?
+                    .primary_keys
+                    .clone();
+                keys.push(crate::table::IVM_FANOUT_POS_COLUMN.to_string());
+                keys
+            }
             // A top-k row's identity is its source primary key.
             // A top-1 view has exactly one row per group, so the partition
             // keys are its identity; a larger limit keeps the source keys.
@@ -4762,6 +4780,25 @@ fn expected_mv_schema(
             output_columns,
             output_exprs,
         )?,
+        ViewSpec::FanOut {
+            source_table_id,
+            payload_columns,
+            element_fields,
+            ..
+        } => {
+            let source = find_table(tables, source_table_id)?;
+            fanout_mv_schema_for(
+                &source.schema,
+                &source.primary_keys,
+                payload_columns,
+                &element_fields
+                    .iter()
+                    .map(|field| {
+                        Ok((field.name.clone(), decode_data_type(&field.result)?))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            )?
+        }
         ViewSpec::UnionAll {
             sources,
             source_column,
@@ -4982,6 +5019,7 @@ fn expected_mv_schema(
 fn spec_filter(spec: &ViewSpec) -> Option<&str> {
     match spec {
         ViewSpec::Row { filter, .. } => filter.as_deref(),
+        ViewSpec::FanOut { filter, .. } => filter.as_deref(),
         ViewSpec::MultiAgg { filter, .. } => filter.as_deref(),
         _ => None,
     }

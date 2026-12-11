@@ -1,8 +1,8 @@
 use crate::error::Result;
 use crate::runtime::{
     BoolAggKind, CompareOp, ComputedAggArg, ComputedAggResult, DistinctAggKind,
-    GroupingColumn, HavingLookupSpec, IVM_AGG_VALUE_COLUMN, IVM_AVG_COLUMN,
-    IVM_COUNT_COLUMN, IVM_HAVING_LOOKUP_COLUMN, IVM_MEDIAN_COLUMN,
+    FanOutFieldSpec, GroupingColumn, HavingLookupSpec, IVM_AGG_VALUE_COLUMN,
+    IVM_AVG_COLUMN, IVM_COUNT_COLUMN, IVM_HAVING_LOOKUP_COLUMN, IVM_MEDIAN_COLUMN,
     IVM_NONNULL_COUNT_COLUMN, IVM_RIGHT_AGG_COLUMN, IVM_SUM_COLUMN, IVM_VALUE_COLUMN,
     JoinKeyExprs, JoinOutputColumn, JoinSide, LeftAggregateOutput, LookupChainColumn,
     LookupChainSource, LookupChainStep, MinMaxKind, MultiAggSpec, MultiJoinColumn,
@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 mod aggregates;
+mod fanout;
 mod joins;
 mod multi_join;
 mod rows;
@@ -43,6 +44,7 @@ mod unions;
 mod windows;
 
 use self::aggregates::*;
+use self::fanout::*;
 use self::joins::*;
 use self::multi_join::*;
 use self::rows::*;
@@ -113,9 +115,18 @@ pub fn analyze_select(
     // whose counted form survived intact.
     let plan = restore_set_operation_joins(&plan)?;
     // A user `UNNEST` is refused outright, even next to a set operation that
-    // alone would fall back.
+    // alone would fall back — except the fan-out shape (one unnest of a list
+    // column or scalar-UDF call over one keyed source), which the analyzer
+    // maintains as its own view kind.
     if plan_contains_unnest(&plan) {
-        return Err(unnest_unsupported());
+        return match try_analyze_fanout(&plan, tables, request) {
+            Some(Ok(spec)) => Ok(AnalyzedView {
+                definition_hash: definition_hash(&spec)?,
+                spec,
+            }),
+            Some(Err(error)) => Err(error),
+            None => Err(unnest_unsupported()),
+        };
     }
     if contains_set_operation_unnest(&plan) {
         // The optimizer reshaped the counted form (an empty side drops the
@@ -1244,10 +1255,12 @@ fn plan_contains_unnest(plan: &LogicalPlan) -> bool {
     found
 }
 
-/// UNNEST is not an incremental shape: the expanded rows need a stable
-/// element position, which neither DataFusion's `Unnest` nor its SQL
-/// `WITH ORDINALITY` form provides.  The supported migration expands the
-/// array upstream into a keyed table.
+/// A general UNNEST is not an incremental shape: the expanded rows need a
+/// stable element position, which neither DataFusion's `Unnest` nor its SQL
+/// `WITH ORDINALITY` form provides.  The one maintained exception is the
+/// fan-out shape recognized by `try_analyze_fanout` (one unnest over one
+/// keyed source, positions assigned by the runtime); every other `UNNEST`
+/// keeps this refusal instead of silently falling back.
 ///
 /// This is a hard error (no [`UnsupportedShape`] attachment): silently
 /// falling back to a full recompute is not acceptable for a fanout operator.

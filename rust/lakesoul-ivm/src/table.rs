@@ -283,6 +283,9 @@ pub fn keyed_state_file_format() -> PhysicalFormat {
 pub const IVM_ROW_KINDS_COLUMN: &str = "rowKinds";
 /// The epoch a materialized view row was written in.
 pub const IVM_EPOCH_COLUMN: &str = "__ivm_epoch";
+/// The position of a fan-out element within its parent row's list: part of
+/// the fan-out materialized view's identity.
+pub const IVM_FANOUT_POS_COLUMN: &str = "__ivm_pos";
 
 /// A handle to an internal LakeSoul table.
 #[derive(Debug, Clone)]

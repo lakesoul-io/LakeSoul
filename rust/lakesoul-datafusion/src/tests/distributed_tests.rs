@@ -5676,6 +5676,291 @@ fn test_distributed_ivm_refresh_writes_and_commits_on_the_coordinator() {
     });
 }
 
+/// A fan-out IVM view over a scalar-UDF list column: bootstrap materializes
+/// one child row per element for committed parents only, an appended
+/// element writes only the new position, and shrinking a parent retracts
+/// the dropped positions. Runs under the distributed-test lock because the
+/// refresh resolves the UDF from the process-wide IVM config snapshot.
+#[cfg(feature = "ivm")]
+#[test]
+fn test_ivm_fanout_view() {
+    use arrow::array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray};
+    use arrow::datatypes::{DataType, Field, Fields, Schema};
+    use datafusion::common::ScalarValue;
+    use datafusion::common::scalar::ScalarStructBuilder;
+    use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+    use datafusion::prelude::SessionContext;
+    use lakesoul_ivm::{
+        IVM_EPOCH_COLUMN, IVM_FANOUT_POS_COLUMN, IVM_ROW_KINDS_COLUMN, IvmRuntime,
+        IvmRuntimeConfig, IvmSqlExecutor, IvmTable, IvmTableOptions,
+        fanout_mv_schema_for,
+    };
+
+    fn fan_udf() -> datafusion::logical_expr::ScalarUDF {
+        let fields = Fields::from(vec![
+            Field::new("pos", DataType::Int64, true),
+            Field::new("val", DataType::Utf8, true),
+        ]);
+        let item = DataType::Struct(fields.clone());
+        let ty = DataType::new_list(item.clone(), true);
+        create_udf(
+            "fan",
+            vec![DataType::Utf8],
+            ty.clone(),
+            Volatility::Immutable,
+            Arc::new(move |args| {
+                let input = args[0].clone().into_array_of_size(match &args[0] {
+                    ColumnarValue::Array(a) => a.len(),
+                    ColumnarValue::Scalar(_) => 1,
+                })?;
+                let strings =
+                    input
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .ok_or_else(|| {
+                            datafusion::common::DataFusionError::Execution(
+                                "fan: expected JSON text".to_string(),
+                            )
+                        })?;
+                let mut lists = Vec::with_capacity(strings.len());
+                for json in strings.iter() {
+                    let values: Vec<String> =
+                        serde_json::from_str(json.ok_or_else(|| {
+                            datafusion::common::DataFusionError::Execution(
+                                "fan: NULL input".to_string(),
+                            )
+                        })?)
+                        .map_err(|error| {
+                            datafusion::common::DataFusionError::Execution(
+                                error.to_string(),
+                            )
+                        })?;
+                    let structs = values
+                        .into_iter()
+                        .enumerate()
+                        .map(|(pos, val)| {
+                            ScalarStructBuilder::new()
+                                .with_scalar(
+                                    fields[0].clone(),
+                                    ScalarValue::Int64(Some(pos as i64)),
+                                )
+                                .with_scalar(
+                                    fields[1].clone(),
+                                    ScalarValue::Utf8(Some(val)),
+                                )
+                                .build()
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    lists.push(ScalarValue::List(ScalarValue::new_list_nullable(
+                        &structs, &item,
+                    )));
+                }
+                match &args[0] {
+                    ColumnarValue::Scalar(_) => {
+                        Ok(ColumnarValue::Scalar(lists.remove(0)))
+                    }
+                    _ if lists.is_empty() => {
+                        Ok(ColumnarValue::Array(arrow::array::new_empty_array(&ty)))
+                    }
+                    _ => Ok(ColumnarValue::Array(ScalarValue::iter_to_array(lists)?)),
+                }
+            }),
+        )
+    }
+
+    async fn append_source(
+        source: &IvmTable,
+        runtime: &IvmRuntime,
+        rows: &[(i64, &str, bool, i64)],
+    ) -> Result<()> {
+        let batch = RecordBatch::try_new(
+            source.schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+                Arc::new(BooleanArray::from(
+                    rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.3).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(vec!["insert"; rows.len()])),
+            ],
+        )?;
+        source.append_batch(runtime.client(), batch).await?;
+        Ok(())
+    }
+
+    async fn mv_rows(
+        mv: &IvmTable,
+        runtime: &IvmRuntime,
+    ) -> Result<Vec<(i64, i64, i64, i64, String, i64)>> {
+        // Read through the IVM table provider: it resolves insert/delete
+        // row-kind pairs, which is how downstream views see the MV.
+        let ctx = SessionContext::new();
+        ctx.register_table(mv.table_name.as_str(), Arc::new(runtime.table_provider(mv)))?;
+        let batches = ctx
+            .sql(&format!(
+                "SELECT k, __ivm_pos, ts, pos, val, __ivm_epoch FROM {}",
+                mv.table_name
+            ))
+            .await?
+            .collect()
+            .await?;
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let col = |name: &str| batch.column_by_name(name).unwrap();
+            let k = col("k").as_any().downcast_ref::<Int64Array>().unwrap();
+            let pos = col(IVM_FANOUT_POS_COLUMN)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let ts = col("ts").as_any().downcast_ref::<Int64Array>().unwrap();
+            let ep = col("pos").as_any().downcast_ref::<Int64Array>().unwrap();
+            let val = col("val").as_any().downcast_ref::<StringArray>().unwrap();
+            let epoch = col(IVM_EPOCH_COLUMN)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    k.value(row),
+                    pos.value(row),
+                    ts.value(row),
+                    ep.value(row),
+                    val.value(row).to_string(),
+                    epoch.value(row),
+                ));
+            }
+        }
+        rows.sort();
+        Ok(rows)
+    }
+
+    run_distributed_test(async {
+        let ctx = SessionContext::new();
+        ctx.register_udf(fan_udf());
+        let config = IvmRuntimeConfig::from_session(&ctx);
+        let runtime = Arc::new(IvmRuntime::from_env_with_config(config).await?);
+        runtime.init_schema().await?;
+        let suffix = uuid::Uuid::new_v4().simple();
+        let dir = std::env::temp_dir().join(format!("lakesoul-ivm-fanout-{suffix}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("arr", DataType::Utf8, true),
+            Field::new("committed", DataType::Boolean, true),
+            Field::new("ts", DataType::Int64, true),
+            Field::new("op", DataType::Utf8, false),
+        ]));
+        let source = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    format!("ivm_fan_src_{suffix}"),
+                    format!("file://{}", dir.join("src").display()),
+                    source_schema,
+                )
+                .with_primary_keys(vec!["k".to_string()])
+                .with_cdc_column("op"),
+            )
+            .await?;
+        let mv = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    format!("ivm_fan_mv_{suffix}"),
+                    format!("file://{}", dir.join("mv").display()),
+                    fanout_mv_schema_for(
+                        &source.schema,
+                        &["k".to_string()],
+                        &["ts".to_string()],
+                        &[
+                            ("pos".to_string(), DataType::Int64),
+                            ("val".to_string(), DataType::Utf8),
+                        ],
+                    )?,
+                )
+                .with_primary_keys(vec![
+                    "k".to_string(),
+                    IVM_FANOUT_POS_COLUMN.to_string(),
+                ])
+                .with_cdc_column(IVM_ROW_KINDS_COLUMN),
+            )
+            .await?;
+        append_source(
+            &source,
+            &runtime,
+            &[(1, r#"["a","b"]"#, true, 10), (2, r#"["x"]"#, false, 20)],
+        )
+        .await?;
+
+        ctx.register_table(
+            source.table_name.as_str(),
+            Arc::new(runtime.table_provider(&source)),
+        )?;
+        ctx.register_table(
+            mv.table_name.as_str(),
+            Arc::new(runtime.table_provider(&mv)),
+        )?;
+        let executor =
+            IvmSqlExecutor::with_shared_runtime(runtime.clone()).with_session(ctx);
+        let statement = format!(
+            "INSERT INTO {} SELECT k, ts, u.pos, u.val \
+             FROM (SELECT *, unnest(fan(arr)) AS u FROM {} WHERE committed) t",
+            mv.table_name, source.table_name
+        );
+        executor.execute(&statement).await?;
+        let rows = mv_rows(&mv, &runtime).await?;
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.0, r.1, r.2, r.3, r.4.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, 0, 10, 0, "a"), (1, 1, 10, 1, "b")],
+            "bootstrap: the uncommitted parent contributes nothing"
+        );
+        let bootstrap_epoch = rows[0].5;
+
+        // Append one element to k=1 (same payload ts): only the new position
+        // is written; the existing rows keep their bootstrap epoch.
+        append_source(&source, &runtime, &[(1, r#"["a","b","c"]"#, true, 10)]).await?;
+        executor.execute(&statement).await?;
+        let rows = mv_rows(&mv, &runtime).await?;
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        let pos2 = rows.iter().find(|r| r.1 == 2).expect("appended element");
+        assert_eq!(pos2.4, "c");
+        assert!(
+            pos2.5 > bootstrap_epoch,
+            "appended row carries the new epoch"
+        );
+        assert_eq!(
+            rows.iter().filter(|r| r.5 == bootstrap_epoch).count(),
+            2,
+            "unchanged positions are not rewritten: {rows:?}"
+        );
+
+        // Shrink k=1 to its first element and commit k=2: retractions and
+        // late-arriving parents both fold in.
+        append_source(
+            &source,
+            &runtime,
+            &[(1, r#"["a"]"#, true, 10), (2, r#"["x","y"]"#, true, 20)],
+        )
+        .await?;
+        executor.execute(&statement).await?;
+        let rows = mv_rows(&mv, &runtime).await?;
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.0, r.1, r.4.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, 0, "a"), (2, 0, "x"), (2, 1, "y")]
+        );
+        Ok(())
+    });
+}
+
 /// A network partition between the coordinator and a worker during a
 /// distributed IVM refresh must fail the statement without publishing rows;
 /// once the link is restored the retry completes the same window.
