@@ -5,7 +5,7 @@
 //! Read-only compaction discovery against the three independently replicated metadata tables.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, Int64Array, StringArray};
@@ -19,6 +19,7 @@ use datafusion::prelude::*;
 use lakesoul_metadata::transfusion::DataFileInfo;
 use lakesoul_metadata_proto::entity::{self, CommitOp, PartitionInfo, TableInfo};
 use serde::Deserialize;
+use tracing::warn;
 use uuid::Uuid;
 
 use super::compaction::CompactionFile;
@@ -136,6 +137,35 @@ fn decode_ids(json: &str) -> Result<Vec<ScalarValue>> {
         .collect()
 }
 
+fn ref_fields() -> Vec<Field> {
+    vec![
+        Field::new("commit_pos", DataType::Int64, true),
+        Field::new("commit_id", DataType::Utf8, true),
+    ]
+}
+
+/// Snapshot expansion with positions: `[{"commit_pos":0,"commit_id":…}, …]` in
+/// snapshot array order. Replay order is snapshot position, and DataFusion's
+/// `UNNEST` has no `WITH ORDINALITY`, so the position travels in the element.
+fn decode_refs(json: &str) -> Result<Vec<ScalarValue>> {
+    let ids: Vec<String> = serde_json::from_str(json).map_err(invalid)?;
+    let fields = ref_fields();
+    ids.into_iter()
+        .enumerate()
+        .map(|(pos, id)| {
+            let id = Uuid::parse_str(&id).map_err(invalid)?.to_string();
+            let values = [ScalarValue::Int64(Some(pos as i64)), id.into()];
+            fields
+                .iter()
+                .zip(values)
+                .fold(ScalarStructBuilder::new(), |builder, (field, value)| {
+                    builder.with_scalar(field.clone(), value)
+                })
+                .build()
+        })
+        .collect()
+}
+
 pub(super) fn register_mirror_functions(ctx: &SessionContext) {
     type Decode = fn(&str) -> Result<Vec<ScalarValue>>;
     for (name, item, decode) in [
@@ -144,6 +174,11 @@ pub(super) fn register_mirror_functions(ctx: &SessionContext) {
             "mirror_file_ops",
             DataType::Struct(op_fields().into()),
             decode_ops as Decode,
+        ),
+        (
+            "mirror_snapshot_refs",
+            DataType::Struct(ref_fields().into()),
+            decode_refs as Decode,
         ),
     ] {
         let ty = DataType::new_list(item.clone(), true);
@@ -244,6 +279,31 @@ fn bucket_count(table: &TableInfo) -> Result<Option<usize>> {
     }
 }
 
+fn snapshot_ids(value: ScalarValue) -> Result<Vec<entity::Uuid>> {
+    let ScalarValue::List(ids) = value else {
+        return Err(invalid("expected UUID list"));
+    };
+    let values = ids.value(0);
+    let strings = values
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or_else(|| invalid("expected UUID strings"))?;
+    strings
+        .iter()
+        .map(|s| {
+            let (high, low) =
+                Uuid::parse_str(s.ok_or_else(|| invalid("NULL snapshot ID"))?)
+                    .map_err(invalid)?
+                    .as_u64_pair();
+            Ok(entity::Uuid { high, low })
+        })
+        .collect()
+}
+
+fn sql_string(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
 impl CompactionCoordinator {
     fn mirror_namespace(&self) -> Result<&str> {
         let namespace = self.config.mirror_namespace.as_str();
@@ -304,25 +364,7 @@ impl CompactionCoordinator {
         for batch in df.collect().await? {
             for i in 0..batch.num_rows() {
                 let row = Row(&batch, i);
-                let ScalarValue::List(ids) = row.value("ids")? else {
-                    return Err(invalid("expected UUID list"));
-                };
-                let values = ids.value(0);
-                let strings = values
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .ok_or_else(|| invalid("expected UUID strings"))?;
-                let snapshot = strings
-                    .iter()
-                    .map(|s| {
-                        let (high, low) = Uuid::parse_str(
-                            s.ok_or_else(|| invalid("NULL snapshot ID"))?,
-                        )
-                        .map_err(invalid)?
-                        .as_u64_pair();
-                        Ok(entity::Uuid { high, low })
-                    })
-                    .collect::<Result<_>>()?;
+                let snapshot = snapshot_ids(row.value("ids")?)?;
                 partitions.push(PartitionInfo {
                     table_id: row.text("table_id")?,
                     partition_desc: row.text("partition_desc")?,
@@ -500,6 +542,238 @@ impl CompactionCoordinator {
         Ok(SnapshotLoad::Ready(Box::new(
             LoadedSnapshot::from_discovery(table, partition.clone(), active_files),
         )))
+    }
+
+    /// All ready head partitions' active files in one SQL pass over the
+    /// mirror (see COMPACTION_DISCOVERY_PLAN.md). Partitions that are not
+    /// ready — missing/uncommitted snapshot commits, duplicate snapshot ids
+    /// or mirror commit rows, missing `table_info` — and ready partitions
+    /// with no active files produce no snapshot. Level/bucket derivation and
+    /// its validation stay in Rust with `load_snapshot`'s semantics; a
+    /// partition failing them is skipped (counted), not fatal to the scan.
+    pub async fn scan_active_snapshots(&self) -> Result<Vec<LoadedSnapshot>> {
+        let mirror_namespace = self.mirror_namespace()?.to_owned();
+        let ns = format!("\"{mirror_namespace}\"");
+        let mut excludes = Vec::new();
+        if !self.config.include_mirror_namespace {
+            excludes.push(format!(
+                "(t.table_namespace IS NULL OR t.table_namespace <> {})",
+                sql_string(&mirror_namespace)
+            ));
+        }
+        for excluded in &self.config.excluded_namespaces {
+            excludes.push(format!(
+                "(t.table_namespace IS NULL OR t.table_namespace <> {})",
+                sql_string(excluded)
+            ));
+        }
+        for (schema, table) in &self.config.excluded_tables {
+            excludes.push(format!(
+                "(t.table_namespace IS NULL OR t.table_name IS NULL \
+                 OR t.table_namespace <> {} OR t.table_name <> {})",
+                sql_string(schema),
+                sql_string(table)
+            ));
+        }
+        let exclude_sql = if excludes.is_empty() {
+            String::new()
+        } else {
+            format!(" AND {}", excludes.join(" AND "))
+        };
+        let sql = format!(
+            "WITH heads AS (
+               SELECT h.table_id, h.partition_desc, h.version, h.commit_op,
+                      h.timestamp, h.snapshot, h.expression, h.domain, h.pinned,
+                      t.table_namespace, t.table_name, t.table_path, t.table_schema,
+                      t.properties, t.partitions, t.domain AS table_domain,
+                      t.creator, t.table_schema_arrow_ipc,
+                      t.table_schema_arrow_ipc_json_hash,
+                      (t.table_id IS NULL) AS table_missing
+               FROM (SELECT p.*, row_number() OVER (PARTITION BY table_id, partition_desc ORDER BY version DESC) AS r
+                     FROM {ns}.partition_info p) h
+               LEFT JOIN {ns}.table_info t ON t.table_id = h.table_id
+               WHERE h.r = 1{exclude_sql}
+             ), refs_raw AS (
+               SELECT h.*, unnest(mirror_snapshot_refs(h.snapshot)) AS sref FROM heads h
+             ), refs AS (
+               SELECT *, sref.commit_pos AS commit_pos, sref.commit_id AS commit_id FROM refs_raw
+             ), joined AS (
+               SELECT r.table_id, r.partition_desc, r.version, r.commit_op, r.timestamp,
+                      r.snapshot, r.expression, r.domain, r.pinned,
+                      r.table_namespace, r.table_name, r.table_path, r.table_schema,
+                      r.properties, r.partitions, r.table_domain, r.creator,
+                      r.table_schema_arrow_ipc, r.table_schema_arrow_ipc_json_hash,
+                      r.table_missing, r.commit_pos, r.commit_id,
+                      c.commit_id AS matched_commit_id, c.committed,
+                      c.file_ops, c.timestamp AS commit_ts
+               FROM refs r
+               LEFT JOIN {ns}.data_commit_info c
+                 ON c.table_id = r.table_id AND c.partition_desc = r.partition_desc
+                AND c.commit_id = r.commit_id
+             ), readiness AS (
+               SELECT table_id, partition_desc,
+                      count(*) AS ref_rows,
+                      count(DISTINCT commit_id) AS distinct_refs,
+                      count(DISTINCT commit_pos) AS distinct_pos,
+                      sum(CASE WHEN matched_commit_id IS NULL THEN 1 ELSE 0 END) AS missing,
+                      sum(CASE WHEN matched_commit_id IS NOT NULL
+                                AND NOT coalesce(committed, false) THEN 1 ELSE 0 END) AS uncommitted,
+                      max(CASE WHEN table_missing THEN 1 ELSE 0 END) AS table_missing
+               FROM joined GROUP BY table_id, partition_desc
+             ), ready AS (
+               SELECT j.* FROM joined j JOIN readiness d
+                 ON d.table_id = j.table_id AND d.partition_desc = j.partition_desc
+               WHERE d.missing = 0 AND d.uncommitted = 0
+                 AND coalesce(d.table_missing, 0) = 0
+                 AND d.ref_rows = d.distinct_refs AND d.ref_rows = d.distinct_pos
+             ), expanded AS (
+               SELECT *, unnest(mirror_file_ops(file_ops)) AS op FROM ready
+             ), ops AS (
+               SELECT *, op.op_pos AS op_pos, op.path AS path, op.file_op AS file_op,
+                      op.size AS size, op.file_exist_cols AS file_exist_cols FROM expanded
+             ), replayed AS (
+               SELECT *, sum(CASE WHEN file_op = 'del' THEN 1 ELSE 0 END)
+                          OVER (PARTITION BY table_id, partition_desc, path
+                                ORDER BY commit_pos, op_pos
+                                ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS later_deletes
+               FROM ops
+             )
+             SELECT table_id, partition_desc, version, commit_op, timestamp,
+                    expression, domain, pinned,
+                    table_namespace, table_name, table_path, table_schema,
+                    properties, partitions, table_domain, creator,
+                    table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash,
+                    mirror_snapshot(snapshot) AS ids,
+                    path, size, file_exist_cols, commit_ts, commit_pos, op_pos
+             FROM replayed WHERE file_op = 'add' AND later_deletes = 0"
+        );
+        struct GroupFile {
+            commit_pos: i64,
+            op_pos: i64,
+            path: String,
+            size: i64,
+            file_exist_cols: String,
+            timestamp: i64,
+        }
+        struct Group {
+            table: TableInfo,
+            partition: PartitionInfo,
+            files: Vec<GroupFile>,
+        }
+        let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();
+        for batch in self.metadata_session.sql(&sql).await?.collect().await? {
+            for i in 0..batch.num_rows() {
+                let row = Row(&batch, i);
+                let key = (row.text("table_id")?, row.text("partition_desc")?);
+                let group = match groups.entry(key) {
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        entry.into_mut()
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let table = TableInfo {
+                            table_id: row.text("table_id")?,
+                            table_namespace: row.text("table_namespace")?,
+                            table_name: row.text("table_name")?,
+                            table_path: row.text("table_path")?,
+                            table_schema: row.text("table_schema")?,
+                            table_schema_arrow_ipc: match row
+                                .value("table_schema_arrow_ipc")?
+                            {
+                                ScalarValue::Binary(v)
+                                | ScalarValue::BinaryView(v)
+                                | ScalarValue::LargeBinary(v) => v.unwrap_or_default(),
+                                _ => return Err(invalid("expected binary Arrow schema")),
+                            },
+                            table_schema_arrow_ipc_json_hash: row
+                                .text("table_schema_arrow_ipc_json_hash")?,
+                            properties: row.text("properties")?,
+                            partitions: row.text("partitions")?,
+                            domain: row.text("table_domain")?,
+                            creator: row.text("creator")?,
+                            pg_schema: String::new(),
+                        };
+                        let partition = PartitionInfo {
+                            table_id: row.text("table_id")?,
+                            partition_desc: row.text("partition_desc")?,
+                            version: i32::try_from(row.value("version")?)?,
+                            snapshot: snapshot_ids(row.value("ids")?)?,
+                            commit_op: CommitOp::from_str_name(&row.text("commit_op")?)
+                                .ok_or_else(|| invalid("invalid commit_op"))?
+                                as i32,
+                            timestamp: row.i64("timestamp")?,
+                            expression: row.text("expression")?,
+                            domain: row.text("domain")?,
+                            pinned: bool::try_from(row.value("pinned")?)?,
+                        };
+                        entry.insert(Group {
+                            table,
+                            partition,
+                            files: Vec::new(),
+                        })
+                    }
+                };
+                group.files.push(GroupFile {
+                    commit_pos: row.i64("commit_pos")?,
+                    op_pos: row.i64("op_pos")?,
+                    path: row.text("path")?,
+                    size: row.i64("size")?,
+                    file_exist_cols: row.text("file_exist_cols")?,
+                    timestamp: row.i64("commit_ts")?,
+                });
+            }
+        }
+        let mut snapshots = Vec::with_capacity(groups.len());
+        for group in groups.into_values() {
+            let built = (|group: &Group| -> Result<LoadedSnapshot> {
+                let buckets = bucket_count(&group.table)?;
+                let mut files: Vec<&GroupFile> = group.files.iter().collect();
+                files.sort_by_key(|file| (file.commit_pos, file.op_pos));
+                let mut active_files = Vec::with_capacity(files.len());
+                for file in files {
+                    let level = file_level(&group.table.table_path, &file.path)?;
+                    let filename = file.path.rsplit('/').next().unwrap_or_default();
+                    let bucket_id =
+                        DataFileInfo::parse_bucket_id(filename).filter(|id| *id >= 0);
+                    if let Some(count) = buckets
+                        && bucket_id.is_none_or(|id| id as usize >= count)
+                    {
+                        return Err(invalid(format!(
+                            "invalid compaction bucket for {} (table {})",
+                            file.path, group.table.table_id
+                        )));
+                    }
+                    active_files.push(CompactionFile {
+                        level,
+                        file: DataFileInfo {
+                            bucket_id,
+                            path: file.path.clone(),
+                            file_op: "add".into(),
+                            size: file.size,
+                            file_exist_cols: file.file_exist_cols.clone(),
+                            modification_time: file.timestamp,
+                            partition_desc: group.partition.partition_desc.clone(),
+                        },
+                    });
+                }
+                // Preserve every surviving add, including repeated paths, as in Spark replay.
+                active_files.sort_by_key(|file| Reverse(file.level));
+                Ok(LoadedSnapshot::from_discovery(
+                    group.table.clone(),
+                    group.partition.clone(),
+                    active_files,
+                ))
+            })(&group);
+            match built {
+                Ok(snapshot) => snapshots.push(snapshot),
+                Err(error) => {
+                    metrics::counter!("lakesoul_compaction_invalid_partitions_total")
+                        .increment(1);
+                    warn!(table = %group.table.table_id, partition = %group.partition.partition_desc, %error,
+                          "skipping compaction partition with invalid active files");
+                }
+            }
+        }
+        Ok(snapshots)
     }
 }
 
@@ -1031,6 +1305,206 @@ mod tests {
                 (0, expected(z, 2, 17, "id,z", 200)),
                 (0, expected(b, 0, 23, "id,b", 100)),
             ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_scan_matches_per_partition_replay_and_gates_readiness() -> Result<()> {
+        const THIRD: &str = "00000000-0000-0000-0000-0000000000ac";
+        const MISSING: &str = "00000000-0000-0000-0000-0000000000aa";
+        const UNCOMMITTED: &str = "00000000-0000-0000-0000-0000000000ab";
+        let ctx = Arc::new(SessionContext::new());
+        ctx.sql("CREATE SCHEMA lakesoul_meta")
+            .await?
+            .collect()
+            .await?;
+        ctx.sql(
+            "CREATE TABLE lakesoul_meta.table_info (table_id VARCHAR, table_namespace VARCHAR, \
+             table_name VARCHAR, table_path VARCHAR, table_schema VARCHAR, properties VARCHAR, \
+             partitions VARCHAR, domain VARCHAR, creator VARCHAR, \
+             table_schema_arrow_ipc BYTEA, table_schema_arrow_ipc_json_hash VARCHAR)",
+        )
+        .await?
+        .collect()
+        .await?;
+        ctx.sql(
+            "INSERT INTO lakesoul_meta.table_info VALUES \
+             ('t1','sales','orders','path','{}','{\"hashBucketNum\":\"4\"}',';id','public','owner',NULL,''), \
+             ('t2','sales','users','upath','{}','{\"hashBucketNum\":\"4\"}',';id','public','owner',NULL,'')",
+        )
+        .await?
+        .collect()
+        .await?;
+        ctx.sql(&format!(
+            "CREATE TABLE lakesoul_meta.partition_info AS SELECT \
+             table_id, partition_desc, CAST(version AS INT) AS version, \
+             'AppendCommit' AS commit_op, CAST(1 AS BIGINT) AS timestamp, snapshot, \
+             '' AS expression, 'public' AS domain, false AS pinned \
+             FROM (VALUES \
+               ('t1','-5',1,'[\"{FIRST}\"]'), \
+               ('t1','-5',2,'[\"{FIRST}\",\"{SECOND}\"]'), \
+               ('t1','day=missing',1,'[\"{MISSING}\"]'), \
+               ('t1','day=uncommitted',1,'[\"{UNCOMMITTED}\"]'), \
+               ('t1','day=empty',1,'[]'), \
+               ('t2','-5',1,'[\"{THIRD}\"]')) v(table_id, partition_desc, version, snapshot)"
+        ))
+        .await?
+        .collect()
+        .await?;
+        let add = |path: &str, size: i64, cols: &str| serde_json::json!({"file_op":"add","path":path,"size":size,"file_exist_cols":cols});
+        let del = |path: &str| serde_json::json!({"file_op":"del","path":path});
+        let first = serde_json::json!([
+            add("path/a_0000.parquet", 10, "id"),
+            add("path/compactdir1/b_0001.parquet", 11, "id"),
+        ]);
+        let second = serde_json::json!([
+            del("path/a_0000.parquet"),
+            add("path/a_0000.parquet", 31, "id,updated"),
+            add("path/c_0002.parquet", 12, "id"),
+        ]);
+        let third = serde_json::json!([add("upath/x_0003.parquet", 13, "id")]);
+        ctx.sql(&format!(
+            "CREATE TABLE lakesoul_meta.data_commit_info AS SELECT \
+             table_id, partition_desc, commit_id, committed, CAST(ts AS BIGINT) AS timestamp, file_ops \
+             FROM (VALUES \
+               ('t1','-5','{FIRST}',true,10,'{first}'), \
+               ('t1','-5','{SECOND}',true,20,'{second}'), \
+               ('t1','day=uncommitted','{UNCOMMITTED}',false,30,'invalid until committed'), \
+               ('t2','-5','{THIRD}',true,40,'{third}')) \
+             v(table_id, partition_desc, commit_id, committed, ts, file_ops)"
+        ))
+        .await?
+        .collect()
+        .await?;
+
+        let coordinator =
+            CompactionCoordinator::new(ctx.clone(), DiscoveryConfig::default());
+        let snapshots = coordinator.scan_active_snapshots().await?;
+        let keys: Vec<_> = snapshots
+            .iter()
+            .map(|s| {
+                (
+                    s.table().table_id.as_str(),
+                    s.partition().partition_desc.as_str(),
+                )
+            })
+            .collect();
+        // Missing/uncommitted heads are gated out, the empty head produces no
+        // snapshot, and the undecodable uncommitted file_ops never reaches
+        // the decoder (the scan above succeeded).
+        assert_eq!(keys, vec![("t1", "-5"), ("t2", "-5")]);
+
+        // Equivalence with the per-partition oracle for the same head.
+        let candidates = coordinator.scan_candidates().await?;
+        let head = candidates
+            .iter()
+            .find(|p| p.table_id == "t1" && p.partition_desc == "-5")
+            .expect("t1 head");
+        let SnapshotLoad::Ready(oracle) = coordinator.load_snapshot(head).await? else {
+            panic!("oracle snapshot should be complete");
+        };
+        let scanned = &snapshots[0];
+        assert_eq!(scanned.active_files(), oracle.active_files());
+        assert_eq!(scanned.partition(), oracle.partition());
+        let actual: Vec<_> = scanned
+            .active_files()
+            .iter()
+            .map(|f| {
+                (
+                    f.level,
+                    f.file.path.as_str(),
+                    f.file.bucket_id,
+                    f.file.size,
+                    f.file.modification_time,
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                (1, "path/compactdir1/b_0001.parquet", Some(1), 11, 10),
+                (0, "path/a_0000.parquet", Some(0), 31, 20),
+                (0, "path/c_0002.parquet", Some(2), 12, 20),
+            ]
+        );
+
+        // Excluded namespaces filter inside the scan SQL.
+        let excluded = CompactionCoordinator::new(
+            ctx.clone(),
+            DiscoveryConfig {
+                excluded_namespaces: ["sales".to_string()].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        assert!(excluded.scan_active_snapshots().await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn full_scan_skips_partitions_with_invalid_buckets() -> Result<()> {
+        let ctx = Arc::new(SessionContext::new());
+        ctx.sql("CREATE SCHEMA lakesoul_meta")
+            .await?
+            .collect()
+            .await?;
+        ctx.sql(
+            "CREATE TABLE lakesoul_meta.table_info (table_id VARCHAR, table_namespace VARCHAR, \
+             table_name VARCHAR, table_path VARCHAR, table_schema VARCHAR, properties VARCHAR, \
+             partitions VARCHAR, domain VARCHAR, creator VARCHAR, \
+             table_schema_arrow_ipc BYTEA, table_schema_arrow_ipc_json_hash VARCHAR)",
+        )
+        .await?
+        .collect()
+        .await?;
+        ctx.sql(
+            "INSERT INTO lakesoul_meta.table_info VALUES \
+             ('t','sales','orders','path','{}','{\"hashBucketNum\":\"4\"}',';id','public','owner',NULL,'')",
+        )
+        .await?
+        .collect()
+        .await?;
+        ctx.sql(&format!(
+            "CREATE TABLE lakesoul_meta.partition_info AS SELECT 't' AS table_id, \
+             partition_desc, CAST(1 AS INT) AS version, 'AppendCommit' AS commit_op, \
+             CAST(1 AS BIGINT) AS timestamp, '[\"{FIRST}\"]' AS snapshot, \
+             '' AS expression, 'public' AS domain, false AS pinned \
+             FROM (VALUES ('-5'), ('day=bad')) v(partition_desc)"
+        ))
+        .await?
+        .collect()
+        .await?;
+        let good = serde_json::json!([{"file_op":"add","path":"path/a_0000.parquet","size":1,"file_exist_cols":"id"}]);
+        let bad = serde_json::json!([{"file_op":"add","path":"path/nobucket.parquet","size":1,"file_exist_cols":"id"}]);
+        ctx.sql(&format!(
+            "CREATE TABLE lakesoul_meta.data_commit_info AS SELECT 't' AS table_id, \
+             partition_desc, '{FIRST}' AS commit_id, true AS committed, \
+             CAST(1 AS BIGINT) AS timestamp, file_ops \
+             FROM (VALUES ('-5','{good}'), ('day=bad','{bad}')) v(partition_desc, file_ops)"
+        ))
+        .await?
+        .collect()
+        .await?;
+
+        let coordinator =
+            CompactionCoordinator::new(ctx.clone(), DiscoveryConfig::default());
+        let snapshots = coordinator.scan_active_snapshots().await?;
+        let keys: Vec<_> = snapshots
+            .iter()
+            .map(|s| s.partition().partition_desc.as_str())
+            .collect();
+        assert_eq!(keys, vec!["-5"], "only the valid partition survives");
+
+        // The legacy path reports the same partition as an error.
+        let candidates = coordinator.scan_candidates().await?;
+        let bad_head = candidates
+            .iter()
+            .find(|p| p.partition_desc == "day=bad")
+            .expect("bad head");
+        let error = coordinator.load_snapshot(bad_head).await.unwrap_err();
+        assert!(
+            error.to_string().contains("invalid compaction bucket"),
+            "{error}"
         );
         Ok(())
     }
