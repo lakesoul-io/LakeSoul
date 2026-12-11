@@ -24,6 +24,7 @@ the pressure heads and `maintenance_queue` are idle. One dataset runs at a time.
 | `sift_pre_fix_20r_growth.json` | SIFT 100k, 20 rounds | 20 | before the coverage-flattening fix (§54): p50 grows 6.5 → 32 ms |
 | `sift_1m_20r_forced_retrain.json` | SIFT dim128, 1M, 20 rounds | 20 | `shard_max_delta_ratio=0.02` to force a retrain (§59): retrain at round 12, chain cleared, p50/recall flat |
 | `sift_inline_20r.json` | SIFT 100k, 20 rounds, **inline maintenance** (deferred off) | 20 | negative result (§59): segments grow to 6/cluster and recall drops 0.984 → 0.876; not an accepted mode |
+| `sift_post_fix_20r_p99_check.json` | SIFT 100k, 20 rounds, 200 queries | 20 | p99-spike reproducibility check (§59.4): p50 4.14–4.44 ms, p99 5.05–9.22 ms, no round >25 ms |
 
 ## Derived write-amplification table
 

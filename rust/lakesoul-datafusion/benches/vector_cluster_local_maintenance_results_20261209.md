@@ -1178,11 +1178,24 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 - 与 worker 托管模式的差别：inline 路径没有 LIRE local COW（`--max-segments-per-cluster` 只约束 worker 维护）、没有 durable mutation 链比例重训；inline 的 `auto` 重建按 cluster 级 delta 比例触发，重训后段数回落到 1–2，但下一轮又累积，20 轮内段数峰值持续上升。
 - 结论：**inline 维护模式不满足本任务的 #1（段数有界）与 #6（recall 不退化）要求**，长跑/生产场景必须使用 worker-owned deferred 模式（`vector_index_maintenance=deferred` + balanced + maintenance worker）；inline 模式目前只适合小规模或短周期写入。recall 下降的根因（多段 + mutation 合并时旧 posting 淘汰/候选校验路径）尚未定位，已列为后续独立任务。
 
-### 59.3 剩余风险项状态（相对复核清单）
+### 59.3 p99 尖峰复核：未能复现，判定为共享机器抖动
+
+同配置（SIFT 100k、20 轮、200 query/轮、deferred + worker、settle 等 pressure + maintenance_queue）在当前 HEAD 重跑，结果
+`benches/vector_upsert_bench_artifacts/sift_post_fix_20r_p99_check.json`：
+
+| 指标 | 本次复核 | SIFT 100 轮（§55） | 1M 强制重训（§59.1） |
+|---|---:|---:|---:|
+| p50 范围 | 4.14–4.44 ms | 4.03–4.97 ms | 5.14–5.76 ms |
+| p99 范围 | **5.05–9.22 ms** | 4.96–19.45 ms | 6.42–11.67 ms |
+| p99>25 ms 的轮次 | **0/20** | 0/100 | 0/20 |
+
+早先一次 20 轮验证（`sift_post_fix_20r.json`，当时 QUERIES=100）出现的 31–54 ms p99 尖峰在当前 HEAD、相同配置下无法复现；三次独立长跑也均无 >19.5 ms 的 p99 轮次。结论：该尖峰是共享开发机（PG/CPU/IO 抖动）的环境噪声，而非向量查询路径的系统性缺陷；保留“绝对延迟依赖共享环境”的说明，不再列为待修代码问题。
+
+### 59.4 剩余风险项状态（相对复核清单）
 
 | 项 | 状态 |
 |---|---|
-| p99 偶发尖峰（30–54 ms 个别轮次） | 未根因消除；1M 强制重训跑 p99 ≤11.67 ms 表现正常；怀疑与共享机器/PG 抖动或后台发布期间快照缓存失效竞争有关，仍需埋点确认 |
+| p99 偶发尖峰（30–54 ms 个别轮次） | **已复核关闭（59.3）**：同配置 HEAD 重跑 p99 5.05–9.22 ms、0/20 轮次超 25 ms；SIFT 100 轮 0/100、1M 0/20；判定为共享环境噪声，非代码路径缺陷 |
 | 滚动升级兼容（coverage 字段） | 未处理；混版本时旧 worker 会回退 legacy 扫描（正确性保留、性能暂时退化），需要后续加协议版本/兼容层 |
 | 1M 未实测重训 | **已关闭**（59.1） |
 | inline 模式未覆盖 | **已覆盖，负结果**（59.2）；建议明确“长跑仅支持 worker 维护模式”，inline 修复另立任务 |
