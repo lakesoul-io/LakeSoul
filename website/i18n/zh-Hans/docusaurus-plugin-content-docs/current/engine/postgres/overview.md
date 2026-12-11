@@ -76,7 +76,7 @@ cargo run -p lakesoul -- pg_endpoint --port 5433 \
 | 领域 | 支持 |
 | --- | --- |
 | **连接** | PostgreSQL wire protocol、simple 与 extended query protocol、`pg_catalog`、`psql \d` |
-| **DDL** | `CREATE TABLE`、`DROP TABLE`、向量/文本索引的 `CREATE INDEX`、`REINDEX TABLE`、主键、`PARTITIONED BY`、`WITH (...)` 选项 |
+| **DDL** | `CREATE DATABASE [IF NOT EXISTS]`、`CREATE SCHEMA [IF NOT EXISTS]`、删除空 schema 的 `DROP SCHEMA`、`CREATE TABLE`/`CREATE TABLE AS`/`CREATE VIEW`、`DROP TABLE`/`DROP VIEW`、向量/文本索引的 `CREATE INDEX`、`REINDEX TABLE`、主键、`PARTITIONED BY`、`WITH (...)` 选项 |
 | **写入** | `INSERT ... VALUES`（含 `RETURNING`）、`INSERT ... SELECT`、`COPY ... FROM STDIN`、主键表上的 `UPDATE`（CDC 写 tombstone 加新行）、`DELETE`（CDC tombstone、分区清空和分区重写）、`TRUNCATE`（含 `PARTITION (...)`）、`ON CONFLICT DO NOTHING`、通用 `ON CONFLICT ... DO UPDATE`（部分列、表达式和 conflict `WHERE`） |
 | **查询** | DataFusion SQL 表面，包括 join、聚合、窗口、CTE 和集合运算 |
 | **检索** | 兼容 pgvector 的向量操作符、BM25 的 `text_score` |
@@ -84,19 +84,20 @@ cargo run -p lakesoul -- pg_endpoint --port 5433 \
 | **订阅** | `CREATE/DROP/ALTER SUBSCRIPTION` 把 PostgreSQL logical replication 或 MySQL binlog 的变更写入 LakeSoul CDC 表，支持受管快照、schema evolution 和多表订阅 |
 | **后台查询** | `lakesoul_submit` 让长 `SELECT` / `INSERT ... SELECT` 脱离提交连接运行，之后可按 query id 轮询、取结果和取消 |
 | **事务** | Autocommit 和显式事务块；`READ COMMITTED`；写入使用 deferred publication；失败事务恢复 |
-| **目录** | 一个 database 映射一个 LakeSoul namespace；用户表在 `public` |
+| **目录** | 一个 database 映射一个 LakeSoul namespace；`public` 是共享读写层，自定义 schema 仅 PostgreSQL 可见；未限定 relation 名遵循 `search_path`；见[目录与 Schema](catalog.md) |
 
 ## 不支持
 
-`COPY ... TO` 文件、`COPY ... FROM` 文件、`CREATE TABLE AS`、`CREATE TEMP TABLE`、`DELETE ... USING`、非 `READ COMMITTED` 隔离级别，以及多语句 simple-query batch 里的写入，都会以 SQLSTATE `0A000` 被拒绝。显式事务块里的写入使用 deferred publication；Phase 1 中非 CDC `DELETE` 重写和 `TRUNCATE` 在事务块内会被拒绝。完整列表见[兼容性矩阵](compatibility.md)。
+`COPY ... TO` 文件、`COPY ... FROM` 文件、`DROP DATABASE`、`DROP SCHEMA ... CASCADE`、`DELETE ... USING`、非 `READ COMMITTED` 隔离级别，以及多语句 simple-query batch 里的写入，都会以 SQLSTATE `0A000` 被拒绝。显式事务块里的写入使用 deferred publication；Phase 1 中非 CDC `DELETE` 重写和 `TRUNCATE` 在事务块内会被拒绝。完整列表见[兼容性矩阵](compatibility.md)。
 
 ## 下一步
 
+- [目录与 Schema](catalog.md)
 - [DDL](ddl.md)
 - [写入与 Upsert](insert-and-upsert.md)
 - [DELETE 与 TRUNCATE](delete-and-truncate.md)
 - [COPY](copy.md)
-- [事务与目录](transactions-and-catalog.md)
+- [事务](transactions-and-catalog.md)
 - [PostgreSQL 订阅](subscription.md)
 - [后台查询](detached-queries.md)
 - [兼容性](compatibility.md)

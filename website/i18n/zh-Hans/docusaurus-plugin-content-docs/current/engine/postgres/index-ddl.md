@@ -16,6 +16,10 @@ LakeSoul 的向量索引和文本索引都声明在表上，作为派生对象�
 建表、建索引和查询。Python 和 Spark 使用同一组表属性；对应 API 见
 [向量检索 API](../vector-search/api.md) 和[全文检索](../full-text-search/overview.md)。
 
+索引是表所在 schema 中的 relation。`CREATE INDEX` 把索引建在表的 schema 中；
+`DROP INDEX` 和 `REINDEX INDEX` 按会话 `search_path` 解析未限定的索引名。见
+[目录与 Schema](catalog.md)。
+
 ## 建表
 
 向量索引需要主键和向量列；文本索引需要主键和文本列。可以在
@@ -173,6 +177,7 @@ SELECT lakesoul_drop_vector_index(
 
 ## 另见
 
+- [目录与 Schema](catalog.md) —— database、schema 和 `search_path` 解析。
 - [PostgreSQL DDL](ddl.md) — 普通建表和列 DDL。
 - [向量检索 API](../vector-search/api.md) — Python、SQL 和 pgwire 检索。
 - [全文检索](../full-text-search/overview.md) — 文本索引和 BM25 API。

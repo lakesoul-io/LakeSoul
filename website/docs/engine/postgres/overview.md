@@ -104,7 +104,7 @@ for the metadata database and the first table.
 | Area | Support |
 | --- | --- |
 | **Connectivity** | PostgreSQL wire protocol, simple and extended query protocol, `pg_catalog`, `psql \d` |
-| **DDL** | `CREATE TABLE`, `DROP TABLE`, `CREATE INDEX` for vector/text indexes, `REINDEX TABLE`, primary keys, `PARTITIONED BY`, `WITH (...)` options |
+| **DDL** | `CREATE DATABASE [IF NOT EXISTS]`, `CREATE SCHEMA [IF NOT EXISTS]`, `DROP SCHEMA` for empty schemas, `CREATE TABLE`/`CREATE TABLE AS`/`CREATE VIEW`, `DROP TABLE`/`DROP VIEW`, `CREATE INDEX` for vector/text indexes, `REINDEX TABLE`, primary keys, `PARTITIONED BY`, `WITH (...)` options |
 | **Writes** | `INSERT ... VALUES` (including `RETURNING`), `INSERT ... SELECT`, `COPY ... FROM STDIN`, `UPDATE` on primary-key tables (CDC writes a tombstone plus a new row), `DELETE` (CDC tombstones, partition clears and rewrites), `TRUNCATE` (including `PARTITION (...)`), `ON CONFLICT DO NOTHING`, general `ON CONFLICT ... DO UPDATE` (partial columns, expressions and conflict `WHERE`) |
 | **Queries** | The DataFusion SQL surface, including joins, aggregates, windows, CTEs and set operations |
 | **Search** | pgvector-compatible vector operators, `text_score` for BM25 |
@@ -112,24 +112,25 @@ for the metadata database and the first table.
 | **Subscriptions** | `CREATE/DROP/ALTER SUBSCRIPTION` replicates PostgreSQL logical replication or MySQL binlog changes into LakeSoul CDC tables, with managed snapshots, schema evolution and multi-table subscriptions |
 | **Detached queries** | `lakesoul_submit` runs a long `SELECT` or `INSERT ... SELECT` outside the submitting connection; poll, fetch and cancel it by query id |
 | **Transactions** | Autocommit and explicit blocks; `READ COMMITTED`; deferred publication for writes; failed-transaction recovery |
-| **Isolation** | One database maps to one LakeSoul namespace; user tables live in `public` |
+| **Catalog** | One database maps to one LakeSoul namespace; `public` is the shared read/write layer; custom schemas are PostgreSQL-only; unqualified relation names follow `search_path`; see [Catalog and schemas](catalog.md) |
 
 ## What does not
 
-`COPY ... TO` a file, `COPY ... FROM` a file, `CREATE TABLE AS`,
-`CREATE TEMP TABLE`, `DELETE ... USING`, non-`READ COMMITTED` isolation, and
-writes inside a multi-statement simple-query batch are refused with SQLSTATE
+`COPY ... TO` a file, `COPY ... FROM` a file, `DROP DATABASE`,
+`DROP SCHEMA ... CASCADE`, `DELETE ... USING`, non-`READ COMMITTED` isolation,
+and writes inside a multi-statement simple-query batch are refused with SQLSTATE
 `0A000`. Writes inside an explicit block use deferred publication; a non-CDC
 `DELETE` rewrite and `TRUNCATE` are refused there in Phase 1. See the
 [compatibility matrix](compatibility.md) for the full list.
 
 ## Next
 
+- [Catalog and schemas](catalog.md)
 - [DDL](ddl.md)
 - [Insert and upsert](insert-and-upsert.md)
 - [DELETE and TRUNCATE](delete-and-truncate.md)
 - [COPY](copy.md)
-- [Transactions and catalog](transactions-and-catalog.md)
+- [Transactions](transactions-and-catalog.md)
 - [PostgreSQL subscriptions](subscription.md)
 - [Detached queries](detached-queries.md)
 - [Compatibility](compatibility.md)

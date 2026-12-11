@@ -11,7 +11,7 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-PostgreSQL 前端支持 `CREATE TABLE`、`CREATE TABLE AS`、会话级临时表、`CREATE VIEW` 和 `DROP TABLE`/`DROP VIEW`。持久表通过 LakeSoul catalog 创建；`CREATE TABLE` 和 `CREATE TABLE AS` 需要服务端配置 warehouse 位置（`--warehouse-prefix`）。
+PostgreSQL 前端支持 `CREATE TABLE`、`CREATE TABLE AS`、会话级临时表、`CREATE VIEW` 和 `DROP TABLE`/`DROP VIEW`。database/schema DDL、以及未限定 `CREATE TABLE` 使用哪个 schema，见[目录与 Schema](catalog.md)。持久表通过 LakeSoul catalog 创建；`CREATE TABLE` 和 `CREATE TABLE AS` 需要服务端配置 warehouse 位置（`--warehouse-prefix`）。
 
 ## CREATE TABLE
 
@@ -65,7 +65,7 @@ SELECT id, md5(id::text) AS dbt_scd_id, valid_to FROM source;
 
 `CREATE TEMP TABLE` 创建会话级临时表：
 
-- 位于 `pg_temp` schema，未限定名会遮蔽 `public` 中的同名表；
+- 位于 `pg_temp` schema，未限定名会遮蔽 search path 中的同名表；
 - 不写 LakeSoul metadata，其他会话和其他引擎看不到；
 - 数据以 Parquet 文件存放在服务端临时目录（`--temp-dir` 或
   `LAKESOUL_PG_TEMP_DIR`）；
