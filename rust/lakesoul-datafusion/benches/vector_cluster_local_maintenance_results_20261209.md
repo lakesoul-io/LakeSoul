@@ -1266,6 +1266,21 @@ Python 侧（本轮部分覆盖）：
 
 约 **1.85×** 的 warm 延迟下降，recall 与段数结论不变（`max_cluster_segments=1`）。§54–§60 中所有此前基线的 p50 均为此修复前测量，属**保守上界**（结论“p50 不随轮次增长”等仍成立）。
 
-### 61.3 100 轮复跑
+### 61.3 修复后 SIFT 100 轮复跑（完整通过）
 
-修复后已重新启动 SIFT 100 轮基准（同配置），用于刷新 §55 的绝对延迟数字；结果将在完成后补入本节（若环境中断则在下次运行补齐）。
+同配置重跑 SIFT 100k、100 轮（100k→200k 行、200 query/轮、warmup 32、settle 等维护队列空闲）；结果
+`benches/vector_upsert_bench_artifacts/sift_100r_post_dedup_fix.json`（EXIT=0，最终 rebuild + GC 均成功）。
+
+| 指标 | 修复前（§55） | 修复后（本节） |
+|---|---:|---:|
+| baseline p50 / p99 / recall | 4.14 / 4.68 / 0.9830 | **2.17 / 2.58 / 0.9830** |
+| 100 轮 p50 min / median / max | 4.03 / 4.19 / 4.97 ms | **2.13 / 2.26 / 2.58 ms** |
+| 100 轮 p99 min / median / max | 4.96 / 11.45 / 19.45 ms | **2.53 / 7.04 / 14.38 ms** |
+| recall min–max（最终） | 0.9824–0.9858（0.9849） | 0.9824–0.9858（0.9849） |
+| max seg/cluster；strictly_exceeds_k | 1；False | 1；False |
+| generation 变化 / mutation 峰值 | 10 次重训；36 | 10 次重训（gens 1..11）；36 |
+| after rebuild p50 / p99 / recall | 4.52 / 13.35 / 0.9847 | **2.52 / 8.38 / 0.9847** |
+| after GC p50 / p99 / recall | 4.38 / 13.43 / 0.9847 | **2.72 / 10.61 / 0.9847** |
+| GC 回收 / 当前 generation packs | 1.48 GB / 2301 objects / 150 packs | 1.48 GB / 2301 objects / 150 packs |
+
+结论：重复探测修复后 **100 轮 p50 全程 2.13–2.58 ms（median 2.26，约为修复前的一半）**、p99 median 7.04 ms（≤14.38 ms），recall/段数/重训节奏与修复前完全一致；同时 `lakesoul-datafusion` 504 个、`postgres-lakesoul`（TZ=UTC）408 个 lib 测试全绿，pgwire `EXPLAIN ANALYZE` 窗口/指标翻倍问题消失。§55 的绝对延迟数字保留为修复前基线，最终数字以本节为准。

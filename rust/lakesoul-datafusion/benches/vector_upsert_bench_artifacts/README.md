@@ -33,6 +33,7 @@ the pressure heads and `maintenance_queue` are idle. One dataset runs at a time.
 | `sift_inline_20r.json` | SIFT 100k, 20 rounds, **inline maintenance** (deferred off) | 20 | negative result (§59): segments grow to 6/cluster and recall drops 0.984 → 0.876; not an accepted mode |
 | `sift_post_fix_20r_p99_check.json` | SIFT 100k, 20 rounds, 200 queries | 20 | p99-spike reproducibility check (§59.4): p50 4.14–4.44 ms, p99 5.05–9.22 ms, no round >25 ms |
 | `sift_20r_post_dedup_fix.json` | SIFT 100k, 20 rounds, 200 queries | 20 | after removing the duplicated sequential probe in native batch search (§61): p50 2.19–2.42 ms, p99 2.66–6.93 ms; every other file predates that fix |
+| `sift_100r_post_dedup_fix.json` | SIFT 100k, 100 rounds, 200 queries | 100 | post-dedup-fix 100-round acceptance (§61.3): p50 2.13–2.58 ms (median 2.26), p99 ≤14.38 ms, recall 0.9824–0.9858, segK=1 |
 
 ## Derived write-amplification table
 
