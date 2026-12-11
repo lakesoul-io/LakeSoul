@@ -962,20 +962,21 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 | 局部折叠把 `delta_vectors` 归零 → shard 级全局重训信号被抹掉，长跑不再重训 centroid | 重训阈值基于 delta 段比例 | 用 durable mutation 链 entry 数（自上次重训以来变更 key，折叠不清链）/存活行数 > `shard_max_delta_ratio` 触发全量重训；纯布局 repack 改为运维显式开关（`7fd3aaee`） |
 | 每次 `search_batch` 调用都重读全量 batch metadata（所有 commit→active files + 每 shard segment JSON）、把 shard 级 coverage 展开进每个 segment 做 O(segments×files) 校验、重取 read lease；开销随数据文件数增长 | native batch prepare 无缓存 | 新增轻量 `vector_batch_heads`（一个只读事务：分区版本 + 各 shard 最新 commit + epoch/available），按 head token 缓存已准备好的 `NativeBatchSnapshot`（2 条、校验 lease、legacy layout 绕过）；coverage 校验改用 commit 级 `covered_files`（O(files)）（`6c9b7a3e`） |
 
-实测（SIFT 100k，warmup 后采 200 query）：
+实测（以下列出产物可追溯的测量；标注 * 的为当轮交互式 profiler 输出，日志已被后续运行覆盖，不能从现存产物复算）：
 
-| 指标 | 修复前 | 修复后 |
-|---|---:|---:|
-| baseline warm p50 | 28.1 ms | **5.2 ms** |
-| 每次调用 prepare | 21.7–45.8 ms（6–24 files） | **0.7–1.0 ms**（缓存命中） |
-| 2.25 万行同数据量、少文件 fixture p50 | 24.7 ms | **4.7 ms** |
-| 20k + 5 轮小批量（行数几乎不变）p50 | 37.2 ms（+2.5 ms/轮） | 5.0 → 9.8 ms（10 轮，+0.5 ms/轮） |
-| 100k SIFT 20 轮 profiling：per-round search p50 | — | 4.8 ms（r0）→ 23 ms（r18），miss 率 2%、miss 单次 20–160 ms，其中 lease 抖动 6–103 ms、metadata 12–55 ms |
+| 指标 | 修复前 | 修复后 | 证据 |
+|---|---:|---:|---|
+| SIFT 100k baseline warm p50 | 28.1 ms * | **5.2 ms**（`bench-sift_prof` 6.39 ms；最终 `bench-sift` 4.14 ms） | `bench-sift_prof`/`bench-sift` JSON |
+| 每次调用 prepare | 21.7–45.8 ms（6–24 files）* | **0.7–1.0 ms**（缓存命中）* | 当轮 profiler |
+| 22.5k 行、单文件 fixture p50 | 24.71 ms | **4.52 ms** | `bench-scale22500`/`bench-scalekeep1` JSON |
+| 20k + 10 轮（每轮 1000 override + 500 append，行数 +25%）p50 | — | 4.99 → 9.79 ms，增长与行数同比例 | `bench-sift_smoke4` JSON |
+| 20k + 5 轮 30 行小批量（行数不变）p50 | 54.5 ms *（旧 6 文件表） | 7.14 ms | `bench-scale_tiny` JSON（修复后） |
+| 100k SIFT 20 轮 profiling：per-round search p50 | — | 4.8 ms（r0）→ 23 ms（r18）* | 当轮 profiler（日志已覆盖）；可复算的是 kernel 合计 p50 2.71→15.87 ms，见 `/tmp/run-sift-profile20.log` |
 
 结论与未完成项：
 
 - 单次查询的**固定开销**（metadata/coverage/lease/每次 prepare）已从数十 ms 降到 ~1 ms，warm baseline 回到 5 ms 量级；这是“长时间 upsert 不放大延迟”的必要条件。
-- 长跑仍有随轮次增长的残差：profiling 显示 **search 自身 p50 从 4.8 ms 涨到 23 ms**，且 p99 出现 100–250 ms 离群。下一步定位方向：pack 碎片化下懒加载/整 pack 读取随轮次增长，以及 settling 检测（harness 已改为等 version/generation 完全稳定再测，避免把后台发布中的 cache miss 计入 p50）。
+- 长跑仍有随轮次增长的残差：当轮 profiling 显示 **search 自身 p50 从 4.8 ms 涨到 23 ms**（该日志已被后续运行覆盖；同一轮可复算的 kernel 合计 p50 从 2.71 涨到 15.87 ms），且 p99 出现 100–250 ms 离群。下一步定位方向：pack 碎片化下懒加载/整 pack 读取随轮次增长，以及 settling 检测（harness 已改为等 version/generation 完全稳定再测，避免把后台发布中的 cache miss 计入 p50）。
 - 之后按目标继续：SIFT 100 轮（settled 采样）、1M SIFT 流式、GLOVE/DEEP/GIST 各 20 轮，要求 p50 在扣除行数增长后不随轮次上升、recall 不退化。
 
 ## 54. 找到并修复长跑 p50 增长的真正根因：per-segment coverage 膨胀（本轮，已闭环）
@@ -1000,7 +1001,7 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 | 15 | 5.58 | 34.19 | 0.9837 | 1 |
 | 20 | 4.82 | 8.95 | 0.9832 | 1 |
 | after rebuild | 5.24 | 9.35 | 0.9853 | 1 |
-| after GC | 5.11 | 9.35 | 0.9853 | 1 |
+| after GC | 5.11 | 10.18 | 0.9853 | 1 |
 
 - p50 不再随轮次增长（4.1→4.8 ms，区间内波动），行数 +20% 也未拉高 p50；
 - recall 全程 0.9826–0.9853，无退化；
@@ -1029,8 +1030,8 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 - **p50 不随轮次增长**（100 轮内波动 4.03–4.97 ms，无单调趋势），行数翻倍也不影响 p50；
 - **p99 有界**（≤19.5 ms），偶发抬升来自后台维护 publication 与单次 prepare 的竞争；
 - **recall 不退化**，最终重排/GC 后仍 0.9847–0.9849；
-- **每 cluster 查询可见段数恒为 1**（≤K=2），mutation 链随比例重训清空（generation 每 ~8 轮 bump，mutation_records 回到 0）；
-- 写放大：每轮只发布 1 pack/shard 的局部 COW 段（保持 4096 段、对象数不随轮次增长；GC 后只剩当前 generation）。
+- **每 cluster 查询可见段数恒为 1**（≤K=2），`total_segments` 恒为 4096、`strictly_exceeds_k=false`；mutation 链随比例重训清空（generation 每 7–10 轮 bump：本基准每轮 1000 override/100k 行 ≈ 1% 变更，随存活行数增长节奏拉长；bump 后 `mutation_records` 回落到 1–4）；
+- 写放大：每轮局部 COW 只发布 dirty cluster 的段，实测每轮新增 **8–16 个 pack（2–4/shard，取决于 dirty cluster 批次数）**；重训轮额外一次全 shard 重建（约 20–25 MB，4 个 pack）。被替换的旧对象在 GC 前暂留（100 轮累计 1.48 GB），GC 后当前 generation 收敛为 **150 个 pack**；引用中的段数始终是 4096。
 
 ## 56. 五个数据集的最终验收结果（本轮，objective 收口）
 
@@ -1056,7 +1057,7 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 
 - 每轮只发布 dirty cluster 的局部 COW 段（同 generation 原子 layout replacement），未变 cluster 不动；因此轮次运行中**每 cluster 查询可见段数恒为 1（≤K=2）**，不随 upsert 次数增长；
 - 轮次期间旧 layout 对象暂留（写放大主要来自被替换的旧段和重训前的旧 generation），GC 一次回收后当前 generation 对象数有界（SIFT100：2301→150 packs；GIST：335→49）；
-- 比例驱动的全 shard 重训按 `durable mutation entries / live rows > shard_max_delta_ratio` 触发（100k 约每 7–8 轮一次、1M 20 轮内未触发），重训时应用 mutation 并清空链，mutation 链长度始终 < 10% 行数；
+- 比例驱动的全 shard 重训按 `durable mutation entries / live rows > shard_max_delta_ratio` 触发（本基准 100k 每轮约 1% 变更下实测每 7–10 轮一次、随存活行数增长而拉长；1M 20 轮内未触发），重训时应用 mutation 并清空链，mutation 对象数最多 80（1M）/36（100k），对应 entry 数始终受 10% 阈值约束；
 - **p50/p99 在 100/20 轮内均无单调增长**（SIFT 100 轮 p50 波动 0.9 ms 内，p99 ≤19.5 ms；其余数据集 p99 ≤13.7 ms）；行数变化（+20%/1M 流式）不改变 p50 水平；
 - **recall 不退化**：SIFT/GIST/DEEP 稳定在 baseline 附近；GLOVE（angular）在每次重训后 recall 反而从 0.872 提升到 0.910（旧 centroid 与规范化 IP 数据不匹配，重训修正），rebuild 后 0.9152；SIFT 1M recall 0.976–0.977 与 baseline 一致。
 
@@ -1068,3 +1069,43 @@ worker 管理的表（`vector_index_maintenance=deferred` + `vector_maintenance_
 - `lakesoul-io --lib` 存在与本轮改动无关的既有编译错误（`vector/incremental_stream_tests.rs` 引用私有 `cluster::ExCodeStore`，该文件自基线 commit `6ad8a2c05` 起未改动），已在最终说明中标注。
 
 结论：LIRE local rebuild + 有界段数 + 比例重训在 SIFT 100 轮/1M 流式与 GLOVE/DEEP/GIST 20 轮上均满足「查询可见段数 ≤K 且不增长、p50/p99 不随轮次增长、recall 不退化、对象数受控」，且所有发布仍只经过既有向量索引控制面（index_shard/index_commit/lease/staging），未改动任何湖仓原生数据/事务/MOR/CDC/snapshot 语义。
+
+## 57. 复核记录（2026-12-11，§53–§56 独立复核）
+
+对上述验收结论做独立复核，结论：**验收结论成立**；发现并修正 4 处表述偏差（见下），其中 1 处为数据抄写错误，其余为对「pack 数/对象数/重训节奏」的描述不够精确。
+
+**代码与提交**
+- HEAD `a06073bca` 与远端 `fork/feature/main-merged` 完全一致，工作树干净；
+- 本轮窗口 10 个提交（`9cee0f3d3..a06073bca`）均含 `Signed-off-by: beidu555 <239606148@qq.com>` 与 `Co-Authored-By: DeepSeek V4.1 Flash <noreply@deepseek.com>`；
+- 本轮窗口全量 diff（`9cee0f3d3~1..HEAD`）共 19 个文件、+1295/−355：向量模块（`lakesoul-datafusion` 的 vector_batch/native/vector_maintenance/vector_worker/planner/vector_search_exec/测试）、向量专属元数据（`metadata_client` 新增 `vector_batch_heads`；`index_source` guard 仅排除 `vector_index_epoch`/`vector_index_available` 两个向量属性；`index_catalog` 的 vector cluster replacement staging 引用校验）、文档、`.gitignore`；
+- 窗口内没有任何 `rust/lakesoul-io` 改动，也没有原生数据文件写入、事务/CAS、MOR、CDC、snapshot/time travel、分区/catalog 语义改动（满足湖仓语义不变的硬约束）。
+
+**测试复跑（当前 HEAD）**
+- `cargo test --profile test-fast -p lakesoul-datafusion --lib`：**503 passed**（复现）；
+- `--test vector_maintenance`：**15 passed**；`lakesoul-vector --lib`：**161 passed**（2 ignored）；`lakesoul-metadata --lib`：**77 passed**；
+- `lakesoul-io --lib` 仍无法编译其测试目标：`vector/incremental_stream_tests.rs:185` 引用私有的 `cluster::ExCodeStore`。该文件最后一次修改在 commit `6ad8a2c05`，本轮窗口未改动 `rust/lakesoul-io`，判定为**与本任务无关的既有问题**（未修复，建议单独立项）。
+
+**基准数据复核（从 `/tmp/bench-*/upsert_compaction.json` 重新计算）**
+- §56 五数据集全部数字（p50/p99/recall 范围、rows、max seg/cluster=1、generation、GC bytes/objects）与 JSON 重算一致；补充核验：五数据集 `total_segments` 恒为 4096（1024/shard）、`strictly_exceeds_k` 恒为 `False`；
+- §55 的 p50/p99/recall/rebuild/GC 数字一致；
+- §54 表中 after-GC p99 原写 9.35，JSON 实为 **10.18**，已修正；同节 A/B（静态 6.3 ms vs 20 轮 23.2 ms）为当轮交互式测量、现无对应持久化产物，可复现的替代证据是 `bench-keep20`（修复前轮次 p50 6.48→31.98 ms）与 `bench-flat20b`（修复后 4.11→4.82 ms）两份 JSON。
+
+**已修正的 4 处表述**
+1. §54 after-GC p99 9.35 → 10.18（抄写错误）；
+2. §55「每轮只发布 1 pack/shard」→ 实测每轮 8–16 个新 pack（2–4/shard，随 dirty cluster 批次数变化）；重训轮额外约 20–25 MB 全 shard 重建；
+3. §55「对象数不随轮次增长」→ 引用段数恒为 4096 不增长，但被替换的旧对象在 GC 前暂留（100 轮累计 1.48 GB），GC 后当前 generation 收敛为 150 个 pack；
+4. §55/§56「generation 每 ~8 轮 / 100k 每 7–8 轮重训」→ 实测 7–10 轮（本基准每轮 ≈1% 变更，存活行数增长使节奏拉长；bump 后 mutation_records 回落到 1–4）。
+
+**可追溯性说明（重要）**
+- §53 中「每次调用 prepare 21.7–45.8 → 0.7–1.0 ms」「per-round search p50 4.8→23 ms」「miss 单次 20–160 ms（lease 6–103、metadata 12–55）」为当轮 profiler 输出，日志已被后续 profiling 运行覆盖、对应埋点已从代码移除，**不能从现存产物复算**；§53 表已按此改写并标注 `*`；
+- 可从现存产物复算的相关证据：`/tmp/run-sift-profile20.log` 中 4 shard kernel 合计 p50 从 **2.71 ms（round 0）→ 15.87 ms（round 20）**（该 log 为 per-round 132 次调用分组后统计，含 warmup 段）；`bench-keep20`/`bench-flat20b` JSON 的修复前/后轮次 p50 序列。
+- §56 的 SIFT 100 轮、1M 与三个 20 轮数据集的原始 JSON 均保留在 `/tmp/bench-{sift,sift1m,glove,deep,gist}-upsert/upsert_compaction.json`（环境重建后可能不存在，验收以本节记录为准）。
+
+**方法论复核**
+- `.bench/upsert_compaction.py`：warmup 32 query 后才计时、`QUERIES` 默认 200（gist/sift1m 100）、probe 前 `wait_maintained` 同时要求 pressure heads 不变且 `maintenance_queue` 全部 idle、最终 inline rebuild 前先停 daemon 并等队列空闲；与 §55/§56 描述一致；
+- 五个数据集逐个运行、一次只跑一个；每轮写放大/对象数由 `index_stats` + GC 返回值记录。
+
+**兼容性备注（本轮未验证）**
+- `NativeBatchShardDescriptor` 新增 `coverage` 字段（`#[serde(default)]`）：混版本滚动升级时，新 coordinator → 旧 worker 会忽略未知字段（serde 默认允许），但旧 worker 用裸 segments 做 coverage 校验会失败并回退 legacy 扫描（正确性保留、性能暂时退化）；旧 coordinator → 新 worker 走 per-segment fallback。若需滚动升级零回退，应补协议版本或旧 worker 兼容层，本轮未做。
+
+**结论**：§53–§56 的验收结论成立：查询可见段数 ≤K 且不随轮次增长、p50/p99 在 SIFT 100 轮与 1M/其他数据集 20 轮内无单调增长、recall 不退化、对象数经 GC 受控；上述 4 处表述偏差已修正，测试与提交状态复核通过。
