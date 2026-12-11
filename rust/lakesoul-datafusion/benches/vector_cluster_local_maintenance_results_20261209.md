@@ -1356,6 +1356,8 @@ Rust/PG-wire 的 inline `auto_build_vector_index` 未改动（其重建文件列
 
 recall 相对 baseline 最大退化 **0.0018（0.18%）**，满足 ≤0.5% 的目标；代价是 inline 模式每约 2 轮触发一次整 shard 重建（写入侧成本上升）。deferred 模式仍是最优生产路径（局部折叠、写放大更低）；inline 现在可用于长跑，但建议仅在没有维护 worker 的场景使用。
 
+与 deferred 模式的 20 轮对照（deferred 数据见 §61/§64）：deferred recall 0.9824–0.9840、p50 2.19–2.42 ms、每 cluster 段数 1、严格写放大 6.25×；inline 修复后 recall 0.9824–0.9853、p50 2.17–2.71 ms、段数 ≤2、写放大 13.05×。两者召回/延迟同一水平，inline 以约 2× 写放大换取无需常驻 worker。
+
 ### 63.4 测试清理
 
 - `cargo test -p lakesoul-datafusion --lib`：504 passed（Rust 侧未改策略，原有重建语义测试保持通过）；
@@ -1451,3 +1453,15 @@ CI 对应：`.github/workflows/maven-test.yml`（构建 Rust `.so` 后跑 Spark/
 | `postgres-lakesoul`（TZ=UTC，见 §61） | 408 passed / 1 ignored |
 
 命令统一为 `PROTOC=... LAKESOUL_PG_URL=... cargo test --profile test-fast -p <crate> --lib`。测试后共享 PG 中产生的 228 张测试表已清理（`table_info` 回到 4 张）。
+
+## 66. 本轮目标完成汇总（可复核证据索引）
+
+| 目标项 | 状态 | 证据 |
+|---|---|---|
+| 1. inline 长跑 recall 退化修复（recall 退化 ≤0.5%、段数 ≤K=2、deferred 对照） | **完成** | §63；commit `78a58099b`；产物 `sift_inline_20r_segment_fix.json`；20 轮 recall 0.9824–0.9853（baseline 0.9842，最大退化 0.18%），seg/cluster 1–2；deferred 对照见 §63.3 末段与 §64 |
+| 2. 严格 writer 字节级写放大埋点（segment/selector/mutation/staging，不改变发布行为） | **完成** | §64；commit `2a9b46a57`；复用既有 `LAKESOUL_VECTOR_IO_ACCOUNT`+`MonitoredObjectStore`，Python 绑定新增 `vector_io_counters()`/`VECTOR_PUBLISH_IO` 诊断；产物 `sift_inline_20r_io.json`、`sift_deferred_20r_io.json`；20 轮写放大 inline 13.05×、deferred 6.25× |
+| 3. 测试补齐 + cargo tests + Python 真实服务子集；Java 替代方案 | **完成（Java 受本机环境限制，已给替代命令）** | §65；新增 `test_inline_rebuild_ordering.py`、`test_vector_io_accounting.py`；门禁 datafusion 504、vector 161/2 ignored、io 276/1 ignored、metadata 77、postgres-lakesoul 408/1 ignored（TZ=UTC）；Java 的 nix/CI 命令矩阵见 §65.1 |
+| 4. 中英文文档 + signed/pushed commits | **完成** | §59.2/§62.1/§63/§64/§65 与 en/zh `configuration.md`；本轮 commits `78a58099b`、`2a9b46a57`（均 `-s` + Co-Authored-By）已 push 到 `fork/feature/main-merged` |
+| 5. 基准数据与 diff 范围复核 | **完成** | inline 20 轮（§63.3）、deferred 20 轮（§64.2）、写放大表（§64.2）、测试计数（§65.3）；会话 diff 共 41 个文件，全部为向量模块/向量专属元数据/向量测试/向量文档/基准产物，未触碰原生数据、事务/CAS、MOR、CDC、快照、分区、catalog 或 PGWire 语义（`metadata_client.rs` 仅新增 `vector_batch_heads` 查询） |
+
+环境遗留：基准/测试表已清理（`table_info` 回到 4 张）；本机无 `mvn`/`nix`，Java 套件需在 nix 或 CI 环境执行。
