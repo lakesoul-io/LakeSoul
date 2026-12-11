@@ -109,8 +109,9 @@ pub struct LakeSoulTableProperty {
         skip_serializing_if = "Option::is_none"
     )]
     pub append_only: Option<String>,
-    /// Secondary index maintenance mode: `inline` (default) or `deferred`.
-    /// Deferred tables commit data only; index builders run out of band.
+    /// Secondary index maintenance mode for text indexes: `inline` (default)
+    /// or `deferred`.  Vector indexes are always deferred (maintained by the
+    /// worker); this option has no inline effect on them.
     #[serde(
         rename = "index_maintenance",
         default,

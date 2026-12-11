@@ -1760,6 +1760,10 @@ class LakeSoulTable:
         Vector index maintenance is deferred: this call only commits data, and
         the maintenance worker (or an explicit ``build_vector_index``) publishes
         the index later.  Configured text indexes are still updated here.
+
+        ``auto_build_vector_index``/``auto_build_index`` are kept for source
+        compatibility and now only gate text-index auto maintenance; vector
+        writes never build an index in the write path.
         """
         # ``auto_build_index`` is the generic spelling; the vector-named
         # parameter is kept working for existing callers.

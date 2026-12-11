@@ -2161,11 +2161,10 @@ pub async fn maintain_indexes(
     ));
     text_build.await?;
 
-    // Unit tests have no maintenance worker process.  Run the deferred
-    // maintenance path's inline admission synchronously so a write followed by
-    // a query exercises the real catch-up/LIRE publication code instead of the
-    // legacy inline builder (which no longer exists in the write path).  This
-    // block is compiled out of production binaries.
+    // Unit tests have no maintenance worker process.  Run the worker's verified
+    // catch-up synchronously so a write followed by a query exercises the real
+    // deferred publication path (catch-up + LIRE) instead of waiting for a
+    // daemon.  This block is compiled out of production binaries.
     #[cfg(test)]
     if crate::vector_index::parse_vector_index_from_table_properties(
         &fresh_info.properties,

@@ -571,7 +571,7 @@ async fn daemon_loop_reports_physical_gc_deferral_and_preserves_native_files()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn foreground_vector_catchup_does_not_wait_for_an_owned_partition() -> Result<()> {
+async fn scoped_vector_catchup_does_not_wait_for_an_owned_partition() -> Result<()> {
     let root = tempfile::tempdir()?;
     let client = Arc::new(MetaDataClient::from_env().await?);
     let ctx = create_lakesoul_session_ctx_with_config(
@@ -634,7 +634,7 @@ async fn foreground_vector_catchup_does_not_wait_for_an_owned_partition() -> Res
     )
     .await
     .expect(
-        "an optional vector callback must not wait five seconds for a background lease",
+        "a scoped vector catch-up must not wait five seconds for a background lease",
     )?;
     assert_eq!(report.published, 0);
     assert_eq!(report.noop, 1);

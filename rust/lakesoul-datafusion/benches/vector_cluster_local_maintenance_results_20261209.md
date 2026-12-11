@@ -1488,13 +1488,13 @@ CI 对应：`.github/workflows/maven-test.yml`（构建 Rust `.so` 后跑 Spark/
 | `rust/lakesoul-datafusion/src/datasource/file_format/write_exec.rs` | 移除 vector inline build/balanced inline drain；写路径只处理 text；`#[cfg(test)]` 下用 worker 的 `maintain_verified_vector_partitions` 同步 drain 作为测试夹具（生产编译不包含） |
 | `rust/lakesoul-datafusion/src/datasource/file_format/vector_search_exec.rs` | 过滤器候选路径识别 **commit 级覆盖证明**（source-proof commit 不再把 per-segment `data_files` 复制到每个 cluster）：`covered_file_names` 优先使用 `covered_files`，修复 deferred 索引上的 filtered 查询回退到 limit-before-filter 的问题 |
 | `rust/lakesoul-datafusion/src/datasource/table_provider.rs` | `CREATE EXTERNAL TABLE`（SQL/DataFusion 外部表建表路径）对含 `vector_index_columns` 的表强制持久化 `vector_index_maintenance=deferred`、balanced `vector_maintenance` 策略与 `vector_index_available=false`；显式 inline 拒绝 |
-| 测试 | Rust：datafusion 504、postgres-lakesoul 409/1 ignored（TZ=UTC）、io 276、metadata 77、vector 161、`vector_maintenance` integration 11；Python：native_session/validation/ordering/io-accounting/daft/glove/shard 等改为显式 build；新增 `test_deferred_only.py`（默认属性/写后无索引/显式 build/inline 拒绝）与 SQL 建表默认属性回归测试；删除只测 inline 自动构建的 `test_vector_auto_build_isolation.py`、`test_daft_write_autobuild.py`；inline 重建排序回归改为 `test_explicit_rebuild_ordering.py` |
+| 测试 | Rust：datafusion 501（移除 3 个 inline admission 单测后）、postgres-lakesoul 409/1 ignored（TZ=UTC）、io 276、metadata 77、vector 161、`vector_maintenance` integration 11；Python：native_session/validation/ordering/io-accounting/daft/glove/shard 等改为显式 build；新增 `test_deferred_only.py`（默认属性/写后无索引/显式 build/inline 拒绝）与 SQL 建表默认属性回归测试；删除只测 inline 自动构建的 `test_vector_auto_build_isolation.py`、`test_daft_write_autobuild.py`；inline 重建排序回归改为 `test_explicit_rebuild_ordering.py` |
 
 ### 67.3 测试归因（本机环境）
 
 | 测试目标 | 结果 | 说明 |
 |---|---|---|
-| `lakesoul-datafusion --lib` | **504 passed** | 含 deferred 测试夹具 |
+| `lakesoul-datafusion --lib` | **501 passed** | 含 deferred 测试夹具；3 个 inline admission 单测随机制删除 |
 | `postgres-lakesoul --lib`（TZ=UTC） | **409 passed / 1 ignored** | pgwire 测试改为显式建索引；新增 SQL 建表默认属性测试 |
 | `lakesoul-io --lib` / `lakesoul-metadata --lib` / `lakesoul-vector --lib` | **276 / 77 / 161 passed** | 未触碰湖仓核心路径 |
 | `lakesoul-datafusion --test vector_maintenance` | **11 passed** | obsolete inline-admission 用例已改写为 deferred publication/queue 语义 |

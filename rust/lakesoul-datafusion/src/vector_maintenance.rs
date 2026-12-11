@@ -182,149 +182,6 @@ pub fn balanced_policy_enabled(properties: &str) -> bool {
         == Some("balanced")
 }
 
-/// How the write callback treats the vector maintenance it just queued.
-enum InlineAdmission {
-    /// Existing behavior: claim and build inside the write call.
-    Always,
-    /// Trial bound: never claim here, a worker owns the queue.
-    DeferAll,
-    /// Defer only while the queued work is younger than this freshness budget;
-    /// once exceeded the write call claims inline so an absent worker cannot
-    /// leave the index arbitrarily stale.
-    LagBound(std::time::Duration),
-}
-
-fn defer_all_policy() -> Option<(Option<String>, Option<String>)> {
-    let exact = std::env::var("LAKESOUL_TRIAL_VECTOR_DEFER_INLINE_TABLE").ok();
-    let prefix = std::env::var("LAKESOUL_TRIAL_VECTOR_DEFER_INLINE_TABLE_PREFIX")
-        .ok()
-        .filter(|prefix| prefix.len() >= 8);
-    (exact.is_some() || prefix.is_some()).then_some((exact, prefix))
-}
-
-fn lag_policy() -> Option<(String, std::time::Duration)> {
-    let prefix =
-        std::env::var("LAKESOUL_TRIAL_VECTOR_MAX_INDEX_LAG_TABLE_PREFIX").ok()?;
-    let millis = std::env::var("LAKESOUL_TRIAL_VECTOR_MAX_INDEX_LAG_MS")
-        .ok()?
-        .parse::<u64>()
-        .ok()?;
-    if prefix.len() < 8 || millis == 0 {
-        return None;
-    }
-    Some((prefix, std::time::Duration::from_millis(millis)))
-}
-
-fn deferred_since()
--> &'static std::sync::Mutex<HashMap<(String, String), std::time::Instant>> {
-    static STATE: std::sync::OnceLock<
-        std::sync::Mutex<HashMap<(String, String), std::time::Instant>>,
-    > = std::sync::OnceLock::new();
-    STATE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
-
-fn clear_deferred(table_id: &str, partition: &str) -> bool {
-    deferred_since()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&(table_id.to_string(), partition.to_string()))
-        .is_some()
-}
-
-/// Resolves a table name only while a trial variable is set, so the default
-/// path performs no extra metadata read.
-async fn trial_table_name(
-    pool: &lakesoul_metadata::PooledClient,
-    table_id: &str,
-) -> Option<String> {
-    pool.query_opt(
-        "select table_name from table_info where table_id=$1",
-        lakesoul_metadata::QueryType::RW,
-        &[&table_id],
-    )
-    .await
-    .ok()
-    .flatten()
-    .and_then(|row| row.try_get::<_, String>(0).ok())
-}
-
-/// Table property (default off): `vector_inline_admission = {"mode": "lag",
-/// "max_index_lag_ms": N}` defers queued vector work inside the write call
-/// while the partition window is younger than N, then claims inline.
-/// `{"mode": "defer"}` defers unconditionally and is intended for trials with
-/// an independent worker. Missing or invalid values keep the inline path.
-fn admission_from_properties(properties: &serde_json::Value) -> InlineAdmission {
-    let Some(policy) = properties
-        .get("vector_inline_admission")
-        .and_then(serde_json::Value::as_object)
-    else {
-        return InlineAdmission::Always;
-    };
-    match policy.get("mode").and_then(serde_json::Value::as_str) {
-        Some("defer") => InlineAdmission::DeferAll,
-        Some("lag") => {
-            let millis = policy
-                .get("max_index_lag_ms")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            if millis == 0 {
-                InlineAdmission::Always
-            } else {
-                InlineAdmission::LagBound(std::time::Duration::from_millis(millis))
-            }
-        }
-        _ => InlineAdmission::Always,
-    }
-}
-
-/// True when the per-partition deferral window has reached `max_lag`. The
-/// entry is left in place; the caller clears it once the partition is served.
-fn lag_window_exceeded(
-    state: &mut HashMap<(String, String), std::time::Instant>,
-    key: (String, String),
-    now: std::time::Instant,
-    max_lag: std::time::Duration,
-) -> bool {
-    let first = *state.entry(key).or_insert(now);
-    now.duration_since(first) >= max_lag
-}
-
-/// Chooses whether this write call claims the vector work it just queued.
-/// Trial environment variables override the table property for experiments;
-/// by default the property decides and unset/absent values keep the existing
-/// inline path with no extra metadata read.
-async fn inline_admission(
-    pool: &lakesoul_metadata::PooledClient,
-    table_id: &str,
-    properties: &serde_json::Value,
-) -> InlineAdmission {
-    let defer = defer_all_policy();
-    let lag = lag_policy();
-    let property = admission_from_properties(properties);
-    if defer.is_none() && lag.is_none() {
-        return property;
-    }
-    let name = trial_table_name(pool, table_id).await;
-    if let Some((exact, prefix)) = defer {
-        if exact.as_deref() == Some(table_id)
-            || name.as_deref().is_some_and(|name| {
-                prefix.as_deref().is_some_and(|p| name.starts_with(p))
-            })
-        {
-            return InlineAdmission::DeferAll;
-        }
-    }
-    if let Some((prefix, max_lag)) = lag {
-        if name
-            .as_deref()
-            .is_some_and(|name| name.starts_with(&prefix))
-        {
-            return InlineAdmission::LagBound(max_lag);
-        }
-    }
-    property
-}
-
 /// Build complete MOR shards or proven pending suffixes and publish exact source
 /// proofs. Never rebase build artifacts after a source/index publication race.
 pub async fn maintain_verified_vector_indexes(
@@ -343,8 +200,11 @@ pub async fn maintain_verified_vector_indexes(
     .await
 }
 
-/// Best-effort catch-up limited to the vector write callback's touched partitions.
-/// An already-owned partition stays queued; this never waits on another builder.
+/// Best-effort vector catch-up limited to a set of partitions.  The write path
+/// never calls this (vector maintenance is deferred-only); tests and scoped
+/// operators use it to drain particular partitions without running the full
+/// worker loop.  An already-owned partition stays queued; this never waits on
+/// another builder.
 pub async fn maintain_verified_vector_partitions(
     client: &MetaDataClient,
     table_id: &str,
@@ -386,7 +246,7 @@ async fn maintain_verified_vector_partitions_inner(
     let epoch = source_index_epoch(&properties)?;
     let partitions = pool.query("select distinct on(partition_desc) partition_desc,version from partition_info where table_id=$1 order by partition_desc,version desc", lakesoul_metadata::QueryType::RW, &[&table_id]).await?;
     let mut report = VerifiedMaintenanceReport::default();
-    let owner = format!("inline-vector-{}", uuid::Uuid::new_v4().simple());
+    let owner = format!("catchup-vector-{}", uuid::Uuid::new_v4().simple());
     for partition in partitions {
         let part: String = partition.try_get(0)?;
         if wanted.is_some_and(|partitions| !partitions.contains(&part)) {
@@ -403,38 +263,6 @@ async fn maintain_verified_vector_partitions_inner(
                 0,
             )?)
             .await?;
-        // Trial-only admission for measuring the upsert critical path.
-        // Unset by default, so the existing inline path is unchanged.
-        let admission = inline_admission(&pool, table_id, &properties).await;
-        let lag_bound = matches!(admission, InlineAdmission::LagBound(_));
-        match admission {
-            InlineAdmission::Always => {}
-            InlineAdmission::DeferAll => {
-                report.noop += 1;
-                continue;
-            }
-            InlineAdmission::LagBound(max_lag) => {
-                let key = (table_id.to_string(), part.clone());
-                let exceeded = {
-                    let mut state = deferred_since()
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    lag_window_exceeded(
-                        &mut state,
-                        key,
-                        std::time::Instant::now(),
-                        max_lag,
-                    )
-                };
-                if !exceeded {
-                    report.noop += 1;
-                    continue;
-                }
-                // Freshness budget exhausted: claim inline below and restart
-                // the window once this partition is served.
-                clear_deferred(table_id, &part);
-            }
-        }
         let Some(claim) = client
             .claim_maintenance_actions_for_partition(
                 &owner,
@@ -448,18 +276,12 @@ async fn maintain_verified_vector_partitions_inner(
             // Another vector worker may own the row, or may already have served
             // it between enqueue and claim. Do not poll an idle row for five
             // seconds; exact query proof checks decide whether the index is ready.
-            if lag_bound {
-                clear_deferred(table_id, &part);
-            }
             tracing::debug!(table_id, partition = %part, "vector catch-up left to the independent worker");
             report.noop += 1;
             continue;
         };
-        if lag_bound {
-            clear_deferred(table_id, &part);
-        }
         if !client.prune_vector_maintenance_progress(&claim, 32).await? {
-            bail!("inline maintenance claim expired before build");
+            bail!("scoped vector catch-up claim expired before build");
         }
         let heartbeat = async {
             loop {
@@ -469,7 +291,7 @@ async fn maintain_verified_vector_partitions_inner(
                     .await?
                 {
                     return Err(report!(
-                        "inline vector maintenance lost its publication lease"
+                        "scoped vector catch-up lost its publication lease"
                     ));
                 }
             }
@@ -481,7 +303,7 @@ async fn maintain_verified_vector_partitions_inner(
         match result {
             Ok(done) => {
                 if !client.complete_maintenance(&claim).await? {
-                    bail!("inline vector maintenance completion was fenced");
+                    bail!("scoped vector catch-up completion was fenced");
                 }
                 report.published += done.published;
                 report.rebuilt += done.rebuilt;
@@ -537,10 +359,10 @@ async fn ensure_worker_index_available(
     // maintenance refuses to publish for it just below.
     reject_unsupported_visibility(&properties)?;
     // An explicit `true` flag is the steady state. A missing flag is not good
-    // enough even when the effective default reads as available (inline
-    // tables): publication would then record epoch N and the post-publication
-    // marker would write the flag and bump the epoch to N+1, immediately
-    // staling the fresh proof.
+    // enough even when the effective default reads as available (tables
+    // written before the availability flag existed): publication would then
+    // record epoch N and the post-publication marker would write the flag and
+    // bump the epoch to N+1, immediately staling the fresh proof.
     let explicit = properties
         .get(crate::vector_index::VECTOR_INDEX_AVAILABLE_KEY)
         .and_then(serde_json::Value::as_bool);
@@ -858,26 +680,20 @@ async fn maintain_source_snapshot(
             let build_started = std::time::Instant::now();
             let mut mode = CommitMode::Rebuild;
             let mut built = None;
-            // Apply the same drift policy as the inline writer. The background
-            // catch-up used to append deltas forever, so an incrementally
-            // loaded index kept its first commit's centroids and its probe
-            // quality decayed with every commit (large for InnerProduct at
-            // 200+ dimensions). Once any cluster's delta/base ratio passes the
-            // configured threshold, retrain from the complete captured shard
-            // snapshot instead of appending another delta.
+            // Apply the drift policy on catch-up. Background catch-up used to
+            // append deltas forever, so an incrementally loaded index kept its
+            // first commit's centroids and its probe quality decayed with every
+            // commit (large for InnerProduct at 200+ dimensions). Once any
+            // cluster's delta/base ratio passes the configured threshold,
+            // retrain from the complete captured shard snapshot instead of
+            // appending another delta.
             // Localized drift (a few hot clusters) is the LIRE local-rewrite
             // trigger: the CONSOLIDATE phase of the same worker claim rewrites
             // those clusters in place. Retraining every centroid is only needed
             // when drift is global, which the shard-level delta ratio measures.
-            // Worker-managed tables (`vector_index_maintenance=deferred` with the
-            // balanced policy) therefore rebuild on the shard ratio only; inline
-            // tables keep the per-cluster ratio because nothing else maintains
-            // their layout.
-            // No extra switch: the table properties already declare the
-            // intent. A worker-managed balanced table (deferred index
-            // maintenance + shard-level ratio configured) delegates localized
-            // drift to the local rewrite phase; everything else keeps the
-            // per-cluster max_delta_ratio rebuild.
+            // A balanced worker table (deferred index maintenance with the
+            // shard-level ratio configured) therefore rebuilds on the shard
+            // ratio only; other tables keep the per-cluster ratio.
             let local_maintenance = table_config.management.shard_max_delta_ratio > 0.0
                 && deferred_worker_owns_index(&properties)
                 && balanced_policy_enabled(&table.properties);
@@ -1135,10 +951,9 @@ pub(crate) fn proof_allows_delta(
 
 /// Whether the whole-shard drift rebuild must run.
 ///
-/// Worker-managed balanced tables delegate localized drift to the local rewrite
-/// phase and only retrain when the shard-level delta ratio says the drift is
-/// global. Inline tables keep the per-cluster trigger because nothing else
-/// maintains their cluster layout.
+/// Balanced worker tables delegate localized drift to the local rewrite phase
+/// and only retrain when the shard-level delta ratio says the drift is global.
+/// Tables without that policy keep the per-cluster trigger.
 fn drift_rebuild_required(
     stats: &[lakesoul_metadata::index_catalog::ClusterIndexStat],
     per_cluster_ratio: f32,
@@ -1175,8 +990,7 @@ pub fn stale_rows_require_retrain(stale_rows: u64, live_rows: u64, ratio: f32) -
 
 /// Whether the table declares worker-owned index maintenance
 /// (`vector_index_maintenance = deferred`). Deferred writes only append data
-/// files, so the durable worker owns catch-up and local layout rewrites; the
-/// inline path must keep its own drift rebuild.
+/// files, so the durable worker owns catch-up and local layout rewrites.
 fn deferred_worker_owns_index(properties: &serde_json::Value) -> bool {
     properties
         .get("vector_index_maintenance")
@@ -3206,7 +3020,7 @@ mod policy_tests {
             cluster.delta_vectors = 1_000;
         }
         assert!(!drift_rebuild_required(&stats, 1.0, 0.1, true));
-        // Inline tables keep the per-cluster trigger.
+        // Tables without the balanced policy keep the per-cluster trigger.
         assert!(drift_rebuild_required(&stats, 1.0, 0.1, false));
         // Worker tables still retrain once the whole shard drifted globally.
         for cluster in stats.iter_mut() {
@@ -3226,6 +3040,7 @@ mod policy_tests {
         assert!(deferred_worker_owns_index(
             &serde_json::json!({"vector_index_maintenance": "DEFERRED"})
         ));
+        // Legacy `inline` is not worker-owned: it is migrated to deferred.
         assert!(!deferred_worker_owns_index(
             &serde_json::json!({"vector_index_maintenance": "inline"})
         ));
@@ -3288,7 +3103,7 @@ mod policy_tests {
         // the cadence follows the churn fraction, not the absolute row count.
         assert!(stale_rows_require_retrain(100_001, 1_000_000, 0.1));
         assert!(!stale_rows_require_retrain(50_000, 1_000_000, 0.1));
-        // A zero ratio disables the trigger (inline tables keep the
+        // A zero ratio disables the trigger (non-balanced tables keep the
         // per-cluster rule).
         assert!(!stale_rows_require_retrain(1_000_000, 1_000, 0.0));
         // An empty shard never retrains.
@@ -3343,95 +3158,5 @@ mod policy_tests {
         ] {
             assert!(!balanced_policy_enabled(raw), "{raw}");
         }
-    }
-}
-
-#[cfg(test)]
-mod admission_tests {
-    use super::{InlineAdmission, admission_from_properties, lag_window_exceeded};
-    use serde_json::json;
-
-    #[test]
-    fn property_policy_defaults_to_inline() {
-        assert!(matches!(
-            admission_from_properties(&json!({})),
-            InlineAdmission::Always
-        ));
-        assert!(matches!(
-            admission_from_properties(&json!({"vector_inline_admission": {}})),
-            InlineAdmission::Always
-        ));
-        assert!(matches!(
-            admission_from_properties(
-                &json!({"vector_inline_admission": {"mode": "lag"}})
-            ),
-            InlineAdmission::Always
-        ));
-        assert!(matches!(
-            admission_from_properties(
-                &json!({"vector_inline_admission": {"mode": "lag", "max_index_lag_ms": 0}})
-            ),
-            InlineAdmission::Always
-        ));
-    }
-
-    #[test]
-    fn property_policy_parses_modes() {
-        assert!(matches!(
-            admission_from_properties(
-                &json!({"vector_inline_admission": {"mode": "defer"}})
-            ),
-            InlineAdmission::DeferAll
-        ));
-        match admission_from_properties(
-            &json!({"vector_inline_admission": {"mode": "lag", "max_index_lag_ms": 2500}}),
-        ) {
-            InlineAdmission::LagBound(max) => {
-                assert_eq!(max, std::time::Duration::from_millis(2500))
-            }
-            _ => panic!("expected a lag bound"),
-        }
-    }
-
-    #[test]
-    fn lag_window_expires_and_restarts() {
-        let key = ("table".to_string(), "part=1".to_string());
-        let mut state = std::collections::HashMap::new();
-        let start = std::time::Instant::now();
-        assert!(!lag_window_exceeded(
-            &mut state,
-            key.clone(),
-            start,
-            std::time::Duration::from_secs(60)
-        ));
-        // The window is anchored at the first deferral, not at the latest call.
-        assert!(!lag_window_exceeded(
-            &mut state,
-            key.clone(),
-            start + std::time::Duration::from_millis(10),
-            std::time::Duration::from_secs(60)
-        ));
-        assert!(lag_window_exceeded(
-            &mut state,
-            key.clone(),
-            start + std::time::Duration::from_secs(61),
-            std::time::Duration::from_secs(60)
-        ));
-        // Serving the partition clears the anchor, so the next burst starts
-        // a fresh window instead of claiming on every write.
-        state.remove(&key);
-        let fresh = start + std::time::Duration::from_secs(62);
-        assert!(!lag_window_exceeded(
-            &mut state,
-            key.clone(),
-            fresh,
-            std::time::Duration::from_secs(60)
-        ));
-        assert!(lag_window_exceeded(
-            &mut state,
-            key,
-            fresh + std::time::Duration::from_secs(60),
-            std::time::Duration::from_secs(60)
-        ));
     }
 }
