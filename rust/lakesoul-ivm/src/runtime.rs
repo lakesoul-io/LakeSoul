@@ -44,7 +44,7 @@ use crate::metadata::{
     SourceVersionRange, StateRole, StateTable, StateVersion,
 };
 use crate::provider::IvmTableProvider;
-pub use crate::table::{IVM_EPOCH_COLUMN, IVM_ROW_KINDS_COLUMN};
+pub use crate::table::{IVM_EPOCH_COLUMN, IVM_FANOUT_POS_COLUMN, IVM_ROW_KINDS_COLUMN};
 pub const IVM_GROUP_ROW_COLUMN: &str = "__ivm_group_row";
 pub const IVM_ROW_COUNT_COLUMN: &str = "__ivm_row_count";
 use crate::external::{ExternalSourceResolver, ExternalSourceSpec};
@@ -58,6 +58,7 @@ mod chain;
 mod cleanup;
 pub(crate) mod external_join;
 mod fallback;
+mod fanout;
 pub(crate) mod join_state;
 mod joins;
 pub(crate) mod keyed_plan;
@@ -87,6 +88,7 @@ pub use self::chain::*;
 pub use self::cleanup::{DropViewOptions, DropViewReport};
 pub use self::external_join::*;
 pub use self::fallback::*;
+pub use self::fanout::*;
 pub use self::joins::*;
 pub use self::lookup_chain::*;
 pub use self::multi_join::*;
@@ -195,6 +197,15 @@ pub enum DistinctAggKind {
     Count,
     /// `SUM(DISTINCT value_column)` per group.
     Sum,
+}
+
+/// One field of a [`ViewSpec::FanOut`] element struct.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FanOutFieldSpec {
+    /// The field name.
+    pub name: String,
+    /// The encoded field type ([`encode_data_type`]).
+    pub result: String,
 }
 
 /// The persisted description of a view.
@@ -1119,6 +1130,37 @@ pub enum ViewSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scalar: Option<RowScalarSpec>,
     },
+    /// Fan-out: unnest one list column (or list-returning scalar UDF call)
+    /// of a keyed source into one MV row per element. The MV identity is the
+    /// parent primary key plus the element position
+    /// ([`IVM_FANOUT_POS_COLUMN`]); a refresh diffs each changed parent's
+    /// new element list against the children it already holds.
+    FanOut {
+        /// The view id.
+        view_id: String,
+        /// The source table id.
+        source_table_id: String,
+        /// The materialized view table id.
+        mv_table_id: String,
+        /// The parent (source) columns the MV carries beyond the primary
+        /// key, in output order.
+        #[serde(default)]
+        payload_columns: Vec<String>,
+        /// Every field of the unnested element struct, in order.
+        element_fields: Vec<FanOutFieldSpec>,
+        /// The scalar UDF producing the list, when the unnest reads a call
+        /// (`mirror_file_ops(file_ops)`); `None` when it reads the list
+        /// column directly.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        udf: Option<String>,
+        /// The single parent column the unnest reads: the UDF's argument
+        /// column, or the list column itself.
+        source_column: String,
+        /// An optional filter the parent rows must satisfy to contribute
+        /// elements.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<String>,
+    },
     /// `UNION ALL` of several sources with the same schema.
     UnionAll {
         /// The view id.
@@ -1358,6 +1400,7 @@ impl ViewSpec {
             | ViewSpec::MinMax { view_id, .. }
             | ViewSpec::DistinctAgg { view_id, .. }
             | ViewSpec::Window { view_id, .. }
+            | ViewSpec::FanOut { view_id, .. }
             | ViewSpec::SemiAnti { view_id, .. }
             | ViewSpec::LeftAggregate { view_id, .. }
             | ViewSpec::LookupChain { view_id, .. }
@@ -1395,6 +1438,7 @@ impl ViewSpec {
             | ViewSpec::LookupChain { mv_table_id, .. }
             | ViewSpec::GroupingSets { mv_table_id, .. }
             | ViewSpec::Row { mv_table_id, .. }
+            | ViewSpec::FanOut { mv_table_id, .. }
             | ViewSpec::UnionAll { mv_table_id, .. }
             | ViewSpec::UnionDistinct { mv_table_id, .. }
             | ViewSpec::MultiWindow { mv_table_id, .. }
@@ -1473,6 +1517,9 @@ impl ViewSpec {
                 source_table_id, ..
             }
             | ViewSpec::Row {
+                source_table_id, ..
+            }
+            | ViewSpec::FanOut {
                 source_table_id, ..
             }
             | ViewSpec::Sink {
@@ -1739,6 +1786,11 @@ impl ViewSpec {
                 view_id: id,
                 mv_table_id: mv,
                 ..
+            }
+            | ViewSpec::FanOut {
+                view_id: id,
+                mv_table_id: mv,
+                ..
             } => {
                 *id = view_id.to_string();
                 *mv = mv_table_id.to_string();
@@ -1829,6 +1881,7 @@ impl ViewSpec {
             ViewSpec::LookupChain { .. } => "lookup_chain",
             ViewSpec::GroupingSets { .. } => "grouping_sets",
             ViewSpec::Row { .. } => "row",
+            ViewSpec::FanOut { .. } => "fan_out",
             ViewSpec::UnionAll { .. } => "union_all",
             ViewSpec::UnionDistinct { .. } => "union_distinct",
             ViewSpec::TopK { .. } => "top_k",
@@ -1941,6 +1994,7 @@ enum SpecView {
     LookupChain(LookupChainView),
     GroupingSets(GroupingSetsView),
     Row(RowView),
+    FanOut(FanOutView),
     UnionAll(UnionAllView),
     UnionDistinct(UnionDistinctView),
     TopK(TopKView),
@@ -5716,6 +5770,30 @@ impl IvmRuntime {
                     scalar,
                 })
             }
+            ViewSpec::FanOut {
+                view_id,
+                source_table_id,
+                mv_table_id,
+                payload_columns,
+                element_fields,
+                udf,
+                source_column,
+                filter,
+            } => SpecView::FanOut(FanOutView {
+                view_id: view_id.clone(),
+                source: self.open_table_by_id(source_table_id).await?,
+                mv: self.open_table_by_id(mv_table_id).await?,
+                payload_columns: payload_columns.clone(),
+                element_fields: element_fields
+                    .iter()
+                    .map(|field| {
+                        Ok((field.name.clone(), decode_data_type(&field.result)?))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                udf: udf.clone(),
+                source_column: source_column.clone(),
+                filter: filter.clone(),
+            }),
             ViewSpec::UnionAll {
                 view_id,
                 sources,
@@ -6062,6 +6140,9 @@ impl IvmRuntime {
                                 self.refresh_grouping_sets(&view).await
                             }
                             Ok(SpecView::Row(view)) => self.refresh_row(&view).await,
+                            Ok(SpecView::FanOut(view)) => {
+                                self.refresh_fanout(&view).await
+                            }
                             Ok(SpecView::UnionAll(view)) => {
                                 self.refresh_union_all(&view).await
                             }
@@ -6186,6 +6267,7 @@ impl IvmRuntime {
                         self.rebuild_grouping_sets(&view).await
                     }
                     Ok(SpecView::Row(view)) => self.rebuild_row(&view).await,
+                    Ok(SpecView::FanOut(view)) => self.rebuild_fanout(&view).await,
                     Ok(SpecView::UnionAll(view)) => self.rebuild_union_all(&view).await,
                     Ok(SpecView::UnionDistinct(view)) => {
                         self.rebuild_union_distinct(&view).await
