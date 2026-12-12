@@ -228,6 +228,31 @@ nprobe=512 (reference, index + exact):
 - **p99 spikes**: the occasional 500–900 ms single p99 values are first-call cold starts (snapshot/segment loading), not steady state.
 - **Single vs batch recall**: consistent for the same settings (20 vs 10000 query samples differ slightly; the returned IDs for the same query were verified to match).
 
+
+### 4.6 Cold-start data
+
+The first `single` call includes snapshot resolution, selector/segment loading and initial cluster decoding with a fresh process/cache; `first_ms` is exactly that first call (no hidden warmup). The first batch call covers all queries, so it is not a cold-start latency.
+
+| Dataset | rerank | first_ms (python / datafusion / pgwire) | steady p50 (python) | first / p50 |
+|---|---|---:|---:|---:|
+| deep-image-96 (np=32) | index | 105.7 / 84.2 / 82.7 ms | 23.7 ms | 4.5x |
+| deep-image-96 (np=32) | exact | 999.2 / 1026.3 / 1069.2 ms | 65.1 ms | 15.4x |
+| sift-128 (np=64) | index | 714.4 / 64.3 / 53.0 ms | 5.5 ms | 130x |
+| sift-128 (np=64) | exact | 203.8 / 178.3 / 160.1 ms | 21.8 ms | 9.4x |
+| glove-200 (np=512) | index | 125.8 / 122.8 / 110.5 ms | 7.1 ms | 17.7x |
+| glove-200 (np=512) | exact | 394.9 / 310.5 / 339.7 ms | 162.4 ms | 2.4x |
+| gist-960 (np=64) | index | 73.1 / 68.9 / 66.9 ms | 5.2 ms | 14.1x |
+| gist-960 (np=64) | exact | 322.1 / 287.5 / 235.8 ms | 158.5 ms | 2.0x |
+
+Glove cold start by nprobe (python index): 64 → 67.9 ms, 128 → 75.6 ms, 256 → 95.8 ms, 512 → 125.8 ms.
+
+Takeaways:
+
+- index-only cold start is typically **50–150 ms**; the python sift first call (714 ms) is an outlier from process/cache initialization in this run — datafusion/pgwire are 53–64 ms under the same conditions;
+- exact cold start is much higher (**160–1069 ms**) because candidates are re-read from payload files; deep with 10M rows is the worst;
+- use `table.warmup_vector_index(nprobe=...)` or reuse a session/process that has already served queries when first-query latency matters;
+- cold-start numbers are sensitive to OS page cache, host load and object-store jitter; treat them as orders of magnitude, not strict cross-system comparisons.
+
 ## 5. 1000-round deferred upsert/compaction
 
 SIFT 100k → 600k, 1000 rounds × (1500 upserts: 1000 override + 500 append), deferred + balanced daemon, nlist=1024, nprobe=128, K=2, `shard_max_delta_ratio=0.1`; periodic explicit GC every 3 minutes (`grace=0, keep_generations=1`).

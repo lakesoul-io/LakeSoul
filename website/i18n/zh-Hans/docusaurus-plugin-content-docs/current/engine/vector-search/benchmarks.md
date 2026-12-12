@@ -228,6 +228,31 @@ nprobe=512（历史参考，index + exact）：
 - **p99 尖峰**：single p99 中 500–900 ms 的个别值来自进程首次冷启动（snapshot/segment 加载），不是稳态。
 - **single 与 batch 的 recall**：同一设置下一致（single 的 20 条样本与 batch 的 10000 条样本会有采样差异；同一 query 的返回 ID 已验证一致）。
 
+
+### 4.6 冷启动数据
+
+`single` 的第 1 条调用包含：新进程/新 cache 下的 snapshot 解析、selector/segment 加载、首批 cluster 解码；`first_ms` 就是这第一条的延迟（没有隐藏 warmup）。batch 的第一次调用包含全部 query，不能直接作为“冷启动延迟”。
+
+| 数据集 | rerank | first_ms（python / datafusion / pgwire） | 稳态 p50（python） | first / p50 |
+|---|---|---:|---:|---:|
+| deep-image-96（np=32） | index | 105.7 / 84.2 / 82.7 ms | 23.7 ms | 4.5× |
+| deep-image-96（np=32） | exact | 999.2 / 1026.3 / 1069.2 ms | 65.1 ms | 15.4× |
+| sift-128（np=64） | index | 714.4 / 64.3 / 53.0 ms | 5.5 ms | 130× |
+| sift-128（np=64） | exact | 203.8 / 178.3 / 160.1 ms | 21.8 ms | 9.4× |
+| glove-200（np=512） | index | 125.8 / 122.8 / 110.5 ms | 7.1 ms | 17.7× |
+| glove-200（np=512） | exact | 394.9 / 310.5 / 339.7 ms | 162.4 ms | 2.4× |
+| gist-960（np=64） | index | 73.1 / 68.9 / 66.9 ms | 5.2 ms | 14.1× |
+| gist-960（np=64） | exact | 322.1 / 287.5 / 235.8 ms | 158.5 ms | 2.0× |
+
+glove 不同 nprobe 的冷启动（python）：64 → 67.9 ms、128 → 75.6 ms、256 → 95.8 ms、512 → 125.8 ms（index）。
+
+结论：
+
+- index-only 冷启动一般在 **50–150 ms**；python 的 sift 首条 714 ms 是本次运行的离群值（进程/缓存初始化），datafusion/pgwire 同条件 53–64 ms；
+- exact 冷启动明显更高（**160–1069 ms**）：候选召回后还要回表读取 payload，deep 10M 行最明显；
+- 需要低延迟首查时调用 `table.warmup_vector_index(nprobe=...)` 预热，或复用已经服务过查询的 session/进程；
+- 冷启动值受 OS page cache、宿主机负载和对象存储抖动影响较大，适合看数量级，不适合做严格横向比较。
+
 ## 5. 1000 轮 deferred upsert/compaction 长稳
 
 SIFT 100k → 600k，1000 轮 ×（1500 upsert：1000 override + 500 append），deferred + balanced daemon，nlist=1024、nprobe=128、K=2、`shard_max_delta_ratio=0.1`；每 3 分钟周期显式 GC（`grace=0, keep_generations=1`）。
