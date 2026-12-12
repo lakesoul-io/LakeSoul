@@ -458,6 +458,43 @@ def build_table_index(
     table_info = client.get_table_info_by_name(table_name, namespace)
     partition_infos = client.get_all_partition_info(table_info.table_id)
 
+    if kind == "vector" and rebuild:
+        # A rebuild through the per-partition drivers publishes a legacy
+        # coverage-only commit: no `index_source_snapshot`, so a deferred /
+        # balanced table cannot serve the verified index-only query path and
+        # single-query searches fall back to an exact full scan.  Use the
+        # worker's proof-publishing rebuild entry instead.
+        _, pk_columns = client.get_partition_and_pk_cols(table_info)
+        if not pk_columns:
+            raise ValueError(
+                "a vector index requires a table with a primary key"
+            )
+        from ._lib.vector import rebuild_table_vector_index as _rebuild
+        columns = [config["column"] for config in configs]
+        _rebuild(store_config, table_info.table_id, list(pk_columns), columns)
+        # The Rust rebuild already publishes the availability flag and captures
+        # the proof against the resulting table guard.  Calling
+        # mark_vector_index_available again would update the properties row
+        # after the proof, changing the table guard and making the verified
+        # source proof appear stale to the planner.
+        return {
+            "status": "ok",
+            "table_name": table_name,
+            "namespace": namespace,
+            "columns": columns,
+            "partitions_total": len(partition_infos),
+            "partitions_processed": len(partition_infos),
+            "details": [
+                {
+                    "status": "ok",
+                    "column": column,
+                    "partitions_total": len(partition_infos),
+                    "partitions_processed": len(partition_infos),
+                }
+                for column in columns
+            ],
+        }
+
     results = []
     for config in configs:
         for pinfo in partition_infos:

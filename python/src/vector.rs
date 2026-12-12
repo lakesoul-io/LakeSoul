@@ -245,6 +245,70 @@ fn rebuild_shard_vector_index(
     )
 }
 
+/// Rebuild a table's vector index through the proof-publishing Rust path.
+///
+/// The per-shard builders used by the Python drivers publish legacy
+/// coverage-only commits: they do not write `index_source_snapshot` rows, so
+/// a deferred/balanced table rebuilt through them cannot serve the verified
+/// index-only single-query path (it falls back to an exact full scan).  This
+/// entry calls the same rebuild used by the worker and `REINDEX`: it captures
+/// the verified source proof, publishes the new generation atomically, and
+/// bumps the index epoch.
+///
+/// Returns:
+///     A short status string; raises RuntimeError on failure.
+#[cfg(feature = "ci-unify")]
+#[pyfunction]
+#[pyo3(signature = (store_config, table_id, pk_columns, columns = None))]
+fn rebuild_table_vector_index(
+    store_config: HashMap<String, String>,
+    table_id: String,
+    pk_columns: Vec<String>,
+    columns: Option<Vec<String>>,
+) -> PyResult<String> {
+    let runtime = Runtime::new().map_err(|error| {
+        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+            "failed to create tokio runtime: {error}"
+        ))
+    })?;
+    runtime.block_on(async move {
+        let client = lakesoul_metadata::MetaDataClient::from_env()
+            .await
+            .map_err(|error| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "vector rebuild requires metadata access: {error}"
+                ))
+            })?;
+        let table_info = client
+            .get_table_info_by_table_id(&table_id)
+            .await
+            .map_err(|error| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "vector rebuild requires table metadata: {error}"
+                ))
+            })?
+            .ok_or_else(|| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                    "table {table_id} not found"
+                ))
+            })?;
+        let rebuilt = lakesoul_datafusion::vector_index::rebuild_vector_index_columns_for_table(
+            &client,
+            &table_info,
+            &pk_columns,
+            columns.map(|columns| columns.into_iter().collect()),
+            SecretMap::from(store_config),
+        )
+        .await
+        .map_err(|error| {
+            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
+                "vector rebuild failed: {error}"
+            ))
+        })?;
+        Ok(format!("rebuilt {rebuilt} shard(s)"))
+    })
+}
+
 /// Every data file the current index commit certifies it covers.
 ///
 /// Commit-level coverage wins; legacy commits carry the file list on their
@@ -1297,6 +1361,8 @@ pub fn init(_py: Python, m: &Bound<PyModule>) -> PyResult<()> {
     let submodule = PyModule::new(m.py(), "vector")?;
     submodule.add_function(wrap_pyfunction!(build_shard_vector_index, &submodule)?)?;
     submodule.add_function(wrap_pyfunction!(rebuild_shard_vector_index, &submodule)?)?;
+    #[cfg(feature = "ci-unify")]
+    submodule.add_function(wrap_pyfunction!(rebuild_table_vector_index, &submodule)?)?;
     submodule.add_function(wrap_pyfunction!(parse_vector_index_configs, &submodule)?)?;
     submodule.add_function(wrap_pyfunction!(estimate_vector_index_bytes, &submodule)?)?;
     submodule.add_function(wrap_pyfunction!(estimate_vector_key_bytes, &submodule)?)?;

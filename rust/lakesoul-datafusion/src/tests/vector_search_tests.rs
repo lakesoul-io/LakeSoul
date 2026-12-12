@@ -415,6 +415,40 @@ fn rule_ignores_cosine_distance() {
 }
 
 #[test]
+fn rule_rewrites_inner_product_with_column_cast() {
+    // DataFusion coerces the Float32 vector column to List(Float64) when the
+    // ARRAY literal is Float64; the cast must not hide the distance call from
+    // the pushdown rule (deep-image / glove IP queries plan in this shape).
+    use datafusion::logical_expr::Cast;
+    let call = udf_call(
+        datafusion::functions_nested::inner_product::inner_product_udf(),
+        vec![
+            Expr::Cast(Cast::new(
+                Box::new(col("vec")),
+                DataType::List(Arc::new(Field::new("item", DataType::Float64, true))),
+            )),
+            array_literal(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]),
+        ],
+    );
+    let mem_table = Arc::new(MemTable::try_new(vector_schema(), vec![vec![]]).unwrap());
+    let plan = LogicalPlanBuilder::scan("t", provider_as_source(mem_table), None)
+        .unwrap()
+        .sort(vec![call.sort(false, false)])
+        .unwrap()
+        .limit(0, Some(10))
+        .unwrap()
+        .build()
+        .unwrap();
+    let rewritten = VectorSearchPushdownRule
+        .rewrite(plan, &index_only_context())
+        .unwrap()
+        .data;
+    let request = marker_request(&rewritten).expect("cast IP query must push down");
+    assert_eq!(request.columns[0].metric, "IP");
+    assert!(request.order_by);
+}
+
+#[test]
 fn rule_ignores_inner_product_asc() {
     // inner_product must be DESC; an ASC sort is a different semantic.
     let mem_table = Arc::new(MemTable::try_new(vector_schema(), vec![vec![]]).unwrap());

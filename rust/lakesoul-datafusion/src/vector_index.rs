@@ -1724,13 +1724,18 @@ async fn rebuild_vector_index_for_table_impl(
             }
         }
     }
-    // Advance visibility only after a generation actually became visible.
-    // Use the table resolved by id above so custom PostgreSQL schemas cannot
-    // select a same-named table in another schema.
+    // The epoch was already advanced (and the availability flag published)
+    // before this rebuild started.  Bumping it again here would change the
+    // table guard after the source proofs were captured, so every verified
+    // proof would look stale to the planner and single-query vector searches
+    // would fall back to an exact full scan.  Only make the final visibility
+    // durable; the earlier bump owns cache invalidation.
     if rebuilt > 0 {
-        let _ =
-            bump_vector_index_epoch_and_state(client, &table_info, Some(true)).await?;
         set_vector_index_available(&table_info.table_id, true);
+        crate::catalog::metadata_cache::invalidate_table(
+            &table_info.table_namespace,
+            &table_info.table_name,
+        );
     }
     if !failures.is_empty() {
         return Err(report!(
