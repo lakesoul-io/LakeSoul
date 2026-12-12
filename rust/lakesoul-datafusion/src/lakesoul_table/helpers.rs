@@ -204,7 +204,7 @@ pub async fn prune_partitions(
             .iter()
             .map(|(n, d)| (None, Arc::new(Field::new(n, d.clone(), true))))
             .collect(),
-        Default::default(),
+        datafusion::arrow::datatypes::Metadata::default(),
     )?;
 
     let batch = RecordBatch::try_new(schema.clone(), arrays)?;

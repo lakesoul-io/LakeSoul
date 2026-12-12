@@ -1,6 +1,6 @@
 # PostgreSQL SQL compatibility tests
 
-`postgres-lakesoul` is a LakeSoul service that implements the PostgreSQL protocol: it supports queries, `CREATE TABLE`/`DROP TABLE`, the schema-evolution forms of `ALTER TABLE`, `INSERT`, `UPDATE` on primary-key tables (CDC tables use a tombstone plus a new row version), and the general `INSERT ... ON CONFLICT DO UPDATE` within the boundaries below, but is not a complete PostgreSQL. The matrix below records the concrete evidence for each integration target; it does not treat every DataFusion SQL capability as verified compatibility.
+The `lakesoul pg_endpoint` command (the `postgres-lakesoul` crate) implements the PostgreSQL protocol: it supports queries, `CREATE TABLE`/`DROP TABLE`, the schema-evolution forms of `ALTER TABLE`, `INSERT`, `UPDATE` on primary-key tables (CDC tables use a tombstone plus a new row version), and the general `INSERT ... ON CONFLICT DO UPDATE` within the boundaries below, but is not a complete PostgreSQL. The matrix below records the concrete evidence for each integration target; it does not treat every DataFusion SQL capability as verified compatibility.
 
 > The same binary can run the PostgreSQL logical-replication subscriber with `--subscribe`; the server also supports `CREATE/DROP/ALTER SUBSCRIPTION` and performs synchronization through a local child process (or a separate `lakesoul subscription_runner` with `--subscription-executor external`), see the [subscription design notes](SUBSCRIBE.md). It is not part of the SQL compatibility matrix below.
 
@@ -50,7 +50,7 @@ cleanup also runs on failure (including worker tasks and RPC ports). Missing
 metadata PostgreSQL, invalid scripts and an empty file selection fail the test.
 Use PostgreSQL 18 to match CI for the full target: the imported scripts contain
 syntax such as aliasless `FROM` subqueries that PostgreSQL 14 rejects. No
-separately started `postgres-lakesoul` is needed.
+separately started endpoint is needed.
 
 ```sh
 LAKESOUL_IO_USE_V2_MERGE=false cargo -q test --profile test-fast -p postgres-lakesoul --test sqllogic --jobs 4 -- --nocapture
@@ -160,7 +160,7 @@ remains ignored.
 `tests/slt/pg/set_all.slt` checks `INTERSECT ALL` and `EXCEPT ALL` with
 unequal duplicate and NULL counts, several columns, nesting, `0.0`/`-0.0` and
 values equal only after type coercion. PostgreSQL keeps the smaller count for
-intersection and subtracts counts for difference. Upstream DataFusion 55 plans
+intersection and subtracts counts for difference. Upstream DataFusion 56 plans
 both as a membership semi/anti join (apache/datafusion#12955, #12956); the
 workspace patches `datafusion-sql` (lakesoul-io/LakeSoul#1320) to count each
 distinct row per side, join the counts and expand the surviving copies. The
@@ -185,7 +185,7 @@ one merged column per key, as PostgreSQL does: the left key for `INNER` and
 `FULL` joins; `SELECT *` lists the merged keys first; an unqualified key in
 `WHERE`, `GROUP BY`, the select list and a correlated subquery is the merged
 one, a qualified key keeps its side's value, and a chained `FULL` join matches
-on the previous merged key. Upstream DataFusion 55 uses the left key for every
+on the previous merged key. Upstream DataFusion 56 uses the left key for every
 join type (apache/datafusion#22881): right-only rows lost their key and
 `WHERE k = ...` after a `LEFT` or `FULL` join was ambiguous. The workspace
 patches `datafusion-sql`, `datafusion-common` and `datafusion-expr` to project
@@ -442,7 +442,7 @@ These are independent assertions of **LakeSoul vector protocol and index behavio
 
 ### Phase four: strict TPC-H workload
 
-`tpch_contract` creates eight real LakeSoul tables with the native `tpchgen-rs@46f3dca` UDTF and starts the PG service only after all are published. Defaults are SF 0.1/PK/Parquet; region/nation use one generated shard while the other tables use four fixed shards; the PK layout fixes two hash buckets, with one INSERT commit per table. Currency/quantity columns are DECIMAL(15,2), four integer columns are INT, keys are BIGINT, and dates are DATE.
+`tpch_contract` creates eight real LakeSoul tables with the native `tpchgen-rs@7490bbd` UDTF and starts the PG service only after all are published. Defaults are SF 0.1/PK/Parquet; region/nation use one generated shard while the other tables use four fixed shards; the PK layout fixes two hash buckets, with one INSERT commit per table. Currency/quantity columns are DECIMAL(15,2), four integer columns are INT, keys are BIGINT, and dates are DATE.
 
 Fixtures verify file ownership, commit snapshots, row counts, and physical types from authoritative metadata and actual Parquet footers. SF 0.1 has 866,602 rows total and 600,572 in lineitem; `pkmonth` additionally checks orders' 80 monthly partitions, lineitem's 84, and actual file coverage. All data and error-injection files live under this suite's namespace/temporary directory.
 
@@ -590,7 +590,7 @@ First-delivery boundaries (code facts; the regressions are this section's matrix
 - Incoming-row type/NOT NULL validation precedes the conflict action (even when the row is ultimately skipped by `WHERE`); output-row constraints are checked only when that row is actually produced, and a late failure rolls back the whole statement.
 - Prepared statements do not reuse the data snapshot from Parse; Execute resolves the catalog once and compares the captured `table_id` with the Parse-time target, returning `42P01` after another connection's DROP/same-name recreation and never publishing to the new `table_id`.
 - Known limitation: `$n` in `VALUES`/`SELECT` gets its parameter type from the target column's PostgreSQL type spelling. UUID, varchar/char, money, time and numeric parameters are covered by the semantic type metadata; interval and other columns without a spelling still report an `unknown` parameter type at Parse. Plain INSERT infers these types through DataFusion's INSERT planning; general UPSERT does not reuse that path (it rejects the existing shape where a derived `VALUES` has more columns than the target).
-- Deliberate differences: modifying the conflict key is `0A000` (PG allows it); a non-primary-key conflict target is `0A000` (PG `42P10`); range-partitioned tables with `ON CONFLICT` are `0A000`; CDC tables keep only the existing "all columns `EXCLUDED`" form, and the general old-value form is `0A000`; on a table subject to RLS that legacy form is refused unless the caller has a global or domain-scoped RLS bypass; `appendOnly` and multi-statement write batches remain rejected. A general UPSERT and `DO NOTHING ... RETURNING` inside a `BEGIN` block are refused with `0A000` (their executor publishes through its own path and does not stage into the block).
+- Deliberate differences: modifying the conflict key is `0A000` (PG allows it); a non-primary-key conflict target is `0A000` (PG `42P10`); range-partitioned tables with `ON CONFLICT` are `0A000`; CDC tables keep only the existing "all columns `EXCLUDED`" form, and the general old-value form is `0A000`; on a table subject to RLS that full-row form is refused unless the caller has a global or domain-scoped RLS bypass; `appendOnly` and multi-statement write batches remain rejected. A general UPSERT and `DO NOTHING ... RETURNING` inside a `BEGIN` block are refused with `0A000` (their executor publishes through its own path and does not stage into the block).
 - Concurrency granularity is the range-partition version (the table's single partition when there is no range): a concurrent writer advancing the version returns `40001`, and the client must retry the whole statement; PG row locks are not promised. An empty source, or one where every conflict `WHERE` skips, is `INSERT 0 0` and produces no files or metadata publication.
 - Index maintenance follows INSERT's post-commit policy; `indexed_upsert_contract` in `tests/contracts/upsert_contract.rs` covers the vector/text scenarios, and the native `tests::sql_upsert_tests` cover concurrency and memory scenarios.
 
@@ -632,7 +632,7 @@ WHERE id = 1;
 - The success tag is `UPDATE N`; same-value assignments still count as matched rows, and zero matches returns `UPDATE 0` without producing files or a publication.
 - Old files are not modified in place. A new version of the complete new row is written while old active files are retained, and the current relation is obtained through the existing merge-on-read; a non-CDC UPDATE uses AppendCommit and does not automatically generate CDC events. On a CDC table the same statement writes a tombstone for the old key and an `insert` row for the new value in the same single AppendCommit. Both rows come from one scan that evaluates `WHERE` once per matched row, so a volatile predicate or a non-deterministic subquery (`random()`, `LIMIT` without a total order) cannot give a key a tombstone without its new row. The change column is reserved for those markers, and the tag still counts matched rows, not the two versions written for each.
 - Each Execute re-checks the target identity, schema, and table properties on the primary database and captures a fixed partition snapshot. A prepared statement does not reuse the data snapshot from Parse; an old UPDATE binding after another connection's DROP/same-name recreation returns `42P01` and cannot write to the new table_id.
-- The commit compares exact versions of affected partitions and publishes multiple partitions atomically in one step. A plain INSERT/UPDATE/DELETE conflict returns `40001` without silently rebasing after refreshing head and without automatic retry; the client must retry the whole statement. The exceptions are the upserts whose rows do not read the old row: the sparse `ON CONFLICT DO UPDATE` (every assignment a plain `col = EXCLUDED.col`, the INSERT listing only keys and assigned columns, every `NOT NULL` column a key or assigned, and no `RETURNING`) and the legacy all-columns-`EXCLUDED` form. Their publication retries inside the metadata client by re-reading the current partition version and regenerating the snapshot, without recomputing rows or re-uploading files. Compaction/append/merge commits in between are rebased into the new snapshot; an intervening update or delete is a conflict (`40001`). The five-attempt budget (`MAX_COMMIT_ATTEMPTS = 5`) still applies under heavy contention. Every other upsert, and CDC `UPDATE` and `DELETE`, keep the strict check: their rows were computed from the old row, and replaying them on a newer head could lose a concurrent change to the same key or bring back a key a peer deleted (`cdc_rebase_race` holds one writer before publication to prove each case). The validation granularity is the whole range partition, or the table's single partition when there is no range; PG row-lock concurrency capabilities are not promised.
+- The commit compares exact versions of affected partitions and publishes multiple partitions atomically in one step. A plain INSERT/UPDATE/DELETE conflict returns `40001` without silently rebasing after refreshing head and without automatic retry; the client must retry the whole statement. The exceptions are the upserts whose rows do not read the old row: the sparse `ON CONFLICT DO UPDATE` (every assignment a plain `col = EXCLUDED.col`, the INSERT listing only keys and assigned columns, every `NOT NULL` column a key or assigned, and no `RETURNING`) and the all-columns-`EXCLUDED` form. Their publication retries inside the metadata client by re-reading the current partition version and regenerating the snapshot, without recomputing rows or re-uploading files. Compaction/append/merge commits in between are rebased into the new snapshot; an intervening update or delete is a conflict (`40001`). The five-attempt budget (`MAX_COMMIT_ATTEMPTS = 5`) still applies under heavy contention. Every other upsert, and CDC `UPDATE` and `DELETE`, keep the strict check: their rows were computed from the old row, and replaying them on a newer head could lose a concurrent change to the same key or bring back a key a peer deleted (`cdc_rebase_race` holds one writer before publication to prove each case). The validation granularity is the whole range partition, or the table's single partition when there is no range; PG row-lock concurrency capabilities are not promised.
 - No primary key, appendOnly, non-overwrite merge-op, assigning the CDC change column, modifying primary-key/partition columns, `UPDATE ... FROM`, and multi-statement write batches are unsupported. A CDC `UPDATE` accepts empty tables and `WHERE false` like a non-CDC one. `RETURNING` is supported for both paths. An `UPDATE` inside a `BEGIN` block is staged and published by `COMMIT`. Data-modifying CTEs are explicitly rejected by the statement guard as `0A000`, so DataFusion planning gaps are not exposed as internal errors and unsupported transactional behavior is not disguised.
 - CAS publication and single-table DROP share/exclusive-lock the same `table_info` row; single-table cascading metadata deletion completes in one transaction. This guarantee does not extend to global serialization of generic commit_data writes, multi-table DROP, or GC/read leases.
 - File generation precedes publication, and only files explicitly known to be unpublished may be cleaned up. Index maintenance follows INSERT's post-commit policy: a maintenance error does not mean data rollback, and data files must not be deleted when publication succeeded or the commit result is unknown.
@@ -817,7 +817,7 @@ non-PKCS#8 key or a certificate/key mismatch. A configured listener never
 silently downgrades.
 
 ```sh
-postgres-lakesoul ... \
+lakesoul pg_endpoint ... \
   --tls-cert /etc/lakesoul/tls/server.crt \
   --tls-key  /etc/lakesoul/tls/server.key \
   --require-tls

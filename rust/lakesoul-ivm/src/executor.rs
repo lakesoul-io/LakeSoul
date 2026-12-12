@@ -49,11 +49,12 @@ use crate::runtime::{
     approx_distinct_groups_mv_schema_for, approx_percentile_groups_mv_schema_for,
     array_agg_groups_mv_schema_for, bool_agg_groups_mv_schema_for,
     computed_agg_mv_schema_for, cross_join_view_schema_for, decode_data_type,
-    distinct_agg_groups_mv_schema_for, encode_data_type, full_join_view_schema_with_keys,
-    grouping_sets_mv_schema_for, join_view_schema_with_keys,
-    keyed_join_output_primary_keys, keyed_join_view_schema_with_keys,
-    left_aggregate_mv_schema_with_outputs, left_join_view_schema_with_keys,
-    lookup_chain_mv_schema_for, lookup_chain_step_id_column, lookup_join_view_schema_for,
+    distinct_agg_groups_mv_schema_for, encode_data_type, fanout_mv_schema_for,
+    full_join_view_schema_with_keys, grouping_sets_mv_schema_for,
+    join_view_schema_with_keys, keyed_join_output_primary_keys,
+    keyed_join_view_schema_with_keys, left_aggregate_mv_schema_with_outputs,
+    left_join_view_schema_with_keys, lookup_chain_mv_schema_for,
+    lookup_chain_step_id_column, lookup_join_view_schema_for,
     median_groups_mv_schema_for, min_max_groups_mv_schema_for, multi_agg_mv_schema_for,
     multi_agg_mv_state_plan, multi_agg_mv_state_schema_for, multi_agg_partial_plan,
     multi_agg_rows_state_schema_for, multi_agg_state_schema_for,
@@ -725,7 +726,8 @@ fn derived_scan(table: &IvmTable, runtime: &IvmRuntime) -> Result<LogicalPlan> {
 /// Rename the column references of a rewritten plan: the materialized
 /// column of a derived view can differ from the subplan output it replaces
 /// (the aggregate layouts), so every reference to a subplan field is pointed
-/// at the MV column.  The mapping only holds non-identity entries.
+/// at the MV column.  The mapping covers every source field the derived scan
+/// exposes; identity entries drop a qualifier that the replacement moved.
 fn rename_derived_columns(
     plan: LogicalPlan,
     mapping: &HashMap<String, String>,
@@ -2618,10 +2620,21 @@ impl IvmSqlExecutor {
                     let scan = derived_scan(&table, &self.runtime)?;
                     let uses = plan_occurrences(&plan, &source);
                     plan = replace_plan(&plan, &source, &scan)?;
-                    let renames = mapping
-                        .into_iter()
-                        .filter(|(field, column)| field != column)
-                        .collect::<HashMap<_, _>>();
+                    // Every source field the derived scan exposes is
+                    // rewritten, including the ones that keep their name:
+                    // their qualifier belonged to the replaced subplan and no
+                    // longer resolves against the scan.  Fields the MV does
+                    // not keep stay unmapped so a consumer still fails
+                    // naturally.
+                    let mut renames = mapping.into_iter().collect::<HashMap<_, _>>();
+                    let scan_schema = scan.schema();
+                    for field in source.schema().fields() {
+                        if scan_schema.field_with_name(None, field.name()).is_ok() {
+                            renames
+                                .entry(field.name().clone())
+                                .or_insert_with(|| field.name().clone());
+                        }
+                    }
                     if !renames.is_empty() {
                         plan = rename_derived_columns(plan, &renames)?;
                     }
@@ -2950,6 +2963,9 @@ impl IvmSqlExecutor {
             ViewSpec::Row {
                 source_table_id, ..
             }
+            | ViewSpec::FanOut {
+                source_table_id, ..
+            }
             | ViewSpec::MultiAgg {
                 source_table_id, ..
             } => self.runtime.open_table_by_id(source_table_id).await?.schema,
@@ -3176,6 +3192,20 @@ impl IvmSqlExecutor {
                 .await?
                 .primary_keys
                 .clone(),
+            // A fan-out row's identity is its parent's key plus its
+            // position in the parent's list.
+            ViewSpec::FanOut {
+                source_table_id, ..
+            } => {
+                let mut keys = self
+                    .runtime
+                    .open_table_by_id(source_table_id)
+                    .await?
+                    .primary_keys
+                    .clone();
+                keys.push(crate::table::IVM_FANOUT_POS_COLUMN.to_string());
+                keys
+            }
             // A top-k row's identity is its source primary key.
             // A top-1 view has exactly one row per group, so the partition
             // keys are its identity; a larger limit keeps the source keys.
@@ -4750,6 +4780,25 @@ fn expected_mv_schema(
             output_columns,
             output_exprs,
         )?,
+        ViewSpec::FanOut {
+            source_table_id,
+            payload_columns,
+            element_fields,
+            ..
+        } => {
+            let source = find_table(tables, source_table_id)?;
+            fanout_mv_schema_for(
+                &source.schema,
+                &source.primary_keys,
+                payload_columns,
+                &element_fields
+                    .iter()
+                    .map(|field| {
+                        Ok((field.name.clone(), decode_data_type(&field.result)?))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            )?
+        }
         ViewSpec::UnionAll {
             sources,
             source_column,
@@ -4970,6 +5019,7 @@ fn expected_mv_schema(
 fn spec_filter(spec: &ViewSpec) -> Option<&str> {
     match spec {
         ViewSpec::Row { filter, .. } => filter.as_deref(),
+        ViewSpec::FanOut { filter, .. } => filter.as_deref(),
         ViewSpec::MultiAgg { filter, .. } => filter.as_deref(),
         _ => None,
     }

@@ -48,10 +48,11 @@ SET day = EXCLUDED.day,
 
 受行级安全约束的表上，`ON CONFLICT DO UPDATE` 会检查待插入行的 INSERT
 `WITH CHECK`，以及匹配行的 UPDATE `USING` / `WITH CHECK`（不满足返回
-`42501`）；`DO NOTHING` 允许。CDC / custom-merge 表的 legacy 全行形式在调用者
-受 RLS 约束时仍拒绝；全局或域级 RLS bypass 的调用者可以使用。
-`INSERT ... RETURNING` 和 `UPDATE ... RETURNING` 允许：返回行经过 `SELECT`
-策略过滤，每个返回列都需要 `SELECT`（列级授权只覆盖对应列）。见
+`42501`）；`DO NOTHING` 允许。CDC 表上的 `ON CONFLICT DO UPDATE` 只接受整行
+形式：INSERT 提供所有列，`SET` 把每个非主键列都写成同名的 `EXCLUDED` 值。由于
+这个形式不读旧行，只有表 owner、空间管理员，或具有全局/域级 RLS bypass 的调用者
+可以使用；受 RLS 约束且具有表级写权限的普通写者会收到 `0A000`，只有列级授权的
+写者会更早收到 `42501`。使用 custom merge operator 的表遵循同样的整行规则。见
 [行级安全与列级权限](row-level-security.md)。
 
 ## 从查询插入
@@ -92,7 +93,7 @@ SET day = EXCLUDED.day,
 | `42601` | 源列与目标列对不上 |
 | `42804` | 表达式无法赋值转换到目标列 |
 | `22P02` | 字符串字面量无法转换为目标类型 |
-| `0A000` | `RETURNING` 表达式、分区表或 CDC 表上的 `ON CONFLICT`，或事务块内的通用 `DO UPDATE` / `DO NOTHING ... RETURNING` |
+| `0A000` | `RETURNING` 表达式、分区表上的 `ON CONFLICT`、CDC 表上的非整行 `DO UPDATE`、CDC 表上的 `DO NOTHING ... RETURNING`，或事务块内的通用 `DO UPDATE` / `DO NOTHING ... RETURNING` |
 
 `INSERT ... VALUES ... RETURNING`、`INSERT ... SELECT ... RETURNING`、
 `UPDATE ... RETURNING`、`INSERT ... ON CONFLICT DO UPDATE ... RETURNING` 和
@@ -167,7 +168,8 @@ ParameterDescription 会把该占位符报告为 `jsonb`，因此客户端绑定
 
 ## 下一步
 
-- [事务与目录](transactions-and-catalog.md)
+- [目录与 Schema](catalog.md)
+- [事务](transactions-and-catalog.md)
 - [COPY](copy.md)
 - [增量 SQL](../incremental-sql/getting-started.md)
 - [向量检索](../vector-search/quickstart.md)

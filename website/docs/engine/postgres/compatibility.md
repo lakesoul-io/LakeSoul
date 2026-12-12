@@ -42,6 +42,10 @@ covered today.
 `INTERSECT ALL` returns `min(m, n)` copies of each row; `EXCEPT ALL` returns
 `max(m - n, 0)`. This applies to both plain queries and IVM-maintained views.
 
+The hierarchy, connection fields, default schema resolution and
+database/schema DDL are documented in [Catalog and schemas](catalog.md). The
+paragraphs below record compatibility details.
+
 `public` is the shared Spark/Flink layer. Other PostgreSQL schemas are
 PostgreSQL-only groupings inside the same LakeSoul namespace; Spark, Flink and
 the S3 path do not see their tables. `CREATE SCHEMA` and `DROP SCHEMA`
@@ -87,9 +91,23 @@ or drop it; `has_schema_privilege(schema, 'USAGE'|'CREATE')` reports that rule.
 `public` keeps the namespace-write rule. Explicit `GRANT`/`REVOKE ON SCHEMA`
 is not modeled. `DROP SCHEMA ... CASCADE`, `ALTER SCHEMA` and
 `COMMENT ON SCHEMA` are refused with `0A000`; empty the schema first.
-`SET search_path` / `SET SCHEMA` accepts only `public` and `pg_catalog`
-entries: unqualified names always resolve through `public`, so a custom path
-is refused instead of being accepted as a misleading no-op.
+`SET search_path` / `SET SCHEMA` resolve unqualified relation names the way
+PostgreSQL does: `pg_temp`, then `pg_catalog` (unless the path places it
+explicitly), then the path. Unqualified `CREATE TABLE`/`CREATE VIEW` targets use
+`current_schema()`; `ALTER`, `DROP`, `COMMENT`, `GRANT`, `TRUNCATE`, `COPY`,
+`CREATE INDEX`, `DROP INDEX` and `REINDEX INDEX` use the first matching
+relation. `current_schema()`, `current_schemas()`, `set_config('search_path',
+...)` and one-part `regclass` casts follow the same path. The default path stays
+`public, pg_catalog`. Names are folded to lower case.
+
+`SET LOCAL search_path` returns `0A000`: non-time-zone session settings are not
+transactional, and a plain `SET search_path` survives `ROLLBACK`.
+`pg_table_is_visible` still reports every relation it can see as visible, so
+psql's `\dt`/`\d` listings are not filtered by the path; qualify the name when
+a listing contains the same name in several schemas.
+
+An extended-protocol prepared statement resolves its relation names at `Parse`.
+After changing `search_path`, parse the statement again to bind the new path.
 
 ## Refused
 
@@ -104,9 +122,11 @@ These return SQLSTATE `0A000` rather than being silently ignored:
   rewrite and `TRUNCATE` inside an explicit transaction block
 - `CREATE POLICY`, RLS changes, `GRANT` and `REVOKE` inside an explicit
   transaction block, and any of them without `--rbac`
-- the legacy full-row `INSERT ... ON CONFLICT DO UPDATE` on a CDC or
-  custom-merge table subject to RLS (the general upsert applies the INSERT and
-  UPDATE policies; `RETURNING` follows the `SELECT` policies and column grants)
+- the full-row `INSERT ... ON CONFLICT DO UPDATE` on a CDC table (or a table
+  with a custom merge operator) when the caller is subject to RLS; the owner,
+  a space administrator, or a global/domain-scoped RLS bypass user may use it.
+  The general upsert on a non-CDC table applies the INSERT and UPDATE policies;
+  `RETURNING` follows the `SELECT` policies and column grants
 - Policy expressions with subqueries, aggregates, window functions,
   set-returning functions or volatile functions
 - `GRANTED BY`, `AS GRANTOR` and `CURRENT GRANTS`; `WITH ADMIN OPTION` on role
@@ -128,8 +148,8 @@ These return SQLSTATE `0A000` rather than being silently ignored:
   `DROP TABLE`/`DROP VIEW` first
 - `GRANT`/`REVOKE ... ON SCHEMA`; schema access follows its creator/domain and
   the namespace privilege
-- `SET search_path` / `SET SCHEMA` to anything other than `public`/`pg_catalog`;
-  use schema-qualified names
+- `SET LOCAL search_path` / `SET LOCAL SCHEMA`; use `SET search_path`, which
+  applies to the rest of the connection
 - `STORED AS` / `LOCATION` in DDL (use `WITH (file_format = ...)`)
 - PostgreSQL extensions, PL/pgSQL and `LISTEN`/`NOTIFY`
 
@@ -202,9 +222,10 @@ Treat the tables above as the contract.
 
 ## Next
 
+- [Catalog and schemas](catalog.md)
 - [DDL](ddl.md)
 - [Insert and upsert](insert-and-upsert.md)
 - [COPY](copy.md)
-- [Transactions and catalog](transactions-and-catalog.md)
+- [Transactions](transactions-and-catalog.md)
 - [dbt](dbt.md)
 - [SQL errors](../../reference/sql-errors.md)

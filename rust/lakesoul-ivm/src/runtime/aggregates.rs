@@ -1870,10 +1870,20 @@ fn value_count_refresh_cte(
     } else {
         "state"
     };
+    // With a keyed state lookup the caller registers the affected keys'
+    // current state rows as `already_input`; the replay guard then reads
+    // those rows instead of scanning the whole state table for this
+    // epoch's inserts.  Only counts keys can appear in `state_ins`, so
+    // restricting the guard to them does not change the result.
+    let already_source = if active_keyed {
+        "already_input"
+    } else {
+        "state"
+    };
     format!(
         "{new_agg}, \
          {counts}, \
-         already as (select distinct {state_list} from state \
+         already as (select distinct {state_list} from {already_source} \
                      where \"rowKinds\" = 'insert' and \"__ivm_epoch\" = {epoch}), \
          active as (select * from {active_source} \
                     where \"rowKinds\" = 'insert' and \"__ivm_epoch\" <> {epoch}), \
@@ -1887,6 +1897,7 @@ fn value_count_refresh_cte(
                          and not exists (select 1 from already a where {already_match}))",
         value_count = quote_ident(IVM_VALUE_COUNT_COLUMN),
         active_source = active_source,
+        already_source = already_source,
     )
 }
 
@@ -3234,7 +3245,17 @@ impl IvmRuntime {
 
         context.register_table("delta", delta.into_view())?;
         if keyed {
-            context.register_table("old", old_frame.into_view())?;
+            // Materialize once: the refresh CTE below is executed several
+            // times, and each execution would otherwise repeat the
+            // before-image lookup over the source.
+            let schema = std::sync::Arc::new(old_frame.schema().as_arrow().clone());
+            let batches = old_frame.collect().await?;
+            let batches = if batches.is_empty() {
+                vec![RecordBatch::new_empty(schema)]
+            } else {
+                batches
+            };
+            context.register_table("old", context.read_batches(batches)?.into_view())?;
         }
         context.register_table("state", Arc::new(self.table_provider(view.state)))?;
         let state_value_keys = view
@@ -3262,7 +3283,23 @@ impl IvmRuntime {
                     true,
                 )
                 .await?;
-            context.register_table("state_active_input", active.into_view())?;
+            // Materialize once and serve both the `active` merge input and
+            // the `already` replay guard from the same rows.
+            let schema = std::sync::Arc::new(active.schema().as_arrow().clone());
+            let batches = active.collect().await?;
+            let batches = if batches.is_empty() {
+                vec![RecordBatch::new_empty(schema)]
+            } else {
+                batches
+            };
+            context.register_table(
+                "state_active_input",
+                context.read_batches(batches.clone())?.into_view(),
+            )?;
+            context.register_table(
+                "already_input",
+                context.read_batches(batches)?.into_view(),
+            )?;
             cte = value_count_refresh_cte(view, keyed, epoch, true);
         }
 

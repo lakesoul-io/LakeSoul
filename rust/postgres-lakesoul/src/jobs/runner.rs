@@ -464,6 +464,10 @@ impl JobRunner {
             self.spool_prefix(handle, attempt)?
         );
         let state = context.state();
+        let mut statement = statement;
+        if let Some(handle) = crate::search_path::handle_from_context(context) {
+            crate::search_path::qualify_statement(&mut statement, &handle.resolver());
+        }
         let plan = state
             .statement_to_plan(DfStatement::Statement(Box::new(statement)))
             .await
@@ -658,7 +662,7 @@ pub(crate) fn spool_scan(
     size: u64,
     offset: usize,
     limit: usize,
-    projection: Option<&Vec<usize>>,
+    projection: Option<&[usize]>,
 ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
     let url = url::Url::parse(path).map_err(|error| {
         datafusion::common::exec_datafusion_err!("invalid result url '{path}': {error}")
@@ -677,7 +681,7 @@ pub(crate) fn spool_scan(
     let file = PartitionedFile::new(object_path.to_string(), size);
     let config = FileScanConfigBuilder::new(store_url, Arc::new(source))
         .with_file_groups(vec![FileGroup::new(vec![file])])
-        .with_projection_indices(projection.cloned())?
+        .with_projection_indices(projection.map(<[usize]>::to_vec))?
         .build();
     let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config);
     Ok(Arc::new(SpoolScanExec::new(plan, offset, limit)))
@@ -939,7 +943,7 @@ fn set_time_zone(session: &PgSession, value: &Expr) -> Result<(), ExecError> {
         .ok_or_else(|| ExecError::failed("22023", "the time zone has no IANA name"))?;
     session.settings.write().time_zone = zone;
     write_config(&session.context, |config| {
-        config.options_mut().execution.time_zone = Some(iana);
+        config.options_mut().execution.time_zone = Some(iana.parse()?);
         Ok(())
     })
     .map_err(|error| ExecError::failed("22023", format!("set TimeZone: {error}")))?;
@@ -965,47 +969,24 @@ fn apply_assignment(
         .join(", ");
     match key.as_str() {
         "search_path" => {
-            let paths: Vec<String> = values
-                .iter()
-                .filter_map(set_value)
-                .flat_map(|value| {
-                    value
-                        .split(',')
-                        .map(|part| part.trim().to_string())
-                        .collect::<Vec<_>>()
-                })
-                .filter(|part| !part.is_empty())
-                .collect();
-            if paths.is_empty() {
-                return Err(ExecError::failed("22023", "search_path cannot be empty"));
-            }
-            if !crate::session_settings::is_public_search_path(&paths) {
-                return Err(ExecError::failed(
-                    "0A000",
-                    "SET search_path to a custom schema is not supported: use \
-                     schema-qualified names (only public and pg_catalog are \
-                     accepted)",
-                ));
-            }
-            session.settings.write().search_path = paths;
-            // Resolution stays on `public`; do not let a detached job resolve
-            // unqualified DML through a different default schema than an
-            // interactive session.
+            let path = if raw.trim().eq_ignore_ascii_case("default") {
+                crate::search_path::default_search_path()
+            } else {
+                crate::search_path::parse_search_path_text(&raw)
+                    .map_err(|error| ExecError::failed("22023", error.to_string()))?
+            };
+            session.settings.write().search_path = path;
         }
         "schema" => {
             let schema = raw.trim().trim_matches('\'').trim_matches('"');
-            if !matches!(
-                schema.to_ascii_lowercase().as_str(),
-                "public" | "pg_catalog"
-            ) {
-                return Err(ExecError::failed(
-                    "0A000",
-                    "SET SCHEMA to a custom schema is not supported: use \
-                     schema-qualified names",
-                ));
-            }
-            session.settings.write().search_path =
-                vec!["public".to_string(), "pg_catalog".to_string()];
+            let path = if schema.eq_ignore_ascii_case("default") {
+                crate::search_path::default_search_path()
+            } else if schema.is_empty() {
+                return Err(ExecError::failed("22023", "schema cannot be empty"));
+            } else {
+                vec![schema.to_ascii_lowercase()]
+            };
+            session.settings.write().search_path = path;
         }
         "statement_timeout" => {
             let timeout = parse_timeout(&raw).ok_or_else(|| {

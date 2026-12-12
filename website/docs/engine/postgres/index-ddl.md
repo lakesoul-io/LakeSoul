@@ -18,6 +18,11 @@ ordinary DDL, so a table can be created, indexed and searched without leaving
 see [Vector search API](../vector-search/api.md) and
 [Full-text search](../full-text-search/overview.md) for those APIs.
 
+An index is a relation in its table's schema. `CREATE INDEX` puts the index in
+the schema of the table; `DROP INDEX` and `REINDEX INDEX` resolve an unqualified
+index name through the session `search_path`. See
+[Catalog and schemas](catalog.md).
+
 ## Create a table
 
 A vector index needs a primary key and a vector column. A text index needs a
@@ -156,9 +161,7 @@ ordering. If a build fails, the declaration stays unavailable and the exact
 scan keeps answering. Text search on a not-yet-built deferred declaration
 reports that the index is not built until the runner has built it.
 
-The lease table is created by `script/meta_init.sql` and the metadata migration
-`V4000001__release_4_1_0.sql`; run `script/metadata_migrate.py` when
-upgrading an existing metadata database.
+The lease table is created by `script/meta_init.sql`.
 
 ## Refused forms
 
@@ -188,6 +191,7 @@ SELECT lakesoul_drop_vector_index(
 
 ## See also
 
+- [Catalog and schemas](catalog.md) — database, schema and `search_path` resolution.
 - [PostgreSQL DDL](ddl.md) — ordinary table and column DDL.
 - [Vector search API](../vector-search/api.md) — Python, SQL and pgwire search.
 - [Full-text search](../full-text-search/overview.md) — text index and BM25 API.

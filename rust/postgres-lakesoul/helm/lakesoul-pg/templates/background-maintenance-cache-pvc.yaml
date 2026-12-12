@@ -1,0 +1,23 @@
+{{/*
+SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+
+SPDX-License-Identifier: Apache-2.0
+*/}}
+{{- if and .Values.backgroundMaintenance.enabled .Values.backgroundMaintenance.cache.enabled (not .Values.backgroundMaintenance.cache.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "lakesoul-pg.fullname" . }}-background-maintenance-cache
+  labels:
+    {{- include "lakesoul-pg.labels" . | nindent 4 }}
+    app.kubernetes.io/component: background-maintenance
+spec:
+  accessModes:
+    {{- toYaml .Values.backgroundMaintenance.cache.accessModes | nindent 4 }}
+  {{- if .Values.backgroundMaintenance.cache.storageClassName }}
+  storageClassName: {{ .Values.backgroundMaintenance.cache.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.backgroundMaintenance.cache.size | quote }}
+{{- end }}

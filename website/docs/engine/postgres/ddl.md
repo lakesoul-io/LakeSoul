@@ -11,7 +11,9 @@ SPDX-License-Identifier: Apache-2.0
 -->
 
 The PostgreSQL front end supports `CREATE TABLE`, `CREATE TABLE AS`,
-session-local temporary tables, `CREATE VIEW` and `DROP TABLE`/`DROP VIEW`. Persistent tables are created
+session-local temporary tables, `CREATE VIEW` and `DROP TABLE`/`DROP VIEW`.
+Database and schema DDL, including which schema an unqualified `CREATE TABLE`
+uses, is documented in [Catalog and schemas](catalog.md). Persistent tables are created
 through the LakeSoul catalog; `CREATE TABLE` and `CREATE TABLE AS` need a
 warehouse location configured on the server (`--warehouse-prefix`).
 
@@ -76,7 +78,7 @@ outside the `CREATE TABLE` type set are refused with `0A000`.
 
 `CREATE TEMP TABLE` creates a session-local relation. Temporary tables:
 
-- live in the `pg_temp` schema and shadow unqualified names in `public`;
+- live in the `pg_temp` schema and shadow unqualified names in the search path;
 - do not write LakeSoul metadata, so other sessions and other engines cannot
   see them;
 - store data as Parquet files under the server's temp directory
@@ -173,6 +175,11 @@ supported for views; table rename is still refused.
 `DROP TABLE` on a view and `DROP VIEW` on a table report SQLSTATE `42809`.
 Dropping a base table does not cascade to dependent views; recreate or drop the
 view before dropping its source.
+
+Only a view's creator or a space administrator of its domain may replace, drop
+or rename it. `ALTER TABLE ... OWNER TO` transfers a table or view to another
+enabled user of its domain; the current owner or a space administrator performs
+the transfer.
 
 ## DROP TABLE
 

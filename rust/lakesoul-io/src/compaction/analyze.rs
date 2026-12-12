@@ -25,6 +25,7 @@ use parquet::arrow::arrow_reader::{
 use rootcause::report;
 use vortex::array::VortexSessionExecute;
 use vortex::arrow::ArrowSessionExt;
+use vortex::arrow::ExecuteArrowExt;
 use vortex::dtype::FieldNames;
 use vortex::expr::{root, select};
 use vortex::file::{OpenOptionsSessionExt, VortexFile};
@@ -503,9 +504,8 @@ async fn vortex_row_at(
         .ok_or_else(|| report!("vortex row scan returned no chunk"))?
         .map_err(|error| report!("vortex row scan: {error}"))?;
     let mut ctx = session.create_execution_ctx();
-    let arrow = session
-        .arrow()
-        .execute_arrow(chunk, None, &mut ctx)
+    let arrow = chunk
+        .execute_arrow(None, &mut ctx)
         .map_err(|error| report!("convert vortex key row: {error}"))?;
     let batch = RecordBatch::from(arrow.as_struct().clone());
     if batch.num_rows() != 1 {

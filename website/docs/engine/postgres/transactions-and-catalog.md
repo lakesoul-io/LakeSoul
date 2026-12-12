@@ -1,8 +1,9 @@
 ---
 sidebar_position: 4
+sidebar_label: Transactions
 ---
 
-# Transactions and catalog
+# Transactions
 
 <!--
 SPDX-FileCopyrightText: 2026 LakeSoul Contributors
@@ -55,27 +56,12 @@ transaction. `ROLLBACK` deletes the staged files.
 
 ## Catalog
 
-A PostgreSQL **database** maps to exactly one LakeSoul **namespace**. Inside a
-connection:
-
-- The `public` schema is the shared Spark/Flink layer.
-- Other PostgreSQL schemas are PostgreSQL-only groupings inside the same
-  namespace. Their tables and views are visible through this endpoint but not
-  through Spark, Flink or the S3 path, which keep using `public`.
-- `current_database()` reports the namespace name.
-- `pg_catalog` and `information_schema` expose the tables, columns and types
-  visible in that namespace.
-- `psql \d`, `\dt` and `\dn` work.
-- Other namespaces appear in `pg_database`, but their tables are not readable
-  from this connection. Cross-database reads and writes are refused.
-
-Connecting to a database that is not a LakeSoul namespace fails at startup with
-`FATAL XX000`. The quick start uses the `default` namespace created by
-`script/meta_init.sql`.
-
-`search_path` is accepted as a session setting but does not resolve unqualified
-relation names yet; use schema-qualified names. It also does not bypass the
-database boundary, because a PostgreSQL schema is not a second namespace.
+Database, schema and relation names are presented through a dedicated catalog:
+one PostgreSQL database maps to one LakeSoul namespace, `public` is the shared
+spark/Flink layer, and custom schemas are PostgreSQL-only groupings. Unqualified
+relation names follow the session `search_path`. See
+[Catalog and schemas](catalog.md) for the hierarchy, connection fields, default
+resolution, session `SET search_path` behaviour and database/schema DDL.
 
 ## Session settings
 
@@ -85,7 +71,7 @@ The endpoint accepts and applies:
 | --- | --- |
 | `SET TIME ZONE` / `SET timezone` | Session time zone for timestamp rendering and parsing |
 | `SET statement_timeout` | Per-statement budget |
-| `SET search_path` | Accepted; does not resolve unqualified relation names or cross the database boundary |
+| `SET search_path` | Resolves unqualified relation names; does not cross the database boundary |
 | `SET ivfflat.probes` | ANN probe count for vector scans |
 | `RESET ALL` / `DISCARD ALL` | Restore the connection defaults |
 
@@ -94,5 +80,6 @@ zone return `0A000`.
 
 ## Next
 
+- [Catalog and schemas](catalog.md)
 - [Compatibility](compatibility.md)
 - [Operations](operations.md)

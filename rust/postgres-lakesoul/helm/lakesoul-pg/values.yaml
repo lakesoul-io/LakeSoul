@@ -248,6 +248,20 @@ backgroundMaintenance:
   scratch:
     storageClass: ""
     size: 20Gi
+  cache:
+    # Disk cache for the IVM discovery refreshes (pk-locator indexes and
+    # read-through pages). Backed by a dynamically provisioned PVC so the
+    # indexes survive pod restarts; with it disabled, keyed lookups fall
+    # back to per-bucket scans.
+    enabled: true
+    existingClaim: ""
+    # Empty uses the cluster default StorageClass (dynamic provisioning).
+    storageClassName: ""
+    size: 10Gi
+    accessModes:
+      - ReadWriteOnce
+    # Mount path in the container; also sets LAKESOUL_CACHE_PATH.
+    path: /var/cache/lakesoul
 
 observability:
   metrics:

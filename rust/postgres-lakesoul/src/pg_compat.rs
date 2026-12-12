@@ -38,9 +38,9 @@ use std::sync::LazyLock;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike};
 use datafusion::arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Int32Array, Int64Array,
-    LargeStringArray, ListArray, StringArray, StringBuilder, StringViewArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray,
+    LargeStringArray, ListArray, ListBuilder, StringArray, StringBuilder,
+    StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray,
 };
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use datafusion::common::{TableReference, ToDFSchema};
@@ -104,6 +104,7 @@ pub fn register_pg_catalog_shims(
     comments: Arc<crate::comment::CommentCatalog>,
     views: Arc<crate::view_catalog::ViewCatalog>,
     indexes: Arc<crate::pg_index::PgIndexCatalog>,
+    search_path: crate::search_path::SearchPathHandle,
 ) {
     context.register_udf(ScalarUDF::from(PgRelationIsPublishable));
     context.register_udf(ScalarUDF::from(PgVersion));
@@ -114,6 +115,8 @@ pub fn register_pg_catalog_shims(
     context.register_udf(ScalarUDF::from(PgArrayContainsText));
     context.register_udf(ScalarUDF::from(PgVisibility("pg_type_is_visible")));
     context.register_udf(ScalarUDF::from(PgVisibility("pg_function_is_visible")));
+    context.register_udf(ScalarUDF::from(PgCurrentSchema::new(search_path.clone())));
+    context.register_udf(ScalarUDF::from(PgCurrentSchemas::new(search_path.clone())));
     // The upstream parse_ident does not ignore whitespace around an
     // identifier separator. ADBC passes a quoted `"schema" . "table"` string
     // to a regclass cast, so trim that cosmetic whitespace before parsing.
@@ -137,12 +140,14 @@ pub fn register_pg_catalog_shims(
         effective_user,
     )));
     crate::policy_rules::register_assert_udf(context);
-    context.register_udf(ScalarUDF::from(PgCurrentSetting::new(Arc::clone(
-        parameters,
-    ))));
+    context.register_udf(ScalarUDF::from(PgCurrentSetting::new(
+        Arc::clone(parameters),
+        search_path.clone(),
+    )));
     context.register_udf(ScalarUDF::from(PgSetConfig::new(
         Arc::clone(parameters),
         policy.clone(),
+        search_path,
     )));
     crate::catalog_compat::register_udfs(context, policy, comments, views, indexes);
     // Replaces DataFusion's strftime-based `to_char`: PostgreSQL patterns
@@ -326,17 +331,25 @@ impl ScalarUDFImpl for PgSessionUser {
 #[derive(Debug)]
 struct PgCurrentSetting {
     parameters: Arc<PgParameters>,
+    search_path: crate::search_path::SearchPathHandle,
 }
 
 impl PgCurrentSetting {
-    fn new(parameters: Arc<PgParameters>) -> Self {
-        Self { parameters }
+    fn new(
+        parameters: Arc<PgParameters>,
+        search_path: crate::search_path::SearchPathHandle,
+    ) -> Self {
+        Self {
+            parameters,
+            search_path,
+        }
     }
 }
 
 impl PartialEq for PgCurrentSetting {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.parameters, &other.parameters)
+            && Arc::ptr_eq(&self.search_path.settings, &other.search_path.settings)
     }
 }
 
@@ -345,6 +358,7 @@ impl Eq for PgCurrentSetting {}
 impl Hash for PgCurrentSetting {
     fn hash<H: Hasher>(&self, state: &mut H) {
         Arc::as_ptr(&self.parameters).hash(state);
+        Arc::as_ptr(&self.search_path.settings).hash(state);
     }
 }
 
@@ -407,7 +421,14 @@ impl ScalarUDFImpl for PgCurrentSetting {
                 values.append_null();
                 continue;
             }
-            match self.parameters.get(names.value(index)) {
+            let name = names.value(index);
+            if name.eq_ignore_ascii_case("search_path") {
+                values.append_value(crate::search_path::format_search_path(
+                    &self.search_path.settings.read().search_path,
+                ));
+                continue;
+            }
+            match self.parameters.get(name) {
                 Some(value) => values.append_value(value),
                 None => {
                     let allowed = missing_ok
@@ -433,20 +454,27 @@ impl ScalarUDFImpl for PgCurrentSetting {
 struct PgSetConfig {
     parameters: Arc<PgParameters>,
     policy: Option<Arc<crate::policy_rules::PolicySession>>,
+    search_path: crate::search_path::SearchPathHandle,
 }
 
 impl PgSetConfig {
     fn new(
         parameters: Arc<PgParameters>,
         policy: Option<Arc<crate::policy_rules::PolicySession>>,
+        search_path: crate::search_path::SearchPathHandle,
     ) -> Self {
-        Self { parameters, policy }
+        Self {
+            parameters,
+            policy,
+            search_path,
+        }
     }
 }
 
 impl PartialEq for PgSetConfig {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.parameters, &other.parameters)
+            && Arc::ptr_eq(&self.search_path.settings, &other.search_path.settings)
             && match (&self.policy, &other.policy) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
@@ -460,6 +488,7 @@ impl Eq for PgSetConfig {}
 impl Hash for PgSetConfig {
     fn hash<H: Hasher>(&self, state: &mut H) {
         Arc::as_ptr(&self.parameters).hash(state);
+        Arc::as_ptr(&self.search_path.settings).hash(state);
         if let Some(policy) = &self.policy {
             Arc::as_ptr(policy).hash(state);
         }
@@ -540,6 +569,11 @@ impl ScalarUDFImpl for PgSetConfig {
                 && let Some(enabled) = crate::session_settings::parse_row_security(value)
             {
                 policy.set_row_security(enabled);
+            }
+            if name.eq_ignore_ascii_case("search_path") {
+                let path = crate::search_path::parse_search_path_text(value)
+                    .map_err(|error| DataFusionError::Execution(error.to_string()))?;
+                self.search_path.settings.write().search_path = path;
             }
             match self.parameters.set(name, value) {
                 Some(_) => result.append_value(value),
@@ -1223,6 +1257,145 @@ impl ScalarUDFImpl for PgVisibility {
     fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
         let array: ArrayRef = Arc::new(BooleanArray::from(vec![true; args.number_rows]));
         Ok(ColumnarValue::Array(array))
+    }
+}
+
+/// PostgreSQL `current_schema()` resolved through the session search path.
+#[derive(Debug)]
+struct PgCurrentSchema {
+    search_path: crate::search_path::SearchPathHandle,
+}
+
+impl PgCurrentSchema {
+    fn new(search_path: crate::search_path::SearchPathHandle) -> Self {
+        Self { search_path }
+    }
+}
+
+impl PartialEq for PgCurrentSchema {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.search_path.settings, &other.search_path.settings)
+    }
+}
+
+impl Eq for PgCurrentSchema {}
+
+impl Hash for PgCurrentSchema {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.search_path.settings).hash(state);
+    }
+}
+
+impl ScalarUDFImpl for PgCurrentSchema {
+    fn name(&self) -> &str {
+        "current_schema"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: LazyLock<Signature> =
+            LazyLock::new(|| Signature::exact(vec![], Volatility::Stable));
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> DFResult<FieldRef> {
+        Ok(Arc::new(Field::new(self.name(), DataType::Utf8, true)))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let current = self.search_path.resolver().current_schema();
+        let mut values = StringBuilder::new();
+        for _ in 0..args.number_rows {
+            match &current {
+                Some(schema) => values.append_value(schema),
+                None => values.append_null(),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(values.finish())))
+    }
+}
+
+/// PostgreSQL `current_schemas(include_implicit)`.
+#[derive(Debug)]
+struct PgCurrentSchemas {
+    search_path: crate::search_path::SearchPathHandle,
+}
+
+impl PgCurrentSchemas {
+    fn new(search_path: crate::search_path::SearchPathHandle) -> Self {
+        Self { search_path }
+    }
+}
+
+impl PartialEq for PgCurrentSchemas {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.search_path.settings, &other.search_path.settings)
+    }
+}
+
+impl Eq for PgCurrentSchemas {}
+
+impl Hash for PgCurrentSchemas {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.search_path.settings).hash(state);
+    }
+}
+
+impl ScalarUDFImpl for PgCurrentSchemas {
+    fn name(&self) -> &str {
+        "current_schemas"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: LazyLock<Signature> = LazyLock::new(|| {
+            Signature::exact(vec![DataType::Boolean], Volatility::Stable)
+        });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::Utf8,
+            true,
+        ))))
+    }
+
+    fn return_field_from_args(&self, _args: ReturnFieldArgs) -> DFResult<FieldRef> {
+        Ok(Arc::new(Field::new(
+            self.name(),
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let flags = args.args[0].clone().into_array(args.number_rows)?;
+        let flags = flags
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(|| {
+                DataFusionError::Plan(
+                    "current_schemas requires a boolean argument".to_string(),
+                )
+            })?;
+        let resolver = self.search_path.resolver();
+        let mut values = ListBuilder::new(StringBuilder::new());
+        for index in 0..args.number_rows {
+            let schemas = if !flags.is_null(index) && flags.value(index) {
+                resolver.all_schemas()
+            } else {
+                resolver.explicit_schemas()
+            };
+            for schema in schemas {
+                values.values().append_value(schema);
+            }
+            values.append(true);
+        }
+        Ok(ColumnarValue::Array(Arc::new(values.finish())))
     }
 }
 

@@ -33,7 +33,7 @@ flowchart TB
 
 | Layer | Component | Responsibility |
 | --- | --- | --- |
-| Access | Python/Daft, DataFusion SQL, `postgres-lakesoul`, batch functions | Parse the call, return rows |
+| Access | Python/Daft, DataFusion SQL, `lakesoul pg_endpoint`, batch functions | Parse the call, return rows |
 | Planning | Pushdown rule, `LakeSoulVectorSearchExec` | Recognise top-k, resolve shards, plan the scan |
 | Index IO | `lakesoul-io` | Builder, index search, candidate reads, caches |
 | Index core | `lakesoul-vector` | IVF/RaBitQ, segments/mutations, commit model |

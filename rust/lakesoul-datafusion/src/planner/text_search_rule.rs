@@ -306,6 +306,7 @@ fn rewrite_plan(
             projected_schema: Arc::clone(&scan.projected_schema),
             filters,
             fetch: scan.fetch,
+            skip: scan.skip,
             statistics_requests: scan.statistics_requests.clone(),
         }));
     }

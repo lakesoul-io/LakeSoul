@@ -476,7 +476,7 @@ impl LakeSoulTableProvider {
     }
 
     fn logical_projection_to_scan_indices(
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         logical_schema: &SchemaRef,
         scan_schema: &SchemaRef,
         project_full_schema: bool,
@@ -486,7 +486,7 @@ impl LakeSoulTableProvider {
         }
 
         let requested_projection = projection
-            .cloned()
+            .map(<[usize]>::to_vec)
             .unwrap_or_else(|| (0..logical_schema.fields().len()).collect());
         let projection_indices = requested_projection
             .into_iter()
@@ -502,7 +502,7 @@ impl LakeSoulTableProvider {
 
     fn scan_projection(
         &self,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> DFResult<Option<Vec<usize>>> {
         Self::logical_projection_to_scan_indices(
             projection,
@@ -2174,7 +2174,7 @@ impl LakeSoulTableProvider {
         request: crate::udf::vector_search_marker::VectorSearchRequest,
         partition_filters: &[Expr],
         limit: Option<usize>,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
     ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
         let record_fallback = |reason: &'static str| {
             let span = tracing::Span::current();
@@ -2898,7 +2898,7 @@ impl TableProvider for LakeSoulTableProvider {
     async fn scan(
         &self,
         session_state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr], // TODO
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
@@ -2913,7 +2913,7 @@ impl LakeSoulTableProvider {
     pub(crate) async fn scan_fixed_partition(
         &self,
         session: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         partition: &(PartitionInfo, Vec<DataFileInfo>),
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         self.scan_inner(session, projection, &[], None, Some(partition))
@@ -2923,7 +2923,7 @@ impl LakeSoulTableProvider {
     async fn scan_inner(
         &self,
         session_state: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
         fixed_partition: Option<&(PartitionInfo, Vec<DataFileInfo>)>,

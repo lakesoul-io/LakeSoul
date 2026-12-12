@@ -413,7 +413,8 @@ impl PgParameters {
                 .options()
                 .execution
                 .time_zone
-                .clone()
+                .as_ref()
+                .map(|time_zone| time_zone.as_str().to_string())
                 .unwrap_or_else(|| "UTC".to_string());
         }
         // A value written by `set_config` is newer than both the startup
@@ -481,11 +482,22 @@ impl PgSettingsHook {
         parameters: &PgParameters,
         client: &(impl ClientInfo + ?Sized),
     ) -> Option<TableFactor> {
+        let search_path = connection_session(client).ok().map(|session| {
+            crate::search_path::format_search_path(
+                &session.session.settings.read().search_path,
+            )
+        });
         let values = parameters
             .entries()
             .into_iter()
             .map(|(name, _)| {
-                let setting = parameters.display_value(client, name);
+                let setting = if name.eq_ignore_ascii_case("search_path") {
+                    search_path
+                        .clone()
+                        .unwrap_or_else(|| parameters.display_value(client, name))
+                } else {
+                    parameters.display_value(client, name)
+                };
                 let source = if parameters.is_overridden(name) {
                     "session"
                 } else {

@@ -870,10 +870,13 @@ fn semi_anti_join(
     join_type: JoinType,
 ) -> Result<DataFrame> {
     let right_columns = semi_anti_right_columns(view);
+    // `column_expr`, not `col`: the latter parses its argument and
+    // lowercases unquoted identifiers, which loses mixed-case column
+    // names such as the `rowKinds` change column.
     let right = right.select(
         right_columns
             .iter()
-            .map(|column| col(column.as_str()).alias(semi_anti_right_alias(column)))
+            .map(|column| column_expr(column).alias(semi_anti_right_alias(column)))
             .collect::<Vec<_>>(),
     )?;
     let mut on_pairs: Vec<(String, String)> = view

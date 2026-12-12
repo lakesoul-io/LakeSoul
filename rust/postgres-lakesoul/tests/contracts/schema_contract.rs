@@ -745,20 +745,23 @@ async fn schema_ddl_refusals() -> Result<()> {
                 "ALTER SCHEMA must be refused",
             )
             .await?;
-            expect_sqlstate(
-                h,
-                &format!("SET SCHEMA '{schema}'"),
-                "0A000",
-                "SET SCHEMA to a custom schema must be refused",
-            )
-            .await?;
-            expect_sqlstate(
-                h,
-                &format!("SET search_path = '{schema}, public'"),
-                "0A000",
-                "SET search_path to a custom schema must be refused",
-            )
-            .await?;
+            command(h, &format!("SET SCHEMA '{schema}'")).await?;
+            ensure_eq!(
+                text(&h.lake, "SHOW search_path").await?,
+                schema,
+                "SET SCHEMA must set a custom search path"
+            );
+            ensure_eq!(
+                text(&h.lake, "SELECT current_schema()").await?,
+                schema,
+                "current_schema must follow SET SCHEMA"
+            );
+            command(h, &format!("SET search_path = '{schema}, public'")).await?;
+            ensure_eq!(
+                text(&h.lake, "SHOW search_path").await?,
+                format!("{schema}, public"),
+                "a custom search path must be accepted"
+            );
             command(h, "SET SCHEMA 'public'").await?;
             command(h, "SET search_path = 'public, pg_catalog'").await?;
 

@@ -9,6 +9,11 @@ metadata database, runs ``lakesoul worker`` and ``lakesoul
 background_maintenance`` until the table is compacted and the cleaner deletes
 the retired files, then checks that the table still reads.
 
+Compaction discovery runs on the IVM path (``--compaction-discovery ivm``):
+the test asserts the maintenance log reports the discovery views ready (no
+fallback to the SQL scan) and that the twelve ``compaction_*`` views exist
+in the mirror namespace with IVM view specs registered.
+
 It expects the in-tree Python package (``python/src`` plus the built
 ``_lib.abi3.so``), PostgreSQL initialized with ``meta_init.sql`` and a RustFS
 bucket.  The workflow ``rust-compaction-clean-e2e.yml`` provides all three.
@@ -56,6 +61,21 @@ MAINTENANCE_BIN = os.environ.get(
 ARTIFACT_DIR = Path(
     os.environ.get("E2E_ARTIFACT_DIR", "/tmp/rust-compaction-clean-e2e")
 )
+
+# Exercise the pk-locator disk cache the way the Helm deployment runs it
+# (LAKESOUL_CACHE on a mounted volume); operators can still override by
+# exporting their own values before launching the script.
+os.environ.setdefault("LAKESOUL_CACHE", "1")
+os.environ.setdefault("LAKESOUL_CACHE_PATH", str(ARTIFACT_DIR / "lakesoul-cache"))
+os.environ.setdefault("LAKESOUL_CACHE_SIZE", "1GiB")
+# The IVM runtime sessions build object-store configs from table metadata
+# alone (bucket only); endpoint and credentials come from the env, exactly
+# like the Helm warehouseEnv on the real deployment.
+os.environ.setdefault("AWS_ENDPOINT", ENDPOINT)
+os.environ.setdefault("AWS_ACCESS_KEY_ID", ACCESS_KEY)
+os.environ.setdefault("AWS_SECRET_ACCESS_KEY", SECRET_KEY)
+os.environ.setdefault("AWS_BUCKET", BUCKET)
+os.environ.setdefault("AWS_REGION", "us-east-1")
 ROUNDS = int(os.environ.get("E2E_ROUNDS", "12"))
 BATCH_ROWS = 100
 MIRROR_LAG_INITIAL_ROUNDS = 8
@@ -367,6 +387,68 @@ def discard_count() -> int:
 def read_log(name: str) -> str:
     path = ARTIFACT_DIR / f"{name}.log"
     return path.read_text(errors="ignore") if path.exists() else ""
+
+
+IVM_READY_LINE = "IVM compaction discovery views are ready"
+IVM_UNAVAILABLE_LINE = "IVM compaction discovery unavailable"
+IVM_VIEW_TABLES = (
+    "compaction_heads",
+    "compaction_refs",
+    "compaction_ops_raw",
+    "compaction_ops",
+    "compaction_bad_refs",
+    "compaction_refs_keys",
+    "compaction_bad_keys",
+    "compaction_ready",
+    "compaction_joined",
+    "compaction_del_max",
+    "compaction_lookup",
+    "compaction_active",
+)
+
+
+def wait_ivm_discovery_ready(maintenance, timeout: float = 120.0) -> None:
+    """IVM discovery must come up ready; the silent SQL fallback is a failure."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if maintenance.poll() is not None:
+            fail(f"maintenance exited with {maintenance.returncode}")
+        text = read_log("maintenance")
+        if IVM_UNAVAILABLE_LINE in text:
+            fail("IVM compaction discovery fell back to the SQL scan")
+        if IVM_READY_LINE in text:
+            log("IVM compaction discovery views are ready")
+            return
+        time.sleep(0.5)
+    fail(f"maintenance log never reported IVM readiness within {timeout}s")
+
+
+def assert_ivm_views_registered() -> None:
+    names = ", ".join(f"'{name}'" for name in IVM_VIEW_TABLES)
+    tables = int(
+        psql(
+            "select count(*) from table_info "
+            "where table_namespace = 'lakesoul_meta' "
+            f"and table_name in ({names});"
+        )
+    )
+    if tables != len(IVM_VIEW_TABLES):
+        fail(
+            f"expected {len(IVM_VIEW_TABLES)} compaction_* view tables, found {tables}"
+        )
+    views = int(
+        psql(
+            "select count(*) from ivm.views v "
+            "join table_info t on t.table_id = v.view_id "
+            "where t.table_namespace = 'lakesoul_meta' "
+            f"and t.table_name in ({names});"
+        )
+    )
+    if views < len(IVM_VIEW_TABLES):
+        fail(
+            f"expected at least {len(IVM_VIEW_TABLES)} registered IVM views, found {views}"
+        )
+    log(f"IVM discovery views registered: {views}")
 
 
 def s3_store():
@@ -1034,6 +1116,8 @@ def run() -> None:
                 "1",
                 "--mirror-namespace",
                 "lakesoul_meta",
+                "--compaction-discovery",
+                "ivm",
                 "--warehouse-prefix",
                 WAREHOUSE,
                 "--endpoint",
@@ -1047,6 +1131,8 @@ def run() -> None:
             ],
             "maintenance",
         )
+        wait_ivm_discovery_ready(maintenance)
+        assert_ivm_views_registered()
 
         deadline = time.time() + TIMEOUT
         compactions = 0

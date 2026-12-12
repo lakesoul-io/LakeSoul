@@ -283,6 +283,9 @@ pub fn keyed_state_file_format() -> PhysicalFormat {
 pub const IVM_ROW_KINDS_COLUMN: &str = "rowKinds";
 /// The epoch a materialized view row was written in.
 pub const IVM_EPOCH_COLUMN: &str = "__ivm_epoch";
+/// The position of a fan-out element within its parent row's list: part of
+/// the fan-out materialized view's identity.
+pub const IVM_FANOUT_POS_COLUMN: &str = "__ivm_pos";
 
 /// A handle to an internal LakeSoul table.
 #[derive(Debug, Clone)]
@@ -1638,6 +1641,21 @@ impl IvmTable {
         filters: Vec<Expr>,
     ) -> Result<Vec<RecordBatch>> {
         self.read_files_with_options(files, filters, None).await
+    }
+
+    /// Whether any current partition has data files.  Stops at the first
+    /// non-empty partition instead of listing every partition's files.
+    pub async fn has_current_files(&self, client: &MetaDataClient) -> Result<bool> {
+        for partition in client.get_all_partition_info(&self.table_id).await? {
+            if !client
+                .get_data_files_of_single_partition(&partition)
+                .await?
+                .is_empty()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The current data files of an unpartitioned table.

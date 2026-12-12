@@ -41,6 +41,9 @@ LakeSoul 是 **PostgreSQL-native，不是 drop-in 的 PostgreSQL**。wire protoc
 `INTERSECT ALL` 为每行保留 `min(m, n)` 份，`EXCEPT ALL` 保留
 `max(m - n, 0)` 份。普通查询和 IVM 维护的视图都遵循此规则。
 
+层级、连接参数、默认 schema 解析和 database/schema DDL 见[目录与 Schema](catalog.md)。
+下面的段落记录兼容性细节。
+
 `public` 是 Spark/Flink 共享层。其他 PostgreSQL schema 是同一 LakeSoul
 namespace 内的 PostgreSQL-only 分组；Spark、Flink 和 S3 路径看不到其中的表。
 `CREATE SCHEMA` 和 `DROP SCHEMA` 参与显式事务块。`DROP SCHEMA` 只接受空
@@ -77,9 +80,22 @@ schema，但只有 owner 或所属 domain 的管理员可以在其中建对象�
 `has_schema_privilege(schema, 'USAGE'|'CREATE')` 按此规则返回。`public` 仍
 沿用 namespace 写权限。显式 `GRANT`/`REVOKE ON SCHEMA` 未建模。
 `DROP SCHEMA ... CASCADE`、`ALTER SCHEMA` 和 `COMMENT ON SCHEMA` 返回
-`0A000`，需要先清空 schema。`SET search_path` / `SET SCHEMA` 只接受
-`public` 和 `pg_catalog`：非限定名始终解析到 `public`，因此自定义路径会被
-明确拒绝，而不是接受成误导性的 no-op。
+`0A000`，需要先清空 schema。`SET search_path` / `SET SCHEMA` 按 PostgreSQL
+语义解析未限定关系名：先 `pg_temp`，再 `pg_catalog`（除非 path 显式列出），
+最后按 path 顺序解析。未限定的 `CREATE TABLE`/`CREATE VIEW` 使用
+`current_schema()`；`ALTER`、`DROP`、`COMMENT`、`GRANT`、`TRUNCATE`、`COPY`、
+`CREATE INDEX`、`DROP INDEX` 和 `REINDEX INDEX` 使用 path 中第一个同名关系。
+`current_schema()`、`current_schemas()`、`set_config('search_path', ...)` 以及
+单段 `regclass` 转换也遵循该 path。默认 path 仍是 `public, pg_catalog`，
+名称统一折叠为小写。
+
+`SET LOCAL search_path` 返回 `0A000`：非时区会话设置不参与事务，普通
+`SET search_path` 不会随 `ROLLBACK` 恢复。`pg_table_is_visible` 仍把所有可见
+关系报告为 visible，因此 psql 的 `\dt`/`\d` 列表不会按 path 过滤；同名对象
+较多时请使用限定名。
+
+扩展协议（prepared statement）在 `Parse` 阶段解析关系名；修改 `search_path`
+后需要重新 Parse，才能按新 path 绑定。
 
 ## 拒绝
 
@@ -91,8 +107,10 @@ schema，但只有 owner 或所属 domain 的管理员可以在其中建对象�
   `CREATE INDEX`、`REINDEX`、IVM 维护、订阅、非 CDC `DELETE` 重写和 `TRUNCATE`
 - 显式事务块内的 `CREATE POLICY`、RLS 变更、`GRANT` 和 `REVOKE`；以及没有
   `--rbac` 时的上述语句
-- RLS 表上的 CDC / custom-merge legacy 全行 `INSERT ... ON CONFLICT DO UPDATE`
-  （通用 upsert 会应用 INSERT/UPDATE 策略；`RETURNING` 遵循 SELECT 策略和列级授权）
+- 调用者受 RLS 约束时，CDC 表（或使用 custom merge operator 的表）上的整行
+  `INSERT ... ON CONFLICT DO UPDATE`；owner、空间管理员或具有全局/域级 RLS bypass
+  的用户可以使用。非 CDC 表上的通用 upsert 会应用 INSERT/UPDATE 策略；
+  `RETURNING` 遵循 SELECT 策略和列级授权
 - 策略表达式中的子查询、聚合、窗口函数、集合返回函数和 volatile 函数
 - `GRANTED BY`、`AS GRANTOR`、`CURRENT GRANTS`；role 授权上的 `WITH ADMIN OPTION`
 - 无主键表、append-only 表上的 `UPDATE`，单源等值合并以外的
@@ -109,8 +127,8 @@ schema，但只有 owner 或所属 domain 的管理员可以在其中建对象�
   清空 schema
 - `GRANT`/`REVOKE ... ON SCHEMA`；schema 访问由创建者/domain 和 namespace
   权限决定
-- 指向 `public`/`pg_catalog` 以外 schema 的 `SET search_path` / `SET SCHEMA`；
-  请使用 schema 限定名
+- `SET LOCAL search_path` / `SET LOCAL SCHEMA`；请使用 `SET search_path`，
+  它作用于连接的后续语句
 - DDL 里的 `STORED AS` / `LOCATION`（改用 `WITH (file_format = ...)`）
 - PostgreSQL 扩展、PL/pgSQL、`LISTEN`/`NOTIFY`
 
@@ -173,10 +191,11 @@ SQLAlchemy 等驱动初始化 PostgreSQL dialect。后缀标明实际引擎；�
 
 ## 下一步
 
+- [目录与 Schema](catalog.md)
 - [DDL](ddl.md)
 - [写入与 Upsert](insert-and-upsert.md)
 - [DELETE 与 TRUNCATE](delete-and-truncate.md)
 - [COPY](copy.md)
-- [事务与目录](transactions-and-catalog.md)
+- [事务](transactions-and-catalog.md)
 - [dbt](dbt.md)
 - [SQL 错误](../../reference/sql-errors.md)

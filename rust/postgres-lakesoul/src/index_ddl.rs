@@ -70,7 +70,7 @@ use pgwire::api::results::{Response, Tag};
 use pgwire::error::{PgWireError, PgWireResult};
 
 use crate::Result as CrateResult;
-use crate::ddl::{normalize_column_ident, target_table};
+use crate::ddl::{NameUse, PgName, normalize_column_ident, target_table};
 use crate::pg_error::user_error;
 
 const FEATURE_NOT_SUPPORTED: &str = "0A000";
@@ -497,7 +497,7 @@ impl IndexStatementHook {
         client: &mut dyn HookClient,
     ) -> PgWireResult<Response> {
         validate_create_index_shape(create)?;
-        let table = target_table(&self.database, &create.table_name)?;
+        let table = lookup_table(context, &self.database, &create.table_name)?;
         let schema_provider =
             crate::ddl::schema_for(context, &self.database, &table.schema)?;
         let Some(provider) = schema_provider
@@ -771,7 +771,21 @@ impl IndexStatementHook {
         // not leave the earlier names of the statement already dropped.
         let mut resolved = Vec::with_capacity(names.len());
         for name in names {
-            let (schema, index_name) = target_index(&self.database, name)?;
+            let Some((schema, index_name)) = target_index(context, &self.database, name)?
+            else {
+                if *if_exists {
+                    crate::alter::notice(
+                        client,
+                        format!("index \"{name}\" does not exist, skipping"),
+                    )
+                    .await?;
+                    continue;
+                }
+                return Err(user_error(
+                    UNDEFINED_OBJECT,
+                    format!("index \"{name}\" does not exist"),
+                ));
+            };
             let Some(entry) = indexes
                 .as_ref()
                 .and_then(|catalog| catalog.lookup(&schema, &index_name))
@@ -931,7 +945,7 @@ impl IndexStatementHook {
         context: &SessionContext,
         client: &mut dyn HookClient,
     ) -> PgWireResult<Response> {
-        let table = target_table(&self.database, name)?;
+        let table = lookup_table(context, &self.database, name)?;
         let schema_provider =
             crate::ddl::schema_for(context, &self.database, &table.schema)?;
         let Some(provider) = schema_provider
@@ -985,12 +999,19 @@ impl IndexStatementHook {
         context: &SessionContext,
         client: &mut dyn HookClient,
     ) -> PgWireResult<Response> {
-        let (schema, index_name) = target_index(&self.database, name)?;
         let indexes = crate::pg_index::index_catalog(context);
         if let Some(indexes) = &indexes {
-            // Consider indexes created by other connections.
+            // Consider indexes created by other connections before resolving
+            // an unqualified name through the search path.
             let _ = indexes.refresh().await;
         }
+        let Some((schema, index_name)) = target_index(context, &self.database, name)?
+        else {
+            return Err(user_error(
+                UNDEFINED_OBJECT,
+                format!("index \"{name}\" does not exist"),
+            ));
+        };
         let Some(entry) = indexes
             .as_ref()
             .and_then(|catalog| catalog.lookup(&schema, &index_name))
@@ -1129,7 +1150,8 @@ impl QueryHook for IndexStatementHook {
         Box::pin(async move {
             let validated = if let Statement::CreateIndex(create) = statement {
                 validate_create_index_shape(create).and_then(|()| {
-                    target_table(&self.database, &create.table_name).map(|_| ())
+                    lookup_table(session_context, &self.database, &create.table_name)
+                        .map(|_| ())
                 })
             } else if let Statement::Drop {
                 object_type: ObjectType::Index,
@@ -1146,7 +1168,7 @@ impl QueryHook for IndexStatementHook {
                     ))
                 } else {
                     names.iter().try_for_each(|name| {
-                        target_index(&self.database, name).map(|_| ())
+                        target_index(session_context, &self.database, name).map(|_| ())
                     })
                 }
             } else {
@@ -1210,7 +1232,7 @@ fn validate_create_index_shape(create: &CreateIndex) -> PgWireResult<()> {
             "index expressions are not supported: name a column instead".to_string(),
         ));
     }
-    if column.column.options.asc.is_some()
+    if column.column.options.sort.is_some()
         || column.column.options.nulls_first.is_some()
         || column.column.with_fill.is_some()
     {
@@ -1278,10 +1300,59 @@ fn index_name(create: &CreateIndex, table: &str, column: &str) -> PgWireResult<S
     Ok(index.clone())
 }
 
-/// Resolve a schema-qualified index name for DROP INDEX / REINDEX INDEX.
-fn target_index(database: &str, name: &ObjectName) -> PgWireResult<(String, String)> {
-    let resolved = target_table(database, name)?;
-    Ok((resolved.schema, resolved.table))
+/// Resolve a table name for index DDL through `search_path`.
+fn lookup_table(
+    context: &SessionContext,
+    database: &str,
+    name: &ObjectName,
+) -> PgWireResult<PgName> {
+    match target_table(context, database, name, NameUse::Lookup)? {
+        crate::ddl::ResolvedName::Found(table) => Ok(table),
+        crate::ddl::ResolvedName::Missing => Err(user_error(
+            UNDEFINED_TABLE,
+            format!("relation \"{name}\" does not exist"),
+        )),
+    }
+}
+
+/// Resolve an index name for DROP INDEX / REINDEX INDEX.
+///
+/// An unqualified name follows `search_path`; `None` means no relation with
+/// that name exists in the path.
+fn target_index(
+    context: &SessionContext,
+    _database: &str,
+    name: &ObjectName,
+) -> PgWireResult<Option<(String, String)>> {
+    let parts = crate::ddl::name_parts(name)?;
+    match parts.as_slice() {
+        [index] => {
+            crate::ddl::validate_relation_name(index)?;
+            let Some(handle) = crate::search_path::handle_from_context(context) else {
+                return Ok(Some((
+                    crate::catalog::PUBLIC_SCHEMA.to_string(),
+                    index.clone(),
+                )));
+            };
+            Ok(match handle.resolver().resolve_index(index) {
+                crate::search_path::IndexLookup::Index { schema, name } => {
+                    Some((schema, name))
+                }
+                crate::search_path::IndexLookup::Relation { schema } => {
+                    Some((schema, index.clone()))
+                }
+                crate::search_path::IndexLookup::Missing => None,
+            })
+        }
+        [schema, index] => {
+            crate::ddl::validate_schema_name(schema)?;
+            crate::ddl::validate_relation_name(index)?;
+            Ok(Some((schema.clone(), index.clone())))
+        }
+        _ => Err(feature_not_supported(
+            "index names are schema-qualified with exactly one schema".to_string(),
+        )),
+    }
 }
 
 fn index_spec(
@@ -1300,7 +1371,7 @@ fn index_spec(
         }
     };
     let column_def = &create.columns[0];
-    if column_def.column.options.asc.is_some()
+    if column_def.column.options.sort.is_some()
         || column_def.column.options.nulls_first.is_some()
         || column_def.column.with_fill.is_some()
     {
@@ -2000,6 +2071,7 @@ struct RebuildIndexUdf {
     /// Present under `--rbac`; the UDF must authorize the table like DDL even
     /// though it is invoked as a scalar SELECT.
     policy: Option<Arc<crate::policy_rules::PolicySession>>,
+    search_path: crate::search_path::SearchPathHandle,
 }
 
 // `ScalarUDFImpl` requires `Eq + Hash`, while the metadata client is shared
@@ -2010,6 +2082,7 @@ impl PartialEq for RebuildIndexUdf {
         self.signature == other.signature
             && self.database == other.database
             && self.object_store_options == other.object_store_options
+            && Arc::ptr_eq(&self.search_path.settings, &other.search_path.settings)
     }
 }
 
@@ -2020,6 +2093,7 @@ impl std::hash::Hash for RebuildIndexUdf {
         self.signature.hash(state);
         self.database.hash(state);
         self.object_store_options.hash(state);
+        Arc::as_ptr(&self.search_path.settings).hash(state);
     }
 }
 
@@ -2029,6 +2103,7 @@ impl RebuildIndexUdf {
         database: String,
         object_store_options: SecretMap,
         policy: Option<Arc<crate::policy_rules::PolicySession>>,
+        search_path: crate::search_path::SearchPathHandle,
     ) -> Self {
         let mut options: Vec<(String, String)> =
             object_store_options.into_inner().into_iter().collect();
@@ -2042,6 +2117,7 @@ impl RebuildIndexUdf {
             database,
             object_store_options: options,
             policy,
+            search_path,
         }
     }
 }
@@ -2128,6 +2204,8 @@ impl ScalarUDFImpl for RebuildIndexUdf {
                     "{REBUILD_INDEX_FUNCTION} table name must not be NULL"
                 ))
             })?;
+        let table =
+            crate::search_path::resolve_written_relation_with(&self.search_path, &table);
         if let Some(policy) = &self.policy {
             authorize_rebuild(policy, &table)?;
         }
@@ -2191,12 +2269,14 @@ pub fn rebuild_udf(
     database: String,
     object_store_options: SecretMap,
     policy: Option<Arc<crate::policy_rules::PolicySession>>,
+    search_path: crate::search_path::SearchPathHandle,
 ) -> ScalarUDF {
     ScalarUDF::from(RebuildIndexUdf::new(
         client,
         database,
         object_store_options,
         policy,
+        search_path,
     ))
 }
 
@@ -2213,6 +2293,7 @@ struct DropVectorIndexUdf {
     database: String,
     object_store_options: Vec<(String, String)>,
     policy: Option<Arc<crate::policy_rules::PolicySession>>,
+    search_path: crate::search_path::SearchPathHandle,
 }
 
 impl PartialEq for DropVectorIndexUdf {
@@ -2220,6 +2301,7 @@ impl PartialEq for DropVectorIndexUdf {
         self.signature == other.signature
             && self.database == other.database
             && self.object_store_options == other.object_store_options
+            && Arc::ptr_eq(&self.search_path.settings, &other.search_path.settings)
     }
 }
 
@@ -2230,6 +2312,7 @@ impl std::hash::Hash for DropVectorIndexUdf {
         self.signature.hash(state);
         self.database.hash(state);
         self.object_store_options.hash(state);
+        Arc::as_ptr(&self.search_path.settings).hash(state);
     }
 }
 
@@ -2239,6 +2322,7 @@ impl DropVectorIndexUdf {
         database: String,
         object_store_options: SecretMap,
         policy: Option<Arc<crate::policy_rules::PolicySession>>,
+        search_path: crate::search_path::SearchPathHandle,
     ) -> Self {
         let mut options: Vec<(String, String)> =
             object_store_options.into_inner().into_iter().collect();
@@ -2261,6 +2345,7 @@ impl DropVectorIndexUdf {
             database,
             object_store_options: options,
             policy,
+            search_path,
         }
     }
 }
@@ -2329,6 +2414,8 @@ impl ScalarUDFImpl for DropVectorIndexUdf {
                     "{DROP_VECTOR_INDEX_FUNCTION} table name must not be NULL"
                 ))
             })?;
+        let table =
+            crate::search_path::resolve_written_relation_with(&self.search_path, &table);
         let namespace = scalar_string(&args, 1)
             .map_err(|error| DataFusionError::Execution(error.to_string()))?
             .ok_or_else(|| {
@@ -2424,12 +2511,14 @@ pub fn drop_vector_index_udf(
     database: String,
     object_store_options: SecretMap,
     policy: Option<Arc<crate::policy_rules::PolicySession>>,
+    search_path: crate::search_path::SearchPathHandle,
 ) -> ScalarUDF {
     ScalarUDF::from(DropVectorIndexUdf::new(
         client,
         database,
         object_store_options,
         policy,
+        search_path,
     ))
 }
 

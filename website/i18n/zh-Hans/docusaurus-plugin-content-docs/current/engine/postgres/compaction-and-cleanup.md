@@ -93,6 +93,7 @@ lakesoul background_maintenance \
 | `--discard-page-size` | `100` | 每页最多读取的 discard 行数，一轮可处理多页。 |
 | `--partitions-per-tick` | `100` | 每轮最多处理的不同分区数 |
 | `--partition-ttl` | 关闭 | 同时清理 `partition.ttl` 已到期的分区 |
+| `--compaction-discovery` | `ivm` | `ivm` 增量维护展开的 mirror 视图（heads、snapshot refs、file ops、就绪状态、active 文件集）并从中读取候选；`sql` 每 tick 全量回放 mirror JSON。任一 IVM 失败都会回退到 `sql`，再回退到逐分区发现 |
 | `--shadow` | 关闭 | 只预览清理决策并跳过压缩，不修改元数据和对象存储 |
 | `--metrics-addr` | — | Prometheus 监听地址（`LAKESOUL_MAINTENANCE_METRICS_ADDR`） |
 | `--discovery` | 自动推断 | `static` 或 `kubernetes`；给了 `--distributed-workers` 会推断为 `static` |

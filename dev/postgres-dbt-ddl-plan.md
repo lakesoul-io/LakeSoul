@@ -76,9 +76,9 @@ Spark/Flink:  catalog (LakeSoul)            -> database (namespace) -> table
 - dbt adapter: `generate_schema_name`, `create_schema`, `list_schemas` and
   `check_schema_exists` support custom schemas. The default naming convention
   is dbt's `<target schema>_<custom schema>`.
-- Limits: unqualified names always resolve through `public`; `SET search_path`
-  / `SET SCHEMA` accept only `public`/`pg_catalog` and refuse a custom path.
-  `DROP SCHEMA CASCADE` is a follow-up. ACLs, grants and policies are keyed by
+- Limits: unqualified names resolve through the session `search_path`
+  (`pg_temp`, `pg_catalog`, then the listed schemas). `DROP SCHEMA CASCADE`
+  is a follow-up. ACLs, grants and policies are keyed by
   `(namespace, pg_schema, table_name)`, so same-named public and custom tables
   have independent access rules.
 
@@ -300,7 +300,8 @@ LakeSoul's `ALTER COLUMN TYPE` supports lossless widening.
 
 - No cross-namespace models; one database per connection.
 - Non-public schemas are PG-only and invisible to Spark/Flink.
-- `search_path` is not implemented; names must be schema-qualified.
+- `search_path` resolves tables, views and indexes; types, functions and
+  operators are still schema-qualified.
 - ACLs, grants and policies are resolved by `(namespace, pg_schema, table_name)`;
   same-named public and custom relations are independent.
 - No materialized views.

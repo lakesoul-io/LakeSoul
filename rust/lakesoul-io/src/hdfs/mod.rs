@@ -245,6 +245,7 @@ impl ObjectStore for Hdfs {
         Ok(PutResult {
             e_tag: None,
             version: None,
+            extensions: Default::default(),
         })
     }
 
@@ -291,6 +292,7 @@ impl ObjectStore for Hdfs {
                 attributes: Attributes::default(),
                 range: 0..object_meta.size,
                 meta: object_meta,
+                extensions: Default::default(),
             });
         }
         let location = add_leading_slash(location);
@@ -336,6 +338,7 @@ impl ObjectStore for Hdfs {
             meta: object_meta,
             range,
             attributes: Attributes::default(),
+            extensions: Default::default(),
         })
     }
 
@@ -491,6 +494,7 @@ impl MultipartUpload for HDFSMultiPartUpload {
         Ok(PutResult {
             e_tag: None,
             version: None,
+            extensions: Default::default(),
         })
     }
 

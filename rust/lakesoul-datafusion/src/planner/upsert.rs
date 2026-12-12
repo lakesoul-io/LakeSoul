@@ -1832,7 +1832,6 @@ fn cast_expression(expr: SqlExpr, data_type: &DataType) -> Option<SqlExpr> {
         kind: datafusion::sql::sqlparser::ast::CastKind::Cast,
         expr: Box::new(expr),
         data_type,
-        array: false,
         format: None,
     })
 }

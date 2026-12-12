@@ -31,6 +31,7 @@ async fn detached_query_contract() -> Result<()> {
             upsert_job_updates_the_target(h, &suite).await?;
             duplicate_job_key_returns_the_same_job(h, &suite).await?;
             cancel_stops_a_streaming_job(h, &suite).await?;
+            search_path_resolves_in_the_job(h, &suite).await?;
             Ok(())
         })
     })
@@ -344,4 +345,42 @@ async fn detached_query_result_with_distributed_workers() -> Result<()> {
         })
     })
     .await
+}
+
+/// A detached script inherits `search_path`, and its unqualified relations are
+/// resolved in the job's session.
+async fn search_path_resolves_in_the_job(h: &Harness, suite: &str) -> Result<()> {
+    let schema = format!("sp_job_{}", suite.get(..8).unwrap_or("case"));
+    h.lake
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await?;
+    h.lake
+        .batch_execute(&format!("CREATE TABLE {schema}.job_t (id INT PRIMARY KEY)"))
+        .await?;
+    h.lake
+        .batch_execute(&format!("INSERT INTO {schema}.job_t VALUES (1), (2)"))
+        .await?;
+    let query_id = submit(
+        &h.lake,
+        &format!("SET search_path = {schema}; SELECT count(*) AS n FROM job_t"),
+        &format!("{suite}-search-path"),
+    )
+    .await?;
+    ensure_eq(&wait(h, &query_id, 30_000).await?, "succeeded")?;
+    let n: i64 = h
+        .lake
+        .query_one(
+            &format!("SELECT n FROM lakesoul_query_result('{query_id}')"),
+            &[],
+        )
+        .await?
+        .get(0);
+    ensure_eq_i64(n, 2)?;
+    h.lake
+        .batch_execute(&format!("DROP TABLE {schema}.job_t"))
+        .await?;
+    h.lake
+        .batch_execute(&format!("DROP SCHEMA {schema}"))
+        .await?;
+    Ok(())
 }

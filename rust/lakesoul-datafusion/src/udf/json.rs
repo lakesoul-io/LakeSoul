@@ -270,7 +270,7 @@ fn json_field_with_input_kind(input: Option<&FieldRef>) -> Field {
         .and_then(|field| field.metadata().get(PG_JSON_KEY))
         .cloned()
         .unwrap_or_else(|| "json".to_string());
-    let mut metadata = std::collections::HashMap::new();
+    let mut metadata = datafusion::arrow::datatypes::Metadata::new();
     metadata.insert(
         "ARROW:extension:name".to_string(),
         ARROW_JSON_EXTENSION_NAME.to_string(),

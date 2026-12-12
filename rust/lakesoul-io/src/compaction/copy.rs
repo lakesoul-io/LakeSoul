@@ -16,9 +16,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use rootcause::report;
 use vortex::array::ArrayRef;
-use vortex::array::arrays::Shared;
 use vortex::array::arrays::Slice;
-use vortex::array::arrays::shared::SharedArrayExt;
 use vortex::array::arrays::slice::SliceArraySlotsExt;
 use vortex::array::serde::SerializeOptions;
 use vortex::array::stream::ArrayStream;
@@ -28,6 +26,8 @@ use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyB
 use vortex::io::session::RuntimeSessionExt;
 use vortex::io::std_file::FileWrite;
 use vortex::layout::LayoutRef;
+use vortex::layout::arrays::shared::Shared;
+use vortex::layout::arrays::shared::SharedArrayExt;
 use vortex::layout::layouts::chunked::ChunkedLayout;
 use vortex::layout::layouts::flat::FlatLayout;
 use vortex::layout::scan::split_by::SplitBy;
@@ -148,7 +148,7 @@ async fn write_vortex_bytes(
     array_stream: impl ArrayStream + Send + 'static,
     output: &str,
 ) -> Result<u64> {
-    let mut builder = WriteStrategyBuilder::default();
+    let mut builder = WriteStrategyBuilder::from_session(session);
     let fields = dtype
         .as_struct_fields_opt()
         .ok_or_else(|| report!("vortex compaction output must be a struct dtype"))?;

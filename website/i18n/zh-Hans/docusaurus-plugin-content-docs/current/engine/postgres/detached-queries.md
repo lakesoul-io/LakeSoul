@@ -15,7 +15,7 @@ SPDX-License-Identifier: Apache-2.0
 API 帮不上忙：`PQsendQuery` 只是让客户端 I/O 不阻塞，结果流仍绑定在 `PGconn`
 上，PostgreSQL 没有可以给另一条连接使用的 query handle。
 
-`postgres-lakesoul` 在 SQL 层补上了这一层。**后台查询**是一个脚本：只提交一次，
+`lakesoul pg_endpoint` 在 SQL 层补上了这一层。**后台查询**是一个脚本：只提交一次，
 返回持久的 query id，之后独立于连接运行；任意新连接都可以轮询、读取结果或取消。
 
 ## 提交

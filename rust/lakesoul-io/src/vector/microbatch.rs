@@ -213,6 +213,7 @@ impl ObjectStore for FooterStore {
             meta,
             range,
             attributes,
+            extensions: Default::default(),
         })
     }
 

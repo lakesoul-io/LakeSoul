@@ -49,7 +49,7 @@ The name "PostgreSQL" appears twice, in different places:
 1. **The metadata store.** LakeSoul uses a PostgreSQL database for its catalog and
    commit records. This is infrastructure; users do not connect to it to query
    tables.
-2. **The PostgreSQL endpoint.** `postgres-lakesoul` implements the PostgreSQL
+2. **The PostgreSQL endpoint.** `lakesoul pg_endpoint` implements the PostgreSQL
    wire protocol. It is the LakeSoul engine, not the metadata database.
 
 Keep the two on separate ports in local setups. The quick start uses `5432` for
@@ -59,7 +59,7 @@ metadata and `5433` for the endpoint.
 
 - **Storage is yours.** Table data lives in your bucket, in open formats, with
   the commit metadata in PostgreSQL.
-- **Compute is stateless.** A `postgres-lakesoul` process can be restarted or
+- **Compute is stateless.** A `lakesoul pg_endpoint` process can be restarted or
   replaced without moving data. With distributed workers configured, queries are
   planned across them and the same tables scale to a PB-scale cluster.
 - **One snapshot.** The PostgreSQL endpoint, the Python SDK and the connectors

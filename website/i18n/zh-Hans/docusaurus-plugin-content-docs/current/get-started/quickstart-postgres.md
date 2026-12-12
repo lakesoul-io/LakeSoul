@@ -77,8 +77,9 @@ schema 会创建 `default` namespace。如果你已经有 PostgreSQL，直接对
 mkdir -p warehouse
 ```
 
-`ghcr.io/lakesoul-io/lakesoul` 镜像里有 `postgres-lakesoul` 和
-`lakesoul-worker`。默认启动端点；没有配置 worker 时在本地执行。
+`ghcr.io/lakesoul-io/lakesoul` 镜像里有 `lakesoul` 可执行文件（endpoint、worker、
+subscriber 和 runner），默认启动 `lakesoul pg_endpoint`；没有配置 worker 时在本地
+执行。
 
 ```bash
 docker run -d --name lakesoul-endpoint --network lakesoul \
@@ -112,6 +113,20 @@ psql "postgresql://lakesoul_test:lakesoul_test@127.0.0.1:5433/default"
 
 任何 PostgreSQL 客户端都可以：`psql`、JDBC、`pgx`、DBeaver 或 BI 工具。
 
+Database 就是 LakeSoul namespace。其内部 `public` 是共享 schema；如果表只应
+由 PostgreSQL 端点访问，可以另建 schema（例如 `marts`）。未限定表名按会话
+`search_path` 解析，默认是 `public, pg_catalog`：
+
+```sql
+CREATE SCHEMA marts;
+CREATE TABLE marts.orders (id bigint primary key);
+SET search_path = marts, public;
+SELECT count(*) FROM orders;   -- marts.orders
+```
+
+层级、连接默认值、`SET search_path` 行为和 database/schema DDL 见
+[目录与 Schema](../engine/postgres/catalog.md)。
+
 ### 4. 建表、写入、查询
 
 ```sql
@@ -135,6 +150,8 @@ SELECT region, sum(amount) FROM orders GROUP BY 1;
 
 ### 5. 下一步
 
+- [目录与 Schema](../engine/postgres/catalog.md) —— database/schema 层级、默认解析、
+  `search_path` 以及 database/schema DDL。
 - [DDL](../engine/postgres/ddl.md) —— 表选项、类型、分区，以及会被拒绝的子句。
 - [写入与 Upsert](../engine/postgres/insert-and-upsert.md) —— `ON CONFLICT` 语义、重复键和写入路径。
 - [增量 SQL](../engine/incremental-sql/getting-started.md) —— 用 `INSERT ... SELECT` 基于 commit log 维护目标表。

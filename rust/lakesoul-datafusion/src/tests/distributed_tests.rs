@@ -5676,6 +5676,661 @@ fn test_distributed_ivm_refresh_writes_and_commits_on_the_coordinator() {
     });
 }
 
+/// A fan-out IVM view over a scalar-UDF list column: bootstrap materializes
+/// one child row per element for committed parents only, an appended
+/// element writes only the new position, and shrinking a parent retracts
+/// the dropped positions. Runs under the distributed-test lock because the
+/// refresh resolves the UDF from the process-wide IVM config snapshot.
+#[cfg(feature = "ivm")]
+#[test]
+fn test_ivm_fanout_view() {
+    use arrow::array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray};
+    use arrow::datatypes::{DataType, Field, Fields, Schema};
+    use datafusion::common::ScalarValue;
+    use datafusion::common::scalar::ScalarStructBuilder;
+    use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
+    use datafusion::prelude::SessionContext;
+    use lakesoul_ivm::{
+        IVM_EPOCH_COLUMN, IVM_FANOUT_POS_COLUMN, IVM_ROW_KINDS_COLUMN, IvmRuntime,
+        IvmRuntimeConfig, IvmSqlExecutor, IvmTable, IvmTableOptions,
+        fanout_mv_schema_for,
+    };
+
+    fn fan_udf() -> datafusion::logical_expr::ScalarUDF {
+        let fields = Fields::from(vec![
+            Field::new("pos", DataType::Int64, true),
+            Field::new("val", DataType::Utf8, true),
+        ]);
+        let item = DataType::Struct(fields.clone());
+        let ty = DataType::new_list(item.clone(), true);
+        create_udf(
+            "fan",
+            vec![DataType::Utf8],
+            ty.clone(),
+            Volatility::Immutable,
+            Arc::new(move |args| {
+                let input = args[0].clone().into_array_of_size(match &args[0] {
+                    ColumnarValue::Array(a) => a.len(),
+                    ColumnarValue::Scalar(_) => 1,
+                })?;
+                let strings =
+                    input
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .ok_or_else(|| {
+                            datafusion::common::DataFusionError::Execution(
+                                "fan: expected JSON text".to_string(),
+                            )
+                        })?;
+                let mut lists = Vec::with_capacity(strings.len());
+                for json in strings.iter() {
+                    let values: Vec<String> =
+                        serde_json::from_str(json.ok_or_else(|| {
+                            datafusion::common::DataFusionError::Execution(
+                                "fan: NULL input".to_string(),
+                            )
+                        })?)
+                        .map_err(|error| {
+                            datafusion::common::DataFusionError::Execution(
+                                error.to_string(),
+                            )
+                        })?;
+                    let structs = values
+                        .into_iter()
+                        .enumerate()
+                        .map(|(pos, val)| {
+                            ScalarStructBuilder::new()
+                                .with_scalar(
+                                    fields[0].clone(),
+                                    ScalarValue::Int64(Some(pos as i64)),
+                                )
+                                .with_scalar(
+                                    fields[1].clone(),
+                                    ScalarValue::Utf8(Some(val)),
+                                )
+                                .build()
+                        })
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    lists.push(ScalarValue::List(ScalarValue::new_list_nullable(
+                        &structs, &item,
+                    )));
+                }
+                match &args[0] {
+                    ColumnarValue::Scalar(_) => {
+                        Ok(ColumnarValue::Scalar(lists.remove(0)))
+                    }
+                    _ if lists.is_empty() => {
+                        Ok(ColumnarValue::Array(arrow::array::new_empty_array(&ty)))
+                    }
+                    _ => Ok(ColumnarValue::Array(ScalarValue::iter_to_array(lists)?)),
+                }
+            }),
+        )
+    }
+
+    async fn append_source(
+        source: &IvmTable,
+        runtime: &IvmRuntime,
+        rows: &[(i64, &str, bool, i64)],
+    ) -> Result<()> {
+        let batch = RecordBatch::try_new(
+            source.schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(
+                    rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                )),
+                Arc::new(BooleanArray::from(
+                    rows.iter().map(|r| r.2).collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    rows.iter().map(|r| r.3).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(vec!["insert"; rows.len()])),
+            ],
+        )?;
+        source.append_batch(runtime.client(), batch).await?;
+        Ok(())
+    }
+
+    async fn mv_rows(
+        mv: &IvmTable,
+        runtime: &IvmRuntime,
+    ) -> Result<Vec<(i64, i64, i64, i64, String, i64)>> {
+        // Read through the IVM table provider: it resolves insert/delete
+        // row-kind pairs, which is how downstream views see the MV.
+        let ctx = SessionContext::new();
+        ctx.register_table(mv.table_name.as_str(), Arc::new(runtime.table_provider(mv)))?;
+        let batches = ctx
+            .sql(&format!(
+                "SELECT k, __ivm_pos, ts, pos, val, __ivm_epoch FROM {}",
+                mv.table_name
+            ))
+            .await?
+            .collect()
+            .await?;
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let col = |name: &str| batch.column_by_name(name).unwrap();
+            let k = col("k").as_any().downcast_ref::<Int64Array>().unwrap();
+            let pos = col(IVM_FANOUT_POS_COLUMN)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let ts = col("ts").as_any().downcast_ref::<Int64Array>().unwrap();
+            let ep = col("pos").as_any().downcast_ref::<Int64Array>().unwrap();
+            let val = col("val").as_any().downcast_ref::<StringArray>().unwrap();
+            let epoch = col(IVM_EPOCH_COLUMN)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                rows.push((
+                    k.value(row),
+                    pos.value(row),
+                    ts.value(row),
+                    ep.value(row),
+                    val.value(row).to_string(),
+                    epoch.value(row),
+                ));
+            }
+        }
+        rows.sort();
+        Ok(rows)
+    }
+
+    run_distributed_test(async {
+        let ctx = SessionContext::new();
+        ctx.register_udf(fan_udf());
+        let config = IvmRuntimeConfig::from_session(&ctx);
+        let runtime = Arc::new(IvmRuntime::from_env_with_config(config).await?);
+        runtime.init_schema().await?;
+        let suffix = uuid::Uuid::new_v4().simple();
+        let dir = std::env::temp_dir().join(format!("lakesoul-ivm-fanout-{suffix}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("arr", DataType::Utf8, true),
+            Field::new("committed", DataType::Boolean, true),
+            Field::new("ts", DataType::Int64, true),
+            Field::new("op", DataType::Utf8, false),
+        ]));
+        let source = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    format!("ivm_fan_src_{suffix}"),
+                    format!("file://{}", dir.join("src").display()),
+                    source_schema,
+                )
+                .with_primary_keys(vec!["k".to_string()])
+                .with_cdc_column("op"),
+            )
+            .await?;
+        let mv = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    format!("ivm_fan_mv_{suffix}"),
+                    format!("file://{}", dir.join("mv").display()),
+                    fanout_mv_schema_for(
+                        &source.schema,
+                        &["k".to_string()],
+                        &["ts".to_string()],
+                        &[
+                            ("pos".to_string(), DataType::Int64),
+                            ("val".to_string(), DataType::Utf8),
+                        ],
+                    )?,
+                )
+                .with_primary_keys(vec![
+                    "k".to_string(),
+                    IVM_FANOUT_POS_COLUMN.to_string(),
+                ])
+                .with_cdc_column(IVM_ROW_KINDS_COLUMN),
+            )
+            .await?;
+        append_source(
+            &source,
+            &runtime,
+            &[(1, r#"["a","b"]"#, true, 10), (2, r#"["x"]"#, false, 20)],
+        )
+        .await?;
+
+        ctx.register_table(
+            source.table_name.as_str(),
+            Arc::new(runtime.table_provider(&source)),
+        )?;
+        ctx.register_table(
+            mv.table_name.as_str(),
+            Arc::new(runtime.table_provider(&mv)),
+        )?;
+        let executor =
+            IvmSqlExecutor::with_shared_runtime(runtime.clone()).with_session(ctx);
+        let statement = format!(
+            "INSERT INTO {} SELECT k, ts, u.pos, u.val \
+             FROM (SELECT *, unnest(fan(arr)) AS u FROM {} WHERE committed) t",
+            mv.table_name, source.table_name
+        );
+        executor.execute(&statement).await?;
+        let rows = mv_rows(&mv, &runtime).await?;
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.0, r.1, r.2, r.3, r.4.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, 0, 10, 0, "a"), (1, 1, 10, 1, "b")],
+            "bootstrap: the uncommitted parent contributes nothing"
+        );
+        let bootstrap_epoch = rows[0].5;
+
+        // Append one element to k=1 (same payload ts): only the new position
+        // is written; the existing rows keep their bootstrap epoch.
+        append_source(&source, &runtime, &[(1, r#"["a","b","c"]"#, true, 10)]).await?;
+        executor.execute(&statement).await?;
+        let rows = mv_rows(&mv, &runtime).await?;
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        let pos2 = rows.iter().find(|r| r.1 == 2).expect("appended element");
+        assert_eq!(pos2.4, "c");
+        assert!(
+            pos2.5 > bootstrap_epoch,
+            "appended row carries the new epoch"
+        );
+        assert_eq!(
+            rows.iter().filter(|r| r.5 == bootstrap_epoch).count(),
+            2,
+            "unchanged positions are not rewritten: {rows:?}"
+        );
+
+        // Shrink k=1 to its first element and commit k=2: retractions and
+        // late-arriving parents both fold in.
+        append_source(
+            &source,
+            &runtime,
+            &[(1, r#"["a"]"#, true, 10), (2, r#"["x","y"]"#, true, 20)],
+        )
+        .await?;
+        executor.execute(&statement).await?;
+        let rows = mv_rows(&mv, &runtime).await?;
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.0, r.1, r.4.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, 0, "a"), (2, 0, "x"), (2, 1, "y")]
+        );
+        Ok(())
+    });
+}
+
+/// IVM compaction discovery over real mirror tables: ensure bootstraps the
+/// view chain, the IVM scan matches the plain-SQL scan snapshot for
+/// snapshot, and a tick through the IVM path publishes the compaction.
+#[cfg(feature = "ivm")]
+#[test]
+fn test_compaction_ivm_discovery_matches_sql_scan_and_publishes() {
+    use crate::distributed::compaction_coordinator::{
+        CompactionCoordinator, ExecutionConfig, PolicyConfig,
+    };
+    use crate::distributed::compaction_discovery::DiscoveryConfig;
+    use arrow::array::{BooleanArray, Int64Array, RecordBatch, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use lakesoul_ivm::{IvmRuntime, IvmTable};
+    use lakesoul_metadata_proto::entity::{CommitOp, FileOp, TableInfo};
+
+    run_distributed_test(async {
+        let source = Arc::new(MetaDataClient::from_env().await?.primary_only().await);
+        let suffix = uuid::Uuid::new_v4().simple();
+        let name = format!("ivm_disc_{suffix}");
+        create_table_with_file_format(
+            source.clone(),
+            &name,
+            LakeSoulIOConfigBuilder::new()
+                .with_schema(pk_schema())
+                .with_primary_keys(vec!["id".into()])
+                .with_hash_bucket_num("1")
+                .build(),
+            PhysicalFormat::Parquet,
+        )
+        .await?;
+        upsert_pk(&name, vec![1, 2], vec![10, 20]).await?;
+        upsert_pk(&name, vec![2, 3], vec![200, 30]).await?;
+        let table = source
+            .get_table_info_by_table_name(&name, "default")
+            .await?
+            .unwrap();
+        let read = source
+            .get_all_partition_info(&table.table_id)
+            .await?
+            .pop()
+            .unwrap();
+        assert_eq!(read.snapshot.len(), 2);
+
+        // Real mirror tables in the lakesoul_meta namespace, seeded from the
+        // source metadata exactly like the replication subscription lands
+        // them (JSON text snapshot/file_ops, rowKinds column).
+        let runtime = Arc::new(IvmRuntime::from_env().await?);
+        let dir = std::env::temp_dir().join(format!("lakesoul-ivm-disc-{suffix}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nn = |name: &str, ty: DataType| Field::new(name, ty, false);
+        let mirror_tables: Vec<(String, SchemaRef, Vec<String>)> = vec![
+            (
+                "table_info".into(),
+                Arc::new(Schema::new(vec![
+                    nn("table_id", DataType::Utf8),
+                    Field::new("table_namespace", DataType::Utf8, true),
+                    Field::new("table_name", DataType::Utf8, true),
+                    Field::new("table_path", DataType::Utf8, true),
+                    Field::new("table_schema", DataType::Utf8, true),
+                    Field::new("properties", DataType::Utf8, true),
+                    Field::new("partitions", DataType::Utf8, true),
+                    Field::new("domain", DataType::Utf8, true),
+                    Field::new("table_schema_arrow_ipc", DataType::Binary, true),
+                    Field::new("table_schema_arrow_ipc_json_hash", DataType::Utf8, true),
+                    Field::new("creator", DataType::Utf8, true),
+                    Field::new("rowKinds", DataType::Utf8, true),
+                ])),
+                vec!["table_id".into()],
+            ),
+            (
+                "partition_info".into(),
+                Arc::new(Schema::new(vec![
+                    nn("table_id", DataType::Utf8),
+                    nn("partition_desc", DataType::Utf8),
+                    nn("version", DataType::Int32),
+                    Field::new("commit_op", DataType::Utf8, true),
+                    Field::new("timestamp", DataType::Int64, true),
+                    Field::new("snapshot", DataType::Utf8, true),
+                    Field::new("expression", DataType::Utf8, true),
+                    Field::new("domain", DataType::Utf8, true),
+                    nn("pinned", DataType::Boolean),
+                    Field::new("rowKinds", DataType::Utf8, true),
+                ])),
+                vec!["table_id".into(), "partition_desc".into(), "version".into()],
+            ),
+            (
+                "data_commit_info".into(),
+                Arc::new(Schema::new(vec![
+                    nn("table_id", DataType::Utf8),
+                    nn("partition_desc", DataType::Utf8),
+                    nn("commit_id", DataType::Utf8),
+                    Field::new("file_ops", DataType::Utf8, true),
+                    Field::new("commit_op", DataType::Utf8, true),
+                    Field::new("committed", DataType::Boolean, true),
+                    Field::new("timestamp", DataType::Int64, true),
+                    Field::new("domain", DataType::Utf8, true),
+                    nn("pinned", DataType::Boolean),
+                    Field::new("rowKinds", DataType::Utf8, true),
+                ])),
+                vec![
+                    "table_id".into(),
+                    "partition_desc".into(),
+                    "commit_id".into(),
+                ],
+            ),
+        ];
+        // The catalog only exposes registered namespaces; the subscription
+        // creates this row in production (`CREATE DATABASE lakesoul_meta`).
+        let _ = source
+            .create_namespace(lakesoul_metadata_proto::entity::Namespace {
+                namespace: "lakesoul_meta".to_string(),
+                properties: "{}".to_string(),
+                comment: String::new(),
+                domain: "public".to_string(),
+                creator: "lakesoul_test".to_string(),
+            })
+            .await;
+        for stale in mirror_tables.iter().map(|(n, _, _)| n.as_str()).chain([
+            "compaction_heads",
+            "compaction_refs",
+            "compaction_ops_raw",
+            "compaction_ops",
+            "compaction_bad_refs",
+            "compaction_refs_keys",
+            "compaction_bad_keys",
+            "compaction_ready",
+            "compaction_joined",
+            "compaction_del_max",
+            "compaction_lookup",
+            "compaction_active",
+        ]) {
+            let _ = source.drop_table(stale, "lakesoul_meta").await;
+        }
+        // Mirror tables are ordinary (non-internal) LakeSoul tables, as the
+        // subscription creates them: the coordinator's plain-SQL scan finds
+        // them through the LakeSoul catalog, so they must not carry the
+        // IVM-internal property.
+        let mut mirror_tables_created: Vec<IvmTable> = Vec::new();
+        for (tname, schema, pk) in &mirror_tables {
+            let (table_schema, ipc, hash) =
+                lakesoul_common::ser::arrow_java::schema_to_metadata_parts(schema);
+            let table_id = format!("table_{}", uuid::Uuid::new_v4());
+            source
+                .create_table(TableInfo {
+                    table_id: table_id.clone(),
+                    table_name: tname.clone(),
+                    table_path: format!("file://{}/mirror/{tname}", dir.display()),
+                    table_schema,
+                    table_schema_arrow_ipc: ipc,
+                    table_schema_arrow_ipc_json_hash: hash,
+                    table_namespace: "lakesoul_meta".to_string(),
+                    pg_schema: "public".to_string(),
+                    properties: "{\"hashBucketNum\":\"4\",\"file_format\":\"parquet\",\
+                                \"lakesoul_cdc_change_column\":\"rowKinds\"}"
+                        .to_string(),
+                    partitions: format!(";{}", pk.join(",")),
+                    domain: "public".to_string(),
+                    creator: "lakesoul_test".to_string(),
+                })
+                .await?;
+            let info = source.get_table_info_by_table_id(&table_id).await?.unwrap();
+            mirror_tables_created.push(IvmTable::from_table_info(&info)?);
+        }
+        let ids: Vec<String> = read
+            .snapshot
+            .iter()
+            .map(|u| uuid::Uuid::from_u64_pair(u.high, u.low).to_string())
+            .collect();
+        let text = |values: &[&str]| Arc::new(StringArray::from(values.to_vec()));
+        // table_info row
+        {
+            let t = &mirror_tables_created[0];
+            let b = RecordBatch::try_new(
+                t.schema.clone(),
+                vec![
+                    text(&[&table.table_id]),
+                    text(&[&table.table_namespace]),
+                    text(&[&table.table_name]),
+                    text(&[&table.table_path]),
+                    text(&[&table.table_schema]),
+                    text(&[&table.properties]),
+                    text(&[&table.partitions]),
+                    text(&[&table.domain]),
+                    Arc::new(arrow::array::BinaryArray::from(vec![
+                        table.table_schema_arrow_ipc.as_slice(),
+                    ])),
+                    text(&[&table.table_schema_arrow_ipc_json_hash]),
+                    text(&[&table.creator]),
+                    text(&["insert"]),
+                ],
+            )?;
+            t.append_batch(runtime.client(), b).await?;
+        }
+        // partition_info row
+        {
+            let t = &mirror_tables_created[1];
+            let snapshot_json = serde_json::to_string(&ids)?;
+            let commit_op = read.commit_op().as_str_name().to_string();
+            let b = RecordBatch::try_new(
+                t.schema.clone(),
+                vec![
+                    text(&[&read.table_id]),
+                    text(&[&read.partition_desc]),
+                    Arc::new(arrow::array::Int32Array::from(vec![read.version])),
+                    text(&[&commit_op]),
+                    Arc::new(Int64Array::from(vec![read.timestamp])),
+                    text(&[&snapshot_json]),
+                    text(&[&read.expression]),
+                    text(&[&read.domain]),
+                    Arc::new(BooleanArray::from(vec![read.pinned])),
+                    text(&["insert"]),
+                ],
+            )?;
+            t.append_batch(runtime.client(), b).await?;
+        }
+        // data_commit_info rows
+        for id in &ids {
+            let commit = source
+                .get_single_data_commit_info(&table.table_id, &read.partition_desc, id)
+                .await?
+                .unwrap();
+            let ops: Vec<_> = commit
+                .file_ops
+                .iter()
+                .map(|op| {
+                    serde_json::json!({
+                        "path": op.path,
+                        "size": op.size,
+                        "file_exist_cols": op.file_exist_cols,
+                        "file_op": FileOp::try_from(op.file_op).unwrap().as_str_name()
+                    })
+                })
+                .collect();
+            let ops_json = serde_json::to_string(&ops)?;
+            let commit_op = commit.commit_op().as_str_name().to_string();
+            let t = &mirror_tables_created[2];
+            let b = RecordBatch::try_new(
+                t.schema.clone(),
+                vec![
+                    text(&[&commit.table_id]),
+                    text(&[&commit.partition_desc]),
+                    text(&[id.as_str()]),
+                    text(&[&ops_json]),
+                    text(&[&commit_op]),
+                    Arc::new(BooleanArray::from(vec![commit.committed])),
+                    Arc::new(Int64Array::from(vec![commit.timestamp])),
+                    text(&[&commit.domain]),
+                    Arc::new(BooleanArray::from(vec![commit.pinned])),
+                    text(&["insert"]),
+                ],
+            )?;
+            t.append_batch(runtime.client(), b).await?;
+        }
+
+        let (urls, mut workers) = spawn_workers(1).await;
+        let factory =
+            LakeSoulSessionFactory::new(source.clone(), &Default::default()).unwrap();
+        let mirror_session = factory.create_local_session().unwrap();
+        let poll_factory = factory.clone();
+        let execution = factory
+            .with_session_template(crate::create_lakesoul_session_config()?)
+            .with_distributed(DistributedOptions::static_workers(urls))
+            .create_session(&Default::default())?;
+        let mut policy = PolicyConfig::default();
+        policy.rolling_enabled = false;
+        policy.policy_defaults.level0_file_num_limit = 2;
+        let mut coordinator = CompactionCoordinator::new(
+            mirror_session,
+            DiscoveryConfig {
+                ivm_enabled: true,
+                ..Default::default()
+            },
+        )
+        .with_execution(
+            execution,
+            ExecutionConfig {
+                policy,
+                reader_options: Default::default(),
+                writer_options: Default::default(),
+                execution_timeout: Duration::from_secs(30),
+            },
+        );
+        coordinator.ensure_ivm_views(&source).await?;
+
+        // The LakeSoul catalog snapshot refreshes in the background; wait
+        // until it sees the just-created mirror tables before scanning
+        // through the catalog session.
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let visible = match poll_factory
+                    .create_local_session()
+                    .unwrap()
+                    .sql("SELECT count(*) FROM lakesoul_meta.partition_info")
+                    .await
+                {
+                    Ok(df) => df.collect().await,
+                    Err(error) => Err(error),
+                };
+                if visible.is_ok() {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "catalog never exposed the mirror tables"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+
+        let sql_snapshots = coordinator.scan_active_snapshots().await?;
+        let ivm_snapshots = coordinator.scan_ivm_snapshots().await?;
+        assert_eq!(
+            ivm_snapshots.len(),
+            sql_snapshots.len(),
+            "snapshot counts differ"
+        );
+        assert_eq!(ivm_snapshots.len(), 1, "exactly the seeded partition");
+        assert_eq!(ivm_snapshots[0].partition(), sql_snapshots[0].partition());
+        assert_eq!(
+            ivm_snapshots[0].active_files(),
+            sql_snapshots[0].active_files(),
+            "IVM discovery must reproduce the SQL replay file for file"
+        );
+
+        // One coordinator run loop publishes the compaction through the
+        // IVM path (2 L0 files, limit 2).
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let shutdown_fut = async move {
+            let _ = shutdown_rx.await;
+        };
+        let run_source = source.clone();
+        let run_handle = tokio::spawn(async move {
+            coordinator
+                .run(&run_source, Duration::from_secs(1), shutdown_fut)
+                .await
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let head = source
+                .get_all_partition_info(&table.table_id)
+                .await?
+                .pop()
+                .unwrap();
+            if head.commit_op() == CommitOp::CompactionCommit {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "compaction was not published within the deadline"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let _ = shutdown_tx.send(());
+        run_handle.await??;
+        let head = source
+            .get_all_partition_info(&table.table_id)
+            .await?
+            .pop()
+            .unwrap();
+        let files = source
+            .get_data_file_infos_of_single_partition(&head)
+            .await?;
+        assert_eq!(files.len(), 1, "two L0 inputs merge into one output");
+        workers.shutdown().await;
+        source.drop_table(&name, "default").await?;
+        Ok(())
+    });
+}
+
 /// A network partition between the coordinator and a worker during a
 /// distributed IVM refresh must fail the statement without publishing rows;
 /// once the link is restored the retry completes the same window.

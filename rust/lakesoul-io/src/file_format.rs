@@ -170,8 +170,14 @@ pub fn install_vortex_decode_budget(bytes: usize) -> Result<()> {
 /// (`lakesoul_datafusion::distributed::codec::user_codecs`), so the coordinator
 /// and the workers decode files with identical codecs, expressions and
 /// coercions. Carries the [`install_vortex_decode_budget`] budget, if any.
-static VORTEX_SCAN_SESSION: LazyLock<VortexSession> =
-    LazyLock::new(|| VortexSession::default().with_tokio());
+static VORTEX_SCAN_SESSION: LazyLock<VortexSession> = LazyLock::new(|| {
+    let session = VortexSession::default().with_tokio();
+    // Export a plain UTF-8 scan to a target field that carries the Arrow
+    // `arrow.json` marker. Writes strip that marker before Vortex sees the
+    // schema, so files stay plain UTF-8.
+    vortex_json::initialize(&session);
+    session
+});
 
 /// The process-wide [`VortexSession`] every LakeSoul vortex read/write runs
 /// with.  Cloning a session is cheap and shares the registered arrays,
@@ -615,7 +621,10 @@ fn clear_metadata(
             .fields()
             .iter()
             .map(|field| {
-                field.as_ref().clone().with_metadata(Default::default()) // clear meta
+                field
+                    .as_ref()
+                    .clone()
+                    .with_metadata(arrow::datatypes::Metadata::default()) // clear meta
             })
             .collect::<Fields>();
         Schema::new(fields)
@@ -636,7 +645,7 @@ fn clear_metadata(
 fn merge_schemas_with_cast(
     schemas: impl IntoIterator<Item = Schema>,
 ) -> DFResult<SchemaRef> {
-    let mut out_meta = HashMap::new();
+    let mut out_meta = arrow::datatypes::Metadata::new();
     let mut out_fields = CanCastSchemaBuilder::new();
     for schema in clear_metadata(schemas) {
         let Schema { metadata, fields } = schema;

@@ -284,7 +284,7 @@ async fn prepare_with(
         session_context,
         database,
         &pg_schema,
-        &table_name,
+        &table_bare,
         &schema,
         planned.plan,
     )?;

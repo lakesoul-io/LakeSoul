@@ -73,6 +73,19 @@ pub struct CompactionCoordinator {
     pub(super) metadata_session: Arc<SessionContext>,
     pub(super) config: DiscoveryConfig,
     execution: Option<(Arc<SessionContext>, ExecutionConfig)>,
+    /// IVM runtime for mirror-view discovery, built by
+    /// `ensure_ivm_views`. Present only after a successful ensure.
+    #[cfg(feature = "ivm")]
+    pub(super) ivm_runtime: Option<Arc<lakesoul_ivm::IvmRuntime>>,
+    /// Plain session for IVM planning: the LakeSoul catalog hides
+    /// IVM-internal tables, so the discovery views and mirror tables are
+    /// registered here as providers instead.
+    #[cfg(feature = "ivm")]
+    pub(super) ivm_session: Option<SessionContext>,
+    /// The del-max view's value column name, derived from its schema at
+    /// ensure time and interpolated into the lookup statement.
+    #[cfg(feature = "ivm")]
+    pub(super) ivm_del_max_column: Option<String>,
 }
 
 impl CompactionCoordinator {
@@ -82,7 +95,19 @@ impl CompactionCoordinator {
             metadata_session,
             config,
             execution: None,
+            #[cfg(feature = "ivm")]
+            ivm_runtime: None,
+            #[cfg(feature = "ivm")]
+            ivm_session: None,
+            #[cfg(feature = "ivm")]
+            ivm_del_max_column: None,
         }
+    }
+
+    /// Turn IVM discovery off for this process (used when view ensure
+    /// fails at startup; ticks then take the plain-SQL path).
+    pub fn disable_ivm(&mut self) {
+        self.config.ivm_enabled = false;
     }
 }
 
@@ -509,6 +534,118 @@ impl CompactionCoordinator {
         cursor: &mut Option<(String, String)>,
         mut shutdown: std::pin::Pin<&mut F>,
     ) -> Result<bool> {
+        #[cfg(feature = "ivm")]
+        if self.config.ivm_enabled && self.ivm_runtime.is_some() {
+            match self
+                .tick_ivm(source, deadline, cursor, shutdown.as_mut())
+                .await
+            {
+                Ok(done) => return Ok(done),
+                Err(error) => {
+                    metrics::counter!("lakesoul_compaction_discovery_fallback_total")
+                        .increment(1);
+                    tracing::warn!(%error, "IVM mirror discovery failed; falling back to the plain-SQL scan");
+                }
+            }
+        }
+        self.tick_sql(source, deadline, cursor, shutdown).await
+    }
+
+    #[cfg(feature = "ivm")]
+    async fn tick_ivm<F: std::future::Future<Output = ()>>(
+        &self,
+        source: &lakesoul_metadata::MetaDataClient,
+        deadline: tokio::time::Instant,
+        cursor: &mut Option<(String, String)>,
+        mut shutdown: std::pin::Pin<&mut F>,
+    ) -> Result<bool> {
+        let started = tokio::time::Instant::now();
+        let scan = tokio::select! {
+            biased;
+            _ = shutdown.as_mut() => return Ok(true),
+            scan = self.scan_ivm_snapshots() => scan,
+        };
+        metrics::histogram!("lakesoul_compaction_scan_duration_seconds")
+            .record(started.elapsed().as_secs_f64());
+        let loaded = scan?;
+        self.run_loaded(source, loaded, deadline, cursor, shutdown)
+            .await
+    }
+
+    async fn tick_sql<F: std::future::Future<Output = ()>>(
+        &self,
+        source: &lakesoul_metadata::MetaDataClient,
+        deadline: tokio::time::Instant,
+        cursor: &mut Option<(String, String)>,
+        mut shutdown: std::pin::Pin<&mut F>,
+    ) -> Result<bool> {
+        let started = tokio::time::Instant::now();
+        let scan = tokio::select! {
+            biased;
+            _ = shutdown.as_mut() => return Ok(true),
+            scan = self.scan_active_snapshots() => scan,
+        };
+        metrics::histogram!("lakesoul_compaction_scan_duration_seconds")
+            .record(started.elapsed().as_secs_f64());
+        let loaded = match scan {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                // The full-scan SQL fails atomically (e.g. one corrupt
+                // committed commit). Fall back to per-partition discovery,
+                // which isolates failures to their partition.
+                metrics::counter!("lakesoul_compaction_discovery_fallback_total")
+                    .increment(1);
+                tracing::warn!(%error, "active snapshot scan failed; falling back to per-partition discovery");
+                return self.tick_legacy(source, deadline, cursor, shutdown).await;
+            }
+        };
+        self.run_loaded(source, loaded, deadline, cursor, shutdown)
+            .await
+    }
+
+    async fn run_loaded<F: std::future::Future<Output = ()>>(
+        &self,
+        source: &lakesoul_metadata::MetaDataClient,
+        mut loaded: Vec<LoadedSnapshot>,
+        deadline: tokio::time::Instant,
+        cursor: &mut Option<(String, String)>,
+        mut shutdown: std::pin::Pin<&mut F>,
+    ) -> Result<bool> {
+        metrics::counter!("lakesoul_compaction_candidates_total")
+            .increment(loaded.len() as u64);
+        rotate_loaded(&mut loaded, cursor.as_ref());
+        for snapshot in loaded {
+            if futures::FutureExt::now_or_never(shutdown.as_mut()).is_some() {
+                return Ok(true);
+            }
+            let table_id = snapshot.table().table_id.clone();
+            let partition_desc = snapshot.partition().partition_desc.clone();
+            let version = snapshot.partition().version;
+            *cursor = Some((table_id.clone(), partition_desc.clone()));
+            let outcome = match self.compact_loaded(source, snapshot).await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::warn!(%error, table=%table_id, partition=%partition_desc, version, "compaction partition failed");
+                    "error"
+                }
+            };
+            metrics::counter!("lakesoul_compaction_partitions_total", "outcome" => outcome).increment(1);
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Legacy per-partition discovery loop, used only when the full-scan SQL
+    /// in [`Self::tick`] fails.
+    async fn tick_legacy<F: std::future::Future<Output = ()>>(
+        &self,
+        source: &lakesoul_metadata::MetaDataClient,
+        deadline: tokio::time::Instant,
+        cursor: &mut Option<(String, String)>,
+        mut shutdown: std::pin::Pin<&mut F>,
+    ) -> Result<bool> {
         let started = tokio::time::Instant::now();
         let scan = tokio::select! {
             biased;
@@ -553,8 +690,18 @@ impl CompactionCoordinator {
         let SnapshotLoad::Ready(input) = self.load_snapshot(partition).await? else {
             return Ok("not_ready");
         };
+        self.compact_loaded(source, *input).await
+    }
+
+    async fn compact_loaded(
+        &self,
+        source: &lakesoul_metadata::MetaDataClient,
+        input: LoadedSnapshot,
+    ) -> Result<&'static str> {
+        let partition_owned = input.partition().clone();
+        let partition = &partition_owned;
         let id = uuid::Uuid::new_v4();
-        let task = self.prepare_task(id.to_string(), *input)?;
+        let task = self.prepare_task(id.to_string(), input)?;
         let runs = self.plan_runs(&task)?;
         if runs.is_empty() {
             return Ok("no_work");
@@ -635,6 +782,17 @@ impl CompactionCoordinator {
             }
         }
         published.map(|_| "not_published").map_err(execution_error)
+    }
+}
+
+fn rotate_loaded(snapshots: &mut [LoadedSnapshot], cursor: Option<&(String, String)>) {
+    fn key(s: &LoadedSnapshot) -> (&String, &String) {
+        (&s.table().table_id, &s.partition().partition_desc)
+    }
+    snapshots.sort_by(|a, b| key(a).cmp(&key(b)));
+    if let Some((table, partition)) = cursor {
+        let start = snapshots.partition_point(|s| key(s) <= (table, partition));
+        snapshots.rotate_left(start);
     }
 }
 

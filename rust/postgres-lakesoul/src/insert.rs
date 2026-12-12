@@ -49,7 +49,7 @@
 //! `'[1,2,3]'::vector(3)`) in a `VALUES` row is rewritten to a float array
 //! before this analysis, so it can target a `FixedSizeList` column.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -842,8 +842,12 @@ async fn prepare(
     }
 
     if let Some(provider) = provider_any.downcast_ref::<FederationTableProvider>() {
-        crate::acl::require_foreign_table_write(session_context, database, &table_name)
-            .await?;
+        crate::acl::require_foreign_table_write(
+            session_context,
+            database,
+            table_ref.table(),
+        )
+        .await?;
         reject_transaction_strict(status, "INSERT")?;
         if insert.returning.is_some() {
             return Err(feature_not_supported(
@@ -864,8 +868,12 @@ async fn prepare(
     }
 
     if let Some(provider) = provider_any.downcast_ref::<ExternalFileTableProvider>() {
-        crate::acl::require_foreign_table_write(session_context, database, &table_name)
-            .await?;
+        crate::acl::require_foreign_table_write(
+            session_context,
+            database,
+            table_ref.table(),
+        )
+        .await?;
         reject_transaction_strict(status, "INSERT")?;
         if insert.returning.is_some() {
             return Err(feature_not_supported(
@@ -1531,7 +1539,9 @@ pub(crate) fn target_reference(
             Ok((TableReference::bare(table.clone()), written))
         }
         [schema, table] => {
-            crate::ddl::validate_schema_name(schema)?;
+            if schema != crate::temp_table::TEMP_SCHEMA {
+                crate::ddl::validate_schema_name(schema)?;
+            }
             crate::ddl::validate_relation_name(table)?;
             Ok((
                 TableReference::partial(schema.clone(), table.clone()),
@@ -1548,7 +1558,9 @@ pub(crate) fn target_reference(
                     ),
                 ));
             }
-            crate::ddl::validate_schema_name(schema)?;
+            if schema != crate::temp_table::TEMP_SCHEMA {
+                crate::ddl::validate_schema_name(schema)?;
+            }
             crate::ddl::validate_relation_name(table)?;
             Ok((
                 TableReference::full(database, schema.clone(), table.clone()),
@@ -2049,8 +2061,11 @@ pub(crate) fn returning_projection_from(
         fields.push((None, output_field));
     }
     let output_schema = Arc::new(
-        DFSchema::new_with_metadata(fields, HashMap::new())
-            .map_err(|error| PgWireError::ApiError(Box::new(error)))?,
+        DFSchema::new_with_metadata(
+            fields,
+            datafusion::arrow::datatypes::Metadata::default(),
+        )
+        .map_err(|error| PgWireError::ApiError(Box::new(error)))?,
     );
     let projection = Projection::try_new_with_schema(
         projections,

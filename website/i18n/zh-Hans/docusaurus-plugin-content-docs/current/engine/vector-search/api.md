@@ -19,7 +19,7 @@ SPDX-License-Identifier: Apache-2.0
 |---|---|---|
 | Python | 数据工程、Notebook、脚本 | `LakeSoulCatalog` / `LakeSoulTable` / `LakeSoulSession` |
 | SQL / DataFusion | 数仓 SQL、报表、BI | `LakeSoulSession.sql` / DataFusion `SessionContext` |
-| pgwire | 存量 pgvector 应用 | `postgres-lakesoul` + `psycopg` |
+| pgwire | 存量 pgvector 应用 | `lakesoul pg_endpoint` + `psycopg` |
 | Rust | 引擎集成、服务端 | `lakesoul-datafusion` / `lakesoul-io` |
 
 四个入口查到的是**同一张表、同一份快照**：向量索引只负责召回候选主键，行内容、upsert/delete 可见性和分区裁剪仍由 LakeSoul 的 merge-on-read 与表提交语义决定。
@@ -631,7 +631,7 @@ SELECT lakesoul_drop_vector_index(
 
 ## 3. pgwire 兼容
 
-`postgres-lakesoul` 提供 pgvector 风格的 SQL，可以通过它建表、写入和建索引。
+`lakesoul pg_endpoint` 提供 pgvector 风格的 SQL，可以通过它建表、写入和建索引。
 DDL 部分（`vector(n)`、`vector_index_columns`、`CREATE INDEX`、`ALTER TABLE`
 声明、`REINDEX TABLE` 和 deferred 维护）统一见
 [向量与文本索引 DDL](../postgres/index-ddl.md)。查询侧支持 `<->` / `<#>` / `<=>`

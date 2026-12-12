@@ -22,7 +22,7 @@
 //!    the key survives new commits. Either way, pieces preferred by one
 //!    worker are grouped into that worker's tasks or nodes.
 //! 2. **Tasks to workers**, when the coordinator routes the stage
-//!    ([`locality_route_tasks`]): the placement is recomputed against the
+//!    ([`LocalityRouteTaskHandler`]): the placement is recomputed against the
 //!    current worker snapshot, and each task goes to the worker that owns most
 //!    of its bytes. A merge-on-read stage is a children-isolator union; its
 //!    task-to-child map tells which nodes each task runs. Recomputing instead
@@ -44,7 +44,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionConfig;
 use datafusion_distributed::{
     ChildrenIsolatorUnionExec, DistributedGetterExt, DistributedLeafExec,
-    NetworkBoundaryExt, RouteTasksEvent, RouteTasksEventResponse,
+    NetworkBoundaryExt, RouteTaskEvent, RouteTaskEventResponse, RouteTaskHandler,
 };
 use lakesoul_io::cache::LAKESOUL_CACHE_PAGE_BYTES;
 use lakesoul_io::helpers::extract_hash_bucket_id;
@@ -426,31 +426,63 @@ pub fn merge_unit_key(scope: &[u8], unit: &ScanWorkUnit) -> Vec<u8> {
 /// Answers `None`, deferring to the default routing, when locality is off,
 /// the stage has a single task (which the defaults co-locate with the
 /// coordinator or its input), or no placed LakeSoul scan reads in this stage.
-pub fn locality_route_tasks(
-    ev: RouteTasksEvent<'_>,
-) -> Option<DataFusionResult<RouteTasksEventResponse>> {
-    if ev.task_count <= 1 {
-        return None;
+/// Route-task handler that defers to the built-in routing unless locality applies.
+#[derive(Debug, Default)]
+pub struct LocalityRouteTaskHandler;
+
+#[async_trait::async_trait]
+impl RouteTaskHandler for LocalityRouteTaskHandler {
+    async fn handle(
+        &self,
+        ev: RouteTaskEvent<'_>,
+    ) -> Option<DataFusionResult<RouteTaskEventResponse>> {
+        let config = ev.task_ctx.session_config();
+        let urls = match locality_task_urls(ev.stage_plan, ev.task_count, config) {
+            Ok(Some(urls)) => urls,
+            Ok(None) => return None,
+            Err(error) => return Some(Err(error)),
+        };
+        let url = urls.get(ev.task_key.task_number)?.clone();
+        Some(ev.dialer.dial(url).await)
     }
-    let config = ev.task_ctx.session_config();
-    config.get_extension::<LocalityOptions>()?;
-    if let Some(tasks) = stage_merge_tasks(ev.plan, ev.task_count) {
-        let (options, workers) = locality_workers(config)?;
+}
+
+/// The worker URL for every task of a stage, when this stage has a locality
+/// placement; `None` defers to the built-in routing.
+fn locality_task_urls(
+    plan: &Arc<dyn ExecutionPlan>,
+    task_count: usize,
+    config: &SessionConfig,
+) -> DataFusionResult<Option<Vec<Url>>> {
+    if task_count <= 1 {
+        return Ok(None);
+    }
+    if config.get_extension::<LocalityOptions>().is_none() {
+        return Ok(None);
+    }
+    if let Some(tasks) = stage_merge_tasks(plan, task_count) {
+        let Some((options, workers)) = locality_workers(config) else {
+            return Ok(None);
+        };
         let urls = route_merge_tasks(
             &tasks,
             &workers,
             scan_task_budget(config),
             options.epsilon,
         );
-        return Some(Ok(RouteTasksEventResponse::new(urls)));
+        return Ok(Some(urls));
     }
-    let variants = stage_scan_variants(ev.plan)?;
-    if variants.len() != ev.task_count {
-        return None;
+    let Some(variants) = stage_scan_variants(plan) else {
+        return Ok(None);
+    };
+    if variants.len() != task_count {
+        return Ok(None);
     }
-    let (options, workers) = locality_workers(config)?;
+    let Some((options, workers)) = locality_workers(config) else {
+        return Ok(None);
+    };
     let urls = route_variants(&variants, &workers, options.epsilon);
-    Some(Ok(RouteTasksEventResponse::new(urls)))
+    Ok(Some(urls))
 }
 
 /// The merge-on-read scans each task of this stage runs, when the stage is a
@@ -1106,13 +1138,7 @@ mod tests {
         task_count: usize,
         config: SessionConfig,
     ) -> Option<Vec<Url>> {
-        let task_ctx = Arc::new(TaskContext::default().with_session_config(config));
-        locality_route_tasks(RouteTasksEvent {
-            task_ctx,
-            plan,
-            task_count,
-        })
-        .map(|response| response.expect("routing succeeds").urls)
+        locality_task_urls(plan, task_count, &config).expect("routing succeeds")
     }
 
     fn task_paths(variants: &[Arc<LakeSoulScanExec>]) -> Vec<Vec<String>> {

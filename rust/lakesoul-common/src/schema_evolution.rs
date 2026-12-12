@@ -440,7 +440,7 @@ pub fn can_widen_field(from: &Field, to: &Field) -> bool {
 /// Arrow field metadata and must not make an otherwise unchanged type look
 /// like a different one.
 fn same_type_metadata(from: &Field, to: &Field) -> bool {
-    let without_comment = |metadata: &std::collections::HashMap<String, String>| {
+    let without_comment = |metadata: &arrow_schema::Metadata| {
         metadata
             .iter()
             .filter(|(key, _)| key.as_str() != "spark_comment")

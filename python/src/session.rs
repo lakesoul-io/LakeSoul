@@ -180,7 +180,7 @@ impl NativeSession {
             }
             if let Some(options) = config.get_item("object_store_options")? {
                 let options = options
-                    .downcast::<PyDict>()
+                    .cast::<PyDict>()
                     .map_err(|_| PyValueError::new_err("object_store_options must be a dict"))?;
                 for (key, value) in options.iter() {
                     let key: String = key.extract()?;
@@ -203,7 +203,7 @@ impl NativeSession {
             }
             if let Some(options) = config.get_item("distributed")? {
                 let options = options
-                    .downcast::<PyDict>()
+                    .cast::<PyDict>()
                     .map_err(|_| PyValueError::new_err("distributed must be a dict"))?;
                 let worker_urls: Vec<String> = options
                     .get_item("worker_urls")?
@@ -243,7 +243,7 @@ impl NativeSession {
             }
             if let Some(options) = config.get_item("vector_search")? {
                 let options = options
-                    .downcast::<PyDict>()
+                    .cast::<PyDict>()
                     .map_err(|_| PyValueError::new_err("vector_search must be a dict"))?;
                 for (key, value) in options.iter() {
                     let key: String = key.extract()?;

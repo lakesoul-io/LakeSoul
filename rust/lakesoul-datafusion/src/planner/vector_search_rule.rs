@@ -168,12 +168,17 @@ fn detect(
     index_only: bool,
     exact_overfetch: usize,
 ) -> Option<(VectorSearchSpec, Arc<LogicalPlan>)> {
-    let limit = match plan {
-        LogicalPlan::Limit(limit) => limit,
-        _ => return None,
-    };
-    let sort = match limit.input.as_ref() {
-        LogicalPlan::Sort(sort) => sort,
+    let (limit_fetch, sort) = match plan {
+        LogicalPlan::Limit(limit) => match limit.input.as_ref() {
+            LogicalPlan::Sort(sort) => (limit.fetch.as_deref(), sort),
+            _ => return None,
+        },
+        // The optimizer may merge the LIMIT into the Sort node as a fetch and
+        // keep the projection that selects the output columns above it.
+        LogicalPlan::Projection(projection) => match projection.input.as_ref() {
+            LogicalPlan::Sort(sort) => (None, sort),
+            _ => return None,
+        },
         _ => return None,
     };
     // An OFFSET changes which slice of the ordered rows the plan returns.
@@ -181,15 +186,15 @@ fn detect(
     // index-only path drops the sort/limit above the scan, so rewriting here
     // would silently return the first `fetch` rows instead of the offset
     // slice. Leave OFFSET plans to the regular exact scan.
-    if limit
-        .skip
-        .as_ref()
-        .is_some_and(|skip| !matches!(fetch_value(Some(skip)), Some(0)))
+    if let LogicalPlan::Limit(limit) = plan
+        && limit
+            .skip
+            .as_ref()
+            .is_some_and(|skip| !matches!(fetch_value(Some(skip)), Some(0)))
     {
         return None;
     }
-    // The optimizer may merge the limit into the Sort node as a fetch.
-    let top_k = sort.fetch.or_else(|| fetch_value(limit.fetch.as_deref()))?;
+    let top_k = sort.fetch.or_else(|| fetch_value(limit_fetch))?;
     if top_k == 0 {
         return None;
     }
@@ -854,6 +859,7 @@ fn rewrite_scan(scan: &LogicalPlan, spec: &VectorSearchSpec) -> LogicalPlan {
         projected_schema: ts.projected_schema.clone(),
         filters,
         fetch: ts.fetch,
+        skip: ts.skip,
         statistics_requests: ts.statistics_requests.clone(),
     })
 }

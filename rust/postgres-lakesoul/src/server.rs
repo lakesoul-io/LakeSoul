@@ -550,14 +550,19 @@ impl LakeSoulQueryRouter {
                     sql = %statement,
                     "executing SQL (simple query)"
                 );
-                let planned = run_under_limit(
-                    &execution,
+                let planned = run_under_limit(&execution, async {
+                    let qualified = crate::search_path::qualify_for_context(
+                        &state.session.context,
+                        &statement,
+                    )?;
+                    let sql = qualified.as_deref().unwrap_or(&statement);
                     <DfSessionService as SimpleQueryHandler>::do_query(
                         state.service.as_ref(),
                         client,
-                        &statement,
-                    ),
-                )
+                        sql,
+                    )
+                    .await
+                })
                 .await;
                 let responses = match planned {
                     Ok(responses) => responses,
@@ -1049,6 +1054,21 @@ impl LakeSoulStartupHandler {
             "created connection-local session"
         );
 
+        // A startup `search_path` parameter applies before the connection
+        // reports its defaults, so `RESET search_path` restores it too.
+        if let Some(value) = client.metadata().get("search_path").cloned() {
+            let path =
+                crate::search_path::parse_search_path_text(&value).map_err(|error| {
+                    PgWireError::UserError(Box::new(ErrorInfo::new(
+                        "FATAL".to_string(),
+                        "22023".to_string(),
+                        format!("invalid startup search_path: {error}"),
+                    )))
+                })?;
+            let display = crate::search_path::format_search_path(&path);
+            session.settings.write().search_path = path;
+            session.parameters.set_default("search_path", &display);
+        }
         // Startup parameters the client sent are part of the session's
         // parameters: `SHOW application_name` and `current_setting` must see
         // them, not just the later `SET` path.
@@ -1067,7 +1087,11 @@ impl LakeSoulStartupHandler {
                 time_zone,
             )))
             .await?;
-        let defaults = SessionDefaults::capture(&session.context, client.metadata());
+        let defaults = SessionDefaults::capture(
+            &session.context,
+            client.metadata(),
+            session.settings.read().search_path.clone(),
+        );
         let service = Arc::new(DfSessionService::new_with_hooks(
             Arc::clone(&session.context),
             connection_statement_hooks(&self.session_factory, &session),
@@ -1345,8 +1369,21 @@ impl QueryParser for __ConnectionParser {
         let sql = crate::catalog_compat::rewrite(&sql).unwrap_or(sql);
         reject_prepared_batch(&sql)?;
         let state = connection_session(client)?;
+        let qualified =
+            crate::search_path::qualify_for_context(&state.session.context, &sql)?;
         let parser = state.service.query_parser();
-        parser.parse_sql(client, &sql, types).await
+        let parsed = parser
+            .parse_sql(client, qualified.as_deref().unwrap_or(&sql), types)
+            .await?;
+        // The stored statement keeps the unqualified text so a later
+        // `SET search_path` makes `replan_if_stale` resolve it again. The plan
+        // above was built from the qualified text.
+        if qualified.is_some()
+            && let Some((_, plan)) = parsed
+        {
+            return Ok(Some((sql, plan)));
+        }
+        Ok(parsed)
     }
 
     fn get_parameter_types(&self, stmt: &Self::Statement) -> PgWireResult<Vec<Type>> {
@@ -1637,14 +1674,17 @@ impl SimpleQueryHandler for LakeSoulQueryRouter {
             sql = %query,
             "executing SQL (simple query)"
         );
-        let responses = match run_under_limit(
-            &execution,
+        let responses = match run_under_limit(&execution, async {
+            let qualified =
+                crate::search_path::qualify_for_context(&state.session.context, query)?;
+            let sql = qualified.as_deref().unwrap_or(query);
             <DfSessionService as SimpleQueryHandler>::do_query(
                 state.service.as_ref(),
                 client,
-                query,
-            ),
-        )
+                sql,
+            )
+            .await
+        })
         .await
         {
             Ok(responses) => responses,
@@ -1738,6 +1778,14 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             }
             message.query = rewrite_special_statements(&message.query)?;
             reject_prepared_batch(&message.query)?;
+            let original_sql = message.query.clone();
+            let qualified = crate::search_path::qualify_for_context(
+                &state.session.context,
+                &original_sql,
+            )?;
+            if let Some(qualified) = &qualified {
+                message.query = qualified.clone();
+            }
             <DfSessionService as ExtendedQueryHandler>::on_parse(
                 state.service.as_ref(),
                 client,

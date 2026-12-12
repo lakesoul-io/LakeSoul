@@ -6378,7 +6378,7 @@ impl IvmRuntime {
             .await?
         };
         let left_state_empty = match &left_state {
-            Some(state) => state.current_files(&self.client).await?.is_empty(),
+            Some(state) => !state.has_current_files(&self.client).await?,
             None => false,
         };
         if left_state_empty {
@@ -6977,7 +6977,7 @@ impl IvmRuntime {
             .await?
         };
         let left_state_empty = match &left_state {
-            Some(state) => state.current_files(&self.client).await?.is_empty(),
+            Some(state) => !state.has_current_files(&self.client).await?,
             None => false,
         };
         if left_state_empty {

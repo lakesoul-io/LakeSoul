@@ -61,7 +61,7 @@ writes only the changed rows.
 
 1. The **metadata store** holds the catalog and commit records. It is
    infrastructure; users do not query tables through it.
-2. The **PostgreSQL endpoint** (`postgres-lakesoul`) implements the PostgreSQL
+2. The **PostgreSQL endpoint** (`lakesoul pg_endpoint`) implements the PostgreSQL
    wire protocol and executes SQL in the engine.
 
 Keep them on separate ports in local setups.

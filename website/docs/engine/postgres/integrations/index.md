@@ -11,7 +11,7 @@ SPDX-License-Identifier: Apache-2.0
 -->
 
 This section records data-integration tools that have been run against the
-`postgres-lakesoul` PostgreSQL wire front end, not just against a language
+`lakesoul pg_endpoint` PostgreSQL wire front end, not just against a language
 driver. Each page lists the exact configuration, the write statements the tool
 generates, the certification level, and the version that was tested.
 

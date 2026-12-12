@@ -52,9 +52,21 @@ python3 script/metadata_migrate.py migrate \
 `status` 可以查看已应用和待应用的版本，`check` 用于确认 schema 已是最新。
 迁移脚本位于 `script/metadata-migrations/`，按版本顺序应用。
 
-4.1 尚未发布，因此 4.0 之后的所有元数据变更都合并到了
-`V4000001__release_4_1_0.sql`，包括 `table_info.pg_schema`、PostgreSQL
-schema registry（`pg.schemas`，含每个 schema 的 `creator`/`domain`）和
-`pg.views`。升级时已有 schema 会继承 namespace 的 creator/domain。全新部署的
-`script/meta_init.sql` 会创建同样的对象。4.1 发布后请新增版本化迁移文件，
-不要再修改 `V4000001`。
+## 直连 metadata 的客户端
+
+直接连接 metadata 数据库的客户端（Spark、Flink、Python job）同样受表 ACL 约束：
+`table_snapshot`、`snapshot_commit`、`table_snapshot_tag`、`index_shard`、
+`index_commit`、`index_lease`、`index_read_lease` 和 `index_drop` 只在
+`lakesoul_table_privilege` 返回 `ro` 或 `rw` 时可见，写入要求 `rw`；读者仍可
+获取和释放 index read lease。PostgreSQL 前端对象 `pg.views` 和 `pg.schemas`
+按 namespace 权限过滤，直连客户端只能看到自己有读权限的 namespace 下的视图和
+schema。压缩清理队列（`discard_compressed_file_info`）也按路径所属表过滤：只有
+能读该表的人能看到队列行，只有能写该表的人才能把文件加入队列，且文件必须位于该表
+目录下。授权目录本身也不是跨域可枚举的：`table_acl` / `namespace_acl` 只显示
+调用者能看到的表和 namespace，`domain_admin` 只显示调用者自己的域和 public 域。
+pg-wire 服务使用特权 metadata 连接，不受这些策略限制。
+
+service-only schema 也在覆盖范围内：federation server 和 foreign table 按
+domain 过滤（public 对象所有人可读），user mapping 只对本人或空间管理员可见，
+detached job 只对提交者和该 domain 的空间管理员可见，IVM 内部表要求对物化视图
+目标表有写权限，订阅则要求调用者能写它的全部目标表。

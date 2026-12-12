@@ -247,19 +247,18 @@ async fn search_path_cannot_bypass_database(
     let peer_default =
         show_search_path(peer_client, "iso-search-path-peer-default").await?;
 
-    // A path whose first entry is another namespace, then `public`. If the
-    // namespace were treated as a schema, `peer` rows would win here. It is
-    // refused instead of being accepted as a silent no-op.
+    // A path whose first entry names another namespace, then `public`. The
+    // namespace is not a schema of this database, so it is skipped and rows
+    // from `public` still win; the path must not cross the database boundary.
     let path = format!("{peer}, public");
-    let error = scoped
-        .simple_query(&format!("SET search_path = '{path}'"))
+    scoped
+        .batch_execute(&format!("SET search_path = '{path}'"))
         .await
-        .expect_err("a custom search_path must be refused");
+        .context("case=iso-search-path SQL=SET search_path = '{path}'")?;
+    let observed = show_search_path(&scoped, "iso-search-path-set").await?;
     ensure!(
-        error.as_db_error().is_some_and(
-            |db| db.code() == &tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED
-        ),
-        "case=iso-search-path SQL=SET search_path = '{path}' expected 0A000, got {error}"
+        observed == path,
+        "case=iso-search-path expected SHOW search_path to report {path:?},          actual {observed:?}"
     );
 
     // The public-only path stays accepted, but does not change resolution.

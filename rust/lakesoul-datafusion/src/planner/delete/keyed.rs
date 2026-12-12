@@ -1138,7 +1138,7 @@ impl TableProvider for DeletePartition {
     async fn scan(
         &self,
         session: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
@@ -1171,16 +1171,16 @@ impl TableProvider for DeleteTarget {
     async fn scan(
         &self,
         session: &dyn Session,
-        projection: Option<&Vec<usize>>,
+        projection: Option<&[usize]>,
         _filters: &[Expr],
         _limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let id_column = self.schema.fields().len() - 1;
-        let projected = match projection {
-            Some(indices) => indices.clone(),
+        let projected: Vec<usize> = match projection {
+            Some(indices) => indices.to_vec(),
             None => (0..=id_column).collect(),
         };
-        let columns = projected
+        let columns: Vec<usize> = projected
             .iter()
             .copied()
             .filter(|&index| index != id_column)

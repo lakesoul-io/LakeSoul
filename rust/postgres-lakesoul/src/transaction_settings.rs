@@ -54,6 +54,7 @@
 
 use std::collections::HashMap;
 
+use datafusion::common::config::ConfigTimeZone;
 use datafusion::sql::sqlparser::ast::{ContextModifier, Set, Statement};
 use datafusion_postgres::datafusion_pg_catalog::sql::PostgresCompatibilityParser;
 use datafusion_postgres::hooks::HookClient;
@@ -76,7 +77,7 @@ const DEFAULT_TIME_ZONE: &str = "UTC";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TimeZoneState {
     /// `datafusion.execution.time_zone`: what plans, casts and `now()` use.
-    zone: Option<String>,
+    zone: Option<ConfigTimeZone>,
     /// The client metadata the upstream `SET`/`SHOW` paths read.
     metadata: Option<String>,
     /// The `pg_settings`/`current_setting` override.
@@ -105,7 +106,10 @@ impl TimeZoneState {
 
     /// The value `SHOW TimeZone` and `ParameterStatus` report.
     fn reported(&self) -> &str {
-        self.zone.as_deref().unwrap_or(DEFAULT_TIME_ZONE)
+        self.zone
+            .as_ref()
+            .map(|zone| zone.as_str())
+            .unwrap_or(DEFAULT_TIME_ZONE)
     }
 
     /// Make this the connection's time zone.
@@ -342,7 +346,7 @@ mod tests {
 
     fn zone(name: &str) -> TimeZoneState {
         TimeZoneState {
-            zone: Some(name.to_string()),
+            zone: Some(name.parse().expect("valid time zone")),
             metadata: Some(name.to_string()),
             parameter: Some(name.to_string()),
         }

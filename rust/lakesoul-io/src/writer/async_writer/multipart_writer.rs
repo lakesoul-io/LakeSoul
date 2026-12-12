@@ -124,8 +124,9 @@ impl MultiPartAsyncWriter {
             in_mem_buf.clone(),
             writer_schema,
             Some(
+                // Parquet 60 sizes row groups by bytes, not rows; the row
+                // target no longer has a setter, so keep the writer default.
                 WriterProperties::builder()
-                    .set_max_row_group_size(max_row_group_size)
                     .set_write_batch_size(config.batch_size)
                     .set_compression(Compression::ZSTD(ZstdLevel::default())) // TODO use conf?
                     .set_dictionary_enabled(false)

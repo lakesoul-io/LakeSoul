@@ -32,28 +32,33 @@ use std::sync::Arc;
 use rootcause::report;
 use tokio::fs::File;
 use tokio::io::{AsyncWriteExt, BufWriter};
+use vortex::aggregates::min_max::min_max;
+use vortex::aggregates::sum::sum;
 use vortex::array::aggregate_fn::NumericalAggregateOpts;
-use vortex::array::aggregate_fn::fns::min_max::min_max;
-use vortex::array::aggregate_fn::fns::sum::sum;
 use vortex::array::arrays::Struct;
 use vortex::array::arrays::struct_::StructArrayExt;
-use vortex::array::expr::stats::{Precision, Stat};
 use vortex::array::scalar::{PValue, Scalar, ScalarValue};
 use vortex::array::serde::{SerializeOptions, SerializedArray};
 use vortex::array::stats::StatsSet;
+use vortex::array::stats::{Precision, Stat};
 use vortex::array::{
     ArrayContext, ArrayRef, ArrayView, Canonical, IntoArray, VortexSessionExecute,
 };
 use vortex::buffer::{Alignment, ByteBuffer};
+use vortex::dtype::{DType as VortexDType, Nullability, PType};
 use vortex::file::{
     FileStatistics, Footer, OpenOptionsSessionExt, SegmentSpec, VortexFile,
 };
 use vortex::layout::layouts::chunked::ChunkedLayout;
+use vortex::layout::layouts::file_stats::{AggregateStat, AggregateStats};
 use vortex::layout::layouts::flat::{Flat, FlatLayout};
 use vortex::layout::layouts::zoned::Zoned;
 use vortex::layout::segments::SegmentId;
 use vortex::layout::session::LayoutSessionExt;
-use vortex::layout::{LayoutBuildContext, LayoutRef, layout_children};
+use vortex::layout::{
+    LayoutBuildContext, LayoutDeserialization, LayoutRef, LayoutSerialization,
+    layout_children,
+};
 use vortex::session::VortexSession;
 use vortex::session::registry::ReadContext;
 
@@ -119,6 +124,44 @@ struct ZoneRangeStats {
 }
 
 impl FileColumnStats {
+    fn into_stats_set(self) -> StatsSet {
+        let mut stats = StatsSet::default();
+        if !self.min_invalid
+            && let Some(value) = self.min.and_then(Scalar::into_value)
+        {
+            stats.set(
+                Stat::Min,
+                if self.min_exact {
+                    Precision::Exact(value)
+                } else {
+                    Precision::Inexact(value)
+                },
+            );
+        }
+        if !self.max_invalid
+            && let Some(value) = self.max.and_then(Scalar::into_value)
+        {
+            stats.set(
+                Stat::Max,
+                if self.max_exact {
+                    Precision::Exact(value)
+                } else {
+                    Precision::Inexact(value)
+                },
+            );
+        }
+        if !self.null_count_invalid
+            && let Some(count) = self.null_count
+        {
+            stats.set(Stat::NullCount, Precision::Exact(ScalarValue::from(count)));
+        }
+        if !self.nan_count_invalid
+            && let Some(count) = self.nan_count
+        {
+            stats.set(Stat::NaNCount, Precision::Exact(ScalarValue::from(count)));
+        }
+        stats
+    }
     fn merge(&mut self, range: ZoneRangeStats) {
         if !range.min_supported {
             self.min_invalid = true;
@@ -196,45 +239,6 @@ impl FileColumnStats {
             self.nan_count = None;
         }
     }
-
-    fn into_stats_set(self) -> StatsSet {
-        let mut stats = StatsSet::default();
-        if !self.min_invalid
-            && let Some(value) = self.min.and_then(Scalar::into_value)
-        {
-            stats.set(
-                Stat::Min,
-                if self.min_exact {
-                    Precision::Exact(value)
-                } else {
-                    Precision::Inexact(value)
-                },
-            );
-        }
-        if !self.max_invalid
-            && let Some(value) = self.max.and_then(Scalar::into_value)
-        {
-            stats.set(
-                Stat::Max,
-                if self.max_exact {
-                    Precision::Exact(value)
-                } else {
-                    Precision::Inexact(value)
-                },
-            );
-        }
-        if !self.null_count_invalid
-            && let Some(count) = self.null_count
-        {
-            stats.set(Stat::NullCount, Precision::Exact(ScalarValue::from(count)));
-        }
-        if !self.nan_count_invalid
-            && let Some(count) = self.nan_count
-        {
-            stats.set(Stat::NaNCount, Precision::Exact(ScalarValue::from(count)));
-        }
-        stats
-    }
 }
 
 /// Removes a partial output file when the copy fails.
@@ -301,16 +305,17 @@ pub async fn copy_vortex_ranges_raw(
     let mut root_metadata: Option<Vec<u8>> = None;
     for source in sources.values() {
         let root = source.file.footer().layout();
+        let serialization = serialize_layout(root, &session)?;
         match &root_encoding {
-            None => root_encoding = Some(root.encoding_id()),
-            Some(expected) if *expected == root.encoding_id() => {}
+            None => root_encoding = Some(serialization.serialized_id),
+            Some(expected) if *expected == serialization.serialized_id => {}
             Some(_) => {
                 return Err(report!(
                     "vortex inputs have different root layout encodings; raw copy cannot concatenate them"
                 ));
             }
         }
-        let metadata = root.dyn_metadata();
+        let metadata = serialization.metadata;
         match &root_metadata {
             None => root_metadata = Some(metadata),
             Some(expected) if *expected == metadata => {}
@@ -578,11 +583,13 @@ pub async fn copy_vortex_ranges_raw(
                     && let (Some(zoned), Some(zones)) =
                         (&selected.zoned, new_zones.get(&(range_index, field)))
                 {
+                    let serialization =
+                        serialize_layout(&zoned.source, build_ctx.session)?;
                     return rebuild_node(
-                        zoned.source.encoding_id(),
+                        serialization.serialized_id,
                         zoned.source.dtype(),
                         data.row_count(),
-                        &zoned.source.dyn_metadata(),
+                        &serialization.metadata,
                         Vec::new(),
                         vec![data, zones.clone()],
                         &build_ctx,
@@ -622,23 +629,35 @@ pub async fn copy_vortex_ranges_raw(
         let source = sources.get(&range.file).expect("source");
         source.file.footer().statistics().cloned()
     } else {
-        let stats_sets = file_stats
+        let field_dtypes: Vec<VortexDType> = dtype
+            .as_struct_fields_opt()
+            .map(|fields| fields.fields().collect())
+            .unwrap_or_else(|| vec![dtype.clone()]);
+        let aggregates = file_stats
             .into_iter()
-            .map(|stats| {
-                stats
-                    .map(FileColumnStats::into_stats_set)
-                    .unwrap_or_default()
+            .enumerate()
+            .map(|(index, stats)| {
+                let field_dtype = field_dtypes
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| dtype.clone());
+                stats_set_to_aggregate_stats(
+                    stats
+                        .map(FileColumnStats::into_stats_set)
+                        .unwrap_or_default(),
+                    &field_dtype,
+                )
             })
-            .collect::<Vec<_>>();
-        Some(FileStatistics::new_with_dtype(
-            Arc::from(stats_sets),
+            .collect::<Result<Vec<_>>>()?;
+        Some(FileStatistics::new_legacy_only(
+            Arc::from(aggregates),
             &dtype,
         ))
     };
     let footer_ctx = ReadContext::new(output_array_ctx.to_ids());
     let footer = Footer::new(root, Arc::from(specs), statistics, footer_ctx);
     let buffers = footer
-        .into_serializer()
+        .into_serializer(&session)
         .with_offset(position)
         .serialize()
         .map_err(|error| report!("serialize vortex footer: {error}"))?;
@@ -657,6 +676,42 @@ pub async fn copy_vortex_ranges_raw(
     Ok(position)
 }
 
+/// Converts one column's measured statistics to the legacy aggregate form the
+/// footer stores for readers that predate nested field statistics.
+fn stats_set_to_aggregate_stats(
+    stats: StatsSet,
+    dtype: &VortexDType,
+) -> Result<AggregateStats> {
+    let mut aggregates = Vec::new();
+    for stat in Stat::all() {
+        let Some(aggregate_fn) = vortex::aggregates::stat_aggregate_fn(stat) else {
+            continue;
+        };
+        let value = match stats.get(stat) {
+            Precision::Absent => continue,
+            Precision::Exact(value) => Precision::Exact(value),
+            Precision::Inexact(value) => Precision::Inexact(value),
+        };
+        let dtype = match stat {
+            Stat::NullCount | Stat::NaNCount => {
+                VortexDType::Primitive(PType::U64, Nullability::Nullable)
+            }
+            _ => dtype.clone(),
+        };
+        let value = value.map(|value| {
+            Scalar::try_new(dtype, Some(value))
+                .map_err(|error| report!("convert column statistic {stat}: {error}"))
+        });
+        let value = match value {
+            Precision::Absent => continue,
+            Precision::Exact(value) => Precision::Exact(value?),
+            Precision::Inexact(value) => Precision::Inexact(value?),
+        };
+        aggregates.push(AggregateStat::from_value(aggregate_fn, value));
+    }
+    Ok(AggregateStats::new(aggregates))
+}
+
 /// Select the chunks of `layout` that exactly cover `[start, end)`.
 fn select_range_field(
     layout: &LayoutRef,
@@ -666,11 +721,19 @@ fn select_range_field(
 ) -> Result<SelectedField> {
     let whole = start == 0 && end == file_rows;
     if let Some(zoned) = layout.as_opt::<Zoned>() {
-        let zone_len = zoned.zone_len();
-        let nzones = zoned.nzones();
-        let data_layout = layout
+        let zone_len = zoned
+            .zone_maps()
+            .first()
+            .map(|map| map.zone_len())
+            .unwrap_or(0);
+        let children = layout
             .children()
-            .map_err(|error| report!("read zoned children: {error}"))?
+            .map_err(|error| report!("read zoned children: {error}"))?;
+        let nzones = children
+            .get(1)
+            .map(|child| usize::try_from(child.row_count()).unwrap_or(usize::MAX))
+            .unwrap_or(0);
+        let data_layout = children
             .into_iter()
             .next()
             .ok_or_else(|| report!("zoned layout has no data child"))?;
@@ -818,11 +881,12 @@ fn rebuild_layout(
                 .ok_or_else(|| report!("segment {segment} was not copied"))
         })
         .collect::<Result<Vec<_>>>()?;
+    let serialization = serialize_layout(layout, build_ctx.session)?;
     rebuild_node(
-        layout.encoding_id(),
+        serialization.serialized_id,
         layout.dtype(),
         layout.row_count(),
-        &layout.dyn_metadata(),
+        &serialization.metadata,
         segment_ids,
         children,
         build_ctx,
@@ -830,7 +894,7 @@ fn rebuild_layout(
 }
 
 fn rebuild_node(
-    encoding: vortex::layout::LayoutId,
+    serialized_id: vortex::layout::LayoutId,
     dtype: &vortex::dtype::DType,
     row_count: u64,
     metadata: &[u8],
@@ -842,19 +906,42 @@ fn rebuild_node(
         .session
         .layouts()
         .registry()
-        .get(&encoding)
-        .ok_or_else(|| report!("vortex layout encoding {encoding} is not registered"))?;
+        .get(&serialized_id)
+        .ok_or_else(|| {
+            report!("vortex layout encoding {serialized_id} is not registered")
+        })?;
     let children = layout_children(children);
+    let parts = LayoutDeserialization {
+        serialized_id,
+        dtype,
+        row_count,
+        metadata,
+        segment_ids,
+        children: &children,
+    };
     plugin
-        .build(
-            dtype,
-            row_count,
-            metadata,
-            segment_ids,
-            children.as_ref(),
-            build_ctx,
-        )
-        .map_err(|error| report!("rebuild vortex layout {encoding}: {error}"))
+        .deserialize(parts, build_ctx)
+        .map_err(|error| report!("rebuild vortex layout {serialized_id}: {error}"))
+}
+
+/// Serializes `layout` to the wire components its plugin writes.
+fn serialize_layout(
+    layout: &LayoutRef,
+    session: &VortexSession,
+) -> Result<LayoutSerialization> {
+    let plugin = session
+        .layouts()
+        .registry()
+        .get(&layout.encoding_id())
+        .ok_or_else(|| {
+            report!(
+                "vortex layout encoding {} is not registered",
+                layout.encoding_id()
+            )
+        })?;
+    plugin
+        .serialize(layout.as_ref(), session)
+        .map_err(|error| report!("serialize vortex layout: {error}"))
 }
 
 async fn append_segment(

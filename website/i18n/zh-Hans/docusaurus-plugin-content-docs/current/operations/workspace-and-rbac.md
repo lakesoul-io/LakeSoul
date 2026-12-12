@@ -137,23 +137,6 @@ lakesoul.current.domain=test_workspace
 
 对于 S3 等对象存储，LakeSoul 提供 `S3 Proxy` 做目录级权限隔离。它采用 sidecar 转发模式，拦截 S3 HTTP 请求，结合当前用户判断是否有权访问目标表。sidecar 需要一个 catalog-reader 的 metadata 账号来评估跨空间授权。
 
-## 存量部署
-
-已有 4.x 部署先执行 metadata 迁移：
-
-```sh
-python3 script/metadata_migrate.py migrate
-```
-
-然后从现有的 `<workspace>_users` / `<workspace>_admins` role 成员关系回填工作空间注册表和 pg-wire 用户目录：
-
-```sh
-PGPASSWORD=lakesoul_test psql -h localhost -p 5432 -U lakesoul_test \
-  -f script/migrate_users.sql lakesoul_test
-```
-
-之后以 `--rbac` 启动 pg-wire 时，不在目录中的用户 token 会被拒绝。
-
 ## 表级访问控制
 
 工作空间隔离是外层边界；表级 ACL 在空间内部进一步控制访问（owner 可写、同空间默认只读、跨空间只读授权）。具体规则、`GRANT` / `REVOKE` 示例和 SQL `CREATE USER` 见[认证与权限](../engine/postgres/authentication.md#表级-acl)。行级安全和列级授权在表级 grant 之上进一步收窄访问，见[行级安全与列级权限](../engine/postgres/row-level-security.md)。

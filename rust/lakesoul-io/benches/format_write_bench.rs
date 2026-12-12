@@ -12,15 +12,12 @@ use parquet::{
 use vortex::{
     VortexSessionDefault,
     array::ArrayId,
-    array::session::ArraySessionExt,
     array::stream::ArrayStreamAdapter,
     arrow::ArrowSessionExt,
     compressor::BtrBlocksCompressorBuilder,
-    editions::{ComponentKind, EditionSessionExt},
     file::{WriteOptionsSessionExt, WriteStrategyBuilder},
     io::session::RuntimeSessionExt,
     session::VortexSession,
-    utils::aliases::hash_set::HashSet,
 };
 
 mod common;
@@ -43,18 +40,8 @@ fn lakesoul_parquet_writer_properties(schema: &SchemaRef) -> WriterProperties {
     // then reduce the row group size to:
     //     max_allowed_values / num_columns
     // while ensuring it is never smaller than batch_size.
-    let max_row_group_size = if LAKESOUL_DEFAULT_MAX_ROW_GROUP_SIZE * field_count
-        > LAKESOUL_DEFAULT_MAX_ROW_GROUP_NUM_VALUES
-    {
-        LAKESOUL_DEFAULT_BATCH_SIZE
-            .max(LAKESOUL_DEFAULT_MAX_ROW_GROUP_NUM_VALUES / field_count)
-    } else {
-        LAKESOUL_DEFAULT_MAX_ROW_GROUP_SIZE
-    };
-
     WriterProperties::builder()
         .set_write_batch_size(LAKESOUL_DEFAULT_BATCH_SIZE)
-        .set_max_row_group_size(max_row_group_size)
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(1).unwrap()))
         .set_dictionary_enabled(false)
         .build()
@@ -123,22 +110,10 @@ fn vortex_compact_write_tokio(schema: SchemaRef, batches: &[RecordBatch]) {
         // Keep the compressor aligned with the LakeSoul vortex sink: restrict
         // schemes to the encodings the enabled editions permit, since the
         // custom strategy bypasses the default writer's edition filtering.
-        let allowed: HashSet<ArrayId> = {
-            let arrays = session.arrays();
-            let registry = arrays.registry();
-            session
-                .enabled_component_ids(ComponentKind::Array)
-                .iter()
-                .filter_map(|serialized_id| registry.get(serialized_id))
-                .map(|plugin| plugin.id())
-                .collect()
-        };
         let write_options = session.write_options().with_strategy(
-            WriteStrategyBuilder::default()
+            WriteStrategyBuilder::from_session(&session)
                 .with_btrblocks_builder(
-                    BtrBlocksCompressorBuilder::default()
-                        .with_compact()
-                        .retain_allowed_encodings(&allowed),
+                    BtrBlocksCompressorBuilder::from_session(&session).with_compact(),
                 )
                 .build(),
         );

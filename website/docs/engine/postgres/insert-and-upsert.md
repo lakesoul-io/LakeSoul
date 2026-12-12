@@ -62,12 +62,18 @@ are partition-local.
 On a table subject to row-level security, `ON CONFLICT DO UPDATE` checks the
 proposed rows against the INSERT `WITH CHECK` policies and a matched row
 against the UPDATE `USING` and `WITH CHECK` policies (a failure is `42501`);
-`DO NOTHING` is allowed. The legacy full-row form on CDC or custom-merge tables
-is still refused under RLS unless the caller has a global or domain-scoped RLS
-bypass (see [Row-level security and column privileges](row-level-security.md)).
+`DO NOTHING` is allowed. On a CDC table, `ON CONFLICT DO UPDATE` accepts only
+the full-row form: the INSERT supplies every column and `SET` assigns every
+non-key column to its `EXCLUDED` value. Because that form does not read the old
+row, only the table owner, a space administrator, or a caller with a global or
+domain-scoped RLS bypass may use it; an ordinary table-level writer subject to
+RLS gets `0A000`, and a column-only writer is refused earlier with `42501`. The
+same full-row rule applies to a table with a custom merge operator.
+See [Row-level security and column privileges](row-level-security.md).
 `INSERT ... RETURNING` and `UPDATE ... RETURNING` are allowed: the returned
 rows are filtered by the `SELECT` policies, and every returned column needs
-`SELECT` (a column-only grant works for the columns it covers). See [Row-level security and column privileges](row-level-security.md).
+`SELECT` (a column-only grant works for the columns it covers). See
+[Row-level security and column privileges](row-level-security.md).
 
 ## Insert from a query
 
@@ -114,7 +120,7 @@ general upserts in autocommit statements.
 | `42601` | Source and target columns do not line up |
 | `42804` | An expression is not assignment-castable to the target column |
 | `22P02` | A string literal does not convert to the target type |
-| `0A000` | A `RETURNING` expression, `ON CONFLICT` on a range-partitioned or CDC table, or a general `DO UPDATE` / `DO NOTHING ... RETURNING` inside a transaction block |
+| `0A000` | A `RETURNING` expression, `ON CONFLICT` on a range-partitioned table, a non-full-row `DO UPDATE` on a CDC table, `DO NOTHING ... RETURNING` on a CDC table, or a general `DO UPDATE` / `DO NOTHING ... RETURNING` inside a transaction block |
 
 `INSERT ... VALUES ... RETURNING`, `INSERT ... SELECT ... RETURNING`,
 `UPDATE ... RETURNING`, `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` and
@@ -209,7 +215,8 @@ metadata commit. To ingest high volumes through the PG wire endpoint:
 
 ## Next
 
-- [Transactions and catalog](transactions-and-catalog.md)
+- [Catalog and schemas](catalog.md)
+- [Transactions](transactions-and-catalog.md)
 - [COPY](copy.md)
 - [Incremental SQL](../incremental-sql/getting-started.md)
 - [Vector search](../vector-search/quickstart.md)

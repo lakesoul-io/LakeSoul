@@ -54,10 +54,28 @@ Use `status` to list applied and pending versions and `check` to verify that
 the schema is current. Migrations live in `script/metadata-migrations/` and are
 applied in version order.
 
-4.1 has not shipped, so every post-4.0 metadata change is folded into
-`V4000001__release_4_1_0.sql`, including `table_info.pg_schema`, the
-PostgreSQL schema registry (`pg.schemas`, with each schema's `creator` and
-`domain`) and `pg.views`. Existing schemas adopt the namespace creator/domain
-during the upgrade. Fresh deployments get the same objects from
-`script/meta_init.sql`. After 4.1 ships, add new versioned files instead of
-editing `V4000001`.
+## Direct metadata database clients
+
+A client that connects to the metadata database directly is subject to the
+table ACL on the rows behind time travel, snapshots, tags and secondary
+indexes: `table_snapshot`, `snapshot_commit`, `table_snapshot_tag`,
+`index_shard`, `index_commit`, `index_lease`, `index_read_lease` and
+`index_drop` are visible only while `lakesoul_table_privilege` returns `ro` or
+`rw`, and writes require `rw`. A reader may still take and release an index read
+lease. The PostgreSQL front-end rows in `pg.views` and `pg.schemas` follow the
+namespace privilege, so a direct client sees only the views and schemas of
+namespaces it can read. The compaction discard queue follows the same rule: a
+client sees a row only while it can read the queue row's table, and may enqueue
+a file only under a table it can write. The grant directories themselves are
+not a cross-domain directory either: `table_acl` and `namespace_acl` rows are
+visible only for tables and namespaces the caller can see, and `domain_admin`
+is limited to the caller's own and public domains. The pg-wire service uses a
+privileged metadata connection and is not limited by these policies.
+
+The service-only schemas are covered as well: federation servers and foreign
+tables follow their domain (public objects are readable by everyone), user
+mappings are visible only to their own user or a space administrator, detached
+jobs are private to their submitter and to space administrators of the job's
+domain, IVM internals require write access to the materialized view's target
+table, and a subscription is visible only while the caller can write every
+target table.

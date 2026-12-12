@@ -114,6 +114,7 @@ async fn attach_session_with_limits(
     let defaults = crate::session_settings::SessionDefaults::capture(
         &session.context,
         client.metadata(),
+        session.settings.read().search_path.clone(),
     );
     let state = Arc::new(ConnectionSession {
         session,
@@ -283,7 +284,8 @@ fn execution_time_zone(context: &SessionContext) -> Option<String> {
         .options()
         .execution
         .time_zone
-        .clone()
+        .as_ref()
+        .map(|time_zone| time_zone.as_str().to_string())
 }
 
 #[tokio::test]
@@ -439,6 +441,7 @@ async fn connection_close_releases_session() {
     let defaults = crate::session_settings::SessionDefaults::capture(
         &session.context,
         client.metadata(),
+        session.settings.read().search_path.clone(),
     );
     client.session_extensions().insert(ConnectionSession {
         session,

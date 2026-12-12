@@ -150,7 +150,7 @@ impl Default for SessionSettings {
         // default is utc
         let tz = TimeZone::try_system().unwrap_or(TimeZone::UTC);
         Self {
-            search_path: vec![PUBLIC_SCHEMA.to_string(), "pg_catalog".to_string()],
+            search_path: crate::search_path::default_search_path(),
             time_zone: tz,
             statement_timeout: None,
         }
@@ -173,7 +173,7 @@ impl SessionSettings {
 pub struct PgSession {
     pub identity: SessionIdentity,
     pub context: Arc<SessionContext>,
-    pub settings: RwLock<SessionSettings>,
+    pub settings: Arc<RwLock<SessionSettings>>,
     /// The PostgreSQL session parameters `SHOW`, `current_setting` and
     /// `pg_settings` report.
     pub parameters: Arc<PgParameters>,
@@ -207,7 +207,7 @@ impl PgSession {
     pub fn new(
         identity: SessionIdentity,
         context: Arc<SessionContext>,
-        settings: SessionSettings,
+        settings: Arc<RwLock<SessionSettings>>,
         parameters: Arc<PgParameters>,
         catalog_snapshot: Arc<CatalogSnapshot>,
         acl: Option<Arc<AclEntry>>,
@@ -228,7 +228,7 @@ impl PgSession {
         Ok(Self {
             identity,
             context,
-            settings: RwLock::new(settings),
+            settings,
             parameters,
             actor,
             ivm: None,
@@ -655,6 +655,7 @@ impl PgSessionFactory {
         identity: SessionIdentity,
         settings: &SessionSettings,
     ) -> Result<Arc<PgSession>> {
+        let settings = Arc::new(RwLock::new(settings.clone()));
         // Fail closed: under domain enforcement every session - interactive
         // or a detached job's - must say which domain it acts in.
         if self.auth.rbac && identity.access.is_none() {
@@ -752,8 +753,8 @@ impl PgSessionFactory {
         }
 
         let context = self.base.create_session(&LakeSoulSessionOptions {
-            default_schema: settings.initial_schema().to_string(),
-            time_zone: settings.time_zone.iana_name().map(str::to_owned),
+            default_schema: settings.read().initial_schema().to_string(),
+            time_zone: settings.read().time_zone.iana_name().map(str::to_owned),
             federation_writes: true,
         })?;
 
@@ -922,7 +923,7 @@ impl PgSessionFactory {
         let state = builder.build();
         // Created before the catalog: the catalog pins local table scans to
         // `lakesoul.read.time_travel`, which lives in this map.
-        let parameters = Arc::new(PgParameters::new(&identity, settings));
+        let parameters = Arc::new(PgParameters::new(&identity, &settings.read()));
         // PG-only schemas live in `table_info` and are absent from
         // `table_name_id`; seed their providers before the catalog is built.
         let mut schema_seeds: BTreeMap<String, crate::catalog::PgSchemaSeed> =
@@ -1012,10 +1013,25 @@ impl PgSessionFactory {
                 visible_databases,
                 catalog,
             ));
+        let search_path = crate::search_path::SearchPathHandle {
+            settings: Arc::clone(&settings),
+            catalog: Arc::clone(&catalog_list),
+            database: identity.database.clone(),
+            user: identity.user.clone(),
+            effective_user: Arc::clone(&effective_user),
+            temp: Arc::clone(&temp_tables),
+            indexes: Arc::clone(&index_catalog),
+        };
         let catalog_list_for_context: Arc<dyn datafusion::catalog::CatalogProviderList> =
             catalog_list.clone();
+        let mut final_config = state.config().clone();
+        final_config
+            .options_mut()
+            .extensions
+            .insert(search_path.clone());
         let context = Arc::new(SessionContext::new_with_state(
             SessionStateBuilder::new_from_existing(state)
+                .with_config(final_config)
                 .with_catalog_list(catalog_list_for_context)
                 .build(),
         ));
@@ -1039,6 +1055,7 @@ impl PgSessionFactory {
             Arc::clone(&comment_catalog),
             Arc::clone(&view_catalog),
             Arc::clone(&index_catalog),
+            search_path.clone(),
         );
         // pgvector syntax (`<->`, `<#>`, `<=>` and `'[...]'` literals).  The
         // install rebuilds the state from the existing one, so the LakeSoul
@@ -1088,6 +1105,7 @@ impl PgSessionFactory {
             identity.database.clone(),
             self.object_store_options.clone(),
             policy.clone(),
+            search_path.clone(),
         ));
         // Replace the base session's metadata-client-only UDF with the
         // endpoint wrapper unconditionally: it resolves `schema.table` through
@@ -1099,6 +1117,7 @@ impl PgSessionFactory {
             identity.database.clone(),
             self.object_store_options.clone(),
             policy.clone(),
+            search_path,
         ));
         // Register on the final frontend context, after catalog/default-schema
         // and expression-planner replacement. UDTFs resolve through this state.
