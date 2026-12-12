@@ -417,7 +417,7 @@ Incremental refresh per round (median of the printed rounds):
 |---|---|---|---|---|---|
 | noop | P=10..10000, H=5..20 | 125–170 ms (flat) | 0 | 0 | 0 |
 | append (Δ=1 commit) | P=10/100/1000, H=20, K=5 | 1.73 s / 1.86 s / 2.71 s → ~2.0–2.5 s at P=1000 | 112 | 2414 | 848 |
-| append | P=10000, H=20, K=5 (~1M joined rows) | 11.6 s → 7.2 s | 112 | 2414 | 848 |
+| append | P=10000, H=20, K=5 (~1M joined rows) | 11.6 s → 7.2 s → 6.1 s (3.6 s with `LAKESOUL_CACHE=1`) | 112 | 2414 | 848 |
 | append | P=100, H=100, K=5 | 2.45 s | 112 | 11214 | 4048 |
 | flip (P=1000) | H=20, K=5 | 2.6–2.9 s → 2.1 s | 112–140 | ~2500 | ~860 |
 | deletepath (P=1000) | H=20, K=5 | 3.2 s → 2.5 s | ~152 | 4218 | 862 |
@@ -448,11 +448,25 @@ Readings:
   is unchanged) so bucket routing applies to every source; binary index
   probes prune partition groups by the plain key columns when the index
   is range-partitioned; `IvmTable::has_current_files` short-circuits the
-  index seed check. Remaining chain cost at 1M moves to `del_max`
-  (min/max, ~1.7 s) and `lookup` (~1.1 s), whose refreshes probe the joined
-  MV by payload column names that do not match its `__pk0_*` bucket
-  columns — the same locator-open class, recorded as the next follow-up.
-  The fixed ~130 ms zero-delta chain overhead dominates small scales.
+  index seed check.
+* **Value-count (del_max) refresh fixes**: the refresh CTE was executed
+  three times per refresh, each time repeating the before-image lookup
+  over the joined MV and scanning the whole group state table for the
+  epoch replay guard (`already`). The before image is now materialized
+  once, and the replay guard reads a keyed lookup restricted to the
+  affected counts keys (the only keys that can appear in `state_ins`).
+  del_max epoch at ~1M rows: ~1.7 s → ~0.68 s (cache off) / ~0.40 s
+  (cache on); files read and rows scanned drop accordingly. The lookup
+  join refresh showed no repeated-execution waste — its remaining cost
+  (~1.1 s cache-off / ~0.55 s cache-on at 1M) is the inherent per-probe
+  take over the joined/output MV bucket files, which the pk locator
+  (cache on) bounds but does not eliminate on Parquet. Enabling
+  `LAKESOUL_CACHE` for the maintenance process (Helm `extraEnv`) halves
+  the whole chain at 1M (6.1 s → 3.6 s) and is the recorded deployment
+  follow-up; it is not set by default in the binary because the switch
+  is presence-based (any value enables) and the cache path/size are
+  deployment choices. The fixed ~130 ms zero-delta chain overhead
+  dominates small scales.
 * Two runtime fixes came out of building this shape: multi-join *rebuild*
   now sorts its output by the identity columns before writing (the writer
   requires PK order; the incremental path already sorted), and semi/anti
