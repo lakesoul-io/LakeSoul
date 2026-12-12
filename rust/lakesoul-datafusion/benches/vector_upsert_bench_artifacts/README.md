@@ -38,6 +38,7 @@ the pressure heads and `maintenance_queue` are idle. One dataset runs at a time.
 | `sift_20r_post_dedup_fix.json` | SIFT 100k, 20 rounds, 200 queries | 20 | after removing the duplicated sequential probe in native batch search (§61): p50 2.19–2.42 ms, p99 2.66–6.93 ms; every other file predates that fix |
 | `sift_100r_post_dedup_fix.json` | SIFT 100k, 100 rounds, 200 queries | 100 | post-dedup-fix 100-round acceptance (§61.3): p50 2.13–2.58 ms (median 2.26), p99 ≤14.38 ms, recall 0.9824–0.9858, segK=1 |
 | `sift_deferred_20r_migration.json` | SIFT 100k, 20 rounds, 200 queries | 20 | deferred 20-round recheck **after** removing inline auto-maintenance (§67.4): write median 51 ms, amplification 6.25×, recall 0.9824–0.9840, p50 2.28–2.70 ms, segK=1, GC reclaimed 107.8 MB |
+| `sift_1000r_deferred_fixed.json` | SIFT 100k → 600k, 1000 rounds, 100 queries | 1000 | final deferred 1000-round run on the mmap-fixed build (§67.5): recall 0.9823–0.9909, p50 median 2.89 ms, segK always 1, 46 retrains, maps max 1,349, periodic explicit GC reclaimed 26,334 objects / 30.7 GB; auto-GC 7,330 passes all deferred (history budget) |
 
 ## Derived write-amplification table
 

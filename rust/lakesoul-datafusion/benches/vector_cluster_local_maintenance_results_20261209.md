@@ -1521,15 +1521,38 @@ CI 对应：`.github/workflows/maven-test.yml`（构建 Rust `.so` 后跑 Spark/
 
 结论：迁移后的写路径（不再 inline build）在 deferred 模式下的写延迟、写放大、recall、段数上界与迁移前验收水平一致；索引发布、LIRE 折叠、比例重训和 GC 全部由 worker 完成，diff 未触碰原生数据文件/事务/MOR/CDC/快照/分区/catalog 语义。
 
-### 67.5 1000 轮 deferred 长稳（重跑中）
+### 67.5 1000 轮 deferred 长稳（r8 完成，产物入库）
 
-首次 1000 轮运行到第 38 轮时被同机执行的 `lakesoul-datafusion` 单元测试打断：该套件会调用 `MetaDataClient::meta_cleanup()` 清空测试库，恰好清掉了同一 `lakesoul_bench` 库里的基准表（基准 `finally` 随后清理了 S3 对象）。这不是代码缺陷，但说明基准必须独占测试库。
+配置：SIFT 100k → 600k（1000 轮 × 1500 upsert，其中 1000 override + 500 append/轮）、deferred + balanced daemon、`--vector-gc-auto=true`、每轮 100 query、nprobe=128、nlist=1024、`shard_max_delta_ratio=0.1`、K=2；运行在 mmap 根因修复后的代码上（小段 heap-read + 有界映射 LRU，默认 1GiB 段缓存），Python 侧 exact-truth 改为分块计算；因 auto/paged GC 的 history 预算限制，运行期间每 3 分钟执行一次全量显式 GC（`grace_seconds=0, keep_generations=1`，见 §67.7-B）。产物：[`sift_1000r_deferred_fixed.json`](vector_upsert_bench_artifacts/sift_1000r_deferred_fixed.json)。
 
-重跑配置（提交完成后启动，期间不再跑任何会写同一 PG 库的测试）：
+| 轮次区间 | recall | p50 中位/最大 (ms) | p99 中位/最大 (ms) | 单轮写入中位 (s) | segK 最大 | 桶体积 (MB, 区间末) |
+|---|---|---:|---:|---:|---:|---:|
+| 1–100 | 0.9823–0.9864 | 2.54 / 3.92 | 31.00 / 56.28 | 0.062 | 1 | 1239 |
+| 101–200 | 0.9834–0.9874 | 2.49 / 2.94 | 13.57 / 57.66 | 0.054 | 1 | 241 |
+| 201–300 | 0.9846–0.9880 | 2.54 / 3.12 | 7.44 / 15.19 | 0.051 | 1 | 295 |
+| 301–400 | 0.9840–0.9879 | 2.66 / 3.04 | 6.97 / 10.60 | 0.052 | 1 | 290 |
+| 401–500 | 0.9872–0.9908 | 2.79 / 3.09 | 6.54 / 10.87 | 0.052 | 1 | 395 |
+| 501–600 | 0.9864–0.9896 | 2.90 / 3.36 | 6.44 / 11.13 | 0.052 | 1 | 738 |
+| 601–700 | 0.9867–0.9902 | 3.02 / 3.68 | 6.41 / 9.56 | 0.052 | 1 | 382 |
+| 701–800 | 0.9873–0.9902 | 3.12 / 3.81 | 6.24 / 11.16 | 0.053 | 1 | 600 |
+| 801–900 | 0.9883–0.9906 | 3.23 / 3.96 | 6.08 / 11.84 | 0.053 | 1 | 879 |
+| 901–1000 | 0.9879–0.9909 | 3.37 / 4.08 | 6.30 / 12.82 | 0.054 | 1 | 714 |
 
-- SIFT 100k → 600k（1000 轮 × 1500 upsert，500 append/轮）、deferred+balanced daemon、`--vector-gc-auto=true`、每轮 100 query、nprobe=128、nlist=1024、`shard_max_delta_ratio=0.1`、K=2；
-- 启动前清理旧基准对象/表，运行中每 5 分钟采样磁盘/轮次/daemon；
-- 逐轮 recall/p50/p99、写放大、GC 回收、重训次数将在跑完后补入本节。
+汇总：
+
+- 全程 recall **0.9823–0.9909**；p50 中位 **2.89 ms**、p99 中位 **6.92 ms**；单轮写入中位 **0.053 s**；
+- segK 全程 **1**；共 **46 次** generation 重训（约每 21 轮一次）；
+- p99 前 200 轮的尖峰来自周期 GC 启动前的 churn/GC 抢占，GC 稳定后 p99 中位降到 ~6.3 ms；
+- 索引桶：峰值 ~1.24 GB（第 100 轮前），周期 GC 后平台 **240–880 MB**；结束时 rebuild 后 815 MB，最终显式 GC 后 **568 MB / 135 packs**；
+- 周期全量显式 GC 共 **197 次 pass，回收 26,334 objects / 30.7 GB**；结束后显式 GC 再回收 154 objects / 247 MB；
+- after-rebuild：p50 4.69 / p99 8.61 / recall 0.99；after-gc：p50 3.57 / p99 5.54 / recall **0.99**；
+- 磁盘全程 12–29G 可用（12G 最低点出现在 GC 周期启动前），运行后期稳定 21–29G；
+- **map 数全程 max 1,349 / 末值 1,349**（1304 次采样），验证 mmap 根因修复在 1000 轮尺度成立；
+- auto-GC daemon 全程 **7,330 次 pass、objects_deleted=0**，复现 §67.7-B 的 history-budget deferral；实际回收全部来自周期显式 GC。
+
+**写放大口径说明**：本文件 JSON 的 `index_new_objects` 按 S3 对象差分统计每轮**新增对象字节**，1000 轮累计 32.1 GB / 逻辑变更 0.77 GB ≈ **41.8×**。这不是 20 轮验收用的严格 writer-byte 口径（§64/§67.4 = 6.25×），原因：LIRE 局部折叠写的是“被触达 cluster 的当前全部向量”，随着 base 从 100k 增长到 600k，同样比例的 churn 产生的折叠字节数随数据规模增长；同时 46 次全 generation 重训的 pack 也计入对象差分；周期 GC 只影响删除、不影响该累计新增。20 轮迁移后验收（同口径 writer-byte 6.25×、recall 0.9824–0.9840、写中位 51 ms）仍以 §67.4 为准；1000 轮的长稳结论是**查询/段数/内存/磁盘有界**，不是吞吐写放大不变。
+
+**中断历史（如实记录）**：r3 第 140 轮因 numpy exact-truth 65MB 分配失败中断（已改分块）；r4/r5/r6/r7 因 mmap 数量耗尽在 66–140 轮中断（已根因修复，见 §67.7-A）；r8 为最终完整 1000 轮。
 
 ### 67.7 长稳测试暴露的两个根因与修复
 
@@ -1549,7 +1572,7 @@ CI 对应：`.github/workflows/maven-test.yml`（构建 Rust `.so` 后跑 Spark/
 - 根因 1：`retire_vector_objects_inner` 里 `vector_gc_history_fits()` 有 **1024 commits / 16 MiB segments-json** 预算；deferred 维护每轮 local fold 写一条含 1k+ segment 描述的 commit，长跑 ~500 commits 后 `octet_length(segments::text)` 达 **124 MB**，直接超预算 -> 每次保守返回 `None`。
 - 根因 2（设计层）：向量 GC 协议**刻意排除 same-generation replacement objects** 与 mutation sidecars；只回收 generation < cutoff 的对象。局部折叠在同一 generation 内产生的旧 pack 必须等 generation 切换后才可回收。因此 auto-GC 只解决“旧 generation”，same-gen churn 依赖重训周期 + 显式 GC。
 - 影响：r6 桶在 128 轮时已 1.4GB+；若完全不回收，1000 轮峰值约 10-15GB。
-- **根本方案（已在 r8 实测验证）**：以固定周期（3 分钟）执行**全量显式 GC** `table.gc_vector_index_objects(column="vec", grace_seconds=0.0, keep_generations=1)`。它走 `with_gc_cleanup` 路径，不受 auto-GC 的 16MiB history 预算限制；r8 的 GC 日志显示每 3 分钟回收 60–400 objects / 几十–290MB，把索引桶从 1.8GB 压回 **~240–680MB** 平台，磁盘 26–29G 稳定；期间 recall/p50 不受影响（r8 前 596 轮 recall 0.9823–0.9889、p50 中位 2.5–2.9ms、segK=1）。
+- **根本方案（已在 r8 完整 1000 轮验证）**：以固定周期（3 分钟）执行**全量显式 GC** `table.gc_vector_index_objects(column="vec", grace_seconds=0.0, keep_generations=1)`。它走 `with_gc_cleanup` 路径，不受 auto-GC 的 16MiB history 预算限制；r8 共 197 次 pass，回收 **26,334 objects / 30.7 GB**，把索引桶压在 240–880 MB，磁盘 12–29G 稳定；全程 recall 0.9823–0.9909、p50 中位 2.89 ms、segK=1。auto-GC 同期 7,330 次 pass 全部 deferred（objects_deleted=0），证明该限制真实存在且显式 GC 是有效兜底。
 - 限制与后续：显式 GC 的 `grace_seconds` 是运维可调的读保护窗口，`0` 仅适用于可控基准/维护窗口；生产建议在低峰期用维护窗口脚本或（后续）worker 的受控周期任务执行。same-generation 对象仍按协议等 generation 切换后回收（重训每 ~10 轮一次，因此平台高度由 1–2 个 generation 的 churn 决定），不在本次范围内扩大协议。
 - §67.5 将列 bucket/live/after-GC 三组数字，并注明 auto-GC/分页 GC 在此负载下因 history 预算而 deferred 的事实。
 
