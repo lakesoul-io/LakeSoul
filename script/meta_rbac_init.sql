@@ -750,8 +750,16 @@ DROP POLICY IF EXISTS table_snapshot_tag_read_acl ON table_snapshot_tag;
 DROP POLICY IF EXISTS table_snapshot_tag_write_acl ON table_snapshot_tag;
 DROP POLICY IF EXISTS index_shard_read_acl ON index_shard;
 DROP POLICY IF EXISTS index_shard_write_acl ON index_shard;
+DROP POLICY IF EXISTS index_shard_vector_insert_acl ON index_shard;
+DROP POLICY IF EXISTS index_shard_vector_update_acl ON index_shard;
+-- Earlier revisions also restricted DELETE; drop those policy names so
+-- re-running this script leaves exactly the INSERT/UPDATE boundary.
+DROP POLICY IF EXISTS index_shard_vector_delete_acl ON index_shard;
 DROP POLICY IF EXISTS index_commit_read_acl ON index_commit;
 DROP POLICY IF EXISTS index_commit_write_acl ON index_commit;
+DROP POLICY IF EXISTS index_commit_vector_insert_acl ON index_commit;
+DROP POLICY IF EXISTS index_commit_vector_update_acl ON index_commit;
+DROP POLICY IF EXISTS index_commit_vector_delete_acl ON index_commit;
 DROP POLICY IF EXISTS index_lease_read_acl ON index_lease;
 DROP POLICY IF EXISTS index_lease_write_acl ON index_lease;
 DROP POLICY IF EXISTS index_read_lease_read_acl ON index_read_lease;
@@ -985,6 +993,54 @@ CREATE POLICY index_commit_write_acl ON index_commit FOR ALL
                   lakesoul_index_prefix_table_id(s.index_prefix), current_user
               ) = 'rw'
     ));
+
+-- The index ledger tables are shared by vector and text indexes.  Tenant roles
+-- own and maintain their text indexes, so the table grants above must keep
+-- their INSERT/UPDATE/DELETE.  Verified vector maintenance, however, reads
+-- vector commits and shards as trusted metadata: the source proof cannot
+-- authenticate a ledger row that a tenant is allowed to forge or tamper with.
+-- These restrictive policies keep vector-kind ledger rows service-owned while
+-- leaving text-kind rows writable by the tenant that owns the table.  They
+-- cover INSERT and UPDATE only: dropping a table or index removes its ledger
+-- rows in the caller's tenant session, and deletion can only remove a row,
+-- never forge or modify a proof-covered commit.  Roles that bypass row-level
+-- security (the metadata owner and BYPASSRLS service roles) continue to
+-- publish vector indexes.  The runtime guard verifies these exact policies
+-- before trusting the ledger, so both statements below and the comments that
+-- follow must stay in sync with `trusted_vector_ledger!` in
+-- rust/lakesoul-metadata/src/index_source.rs.
+CREATE POLICY index_shard_vector_insert_acl ON index_shard AS RESTRICTIVE
+    FOR INSERT TO PUBLIC
+    WITH CHECK (kind <> 'vector');
+CREATE POLICY index_shard_vector_update_acl ON index_shard AS RESTRICTIVE
+    FOR UPDATE TO PUBLIC
+    USING (kind <> 'vector')
+    WITH CHECK (kind <> 'vector');
+CREATE POLICY index_commit_vector_insert_acl ON index_commit AS RESTRICTIVE
+    FOR INSERT TO PUBLIC
+    WITH CHECK (NOT EXISTS (
+        SELECT 1 FROM index_shard s
+        WHERE s.shard_id = index_commit.shard_id AND s.kind = 'vector'
+    ));
+CREATE POLICY index_commit_vector_update_acl ON index_commit AS RESTRICTIVE
+    FOR UPDATE TO PUBLIC
+    USING (NOT EXISTS (
+        SELECT 1 FROM index_shard s
+        WHERE s.shard_id = index_commit.shard_id AND s.kind = 'vector'
+    ))
+    WITH CHECK (NOT EXISTS (
+        SELECT 1 FROM index_shard s
+        WHERE s.shard_id = index_commit.shard_id AND s.kind = 'vector'
+    ));
+COMMENT ON POLICY index_shard_vector_insert_acl ON index_shard
+    IS 'LakeSoul vector ledger security v1';
+COMMENT ON POLICY index_shard_vector_update_acl ON index_shard
+    IS 'LakeSoul vector ledger security v1';
+COMMENT ON POLICY index_commit_vector_insert_acl ON index_commit
+    IS 'LakeSoul vector ledger security v1';
+COMMENT ON POLICY index_commit_vector_update_acl ON index_commit
+    IS 'LakeSoul vector ledger security v1';
+
 CREATE POLICY index_lease_read_acl ON index_lease FOR SELECT
     USING (EXISTS (
         SELECT 1 FROM index_shard s
@@ -1301,11 +1357,18 @@ $$;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO base_super_admin_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO base_admin_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO base_user_role;
--- Vector index ledgers are service-owned: tenants may read through the RLS
--- policies, but only trusted metadata roles may write commits/shards.  This is
--- required by the verified source-proof guard (index_source_snapshot proofs
--- cannot authenticate a ledger writable by tenants).
-REVOKE INSERT, UPDATE, DELETE ON TABLE index_commit, index_shard FROM base_admin_role, base_user_role;
+-- Index ledger tables are shared by vector and text indexes.  Tenant roles
+-- keep their table grants because a tenant owns and maintains the text index
+-- of its own tables; the restrictive vector-ledger policies above keep
+-- vector-kind ledger rows service-owned instead of revoking the shared table
+-- privileges.  Never blanket-REVOKE DML here: that would break text-index
+-- maintenance for base_admin_role/base_user_role in multi-tenant deployments.
+--
+-- Text-index maintenance runs in the writer's tenant session, so tenants also
+-- need the ledger ID sequences.  Sequence USAGE cannot bypass the restrictive
+-- policies: tenant INSERTs that do target vector rows are still rejected.
+GRANT USAGE, SELECT ON SEQUENCE index_shard_shard_id_seq, index_commit_commit_id_seq
+    TO base_super_admin_role, base_admin_role, base_user_role;
 
 -- admins are not allowed to modify global_config table
 REVOKE INSERT, UPDATE, DELETE ON TABLE global_config FROM base_admin_role;

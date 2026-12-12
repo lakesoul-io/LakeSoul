@@ -54,8 +54,11 @@ macro_rules! secured_vector_relation {
 }
 pub(crate) use secured_vector_relation;
 
-// Proofs cannot authenticate a ledger writable by tenants. Include role
-// memberships conservatively, even when the grant requires SET ROLE.
+// Proofs cannot authenticate a ledger writable by untrusted roles.  This is
+// the legacy condition: it holds when every role that may write the relations
+// is the metadata owner or otherwise trusted.  It is no longer sufficient on
+// its own, because tenants legitimately write text-index rows in the shared
+// ledger; see `secured_vector_ledger_relation!`.
 macro_rules! trusted_shared_relations {
     ($count:literal, $first:literal $(, $rest:literal)* $(,)?) => {
         concat!(
@@ -94,9 +97,117 @@ macro_rules! trusted_shared_relations {
     };
 }
 
+// A relation belongs to the secured native installation and enforces
+// row-level security.  On its own this proves no write isolation; the ledger
+// check below requires the exact kind-scoped restrictive policies that keep
+// vector rows service-owned.
+macro_rules! rls_scoped_relation {
+    ($relation:literal) => {
+        concat!(
+            "exists (select 1 from pg_catalog.pg_class native \
+             join pg_catalog.pg_class derived on derived.relowner = native.relowner \
+             where native.oid = pg_catalog.to_regclass('public.table_info') \
+               and native.oid = pg_catalog.to_regclass('table_info') \
+               and native.relkind = 'r' and native.relpersistence = 'p' \
+               and derived.oid = pg_catalog.to_regclass('public.",
+            $relation,
+            "') \
+               and derived.oid = pg_catalog.to_regclass('",
+            $relation,
+            "') \
+               and derived.relkind = 'r' and derived.relpersistence = 'p' \
+               and derived.relrowsecurity and not derived.relforcerowsecurity)"
+        )
+    };
+}
+
+// The shared index ledger stores text and vector rows.  Tenants must keep
+// writing text rows for their own tables, so the tables cannot be restricted
+// by privilege grants alone.  Instead, script/meta_rbac_init.sql installs
+// restrictive RLS policies that deny INSERT and UPDATE on vector-kind shards
+// and their commits to every role that does not bypass RLS.  DELETE stays
+// writable because dropping a table/index removes ledger rows in the caller's
+// tenant session; deletion cannot forge or modify a proof-covered commit.
+// The marker comment ties this runtime check to those exact policies; the
+// legacy "no untrusted writer grant" condition remains accepted for
+// installations that never granted tenant writes.  TRUNCATE bypasses RLS, so
+// it must still be reserved to trusted roles.
+macro_rules! secured_vector_ledger_relation {
+    ($relation:literal) => {
+        concat!(
+            "exists (select 1 from pg_catalog.pg_class native \
+             join pg_catalog.pg_class derived on derived.relowner = native.relowner \
+             where native.oid = pg_catalog.to_regclass('public.table_info') \
+               and native.oid = pg_catalog.to_regclass('table_info') \
+               and native.relkind = 'r' and native.relpersistence = 'p' \
+               and derived.oid = pg_catalog.to_regclass('public.", $relation, "') \
+               and derived.oid = pg_catalog.to_regclass('", $relation, "') \
+               and derived.relkind = 'r' and derived.relpersistence = 'p' \
+               and derived.relrowsecurity and not derived.relforcerowsecurity \
+               and (select pg_catalog.count(*) = 2 \
+                      and pg_catalog.count(*) filter (where policy.polcmd = 'a' \
+                          and policy.polqual is null and policy.polwithcheck is not null) = 1 \
+                      and pg_catalog.count(*) filter (where policy.polcmd = 'w' \
+                          and policy.polqual is not null and policy.polwithcheck is not null) = 1 \
+                      and pg_catalog.bool_and(not policy.polpermissive \
+                          and policy.polroles = array[0::pg_catalog.oid]) \
+                    from pg_catalog.pg_policy policy \
+                    where policy.polrelid = derived.oid \
+                      and pg_catalog.obj_description(policy.oid, 'pg_policy') \
+                          = 'LakeSoul vector ledger security v1') \
+               and not exists (select 1 from pg_catalog.aclexplode(derived.relacl) acl \
+                   left join pg_catalog.pg_roles r on r.oid = acl.grantee \
+                   where acl.grantee <> native.relowner \
+                     and acl.privilege_type in ('TRUNCATE', 'TRIGGER', 'REFERENCES') \
+                     and not coalesce(r.rolsuper or r.rolbypassrls, false)))"
+        )
+    };
+}
+
 macro_rules! trusted_vector_ledger {
     () => {
-        trusted_shared_relations!(2, "index_commit", "index_shard")
+        concat!(
+            "(",
+            trusted_shared_relations!(2, "index_commit", "index_shard"),
+            " or (",
+            secured_vector_ledger_relation!("index_commit"),
+            " and ",
+            secured_vector_ledger_relation!("index_shard"),
+            "))"
+        )
+    };
+}
+
+// Vector GC also reads leases and drop tombstones.  Those rows stay writable
+// by tenant roles by design (readers must take read leases), and their RLS
+// policies scope every row to the tenant's own tables, so they cannot affect
+// another table's objects.  Legacy installations with no tenant grants are
+// accepted wholesale; RLS-backed installations must enforce RLS on all five
+// relations and the kind-scoped vector policies on the commit/shard pair.
+macro_rules! trusted_vector_gc_ledger {
+    () => {
+        concat!(
+            "(",
+            trusted_shared_relations!(
+                5,
+                "index_commit",
+                "index_shard",
+                "index_read_lease",
+                "index_lease",
+                "index_drop",
+            ),
+            " or (",
+            secured_vector_ledger_relation!("index_commit"),
+            " and ",
+            secured_vector_ledger_relation!("index_shard"),
+            " and ",
+            rls_scoped_relation!("index_read_lease"),
+            " and ",
+            rls_scoped_relation!("index_lease"),
+            " and ",
+            rls_scoped_relation!("index_drop"),
+            "))"
+        )
     };
 }
 
@@ -214,7 +325,7 @@ pub(crate) async fn require_vector_metadata_writer(
     }
     if !row.try_get::<_, bool>(2)? {
         return Err(conflict(
-            "verified vector maintenance requires an index ledger writable only by trusted metadata roles",
+            "verified vector maintenance requires vector ledger rows writable only by trusted metadata roles (apply the current RBAC script or restrict ledger writes)",
         ));
     }
     Ok(())
@@ -230,14 +341,7 @@ const VECTOR_GC_METADATA_SECURED_SQL: &str = concat!(
     " and ",
     trusted_vector_writer!(),
     " and ",
-    trusted_shared_relations!(
-        5,
-        "index_commit",
-        "index_shard",
-        "index_read_lease",
-        "index_lease",
-        "index_drop",
-    )
+    trusted_vector_gc_ledger!()
 );
 
 pub(crate) async fn vector_gc_metadata_secured_in_transaction(
@@ -1384,6 +1488,62 @@ mod tests {
             );
             attempt.rollback().await?;
         }
+
+        // The production RBAC script keeps tenant INSERT/UPDATE/DELETE grants
+        // on these shared tables, because tenants maintain their own text
+        // indexes and remove their ledger rows when dropping a table or index.
+        // Its kind-scoped INSERT/UPDATE restrictive policies keep vector rows
+        // service-owned instead.  Simulate that installation: the ledger must
+        // stay trusted while those exact policies are present, and lose trust
+        // as soon as one is missing.
+        let ledger_grants = "grant select, insert, update, delete on \
+             index_commit, index_shard, index_lease, index_read_lease, index_drop \
+             to public";
+        let ledger_policies = "
+             alter table index_shard enable row level security;
+             alter table index_commit enable row level security;
+             alter table index_lease enable row level security;
+             alter table index_read_lease enable row level security;
+             alter table index_drop enable row level security;
+             create policy index_shard_vector_insert_acl on index_shard as restrictive
+                 for insert to public with check (kind <> 'vector');
+             create policy index_shard_vector_update_acl on index_shard as restrictive
+                 for update to public using (kind <> 'vector')
+                 with check (kind <> 'vector');
+             create policy index_commit_vector_insert_acl on index_commit as restrictive
+                 for insert to public with check (not exists (
+                     select 1 from index_shard s
+                     where s.shard_id = index_commit.shard_id and s.kind = 'vector'));
+             create policy index_commit_vector_update_acl on index_commit as restrictive
+                 for update to public using (not exists (
+                     select 1 from index_shard s
+                     where s.shard_id = index_commit.shard_id and s.kind = 'vector'))
+                 with check (not exists (
+                     select 1 from index_shard s
+                     where s.shard_id = index_commit.shard_id and s.kind = 'vector'));
+             comment on policy index_shard_vector_insert_acl on index_shard
+                 is 'LakeSoul vector ledger security v1';
+             comment on policy index_shard_vector_update_acl on index_shard
+                 is 'LakeSoul vector ledger security v1';
+             comment on policy index_commit_vector_insert_acl on index_commit
+                 is 'LakeSoul vector ledger security v1';
+             comment on policy index_commit_vector_update_acl on index_commit
+                 is 'LakeSoul vector ledger security v1'";
+        tx.batch_execute(ledger_grants).await?;
+        tx.batch_execute(ledger_policies).await?;
+        assert!(tx.query_one(gc_sql.as_str(), &[]).await?.get::<_, bool>(0));
+        let head = tx.query_one(single_sql.as_str(), &[&"historical"]).await?;
+        let head = decode_head_token(&head)?;
+        assert!(head.visibility_complete && head.table_guard_current);
+
+        tx.batch_execute("drop policy index_commit_vector_update_acl on index_commit")
+            .await?;
+        assert!(!tx.query_one(gc_sql.as_str(), &[]).await?.get::<_, bool>(0));
+        let head = tx.query_one(single_sql.as_str(), &[&"historical"]).await?;
+        let head = decode_head_token(&head)?;
+        assert!(!head.visibility_complete && !head.table_guard_current);
+        assert_eq!(head.protocol_version, None);
+
         tx.rollback().await?;
         Ok(())
     }

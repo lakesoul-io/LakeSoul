@@ -127,6 +127,8 @@ async fn snapshot_index_and_pg_tables_follow_table_privilege() {
                  index_shard, index_commit, index_lease, index_read_lease, \
                  index_drop, discard_compressed_file_info, \
                  pg.views, pg.schemas to {user}; \
+             grant usage, select on sequence \
+                 index_shard_shard_id_seq, index_commit_commit_id_seq to {user}; \
              grant select on table_acl, namespace_acl, domain_admin to {user};"
         ),
         QueryType::RW,
@@ -432,6 +434,165 @@ async fn snapshot_index_and_pg_tables_follow_table_privilege() {
         .await
         .expect("discard cross-domain rollback");
 
+    // Text and vector indexes share the index_shard/index_commit ledger.  The
+    // tenant may write the text rows of its own table, because text-index
+    // maintenance runs under the tenant role, while the restrictive vector
+    // ledger policies keep vector rows service-owned so the verified
+    // source-proof guard can trust them.
+    let text_prefix = format!("/tmp/{table_a}/_text_index/body/-5/0");
+    let text_shard: i64 = transaction
+        .query_one(
+            "insert into index_shard(kind, index_prefix) values ('text', $1)
+             returning shard_id",
+            &[&text_prefix],
+        )
+        .await
+        .expect("tenant text index shard")
+        .get(0);
+    transaction
+        .execute(
+            "insert into index_commit(shard_id, generation, version, header)
+             values ($1, 1, 1, '\\x00'::bytea)",
+            &[&text_shard],
+        )
+        .await
+        .expect("tenant text index commit");
+    transaction
+        .execute(
+            "update index_commit set generation = generation where shard_id = $1",
+            &[&text_shard],
+        )
+        .await
+        .expect("tenant text index commit update");
+    transaction
+        .execute(
+            "delete from index_commit where shard_id = $1",
+            &[&text_shard],
+        )
+        .await
+        .expect("tenant text index commit delete");
+    transaction
+        .execute(
+            "delete from index_shard where shard_id = $1",
+            &[&text_shard],
+        )
+        .await
+        .expect("tenant text index shard delete");
+
+    transaction
+        .batch_execute("savepoint tenant_vector_shard_insert")
+        .await
+        .expect("vector shard savepoint");
+    let error = transaction
+        .execute(
+            "insert into index_shard(kind, index_prefix) values ('vector', $1)",
+            &[&prefix_a],
+        )
+        .await
+        .expect_err("tenant vector shard insert must be refused");
+    assert_eq!(
+        error.code(),
+        Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+        "unexpected vector shard insert error: {error}"
+    );
+    transaction
+        .batch_execute("rollback to savepoint tenant_vector_shard_insert")
+        .await
+        .expect("vector shard rollback");
+
+    transaction
+        .batch_execute("savepoint tenant_vector_commit_insert")
+        .await
+        .expect("vector commit savepoint");
+    let error = transaction
+        .execute(
+            "insert into index_commit(shard_id, generation, version, header)
+             values ($1, 9, 1, '\\x00'::bytea)",
+            &[&shard_a],
+        )
+        .await
+        .expect_err("tenant vector commit insert must be refused");
+    assert_eq!(
+        error.code(),
+        Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+        "unexpected vector commit insert error: {error}"
+    );
+    transaction
+        .batch_execute("rollback to savepoint tenant_vector_commit_insert")
+        .await
+        .expect("vector commit rollback");
+
+    transaction
+        .batch_execute("savepoint tenant_vector_tamper")
+        .await
+        .expect("vector tamper savepoint");
+    assert_eq!(
+        transaction
+            .execute(
+                "update index_commit set generation = generation + 1
+                 where shard_id = $1",
+                &[&shard_a],
+            )
+            .await
+            .expect("vector commit update is filtered"),
+        0,
+        "vector commit update must be filtered by the restrictive policy"
+    );
+    // Deleting a table or index removes its ledger rows in the caller's
+    // tenant session.  Deletion cannot forge a proof-covered commit, so it
+    // stays allowed; only INSERT and UPDATE are service-owned.
+    assert_eq!(
+        transaction
+            .execute("delete from index_commit where shard_id = $1", &[&shard_a])
+            .await
+            .expect("vector commit delete follows the drop-table path"),
+        1,
+        "drop-table cleanup must be able to remove vector commits"
+    );
+    assert_eq!(
+        transaction
+            .execute("delete from index_shard where shard_id = $1", &[&shard_a])
+            .await
+            .expect("vector shard delete follows the drop-table path"),
+        1,
+        "drop-table cleanup must be able to remove vector shards"
+    );
+    transaction
+        .batch_execute("rollback to savepoint tenant_vector_tamper")
+        .await
+        .expect("vector tamper rollback");
+
+    // A text shard cannot be promoted to a vector shard.
+    transaction
+        .batch_execute("savepoint tenant_text_to_vector")
+        .await
+        .expect("text-to-vector savepoint");
+    let text_shard: i64 = transaction
+        .query_one(
+            "insert into index_shard(kind, index_prefix) values ('text', $1)
+             returning shard_id",
+            &[&text_prefix],
+        )
+        .await
+        .expect("re-create text shard")
+        .get(0);
+    let error = transaction
+        .execute(
+            "update index_shard set kind = 'vector' where shard_id = $1",
+            &[&text_shard],
+        )
+        .await
+        .expect_err("promoting a text shard to vector must be refused");
+    assert_eq!(
+        error.code(),
+        Some(&SqlState::INSUFFICIENT_PRIVILEGE),
+        "unexpected text-to-vector promotion error: {error}"
+    );
+    transaction
+        .batch_execute("rollback to savepoint tenant_text_to_vector")
+        .await
+        .expect("text-to-vector rollback");
+
     // table_b belongs to another domain: the same write is refused.
     let error = transaction
         .execute(
@@ -480,6 +641,9 @@ async fn snapshot_index_and_pg_tables_follow_table_privilege() {
              revoke all on table_snapshot, snapshot_commit, table_snapshot_tag,
                  index_shard, index_commit, index_lease, index_read_lease,
                  index_drop, discard_compressed_file_info, pg.views, pg.schemas
+                 from {user}; \
+             revoke all on sequence
+                 index_shard_shard_id_seq, index_commit_commit_id_seq
                  from {user}; \
              revoke all on table_acl, namespace_acl, domain_admin from {user}; \
              revoke usage on schema pg from {user}; \
