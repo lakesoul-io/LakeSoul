@@ -82,8 +82,8 @@ flush_pending：生成不可变 segment（SEGV2 格式，v2 段支持 core 常�
 
 | 入口 | 用途 | 说明 |
 |---|---|---|
-| `table.build_vector_index(column=..., rebuild=False)` | 一次性增量构建/补建 | 只处理未覆盖的新文件，已有索引追加 delta segment |
-| `table.build_vector_index(..., rebuild=True)` / `rebuild_vector_index()` | 全量重训 | 从 active files 重新训练 centroid，新 generation 原子切换 |
+| `table.build_vector_index(column=..., rebuild=False)` | 一次性增量构建/补建 | 只处理未覆盖的新文件并追加 delta segment；legacy 路径不写 source proof，需要单条快路径时再跑 worker `--once` |
+| `table.build_vector_index(..., rebuild=True)` / `rebuild_vector_index()` | 全量重训 | 从 active files 重新训练 centroid，新 generation 原子切换并写 source proof |
 | `lakesoul-vector-maintenance --once` / daemon | 生产内索引发布 | 通过 claim/lease/staging 做 catch-up、局部折叠、比例重训 |
 | Python `build_table_index("vector", rebuild=True)` | 基准/测试驱动 | 与上面 rebuild 等价，bench 脚本使用该入口 |
 

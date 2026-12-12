@@ -1,12 +1,12 @@
 ---
 sidebar_position: 6
-sidebar_label: "Benchmark: local file (SSD + memory)"
+sidebar_label: "Benchmark: local file"
 ---
 
 # Vector Index Benchmark (Local File)
 
 > This is the **Local File** (local filesystem) variant, covering build + index search.
-> This benchmark covers **build + index search only**; it does not test upserts. The MinIO (three-tier cache) variant is [MinIO benchmark](/docs/engine/vector-search/benchmark-minio-large).
+> This benchmark covers **build + index search only**; it does not test upserts or incremental maintenance. The current four-dataset MinIO results are in [Benchmarks](benchmarks.md).
 
 ## 1. Summary
 
@@ -39,7 +39,7 @@ The main trade-offs are: `bits=7` vs `bits=1`, cache size (especially for exact 
 | GIST-960 | 1,000,000 | 1,000 | 100-NN | 960 | L2 |
 | Deep-Image-96 | 9,990,000 | 10,000 | 100-NN | 96 | cosine |
 
-`QPS / mean ms / RSS MB / recall` is the cell format in the cache and interface tables.
+The cell format in the cache and interface tables is **single-query QPS / mean ms / RSS MB / recall**.
 Single-query QPS is steady-state: the first query is timed separately; batch QPS is the average of two rounds.
 
 **What NQ means**: NQ is the number of query vectors per measurement (the first
@@ -66,7 +66,7 @@ Notes:
 
 - Build/query processes are not pinned to fixed CPUs; the core counts above are
   derived from `/usr/bin/time -v` average CPU percentages, not a cgroup quota.
-- Build uses the `hash_bucket_num=4` shard layout; `CARGO_BUILD_JOBS=8` only
+- The build attempts to use `hash_bucket_num=4` shard parallelism; `CARGO_BUILD_JOBS=8` only
   affects compilation, not benchmark runtime CPU use.
 - Single queries use roughly 3–4 logical cores. Native batch has one thread per
   bucket (4), plus merge threads (`min(NQ, available cores)`); the short batch
@@ -96,7 +96,7 @@ Notes:
 | Deep-Image-96 | 4096 | 1 | 136.4 | 1038 | 31.4 |
 | Deep-Image-96 | 4096 | 7 | 138.5 | 1207 | 31.4 |
 
-Build RSS is the build process only. GloVe/Deep use row-normalized vectors; SIFT/GIST use raw L2.
+Build RSS is the build process only. GloVe/Deep use row-normalized vectors; SIFT/GIST use raw L2 vectors.
 
 **What `build s` includes**: timing starts at `build_table_index` and covers
 reading the table, KMeans/quantisation, index segment writes and the PG index
@@ -123,7 +123,7 @@ All configurations scan nprobe upward from 8; GloVe first reaches 0.97 at nprobe
 
 ## 5. Cache size
 
-Format: **single QPS / mean ms / RSS MB / recall**; batch uses the same format.
+Format: **single-query QPS / mean ms / RSS MB / recall**; batch uses the same format.
 All four use the target config above.
 
 ### SIFT-128
@@ -171,7 +171,7 @@ Observations:
 
 ## 6. Interfaces
 
-Target configuration, cache 8 GiB; format **single QPS / mean ms / RSS MB / recall**.
+Target configuration, cache 8 GiB; format **single-query QPS / mean ms / RSS MB / recall**.
 DataFusion batch means a loop of SQL queries; Python batch is the native batch entry.
 
 ### SIFT-128
@@ -254,8 +254,8 @@ the short batch. Keep `hash_bucket_num × vector_search.parallelism` near the CP
   nprobe=448 is the first value reaching recall>=0.97 (NQ=20, recall 0.9715).
 - pgvector cache sizes were measured only on the GloVe target config (512 MiB/1 GiB/8 GiB);
   other pgvector interface rows use 8 GiB.
-- Reported `index_bytes` is omitted because old index generations were still on disk
-  while building multiple configurations; build time/RSS are not affected.
+- `index_bytes` is not reported: old index generations were still on disk while
+  building multiple configurations; build time/RSS are not affected.
 - The English and Chinese pages share this data set; re-run the benchmark to refresh both.
 
 ## 10. Raw results
@@ -264,7 +264,7 @@ Raw JSONL files are not published with the repository.
 
 ## Appendix A: full index-only parameter sweep
 
-Cache 8 GiB, Python native, `nprobe` sweep. Values are QPS / recall.
+Cache 8 GiB, Python native; each cell is QPS / recall.
 
 ### SIFT-128
 

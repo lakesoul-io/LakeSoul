@@ -39,7 +39,7 @@ deferred 模式下的关键行为：**写入只提交数据，索引由维护 wo
 
 - 查询仍然正确：未覆盖的文件走 exact scan；已有覆盖的旧文件可走“索引 + exact 重查”混合路径；
 - 规划器可能把 `ORDER BY distance LIMIT k` 下推为 index-only 路径，因此数据版本与索引版本不一致时以 source proof 为准，不会返回错误结果；
-- 想让索引立即生效：调用 `table.build_vector_index()` 或保持维护 worker 运行。
+- 想让索引立即生效：调用 `table.rebuild_vector_index()`（发布 source proof）或保持维护 worker 运行；legacy 增量 `build_vector_index()` 不写 proof，单条快路径需再跑 worker `--once`。
 
 ## 3. 候选召回与精确校验
 

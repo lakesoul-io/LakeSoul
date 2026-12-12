@@ -32,14 +32,16 @@ worker 入口：
 
 ```bash
 # 生产常驻（一个进程可服务所有表；省略 --table-id 即可）
-lakesoul-vector-maintenance --profile=maintenance --poll-millis 100 \
-  --vector-gc-auto=true --object-store-options /path/to/options.json
+lakesoul-vector-maintenance --profile maintenance \
+  --object-store-options /path/to/options.json
 
 # 定时一次性处理某张表
-lakesoul-vector-maintenance --table-id <uuid> --once
+lakesoul-vector-maintenance --table-id <uuid> --once \
+  --object-store-options /path/to/options.json
 
 # 显式触发一次 CONSOLIDATE（运维/测试）
-lakesoul-vector-maintenance --table-id <uuid> --trigger-consolidation
+lakesoul-vector-maintenance --table-id <uuid> --trigger-consolidation \
+  --object-store-options /path/to/options.json
 ```
 
 ## 3. 一轮维护做了什么
@@ -88,7 +90,7 @@ lakesoul-vector-maintenance --table-id <uuid> --trigger-consolidation
 | `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` | 2 | 每 cluster 查询可见段数上界；0 关闭 |
 | `LAKESOUL_VECTOR_MEMORY_BYTES` | 依部署 | 向量进程内存预算 |
 | `LAKESOUL_INDEX_SSD_BYTES` | 1 GiB | L2 段缓存（见缓存设计） |
-| `--poll-millis` | maintenance profile 20/100 | worker 轮询间隔；越小索引越新鲜，但元数据压力越大 |
+| `--profile` | `maintenance` | worker 模式：`online`（50ms 轮询、catch-up 优先）或 `maintenance`（20ms 轮询、有界 consolidation） |
 | `--max-segments-per-cluster` | maintenance profile 2–3 | 水位合并目标 |
 
 - 写入规模大、churn 高：优先缩短 worker 轮询间隔或给 worker 更多并发（多进程按表/分区协调，claim 保证不重复）；
@@ -144,7 +146,7 @@ inline 的瓶颈是对象存储上传 + 每个 shard 的构建/重建都在写�
 - 写路径在索引发布失败时不回滚数据；索引可重建；
 - 旧 inline 表：下一次写入按 deferred 处理；查询回退 exact，直到 worker/显式 build 发布 proof；
 - 新表：自动 deferred+balanced；保持 worker 常驻即可自动维护；
-- 需要立即索引：显式 `build_vector_index()`（一次性，不属于 inline 维护）。
+- 需要立即索引：显式 `rebuild_vector_index()`（一次性、发布 source proof，不属于 inline 维护）；legacy `build_vector_index()` 需再跑 worker `--once`。
 
 ## 8. 故障排查
 
