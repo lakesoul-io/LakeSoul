@@ -433,7 +433,9 @@ def assert_ivm_views_registered() -> None:
         )
     )
     if tables != len(IVM_VIEW_TABLES):
-        fail(f"expected {len(IVM_VIEW_TABLES)} compaction_* view tables, found {tables}")
+        fail(
+            f"expected {len(IVM_VIEW_TABLES)} compaction_* view tables, found {tables}"
+        )
     views = int(
         psql(
             "select count(*) from ivm.views v "
@@ -443,7 +445,9 @@ def assert_ivm_views_registered() -> None:
         )
     )
     if views < len(IVM_VIEW_TABLES):
-        fail(f"expected at least {len(IVM_VIEW_TABLES)} registered IVM views, found {views}")
+        fail(
+            f"expected at least {len(IVM_VIEW_TABLES)} registered IVM views, found {views}"
+        )
     log(f"IVM discovery views registered: {views}")
 
 
