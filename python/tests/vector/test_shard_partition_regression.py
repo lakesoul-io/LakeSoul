@@ -106,6 +106,8 @@ def _assert_per_partition_indexes(table_path: str, result) -> int:
 def _run_case(table, vectors: np.ndarray, write_call) -> int:
     tbl = _make_table(vectors)
     result = write_call(tbl)
+    # Deferred-only maintenance: the writer no longer publishes the index.
+    table.build_vector_index(column="vec")
     return _assert_per_partition_indexes(table.path, result)
 
 

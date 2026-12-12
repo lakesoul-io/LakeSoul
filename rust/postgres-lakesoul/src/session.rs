@@ -1236,6 +1236,22 @@ mod tests {
             .await.unwrap().collect().await.unwrap();
         base.sql(&format!("INSERT INTO lakesoul.default.{name} SELECT CAST(g.value AS BIGINT), ARRAY[g.value * 0.1, sin(g.value), cos(g.value), 0.5, -0.5, 1.0, -1.0, g.value * 0.01] FROM generate_series(0, 49) AS g(value)"))
             .await.unwrap().collect().await.unwrap();
+        // Deferred-only maintenance: the session test needs the index for the
+        // native batch functions, so publish it explicitly.
+        if let Some(table_info) = metadata
+            .get_table_info_by_table_name(&name, "default")
+            .await
+            .unwrap()
+        {
+            lakesoul_datafusion::vector_index::rebuild_vector_index_for_table(
+                metadata.as_ref(),
+                &table_info,
+                &["id".to_string()],
+                lakesoul_common::misc::SecretMap::new(),
+            )
+            .await
+            .unwrap();
+        }
         let query_name = format!("{name}_queries");
         let query_location = std::env::temp_dir().join(&query_name);
         base.sql(&format!("CREATE EXTERNAL TABLE lakesoul.default.{query_name} (qid BIGINT NOT NULL PRIMARY KEY, qvec FLOAT[] NOT NULL) STORED AS LAKESOUL LOCATION '{}' OPTIONS ('hashBucketNum' '1')", query_location.display()))

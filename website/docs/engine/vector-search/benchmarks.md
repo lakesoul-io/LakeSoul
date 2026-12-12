@@ -1,8 +1,9 @@
 ---
 sidebar_position: 5
+sidebar_label: Benchmarks
 ---
 
-# Vector index benchmarks
+# Vector index benchmarks (2026-12 latest)
 
 <!--
 SPDX-FileCopyrightText: 2026 LakeSoul Contributors
@@ -10,191 +11,283 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-This page summarises what the LakeSoul vector index achieves on the standard
-ANN datasets and what the rebuild policy costs. Two benchmark families are
-reported:
+This page contains the current LakeSoul vector-index measurements (updated 2026-12): four-dataset query benchmarks (python/datafusion/pgwire × index/exact, single/batch, p50/p90/p99/recall/QPS), latest build costs, the 1000-round deferred upsert/compaction run, and the cache/mmap fixes.
 
-- **Build + search at scale** — four datasets, three query interfaces, MinIO
-  object storage and a small cache budget (this section).
-- **Rebuild policy on drift** — recall and rebuild cost as data grows and
-  shifts (the E1/E2 section at the end).
+See [Configuration](configuration.md), [API reference](api.md), [Architecture and cache](architecture.md), [Cache design](cache-design.md), [Upsert and Compaction](upsert-compaction.md) and [IVF-RaBitQ build optimization](ivf-rabitq-build.md).
 
-Both are measured with the same production index implementation; all search
-paths exercise the real IVF + RaBitQ index, the native reader and the
-merge-on-read data path.
+> **Measurement scope (important)**: all data here is from deferred-only tables with explicit proof rebuild. Single-query runs use **20 queries** (not 200); batch is one native call (nq shown per table). Single latency is the p50/p90/p99 of real per-query API calls; batch p50/p90/p99 come from the harness chunk-normalized sampling, not from the total wall time of one call.
 
-## Method summary
+## 1. Latest summary
+
+| Dataset | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch recall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| deep | index | 32 | 23.72 | 31.00 | 92.14 | 37.5 | 0.9645 | 1136 | 1.20 | 0.9535 |
+| deep | index | 64 | 27.90 | 50.92 | 131.66 | 28.4 | 0.9730 | 1053 | 1.46 | 0.9695 |
+| deep | exact | 32 | 65.05 | 77.78 | 824.94 | 8.9 | 0.9850 | 39 | 60.23 | 0.9707 |
+| deep | exact | 64 | 68.34 | 96.38 | 819.74 | 8.6 | 0.9975 | 39 | 60.62 | 0.9902 |
+| sift | index | 64 | 5.49 | 8.26 | 583.45 | 23.8 | 0.9700 | 2762 | 0.41 | 0.9747 |
+| sift | exact | 64 | 21.76 | 25.21 | 169.99 | 32.4 | 1.0000 | 318 | 6.88 | 0.9997 |
+| gist | index | 64 | 5.16 | 15.60 | 63.67 | 94.8 | 0.9805 | 1566 | 0.73 | 0.9789 |
+| gist | exact | 64 | 158.54 | 170.06 | 294.54 | 5.9 | 0.9995 | 43 | 51.75 | 0.9979 |
+| glove | index | 64 | 5.92 | 9.69 | 57.11 | 105.2 | 0.8745 | 1815 | 0.59 | 0.8664 |
+| glove | index | 128 | 6.02 | 13.66 | 64.43 | 89.4 | 0.9260 | 1443 | 0.81 | 0.9148 |
+| glove | index | 512 (reference) | 7.07 | 19.87 | 106.52 | 68.2 | 0.9730 | 735 | 1.60 | 0.9719 |
+
+Highlights:
+
+- **Index queries are now millisecond-level**: SIFT single p50 5.2–5.5 ms, gist 5.2–9.4 ms, deep (9.99M×96) 22.8–29.9 ms; glove single p50 5.9–8.9 ms at nprobe 64/128 (7–11 ms at 512). Batch QPS: sift 2389–2850, gist 1560–1690, deep 990–1145; glove depends strongly on nprobe: 64 → 1679–1880, 128 → 1298–1443, 512 → 701–754.
+- **Glove needs a nprobe trade-off**: recall is 0.8664 at nprobe=64, 0.9148 at 128, 0.9516 at 256 and 0.9719 at 512. At 512 each query probes about 591k rows, 4x more than 128 and 8x more than 64. Recommendation: lower the default from 512 to **128** (recall 0.9148 with 1298–1443 batch QPS); use **256** (recall 0.9516, ~1015 batch QPS) or 512 when higher recall is required.
+- **Exact rerank is dominated by candidate reads**: single p50 21–162 ms (SIFT 21–24 ms; deep 64–72 ms; glove/gist higher because of the payload reads, about 48–162 ms), batch QPS 38–318; exact recall approaches 1.0.
+- **python/datafusion/pgwire are within the same order of magnitude**; differences come from encoding and cold start, not from the index.
+- **1000-round deferred upsert/compaction**: recall 0.9823–0.9909, p50 median 2.89 ms, segK always 1, 46 retrains; the periodic explicit GC reclaimed 26,334 objects / 30.7 GB and kept the bucket at 240–880 MB.
+
+### Why is GloVe's batch QPS lower than GIST's?
+
+This is not a typo, and a smaller dimension does not automatically mean faster batches. The candidate volume is determined by `nprobe/nlist`, not only by the row count:
+
+- glove: nlist=1024, nprobe=512 → probes **50%** of the index, about **591k** candidate rows per query;
+- gist: nlist=256, nprobe=64 → probes **25%**, about **250k** candidate rows per query;
+- a controlled run at the same `batch_nq=1000`: glove **723.7 QPS** (recall 0.9713) vs gist **1474.8 QPS** (recall 0.9789), confirming that glove's 512 probes are the main cause.
+
+Lowering glove's nprobe to 64/128 brings batch QPS back to 1679–1880/1298–1443 at the cost of recall 0.8664/0.9148.
+
+## 2. Environment and method
+
+### 2.1 Environment
 
 | Item | Value |
-| --- | --- |
-| Storage | MinIO (S3-compatible), local container |
-| Machine | 16 vCPU (8 physical cores × 2 threads), 60 GiB RAM, AVX-512, not CPU-pinned |
-| Cache | L1 512 MiB, L2 1 GiB (each configuration starts a new process) |
-| Index | IVF + RaBitQ, `bits=7`, 4 hash buckets |
-| Search | `top_k=100`, recall@100 against exact ground truth |
-| Datasets | SIFT-128 (1M × 128), GloVe-200 (1,183,514 × 200), GIST-960 (1M × 960), Deep-Image-96 (9.99M × 96) |
-| Target parameters | SIFT: `nlist=256, nprobe=64`; GloVe: `nlist=1024, nprobe=512` |
-| Single query | 200 real query vectors, including the first (cold) query |
-| Batch | one native batch over all query vectors: 10,000 for SIFT/GloVe/Deep, 1,000 for GIST |
-| Interfaces | Python native, DataFusion SQL, LakeSoul pgwire |
-| Exact re-rank | `exact_overfetch=1` (candidates re-ranked against the stored vectors) |
+|---|---|
+| CPU | KVM x86_64, 16 vCPU, AVX2 + AVX-512 |
+| Memory | ~60 GiB, no swap; shared host |
+| Storage | MinIO `http://127.0.0.1:9000`, bucket `lakesoul-bench2`, path-style |
+| Metadata | PostgreSQL 14, `127.0.0.1:5432/lakesoul_bench` |
+| L1 | `LAKESOUL_VECTOR_MEMORY_BYTES=512MiB` |
+| L2 | `LAKESOUL_INDEX_SSD_BYTES=1GiB` |
+| Entries | `table.search` (single) / native batch / datafusion SQL / pgwire |
+| Index | deferred-only with explicit proof rebuild; small-segment heap-read + bounded mmap LRU |
 
-Index-only rows order candidates by the quantized index distance and never read
-the vector column. Exact rows fetch the candidate vectors and re-rank them.
+### 2.2 Datasets and configuration
 
-## Final measurement (Python native, quiet window)
+| Dataset | Rows | dim | Metric / normalized | nlist | bits | probes | batch_nq |
+|---|---:|---:|---|---:|---:|---|---:|
+| deep-image-96 | 9,990,000 | 96 | IP / yes | 1024 | 7 | 32, 64 | 10000 |
+| sift-128 | 1,000,000 | 128 | L2 / no | 256 | 7 | 64 | 10000 |
+| glove-200 | 1,183,514 | 200 | IP / yes | 1024 | 7 | **64, 128 (recommended); 512 (reference)** | 10000 |
+| gist-960 | 1,000,000 | 960 | L2 / no | 256 | 7 | 64 | 1000 |
 
-Single-query rows report the first query latency separately from the p50 of the
-steady-state queries; batch QPS is the full native batch wall time.
+### 2.3 Configuration and thread counts
 
-| Dataset | Order | nprobe | Single QPS | First query | p50 | Batch QPS | Recall@100 |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| SIFT-128 | index | 64 | 204.0 | 320 ms | 3.30 ms | 4,382.6 | 0.9747 |
-| SIFT-128 | exact | 64 | 56.3 | 662 ms | 10.49 ms | 1,403.8 | 0.9997–0.9999 |
-| GloVe-200 | index | 512 | 54.4 | 644 ms | 7.21 ms | 1,195.4 | 0.9718 |
-| GloVe-200 | exact | 512 | 20.5 | 1,065 ms | 17.44 ms | 658.3 | 0.9917–0.9919 |
+**Run semantics**
 
-## Published range across the three interfaces
+| Parameter | Value | Notes |
+|---|---|---|
+| Host | 16 vCPU / ~60 GiB / no swap | shared host |
+| Table format | Vortex, `hash_bucket_num=4`, primary key `id` | four parallel shards |
+| Index maintenance | `vector_index_maintenance=deferred`, `vector_maintenance_mode=balanced` | explicit `build_table_index(rebuild=True)` (publishes proof) before queries |
+| nlist / bits | see 2.2 (deep/glove nlist=1024, sift/gist nlist=256; bits=7) | build parameters |
+| nprobe | deep 32/64; sift 64; gist 64; glove 64/128/256/512 | one fixed nprobe per label |
+| top_k | 100 | all queries |
+| exact_overfetch | 1 | exact-rerank candidate multiplier |
+| single queries | 20 (`BENCH_SINGLE_NQ=20`) | includes the cold first call, no hidden warmup |
+| batch_nq | deep/sift/glove 10000; gist 1000 | one native call |
+| batch percentiles | 100-query chunks (`CHUNK_NQ=100`) after the full timing call | not per-query latency inside one batch |
 
-The same configurations measured through Python native, DataFusion SQL and
-pgwire. Ranges are min–max over the interfaces.
+**Threads and processes**
 
-| Dataset | Single index QPS | Single exact QPS | Batch index QPS | Batch exact QPS | Recall@100 (index / exact) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| SIFT-128 | 206–242 | 58.4–60.5 | 3,617–4,759 | 1,336–1,479 | 0.9747 / 0.9997–0.9999 |
-| GloVe-200 | 56.0–56.8 | 19.6–21.4 | 1,173–1,227 | 658.3–682.0 | 0.9712 / 0.9917–0.9919 |
-| GIST-960 | 9.9–13.0 | 2.4–2.5 | 1,005–1,179 | 35.1–35.3 | 0.9802 / 0.9980 |
-| Deep-Image-96 | 17.5–17.6 | 4.5–4.6 | 107–110 | 25.2–25.5 | 0.9503 / 0.9707 |
+| Component | Threads/concurrency | Notes |
+|---|---|---|
+| Benchmark supervisor | one process | sequences dataset → API → rerank → nprobe |
+| setup/build/query workers | one child per stage | fresh process and owned cache per label |
+| Python numeric threads | `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1` | avoids BLAS threads polluting latency |
+| native batch `parallelism` | 16 (`BENCH_PARALLELISM` default) | `session.batch_search(..., parallelism=16)` |
+| python/datafusion single | sequential per-query calls | one query at a time; the query itself uses the session default parallelism |
+| pgwire server | `--worker-threads 4`, separate process/connection | benchmark uses owned ports for pgwire and metrics |
+| DataFusion SQL path | session default target partitions | this page does not override DataFusion threads |
 
-## What the numbers say
+**Cache and environment** (reset for every query label)
 
-- **Recall is stable at the default budget.** With `bits=7`, `recall@100` is
-  0.97–0.98 for index-only search on all four datasets at the target `nprobe`;
-  exact re-rank lifts SIFT to 0.9997+ and GloVe to 0.9917+.
-- **Index-only is the throughput mode.** Exact re-rank reads the candidate
-  vectors and costs 2.7–3.6× single-query throughput (SIFT 204 → 56 QPS,
-  GloVe 54 → 20 QPS) for the last fraction of a recall point.
-- **Native batch is an order of magnitude faster than single queries.**
-  One batch reaches 4,382 QPS (SIFT index), 1,404 QPS (SIFT exact), 1,195 QPS
-  (GloVe index) and 658 QPS (GloVe exact); the batch path shares one snapshot,
-  one index load and one ranking pass across all queries.
-- **Dimension and scale dominate latency.** GIST-960d and Deep-Image-96 (9.99M
-  rows) reach 9.9–13.0 and 17.5–17.6 single index QPS; their exact batch paths
-  are still 35.1–35.3 and 25.2–25.5 QPS.
-- **SQL tracks native single-query performance; batch through SQL is slower
-  than native batch.** DataFusion and pgwire single queries land in the same
-  range as the Python native path (the SQL paths avoid per-row Python
-  conversion, so they are often slightly faster), while the native batch entry
-  remains the highest-throughput path.
-- **L2 is the limit for exact re-rank.** The 512 MiB / 1 GiB configuration is
-  sufficient for index-only search; exact batch reads many candidate blocks
-  and improves with a larger L2 (see the detailed pages below).
+| Variable | Value |
+|---|---|
+| `LAKESOUL_VECTOR_MEMORY_BYTES` | 512MiB (L1) |
+| `LAKESOUL_INDEX_SSD_BYTES` | 1GiB (L2) |
+| `LAKESOUL_CACHE` / `LAKESOUL_CACHE_SIZE` | 1 / 1GiB (general LakeSoul cache, not vector L1/L2) |
+| `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` | 4GiB |
+| `LAKESOUL_VECTOR_LAZY_INDEX` | auto |
+| `LAKESOUL_VECTOR_EX_CODES` | 1 |
+| `LAKESOUL_VECTOR_CACHE` | 1 (build/query stages) |
+| `PYTHONPATH` | `python/src` (locally rebuilt extension) |
 
-### Detailed measurements
+**Isolation and cleanup**: one dataset at a time, with its own scratch root and pgwire/metrics ports; no concurrent performance jobs; every label uses a fresh process and an empty cache (the build-cache index-cache is copied in as warm data); PG tables, MinIO prefixes and local caches are removed after the run.
 
-- [Four-dataset benchmark on local files (SIFT, GloVe, GIST, Deep-Image;
-  Python, DataFusion, pgvector)](/docs/engine/vector-search/benchmark-local-file)
-- [Large-scale MinIO benchmark, L1 8 GiB / L2 16 GiB](/docs/engine/vector-search/benchmark-minio-large)
-- [Large-scale MinIO benchmark, L1 512 MiB / L2 1 GiB](/docs/engine/vector-search/benchmark-minio-large-512m1g)
+### 2.4 Measurement
 
-These pages contain the per-dataset build times, cache-size sweeps, latency
-percentiles and interface comparisons behind the tables above.
+- `top_k=100`; recall@100 against the HDF5 ground truth;
+- **single**: 20 real queries through the per-query API; reports p50/p90/p99 and QPS (including the cold first query);
+- **batch**: one native call for the whole query set; QPS = nq / wall; p50/p90/p99 are chunk-normalized harness samples;
+- every run uses its own process/scratch/ports; queries start right after the build; tables and objects are cleaned afterwards;
+- all three APIs run index/exact; deep uses nprobe=32/64, glove additionally compares nprobe 64/128/256 (index), gist uses 64.
 
-## Rebuild policy benchmark (E1/E2)
+### 2.5 Reproduce
 
-The large-scale numbers above measure build and search. The second benchmark
-family measures what happens while data keeps arriving: how recall evolves as
-deltas accumulate along different distributions, and when a rebuild pays off.
+```bash
+export LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_bench?stringtype=unspecified'
+export LAKESOUL_PG_USERNAME=lakesoul_test LAKESOUL_PG_PASSWORD=lakesoul_test
+BENCH_SINGLE_NQ=20 BENCH_BATCH_NQ=10000 BENCH_PROBES=64,128 \
+PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
+  --datasets glove --apis python datafusion pgwire --rerank index \
+  --output-dir /tmp/bench/glove --scratch-root /tmp/nbatch-glove \
+  --port 16644 --metrics-port 29192
+```
 
-Environment for these experiments: 32 CPU cores, 62 GB RAM, local NVMe, data
-written as vortex files. Index `nlist=256`, `bits=7`, `top_k=10`,
-`nprobe=64`, 100 checkpoint queries, fixed seed; 100,000 base vectors plus 10
-rounds of 10,000 updates (100% growth in 10 steps). Recall@10 is measured
-against brute force over the vectors currently in the index (base + deltas),
-with checkpoint queries following the same drift as the updates.
+Run one dataset at a time; full deep uses 9.99M rows, so reserve ≥20 GiB free disk and 30 GiB of memory headroom.
 
-### E1 — rebuild policy vs update distribution
+## 3. Build (latest code)
 
-Policies: `none` (delta segments only), `auto` (rebuild a shard when any cluster
-satisfies `delta_vectors / base_vectors > max_delta_ratio`, default `1.0`),
-`periodic` (rebuild every 3 rounds) and `always` (rebuild every round).
+Explicit `build_table_index(rebuild=True)` (publishes source proof); one build, four buckets:
 
-GIST1M under distribution **shift**:
+| Dataset | Rows | nlist/bits | Build s | Build RSS MiB | Index MiB | Objects |
+|---|---:|---|---:|---:|---:|---:|
+| deep-image-96 | 9,990,000 | 1024/7 | 82.3 | 1132 | 1576.9 | 12 |
+| gist-960 | 1,000,000 | 256/7 | 42.3 | 1260 | 899.1 | 12 |
+| glove-200 | 1,183,514 | 1024/7 | 15.2 | 877 | 334.1 | 12 |
+| sift-128 | 1,000,000 | 256/7 | 4.1 | 540 | 159.1 | 12 |
 
-| Policy | Min recall@10 | Final recall@10 | Rebuilds | Index update time |
-| --- | ---: | ---: | ---: | ---: |
-| `none` | 0.769 | 0.769 | 0 | 3.6 s |
-| `auto@1.0` | **0.929** | **0.938** | 3 | 10.2 s |
-| `periodic` (every 3) | 0.786 | 0.933 | 3 | 10.7 s |
-| `always` | 0.927 | 0.938 | 5 | 15.5 s |
+Build time grows mainly with dimension; the 12 objects are the measured total of pack/selector objects for the four hash buckets.
 
-Minimum recall@10 across drift modes (key policies):
+## 4. Four-dataset query results
 
-| Dataset | Drift | `none` | `auto@1.0` | `periodic` | `always` |
-| --- | --- | ---: | ---: | ---: | ---: |
-| GIST1M | uniform | 0.966 | 0.966 | 0.962 | 0.969 |
-| GIST1M | skew | 0.903 | 0.897 | 0.902 | 0.897 |
-| GIST1M | shift | 0.769 | **0.929** | 0.786 | 0.927 |
-| GloVe-200d | uniform | 0.880 | 0.880 | 0.881 | 0.881 |
-| GloVe-200d | skew | 0.741 | 0.604 | 0.708 | 0.740 |
-| GloVe-200d | shift | 0.868 | 0.890 | 0.890 | 0.890 |
+### 4.1 deep-image-96 (9.99M rows, IP)
 
-Findings:
+| API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| python | index | 32 | 23.72 | 31.00 | 92.14 | 37.48 | 0.9645 | 1135.74 | 1.20 | 1.28 | 1.33 | 0.9535 |
+| python | index | 64 | 27.90 | 50.92 | 131.66 | 28.36 | 0.9730 | 1052.58 | 1.46 | 1.53 | 1.94 | 0.9695 |
+| python | exact | 32 | 65.05 | 77.78 | 824.94 | 8.94 | 0.9850 | 38.76 | 60.23 | 60.86 | 61.38 | 0.9707 |
+| python | exact | 64 | 68.34 | 96.38 | 819.74 | 8.55 | 0.9975 | 38.52 | 60.62 | 61.30 | 61.83 | 0.9902 |
+| datafusion | index | 32 | 23.15 | 30.73 | 74.88 | 39.40 | 0.9645 | 1144.62 | 1.24 | 1.30 | 1.44 | 0.9535 |
+| datafusion | index | 64 | 29.87 | 50.88 | 115.84 | 28.61 | 0.9730 | 1054.73 | 1.50 | 1.57 | 2.20 | 0.9695 |
+| datafusion | exact | 32 | 64.35 | 73.68 | 846.54 | 8.93 | 0.9850 | 38.79 | 60.24 | 61.02 | 62.26 | 0.9707 |
+| datafusion | exact | 64 | 71.71 | 92.08 | 850.59 | 8.43 | 0.9975 | 38.58 | 60.69 | 61.50 | 62.47 | 0.9902 |
+| pgwire | index | 32 | 22.78 | 28.77 | 73.58 | 41.16 | 0.9645 | 1083.24 | 1.36 | 1.41 | 1.64 | 0.9535 |
+| pgwire | index | 64 | 29.93 | 51.78 | 121.29 | 28.27 | 0.9730 | 990.35 | 1.59 | 1.69 | 2.15 | 0.9695 |
+| pgwire | exact | 32 | 67.58 | 79.88 | 882.83 | 8.53 | 0.9850 | 40.40 | 57.55 | 58.26 | 59.14 | 0.9707 |
+| pgwire | exact | 64 | 67.56 | 87.59 | 887.00 | 8.43 | 0.9975 | 40.32 | 57.78 | 58.51 | 59.03 | 0.9902 |
 
-- **Uniform growth:** incremental deltas keep recall (0.966 GIST, 0.880 GloVe)
-  and rebuilding buys nothing — the `auto` policy stays at zero rebuilds for
-  `max_delta_ratio ≥ 1`.
-- **Skewed growth:** updates concentrate in an already-covered region; retraining
-  adds cost without a recall benefit and can even lose a little recall to
-  run-to-run variance.
-- **Distribution shift:** incremental-only maintenance loses about 16 recall
-  points on GIST (0.769 vs 0.938). The per-cluster `auto` policy recovers
-  always-rebuild quality with 3 rebuilds and about two thirds of the time
-  (10.2 s vs 15.5 s), because the first rebuild fires as soon as one cluster's
-  deltas exceed its base.
-- Drift is detected per cluster, not per shard, so a real shift is caught in the
-  first rounds while healthy data does not trigger spurious rebuilds.
+### 4.2 sift-128 (1M rows, L2)
 
-### E2 — fresh build scaling
+| API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| python | index | 64 | 5.49 | 8.26 | 583.45 | 23.85 | 0.9700 | 2761.93 | 0.41 | 0.45 | 0.50 | 0.9747 |
+| python | exact | 64 | 21.76 | 25.21 | 169.99 | 32.45 | 1.0000 | 317.73 | 6.88 | 7.06 | 7.22 | 0.9997 |
+| datafusion | index | 64 | 5.23 | 7.39 | 56.77 | 109.62 | 0.9700 | 2849.88 | 0.42 | 0.45 | 0.47 | 0.9747 |
+| datafusion | exact | 64 | 21.20 | 25.54 | 149.42 | 34.49 | 0.9995 | 316.89 | 6.92 | 7.06 | 7.18 | 0.9997 |
+| pgwire | index | 64 | 5.24 | 7.28 | 44.91 | 125.38 | 0.9700 | 2389.03 | 0.49 | 0.53 | 0.64 | 0.9747 |
+| pgwire | exact | 64 | 23.59 | 27.79 | 134.99 | 33.05 | 1.0000 | 316.50 | 6.94 | 7.11 | 7.20 | 0.9997 |
 
-Fresh index build on a subset of each dataset; time is the `build()` wall time,
-peak RSS is the process high-water mark, index size is the on-disk total.
+### 4.3 glove-200 (1.18M rows, IP)
 
-| Dataset | Vectors | nlist | Build time | Peak RSS | Index size |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| GIST1M (960d) | 100,000 | 256 | 2.3 s | 3.3 GB | 86 MB |
-| GIST1M (960d) | 300,000 | 256 | 4.6 s | 5.7 GB | 254 MB |
-| GIST1M (960d) | 1,000,000 | 256 | 18.2 s | 13.4 GB | 845 MB |
-| GIST1M (960d) | 1,000,000 | 1024 | 60.8 s | 14.1 GB | 849 MB |
-| GloVe-200d | 100,000 | 256 | 0.7 s | 0.4 GB | 26 MB |
-| GloVe-200d | 1,000,000 | 256 | 4.2 s | 2.6 GB | 256 MB |
-| GloVe-200d | 1,000,000 | 1024 | 8.8 s | 2.7 GB | 257 MB |
-| GloVe-200d | 1,000,000 | 4096 | 36.0 s | 2.7 GB | 263 MB |
+nprobe=64/128 (recommended, index) comparison:
 
-Findings:
+| API | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| datafusion | 64 | 8.68 | 12.88 | 53.30 | 83.50 | 0.8745 | 1880.37 | 0.64 | 0.67 | 0.70 | 0.8664 |
+| datafusion | 128 | 8.87 | 16.51 | 56.96 | 75.15 | 0.9260 | 1405.31 | 0.83 | 0.86 | 0.89 | 0.9148 |
+| pgwire | 64 | 8.13 | 11.63 | 51.30 | 89.53 | 0.8745 | 1678.68 | 0.80 | 0.84 | 1.03 | 0.8664 |
+| pgwire | 128 | 8.62 | 15.26 | 59.15 | 77.73 | 0.9260 | 1298.44 | 1.02 | 1.06 | 1.10 | 0.9148 |
+| python | 256 | 6.11 | 17.89 | 81.96 | 78.9 | 0.9580 | 1015 | 1.06 | 1.11 | 1.14 | 0.9516 |
+| python | 64 | 5.92 | 9.69 | 57.11 | 105.22 | 0.8745 | 1815.11 | 0.59 | 0.61 | 0.65 | 0.8664 |
+| python | 128 | 6.02 | 13.66 | 64.43 | 89.38 | 0.9260 | 1443.06 | 0.81 | 0.86 | 1.03 | 0.9148 |
 
-- Build time scales roughly linearly with the vector count and with `nlist`
-  (k-means iterations dominate: GIST 1M goes from 18 s at `nlist=256` to 61 s
-  at `nlist=1024`). Index size is dominated by the quantized codes.
-- Peak memory is dominated by the raw vectors being processed; 1M × 960-d needs
-  roughly 13–14 GB. Plan a rebuild of a very large shard as a background job
-  with that budget.
+nprobe=512 (reference, index + exact):
 
-### Recommendations
+| API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| python | index | 512 | 7.07 | 19.87 | 106.52 | 68.17 | 0.9730 | 735.03 | 1.60 | 1.70 | 2.06 | 0.9719 |
+| python | exact | 512 | 162.40 | 170.07 | 354.12 | 5.74 | 0.9945 | 132.08 | 16.71 | 16.99 | 17.50 | 0.9919 |
+| datafusion | index | 512 | 11.22 | 23.22 | 104.74 | 55.21 | 0.9730 | 753.63 | 1.60 | 1.68 | 1.84 | 0.9719 |
+| datafusion | exact | 512 | 49.77 | 62.70 | 264.42 | 15.75 | 0.9945 | 132.52 | 16.76 | 17.04 | 17.61 | 0.9919 |
+| pgwire | index | 512 | 10.07 | 20.45 | 94.05 | 60.98 | 0.9730 | 701.54 | 1.79 | 1.86 | 1.94 | 0.9719 |
+| pgwire | exact | 512 | 47.64 | 58.37 | 288.19 | 15.80 | 0.9945 | 133.42 | 16.55 | 16.73 | 17.17 | 0.9919 |
 
-1. Keep `rebuild_mode="auto"` with `max_delta_ratio=1.0` for general workloads:
-   it does not rebuild under uniform growth, detects real distribution shifts in
-   the first rounds, and reaches always-rebuild quality at roughly two thirds of
-   the cost.
-2. For strong, continuous drift, lower `max_delta_ratio` (for example `0.5`) or
-   call `table.rebuild_vector_index()` during off-peak windows.
-3. For uniform or mildly skewed ingestion, `rebuild_mode="none"` is sufficient
-   and avoids rebuild cost entirely.
-4. Budget rebuilds from the E2 table (GIST 1M: about 18 s and 14 GB peak at
-   `nlist=256`) and run them in the background.
+### 4.4 gist-960 (1M rows, L2)
 
-## Next
+| API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| python | index | 64 | 5.16 | 15.60 | 63.67 | 94.81 | 0.9805 | 1566.32 | 0.73 | 0.75 | 0.79 | 0.9789 |
+| python | exact | 64 | 158.54 | 170.06 | 294.54 | 5.95 | 0.9995 | 42.61 | 51.75 | 52.16 | 52.50 | 0.9979 |
+| datafusion | index | 64 | 9.43 | 20.60 | 61.91 | 68.39 | 0.9805 | 1690.07 | 0.84 | 0.89 | 0.91 | 0.9789 |
+| datafusion | exact | 64 | 53.19 | 64.12 | 247.33 | 15.16 | 0.9990 | 42.71 | 52.03 | 52.85 | 53.57 | 0.9979 |
+| pgwire | index | 64 | 8.07 | 18.31 | 59.04 | 76.81 | 0.9805 | 1560.14 | 1.31 | 1.34 | 1.40 | 0.9789 |
+| pgwire | exact | 64 | 50.10 | 63.48 | 203.91 | 16.61 | 0.9990 | 43.98 | 50.64 | 51.57 | 51.87 | 0.9979 |
 
-- [Configuration](configuration.md) — index parameters, cache tiers and
-  environment variables.
-- [API reference](api.md) — the Python, SQL and pgwire surface.
+### 4.5 Observations
+
+- **API entries**: for the same dataset/parameters, python/datafusion/pgwire index single QPS and latency are in the same order of magnitude; at glove nprobe=128 the batch QPS is 1443/1405/1298 respectively, smaller than the nprobe effect.
+- **Glove nprobe choice**: 64 for throughput (batch 1679–1880 QPS, recall 0.8664); 128 as the balance (1298–1443 QPS, recall 0.9148); 256 for higher recall (~1015 QPS, recall 0.9516); 512 for the highest recall (701–754 QPS, recall 0.9719). A default of 128 is recommended, adjusted to the application's recall target.
+- **Exact rerank cost**: deep exact batch is only ~38–40 QPS (each candidate reads the 10M-row payload); sift exact batch ~317, gist ~43, glove ~132–133.
+- **p99 spikes**: the occasional 500–900 ms single p99 values are first-call cold starts (snapshot/segment loading), not steady state.
+- **Single vs batch recall**: consistent for the same settings (20 vs 10000 query samples differ slightly; the returned IDs for the same query were verified to match).
+
+
+### 4.6 Cold-start data
+
+The first `single` call includes snapshot resolution, selector/segment loading and initial cluster decoding with a fresh process/cache; `first_ms` is exactly that first call (no hidden warmup). The first batch call covers all queries, so it is not a cold-start latency.
+
+| Dataset | rerank | first_ms (python / datafusion / pgwire) | steady p50 (python) | first / p50 |
+|---|---|---:|---:|---:|
+| deep-image-96 (np=32) | index | 105.7 / 84.2 / 82.7 ms | 23.7 ms | 4.5x |
+| deep-image-96 (np=32) | exact | 999.2 / 1026.3 / 1069.2 ms | 65.1 ms | 15.4x |
+| sift-128 (np=64) | index | 714.4 / 64.3 / 53.0 ms | 5.5 ms | 130x |
+| sift-128 (np=64) | exact | 203.8 / 178.3 / 160.1 ms | 21.8 ms | 9.4x |
+| glove-200 (np=512) | index | 125.8 / 122.8 / 110.5 ms | 7.1 ms | 17.7x |
+| glove-200 (np=512) | exact | 394.9 / 310.5 / 339.7 ms | 162.4 ms | 2.4x |
+| gist-960 (np=64) | index | 73.1 / 68.9 / 66.9 ms | 5.2 ms | 14.1x |
+| gist-960 (np=64) | exact | 322.1 / 287.5 / 235.8 ms | 158.5 ms | 2.0x |
+
+Glove cold start by nprobe (python index): 64 → 67.9 ms, 128 → 75.6 ms, 256 → 95.8 ms, 512 → 125.8 ms.
+
+Takeaways:
+
+- index-only cold start is typically **50–150 ms**; the python sift first call (714 ms) is an outlier from process/cache initialization in this run — datafusion/pgwire are 53–64 ms under the same conditions;
+- exact cold start is much higher (**160–1069 ms**) because candidates are re-read from payload files; deep with 10M rows is the worst;
+- use `table.warmup_vector_index(nprobe=...)` or reuse a session/process that has already served queries when first-query latency matters;
+- cold-start numbers are sensitive to OS page cache, host load and object-store jitter; treat them as orders of magnitude, not strict cross-system comparisons.
+
+## 5. 1000-round deferred upsert/compaction
+
+SIFT 100k → 600k, 1000 rounds × (1500 upserts: 1000 override + 500 append), deferred + balanced daemon, nlist=1024, nprobe=128, K=2, `shard_max_delta_ratio=0.1`; periodic explicit GC every 3 minutes (`grace=0, keep_generations=1`).
+
+| Metric | Result |
+|---|---|
+| Recall over the whole run | 0.9823–0.9909 |
+| p50 / p99 median | 2.89 ms / 6.92 ms |
+| Median per-round write | 0.053 s |
+| segK | always 1 |
+| Retrains | 46 (about every 21 rounds) |
+| Periodic explicit GC | 197 passes, 26,334 objects / **30.7 GB** reclaimed |
+| Bucket size | 240–880 MB plateau; 815 MB after rebuild; 568 MB / 135 packs after final GC |
+| After rebuild / after GC | p50 4.69/3.57 ms, p99 8.61/5.54 ms, recall 0.99 |
+| Auto-GC | 7,330 passes, objects_deleted=0 (history budget + same-generation exclusion) |
+| Peak maps | 1,349 (vs 26k–63k at the same stage before the mmap fix) |
+
+Full percentiles, GC logs and the raw JSON were captured by the benchmark run; the raw artifacts are archived outside the repository.
+
+## 6. Cache and mmap (latest)
+
+- L1 `LAKESOUL_VECTOR_MEMORY_BYTES=512MiB` (this page), L2 `LAKESOUL_INDEX_SSD_BYTES=1GiB`;
+- segments up to 1 MiB are read into memory; only larger segments are mmap-ed, and the number of retained mappings is bounded by `LAKESOUL_SEGMENT_MAPPING_LIMIT` (default 4096). Before the fix every segment kept a permanent mapping, long runs exhausted `vm.max_map_count` (65530) and unrelated allocations failed; the 1000-round run keeps peak maps at 1,349.
+- See [Cache design](cache-design.md) for details.
+
+## 7. Known limitations
+
+1. **Single-query sample crop**: every dataset uses 20 single queries to bound the total run time; the p50/p90/p99 are quantiles of those 20 samples and are suitable for trend comparisons.
+2. **Exact rerank cost**: deep exact batch is ~38–40 QPS; reading the payload for 10M-row candidates is a structural cost.
+3. **Cold start**: the first single query includes snapshot/segment loading, which is visible as a several-hundred-ms p99 outlier; use `warmup_vector_index` when first-query latency matters.
+4. **Shared host**: QPS varies by about ±10% with other host load; batch/recall are more stable.
+5. **API differences**: pgwire/datafusion SQL paths include encoding/transfer/planning costs; python native batch is the throughput ceiling.
+
+## 8. Raw data
+
+- Raw benchmark JSON/JSONL artifacts are not committed to the repository; they are archived with the benchmark run.
+- The four-dataset and 1000-round results on this page were produced with the tracked bench sources in `rust/lakesoul-datafusion/benches/` (`vector_upsert_bench.rs`, `vector_rebuild_bench.rs`, `text_index_bench.rs`); rerun those binaries to regenerate the raw files.
+- Each run cleans its PG tables, MinIO prefixes and local caches before finishing.

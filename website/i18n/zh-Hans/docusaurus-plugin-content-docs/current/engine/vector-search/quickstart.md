@@ -11,15 +11,15 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-LakeSoul 的向量检索不是独立的向量数据库，而是**表上的二级索引**：IVF + RaBitQ 索引与表数据放在同一个对象存储上（表目录下的 `_vector_index/`），随写入增量维护；查询走常规 LakeSoul 查询引擎，用兼容 pgvector 的 SQL 或 Python SDK。索引只负责召回候选主键，最终行内容仍由表数据的 merge-on-read、CDC 删除墓碑和快照语义决定。
+LakeSoul 的向量检索不是独立向量数据库，而是**表上的可重建 sidecar 索引**：IVF + RaBitQ 索引与数据放在同一对象存储（表目录下的 `_vector_index/`）。写路径只提交数据，索引由维护 worker 异步发布；查询走 LakeSoul 查询引擎，用兼容 pgvector 的 SQL 或 Python SDK。索引只负责召回主键，最终行内容仍由原生数据的 merge-on-read、CDC 删除墓碑和快照语义决定。
 
-本文用 10 分钟跑通：建表 → 写入 → 查询（Python / SQL / pgwire）→ 维护。完整 API 见 [API 参考](api.md)，索引参数与缓存配置见[配置](configuration.md)，性能数字见[性能基准](benchmarks.md)。
+本文覆盖：**建表 → 写入/upsert → 建索引 → 查询 → compaction/GC**。完整 API 见 [API 参考](api.md)，参数见[配置](configuration.md)，性能数字见[性能基准](benchmarks.md)，原理见[架构与缓存](architecture.md)、[Upsert 与 Compaction](upsert-compaction.md)。
 
 ## 前置条件
 
-- **PostgreSQL 元数据库**：LakeSoul 的 catalog 存在 PG 中，需要可连接的测试库；
-- **对象存储**：本地路径即可；S3 / MinIO 通过对象存储选项传入（见文末）；
-- **Python SDK**：`pip install lakesoul`，或本地 `uv run maturin develop`；另外需要 `pyarrow`；
+- **PostgreSQL 元数据库**：PG 中保存 catalog；
+- **对象存储**：本地路径或 S3/MinIO（见文末）；
+- **Python SDK**：`pip install lakesoul`，或本地 `uv run maturin develop`；另需 `pyarrow`；
 - **主键**：表必须有主键，索引 key 是主键列的 Arrow-Row 编码。
 
 ```bash
@@ -28,11 +28,11 @@ export LAKESOUL_PG_USERNAME='lakesoul_test'
 export LAKESOUL_PG_PASSWORD='lakesoul_test'
 ```
 
-本机可以用 `./script/meta_init_for_local_test.sh -j 1` 初始化这个测试库（默认用户、密码、库名均为 `lakesoul_test`）。
+本机可用 `./script/meta_init_for_local_test.sh -j 1` 初始化测试库（用户/密码/库名均为 `lakesoul_test`）。
 
 ## 1. 建表并声明向量列
 
-向量列必须是 `Float32` 的定长列表，`dim` 必须与列长度一致。`vector_index=` 里的配置会序列化写入表属性 `vector_index_columns`，之后每次写入都会自动维护索引。
+向量列必须是 `Float32` 定长列表，`dim` 与列长度一致。`vector_index=` 会写入表属性 `vector_index_columns`；新表自动持久化 `vector_index_maintenance=deferred` 和 `vector_maintenance_mode=balanced`，写入不会内联建索引。
 
 ```python
 import numpy as np
@@ -52,20 +52,21 @@ table = catalog.create_table(
     path="file:///tmp/lakesoul_docs_quickstart",
     schema=schema,
     primary_keys=["id"],
-    hash_bucket_num=2,
+    hash_bucket_num=2,          # 小示例 2；大表常用 4–16
     vector_index=[{
         "column": "embedding",
         "dim": 8,
-        "nlist": 2,
+        "nlist": 2,             # 示例很小；生产按 rows 调大（如 256/1024）
         "total_bits": 7,
-        "metric": "L2",
+        "metric": "L2",         # L2 或 IP
+        "shard_max_delta_ratio": 0.1,  # shard 级比例重训阈值
     }],
 )
 ```
 
-`hash_bucket_num` 是索引分片数（每个 hash bucket 一个 shard，可并行构建和探测）：小示例用 2 即可，大表常用 4–16。索引按 `(分区, hash bucket)` 分片，详见 [API 参考](api.md#6-分区与-hash-bucket)。
+索引按 `(分区, hash bucket)` 分片；每个 hash bucket 一个 shard，可并行构建和探测。参数与容量规划见[配置](configuration.md)。
 
-## 2. 写入数据
+## 2. 写入与 upsert
 
 ```python
 rows = pa.table({
@@ -81,44 +82,121 @@ rows = pa.table({
         8,
     ),
 })
-
-table.write_arrow(rows)  # 提交数据，并增量维护索引
+table.write_arrow(rows)   # 只提交数据，通常几十毫秒返回
 ```
 
-索引构建是异步的：数据提交成功即返回，索引只追加不可变的 delta segment，不重写历史。构建完成前，查询会对未被索引覆盖的文件做精确扫描，结果仍然正确，只是更慢。大批量导入时可以关掉自动构建，最后统一补建：
+**deferred 语义**：
+
+- 写入成功 = 数据已提交；此时索引可能还没覆盖新文件，查询会对未覆盖文件做 exact scan，结果正确但更慢；
+- upsert（重复主键）在原生数据层按 merge-on-read 追加新版本、过滤旧副本；向量侧追加 delta segment 并记录 mutation；
+- 对同一个主键重复写即可：
 
 ```python
-table.write_arrow(rows, auto_build_vector_index=False)
-table.build_vector_index()  # 一次性补建历史数据
+upsert = pa.table({
+    "id": pa.array([2, 5], type=pa.int64()),
+    "title": pa.array(["kitten-2", "new-doc"]),
+    "embedding": pa.FixedSizeListArray.from_arrays(
+        pa.array(np.array([[0.8, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                           [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]],
+                          dtype=np.float32).reshape(-1), type=pa.float32()), 8),
+})
+table.write_arrow(upsert)
 ```
 
-## 3. Python 查询
+> 不要为了“建索引”重复写同一批数据；写一次，然后用下面的维护入口发布索引。
 
-`catalog.session(...)` 复用同一个 DataFusion 会话，元数据、索引和 block 缓存会跨查询保持温热。两种排序：
+## 3. 建索引
 
-- `rerank="index"`（默认）：按索引量化距离排序，**不读向量列**，更快但近似；
-- `rerank="exact"`：索引召回候选后读原始向量做精确重排，召回更稳，成本更高。
+### 3.1 推荐：维护 worker（deferred 的生产路径）
+
+```bash
+# 对象存储选项文件（本地路径可省略该参数）
+cat > /tmp/lakesoul-object-store.json <<'JSON'
+{"fs.s3a.bucket":"your-bucket","fs.s3a.endpoint":"http://127.0.0.1:9000",
+ "fs.s3a.access.key":"minioadmin","fs.s3a.secret.key":"minioadmin",
+ "fs.s3a.path.style.access":"true"}
+JSON
+
+# 常驻 worker（maintenance 模式：20ms 轮询、有界 consolidation）
+lakesoul-vector-maintenance --profile maintenance \
+  --object-store-options /tmp/lakesoul-object-store.json
+
+# 或对单表做一次 catch-up 后退出（适合脚本/测试）
+lakesoul-vector-maintenance --table-id <table-uuid> --once \
+  --object-store-options /tmp/lakesoul-object-store.json
+```
+
+worker 会对新文件做 catch-up、LIRE 局部折叠，并在 `变更行数/存活行数 > shard_max_delta_ratio` 时做整 shard 重训；发布成功后写入 `index_source_snapshot`（source proof），单条查询才能安全走索引快路径。
+
+> **RBAC 部署**：worker 必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接（例如持有 `base_super_admin_role` 的角色）；租户可以查询索引，但不能发布向量元数据。见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
+
+### 3.2 一次性显式重建（测试/离线）
+
+```python
+# 全量重建：重新训练质心、发布新 generation、写 source proof
+table.rebuild_vector_index()
+
+# 只重建指定向量列
+table.rebuild_vector_index(column="embedding")
+```
+
+**注意**：`table.build_vector_index()` 的增量路径是 legacy coverage commit，不写 source proof；在 deferred/balanced 表上，如果只用它，单条 `rerank=index` 可能退化成 exact 全表扫描（结果仍正确但慢）。一次性场景优先用 `rebuild_vector_index()`，或 build 后再跑一次 worker `--once`。`build_table_index(..., rebuild=True)` 现在会走 proof-publishing rebuild。
+
+> `rebuild_vector_index()` 遵循同样的权限规则：RBAC 部署中需以元数据表 owner 或 `BYPASSRLS` 服务角色执行，或交给 worker 发布。
+
+### 3.3 确认索引已生效
+
+```python
+print(table.properties.get("vector_index_available"))  # 应为 "true"
+ql = table.search([1.0,0,0,0,0,0,0,0], top_k=3)
+print(ql)
+```
+
+SQL 侧可用 `EXPLAIN` 确认下推：
+
+```python
+sql = """
+SELECT id FROM "lakesoul"."default"."docs"
+ORDER BY array_distance(embedding, ARRAY[1,0,0,0,0,0,0,0])
+LIMIT 3
+"""
+print(session.explain(sql))
+```
+
+出现 `LakeSoulVectorSearchExec` 表示 top-k 已下推。若只有 `TableScan + Sort`，检查 source proof、索引可用性、metric 是否匹配。
+
+## 4. 查询
+
+`catalog.session(...)` 复用同一个 DataFusion 会话，元数据、索引和 block 缓存跨查询保持温热。
+
+- `rerank="index"`（默认）：按量化距离排序，不读向量列，更快；
+- `rerank="exact"`：索引召回候选后回表精确重排，recall 更高、成本更大。
 
 ```python
 session = catalog.session(vector_search={"nprobe": 2, "exact_overfetch": 2})
 q = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
-approx = table.search(q, top_k=3, session=session)               # index-only
-exact = table.search(q, top_k=3, rerank="exact", session=session) # 精确重排
+approx = table.search(q, top_k=3, session=session)                # index-only
+exact = table.search(q, top_k=3, rerank="exact", session=session)  # 精确重排
 print(exact.to_pydict())
 
-# 批量：一次调用多个 query，复用同一份快照/索引
+# native batch：多个 query 共享一次 snapshot/索引解析
 batch = table.search_batch([q, [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
                            top_k=3, session=session)
-print(batch.ids)          # 每个 query 一个主键列表
-print(batch.to_arrow())   # (query_id, rank, id[, distance])
+print(batch.ids)
+print(batch.to_arrow())  # (query_id, rank, id[, distance])
 ```
 
-结果顺序：L2 距离升序、内积降序；`top_k` 是跨 bucket 合并后的全局 top-k。`with_distance=True` 会在结果里多返回 `__lakesoul_vector_distance` 列（exact 为精确距离，index 为量化距离）。查询失败或结果不足的常见原因见 [API 参考](api.md#7-支持类型与限制)。
+补充：
 
-## 4. 相同查询的 SQL / pgwire 形式
+- 单条 `table.search` 在“只查 `id` 列、无 filter/无 pinned snapshot”时会自动走 native N=1 快路径；带 filter、payload 列、snapshot/tag/as_of 时自动回退 SQL 路径，语义不变；
+- `nprobe` 是 recall/延迟主旋钮；GloVe/Deep 这类 nlist 大的数据集不要直接照搬小数据集的 nprobe（见[性能基准](benchmarks.md)）；
+- 结果顺序：L2 距离升序、内积降序；`top_k` 是跨 bucket 合并后的全局 top-k；
+- `with_distance=True` 会返回 `__lakesoul_vector_distance` 列。
 
-Python 会话本身就是 DataFusion SQL：`table.search` 等价于 `ORDER BY array_distance(...) LIMIT k`。可以直接写 SQL，也可以在同一会话里用 `EXPLAIN` 确认下推：
+## 5. SQL 与 pgwire 形式
+
+`table.search` 等价于 `ORDER BY array_distance(...) LIMIT k`；可直接写 SQL 或走 PostgreSQL 兼容服务：
 
 ```python
 session.sql("SET lakesoul_vector_search.nprobe = 2")
@@ -132,12 +210,9 @@ ORDER BY array_distance(embedding, ARRAY[1,0,0,0,0,0,0,0])
 LIMIT 3
 """
 print(session.sql(sql).to_pydict())
-print(session.explain(sql))
 ```
 
-`EXPLAIN` 输出里出现 `LakeSoulVectorSearchExec` 表示 top-k 已下推到向量索引；如果只看到普通 `TableScan` + `Sort`，说明没有下推（表未声明索引、SQL 形状不匹配、索引不可用或 metric 不一致）。
-
-如果启用了 PostgreSQL 兼容服务（`lakesoul pg_endpoint`，默认只读），同一张表可以用 pgvector 语法查询：
+pgwire（`postgres-lakesoul`，默认只读）支持 pgvector 语法：
 
 ```python
 import psycopg
@@ -151,30 +226,66 @@ rows = conn.execute(
 ).fetchall()
 ```
 
-pgwire 支持 `vector` 类型、`<->` / `<#>` / `<=>` 三个距离操作符、`$1` 参数和 `SET ivfflat.probes`；建表、写入仍由 Python / SQL / Spark / Flink 完成。详见 [API 参考](api.md#3-pgwire-兼容)。
+写入仍由 Python/SQL/Spark/Flink 完成；pgwire 的完整语义见 [API 参考](api.md#3-pgwire-兼容)。
 
-## 5. 最小可用清单
+## 6. Upsert、Compaction 与 GC
 
-1. 表必须有**主键**（`primary_keys` / `PRIMARY KEY`），类型 `Int64` 或 `UInt64`；
-2. 向量列必须是 `Float32` 定长列表，且 `dim` 与列长度一致；
-3. `total_bits` 当前支持 `1` / `3` / `7`，`metric` 支持 `L2` 与 `IP`；
-4. 写入后等待索引构建，或手动调用 `table.build_vector_index()` 补建；
-5. SQL 的排序方向必须匹配 metric：L2 升序、IP 降序；
-6. 需要高召回时用 `rerank="exact"`，需要高吞吐时保持默认的 `index-only`。
+### 6.1 局部折叠（同一 generation）
 
-## 6. 维护：删除 / 重建（一行示例）
+worker 收到 delta 后，对“被触达的 cluster”做 LIRE 局部 COW 折叠：把该 cluster 的 base + 新向量合并成新的 v0 base segment，以原子布局替换发布；未变化的 cluster 仍指向原 segment。成本与变更量相关，而不是整表重写。
 
-```python
-table.rebuild_vector_index()                    # 全量重建：重训质心、发布新 generation
-table.drop_vector_index(column="embedding")     # 删除索引，不删除数据行
-table.recreate_vector_index(column="embedding", dim=8, nlist=2)  # 重新声明 + 全量重建
+`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）约束每个 cluster 的查询可见段数，段数超限时 worker 会触发局部折叠，保证 segK 有界（1000 轮长稳实测恒为 1）。
+
+### 6.2 generation 重训
+
+局部折叠会清掉 delta 漂移信号，因此 worker 还用 durable mutation 链计算 `变更行数/存活行数`；超过 `shard_max_delta_ratio`（默认 0.1）时做整 shard 重训（新 generation、原子切换、清空 mutation 链）。1000 轮 SIFT 实测约每 21 轮一次、共 46 次。
+
+强制触发一次 consolidation（测试/运维）：
+
+```bash
+lakesoul-vector-maintenance --table-id <table-uuid> --trigger-consolidation \
+  --object-store-options /tmp/lakesoul-object-store.json
 ```
 
-索引是派生数据：删除索引不影响数据文件、分区、schema、commit 和快照，查询会自动回退普通扫描，只是变慢。`drop_vector_index` 的参数、tombstone、读租约和异步清理语义见 [API 参考](api.md#14-删除索引与-gc)。
+### 6.3 GC
 
-## 7. 使用 S3 / MinIO
+索引对象是 MVCC 风格不可变对象；旧 generation/旧 pack 需要显式或后台回收。**auto-GC 在长历史下可能一直 deferred**（`retire_vector_objects` 的 16MiB history 预算 + same-generation 对象排除）。1000 轮实测 auto-GC 7,330 次 pass 全部 `objects_deleted=0`；真正有效的是周期显式 GC：
 
-本地路径不需要额外配置；S3 / MinIO 需要传入对象存储选项（endpoint、bucket、凭据），建表时 `path` 用 `s3://` 前缀：
+```python
+# 维护窗口执行；grace 保护正在读旧快照的查询
+report = table.gc_vector_index_objects(
+    column="embedding",
+    grace_seconds=300.0,   # 生产建议 300–3600；可控基准可用 0
+    keep_generations=1,
+)
+print(report["objects_deleted"], report["bytes_deleted"])
+```
+
+1000 轮长稳中每 3 分钟显式 GC 一次，回收 26,334 objects / 30.7 GB，桶从峰值压到 240–880 MB；最终 rebuild + GC 后 568 MB / 135 packs。生产建议在低峰维护窗口执行，或把该调用接入你的调度器。
+
+## 7. 最小可用清单
+
+1. 表必须有主键（`Int64`/`UInt64`），向量列是 `Float32` 定长列表且 `dim` 一致；
+2. 写入只提交数据；索引由 worker/显式 rebuild 发布；
+3. 一次性建索引优先 `table.rebuild_vector_index()`（发布 source proof）；只用 `build_vector_index()` 的 legacy 增量路径时，再跑一次 worker `--once`；
+4. 需要长跑 upsert 时保持 maintenance worker 运行，并设置合适的 `shard_max_delta_ratio`；
+5. 关注 segK、GC 回收与桶体积；auto-GC 不保证回收 same-generation 旧对象，需周期显式 GC；
+6. SQL 排序方向匹配 metric：L2 升序、IP 降序；需要更高召回用 `rerank="exact"`；
+7. RBAC 部署中，worker、显式 rebuild 和显式 GC 都要以元数据表 owner 或 `BYPASSRLS` 服务角色运行；租户可查询但不能发布向量元数据。
+
+## 8. 删除与重建
+
+```python
+table.rebuild_vector_index()                    # 质量修复：重训质心、新 generation
+table.drop_vector_index(column="embedding")     # 删除索引，不删除数据
+table.recreate_vector_index(column="embedding", dim=8, nlist=2)
+```
+
+索引是派生数据：删除索引不影响数据文件、分区、schema、commit 和快照，查询回退普通扫描（结果仍正确，只是变慢）。删除的 tombstone/租约/异步清理语义见 [API 参考](api.md#14-删除索引与-gc)。
+
+## 9. 使用 S3 / MinIO
+
+本地路径无需额外配置；S3/MinIO 传入对象存储选项，`path` 用 `s3://`：
 
 ```python
 OPTIONS = {
@@ -188,14 +299,12 @@ catalog = LakeSoulCatalog.from_env(namespace="default", object_store_options=OPT
 # catalog.create_table("docs", path="s3://your-bucket/docs", ...)
 ```
 
-索引与数据文件写入同一个桶、同一套凭据；reader 和 builder 必须能访问同一位置。
+索引与数据写同一个桶、同一套凭据；reader/builder 必须能访问同一位置。
 
-## 下一步
+## 10. 下一步
 
-- [架构与缓存](architecture.md) — 索引、查询路径与三级缓存如何配合。
-
-- [API 参考](api.md)：Python / SQL / pgwire / Rust 的完整接口，索引构建、删除、GC 与读租约语义；
-- [配置](configuration.md)：索引构建参数与 L1/L2 缓存、block 调优、元数据 TTL；
-- [性能基准](benchmarks.md)：index-only 与 exact、单查与 batch 的实测数字；
-- Python SDK 页面：[Python 向量检索](../../python/vector-search.md)；
-- PostgreSQL 兼容服务：[PostgreSQL 前端](../postgres/overview.md)。
+- [API 参考](api.md)：Python/SQL/pgwire/Rust 完整接口、删除/GC/读租约语义；
+- [配置](configuration.md)：nlist/bits、L1/L2 缓存、worker 参数；
+- [架构与缓存](architecture.md)、[缓存设计](cache-design.md)：索引如何工作、两级缓存如何调优；
+- [Upsert 与 Compaction](upsert-compaction.md)：LIRE 折叠、generation 重训、GC 细节；
+- [性能基准](benchmarks.md)：四数据集 p50/p90/p99/QPS 与 nprobe 取舍。

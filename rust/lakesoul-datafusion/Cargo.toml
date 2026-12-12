@@ -110,6 +110,10 @@ name = "vector_rebuild_bench"
 harness = false
 
 [[bench]]
+name = "vector_upsert_bench"
+harness = false
+
+[[bench]]
 name = "text_index_bench"
 harness = false
 

@@ -252,3 +252,308 @@ fn cancellation_between_cluster_load_and_first_block_stops_scan() {
     assert_eq!(output.diagnostics.cluster_visits, 1);
     assert_eq!(output.diagnostics.block_reads, 0);
 }
+
+fn prepared_boundary_fixture(
+    metric: Metric,
+    bits: usize,
+) -> (IvfRabitqIndex, Vec<Vec<f32>>) {
+    let dim = 33;
+    let centroids: Vec<Vec<f32>> = (0..3)
+        .map(|cid| {
+            (0..dim)
+                .map(|d| if d % 3 == cid { 3.0 } else { -1.0 })
+                .collect()
+        })
+        .collect();
+    let mut rng = StdRng::seed_from_u64(1739);
+    let mut data = Vec::new();
+    let mut assignments = Vec::new();
+    for (cid, count) in [31, 32, 33].into_iter().enumerate() {
+        for _ in 0..count {
+            data.push(
+                centroids[cid]
+                    .iter()
+                    .map(|center| center + rng.gen_range(-0.7..0.7))
+                    .collect::<Vec<_>>(),
+            );
+            assignments.push(cid);
+        }
+    }
+    let mut index = IvfRabitqIndex::train_with_clusters(
+        &data,
+        &centroids,
+        &assignments,
+        bits,
+        metric,
+        RotatorType::FhtKacRotator,
+        42,
+        false,
+    )
+    .unwrap();
+    index.remove_keys(&[
+        IndexKey::new(0usize.to_le_bytes()),
+        IndexKey::new(32usize.to_le_bytes()),
+    ]);
+    // Both a shadowing copy and an independent unpacked row must be masked.
+    index.insert(0, &data[0]).unwrap();
+    index.insert(10_001, &data[0]).unwrap();
+    (index, data.into_iter().take(35).collect())
+}
+
+#[test]
+fn prepared_direct_and_tiled_masks_preserve_width_metric_probe_order_and_warm_hashes() {
+    use super::super::PreparedIvfExclusions;
+    for metric in [Metric::L2, Metric::InnerProduct] {
+        for bits in [1, 3, 7] {
+            let (index, queries) = prepared_boundary_fixture(metric, bits);
+            let index = Arc::new(index);
+            let keys: Arc<HashSet<_>> = Arc::new(
+                (31usize..63)
+                    .chain([0, 2, 10_001, 99_999])
+                    .map(|id| IndexKey::new(id.to_le_bytes()))
+                    .collect(),
+            );
+            let plan = PreparedIvfExclusions::for_eager(
+                Arc::clone(&index),
+                Arc::clone(&keys),
+                usize::MAX,
+            )
+            .unwrap();
+            let cancel = || Arc::new(AtomicBool::new(false));
+            let refs: Vec<_> = queries.iter().map(Vec::as_slice).collect();
+            plan.search_controlled(refs[0], SearchParams::new(11, 100), cancel())
+                .unwrap();
+            let warm = plan.stats();
+            assert_eq!(warm.preparations, 3);
+            for nprobe in [0, 1, 2, 100] {
+                for parallelism in [1, 3] {
+                    let params =
+                        SearchParams::new(11, nprobe).with_parallelism(parallelism);
+                    for &query in &refs[..3] {
+                        assert_eq!(
+                            plan.search_controlled(query, params, cancel()).unwrap(),
+                            index
+                                .search_excluding_controlled(
+                                    query,
+                                    params,
+                                    &keys,
+                                    cancel()
+                                )
+                                .unwrap()
+                        );
+                    }
+                    for (got, expected) in plan
+                        .search_batch_controlled(&refs, params, cancel())
+                        .into_iter()
+                        .zip(index.batch_search_excluding_controlled(
+                            &refs,
+                            params,
+                            &keys,
+                            cancel(),
+                        ))
+                    {
+                        assert_eq!(got.unwrap(), expected.unwrap());
+                    }
+                }
+            }
+            let after = plan.stats();
+            assert_eq!(
+                after.preparations, warm.preparations,
+                "warm rows must not be rehashed"
+            );
+            assert_eq!(
+                after.keyed_fallbacks, warm.keyed_fallbacks,
+                "warm masks must never fall back to key hashes"
+            );
+            assert!(after.mask_hits > warm.mask_hits);
+            let all_keys = Arc::new(
+                index
+                    .clusters
+                    .iter()
+                    .flat_map(|c| c.ids.iter().chain(&c.pending_ids))
+                    .cloned()
+                    .collect(),
+            );
+            let all = PreparedIvfExclusions::for_eager(
+                Arc::clone(&index),
+                all_keys,
+                usize::MAX,
+            )
+            .unwrap();
+            assert!(
+                all.search_controlled(refs[0], SearchParams::new(100, 100), cancel())
+                    .unwrap()
+                    .is_empty()
+            );
+            for hit in plan
+                .search_controlled(refs[0], SearchParams::new(100, 100), cancel())
+                .unwrap()
+            {
+                assert!(!keys.contains(&hit.id));
+            }
+        }
+    }
+}
+
+#[test]
+fn prepared_exclusions_preserve_direct_parallel_and_tiled_ties() {
+    use super::super::PreparedIvfExclusions;
+    for metric in [Metric::L2, Metric::InnerProduct] {
+        let data = vec![vec![0.25; 33]; 96];
+        let assignments: Vec<_> = [31, 32, 33]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(cid, count)| std::iter::repeat_n(cid, count))
+            .collect();
+        let index = Arc::new(
+            IvfRabitqIndex::train_with_clusters(
+                &data,
+                &[vec![0.0; 33], vec![0.0; 33], vec![0.0; 33]],
+                &assignments,
+                3,
+                metric,
+                RotatorType::FhtKacRotator,
+                42,
+                false,
+            )
+            .unwrap(),
+        );
+        let keys = Arc::new(
+            (0usize..31)
+                .chain([32, 64, 99_999])
+                .map(|id| IndexKey::new(id.to_le_bytes()))
+                .collect(),
+        );
+        let plan = PreparedIvfExclusions::for_eager(
+            Arc::clone(&index),
+            Arc::clone(&keys),
+            usize::MAX,
+        )
+        .unwrap();
+        let query = vec![0.125; 33];
+        let refs = [query.as_slice(); 2];
+        let cancel = || Arc::new(AtomicBool::new(false));
+        for nprobe in [1, 3] {
+            for parallelism in [1, 3] {
+                let params = SearchParams::new(5, nprobe).with_parallelism(parallelism);
+                assert_eq!(
+                    plan.search_controlled(&query, params, cancel()).unwrap(),
+                    index
+                        .search_excluding_controlled(&query, params, &keys, cancel())
+                        .unwrap()
+                );
+                for (got, want) in plan
+                    .search_batch_controlled(&refs, params, cancel())
+                    .into_iter()
+                    .zip(index.batch_search_excluding_controlled(
+                        &refs,
+                        params,
+                        &keys,
+                        cancel(),
+                    ))
+                {
+                    assert_eq!(got.unwrap(), want.unwrap());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn prepared_mask_budget_lifetime_and_overflow_are_checked_before_admission() {
+    use super::super::{
+        ExclusionReservation, PREPARED_EXCLUSION_CAP, PreparedIvfExclusions,
+    };
+    use std::sync::atomic::AtomicUsize;
+    static TEST_BYTES: AtomicUsize = AtomicUsize::new(0);
+    assert!(ExclusionReservation::against(&TEST_BYTES, usize::MAX, usize::MAX).is_none());
+    let reservation = Arc::new(
+        ExclusionReservation::against(&TEST_BYTES, PREPARED_EXCLUSION_CAP, usize::MAX)
+            .unwrap(),
+    );
+    assert!(ExclusionReservation::against(&TEST_BYTES, 1, usize::MAX).is_none());
+    let last_user = Arc::clone(&reservation);
+    drop(reservation);
+    assert_eq!(TEST_BYTES.load(Ordering::Acquire), PREPARED_EXCLUSION_CAP);
+    drop(last_user);
+    assert_eq!(TEST_BYTES.load(Ordering::Acquire), 0);
+    let (index, _) = fixture(Metric::L2, 3, 33);
+    let mut index = Arc::new(index);
+    let mut keys = Arc::new(HashSet::from([IndexKey::new(0usize.to_le_bytes())]));
+    assert!(
+        PreparedIvfExclusions::for_eager(Arc::clone(&index), Arc::clone(&keys), 0)
+            .is_none()
+    );
+    assert!(
+        PreparedIvfExclusions::for_eager(
+            Arc::clone(&index),
+            Arc::new(HashSet::new()),
+            usize::MAX
+        )
+        .is_none()
+    );
+    let plan = PreparedIvfExclusions::for_eager(
+        Arc::clone(&index),
+        Arc::clone(&keys),
+        usize::MAX,
+    )
+    .unwrap();
+    assert!(plan.reserved_bytes() > 0 && plan.reserved_bytes() <= PREPARED_EXCLUSION_CAP);
+    assert!(Arc::get_mut(&mut index).is_none());
+    assert!(Arc::get_mut(&mut keys).is_none());
+    drop(plan);
+    assert!(Arc::get_mut(&mut index).is_some());
+    assert!(Arc::get_mut(&mut keys).is_some());
+}
+
+#[test]
+fn cancelled_partial_or_busy_masks_are_not_published_and_can_retry() {
+    use super::super::{PreparedClusterMask, PreparedIvfExclusions};
+    let (index, queries) = fixture(Metric::L2, 3, 33);
+    let index = Arc::new(index);
+    let keys = Arc::new(HashSet::from([IndexKey::new(0usize.to_le_bytes())]));
+    let plan = PreparedIvfExclusions::for_eager(
+        Arc::clone(&index),
+        Arc::clone(&keys),
+        usize::MAX,
+    )
+    .unwrap();
+    let mut polls = 0;
+    let partial = PreparedClusterMask::build_deny(&index.clusters[0], &keys, || {
+        polls += 1;
+        polls == 2
+    });
+    assert!(partial.is_none());
+    assert_eq!(polls, 2);
+    let cancelled = Arc::new(AtomicBool::new(true));
+    assert!(
+        plan.search_controlled(
+            &queries[0],
+            SearchParams::new(11, 4),
+            Arc::clone(&cancelled)
+        )
+        .is_err()
+    );
+    assert!(plan.slots.iter().all(|slot| slot.mask.get().is_none()));
+    let held = plan.slots[0].preparing.lock().unwrap();
+    let params = SearchParams::new(11, 4);
+    let actual = plan
+        .search_controlled(&queries[0], params, Arc::new(AtomicBool::new(false)))
+        .unwrap();
+    assert_eq!(
+        actual,
+        index.search_excluding(&queries[0], params, &keys).unwrap()
+    );
+    assert!(plan.slots[0].mask.get().is_none());
+    assert_eq!(plan.stats().keyed_fallbacks, 1);
+    drop(held);
+    cancelled.store(false, Ordering::Relaxed);
+    let actual = plan
+        .search_controlled(&queries[0], params, cancelled)
+        .unwrap();
+    assert_eq!(
+        actual,
+        index.search_excluding(&queries[0], params, &keys).unwrap()
+    );
+    assert!(plan.slots.iter().all(|slot| slot.mask.get().is_some()));
+}

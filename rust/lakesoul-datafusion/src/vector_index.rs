@@ -1,36 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright 2026 LakeSoul contributors
 
-//! Vector index configuration and the automatic index build for writes.
+//! Vector index configuration and build entry points.
 //!
-//! Like the Python SDK, a table enables vector search by storing a
-//! `vector_index_columns` table property — a JSON array of index
-//! configurations.  After a write commits, the sink reads that property
-//! and builds/updates one IVF+RaBitQ index shard per
-//! `(partition, hash bucket)` from the newly written files; the Rust
-//! builder performs an incremental delta update when the shard index
-//! already exists.
+//! A table enables vector search by storing a `vector_index_columns` table
+//! property — a JSON array of index configurations.  Vector maintenance is
+//! **deferred-only**: the write path commits data and never builds or rebuilds
+//! the index.  A maintenance worker (or the explicit entry points in this
+//! module, e.g. [`auto_build_vector_index`] used for deferred catch-up and
+//! [`rebuild_vector_index`] for a one-shot retrain) builds one IVF+RaBitQ index
+//! shard per `(partition, hash bucket)` from the recorded data files.
 //!
 //! The kind-agnostic parts (config parsing, shard grouping, delta/rebuild
 //! planning, committing and GC) live in [`crate::index`].
 //!
 //! # Rebuilds
 //!
-//! Incremental writes append vectors to the centroids trained at the
-//! initial build, so after enough deltas the centroids no longer match the
-//! (growing) data distribution.  A shard whose
-//! `rebuild_mode == "auto"` config is therefore rebuilt from scratch (fresh
-//! k-means over all of the shard's data files) as part of the write once a
-//! **cluster** of the shard has accumulated
-//! `delta_vectors / base_vectors > max_delta_ratio` — i.e. when new data
-//! has landed in an existing cluster disproportionately, its centroid no
-//! longer represents that cluster's contents.  [`rebuild_vector_index`]
-//! exposes the same operation explicitly.
+//! Incremental builds append vectors to the centroids trained at the initial
+//! build, so after enough deltas the centroids no longer match the (growing)
+//! data distribution.  The maintenance worker tracks durable mutation entries
+//! and retrains a shard (fresh k-means over all of its data files, new
+//! generation) once `changed_rows / live_rows` crosses
+//! `shard_max_delta_ratio`; explicit incremental builds still use the
+//! per-cluster `delta_vectors / base_vectors > max_delta_ratio` rule.
 
 use futures::future::LocalBoxFuture;
 use lakesoul_common::misc::SecretMap;
 use object_store::ObjectStore;
-#[cfg(test)]
 use object_store::ObjectStoreExt;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -39,15 +35,23 @@ use uuid::Uuid;
 
 use lakesoul_common::IndexKind;
 use lakesoul_io::index::commit::ResolvedIndex;
-use lakesoul_io::index::prefix::shard_index_prefix;
-use lakesoul_io::vector::builder::VectorShardIndexBuilder;
+use lakesoul_io::index::prefix::{canonical_index_prefix, shard_index_prefix};
+use lakesoul_io::vector::builder::{ShardBuildOutcome, VectorShardIndexBuilder};
 use lakesoul_metadata::index_catalog::{
     CommitMode, IndexCommitView, VectorCatalog, VectorSegmentEntry,
     normalize_index_prefix,
 };
+use lakesoul_metadata::index_source::{
+    IndexSourceCapture, IndexSourceSnapshot, canonical_source_path, source_file_bucket,
+};
 use lakesoul_metadata_proto::entity::TableInfo;
-use lakesoul_vector::vector_commit::{commit_vector_build, delete_vector_keys};
-use lakesoul_vector::{IndexKey, Metric, RotatorType, SegmentEntry, VectorIndexConfig};
+use lakesoul_vector::vector_commit::{
+    commit_vector_build, commit_vector_build_with_source, delete_vector_keys,
+};
+use lakesoul_vector::{
+    IndexKey, IndexStore, Metric, RabitqError, RotatorType, SegmentEntry,
+    VectorIndexConfig,
+};
 use rootcause::{bail, report};
 use tracing::warn;
 
@@ -78,12 +82,27 @@ pub const VECTOR_INDEX_EPOCH_KEY: &str = "vector_index_epoch";
 pub const VECTOR_INDEX_AVAILABLE_KEY: &str = "vector_index_available";
 
 /// Return whether the table declaration points at a usable index.
+///
+/// The explicit `vector_index_available` flag wins.  When it is absent (older
+/// tables, or a declaration written before the flag existed) a deferred
+/// declaration means no writer built the index yet, so it must be treated as
+/// unavailable instead of silently taking the pushdown fast path on a shard
+/// set with no commit.
 pub fn vector_index_available(properties: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(properties)
-        .ok()
-        .and_then(|value| value.get(VECTOR_INDEX_AVAILABLE_KEY).cloned())
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(properties) else {
+        return true;
+    };
+    if let Some(flag) = value
+        .get(VECTOR_INDEX_AVAILABLE_KEY)
         .and_then(|value| value.as_bool())
-        .unwrap_or(true)
+    {
+        return flag;
+    }
+    let deferred = ["vector_index_maintenance", "index_maintenance"]
+        .iter()
+        .filter_map(|key| value.get(*key).and_then(|value| value.as_str()))
+        .any(|mode| mode.eq_ignore_ascii_case("deferred"));
+    !deferred
 }
 
 /// Tables whose declaration exists but whose index is not usable yet.
@@ -252,6 +271,37 @@ pub fn parse_vector_index_from_table_properties(
 /// composite keys) — and `FixedSizeList`/`List` of
 /// `Float16`/`Float32`/`Float64` vector columns whose dimension matches the
 /// configured `dim`.
+/// Shard-level delta/base ratio of an already resolved commit.
+pub(crate) fn shard_delta_ratio(
+    stats: &[lakesoul_metadata::index_catalog::ClusterIndexStat],
+) -> f32 {
+    let base: u64 = stats.iter().map(|c| c.base_vectors as u64).sum();
+    let delta: u64 = stats.iter().map(|c| c.delta_vectors as u64).sum();
+    if base == 0 {
+        0.0
+    } else {
+        delta as f32 / base as f32
+    }
+}
+
+/// Auto-rebuild trigger: a single cluster drifting past `per_cluster_ratio`,
+/// or uniform drift where the whole shard's delta/base ratio exceeds
+/// `shard_ratio`. The shard-level term is size-independent and catches the
+/// random/uniform drift pattern that the per-cluster ratio misses.
+fn rebuild_triggered(
+    stats: &[lakesoul_metadata::index_catalog::ClusterIndexStat],
+    per_cluster_ratio: f32,
+    shard_ratio: f32,
+) -> bool {
+    if stats
+        .iter()
+        .any(|cluster| cluster.delta_ratio() > per_cluster_ratio)
+    {
+        return true;
+    }
+    shard_ratio > 0.0 && shard_delta_ratio(stats) > shard_ratio
+}
+
 pub fn validate_vector_index_configs(
     configs: &[VectorIndexTableConfig],
     schema: &arrow::datatypes::Schema,
@@ -277,13 +327,27 @@ pub fn validate_vector_index_configs(
     for config in configs {
         let column = &config.column;
         config.management.validate(IndexKind::Vector, column)?;
-        // Only 1/3/7-bit RaBitQ widths have an estimator kernel; anything
-        // else would panic deep inside a search, so reject it here (table
-        // creation and the Python SDK both run this validation).
+        // Only widths with an estimator kernel are accepted; anything else
+        // would panic deep inside a search, so reject it here (table creation
+        // and the Python SDK both run this validation).
         if !lakesoul_vector::rabitq::is_supported_total_bits(config.params.total_bits) {
             bail!(
-                "vector index column '{column}': total_bits must be 1, 3 or 7                  (got {})",
+                "vector index column '{column}': total_bits must be between 1 and 9 (got {})",
                 config.params.total_bits
+            );
+        }
+        let rotator = config.params.rotator_type.to_uppercase();
+        if !matches!(rotator.as_str(), "FHTKAC" | "FHT" | "MATRIX") {
+            bail!(
+                "vector index column '{column}': rotator_type must be 'FhtKac' or 'Matrix'                  (got {})",
+                config.params.rotator_type
+            );
+        }
+        if rotator == "MATRIX" && config.params.dim % 16 != 0 {
+            // The Matrix rotator's SIMD kernel requires an aligned dimension.
+            bail!(
+                "vector index column '{column}': rotator_type 'Matrix' requires dim to be                  a multiple of 16 (got {})",
+                config.params.dim
             );
         }
         let Some(column_index) = schema.index_of(column).ok() else {
@@ -332,7 +396,10 @@ pub type VectorIndexGcReport = IndexGcReport;
 
 /// Whether an object file in a shard directory belongs to the vector index.
 fn is_vector_segment_file(name: &str) -> bool {
-    name.starts_with("cluster_") && name.ends_with(".seg")
+    // A fresh build may pack every cluster segment of a shard into one object
+    // (`pack_<id>.seg`) whose catalog entries embed byte ranges; both forms are
+    // vector index objects and must be tracked by GC/drop.
+    (name.starts_with("cluster_") || name.starts_with("pack_")) && name.ends_with(".seg")
 }
 
 /// Options for `drop_vector_index`.
@@ -1081,6 +1148,42 @@ fn to_catalog_segments(
         .collect()
 }
 
+async fn discard_unpublished_vector_segments(
+    store: &Arc<dyn ObjectStore>,
+    outcome: &ShardBuildOutcome,
+) {
+    let istore = IndexStore::new(store.clone(), outcome.index_prefix.clone());
+    for segment in &outcome.new_segments {
+        let object = istore.full_path(&segment.segment_filename);
+        if let Err(error) = store.delete(&object).await {
+            warn!(%object, %error, "could not remove unpublished vector segment");
+        }
+    }
+}
+
+/// A lost base pin defers derived work, even when the build itself errored.
+/// Let the build finish: cancelling it could strand object-store operations.
+async fn await_auto_vector_build(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    check_base_pin: impl Fn() -> lakesoul_metadata::Result<()>,
+    build: impl Future<Output = std::result::Result<ShardBuildOutcome, RabitqError>>,
+) -> Option<std::result::Result<ShardBuildOutcome, RabitqError>> {
+    if let Err(error) = check_base_pin() {
+        warn!(%prefix, %error, "deferring vector index build: base pin lost");
+        return None;
+    }
+    let result = build.await;
+    if let Err(error) = check_base_pin() {
+        warn!(%prefix, %error, "deferring vector index build: base pin lost");
+        if let Ok(outcome) = &result {
+            discard_unpublished_vector_segments(store, outcome).await;
+        }
+        return None;
+    }
+    Some(result)
+}
+
 /// Build (or incrementally update, or rebuild) the vector index for newly
 /// committed files of a write, then optionally garbage collect.
 ///
@@ -1164,13 +1267,21 @@ async fn auto_build_vector_index_impl(
             };
             let resolve_ms = resolve_started.elapsed().as_secs_f64() * 1000.0;
             let full_shard_files = shard_all_files.get(&prefix).cloned();
+            // A failed delta can only be replaced when complete shard inputs
+            // were explicitly captured; never replace from this write's suffix.
+            let recovery_files = full_shard_files.clone();
             let should_rebuild = auto_rebuild
                 && full_shard_files
                     .as_ref()
                     .is_some_and(|files| !files.is_empty())
-                && drift_exceeds_threshold(catalog, &prefix, management.max_delta_ratio)
-                    .await
-                    .unwrap_or(false);
+                && resolved.as_ref().is_some_and(|view| {
+                    let stats = view.cluster_stats();
+                    rebuild_triggered(
+                        &stats,
+                        management.max_delta_ratio,
+                        management.shard_max_delta_ratio,
+                    )
+                });
             let plan = plan_shard_build(
                 resolved.as_ref(),
                 should_rebuild,
@@ -1184,39 +1295,72 @@ async fn auto_build_vector_index_impl(
                 primary_keys.to_vec(),
                 object_store_options.clone().into(),
                 None,
-            );
+            )
+            .with_index_prefix(prefix.clone());
             // The files this build reads, recorded on the new segments as
             // their coverage.
-            let covered_files = plan.files.clone();
-            if let Some(view) = &plan.base {
+            let mut covered_files = plan.files.clone();
+            let base_pin = if let Some(view) = &plan.base {
+                let pins = [(prefix.clone(), view.commit_id)];
+                let pin = match catalog
+                    .acquire_pinned_read_views(&pins, "vector-auto-build")
+                    .await
+                {
+                    Ok(pin) => pin,
+                    Err(error) => {
+                        warn!(%prefix, commit_id = view.commit_id, %error, "deferring vector index build: could not pin captured base");
+                        continue;
+                    }
+                };
                 builder = builder.with_base(to_resolved_shard(&prefix, view)?);
-            }
+                Some(pin)
+            } else {
+                None
+            };
+            let check_base_pin = || match &base_pin {
+                Some(pin) => pin.ensure_valid(),
+                None => Ok(()),
+            };
             let mut commit_mode = plan.mode;
             let build_started = std::time::Instant::now();
-            let outcome = match builder.build().await {
+            let Some(result) =
+                await_auto_vector_build(&store, &prefix, check_base_pin, builder.build())
+                    .await
+            else {
+                continue;
+            };
+            let outcome = match result {
                 Ok(outcome) => outcome,
                 Err(error) if commit_mode == CommitMode::Delta => {
-                    // The resolved commit points at files that no longer
-                    // exist (directory removed out-of-band, restored backup,
-                    // or a stale control-plane row).  Heal by rebuilding the
-                    // shard from its full data files instead of failing the
-                    // write.
+                    let Some(files) = recovery_files else {
+                        failures.push(format!(
+                            "partition {partition_desc:?} bucket {bucket}: delta failed ({error}); complete shard inputs are required for recovery"
+                        ));
+                        continue;
+                    };
                     warn!(
                         "incremental vector index build for '{prefix}' failed ({error}); \
-                         rebuilding the shard from scratch"
+                         rebuilding from the captured complete shard file set"
                     );
                     commit_mode = CommitMode::Rebuild;
-                    match VectorShardIndexBuilder::new(
+                    covered_files = files.clone();
+                    let rebuild = VectorShardIndexBuilder::new(
                         store.clone(),
                         vector_config.clone(),
-                        plan.files,
+                        files,
                         primary_keys.to_vec(),
                         object_store_options.clone().into(),
                         None,
                     )
-                    .rebuild()
-                    .await
-                    {
+                    .with_index_prefix(prefix.clone())
+                    .rebuild();
+                    let Some(result) =
+                        await_auto_vector_build(&store, &prefix, check_base_pin, rebuild)
+                            .await
+                    else {
+                        continue;
+                    };
+                    match result {
                         Ok(outcome) => outcome,
                         Err(error) => {
                             failures.push(format!(
@@ -1237,6 +1381,13 @@ async fn auto_build_vector_index_impl(
             let commit_started = std::time::Instant::now();
             let commit_segments =
                 to_catalog_segments(&outcome.new_segments, &covered_files);
+            if let Err(error) = check_base_pin() {
+                warn!(%prefix, %error, "deferring vector index publication: base pin lost");
+                discard_unpublished_vector_segments(&store, &outcome).await;
+                continue;
+            }
+            // Hold the pin through mutation sidecar preparation and catalog CAS.
+            // Always observe the publication result, even if the pin is lost.
             match commit_vector_build(
                 &store,
                 catalog,
@@ -1245,12 +1396,17 @@ async fn auto_build_vector_index_impl(
                 commit_segments,
                 outcome.upserted_keys,
                 commit_mode,
+                resolved.as_ref(),
             )
             .await
             {
                 Ok(Some(_)) => {}
                 Ok(None) => continue,
                 Err(error) => {
+                    if let Err(pin_error) = check_base_pin() {
+                        warn!(%prefix, %pin_error, %error, "deferring vector index after a publication error with a lost base pin; retaining build artifacts");
+                        continue;
+                    }
                     failures.push(format!(
                         "partition {partition_desc:?} bucket {bucket}: {error}"
                     ));
@@ -1258,6 +1414,13 @@ async fn auto_build_vector_index_impl(
                 }
             }
             let commit_ms = commit_started.elapsed().as_secs_f64() * 1000.0;
+            // A confirmed commit remains a success if the pin expired in flight.
+            // Release before this writer's optional GC to avoid retaining the base.
+            if let Some(pin) = base_pin
+                && let Err(error) = pin.release().await
+            {
+                warn!(%prefix, %error, "could not release vector writer base pin");
+            }
             built += 1;
             let mut gc_ms = 0.0;
             if management.gc_enabled && should_run_write_gc(management.gc_grace_seconds) {
@@ -1316,22 +1479,6 @@ pub async fn delete_vector_index_keys(
         .map_err(|error| {
             report!("failed to delete vector index keys at '{index_prefix}': {error}")
         })
-}
-
-/// Whether any cluster of the shard index at `prefix` has drifted past the
-/// configured ratio (`delta_vectors / base_vectors` per cluster).  Only
-/// meaningful when a commit exists (returns `Ok(false)` otherwise).
-async fn drift_exceeds_threshold(
-    catalog: &VectorCatalog,
-    prefix: &str,
-    max_delta_ratio: f32,
-) -> Result<bool> {
-    let clusters = catalog
-        .cluster_stats(prefix)
-        .await
-        .map_err(|e| report!("failed to read vector index stats at '{prefix}': {e}"))?;
-    Ok(clusters
-        .is_some_and(|stats| stats.iter().any(|c| c.delta_ratio() > max_delta_ratio)))
 }
 
 /// Rebuild every vector index shard of a table from scratch (fresh
@@ -1443,11 +1590,51 @@ async fn rebuild_vector_index_for_table_impl(
     };
     let store = store_for_files(first_file, &object_store_options)?;
     let catalog = client.vector_index_catalog();
+    // Rebuild publications carry the same verified source proof as worker
+    // catch-up; otherwise a table rebuilt through this API cannot later use
+    // repack/GC or derived layout maintenance.
+    let snapshot = client
+        .vector_batch_metadata(&table_id)
+        .await?
+        .ok_or_else(|| report!("vector rebuild metadata snapshot disappeared"))?;
+    let table_info = &snapshot.table_info;
+    let properties: serde_json::Value =
+        serde_json::from_str(if table_info.properties.trim().is_empty() {
+            "{}"
+        } else {
+            &table_info.properties
+        })?;
+    let index_epoch = crate::vector_maintenance::source_index_epoch(&properties)?;
+    let schema_identity = if table_info.table_schema_arrow_ipc_json_hash.is_empty() {
+        serde_json::to_string(&serde_json::from_str::<serde_json::Value>(
+            &table_info.table_schema,
+        )?)?
+    } else {
+        table_info.table_schema_arrow_ipc_json_hash.clone()
+    };
 
     let mut rebuilt = 0usize;
     let mut failures: Vec<String> = Vec::new();
     for config in &configs {
         let vector_config = config.to_vector_index_config()?;
+        let mut capture_by_prefix: HashMap<String, (String, u32, Vec<String>)> =
+            HashMap::new();
+        for file in &snapshot.data_files {
+            let canonical = canonical_source_path(&file.path)?;
+            let bucket_id = source_file_bucket(&canonical)?;
+            let prefix = canonical_index_prefix(
+                &table_info.table_path,
+                &file.partition_desc,
+                bucket_id,
+                IndexKind::Vector,
+                &config.column,
+            )?;
+            capture_by_prefix
+                .entry(prefix)
+                .or_insert_with(|| (file.partition_desc.clone(), bucket_id, Vec::new()))
+                .2
+                .push(canonical);
+        }
         // Group every active file into its shard.
         let mut shards: Vec<(String, Vec<String>)> =
             group_files_by_shard(&all_active_files, IndexKind::Vector, &config.column)
@@ -1458,6 +1645,9 @@ async fn rebuild_vector_index_for_table_impl(
             // An explicit rebuild claims the shard: clear a pending drop
             // tombstone before publishing a new generation.
             catalog.clear_dropped(&prefix).await?;
+            // Capture the publication expectation before reading any source
+            // rows. A newer delta must make this whole replacement retry.
+            let build_base = catalog.resolve(&prefix).await?;
             let covered_files = files.clone();
             let result = VectorShardIndexBuilder::new(
                 store.clone(),
@@ -1467,24 +1657,64 @@ async fn rebuild_vector_index_for_table_impl(
                 object_store_options.clone(),
                 None,
             )
+            .with_index_prefix(prefix.clone())
             .rebuild()
             .await;
             match result {
                 Ok(outcome) => {
                     let commit_segments =
                         to_catalog_segments(&outcome.new_segments, &covered_files);
-                    match commit_vector_build(
-                        &store,
-                        &catalog,
-                        &prefix,
-                        &outcome.header,
-                        commit_segments,
-                        Vec::new(),
-                        CommitMode::Rebuild,
-                    )
-                    .await
-                    {
-                        Ok(Some(_)) => rebuilt += 1,
+                    let commit_result = match capture_by_prefix.get(&prefix) {
+                        Some((partition_desc, bucket_id, canonical_files)) => {
+                            match IndexSourceSnapshot::capture(
+                                &snapshot,
+                                canonical_files,
+                                IndexSourceCapture {
+                                    partition_desc: partition_desc.clone(),
+                                    column: config.column.clone(),
+                                    bucket_id: *bucket_id,
+                                    index_epoch,
+                                    schema_identity: schema_identity.clone(),
+                                    codebook_id: Uuid::new_v4().to_string(),
+                                    visibility_complete: true,
+                                },
+                            ) {
+                                Ok(proof) => {
+                                    commit_vector_build_with_source(
+                                        &store,
+                                        &catalog,
+                                        &prefix,
+                                        &outcome.header,
+                                        commit_segments,
+                                        Vec::new(),
+                                        CommitMode::Rebuild,
+                                        build_base.as_ref(),
+                                        &proof,
+                                    )
+                                    .await
+                                }
+                                Err(error) => Err(error.into()),
+                            }
+                        }
+                        None => {
+                            commit_vector_build(
+                                &store,
+                                &catalog,
+                                &prefix,
+                                &outcome.header,
+                                commit_segments,
+                                Vec::new(),
+                                CommitMode::Rebuild,
+                                build_base.as_ref(),
+                            )
+                            .await
+                        }
+                    };
+                    match commit_result {
+                        Ok(Some(_)) => {
+                            crate::datasource::file_format::vector_search_exec::invalidate_snapshot_prefix(&prefix);
+                            rebuilt += 1;
+                        }
                         Ok(None) => {}
                         Err(error) => failures.push(format!("{prefix}: {error}")),
                     }
@@ -1492,6 +1722,19 @@ async fn rebuild_vector_index_for_table_impl(
                 Err(error) => failures.push(format!("{prefix}: {error}")),
             }
         }
+    }
+    // The epoch was already advanced (and the availability flag published)
+    // before this rebuild started.  Bumping it again here would change the
+    // table guard after the source proofs were captured, so every verified
+    // proof would look stale to the planner and single-query vector searches
+    // would fall back to an exact full scan.  Only make the final visibility
+    // durable; the earlier bump owns cache invalidation.
+    if rebuilt > 0 {
+        set_vector_index_available(&table_info.table_id, true);
+        crate::catalog::metadata_cache::invalidate_table(
+            &table_info.table_namespace,
+            &table_info.table_name,
+        );
     }
     if !failures.is_empty() {
         return Err(report!(
@@ -1536,7 +1779,15 @@ pub async fn mark_vector_index_available_for_table(
     else {
         bail!("table '{}' not found", table_info.table_id);
     };
-    if vector_index_available(&table_info.properties) == available {
+    // The in-process state is not enough: the planner reads the persisted
+    // table property in every process. Persist whenever the flag is missing
+    // (a table created through a path that did not write it) instead of
+    // short-circuiting on the default value.
+    let flag_present = serde_json::from_str::<serde_json::Value>(&table_info.properties)
+        .ok()
+        .and_then(|value| value.get(VECTOR_INDEX_AVAILABLE_KEY).cloned())
+        .is_some();
+    if flag_present && vector_index_available(&table_info.properties) == available {
         set_vector_index_available(&table_info.table_id, available);
         return Ok(());
     }
@@ -1653,6 +1904,194 @@ mod tests {
 
     use super::*;
     use crate::index::config::IndexManagementConfig;
+
+    #[test]
+    fn availability_flag_controls_pushdown_default() {
+        // Inline-declared tables predate the flag: an index exists, so keep
+        // the historical "available" default.
+        assert!(vector_index_available("{}"));
+        assert!(vector_index_available(r#"{"vector_index_columns":"[]"}"#));
+        assert!(vector_index_available(r#"{"vector_index_available":true}"#));
+        assert!(!vector_index_available(
+            r#"{"vector_index_available":false}"#
+        ));
+        // A deferred declaration without a persisted flag was never built by a
+        // writer; planning a vector-index fast path on it would read shards that
+        // do not exist.
+        assert!(!vector_index_available(
+            r#"{"vector_index_maintenance":"deferred"}"#
+        ));
+        assert!(!vector_index_available(
+            r#"{"index_maintenance":"deferred"}"#
+        ));
+        // The explicit flag wins over the maintenance mode.
+        assert!(vector_index_available(
+            r#"{"vector_index_available":true,"vector_index_maintenance":"deferred"}"#
+        ));
+        assert!(!vector_index_available(
+            r#"{"vector_index_available":false,"vector_index_maintenance":"inline"}"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn auto_vector_build_defers_a_dropped_legacy_base_before_source_io() {
+        let client = lakesoul_metadata::MetaDataClient::from_env().await.unwrap();
+        let catalog = client.primary_only().await.vector_index_catalog();
+        let root = tempfile::tempdir().unwrap();
+        let files = vec![
+            root.path()
+                .join("part-absent_0.vortex")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        ];
+        let prefix = shard_index_prefix(&files, IndexKind::Vector, "vec");
+        let base = catalog
+            .commit(
+                &prefix,
+                b"legacy header",
+                &[VectorSegmentEntry {
+                    cluster_id: 0,
+                    segment_version: 0,
+                    filename: "base.seg".into(),
+                    num_vectors: 1,
+                    file_size: 1,
+                    data_files: Vec::new(),
+                    birth_version: 1,
+                }],
+                CommitMode::Rebuild,
+            )
+            .await
+            .unwrap();
+        // Resolve can still see this commit, but exact pin acquisition rejects it.
+        catalog
+            .mark_dropped(&prefix, "writer pin test")
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog.resolve(&prefix).await.unwrap().unwrap().commit_id,
+            base.commit_id
+        );
+        let built = auto_build_vector_index(
+            &[config("auto", 1.0)],
+            &["id".into()],
+            &HashMap::new(),
+            &HashMap::from([("-5".into(), (files.clone(), 1))]),
+            Some(&files),
+            &catalog,
+        )
+        .await
+        .expect("a stale derived shard does not fail a data write");
+        assert_eq!(built, 0);
+        assert_eq!(
+            catalog.resolve(&prefix).await.unwrap().unwrap().commit_id,
+            base.commit_id
+        );
+        assert!(!catalog.has_live_read_leases(&prefix).await.unwrap());
+        catalog.delete_shard(&prefix).await.unwrap();
+        catalog.clear_dropped(&prefix).await.unwrap();
+    }
+
+    fn test_pin(valid: bool) -> lakesoul_metadata::Result<()> {
+        if valid {
+            Ok(())
+        } else {
+            Err(lakesoul_metadata::LakeSoulMetaDataError::CommitConflict(
+                "test pin lost".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_vector_build_does_not_poll_work_with_an_invalid_pin() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let result =
+            await_auto_vector_build(&store, "vector", || test_pin(false), async {
+                panic!("invalid pin must prevent base IO")
+            })
+            .await;
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn auto_vector_build_finishes_before_discarding_only_unpublished_outputs() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let istore = IndexStore::new(store.clone(), "vector".into());
+        let base = istore.full_path("base.seg");
+        let native = object_store::path::Path::from("source.vortex");
+        let unpublished = istore.full_path("new.seg");
+        for object in [&base, &native] {
+            store
+                .put(object, bytes::Bytes::from_static(b"retained").into())
+                .await
+                .unwrap();
+        }
+        let valid = std::cell::Cell::new(true);
+        let finished = std::cell::Cell::new(false);
+        let result =
+            await_auto_vector_build(&store, "vector", || test_pin(valid.get()), async {
+                valid.set(false);
+                tokio::task::yield_now().await;
+                // The builder must finish this write before the caller can discard it.
+                store
+                    .put(&unpublished, bytes::Bytes::from_static(b"new").into())
+                    .await
+                    .unwrap();
+                finished.set(true);
+                Ok(ShardBuildOutcome {
+                    index_prefix: "vector".into(),
+                    header: Vec::new(),
+                    new_segments: vec![SegmentEntry {
+                        cluster_id: 0,
+                        segment_version: 1,
+                        segment_filename: "new.seg".into(),
+                        num_vectors: 1,
+                        file_size: 3,
+                        data_files: vec!["source.vortex".into()],
+                        birth_version: 0,
+                    }],
+                    upserted_keys: Vec::new(),
+                })
+            })
+            .await;
+        assert!(result.is_none());
+        assert!(
+            finished.get(),
+            "lost pin must not cancel an in-flight build"
+        );
+        assert!(store.head(&unpublished).await.is_err());
+        assert!(store.head(&base).await.is_ok());
+        assert!(store.head(&native).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn auto_vector_build_defers_only_build_errors_with_a_lost_pin() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        for lost in [false, true] {
+            let valid = std::cell::Cell::new(true);
+            let result = await_auto_vector_build(
+                &store,
+                "vector",
+                || test_pin(valid.get()),
+                async {
+                    valid.set(!lost);
+                    tokio::task::yield_now().await;
+                    Err(RabitqError::Io("build failed".into()))
+                },
+            )
+            .await;
+            if lost {
+                assert!(
+                    result.is_none(),
+                    "pin loss forbids recovery from the old shard plan"
+                );
+            } else {
+                assert!(
+                    matches!(result, Some(Err(RabitqError::Io(message))) if message == "build failed")
+                );
+            }
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn read_lease_drop_defers_physical_objects_until_release() {
@@ -1781,6 +2220,46 @@ mod tests {
         assert_eq!(configs[0].management.rebuild_mode, "none");
         assert_eq!(configs[0].management.max_delta_ratio, 0.25);
         validate_vector_index_configs(&configs, &schema(), &["id".to_string()]).unwrap();
+    }
+
+    #[test]
+    fn shard_level_delta_ratio_triggers_uniform_drift_rebuild() {
+        use lakesoul_metadata::index_catalog::ClusterIndexStat;
+        let stats: Vec<ClusterIndexStat> = (0..4)
+            .map(|cluster_id| ClusterIndexStat {
+                cluster_id,
+                base_vectors: 2500,
+                delta_vectors: 300,
+            })
+            .collect();
+        // Per-cluster ratios stay below 1.0, but 1200/10000 = 0.12 exceeds the
+        // shard-level 0.1 trigger, so uniform drift still schedules a rebuild.
+        assert!(!stats.iter().any(|c| c.delta_ratio() > 1.0));
+        assert!(rebuild_triggered(&stats, 1.0, 0.1));
+        assert!(!rebuild_triggered(&stats, 1.0, 0.2));
+        // Disabled shard trigger and no per-cluster drift means no rebuild.
+        let fresh: Vec<ClusterIndexStat> = (0..4)
+            .map(|cluster_id| ClusterIndexStat {
+                cluster_id,
+                base_vectors: 2500,
+                delta_vectors: 0,
+            })
+            .collect();
+        assert!(!rebuild_triggered(&fresh, 1.0, 0.0));
+        // One hot cluster is still caught by the per-cluster term.
+        let hot = vec![
+            ClusterIndexStat {
+                cluster_id: 0,
+                base_vectors: 100,
+                delta_vectors: 500,
+            },
+            ClusterIndexStat {
+                cluster_id: 1,
+                base_vectors: 5000,
+                delta_vectors: 0,
+            },
+        ];
+        assert!(rebuild_triggered(&hot, 1.0, 0.0));
     }
 
     #[test]

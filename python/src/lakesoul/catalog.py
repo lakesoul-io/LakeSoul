@@ -5,8 +5,12 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
+import logging
+import numbers
 import os
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +24,7 @@ import pyarrow.dataset as ds
 from lakesoul._lib._utils import _schema_from_metadata_str
 from lakesoul._write import normalize_write_data, validate_write_schema
 from lakesoul.exceptions import AlreadyExistsError
-from lakesoul.io import IOConfig, Writer, WriteResult, merge_blob_option
+from lakesoul.io import FileInfo, IOConfig, Writer, WriteResult, merge_blob_option
 from lakesoul.metadata import (
     NativeMetadataClient,
     PostgresMetadataConfig,
@@ -36,6 +40,8 @@ from .vacuum import maybe_vacuum_after_commit
 if TYPE_CHECKING:
     from lakesoul._lib.vector import VectorIndexConfig
 
+_LOG = logging.getLogger(__name__)
+
 DEFAULT_SCAN_BATCH_SIZE: int = 2**10
 #: Reserved output column carrying the per-row BM25 score when the scan
 #: requests ``text_search_scores=true``.
@@ -43,6 +49,20 @@ TEXT_SEARCH_SCORE_COLUMN = "__lakesoul_text_score"
 #: Reserved output column carrying the per-row index distance when the scan
 #: requests ``vector_search_order_by=true``.
 VECTOR_DISTANCE_COLUMN = "__lakesoul_vector_distance"
+
+
+def _validate_int_option(name: str, value: Any, *, minimum: int | None = None) -> None:
+    """Reject non-integer / out-of-range integer search options early."""
+    if value is None:
+        return
+    # ``numbers.Integral`` accepts the integer types users commonly get from
+    # NumPy/pandas while still rejecting floats, strings and bools.
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise TypeError(f"{name} must be an integer, got {value!r}")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+
+
 PhysicalFormat = Literal["parquet", "vortex", "vortex-compact"]
 #: Table properties that tune the Vortex layout of the columns declared in
 #: ``vector_index_columns``.  Other columns keep the Vortex writer defaults.
@@ -244,6 +264,7 @@ class LakeSoulCatalog:
         max_retry: int = 3,
         namespace: str = "default",
         object_store_options: Mapping[str, str] | None = None,
+        warehouse_prefix: str | None = None,
         _client: Any | None = None,
     ) -> None:
         if not namespace:
@@ -285,6 +306,9 @@ class LakeSoulCatalog:
         self._object_store_options = MappingProxyType(
             _validate_string_mapping("object_store_options", object_store_options or {})
         )
+        if warehouse_prefix is not None and not isinstance(warehouse_prefix, str):
+            raise TypeError("warehouse_prefix must be a string or None")
+        self._warehouse_prefix = warehouse_prefix
 
     @classmethod
     def from_env(
@@ -292,10 +316,12 @@ class LakeSoulCatalog:
         *,
         namespace: str = "default",
         object_store_options: Mapping[str, str] | None = None,
+        warehouse_prefix: str | None = None,
     ) -> LakeSoulCatalog:
         return cls(
             namespace=namespace,
             object_store_options=object_store_options,
+            warehouse_prefix=warehouse_prefix,
             _client=NativeMetadataClient.from_env(),
         )
 
@@ -314,8 +340,20 @@ class LakeSoulCatalog:
         """
         if reuse and self._session is not None and not kwargs:
             return self._session
-        metadata_config = kwargs.pop("metadata_config", self._metadata_config)
-        session = LakeSoulSession(metadata_config=metadata_config, **kwargs)
+        user_kwargs = dict(kwargs)
+        # The catalog's object-store options must reach the query session as
+        # well: otherwise S3/HDFS tables are writable but not searchable (the
+        # session only registers `file://`).  An explicit per-session mapping
+        # still wins.
+        session_options = user_kwargs.pop("object_store_options", None)
+        if session_options is None:
+            session_options = dict(self._object_store_options)
+        if session_options:
+            user_kwargs["object_store_options"] = session_options
+        if "warehouse_prefix" not in user_kwargs and self._warehouse_prefix is not None:
+            user_kwargs["warehouse_prefix"] = self._warehouse_prefix
+        metadata_config = user_kwargs.pop("metadata_config", self._metadata_config)
+        session = LakeSoulSession(metadata_config=metadata_config, **user_kwargs)
         if reuse and not kwargs:
             self._session = session
         return session
@@ -460,8 +498,10 @@ class LakeSoulCatalog:
         ``column``; ``tokenizer``/``with_positions``/``stored`` default if
         omitted, and ``rebuild_mode``/``max_delta_ratio`` control the
         automatic compaction of the text index (defaults ``"auto"``/``1.0``).
-        When a property is present, ``write_arrow`` automatically
-        builds/updates the index.  An index requires an Int64/UInt64
+        Vector indexes are maintained by the deferred worker (writes only
+        commit data); text indexes are updated by ``write_arrow`` unless the
+        generic ``index_maintenance`` property defers them.  An index requires
+        an Int64/UInt64
         ``primary_keys`` column; vector columns must be Float32 with a
         matching dimension, text columns must be Utf8.  The configuration is
         validated here, before any metadata is created.
@@ -496,15 +536,61 @@ class LakeSoulCatalog:
             requested["text"] = text_index
         for kind, value in requested.items():
             spec = _index.index_kind_spec(kind)
-            props[spec.property_key] = json.dumps(
-                _index.normalize_index_configs(kind, value)
-            )
+            configs = _index.normalize_index_configs(kind, value)
+            # Table names, column names and partition/primary-key columns are
+            # case-folded before the schema is stored.  Fold the indexed
+            # column names the same way so a mixed-case schema field does not
+            # fail validation as "column not found".
+            folded_configs = []
+            for config in configs:
+                config = dict(config)
+                config["column"] = _case_fold_identifier(config["column"])
+                folded_configs.append(config)
+            props[spec.property_key] = json.dumps(folded_configs)
         _apply_vector_layout_defaults(props)
         _validate_vector_layout(props)
         if hash_bucket_num is not None:
             props["hashBucketNum"] = str(hash_bucket_num)
         elif normalized_primary_keys and "hashBucketNum" not in props:
             props["hashBucketNum"] = "4"
+
+        # Vector indexes are only maintained by the deferred worker.  A new
+        # declaration therefore defaults to `deferred` and starts unavailable;
+        # the worker (or an explicit build) publishes the availability flag and
+        # source proof once the shards are committed.  `inline` auto-build in
+        # the write path is no longer supported.
+        if "vector_index_columns" in props:
+            maintenance = props.get("vector_index_maintenance")
+            if maintenance is None:
+                props["vector_index_maintenance"] = "deferred"
+            elif not (
+                isinstance(maintenance, str) and maintenance.lower() == "deferred"
+            ):
+                raise ValueError(
+                    "vector_index_maintenance="
+                    f"{maintenance!r} is no longer supported: vector indexes "
+                    "are maintained by the deferred worker; omit the property "
+                    "to use the deferred default"
+                )
+            # The maintenance worker only reconciles balanced tables; making
+            # this the default is what lets a plain deferred declaration be
+            # picked up without an extra table property.
+            if "vector_maintenance_mode" not in props:
+                props["vector_maintenance_mode"] = "balanced"
+
+        # A deferred declaration starts without an index.  Mark it explicitly
+        # unavailable (as the DataFusion `CREATE TABLE` path does) so the
+        # planner cannot push an `ORDER BY <distance> LIMIT k` query into a
+        # vector index that has not been built yet; the explicit build drivers
+        # publish `vector_index_available = true` once the shards are committed.
+        if _index.configured_index_kinds(props):
+            maintenance = props.get("vector_index_maintenance")
+            if (
+                isinstance(maintenance, str)
+                and maintenance.lower() == "deferred"
+                and "vector_index_available" not in props
+            ):
+                props["vector_index_available"] = False
 
         # Fail before creating any metadata: every configured index is
         # validated against the schema and the primary keys.
@@ -1023,15 +1109,24 @@ class LakeSoulTable:
             raise ValueError(
                 f"column {column!r} is not declared in vector_index_columns"
             )
+        if metric is not None and str(metric).upper() not in (
+            "L2",
+            "IP",
+            "INNERPRODUCT",
+        ):
+            raise ValueError(f"metric must be 'L2' or 'IP', got {metric!r}")
         resolved_metric = metric if metric is not None else config.get("metric", "L2")
         resolved_metric = (
             "IP" if str(resolved_metric).upper() in ("IP", "INNERPRODUCT") else "L2"
         )
+        _validate_int_option("top_k", top_k, minimum=1)
         if int(top_k) < 1:
             raise ValueError("top_k must be >= 1")
         values = [float(value) for value in query]
         if not values:
             raise ValueError("query must not be empty")
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("query vector must contain only finite numbers")
         expected_dim = config.get("dim")
         if expected_dim is not None and len(values) != int(expected_dim):
             raise ValueError(
@@ -1110,6 +1205,85 @@ class LakeSoulTable:
         )
         return sql
 
+    def _native_id_only_search(
+        self,
+        query: Sequence[float],
+        session: LakeSoulSession,
+        *,
+        column: str | None,
+        top_k: int,
+        metric: str | None,
+        rerank: str,
+        nprobe: int | None,
+        exact_overfetch: int | None,
+        columns: Sequence[str] | None,
+        to: OutputFormat | None,
+    ) -> Any | None:
+        """Serve a primary-key-only single query from the native batch entry.
+
+        The SQL search path and the native batch entry share the same index
+        window, so for a projection of just ``id`` the native entry (with
+        ``nq=1``) is the most direct route: it skips SQL planning and payload
+        columns entirely.  Anything the native entry does not cover - filters,
+        pinned snapshots/tags, distance output or payload columns - returns
+        ``None`` so the caller keeps the SQL path.
+        """
+        if rerank not in ("index", "exact"):
+            return None
+        if not (
+            self.primary_keys == ("id",)
+            and "id" in self.schema.names
+            and pa.types.is_int64(self.schema.field("id").type)
+            and hasattr(session, "batch_search")
+        ):
+            return None
+        sql, resolved_column, resolved_metric = self._vector_search_sql(
+            query,
+            column=column,
+            top_k=top_k,
+            metric=metric,
+            columns=columns,
+        )
+        del sql
+        table_names = [field.name for field in self.schema]
+        if columns is None:
+            selected = [name for name in table_names if name != resolved_column]
+        else:
+            selected = [str(name) for name in columns]
+            unknown = [name for name in selected if name not in table_names]
+            if unknown:
+                raise ValueError(
+                    f"unknown column(s) in columns: {unknown}; the table has "
+                    f"{table_names}"
+                )
+        if selected != ["id"]:
+            return None
+        requested_nprobe = nprobe if nprobe is not None else session.nprobe
+        _validate_int_option("nprobe", requested_nprobe, minimum=1)
+        overfetch = 2 if exact_overfetch is None else int(exact_overfetch)
+        if overfetch < 1:
+            raise ValueError("exact_overfetch must be >= 1")
+        try:
+            result = session.batch_search(
+                self.name,
+                [list(query)],
+                namespace=self.namespace,
+                column=resolved_column,
+                top_k=int(top_k),
+                nprobe=int(requested_nprobe),
+                parallelism=1,
+                batch_size=0,
+                exact=rerank == "exact",
+                exact_overfetch=overfetch,
+                metric=resolved_metric,
+            )
+        except Exception:  # noqa: BLE001 - keep the SQL path for any native miss
+            return None
+        ids = result.ids[0] if result.ids else []
+        return convert(
+            pa.table({"id": pa.array(ids, type=self.schema.field("id").type)}), to
+        )
+
     def search(
         self,
         query: Sequence[float],
@@ -1182,6 +1356,21 @@ class LakeSoulTable:
             )
         query_session = self._search_session(session)
         pinned = snapshot is not None or tag is not None or as_of is not None
+        if not pinned and filter is None and not with_distance:
+            native = self._native_id_only_search(
+                query,
+                query_session,
+                column=column,
+                top_k=top_k,
+                metric=metric,
+                rerank=rerank,
+                nprobe=nprobe,
+                exact_overfetch=exact_overfetch,
+                columns=columns,
+                to=to,
+            )
+            if native is not None:
+                return native
         alias: str | None = None
         if pinned:
             alias = query_session.register_snapshot(
@@ -1205,6 +1394,8 @@ class LakeSoulTable:
             options: dict[str, object] = {}
             if rerank != "auto":
                 options["rerank"] = rerank
+            _validate_int_option("nprobe", nprobe, minimum=1)
+            _validate_int_option("exact_overfetch", exact_overfetch, minimum=1)
             if nprobe is not None:
                 options["nprobe"] = int(nprobe)
             if exact_overfetch is not None:
@@ -1215,6 +1406,90 @@ class LakeSoulTable:
         finally:
             if alias is not None:
                 query_session.unregister(alias)
+
+    def warmup_vector_index(
+        self,
+        *,
+        column: str | None = None,
+        query: Sequence[float] | None = None,
+        nprobe: int = 16,
+        session: LakeSoulSession | None = None,
+    ) -> dict[str, Any]:
+        """Warm this table's vector index into the session caches.
+
+        Runs one real search with a small ``nprobe`` (default 16) and discards
+        the rows: it resolves the snapshot, loads the selector/shard index and
+        fills the lazy cluster/snapshot caches, so the first user query does not
+        pay the cold-load cost. The warmup uses the same engine and parameters
+        as :meth:`search`; it never changes the index or any query semantics.
+
+        Args:
+            column: Vector column; defaults to the first declared index column.
+            query: Optional query vector; defaults to zeros with the index dim.
+            nprobe: Clusters probed during warmup (small on purpose).
+            session: Session to warm; defaults to the catalog's session.
+
+        Returns:
+            ``{"status": "ok", "column": ..., "dim": ..., "latency_ms": ...}``.
+        """
+        configs: list[dict[str, Any]] = []
+        raw_configs = self.properties.get("vector_index_columns")
+        if raw_configs:
+            try:
+                parsed = (
+                    json.loads(raw_configs)
+                    if isinstance(raw_configs, str)
+                    else raw_configs
+                )
+                if isinstance(parsed, dict):
+                    parsed = [parsed]
+                if isinstance(parsed, list):
+                    configs = [item for item in parsed if isinstance(item, dict)]
+            except (TypeError, ValueError):
+                configs = []
+        if column is None:
+            if not configs:
+                raise ValueError(
+                    "table has no vector index column; pass column explicitly"
+                )
+            column = str(configs[0].get("column"))
+        dim: int | None = None
+        for config in configs:
+            if str(config.get("column")) == column:
+                try:
+                    dim = int(config["dim"])
+                except (KeyError, TypeError, ValueError):
+                    dim = None
+        if dim is None:
+            field = self.schema.field(column)
+            field_type = field.type
+            if pa.types.is_fixed_size_list(field_type):
+                dim = field_type.list_size
+            elif pa.types.is_list(field_type) or pa.types.is_large_list(field_type):
+                raise ValueError(
+                    f"cannot infer the dimension of vector column {column!r}; "
+                    "pass query explicitly"
+                )
+            else:
+                raise ValueError(f"column {column!r} is not a fixed-size vector column")
+        warmup_query = (
+            [float(value) for value in query] if query is not None else [0.0] * int(dim)
+        )
+        started = time.perf_counter()
+        self.search(
+            warmup_query,
+            column=column,
+            top_k=1,
+            rerank="index",
+            nprobe=nprobe,
+            session=session,
+        )
+        return {
+            "status": "ok",
+            "column": column,
+            "dim": int(dim),
+            "latency_ms": round((time.perf_counter() - started) * 1000.0, 1),
+        }
 
     @staticmethod
     def _identifier_pattern(name: str) -> str:
@@ -1331,6 +1606,12 @@ class LakeSoulTable:
         if queries is None or len(queries) == 0:
             return BatchSearchResult(ids=[])
         values = [[float(value) for value in query] for query in queries]
+        _validate_int_option("top_k", top_k, minimum=1)
+        _validate_int_option("nprobe", nprobe, minimum=1)
+        _validate_int_option("exact_overfetch", exact_overfetch, minimum=1)
+        _validate_int_option("parallelism", parallelism, minimum=1)
+        if any(not math.isfinite(value) for query in values for value in query):
+            raise ValueError("query vectors must contain only finite numbers")
         dimensions = {len(query) for query in values}
         if len(dimensions) > 1:
             raise ValueError(
@@ -1357,7 +1638,7 @@ class LakeSoulTable:
                     )
         requested_nprobe = nprobe if nprobe is not None else query_session.nprobe
         exact = rerank == "exact"
-        overfetch = 10 if exact_overfetch is None else int(exact_overfetch)
+        overfetch = 2 if exact_overfetch is None else int(exact_overfetch)
         if overfetch < 1:
             raise ValueError("exact_overfetch must be >= 1")
         if batch_size < 0:
@@ -1569,6 +1850,16 @@ class LakeSoulTable:
         auto_build_vector_index: bool = True,
         auto_build_index: bool | None = None,
     ) -> WriteResult:
+        """Write Arrow data and publish its files.
+
+        Vector index maintenance is deferred: this call only commits data, and
+        the maintenance worker (or an explicit ``build_vector_index``) publishes
+        the index later.  Configured text indexes are still updated here.
+
+        ``auto_build_vector_index``/``auto_build_index`` are kept for source
+        compatibility and now only gate text-index auto maintenance; vector
+        writes never build an index in the write path.
+        """
         # ``auto_build_index`` is the generic spelling; the vector-named
         # parameter is kept working for existing callers.
         auto_build = (
@@ -1630,29 +1921,33 @@ class LakeSoulTable:
         return result
 
     def _auto_build_after_write(self, result: WriteResult) -> None:
-        """Build/update configured indexes for a freshly written ``result``.
-
-        Only files that physically contain an indexed column contribute to
-        that column's incremental delta update. Sparse writes that omit it
-        leave the existing index untouched. Raises on any shard failure.
-        """
+        """Update configured indexes for an already committed write."""
         file_infos = list(result.files)
         if not file_infos:
             return
-        for kind in _index.configured_index_kinds(self.properties):
-            if _index.find_index_kind_spec(kind) is None:
+        properties = self.properties
+        for kind in _index.configured_index_kinds(properties):
+            if kind == "vector":
+                # Deferred-only: the maintenance worker owns catch-up and
+                # local folding; the write path never builds the vector index.
                 continue
-            for config in _index.table_index_configs(self, kind):
-                column = config["column"]
-                column_files = [
-                    file_info
-                    for file_info in file_infos
-                    if column in file_info.existing_columns
-                ]
-                if column_files:
-                    _index.incremental_build_index(
-                        kind, table=self, file_infos=column_files, column=column
-                    )
+            self._auto_build_index_kind(kind, file_infos)
+
+    def _auto_build_index_kind(self, kind: str, file_infos: list[FileInfo]) -> None:
+        if _index.find_index_kind_spec(kind) is None:
+            return
+        for config in _index.table_index_configs(self, kind):
+            column = config["column"]
+            # Sparse writes contribute only columns present in their files.
+            column_files = [
+                file_info
+                for file_info in file_infos
+                if column in file_info.existing_columns
+            ]
+            if column_files:
+                _index.incremental_build_index(
+                    kind, table=self, file_infos=column_files, column=column
+                )
 
     def write_ray(
         self,
@@ -1703,11 +1998,12 @@ class LakeSoulTable:
     ) -> WriteResult:
         """Write a Daft DataFrame (distributed).
 
-        If the table declares ``*_index_columns`` properties, the configured
-        indexes are built/updated automatically after the write commits via a
-        distributed ``@daft.cls`` actor-pool UDF over the new files, grouped
-        by (partition, hash bucket); drifted shards are compacted afterwards.
-        Pass ``auto_build_vector_index=False`` to skip.
+        If the table declares text index properties, they are updated after
+        the write commits via a distributed ``@daft.cls`` actor-pool UDF over
+        the new files.  Vector maintenance is deferred-only: the daft write
+        never builds the vector index, which the maintenance worker publishes
+        later.  Pass ``auto_build_vector_index=False`` to skip the text
+        actor-pool update.
         """
         from lakesoul.daft import write_lakesoul
 
@@ -1917,7 +2213,13 @@ class LakeSoulTable:
         """
         from .vector_index import declare_vector_index as _declare
 
-        _declare(self.name, self.namespace, [dict(config) for config in configs])
+        folded = []
+        for config in configs:
+            config = dict(config)
+            config["column"] = _case_fold_identifier(config["column"])
+            folded.append(config)
+        _validate_vector_index_configs(folded, self.schema, self.primary_keys)
+        _declare(self.name, self.namespace, folded)
         self._table_info = self._catalog.table(
             self.name, namespace=self.namespace
         )._table_info
@@ -1928,26 +2230,44 @@ class LakeSoulTable:
         *,
         column: str,
         dim: int,
-        nlist: int = 1024,
-        total_bits: int = 7,
-        metric: str = "L2",
-        rotator_type: str = "FhtKac",
-        seed: int = 42,
-        use_faster_config: bool = True,
+        nlist: int | None = None,
+        total_bits: int | None = None,
+        metric: str | None = None,
+        rotator_type: str | None = None,
+        seed: int | None = None,
+        use_faster_config: bool | None = None,
         partition_desc: str | None = None,
         partitions: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Re-declare and rebuild a dropped vector index."""
+        """Re-declare and rebuild a dropped vector index.
+
+        Parameters left as ``None`` keep the current declaration's value (for
+        example an ``IP`` index stays ``IP`` instead of silently becoming
+        ``L2``).  When no declaration exists (the drop removed it), the usual
+        defaults apply.
+        """
+        folded_column = _case_fold_identifier(column)
+        existing = self._vector_config_for(folded_column) or {}
+
+        def keep(value: Any, key: str, default: Any) -> Any:
+            return value if value is not None else existing.get(key, default)
+
         config = {
-            "column": column,
+            "column": folded_column,
             "dim": dim,
-            "nlist": nlist,
-            "total_bits": total_bits,
-            "metric": metric,
-            "rotator_type": rotator_type,
-            "seed": seed,
-            "use_faster_config": use_faster_config,
+            "nlist": int(keep(nlist, "nlist", 1024)),
+            "total_bits": int(keep(total_bits, "total_bits", 7)),
+            "metric": keep(metric, "metric", "L2"),
+            "rotator_type": keep(rotator_type, "rotator_type", "FhtKac"),
+            "seed": int(keep(seed, "seed", 42)),
+            "use_faster_config": bool(
+                keep(use_faster_config, "use_faster_config", True)
+            ),
         }
+        if "rebuild_mode" in existing:
+            config["rebuild_mode"] = existing["rebuild_mode"]
+        if "max_delta_ratio" in existing:
+            config["max_delta_ratio"] = existing["max_delta_ratio"]
         self.declare_vector_index([config])
         return self.rebuild_vector_index(
             column=column,
@@ -1970,6 +2290,88 @@ class LakeSoulTable:
                 catalog=self._catalog, table=self
             ),
         )
+
+    def gc_vector_index_objects(
+        self,
+        *,
+        column: str | None = None,
+        partitions: Sequence[str] | Mapping[str, str] | None = None,
+        grace_seconds: float = 300.0,
+        keep_generations: int = 1,
+    ) -> dict[str, Any]:
+        """Reclaim superseded vector-index generations of this table.
+
+        A compaction publishes a new generation and keeps the previous ones in
+        ``_vector_index/...``; this sweep deletes the generations the current
+        commit no longer references (respecting pins/leases, the
+        ``grace_seconds`` reader window and ``keep_generations``). Run it after
+        a compaction, in a maintenance window or from the background
+        maintenance job, so the index directory does not grow by one generation
+        per rebuild. Rows are unaffected: only index-derived objects are
+        removed.
+
+        Args:
+            column: vector column to sweep; ``None`` sweeps every declared
+                vector column.
+            partitions: partition descriptors (or a partition-column mapping);
+                ``None`` sweeps every partition.
+            grace_seconds: reader-protection period before object deletion.
+            keep_generations: number of recent generations to keep.
+        """
+        from .vector_index import gc_vector_index_objects as _gc
+
+        if partitions is not None and not isinstance(partitions, (list, tuple, set)):
+            partitions = [self._partition_desc(partitions)]
+        elif partitions is not None:
+            partitions = list(partitions)
+        configs = _index.table_index_configs(self, "vector")
+        columns = (
+            [column] if column is not None else [entry["column"] for entry in configs]
+        )
+        if not columns:
+            raise ValueError(
+                f"Table '{self.name}' declares no vector index column to sweep."
+            )
+        store_config = _index.default_object_store_config(
+            catalog=self._catalog, table=self
+        )
+        results = [
+            _gc(
+                self.name,
+                self.namespace,
+                column=vector_column,
+                partitions=partitions,
+                grace_seconds=grace_seconds,
+                keep_generations=keep_generations,
+                store_config=store_config,
+            )
+            for vector_column in columns
+        ]
+        if len(results) == 1:
+            return results[0]
+        totals: dict[str, Any] = {
+            "status": "ok",
+            "table_name": self.name,
+            "namespace": self.namespace,
+            "columns": columns,
+            "shards_scanned": 0,
+            "commits_deleted": 0,
+            "objects_deleted": 0,
+            "bytes_deleted": 0,
+            "orphan_shards_deleted": 0,
+            "details": [],
+        }
+        for report in results:
+            for key in (
+                "shards_scanned",
+                "commits_deleted",
+                "objects_deleted",
+                "bytes_deleted",
+                "orphan_shards_deleted",
+            ):
+                totals[key] += int(report.get(key, 0) or 0)
+            totals["details"].extend(report.get("details", []))
+        return totals
 
     def rebuild_vector_index(
         self,
@@ -2462,7 +2864,10 @@ class LakeSoulScan:
         reader_options = dict(self._reader_options)
         # CDC tables: the native reader drops delete tombstones after the
         # merge-on-read merge, so forward the configured change column.
-        cdc_column = dict(self._table.properties).get("cdc_change_column")
+        properties = dict(self._table.properties)
+        cdc_column = properties.get("lakesoul_cdc_change_column") or properties.get(
+            "cdc_change_column"
+        )
         if cdc_column:
             reader_options.setdefault("cdc_column", str(cdc_column))
         # Blob columns are materialized by the native reader; forward the
@@ -2894,13 +3299,27 @@ def _validate_vector_index_configs(
                 f"vector index column '{column}': configured dim {cfg['dim']} "
                 f"does not match schema FixedSizeList size {list_size}"
             )
-        # Only 1/3/7-bit RaBitQ widths have an estimator kernel; the native
-        # builder rejects the rest too, but failing here keeps the error
-        # before any metadata is created.
-        if cfg.get("total_bits", 7) not in (1, 3, 7):
+        # RaBitQ estimator kernels cover 1..=9 total bits (0..=8 ex-code
+        # bits); dedicated SIMD kernels exist for 1/3/7 and the generic
+        # AVX-512 path handles the other widths.
+        total_bits = cfg.get("total_bits", 7)
+        if not isinstance(total_bits, int) or not 1 <= total_bits <= 9:
             raise ValueError(
-                f"vector index column '{column}': total_bits must be 1, 3 or 7 "
+                f"vector index column '{column}': total_bits must be in 1..=9 "
                 f"(got {cfg.get('total_bits')})"
+            )
+        rotator = str(cfg.get("rotator_type", "FhtKac")).upper()
+        if rotator not in ("FHTKAC", "FHT", "MATRIX"):
+            raise ValueError(
+                f"vector index column '{column}': rotator_type must be 'FhtKac' "
+                f"or 'Matrix' (got {cfg.get('rotator_type')!r})"
+            )
+        if rotator == "MATRIX" and int(cfg["dim"]) % 16 != 0:
+            # The Matrix rotator's SIMD kernel asserts an aligned dimension;
+            # reject it here instead of letting the native build panic.
+            raise ValueError(
+                f"vector index column '{column}': rotator_type 'Matrix' "
+                f"requires dim to be a multiple of 16 (got {cfg['dim']})"
             )
 
 

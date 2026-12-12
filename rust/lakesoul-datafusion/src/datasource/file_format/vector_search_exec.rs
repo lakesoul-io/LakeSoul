@@ -15,7 +15,7 @@
 
 use lakesoul_common::misc::SecretMap;
 use std::fmt::Formatter;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
@@ -32,7 +32,7 @@ use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, Partitioning,
     PlanProperties, SendableRecordBatchStream,
-    metrics::{ExecutionPlanMetricsSet, MetricsSet},
+    metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet},
     stream::RecordBatchStreamAdapter,
 };
 use object_store::path::Path as StorePath;
@@ -52,13 +52,20 @@ use lakesoul_io::index::IndexLease;
 use lakesoul_io::index::commit::ResolvedIndex;
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
 use lakesoul_io::reader::{LakeSoulReader, SyncSendableMutableLakeSoulReader};
+use lakesoul_io::session::LakeSoulIOSession;
 use lakesoul_io::vector::search::{
-    LoadedShard, VectorHit, cached_typed_shard_for_store, load_typed_shard,
+    LoadedShard, OPTION_KEY_VECTOR_SHARD_IDENTITY, PreparedShardExclusions, VectorHit,
+    VectorShardIdentity, VectorShardLoadEvent, cached_typed_shard_for_store,
+    load_typed_shard_with_strategy,
 };
 use lakesoul_metadata::index_catalog::{
-    IndexCommitView, VectorCatalog, VectorSegmentEntry,
+    IndexCommitView, IndexReadLeaseGuard, VectorCatalog, VectorSegmentEntry,
 };
-use lakesoul_vector::{IndexKey, SegmentEntry};
+use lakesoul_metadata::index_source::{
+    INDEX_SOURCE_PROTOCOL_VERSION, IndexSourceHeadToken, IndexSourceSnapshot,
+    canonical_source_path,
+};
+use lakesoul_vector::{IndexHeader, IndexKey, SegmentEntry};
 
 use crate::udf::vector_search_marker::{LakeSoulVectorSearchConfig, VectorSearchRequest};
 
@@ -73,18 +80,174 @@ struct CachedSnapshotShard {
     covered: Vec<String>,
     view: Arc<IndexCommitView<VectorSegmentEntry>>,
     shard: LoadedShard,
+    /// Immutable source evidence bound to `view`; absent for legacy snapshots.
+    source_proof: Option<IndexSourceSnapshot>,
+    pending_tail: Option<Arc<crate::vector_pending_tail::PendingTail>>,
+    prepared_exclusions: Option<Arc<PreparedShardExclusions>>,
+}
+
+#[derive(Clone)]
+enum ProbeExclusions {
+    Prepared(Arc<PreparedShardExclusions>),
+    Keyed(Arc<std::collections::HashSet<IndexKey>>),
+}
+
+/// Dynamic primary head fence for immutable evidence already validated on a
+/// cache miss. Callers must also match the complete planned source cache key.
+fn verified_source_bound_head_matches(
+    vector_index_epoch: u64,
+    expected_native_version: i32,
+    view: &IndexCommitView<VectorSegmentEntry>,
+    proof: &IndexSourceSnapshot,
+    head: &IndexSourceHeadToken,
+) -> bool {
+    let Ok(epoch) = i64::try_from(vector_index_epoch) else {
+        return false;
+    };
+    proof.protocol_version == INDEX_SOURCE_PROTOCOL_VERSION
+        && proof.visibility_complete
+        && head.visibility_complete
+        && head.table_guard_current
+        && head.protocol_version == Some(INDEX_SOURCE_PROTOCOL_VERSION)
+        && head.commit_id == view.commit_id
+        && i64::try_from(view.generation).ok() == Some(head.generation)
+        && i64::try_from(view.version).ok() == Some(head.version)
+        && proof.index_epoch == epoch
+        && head.index_epoch == Some(epoch)
+        && head.source_partition_version == Some(proof.source_partition_version)
+        && head.current_partition_version == Some(expected_native_version)
+        && head.codebook_id.as_deref() == Some(proof.codebook_id.as_str())
+}
+
+/// Full immutable evidence check on cold loads and in unit tests.
+fn verified_source_base_matches(
+    expected_prefix: &str,
+    identity: Option<&VectorShardIdentity>,
+    column: &str,
+    vector_index_epoch: u64,
+    view: &IndexCommitView<VectorSegmentEntry>,
+    proof: Option<&IndexSourceSnapshot>,
+    head: &IndexSourceHeadToken,
+) -> bool {
+    let (Some(identity), Some(proof)) = (identity, proof) else {
+        return false;
+    };
+    let Ok(vector_index_epoch) = i64::try_from(vector_index_epoch) else {
+        return false;
+    };
+    if proof.validate().is_err()
+        || proof.protocol_version != INDEX_SOURCE_PROTOCOL_VERSION
+        || !proof.visibility_complete
+        || !head.visibility_complete
+        || !head.table_guard_current
+        || head.protocol_version != Some(INDEX_SOURCE_PROTOCOL_VERSION)
+        || head.commit_id != view.commit_id
+        || i64::try_from(view.generation).ok() != Some(head.generation)
+        || i64::try_from(view.version).ok() != Some(head.version)
+        || proof.index_epoch != vector_index_epoch
+        || head.index_epoch != Some(vector_index_epoch)
+        || head.source_partition_version != Some(proof.source_partition_version)
+        || head.codebook_id.as_deref() != Some(proof.codebook_id.as_str())
+        || proof.column != column
+        || proof.partition_desc != identity.partition_desc
+        || proof.bucket_id != identity.bucket_id
+    {
+        return false;
+    }
+
+    let Some(identity_table_path) =
+        canonical_source_path(&identity.table_root)
+            .ok()
+            .map(|path| {
+                let trimmed = path.trim_end_matches('/');
+                if trimmed.is_empty() { "/" } else { trimmed }.to_string()
+            })
+    else {
+        return false;
+    };
+    if identity_table_path != proof.table_path {
+        return false;
+    }
+    let Ok(identity_prefix) = identity.prefix_for_column(column) else {
+        return false;
+    };
+    let Ok(proof_prefix) = lakesoul_io::index::prefix::canonical_index_prefix(
+        &proof.table_path,
+        &proof.partition_desc,
+        proof.bucket_id,
+        IndexKind::Vector,
+        column,
+    ) else {
+        return false;
+    };
+    identity_prefix == expected_prefix && proof_prefix == expected_prefix
+}
+
+fn verified_source_proof_matches(
+    expected_prefix: &str,
+    active_files: &[String],
+    identity: Option<&VectorShardIdentity>,
+    column: &str,
+    vector_index_epoch: u64,
+    view: &IndexCommitView<VectorSegmentEntry>,
+    proof: Option<&IndexSourceSnapshot>,
+    head: &IndexSourceHeadToken,
+) -> bool {
+    let Some(proof) = proof else {
+        return false;
+    };
+    if !verified_source_base_matches(
+        expected_prefix,
+        identity,
+        column,
+        vector_index_epoch,
+        view,
+        Some(proof),
+        head,
+    ) || head.current_partition_version != Some(proof.source_partition_version)
+    {
+        return false;
+    }
+    let mut canonical_active_files = Vec::with_capacity(active_files.len());
+    for file in active_files {
+        let Ok(path) = canonical_source_path(file) else {
+            return false;
+        };
+        canonical_active_files.push(path);
+    }
+    proof.source_files.len() == canonical_active_files.len()
+        && proof
+            .source_files
+            .iter()
+            .zip(canonical_active_files)
+            .enumerate()
+            .all(|(order, (source_file, active_path))| {
+                source_file.path == active_path
+                    && source_file.logical_file_order == order as u64
+            })
 }
 
 /// Distinct data-file names covered by a shard commit.
 fn covered_file_names(view: &IndexCommitView<VectorSegmentEntry>) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut covered = Vec::new();
-    for segment in &view.segments {
-        for file in &segment.data_files {
-            let name = file.rsplit('/').next().unwrap_or(file).to_string();
-            if seen.insert(name.clone()) {
-                covered.push(name);
-            }
+    // Source-proof commits record coverage once at the commit level and clear
+    // the per-segment copies (a rebuild would otherwise duplicate every path
+    // per cluster).  Prefer the commit list; legacy commits only carry the
+    // per-segment lists.
+    let commit_level = view.covered_files.as_deref().unwrap_or(&[]);
+    let file_paths: Vec<&str> = if commit_level.is_empty() {
+        view.segments
+            .iter()
+            .flat_map(|segment| segment.data_files.iter().map(String::as_str))
+            .collect()
+    } else {
+        commit_level.iter().map(|file| file.path.as_str()).collect()
+    };
+    for file in file_paths {
+        let name = file.rsplit('/').next().unwrap_or(file).to_string();
+        if seen.insert(name.clone()) {
+            covered.push(name);
         }
     }
     covered
@@ -103,6 +266,10 @@ struct CachedSnapshot {
     /// Keeps the allocation identity in the cache key from being reused.
     _store: Arc<dyn object_store::ObjectStore>,
     shards: Vec<CachedSnapshotShard>,
+    /// Exact commit protection for every snapshot, including legacy cached
+    /// lazy shards. The historical field name also serves the verified path.
+    verified_read_guard:
+        Option<Arc<lakesoul_metadata::index_catalog::IndexReadLeaseGuard>>,
     bytes: usize,
 }
 
@@ -141,6 +308,10 @@ fn snapshot_cache_enabled() -> bool {
     !std::env::var("LAKESOUL_VECTOR_SNAPSHOT_CACHE").is_ok_and(|value| value == "0")
 }
 
+fn prepared_exclusions_enabled() -> bool {
+    !std::env::var("LAKESOUL_VECTOR_PREPARED_EXCLUSIONS").is_ok_and(|value| value == "0")
+}
+
 fn snapshot_cache_get(key: &str) -> Option<Arc<CachedSnapshot>> {
     let cache = SNAPSHOT_CACHE
         .lock()
@@ -163,6 +334,14 @@ pub(crate) fn invalidate_snapshot_prefix(prefix: &str) {
             .iter()
             .any(|slot| slot.prefix.trim_end_matches('/') == target)
     });
+}
+
+/// Drop cached snapshots (and their read-lease guards) so maintenance can GC
+/// a rebuilt generation in the same process instead of waiting for the TTL.
+pub fn clear_snapshot_cache() {
+    if let Ok(mut cache) = SNAPSHOT_CACHE.lock() {
+        cache.clear();
+    }
 }
 
 fn snapshot_cache_put(entry: Arc<CachedSnapshot>) {
@@ -199,6 +378,8 @@ pub struct LakeSoulVectorSearchExec {
     partition_cols: Vec<(String, DataType)>,
     /// One group of files (one partition/bucket) per partition of the scan.
     file_groups: Vec<Vec<PartitionedFile>>,
+    /// Metadata identities in the same order as `file_groups`, when supplied.
+    shard_identities: Option<Vec<VectorShardIdentity>>,
     /// Values of the partition columns for each file group (aligned with
     /// `partition_cols`).
     partition_values: Vec<Vec<ScalarValue>>,
@@ -229,13 +410,124 @@ pub struct LakeSoulVectorSearchExec {
     fetch_limit: Option<usize>,
     /// Catalog used to resolve index commits and hold reader leases.
     catalog: VectorCatalog,
+    #[cfg(test)]
+    reject_index_metadata: bool,
     /// Table `vector_index_epoch`; part of the snapshot cache key so a plan
     /// from before a drop cannot reuse the dropped index.
     vector_index_epoch: u64,
+    /// Require a current source publication proof for the PK/index-order path.
+    verified_source_mode: bool,
+    verified_fallback_schema: Option<SchemaRef>,
+    query_source: Option<Arc<crate::vector_query_source::VectorQuerySource>>,
+    source_client: Option<crate::vector_query_source::VectorSourceClient>,
+    /// Opt in to one bounded statement for exact source proofs of cold views.
+    batch_source_proofs_enabled: bool,
+    /// Explicit vector-only attribution. It never changes a gate or a read.
+    diagnostics_enabled: bool,
+    diagnostic_counters: OnceLock<Box<[OnceLock<Count>; VectorDiagnostic::COUNT]>>,
     /// Runtime metrics.
     metrics: ExecutionPlanMetricsSet,
     /// Plan properties.
     properties: Arc<PlanProperties>,
+}
+
+// Rejections describe attempts, including retries, not successful MOR reads.
+// Keep names static and never label a metric with a table, prefix, or error.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+#[allow(dead_code)] // diagnostic names are kept for trace stability even if a path is inactive
+enum VectorDiagnostic {
+    Snapshot,
+    Heads,
+    Pin,
+    PayloadLoad,
+    TailRead,
+    Probe,
+    SnapshotHit,
+    SnapshotMiss,
+    PayloadHit,
+    PayloadMiss,
+    PinConflict,
+    HeadReadFailed,
+    IndexHeadMissing,
+    SourceProofMissing,
+    SourceProofMismatch,
+    CurrentPlanMoved,
+    NativeCaptureUnavailable,
+    NativeRecheckUnavailable,
+    TailAdmissionRejected,
+    TailWorkFailed,
+    TailReadTimeout,
+    PinUnusable,
+    PayloadUnsupported,
+    ViewResolve,
+    ProofLookup,
+    NativeCapture,
+    NativeRecheck,
+    MutationLoad,
+    EagerSegmentLoadAndAssembly,
+    EagerShardLoaderStarted,
+    LazyShardLoaderStarted,
+}
+
+impl VectorDiagnostic {
+    const COUNT: usize = Self::LazyShardLoaderStarted as usize + 1;
+
+    fn name(self) -> &'static str {
+        use VectorDiagnostic::*;
+        match self {
+            Snapshot => "vector_diag_snapshot_ns",
+            Heads => "vector_diag_heads_ns",
+            Pin => "vector_diag_pin_ns",
+            PayloadLoad => "vector_diag_payload_load_ns",
+            TailRead => "vector_diag_tail_read_ns",
+            Probe => "vector_diag_probe_ns",
+            SnapshotHit => "vector_diag_snapshot_cache_hit",
+            SnapshotMiss => "vector_diag_snapshot_cache_miss",
+            PayloadHit => "vector_diag_payload_cache_hit",
+            PayloadMiss => "vector_diag_payload_cache_miss",
+            PinConflict => "vector_diag_pin_conflict",
+            HeadReadFailed => "vector_diag_reject_head_read_failed",
+            IndexHeadMissing => "vector_diag_reject_index_head_missing",
+            SourceProofMissing => "vector_diag_reject_source_proof_missing",
+            SourceProofMismatch => "vector_diag_reject_source_proof_mismatch",
+            CurrentPlanMoved => "vector_diag_reject_current_plan_moved",
+            NativeCaptureUnavailable => "vector_diag_reject_native_capture_unavailable",
+            NativeRecheckUnavailable => "vector_diag_reject_native_recheck_unavailable",
+            TailAdmissionRejected => "vector_diag_reject_tail_admission",
+            TailWorkFailed => "vector_diag_reject_tail_work_failed",
+            TailReadTimeout => "vector_diag_reject_tail_read_timeout",
+            PinUnusable => "vector_diag_reject_pin_unusable",
+            PayloadUnsupported => "vector_diag_reject_payload_unsupported",
+            ViewResolve => "vector_diag_view_resolve_ns",
+            ProofLookup => "vector_diag_proof_lookup_ns",
+            NativeCapture => "vector_diag_native_capture_ns",
+            NativeRecheck => "vector_diag_native_recheck_ns",
+            MutationLoad => "vector_diag_mutation_load_ns",
+            EagerSegmentLoadAndAssembly => {
+                "vector_diag_eager_segment_load_and_assembly_ns"
+            }
+            EagerShardLoaderStarted => "vector_diag_eager_shard_loader_started",
+            LazyShardLoaderStarted => "vector_diag_lazy_shard_loader_started",
+        }
+    }
+}
+
+/// A cumulative diagnostic timer. Nested stages overlap and must not be summed
+/// into an alternative SQL duration. Disabled plans do not read the clock or
+/// register a metric.
+struct VectorDiagnosticTimer {
+    started: Option<std::time::Instant>,
+    counter: Option<datafusion::physical_plan::metrics::Count>,
+}
+
+impl Drop for VectorDiagnosticTimer {
+    fn drop(&mut self) {
+        if let (Some(started), Some(counter)) = (&self.started, &self.counter) {
+            counter
+                .add(usize::try_from(started.elapsed().as_nanos()).unwrap_or(usize::MAX));
+        }
+    }
 }
 
 /// Path arithmetic of one bucket group, computed once per query.
@@ -244,6 +536,64 @@ struct GroupFiles {
     table_prefix: String,
     /// `(index_prefix, hash_bucket)` of every searched index column.
     index_prefixes: Vec<(String, u32)>,
+    shard_identity: Option<VectorShardIdentity>,
+}
+
+impl GroupFiles {
+    fn try_new(
+        files: &[PartitionedFile],
+        object_store_url: &ObjectStoreUrl,
+        vector_search: &VectorSearchRequest,
+        shard_identity: Option<&VectorShardIdentity>,
+    ) -> DFResult<Self> {
+        let file_uris = files
+            .iter()
+            .map(|f| file_uri(object_store_url, &f.object_meta.location))
+            .collect::<Vec<_>>();
+        let first = file_uris.first().ok_or_else(|| {
+            DataFusionError::Internal("empty vector-search file group".into())
+        })?;
+        let table_prefix = shard_identity
+            .map(|identity| identity.table_root.clone())
+            .unwrap_or_else(|| derive_prefix(first));
+        // Every searched column contributes its shard prefixes; a prefix is
+        // resolved (and leased) once even when it appears twice.
+        let mut index_prefixes = Vec::new();
+        for column in &vector_search.columns {
+            if let Some(identity) = shard_identity {
+                let prefix =
+                    identity
+                        .prefix_for_column(&column.column)
+                        .map_err(|error| {
+                            DataFusionError::External(error.into_boxed_error())
+                        })?;
+                index_prefixes.push((prefix.clone(), identity.bucket_id));
+                // Builders that derive the shard prefix from its data files
+                // place a partitioned table's index inside the partition
+                // directory; register that layout too so catalog resolution
+                // finds either generation. Only one of the two normally
+                // exists and the reader skips unresolved prefixes.
+                if let Ok(legacy) = identity.legacy_prefix_for_column(&column.column)
+                    && legacy != prefix
+                {
+                    index_prefixes.push((legacy, identity.bucket_id));
+                }
+            } else {
+                index_prefixes.extend(lakesoul_io::index::prefix::derive_index_prefixes(
+                    &file_uris,
+                    &table_prefix,
+                    IndexKind::Vector,
+                    &column.column,
+                ));
+            }
+        }
+        Ok(Self {
+            file_uris,
+            table_prefix,
+            index_prefixes,
+            shard_identity: shard_identity.cloned(),
+        })
+    }
 }
 
 /// Current commits of one scan's shards, resolved with one catalog call.
@@ -261,6 +611,97 @@ impl ResolvedShards {
             .and_then(Option::as_ref)
             .map(Arc::as_ref)
     }
+}
+
+fn checked_vector_lease(guard: Arc<IndexReadLeaseGuard>) -> Arc<IndexLease> {
+    let validate = Arc::clone(&guard);
+    let cancellation = Arc::clone(&guard);
+    Arc::new(IndexLease::new_checked(
+        guard,
+        move || {
+            validate
+                .ensure_valid()
+                .map_err(|error| rootcause::report!(error).into())
+        },
+        move || {
+            let guard = Arc::clone(&cancellation);
+            async move { guard.cancelled().await }
+        },
+    ))
+}
+
+fn index_pin_conflict(error: &DataFusionError) -> bool {
+    matches!(error, DataFusionError::External(error)
+        if matches!(error.downcast_ref::<lakesoul_metadata::LakeSoulMetaDataError>(),
+            Some(lakesoul_metadata::LakeSoulMetaDataError::CommitConflict(_))))
+}
+
+async fn fresh_vector_views(
+    catalog: &VectorCatalog,
+    prefixes: &[String],
+    force_fresh: bool,
+) -> DFResult<ResolvedShards> {
+    if !force_fresh {
+        return catalog
+            .resolve_cached_many(prefixes)
+            .await
+            .map(|views| ResolvedShards { views })
+            .map_err(|error| DataFusionError::External(Box::new(error)));
+    }
+    // Rebuild the ENTIRE set on primary without metadata/snapshot caches.
+    // The atomic pin below rejects concurrent movement during that refresh.
+    let mut views = std::collections::HashMap::new();
+    for prefix in prefixes {
+        let view = catalog
+            .resolve_vector_primary(prefix)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        views.insert(prefix.clone(), view.map(Arc::new));
+    }
+    Ok(ResolvedShards { views })
+}
+
+async fn resolve_pinned_vector_views(
+    catalog: &VectorCatalog,
+    prefixes: &[String],
+) -> DFResult<(ResolvedShards, Arc<IndexReadLeaseGuard>)> {
+    for attempt in 0..2 {
+        let views = fresh_vector_views(catalog, prefixes, attempt != 0).await?;
+        let pins = views
+            .views
+            .iter()
+            .filter_map(|(prefix, view)| {
+                view.as_ref().map(|view| (prefix.clone(), view.commit_id))
+            })
+            .collect::<Vec<_>>();
+        match catalog
+            .acquire_pinned_read_views(&pins, &lease_owner())
+            .await
+        {
+            Ok(guard) => return Ok((views, Arc::new(guard))),
+            Err(lakesoul_metadata::LakeSoulMetaDataError::CommitConflict(_))
+                if attempt == 0 => {}
+            Err(error) => return Err(DataFusionError::External(Box::new(error))),
+        }
+    }
+    unreachable!("bounded vector pin loop returns on its final attempt")
+}
+
+async fn checked_vector_future<T>(
+    guard: &Arc<IndexReadLeaseGuard>,
+    future: impl std::future::Future<Output = DFResult<T>>,
+) -> DFResult<T> {
+    guard
+        .ensure_valid()
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    let result = tokio::select! {
+        result = future => result,
+        _ = guard.cancelled() => return Err(DataFusionError::Execution("vector index read lease was lost".into())),
+    };
+    guard
+        .ensure_valid()
+        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    result
 }
 
 impl LakeSoulVectorSearchExec {
@@ -290,6 +731,7 @@ impl LakeSoulVectorSearchExec {
             file_schema,
             partition_cols,
             file_groups,
+            shard_identities: None,
             partition_values,
             object_store_url,
             primary_keys,
@@ -300,7 +742,20 @@ impl LakeSoulVectorSearchExec {
             cdc_filter,
             fetch_limit,
             catalog,
+            #[cfg(test)]
+            reject_index_metadata: false,
             vector_index_epoch,
+            verified_source_mode: false,
+            verified_fallback_schema: None,
+            query_source: None,
+            source_client: None,
+            batch_source_proofs_enabled: std::env::var(
+                "LAKESOUL_VECTOR_BATCH_SOURCE_PROOFS",
+            )
+            .is_ok_and(|value| value == "1"),
+            diagnostics_enabled: std::env::var("LAKESOUL_VECTOR_DIAGNOSTICS")
+                .is_ok_and(|value| value == "1"),
+            diagnostic_counters: OnceLock::new(),
             metrics: ExecutionPlanMetricsSet::new(),
             properties: Arc::new(PlanProperties::new(
                 EquivalenceProperties::new(schema),
@@ -311,43 +766,138 @@ impl LakeSoulVectorSearchExec {
         })
     }
 
-    /// File URIs, table prefix and index shard prefixes of one bucket group.
-    ///
-    /// Pure path arithmetic: the caller resolves all groups' shards in one
-    /// catalog round trip before building their configs.
-    fn group_files(&self, files: &[PartitionedFile]) -> DFResult<GroupFiles> {
-        let file_uris = files
-            .iter()
-            .map(|f| file_uri(&self.object_store_url, &f.object_meta.location))
-            .collect::<Vec<_>>();
-        let first = file_uris.first().cloned().ok_or_else(|| {
-            DataFusionError::Internal("empty vector-search file group".into())
-        })?;
-        let table_prefix = derive_prefix(&first);
-        // Every searched column contributes its shard prefixes; a prefix is
-        // resolved (and leased) once even when it appears twice.
-        let mut index_prefixes = Vec::new();
-        for column in &self.vector_search.columns {
-            index_prefixes.extend(lakesoul_io::index::prefix::derive_index_prefixes(
-                &file_uris,
-                &table_prefix,
-                IndexKind::Vector,
-                &column.column,
+    fn diagnostic_counter(&self, diagnostic: VectorDiagnostic) -> Option<&Count> {
+        if !self.diagnostics_enabled {
+            return None;
+        }
+        let counters = self
+            .diagnostic_counters
+            .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+        Some(counters[diagnostic as usize].get_or_init(|| {
+            MetricBuilder::new(&self.metrics).counter(diagnostic.name(), 0)
+        }))
+    }
+
+    fn record_diagnostic(&self, diagnostic: VectorDiagnostic) {
+        if let Some(counter) = self.diagnostic_counter(diagnostic) {
+            counter.add(1);
+        }
+    }
+
+    #[allow(dead_code)]
+    fn record_shard_load_diagnostic(&self, event: VectorShardLoadEvent) {
+        let (diagnostic, elapsed) = match event {
+            VectorShardLoadEvent::EagerLoaderStarted => {
+                (VectorDiagnostic::EagerShardLoaderStarted, None)
+            }
+            VectorShardLoadEvent::LazyLoaderStarted => {
+                (VectorDiagnostic::LazyShardLoaderStarted, None)
+            }
+            VectorShardLoadEvent::MutationLoad(elapsed) => {
+                (VectorDiagnostic::MutationLoad, Some(elapsed))
+            }
+            VectorShardLoadEvent::EagerSegmentLoadAndAssembly(elapsed) => {
+                (VectorDiagnostic::EagerSegmentLoadAndAssembly, Some(elapsed))
+            }
+        };
+        if let Some(counter) = self.diagnostic_counter(diagnostic) {
+            counter.add(elapsed.map_or(1, |elapsed| {
+                usize::try_from(elapsed.as_nanos()).unwrap_or(usize::MAX)
+            }));
+        }
+    }
+
+    fn diagnostic_timer(&self, diagnostic: VectorDiagnostic) -> VectorDiagnosticTimer {
+        let counter = self.diagnostic_counter(diagnostic).cloned();
+        VectorDiagnosticTimer {
+            started: counter.as_ref().map(|_| std::time::Instant::now()),
+            counter,
+        }
+    }
+
+    /// Opt in to validating an immutable source proof before serving PK-only
+    /// index-order results. The default remains the legacy conservative gate.
+    pub fn with_verified_source_mode(mut self, enabled: bool) -> Self {
+        self.verified_source_mode = enabled;
+        self
+    }
+
+    /// Bind vector acceleration to the table lifetime and ordered data UUIDs
+    /// selected by this plan, rather than trusting a reusable version number.
+    pub fn with_query_source(
+        mut self,
+        source: crate::vector_query_source::VectorQuerySource,
+    ) -> Self {
+        self.query_source = Some(Arc::new(source));
+        self
+    }
+
+    pub fn with_source_client(
+        mut self,
+        client: lakesoul_metadata::MetaDataClientRef,
+    ) -> Self {
+        self.source_client = Some(crate::vector_query_source::VectorSourceClient(client));
+        self
+    }
+
+    fn pending_tail_eligible(&self) -> bool {
+        self.verified_source_index_only_eligible()
+            && self.vector_search.narrow
+            && self.source_client.is_some()
+            && self.query_source.is_some()
+            && !std::env::var("LAKESOUL_VECTOR_PENDING_TAIL")
+                .is_ok_and(|value| value == "0")
+    }
+
+    /// Carry the complete source schema for an unproven balanced snapshot.
+    /// Keep projected-column order so existing physical predicates stay valid.
+    pub fn with_verified_fallback_schema(mut self, full_schema: SchemaRef) -> Self {
+        let mut fields: Vec<_> = self.candidate_schema.fields().iter().cloned().collect();
+        for field in full_schema.fields() {
+            if !fields.iter().any(|present| present.name() == field.name()) {
+                fields.push(Arc::clone(field));
+            }
+        }
+        self.verified_fallback_schema = Some(Arc::new(Schema::new(fields)));
+        self
+    }
+
+    /// Attach metadata identities in exactly the same order as the file groups.
+    /// The legacy constructor keeps deriving prefixes from files until supplied.
+    pub fn with_shard_identities(
+        mut self,
+        identities: Vec<VectorShardIdentity>,
+    ) -> DFResult<Self> {
+        if identities.len() != self.file_groups.len() {
+            return Err(DataFusionError::Internal(
+                "vector shard identities must align with file groups".into(),
             ));
         }
-        Ok(GroupFiles {
-            file_uris,
-            table_prefix,
-            index_prefixes,
-        })
+        self.shard_identities = Some(identities);
+        Ok(self)
+    }
+
+    /// File URIs and column-specific index prefixes of one logical shard.
+    fn group_files(
+        &self,
+        index: usize,
+        files: &[PartitionedFile],
+    ) -> DFResult<GroupFiles> {
+        GroupFiles::try_new(
+            files,
+            &self.object_store_url,
+            &self.vector_search,
+            self.shard_identities
+                .as_ref()
+                .and_then(|identities| identities.get(index)),
+        )
     }
 
     /// Build the native reader configuration for one file group.
     ///
-    /// The shard commits were resolved (and leased, unless already cached)
-    /// for every group before this call; the native reader then searches the
-    /// injected commit without touching the catalog itself, so this is pure
-    /// configuration work.
+    /// Search readers receive exact resolved/pinned commits, including cache
+    /// hits. Non-search readers use only the selected native files and filters;
+    /// they must not acquire or attach a newer index snapshot.
     fn reader_config(
         &self,
         views: &ResolvedShards,
@@ -364,6 +914,7 @@ impl LakeSoulVectorSearchExec {
             file_uris,
             table_prefix,
             index_prefixes,
+            shard_identity,
         } = files;
         let file_uris = file_uris.clone();
         if file_uris.is_empty() {
@@ -379,48 +930,50 @@ impl LakeSoulVectorSearchExec {
         // must not restrict them to its own vector-search candidates again.
         let mut resolved_shards = Vec::with_capacity(index_prefixes.len());
         let mut leases = Vec::with_capacity(index_prefixes.len());
-        for (index_prefix, _bucket) in index_prefixes {
-            if !seen_prefixes.insert(index_prefix.as_str()) {
-                continue;
-            }
-            let Some(view) = views.view(index_prefix.as_str()) else {
-                continue;
-            };
-            if let Some(prefix_leases) = leases_by_prefix.get(index_prefix.as_str()) {
-                leases.extend(prefix_leases.iter().cloned());
-            }
-            let segments: Vec<SegmentEntry> = view
-                .segments
-                .iter()
-                .map(|segment| SegmentEntry {
-                    cluster_id: segment.cluster_id,
-                    segment_version: segment.segment_version,
-                    segment_filename: segment.filename.clone(),
-                    num_vectors: segment.num_vectors,
-                    file_size: segment.file_size,
-                    data_files: segment.data_files.clone(),
-                    birth_version: segment.birth_version,
-                })
-                .collect();
-            resolved_shards.push(ResolvedIndex {
-                kind: IndexKind::Vector,
-                index_prefix: index_prefix.to_string(),
-                commit_id: view.commit_id,
-                generation: view.generation,
-                version: view.version,
-                header: view.header.clone(),
-                segments: serde_json::to_value(&segments).map_err(|error| {
-                    DataFusionError::External(
-                        rootcause::report!(
-                            "failed to serialize vector index segments: {}",
-                            error
+        if search {
+            for (index_prefix, _bucket) in index_prefixes {
+                if !seen_prefixes.insert(index_prefix.as_str()) {
+                    continue;
+                }
+                let Some(view) = views.view(index_prefix.as_str()) else {
+                    continue;
+                };
+                if let Some(prefix_leases) = leases_by_prefix.get(index_prefix.as_str()) {
+                    leases.extend(prefix_leases.iter().cloned());
+                }
+                let segments: Vec<SegmentEntry> = view
+                    .segments
+                    .iter()
+                    .map(|segment| SegmentEntry {
+                        cluster_id: segment.cluster_id,
+                        segment_version: segment.segment_version,
+                        segment_filename: segment.filename.clone(),
+                        num_vectors: segment.num_vectors,
+                        file_size: segment.file_size,
+                        data_files: segment.data_files.clone(),
+                        birth_version: segment.birth_version,
+                    })
+                    .collect();
+                resolved_shards.push(ResolvedIndex {
+                    kind: IndexKind::Vector,
+                    index_prefix: index_prefix.to_string(),
+                    commit_id: view.commit_id,
+                    generation: view.generation,
+                    version: view.version,
+                    header: view.header.clone(),
+                    segments: serde_json::to_value(&segments).map_err(|error| {
+                        DataFusionError::External(
+                            rootcause::report!(
+                                "failed to serialize vector index segments: {}",
+                                error
+                            )
+                            .into_boxed_error(),
                         )
-                        .into_boxed_error(),
-                    )
-                })?,
-                mutation_head: view.mutation_head.clone(),
-                mutation_records: view.mutation_records,
-            });
+                    })?,
+                    mutation_head: view.mutation_head.clone(),
+                    mutation_records: view.mutation_records,
+                });
+            }
         }
 
         let mut builder = LakeSoulIOConfigBuilder::default()
@@ -435,6 +988,15 @@ impl LakeSoulVectorSearchExec {
             // file.  DataFusion still re-applies the filter above for
             // correctness (our pushdown is best-effort/Inexact).
             .with_option(lakesoul_io::config::OPTION_KEY_FILE_FILTER_PUSHDOWN, "true");
+        // Every reader phase retains the same explicit identity, including
+        // filtered reads and deferred payload configs that do not probe again.
+        if let Some(identity) = shard_identity {
+            builder = builder.with_option(
+                OPTION_KEY_VECTOR_SHARD_IDENTITY,
+                serde_json::to_string(identity)
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?,
+            );
+        }
         if !self.cdc_column.is_empty() {
             // CDC delete tombstones must be dropped after the merge, so the
             // native reader applies `cdc_column != 'delete'`.
@@ -453,7 +1015,20 @@ impl LakeSoulVectorSearchExec {
                     })
                     .collect::<Vec<_>>(),
             ));
-            builder = builder.with_partition_schema(partition_schema);
+            // The native reader derives its partition schema from the config's
+            // range-partition list, then fills the values from
+            // `default_column_value`.  Registering only the partition schema
+            // left that list empty, so the reader stripped the partition
+            // columns and partitioned vector scans failed the projection with
+            // `Unable to get field named <partition>`.
+            builder = builder
+                .with_range_partitions(
+                    self.partition_cols
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .collect(),
+                )
+                .with_partition_schema(partition_schema);
             for ((name, _), value) in self.partition_cols.iter().zip(partition_values) {
                 builder = builder
                     .with_default_column_value(name.clone(), scalar_to_string(value));
@@ -534,14 +1109,47 @@ impl LakeSoulVectorSearchExec {
                     serde_json::Value::Array(requests).to_string(),
                 );
             }
-            if self.vector_search.order_by {
-                // Index-only ordering: the reader appends the index distance per
-                // candidate row and the vector column drops out of the scan.
+            if self.vector_search.order_by && self.vector_search.is_single() {
+                // Single-column index-only ordering: the reader appends the
+                // index distance per candidate row and the vector column drops
+                // out of the scan.  Fusion keeps the reader in candidate mode:
+                // the distance of only one column cannot order the weighted
+                // sum, so the exec ranks the union by the stored vectors.
                 builder = builder
                     .with_option(OPTION_KEY_VECTOR_SEARCH_ORDER_BY, "true".to_string());
             }
         }
         Ok(builder.build())
+    }
+
+    /// Schema handed to extra native-reader passes (deferred payload,
+    /// ranked-row payload, filtered candidates).  A partitioned read must
+    /// keep its partition columns here: the reader resolves every configured
+    /// range partition against this schema before filling its value from the
+    /// file group.
+    fn reader_schema(&self) -> SchemaRef {
+        if self.partition_cols.is_empty() {
+            return Arc::clone(&self.file_schema);
+        }
+        // The projection may not reference every partition column (e.g. a
+        // fusion query that selects only the primary key), but the native
+        // reader resolves its range-partition schema against the schema it is
+        // handed.  Add any missing partition columns here; the batches are
+        // projected back to `self.schema` before they leave the exec.
+        let mut fields = self.candidate_schema.fields().to_vec();
+        for (name, data_type) in &self.partition_cols {
+            if !fields.iter().any(|field| field.name() == name) {
+                fields.push(Arc::new(arrow::datatypes::Field::new(
+                    name,
+                    data_type.clone(),
+                    true,
+                )));
+            }
+        }
+        Arc::new(Schema::new_with_metadata(
+            fields,
+            self.candidate_schema.metadata().clone(),
+        ))
     }
 
     /// The columns the ranking needs: the primary keys, the searched vector
@@ -682,7 +1290,15 @@ impl LakeSoulVectorSearchExec {
         nprobe: usize,
         parallelism: usize,
     ) -> DFResult<Vec<LakeSoulIOConfig>> {
-        self.build_configs_with(read_schema, filters, nprobe, parallelism, true)
+        // In verified mode an unproven index must not narrow the fallback's
+        // candidates: resolve the full MOR source and compute its distances.
+        self.build_configs_with(
+            read_schema,
+            filters,
+            nprobe,
+            parallelism,
+            !self.verified_source_mode,
+        )
     }
 
     /// [`Self::build_configs`] with control over whether the reader searches
@@ -699,7 +1315,8 @@ impl LakeSoulVectorSearchExec {
         let groups = self
             .file_groups
             .iter()
-            .map(|group| self.group_files(group))
+            .enumerate()
+            .map(|(index, group)| self.group_files(index, group))
             .collect::<DFResult<Vec<_>>>()?;
         let mut prefixes: Vec<String> = groups
             .iter()
@@ -715,65 +1332,42 @@ impl LakeSoulVectorSearchExec {
         let t_handoff = std::time::Instant::now();
         let mut handoff_ms = 0.0_f64;
         let mut resolve_ms = 0.0_f64;
-        let (views, leases_by_prefix) = tokio::task::block_in_place(|| {
-            handoff_ms = t_handoff.elapsed().as_secs_f64() * 1000.0;
-            lakesoul_io::session::GLOBAL_RUNTIME.block_on(async {
-                let t_resolve = std::time::Instant::now();
-                let views = self.catalog.resolve_cached_many(&prefixes).await.map_err(
-                    |error| {
-                        DataFusionError::External(
-                            rootcause::report!(
-                                "failed to resolve vector index shards: {}",
-                                error
-                            )
-                            .into_boxed_error(),
-                        )
-                    },
-                )?;
-                resolve_ms = t_resolve.elapsed().as_secs_f64() * 1000.0;
-                // A lease is only needed while the index is being loaded; a
-                // cache hit reads no file at all.  Leases are taken in the
-                // same trip as the resolution so the whole phase costs one
-                // runtime hand-off instead of one per bucket.
-                let mut leases: std::collections::HashMap<String, Vec<Arc<IndexLease>>> =
-                    std::collections::HashMap::new();
-                for prefix in &prefixes {
-                    let Some(view) = views.get(prefix).and_then(Option::as_ref) else {
-                        continue;
-                    };
-                    if lakesoul_io::index::cache::is_loaded(
-                        IndexKind::Vector,
-                        prefix.trim_end_matches('/'),
-                        view.commit_id,
-                    )
-                    .await
-                    {
-                        continue;
-                    }
-                    let lease = self
-                        .catalog
-                        .acquire_lease(prefix, lease_ttl(), &lease_owner())
-                        .await
-                        .map_err(|error| {
-                            DataFusionError::External(
-                                rootcause::report!(
-                                    "failed to lease vector index at '{}': {}",
-                                    prefix,
-                                    error
-                                )
-                                .into_boxed_error(),
-                            )
-                        })?;
-                    if let Some(handle) = lease {
-                        leases
-                            .entry(prefix.clone())
-                            .or_default()
-                            .push(Arc::new(IndexLease::new(handle)));
-                    }
-                }
-                Ok::<_, DataFusionError>((ResolvedShards { views }, leases))
-            })
-        })?;
+        let (views, leases_by_prefix) = if search {
+            #[cfg(test)]
+            if self.reject_index_metadata {
+                return Err(DataFusionError::Execution(
+                    "test vector catalog fault".into(),
+                ));
+            }
+            tokio::task::block_in_place(|| {
+                handoff_ms = t_handoff.elapsed().as_secs_f64() * 1000.0;
+                lakesoul_io::session::GLOBAL_RUNTIME.block_on(async {
+                    let t_resolve = std::time::Instant::now();
+                    let (views, guard) =
+                        resolve_pinned_vector_views(&self.catalog, &prefixes).await?;
+                    resolve_ms = t_resolve.elapsed().as_secs_f64() * 1000.0;
+                    // Cache metadata may hide lazy cluster I/O: every resolved CID
+                    // is pinned before it is handed to any native reader.
+                    let checked = checked_vector_lease(guard);
+                    let leases = views
+                        .views
+                        .iter()
+                        .filter(|(_, view)| view.is_some())
+                        .map(|(prefix, _)| (prefix.clone(), vec![Arc::clone(&checked)]))
+                        .collect();
+                    Ok::<_, DataFusionError>((views, leases))
+                })
+            })?
+        } else {
+            // Native MOR/full payload reads never probe the index. Index churn
+            // or unavailability must not obstruct the already selected source.
+            (
+                ResolvedShards {
+                    views: std::collections::HashMap::new(),
+                },
+                std::collections::HashMap::new(),
+            )
+        };
         let block_ms = t_handoff.elapsed().as_secs_f64() * 1000.0;
         let t_configs = std::time::Instant::now();
         let mut configs = Vec::with_capacity(self.file_groups.len());
@@ -836,6 +1430,14 @@ impl LakeSoulVectorSearchExec {
             .all(|field| primary_keys.contains(field.name().as_str()))
     }
 
+    fn verified_source_index_only_eligible(&self) -> bool {
+        self.verified_source_mode
+            && self.index_only_eligible()
+            && self.filter.is_none()
+            && self.cdc_filter.is_none()
+            && self.vector_search.filter.is_none()
+    }
+
     /// Identity of the snapshot this scan reads.
     ///
     /// The file groups are the rows the plan can return, and the searched
@@ -849,7 +1451,16 @@ impl LakeSoulVectorSearchExec {
         key.push_str(&format!("{expected_key_kind:016x}"));
         key.push('\u{0}');
         key.push_str(&format!("epoch={:016x}", self.vector_index_epoch));
+        key.push_str(if self.verified_source_mode {
+            "\0source-proof=1"
+        } else {
+            "\0source-proof=0"
+        });
         key.push('\u{0}');
+        if let Some(source) = &self.query_source {
+            key.push_str(&source.cache_key());
+            key.push('\u{0}');
+        }
         key.push(if self.vector_search.order_by {
             '1'
         } else {
@@ -860,6 +1471,13 @@ impl LakeSoulVectorSearchExec {
             key.push_str(&column.column);
             key.push('\u{2}');
             key.push_str(&column.metric);
+        }
+        if let Some(identities) = &self.shard_identities {
+            key.push('\u{3}');
+            for identity in identities {
+                key.push_str(&format!("{identity:?}"));
+                key.push('\u{0}');
+            }
         }
         for group in &self.file_groups {
             key.push('\u{1}');
@@ -880,6 +1498,7 @@ impl LakeSoulVectorSearchExec {
         snapshot: &CachedSnapshot,
         expected_prefixes: &[String],
         cdc_free: bool,
+        keys_only: bool,
     ) -> bool {
         if snapshot.shards.len() != expected_prefixes.len() {
             return false;
@@ -900,17 +1519,97 @@ impl LakeSoulVectorSearchExec {
         snapshot.shards.iter().all(|slot| {
             let covered: Vec<&str> = slot.covered.iter().map(String::as_str).collect();
             if cdc_free {
-                crate::vector_batch::can_skip_verification(
-                    self.cdc_column.as_str(),
-                    slot.view.mutation_head.is_none(),
-                    slot.view.mutation_records,
-                    &slot.files,
-                    &covered,
-                )
+                if keys_only {
+                    crate::vector_batch::can_skip_candidate_verification(
+                        self.cdc_column.as_str(),
+                        &slot.files,
+                        &covered,
+                    )
+                } else {
+                    crate::vector_batch::can_skip_verification(
+                        self.cdc_column.as_str(),
+                        slot.view.mutation_head.is_none(),
+                        slot.view.mutation_records,
+                        &slot.files,
+                        &covered,
+                    )
+                }
             } else {
                 crate::vector_batch::candidate_files_covered(&slot.files, &covered)
             }
         })
+    }
+
+    /// The full definition, ordered UUIDs, file groups, identities, key layout,
+    /// epoch and store namespace are in `cache_key`. Cold construction validates
+    /// immutable source evidence completely; a hit rechecks dynamic primary
+    /// metadata and its live read lease instead of reparsing every source URI.
+    fn snapshot_source_current(
+        &self,
+        snapshot: &CachedSnapshot,
+        groups: &[GroupFiles],
+        heads: &std::collections::HashMap<String, IndexSourceHeadToken>,
+        cache_key: &str,
+    ) -> bool {
+        if snapshot.key != cache_key
+            || !self.verified_source_index_only_eligible()
+            || snapshot
+                .verified_read_guard
+                .as_ref()
+                .is_none_or(|guard| guard.ensure_valid().is_err())
+        {
+            return false;
+        }
+        let mut shard_index = 0usize;
+        for group in groups {
+            for (prefix, _) in &group.index_prefixes {
+                let Some(slot) = snapshot.shards.get(shard_index) else {
+                    return false;
+                };
+                let (Some(head), Some(proof)) =
+                    (heads.get(prefix), slot.source_proof.as_ref())
+                else {
+                    return false;
+                };
+                let expected_native_version = slot
+                    .pending_tail
+                    .as_ref()
+                    .map_or(proof.source_partition_version, |tail| tail.source_version);
+                if slot.prefix != *prefix
+                    || !verified_source_bound_head_matches(
+                        self.vector_index_epoch,
+                        expected_native_version,
+                        slot.view.as_ref(),
+                        proof,
+                        head,
+                    )
+                {
+                    return false;
+                }
+                if let Some(tail) = &slot.pending_tail {
+                    let budget = crate::vector_pending_tail::TailBudget::default();
+                    if !self.pending_tail_eligible()
+                        || tail.rows > budget.rows
+                        || tail.input_bytes > budget.input_bytes
+                        || tail.memory_bytes > budget.decoded_bytes
+                        || head.current_partition_version != Some(tail.source_version)
+                        || tail
+                            .target_files
+                            .len()
+                            .checked_sub(proof.source_files.len())
+                            .is_none_or(|count| count > budget.files)
+                    {
+                        return false;
+                    }
+                } else if head.current_partition_version
+                    != Some(proof.source_partition_version)
+                {
+                    return false;
+                }
+                shard_index += 1;
+            }
+        }
+        shard_index == snapshot.shards.len()
     }
 
     /// Answer a primary-key-only projection from the index keys alone.
@@ -927,13 +1626,146 @@ impl LakeSoulVectorSearchExec {
     /// Returns `Ok(None)` whenever a condition cannot be proven.  The caller
     /// then runs the regular reader path, so correctness never depends on the
     /// fast path being taken.
+    /// Probe the resolved snapshot through the native batch worker windows.
+    ///
+    /// Returns `None` when the session is not distributed or the window
+    /// preflight cannot run, so the caller falls back to the local probe.
+    #[allow(clippy::too_many_arguments)]
+    async fn distributed_index_only_hits(
+        &self,
+        snapshot: &Arc<CachedSnapshot>,
+        store: &Arc<dyn object_store::ObjectStore>,
+        query: &[f32],
+        top_k: usize,
+        nprobe: usize,
+        parallelism: usize,
+        context: &Arc<TaskContext>,
+    ) -> DFResult<Option<Vec<VectorHit>>> {
+        use crate::vector_batch::native::{
+            NativeBatchOptions, NativeBatchShardDescriptor, NativeBatchSnapshot,
+            NativeBatchSnapshotDescriptor,
+        };
+        let Some(guard) = snapshot.verified_read_guard.as_ref() else {
+            return Ok(None);
+        };
+        let column = &self.vector_search.columns[0];
+        let mut shards = Vec::with_capacity(snapshot.shards.len());
+        for slot in &snapshot.shards {
+            let view = &slot.view;
+            let (segments, coverage) = crate::vector_batch::segments_with_coverage(view);
+            shards.push(NativeBatchShardDescriptor {
+                index_prefix: slot.prefix.clone(),
+                commit_id: view.commit_id,
+                generation: view.generation,
+                version: view.version,
+                header: view.header.clone(),
+                segments,
+                files: slot.files.clone(),
+                coverage,
+                mutation_head: view.mutation_head.clone(),
+                mutation_records: view.mutation_records,
+            });
+        }
+        let shard_count = shards.len();
+        let descriptor = NativeBatchSnapshotDescriptor {
+            table_id: String::new(),
+            // Workers parse this URL to pick the object store (scheme+bucket)
+            // they already registered from their CLI options; the file list is
+            // carried per shard below.
+            table_path: self.object_store_url.as_str().to_string(),
+            column: column.column.clone(),
+            epoch: 0,
+            dim: query.len(),
+            metric: column.metric.clone(),
+            schema: Schema::new(vec![arrow::datatypes::Field::new(
+                "id",
+                DataType::Int64,
+                false,
+            )]),
+            partitions: Vec::new(),
+            shards,
+            read_lease_id: Some(guard.lease_id.to_string()),
+        };
+        let worker_snapshot = NativeBatchSnapshot::from_descriptor(
+            descriptor,
+            Arc::clone(store),
+            &self.catalog,
+        )
+        .await?;
+        let options = NativeBatchOptions {
+            // The local probe keeps `top_k` candidates per shard; ask the
+            // distributed window for the union so the downstream merge and
+            // exact re-rank observe the same candidate order.
+            top_k: top_k.saturating_mul(shard_count.max(1)),
+            nprobe,
+            exact: false,
+            exact_overfetch: self.vector_search.overfetch.max(1),
+            parallelism,
+            io_concurrency: 4,
+            memory_bytes: 64 * 1024 * 1024,
+        };
+        let hits = crate::vector_batch::distributed::maybe_search_distributed_window(
+            worker_snapshot,
+            std::slice::from_ref(&query.to_vec()),
+            &options,
+            Arc::clone(context),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .await?;
+        let Some(mut per_query) = hits else {
+            return Ok(None);
+        };
+        let Some(best) = per_query.pop() else {
+            return Ok(None);
+        };
+        let ids: Vec<i64> = best.iter().map(|hit| hit.id).collect();
+        let batch = arrow::record_batch::RecordBatch::try_new(
+            Arc::new(Schema::new(vec![arrow::datatypes::Field::new(
+                "id",
+                DataType::Int64,
+                false,
+            )])),
+            vec![Arc::new(arrow::array::Int64Array::from(ids))],
+        )?;
+        let layout =
+            KeyLayout::from_schema(self.file_schema.as_ref(), &self.primary_keys)
+                .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+        let codec = KeyCodec::new(layout)
+            .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+        let keys = codec
+            .encode_batch(&batch)
+            .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+        // `NativeBatchHit.distance` is always "lower is better": it is the
+        // L2 distance or the negated inner product. The local downstream merge
+        // consumes the raw index score (higher is better for IP), so invert
+        // exactly as `finalize_hits` did.
+        let is_l2 = column.metric.eq_ignore_ascii_case("L2");
+        Ok(Some(
+            best.into_iter()
+                .zip(keys)
+                .map(|(hit, key)| VectorHit {
+                    key,
+                    score: if is_l2 {
+                        (hit.distance * hit.distance) as f32
+                    } else {
+                        -(hit.distance as f32)
+                    },
+                    version: 0,
+                    birth_version: 0,
+                })
+                .collect(),
+        ))
+    }
+
     fn try_index_only_batches(
         &self,
-        context: &TaskContext,
+        context: &Arc<TaskContext>,
         nprobe: usize,
         parallelism: usize,
     ) -> DFResult<Option<Vec<arrow::record_batch::RecordBatch>>> {
-        if !self.index_only_eligible() {
+        if !self.index_only_eligible()
+            || (self.verified_source_mode && !self.verified_source_index_only_eligible())
+        {
             return Ok(None);
         }
         let store = context
@@ -947,12 +1779,29 @@ impl LakeSoulVectorSearchExec {
             })?;
         let t_handoff = std::time::Instant::now();
         let mut handoff_ms = 0.0_f64;
-        let batches =
-            tokio::task::block_in_place(|| {
-                handoff_ms = t_handoff.elapsed().as_secs_f64() * 1000.0;
-                lakesoul_io::session::GLOBAL_RUNTIME
-                    .block_on(self.index_only_batches_inner(&store, nprobe, parallelism))
-            });
+        let batches = tokio::task::block_in_place(|| {
+            handoff_ms = t_handoff.elapsed().as_secs_f64() * 1000.0;
+            lakesoul_io::session::GLOBAL_RUNTIME.block_on(async {
+                    let timeout = crate::vector_budget::budget().search_timeout();
+                    match tokio::time::timeout(
+                        timeout,
+                        self.index_only_batches_inner(
+                            &store,
+                            nprobe,
+                            parallelism,
+                            context,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err(DataFusionError::Execution(format!(
+                            "vector_search_timeout: vector search exceeded {} ms;                              set LAKESOUL_VECTOR_SEARCH_TIMEOUT_MS to raise it",
+                            timeout.as_millis()
+                        ))),
+                    }
+                })
+        });
         if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
             debug!(
                 handoff_ms,
@@ -970,6 +1819,7 @@ impl LakeSoulVectorSearchExec {
         store: &Arc<dyn object_store::ObjectStore>,
         nprobe: usize,
         parallelism: usize,
+        context: &Arc<TaskContext>,
     ) -> DFResult<Option<Vec<arrow::record_batch::RecordBatch>>> {
         let profile = std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok();
         let t_inner = std::time::Instant::now();
@@ -983,7 +1833,8 @@ impl LakeSoulVectorSearchExec {
         let groups = self
             .file_groups
             .iter()
-            .map(|group| self.group_files(group))
+            .enumerate()
+            .map(|(index, group)| self.group_files(index, group))
             .collect::<DFResult<Vec<_>>>()?;
         let column = &self.vector_search.columns[0];
         let query =
@@ -996,7 +1847,14 @@ impl LakeSoulVectorSearchExec {
         // back below.
         let t_search = std::time::Instant::now();
         let (snapshot, resolve_ms, snapshot_cached) = match self
-            .expected_snapshot(store, &groups, expected_key_kind, true)
+            .expected_snapshot(
+                store,
+                &groups,
+                expected_key_kind,
+                true,
+                Some(context),
+                true,
+            )
             .await?
         {
             Some(resolved) => resolved,
@@ -1008,8 +1866,157 @@ impl LakeSoulVectorSearchExec {
             .map(|slot| slot.shard.clone())
             .collect();
         let load_ms = t_search.elapsed().as_secs_f64() * 1000.0;
+        let has_tail = snapshot
+            .shards
+            .iter()
+            .any(|slot| slot.pending_tail.is_some());
+        let exclusions = has_tail.then(|| {
+            snapshot
+                .shards
+                .iter()
+                .map(|slot| {
+                    slot.prepared_exclusions
+                        .as_ref()
+                        .map(|plan| ProbeExclusions::Prepared(Arc::clone(plan)))
+                        .or_else(|| {
+                            slot.pending_tail.as_ref().map(|tail| {
+                                ProbeExclusions::Keyed(Arc::clone(&tail.excluded))
+                            })
+                        })
+                })
+                .collect::<Vec<_>>()
+        });
+        // Optional distributed probe: the shard windows of the native batch
+        // path can answer this one query on the workers. Only the single
+        // Int64-id, CDC-free, tail-free index-only shape is eligible; every
+        // other shape, a session without workers, or a preflight failure falls
+        // through to the local probe below unchanged.
         let t_probe = std::time::Instant::now();
-        let per_shard = probe_shards(&shards, &query, top_k, nprobe, parallelism).await?;
+        let distributed_hits = if std::env::var("LAKESOUL_VECTOR_DISTRIBUTED_PROBE")
+            .is_ok_and(|value| value == "1")
+            && !has_tail
+            && self.cdc_column.is_empty()
+            && self.primary_keys.len() == 1
+            && self.primary_keys[0] == "id"
+            && self
+                .file_schema
+                .field_with_name("id")
+                .is_ok_and(|field| field.data_type() == &DataType::Int64)
+            && self.vector_search.columns.len() == 1
+            && context
+                .session_config()
+                .get_extension::<crate::vector_batch::distributed::NativeBatchDistribution>()
+                .is_some()
+        {
+            self.distributed_index_only_hits(
+                &snapshot,
+                store,
+                &query,
+                top_k,
+                nprobe,
+                parallelism,
+                context,
+            )
+            .await?
+        } else {
+            None
+        };
+        let mut per_shard = match distributed_hits {
+            Some(hits) => vec![hits],
+            None => {
+                let probe_timer = self.diagnostic_timer(VectorDiagnostic::Probe);
+                let probing = probe_shards_excluding(
+                    &shards,
+                    &query,
+                    top_k,
+                    nprobe,
+                    parallelism,
+                    exclusions.as_deref(),
+                    snapshot.verified_read_guard.clone(),
+                );
+                // The probe owns cancellation and drains every admitted
+                // blocking task before returning; dropping this future would
+                // leave lazy I/O running.
+                let result = probing.await;
+                drop(probe_timer);
+                match result {
+                    Ok(hits) => hits,
+                    Err(_) if has_tail => {
+                        self.record_diagnostic(VectorDiagnostic::TailWorkFailed);
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        if let Some(guard) = &snapshot.verified_read_guard {
+            guard
+                .ensure_valid()
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        }
+        for (hits, slot) in per_shard.iter_mut().zip(&snapshot.shards) {
+            if let Some(tail) = &slot.pending_tail {
+                let tail_hits = match tail.scores(&query, &column.metric, top_k) {
+                    Ok(hits) => hits,
+                    Err(_) => {
+                        self.record_diagnostic(VectorDiagnostic::TailWorkFailed);
+                        return Ok(None);
+                    }
+                };
+                hits.extend(tail_hits);
+            }
+        }
+        if self.verified_source_index_only_eligible() {
+            datafusion::physical_plan::metrics::MetricBuilder::new(&self.metrics)
+                .counter(
+                    if has_tail {
+                        "verified_source_index_with_tail"
+                    } else {
+                        "verified_source_index_only"
+                    },
+                    0,
+                )
+                .add(1);
+            if has_tail {
+                let (prepared_shards, reserved_bytes) = snapshot
+                    .shards
+                    .iter()
+                    .filter_map(|slot| slot.prepared_exclusions.as_ref())
+                    .fold((0, 0), |(count, bytes), plan| {
+                        (count + 1, bytes + plan.reserved_bytes())
+                    });
+                let metrics = datafusion::physical_plan::metrics::MetricBuilder::new;
+                metrics(&self.metrics)
+                    .counter("pending_tail_prepared_shards", 0)
+                    .add(prepared_shards);
+                metrics(&self.metrics)
+                    .counter("pending_tail_prepared_reserved_bytes", 0)
+                    .add(reserved_bytes);
+                metrics(&self.metrics)
+                    .counter("pending_tail_snapshot_cache_hit", 0)
+                    .add(snapshot_cached as usize);
+                datafusion::physical_plan::metrics::MetricBuilder::new(&self.metrics)
+                    .counter("pending_tail_rows", 0)
+                    .add(
+                        snapshot
+                            .shards
+                            .iter()
+                            .filter_map(|slot| slot.pending_tail.as_ref())
+                            .map(|tail| tail.rows)
+                            .sum(),
+                    );
+                datafusion::physical_plan::metrics::MetricBuilder::new(&self.metrics)
+                    .counter("pending_tail_input_bytes", 0)
+                    .add(
+                        snapshot
+                            .shards
+                            .iter()
+                            .filter_map(|slot| slot.pending_tail.as_ref())
+                            .map(|tail| tail.input_bytes as usize)
+                            .sum(),
+                    );
+            }
+        }
         let probe_ms = t_probe.elapsed().as_secs_f64() * 1000.0;
         let candidates_total = per_shard.iter().map(|hits| hits.len()).sum::<usize>();
         let descending = !column.metric.eq_ignore_ascii_case("L2");
@@ -1077,6 +2084,16 @@ impl LakeSoulVectorSearchExec {
             columns.push(Arc::clone(&decoded[position]));
         }
         if profile {
+            eprintln!(
+                "[index-only] resolve_ms={:.1} load_ms={:.1} probe_ms={:.1} candidates={} shards={} snapshot_cached={} total_ms={:.1}",
+                resolve_ms,
+                load_ms,
+                probe_ms,
+                candidates,
+                shards.len(),
+                snapshot_cached,
+                t_inner.elapsed().as_secs_f64() * 1000.0
+            );
             debug!(
                 resolve_ms,
                 load_ms,
@@ -1088,6 +2105,12 @@ impl LakeSoulVectorSearchExec {
                 "vector index-only inner profile"
             );
         }
+        snapshot
+            .verified_read_guard
+            .as_ref()
+            .expect("snapshot CIDs are pinned")
+            .ensure_valid()
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
         Ok(Some(vec![arrow::record_batch::RecordBatch::try_new(
             Arc::clone(&self.schema),
             columns,
@@ -1106,13 +2129,66 @@ impl LakeSoulVectorSearchExec {
         groups: &[GroupFiles],
         expected_key_kind: u64,
         cdc_free: bool,
+        tail_context: Option<&Arc<TaskContext>>,
+        keys_only: bool,
+    ) -> DFResult<Option<(Arc<CachedSnapshot>, f64, bool)>> {
+        let _snapshot_timer = self.diagnostic_timer(VectorDiagnostic::Snapshot);
+        match self
+            .expected_snapshot_attempt(
+                store,
+                groups,
+                expected_key_kind,
+                cdc_free,
+                tail_context,
+                keys_only,
+                false,
+            )
+            .await
+        {
+            Err(error) if index_pin_conflict(&error) => {
+                self.record_diagnostic(VectorDiagnostic::PinConflict);
+                // Retry the complete set and every source/coverage proof; do
+                // not substitute newer views into an already validated subset.
+                match self
+                    .expected_snapshot_attempt(
+                        store,
+                        groups,
+                        expected_key_kind,
+                        cdc_free,
+                        tail_context,
+                        keys_only,
+                        true,
+                    )
+                    .await
+                {
+                    Err(error) if index_pin_conflict(&error) => {
+                        self.record_diagnostic(VectorDiagnostic::PinConflict);
+                        self.record_diagnostic(VectorDiagnostic::PinUnusable);
+                        Ok(None)
+                    }
+                    result => result,
+                }
+            }
+            result => result,
+        }
+    }
+
+    async fn expected_snapshot_attempt(
+        &self,
+        store: &Arc<dyn object_store::ObjectStore>,
+        groups: &[GroupFiles],
+        expected_key_kind: u64,
+        cdc_free: bool,
+        tail_context: Option<&Arc<TaskContext>>,
+        keys_only: bool,
+        force_fresh: bool,
     ) -> DFResult<Option<(Arc<CachedSnapshot>, f64, bool)>> {
         let cache_key = format!(
             "{}\0store={:p}",
             self.snapshot_key(expected_key_kind),
             Arc::as_ptr(store)
         );
-        let expected_prefixes: Vec<String> = groups
+        let expected_prefixes = groups
             .iter()
             .flat_map(|group| {
                 group
@@ -1120,110 +2196,502 @@ impl LakeSoulVectorSearchExec {
                     .iter()
                     .map(|(prefix, _)| prefix.clone())
             })
-            .collect();
-        if snapshot_cache_enabled()
-            && let Some(entry) = snapshot_cache_get(&cache_key).filter(|entry| {
-                self.snapshot_covered(entry, &expected_prefixes, cdc_free)
-            })
-        {
-            return Ok(Some((entry, 0.0, true)));
-        }
-        let mut prefixes: Vec<String> = expected_prefixes.clone();
+            .collect::<Vec<_>>();
+        let mut prefixes = expected_prefixes.clone();
         prefixes.sort_unstable();
         prefixes.dedup();
+        let verified = cdc_free && self.verified_source_index_only_eligible();
+        let source_store = if verified {
+            Some(self.catalog.source_store().await)
+        } else {
+            None
+        };
+        let heads = if let Some(source) = &source_store {
+            let _heads_timer = self.diagnostic_timer(VectorDiagnostic::Heads);
+            match source.head_tokens(&prefixes).await {
+                Ok(heads) => heads,
+                Err(_) => {
+                    self.record_diagnostic(VectorDiagnostic::HeadReadFailed);
+                    return Ok(None);
+                }
+            }
+        } else {
+            std::collections::HashMap::new()
+        };
+        if !force_fresh
+            && snapshot_cache_enabled()
+            && let Some(entry) = snapshot_cache_get(&cache_key)
+        {
+            if verified {
+                if self.snapshot_source_current(&entry, groups, &heads, &cache_key) {
+                    self.record_diagnostic(VectorDiagnostic::SnapshotHit);
+                    return Ok(Some((entry, 0.0, true)));
+                }
+            } else if entry
+                .verified_read_guard
+                .as_ref()
+                .is_some_and(|guard| guard.ensure_valid().is_ok())
+                && !entry.shards.iter().any(|slot| slot.pending_tail.is_some())
+                && self.snapshot_covered(&entry, &expected_prefixes, cdc_free, keys_only)
+            {
+                self.record_diagnostic(VectorDiagnostic::SnapshotHit);
+                return Ok(Some((entry, 0.0, true)));
+            }
+        }
+        self.record_diagnostic(VectorDiagnostic::SnapshotMiss);
+        let view_resolve_timer = self.diagnostic_timer(VectorDiagnostic::ViewResolve);
         let t_resolve = std::time::Instant::now();
-        let views =
-            self.catalog
-                .resolve_cached_many(&prefixes)
-                .await
-                .map_err(|error| {
-                    DataFusionError::External(
-                        rootcause::report!(
-                            "failed to resolve vector index shards: {}",
-                            error
-                        )
-                        .into_boxed_error(),
-                    )
-                })?;
+        let mut views = fresh_vector_views(&self.catalog, &prefixes, force_fresh)
+            .await?
+            .views;
+        // A metadata-cache TTL must not prolong index lag after a newer exact
+        // publication is already visible through the primary head token.
+        if verified
+            && prefixes.iter().any(|prefix| {
+                heads.get(prefix).is_some_and(|head| {
+                    views
+                        .get(prefix)
+                        .and_then(Option::as_ref)
+                        .is_none_or(|view| view.commit_id != head.commit_id)
+                })
+            })
+        {
+            // Preserve the dynamic R3 head fence, refreshing the complete set
+            // instead of mixing a cached subset with newly resolved CIDs.
+            views = fresh_vector_views(&self.catalog, &prefixes, true)
+                .await?
+                .views;
+        }
         let resolve_ms = t_resolve.elapsed().as_secs_f64() * 1000.0;
-        // Prove that the resolved commits cover this snapshot before touching
-        // any shard.
-        let mut requested: Vec<(
+        drop(view_resolve_timer);
+        let batch_proofs = if self.batch_source_proofs_enabled {
+            if let Some(source) = &source_store {
+                let ids = groups
+                    .iter()
+                    .flat_map(|group| &group.index_prefixes)
+                    .map(|(prefix, _)| {
+                        views
+                            .get(prefix)
+                            .and_then(Option::as_ref)
+                            .map(|view| view.commit_id)
+                    })
+                    .collect::<Option<Vec<_>>>();
+                let Some(ids) = ids else {
+                    self.record_diagnostic(VectorDiagnostic::IndexHeadMissing);
+                    return Ok(None);
+                };
+                let _proof_timer = self.diagnostic_timer(VectorDiagnostic::ProofLookup);
+                match source.lookup_many(&ids).await {
+                    Ok(proofs) => Some(proofs),
+                    Err(_) => {
+                        self.record_diagnostic(VectorDiagnostic::SourceProofMismatch);
+                        return Ok(None);
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        type Request = (
             String,
             Vec<String>,
             Arc<IndexCommitView<VectorSegmentEntry>>,
-        )> = Vec::with_capacity(groups.len());
+            Option<Vec<lakesoul_metadata::transfusion::DataFileInfo>>,
+            Option<IndexSourceSnapshot>,
+        );
+        let mut requested: Vec<Request> = Vec::with_capacity(groups.len());
+        let mut native_snapshot: Option<lakesoul_metadata::VectorBatchMetadata> = None;
         for group in groups {
-            for (prefix, _bucket) in &group.index_prefixes {
+            for (prefix, _) in &group.index_prefixes {
                 let Some(view) = views.get(prefix).and_then(Option::as_ref) else {
+                    self.record_diagnostic(VectorDiagnostic::IndexHeadMissing);
                     return Ok(None);
                 };
-                let covered: Vec<&str> = view
-                    .segments
-                    .iter()
-                    .flat_map(|segment| segment.data_files.iter().map(String::as_str))
-                    .collect();
-                let covered_files: Vec<&str> = covered.clone();
-                let proven = if cdc_free {
-                    crate::vector_batch::can_skip_verification(
-                        self.cdc_column.as_str(),
-                        view.mutation_head.is_none(),
-                        view.mutation_records,
+                let covered = covered_file_names(view);
+                let covered_refs: Vec<&str> =
+                    covered.iter().map(String::as_str).collect();
+                let proof = if let Some(proofs) = &batch_proofs {
+                    proofs.get(&view.commit_id).cloned()
+                } else if let Some(source) = &source_store {
+                    let _proof_timer =
+                        self.diagnostic_timer(VectorDiagnostic::ProofLookup);
+                    match source.lookup(view.commit_id).await {
+                        Ok(proof) => proof,
+                        Err(_) => {
+                            self.record_diagnostic(VectorDiagnostic::SourceProofMismatch);
+                            return Ok(None);
+                        }
+                    }
+                } else {
+                    None
+                };
+                let mut suffix = None;
+                let proven = if verified {
+                    let Some(head) = heads.get(prefix) else {
+                        self.record_diagnostic(VectorDiagnostic::IndexHeadMissing);
+                        return Ok(None);
+                    };
+                    let exact = verified_source_proof_matches(
+                        prefix,
                         &group.file_uris,
-                        &covered_files,
-                    )
+                        group.shard_identity.as_ref(),
+                        &self.vector_search.columns[0].column,
+                        self.vector_index_epoch,
+                        view.as_ref(),
+                        proof.as_ref(),
+                        head,
+                    ) && proof.as_ref().is_some_and(|proof| {
+                        self.query_source
+                            .as_ref()
+                            .is_some_and(|plan| plan.exact_proof_matches(proof))
+                    });
+                    if exact {
+                        true
+                    } else if self.pending_tail_eligible() && tail_context.is_some() {
+                        let (Some(proof), Some(identity), Some(plan), Some(client)) = (
+                            proof.as_ref(),
+                            group.shard_identity.as_ref(),
+                            self.query_source.as_ref(),
+                            self.source_client.as_ref(),
+                        ) else {
+                            if self.diagnostics_enabled {
+                                self.record_diagnostic(if proof.is_none() {
+                                    VectorDiagnostic::SourceProofMissing
+                                } else {
+                                    VectorDiagnostic::SourceProofMismatch
+                                });
+                            }
+                            return Ok(None);
+                        };
+                        if !verified_source_base_matches(
+                            prefix,
+                            Some(identity),
+                            &self.vector_search.columns[0].column,
+                            self.vector_index_epoch,
+                            view.as_ref(),
+                            Some(proof),
+                            head,
+                        ) || !plan.proof_definition_matches(proof)
+                        {
+                            self.record_diagnostic(VectorDiagnostic::SourceProofMismatch);
+                            return Ok(None);
+                        }
+                        if !plan
+                            .partition(&identity.partition_desc)
+                            .is_some_and(|part| {
+                                head.current_partition_version == Some(part.version)
+                            })
+                        {
+                            self.record_diagnostic(VectorDiagnostic::CurrentPlanMoved);
+                            return Ok(None);
+                        }
+                        if native_snapshot.is_none() {
+                            let native_capture_timer =
+                                self.diagnostic_timer(VectorDiagnostic::NativeCapture);
+                            let captured = match client
+                                .0
+                                .vector_batch_metadata(&plan.table.table_id)
+                                .await
+                            {
+                                Ok(Some(snapshot)) => snapshot,
+                                _ => {
+                                    self.record_diagnostic(
+                                        VectorDiagnostic::NativeCaptureUnavailable,
+                                    );
+                                    return Ok(None);
+                                }
+                            };
+                            drop(native_capture_timer);
+                            if !plan.current_matches(&captured) {
+                                self.record_diagnostic(
+                                    VectorDiagnostic::CurrentPlanMoved,
+                                );
+                                return Ok(None);
+                            }
+                            native_snapshot = Some(captured);
+                        }
+                        suffix = crate::vector_pending_tail::pending_files(
+                            plan,
+                            native_snapshot.as_ref().expect("source captured"),
+                            identity,
+                            &group.file_uris,
+                            proof,
+                            &self.primary_keys,
+                            crate::vector_pending_tail::TailBudget::default(),
+                        );
+                        // This existing gate combines lineage, file shape, and budgets.
+                        if self.diagnostics_enabled && suffix.is_none() {
+                            self.record_diagnostic(
+                                VectorDiagnostic::TailAdmissionRejected,
+                            );
+                        }
+                        suffix.is_some()
+                    } else {
+                        if self.diagnostics_enabled {
+                            self.record_diagnostic(if proof.is_none() {
+                                VectorDiagnostic::SourceProofMissing
+                            } else {
+                                VectorDiagnostic::SourceProofMismatch
+                            });
+                        }
+                        false
+                    }
+                } else if cdc_free {
+                    if keys_only {
+                        crate::vector_batch::can_skip_candidate_verification(
+                            self.cdc_column.as_str(),
+                            &group.file_uris,
+                            &covered_refs,
+                        )
+                    } else {
+                        crate::vector_batch::can_skip_verification(
+                            self.cdc_column.as_str(),
+                            view.mutation_head.is_none(),
+                            view.mutation_records,
+                            &group.file_uris,
+                            &covered_refs,
+                        )
+                    }
                 } else {
                     crate::vector_batch::candidate_files_covered(
                         &group.file_uris,
-                        &covered_files,
+                        &covered_refs,
                     )
                 };
                 if !proven {
+                    if !verified {
+                        // Legacy coverage rejection has no separate source proof.
+                        self.record_diagnostic(VectorDiagnostic::SourceProofMismatch);
+                    }
                     return Ok(None);
                 }
                 requested.push((
                     prefix.clone(),
                     group.file_uris.clone(),
                     Arc::clone(view),
+                    suffix,
+                    proof,
                 ));
             }
         }
-        // A hot shard comes straight from the index cache; the lookups
-        // overlap instead of queuing.
-        let lookups = requested.iter().map(|(prefix, _, view)| {
+        // Whole-table eager/lazy decision and query memory admission, both
+        // from catalog metadata only (no index IO yet).  The estimate uses the
+        // user's nprobe unchanged; if it cannot fit the budget the query fails
+        // with an actionable error instead of silently degrading or swapping.
+        let shard_bytes: Vec<u64> = requested
+            .iter()
+            .map(|(_, _, view, _, _)| view.segments.iter().map(|s| s.file_size).sum())
+            .collect();
+        let total_index_bytes: u64 = shard_bytes.iter().sum();
+        let prefer_lazy = crate::vector_batch::prefer_lazy_for_total(total_index_bytes);
+        let (nprobe_hint, parallelism_hint) = tail_context
+            .and_then(|context| {
+                context
+                    .session_config()
+                    .options()
+                    .extensions
+                    .get::<LakeSoulVectorSearchConfig>()
+            })
+            .map(|options| (options.nprobe, options.parallelism))
+            .unwrap_or((64, 1));
+        let (nlist_hint, dim_hint) = requested
+            .first()
+            .map(|(_, _, view, _, _)| {
+                let nlist = view
+                    .segments
+                    .iter()
+                    .map(|segment| segment.cluster_id)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len();
+                let dim = IndexHeader::deserialize(&view.header)
+                    .map(|header| header.dim)
+                    .unwrap_or(0);
+                (nlist, dim)
+            })
+            .unwrap_or((0, 0));
+        let eager = !prefer_lazy.unwrap_or(false);
+        let estimate = if nlist_hint == 0 || dim_hint == 0 {
+            // Header unavailable: fall back to a whole-index estimate for the
+            // eager case and skip the fancy lazy math.
+            if eager {
+                lakesoul_vector::estimate::eager_memory_bytes(total_index_bytes)
+            } else {
+                0
+            }
+        } else {
+            crate::vector_budget::VectorQueryBudget::estimate_query_bytes(
+                eager,
+                requested.len() as u64,
+                nprobe_hint,
+                nlist_hint,
+                dim_hint,
+                &shard_bytes,
+                parallelism_hint,
+            )
+        };
+        let _admission = crate::vector_budget::budget().admit(estimate).await?;
+        let pins = requested
+            .iter()
+            .map(|(prefix, _, view, _, _)| (prefix.clone(), view.commit_id))
+            .collect::<Vec<_>>();
+        let pin_timer = self.diagnostic_timer(VectorDiagnostic::Pin);
+        let leased = if let Some(snapshot) = &native_snapshot {
+            self.catalog
+                .acquire_snapshot_read_views(
+                    snapshot,
+                    &pins,
+                    "verified-vector-tail-query",
+                )
+                .await
+        } else {
+            // Also mandatory for legacy snapshots: cached handles may only
+            // contain metadata and may open segment payloads during probing.
+            self.catalog
+                .acquire_pinned_read_views(&pins, "vector-query")
+                .await
+        };
+        drop(pin_timer);
+        let guard =
+            Some(Arc::new(leased.map_err(|error| {
+                DataFusionError::External(Box::new(error))
+            })?));
+        if let Some(snapshot) = &native_snapshot {
+            let (Some(plan), Some(client)) = (&self.query_source, &self.source_client)
+            else {
+                self.record_diagnostic(VectorDiagnostic::NativeRecheckUnavailable);
+                return Ok(None);
+            };
+            let native_recheck_timer =
+                self.diagnostic_timer(VectorDiagnostic::NativeRecheck);
+            let fresh = match client.0.vector_batch_metadata(&plan.table.table_id).await {
+                Ok(Some(snapshot)) => snapshot,
+                _ => {
+                    self.record_diagnostic(VectorDiagnostic::NativeRecheckUnavailable);
+                    return Ok(None);
+                }
+            };
+            drop(native_recheck_timer);
+            // Existing lease acquisition guards source versions; UUID/definition
+            // and effective ordered file descriptors are explicitly rechecked.
+            if !plan.current_matches(&fresh) || fresh.data_files != snapshot.data_files {
+                self.record_diagnostic(VectorDiagnostic::CurrentPlanMoved);
+                return Ok(None);
+            }
+        }
+        let lookups = requested.iter().map(|(prefix, _, view, _, _)| {
             cached_typed_shard_for_store(store, prefix, view.commit_id, expected_key_kind)
         });
         let cached = futures::future::join_all(lookups).await;
-        let mut shards: Vec<CachedSnapshotShard> = Vec::with_capacity(requested.len());
-        for ((prefix, files, view), cached_shard) in requested.into_iter().zip(cached) {
+        let mut shards = Vec::with_capacity(requested.len());
+        for ((prefix, files, view, suffix, source_proof), cached_shard) in
+            requested.into_iter().zip(cached)
+        {
             let shard = match cached_shard {
-                Some(shard) => shard,
+                Some(shard) => {
+                    self.record_diagnostic(VectorDiagnostic::PayloadHit);
+                    shard
+                }
                 None => {
-                    // A cold shard loads from its commit; the catalog view
-                    // already holds the parsed segment list.
+                    self.record_diagnostic(VectorDiagnostic::PayloadMiss);
+                    let _payload_timer =
+                        self.diagnostic_timer(VectorDiagnostic::PayloadLoad);
                     let segments = crate::vector_batch::segment_entries(view.as_ref());
-                    let Some(shard) = load_typed_shard(
-                        store,
-                        &prefix,
-                        view.commit_id,
-                        view.version,
-                        &view.header,
-                        &segments,
-                        view.mutation_head.as_deref(),
-                        view.mutation_records,
-                        expected_key_kind,
+                    let Some(shard) = checked_vector_future(
+                        guard.as_ref().expect("snapshot CIDs are pinned"),
+                        async {
+                            load_typed_shard_with_strategy(
+                                store,
+                                &prefix,
+                                view.commit_id,
+                                view.version,
+                                &view.header,
+                                &segments,
+                                view.mutation_head.as_deref(),
+                                view.mutation_records,
+                                expected_key_kind,
+                                prefer_lazy,
+                            )
+                            .await
+                            .map_err(|error| {
+                                DataFusionError::External(error.into_boxed_error())
+                            })
+                        },
                     )
-                    .await
-                    .map_err(|error| {
-                        DataFusionError::External(error.into_boxed_error())
-                    })?
+                    .await?
                     else {
-                        // The shard was written for another key layout; the
-                        // reader path reports that the same way.
+                        self.record_diagnostic(VectorDiagnostic::PayloadUnsupported);
                         return Ok(None);
                     };
                     shard
                 }
+            };
+            let pending_tail = if let Some(suffix) = suffix {
+                let (Some(plan), Some(context), Some(lease), Some(proof)) =
+                    (&self.query_source, tail_context, &guard, &source_proof)
+                else {
+                    self.record_diagnostic(VectorDiagnostic::TailAdmissionRejected);
+                    return Ok(None);
+                };
+                let Some(part) = plan.partition(&proof.partition_desc) else {
+                    self.record_diagnostic(VectorDiagnostic::CurrentPlanMoved);
+                    return Ok(None);
+                };
+                let target = match files
+                    .iter()
+                    .map(|path| canonical_source_path(path))
+                    .collect::<lakesoul_metadata::Result<Vec<_>>>()
+                {
+                    Ok(files) => files,
+                    Err(_) => {
+                        self.record_diagnostic(VectorDiagnostic::TailAdmissionRejected);
+                        return Ok(None);
+                    }
+                };
+                let full_schema = self
+                    .verified_fallback_schema
+                    .as_ref()
+                    .unwrap_or(&self.file_schema);
+                let tail_timer = self.diagnostic_timer(VectorDiagnostic::TailRead);
+                let reading = crate::vector_pending_tail::PendingTail::read(
+                    &suffix,
+                    part.version,
+                    target,
+                    &self.vector_search.columns[0].column,
+                    shard.dim(),
+                    full_schema,
+                    &self.primary_keys,
+                    &self.object_store_options,
+                    &plan.table.table_path,
+                    Arc::clone(context),
+                    lease,
+                    crate::vector_pending_tail::TailBudget::default(),
+                );
+                let read =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), reading)
+                        .await;
+                drop(tail_timer);
+                match read {
+                    Ok(Ok(tail)) => Some(Arc::new(tail)),
+                    failure => {
+                        if self.diagnostics_enabled {
+                            self.record_diagnostic(if failure.is_err() {
+                                VectorDiagnostic::TailReadTimeout
+                            } else {
+                                VectorDiagnostic::TailWorkFailed
+                            });
+                        }
+                        datafusion::physical_plan::metrics::MetricBuilder::new(
+                            &self.metrics,
+                        )
+                        .counter("pending_tail_rejected", 0)
+                        .add(1);
+                        return Ok(None);
+                    }
+                }
+            } else {
+                None
             };
             let covered = covered_file_names(view.as_ref());
             shards.push(CachedSnapshotShard {
@@ -1232,13 +2700,52 @@ impl LakeSoulVectorSearchExec {
                 covered,
                 view,
                 shard,
+                source_proof,
+                pending_tail,
+                prepared_exclusions: None,
             });
         }
-        let bytes = shards.iter().map(|slot| slot.shard.memory_bytes()).sum();
+        if guard
+            .as_ref()
+            .is_some_and(|guard| guard.ensure_valid().is_err())
+        {
+            self.record_diagnostic(VectorDiagnostic::PinUnusable);
+            return Ok(None);
+        }
+        let mut bytes = shards.iter().fold(cache_key.len(), |bytes, slot| {
+            bytes
+                .saturating_add(slot.shard.memory_bytes())
+                .saturating_add(
+                    slot.pending_tail
+                        .as_ref()
+                        .map_or(0, |tail| tail.memory_bytes),
+                )
+        });
+        if shards.iter().any(|slot| slot.pending_tail.is_some())
+            && snapshot_cache_enabled()
+            && prepared_exclusions_enabled()
+        {
+            let budget = snapshot_cache_bytes();
+            for slot in &mut shards {
+                let Some(tail) = &slot.pending_tail else {
+                    continue;
+                };
+                // The tail's frozen set contains all MOR keys, including NULL
+                // or far-away replacements that never enter exact tail top-k.
+                if let Some(plan) = slot.shard.prepare_exclusions(
+                    Arc::clone(&tail.excluded),
+                    budget.saturating_sub(bytes),
+                ) {
+                    bytes += plan.reserved_bytes();
+                    slot.prepared_exclusions = Some(Arc::new(plan));
+                }
+            }
+        }
         let entry = Arc::new(CachedSnapshot {
             key: cache_key,
             _store: Arc::clone(store),
             shards,
+            verified_read_guard: guard,
             bytes,
         });
         snapshot_cache_put(Arc::clone(&entry));
@@ -1380,7 +2887,7 @@ impl LakeSoulVectorSearchExec {
     /// the regular reader path.
     fn try_filtered_batches(
         &self,
-        context: &TaskContext,
+        context: &Arc<TaskContext>,
         nprobe: usize,
         parallelism: usize,
     ) -> DFResult<Option<Vec<arrow::record_batch::RecordBatch>>> {
@@ -1399,6 +2906,7 @@ impl LakeSoulVectorSearchExec {
         tokio::task::block_in_place(|| {
             lakesoul_io::session::GLOBAL_RUNTIME.block_on(self.filtered_batches_inner(
                 &store,
+                context,
                 nprobe,
                 parallelism,
             ))
@@ -1415,6 +2923,7 @@ impl LakeSoulVectorSearchExec {
     async fn filtered_batches_inner(
         &self,
         store: &Arc<dyn object_store::ObjectStore>,
+        context: &Arc<TaskContext>,
         nprobe: usize,
         parallelism: usize,
     ) -> DFResult<Option<Vec<arrow::record_batch::RecordBatch>>> {
@@ -1445,10 +2954,11 @@ impl LakeSoulVectorSearchExec {
         let groups = self
             .file_groups
             .iter()
-            .map(|group| self.group_files(group))
+            .enumerate()
+            .map(|(index, group)| self.group_files(index, group))
             .collect::<DFResult<Vec<_>>>()?;
         let (snapshot, _, _) = match self
-            .expected_snapshot(store, &groups, expected_key_kind, false)
+            .expected_snapshot(store, &groups, expected_key_kind, false, None, false)
             .await?
         {
             Some(resolved) => resolved,
@@ -1473,9 +2983,18 @@ impl LakeSoulVectorSearchExec {
         let span = tracing::Span::current();
         loop {
             let candidates_per_bucket = self.vector_search.top_k.max(1) * overfetch;
-            let per_shard =
-                probe_shards(&shards, &query, candidates_per_bucket, nprobe, parallelism)
-                    .await?;
+            let per_shard = {
+                let _probe_timer = self.diagnostic_timer(VectorDiagnostic::Probe);
+                probe_shards(
+                    &shards,
+                    &query,
+                    candidates_per_bucket,
+                    nprobe,
+                    parallelism,
+                    snapshot.verified_read_guard.clone(),
+                )
+                .await?
+            };
             let descending = !metric.eq_ignore_ascii_case("L2");
             let mut best: std::collections::HashMap<IndexKey, f32> =
                 std::collections::HashMap::new();
@@ -1524,7 +3043,17 @@ impl LakeSoulVectorSearchExec {
                 parallelism,
                 false,
             )?;
-            let rows = self.read_configs(configs, &span, profile)?;
+            let guard = snapshot
+                .verified_read_guard
+                .as_ref()
+                .expect("snapshot CIDs are pinned");
+            guard
+                .ensure_valid()
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
+            let rows = Self::read_configs(configs, context, &span, profile)?;
+            guard
+                .ensure_valid()
+                .map_err(|error| DataFusionError::External(Box::new(error)))?;
             let mut passing: Vec<arrow::record_batch::RecordBatch> = Vec::new();
             let mut passing_rows = 0usize;
             for batch in rows {
@@ -1578,6 +3107,9 @@ impl LakeSoulVectorSearchExec {
                         "vector filtered exact profile"
                     );
                 }
+                guard
+                    .ensure_valid()
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?;
                 return kept
                     .iter()
                     .map(|batch| project_batch(batch, &self.schema))
@@ -1620,11 +3152,12 @@ impl LakeSoulVectorSearchExec {
         let groups = self
             .file_groups
             .iter()
-            .map(|group| self.group_files(group))
+            .enumerate()
+            .map(|(index, group)| self.group_files(index, group))
             .collect::<DFResult<Vec<_>>>()?;
         let groups_ms = t_groups.elapsed().as_secs_f64() * 1000.0;
         let (snapshot, resolve_ms, snapshot_cached) = match self
-            .expected_snapshot(store, &groups, expected_key_kind, true)
+            .expected_snapshot(store, &groups, expected_key_kind, true, None, false)
             .await?
         {
             Some(resolved) => resolved,
@@ -1738,25 +3271,45 @@ impl LakeSoulVectorSearchExec {
                         Some((sources, ordered_ranks))
                     }
                 });
-        let sources = futures::future::join_all(opens).await;
+        let lease = snapshot
+            .verified_read_guard
+            .as_ref()
+            .expect("snapshot CIDs are pinned");
+        let sources = checked_vector_future(lease, async {
+            Ok(futures::future::join_all(opens).await)
+        })
+        .await?;
         let query = Arc::new(query);
         // One thread per bucket: probe the bucket's shard and read that
         // bucket's candidate vectors in the same thread.  Fusing the two
         // phases lets a bucket start its preads as soon as its own probe is
         // done instead of waiting for the slowest shard.
+        let probe_timer = self.diagnostic_timer(VectorDiagnostic::Probe);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut tasks = Vec::with_capacity(shards.len());
         for (bucket, shard) in shards.iter().enumerate() {
             let shard = shard.clone();
             let query = Arc::clone(&query);
             let source = sources.get(bucket).cloned().flatten();
+            let lease = Arc::clone(lease);
+            let cancel = Arc::clone(&stop);
             tasks.push(lakesoul_io::session::GLOBAL_RUNTIME.spawn_blocking(
                 move || -> DFResult<Option<(arrow::array::ArrayRef, Vec<IndexKey>)>> {
+                    lease
+                        .ensure_valid()
+                        .map_err(|error| DataFusionError::External(Box::new(error)))?;
                     let Some((sources, ranks)) = source else {
                         return Ok(None);
                     };
                     let query_ref: [&[f32]; 1] = [query.as_slice()];
                     let probed = shard
-                        .search_batch(&query_ref, top_k, nprobe, parallelism)
+                        .search_batch_controlled(
+                            &query_ref,
+                            top_k,
+                            nprobe,
+                            parallelism,
+                            cancel,
+                        )
                         .map_err(|error| {
                             DataFusionError::External(error.into_boxed_error())
                         })?;
@@ -1803,22 +3356,20 @@ impl LakeSoulVectorSearchExec {
                     ) else {
                         return Ok(None);
                     };
+                    lease
+                        .ensure_valid()
+                        .map_err(|error| DataFusionError::External(Box::new(error)))?;
                     Ok(Some((array, keys)))
                 },
             ));
         }
-        let mut fetched = Vec::with_capacity(tasks.len());
-        for task in tasks {
-            let taken = task.await.map_err(|error| {
-                DataFusionError::Execution(format!(
-                    "vector exact probe/read task failed: {error}"
-                ))
-            })??;
-            let Some(taken) = taken else {
-                return Ok(None);
-            };
-            fetched.push(taken);
-        }
+        // Drain even if one bucket fails/deopts or the exact pin is lost.
+        let fetched = drain_vector_tasks(tasks, Some(lease), &stop).await?;
+        drop(probe_timer);
+        let Some(fetched) = fetched.into_iter().collect::<Option<Vec<_>>>() else {
+            self.record_diagnostic(VectorDiagnostic::PayloadUnsupported);
+            return Ok(None);
+        };
         let mut keys: Vec<IndexKey> = Vec::new();
         let mut bucket_arrays: Vec<arrow::array::ArrayRef> = Vec::new();
         let mut bucket_of_row: Vec<u32> = Vec::new();
@@ -1983,6 +3534,12 @@ impl LakeSoulVectorSearchExec {
                 "vector exact direct inner profile"
             );
         }
+        snapshot
+            .verified_read_guard
+            .as_ref()
+            .expect("snapshot CIDs are pinned")
+            .ensure_valid()
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
         Ok(Some(vec![arrow::record_batch::RecordBatch::try_new(
             output_schema,
             columns,
@@ -1995,19 +3552,34 @@ impl LakeSoulVectorSearchExec {
     /// blocking wrapper on the global runtime; the candidate set is bounded by
     /// top_k × bucket_count and cheap to collect.  Buckets are independent —
     /// their indexes and data files do not overlap — so they are read in
-    /// parallel, one scoped thread per bucket.
+    /// parallel, one scoped thread per bucket. Every reader borrows the caller's
+    /// runtime and stores, so immutable locator entries keep the same namespace
+    /// across buckets and queries in that runtime.
     fn read_configs(
-        &self,
         configs: Vec<LakeSoulIOConfig>,
+        context: &Arc<TaskContext>,
         span: &tracing::Span,
         profile: bool,
     ) -> DFResult<Vec<arrow::record_batch::RecordBatch>> {
         fn read_bucket(
             config: LakeSoulIOConfig,
+            context: Arc<TaskContext>,
             profile: bool,
         ) -> DFResult<Vec<arrow::record_batch::RecordBatch>> {
             let t_create = std::time::Instant::now();
-            let reader = LakeSoulReader::new(config)
+            // `new_with_io_session` does not enforce `LakeSoulReader::new`'s
+            // nonempty-file invariant. Keep that rejection before adapting.
+            if config.files_slice().is_empty() {
+                return Err(DataFusionError::External(
+                    rootcause::report!("LakeSoulReader has the wrong number of files")
+                        .into_boxed_error(),
+                ));
+            }
+            // Keep the original context: rebuilding one from its runtime would
+            // lose the consumer's function registries and session options.
+            let session =
+                LakeSoulIOSession::from_plain_config_and_context(config, context);
+            let reader = LakeSoulReader::new_with_io_session(session)
                 .map_err(|e| DataFusionError::External(e.into_boxed_error()))?;
             let mut sync_reader =
                 SyncSendableMutableLakeSoulReader::new_with_global_runtime(reader);
@@ -2041,35 +3613,55 @@ impl LakeSoulVectorSearchExec {
         let t_handoff = std::time::Instant::now();
         let mut handoff_ms = 0.0_f64;
         let t_total = std::time::Instant::now();
+        // A bucket maps to one hash-bucket shard.  One OS thread per bucket
+        // keeps cold shards independent, but it also means every bucket's index
+        // is materialized concurrently (and each bucket reader brings its own
+        // decoded blocks).  On a memory-constrained host a 16-bucket table then
+        // needs `16 x shard_bytes` of RSS and the query is OOM-killed instead of
+        // failing; run the buckets in bounded waves.  The shard loader has its
+        // own bound (`LAKESOUL_VECTOR_INDEX_LOAD_CONCURRENCY`); this one caps
+        // the per-query reader/thread fan-out as well.
+        let bucket_threads = std::env::var("LAKESOUL_VECTOR_SEARCH_BUCKET_THREADS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(4);
         let batches = tokio::task::block_in_place(|| {
             handoff_ms = t_handoff.elapsed().as_secs_f64() * 1000.0;
             let mut configs = configs;
             if configs.len() == 1 {
                 let config = configs.pop().expect("one config");
-                return read_bucket(config, profile);
+                return read_bucket(config, Arc::clone(context), profile);
             }
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = configs
-                    .into_iter()
-                    .map(|config| {
-                        let span = span.clone();
-                        scope.spawn(move || {
-                            let _entered = span.enter();
-                            read_bucket(config, profile)
+            let mut batches: Vec<arrow::record_batch::RecordBatch> = Vec::new();
+            for wave in configs.chunks(bucket_threads.max(1)) {
+                let mut wave_batches = std::thread::scope(|scope| {
+                    let handles: Vec<_> = wave
+                        .iter()
+                        .map(|config| {
+                            let span = span.clone();
+                            let context = Arc::clone(context);
+                            scope.spawn(move || {
+                                let _entered = span.enter();
+                                read_bucket(config.clone(), context, profile)
+                            })
                         })
-                    })
-                    .collect();
-                let mut batches: Vec<arrow::record_batch::RecordBatch> = Vec::new();
-                for handle in handles {
-                    let mut bucket_batches = handle.join().map_err(|_| {
-                        DataFusionError::Execution(
-                            "vector search bucket reader panicked".to_string(),
-                        )
-                    })??;
-                    batches.append(&mut bucket_batches);
-                }
-                Ok::<_, DataFusionError>(batches)
-            })
+                        .collect();
+                    let mut wave_batches: Vec<arrow::record_batch::RecordBatch> =
+                        Vec::new();
+                    for handle in handles {
+                        let mut bucket_batches = handle.join().map_err(|_| {
+                            DataFusionError::Execution(
+                                "vector search bucket reader panicked".to_string(),
+                            )
+                        })??;
+                        wave_batches.append(&mut bucket_batches);
+                    }
+                    Ok::<_, DataFusionError>(wave_batches)
+                })?;
+                batches.append(&mut wave_batches);
+            }
+            Ok::<_, DataFusionError>(batches)
         });
         if profile {
             debug!(
@@ -2086,6 +3678,7 @@ impl LakeSoulVectorSearchExec {
     #[allow(clippy::too_many_arguments)]
     fn deferred_payload_batches(
         &self,
+        context: &Arc<TaskContext>,
         candidates: Vec<arrow::record_batch::RecordBatch>,
         nprobe: usize,
         parallelism: usize,
@@ -2097,7 +3690,7 @@ impl LakeSoulVectorSearchExec {
         if candidates.is_empty() {
             return Ok(candidates);
         }
-        let ranked = if self.vector_search.order_by {
+        let ranked = if self.vector_search.order_by && self.vector_search.is_single() {
             let ranked_schema = candidates[0].schema();
             order_by_index_distance(candidates, &ranked_schema)?
         } else {
@@ -2115,8 +3708,8 @@ impl LakeSoulVectorSearchExec {
         counters.ranked.add(kept.num_rows());
         let filters = self.pk_filters(&kept)?;
         let configs =
-            self.build_configs(&self.file_schema, filters, nprobe, parallelism)?;
-        let payload = self.read_configs(configs, span, profile)?;
+            self.build_configs(&self.reader_schema(), filters, nprobe, parallelism)?;
+        let payload = Self::read_configs(configs, context, span, profile)?;
         let payload_rows: usize = payload.iter().map(|batch| batch.num_rows()).sum();
         counters.payload_rows.add(payload_rows);
         let ordered = order_payload_by_keys(&kept, payload, &self.primary_keys)?;
@@ -2134,8 +3727,10 @@ impl LakeSoulVectorSearchExec {
     /// files, filtered to the kept primary keys.  That keeps arbitrary
     /// projections on the fast path instead of falling back to the reader's
     /// candidate scan.
+    #[allow(clippy::too_many_arguments)]
     fn payload_columns_for_ranked(
         &self,
+        context: &Arc<TaskContext>,
         ranked: Vec<arrow::record_batch::RecordBatch>,
         nprobe: usize,
         parallelism: usize,
@@ -2158,8 +3753,8 @@ impl LakeSoulVectorSearchExec {
         counters.ranked.add(kept.num_rows());
         let filters = self.pk_filters(&kept)?;
         let configs =
-            self.build_configs(&self.file_schema, filters, nprobe, parallelism)?;
-        let payload = self.read_configs(configs, span, profile)?;
+            self.build_configs(&self.reader_schema(), filters, nprobe, parallelism)?;
+        let payload = Self::read_configs(configs, context, span, profile)?;
         let payload_rows: usize = payload.iter().map(|batch| batch.num_rows()).sum();
         counters.payload_rows.add(payload_rows);
         let ordered = order_payload_by_keys(&kept, payload, &self.primary_keys)?;
@@ -2304,7 +3899,8 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
         // payload columns for those rows in a second pass
         // (`lakesoul_vector_search.deferred_payload`).
         let schema = Arc::clone(&self.schema);
-        let defer_payload = self.defers_payload(context.session_config());
+        let defer_payload =
+            !self.verified_source_mode && self.defers_payload(context.session_config());
         let partitioned = !self.partition_cols.is_empty();
         let mut ranking_schema = if defer_payload {
             self.ranking_schema()
@@ -2312,10 +3908,18 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
             Arc::clone(&self.file_schema)
         };
         if partitioned {
-            // A range-partitioned read must carry the partition columns (the
-            // reader fills their values from the file group) and the primary
-            // keys the merge needs, so read the whole candidate schema.
-            ranking_schema = Arc::clone(&self.candidate_schema);
+            // A partitioned read must carry the partition columns in the
+            // schema handed to the native reader: `io_partition_schema`
+            // resolves every configured range partition against that schema.
+            // The reader fills the values from the file group.
+            ranking_schema = self.reader_schema();
+        }
+        if self.verified_source_mode {
+            ranking_schema = self.verified_fallback_schema.clone().ok_or_else(|| {
+                DataFusionError::Execution(
+                    "verified vector fallback requires the complete source schema".into(),
+                )
+            })?;
         }
         let profile = std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok();
         let t_exec = std::time::Instant::now();
@@ -2389,6 +3993,7 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
                 .any(|field| !ranking.contains(field.name()))
             {
                 self.payload_columns_for_ranked(
+                    &context,
                     batches,
                     nprobe,
                     parallelism,
@@ -2419,7 +4024,7 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
             self.build_configs(&ranking_schema, Vec::new(), nprobe, parallelism)?;
         let build_ms = t_phase.elapsed().as_secs_f64() * 1000.0;
         let t_phase = std::time::Instant::now();
-        let candidates = self.read_configs(configs, &span, profile)?;
+        let candidates = Self::read_configs(configs, &context, &span, profile)?;
         let read_ms = t_phase.elapsed().as_secs_f64() * 1000.0;
         if profile {
             debug!(
@@ -2431,8 +4036,52 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
                 "vector search exec profile"
             );
         }
-        let batches = if defer_payload {
+        // The optimizer removed the distance sort for index-only ordering.
+        // The reader attaches the index distance as a reserved column; when no
+        // index shard was resolvable there is nothing to order by, so order the
+        // candidates here with the exact distance instead. That keeps the
+        // result correct (the reader path returns exactly the same ranking)
+        // for tables whose index is not maintained, e.g. CDC tables where
+        // verified maintenance refuses to publish.
+        let index_unavailable = !self.verified_source_mode
+            && self.vector_search.order_by
+            && self.vector_search.is_single()
+            && candidates.iter().any(|batch| {
+                batch
+                    .schema()
+                    .field_with_name(lakesoul_io::vector::score::VECTOR_DISTANCE_FIELD)
+                    .is_err()
+            });
+        let batches = if self.verified_source_mode || index_unavailable {
+            datafusion::physical_plan::metrics::MetricBuilder::new(&self.metrics)
+                .counter(
+                    if self.verified_source_mode {
+                        "verified_source_mor_fallback"
+                    } else {
+                        "vector_search_exact_fallback"
+                    },
+                    0,
+                )
+                .add(1);
+            let ranked =
+                rank_by_exact_distance(&self.vector_search, primary_metric, candidates)?;
+            let kept = if !ranked.is_empty()
+                && self.vector_search.narrow
+                && self.filter.is_none()
+                && self.cdc_filter.is_none()
+                && self.vector_search.filter.is_none()
+                && self.keep_rows() > 0
+            {
+                vec![take_first_rows(&ranked, self.keep_rows())?]
+            } else {
+                ranked
+            };
+            kept.iter()
+                .map(|batch| project_batch(batch, &self.schema))
+                .collect::<DFResult<Vec<_>>>()?
+        } else if defer_payload {
             self.deferred_payload_batches(
+                &context,
                 candidates,
                 nprobe,
                 parallelism,
@@ -2464,8 +4113,22 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
                 );
             }
             kept
-        } else if self.vector_search.order_by {
+        } else if self.vector_search.order_by && self.vector_search.is_single() {
             order_by_index_distance(candidates, &schema)?
+        } else if self.vector_search.order_by {
+            // Weighted fusion over several columns: the optimizer removed the
+            // distance sort, so the exec has to produce the fused order itself.
+            // The per-column index distances are only available for the rows
+            // ranked highly by every column (the reader no longer forces the
+            // intersection), so rank the candidate union by the stored vectors
+            // exactly, then keep the rows the limit may return.
+            let ranked =
+                rank_by_exact_distance(&self.vector_search, primary_metric, candidates)?;
+            if ranked.is_empty() {
+                Vec::new()
+            } else {
+                vec![take_first_rows(&ranked, self.keep_rows())?]
+            }
         } else {
             candidates
         };
@@ -2798,29 +4461,131 @@ async fn probe_shards(
     top_k: usize,
     nprobe: usize,
     parallelism: usize,
+    guard: Option<Arc<IndexReadLeaseGuard>>,
+) -> DFResult<Vec<Vec<VectorHit>>> {
+    probe_shards_excluding(shards, query, top_k, nprobe, parallelism, None, guard).await
+}
+
+async fn probe_shards_excluding(
+    shards: &[LoadedShard],
+    query: &[f32],
+    top_k: usize,
+    nprobe: usize,
+    parallelism: usize,
+    excluded: Option<&[Option<ProbeExclusions>]>,
+    guard: Option<Arc<lakesoul_metadata::index_catalog::IndexReadLeaseGuard>>,
 ) -> DFResult<Vec<Vec<VectorHit>>> {
     let query = Arc::new(query.to_vec());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut tasks = Vec::with_capacity(shards.len());
-    for shard in shards {
+    for (index, shard) in shards.iter().enumerate() {
         let shard = shard.clone();
         let query = Arc::clone(&query);
+        let excluded = excluded
+            .and_then(|sets| sets.get(index))
+            .and_then(Clone::clone);
+        let lease = guard.clone();
+        let cancel = Arc::clone(&stop);
         tasks.push(
             lakesoul_io::session::GLOBAL_RUNTIME.spawn_blocking(move || {
-                let query_ref: [&[f32]; 1] = [query.as_slice()];
-                shard.search_batch(&query_ref, top_k, nprobe, parallelism)
+                let shard_started = std::time::Instant::now();
+                if let Some(lease) = &lease {
+                    lease
+                        .ensure_valid()
+                        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                }
+                let queries: [&[f32]; 1] = [query.as_slice()];
+                let result = match excluded {
+                    Some(ProbeExclusions::Prepared(plan)) => plan
+                        .search_batch_controlled(
+                            &queries,
+                            top_k,
+                            nprobe,
+                            parallelism,
+                            cancel,
+                        ),
+                    Some(ProbeExclusions::Keyed(keys)) => shard
+                        .search_batch_excluding_controlled(
+                            &queries,
+                            top_k,
+                            nprobe,
+                            parallelism,
+                            &keys,
+                            cancel,
+                        ),
+                    None => shard.search_batch_controlled(
+                        &queries,
+                        top_k,
+                        nprobe,
+                        parallelism,
+                        cancel,
+                    ),
+                }
+                .map_err(|error| DataFusionError::External(error.into_boxed_error()));
+                if let Some(lease) = &lease {
+                    lease
+                        .ensure_valid()
+                        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                }
+                if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
+                    eprintln!(
+                        "[probe-shard] shard={} ms={:.1}",
+                        index,
+                        shard_started.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                result.map(|queries| queries.into_iter().next().unwrap_or_default())
             }),
         );
     }
-    let mut per_shard = Vec::with_capacity(tasks.len());
-    for task in tasks {
-        let probed = task.await.map_err(|error| {
-            DataFusionError::Execution(format!("vector shard probe failed: {error}"))
-        })?;
-        let per_query = probed
-            .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
-        per_shard.push(per_query.into_iter().next().unwrap_or_default());
+    drain_vector_tasks(tasks, guard.as_ref(), &stop).await
+}
+
+async fn drain_vector_tasks<T>(
+    tasks: Vec<tokio::task::JoinHandle<DFResult<T>>>,
+    guard: Option<&Arc<IndexReadLeaseGuard>>,
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
+) -> DFResult<Vec<T>> {
+    let mut results = Vec::with_capacity(tasks.len());
+    let mut error = None;
+    for mut task in tasks {
+        let outcome = tokio::select! {
+            result = &mut task => result,
+            _ = async {
+                match guard {
+                    Some(guard) => guard.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                error.get_or_insert_with(|| DataFusionError::Execution("vector index read lease was lost".into()));
+                task.await
+            }
+        };
+        match outcome {
+            Ok(Ok(result)) => results.push(result),
+            Ok(Err(failure)) => {
+                error.get_or_insert(failure);
+            }
+            Err(failure) => {
+                error.get_or_insert_with(|| {
+                    DataFusionError::Execution(format!("vector task failed: {failure}"))
+                });
+            }
+        }
+        if error.is_some() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
-    Ok(per_shard)
+    if let Some(error) = error {
+        return Err(error);
+    }
+    if let Some(guard) = guard {
+        guard
+            .ensure_valid()
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+    }
+    Ok(results)
 }
 
 fn is_float_list(data_type: &DataType) -> bool {
@@ -3042,4 +4807,639 @@ fn project_batch(
         Arc::clone(schema),
         columns,
     )?)
+}
+
+#[cfg(test)]
+mod reader_reuse_tests {
+    use super::*;
+    use arrow::array::{Int64Array, RecordBatch};
+    use arrow::datatypes::Field;
+    use datafusion::execution::runtime_env::RuntimeEnv;
+    use datafusion::prelude::{SessionContext, col, lit};
+    use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
+    use parquet::arrow::ArrowWriter;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_vector_sibling_tasks_are_drained() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = Arc::new(AtomicBool::new(false));
+        let drained = Arc::new(AtomicBool::new(false));
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let cancelled = Arc::clone(&stop);
+        let finished = Arc::clone(&drained);
+        let sibling = lakesoul_io::session::GLOBAL_RUNTIME.spawn_blocking(move || {
+            let _ = started.send(());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while !cancelled.load(Ordering::Acquire)
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+            finished.store(true, Ordering::Release);
+            Ok(())
+        });
+        ready.await.unwrap();
+        let failed = lakesoul_io::session::GLOBAL_RUNTIME
+            .spawn_blocking(|| Err(DataFusionError::Execution("probe failed".into())));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            drain_vector_tasks(vec![failed, sibling], None, &stop),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert!(stop.load(Ordering::Acquire));
+        assert!(
+            drained.load(Ordering::Acquire),
+            "failure must wait for admitted I/O to stop"
+        );
+    }
+
+    fn parquet_bytes(schema: &SchemaRef, reverse: bool, payload_offset: i64) -> Vec<u8> {
+        let rows = lakesoul_io::pk_locator::MIN_INDEX_ROWS as i64 + 16;
+        let mut ids = (0..rows).collect::<Vec<_>>();
+        if reverse {
+            ids.reverse();
+        }
+        let payloads = ids.iter().map(|id| id + payload_offset).collect::<Vec<_>>();
+        let batch = RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(Int64Array::from(payloads)),
+            ],
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, Arc::clone(schema), None)
+            .expect("parquet writer");
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        bytes
+    }
+
+    async fn registered_context(
+        schema: &SchemaRef,
+        reverse: bool,
+        payload_offset: i64,
+    ) -> Arc<TaskContext> {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        store
+            .put(
+                &StorePath::from("shared.parquet"),
+                parquet_bytes(schema, reverse, payload_offset).into(),
+            )
+            .await
+            .unwrap();
+        let runtime = Arc::new(RuntimeEnv::default());
+        runtime.register_object_store(
+            &url::Url::parse("memory://vector-reader-reuse").unwrap(),
+            store,
+        );
+        let config = crate::create_lakesoul_session_config()
+            .unwrap()
+            .with_batch_size(7);
+        SessionContext::new_with_config_rt(config, runtime).task_ctx()
+    }
+
+    fn payloads(batches: &[RecordBatch]) -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("payload")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_search_read_configs_bypass_index_metadata_fault() {
+        use crate::udf::vector_search_marker::VectorColumnQuery;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Int64, false),
+        ]));
+        let context = registered_context(&schema, false, 100).await;
+        let client = lakesoul_metadata::MetaDataClient::from_env().await.unwrap();
+        let mut exec = LakeSoulVectorSearchExec::try_new(
+            Arc::clone(&schema),
+            Arc::clone(&schema),
+            Arc::clone(&schema),
+            Vec::new(),
+            vec![vec![PartitionedFile::new("shared.parquet", 0)]],
+            vec![Vec::new()],
+            ObjectStoreUrl::parse("memory://vector-reader-reuse").unwrap(),
+            vec!["id".into()],
+            SecretMap::default(),
+            String::new(),
+            VectorSearchRequest {
+                columns: vec![VectorColumnQuery {
+                    column: "vec".into(),
+                    query_csv: "0,0".into(),
+                    metric: "L2".into(),
+                    weight: 1.0,
+                }],
+                top_k: 1,
+                order_by: true,
+                overfetch: 1,
+                narrow: true,
+                filter: None,
+            },
+            None,
+            None,
+            Some(1),
+            client.vector_index_catalog(),
+            0,
+        )
+        .unwrap()
+        .with_verified_source_mode(true);
+        exec.reject_index_metadata = true;
+        // The positive control confirms that actual ANN configurations still
+        // require the index catalog and retain its errors rather than deopt to
+        // an unpinned search. No global environment fault or lease mutation.
+        let error = exec
+            .build_configs_with(&schema, Vec::new(), 1, 1, true)
+            .unwrap_err();
+        assert!(error.to_string().contains("test vector catalog fault"));
+
+        // Verified fallback calls build_configs with search=false. It must
+        // resolve the complete native relation despite the same index fault.
+        let configs = exec.build_configs(&schema, Vec::new(), 1, 1).unwrap();
+        assert_eq!(configs.len(), 1);
+        assert!(configs[0].resolved_index_shards_slice().is_empty());
+        assert!(configs[0].index_leases().is_empty());
+        assert!(
+            lakesoul_io::index::options::parse_search_requests(&configs[0]).is_empty()
+        );
+        assert!(
+            configs[0]
+                .option(OPTION_KEY_VECTOR_SEARCH_ORDER_BY)
+                .is_none()
+        );
+        let rows = LakeSoulVectorSearchExec::read_configs(
+            configs,
+            &context,
+            &tracing::Span::none(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            rows.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            lakesoul_io::pk_locator::MIN_INDEX_ROWS as usize + 16
+        );
+
+        // Filtered candidate payloads already hold their parent snapshot pin;
+        // preserve the supplied native PK filter without resolving a new CID.
+        let configs = exec
+            .build_configs_with(&schema, vec![col("id").eq(lit(42_i64))], 1, 1, false)
+            .unwrap();
+        assert!(configs[0].resolved_index_shards_slice().is_empty());
+        assert!(configs[0].index_leases().is_empty());
+        assert!(
+            lakesoul_io::index::options::parse_search_requests(&configs[0]).is_empty()
+        );
+        let rows = LakeSoulVectorSearchExec::read_configs(
+            configs,
+            &context,
+            &tracing::Span::none(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(payloads(&rows), vec![142]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn diagnostics_preserve_order_and_path_for_missing_source_proof() {
+        use crate::udf::vector_search_marker::VectorColumnQuery;
+        use arrow::array::{Float32Builder, ListBuilder};
+        use futures::TryStreamExt as _;
+        use lakesoul_metadata::index_catalog::CommitMode;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("part-diag_0.parquet");
+        let mut vectors = ListBuilder::new(Float32Builder::new());
+        for x in [2.0, 0.0, 1.0] {
+            vectors.values().append_slice(&[x, 0.0]);
+            vectors.append(true);
+        }
+        let rows = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as arrow::array::ArrayRef,
+            ),
+            ("vec", Arc::new(vectors.finish())),
+        ])
+        .unwrap();
+        let schema = rows.schema();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path).unwrap(),
+            Arc::clone(&schema),
+            None,
+        )
+        .unwrap();
+        writer.write(&rows).unwrap();
+        writer.close().unwrap();
+        let location = path.to_str().unwrap().trim_start_matches('/');
+        let size = std::fs::metadata(&path).unwrap().len();
+        let identity = VectorShardIdentity {
+            table_root: format!("file://{}", root.path().display()),
+            partition_desc: "-5".into(),
+            bucket_id: 0,
+        };
+        let prefix = identity.prefix_for_column("vec").unwrap();
+        let client = lakesoul_metadata::MetaDataClient::from_env().await.unwrap();
+        let catalog = client.vector_index_catalog();
+        // A legacy metadata-only head has no source proof. It must be rejected
+        // before reading even the deliberately unusable index header.
+        catalog
+            .commit(&prefix, b"legacy", &[], CommitMode::Rebuild)
+            .await
+            .unwrap();
+        let ctx = SessionContext::new();
+        let mut exec = LakeSoulVectorSearchExec::try_new(
+            Arc::new(Schema::new(vec![schema.field(0).clone()])),
+            Arc::clone(&schema),
+            Arc::clone(&schema),
+            Vec::new(),
+            vec![vec![PartitionedFile::new(location, size)]],
+            vec![Vec::new()],
+            ObjectStoreUrl::parse("file://").unwrap(),
+            vec!["id".into()],
+            SecretMap::default(),
+            String::new(),
+            VectorSearchRequest {
+                columns: vec![VectorColumnQuery {
+                    column: "vec".into(),
+                    query_csv: "0,0".into(),
+                    metric: "L2".into(),
+                    weight: 1.0,
+                }],
+                top_k: 3,
+                order_by: true,
+                overfetch: 1,
+                narrow: true,
+                filter: None,
+            },
+            None,
+            None,
+            Some(3),
+            catalog.clone(),
+            0,
+        )
+        .unwrap()
+        .with_shard_identities(vec![identity])
+        .unwrap()
+        .with_verified_source_mode(true)
+        .with_verified_fallback_schema(schema);
+        let mut reference = None;
+        for (execution, (enabled, batch, expected_count)) in [
+            (false, false, 0),
+            (false, true, 0),
+            (true, false, 1),
+            (true, true, 2),
+            (true, true, 3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            exec.diagnostics_enabled = enabled;
+            exec.batch_source_proofs_enabled = batch;
+            let batches = exec
+                .execute(0, ctx.task_ctx())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            if let Some(reference) = &reference {
+                assert_eq!(reference, &batches);
+            } else {
+                let ids = batches[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                assert_eq!(ids.values().as_ref(), &[2, 3, 1]);
+                reference = Some(batches);
+            }
+            let metrics = exec.metrics().unwrap();
+            let values = |name| {
+                metrics
+                    .iter()
+                    .filter(|m| m.value().name() == name)
+                    .map(|m| m.value().as_usize())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                values("verified_source_mor_fallback")
+                    .into_iter()
+                    .sum::<usize>(),
+                execution + 1,
+            );
+            if enabled {
+                assert_eq!(
+                    values("vector_diag_reject_source_proof_missing"),
+                    [expected_count]
+                );
+                assert_eq!(values("vector_diag_snapshot_cache_miss"), [expected_count]);
+                assert!(values("vector_diag_snapshot_ns")[0] > 0);
+                assert!(values("vector_diag_payload_load_ns").is_empty());
+            } else {
+                assert!(
+                    metrics
+                        .iter()
+                        .all(|m| !m.value().name().starts_with("vector_diag_"))
+                );
+                assert!(exec.diagnostic_counters.get().is_none());
+            }
+        }
+        catalog.delete_shard(&prefix).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fallback_reads_keep_registered_stores_isolated() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Int64, false),
+        ]));
+        // Equal URLs, object paths and Display forms are distinct allocations.
+        // Reversing the keys also makes a wrongly shared locator select the
+        // wrong row even if it still fetches from the second store.
+        let first = registered_context(&schema, false, 100).await;
+        let second = registered_context(&schema, true, 200).await;
+        let config = LakeSoulIOConfigBuilder::new()
+            .with_file("memory://vector-reader-reuse/shared.parquet")
+            .with_schema(schema)
+            .with_primary_key("id")
+            .with_filters(vec![col("id").eq(lit(42_i64))])
+            .with_option(lakesoul_io::config::OPTION_KEY_FILE_FILTER_PUSHDOWN, "true")
+            .build();
+        let span = tracing::Span::none();
+        for (context, expected) in [(&first, 142), (&second, 242), (&first, 142)] {
+            let batches = LakeSoulVectorSearchExec::read_configs(
+                vec![config.clone()],
+                context,
+                &span,
+                false,
+            )
+            .unwrap();
+            assert_eq!(payloads(&batches), vec![expected]);
+            // Exercise the scoped bucket-thread branch with the same caller
+            // context as well as the single-bucket branch above.
+            let batches = LakeSoulVectorSearchExec::read_configs(
+                vec![config.clone(), config.clone()],
+                context,
+                &span,
+                false,
+            )
+            .unwrap();
+            assert_eq!(payloads(&batches), vec![expected, expected]);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fallback_reader_rejects_empty_files() {
+        let context = SessionContext::new().task_ctx();
+        let error = LakeSoulVectorSearchExec::read_configs(
+            vec![LakeSoulIOConfigBuilder::new().build()],
+            &context,
+            &tracing::Span::none(),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(&error, DataFusionError::External(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("LakeSoulReader has the wrong number of files")
+        );
+    }
+}
+
+#[cfg(test)]
+mod shard_identity_tests {
+    use super::*;
+    use crate::udf::vector_search_marker::VectorColumnQuery;
+
+    #[test]
+    fn metadata_group_prefixes_ignore_compaction_and_preserve_columns() {
+        let files = vec![
+            PartitionedFile::new("table/compactdir9/p=wrong/a_7.vortex", 1),
+            PartitionedFile::new("table/compactdir10/p=wrong/b_7.vortex", 1),
+        ];
+        let request = VectorSearchRequest {
+            columns: ["vec", "other"]
+                .map(|column| VectorColumnQuery {
+                    column: column.into(),
+                    query_csv: "1,2".into(),
+                    metric: "L2".into(),
+                    weight: 1.0,
+                })
+                .to_vec(),
+            top_k: 1,
+            order_by: false,
+            overfetch: 1,
+            narrow: true,
+            filter: None,
+        };
+        let identity = VectorShardIdentity {
+            table_root: "s3://bucket/table".into(),
+            partition_desc: "p=compactdir1,q=a%2Cb".into(),
+            bucket_id: 7,
+        };
+        let groups = GroupFiles::try_new(
+            &files,
+            &ObjectStoreUrl::parse("s3://bucket").unwrap(),
+            &request,
+            Some(&identity),
+        )
+        .unwrap();
+        assert_eq!(groups.table_prefix, identity.table_root);
+        assert_eq!(groups.shard_identity.as_ref(), Some(&identity));
+        assert_eq!(
+            groups.index_prefixes,
+            vec![
+                ("table/_vector_index/vec/p=compactdir1/q=a%2Cb/7".into(), 7),
+                (
+                    "table/p=compactdir1/q=a%2Cb/_vector_index/vec/-5/7".into(),
+                    7
+                ),
+                (
+                    "table/_vector_index/other/p=compactdir1/q=a%2Cb/7".into(),
+                    7
+                ),
+                (
+                    "table/p=compactdir1/q=a%2Cb/_vector_index/other/-5/7".into(),
+                    7
+                ),
+            ]
+        );
+        assert!(groups.file_uris[0].contains("compactdir9"));
+        assert!(groups.file_uris[1].contains("compactdir10"));
+        let legacy = GroupFiles::try_new(
+            &files,
+            &ObjectStoreUrl::parse("s3://bucket").unwrap(),
+            &request,
+            None,
+        )
+        .unwrap();
+        assert_eq!(legacy.shard_identity, None);
+        assert_ne!(legacy.index_prefixes, groups.index_prefixes);
+    }
+}
+
+#[cfg(test)]
+mod verified_source_tests {
+    use super::*;
+    use lakesoul_metadata::index_source::{IndexSourceFile, IndexSourceSchema};
+
+    #[test]
+    fn mutation_fast_path_requires_exact_current_source_identity() {
+        let identity = VectorShardIdentity {
+            table_root: "file:///table".into(),
+            partition_desc: "p=1".into(),
+            bucket_id: 0,
+        };
+        let prefix = identity.prefix_for_column("vec").unwrap();
+        let files = vec!["file:///table/compactdir1/p=1/part-a_0.vortex".to_string()];
+        let proof = IndexSourceSnapshot {
+            protocol_version: INDEX_SOURCE_PROTOCOL_VERSION,
+            table_id: "table-proof".into(),
+            table_path: "/table".into(),
+            partition_desc: "p=1".into(),
+            column: "vec".into(),
+            bucket_id: 0,
+            source_partition_version: 9,
+            index_epoch: 7,
+            schema_identity: "schema".into(),
+            codebook_id: "book".into(),
+            visibility_complete: true,
+            schema: IndexSourceSchema {
+                table_schema: "[]".into(),
+                partition_spec: "p;id".into(),
+                arrow_ipc: vec![],
+                arrow_ipc_json_hash: "".into(),
+            },
+            table_properties: serde_json::json!({"vector_index_epoch":7}),
+            metadata_snapshot: vec!["00000000-0000-4000-8000-000000000001".into()],
+            source_files: vec![IndexSourceFile {
+                path: "/table/compactdir1/p=1/part-a_0.vortex".into(),
+                logical_file_order: 0,
+            }],
+        };
+        let view = IndexCommitView {
+            shard_id: 1,
+            commit_id: 30,
+            generation: 2,
+            version: 4,
+            header: vec![],
+            segments: vec![],
+            covered_files: None,
+            mutation_head: Some("masked.delta".into()),
+            mutation_records: 3,
+        };
+        let head = IndexSourceHeadToken {
+            commit_id: 30,
+            generation: 2,
+            version: 4,
+            protocol_version: Some(INDEX_SOURCE_PROTOCOL_VERSION),
+            source_partition_version: Some(9),
+            current_partition_version: Some(9),
+            index_epoch: Some(7),
+            codebook_id: Some("book".into()),
+            visibility_complete: true,
+            table_guard_current: true,
+        };
+        let valid = |p: Option<&IndexSourceSnapshot>,
+                     h: &IndexSourceHeadToken,
+                     f: &[String],
+                     id: &VectorShardIdentity| {
+            verified_source_proof_matches(&prefix, f, Some(id), "vec", 7, &view, p, h)
+        };
+        assert!(
+            valid(Some(&proof), &head, &files, &identity),
+            "mutations are safe only with complete current evidence"
+        );
+        assert!(!valid(None, &head, &files, &identity));
+        assert!(verified_source_bound_head_matches(
+            7, 9, &view, &proof, &head
+        ));
+        for changed in [
+            IndexSourceHeadToken {
+                commit_id: 31,
+                ..head.clone()
+            },
+            IndexSourceHeadToken {
+                current_partition_version: Some(10),
+                ..head.clone()
+            },
+            IndexSourceHeadToken {
+                index_epoch: Some(8),
+                ..head.clone()
+            },
+            IndexSourceHeadToken {
+                codebook_id: Some("other".into()),
+                ..head.clone()
+            },
+            IndexSourceHeadToken {
+                generation: head.generation + 1,
+                ..head.clone()
+            },
+            IndexSourceHeadToken {
+                version: head.version + 1,
+                ..head.clone()
+            },
+            IndexSourceHeadToken {
+                protocol_version: None,
+                ..head.clone()
+            },
+            IndexSourceHeadToken {
+                source_partition_version: Some(8),
+                ..head.clone()
+            },
+            IndexSourceHeadToken {
+                table_guard_current: false,
+                ..head.clone()
+            },
+            IndexSourceHeadToken {
+                visibility_complete: false,
+                ..head.clone()
+            },
+        ] {
+            assert!(!valid(Some(&proof), &changed, &files, &identity));
+            assert!(!verified_source_bound_head_matches(
+                7, 9, &view, &proof, &changed
+            ));
+        }
+        assert!(!valid(
+            Some(&proof),
+            &head,
+            &["file:///other/part-a_0.vortex".into()],
+            &identity
+        ));
+        assert!(!valid(
+            Some(&proof),
+            &head,
+            &files,
+            &VectorShardIdentity {
+                bucket_id: 1,
+                ..identity.clone()
+            }
+        ));
+        assert!(!valid(
+            Some(&IndexSourceSnapshot {
+                visibility_complete: false,
+                ..proof.clone()
+            }),
+            &head,
+            &files,
+            &identity
+        ));
+    }
 }

@@ -8,6 +8,7 @@
 /integrations/**/target/
 /benchmark-results/
 /build/
+/.bench
 /.idea/
 /spark-warehouse/
 /integrations/lakesoul-spark-gluten/target/
@@ -40,6 +41,7 @@ __pycache__/
 /python/sql/
 /rust/lakesoul-io/temp_dir/
 /rust/lakesoul-io/lakesoul_cache_dir/
+/rust/lakesoul-vector/lakesoul_cache_dir/
 /rust/lakesoul-io-c/lakesoul_c_bindings.h
 /rust/lakesoul-io-java/target/
 /rust/lakesoul-io-java/.idea/
@@ -119,3 +121,21 @@ agent_export/
 
 # Local benchmark raw data / scripts (not published)
 rust/lakesoul-vector/ann-benchmarks/
+
+# Process-level vector SSD cache (defaults to the working directory)
+/lakesoul_cache_dir/
+
+# Generated benchmark outputs (the 6 tracked .rs bench sources stay in git;
+# result JSON/JSONL and design/result markdown are archived outside the repo)
+/rust/lakesoul-datafusion/benches/**/*.json
+/rust/lakesoul-datafusion/benches/**/*.jsonl
+/rust/lakesoul-datafusion/benches/**/*.md
+
+# Local ANN benchmark data/outputs (not published)
+python/examples/vector-search/ann_hdf5_bench/
+
+# Python bytecode / tool caches
+*.py[cod]
+*.pyo
+.pytest_cache/
+.ruff_cache/

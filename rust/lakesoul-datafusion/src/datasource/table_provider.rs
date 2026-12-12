@@ -48,6 +48,7 @@ use lakesoul_io::file_format::{LakeSoulFormatRegistry, compute_project_column_in
 use lakesoul_io::physical_plan::lakesoul_scan::{
     LakeSoulScanConfig, LakeSoulScanExec, ScanFile, ScanWorkUnit,
 };
+use lakesoul_io::vector::search::VectorShardIdentity;
 use lakesoul_metadata::MetaDataClientRef;
 use lakesoul_metadata::error::LakeSoulMetaDataError;
 use lakesoul_metadata::transfusion::DataFileInfo;
@@ -148,13 +149,21 @@ fn record_index_fallback(index_type: &'static str, reason: &'static str) {
 ///
 /// Files of one immutable partition version, used by the vector scan path.
 ///
-/// A partition version is published once and its data files never change, so
-/// the metadata query and the per-file HEAD requests that produced the listing
-/// can be reused by the next vector query.  The key contains the version, so a
-/// new commit simply misses.  Only the vector scan paths read this cache: a
+/// Files are immutable, but partition versions may be reused after recreation.
+/// The vector cache key includes table lifetime/root and ordered snapshot UUIDs
+/// as well as the version; a new logical source therefore misses. Only vector
+/// scan paths read this cache: a
 /// regular scan keeps listing exactly as before, so no other reader's
 /// behaviour or freshness guarantee changes.
-type PartitionVersionKey = (String, String, i32);
+type PartitionVersionKey = String;
+
+/// Files retain the logical partition and table location through vector planning.
+struct VectorScanPartitionFiles {
+    table_root: String,
+    partition_desc: String,
+    partition: PartitionInfo,
+    files: Vec<PartitionedFile>,
+}
 
 /// Bounded cache of the listed files of one partition version.
 struct VectorListingCache {
@@ -630,6 +639,12 @@ impl LakeSoulTableProvider {
     ///
     /// Those files are not published, so anything that replays the published
     /// snapshot - the index shards above all - cannot see them.
+    /// True when this provider reads a pinned (time-travel) snapshot instead
+    /// of the latest table state.
+    pub(crate) fn is_pinned_read(&self) -> bool {
+        self.read_snapshot.is_some()
+    }
+
     pub fn block_has_staged_writes(&self) -> bool {
         self.deferred_commit
             .as_ref()
@@ -670,7 +685,15 @@ impl LakeSoulTableProvider {
         })?;
         let mut defaults = HashMap::with_capacity(parsed.len());
         for ((name, data_type), value) in table_partition_cols.iter().zip(parsed) {
-            let value = ScalarValue::try_from_string(value.to_string(), data_type)?;
+            // Validate with the escape-aware parser; the native reader applies
+            // the same decoding when it materializes the default column.
+            lakesoul_io::helpers::into_scalar_value(value, data_type).map_err(
+                |error| {
+                    DataFusionError::Execution(format!(
+                        "partition value {value:?}: {error}"
+                    ))
+                },
+            )?;
             defaults.insert(name.clone(), value.to_string());
         }
         Ok(defaults)
@@ -1235,6 +1258,49 @@ impl LakeSoulTableProvider {
             ));
         }
 
+        let vector_maintenance = cmd
+            .options
+            .get("format.vector_maintenance")
+            .or_else(|| cmd.options.get("vector_maintenance"))
+            .map(|value| serde_json::from_str::<serde_json::Value>(value))
+            .transpose()
+            .map_err(|error| report!("invalid vector_maintenance JSON: {error}"))?;
+        if let Some(policy) = &vector_maintenance
+            && (!policy.is_object()
+                || !matches!(
+                    policy.get("mode").and_then(|mode| mode.as_str()),
+                    Some("balanced" | "legacy")
+                ))
+        {
+            return Err(report!(
+                "vector_maintenance expects a typed object with balanced or legacy mode"
+            ));
+        }
+        // Vector maintenance is deferred-only: declaring a vector index always
+        // persists `vector_index_maintenance=deferred` and the balanced worker
+        // policy, regardless of the generic `index_maintenance` mode (which
+        // still controls text indexes).  Explicitly requesting `inline` is
+        // rejected instead of silently degrading to a different mode.
+        let (vector_index_maintenance, vector_maintenance) =
+            if vector_index_columns.is_some() {
+                let requested = cmd
+                    .options
+                    .get("format.vector_index_maintenance")
+                    .or_else(|| cmd.options.get("vector_index_maintenance"))
+                    .map(String::as_str);
+                if requested.is_some_and(|mode| !mode.eq_ignore_ascii_case("deferred")) {
+                    return Err(report!(
+                        "vector_index_maintenance=\"{}\" is no longer supported; \
+                         vector indexes are maintained by the deferred worker",
+                        requested.expect("checked above")
+                    ));
+                }
+                let policy = vector_maintenance
+                    .unwrap_or_else(|| serde_json::json!({"mode": "balanced"}));
+                (Some("deferred".to_string()), Some(policy))
+            } else {
+                (None, vector_maintenance)
+            };
         let (table_schema, table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash) =
             schema_to_metadata_parts(logical_schema.as_ref());
 
@@ -1274,13 +1340,13 @@ impl LakeSoulTableProvider {
                 index_maintenance: index_maintenance
                     .clone()
                     .map(|value| value.to_ascii_lowercase()),
-                vector_index_available: (index_maintenance
-                    .as_deref()
-                    .is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"))
-                    && vector_index_columns.is_some())
-                .then_some(false),
+                // Deferred declarations always start unavailable; the worker
+                // or an explicit build publishes the availability flag.
+                vector_index_available: vector_index_columns.is_some().then_some(false),
                 vector_index_columns,
                 text_index_columns,
+                vector_index_maintenance,
+                vector_maintenance,
                 file_format,
                 vortex_row_block_size,
                 vortex_data_block_target_bytes,
@@ -1708,7 +1774,13 @@ impl LakeSoulTableProvider {
                 .flatten()
                 .zip(self.table_partition_cols())
                 .map(|(parsed, (_, datatype))| {
-                    ScalarValue::try_from_string(parsed.to_string(), datatype)
+                    lakesoul_io::helpers::into_scalar_value(parsed, datatype).map_err(
+                        |error| {
+                            DataFusionError::Execution(format!(
+                                "partition value {parsed:?}: {error}"
+                            ))
+                        },
+                    )
                 })
                 .collect::<Result<Vec<_>, DataFusionError>>()?;
 
@@ -1742,11 +1814,64 @@ impl LakeSoulTableProvider {
     /// partition version is cached: the version is immutable once published,
     /// so a warm vector query only pays the (cheap) partition-info query
     /// instead of re-issuing the data-file query and one HEAD per file.
+    /// Object metas for one partition's data files from the metadata client.
+    ///
+    /// The vector scan only needs `(location, size)`; the generic listing path
+    /// issues one HEAD per data file (`listing_partition_info`) to learn the
+    /// same size.  A 10M table ingested in 50k-row commits has ~3200 data
+    /// files: 3200 HEADs (8-way concurrency) took **151 s** inside query plan
+    /// setup, which dominated every cold vector query.  The catalog already
+    /// records the size/modification time, so build the metas locally and fall
+    /// back to HEAD only when a legacy row has no recorded size.
+    async fn vector_scan_file_metas(
+        &self,
+        partition: &PartitionInfo,
+    ) -> Result<Option<Vec<object_store::ObjectMeta>>> {
+        let infos = self
+            .client()
+            .get_data_file_infos_of_single_partition(partition)
+            .await
+            .map_err(|error| DataFusionError::External(Box::new(error)))?;
+        if infos.iter().any(|info| info.size <= 0) {
+            return Ok(None);
+        }
+        let mut metas = Vec::with_capacity(infos.len());
+        for info in infos {
+            let url = url::Url::parse(&info.path).map_err(|error| {
+                DataFusionError::Execution(format!(
+                    "data file path {:?}: {error}",
+                    info.path
+                ))
+            })?;
+            let location =
+                object_store::path::Path::from_url_path(url.path()).map_err(|error| {
+                    DataFusionError::Execution(format!(
+                        "data file path {:?}: {error}",
+                        info.path
+                    ))
+                })?;
+            let last_modified =
+                chrono::DateTime::from_timestamp_millis(info.modification_time)
+                    .unwrap_or_else(|| {
+                        chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0)
+                            .expect("unix epoch is a valid timestamp")
+                    });
+            metas.push(object_store::ObjectMeta {
+                location,
+                last_modified,
+                size: info.size as u64,
+                e_tag: None,
+                version: None,
+            });
+        }
+        Ok(Some(metas))
+    }
+
     async fn list_files_for_vector_scan<'a>(
         &'a self,
         ctx: &'a SessionState,
         partition_filters: &'a [Expr],
-    ) -> Result<Vec<Vec<PartitionedFile>>> {
+    ) -> Result<Vec<VectorScanPartitionFiles>> {
         let Some(url) = self.table_paths().first() else {
             return Ok(Vec::new());
         };
@@ -1768,21 +1893,30 @@ impl LakeSoulTableProvider {
         .map_err(|report| report.attach(self.table_info().table_name.clone()))?;
         let mut file_groups = Vec::with_capacity(prune_partition_info.len());
         for partition in prune_partition_info {
-            let key = (
-                partition.table_id.clone(),
-                partition.partition_desc.clone(),
-                partition.version,
+            let key = crate::vector_query_source::VectorQuerySource::listing_key(
+                &self.table_info,
+                &partition,
             );
             if let Some(files) = cached_partition_listing(&key) {
-                file_groups.push((*files).clone());
+                file_groups.push(VectorScanPartitionFiles {
+                    table_root: self.table_info.table_path.clone(),
+                    partition_desc: partition.partition_desc.clone(),
+                    partition: partition.clone(),
+                    files: (*files).clone(),
+                });
                 continue;
             }
-            let (partition, object_metas) =
-                listing_partition_info(partition, store.as_ref(), self.client())
+            let (partition, object_metas) = match self
+                .vector_scan_file_metas(&partition)
+                .await?
+            {
+                Some(object_metas) => (partition, object_metas),
+                None => listing_partition_info(partition, store.as_ref(), self.client())
                     .await
                     .map_err(|report| {
                         report.attach(self.table_info().table_name.clone())
-                    })?;
+                    })?,
+            };
             let cols = self.table_partition_cols().iter().map(|x| x.0.as_str());
             let parsed =
                 parse_partitions_for_partition_desc(&partition.partition_desc, cols);
@@ -1791,7 +1925,13 @@ impl LakeSoulTableProvider {
                 .flatten()
                 .zip(self.table_partition_cols())
                 .map(|(parsed, (_, datatype))| {
-                    ScalarValue::try_from_string(parsed.to_string(), datatype)
+                    lakesoul_io::helpers::into_scalar_value(parsed, datatype).map_err(
+                        |error| {
+                            DataFusionError::Execution(format!(
+                                "partition value {parsed:?}: {error}"
+                            ))
+                        },
+                    )
                 })
                 .collect::<Result<Vec<_>, DataFusionError>>()?;
             let files: Vec<PartitionedFile> = object_metas
@@ -1803,7 +1943,12 @@ impl LakeSoulTableProvider {
                 .collect();
             let files = Arc::new(files);
             store_partition_listing(key, Arc::clone(&files));
-            file_groups.push((*files).clone());
+            file_groups.push(VectorScanPartitionFiles {
+                table_root: self.table_info.table_path.clone(),
+                partition_desc: partition.partition_desc.clone(),
+                partition: partition.clone(),
+                files: (*files).clone(),
+            });
         }
         Ok(file_groups)
     }
@@ -1822,6 +1967,9 @@ impl LakeSoulTableProvider {
         state: &SessionState,
         request: &crate::vector_batch::VectorBatchRequest,
     ) -> DFResult<Vec<Vec<i64>>> {
+        if self.has_custom_merge_operators() {
+            return Err(DataFusionError::NotImplemented("vector batch acceleration requires overwrite merge semantics; use the ordinary LakeSoul scan for custom merge operators".into()));
+        }
         // SQL and the Python native entry share the same snapshot-bound engine
         // for eligible tables. Preserve the older verification path only for
         // table capabilities this new SQL contract explicitly cannot serve.
@@ -1871,8 +2019,17 @@ impl LakeSoulTableProvider {
                 }
                 return Ok(results);
             }
-            Err(DataFusionError::NotImplemented(_)) => {}
-            Err(error) => return Err(error),
+            Err(DataFusionError::NotImplemented(reason)) => {
+                if std::env::var("LAKESOUL_VECTOR_QUERY_TRACE").is_ok() {
+                    eprintln!("VECTOR_QUERY_FALLBACK reason={reason}");
+                }
+            }
+            Err(error) => {
+                if std::env::var("LAKESOUL_VECTOR_QUERY_TRACE").is_ok() {
+                    eprintln!("VECTOR_QUERY_FALLBACK error={error}");
+                }
+                return Err(error);
+            }
         }
         let profile = std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok();
         let t_batch = std::time::Instant::now();
@@ -1898,7 +2055,7 @@ impl LakeSoulTableProvider {
             })?;
         let files: Vec<String> = file_groups
             .iter()
-            .flatten()
+            .flat_map(|partition| &partition.files)
             .map(|file| {
                 crate::datasource::file_format::vector_search_exec::file_uri(
                     &object_store_url,
@@ -1911,16 +2068,30 @@ impl LakeSoulTableProvider {
         // along with its URI.
         let locations: Vec<object_store::path::Path> = file_groups
             .iter()
-            .flatten()
+            .flat_map(|partition| &partition.files)
             .map(|file| file.object_meta.location.clone())
             .collect();
-        let Some(first) = files.first() else {
-            return Err(DataFusionError::Execution(
-                "no data files for a vector batch search".to_string(),
-            ));
-        };
-        let table_prefix =
-            crate::datasource::file_format::vector_search_exec::derive_prefix(first);
+        let identities = file_groups
+            .iter()
+            .flat_map(|partition| {
+                partition.files.iter().map(|file| {
+                    let bucket_id = lakesoul_io::helpers::extract_hash_bucket_id(
+                        file.object_meta.location.as_ref(),
+                    )
+                    .ok_or_else(|| {
+                        DataFusionError::NotImplemented(
+                            "batch files need hash bucket identities".into(),
+                        )
+                    })?;
+                    Ok(VectorShardIdentity {
+                        table_root: partition.table_root.clone(),
+                        partition_desc: partition.partition_desc.clone(),
+                        bucket_id,
+                    })
+                })
+            })
+            .collect::<DFResult<Vec<_>>>()?;
+        let table_prefix = &self.table_info.table_path;
         // The batch ranking follows the metric the request declares; it has
         // to agree with the index the table actually built, or the candidates
         // and the exact scores would disagree.
@@ -1937,12 +2108,13 @@ impl LakeSoulTableProvider {
                 request.metric, request.column, index_metric
             )));
         }
-        let results = crate::vector_batch::search_vector_batch(
+        let results = crate::vector_batch::search_vector_batch_with_shard_identities(
             &self.client.vector_index_catalog(),
             &store,
-            &table_prefix,
+            table_prefix,
             &files,
             &locations,
+            &identities,
             &self.file_schema(),
             &self.primary_keys,
             &self.io_config.cdc_column(),
@@ -2003,6 +2175,18 @@ impl LakeSoulTableProvider {
             record_index_fallback("vector", reason);
             debug!(reason, "vector index unavailable; using regular scan");
         };
+        if self.has_custom_merge_operators() {
+            record_fallback("custom_merge_semantics");
+            return Ok(None);
+        }
+        if crate::vector_maintenance::balanced_policy_enabled(&self.table_info.properties)
+            && !crate::vector_maintenance::balanced_visibility_supported(
+                &self.table_info.properties,
+            )
+        {
+            record_fallback("unsupported_visibility");
+            return Ok(None);
+        }
 
         // The index shards describe published files only: a staged write of
         // the open block is invisible to them. The exact scan below sees it,
@@ -2079,25 +2263,34 @@ impl LakeSoulTableProvider {
 
         let mut groups = Vec::with_capacity(partitioned_file_lists.len());
         let mut partition_values = Vec::with_capacity(partitioned_file_lists.len());
-        for files in &partitioned_file_lists {
+        let mut shard_identities = Vec::with_capacity(partitioned_file_lists.len());
+        for partition in &partitioned_file_lists {
+            let files = &partition.files;
             // The native reader searches the index shard of *one* hash
             // bucket per reader, so split each partition's files by bucket.
             let mut by_bucket: std::collections::BTreeMap<u32, Vec<PartitionedFile>> =
                 std::collections::BTreeMap::new();
             for file in files {
-                let bucket = lakesoul_io::helpers::extract_hash_bucket_id(
+                let Some(bucket) = lakesoul_io::helpers::extract_hash_bucket_id(
                     file.object_meta.location.as_ref(),
-                )
-                .unwrap_or(0);
+                ) else {
+                    record_fallback("missing_bucket_identity");
+                    return Ok(None);
+                };
                 by_bucket.entry(bucket).or_default().push(file.clone());
             }
-            for bucket_files in by_bucket.into_values() {
+            for (bucket_id, bucket_files) in by_bucket {
                 let values = bucket_files
                     .first()
                     .map(|f| f.partition_values.clone())
                     .unwrap_or_default();
                 groups.push(bucket_files);
                 partition_values.push(values);
+                shard_identities.push(VectorShardIdentity {
+                    table_root: partition.table_root.clone(),
+                    partition_desc: partition.partition_desc.clone(),
+                    bucket_id,
+                });
             }
         }
 
@@ -2124,24 +2317,28 @@ impl LakeSoulTableProvider {
         // partition-scoped `drop_vector_index`).  An index-only ordering over
         // a partition whose shards are gone has no distance to sort by, so
         // that scan falls back to the regular merge-on-read path.
-        for group in &groups {
-            let Some(first) = group.first() else {
-                continue;
-            };
-            let location = first.object_meta.location.as_ref();
-            let Some((parent, _)) = location.rsplit_once('/') else {
-                continue;
-            };
-            let parent = lakesoul_metadata::index_catalog::normalize_index_prefix(parent)
-                .trim_start_matches('/')
-                .to_string();
-            let covered = shards.iter().any(|shard| {
-                let shard = shard.trim_start_matches('/');
-                shard == parent || shard.starts_with(&format!("{parent}/"))
-            });
-            if !covered {
-                record_fallback("index_missing");
-                return Ok(None);
+        for identity in &shard_identities {
+            for column in &request.columns {
+                let expected =
+                    identity
+                        .prefix_for_column(&column.column)
+                        .map_err(|error| {
+                            DataFusionError::External(error.into_boxed_error())
+                        })?;
+                let legacy = identity.legacy_prefix_for_column(&column.column).ok();
+                let present = shards.iter().any(|shard| {
+                    let shard = shard.trim_end_matches('/');
+                    shard == expected.trim_end_matches('/')
+                        || legacy
+                            .as_deref()
+                            .is_some_and(|legacy| shard == legacy.trim_end_matches('/'))
+                });
+                if !present {
+                    // Physical/legacy entries are not aliases for this logical
+                    // shard. Keep the conservative full-scan fallback.
+                    record_fallback("index_missing");
+                    return Ok(None);
+                }
             }
         }
 
@@ -2158,13 +2355,30 @@ impl LakeSoulTableProvider {
         // the result is projected back to the requested columns below.
         let projection_indices = self.scan_projection(projection)?;
         let scan_schema = project_schema(&self.scan_schema, projection_indices.as_ref())?;
-        let merged_projection = compute_project_column_indices(
+        let mut merged_projection = compute_project_column_indices(
             self.scan_schema.clone(),
             scan_schema.clone(),
             &self.primary_keys,
             &self.io_config.cdc_column(),
         )
         .unwrap_or_else(|| (0..self.scan_schema.fields().len()).collect());
+        // Weighted fusion over several columns is ranked from the stored
+        // vectors (one column's index distance cannot order the sum and the
+        // optimizer removed the distance sort), so the scan must carry every
+        // searched vector column even when the projection does not reference
+        // them.  Single-column index-only ordering keeps the projection-led
+        // read: there the index distances are the whole ordering.
+        if request.order_by && !request.is_single() {
+            for column in &request.columns {
+                if let Ok(index) = self.scan_schema.index_of(&column.column)
+                    && !merged_projection.contains(&index)
+                {
+                    merged_projection.push(index);
+                }
+            }
+            merged_projection.sort_unstable();
+            merged_projection.dedup();
+        }
         let merged_schema = project_schema(&self.scan_schema, Some(&merged_projection))?;
         let partition_names: std::collections::HashSet<&str> = self
             .table_partition_cols()
@@ -2246,7 +2460,20 @@ impl LakeSoulTableProvider {
             limit,
             self.client.vector_index_catalog(),
             crate::vector_index::vector_index_epoch(&self.table_info.properties),
-        )?;
+        )?
+        .with_shard_identities(shard_identities)?
+        .with_source_client(Arc::clone(&self.client))
+        .with_query_source(crate::vector_query_source::VectorQuerySource::new(
+            Arc::clone(&self.table_info),
+            partitioned_file_lists
+                .iter()
+                .map(|part| part.partition.clone())
+                .collect(),
+        ))
+        .with_verified_source_mode(crate::vector_maintenance::balanced_policy_enabled(
+            &self.table_info.properties,
+        ))
+        .with_verified_fallback_schema(Arc::clone(&self.file_schema));
         let exec: Arc<dyn ExecutionPlan> = Arc::new(exec);
         if profile {
             debug!(
@@ -2755,6 +2982,18 @@ impl LakeSoulTableProvider {
         );
         let classify_ms = classify_started.elapsed().as_secs_f64() * 1000.0;
 
+        // Remember whether the plan asked for index-only ordering before the
+        // request value is moved into the exec builder below: if no exec can
+        // be built, the removed `Sort` cannot be restored here.
+        let index_only_column = vector_search.as_ref().and_then(|request| {
+            request.order_by.then(|| {
+                request
+                    .columns
+                    .first()
+                    .map(|column| column.column.clone())
+                    .unwrap_or_default()
+            })
+        });
         // Vector search pushdown: when the optimizer annotated the scan
         // with the vector-search marker, read only the index candidates
         // through the native reader.  The `Sort` + `Limit` above the scan
@@ -2773,6 +3012,19 @@ impl LakeSoulTableProvider {
             record_scan_strategy("vector_index");
             debug!(strategy = "vector_index", "selected scan strategy");
             return Ok(exec);
+        }
+
+        // Index-only ordering was requested but no vector exec could be
+        // built (no index yet, a dropped partition, an unsupported merge
+        // semantics, ...). The optimizer removed the distance sort for that
+        // ordering, so returning the regular scan here would emit unordered
+        // rows; fail loudly instead of silently answering with garbage.
+        if let Some(column) = &index_only_column {
+            return Err(DataFusionError::Execution(format!(
+                "vector index is unavailable for column '{column}' on this table; \
+                 run vector index maintenance (rebuild_vector_index) first or \
+                 use rerank='exact'"
+            )));
         }
 
         // Text search pushdown: the marker switches the scan to the text

@@ -241,6 +241,10 @@ impl LakeSoulTable {
     }
 
     pub async fn execute_upsert(&self, record_batch: RecordBatch) -> Result<()> {
+        // Env-gated phase timing for per-call latency attribution. The marks
+        // wrap the existing statements unchanged and never alter behaviour.
+        let timing = std::env::var_os("LAKESOUL_VECTOR_UPSERT_TIMING").is_some();
+        let t_config = std::time::Instant::now();
         let mut builder = create_io_config_builder(
             self.client.clone(),
             None,
@@ -251,11 +255,16 @@ impl LakeSoulTable {
         )
         .await?;
         builder = builder.with_prefix(self.table_info.table_path.clone());
+        let config_us = t_config.elapsed().as_micros();
+
+        let t_session = std::time::Instant::now();
         let sess_ctx = create_session_context_with_planner(
             &mut builder.clone().build(),
             Some(LakeSoulQueryPlanner::new_ref()),
         )?;
+        let session_us = t_session.elapsed().as_micros();
 
+        let t_plan = std::time::Instant::now();
         let logical_plan = LogicalPlanBuilder::insert_into(
             sess_ctx.read_batch(record_batch)?.into_unoptimized_plan(),
             TableReference::partial(
@@ -276,9 +285,23 @@ impl LakeSoulTable {
             InsertOp::Replace,
         )?
         .build()?;
+        let plan_us = t_plan.elapsed().as_micros();
         let dataframe = DataFrame::new(sess_ctx.state(), logical_plan);
 
+        let t_collect = std::time::Instant::now();
         let results = dataframe.collect().await?;
+        let collect_us = t_collect.elapsed().as_micros();
+
+        if timing {
+            println!(
+                "VECTOR_UPSERT_PHASE config_us={} session_us={} plan_us={} collect_us={} total_us={}",
+                config_us,
+                session_us,
+                plan_us,
+                collect_us,
+                config_us + session_us + plan_us + collect_us
+            );
+        }
 
         info!(
             "execute_upsert result:\n{}",

@@ -2037,13 +2037,13 @@ pub async fn maintain_indexes(
     object_store_options: &SecretMap,
     index_files: &HashMap<String, (Vec<String>, u64)>,
 ) -> DFResult<()> {
-    // Auto-build / incrementally update the vector index from the newly
-    // committed files, driven by the table's `vector_index_columns`
-    // property (same semantics as the Python write path). Re-fetch the table
-    // info by id so properties changed after plan construction apply and a
-    // same-named table in another PostgreSQL schema can never be selected.
-    // The native builder's future is not Send, so it is driven on the
-    // blocking pool via the global runtime.
+    // Text index maintenance still runs in the writer.  Vector index
+    // maintenance is deferred-only: the write path commits data and the
+    // maintenance worker publishes the vector index later, so nothing below
+    // touches vector shards.  Re-fetch the table info by id so properties
+    // changed after plan construction apply and a same-named table in another
+    // PostgreSQL schema can never be selected.  The native builder's future is
+    // not Send, so it is driven on the blocking pool via the global runtime.
     let Some(fresh_info) = client
         .get_table_info_by_table_id(&table_info.table_id)
         .await
@@ -2052,16 +2052,14 @@ pub async fn maintain_indexes(
         return Ok(());
     };
     let table_name = format!("{}.{}", fresh_info.table_namespace, fresh_info.table_name);
-    let deferred = serde_json::from_str::<crate::catalog::LakeSoulTableProperty>(
+    let maintenance = serde_json::from_str::<crate::catalog::LakeSoulTableProperty>(
         &fresh_info.properties,
     )
-    .ok()
-    .and_then(|properties| properties.index_maintenance)
-    .is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"));
-    let configs = crate::vector_index::parse_vector_index_from_table_properties(
-        &fresh_info.properties,
-    )
-    .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
+    .ok();
+    let deferred = maintenance
+        .as_ref()
+        .and_then(|properties| properties.index_maintenance.as_deref())
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"));
     let text_configs =
         crate::text_index::parse_text_index_from_table_properties(&fresh_info.properties)
             .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
@@ -2074,19 +2072,30 @@ pub async fn maintain_indexes(
         return Ok(());
     }
 
-    // One active-files listing serves both auto-rebuild policies.
-    let wants_vector_rebuild = !configs.is_empty()
-        && !primary_keys.is_empty()
-        && configs
-            .iter()
-            .any(|c| c.management.rebuild_mode.eq_ignore_ascii_case("auto"));
+    // Vector index maintenance is deferred-only: the write path commits data
+    // and never builds or rebuilds the vector index.  The maintenance worker
+    // publishes it asynchronously from the recorded coverage; queries fall
+    // back to the exact scan until a source proof marks the index available.
+    if crate::vector_index::parse_vector_index_from_table_properties(
+        &fresh_info.properties,
+    )
+    .map(|configs| !configs.is_empty())
+    .unwrap_or(false)
+    {
+        debug!(
+            table_name,
+            "vector index maintenance is deferred; the worker owns catch-up and consolidation"
+        );
+    }
+
+    // Only the text index is maintained by the writer.  It still needs the
+    // active file list for its auto-rebuild policy.
     let wants_text_rebuild = !text_configs.is_empty()
         && !primary_keys.is_empty()
         && text_configs
             .iter()
             .any(|c| c.management.rebuild_mode.eq_ignore_ascii_case("auto"));
-    let active_files: Option<Vec<String>> = if wants_vector_rebuild || wants_text_rebuild
-    {
+    let active_files: Option<Vec<String>> = if wants_text_rebuild {
         client
             .get_data_files_by_table_id(&fresh_info.table_id)
             .await
@@ -2095,67 +2104,10 @@ pub async fn maintain_indexes(
         None
     };
 
-    // Text and vector index maintenance are independent; build them
-    // concurrently instead of serializing two blocking builds. The builders
-    // run on the blocking pool, so everything they touch is owned.
-    let vector_index_files = (*index_files).clone();
     let text_index_files = (*index_files).clone();
-    let vector_primary_keys = primary_keys.to_vec();
     let text_primary_keys = primary_keys.to_vec();
-    let vector_object_store_options = (*object_store_options).clone();
     let text_object_store_options = (*object_store_options).clone();
-    let vector_active_files = active_files.clone();
-    let vector_client = Arc::clone(client);
     let text_client = Arc::clone(client);
-    let vector_config_count = configs.len();
-    let vector_build = async {
-        if configs.is_empty() || primary_keys.is_empty() {
-            return Ok(0usize);
-        }
-        let active = if wants_vector_rebuild {
-            vector_active_files
-        } else {
-            None
-        };
-        let started = std::time::Instant::now();
-        let span = tracing::Span::current();
-        let built = tokio::task::spawn_blocking(move || {
-            let _entered = span.enter();
-            lakesoul_io::session::GLOBAL_RUNTIME.block_on(
-                crate::vector_index::auto_build_vector_index(
-                    &configs,
-                    &vector_primary_keys,
-                    &vector_object_store_options,
-                    &vector_index_files,
-                    active.as_deref(),
-                    &vector_client.vector_index_catalog(),
-                ),
-            )
-        })
-        .await
-        .map_err(|error| {
-            DataFusionError::Execution(format!(
-                "vector index auto build task failed: {error}"
-            ))
-        })
-        .and_then(|built| {
-            built.map_err(|report| DataFusionError::External(report.into_boxed_error()))
-        });
-        record_index_build("vector", started, &built);
-        let built = built?;
-        debug!(
-            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-            "auto-built {built} vector index shard(s) for {}", &table_name
-        );
-        tracing::Span::current().record("built_shard_count", built as u64);
-        Ok::<usize, DataFusionError>(built)
-    }
-    .instrument(tracing::info_span!(
-        "vector_index_maintenance",
-        config_count = vector_config_count,
-        rebuild = wants_vector_rebuild,
-        built_shard_count = tracing::field::Empty,
-    ));
     let text_config_count = text_configs.len();
     let text_build = async {
         if text_configs.is_empty() || text_primary_keys.is_empty() {
@@ -2207,9 +2159,52 @@ pub async fn maintain_indexes(
         rebuild = wants_text_rebuild,
         built_shard_count = tracing::field::Empty,
     ));
-    let (vector_built, text_built) = tokio::join!(vector_build, text_build);
-    vector_built?;
-    text_built?;
+    text_build.await?;
+
+    // Unit tests have no maintenance worker process.  Run the worker's verified
+    // catch-up synchronously so a write followed by a query exercises the real
+    // deferred publication path (catch-up + LIRE) instead of waiting for a
+    // daemon.  This block is compiled out of production binaries.
+    #[cfg(test)]
+    if crate::vector_index::parse_vector_index_from_table_properties(
+        &fresh_info.properties,
+    )
+    .map(|configs| !configs.is_empty())
+    .unwrap_or(false)
+    {
+        let table_id = fresh_info.table_id.clone();
+        let primary_keys = primary_keys.to_vec();
+        let object_store_options = (*object_store_options).clone();
+        let touched: Vec<String> = (*index_files).keys().cloned().collect();
+        let client = Arc::clone(client);
+        let maintenance = tokio::task::spawn_blocking(move || {
+            lakesoul_io::session::GLOBAL_RUNTIME.block_on(
+                crate::vector_maintenance::maintain_verified_vector_partitions(
+                    &client,
+                    &table_id,
+                    &primary_keys,
+                    &object_store_options,
+                    &touched,
+                ),
+            )
+        })
+        .await;
+        // Deferred maintenance is derived state: a failed index publication
+        // must never turn a committed data write into a failure.
+        match maintenance {
+            Ok(Ok(_)) => {}
+            Ok(Err(report)) => {
+                warn!(
+                    table_name,
+                    "test vector maintenance did not publish: {report}"
+                );
+            }
+            Err(error) => {
+                warn!(table_name, "test vector maintenance task failed: {error}");
+            }
+        }
+    }
+
     Ok(())
 }
 

@@ -85,6 +85,9 @@ fn descriptor() -> NativeBatchSnapshotDescriptor {
                     files: vec![format!(
                         "/tmp/pinned-table/p={partition}/data_{bucket}.vortex"
                     )],
+                    coverage: Vec::new(),
+                    mutation_head: None,
+                    mutation_records: 0,
                 })
             })
             .collect(),
@@ -520,6 +523,7 @@ async fn seed(
         management: crate::index::IndexManagementConfig {
             rebuild_mode: "auto".into(),
             max_delta_ratio: 1.0,
+            shard_max_delta_ratio: 0.1,
             gc_enabled: true,
             gc_grace_seconds: 3600,
             gc_keep_generations: 1,

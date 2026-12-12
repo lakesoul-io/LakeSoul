@@ -63,7 +63,7 @@ table = catalog.create_table(
 - 表必须有主键，类型为 `Int64` 或 `UInt64`；
 - 每个向量列必须存在，Python SDK 要求类型为 `FixedSizeList<Float32>`；
 - 声明的 `dim` 必须与 `FixedSizeList` 长度一致；
-- `total_bits` 只支持 `1` / `3` / `7`，`metric` 支持 `L2` / `IP`。
+- `total_bits` 支持 `1`–`9`，`metric` 支持 `L2` / `IP`。
 
 ```python
 schema = pa.schema([
@@ -88,7 +88,7 @@ table = catalog.create_table(
 )
 ```
 
-`vector_index=` 只是 `index_configs={"vector": ...}` 的简写；声明会序列化为表属性 `vector_index_columns`（JSON 数组），之后写入自动维护索引。也可以直接写属性：
+`vector_index=` 只是 `index_configs={"vector": ...}` 的简写；声明会序列化为表属性 `vector_index_columns`（JSON 数组），之后由维护 worker 维护索引（deferred 单一模式，写入只提交数据）。也可以直接写属性：
 
 ```python
 import json
@@ -119,15 +119,15 @@ table.vector_index_columns# 已声明向量列
 ### 1.2 写入
 
 ```python
-table.write_arrow(batch)                                    # 提交数据 + 增量维护索引
-table.write_arrow(batch, auto_build_vector_index=False)     # 只写数据
-table.write_daft(daft_df, vector_index_cpus=1)              # Daft 分布式写入与建索引
+table.write_arrow(batch)        # 提交数据（向量索引由 worker/显式 build 发布）
+table.write_daft(daft_df)       # Daft 写入：文本索引仍自动维护，向量为 deferred
 ```
 
 - 数据文件和索引文件都不可变；更新通过追加 + merge-on-read 完成；
-- 默认在数据提交后自动增量更新索引（只索引本次新文件，不重写历史 segment）；
-- 若表属性 `index_maintenance = 'deferred'`，写入只提交数据，索引由后台任务构建；
-- SQL `INSERT` / Spark / Flink 写入同一张表时，由引擎在提交后执行同样的自动维护。
+- 向量索引写入始终只提交数据（deferred 单一模式）：索引由维护 worker 做 catch-up + LIRE 局部折叠 + 比例重训后发布；发布前查询回退 exact scan，结果仍正确；
+- `rebuild_mode=auto` / `max_delta_ratio` / `shard_max_delta_ratio` 是维护策略阈值：worker 用 durable mutation 链比例决定整 shard 重训，显式增量构建仍按 per-cluster `max_delta_ratio` 判断；
+- 文本索引仍由 writer 自动维护（除非 `index_maintenance = 'deferred'`）；
+- 写入/rebuild 后复用旧查询 session 可能读到旧快照；做一致性验证时请重开 session 或设置 `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`。
 
 ### 1.3 构建、重建与声明
 
@@ -157,6 +157,10 @@ table.rebuild_vector_index(
 - 调整 `nlist` / `total_bits` / `metric` 后重新训练。
 
 重建期间查询服务不受影响：新 generation 原子发布，reader 在解析到新 commit 时切换；旧 generation 由 GC 回收。
+
+`rebuild_vector_index` 会捕获 `IndexSourceSnapshot` source proof，并记录 canonical `covered_files`：因此 rebuild 之后的 repack、GC 与 derived layout 维护都能继续工作；它使用 `get_data_files_by_table_id()` 的 active 文件集（不是仅新文件或旧 coverage），与 worker 自动 rebuild 的数据源一致。
+
+RBAC 部署中，该显式重建会发布 verified 向量元数据，因此必须以元数据表 owner 或 `BYPASSRLS` 服务角色执行；租户 session 会收到明确的 "metadata owner or a BYPASSRLS service role" 错误。见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
 
 模块级构建 API（适合后台任务/调度器）：
 
@@ -391,6 +395,62 @@ rows = df.collect().to_arrow()
 ```
 
 参数：`top_k`、`nprobe`、`column`（单列可省略）、`metric`（默认取表属性）、`extra_columns`、`rerank`、`parallelism`、`with_distance`。
+
+### 1.6 维护 worker、自动 compaction 与查询诊断
+
+**balanced 表自动维护**：表属性 `vector_maintenance_mode=balanced` 时，worker 自动执行：
+
+- balance-aware rebalance：hot cluster > 2×avg → split，small cluster < 0.5×avg → merge，成对发布并保持 nlist；
+- repack：generation 内 `version > LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS`（默认 8）→ 打包为 1 pack/shard、应用 mutation、generation+1；
+- GC：回收旧 generation 对象和不再被 commit 引用的 selector。
+
+**worker CLI**（`lakesoul-vector-maintenance`）：
+
+```bash
+# 在线追平
+lakesoul-vector-maintenance --table-id <id> --once --profile=online \
+  --object-store-options options.json
+
+# balanced 表维护
+lakesoul-vector-maintenance --table-id <id> --trigger-consolidation
+lakesoul-vector-maintenance --table-id <id> --once --profile=maintenance \
+  --object-store-options options.json
+
+# 分页 GC
+lakesoul-vector-maintenance --table-id <id> --gc-vector-index-pages \
+  --apply-vector-gc --gc-pages 20 --gc-page-objects 4096 \
+  --gc-cursor-file /tmp/vector-gc.json --object-store-options options.json
+```
+
+**显式维护开关**（env）：
+
+| 变量 | 作用 |
+|---|---|
+| `LAKESOUL_VECTOR_CLUSTER_SPLIT=1` | 显式 split 维护 |
+| `LAKESOUL_VECTOR_CLUSTER_MERGE=1` | 显式 merge 维护 |
+| `LAKESOUL_VECTOR_CLUSTER_REASSIGN=1` | 边界向量 reassign（保持 nlist） |
+| `LAKESOUL_VECTOR_CLUSTER_REBALANCE=1` | 成对 split/merge rebalance |
+| `LAKESOUL_VECTOR_CLUSTER_REPACK=1` | generation repack |
+| `LAKESOUL_VECTOR_CLUSTER_REWRITE=1` | worker 接管 cluster 局部维护 |
+| `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` / `LAKESOUL_VECTOR_MERGE_MAX_RATIO` | watermark 比例，默认 0（不限制） |
+| `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` | 自动 repack 的 version 阈值，默认 8，0 关闭 |
+| `LAKESOUL_VECTOR_WORKER_TRACE=1` | 打印维护决策/提交轨迹 |
+
+**查询诊断**：
+
+```bash
+# 每次 query 打印 clusters / block_reads / candidates / lazy_loads 与 fallback 原因
+export LAKESOUL_VECTOR_QUERY_TRACE=1
+```
+
+典型输出：
+
+```text
+VECTOR_QUERY_TRACE clusters=256 query_clusters=256 block_reads=368 lazy_loads=0 candidates=1818
+VECTOR_QUERY_FALLBACK error=Execution error: target vector index is unavailable
+```
+
+fallback 常见原因：`vector_index_available=false`、`covered_files` 与 snapshot 文件集不一致、索引尚未覆盖新写入的 delta 文件。参数与更多 env 见[配置](configuration.md#维护与压缩)。
 
 ## 2. SQL（DataFusion）
 
@@ -697,7 +757,7 @@ Python 多列检索通过 Daft 的 `multi_vector_search` 或低层 `vector_searc
 | 向量列 | Python SDK 要求 `FixedSizeList<Float32>`；Rust/DataFusion 读取路径还接受 `List` / `LargeList` 浮点数组以及 `Float16` / `Float64` 的部分路径；exact 的 block 解码只支持固定长度向量列，变长/复杂类型回退 reader |
 | `dim` | 必须与 `FixedSizeList` 长度一致 |
 | `metric` | `L2`、`IP`（`INNERPRODUCT`）；cosine 不走索引 |
-| `total_bits` | `1` / `3` / `7` |
+| `total_bits` | `1`–`9` |
 | 索引模式 | exact（候选精确重排）与 index-only（量化距离，仅 L2） |
 
 ### 7.2 限制
@@ -717,7 +777,7 @@ Python 多列检索通过 Daft 的 `multi_vector_search` 或低层 `vector_searc
 | `a vector index requires an id column` | 没有主键 | 建表时指定 `primary_keys` / `PRIMARY KEY` |
 | `vector index column '...' not found` | 列名拼错 | 检查 schema |
 | `dim ... does not match schema FixedSizeList size` | `dim` 与列长度不一致 | 修正 `dim` |
-| `total_bits must be 1, 3 or 7` | 传了其他位宽 | 改为 1/3/7 |
+| `total_bits must be between 1 and 9` | 传了其他位宽 | 改为 1–9 |
 | `vector column ... must hold Float32` | Python SDK 类型限制 | 用 `Float32` 或改 Rust 路径 |
 | `query vector dimension mismatch` | 查询向量长度不对 | 检查 query 长度 |
 | `vector index at '...' was not resolved by the caller` | 索引未建/未解析 | 先构建索引，或检查 shard 前缀 |

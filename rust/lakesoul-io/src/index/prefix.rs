@@ -14,6 +14,8 @@ use std::path::Path;
 
 use lakesoul_common::IndexKind;
 
+pub use crate::vector::prefix::canonical_index_prefix;
+
 /// Derive the index shard prefixes from data file paths and a table prefix.
 ///
 /// Extracts the partition directory and hash bucket from each file path and
@@ -25,6 +27,14 @@ pub fn derive_index_prefixes(
     kind: IndexKind,
     column: &str,
 ) -> Vec<(String, u32)> {
+    if kind == IndexKind::Vector {
+        return crate::vector::prefix::derive_index_prefixes(
+            file_paths,
+            table_prefix,
+            kind,
+            column,
+        );
+    }
     let is_s3 = !file_paths.is_empty()
         && (file_paths[0].starts_with("s3://") || file_paths[0].starts_with("s3a://"));
     let prefix = strip_scheme(table_prefix);
@@ -96,6 +106,9 @@ pub fn shard_index_prefix(
     kind: IndexKind,
     column: &str,
 ) -> String {
+    if kind == IndexKind::Vector {
+        return crate::vector::prefix::shard_index_prefix(file_paths, kind, column);
+    }
     let prefix = file_paths
         .first()
         .and_then(|url| {

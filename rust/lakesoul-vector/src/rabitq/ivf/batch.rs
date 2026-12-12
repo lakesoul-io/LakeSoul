@@ -18,10 +18,14 @@ use rayon::prelude::*;
 use super::cluster::ClusterData;
 use super::lazy::LoadedCluster;
 use super::lut::{HeapCandidate, HeapEntry, QueryPrecomputed};
-use super::{InvalidMask, IvfRabitqIndex, SearchParams, SearchResult, push_top_k};
+use super::{
+    InvalidMask, IvfRabitqIndex, KeyFilter, SearchParams, SearchResult, push_top_k,
+};
 use crate::rabitq::fastscan_kernel::{FastScanLutView, compute_fastscan_batch};
+use crate::rabitq::key::IndexKey;
 use crate::rabitq::math::{dot, l2_distance_sqr};
 use crate::rabitq::{Metric, RabitqError, simd};
+use std::collections::HashSet;
 
 /// Controls the memory and CPU budget of a single batch request.
 #[derive(Debug, Clone)]
@@ -62,6 +66,7 @@ pub struct BatchSearchDiagnostics {
     pub pending_vector_reads: usize,
     pub refinements: usize,
     pub candidates: usize,
+    /// Cold-path positions fetched, payloads refined and payload bytes.
     pub lazy_cluster_loads: usize,
     pub cluster_cache_hits: usize,
     pub singleflight_waits: usize,
@@ -190,6 +195,18 @@ pub(super) trait BatchClusterSource: Sync {
         cancel: Option<&AtomicBool>,
         diagnostics: &mut BatchSearchDiagnostics,
     ) -> Result<ClusterView<'_>, RabitqError>;
+
+    /// Optional demand prefetch: load clusters that the upcoming probe rounds
+    /// will visit, before the block-major loop starts asking for them one at a
+    /// time. Implementations must preserve observable search order; this is
+    /// only a cache warm-up. The default is a no-op (eager source).
+    fn prefetch_clusters(
+        &self,
+        _positions: &[usize],
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<(), RabitqError> {
+        Ok(())
+    }
 }
 
 impl BatchClusterSource for IvfRabitqIndex {
@@ -264,6 +281,49 @@ impl IvfRabitqIndex {
         search_source_batch(self, queries, params, options)
     }
 
+    /// Search with a borrowed request-local exclusion set. Durable mutation
+    /// masks remain in effect, and excluded rows cannot tighten top-k pruning.
+    pub fn batch_search_excluding(
+        &self,
+        queries: &[&[f32]],
+        params: SearchParams,
+        excluded: &HashSet<IndexKey>,
+    ) -> Vec<Result<Vec<SearchResult>, RabitqError>> {
+        search_source_batch_excluding(
+            self,
+            queries,
+            params,
+            &BatchSearchOptions {
+                parallelism: params.parallelism,
+                ..Default::default()
+            },
+            Some(excluded),
+        )
+        .results
+    }
+
+    /// Keyed exclusion fallback with the same bounded batch engine and cancellation.
+    pub fn batch_search_excluding_controlled(
+        &self,
+        queries: &[&[f32]],
+        params: SearchParams,
+        excluded: &HashSet<IndexKey>,
+        cancel: Arc<AtomicBool>,
+    ) -> Vec<Result<Vec<SearchResult>, RabitqError>> {
+        search_source_batch_excluding(
+            self,
+            queries,
+            params,
+            &BatchSearchOptions {
+                parallelism: params.parallelism,
+                cancellation: Some(cancel),
+                ..Default::default()
+            },
+            Some(excluded),
+        )
+        .results
+    }
+
     /// Select probes from an already rotated query, avoiding a second rotation.
     fn select_clusters_rotated(&self, rotated: &[f32], nprobe: usize) -> Vec<usize> {
         let mut scores: Vec<_> = self
@@ -298,6 +358,29 @@ pub(super) fn search_source_batch<S: BatchClusterSource>(
     params: SearchParams,
     options: &BatchSearchOptions,
 ) -> BatchSearchOutput {
+    search_source_batch_excluding(source, queries, params, options, None)
+}
+
+pub(super) fn search_source_batch_excluding<S: BatchClusterSource>(
+    source: &S,
+    queries: &[&[f32]],
+    params: SearchParams,
+    options: &BatchSearchOptions,
+    excluded: Option<&HashSet<IndexKey>>,
+) -> BatchSearchOutput {
+    let filter = excluded
+        .filter(|keys| !keys.is_empty())
+        .map(KeyFilter::Exclude);
+    search_source_batch_filtered(source, queries, params, options, filter)
+}
+
+pub(super) fn search_source_batch_filtered<S: BatchClusterSource>(
+    source: &S,
+    queries: &[&[f32]],
+    params: SearchParams,
+    options: &BatchSearchOptions,
+    filter: Option<KeyFilter<'_>>,
+) -> BatchSearchOutput {
     if queries.is_empty() {
         return BatchSearchOutput {
             results: Vec::new(),
@@ -320,7 +403,7 @@ pub(super) fn search_source_batch<S: BatchClusterSource>(
                 let end = (start + tile_size).min(queries.len());
                 (
                     tile,
-                    search_tile(source, &queries[start..end], params, cancel),
+                    search_tile(source, &queries[start..end], params, cancel, filter),
                 )
             })
             .collect::<Vec<_>>()
@@ -340,6 +423,19 @@ pub(super) fn search_source_batch<S: BatchClusterSource>(
         results.extend(output.results);
         diagnostics.merge(output.diagnostics);
     }
+    if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
+        let (ch, cm, _cl, resident, max) = super::cluster_cache_stats();
+        eprintln!(
+            "[batch-profile] queries={} cache_hits={} loads={} hits_total={} misses_total={} resident={} max={}",
+            diagnostics.queries,
+            diagnostics.cluster_cache_hits,
+            diagnostics.lazy_cluster_loads,
+            ch,
+            cm,
+            resident,
+            max
+        );
+    }
     BatchSearchOutput {
         results,
         diagnostics,
@@ -351,6 +447,7 @@ fn search_tile<S: BatchClusterSource>(
     queries: &[&[f32]],
     params: SearchParams,
     cancel: Option<&AtomicBool>,
+    filter: Option<KeyFilter<'_>>,
 ) -> BatchSearchOutput {
     let selector = source.selector();
     let mut diagnostics = BatchSearchDiagnostics {
@@ -403,6 +500,24 @@ fn search_tile<S: BatchClusterSource>(
         })
         .collect();
 
+    // Prefetch the clusters selected by the first round of probes. The scan
+    // loop below intentionally visits only the next cluster per query (to
+    // preserve pruning/tie order), which would otherwise serialize every
+    // payload fetch. Prefetch is cache-only and cannot change results.
+    {
+        let mut positions = std::collections::BTreeSet::new();
+        for slot in &slots {
+            if let Some(query) = &slot.prepared {
+                positions.extend(query.selected.iter().copied());
+            }
+        }
+        if !positions.is_empty() {
+            let positions: Vec<usize> = positions.into_iter().collect();
+            let _ = source.prefetch_clusters(&positions, cancel);
+        }
+    }
+    let mut t_load = std::time::Duration::ZERO;
+    let mut t_scan = std::time::Duration::ZERO;
     loop {
         if is_cancelled(cancel) {
             for slot in &mut slots {
@@ -430,6 +545,7 @@ fn search_tile<S: BatchClusterSource>(
             break;
         };
         diagnostics.cluster_visits += 1;
+        let load_started = std::time::Instant::now();
         let cluster = match source.cluster(position, cancel, &mut diagnostics) {
             Ok(cluster) => cluster,
             Err(error) => {
@@ -451,7 +567,21 @@ fn search_tile<S: BatchClusterSource>(
                 continue;
             }
         };
-        if !scan_cluster_block_major(
+        t_load += load_started.elapsed();
+        let prepared_mask = match filter {
+            Some(KeyFilter::Prepared(plan)) => plan.cluster_mask(
+                position,
+                cluster.data(),
+                match &cluster {
+                    ClusterView::Shared(payload) => Some(payload),
+                    _ => None,
+                },
+                cancel,
+            ),
+            _ => None,
+        };
+        let scan_started = std::time::Instant::now();
+        let scanned = scan_cluster_block_major(
             selector,
             cluster.data(),
             cluster.invalid_mask(),
@@ -459,8 +589,12 @@ fn search_tile<S: BatchClusterSource>(
             &mut slots,
             params.top_k,
             cancel,
+            filter,
+            prepared_mask.as_deref(),
             &mut diagnostics,
-        ) {
+        );
+        t_scan += scan_started.elapsed();
+        if !scanned {
             continue; // The loop above marks cancelled query slots uniformly.
         }
         diagnostics.query_cluster_visits += query_ids.len();
@@ -469,6 +603,27 @@ fn search_tile<S: BatchClusterSource>(
         }
     }
 
+    if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
+        let (split_clusters, store_clusters, hits, misses) =
+            crate::rabitq::ivf::cluster::ex_split_stats();
+        eprintln!(
+            "[ex-split] span_clusters={split_clusters} store_clusters={store_clusters} ex_dot_hits={hits} ex_dot_misses={misses}"
+        );
+        eprintln!(
+            "[batch-refine] queries={} refinements={} candidates={} block_reads={} ref_per_query={:.1}",
+            diagnostics.queries,
+            diagnostics.refinements,
+            diagnostics.candidates,
+            diagnostics.block_reads,
+            diagnostics.refinements as f64 / diagnostics.queries.max(1) as f64,
+        );
+        eprintln!(
+            "[batch-time] clusters={} load_ms={:.1} scan_ms={:.1}",
+            diagnostics.cluster_visits,
+            t_load.as_secs_f64() * 1000.0,
+            t_scan.as_secs_f64() * 1000.0
+        );
+    }
     let results = slots
         .into_iter()
         .map(|slot| {
@@ -510,6 +665,7 @@ fn search_tile<S: BatchClusterSource>(
     }
 }
 
+#[derive(Clone, Copy)]
 struct ProbeConstants {
     query: usize,
     g_add: f32,
@@ -544,6 +700,8 @@ fn scan_cluster_block_major(
     slots: &mut [QuerySlot],
     top_k: usize,
     cancel: Option<&AtomicBool>,
+    filter: Option<KeyFilter<'_>>,
+    prepared_mask: Option<&super::PreparedClusterMask>,
     diagnostics: &mut BatchSearchDiagnostics,
 ) -> bool {
     let probes: Vec<_> = query_ids
@@ -575,7 +733,15 @@ fn scan_cluster_block_major(
         let start = batch_idx * simd::FASTSCAN_BATCH_SIZE;
         let actual = (cluster.num_vectors - start).min(simd::FASTSCAN_BATCH_SIZE);
         let live = u32::MAX >> (simd::FASTSCAN_BATCH_SIZE - actual);
-        let valid = live & !invalid.lane_mask(batch_idx);
+        let request = prepared_mask.map_or_else(
+            || {
+                filter.map_or(u32::MAX, |filter| {
+                    filter.lane_mask(&cluster.ids[start..start + actual])
+                })
+            },
+            |mask| !mask.deny[batch_idx],
+        );
+        let valid = live & !invalid.lane_mask(batch_idx) & request;
         if valid == 0 {
             continue;
         }
@@ -629,21 +795,22 @@ fn scan_cluster_block_major(
                 mask &= mask - 1;
                 let position = start + lane;
                 let mut distance = estimates[lane];
-                if index.ex_bits > 0 {
-                    diagnostics.refinements += 1;
-                    distance = crate::rabitq::fastscan_kernel::refine_distance_with_ex(
+                if index.ex_bits > 0
+                    && let Some(ex_dot) = cluster.ex_dot(
+                        position,
                         &precomputed.rotated_query,
-                        &cluster.ex_codes_packed[position],
                         index.padded_dim,
+                        index.ip_func,
                         index.ex_bits,
-                        ip[lane],
-                        precomputed.binary_scale,
-                        precomputed.kbx_sum_q,
-                        probe.g_add,
-                        cluster.f_add_ex[position],
-                        cluster.f_rescale_ex[position],
-                        Some(index.ip_func),
-                    );
+                    )
+                {
+                    diagnostics.refinements += 1;
+                    let total_term = precomputed.binary_scale * ip[lane]
+                        + ex_dot
+                        + precomputed.kbx_sum_q;
+                    distance = cluster.f_add_ex[position]
+                        + probe.g_add
+                        + cluster.f_rescale_ex[position] * total_term;
                 }
                 if !distance.is_finite() {
                     continue;
@@ -670,9 +837,21 @@ fn scan_cluster_block_major(
         }
     }
     // Unpack pending binary codes once per vector, rather than once per query.
-    for (id, vector) in cluster.pending_ids.iter().zip(&cluster.pending_vectors) {
+    for (row, (id, vector)) in cluster
+        .pending_ids
+        .iter()
+        .zip(&cluster.pending_vectors)
+        .enumerate()
+    {
         if is_cancelled(cancel) {
             return false;
+        }
+        let permitted = prepared_mask.map_or_else(
+            || filter.is_none_or(|filter| filter.permits(id)),
+            |mask| mask.permits(cluster.num_vectors + row),
+        );
+        if !permitted {
+            continue;
         }
         let binary = vector.unpack_binary_code();
         diagnostics.pending_vector_reads += 1;
@@ -692,6 +871,7 @@ fn scan_cluster_block_major(
                     &precomputed.rotated_query,
                     &vector.ex_code_packed,
                     index.padded_dim,
+                    index.ex_bits,
                 );
                 let term = precomputed.binary_scale * binary_dot
                     + ex_dot

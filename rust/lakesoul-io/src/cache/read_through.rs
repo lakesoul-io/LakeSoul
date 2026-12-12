@@ -158,6 +158,19 @@ async fn get_range<C: PageCache>(
     range: Range<usize>,
     parallelism: usize,
 ) -> Result<Bytes> {
+    // See get_opts: a zero-capacity page cache only writes-then-evicts pages.
+    if cache.capacity() == 0 {
+        let fetched = store
+            .get_range(location, range.start as u64..range.end as u64)
+            .await?;
+        stats.inc_total_reads();
+        stats.inc_total_misses();
+        stats.inc_miss_bytes(fetched.len() as u64);
+        metrics::counter!(PAGE_READS_TOTAL).increment(1);
+        metrics::counter!(PAGE_MISSES_TOTAL).increment(1);
+        metrics::counter!(PAGE_MISS_BYTES_TOTAL).increment(fetched.len() as u64);
+        return Ok(fetched);
+    }
     let current_time = Instant::now();
     let page_size = cache.page_size();
     let start = (range.start / page_size) * page_size;
@@ -305,7 +318,14 @@ impl<C: PageCache> ObjectStore for ReadThroughCache<C> {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
-        if options.version.is_some() || self.is_bypassed(location) {
+        // A disabled cache must not even look at its bookkeeping: the page
+        // cache still writes a 4 MiB page per miss before evicting it, which
+        // turned a one-pass 25 GiB index build into >130 GiB of local writes
+        // (and filled the disk) while `LAKESOUL_CACHE_SIZE=0`.
+        if self.cache.capacity() == 0
+            || options.version.is_some()
+            || self.is_bypassed(location)
+        {
             return self.inner.get_opts(location, options).await;
         }
 

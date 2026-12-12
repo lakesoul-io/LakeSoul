@@ -2649,6 +2649,46 @@ fn perturbed_query() -> [f32; 8] {
 
 /// Create a LakeSoul table with one indexed `FLOAT[]` column and `rows`
 /// generated rows; the insert auto-builds the vector index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_table_persists_deferred_vector_maintenance() {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("pg_deferred_default_{}_{}", std::process::id(), unique);
+    // Initialize the session factory first: it registers the `default`
+    // schema in the DataFusion catalog used by the external-table fixture.
+    let _factory = test_factory().await;
+    // The proven external-table fixture also exercises the SQL DDL default
+    // injection; one row keeps the explicit test build cheap.
+    let client = setup_vector_table("pg_deferred_default", 50).await;
+    let name = "pg_deferred_default".to_string();
+    let info = client
+        .get_table_info_by_table_name(&name, "default")
+        .await
+        .unwrap()
+        .expect("created table metadata");
+    let properties: serde_json::Value = serde_json::from_str(&info.properties).unwrap();
+    assert_eq!(
+        properties["vector_index_maintenance"], "deferred",
+        "created table properties: {properties}"
+    );
+    let balanced = properties
+        .get("vector_maintenance_mode")
+        .and_then(|mode| mode.as_str())
+        == Some("balanced")
+        || properties
+            .get("vector_maintenance")
+            .and_then(|policy| policy.get("mode"))
+            .and_then(|mode| mode.as_str())
+            == Some("balanced");
+    assert!(
+        balanced,
+        "created table must persist the balanced worker policy: {properties}"
+    );
+    cleanup_vector_table(client.as_ref(), &name).await;
+}
+
 async fn setup_vector_table(table: &str, rows: i64) -> Arc<MetaDataClient> {
     let client = Arc::new(
         MetaDataClient::from_env()
@@ -2681,6 +2721,21 @@ async fn setup_vector_table(table: &str, rows: i64) -> Arc<MetaDataClient> {
         rows - 1
     );
     ctx.sql(&insert_sql).await.unwrap().collect().await.unwrap();
+    // Vector maintenance is deferred: build the index explicitly for tests
+    // that assert the index-only plan instead of waiting for a worker.
+    let table_info = client
+        .get_table_info_by_table_name(table, "default")
+        .await
+        .unwrap()
+        .expect("vector test table");
+    lakesoul_datafusion::vector_index::rebuild_vector_index_for_table(
+        client.as_ref(),
+        &table_info,
+        &["id".to_string()],
+        lakesoul_common::misc::SecretMap::new(),
+    )
+    .await
+    .expect("build vector index");
     client
 }
 

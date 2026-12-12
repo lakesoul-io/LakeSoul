@@ -7,15 +7,27 @@
 //! The catalog is resolved by the caller (which has metadata access); this
 //! module searches an already-resolved [`ResolvedIndex`] and derives index
 //! prefixes from data file paths through the shared index framework.
+//!
+//! Low-level callers must pin every exact resolved commit ID before calling
+//! these APIs, retain that renewable pin through the final search/payload read,
+//! and cancel/check validity before returning results. Cached `LoadedShard`
+//! handles may defer cluster I/O and do not themselves prove object lifetime.
+//! This metadata-independent module never acquires catalog pins implicitly.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use lakesoul_common::IndexKind;
 use lakesoul_common::misc::SecretMap;
 use lakesoul_vector::LazyIvfIndex;
+use lakesoul_vector::rabitq::ivf::PreparedIvfExclusions;
 use lakesoul_vector::rabitq::math::{dot, l2_distance_sqr};
-use lakesoul_vector::rabitq::mutation::load_state;
+use lakesoul_vector::rabitq::mutation::{load_state, load_state_for_eager_search};
 use lakesoul_vector::rabitq::segment::{IndexHeader, IndexStore, SegmentEntry};
 use lakesoul_vector::{IndexKey, IvfRabitqIndex, Metric, RabitqError, SearchParams};
 use object_store::ObjectStore;
@@ -31,13 +43,148 @@ use crate::index::reader::read_shard_batches;
 use crate::vector::reader::extract_vector_batch;
 
 use crate::index::options::{SearchRequest, option_key};
-use crate::index::prefix::derive_index_prefixes;
+use crate::index::prefix::{canonical_index_prefix, derive_index_prefixes};
+
+/// Explicit reader option carrying the metadata identity of one logical shard.
+pub const OPTION_KEY_VECTOR_SHARD_IDENTITY: &str = "vector_search_shard_identity";
+
+/// Compatibility name for the explicit logical shard option.
+pub const OPTION_KEY_VECTOR_SEARCH_SHARD_IDENTITY: &str =
+    OPTION_KEY_VECTOR_SHARD_IDENTITY;
+
+/// Logical vector shard identity, independent of physical data-file parents.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorShardIdentity {
+    pub table_root: String,
+    pub partition_desc: String,
+    pub bucket_id: u32,
+}
+
+impl VectorShardIdentity {
+    /// Return the canonical prefix for one indexed column.
+    pub fn prefix_for_column(&self, column: &str) -> IoResult<String> {
+        canonical_index_prefix(
+            &self.table_root,
+            &self.partition_desc,
+            self.bucket_id,
+            IndexKind::Vector,
+            column,
+        )
+    }
+
+    /// File-derived ("legacy") layout of this shard's index directory.
+    ///
+    /// Builders that derive the prefix from the data files put a partitioned
+    /// table's index inside the partition directory instead of under the
+    /// canonical index root. Readers probe both layouts so existing indexes
+    /// stay reachable.
+    pub fn legacy_prefix_for_column(&self, column: &str) -> IoResult<String> {
+        crate::vector::prefix::legacy_partition_index_prefix(
+            &self.table_root,
+            &self.partition_desc,
+            self.bucket_id,
+            IndexKind::Vector,
+            column,
+        )
+    }
+}
 
 /// Why a shard could not be loaded from its commit.
 #[derive(Debug)]
 enum ShardLoadError {
     Mutation(RabitqError),
     Index(RabitqError),
+}
+
+/// Events from actual shard initialization, not cache lookups or waiters.
+#[derive(Clone, Copy, Debug)]
+pub enum VectorShardLoadEvent {
+    EagerLoaderStarted,
+    LazyLoaderStarted,
+    /// Wall time spent loading and merging mutation records, if a head exists.
+    MutationLoad(Duration),
+    /// Wall time for eager segment reads, decoding, merging, and index assembly.
+    EagerSegmentLoadAndAssembly(Duration),
+}
+
+type ShardLoadObserver<'a> = &'a (dyn Fn(VectorShardLoadEvent) + Sync + 'a);
+
+struct ShardLoadTimer<'a> {
+    observer: ShardLoadObserver<'a>,
+    event: fn(Duration) -> VectorShardLoadEvent,
+    started: Instant,
+}
+
+impl Drop for ShardLoadTimer<'_> {
+    fn drop(&mut self) {
+        (self.observer)((self.event)(self.started.elapsed()));
+    }
+}
+
+/// Maximum number of vector index shards that may be materialized from object
+/// storage at the same time.
+///
+/// Eager loading materializes a shard's whole index in memory (over 400 MB per
+/// bucket for a 10M-row, 768-dim table).  A query that probes every bucket runs
+/// one loader per bucket; without a bound the process allocates
+/// `buckets × shard_bytes` simultaneously, which is exactly what OOM-killed the
+/// 16-bucket session query on a 6.8 GiB host.  `LAKESOUL_VECTOR_INDEX_LOAD_CONCURRENCY`
+/// overrides the default.  Keep this small enough for the host's RAM, but above
+/// one so cold multi-shard loads still overlap their network I/O.
+fn index_load_concurrency() -> usize {
+    static PERMITS: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("LAKESOUL_VECTOR_INDEX_LOAD_CONCURRENCY")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(2)
+    });
+    *PERMITS
+}
+
+/// Concurrency for *opening* lazy shards (directory-only loads).
+///
+/// A lazy open materializes only the centroid directory (a few MB per shard)
+/// and no cluster payloads, so it does not carry the eager-loader OOM risk.
+/// Bounding it at two waves of sixteen serialized the directory reads of a
+/// 16-bucket query into 8 waves (~10 s cold on MinIO); opening up to 32 shards
+/// concurrently cuts that to one wave while keeping memory tiny.
+fn lazy_open_concurrency() -> usize {
+    static PERMITS: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("LAKESOUL_VECTOR_LAZY_OPEN_CONCURRENCY")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(32)
+    });
+    *PERMITS
+}
+
+fn lazy_open_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEMAPHORE: LazyLock<tokio::sync::Semaphore> =
+        LazyLock::new(|| tokio::sync::Semaphore::new(lazy_open_concurrency()));
+    &SEMAPHORE
+}
+
+fn index_load_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEMAPHORE: LazyLock<tokio::sync::Semaphore> =
+        LazyLock::new(|| tokio::sync::Semaphore::new(index_load_concurrency()));
+    &SEMAPHORE
+}
+
+async fn measure_shard_load<T>(
+    observer: Option<ShardLoadObserver<'_>>,
+    event: fn(Duration) -> VectorShardLoadEvent,
+    load: impl Future<Output = T>,
+) -> T {
+    // The guard also reports elapsed time if the load fails or is cancelled.
+    // With no observer there is no clock read or allocation.
+    let _timer = observer.map(|observer| ShardLoadTimer {
+        observer,
+        event,
+        started: Instant::now(),
+    });
+    load.await
 }
 
 /// A loaded vector index shard plus the commit it was loaded from.
@@ -93,10 +240,12 @@ impl CoveredFiles {
     }
 }
 
-// Preserve the public CachedVectorIndex shape; coverage belongs to this
-// private, vector-only cache entry and shares its exact commit lifetime.
+// Keep the public CachedVectorIndex shape unchanged. The private cache entry
+// holds the exact index allocation borrowed by snapshot-local prepared masks.
 struct LoadedVectorShard {
-    cached: CachedVectorIndex,
+    index: Arc<IvfRabitqIndex>,
+    commit_id: i64,
+    bytes: usize,
     covered: CoveredFiles,
     dim: usize,
     metric: Metric,
@@ -107,11 +256,11 @@ struct LoadedVectorShard {
 
 impl IndexCacheEntry for LoadedVectorShard {
     fn commit_id(&self) -> i64 {
-        self.cached.commit_id
+        self.commit_id
     }
 
     fn memory_bytes(&self) -> usize {
-        self.cached.bytes + self.covered.memory_bytes() + std::mem::size_of::<Self>()
+        self.bytes + self.covered.memory_bytes() + std::mem::size_of::<Self>()
     }
 }
 
@@ -151,7 +300,7 @@ pub async fn search_resolved_shard(
         return Ok(None);
     };
     search_loaded_index(
-        &entry.cached.index,
+        &entry.index,
         &resolved.index_prefix,
         query,
         top_k,
@@ -188,7 +337,7 @@ pub async fn search_resolved_shard_batch(
     let params = SearchParams::new(top_k, nprobe).with_parallelism(parallelism);
     let refs: Vec<&[f32]> = queries.iter().map(Vec::as_slice).collect();
     let mut per_query = Vec::with_capacity(queries.len());
-    for result in entry.cached.index.batch_search(&refs, params) {
+    for result in entry.index.batch_search(&refs, params) {
         let results = result.map_err(|e| {
             rootcause::report!(
                 "vector search failed at '{}': {:?}",
@@ -257,6 +406,7 @@ async fn load_resolved_shard(
         resolved.mutation_head.as_deref(),
         resolved.mutation_records,
         expected_key_kind,
+        None,
     )
     .await
 }
@@ -279,6 +429,7 @@ async fn load_shard(
     mutation_head: Option<&str>,
     mutation_records: u32,
     expected_key_kind: u64,
+    observer: Option<ShardLoadObserver<'_>>,
 ) -> IoResult<Option<Arc<LoadedVectorShard>>> {
     if header.key_kind != expected_key_kind {
         warn!(
@@ -304,7 +455,20 @@ async fn load_shard(
             let header = header.clone();
             let segments = segments.to_vec();
             let mutation_head = mutation_head.map(str::to_owned);
+            let observe = observer;
             async move {
+                // Bound concurrent materializations: see `index_load_concurrency`.
+                // The permit is held for the whole load (including the object
+                // store reads) and released when the shard is assembled.
+                let _load_permit =
+                    index_load_semaphore().acquire().await.map_err(|_| {
+                        ShardLoadError::Index(RabitqError::Io(
+                            "vector index load semaphore was closed".to_string(),
+                        ))
+                    })?;
+                if let Some(observe) = observe {
+                    observe(VectorShardLoadEvent::EagerLoaderStarted);
+                }
                 let covered = CoveredFiles::from_segments(&segments);
                 // Index files are immutable: route their reads through the
                 // persistent local SSD cache.  This only wraps index loading; the
@@ -313,27 +477,38 @@ async fn load_shard(
                 let istore = IndexStore::new(index_store, prefix);
                 let mutation = match mutation_head.as_deref() {
                     Some(head) => Some(
-                        load_state(&istore, Some(head), mutation_records, revision)
-                            .await
-                            .map_err(ShardLoadError::Mutation)?,
+                        measure_shard_load(
+                            observe,
+                            VectorShardLoadEvent::MutationLoad,
+                            load_state_for_eager_search(
+                                &istore,
+                                head,
+                                mutation_records,
+                                revision,
+                            ),
+                        )
+                        .await
+                        .map_err(ShardLoadError::Mutation)?,
                     ),
                     None => None,
                 };
-                let index = IvfRabitqIndex::load_from_segments_with_mutations(
-                    &istore,
-                    &header,
-                    &segments,
-                    mutation.as_ref(),
+                let index = measure_shard_load(
+                    observe,
+                    VectorShardLoadEvent::EagerSegmentLoadAndAssembly,
+                    IvfRabitqIndex::load_from_segments_with_mutations(
+                        &istore,
+                        &header,
+                        &segments,
+                        mutation.as_ref(),
+                    ),
                 )
                 .await
                 .map_err(ShardLoadError::Index)?;
                 let bytes = index.memory_bytes();
                 Ok::<LoadedVectorShard, ShardLoadError>(LoadedVectorShard {
-                    cached: CachedVectorIndex {
-                        commit_id,
-                        index,
-                        bytes,
-                    },
+                    index: Arc::new(index),
+                    commit_id,
+                    bytes,
                     covered,
                     dim: header.dim,
                     metric: header.metric,
@@ -413,13 +588,14 @@ pub async fn search_typed_shard(
         mutation_head.as_deref(),
         mutation_records,
         expected_key_kind,
+        None,
     )
     .await?
     else {
         return Ok(None);
     };
     let hits = search_loaded_index(
-        &entry.cached.index,
+        &entry.index,
         index_prefix,
         query,
         top_k,
@@ -496,22 +672,17 @@ pub fn invalidate_lazy_shard(prefix: &str) {
 /// Lazy loading is for shards whose index is too large to keep eagerly.
 /// Small/medium shards use the eager index cache, which has much lower
 /// per-query overhead. `LAKESOUL_VECTOR_LAZY_INDEX=0/1` forces either mode.
-fn lazy_index_enabled(cluster_count: usize, segments: &[SegmentEntry]) -> bool {
+#[allow(dead_code)]
+fn lazy_index_enabled(_cluster_count: usize, _segments: &[SegmentEntry]) -> bool {
     use lakesoul_vector::cache_config::LazyMode;
     match lakesoul_vector::cache_config::config().lazy_mode() {
         LazyMode::Always => true,
         LazyMode::Never => false,
-        LazyMode::Auto => {
-            let index_bytes: u64 = segments.iter().map(|entry| entry.file_size).sum();
-            let vectors: u64 = segments
-                .iter()
-                .map(|entry| u64::from(entry.num_vectors))
-                .sum();
-            // SIFT/GloVe-class indexes (~<100 MB / ~1M vectors) are faster
-            // eager. Deep-Image's 10M shard is the case lazy loading is for.
-            cluster_count >= 64
-                && (index_bytes >= 1024 * 1024 * 1024 || vectors >= 2_000_000)
-        }
+        // Default to lazy: a decoded shard can exceed the L1 budget even when
+        // the serialized index is small, and eager then reloads the whole
+        // shard per query. `LAKESOUL_VECTOR_LAZY_INDEX=0` remains as an
+        // explicit debug escape hatch.
+        LazyMode::Auto => true,
     }
 }
 
@@ -526,10 +697,20 @@ async fn load_lazy_shard(
     mutation_head: Option<&str>,
     mutation_records: u32,
     expected_key_kind: u64,
+    observer: Option<ShardLoadObserver<'_>>,
 ) -> IoResult<Option<Arc<LazyIvfIndex>>> {
     let prefix = index_prefix.trim_end_matches('/').to_string();
     if let Some(shard) = lazy_shard_get(store, &prefix, commit_id, expected_key_kind) {
         return Ok(Some(shard));
+    }
+    // Lazy loaders materialize only the centroid directory (small), so they
+    // get a wider concurrency bound than eager whole-shard loads.
+    let _load_permit = lazy_open_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| rootcause::report!("vector index load semaphore was closed"))?;
+    if let Some(observe) = observer {
+        observe(VectorShardLoadEvent::LazyLoaderStarted);
     }
     let index_store = IndexStore::new(
         crate::index::ssd_cache::wrap(Arc::clone(store)),
@@ -537,15 +718,19 @@ async fn load_lazy_shard(
     );
     let mutation = match mutation_head {
         Some(head) => Some(
-            load_state(&index_store, Some(head), mutation_records, revision)
-                .await
-                .map_err(|error| {
-                    rootcause::report!(
-                        "failed to load vector index mutation state at '{}': {}",
-                        prefix,
-                        error
-                    )
-                })?,
+            measure_shard_load(
+                observer,
+                VectorShardLoadEvent::MutationLoad,
+                load_state(&index_store, Some(head), mutation_records, revision),
+            )
+            .await
+            .map_err(|error| {
+                rootcause::report!(
+                    "failed to load vector index mutation state at '{}': {}",
+                    prefix,
+                    error
+                )
+            })?,
         ),
         None => None,
     };
@@ -561,6 +746,10 @@ async fn load_lazy_shard(
     {
         Ok(shard) => {
             let shard = Arc::new(shard);
+            // Warm the remaining clusters in the background after the first
+            // lazy open. Random follow-up queries otherwise fetch a fresh set
+            // of probe clusters from object storage every time.
+            shard.schedule_warm_all();
             lazy_shard_put(
                 store,
                 &prefix,
@@ -598,6 +787,63 @@ enum LoadedShardKind {
     Lazy(Arc<LazyIvfIndex>),
 }
 
+/// Snapshot-local exclusions tied to an exact loaded shard and frozen key set.
+/// The core plan owns its reservation even if the snapshot is evicted during
+/// a probe. Lazy callers must still hold the exact index read lease.
+pub struct PreparedShardExclusions {
+    shard: LoadedShard,
+    plan: PreparedIvfExclusions,
+}
+
+impl PreparedShardExclusions {
+    // Charge the wrapper's shard handle and the Arc header its caller may use.
+    const OVERHEAD: usize =
+        std::mem::size_of::<LoadedShard>() + 2 * std::mem::size_of::<usize>();
+
+    /// Incremental mask reservation to charge to the owning snapshot.
+    pub fn reserved_bytes(&self) -> usize {
+        self.plan.reserved_bytes() + Self::OVERHEAD
+    }
+
+    /// Search this exact shard using only this plan's immutable tail keys.
+    pub fn search_batch_controlled(
+        &self,
+        queries: &[&[f32]],
+        top_k: usize,
+        nprobe: usize,
+        parallelism: usize,
+        cancel: Arc<AtomicBool>,
+    ) -> IoResult<Vec<Vec<VectorHit>>> {
+        let params = SearchParams::new(top_k, nprobe).with_parallelism(parallelism);
+        let results = if matches!(self.shard.kind.as_ref(), LoadedShardKind::Eager(_))
+            && uses_direct_eager_probe(queries.len())
+        {
+            vec![self.plan.search_controlled(queries[0], params, cancel)]
+        } else {
+            self.plan.search_batch_controlled(queries, params, cancel)
+        };
+        collect_exclusion_hits(results)
+    }
+}
+
+fn uses_direct_eager_probe(query_count: usize) -> bool {
+    query_count == 1
+        && !std::env::var("LAKESOUL_VECTOR_PROBE_DIRECT").is_ok_and(|value| value == "0")
+}
+
+fn collect_exclusion_hits(
+    results: Vec<Result<Vec<lakesoul_vector::SearchResult>, RabitqError>>,
+) -> IoResult<Vec<Vec<VectorHit>>> {
+    results
+        .into_iter()
+        .map(|result| {
+            result
+                .map(|hits| hits.into_iter().map(vector_hit).collect())
+                .map_err(|error| rootcause::report!("vector search failed: {error}"))
+        })
+        .collect()
+}
+
 impl LoadedShard {
     fn eager(inner: Arc<LoadedVectorShard>) -> Self {
         Self {
@@ -622,7 +868,7 @@ impl LoadedShard {
     /// In-memory footprint of the loaded index, for cache budgeting.
     pub fn memory_bytes(&self) -> usize {
         match self.kind.as_ref() {
-            LoadedShardKind::Eager(inner) => inner.cached.bytes,
+            LoadedShardKind::Eager(inner) => inner.bytes,
             LoadedShardKind::Lazy(inner) => inner.memory_bytes(),
         }
     }
@@ -642,7 +888,6 @@ impl LoadedShard {
             SearchParams::new(top_k, nprobe).with_parallelism(options.parallelism);
         let output = match self.kind.as_ref() {
             LoadedShardKind::Eager(inner) => inner
-                .cached
                 .index
                 .batch_search_with_options(queries, params, options),
             LoadedShardKind::Lazy(inner) => {
@@ -673,8 +918,21 @@ impl LoadedShard {
         parallelism: usize,
         cancel: Arc<std::sync::atomic::AtomicBool>,
     ) -> IoResult<Vec<Vec<VectorHit>>> {
+        let phase = std::time::Instant::now();
         let results = match self.kind.as_ref() {
-            LoadedShardKind::Eager(inner) => inner.cached.index.batch_search_controlled(
+            LoadedShardKind::Eager(inner) if uses_direct_eager_probe(queries.len()) => {
+                // An empty exclusion set keeps every durable-live row while
+                // retaining cancellation and the original direct probe order.
+                let params =
+                    SearchParams::new(top_k, nprobe).with_parallelism(parallelism);
+                vec![inner.index.search_excluding_controlled(
+                    queries[0],
+                    params,
+                    &HashSet::new(),
+                    cancel,
+                )]
+            }
+            LoadedShardKind::Eager(inner) => inner.index.batch_search_controlled(
                 queries,
                 SearchParams::new(top_k, nprobe).with_parallelism(parallelism),
                 cancel,
@@ -683,6 +941,17 @@ impl LoadedShard {
                 inner.search_batch_controlled(queries, top_k, nprobe, parallelism, cancel)
             }
         };
+        if std::env::var_os("LAKESOUL_VECTOR_QUERY_TIMING").is_some() {
+            println!(
+                "VECTOR_QUERY_KERNEL lazy={} queries={} top_k={} nprobe={} parallelism={} ms={}",
+                matches!(self.kind.as_ref(), LoadedShardKind::Lazy(_)),
+                queries.len(),
+                top_k,
+                nprobe,
+                parallelism,
+                phase.elapsed().as_millis(),
+            );
+        }
         results
             .into_iter()
             .map(|result| {
@@ -693,6 +962,100 @@ impl LoadedShard {
                     })
             })
             .collect()
+    }
+
+    /// Prepare bounded, position-aligned exclusions without reading a lazy
+    /// payload or copying the loaded index. `None` selects the keyed fallback.
+    pub fn prepare_exclusions(
+        &self,
+        excluded: Arc<HashSet<IndexKey>>,
+        max_bytes: usize,
+    ) -> Option<PreparedShardExclusions> {
+        if excluded.is_empty() {
+            return None;
+        }
+        let max_bytes = max_bytes.checked_sub(PreparedShardExclusions::OVERHEAD)?;
+        let plan = match self.kind.as_ref() {
+            LoadedShardKind::Eager(inner) => PreparedIvfExclusions::for_eager(
+                Arc::clone(&inner.index),
+                excluded,
+                max_bytes,
+            ),
+            LoadedShardKind::Lazy(inner) => {
+                PreparedIvfExclusions::for_lazy(Arc::clone(inner), excluded, max_bytes)
+            }
+        }?;
+        Some(PreparedShardExclusions {
+            shard: self.clone(),
+            plan,
+        })
+    }
+
+    /// The cancellation-aware keyed fallback preserves the same eager
+    /// single-query FastScan path and probe order as prepared exclusions.
+    pub fn search_batch_excluding_controlled(
+        &self,
+        queries: &[&[f32]],
+        top_k: usize,
+        nprobe: usize,
+        parallelism: usize,
+        excluded: &HashSet<IndexKey>,
+        cancel: Arc<AtomicBool>,
+    ) -> IoResult<Vec<Vec<VectorHit>>> {
+        let params = SearchParams::new(top_k, nprobe).with_parallelism(parallelism);
+        let results = match self.kind.as_ref() {
+            LoadedShardKind::Eager(inner) if uses_direct_eager_probe(queries.len()) => {
+                vec![
+                    inner.index.search_excluding_controlled(
+                        queries[0], params, excluded, cancel,
+                    ),
+                ]
+            }
+            LoadedShardKind::Eager(inner) => inner
+                .index
+                .batch_search_excluding_controlled(queries, params, excluded, cancel),
+            LoadedShardKind::Lazy(inner) => {
+                inner.search_batch_excluding_controlled(queries, params, excluded, cancel)
+            }
+        };
+        collect_exclusion_hits(results)
+    }
+
+    /// Search while excluding request-local pending keys before top-k pruning.
+    /// The borrowed exclusion set is combined with durable mutation masks and
+    /// never changes this shared cached shard.
+    pub fn search_batch_excluding(
+        &self,
+        queries: &[&[f32]],
+        top_k: usize,
+        nprobe: usize,
+        parallelism: usize,
+        excluded: &HashSet<IndexKey>,
+    ) -> IoResult<Vec<Vec<VectorHit>>> {
+        if excluded.is_empty() {
+            return self.search_batch(queries, top_k, nprobe, parallelism);
+        }
+        let results = match self.kind.as_ref() {
+            LoadedShardKind::Eager(inner) => {
+                let params =
+                    SearchParams::new(top_k, nprobe).with_parallelism(parallelism);
+                if uses_direct_eager_probe(queries.len()) {
+                    vec![inner.index.search_excluding(queries[0], params, excluded)]
+                } else {
+                    inner
+                        .index
+                        .batch_search_excluding(queries, params, excluded)
+                }
+            }
+            LoadedShardKind::Lazy(inner) => inner.search_batch_excluding(
+                queries,
+                top_k,
+                nprobe,
+                parallelism,
+                excluded,
+            ),
+        };
+        collect_exclusion_hits(results)
     }
 
     /// Search several queries against this shard.
@@ -707,17 +1070,15 @@ impl LoadedShard {
             LoadedShardKind::Eager(inner) => {
                 let params =
                     SearchParams::new(top_k, nprobe).with_parallelism(parallelism);
-                let direct = !std::env::var("LAKESOUL_VECTOR_PROBE_DIRECT")
-                    .is_ok_and(|value| value == "0");
-                if direct && queries.len() == 1 {
+                if uses_direct_eager_probe(queries.len()) {
                     let results =
-                        inner.cached.index.search(queries[0], params).map_err(|e| {
+                        inner.index.search(queries[0], params).map_err(|e| {
                             rootcause::report!("vector search failed: {:?}", e)
                         })?;
                     return Ok(vec![results.into_iter().map(vector_hit).collect()]);
                 }
                 let mut per_query = Vec::with_capacity(queries.len());
-                for result in inner.cached.index.batch_search(queries, params) {
+                for result in inner.index.batch_search(queries, params) {
                     let results = result.map_err(|e| {
                         rootcause::report!("vector search failed: {:?}", e)
                     })?;
@@ -794,6 +1155,137 @@ pub async fn load_typed_shard(
     mutation_records: u32,
     expected_key_kind: u64,
 ) -> IoResult<Option<LoadedShard>> {
+    load_typed_shard_impl(
+        store,
+        index_prefix,
+        commit_id,
+        version,
+        header,
+        segments,
+        mutation_head,
+        mutation_records,
+        expected_key_kind,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Like [`load_typed_shard`], with a borrowed observer of initialization work.
+///
+/// The observer is called synchronously during loading, including when a timed
+/// load is cancelled. It must not block or panic and is never retained by the
+/// cache or the returned shard. Coalesced waiters report no initialization work.
+#[allow(clippy::too_many_arguments)]
+pub async fn load_typed_shard_with_diagnostics(
+    store: &Arc<dyn ObjectStore>,
+    index_prefix: &str,
+    commit_id: i64,
+    version: u64,
+    header: &[u8],
+    segments: &[SegmentEntry],
+    mutation_head: Option<&str>,
+    mutation_records: u32,
+    expected_key_kind: u64,
+    observer: &(dyn Fn(VectorShardLoadEvent) + Sync),
+) -> IoResult<Option<LoadedShard>> {
+    load_typed_shard_impl(
+        store,
+        index_prefix,
+        commit_id,
+        version,
+        header,
+        segments,
+        mutation_head,
+        mutation_records,
+        expected_key_kind,
+        Some(observer),
+        None,
+    )
+    .await
+}
+
+/// Like [`load_typed_shard`], with a query-wide eager/lazy decision.
+///
+/// `prefer_lazy` is the whole-table decision made by the caller from the total
+/// index size and the L1 budget (see `lakesoul_vector::estimate`). It only
+/// selects the loading strategy - lazy and eager probe the same clusters and
+/// return the same rows - and is ignored when the user forced
+/// `LAKESOUL_VECTOR_LAZY_INDEX=0/1`.
+#[allow(clippy::too_many_arguments)]
+pub async fn load_typed_shard_with_strategy(
+    store: &Arc<dyn ObjectStore>,
+    index_prefix: &str,
+    commit_id: i64,
+    version: u64,
+    header: &[u8],
+    segments: &[SegmentEntry],
+    mutation_head: Option<&str>,
+    mutation_records: u32,
+    expected_key_kind: u64,
+    prefer_lazy: Option<bool>,
+) -> IoResult<Option<LoadedShard>> {
+    load_typed_shard_impl(
+        store,
+        index_prefix,
+        commit_id,
+        version,
+        header,
+        segments,
+        mutation_head,
+        mutation_records,
+        expected_key_kind,
+        None,
+        prefer_lazy,
+    )
+    .await
+}
+
+/// Like [`load_typed_shard_with_diagnostics`], with a query-wide strategy.
+#[allow(clippy::too_many_arguments)]
+pub async fn load_typed_shard_with_diagnostics_and_strategy(
+    store: &Arc<dyn ObjectStore>,
+    index_prefix: &str,
+    commit_id: i64,
+    version: u64,
+    header: &[u8],
+    segments: &[SegmentEntry],
+    mutation_head: Option<&str>,
+    mutation_records: u32,
+    expected_key_kind: u64,
+    observer: &(dyn Fn(VectorShardLoadEvent) + Sync),
+    prefer_lazy: Option<bool>,
+) -> IoResult<Option<LoadedShard>> {
+    load_typed_shard_impl(
+        store,
+        index_prefix,
+        commit_id,
+        version,
+        header,
+        segments,
+        mutation_head,
+        mutation_records,
+        expected_key_kind,
+        Some(observer),
+        prefer_lazy,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_typed_shard_impl(
+    store: &Arc<dyn ObjectStore>,
+    index_prefix: &str,
+    commit_id: i64,
+    version: u64,
+    header: &[u8],
+    segments: &[SegmentEntry],
+    mutation_head: Option<&str>,
+    mutation_records: u32,
+    expected_key_kind: u64,
+    observer: Option<ShardLoadObserver<'_>>,
+    _prefer_lazy: Option<bool>,
+) -> IoResult<Option<LoadedShard>> {
     let header = match IndexHeader::deserialize(header) {
         Ok(header) => header,
         Err(e) => {
@@ -805,25 +1297,25 @@ pub async fn load_typed_shard(
             return Ok(None);
         }
     };
-    if lazy_index_enabled(
-        segments
-            .iter()
-            .map(|segment| segment.cluster_id)
-            .collect::<HashSet<_>>()
-            .len(),
-        segments,
-    ) && let Some(lazy) = load_lazy_shard(
-        store,
-        index_prefix,
-        commit_id,
-        version,
-        &header,
-        segments,
-        mutation_head,
-        mutation_records,
-        expected_key_kind,
-    )
-    .await?
+    let use_lazy = match lakesoul_vector::cache_config::config().lazy_mode() {
+        lakesoul_vector::LazyMode::Always => true,
+        lakesoul_vector::LazyMode::Never => false,
+        lakesoul_vector::LazyMode::Auto => true,
+    };
+    if use_lazy
+        && let Some(lazy) = load_lazy_shard(
+            store,
+            index_prefix,
+            commit_id,
+            version,
+            &header,
+            segments,
+            mutation_head,
+            mutation_records,
+            expected_key_kind,
+            observer,
+        )
+        .await?
     {
         return Ok(Some(LoadedShard::lazy(lazy)));
     }
@@ -837,6 +1329,7 @@ pub async fn load_typed_shard(
         mutation_head,
         mutation_records,
         expected_key_kind,
+        observer,
     )
     .await?
     else {
@@ -845,12 +1338,75 @@ pub async fn load_typed_shard(
     Ok(Some(LoadedShard::eager(inner)))
 }
 
+/// Select one shard without letting an explicit identity fall back to a
+/// physical file parent. A missing canonical commit is a normal scan fallback.
+fn matching_shard<'a>(
+    file_paths: &[String],
+    vector_column: &str,
+    table_prefix: &str,
+    resolved_shards: &'a [ResolvedIndex],
+    identity: Option<&VectorShardIdentity>,
+) -> IoResult<Option<&'a ResolvedIndex>> {
+    let mut expected = match identity {
+        Some(identity) => {
+            // Both index layouts exist for partitioned tables: the canonical
+            // catalog layout and the file-derived one where the index sits
+            // inside the partition directory. The caller resolved one of
+            // them; accept either here.
+            let mut prefixes = vec![identity.prefix_for_column(vector_column)?];
+            if let Ok(legacy) = identity.legacy_prefix_for_column(vector_column)
+                && legacy != prefixes[0]
+            {
+                prefixes.push(legacy);
+            }
+            prefixes
+        }
+        None => {
+            let prefixes = derive_index_prefixes(
+                file_paths,
+                table_prefix,
+                IndexKind::Vector,
+                vector_column,
+            );
+            let Some((prefix, _bucket_id)) = prefixes.first() else {
+                return Ok(None);
+            };
+            vec![prefix.clone()]
+        }
+    };
+    for prefix in expected.iter_mut() {
+        let trimmed = prefix.trim_end_matches('/').to_string();
+        *prefix = trimmed;
+    }
+    Ok(resolved_shards.iter().find(|shard| {
+        shard.is_kind(IndexKind::Vector)
+            && expected
+                .iter()
+                .any(|prefix| shard.index_prefix.trim_end_matches('/') == prefix.as_str())
+    }))
+}
+
+fn configured_shard_identity(
+    config: &LakeSoulIOConfig,
+) -> IoResult<Option<VectorShardIdentity>> {
+    // Identity is per reader, so only an explicit option may select a shard.
+    config
+        .options()
+        .get(OPTION_KEY_VECTOR_SHARD_IDENTITY)
+        .map(|value| {
+            serde_json::from_str(value).map_err(|error| {
+                rootcause::report!("invalid vector search shard identity: {}", error)
+            })
+        })
+        .transpose()
+}
+
 /// Search the vector index matching a single bucket's files.
 ///
 /// One LakeSoulReader processes files from exactly one hash bucket, so the
-/// first derived prefix selects the shard to search.  `resolved_shards`
-/// carries the commits resolved by the caller; a file group whose index was
-/// not resolved yields an error instead of silently scanning.
+/// first derived prefix selects the shard to search. `resolved_shards`
+/// carries the commits resolved by the caller; a missing shard returns `None`
+/// so the caller can scan normally.
 #[allow(clippy::too_many_arguments)]
 pub async fn search_matching_shards(
     store: &Arc<dyn ObjectStore>,
@@ -871,41 +1427,72 @@ pub async fn search_matching_shards(
     // The index header is the authoritative metric (the caller's `metric` only
     // selects the shard).
     let _ = (range_partitions, metric);
-    let prefixes =
-        derive_index_prefixes(file_paths, prefix, IndexKind::Vector, vector_column);
-    let Some((index_prefix, _bucket_id)) = prefixes.first() else {
+    let Some(resolved) =
+        matching_shard(file_paths, vector_column, prefix, resolved_shards, None)?
+    else {
         return Ok(None);
     };
-    let normalized = index_prefix.trim_end_matches('/');
-    let Some(resolved) = resolved_shards.iter().find(|shard| {
-        shard.is_kind(IndexKind::Vector)
-            && shard.index_prefix.trim_end_matches('/') == normalized
-    }) else {
-        // The index may have been dropped after the table declaration was
-        // read, or the shard may be absent/legacy.  Fall back to the normal
-        // reader rather than failing the query.
-        return Ok(None);
-    };
+    search_matching_shard(
+        store,
+        resolved,
+        file_paths,
+        vector_column,
+        query,
+        top_k,
+        nprobe,
+        parallelism,
+        expected_key_kind,
+        primary_keys,
+        object_store_options,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_matching_shard(
+    store: &Arc<dyn ObjectStore>,
+    resolved: &ResolvedIndex,
+    file_paths: &[String],
+    vector_column: &str,
+    query: &[f32],
+    top_k: usize,
+    nprobe: usize,
+    parallelism: usize,
+    expected_key_kind: u64,
+    primary_keys: &[String],
+    object_store_options: &SecretMap,
+) -> IoResult<Option<Vec<VectorHit>>> {
     let t_load = std::time::Instant::now();
     let load_profile = std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok();
     let Some(entry) = load_resolved_shard(store, resolved, expected_key_kind).await?
     else {
         return Ok(None);
     };
-    if load_profile {
-        debug!(
-            load_ms = t_load.elapsed().as_secs_f64() * 1000.0,
-            "vector shard load profile"
-        );
-    }
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+    let t_search = std::time::Instant::now();
     let mut hits = search_loaded_index(
-        &entry.cached.index,
+        &entry.index,
         &resolved.index_prefix,
         query,
         top_k,
         nprobe,
         parallelism,
     )?;
+    if load_profile {
+        let (ch, cm, cl, resident, max) = lakesoul_vector::cluster_cache_stats();
+        eprintln!(
+            "[cluster-cache] hits={} misses={} loads={} resident={} max={}",
+            ch, cm, cl, resident, max
+        );
+        eprintln!(
+            "[vector-profile] prefix={} load_ms={:.1} search_ms={:.1} nprobe={} hits={}",
+            resolved.index_prefix,
+            load_ms,
+            t_search.elapsed().as_secs_f64() * 1000.0,
+            nprobe,
+            hits.len()
+        );
+    }
 
     // The index is built after each commit, so a commit whose build is
     // deferred or failed leaves newer files outside it.  A row in those files
@@ -982,9 +1569,9 @@ async fn files_with_column(
 
 /// Exact candidates from the files an index commit does not cover.
 ///
-/// The rows are scored with the index's own conventions (squared L2, or the
-/// negated inner product: lower is closer), so the caller can merge them with
-/// the index's hits and re-rank the union.
+/// The rows are scored with the index's own score convention (squared L2
+/// distance for `L2`, the dot product for `IP`: larger is better), so the
+/// caller can merge them with the index's hits and convert the union once.
 #[allow(clippy::too_many_arguments)]
 async fn uncovered_file_candidates(
     files: &[String],
@@ -1038,7 +1625,13 @@ async fn uncovered_file_candidates(
             let stored = &extracted.vectors[index * dim..(index + 1) * dim];
             let score = match metric {
                 Metric::L2 => l2_distance_sqr(query, stored),
-                Metric::InnerProduct => -dot(query, stored),
+                // The IP resolver reports `dot - 1` as its raw score (larger
+                // is closer).  Convert the exact inner product into that same
+                // convention, otherwise exact rows outrank every indexed row
+                // once the two hit lists are merged.
+                Metric::InnerProduct => {
+                    lakesoul_vector::rabitq::ip_index_score(dot(query, stored))
+                }
             };
             hits.push(VectorHit {
                 key: key.clone(),
@@ -1050,20 +1643,30 @@ async fn uncovered_file_candidates(
             });
         }
     }
-    // The same per-bucket budget the index search uses.
-    hits.sort_by(|left, right| left.score.total_cmp(&right.score));
+    // The same per-bucket budget the index search uses.  Keep the best
+    // entries: the smaller squared distance for L2, the larger dot for IP.
+    match metric {
+        Metric::L2 => hits.sort_by(|left, right| left.score.total_cmp(&right.score)),
+        Metric::InnerProduct => {
+            hits.sort_by(|left, right| right.score.total_cmp(&left.score))
+        }
+    }
     hits.truncate(top_k);
     Ok(Some(hits))
 }
 
 /// Run the vector search selected by a parsed [`SearchRequest`].
+///
+/// Returns the hits together with the metric of the resolved index header:
+/// the header is authoritative, while the request's `metric` option is only a
+/// display/behaviour selector and may be missing for tables built with `IP`.
 pub async fn search_request(
     config: &LakeSoulIOConfig,
     store: &Arc<dyn ObjectStore>,
     request: &SearchRequest,
     table_prefix: &str,
     expected_key_kind: u64,
-) -> IoResult<Option<Vec<VectorHit>>> {
+) -> IoResult<Option<(Vec<VectorHit>, Metric)>> {
     let nprobe: usize = config
         .option(&option_key(request.kind, "nprobe"))
         .and_then(|s| s.parse().ok())
@@ -1072,7 +1675,7 @@ pub async fn search_request(
         .option(&option_key(request.kind, "parallelism"))
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
-    let metric = match config
+    let requested_metric = match config
         .option(&option_key(request.kind, "metric"))
         .map(|s| s.to_uppercase())
         .unwrap_or_else(|| "L2".to_string())
@@ -1082,23 +1685,35 @@ pub async fn search_request(
         _ => Metric::L2,
     };
     let query = parse_query_vector(&request.query, None)?;
-    search_matching_shards(
-        store,
+    let identity = configured_shard_identity(config)?;
+    let Some(resolved) = matching_shard(
         config.files_slice(),
         &request.column,
         table_prefix,
-        config.range_partitions_slice(),
+        config.resolved_index_shards_slice(),
+        identity.as_ref(),
+    )?
+    else {
+        return Ok(None);
+    };
+    let metric = IndexHeader::deserialize(&resolved.header)
+        .map(|header| header.metric)
+        .unwrap_or(requested_metric);
+    let hits = search_matching_shard(
+        store,
+        resolved,
+        config.files_slice(),
+        &request.column,
         &query,
         request.top_k,
         nprobe,
         parallelism,
-        metric,
-        config.resolved_index_shards_slice(),
         expected_key_kind,
         config.primary_keys_slice(),
         config.object_store_options(),
     )
-    .await
+    .await?;
+    Ok(hits.map(|hits| (hits, metric)))
 }
 
 fn search_loaded_index(
@@ -1167,6 +1782,142 @@ mod tests {
     use lakesoul_vector::{IdAndVecBatch, IvfRabitqBuilder, RotatorType};
     use object_store::memory::InMemory;
 
+    fn resolved_at(prefix: String) -> ResolvedIndex {
+        ResolvedIndex {
+            kind: IndexKind::Vector,
+            index_prefix: prefix,
+            commit_id: 1,
+            generation: 1,
+            version: 1,
+            header: Vec::new(),
+            segments: serde_json::json!([]),
+            mutation_head: None,
+            mutation_records: 0,
+        }
+    }
+
+    #[test]
+    fn matching_shard_accepts_canonical_and_file_derived_partition_layouts() {
+        let identity = VectorShardIdentity {
+            table_root: "file:///tmp/tbl".into(),
+            partition_desc: "grp=a".into(),
+            bucket_id: 2,
+        };
+        let files = vec!["file:///tmp/tbl/grp=a/part-0_0.vortex".to_string()];
+        let canonical = identity.prefix_for_column("vec").unwrap();
+        let legacy = identity.legacy_prefix_for_column("vec").unwrap();
+        assert_eq!(canonical, "/tmp/tbl/_vector_index/vec/grp=a/2");
+        assert_eq!(legacy, "/tmp/tbl/grp=a/_vector_index/vec/-5/2");
+        // Catalog-canonical shard.
+        let shards = vec![resolved_at(canonical)];
+        assert!(
+            matching_shard(&files, "vec", "/tmp/tbl", &shards, Some(&identity))
+                .unwrap()
+                .is_some()
+        );
+        // File-derived (Python maintenance / inline auto-build) layout.
+        let shards = vec![resolved_at(legacy)];
+        assert!(
+            matching_shard(&files, "vec", "/tmp/tbl", &shards, Some(&identity))
+                .unwrap()
+                .is_some()
+        );
+        // Another partition's shard must not match.
+        let shards = vec![resolved_at("/tmp/tbl/_vector_index/vec/grp=b/2".into())];
+        assert!(
+            matching_shard(&files, "vec", "/tmp/tbl", &shards, Some(&identity))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn logical_identity_selects_the_exact_column_and_bucket() {
+        let identity = VectorShardIdentity {
+            table_root: "s3://bucket/table".into(),
+            partition_desc: "p=compactdir1,q=a%2Cb".into(),
+            bucket_id: 7,
+        };
+        let files = vec![
+            "s3://bucket/table/compactdir9/p=wrong/part-a_7.vortex".into(),
+            "s3://bucket/table/compactdir10/p=wrong/part-b_7.vortex".into(),
+        ];
+        let canonical = identity.prefix_for_column("vec").unwrap();
+        assert_eq!(canonical, "table/_vector_index/vec/p=compactdir1/q=a%2Cb/7");
+        let legacy_prefix = derive_index_prefixes(
+            &files,
+            "s3://bucket/table/compactdir9/p=wrong",
+            IndexKind::Vector,
+            "vec",
+        )[0]
+        .0
+        .clone();
+        let shards = vec![
+            resolved_at(legacy_prefix.clone()),
+            resolved_at(identity.prefix_for_column("other").unwrap()),
+            resolved_at(format!("{canonical}/")),
+        ];
+        assert_eq!(
+            matching_shard(&files, "vec", "ignored", &shards, Some(&identity))
+                .unwrap()
+                .unwrap()
+                .index_prefix,
+            format!("{canonical}/")
+        );
+        assert!(
+            matching_shard(&files, "missing", "ignored", &shards, Some(&identity))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            matching_shard(&files, "vec", "ignored", &shards[..2], Some(&identity))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            matching_shard(
+                &files,
+                "vec",
+                "s3://bucket/table/compactdir9/p=wrong",
+                &shards,
+                None
+            )
+            .unwrap()
+            .unwrap()
+            .index_prefix,
+            legacy_prefix
+        );
+    }
+
+    #[test]
+    fn shard_identity_is_an_explicit_json_reader_option() {
+        let identity = VectorShardIdentity {
+            table_root: "file:///tmp/table".into(),
+            partition_desc: "-5".into(),
+            bucket_id: 3,
+        };
+        let config = crate::config::LakeSoulIOConfigBuilder::new()
+            .with_option(
+                OPTION_KEY_VECTOR_SHARD_IDENTITY,
+                serde_json::to_string(&identity).unwrap(),
+            )
+            .build();
+        assert_eq!(
+            configured_shard_identity(&config).unwrap(),
+            Some(identity.clone())
+        );
+        assert_eq!(
+            identity.prefix_for_column("vec").unwrap(),
+            "/tmp/table/_vector_index/vec/-5/3"
+        );
+        let absent = crate::config::LakeSoulIOConfigBuilder::new().build();
+        assert_eq!(configured_shard_identity(&absent).unwrap(), None);
+        let invalid = crate::config::LakeSoulIOConfigBuilder::new()
+            .with_option(OPTION_KEY_VECTOR_SHARD_IDENTITY, "not json")
+            .build();
+        assert!(configured_shard_identity(&invalid).is_err());
+    }
+
     fn segment(files: &[&str]) -> SegmentEntry {
         SegmentEntry {
             cluster_id: 0,
@@ -1213,8 +1964,17 @@ mod tests {
     async fn fixture() -> (Arc<dyn ObjectStore>, ResolvedIndex) {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let prefix = format!("vector-cache-test/{}", uuid::Uuid::new_v4());
+        let resolved = fixture_at(&store, prefix, 0).await;
+        (store, resolved)
+    }
+
+    async fn fixture_at(
+        store: &Arc<dyn ObjectStore>,
+        prefix: String,
+        first_key: u64,
+    ) -> ResolvedIndex {
         let batch = IdAndVecBatch {
-            ids: (0u64..64)
+            ids: (first_key..first_key + 64)
                 .map(|id| IndexKey::new(id.to_le_bytes()))
                 .collect(),
             vectors: (0..64)
@@ -1242,7 +2002,7 @@ mod tests {
             entry.birth_version = 1;
             entry.data_files = vec!["base.vortex".into()];
         }
-        let resolved = ResolvedIndex {
+        ResolvedIndex {
             kind: IndexKind::Vector,
             index_prefix: prefix,
             commit_id: 1,
@@ -1252,8 +2012,206 @@ mod tests {
             segments: serde_json::to_value(segments).unwrap(),
             mutation_head: None,
             mutation_records: 0,
+        }
+    }
+
+    async fn eager_test_shard(
+        store: &Arc<dyn ObjectStore>,
+        resolved: &ResolvedIndex,
+        observer: Option<ShardLoadObserver<'_>>,
+    ) -> IoResult<Option<Arc<LoadedVectorShard>>> {
+        let header = IndexHeader::deserialize(&resolved.header).unwrap();
+        let segments = resolved.segments_as::<SegmentEntry>().unwrap();
+        load_shard(
+            store,
+            &resolved.index_prefix,
+            resolved.commit_id,
+            resolved.version,
+            &header,
+            &segments,
+            resolved.mutation_head.as_deref(),
+            resolved.mutation_records,
+            7,
+            observer,
+        )
+        .await
+    }
+
+    async fn add_test_mutation(
+        store: &Arc<dyn ObjectStore>,
+        resolved: &mut ResolvedIndex,
+    ) {
+        use lakesoul_vector::rabitq::mutation::{MutationBatch, write_delta};
+
+        resolved.commit_id += 1;
+        resolved.version += 1;
+        resolved.mutation_head = Some("delete-first.delta".into());
+        resolved.mutation_records = 1;
+        let istore = IndexStore::new(store.clone(), resolved.index_prefix.clone());
+        write_delta(
+            &istore,
+            "delete-first.delta",
+            &MutationBatch::new(resolved.version, None, vec![IndexKey::new([0; 8])]),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shard_load_observer_counts_eager_work_not_hits_and_preserves_results() {
+        use VectorShardLoadEvent::*;
+
+        let (store, mut resolved) = fixture().await;
+        add_test_mutation(&store, &mut resolved).await;
+        let events = std::sync::Mutex::new(Vec::new());
+        let observe = |event| events.lock().unwrap().push(event);
+        let observed = eager_test_shard(&store, &resolved, Some(&observe))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            events.lock().unwrap().as_slice(),
+            [EagerLoaderStarted, MutationLoad(mutation), EagerSegmentLoadAndAssembly(eager)]
+                if !mutation.is_zero() && !eager.is_zero()
+        ));
+        events.lock().unwrap().clear();
+        let warm = eager_test_shard(&store, &resolved, Some(&observe))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(Arc::ptr_eq(&observed, &warm));
+        assert!(events.lock().unwrap().is_empty());
+
+        // A fresh CID with identical segments and mutation head exercises the
+        // unobserved cold loader, not just another return of the same Arc.
+        resolved.commit_id += 1;
+        resolved.version += 1;
+        let unobserved = load_resolved_shard(&store, &resolved, 7)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!Arc::ptr_eq(&observed, &unobserved));
+        let signature = |shard: Arc<LoadedVectorShard>| {
+            LoadedShard::eager(shard)
+                .search_batch(&[&[0.0, 0.0]], 64, 2, 1)
+                .unwrap()
+                .into_iter()
+                .flatten()
+                .map(|hit| (hit.key, hit.score.to_bits(), hit.version, hit.birth_version))
+                .collect::<Vec<_>>()
         };
-        (store, resolved)
+        let observed_hits = signature(observed);
+        assert_eq!(observed_hits.len(), 63);
+        assert_eq!(observed_hits, signature(unobserved));
+
+        resolved.commit_id += 1;
+        resolved.mutation_head = Some("missing.delta".into());
+        assert!(
+            eager_test_shard(&store, &resolved, Some(&observe))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            events.lock().unwrap().as_slice(),
+            [EagerLoaderStarted, MutationLoad(_)]
+        ));
+    }
+
+    #[tokio::test]
+    async fn shard_load_observer_keeps_lazy_open_separate_from_eager_loading() {
+        let (store, resolved) = fixture().await;
+        let header = IndexHeader::deserialize(&resolved.header).unwrap();
+        let segments = resolved.segments_as::<SegmentEntry>().unwrap();
+        let events = std::sync::Mutex::new(Vec::new());
+        let observe = |event| events.lock().unwrap().push(event);
+        for _ in 0..2 {
+            assert!(
+                load_lazy_shard(
+                    &store,
+                    &resolved.index_prefix,
+                    resolved.commit_id,
+                    resolved.version,
+                    &header,
+                    &segments,
+                    None,
+                    0,
+                    7,
+                    Some(&observe),
+                )
+                .await
+                .unwrap()
+                .is_some()
+            );
+        }
+        assert!(matches!(
+            events.lock().unwrap().as_slice(),
+            [VectorShardLoadEvent::LazyLoaderStarted]
+        ));
+    }
+
+    #[tokio::test]
+    async fn shard_load_observer_counts_the_cache_owner_and_times_cancelled_mutation() {
+        use VectorShardLoadEvent::*;
+        use object_store::{ObjectStoreExt, limit::LimitStore};
+
+        let store: Arc<dyn ObjectStore> = Arc::new(LimitStore::new(InMemory::new(), 1));
+        let prefix = format!("observed-flight/{}", uuid::Uuid::new_v4());
+        let mut resolved = fixture_at(&store, prefix.clone(), 0).await;
+        add_test_mutation(&store, &mut resolved).await;
+        let istore = IndexStore::new(store.clone(), prefix);
+        // Hold the only permit (the in-memory GET body is a stream) so the
+        // initializer can enter mutation loading but cannot finish it yet.
+        let blocker = store
+            .get(&istore.full_path("delete-first.delta"))
+            .await
+            .unwrap();
+        let started = tokio::sync::Notify::new();
+        let owner_events = std::sync::Mutex::new(Vec::new());
+        let observe_owner = |event| {
+            owner_events.lock().unwrap().push(event);
+            if matches!(event, EagerLoaderStarted) {
+                started.notify_one();
+            }
+        };
+        let mut abandoned =
+            Box::pin(eager_test_shard(&store, &resolved, Some(&observe_owner)));
+        tokio::select! {
+            _ = started.notified() => {},
+            _ = &mut abandoned => panic!("held permit must block mutation loading"),
+        }
+        drop(abandoned);
+        assert!(matches!(
+            owner_events.lock().unwrap().as_slice(),
+            [EagerLoaderStarted, MutationLoad(_)]
+        ));
+        owner_events.lock().unwrap().clear();
+
+        let mut owner =
+            Box::pin(eager_test_shard(&store, &resolved, Some(&observe_owner)));
+        tokio::select! {
+            _ = started.notified() => {},
+            _ = &mut owner => panic!("held permit must block mutation loading"),
+        }
+        let observe_waiter =
+            |_| panic!("a coalesced waiter did not initialize the shard");
+        let mut waiter =
+            Box::pin(eager_test_shard(&store, &resolved, Some(&observe_waiter)));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        drop(blocker);
+        let (owner, waiter) = tokio::join!(owner, waiter);
+        assert!(Arc::ptr_eq(
+            &owner.unwrap().unwrap(),
+            &waiter.unwrap().unwrap()
+        ));
+        assert!(matches!(
+            owner_events.lock().unwrap().as_slice(),
+            [
+                EagerLoaderStarted,
+                MutationLoad(_),
+                EagerSegmentLoadAndAssembly(_)
+            ]
+        ));
     }
 
     #[tokio::test]
@@ -1328,7 +2286,7 @@ mod tests {
             )
             .await
         );
-        assert_eq!(loaded.cached.commit_id, 1);
+        assert_eq!(loaded.commit_id, 1);
     }
 
     #[tokio::test]
@@ -1376,6 +2334,332 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepared_exclusions_are_bound_to_store_commit_and_tail_keys() {
+        async fn load(
+            store: &Arc<dyn ObjectStore>,
+            resolved: &ResolvedIndex,
+            lazy: bool,
+        ) -> LoadedShard {
+            if lazy {
+                let header = IndexHeader::deserialize(&resolved.header).unwrap();
+                let segments = resolved.segments_as::<SegmentEntry>().unwrap();
+                LoadedShard::lazy(Arc::new(
+                    LazyIvfIndex::open(
+                        Arc::clone(store),
+                        &resolved.index_prefix,
+                        resolved.commit_id,
+                        &header,
+                        &segments,
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+                ))
+            } else {
+                LoadedShard::eager(
+                    load_resolved_shard(store, resolved, 7)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                )
+            }
+        }
+
+        let (store, first) = fixture().await;
+        let other: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let other_view = fixture_at(&other, first.index_prefix.clone(), 100).await;
+        let mut next = fixture_at(&store, first.index_prefix.clone(), 200).await;
+        next.commit_id += 1;
+        next.version += 1;
+        let a = [12.5, 3.5];
+        let b = [63.0, 0.0];
+        let queries = [a.as_slice(), b.as_slice()];
+        let signatures = |hits: &[Vec<VectorHit>]| {
+            hits.iter()
+                .map(|hits| {
+                    hits.iter()
+                        .map(|hit| {
+                            (
+                                hit.key.clone(),
+                                hit.score.to_bits(),
+                                hit.version,
+                                hit.birth_version,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let stop = || Arc::new(AtomicBool::new(false));
+        for lazy in [false, true] {
+            let sources = [
+                (load(&store, &first, lazy).await, 0u64),
+                (load(&other, &other_view, lazy).await, 100),
+                (load(&store, &next, lazy).await, 200),
+            ];
+            let keys = Arc::new(
+                (0u64..32)
+                    .map(|id| IndexKey::new(id.to_le_bytes()))
+                    .collect(),
+            );
+            let other_keys = Arc::new(
+                (32u64..64)
+                    .map(|id| IndexKey::new(id.to_le_bytes()))
+                    .collect(),
+            );
+            let first_shard = &sources[0].0;
+            assert!(
+                first_shard
+                    .prepare_exclusions(Arc::clone(&keys), 0)
+                    .is_none()
+            );
+            assert!(
+                first_shard
+                    .prepare_exclusions(Arc::new(HashSet::new()), 1 << 20)
+                    .is_none()
+            );
+            let plans = sources
+                .iter()
+                .map(|(shard, _)| {
+                    shard
+                        .prepare_exclusions(Arc::clone(&keys), 1 << 20)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let new_tail = first_shard
+                .prepare_exclusions(Arc::clone(&other_keys), 1 << 20)
+                .unwrap();
+            for request in [&queries[..1], queries.as_slice()] {
+                // One request covers the eager direct route, two force batch.
+                for _ in 0..2 {
+                    for ((shard, offset), plan) in sources.iter().zip(&plans) {
+                        assert!((1..=1 << 20).contains(&plan.reserved_bytes()));
+                        let prepared = plan
+                            .search_batch_controlled(request, 7, 2, 1, stop())
+                            .unwrap();
+                        let keyed = shard
+                            .search_batch_excluding_controlled(
+                                request,
+                                7,
+                                2,
+                                1,
+                                &keys,
+                                stop(),
+                            )
+                            .unwrap();
+                        assert_eq!(prepared.len(), request.len());
+                        assert!(prepared.iter().all(|hits| hits.len() == 7));
+                        assert_eq!(signatures(&prepared), signatures(&keyed));
+                        for hit in prepared.iter().flatten() {
+                            let id = u64::from_le_bytes(
+                                hit.key.as_bytes().try_into().unwrap(),
+                            );
+                            assert!((*offset..*offset + 64).contains(&id));
+                            assert!(!keys.contains(&hit.key));
+                        }
+                    }
+                    let changed = new_tail
+                        .search_batch_controlled(request, 7, 2, 1, stop())
+                        .unwrap();
+                    let expected = first_shard
+                        .search_batch_excluding_controlled(
+                            request,
+                            7,
+                            2,
+                            1,
+                            &other_keys,
+                            stop(),
+                        )
+                        .unwrap();
+                    assert_eq!(signatures(&changed), signatures(&expected));
+                    assert!(changed.iter().flatten().all(|hit| keys.contains(&hit.key)));
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loaded_shard_exclusions_are_borrowed_for_eager_and_lazy() {
+        let (store, resolved) = fixture().await;
+        let header = IndexHeader::deserialize(&resolved.header).unwrap();
+        let segments: Vec<SegmentEntry> = resolved.segments_as().unwrap();
+        let eager = LoadedShard::eager(
+            load_resolved_shard(&store, &resolved, 7)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let lazy = LoadedShard::lazy(Arc::new(
+            LazyIvfIndex::open(
+                Arc::clone(&store),
+                &resolved.index_prefix,
+                resolved.commit_id,
+                &header,
+                &segments,
+                None,
+            )
+            .await
+            .unwrap(),
+        ));
+        let queries = [vec![12.5, 3.5], vec![63.0, 0.0]];
+        let refs: Vec<_> = queries.iter().map(Vec::as_slice).collect();
+        let signature = |hits: &[VectorHit]| {
+            hits.iter()
+                .map(|hit| {
+                    (
+                        hit.key.clone(),
+                        hit.score.to_bits(),
+                        hit.version,
+                        hit.birth_version,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for shard in [eager, lazy] {
+            let originals = shard.search_batch(&refs, 7, 2, 1).unwrap();
+            let all = shard.search_batch(&refs, 64, 2, 1).unwrap();
+            let excluded: HashSet<_> =
+                all[0].iter().take(19).map(|hit| hit.key.clone()).collect();
+            for request in [&refs[..1], refs.as_slice()] {
+                let results = shard
+                    .search_batch_excluding(request, 7, 2, 1, &excluded)
+                    .unwrap();
+                for (query, hits) in results.iter().enumerate() {
+                    let expected: Vec<_> = all[query]
+                        .iter()
+                        .filter(|hit| !excluded.contains(&hit.key))
+                        .take(7)
+                        .cloned()
+                        .collect();
+                    assert_eq!(hits.len(), 7);
+                    assert!(hits.iter().all(|hit| !excluded.contains(&hit.key)));
+                    assert_eq!(
+                        hits.iter()
+                            .map(|hit| hit.score.to_bits())
+                            .collect::<Vec<_>>(),
+                        expected
+                            .iter()
+                            .map(|hit| hit.score.to_bits())
+                            .collect::<Vec<_>>()
+                    );
+                    for hit in hits {
+                        let original = all[query]
+                            .iter()
+                            .find(|row| row.key == hit.key)
+                            .expect("returned key must be live in the original shard");
+                        assert_eq!(
+                            signature(std::slice::from_ref(hit)),
+                            signature(std::slice::from_ref(original))
+                        );
+                    }
+                }
+            }
+            for (query, hits) in shard
+                .search_batch(&refs, 7, 2, 1)
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(signature(hits), signature(&originals[query]));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn controlled_eager_single_query_preserves_probe_order_and_cancellation() {
+        let signature = |hits: Vec<Vec<VectorHit>>| {
+            hits.into_iter()
+                .map(|hits| {
+                    hits.into_iter()
+                        .map(|hit| {
+                            (hit.key, hit.score.to_bits(), hit.version, hit.birth_version)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        // Identical vectors and centroids produce tied scores. A full heap
+        // exposes the original per-group order at the 31/32/33-row boundaries.
+        let counts = [31, 32, 33];
+        let data = vec![vec![0.25; 33]; counts.iter().sum()];
+        let assignments = counts
+            .into_iter()
+            .enumerate()
+            .flat_map(|(cluster, count)| std::iter::repeat_n(cluster, count))
+            .collect::<Vec<_>>();
+        let centroids = vec![vec![0.0; 33]; counts.len()];
+        let query = [0.125; 33];
+        let queries = [query.as_slice()];
+        let store =
+            IndexStore::new(Arc::new(InMemory::new()), "controlled-parity".into());
+        for metric in [Metric::L2, Metric::InnerProduct] {
+            for bits in [1, 3, 7] {
+                let trained = IvfRabitqIndex::train_with_clusters(
+                    &data,
+                    &centroids,
+                    &assignments,
+                    bits,
+                    metric,
+                    RotatorType::FhtKacRotator,
+                    42,
+                    false,
+                )
+                .unwrap();
+                let (header, mut segments) =
+                    trained.write_base_segments(&store).await.unwrap();
+                for entry in &mut segments {
+                    entry.birth_version = u64::from(entry.cluster_id) + 10;
+                }
+                let index =
+                    IvfRabitqIndex::load_from_segments(&store, &header, &segments)
+                        .await
+                        .unwrap();
+                let shard = LoadedShard::eager(Arc::new(LoadedVectorShard {
+                    index: Arc::new(index),
+                    commit_id: 1,
+                    bytes: 0,
+                    covered: CoveredFiles::default(),
+                    dim: header.dim,
+                    metric,
+                    key_kind: header.key_kind,
+                }));
+                for parallelism in [1, 3] {
+                    for top_k in [7, data.len()] {
+                        let expected = shard
+                            .search_batch(&queries, top_k, counts.len(), parallelism)
+                            .unwrap();
+                        let actual = shard
+                            .search_batch_controlled(
+                                &queries,
+                                top_k,
+                                counts.len(),
+                                parallelism,
+                                Arc::new(AtomicBool::new(false)),
+                            )
+                            .unwrap();
+                        assert_eq!(expected[0].len(), top_k);
+                        assert_eq!(
+                            signature(actual),
+                            signature(expected),
+                            "bits={bits}, metric={metric:?}, parallelism={parallelism}, top_k={top_k}"
+                        );
+                    }
+                    let error = shard
+                        .search_batch_controlled(
+                            &queries,
+                            7,
+                            counts.len(),
+                            parallelism,
+                            Arc::new(AtomicBool::new(true)),
+                        )
+                        .unwrap_err();
+                    assert!(error.to_string().contains("cancelled"), "{error}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

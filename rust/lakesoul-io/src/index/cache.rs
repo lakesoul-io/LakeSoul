@@ -93,6 +93,10 @@ static CACHE: LazyLock<Option<Cache<String, ErasedEntry>>> = LazyLock::new(|| {
     )
 });
 
+fn profile_cache() -> bool {
+    std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok()
+}
+
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
@@ -332,11 +336,22 @@ where
     {
         HITS.fetch_add(1, Ordering::Relaxed);
         metrics::counter!("lakesoul_index_cache_hits_total").increment(1);
+        if profile_cache() {
+            eprintln!(
+                "[cache] hit key={} entry_bytes={} capacity={:?}",
+                key,
+                entry.bytes,
+                capacity_bytes()
+            );
+        }
         debug!(prefix, "index cache hit");
         return Ok(value);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     metrics::counter!("lakesoul_index_cache_misses_total").increment(1);
+    if profile_cache() {
+        eprintln!("[cache] miss key={} capacity={:?}", key, capacity_bytes());
+    }
     // Drop the stale value first so `try_get_with` actually loads; the
     // loader future is shared by concurrent queries for this key.
     cache.invalidate(&key).await;
@@ -408,9 +423,20 @@ where
     {
         HITS.fetch_add(1, Ordering::Relaxed);
         metrics::counter!("lakesoul_index_cache_hits_total").increment(1);
+        if profile_cache() {
+            eprintln!(
+                "[cache] hit key={} entry_bytes={} capacity={:?}",
+                key,
+                entry.bytes,
+                capacity_bytes()
+            );
+        }
         return Ok(value);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
+    if profile_cache() {
+        eprintln!("[cache] miss key={} capacity={:?}", key, capacity_bytes());
+    }
     cache.invalidate(&key).await;
     let cache_loader = loader.clone();
     let namespace_guard = Arc::clone(&namespace);

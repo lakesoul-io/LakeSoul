@@ -24,6 +24,7 @@ stay thin: they only map configs onto their native builder.
 from __future__ import annotations
 
 import collections
+import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -35,6 +36,41 @@ from .metadata.native_client import NativeMetadataClient
 
 #: Suffix of the table property declaring a kind's configurations.
 INDEX_PROPERTY_SUFFIX = "_index_columns"
+
+_LOG = logging.getLogger(__name__)
+
+
+def mark_vector_index_available(
+    table_name: str, namespace: str, available: bool = True
+) -> None:
+    """Publish whether the table's declared vector index is usable.
+
+    ``vector_index_available`` gates the planner's vector-search pushdown; while
+    it is false an ``ORDER BY <distance> LIMIT k`` query is planned as a plain
+    scan + sort.  Table creation with a deferred index starts with it false and
+    the native post-write maintenance path flips it after building the pending
+    shards, but the explicit Python build drivers publish index commits without
+    touching the flag, so a freshly built index would never be used.  Publish it
+    after a successful build.
+
+    Best-effort: a failure here only logs, because the index commit itself is
+    already durable and the planner's fallback (full scan) stays correct.
+    """
+    try:
+        from ._lib.vector import mark_vector_index_available as _mark
+    except ImportError:  # pragma: no cover - feature-off build
+        return
+    try:
+        _mark(table_name=table_name, namespace=namespace, available=available)
+    except Exception as error:  # noqa: BLE001 - never fail a committed build
+        _LOG.warning(
+            "built the vector index of '%s.%s' but could not publish "
+            "vector_index_available=%s: %s",
+            namespace,
+            table_name,
+            available,
+            error,
+        )
 
 
 @dataclass
@@ -291,11 +327,23 @@ def build_shard(
     config: Mapping[str, Any],
     *,
     rebuild: bool = False,
+    table_id: str | None = None,
 ) -> str:
     """Build one index shard with the kind's native builder."""
-    return index_kind_spec(kind).build_shard(
-        store_config, list(file_paths), list(pk_columns), config, rebuild
-    )
+    spec = index_kind_spec(kind)
+    try:
+        return spec.build_shard(
+            store_config,
+            list(file_paths),
+            list(pk_columns),
+            config,
+            rebuild,
+            table_id=table_id,
+        )
+    except TypeError:
+        return spec.build_shard(
+            store_config, list(file_paths), list(pk_columns), config, rebuild
+        )
 
 
 def build_partition_index(
@@ -376,6 +424,15 @@ def build_partition_index(
             f"of partition '{partition_desc}'"
         )
 
+    if kind == "vector":
+        # The availability flag is table-wide, so it may only become true once
+        # every partition has an index.  A single-partition table is fully
+        # covered by this build; multi-partition tables are published by
+        # ``build_table_index`` after the last partition.
+        with_partitions = client.get_all_partition_info(table_info.table_id)
+        if len(with_partitions) == 1:
+            mark_vector_index_available(table_name, namespace)
+
     return {
         "status": "ok",
         "shards_total": len(shards),
@@ -405,6 +462,42 @@ def build_table_index(
     table_info = client.get_table_info_by_name(table_name, namespace)
     partition_infos = client.get_all_partition_info(table_info.table_id)
 
+    if kind == "vector" and rebuild:
+        # A rebuild through the per-partition drivers publishes a legacy
+        # coverage-only commit: no `index_source_snapshot`, so a deferred /
+        # balanced table cannot serve the verified index-only query path and
+        # single-query searches fall back to an exact full scan.  Use the
+        # worker's proof-publishing rebuild entry instead.
+        _, pk_columns = client.get_partition_and_pk_cols(table_info)
+        if not pk_columns:
+            raise ValueError("a vector index requires a table with a primary key")
+        from ._lib.vector import rebuild_table_vector_index as _rebuild
+
+        columns = [config["column"] for config in configs]
+        _rebuild(store_config, table_info.table_id, list(pk_columns), columns)
+        # The Rust rebuild already publishes the availability flag and captures
+        # the proof against the resulting table guard.  Calling
+        # mark_vector_index_available again would update the properties row
+        # after the proof, changing the table guard and making the verified
+        # source proof appear stale to the planner.
+        return {
+            "status": "ok",
+            "table_name": table_name,
+            "namespace": namespace,
+            "columns": columns,
+            "partitions_total": len(partition_infos),
+            "partitions_processed": len(partition_infos),
+            "details": [
+                {
+                    "status": "ok",
+                    "column": column,
+                    "partitions_total": len(partition_infos),
+                    "partitions_processed": len(partition_infos),
+                }
+                for column in columns
+            ],
+        }
+
     results = []
     for config in configs:
         for pinfo in partition_infos:
@@ -419,6 +512,9 @@ def build_table_index(
                     rebuild=rebuild,
                 )
             )
+
+    if kind == "vector" and results:
+        mark_vector_index_available(table_name, namespace)
 
     return {
         "status": "ok",
@@ -466,7 +562,12 @@ def incremental_build_index(
         for (partition_desc, bucket_id), files in sorted(shards.items()):
             try:
                 result = build_shard(
-                    kind, store_config, sorted(files), pk_columns, config
+                    kind,
+                    store_config,
+                    sorted(files),
+                    pk_columns,
+                    config,
+                    table_id=getattr(table, "table_id", None),
                 )
                 if result == "ok":
                     succeeded += 1
@@ -494,6 +595,8 @@ def incremental_build_index(
         partitions=[file_info.partition for file_info in file_infos],
         column=column,
     )
+    if kind == "vector" and succeeded > 0:
+        mark_vector_index_available(table.name, table.namespace)
     return succeeded
 
 

@@ -197,7 +197,7 @@ fn write_parquet(
     dir: &Path,
     name: &str,
     batch: &RecordBatch,
-    row_group_rows: usize,
+    _row_group_rows: usize,
 ) -> (String, u64) {
     let path = dir.join(name);
     let file = std::fs::File::create(&path).expect("create parquet file");

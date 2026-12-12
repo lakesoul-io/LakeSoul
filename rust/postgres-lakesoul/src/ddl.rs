@@ -670,6 +670,32 @@ impl DdlStatementHook {
             &primary_keys,
         )?;
         check_create_options(table.bare(), &options)?;
+        // Vector-index maintenance is deferred-only: a declared vector index
+        // starts unavailable and is published later by the maintenance worker
+        // (or an explicit build).  SQL CREATE never opts into inline building.
+        if options.contains_key("vector_index_columns") {
+            if let Some(mode) = options.get("vector_index_maintenance")
+                && !mode.eq_ignore_ascii_case("deferred")
+            {
+                return Err(user_error(
+                    INVALID_PARAMETER_VALUE,
+                    format!(
+                        "vector_index_maintenance=\"{mode}\" is no longer \
+                         supported; vector indexes are maintained by the \
+                         deferred worker"
+                    ),
+                ));
+            }
+            options
+                .entry("vector_index_maintenance".to_string())
+                .or_insert_with(|| "deferred".to_string());
+            options
+                .entry("vector_maintenance_mode".to_string())
+                .or_insert_with(|| "balanced".to_string());
+            options
+                .entry("vector_index_available".to_string())
+                .or_insert_with(|| "false".to_string());
+        }
 
         let mut location_options = options;
         location_options

@@ -1,5 +1,7 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TypedDict
+
+import pyarrow as pa
 
 class VectorIndexConfig(TypedDict):
     """A parsed entry of the ``vector_index_columns`` table property."""
@@ -42,3 +44,22 @@ def rebuild_shard_vector_index(
     seed: int = 42,
     use_faster_config: bool = True,
 ) -> str: ...
+
+def mark_vector_index_available(
+    table_name: str,
+    available: bool = True,
+    namespace: str | None = None,
+) -> None: ...
+
+def estimate_vector_index_bytes(
+    shard_vector_counts: Sequence[int],
+    dim: int,
+    total_bits: int,
+    nlist: int,
+    key_bytes: int,
+    delta_ratio: float = 0.1,
+) -> dict: ...
+
+def estimate_vector_key_bytes(
+    schema: pa.Schema, pk_columns: Sequence[str]
+) -> int | None: ...

@@ -8,6 +8,7 @@ use crate::rabitq::simd;
 use crate::rabitq::{Metric, RabitqError};
 use crc32fast::Hasher;
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 
 pub(crate) fn write_u32<W: Write>(
     writer: &mut W,
@@ -117,6 +118,103 @@ pub(crate) const PERSIST_MAGIC: [u8; 4] = *b"RBQ1";
 pub(crate) const PERSIST_VERSION: u32 = 3; // V3: Unified memory layout with ClusterData
 /// Generic 64-byte cache line aligned wrapper
 /// Ensures data is aligned to cache line boundaries for optimal performance
+/// Contiguous storage for packed extended codes: one allocation plus u32 offsets.
+/// Replaces `Vec<Vec<u8>>`, which made one heap allocation per vector.
+///
+/// Public because `ClusterSegmentData` exposes it as a public field (the
+/// segment contract needs exact equality); a crate-private type in a public
+/// field is a `private_interfaces` leak and breaks downstream contract tests
+/// such as `lakesoul-io`'s incremental-stream round-trip comparison. The fields
+/// stay private, so the type can only be built and inspected through the
+/// vector crate itself.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+pub struct ExCodeStore {
+    data: Vec<u8>,
+    offsets: Vec<u32>,
+}
+
+impl std::ops::Index<usize> for ExCodeStore {
+    type Output = [u8];
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index)
+    }
+}
+
+impl ExCodeStore {
+    pub(crate) fn with_capacity(n: usize) -> Self {
+        Self {
+            data: Vec::new(),
+            offsets: Vec::with_capacity(n + 1),
+        }
+    }
+
+    pub(crate) fn get_or_empty(&self, index: usize) -> &[u8] {
+        if index + 1 < self.offsets.len() {
+            self.get(index)
+        } else {
+            &[]
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn get(&self, index: usize) -> &[u8] {
+        let start = self.offsets[index] as usize;
+        let end = self.offsets[index + 1] as usize;
+        &self.data[start..end]
+    }
+
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        self.data.extend_from_slice(bytes);
+        self.offsets.push(self.data.len() as u32);
+    }
+
+    pub(crate) fn extend_from(&mut self, other: &Self) {
+        for index in 0..other.len() {
+            self.push(other.get(index));
+        }
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.len()).map(move |index| self.get(index))
+    }
+
+    pub(crate) fn into_vec(self) -> Vec<Vec<u8>> {
+        (0..self.len())
+            .map(|index| self.get(index).to_vec())
+            .collect()
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.data.shrink_to_fit();
+        self.offsets.shrink_to_fit();
+    }
+
+    pub(crate) fn data_capacity(&self) -> usize {
+        self.data.capacity() + self.offsets.capacity() * std::mem::size_of::<u32>()
+    }
+}
+
+impl From<Vec<Vec<u8>>> for ExCodeStore {
+    fn from(values: Vec<Vec<u8>>) -> Self {
+        let mut store = Self::with_capacity(values.len());
+        for value in values {
+            store.push(&value);
+        }
+        store
+    }
+}
+
 #[repr(C, align(64))]
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -167,6 +265,29 @@ pub(crate) struct BuildPending {
     pub(crate) params: Vec<QuantizedParams>,
 }
 
+pub(crate) static EX_SPLIT_CLUSTERS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static EX_STORE_CLUSTERS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static EX_DOT_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static EX_DOT_MISSES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Where one cluster's packed ex codes live when they are not resident in L1.
+#[derive(Debug, Clone)]
+pub(crate) struct ExSpan {
+    pub mapping: crate::rabitq::segment::SegmentMapping,
+    pub body_start: u64,
+    /// v1 entries carry an 8-byte length prefix; v2 entries are fixed stride.
+    pub len_prefix: bool,
+    pub start: usize,
+    pub count: usize,
+    pub base: u64,
+    pub stride: u64,
+    pub payload: u32,
+}
+
 #[repr(C, align(64))]
 #[derive(Debug, Clone)]
 pub struct ClusterData {
@@ -193,7 +314,9 @@ pub struct ClusterData {
     /// Memory-efficient: ~(padded_dim * ex_bits / 8) bytes per vector
     /// Unpacked on-demand only after lower-bound filtering (mimics C++ estimator.hpp:85-103)
     /// Reference: OPTIMIZATION_PLAN.md - removes 4.4x memory overhead from pre-unpacking
-    pub(crate) ex_codes_packed: Vec<Vec<u8>>,
+    pub(crate) ex_codes_packed: ExCodeStore,
+    /// Non-resident ex-code locations (demand read from the L2 segment file).
+    pub(crate) ex_spans: Vec<ExSpan>,
     /// Per-vector ex parameters
     pub(crate) f_add_ex: Vec<f32>,
     pub(crate) f_rescale_ex: Vec<f32>,
@@ -215,6 +338,62 @@ pub struct ClusterData {
 }
 
 impl ClusterData {
+    /// Whether extended codes are resident. With `LAKESOUL_VECTOR_EX_CODES=0`
+    /// the loader keeps only the binary core and refinement falls back to the
+    /// binary estimate.
+    /// Drop spare capacity so the cache byte weight reflects live data.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.centroid.shrink_to_fit();
+        self.ids.shrink_to_fit();
+        self.ids_version.shrink_to_fit();
+        self.ids_birth.shrink_to_fit();
+        self.batch_data.shrink_to_fit();
+        self.ex_codes_packed.shrink_to_fit();
+        self.ex_spans.shrink_to_fit();
+        self.f_add_ex.shrink_to_fit();
+        self.f_rescale_ex.shrink_to_fit();
+        self.delta.shrink_to_fit();
+        self.vl.shrink_to_fit();
+    }
+
+    pub(crate) fn has_ex_codes(&self) -> bool {
+        !self.ex_codes_packed.is_empty() && self.ex_codes_packed.len() == self.ids.len()
+    }
+
+    /// Compute the ex-code part of the distance for one vector, reading the
+    /// packed codes from the L2 segment file when they are not resident.
+    pub(crate) fn ex_dot(
+        &self,
+        position: usize,
+        query: &[f32],
+        padded_dim: usize,
+        ip_func: simd::ExIpFunc,
+        ex_bits: usize,
+    ) -> Option<f32> {
+        if self.has_ex_codes() {
+            EX_DOT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(ip_func(
+                query,
+                self.ex_codes_packed.get(position),
+                padded_dim,
+                ex_bits,
+            ));
+        }
+        let span = self
+            .ex_spans
+            .iter()
+            .find(|span| position >= span.start && position < span.start + span.count)?;
+        let prefix = if span.len_prefix { 8 } else { 0 };
+        let offset = span.body_start
+            + span.base
+            + (position - span.start) as u64 * span.stride
+            + prefix;
+        let end = offset.checked_add(u64::from(span.payload))?;
+        let bytes = span.mapping.get(offset as usize..end as usize)?;
+        EX_DOT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(ip_func(query, bytes, padded_dim, ex_bits))
+    }
+
     /// Approximate heap footprint of this cluster in bytes (buffer capacity
     /// plus struct overhead); used to bound process-level index caches.
     pub(crate) fn memory_bytes(&self) -> usize {
@@ -226,11 +405,7 @@ impl ClusterData {
         bytes += self.ids_version.capacity() * 4;
         bytes += self.ids_birth.capacity() * 8;
         bytes += self.batch_data.capacity();
-        bytes += self
-            .ex_codes_packed
-            .iter()
-            .map(|c| c.capacity() + std::mem::size_of::<Vec<u8>>())
-            .sum::<usize>();
+        bytes += self.ex_codes_packed.data_capacity();
         bytes += self.f_add_ex.capacity() * f32_size;
         bytes += self.f_rescale_ex.capacity() * f32_size;
         bytes += self.delta.capacity() * f32_size;
@@ -415,13 +590,46 @@ impl ClusterData {
         let nv = seg.ids.len();
         let version = seg.version;
         let birth = seg.birth_version;
-        Self {
+        let mut ex_spans = Vec::new();
+        if let Some(key) = seg.ex_split_key.clone() {
+            if nv > 0 && seg.ex_stride > 0 && seg.ex_payload > 0 {
+                if let Some(mapping) = crate::rabitq::segment::map_cached_segment(&key) {
+                    let body_start = 4 + key.len() as u64;
+                    if crate::rabitq::segment::validate_cached_ex(
+                        &mapping,
+                        body_start,
+                        seg.ex_len_prefix,
+                        seg.ex_base,
+                        seg.ex_stride,
+                        seg.ex_payload,
+                    ) {
+                        ex_spans.push(ExSpan {
+                            mapping,
+                            body_start,
+                            len_prefix: seg.ex_len_prefix,
+                            start: 0,
+                            count: nv,
+                            base: seg.ex_base,
+                            stride: seg.ex_stride,
+                            payload: seg.ex_payload,
+                        });
+                    }
+                }
+            }
+        }
+        if !ex_spans.is_empty() {
+            EX_SPLIT_CLUSTERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if !seg.ex_codes_packed.is_empty() {
+            EX_STORE_CLUSTERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut cluster = Self {
             centroid: seg.centroid,
             ids: seg.ids,
             ids_version: vec![version; nv],
             ids_birth: vec![birth; nv],
             batch_data: seg.batch_data,
             ex_codes_packed: seg.ex_codes_packed,
+            ex_spans,
             f_add_ex: seg.f_add_ex,
             f_rescale_ex: seg.f_rescale_ex,
             delta: seg.delta,
@@ -433,7 +641,9 @@ impl ClusterData {
             pending_ids_version: Vec::new(),
             pending_vectors: Vec::new(),
             build_pending: BuildPending::default(),
-        }
+        };
+        cluster.shrink_to_fit();
+        cluster
     }
 
     /// Merge segment data (base first, then deltas) into one position-aligned
@@ -507,9 +717,39 @@ impl ClusterData {
             merged
                 .ids_birth
                 .extend(std::iter::repeat_n(seg.birth_version, seg.ids.len()));
+            let span_start = merged.ids.len();
+            if let Some(key) = seg.ex_split_key.clone() {
+                let count = seg.ids.len();
+                if count > 0 && seg.ex_stride > 0 && seg.ex_payload > 0 {
+                    if let Some(mapping) =
+                        crate::rabitq::segment::map_cached_segment(&key)
+                    {
+                        let body_start = 4 + key.len() as u64;
+                        if crate::rabitq::segment::validate_cached_ex(
+                            &mapping,
+                            body_start,
+                            seg.ex_len_prefix,
+                            seg.ex_base,
+                            seg.ex_stride,
+                            seg.ex_payload,
+                        ) {
+                            merged.ex_spans.push(ExSpan {
+                                mapping,
+                                body_start,
+                                len_prefix: seg.ex_len_prefix,
+                                start: span_start,
+                                count,
+                                base: seg.ex_base,
+                                stride: seg.ex_stride,
+                                payload: seg.ex_payload,
+                            });
+                        }
+                    }
+                }
+            }
             merged.ids.extend(seg.ids);
             merged.batch_data.extend(seg.batch_data);
-            merged.ex_codes_packed.extend(seg.ex_codes_packed);
+            merged.ex_codes_packed.extend_from(&seg.ex_codes_packed);
             merged.f_add_ex.extend(seg.f_add_ex);
             merged.f_rescale_ex.extend(seg.f_rescale_ex);
             merged.delta.extend(seg.delta);
@@ -550,7 +790,8 @@ impl ClusterData {
         let mut ids: Vec<IndexKey> = Vec::with_capacity(n_total);
         let mut ids_version: Vec<u32> = Vec::with_capacity(n_total);
         let mut ids_birth: Vec<u64> = Vec::with_capacity(n_total);
-        let mut ex_codes_packed: Vec<Vec<u8>> = Vec::with_capacity(n_total);
+        let mut ex_codes_packed = ExCodeStore::with_capacity(n_total);
+        let mut ex_spans: Vec<ExSpan> = Vec::new();
         let mut f_add_ex: Vec<f32> = Vec::with_capacity(n_total);
         let mut f_rescale_ex: Vec<f32> = Vec::with_capacity(n_total);
         let mut delta: Vec<f32> = Vec::with_capacity(n_total);
@@ -566,16 +807,30 @@ impl ClusterData {
             ids.extend_from_slice(&cd.ids);
             ids_version.extend_from_slice(&cd.ids_version);
             ids_birth.extend_from_slice(&cd.ids_birth);
-            ex_codes_packed.append(&mut cd.ex_codes_packed);
+            for span in &cd.ex_spans {
+                ex_spans.push(ExSpan {
+                    mapping: Arc::clone(&span.mapping),
+                    body_start: span.body_start,
+                    len_prefix: span.len_prefix,
+                    start: start + span.start,
+                    count: span.count,
+                    base: span.base,
+                    stride: span.stride,
+                    payload: span.payload,
+                });
+            }
+            ex_codes_packed.extend_from(&cd.ex_codes_packed);
             f_add_ex.append(&mut cd.f_add_ex);
             f_rescale_ex.append(&mut cd.f_rescale_ex);
             delta.append(&mut cd.delta);
             vl.append(&mut cd.vl);
             if cd.num_vectors > 0 {
+                // Keep source payloads aligned with their non-empty row ranges.
+                // Empty centroid anchors must not shift the offset lookup.
                 offsets.push(start);
                 start += cd.num_vectors;
+                cds.push(cd);
             }
-            cds.push(cd);
         }
         let cds = &cds;
         let offsets = &offsets;
@@ -601,7 +856,7 @@ impl ClusterData {
                     let cd = &cds[idx];
                     let src_batch = i / batch;
                     let src_slot = i % batch;
-                    simd::unpack_single_vector(
+                    simd::unpack_fastscan_lane(
                         cd.batch_bin_codes(src_batch),
                         src_slot,
                         dim_bytes,
@@ -671,6 +926,7 @@ impl ClusterData {
             ids,
             batch_data,
             ex_codes_packed,
+            ex_spans,
             f_add_ex,
             f_rescale_ex,
             delta,
@@ -694,7 +950,8 @@ impl ClusterData {
             ids_version: Vec::new(),
             ids_birth: Vec::new(),
             batch_data: Vec::new(),
-            ex_codes_packed: Vec::new(),
+            ex_codes_packed: ExCodeStore::default(),
+            ex_spans: Vec::new(),
             f_add_ex: Vec::new(),
             f_rescale_ex: Vec::new(),
             delta: Vec::new(),
@@ -711,8 +968,6 @@ impl ClusterData {
 
     /// Calculate memory usage in bytes
     pub(crate) fn memory_usage(&self) -> usize {
-        let ex_codes_heap: usize =
-            self.ex_codes_packed.iter().map(|v| v.capacity()).sum();
         std::mem::size_of::<Self>()
             + self.centroid.len() * 4
             + self.ids.capacity() * std::mem::size_of::<IndexKey>()
@@ -720,8 +975,7 @@ impl ClusterData {
             + self.ids_version.capacity() * 4
             + self.ids_birth.capacity() * 8
             + self.batch_data.capacity()
-            + self.ex_codes_packed.capacity() * std::mem::size_of::<Vec<u8>>()
-            + ex_codes_heap
+            + self.ex_codes_packed.data_capacity()
             + self.f_add_ex.capacity() * 4
             + self.f_rescale_ex.capacity() * 4
             + self.delta.capacity() * 4
@@ -757,7 +1011,7 @@ impl ClusterData {
         let mut batch_data =
             crate::rabitq::memory::allocate_aligned_vec::<u8>(stride * total_batches);
         // Pre-allocate storage for packed ex_codes and parameters
-        let mut ex_codes_packed = Vec::with_capacity(num_vectors);
+        let mut ex_codes_packed = ExCodeStore::with_capacity(num_vectors);
         let mut f_add_ex = Vec::with_capacity(num_vectors);
         let mut f_rescale_ex = Vec::with_capacity(num_vectors);
         let mut delta = Vec::with_capacity(num_vectors);
@@ -832,6 +1086,7 @@ impl ClusterData {
             ids,
             batch_data,
             ex_codes_packed,
+            ex_spans: Vec::new(),
             f_add_ex,
             f_rescale_ex,
             delta,
@@ -856,7 +1111,7 @@ impl ClusterData {
         batch_idx: usize,
         padded_dim: usize,
         ex_bits: usize,
-        ex_codes_packed: &mut Vec<Vec<u8>>,
+        ex_codes_packed: &mut ExCodeStore,
         f_add_ex: &mut Vec<f32>,
         f_rescale_ex: &mut Vec<f32>,
         delta: &mut Vec<f32>,
@@ -914,11 +1169,11 @@ impl ClusterData {
         for vec in vectors.iter().take(actual_count) {
             // Store packed ex_code (no unpacking!)
             if ex_bits > 0 {
-                ex_codes_packed.push(vec.ex_code_packed.clone());
+                ex_codes_packed.push(&vec.ex_code_packed);
                 f_add_ex.push(vec.f_add_ex);
                 f_rescale_ex.push(vec.f_rescale_ex);
             } else {
-                ex_codes_packed.push(Vec::new());
+                ex_codes_packed.push(&[]);
                 f_add_ex.push(0.0);
                 f_rescale_ex.push(0.0);
             }
@@ -935,7 +1190,7 @@ impl ClusterData {
         batch_idx: usize,
         padded_dim: usize,
         ex_bits: usize,
-        ex_codes_packed: &mut Vec<Vec<u8>>,
+        ex_codes_packed: &mut ExCodeStore,
         f_add_ex: &mut Vec<f32>,
         f_rescale_ex: &mut Vec<f32>,
         delta: &mut Vec<f32>,
@@ -992,11 +1247,11 @@ impl ClusterData {
         for vec in vectors.iter() {
             // Store packed ex_code (no unpacking!)
             if ex_bits > 0 {
-                ex_codes_packed.push(vec.ex_code_packed.clone());
+                ex_codes_packed.push(&vec.ex_code_packed);
                 f_add_ex.push(vec.f_add_ex);
                 f_rescale_ex.push(vec.f_rescale_ex);
             } else {
-                ex_codes_packed.push(Vec::new());
+                ex_codes_packed.push(&[]);
                 f_add_ex.push(0.0);
                 f_rescale_ex.push(0.0);
             }
@@ -1021,4 +1276,14 @@ pub(crate) struct TemporaryQuantizedVector {
     f_error: f32,
     f_add_ex: f32,
     f_rescale_ex: f32,
+}
+
+/// Prototype diagnostics for the demand-read ex-code path.
+pub fn ex_split_stats() -> (u64, u64, u64, u64) {
+    (
+        EX_SPLIT_CLUSTERS.load(std::sync::atomic::Ordering::Relaxed),
+        EX_STORE_CLUSTERS.load(std::sync::atomic::Ordering::Relaxed),
+        EX_DOT_HITS.load(std::sync::atomic::Ordering::Relaxed),
+        EX_DOT_MISSES.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }

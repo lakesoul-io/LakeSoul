@@ -26,6 +26,13 @@ pub fn default_max_delta_ratio() -> f32 {
     1.0
 }
 
+/// Default shard-level (global) delta/base ratio that triggers a rebuild even
+/// when the drift is spread uniformly across clusters (per-cluster ratio stays
+/// low). `0` disables the shard-level trigger.
+pub fn default_shard_max_delta_ratio() -> f32 {
+    0.1
+}
+
 /// Default for deleting superseded index files after commits.
 pub fn default_gc_enabled() -> bool {
     true
@@ -53,6 +60,10 @@ pub struct IndexManagementConfig {
     /// index uses the per-cluster delta/base ratio).
     #[serde(default = "default_max_delta_ratio")]
     pub max_delta_ratio: f32,
+    /// Shard-level delta/base ratio; catches uniform drift that the
+    /// per-cluster ratio misses. `0` disables it.
+    #[serde(default = "default_shard_max_delta_ratio")]
+    pub shard_max_delta_ratio: f32,
     /// Delete superseded index files after commits (best effort).
     #[serde(default = "default_gc_enabled")]
     pub gc_enabled: bool,
@@ -70,6 +81,7 @@ impl Default for IndexManagementConfig {
         Self {
             rebuild_mode: default_rebuild_mode(),
             max_delta_ratio: default_max_delta_ratio(),
+            shard_max_delta_ratio: default_shard_max_delta_ratio(),
             gc_enabled: default_gc_enabled(),
             gc_grace_seconds: default_gc_grace_seconds(),
             gc_keep_generations: default_gc_keep_generations(),

@@ -1,54 +1,85 @@
 ---
 sidebar_position: 2
+sidebar_label: API reference
 ---
 
-# Vector search API
+# Vector search API reference
 
-This page is the reference for the LakeSoul vector-search surface. The index is
-an IVF + RaBitQ secondary index on a LakeSoul table; rows remain in the table's
-ordinary data files and are read through merge-on-read. The same table can be
-queried from Python, from DataFusion SQL, and from the pgvector-compatible
-PostgreSQL endpoint (`lakesoul pg_endpoint`).
+<!--
+SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 
-Start with the [quick start](quickstart.md) if you have not created a table yet.
-Index parameters and cache configuration live in
-[configuration](configuration.md); measured performance is in
-[benchmarks](benchmarks.md).
+SPDX-License-Identifier: Apache-2.0
+-->
 
-## Python API
+This page is the complete interface reference for LakeSoul vector search: the
+Python SDK, DataFusion SQL, pgwire (PostgreSQL-compatible) and Rust. For the
+defaults of the index build parameters and for cache configuration see
+[Configuration](configuration.md); for a 10-minute walkthrough see
+[Quick start](quickstart.md).
 
-### Catalog and table handles
+## Entry points overview
+
+| Entry point | Best for | Entry object |
+|---|---|---|
+| Python | Data engineering, notebooks, scripts | `LakeSoulCatalog` / `LakeSoulTable` / `LakeSoulSession` |
+| SQL / DataFusion | Warehouse SQL, reporting, BI | `LakeSoulSession.sql` / DataFusion `SessionContext` |
+| pgwire | Existing pgvector applications | `lakesoul pg_endpoint` + `psycopg` |
+| Rust | Engine integration, server side | `lakesoul-datafusion` / `lakesoul-io` |
+
+All four entry points read the **same table and the same snapshot**: the vector index only recalls candidate primary keys; row content, upsert/delete visibility and partition pruning are still determined by LakeSoul's merge-on-read and table commit semantics.
+
+## 1. Python API
+
+### 1.1 Catalog and table creation
 
 ```python
+import pyarrow as pa
 from lakesoul import LakeSoulCatalog
 
 catalog = LakeSoulCatalog.from_env(
-    namespace="default",
-    object_store_options=None,   # defaults to LAKESOUL_OBJECT_STORE_*
+    namespace="default",                 # default namespace
+    object_store_options=None,           # pass object-store options for S3/MinIO
 )
+table = catalog.table("docs")            # load an existing table
 ```
 
-`catalog.table(name, namespace=None)` returns a `LakeSoulTable` handle. The
-catalog also exposes convenience wrappers: `catalog.search(table, query, ...)`,
-`catalog.search_batch(table, queries, ...)` and
-`catalog.drop_vector_index(table, column=None, ...)`.
-
-Useful table properties:
-
-| Attribute | Meaning |
-| --- | --- |
-| `table.vector_index_columns` | Names of the declared vector columns |
-| `table.primary_keys` / `table.hash_bucket_num` | Index shard key and bucket count |
-| `table.path` | Table root; the index lives under `{path}/_vector_index/` |
-| `table.schema` / `table.properties` | Arrow schema and raw table properties |
-
-### Create a table with vector indexes
+The `create_table` signature (keyword arguments):
 
 ```python
 table = catalog.create_table(
-    "documents",
-    path="s3://my-bucket/warehouse/documents",
-    schema=documents_schema,          # embedding is Float32, dim 768
+    name,                                # table name
+    *,
+    path,                                # table root (file:// / s3://)
+    schema,                              # pyarrow.Schema
+    namespace=None,
+    partition_by=(),                     # partition columns
+    primary_keys=(),                     # primary-key columns (required)
+    hash_bucket_num=None,                # number of hash buckets
+    properties=None,                     # table properties
+    vector_index=None,                   # vector index declaration (list[dict])
+    index_configs=None,                  # generic form: index kind -> declaration
+    domain="public",
+)
+```
+
+Validation at table creation:
+
+- The table must have a primary key, of type `Int64` or `UInt64`;
+- Every vector column must exist, and the Python SDK requires type `FixedSizeList<Float32>`;
+- The declared `dim` must match the `FixedSizeList` length;
+- `total_bits` supports `1`–`9`, and `metric` supports `L2` / `IP`.
+
+```python
+schema = pa.schema([
+    pa.field("id", pa.int64(), nullable=False),
+    pa.field("title", pa.string()),
+    pa.field("embedding", pa.list_(pa.field("item", pa.float32()), 768), nullable=False),
+])
+
+table = catalog.create_table(
+    "docs",
+    path="s3://my-bucket/tables/docs",
+    schema=schema,
     primary_keys=["id"],
     hash_bucket_num=4,
     vector_index=[{
@@ -61,224 +92,267 @@ table = catalog.create_table(
 )
 ```
 
-`create_table` validates the declaration before writing any metadata:
-
-- the table must have a primary key (the index maps candidate ids back to
-  primary-key values; the native batch path additionally requires a single
-  `Int64` column named `id`);
-- every vector column must exist and hold `Float32` values;
-- for a `FixedSizeList` column, the declared `dim` must equal the list size;
-- `total_bits` must be `1`, `3` or `7`.
-
-Pass a list of entries to declare several vector columns; each gets its own
-index and its own build parameters. The raw form is the table property
-`vector_index_columns`, a JSON array of the same entries. It can also be set
-through `properties={"vector_index_columns": json.dumps([...])}`.
-
-A table can also be created from SQL (see [SQL DDL](#creating-tables-in-sql)).
-
-### Write and automatic index maintenance
+`vector_index=` is just shorthand for `index_configs={"vector": ...}`; the declaration is serialized into the table property `vector_index_columns` (a JSON array), and the maintenance worker then maintains the index (deferred single mode; writes commit data only). You can also set the property directly:
 
 ```python
-table.write_arrow(batch)                 # commit data, then update the index
-table.write_arrow(batch, auto_build_vector_index=False)   # data only
+import json
+table = catalog.create_table(
+    "docs",
+    path="s3://my-bucket/tables/docs",
+    schema=schema,
+    primary_keys=["id"],
+    properties={
+        "vector_index_columns": json.dumps(
+            [{"column": "embedding", "dim": 768, "nlist": 256, "metric": "L2"}]
+        )
+    },
+)
 ```
 
-`write_arrow` and `write_daft` build or update the index after the data commit
-for the affected `(partition, hash bucket)` shards. The native builder detects
-the existing manifest and appends **delta segments** only; it never rewrites
-the base index for an incremental write.
+See [Configuration](configuration.md#index-build-parameters) for the complete fields and defaults of the index build parameters.
 
-- A failed index build does not roll back the committed data; the index is a
-  derived object.
-- For bulk imports, write with `auto_build_vector_index=False` and call
-  `table.build_vector_index()` once at the end.
-- `write_daft` builds shards in parallel through a Daft actor-pool UDF; tune the
-  per-shard CPU budget with `table.write_daft(rows, vector_index_cpus=2)`.
-- Tables whose property `index_maintenance` is `"deferred"` commit data only;
-  build the missing shards later with `table.build_vector_index()` (or the Rust
-  `build_pending_indices` entry point).
-
-After many writes the IVF centroids can become stale. With the default
-`rebuild_mode: "auto"` the writers that run automatic maintenance (the native
-Rust/DataFusion write path and the connectors) rebuild a shard from all of its
-data files once any of its clusters accumulates
-`delta_vectors / base_vectors > max_delta_ratio`. The Python SDK's own writes
-always append delta segments; call `table.rebuild_vector_index()` explicitly to
-re-train from Python.
-
-### Index maintenance
-
-| Call | Purpose |
-| --- | --- |
-| `table.build_vector_index(column=None, dim=None, nlist=None, total_bits=None, metric=None, rotator_type=None, seed=None, use_faster_config=None, partition_desc=None, partitions=None)` | Build a missing index or update it incrementally |
-| `table.rebuild_vector_index(column=None, partition_desc=None, partitions=None)` | Re-cluster shards from all active data files |
-| `table.drop_vector_index(column=None, *, partition_desc=None, partitions=None, keep_declaration=None, purge_files=True, dry_run=False, if_exists=True, grace_seconds=0.0, wait_for_cleanup=True)` | Drop the derived index |
-| `table.declare_vector_index(configs)` | Re-add or replace declarations after a drop |
-| `table.recreate_vector_index(column, dim, nlist=1024, total_bits=7, metric="L2", rotator_type="FhtKac", seed=42, use_faster_config=True, ...)` | Declare + rebuild |
-| `table.gc_dropped_vector_index_objects()` | Sweep objects left by a failed or deferred drop; tombstones are kept |
-| `lakesoul.vector_index.delete_by_primary_keys(table_name, namespace, vector_column, keys)` | Hide rows from the index without rewriting segments |
-
-`build_vector_index` and `rebuild_vector_index` accept a single
-`partition_desc` (for example `"range=2024-01-01"`) or `partitions={"range":
-"2024-01-01"}`; omit them to process every partition. A rebuild re-reads all
-active data files, runs fresh k-means and publishes a new index generation.
-
-For background jobs, the module-level functions accept the parameters
-explicitly:
+Table information attributes:
 
 ```python
-from lakesoul.vector_index import build_partition_vector_index, build_table_vector_index
+table.path                # table root
+table.primary_keys        # primary-key columns
+table.hash_bucket_num     # number of hash buckets
+table.vector_index_columns# declared vector columns
+```
+
+### 1.2 Writes
+
+```python
+table.write_arrow(batch)        # commit data (the vector index is published by the worker/an explicit build)
+table.write_daft(daft_df)       # Daft write: text indexes are still maintained automatically, vectors are deferred
+```
+
+- Data files and index files are both immutable; updates are done by appending + merge-on-read;
+- Vector index writes always commit data only (deferred single mode): the maintenance worker publishes the index after catch-up + LIRE local folding + ratio-based retraining; before publication, queries fall back to an exact scan and results are still correct;
+- `rebuild_mode=auto` / `max_delta_ratio` / `shard_max_delta_ratio` are maintenance policy thresholds: the worker uses the durable mutation-chain ratio to decide whole-shard retraining, while an explicit incremental build still decides by per-cluster `max_delta_ratio`;
+- Text indexes are still maintained automatically by the writer (unless `index_maintenance = 'deferred'`);
+- Reusing an old query session after writes/rebuilds may read an old snapshot; for consistency verification, reopen the session or set `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`.
+
+### 1.3 Build, rebuild and declaration
+
+```python
+# Backfill/incremental build: parameters default to table properties, explicit arguments override
+table.build_vector_index(
+    column=None,             # vector column; None = all declared columns
+    dim=None, nlist=None, total_bits=None,
+    metric=None, rotator_type=None, seed=None, use_faster_config=None,
+    partition_desc=None,     # "range=2024-01-01", build a single partition only
+    partitions=None,         # partition map shorthand
+)
+
+# Full rebuild: re-read all active data files of the shard, retrain IVF centroids, publish a new generation
+table.rebuild_vector_index(
+    column=None,
+    partition_desc=None,
+    partitions=None,
+)
+```
+
+`rebuild_vector_index` is not limited by `rebuild_mode`; it is appropriate for:
+
+- obvious data-distribution drift with dropping recall;
+- many incremental deltas making index open/merge slow;
+- a mutation chain that grew large after many upserts/deletes;
+- retraining after changing `nlist` / `total_bits` / `metric`.
+
+Queries are unaffected during a rebuild: the new generation is published atomically and readers switch when they resolve the new commit; the old generation is reclaimed by GC.
+
+`rebuild_vector_index` captures an `IndexSourceSnapshot` source proof and records the canonical `covered_files`: repack, GC and derived layout maintenance therefore keep working after a rebuild; it uses the active file set from `get_data_files_by_table_id()` (not just new files or the old coverage), matching the data source of a worker auto-rebuild.
+
+In RBAC deployments this explicit rebuild publishes verified vector metadata, so it must run as the metadata table owner or a `BYPASSRLS` service role; a tenant session receives an explicit "metadata owner or a BYPASSRLS service role" error. See [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
+
+Module-level build API (suited to background tasks/schedulers):
+
+```python
+from lakesoul.vector_index import (
+    build_partition_vector_index,
+    build_table_vector_index,
+)
 
 build_partition_vector_index(
-    table_name="documents", namespace="default",
-    partition_desc="range=2024-01-01",
+    table_name="docs", namespace="default",
+    partition_desc="dt=2024-01-01",
     vector_column="embedding", dim=768,
     nlist=256, total_bits=7, metric="L2",
-    rebuild=False,              # True = re-cluster this partition
+    rotator_type="FhtKac", seed=42, use_faster_config=True,
+    store_config=None,       # object-store credentials; None reads LAKESOUL_OBJECT_STORE_*
+    rebuild=False,           # True = full rebuild
 )
 
 build_table_vector_index(
-    table_name="documents", namespace="default",
-    vector_column="embedding", dim=768, rebuild=False,
+    table_name="docs", namespace="default",
+    vector_column="embedding", dim=768,
+    rebuild=False,
 )
 ```
 
-`store_config` selects the object store for the build
-(`{"type": "s3", "bucket": ..., "region": ..., "access_key_id": ...,
-"secret_access_key": ...}`); when omitted, the SDK reads the
-`LAKESOUL_OBJECT_STORE_*` variables.
+Re-declaring and recreating a dropped index:
 
-`delete_by_primary_keys` writes index tombstones for the given primary keys. It
-does **not** delete data rows: delete or update the rows in the table as well,
-otherwise a later rebuild re-indexes them from the data files.
+```python
+table.declare_vector_index([{                 # write back vector_index_columns and clear the drop tombstone
+    "column": "embedding", "dim": 768, "nlist": 1024, "metric": "L2",
+}])
+table.recreate_vector_index(                  # = declare + rebuild
+    column="embedding", dim=768, nlist=1024,
+    total_bits=7, metric="L2", rotator_type="FhtKac",
+    seed=42, use_faster_config=True,
+    partition_desc=None, partitions=None,
+)
+```
 
-#### Drop semantics and the drop report
+### 1.4 Drop index and GC
 
-`drop_vector_index` removes the derived index and leaves data files, partitions,
-schema, data commits, CDC tombstones and snapshots untouched. By default the
-column declaration is removed from `vector_index_columns`, so later writes do
-not rebuild it. Pass `keep_declaration=True` to drop only the physical index and
-keep it rebuildable. A partition-scoped drop requires
-`keep_declaration=True`.
+```python
+result = table.drop_vector_index(
+    column="embedding",          # None = all declared columns
+    partition_desc=None,         # drop a single partition only
+    partitions=None,             # partition map shorthand
+    keep_declaration=None,       # default: remove the declaration on whole-table drops, keep it on partition-level drops
+    purge_files=True,            # whether to delete _vector_index/ objects
+    dry_run=False,
+    if_exists=True,
+    grace_seconds=0.0,           # protection period before object deletion
+    wait_for_cleanup=True,       # False = clean up in the background and return immediately
+)
 
-The call returns a report:
+# Partition-level drop (forces the declaration to be kept)
+table.drop_vector_index(column="embedding", partition_desc="dt=2024-01-01")
+
+# Drop but keep the declaration, then rebuild later
+table.drop_vector_index(column="embedding", keep_declaration=True)
+table.rebuild_vector_index(column="embedding")
+
+# Clean up objects after a failure/crash; keeps the tombstone, idempotent
+table.gc_dropped_vector_index_objects()
+
+# Catalog entry point
+catalog.drop_vector_index("docs", column="embedding", keep_declaration=True)
+```
+
+Returns a dict:
 
 ```python
 {
-    "table_name": "documents", "namespace": "default",
-    "columns": ["embedding"], "partitions": ["-5"],
-    "shards_dropped": 4, "objects_deleted": 1024, "bytes_deleted": 162010176,
-    "declaration_removed": True, "dry_run": False, "epoch": 3,
-    "drop_id": "c1b8...", "cleanup": "tombstone_retained",
+    "table_name": "docs",
+    "namespace": "default",
+    "columns": ["embedding"],
+    "partitions": ["-5"],
+    "shards_dropped": 4,
+    "objects_deleted": 1024,
+    "bytes_deleted": 162010176,
+    "declaration_removed": True,
+    "dry_run": False,
+    "epoch": 3,
+    "drop_id": "c1b8...",
+    "cleanup": "tombstone_retained",
 }
 ```
 
-| `cleanup` | Meaning |
-| --- | --- |
-| `completed` | Objects deleted, declaration kept |
-| `tombstone_retained` | Objects deleted, declaration removed, tombstone kept |
-| `deferred` | Control plane removed; a background job continues object cleanup |
+`cleanup` values:
 
-`wait_for_cleanup=False` returns as soon as the control plane is removed and
-reports `cleanup="deferred"` plus the `drop_id` of the background job.
-`grace_seconds` delays object deletion so readers holding the old commit can
-finish. `dry_run=True` reports what would be dropped without changing anything.
+| Value | Meaning |
+|---|---|
+| `completed` | Object cleanup is done (declaration retained) |
+| `tombstone_retained` | Object cleanup is done, the declaration was removed, and the tombstone is retained to stop old writers from rebuilding |
+| `deferred` | The control plane has been deleted; a background task continues cleaning objects; `drop_id` identifies the task |
 
-#### Rust and DataFusion entry points
+Delete only a subset of keys from the index (without deleting data rows):
 
-```rust
-use lakesoul_datafusion::vector_index::{
-    DropVectorIndexOptions, VectorIndexGcOptions, drop_vector_index, gc_vector_index,
-};
+```python
+from lakesoul.vector_index import delete_by_primary_keys
 
-let report = drop_vector_index(
-    &client, "documents", "default", &object_store_options,
-    DropVectorIndexOptions {
-        columns: Some(vec!["embedding".into()]),
-        purge_files: true,
-        ..Default::default()
-    },
-).await?;
-
-// grace_seconds: 3600, keep_generations: 1, drop_orphan_shards: true
-gc_vector_index(&client, "documents", "default", &object_store_options,
-                &VectorIndexGcOptions::default()).await?;
+delete_by_primary_keys(
+    table_name="docs",
+    namespace="default",
+    vector_column="embedding",
+    keys=pa.table({"id": pa.array([1, 2, 3], type=pa.int64())}),
+    store_config=None,
+)
 ```
 
-`lakesoul_datafusion::index_maintenance::build_pending_indices(client,
-table_name, namespace)` builds the shards of a table whose writes deferred index
-maintenance. `LakeSoulTable::drop_vector_index(options)` and
-`LakeSoulTable::rebuild_vector_index()` are the table-level wrappers.
+> **Note**: `delete_by_primary_keys` only writes index tombstones and does not delete table data rows. You must delete/update the data at the same time, otherwise `rebuild_vector_index()` will re-index those rows from the data files. This API commits once per partition per shard.
 
-### Search
+`drop_table` cascades the cleanup of the `index_shard / index_commit / index_lease / index_drop` control plane, so that rebuilding a table at the same path does not inherit the old index; object files are still handled by table-directory cleanup/maintenance jobs.
+
+### 1.5 Queries
+
+The complete parameters of `table.search`:
 
 ```python
 result = table.search(
-    query,                    # query vector, dimension must match the index
-    top_k=10,                 # rows returned
-    column=None,              # required when the table has several vector columns
-    metric=None,              # "L2" or "IP"; defaults to the index metric
-    rerank="index",           # "index" (default) or "exact"
-    nprobe=64,                # IVF clusters probed per bucket
-    exact_overfetch=None,     # candidates per bucket in exact mode (top_k * this)
+    query,                    # query vector (dimension must match the index)
+    column=None,              # required with multiple columns; auto-detected for a single column
+    top_k=10,
+    metric=None,              # "L2" / "IP"; defaults to the index metric
+    rerank="index",           # "index" (default, does not read the vector column) / "exact" (exact rerank) / "auto"
+    nprobe=None,              # clusters probed per bucket; defaults to the session setting
+    exact_overfetch=None,     # candidate multiplier per bucket in exact mode; default 10
     filter=None,              # SQL predicate, e.g. "lang = 'zh'"
-    columns=None,             # projection; defaults to every non-vector column
-    with_distance=False,      # also return __lakesoul_vector_distance
+    columns=None,             # projection; returns all non-vector columns by default
+    with_distance=False,      # whether to return __lakesoul_vector_distance
+    session=None,             # reuse a session (recommended)
+    snapshot=None, tag=None, as_of=None,   # fixed snapshot/tag/time point; choose one
+    to=None,                  # output adapter: "daft", etc.
 )
 ```
 
-Notes:
+- Results are ordered by distance: L2 ascending, IP descending; `top_k` is the global top-k merged across buckets;
+- Pinned-snapshot reads via `snapshot` / `tag` / `as_of` **do not use the vector index** (the index describes the latest files); they go through a regular merge-on-read scan + exact distance ranking — correct results, higher latency;
+- `table.to_sql(query, top_k=10)` returns the SQL that is actually executed, useful for auditing or for reuse with another front end.
 
-- Results are ordered by distance: L2 ascending, inner product descending.
-- With `rerank="index"` the scan orders candidates by the quantized index
-  distance and never reads the stored vector column. With `rerank="exact"` the
-  candidates are re-ranked against the stored vectors; `exact_overfetch`
-  controls how many candidates are read per bucket (default 10).
-- `columns` keeps the fast path: only the rows the limit can return have their
-  payload columns fetched (see [deferred payload](#hybrid-search-and-filters)).
-- `filter` is pushed down with the scan. Partition predicates prune files;
-  other predicates are evaluated on candidates with iterative widening.
-- `session=` runs the query on an existing `LakeSoulSession` (see
-  [Sessions and output adapters](#sessions-and-output-adapters)).
-- `to=` converts the result (`"pyarrow"`, `"arrow"`, `"daft"`, `"ray"`,
-  `"duckdb"`).
-
-Pinned reads (`snapshot=`, `tag=` or `as_of=`; at most one) use the table's
-time-travel view. The vector index describes the latest files, so pinned reads
-skip it and evaluate distances exactly; results stay correct but slower.
-
-### Batch search
+Batch queries:
 
 ```python
 batch = table.search_batch(
-    [query_vec_1, query_vec_2],
-    top_k=10,
+    queries,                  # (nq, dim)
     column=None,
+    top_k=10,
     metric=None,
-    rerank="index",       # or "exact"
-    nprobe=64,
-    exact_overfetch=None, # default 10 for the native path
-    batch_size=1024,      # queries per native snapshot batch
-    parallelism=1,
+    rerank="index",           # "index" / "exact" / "auto"
+    nprobe=None,
+    exact_overfetch=None,
+    batch_size=1024,
+    parallelism=1,            # cluster-probe parallelism within a single shard
+    session=None,
 )
-print(batch.ids)          # one primary-key list per query
-arrow = batch.to_arrow()  # (query_id, rank, id[, distance])
+batch.ids                     # one primary-key list per query
+batch.to_arrow()              # (query_id, rank, id[, distance])
 ```
 
-`search_batch` prefers the native snapshot batch: every bucket's index shard is
-resolved once and the ranking runs natively for the whole call. The native entry
-requires a single `Int64` primary key named `id`; exact mode additionally
-requires proven snapshot coverage, an available decoded-block cache and per-file
-index ranks. When the table cannot use it, the table method falls back to one
-SQL search per query — identical ids, just slower. Call
-`session.batch_search(...)` directly to use the native entry and surface its
-errors instead of falling back.
+`search_batch` prefers the native snapshot batch entry point (the whole batch of queries resolves the shard once and does a single round of sorting); when the table does not satisfy the native entry point requirements (a single `Int64` primary key named `id`; exact mode additionally requires coverage proof, the `LAKESOUL_CACHE` decoded-block cache and a per-file index rank), it automatically falls back to per-query SQL: same ids, but slower.
 
-### Low-level scan and candidate re-ranking
+Use the native entry point directly (no silent fallback; errors surface as-is):
 
-For callers that need the per-bucket candidates (to merge several sources
-themselves), set the reader options on a scan:
+```python
+session = catalog.session()
+result = session.batch_search(
+    "docs", queries,
+    namespace="default",
+    column="embedding",       # required
+    top_k=10, nprobe=64, parallelism=1,
+    batch_size=0,             # 0 = use the API default
+    exact=False,
+    exact_overfetch=10,
+    metric="L2",
+)
+```
+
+Session SQL and settings:
+
+```python
+session = catalog.session(vector_search={"nprobe": 64, "rerank": "exact"})
+session.sql("SET lakesoul_vector_search.nprobe = 128")
+session.set_vector_search(nprobe=128, rerank="index", exact_overfetch=10)
+session.explain(sql)          # check whether LakeSoulVectorSearchExec appears
+session.sql(sql).to_pydict()
+```
+
+Low-level scan (get each bucket's candidates and merge them yourself):
 
 ```python
 candidates = (
@@ -286,96 +360,115 @@ candidates = (
     .options(reader_options={
         "vector_search_column": "embedding",
         "vector_search_query": ",".join(f"{v:.6f}" for v in query),
-        "vector_search_top_k": "100",   # per shard
+        "vector_search_top_k": "100",       # number of candidates per shard
         "vector_search_nprobe": "64",
+        "vector_search_parallelism": "1",
         "vector_search_metric": "L2",
+        "vector_search_order_by": "false",  # when true, output __lakesoul_vector_distance
     })
     .to_arrow_table()
 )
-
-from lakesoul.vector_index import rerank_by_distance
 top_k = rerank_by_distance(candidates, query, "embedding", 10, metric="L2")
 ```
 
-| Reader option | Default | Meaning |
-| --- | --- | --- |
-| `vector_search_column` | required | Vector column to search |
-| `vector_search_query` | required | Comma-separated `f32` query vector |
-| `vector_search_top_k` | `10` | Candidates per shard (not a global top-k) |
-| `vector_search_nprobe` | `64` | IVF clusters probed per bucket |
-| `vector_search_metric` | table metric | `L2` or `IP` |
-| `vector_search_parallelism` | `1` | Clusters probed concurrently |
-| `vector_search_order_by` | `false` | Order by the index distance; adds `__lakesoul_vector_distance` (L2) |
-| `vector_search_requests` | – | JSON list of several column queries (`[{"column","query","top_k","weight","metric"}]`); candidate sets are intersected |
+Reader options:
 
-`rerank_by_distance(table, query, vector_column, top_k, metric="L2")` computes
-exact L2 or inner-product distances over the candidate rows and returns the true
-top-k of those candidates.
+| Key | Default | Meaning |
+|---|---|---|
+| `vector_search_column` | required | Vector column |
+| `vector_search_query` | required | Comma-separated float32 query vector |
+| `vector_search_top_k` | 10 | Number of candidates **per shard** |
+| `vector_search_nprobe` | 64 | Number of clusters to probe |
+| `vector_search_parallelism` | 1 | Number of parallel probing groups |
+| `vector_search_metric` | L2 | Only used for selection/validation; the index header is authoritative |
+| `vector_search_order_by` | false | Output `__lakesoul_vector_distance` |
+| `vector_search_requests` | — | Multi-column JSON array (see the multiple-columns section) |
 
-### Daft integration
-
-`lakesoul.daft.vector_search` and `multi_vector_search` return lazy Daft
-DataFrames and run the same index fast path inside the Daft pipeline:
+High-level retrieval on the Daft side:
 
 ```python
 from lakesoul.daft import vector_search, multi_vector_search
 
-df = vector_search(
-    table,                    # LakeSoulTable or LakeSoulScan
-    query,
-    top_k=10,
-    nprobe=64,
-    extra_columns=["title"],  # optional payload columns
-    rerank="exact",           # "index" (default) or "exact"
+df = vector_search(table, query, top_k=10, nprobe=64)        # exact rerank (default)
+df = vector_search(table, query, top_k=10, rerank="index")    # index-only
+df = multi_vector_search(
+    table, {"text_vec": q1, "image_vec": q2},
+    top_k=10, weights={"text_vec": 0.7, "image_vec": 0.3},
 )
-
-fused = multi_vector_search(
-    table,
-    {"text_vec": text_query, "image_vec": image_query},
-    top_k=10,
-    weights={"text_vec": 0.7, "image_vec": 0.3},
-    rerank="index",
-    with_distance=True,
-)
-fused.collect().to_arrow()
+rows = df.collect().to_arrow()
 ```
 
-`vector_search` accepts a table or a configured scan (its partition pruning and
-runtime options are kept) and returns rows nearest first; the distance column is
-not included unless `with_distance=True`. `multi_vector_search` requires a row
-to be a candidate in every queried column's index and ranks by the weighted sum
-of the per-column distances; all queried columns must use the same metric, and
-index-only fusion is L2-only.
+Parameters: `top_k`, `nprobe`, `column` (optional for a single column), `metric` (defaults to table properties), `extra_columns`, `rerank`, `parallelism`, `with_distance`.
 
-### Sessions and output adapters
+### 1.6 Maintenance worker, automatic compaction and query diagnostics
 
-```python
-session = catalog.session(vector_search={"nprobe": 64, "rerank": "index"})
+**Balanced table automatic maintenance**: with the table property `vector_maintenance_mode=balanced`, the worker automatically performs:
 
-session.set_vector_search(nprobe=128)          # nprobe, rerank, parallelism,
-                                               # deferred_payload, exact_overfetch
-print(session.sql(sql).to_pydict())
-print(session.explain(sql, verbose=True))
+- balance-aware rebalance: hot cluster > 2×avg → split, small cluster < 0.5×avg → merge, published in pairs while keeping nlist;
+- repack: within a generation, `version > LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` (default 8) → pack into 1 pack/shard, apply mutations, generation+1;
+- GC: reclaim old-generation objects and selectors no longer referenced by commits.
+
+**Worker CLI** (`lakesoul-vector-maintenance`):
+
+```bash
+# Online catch-up
+lakesoul-vector-maintenance --table-id <id> --once --profile=online \
+  --object-store-options options.json
+
+# Balanced table maintenance
+lakesoul-vector-maintenance --table-id <id> --trigger-consolidation
+lakesoul-vector-maintenance --table-id <id> --once --profile=maintenance \
+  --object-store-options options.json
+
+# Paged GC
+lakesoul-vector-maintenance --table-id <id> --gc-vector-index-pages \
+  --apply-vector-gc --gc-pages 20 --gc-page-objects 4096 \
+  --gc-cursor-file /tmp/vector-gc.json --object-store-options options.json
 ```
 
-A `LakeSoulSession` is an in-process read-only DataFusion engine. Reusing the
-catalog's session (the default) keeps the metadata, index and block caches warm
-across statements. `session.batch_search(...)` is the native batch entry.
+**Explicit maintenance switches** (env):
 
-## SQL surface
+| Variable | Effect |
+|---|---|
+| `LAKESOUL_VECTOR_CLUSTER_SPLIT=1` | Explicit split maintenance |
+| `LAKESOUL_VECTOR_CLUSTER_MERGE=1` | Explicit merge maintenance |
+| `LAKESOUL_VECTOR_CLUSTER_REASSIGN=1` | Boundary-vector reassign (keeps nlist) |
+| `LAKESOUL_VECTOR_CLUSTER_REBALANCE=1` | Paired split/merge rebalance |
+| `LAKESOUL_VECTOR_CLUSTER_REPACK=1` | Generation repack |
+| `LAKESOUL_VECTOR_CLUSTER_REWRITE=1` | Worker takes over cluster-local maintenance |
+| `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` / `LAKESOUL_VECTOR_MERGE_MAX_RATIO` | Watermark ratio, default 0 (unlimited) |
+| `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` | Version threshold for automatic repack, default 8, 0 disables |
+| `LAKESOUL_VECTOR_WORKER_TRACE=1` | Print maintenance decisions/commit traces |
 
-### Creating tables in SQL
+**Query diagnostics**:
 
-DataFusion SQL can create a table and declare its vector indexes in the same
-statement:
+```bash
+# Print clusters / block_reads / candidates / lazy_loads and the fallback reason for every query
+export LAKESOUL_VECTOR_QUERY_TRACE=1
+```
+
+Typical output:
+
+```text
+VECTOR_QUERY_TRACE clusters=256 query_clusters=256 block_reads=368 lazy_loads=0 candidates=1818
+VECTOR_QUERY_FALLBACK error=Execution error: target vector index is unavailable
+```
+
+Common fallback reasons: `vector_index_available=false`, `covered_files` inconsistent with the snapshot file set, the index not yet covering newly written delta files. See [Configuration](configuration.md#maintenance-and-compaction) for parameters and more env vars.
+
+## 2. SQL (DataFusion)
+
+### 2.1 Table creation declaration
+
+Tables and indexes are declared through the `OPTIONS` of SQL `CREATE EXTERNAL TABLE` (same casing as in Spark / Flink):
 
 ```sql
-CREATE EXTERNAL TABLE "lakesoul".default.documents (
+CREATE EXTERNAL TABLE "lakesoul".default.docs (
     id        BIGINT NOT NULL PRIMARY KEY,
     title     VARCHAR,
     embedding FLOAT[] NOT NULL
 ) STORED AS LAKESOUL
-LOCATION 's3://my-bucket/warehouse/documents'
+LOCATION 's3://my-bucket/tables/docs'
 OPTIONS (
     'vector_index_columns'
         '[{"column":"embedding","dim":768,"nlist":256,"total_bits":7,"metric":"L2"}]',
@@ -383,196 +476,201 @@ OPTIONS (
 );
 ```
 
-`vector_index_columns` is a JSON array, so several vector columns can be
-declared at once. `hashBucketNum` selects the hash bucket count; the index is
-written to `{LOCATION}/_vector_index/{column}/{partition}/{bucket}/`.
+- `vector_index_columns` is a JSON array, so several vector columns can be declared at once;
+- `hashBucketNum` determines the number of hash buckets; the index is sharded by bucket;
+- The index is written to `{LOCATION}/_vector_index/{column}/{partition}/{bucket}/`;
+- You can also create the table with Python; tables created either way are visible to each other and share the same set of indexes;
+- The PostgreSQL endpoint also accepts `vector(n)` columns, `CREATE INDEX ... USING
+  hnsw|ivfflat|gin`, `REINDEX TABLE` and deferred maintenance; see
+  [Vector and text index DDL](../postgres/index-ddl.md) for details.
 
-The PostgreSQL endpoint additionally accepts `vector(n)` columns,
-`CREATE INDEX ... USING hnsw|ivfflat|gin`, `REINDEX TABLE` and deferred
-maintenance; see [Vector and text index DDL](../postgres/index-ddl.md).
+### 2.2 Vector types and literals
 
-### Distance expressions and top-k pushdown
-
-In DataFusion SQL the query vector is an `ARRAY[...]` literal and the distance
-is computed by the functions below. The pgvector `vector(n)` type, string
-literals and distance operators are provided by the PostgreSQL endpoint (see
-[pgwire compatibility](#postgresql-pgwire-compatibility)).
-
-| Expression | Meaning | Index |
-| --- | --- | --- |
-| `array_distance(vec, ARRAY[...])` | L2 (Euclidean) distance, ascending | Yes |
-| `inner_product(vec, ARRAY[...])` (alias `dot_product`) | Inner product; order descending for nearest | Yes |
-| `cosine_distance(vec, ARRAY[...])` | Cosine distance | No — exact scan |
+Query vectors support string literals, arrays and casts; `$n` parameters are used for prepared statements (pgwire):
 
 ```sql
+embedding <-> '[0.12, 0.98, 0.31]'          -- string literal
+embedding <-> ARRAY[0.12, 0.98, 0.31]       -- array
+CAST('[0.12, 0.98, 0.31]' AS vector(3))     -- explicit type
+SELECT id FROM docs ORDER BY embedding <-> $1 LIMIT 10;   -- prepared parameter
+```
+
+Columns are floating-point vectors (the Python SDK creates `FixedSizeList<Float32>`; SQL tables can use `FLOAT[]`, with the dimension declared by the index configuration's `dim`). The query vector dimension must match `dim`, otherwise an error is raised (pgwire `$1` / string literals are also validated against `vector(n)` or the opposite column's dimension, not merely compared by shared prefix).
+
+### 2.3 Distance operators and functions
+
+| Form | Returns | Uses the index | Sort direction |
+|---|---|---|---|
+| `<->` (pgwire) / `array_distance(a, b)` (DataFusion) | Euclidean distance (square root) | Yes (L2) | Ascending |
+| `<#>` (pgwire) / `inner_product(a, b)` (DataFusion) | **Negative** inner product | Yes (IP) | Ascending (equivalent to inner product descending) |
+| `<=>` (pgwire) | Cosine distance | No, exact computation only | Ascending |
+
+`<#>` returns the negative inner product, so ascending order matches pgvector's ordering. Cosine queries return correct results but do not use the index; when you need indexed cosine similarity, normalize the vectors on write and use `<#>`.
+
+### 2.4 Top-k query shapes
+
+The planner recognizes the `ORDER BY <distance expression> LIMIT k` shape and pushes top-k down into the ANN scan:
+
+```sql
+-- exact rerank (the default is sorting by index distance; here we explicitly request exact rerank)
+SET lakesoul_vector_search.rerank = 'exact';
+
 SELECT id, title,
-       array_distance(embedding, ARRAY[0.12, 0.98, 0.31]) AS distance
-FROM "lakesoul"."default".documents
-ORDER BY array_distance(embedding, ARRAY[0.12, 0.98, 0.31])
+       array_distance(embedding, ARRAY[0.1, 0.2, /* ... */]) AS distance
+FROM "lakesoul".default.docs
+ORDER BY array_distance(embedding, ARRAY[0.1, 0.2, /* ... */])
+LIMIT 10;
+
+EXPLAIN
+SELECT id FROM "lakesoul".default.docs
+ORDER BY array_distance(embedding, ARRAY[0.1, 0.2, /* ... */])
+LIMIT 10;
+-- Expected: LakeSoulVectorSearchExec(vec=embedding, top_k=10, metric=L2, order_by=false)
+```
+
+Inner product uses descending order:
+
+```sql
+SELECT id FROM "lakesoul".default.docs
+ORDER BY inner_product(embedding, ARRAY[0.1, 0.2, /* ... */]) DESC
 LIMIT 10;
 ```
 
-The optimizer recognises `ORDER BY <distance expression> LIMIT k` and pushes
-the top-k into the ANN scan; `LIMIT` is required for the index path. For inner
-product, order descending:
+Multi-column weighted fusion (all columns must use the same metric):
 
 ```sql
-SELECT id FROM documents
-ORDER BY inner_product(embedding, ARRAY[...]) DESC
-LIMIT 10;
-```
-
-`EXPLAIN` shows the pushed plan as
-`LakeSoulVectorSearchExec(vec=embedding, top_k=10, metric=L2, order_by=false)`.
-Without a usable index, or for an unsupported shape or metric, the engine falls
-back to an exact scan: results stay correct, latency grows with the row count.
-
-### Session settings
-
-```sql
-SET lakesoul_vector_search.nprobe = 64;
-SET lakesoul_vector_search.rerank = 'index';      -- or 'exact'
-SET lakesoul_vector_search.parallelism = 4;
-SET lakesoul_vector_search.deferred_payload = false;
-SET lakesoul_vector_search.exact_overfetch = 10;
-```
-
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `lakesoul_vector_search.nprobe` | `64` | IVF clusters probed per bucket |
-| `lakesoul_vector_search.rerank` | `index` | `index` orders by the quantized distance; `exact` re-ranks candidates by the stored vectors |
-| `lakesoul_vector_search.parallelism` | `1` | Clusters probed concurrently; results are unchanged |
-| `lakesoul_vector_search.deferred_payload` | `true` | Two-phase read of payload columns |
-| `lakesoul_vector_search.exact_overfetch` | `10` | Candidates per bucket in exact mode (`top_k * this`) |
-
-These settings are connection-local. The PostgreSQL endpoint (`lakesoul pg_endpoint`) also
-accepts pgvector's name for the probe count, `SET ivfflat.probes = N`.
-
-### Multiple indexed columns in SQL
-
-A weighted sum of `array_distance` calls is recognised as a multi-column search:
-
-```sql
-SELECT id
-FROM documents
+SELECT id FROM "lakesoul".default.docs
 ORDER BY 0.7 * array_distance(text_vec, ARRAY[...])
        + 0.3 * array_distance(image_vec, ARRAY[...])
 LIMIT 10;
 ```
 
-Each column is searched independently, candidates are intersected, and rows are
-ranked by the weighted sum. Every term must be an `array_distance` over a
-declared vector column and all terms must share the metric; with
-`lakesoul_vector_search.rerank = 'index'` the fused index distance is used (L2
-only). `EXPLAIN VERBOSE` shows the fused node as
-`LakeSoulVectorSearchExec(vec=text_vec+image_vec, ...)`.
+- The index path requires `LIMIT`; without `LIMIT` it falls back to full distance computation;
+- If you see a plain `TableScan` + `Sort`, the pushdown did not happen (see the common-error table in [Supported types and limits](#7-supported-types-and-limits)).
 
-### Native batch SQL
-
-The table functions `lakesoul_vector_search_batch` and
-`lakesoul_vector_search_batch_from_table` run many queries in one SQL request
-over one table snapshot and one set of read leases, with bounded parallelism.
-Both are registered in DataFusion and in `lakesoul pg_endpoint`.
+### 2.5 Session settings
 
 ```sql
--- Inline JSON: query_id is the array position, starting at 0.
-SELECT query_id, rank, id, distance
-FROM lakesoul_vector_search_batch(
-    'lakesoul.default.documents',   -- pgwire: public.documents
-    'embedding',
-    '[[0.1,0.2,0.3],[0.4,0.5,0.6]]',
-    10,        -- top_k
-    64,        -- nprobe (default 64)
-    'L2',      -- auto (default), L2, IP
-    'index',   -- index (default) or exact
-    10         -- exact_overfetch (default 10)
-)
-ORDER BY query_id, rank;
+SET lakesoul_vector_search.nprobe = 128;
+SET lakesoul_vector_search.rerank = 'index';        -- default value
+SET lakesoul_vector_search.exact_overfetch = 10;
+SET lakesoul_vector_search.parallelism = 4;
+SET lakesoul_vector_search.deferred_payload = false;
+```
 
--- Query table: many queries without embedding them in the SQL text.
+| Key | Default | Meaning |
+|---|---|---|
+| `lakesoul_vector_search.nprobe` | 64 | Number of clusters probed per shard |
+| `lakesoul_vector_search.rerank` | `index` | `index`: sort by quantized index distance, do not read the vector column; `exact`: read the raw vectors for the candidates and re-rank exactly |
+| `lakesoul_vector_search.exact_overfetch` | 10 | Candidate multiplier per bucket in exact mode (`top_k * this`) |
+| `lakesoul_vector_search.parallelism` | 1 | Number of parallel cluster-probe groups (1 = serial) |
+| `lakesoul_vector_search.deferred_payload` | true | Two-phase payload read: rank and keep candidates first, then read the remaining columns |
+
+Process-level overrides: `LAKESOUL_VECTOR_EXACT_OVERFETCH` overrides the candidate multiplier for exact mode; `LAKESOUL_VECTOR_SEARCH_PROFILE` enables per-bucket timing logs (for troubleshooting).
+
+See [pgwire compatibility](#3-pgwire-compatibility) for pgvector settings on pgwire.
+
+### 2.6 Native batch SQL functions
+
+DataFusion and LakeSoul pgwire share the same implementation; the plan shows `VectorBatchSearchExec`, and one call performs a bounded-parallel native batch search (it reuses the snapshot, clusters and FastScan blocks instead of looping over per-row SQL):
+
+```sql
+-- Input comes from tables
 SELECT query_id, rank, id, distance
 FROM lakesoul_vector_search_batch_from_table(
-    'lakesoul.default.documents', 'embedding',
-    'lakesoul.default.query_vectors', 'qid', 'qvec',
-    100, 64, 'L2', 'exact', 1
+  'lakesoul.default.docs', 'embedding',
+  'lakesoul.default.query_vectors', 'qid', 'qvec',
+  10, 64, 'L2', 'index'
 )
 ORDER BY query_id, rank;
-```
 
-Output schema (fixed): `query_id BIGINT`, `rank INTEGER` (from 1), `id BIGINT`,
-`distance DOUBLE PRECISION` (smaller is closer; L2 is Euclidean, IP is the
-negative inner product). The stream is unordered; add `ORDER BY query_id,
-rank`. The functions accept constant arguments only — no `$1` vector
-placeholders; use the query-table form for large inputs.
-
-Limits: at most 65,536 queries per request, input vectors at most 64 MiB, and a
-single query window of at most 256 queries. Tune the native path per session:
-
-```sql
-SET lakesoul_vector_batch.query_window = 256;
-SET lakesoul_vector_batch.parallelism = 0;      -- 0 = process default
-SET lakesoul_vector_batch.io_concurrency = 8;
-SET lakesoul_vector_batch.memory_bytes = 134217728;
-```
-
-The native batch entry requires a single `Int64` primary key named `id`, an
-index that covers the snapshot exactly, and no CDC/mutation chain; when it
-cannot prove that, it rejects the request instead of silently degrading.
-Different range partitions may contain the same `id`; they are distinct rows
-and are not de-duplicated by id.
-
-### Dropping an index from SQL
-
-SQL uses a scalar DDL function, not `ALTER TABLE`:
-
-```sql
-SELECT lakesoul_drop_vector_index(
-    'documents',  -- table
-    'default',    -- namespace
-    'embedding',  -- column
-    false,        -- keep_declaration
-    true,         -- purge_files
-    0.0,          -- grace seconds
-    true,         -- wait_for_cleanup
-    false         -- dry_run
+-- Input comes from a JSON literal
+SELECT * FROM lakesoul_vector_search_batch(
+  'lakesoul.default.docs', 'embedding',
+  '[[0.1,0.2],[0.3,0.4]]', 10, 64, 'L2', 'index'
 );
 ```
 
-It returns one JSON string with the same fields as the Python report.
-Destructive calls require `LAKESOUL_ALLOW_INDEX_DDL=1` in the server
-environment; without it only `dry_run=true` is allowed. SQL access is also
-subject to the PostgreSQL connection's permissions.
+Parameters (positional; all must be literals):
 
-## PostgreSQL (pgwire) compatibility
+| Position | `lakesoul_vector_search_batch` | `lakesoul_vector_search_batch_from_table` |
+|---|---|---|
+| 1 | `target`: table identifier | `target`: table identifier |
+| 2 | `column`: vector column | `column`: vector column |
+| 3 | `queries_json`: JSON array (`[[f32,...], ...]`) | `query_table`: query table identifier |
+| 4 | `k` | `qid_col`: query id column (non-null unique Int64) |
+| 5 | (optional) `nprobe`, default 64 | `qvec_col`: query vector column (float32 list) |
+| 6 | (optional) `metric`: `auto` / `L2` / `IP`, default `auto` | `k` |
+| 7 | (optional) `rerank`: `index` / `exact`, default `index` | (optional) `nprobe`, default 64 |
+| 8 | (optional) `exact_overfetch`, default 10 | (optional) `metric` / `rerank` / `exact_overfetch` (in that order) |
 
-`lakesoul pg_endpoint` serves the pgvector SQL dialect over LakeSoul tables.
-Tables can be created, written and indexed through the endpoint. The DDL side —
-`vector(n)`, `vector_index_columns`, `CREATE INDEX`, `ALTER TABLE` declarations,
-`REINDEX TABLE` and deferred maintenance — is collected in
-[Vector and text index DDL](../postgres/index-ddl.md).
+Output columns: `query_id`, `rank`, `id`, `distance`. Limits:
+
+- Parameters do not support placeholders / dynamic expressions; they must be literals;
+- `queries_json` must not exceed 64 MiB and at most 65,536 queries are allowed;
+- The table must have a single `Int64` primary key named `id`; the current index commit must cover all files in the snapshot, with no mutation chain, no CDC column, and the vector column must be fixed-size `Float32`; when this does not hold an explicit error is raised (no silent fallback);
+- Execution budgets are tuned with `SET lakesoul_vector_batch.*`:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `lakesoul_vector_batch.query_window` | 256 | Number of queries per native window (1–256) |
+| `lakesoul_vector_batch.parallelism` | 0 | CPU workers per window; 0 = process CPU limit |
+| `lakesoul_vector_batch.io_concurrency` | 8 | Concurrent object/block reads (1–64) |
+| `lakesoul_vector_batch.memory_bytes` | 134217728 | Instantaneous memory limit for one batch (1 B–128 MiB) |
+
+### 2.7 Drop-index SQL function
+
+```sql
+SELECT lakesoul_drop_vector_index(
+    'docs', 'default', 'embedding',
+    false,   -- keep_declaration
+    true,    -- purge_files
+    0.0,     -- grace seconds
+    true,    -- wait_for_cleanup
+    false    -- dry_run
+);
+```
+
+- Returns one row containing a JSON string (fields match the Python return value);
+- Destructive calls require `LAKESOUL_ALLOW_INDEX_DDL=1`; when it is unset only `dry_run=true` is allowed, and the SQL entry point is still subject to the PostgreSQL connection's own permissions;
+- This is a scalar DDL function, not `ALTER TABLE ... DROP VECTOR INDEX`.
+
+## 3. pgwire compatibility
+
+`lakesoul pg_endpoint` provides pgvector-style SQL; you can create tables, write data and build indexes through it.
+The DDL part (`vector(n)`, `vector_index_columns`, `CREATE INDEX`, `ALTER TABLE`
+declarations, `REINDEX TABLE` and deferred maintenance) is documented in
+[Vector and text index DDL](../postgres/index-ddl.md). The query side supports the
+`<->` / `<#>` / `<=>` distance operators, `'[...]'` string literals, `$1`
+prepared parameters, `SET ivfflat.probes` / `SHOW ivfflat.probes`, and the
+`lakesoul_vector_search*` functions and session settings mentioned above.
 
 ```python
 import psycopg
+from pgvector.psycopg import register_vector
 
-conn = psycopg.connect("host=127.0.0.1 port=5433 user=lakesoul_test dbname=default")
-# 5433 is the port `lakesoul pg_endpoint` was started with (see the PostgreSQL quick start)
+conn = psycopg.connect("host=127.0.0.1 port=6543 user=lakesoul_test dbname=default")
+register_vector(conn)
+
 conn.execute("SET ivfflat.probes = 64")
 rows = conn.execute(
-    "SELECT id FROM documents ORDER BY embedding <-> '[1,0,0,0]' LIMIT 3"
+    "SELECT id FROM docs ORDER BY embedding <-> '[0.1, 0.2, 0.3, 0.4]' LIMIT 10"
 ).fetchall()
+
+# Inner product: pgwire's <#> returns the negative inner product, so ascending order means "largest inner product"
+conn.execute("SELECT id FROM docs ORDER BY embedding <#> $1 LIMIT 10", (vec,))
+conn.execute("SELECT vec <=> %s FROM docs WHERE id = 7", (unit_vec,))
 ```
 
-Supported: the `vector(n)` type and `'[0.1,0.2]'` literals (also as prepared
-parameters, `$1::vector(n)`, with `register_vector`; a `CAST(... AS vector(n))`
-constructs a vector value in a query), the operators `<->` (L2), `<#>` (negative inner product) and `<=>` (cosine distance), and the
-connection-local `SET`/`SHOW`/`RESET ivfflat.probes` setting, which maps to
-`lakesoul_vector_search.nprobe`. Only L2 and inner product use the index —
-`<=>` is evaluated exactly. The native batch functions are available with the
-same names; in a pgwire session, refer to tables as `public.<table>`.
+- `ivfflat.probes` maps to the number of clusters probed per shard (the same option as `lakesoul_vector_search.nprobe`), **connection-local**, default 64, `0` is rejected;
+- Settings such as `SET lakesoul_vector_search.rerank = 'exact'` take effect as well;
+- pgwire supports table creation, writes and index DDL; see
+  [Vector and text index DDL](../postgres/index-ddl.md) and the PostgreSQL compatibility matrix for the exact syntax and limits;
+- Tables are resolved using the current database + `public` schema (e.g. `public.docs`); index pushdown requires the table to have a declared vector index.
 
-## Hybrid search and filters
+## 4. Hybrid search and filtering
 
-Structured filters and vector similarity run in one plan:
+Structured filters and vector similarity run in the same plan: the ANN index supplies candidates, and the filter is evaluated during the scan/candidate phase:
 
 ```sql
 SELECT id, title, embedding <-> $1 AS distance
@@ -582,108 +680,165 @@ ORDER BY embedding <-> $1
 LIMIT 10;
 ```
 
-The ANN index supplies candidates, the filter is evaluated on them, and the
-engine overfetches to compensate:
+```python
+result = table.search(query, top_k=10, filter="lang = 'zh'")
+```
 
-- In index mode the scan fetches roughly `2 × k` candidates per shard; with a
-  filter it fetches roughly `10 × k`, because some candidates are dropped.
-- In exact mode it fetches `top_k × exact_overfetch` per bucket (default
-  `10 ×`) and re-ranks them by the stored vectors; the SQL path uses at least
-  100 candidates per shard.
-- A very selective filter can return fewer than `k` rows when the candidate
-  pool does not contain `k` matching rows. Raise `nprobe`, prune partitions or
-  buckets in the predicate, or fall back to an exact scan. The engine does not
-  silently change the query shape — check `EXPLAIN`.
+Candidate budget (per shard):
 
-Payload columns are read in a second pass when the plan can keep the limit:
-the scan ranks candidates on the primary key and vector columns, keeps the rows
-the `LIMIT` can return, and only then fetches their payload columns. A filter
-above the scan disables that second pass and reads each candidate once. Set
-`lakesoul_vector_search.deferred_payload = false` to turn the second pass off
-globally.
+| Entry point / mode | No filter | With filter |
+|---|---|---|
+| SQL exact | `max(10 × k, 100)` | `max(10 × k, 100)` |
+| SQL index-only | `2 × k` | `10 × k` |
+| Python exact | `k` | `k` |
+| Python index-only | `max(2 × k, k + 8)` | Same as the left column |
 
-### Choosing a metric
+When the filter is highly selective, the candidate pool may not contain enough matching rows, so fewer than `k` results are returned. Options:
 
-- Use L2 (`array_distance`, `<->`) when the embedding model was trained with
-  Euclidean distance.
-- Use inner product (`inner_product`, `<#>`) for maximum-inner-product search;
-  order the SQL expression descending.
-- For cosine similarity, normalize vectors at write time and search with inner
-  product so the index can be used; `cosine_distance` / `<=>` are evaluated
-  exactly and do not use the index.
+- increase `nprobe` (probe more clusters);
+- let the filter prune partitions or hash buckets (partition columns, pushable predicates such as `<` / `>`);
+- fall back to an exact scan for highly selective predicates (correct results, latency grows with the row count).
 
-## Partitions and hash buckets
+The engine never silently changes the query shape; use `EXPLAIN` to confirm whether the ANN path is used.
 
-The index is built per `(partition_desc, hash_bucket_id)` shard. Each shard keeps
-its own IVF centroids and RaBitQ codes, and a query probes only the shards that
-can contain matching rows:
+## 5. Multiple columns
 
-- Range partitions are never merged into one shard; a partitioned table gets a
-  separate index per partition. Rebuild and drop accept `partition_desc=` to
-  target one partition.
-- `hash_bucket_num` (default 4) splits each partition into hash buckets that are
-  probed in parallel. Choose 4–16 for large tables and 1–2 for small tables.
-- A bucket may contain several data files; the native exact batch supports
-  multiple files per bucket when it can prove index coverage of the snapshot.
+Declare multiple vector columns, each of which gets its own index:
 
-## Supported types and limits
+```python
+vector_index=[
+    {"column": "text_vec",  "dim": 768, "nlist": 256, "metric": "L2"},
+    {"column": "image_vec", "dim": 512, "nlist": 128, "metric": "L2"},
+]
+```
 
-| Item | Supported |
-| --- | --- |
-| Primary key | Required. A single `Int64` column named `id` is required by the native batch path and other native fast paths; other primary-key shapes use the generic scan path |
-| Vector column (Python SDK) | `FixedSizeList<Float32, dim>` or `List<Float32>`; `dim` must match |
-| Vector column (Rust/DataFusion IO) | `Float16`, `Float32` or `Float64` values are widened to `Float32` for the index |
-| Metrics | `L2` and `IP` use the index; cosine (`<=>`, `cosine_distance`) is evaluated exactly |
-| `total_bits` | `1`, `3` or `7` |
-| `nlist` | IVF cluster count, default 256; larger values build slower and need higher `nprobe` |
-| `nprobe` | Default 64; raise it for recall, lower it for latency |
-| `top_k` | Global top-k after merging buckets; ties are not ordered deterministically |
-| Query vector | The dimension must match the index dimension; a mismatch is an error |
+```sql
+OPTIONS (
+  'vector_index_columns'
+    '[{"column":"text_vec","dim":768,"nlist":256,"metric":"L2"},
+      {"column":"image_vec","dim":512,"nlist":128,"metric":"L2"}]'
+)
+```
 
-Results may contain fewer than `k` rows after filtering, deletes or weak ANN
-recall. Pinned (time-travel) reads bypass the index. ANN search is approximate;
-there is no GPU path and no cross-table ANN.
+At query time each column performs ANN independently, the candidates are **intersected**, and then ranked by weighted distance:
 
-## Index lifecycle, leases and tombstones
+- exact mode: an upper-level `Sort` computes the weighted exact distance for the candidate rows;
+- index mode: the reader computes the weighted index distance, **L2 only**;
+- All columns must use the same metric; multiple columns are also constrained by the SQL `ORDER BY ... LIMIT k` shape.
 
-Vector indexes are derived objects with their own control plane and object
-files; they can be built late, rebuilt or dropped without affecting data
-correctness.
+Python multi-column search uses Daft's `multi_vector_search` or the low-level `vector_search_requests`:
 
-- **Generation.** A build publishes a new index generation through the metadata
-  catalog; the manifest is updated atomically (compare-and-swap) and readers
-  pick up the latest generation on their next statement. A rebuild publishes a
-  fresh generation and the old one is garbage-collected later.
-- **Drop tombstone.** Dropping with `keep_declaration=False` records an
-  `index_drop` tombstone per prefix. It implies `IndexDropped` for the builder,
-  so a stale writer cannot recreate the index, and data writes keep succeeding.
-  `declare_vector_index`, `recreate_vector_index` and
-  `rebuild_vector_index()` clear the tombstone; `gc_dropped_vector_index_objects`
-  only sweeps objects and keeps the tombstone.
-- **Epoch and caches.** Every drop or re-declare bumps the table property
-  `vector_index_epoch`. The local metadata cache, snapshot cache, L1 index cache
-  and lazy-shard cache are invalidated for the affected prefixes. Other nodes
-  observe the new epoch within `LAKESOUL_METADATA_TTL_MS` (when enabled).
-- **Read leases.** A query holds leases that pin the index commit and the data
-  files it reads, so cleanup cannot delete them underneath it. Reader leases
-  expire after `LAKESOUL_VECTOR_INDEX_LEASE_TTL_SECS` (default 300 s). The
-  native batch path uses a request-level `index_read_lease` with a 120 s TTL
-  renewed every 30 s; cancellation or a failed renewal cancels the request.
-  Physical object cleanup waits for active leases or the grace period.
-- **Garbage collection.** After each write the engine may delete superseded
-  generations older than `gc_grace_seconds` (default 3600) while keeping
-  `gc_keep_generations` (default 1). Write-path GC is amortized every
-  `LAKESOUL_INDEX_GC_EVERY` writes (default 16) unless the grace period is 0.
-- **Table drop.** `drop_table` cleans the index control plane (shard, commit,
-  lease and drop rows); it does not delete the table's object-store directory.
+```json
+[
+  {"column":"text_vec","query":"0.1,0.2","top_k":100,"weight":0.7},
+  {"column":"image_vec","query":"0.3,0.4","top_k":100,"weight":0.3}
+]
+```
 
-Semantics of index maintenance failures: a failed index build leaves the data
-committed and the index unchanged; queries fall back to an exact scan for the
-files the index does not cover.
+## 6. Partitions and hash buckets
 
-## Next
+The identity of an index shard is `(partition_desc, hash_bucket_id)`:
 
-- [Configuration](configuration.md) — index parameters, cache tiers and
-  environment variables.
-- [Benchmarks](benchmarks.md) — measured recall and throughput.
-- [Quick start](quickstart.md) — an end-to-end example.
+- every range partition and every hash bucket has its own IVF centroids and RaBitQ encoding;
+- files from different partitions are never merged into the same shard;
+- every partition of a partitioned table has its own index, which can be built/rebuilt/dropped per partition;
+- `hash_bucket_num` (SQL: `hashBucketNum`) determines the number of buckets: large tables usually use 4–16, small tables 1–2; buckets can be built and probed in parallel;
+- queries prune by partition + locate buckets, load/probe only the relevant shards, and finally merge the global top-k across buckets.
+
+Index directory:
+
+```text
+{table_path}/_vector_index/{column}/{partition}/{bucket}/
+```
+
+## 7. Supported types and limits
+
+### 7.1 Types and parameters
+
+| Item | Supported range |
+|---|---|
+| Primary key | A primary key is required; index keys are the Arrow-Row encoding of the primary-key column(s) (single or composite); the native batch path requires a single `Int64` named `id` |
+| Vector column | The Python SDK requires `FixedSizeList<Float32>`; the Rust/DataFusion read path also accepts `List` / `LargeList` floating-point arrays and some paths for `Float16` / `Float64`; exact block decoding supports fixed-size vector columns only, variable-length/complex types fall back to the reader |
+| `dim` | Must match the `FixedSizeList` length |
+| `metric` | `L2`, `IP` (`INNERPRODUCT`); cosine does not use the index |
+| `total_bits` | `1`–`9` |
+| Index mode | exact (exact rerank of candidates) and index-only (quantized distance, L2 only) |
+
+### 7.2 Limits
+
+- **Not a general-purpose vector database**: no cross-table global ANN, no GPU search, no 100% recall guarantee;
+- **Restricted SQL shapes**: only patterns such as `ORDER BY <distance> LIMIT k` are recognized; `cosine_distance`, no `LIMIT`, or an unavailable index fall back to an exact scan;
+- **Asynchronous index build**: a write returns as soon as the commit succeeds; before the build completes, queries run an exact scan over the uncovered files — correct results, but slower;
+- **Pinned snapshots/time travel** do not use the index (the index describes the latest files) and go through an exact scan;
+- **Dropping the index** does not affect data correctness; it only makes queries slower; `drop_table` only cascades the index control plane and does not delete object files;
+- **Multi-node visibility** is affected by `LAKESOUL_METADATA_TTL_MS` and the local snapshot cache (see [Configuration](configuration.md));
+- Vector columns with variable-length/complex types fall back to the reader on the exact path.
+
+### 7.3 Common errors
+
+| Error / symptom | Cause | Fix |
+|---|---|---|
+| `a vector index requires an id column` | No primary key | Specify `primary_keys` / `PRIMARY KEY` when creating the table |
+| `vector index column '...' not found` | Column name misspelled | Check the schema |
+| `dim ... does not match schema FixedSizeList size` | `dim` and column length differ | Fix `dim` |
+| `total_bits must be between 1 and 9` | Another bit width was passed | Change it to 1–9 |
+| `vector column ... must hold Float32` | Python SDK type restriction | Use `Float32` or switch to the Rust path |
+| `query vector dimension mismatch` | Wrong query-vector length | Check the query length |
+| `vector index at '...' was not resolved by the caller` | Index not built/not resolved | Build the index first, or check the shard prefix |
+| `no vector_index_columns property` | The table declared no index, or the declaration was removed on drop | Re-declare + rebuild |
+| `EXPLAIN` has no `LakeSoulVectorSearchExec` | Not pushed down | Check the SQL shape, index declaration, metric and primary key |
+| Fewer results than `top_k` | Not enough candidates after filtering, or insufficient ANN recall | Increase `nprobe` / overfetch / relax the filter |
+
+## 8. Read leases and tombstone lifecycle
+
+The index control plane is a few separate tables in PostgreSQL: `index_shard` (unique `(kind, index_prefix)`), `index_commit` (with a mutation chain), `index_lease`, `index_read_lease` (read lease), `index_drop` (drop tombstone).
+
+**Read leases**
+
+- The reader lease of an interactive single query defaults to a TTL of 300 seconds and can be overridden with `LAKESOUL_VECTOR_INDEX_LEASE_TTL_SECS`;
+- Native batch / pinned-snapshot reads use a separate `index_read_lease`: TTL 120 seconds, renewed every 30 seconds; a failed renewal cancels the batch — it is not allowed to keep producing output after losing protection;
+- A running native batch request pins the index commit and the raw data files with the read lease; **a logical drop does not cascade-delete these leases**.
+
+**Drop and tombstone**
+
+- `drop_vector_index` deletes derived indexes only: it does not touch Parquet/Vortex data files, partitions, schema, data commits, CDC tombstones or snapshots;
+- By default the declaration is removed from `vector_index_columns`; with `keep_declaration=True` the declaration is kept but `vector_index_available` is set to `false`, the planner automatically falls back to a plain scan, and `rebuild` / `declare` set it back to `true`;
+- Every drop / re-declare increments the table property `vector_index_epoch`; this process's metadata cache, snapshot cache (key includes the epoch), L1 index cache and lazy shard cache are all invalidated; other nodes see the new epoch after their next table_info refresh;
+- The `index_drop` tombstone stops old writers from rebuilding the index: `ensure_shard` returns `IndexDropped` when it sees the tombstone, and `commit_vector_build` becomes a no-op; data writes do not fail because of an index drop;
+- With `purge_files=True`, physical cleanup waits for `grace_seconds` and for active read leases to be released; with `wait_for_cleanup=False` the control plane is deleted immediately, `cleanup="deferred"` and `drop_id` are returned, and a background task continues cleaning objects; the state survives process exit and GC can be called again;
+- Explicit rebuild and physical cleanup coordinate through the same prefix lock; if cleanup finds the original drop has been superseded by a rebuild, it refuses to delete the new objects;
+- State machine: `tombstoned → control_plane_deleted → objects_pending → tombstone_retained / completed` (failure is `objects_failed`, retryable by GC);
+- `gc_dropped_vector_index_objects()` only deletes objects and keeps the tombstone; it can be run repeatedly and is idempotent;
+- `drop_table` cascades the cleanup of the index control plane (`index_shard / index_commit / index_lease / index_drop`) but does not delete object files.
+
+**Index file GC**
+
+After a write commits, superseded generations that exceed the grace period (`gc_grace_seconds`, default 1 hour) and have no active leases are reclaimed; the write path amortizes GC every `LAKESOUL_INDEX_GC_EVERY` (default 16) writes; you can also call the Rust `gc_vector_index` API explicitly to reclaim on demand.
+
+## 9. Rust API (brief)
+
+```rust
+use lakesoul_datafusion::vector_index::{
+    DropVectorIndexOptions, gc_vector_index, drop_vector_index,
+};
+
+let report = drop_vector_index(
+    &client, "docs", "default", &object_store_options,
+    DropVectorIndexOptions {
+        columns: Some(vec!["embedding".into()]),
+        keep_declaration: false,
+        purge_files: true,
+        grace: std::time::Duration::from_secs(300),
+        wait_for_cleanup: true,
+        ..Default::default()
+    },
+).await?;
+```
+
+Table-level wrapper: `lakesoul_datafusion::lakesoul_table::LakeSoulTable` provides `rebuild_vector_index()` / `drop_vector_index(options)` / `gc_vector_index(options)` and more.
+
+Crate responsibilities:
+
+- `lakesoul-vector`: IVF / RaBitQ, segments, mutations, commits;
+- `lakesoul-io`: shard builder, search, cache, pk locator;
+- `lakesoul-metadata`: index catalog, leases, GC.

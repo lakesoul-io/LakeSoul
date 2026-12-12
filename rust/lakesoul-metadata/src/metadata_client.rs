@@ -589,6 +589,123 @@ async fn commit_data_commits_in_transaction(
     Ok(commit_ids)
 }
 
+fn table_info_from_row(row: &tokio_postgres::Row) -> TableInfo {
+    TableInfo {
+        table_id: row.get(0),
+        table_name: row.get(1),
+        table_path: row.get(2),
+        table_schema: row.get(3),
+        table_schema_arrow_ipc: row.get::<_, Option<Vec<u8>>>(4).unwrap_or_default(),
+        table_schema_arrow_ipc_json_hash: row
+            .get::<_, Option<String>>(5)
+            .unwrap_or_default(),
+        properties: row.get::<_, serde_json::Value>(6).to_string(),
+        partitions: row.get(7),
+        table_namespace: row.get(8),
+        domain: row.get(9),
+        creator: row.get::<_, Option<String>>(10).unwrap_or_default(),
+        pg_schema: row
+            .get::<_, Option<String>>(11)
+            .filter(|schema| !schema.is_empty())
+            .filter(|schema| schema != crate::PUBLIC_PG_SCHEMA)
+            .unwrap_or_default(),
+    }
+}
+
+fn partition_info_from_row(
+    row: &tokio_postgres::Row,
+) -> Result<(PartitionInfo, Vec<uuid::Uuid>)> {
+    let ids: Vec<uuid::Uuid> = row.get(4);
+    let partition = PartitionInfo {
+        table_id: row.get(0),
+        partition_desc: row.get(1),
+        version: row.get(2),
+        commit_op: CommitOp::from_str_name(row.get(3)).ok_or_else(|| {
+            LakeSoulMetaDataError::Internal("unknown partition commit_op".into())
+        })? as i32,
+        snapshot: ids
+            .iter()
+            .map(|id| {
+                let (high, low) = id.as_u64_pair();
+                entity::Uuid { high, low }
+            })
+            .collect(),
+        timestamp: row.get(5),
+        expression: row.get::<_, Option<String>>(6).unwrap_or_default(),
+        domain: row.get(7),
+        pinned: row.get(8),
+    };
+    Ok((partition, ids))
+}
+
+async fn load_commit_infos(
+    tx: &tokio_postgres::Transaction<'_>,
+    table_id: &str,
+    partition_desc: &str,
+    ids: &[uuid::Uuid],
+) -> Result<Vec<DataCommitInfo>> {
+    let commit_rows = tx
+        .query(
+            "select commit_id, file_ops, commit_op, timestamp, committed, domain, pinned \
+             from data_commit_info where table_id = $1 and partition_desc = $2 \
+                and commit_id = any($3) order by array_position($3, commit_id)",
+            &[&table_id, &partition_desc, &ids],
+        )
+        .await?;
+    if commit_rows.len() != ids.len() {
+        return Err(LakeSoulMetaDataError::CommitConflict(format!(
+            "partition snapshot '{table_id}'/{partition_desc} references missing data commits"
+        )));
+    }
+    let mut commits = Vec::with_capacity(commit_rows.len());
+    for row in commit_rows {
+        let (high, low) = row.get::<_, uuid::Uuid>(0).as_u64_pair();
+        commits.push(DataCommitInfo {
+            table_id: table_id.to_string(),
+            partition_desc: partition_desc.to_string(),
+            commit_id: Some(entity::Uuid { high, low }),
+            file_ops: row
+                .get::<_, Vec<DataFileOp>>(1)
+                .iter()
+                .map(DataFileOp::as_proto_data_file_op)
+                .collect::<Result<Vec<_>>>()?,
+            commit_op: CommitOp::from_str_name(row.get(2)).ok_or_else(|| {
+                LakeSoulMetaDataError::Internal("unknown data commit_op".into())
+            })? as i32,
+            timestamp: row.get(3),
+            committed: row.get(4),
+            domain: row.get(5),
+            pinned: row.get(6),
+        });
+    }
+    Ok(commits)
+}
+
+/// Match existing MOR file semantics: later deletes suppress earlier adds,
+/// then restore partition snapshot commit order.
+fn active_files_from_commits(
+    commits: &[DataCommitInfo],
+    partition: &PartitionInfo,
+) -> Result<Vec<DataFileInfo>> {
+    let mut deleted = HashSet::new();
+    let mut active = Vec::new();
+    for commit in commits.iter().rev() {
+        for operation in commit.file_ops.iter().rev() {
+            match operation.file_op() {
+                entity::FileOp::Del => {
+                    deleted.insert(&operation.path);
+                }
+                entity::FileOp::Add if !deleted.contains(&operation.path) => {
+                    active.push(DataFileInfo::compose(commit, operation, partition)?);
+                }
+                entity::FileOp::Add => {}
+            }
+        }
+    }
+    active.reverse();
+    Ok(active)
+}
+
 /// One coherent primary PostgreSQL view used for an entire batch request.
 /// File paths are immutable snapshot inputs; before reading index objects,
 /// acquire `IndexReadLeaseGuard` for the exact `index_views` commit IDs.
@@ -601,6 +718,34 @@ pub struct VectorBatchMetadata {
         String,
         crate::index_catalog::IndexCommitView<crate::index_catalog::VectorSegmentEntry>,
     >,
+}
+
+/// Lightweight head of one vector batch snapshot.
+///
+/// The native batch path prepares a full snapshot (data file list, index
+/// segment descriptors, read leases) before it can answer a search. Re-reading
+/// that heavy metadata on every query makes the per-query cost grow with the
+/// number of data commits a long upsert stream has produced. This compact view
+/// is the cache key: partitions, per-shard commit identities and the vector
+/// index epoch decide whether a previously prepared snapshot is still current.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VectorBatchHeads {
+    pub table_id: String,
+    pub table_path: String,
+    pub schema_identity: String,
+    pub epoch: i64,
+    pub available: bool,
+    pub partitions: Vec<(String, i32)>,
+    pub shards: std::collections::BTreeMap<String, VectorBatchShardHead>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VectorBatchShardHead {
+    pub commit_id: i64,
+    pub generation: u64,
+    pub version: u64,
+    pub mutation_head: Option<String>,
+    pub mutation_records: u32,
 }
 
 /// Observable result of a metadata commit.
@@ -4040,6 +4185,70 @@ impl MetaDataClient {
         }
     }
 
+    /// Freeze one partition's snapshot at a published partition version.
+    ///
+    /// Read-only and primary-only, like [`Self::vector_batch_metadata`]. When
+    /// `version` is not an exact published version the closest earlier version
+    /// is used; the actual version is reported in `partitions[0].version`.
+    /// Returns `None` when the table is missing or the partition has no version
+    /// at or before `version`. Missing commit descriptors fail with a snapshot
+    /// conflict so callers (e.g. bounded vector catch-up) can fall back to the
+    /// full head path instead of publishing a partial proof.
+    pub async fn vector_partition_snapshot_at_version(
+        &self,
+        table_id: &str,
+        partition_desc: &str,
+        version: i32,
+    ) -> Result<Option<VectorBatchMetadata>> {
+        self.vector_index_catalog().ensure_tables().await?;
+        let client = self.client.lock().await.primary_only();
+        let mut conn = client.get(QueryType::RW).await?;
+        let tx = conn
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await?;
+        let Some(table_row) = tx
+            .query_opt(
+                "select table_id, table_name, table_path, table_schema, \
+                    table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash, \
+                    properties, partitions, table_namespace, domain, creator, pg_schema \
+             from table_info where table_id = $1",
+                &[&table_id],
+            )
+            .await?
+        else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let table_info = table_info_from_row(&table_row);
+        let Some(row) = tx
+            .query_opt(
+                "select table_id, partition_desc, version, commit_op, snapshot, \
+                        timestamp, expression, domain, pinned \
+                 from partition_info where table_id = $1 and partition_desc = $2 \
+                    and version <= $3 order by version desc limit 1",
+                &[&table_id, &partition_desc, &version],
+            )
+            .await?
+        else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let (partition, ids) = partition_info_from_row(&row)?;
+        let commits =
+            load_commit_infos(&tx, table_id, &partition.partition_desc, &ids).await?;
+        let data_files = active_files_from_commits(&commits, &partition)?;
+        tx.commit().await?;
+        Ok(Some(VectorBatchMetadata {
+            table_info,
+            partitions: vec![partition],
+            data_files,
+            index_views: HashMap::new(),
+        }))
+    }
+
     /// Freeze properties/schema, latest partition snapshots, their active
     /// files, and current non-dropped vector commits in one primary snapshot.
     /// This does not use metadata TTL caches or a read replica. Index object
@@ -4099,80 +4308,10 @@ impl MetaDataClient {
         let mut partitions = Vec::with_capacity(rows.len());
         let mut data_files = Vec::new();
         for row in rows {
-            let ids: Vec<uuid::Uuid> = row.get(4);
-            let partition = PartitionInfo {
-                table_id: row.get(0),
-                partition_desc: row.get(1),
-                version: row.get(2),
-                commit_op: CommitOp::from_str_name(row.get(3)).ok_or_else(|| {
-                    LakeSoulMetaDataError::Internal("unknown partition commit_op".into())
-                })? as i32,
-                snapshot: ids
-                    .iter()
-                    .map(|id| {
-                        let (high, low) = id.as_u64_pair();
-                        entity::Uuid { high, low }
-                    })
-                    .collect(),
-                timestamp: row.get(5),
-                expression: row.get::<_, Option<String>>(6).unwrap_or_default(),
-                domain: row.get(7),
-                pinned: row.get(8),
-            };
-            let commit_rows = tx.query(
-                "select commit_id, file_ops, commit_op, timestamp, committed, domain, pinned \
-                 from data_commit_info where table_id = $1 and partition_desc = $2 \
-                    and commit_id = any($3) order by array_position($3, commit_id)",
-                &[&table_id, &partition.partition_desc, &ids],
-            ).await?;
-            if commit_rows.len() != ids.len() {
-                return Err(LakeSoulMetaDataError::CommitConflict(format!(
-                    "partition snapshot '{}'/{} references missing data commits",
-                    table_id, partition.partition_desc
-                )));
-            }
-            let mut commits = Vec::with_capacity(commit_rows.len());
-            for row in commit_rows {
-                let (high, low) = row.get::<_, uuid::Uuid>(0).as_u64_pair();
-                commits.push(DataCommitInfo {
-                    table_id: table_id.to_string(),
-                    partition_desc: partition.partition_desc.clone(),
-                    commit_id: Some(entity::Uuid { high, low }),
-                    file_ops: row
-                        .get::<_, Vec<DataFileOp>>(1)
-                        .iter()
-                        .map(DataFileOp::as_proto_data_file_op)
-                        .collect::<Result<Vec<_>>>()?,
-                    commit_op: CommitOp::from_str_name(row.get(2)).ok_or_else(|| {
-                        LakeSoulMetaDataError::Internal("unknown data commit_op".into())
-                    })? as i32,
-                    timestamp: row.get(3),
-                    committed: row.get(4),
-                    domain: row.get(5),
-                    pinned: row.get(6),
-                });
-            }
-            // Match existing MOR file semantics: later deletes suppress
-            // earlier adds, then restore partition snapshot commit order.
-            let mut deleted = HashSet::new();
-            let mut active = Vec::new();
-            for commit in commits.iter().rev() {
-                for operation in commit.file_ops.iter().rev() {
-                    match operation.file_op() {
-                        entity::FileOp::Del => {
-                            deleted.insert(&operation.path);
-                        }
-                        entity::FileOp::Add if !deleted.contains(&operation.path) => {
-                            active.push(DataFileInfo::compose(
-                                commit, operation, &partition,
-                            )?);
-                        }
-                        entity::FileOp::Add => {}
-                    }
-                }
-            }
-            active.reverse();
-            data_files.extend(active);
+            let (partition, ids) = partition_info_from_row(&row)?;
+            let commits =
+                load_commit_infos(&tx, table_id, &partition.partition_desc, &ids).await?;
+            data_files.extend(active_files_from_commits(&commits, &partition)?);
             partitions.push(partition);
         }
         let index_views =
@@ -4184,6 +4323,107 @@ impl MetaDataClient {
             partitions,
             data_files,
             index_views,
+        }))
+    }
+
+    /// Read the compact head of a vector batch table (see [`VectorBatchHeads`]).
+    ///
+    /// One short read-only transaction: table identity, partition versions and
+    /// the current commit of every vector shard, without the segment JSON lists
+    /// that make [`Self::vector_batch_metadata`] expensive on long indexes.
+    pub async fn vector_batch_heads(
+        &self,
+        table_id: &str,
+    ) -> Result<Option<VectorBatchHeads>> {
+        let client = self.client.lock().await.primary_only();
+        let mut conn = client.get(QueryType::RO).await?;
+        let tx = conn
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+            .read_only(true)
+            .start()
+            .await?;
+        let Some(row) = tx
+            .query_opt(
+                "select table_path, properties, table_schema,                     table_schema_arrow_ipc_json_hash                  from table_info where table_id = $1",
+                &[&table_id],
+            )
+            .await?
+        else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let table_path: String = row.get(0);
+        let properties: serde_json::Value = row.get(1);
+        let table_schema: String = row.get(2);
+        let schema_hash: Option<String> = row.get(3);
+        let epoch = match properties.get("vector_index_epoch") {
+            None => 0,
+            Some(serde_json::Value::Number(number)) => {
+                number.as_i64().unwrap_or_default()
+            }
+            Some(serde_json::Value::String(raw)) => {
+                raw.parse::<i64>().unwrap_or_default()
+            }
+            Some(_) => 0,
+        };
+        let available = match properties
+            .get("vector_index_available")
+            .and_then(serde_json::Value::as_bool)
+        {
+            Some(flag) => flag,
+            None => {
+                let deferred = ["vector_index_maintenance", "index_maintenance"]
+                    .iter()
+                    .filter_map(|key| {
+                        properties.get(*key).and_then(serde_json::Value::as_str)
+                    })
+                    .any(|mode| mode.eq_ignore_ascii_case("deferred"));
+                !deferred
+            }
+        };
+        let partitions = tx
+            .query(
+                "select distinct on (partition_desc) partition_desc, version                  from partition_info where table_id = $1                  order by partition_desc, version desc",
+                &[&table_id],
+            )
+            .await?
+            .into_iter()
+            .map(|row| (row.get::<_, String>(0), row.get::<_, i32>(1)))
+            .collect::<Vec<_>>();
+        let prefix_root = format!(
+            "{}/_vector_index/",
+            crate::index_catalog::normalize_index_prefix(&table_path)
+        );
+        let rows = tx
+            .query(
+                "select s.index_prefix, c.commit_id, c.generation, c.version,                     c.mutation_head, c.mutation_records                  from public.index_shard s join lateral (                     select commit_id, generation, version, mutation_head,                         mutation_records                     from public.index_commit ci                     where ci.shard_id = s.shard_id and ci.superseded_at is null                     order by ci.generation desc, ci.version desc limit 1                  ) c on true                  where s.kind = 'vector'                    and left(s.index_prefix, length($1)) = $1",
+                &[&prefix_root],
+            )
+            .await?;
+        let mut shards = std::collections::BTreeMap::new();
+        for row in rows {
+            shards.insert(
+                row.get::<_, String>(0),
+                VectorBatchShardHead {
+                    commit_id: row.get(1),
+                    generation: u64::try_from(row.get::<_, i64>(2)).unwrap_or_default(),
+                    version: u64::try_from(row.get::<_, i64>(3)).unwrap_or_default(),
+                    mutation_head: row.get(4),
+                    mutation_records: u32::try_from(row.get::<_, i32>(5))
+                        .unwrap_or_default(),
+                },
+            );
+        }
+        tx.commit().await?;
+        Ok(Some(VectorBatchHeads {
+            table_id: table_id.to_string(),
+            table_path,
+            schema_identity: schema_hash.unwrap_or(table_schema),
+            epoch,
+            available,
+            partitions,
+            shards,
         }))
     }
 

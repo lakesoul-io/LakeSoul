@@ -138,7 +138,8 @@ impl OptimizerRule for VectorSearchPushdownRule {
                 // block has staged rows for this table, leave the plan alone so
                 // the exact scan answers (it sees them, ordered).
                 if let LogicalPlan::TableScan(scan) = target.as_ref()
-                    && crate::write_mode::table_source_has_staged_writes(&scan.source)
+                    && (crate::write_mode::table_source_has_staged_writes(&scan.source)
+                        || crate::write_mode::table_source_is_pinned_read(&scan.source))
                 {
                     return Ok(Transformed::no(plan));
                 }
@@ -180,6 +181,19 @@ fn detect(
         },
         _ => return None,
     };
+    // An OFFSET changes which slice of the ordered rows the plan returns.
+    // The marker only describes the candidate window (top_k rows), and the
+    // index-only path drops the sort/limit above the scan, so rewriting here
+    // would silently return the first `fetch` rows instead of the offset
+    // slice. Leave OFFSET plans to the regular exact scan.
+    if let LogicalPlan::Limit(limit) = plan
+        && limit
+            .skip
+            .as_ref()
+            .is_some_and(|skip| !matches!(fetch_value(Some(skip)), Some(0)))
+    {
+        return None;
+    }
     let top_k = sort.fetch.or_else(|| fetch_value(limit_fetch))?;
     if top_k == 0 {
         return None;
@@ -363,6 +377,33 @@ fn table_has_vector_index(
         || !vector_index_available(&info.properties)
     {
         return false;
+    }
+    // CDC tables keep merge-on-read semantics: verified vector maintenance
+    // refuses to publish for them, so an index-only ordered scan could ask for
+    // shards that never exist. Keep the exact distance sort (and the regular
+    // MOR scan) instead of rewriting the plan.
+    if let Ok(properties) = serde_json::from_str::<serde_json::Value>(&info.properties) {
+        let cdc = properties.get("use_cdc").is_some_and(|value| match value {
+            serde_json::Value::Bool(value) => *value,
+            serde_json::Value::String(value) => value == "true",
+            _ => false,
+        });
+        let change_column = properties
+            .get("lakesoul_cdc_change_column")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|column| !column.is_empty());
+        // An inline (non-worker-owned) CDC table still builds its index in the
+        // write call, and the candidate path drops tombstones. Only the
+        // worker-owned shapes refuse to publish for CDC tables, so only those
+        // must keep the exact sort.
+        let worker_owned = properties
+            .get("vector_index_maintenance")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"))
+            || crate::vector_maintenance::balanced_policy_enabled(&info.properties);
+        if (cdc || change_column) && worker_owned {
+            return false;
+        }
     }
     let Ok(configs) = parse_vector_index_from_table_properties(&info.properties) else {
         return false;
