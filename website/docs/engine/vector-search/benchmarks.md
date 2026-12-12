@@ -270,7 +270,7 @@ SIFT 100k → 600k, 1000 rounds × (1500 upserts: 1000 override + 500 append), d
 | Auto-GC | 7,330 passes, objects_deleted=0 (history budget + same-generation exclusion) |
 | Peak maps | 1,349 (vs 26k–63k at the same stage before the mmap fix) |
 
-Full percentiles, GC logs and JSON are in results document §67.5 and `vector_upsert_bench_artifacts/sift_1000r_deferred_fixed.json`.
+Full percentiles, GC logs and the raw JSON were captured by the benchmark run; the raw artifacts are archived outside the repository.
 
 ## 6. Cache and mmap (latest)
 
@@ -288,6 +288,6 @@ Full percentiles, GC logs and JSON are in results document §67.5 and `vector_up
 
 ## 8. Raw data
 
-- Four datasets: `rust/lakesoul-datafusion/benches/vector_upsert_bench_artifacts/dataset_benchmarks_20261212/` (`deep/sift/glove/gist.jsonl`, `glove_nprobe_64_128.jsonl`, manifests and `summary.json`);
-- 1000-round run: `sift_1000r_deferred_fixed.json` in the same directory; analysis in `benches/vector_cluster_local_maintenance_results_20261209.md` §67.5/§67.8;
-- tables, MinIO prefixes and local caches are cleaned after each run; the raw JSONL stays in the repository artifacts directory.
+- Raw benchmark JSON/JSONL artifacts are not committed to the repository; they are archived with the benchmark run.
+- The four-dataset and 1000-round results on this page were produced with the tracked bench sources in `rust/lakesoul-datafusion/benches/` (`vector_upsert_bench.rs`, `vector_rebuild_bench.rs`, `text_index_bench.rs`); rerun those binaries to regenerate the raw files.
+- Each run cleans its PG tables, MinIO prefixes and local caches before finishing.

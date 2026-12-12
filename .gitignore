@@ -125,8 +125,11 @@ rust/lakesoul-vector/ann-benchmarks/
 # Process-level vector SSD cache (defaults to the working directory)
 /lakesoul_cache_dir/
 
-# Generated local benchmark working directory (tracked bench sources/results stay tracked)
-/rust/lakesoul-datafusion/benches/
+# Generated benchmark outputs (the 6 tracked .rs bench sources stay in git;
+# result JSON/JSONL and design/result markdown are archived outside the repo)
+/rust/lakesoul-datafusion/benches/**/*.json
+/rust/lakesoul-datafusion/benches/**/*.jsonl
+/rust/lakesoul-datafusion/benches/**/*.md
 
 # Local ANN benchmark data/outputs (not published)
 python/examples/vector-search/ann_hdf5_bench/

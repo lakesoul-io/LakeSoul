@@ -270,7 +270,7 @@ SIFT 100k → 600k，1000 轮 ×（1500 upsert：1000 override + 500 append）�
 | auto-GC | 7,330 次 pass，objects_deleted=0（history 预算 + same-generation 排除） |
 | maps 峰值 | 1,349（mmap 修复前同阶段 2.6–6.3 万） |
 
-完整分位数、GC 日志与 JSON 见结果文档 §67.5 与 `vector_upsert_bench_artifacts/sift_1000r_deferred_fixed.json`。
+完整分位数、GC 日志与原始 JSON 由 benchmark 运行采集，原始文件归档在仓库外。
 
 ## 6. 缓存与 mmap（最新）
 
@@ -288,6 +288,6 @@ SIFT 100k → 600k，1000 轮 ×（1500 upsert：1000 override + 500 append）�
 
 ## 8. 原始数据
 
-- 四数据集：`rust/lakesoul-datafusion/benches/vector_upsert_bench_artifacts/dataset_benchmarks_20261212/`（`deep/sift/glove/gist.jsonl`、`glove_nprobe_64_128.jsonl`、`manifest.json`、`summary.json`）；
-- 1000 轮长稳：同目录 `sift_1000r_deferred_fixed.json`，分析见 `benches/vector_cluster_local_maintenance_results_20261209.md` §67.5/§67.8；
-- 每组运行后已清理 PG 表、MinIO prefix 与本地 cache；原始 JSONL 保留在仓库 artifacts 目录。
+- 原始 benchmark JSON/JSONL 不提交到仓库，而是与 benchmark 运行一起归档；
+- 本页的四数据集与 1000 轮长稳结果由仓库内保留的 bench 源码（`rust/lakesoul-datafusion/benches/` 下的 `vector_upsert_bench.rs`、`vector_rebuild_bench.rs`、`text_index_bench.rs`）产生；需要原始文件时重跑这些 bench 即可；
+- 每组运行结束后都会清理 PG 表、MinIO prefix 与本地 cache。
