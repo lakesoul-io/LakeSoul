@@ -75,15 +75,59 @@ Lowering glove's nprobe to 64/128 brings batch QPS back to 1679–1880/1298–14
 | glove-200 | 1,183,514 | 200 | IP / yes | 1024 | 7 | **64, 128 (recommended); 512 (reference)** | 10000 |
 | gist-960 | 1,000,000 | 960 | L2 / no | 256 | 7 | 64 | 1000 |
 
-### 2.3 Measurement
+### 2.3 Configuration and thread counts
+
+**Run semantics**
+
+| Parameter | Value | Notes |
+|---|---|---|
+| Host | 16 vCPU / ~60 GiB / no swap | shared host |
+| Table format | Vortex, `hash_bucket_num=4`, primary key `id` | four parallel shards |
+| Index maintenance | `vector_index_maintenance=deferred`, `vector_maintenance_mode=balanced` | explicit `build_table_index(rebuild=True)` (publishes proof) before queries |
+| nlist / bits | see 2.2 (deep/glove nlist=1024, sift/gist nlist=256; bits=7) | build parameters |
+| nprobe | deep 32/64; sift 64; gist 64; glove 64/128/256/512 | one fixed nprobe per label |
+| top_k | 100 | all queries |
+| exact_overfetch | 1 | exact-rerank candidate multiplier |
+| single queries | 20 (`BENCH_SINGLE_NQ=20`) | includes the cold first call, no hidden warmup |
+| batch_nq | deep/sift/glove 10000; gist 1000 | one native call |
+| batch percentiles | 100-query chunks (`CHUNK_NQ=100`) after the full timing call | not per-query latency inside one batch |
+
+**Threads and processes**
+
+| Component | Threads/concurrency | Notes |
+|---|---|---|
+| Benchmark supervisor | one process | sequences dataset → API → rerank → nprobe |
+| setup/build/query workers | one child per stage | fresh process and owned cache per label |
+| Python numeric threads | `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1` | avoids BLAS threads polluting latency |
+| native batch `parallelism` | 16 (`BENCH_PARALLELISM` default) | `session.batch_search(..., parallelism=16)` |
+| python/datafusion single | sequential per-query calls | one query at a time; the query itself uses the session default parallelism |
+| pgwire server | `--worker-threads 4`, separate process/connection | benchmark uses owned ports for pgwire and metrics |
+| DataFusion SQL path | session default target partitions | this page does not override DataFusion threads |
+
+**Cache and environment** (reset for every query label)
+
+| Variable | Value |
+|---|---|
+| `LAKESOUL_VECTOR_MEMORY_BYTES` | 512MiB (L1) |
+| `LAKESOUL_INDEX_SSD_BYTES` | 1GiB (L2) |
+| `LAKESOUL_CACHE` / `LAKESOUL_CACHE_SIZE` | 1 / 1GiB (general LakeSoul cache, not vector L1/L2) |
+| `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` | 4GiB |
+| `LAKESOUL_VECTOR_LAZY_INDEX` | auto |
+| `LAKESOUL_VECTOR_EX_CODES` | 1 |
+| `LAKESOUL_VECTOR_CACHE` | 1 (build/query stages) |
+| `PYTHONPATH` | `python/src` (locally rebuilt extension) |
+
+**Isolation and cleanup**: one dataset at a time, with its own scratch root and pgwire/metrics ports; no concurrent performance jobs; every label uses a fresh process and an empty cache (the build-cache index-cache is copied in as warm data); PG tables, MinIO prefixes and local caches are removed after the run.
+
+### 2.4 Measurement
 
 - `top_k=100`; recall@100 against the HDF5 ground truth;
 - **single**: 20 real queries through the per-query API; reports p50/p90/p99 and QPS (including the cold first query);
 - **batch**: one native call for the whole query set; QPS = nq / wall; p50/p90/p99 are chunk-normalized harness samples;
 - every run uses its own process/scratch/ports; queries start right after the build; tables and objects are cleaned afterwards;
-- all three APIs run index/exact; deep uses nprobe=32/64, glove additionally compares nprobe 64/128 (index), gist uses 64.
+- all three APIs run index/exact; deep uses nprobe=32/64, glove additionally compares nprobe 64/128/256 (index), gist uses 64.
 
-### 2.4 Reproduce
+### 2.5 Reproduce
 
 ```bash
 export LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_bench?stringtype=unspecified'

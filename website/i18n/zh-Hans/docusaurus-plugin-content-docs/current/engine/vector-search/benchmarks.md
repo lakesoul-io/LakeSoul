@@ -75,15 +75,59 @@ SPDX-License-Identifier: Apache-2.0
 | glove-200 | 1,183,514 | 200 | IP / 是 | 1024 | 7 | **64、128（推荐）；512（参考）** | 10000 |
 | gist-960 | 1,000,000 | 960 | L2 / 否 | 256 | 7 | 64 | 1000 |
 
-### 2.3 测量口径
+### 2.3 配置参数与线程数
+
+**运行语义**
+
+| 参数 | 取值 | 说明 |
+|---|---|---|
+| 机器 | 16 vCPU / ~60 GiB / 无 swap | 非独占宿主机 |
+| 表格式 | Vortex，`hash_bucket_num=4`，主键 `id` | 4 个 shard 并行单元 |
+| 索引维护 | `vector_index_maintenance=deferred`、`vector_maintenance_mode=balanced` | 查询前显式 `build_table_index(rebuild=True)`（发布 proof） |
+| nlist / bits | 见 2.2（deep/glove nlist=1024，sift/gist nlist=256；bits=7） | 构建参数 |
+| nprobe | deep 32/64；sift 64；gist 64；glove 64/128/256/512 | 每个 label 固定一个 nprobe |
+| top_k | 100 | 所有查询 |
+| exact_overfetch | 1 | exact rerank 的候选倍数 |
+| single 条数 | 20（`BENCH_SINGLE_NQ=20`） | 含第一条冷查询，无隐藏 warmup |
+| batch_nq | deep/sift/glove 10000；gist 1000 | 一次 native 调用 |
+| batch 分位采样 | 每 100 条一组（`CHUNK_NQ=100`），在完整 timing 之后单独调用 | 不是单次 batch 内逐 query 延迟 |
+
+**线程与进程**
+
+| 组件 | 线程/并发 | 说明 |
+|---|---|---|
+| 基准主进程 | 1 个 supervisor | 顺序执行 dataset → API → rerank → nprobe |
+| setup/build/query worker | 每个阶段独立子进程 | 每 label 新进程，独占 cache 目录 |
+| Python 数值线程 | `OMP_NUM_THREADS=1`、`OPENBLAS_NUM_THREADS=1` | 避免 BLAS 线程干扰延迟测量 |
+| native batch `parallelism` | 16（`BENCH_PARALLELISM` 默认） | `session.batch_search(..., parallelism=16)` |
+| python/datafusion single | 逐条顺序调用 | 不并行发多条 query；单条内部使用 session 默认并行度 |
+| pgwire 服务端 | `--worker-threads 4`，独立进程/连接 | benchmark 用自己的端口与 metrics 端口 |
+| DataFusion SQL 路径 | session 默认 target partitions | 本页没有额外覆盖 DataFusion 线程配置 |
+
+**缓存与环境变量**（每个 query label 重新设置）
+
+| 变量 | 取值 |
+|---|---|
+| `LAKESOUL_VECTOR_MEMORY_BYTES` | 512MiB（L1） |
+| `LAKESOUL_INDEX_SSD_BYTES` | 1GiB（L2） |
+| `LAKESOUL_CACHE` / `LAKESOUL_CACHE_SIZE` | 1 / 1GiB（LakeSoul 通用缓存，非向量 L1/L2） |
+| `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` | 4GiB |
+| `LAKESOUL_VECTOR_LAZY_INDEX` | auto |
+| `LAKESOUL_VECTOR_EX_CODES` | 1 |
+| `LAKESOUL_VECTOR_CACHE` | 1（build/query 阶段） |
+| `PYTHONPATH` | `python/src`（使用本机重建的扩展） |
+
+**隔离与清理**：每个数据集单独一次运行，独立 scratch root、pgwire/metrics 端口；同一时间只跑一个性能任务；每个 label 使用 fresh 进程和空 cache（build-cache 的 index-cache 会复制进来作为预热）；运行后删除 PG 表、MinIO prefix 与本地 cache。
+
+### 2.4 测量口径
 
 - `top_k=100`；recall@100 对 HDF5 ground truth；
 - **single**：20 条真实查询逐条 API 调用，报告 p50/p90/p99、QPS（含首条冷启动）；
 - **batch**：一次 native 调用处理全部 query；QPS = nq / wall；p50/p90/p99 由 harness 按 chunk 归一化采样；
 - 每次运行独立进程/scratch/端口；构建后立即跑查询，清理表与对象；
-- 三个 API 各跑 index/exact；deep 跑 nprobe=32/64，glove 补充 64/128 nprobe 对照（index），gist 跑 64。
+- 三个 API 各跑 index/exact；deep 跑 nprobe=32/64，glove 补充 64/128/256 nprobe 对照（index），gist 跑 64。
 
-### 2.4 复现命令
+### 2.5 复现命令
 
 ```bash
 export LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_bench?stringtype=unspecified'
