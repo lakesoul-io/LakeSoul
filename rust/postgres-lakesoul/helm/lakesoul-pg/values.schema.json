@@ -88,7 +88,21 @@
         "includeMirrorNamespace": { "type": "boolean" },
         "mirrorNamespace": { "type": "string" },
         "l0FileNumLimit": { "type": "integer", "minimum": 1 },
-        "threads": { "type": "integer", "minimum": 2 }
+        "threads": { "type": "integer", "minimum": 2 },
+        "cache": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingClaim": { "type": "string" },
+            "storageClassName": { "type": "string" },
+            "size": { "type": "string" },
+            "accessModes": {
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "path": { "type": "string" }
+          }
+        }
       }
     },
     "auth": {

@@ -712,28 +712,24 @@ fn multi_join_has_theta_edge(view: &MultiJoinView) -> bool {
 
 /// The key sets a keyed multi-join reads through a narrow join-key index: a
 /// NULL-safe edge keeps NULLs, and a computed key has no source column to
-/// look up directly.
+/// look up directly.  A plain edge whose keys are a prefix of the target
+/// source's primary key needs no index: the walk probes the source's own
+/// PK locator directly (one lookup instead of index + PK lookup, and no
+/// per-refresh index maintenance).
 fn multi_join_index_specs(
     view: &MultiJoinView,
     edges: &[MultiJoinEdge],
 ) -> Vec<MultiJoinIndexSpec> {
-    let needs_index = view.null_safe
-        || view
-            .keys
-            .iter()
-            .any(|key| key.left_expr.is_some() || key.right_expr.is_some())
-        || edges.iter().any(|edge| {
-            // A plain non-PK edge cannot use the source's primary-key index;
-            // without a narrow join-key index the generic probe scans every
-            // bucket.  Keep one index for those edges too.
-            edge.left_keys != view.sources[edge.left].primary_keys
-                || edge.right_keys != view.sources[edge.right].primary_keys
-        });
-    if !needs_index {
-        return Vec::new();
-    }
     let mut specs: Vec<MultiJoinIndexSpec> = Vec::new();
     let mut push = |source: usize, keys: &[String], exprs: &[String]| {
+        let primary_keys = &view.sources[source].primary_keys;
+        let plain_pk_prefix = !keys.is_empty()
+            && keys.len() <= primary_keys.len()
+            && keys.iter().zip(primary_keys).all(|(key, pk)| key == pk)
+            && exprs.iter().all(|expr| expr.is_empty());
+        if plain_pk_prefix {
+            return;
+        }
         if specs
             .iter()
             .any(|spec| spec.source == source && spec.keys == keys)
@@ -870,6 +866,37 @@ impl IvmRuntime {
                 contribution = contribution.filter(keep)?;
             }
         }
+        // Prune the index's partition groups by the plain key columns the
+        // contribution already carries: the encoded binary key cannot prune
+        // on its own, and listing every group costs one metadata query (and
+        // one file open per group at execution) per partition.
+        let restriction = {
+            let plain_keys = spec
+                .keys
+                .iter()
+                .zip(&spec.exprs)
+                .filter(|(_, expr)| expr.is_empty())
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            let key = super::keyed_plan::PkLookupKey::Columns {
+                input_columns: plain_keys.clone(),
+                table_columns: plain_keys,
+                null_safe: false,
+            };
+            match super::keyed_plan::partition_pairs_for_key(
+                &key,
+                &index.range_partition_columns,
+                contribution.schema().as_arrow(),
+            ) {
+                Some(pairs) => {
+                    let batches = contribution.clone().collect().await?;
+                    super::keyed_plan::partition_restriction_from_batches(
+                        &batches, &pairs,
+                    )
+                }
+                None => None,
+            }
+        };
         let contribution = super::joins::encode_join_key_frame(
             context,
             contribution,
@@ -889,7 +916,15 @@ impl IvmRuntime {
             } else {
                 1
             };
-        let groups = index.current_groups(&self.client).await?;
+        let (groups, prepruned) = match &restriction {
+            Some(restriction) => (
+                index
+                    .current_groups_for_partitions(&self.client, restriction)
+                    .await?,
+                true,
+            ),
+            None => (index.current_groups(&self.client).await?, false),
+        };
         let groups = groups_by_bucket(groups, bucket_count);
         let provider = IvmLookupTable::binary(
             contribution,
@@ -900,6 +935,11 @@ impl IvmRuntime {
             true,
             Vec::new(),
         );
+        let provider = if prepruned {
+            provider.with_prepruned_groups()
+        } else {
+            provider
+        };
         let frame = provider.into_dataframe(context).await?;
         let pks = frame
             .select(
@@ -1297,7 +1337,7 @@ impl IvmRuntime {
         let context = refresh_session();
         for (spec, index) in &index_states {
             let source = &view.sources[spec.source];
-            if index.current_files(&self.client).await?.is_empty() {
+            if !index.has_current_files(&self.client).await? {
                 let current = filter_deletes(
                     self.current_table_frame(&context, source)?,
                     change_column(source),
@@ -1517,22 +1557,77 @@ impl IvmRuntime {
             // Read the old tuples of the changed source identities through
             // the MV primary-key lookup.  The same keyed rows written by this
             // epoch are also the replay guard, so no full MV scan is needed.
+            //
+            // The lookup key is extended with the MV identity columns the
+            // join equalities tie to the changed source's PK columns.  Every
+            // MV tuple satisfies those equalities, so the extra columns do
+            // not change the match, but they carry the MV bucket columns
+            // (source 0's identity prefix) into keys whose source is not
+            // source 0, letting the lookup route to one bucket instead of
+            // opening every MV file.
+            let mut equivalence_classes: Vec<Vec<(usize, String)>> = Vec::new();
+            for key in &view.keys {
+                if key.left_expr.is_some() || key.right_expr.is_some() {
+                    continue;
+                }
+                let left = (key.left_source, key.left_column.clone());
+                let right = (key.right_source, key.right_column.clone());
+                let left_at = equivalence_classes
+                    .iter()
+                    .position(|class| class.contains(&left));
+                let right_at = equivalence_classes
+                    .iter()
+                    .position(|class| class.contains(&right));
+                match (left_at, right_at) {
+                    (Some(a), Some(b)) if a != b => {
+                        let class = equivalence_classes.remove(b.max(a));
+                        equivalence_classes[a.min(b)].extend(class);
+                    }
+                    (Some(_), Some(_)) => {}
+                    (Some(a), None) => equivalence_classes[a].push(right),
+                    (None, Some(b)) => equivalence_classes[b].push(left),
+                    (None, None) => equivalence_classes.push(vec![left, right]),
+                }
+            }
             let mut old_rows: Option<DataFrame> = None;
             for (index, affected_rows) in affected.iter().enumerate() {
                 let Some(affected_rows) = affected_rows else {
                     continue;
                 };
-                let alias_names = primary_keys[index]
+                let mut input_columns = primary_keys[index].clone();
+                let mut table_columns = primary_keys[index]
                     .iter()
                     .map(|key| multi_join_pk_alias(index, key))
                     .collect::<Vec<_>>();
+                for (source, keys) in primary_keys.iter().enumerate() {
+                    for column in keys {
+                        let alias = multi_join_pk_alias(source, column);
+                        if table_columns.contains(&alias) {
+                            continue;
+                        }
+                        let node = (source, column.clone());
+                        let Some(class) = equivalence_classes
+                            .iter()
+                            .find(|class| class.contains(&node))
+                        else {
+                            continue;
+                        };
+                        if let Some((_, affected_column)) = class
+                            .iter()
+                            .find(|(s, c)| *s == index && primary_keys[index].contains(c))
+                        {
+                            input_columns.push(affected_column.clone());
+                            table_columns.push(alias);
+                        }
+                    }
+                }
                 let matching = self
                     .lookup_output_side(
                         &context,
                         &view.mv,
                         affected_rows,
-                        &primary_keys[index],
-                        &alias_names,
+                        &input_columns,
+                        &table_columns,
                     )
                     .await?;
                 old_rows = Some(match old_rows {
@@ -1808,6 +1903,18 @@ impl IvmRuntime {
                     .with_column(IVM_EPOCH_COLUMN, lit(epoch))?
             } else {
                 joined.with_column(IVM_EPOCH_COLUMN, lit(epoch))?
+            };
+            // The writer requires rows ordered by the MV primary keys (the
+            // join output order is not); sort by the identity columns like
+            // the incremental path does.
+            let joined = if keyed {
+                let sort_exprs = multi_join_primary_keys(&primary_keys)
+                    .iter()
+                    .map(|name| col(name.as_str()))
+                    .collect::<Vec<_>>();
+                joined.sort_by(sort_exprs)?
+            } else {
+                joined
             };
             commit_ids.extend(
                 append_dataframe(&view.mv, &self.client, joined)

@@ -1306,6 +1306,107 @@ mod tests {
         }
     }
 
+    /// The compaction-discovery chain shapes (join feeding a window with a
+    /// filter above it, and a readiness aggregate over a lookup join) are
+    /// not single-view shapes, but the analyzer routes each compound source
+    /// to derived-step materialization instead of rejecting the statement.
+    /// This pins that routing: the executor can maintain each statement
+    /// from materialized join/window/aggregate steps.
+    #[tokio::test]
+    async fn chain_shapes_route_to_derived_steps() {
+        fn table(name: &str, fields: Vec<Field>, pks: &[&str]) -> IvmTable {
+            let mut t = source_table(name);
+            t.schema = Arc::new(Schema::new(fields));
+            t.primary_keys = pks.iter().map(|s| s.to_string()).collect();
+            t
+        }
+        let int = |n: &str| Field::new(n, DataType::Int64, false);
+        let txt = |n: &str| Field::new(n, DataType::Utf8, false);
+        let refs = table(
+            "refs_mv",
+            vec![int("k"), txt("part"), int("commit_pos"), txt("commit_id")],
+            &["k", "part", "commit_pos"],
+        );
+        let ops = table(
+            "ops_mv",
+            vec![
+                int("k"),
+                txt("part"),
+                txt("commit_id"),
+                txt("path"),
+                int("is_del"),
+                int("op_pos"),
+            ],
+            &["k", "part", "commit_id", "op_pos"],
+        );
+        let ready = table("ready_mv", vec![int("k"), txt("part")], &["k", "part"]);
+        let commits = table(
+            "commits_mv",
+            vec![
+                int("k"),
+                txt("part"),
+                txt("commit_id"),
+                Field::new("committed", DataType::Boolean, true),
+            ],
+            &["k", "part", "commit_id"],
+        );
+        for (label, sql, tables) in [
+            (
+                "join+window+filter",
+                "SELECT t.k, t.part, t.path, t.op_pos FROM (\
+                 SELECT r.k, r.part, r.commit_pos, o.path, o.op_pos, o.is_del, \
+                        SUM(o.is_del) OVER (PARTITION BY r.k, r.part, o.path \
+                                            ORDER BY r.commit_pos, o.op_pos \
+                                            ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS later_deletes \
+                 FROM refs_mv r \
+                 JOIN ops_mv o ON o.k = r.k AND o.part = r.part AND o.commit_id = r.commit_id \
+                 JOIN ready_mv d ON d.k = r.k AND d.part = r.part) t \
+                 WHERE t.later_deletes = 0 AND t.is_del = 0",
+                vec![refs.clone(), ops.clone(), ready.clone()],
+            ),
+            (
+                "ready aggregate over lookup",
+                "SELECT r.k, r.part FROM refs_mv r \
+                 LEFT JOIN commits_mv c ON c.k = r.k AND c.part = r.part \
+                   AND c.commit_id = r.commit_id AND c.committed \
+                 GROUP BY r.k, r.part \
+                 HAVING count(*) = count(c.commit_id) \
+                    AND count(*) = count(DISTINCT r.commit_id)",
+                vec![refs.clone(), commits.clone()],
+            ),
+            (
+                "ready decomposed: lookup join then aggregate",
+                "SELECT k, part FROM (\
+                 SELECT r.k AS k, r.part AS part, r.commit_id AS commit_id, c.commit_id AS matched \
+                 FROM refs_mv r LEFT JOIN commits_mv c ON c.k = r.k AND c.part = r.part \
+                   AND c.commit_id = r.commit_id AND c.committed) t \
+                 GROUP BY k, part \
+                 HAVING count(*) = count(matched) AND count(*) = count(DISTINCT commit_id)",
+                vec![refs, commits],
+            ),
+        ] {
+            let analyzed = analyze_multi(sql, tables).await;
+            match analyzed {
+                Ok(analyzed) => {
+                    println!(
+                        "chain shape {label}: maintained as {}",
+                        analyzed.spec.kind()
+                    )
+                }
+                Err(error) => {
+                    let derived = error
+                        .attachments()
+                        .iter()
+                        .any(|a| a.downcast_inner::<DerivedSource>().is_some());
+                    assert!(
+                        derived,
+                        "chain shape {label} must route to derived steps: {error}"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn analyzes_multi_aggregate_scalar_subqueries() {
         let tables = vec![source_table("src"), source_table("dim")];

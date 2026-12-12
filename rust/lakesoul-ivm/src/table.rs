@@ -1643,6 +1643,21 @@ impl IvmTable {
         self.read_files_with_options(files, filters, None).await
     }
 
+    /// Whether any current partition has data files.  Stops at the first
+    /// non-empty partition instead of listing every partition's files.
+    pub async fn has_current_files(&self, client: &MetaDataClient) -> Result<bool> {
+        for partition in client.get_all_partition_info(&self.table_id).await? {
+            if !client
+                .get_data_files_of_single_partition(&partition)
+                .await?
+                .is_empty()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The current data files of an unpartitioned table.
     pub async fn current_files(&self, client: &MetaDataClient) -> Result<Vec<String>> {
         let mut files = Vec::new();

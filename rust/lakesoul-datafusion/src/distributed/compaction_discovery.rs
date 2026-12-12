@@ -5,7 +5,7 @@
 //! Read-only compaction discovery against the three independently replicated metadata tables.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, Int64Array, StringArray};
@@ -37,6 +37,12 @@ pub struct DiscoveryConfig {
     /// lives in the shared metadata database and its own metadata must be
     /// compacted to keep discovery cheap.
     pub include_mirror_namespace: bool,
+    /// Maintain the expanded discovery tables (heads/refs/ops/ready/active)
+    /// as IVM views and read candidates from them instead of replaying the
+    /// mirror JSON per tick. Requires the `ivm` feature; any refresh or scan
+    /// failure falls back to the plain-SQL scan, then to per-partition
+    /// discovery.
+    pub ivm_enabled: bool,
 }
 
 impl Default for DiscoveryConfig {
@@ -46,6 +52,7 @@ impl Default for DiscoveryConfig {
             excluded_namespaces: BTreeSet::new(),
             excluded_tables: BTreeSet::new(),
             include_mirror_namespace: false,
+            ivm_enabled: false,
         }
     }
 }
@@ -300,8 +307,75 @@ fn snapshot_ids(value: ScalarValue) -> Result<Vec<entity::Uuid>> {
         .collect()
 }
 
+fn table_info_from_row(row: &Row, domain_column: &str) -> Result<TableInfo> {
+    Ok(TableInfo {
+        table_id: row.text("table_id")?,
+        table_namespace: row.text("table_namespace")?,
+        table_name: row.text("table_name")?,
+        table_path: row.text("table_path")?,
+        table_schema: row.text("table_schema")?,
+        table_schema_arrow_ipc: match row.value("table_schema_arrow_ipc")? {
+            ScalarValue::Binary(v)
+            | ScalarValue::BinaryView(v)
+            | ScalarValue::LargeBinary(v) => v.unwrap_or_default(),
+            _ => return Err(invalid("expected binary Arrow schema")),
+        },
+        table_schema_arrow_ipc_json_hash: row.text("table_schema_arrow_ipc_json_hash")?,
+        properties: row.text("properties")?,
+        partitions: row.text("partitions")?,
+        domain: row.text(domain_column)?,
+        creator: row.text("creator")?,
+        pg_schema: String::new(),
+    })
+}
+
 fn sql_string(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
+}
+
+/// Refresh/backstop sessions for IVM discovery: each `create` builds a
+/// fresh plain session with the mirror UDFs registered and every discovery
+/// table provided, so fallback planning and per-refresh registrations
+/// never collide with the coordinator's executor session.
+#[cfg(feature = "ivm")]
+type DiscoveryRegistrations = std::sync::Arc<
+    std::sync::Mutex<Vec<(String, Arc<dyn datafusion::catalog::TableProvider>)>>,
+>;
+
+#[cfg(feature = "ivm")]
+struct DiscoverySessionFactory {
+    config: SessionConfig,
+    namespace: String,
+    registrations: DiscoveryRegistrations,
+}
+
+#[cfg(feature = "ivm")]
+impl lakesoul_ivm::config::IvmSessionFactory for DiscoverySessionFactory {
+    fn create(&self) -> lakesoul_ivm::Result<SessionContext> {
+        use datafusion::catalog::CatalogProvider;
+        let context = SessionContext::new_with_config(self.config.clone());
+        register_mirror_functions(&context);
+        let catalog = Arc::new(datafusion::catalog::memory::MemoryCatalogProvider::new());
+        for schema in ["public", self.namespace.as_str()] {
+            catalog
+                .register_schema(
+                    schema,
+                    Arc::new(datafusion::catalog::memory::MemorySchemaProvider::new()),
+                )
+                .map_err(|error| {
+                    rootcause::report!("create discovery schema: {error}")
+                })?;
+        }
+        context.register_catalog("datafusion", catalog);
+        for (name, provider) in self.registrations.lock().unwrap().iter() {
+            context
+                .register_table(name.as_str(), provider.clone())
+                .map_err(|error| {
+                    rootcause::report!("register discovery table {name}: {error}")
+                })?;
+        }
+        Ok(lakesoul_ivm::install_keyed_lookup_planner(context))
+    }
 }
 
 impl CompactionCoordinator {
@@ -398,26 +472,7 @@ impl CompactionCoordinator {
                     return Err(invalid("duplicate mirrored table_id"));
                 }
                 let r = Row(&batch, i);
-                table = Some(TableInfo {
-                    table_id: r.text("table_id")?,
-                    table_namespace: r.text("table_namespace")?,
-                    table_name: r.text("table_name")?,
-                    table_path: r.text("table_path")?,
-                    table_schema: r.text("table_schema")?,
-                    table_schema_arrow_ipc: match r.value("table_schema_arrow_ipc")? {
-                        ScalarValue::Binary(v)
-                        | ScalarValue::BinaryView(v)
-                        | ScalarValue::LargeBinary(v) => v.unwrap_or_default(),
-                        _ => return Err(invalid("expected binary Arrow schema")),
-                    },
-                    table_schema_arrow_ipc_json_hash: r
-                        .text("table_schema_arrow_ipc_json_hash")?,
-                    properties: r.text("properties")?,
-                    partitions: r.text("partitions")?,
-                    domain: r.text("domain")?,
-                    creator: r.text("creator")?,
-                    pg_schema: String::new(),
-                });
+                table = Some(table_info_from_row(&r, "domain")?);
             }
         }
         let mut seen = HashSet::with_capacity(partition.snapshot.len());
@@ -647,20 +702,7 @@ impl CompactionCoordinator {
                     path, size, file_exist_cols, commit_ts, commit_pos, op_pos
              FROM replayed WHERE file_op = 'add' AND later_deletes = 0"
         );
-        struct GroupFile {
-            commit_pos: i64,
-            op_pos: i64,
-            path: String,
-            size: i64,
-            file_exist_cols: String,
-            timestamp: i64,
-        }
-        struct Group {
-            table: TableInfo,
-            partition: PartitionInfo,
-            files: Vec<GroupFile>,
-        }
-        let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();
+        let mut groups: BTreeMap<(String, String), DiscoveryGroup> = BTreeMap::new();
         for batch in self.metadata_session.sql(&sql).await?.collect().await? {
             for i in 0..batch.num_rows() {
                 let row = Row(&batch, i);
@@ -670,28 +712,7 @@ impl CompactionCoordinator {
                         entry.into_mut()
                     }
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        let table = TableInfo {
-                            table_id: row.text("table_id")?,
-                            table_namespace: row.text("table_namespace")?,
-                            table_name: row.text("table_name")?,
-                            table_path: row.text("table_path")?,
-                            table_schema: row.text("table_schema")?,
-                            table_schema_arrow_ipc: match row
-                                .value("table_schema_arrow_ipc")?
-                            {
-                                ScalarValue::Binary(v)
-                                | ScalarValue::BinaryView(v)
-                                | ScalarValue::LargeBinary(v) => v.unwrap_or_default(),
-                                _ => return Err(invalid("expected binary Arrow schema")),
-                            },
-                            table_schema_arrow_ipc_json_hash: row
-                                .text("table_schema_arrow_ipc_json_hash")?,
-                            properties: row.text("properties")?,
-                            partitions: row.text("partitions")?,
-                            domain: row.text("table_domain")?,
-                            creator: row.text("creator")?,
-                            pg_schema: String::new(),
-                        };
+                        let table = table_info_from_row(&row, "table_domain")?;
                         let partition = PartitionInfo {
                             table_id: row.text("table_id")?,
                             partition_desc: row.text("partition_desc")?,
@@ -705,14 +726,14 @@ impl CompactionCoordinator {
                             domain: row.text("domain")?,
                             pinned: bool::try_from(row.value("pinned")?)?,
                         };
-                        entry.insert(Group {
+                        entry.insert(DiscoveryGroup {
                             table,
                             partition,
                             files: Vec::new(),
                         })
                     }
                 };
-                group.files.push(GroupFile {
+                group.files.push(DiscoveryGroupFile {
                     commit_pos: row.i64("commit_pos")?,
                     op_pos: row.i64("op_pos")?,
                     path: row.text("path")?,
@@ -722,59 +743,928 @@ impl CompactionCoordinator {
                 });
             }
         }
-        let mut snapshots = Vec::with_capacity(groups.len());
-        for group in groups.into_values() {
-            let built = (|group: &Group| -> Result<LoadedSnapshot> {
-                let buckets = bucket_count(&group.table)?;
-                let mut files: Vec<&GroupFile> = group.files.iter().collect();
-                files.sort_by_key(|file| (file.commit_pos, file.op_pos));
-                let mut active_files = Vec::with_capacity(files.len());
-                for file in files {
-                    let level = file_level(&group.table.table_path, &file.path)?;
-                    let filename = file.path.rsplit('/').next().unwrap_or_default();
-                    let bucket_id =
-                        DataFileInfo::parse_bucket_id(filename).filter(|id| *id >= 0);
-                    if let Some(count) = buckets
-                        && bucket_id.is_none_or(|id| id as usize >= count)
-                    {
-                        return Err(invalid(format!(
-                            "invalid compaction bucket for {} (table {})",
-                            file.path, group.table.table_id
-                        )));
-                    }
-                    active_files.push(CompactionFile {
-                        level,
-                        file: DataFileInfo {
-                            bucket_id,
-                            path: file.path.clone(),
-                            file_op: "add".into(),
-                            size: file.size,
-                            file_exist_cols: file.file_exist_cols.clone(),
-                            modification_time: file.timestamp,
-                            partition_desc: group.partition.partition_desc.clone(),
-                        },
-                    });
+        Ok(finish_discovery_groups(groups.into_values().collect()))
+    }
+
+    /// The IVM statements maintaining the discovery views, in dependency
+    /// order: heads → refs / ops_raw → ops → ready → active. The active
+    /// statement's refresh (with upstream refresh enabled) replays the
+    /// whole chain incrementally.
+    #[cfg(feature = "ivm")]
+    fn ivm_statements(&self, ns: &str, del_max_value_column: &str) -> Vec<String> {
+        vec![
+            format!(
+                "INSERT INTO {ns}.compaction_heads \
+                 SELECT table_id, partition_desc, version, commit_op, timestamp, \
+                        snapshot, expression, domain, pinned \
+                 FROM (SELECT *, row_number() OVER (PARTITION BY table_id, partition_desc \
+                                                     ORDER BY version DESC) AS rn \
+                       FROM {ns}.partition_info) t WHERE rn <= 1"
+            ),
+            format!(
+                "INSERT INTO {ns}.compaction_refs \
+                 SELECT table_id, partition_desc, u.commit_pos, u.commit_id \
+                 FROM (SELECT *, unnest(mirror_snapshot_refs(snapshot)) AS u \
+                       FROM {ns}.compaction_heads) t"
+            ),
+            format!(
+                "INSERT INTO {ns}.compaction_ops_raw \
+                 SELECT table_id, partition_desc, commit_id, timestamp, \
+                        u.op_pos, u.path, u.file_op, u.size, u.file_exist_cols \
+                 FROM (SELECT *, unnest(mirror_file_ops(file_ops)) AS u \
+                       FROM {ns}.data_commit_info WHERE committed) t"
+            ),
+            format!(
+                "INSERT INTO {ns}.compaction_ops \
+                 SELECT table_id, partition_desc, commit_id, timestamp, \
+                        op_pos, path, file_op, size, file_exist_cols, \
+                        CASE WHEN file_op = 'del' THEN 1 ELSE 0 END AS is_del \
+                 FROM {ns}.compaction_ops_raw"
+            ),
+            format!(
+                "INSERT INTO {ns}.compaction_bad_refs \
+                 SELECT r.table_id, r.partition_desc, r.commit_id, r.__ivm_pos \
+                 FROM {ns}.compaction_refs r \
+                 WHERE NOT EXISTS (SELECT 1 FROM {ns}.data_commit_info c \
+                                   WHERE c.table_id = r.table_id \
+                                     AND c.partition_desc = r.partition_desc \
+                                     AND c.commit_id = r.commit_id AND c.committed)"
+            ),
+            format!(
+                "INSERT INTO {ns}.compaction_refs_keys \
+                 SELECT DISTINCT table_id, partition_desc FROM {ns}.compaction_refs"
+            ),
+            format!(
+                "INSERT INTO {ns}.compaction_bad_keys \
+                 SELECT DISTINCT table_id, partition_desc FROM {ns}.compaction_bad_refs"
+            ),
+            format!(
+                "INSERT INTO {ns}.compaction_ready \
+                 SELECT k.table_id, k.partition_desc \
+                 FROM {ns}.compaction_refs_keys k \
+                 WHERE NOT EXISTS (SELECT 1 FROM {ns}.compaction_bad_keys b \
+                                   WHERE b.table_id = k.table_id \
+                                     AND b.partition_desc = k.partition_desc)"
+            ),
+            format!(
+                "INSERT INTO {ns}.compaction_joined \
+                 SELECT r.table_id AS table_id, r.partition_desc AS partition_desc, \
+                        r.commit_id AS commit_id, r.commit_pos AS commit_pos, \
+                        o.op_pos AS op_pos, o.path AS path, o.size AS size, \
+                        o.file_exist_cols AS file_exist_cols, \
+                        o.timestamp AS commit_ts, o.is_del AS is_del, \
+                        o.file_op AS file_op \
+                 FROM {ns}.compaction_refs r \
+                 JOIN {ns}.compaction_ops o \
+                   ON o.table_id = r.table_id AND o.partition_desc = r.partition_desc \
+                  AND o.commit_id = r.commit_id \
+                 JOIN {ns}.compaction_ready d \
+                   ON d.table_id = r.table_id AND d.partition_desc = r.partition_desc"
+            ),
+            format!(
+                "INSERT INTO {ns}.compaction_del_max \
+                 SELECT table_id, partition_desc, path, \
+                        MAX(commit_pos * 4294967296 + op_pos) AS max_del \
+                 FROM {ns}.compaction_joined WHERE is_del = 1 \
+                 GROUP BY table_id, partition_desc, path"
+            ),
+            format!(
+                "INSERT INTO {ns}.compaction_lookup \
+                 SELECT j.table_id, j.partition_desc, j.commit_id, \
+                        j.commit_pos, j.op_pos, j.size, j.file_exist_cols, \
+                        j.commit_ts, j.is_del, j.file_op, m.{del_max_value_column} AS max_del \
+                 FROM {ns}.compaction_joined j \
+                 LEFT JOIN {ns}.compaction_del_max m \
+                   ON m.table_id = j.table_id AND m.partition_desc = j.partition_desc \
+                  AND m.path = j.path"
+            ),
+            format!(
+                "INSERT INTO {ns}.compaction_active \
+                 SELECT table_id, partition_desc, commit_id, commit_pos, \
+                        op_pos, path, size, file_exist_cols, commit_ts \
+                 FROM {ns}.compaction_lookup \
+                 WHERE is_del = 0 \
+                   AND (max_del IS NULL OR commit_pos * 4294967296 + op_pos > max_del)"
+            ),
+        ]
+    }
+
+    #[cfg(feature = "ivm")]
+    fn ivm_executor(&self) -> lakesoul_ivm::IvmSqlExecutor {
+        lakesoul_ivm::IvmSqlExecutor::with_shared_runtime(
+            self.ivm_runtime.clone().expect("IVM runtime ensured"),
+        )
+        .with_session(self.ivm_session.clone().expect("IVM session ensured"))
+        .with_refresh_upstream(true)
+    }
+
+    /// Build the IVM runtime for mirror discovery and create the view
+    /// tables (in the mirror namespace, next to the mirrored tables) when
+    /// they do not exist yet, then bootstrap every view once. Without the
+    /// `ivm` feature this is a no-op and discovery stays on the SQL path.
+    #[cfg(feature = "ivm")]
+    pub async fn ensure_ivm_views(
+        &mut self,
+        source: &lakesoul_metadata::MetaDataClient,
+    ) -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+        use lakesoul_ivm::{
+            IVM_EPOCH_COLUMN, IVM_FANOUT_POS_COLUMN, IVM_ROW_KINDS_COLUMN, IvmMetadata,
+            IvmRuntime, IvmRuntimeConfig, IvmTable, IvmTableOptions,
+            fanout_mv_schema_for,
+        };
+        let ns_name = self.mirror_namespace()?.to_owned();
+        let ns = format!("\"{ns_name}\"");
+        // The executor plans against this plain session: the LakeSoul
+        // catalog hides IVM-internal tables, so every table the statements
+        // reference is registered here as a provider below.
+        let mut session_config = SessionConfig::new();
+        session_config
+            .options_mut()
+            .sql_parser
+            .enable_ident_normalization = false;
+        let session = SessionContext::new_with_config(session_config);
+        register_mirror_functions(&session);
+        session
+            .sql(&format!("CREATE SCHEMA IF NOT EXISTS {ns}"))
+            .await
+            .map_err(|error| invalid(error.to_string()))?
+            .collect()
+            .await
+            .map_err(|error| invalid(error.to_string()))?;
+        let pool = source.pooled_client().lock().await.clone();
+        let registrations: DiscoveryRegistrations =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let config = IvmRuntimeConfig::from_session(&session).with_session_factory(
+            Arc::new(DiscoverySessionFactory {
+                config: session.copied_config(),
+                namespace: ns_name.clone(),
+                registrations: registrations.clone(),
+            }),
+        );
+        let runtime = Arc::new(IvmRuntime::new(
+            source.clone(),
+            IvmMetadata::from_pool(pool),
+            config,
+        ));
+        runtime
+            .init_schema()
+            .await
+            .map_err(|error| invalid(error.to_string()))?;
+        let mirror_info = |name: &'static str| {
+            let ns_name = ns_name.clone();
+            async move {
+                source
+                    .get_table_info_by_table_name(name, &ns_name)
+                    .await
+                    .map_err(|error| invalid(error.to_string()))
+            }
+        };
+        let part_info = mirror_info("partition_info").await?.ok_or_else(|| {
+            invalid(format!("mirror partition_info not found in {ns_name}"))
+        })?;
+        let commits_info = mirror_info("data_commit_info").await?.ok_or_else(|| {
+            invalid(format!("mirror data_commit_info not found in {ns_name}"))
+        })?;
+        let parent_path = commits_info
+            .table_path
+            .rsplit_once('/')
+            .map(|(parent, _)| parent.to_string())
+            .filter(|parent| !parent.is_empty())
+            .ok_or_else(|| invalid("mirror table path has no parent directory"))?;
+        let part_table = IvmTable::from_table_info(&part_info)
+            .map_err(|error| invalid(error.to_string()))?;
+        let commits_table = IvmTable::from_table_info(&commits_info)
+            .map_err(|error| invalid(error.to_string()))?;
+        let with_bookkeeping = |schema: &Schema| {
+            let mut fields: Vec<_> = schema.fields().iter().cloned().collect();
+            if !fields.iter().any(|f| f.name() == IVM_ROW_KINDS_COLUMN) {
+                fields.push(Arc::new(Field::new(
+                    IVM_ROW_KINDS_COLUMN,
+                    DataType::Utf8,
+                    false,
+                )));
+            }
+            if !fields.iter().any(|f| f.name() == IVM_EPOCH_COLUMN) {
+                fields.push(Arc::new(Field::new(
+                    IVM_EPOCH_COLUMN,
+                    DataType::Int64,
+                    false,
+                )));
+            }
+            Arc::new(Schema::new(fields))
+        };
+        let text_field = |schema: &Schema, name: &str| -> Arc<Field> {
+            schema
+                .field_with_name(name)
+                .map(|field| Arc::new(field.clone()))
+                .unwrap_or_else(|_| Arc::new(Field::new(name, DataType::Utf8, true)))
+        };
+        let heads_schema = {
+            // Exactly the columns the heads statement projects (the mirror
+            // partition_info may carry extra columns like rowKinds that the
+            // view does not select), plus the bookkeeping columns.
+            let projected = Schema::new(
+                [
+                    "table_id",
+                    "partition_desc",
+                    "version",
+                    "commit_op",
+                    "timestamp",
+                    "snapshot",
+                    "expression",
+                    "domain",
+                    "pinned",
+                ]
+                .iter()
+                .map(|name| {
+                    part_table
+                        .schema
+                        .field_with_name(name)
+                        .map(|field| Arc::new(field.clone()))
+                        .unwrap_or_else(|_| {
+                            Arc::new(Field::new(*name, DataType::Utf8, true))
+                        })
+                })
+                .collect::<Vec<_>>(),
+            );
+            with_bookkeeping(&projected)
+        };
+        let refs_schema = fanout_mv_schema_for(
+            &part_table.schema,
+            &["table_id".to_string(), "partition_desc".to_string()],
+            &[],
+            &[
+                ("commit_pos".to_string(), DataType::Int64),
+                ("commit_id".to_string(), DataType::Utf8),
+            ],
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        let element_fields = [
+            ("op_pos", DataType::Int64),
+            ("path", DataType::Utf8),
+            ("file_op", DataType::Utf8),
+            ("size", DataType::Int64),
+            ("file_exist_cols", DataType::Utf8),
+        ];
+        let ops_raw_schema = fanout_mv_schema_for(
+            &commits_table.schema,
+            &[
+                "table_id".to_string(),
+                "partition_desc".to_string(),
+                "commit_id".to_string(),
+            ],
+            &["timestamp".to_string()],
+            &element_fields
+                .iter()
+                .map(|(name, ty)| (name.to_string(), ty.clone()))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        let ops_schema = {
+            // The projection omits __ivm_pos (the fan-out identity column);
+            // the row view materializes it after the projected columns.
+            let mut fields: Vec<_> = ops_raw_schema
+                .fields()
+                .iter()
+                .filter(|field| {
+                    field.name() != IVM_ROW_KINDS_COLUMN
+                        && field.name() != IVM_EPOCH_COLUMN
+                        && field.name() != IVM_FANOUT_POS_COLUMN
+                })
+                .cloned()
+                .collect();
+            fields.push(Arc::new(Field::new("is_del", DataType::Int64, false)));
+            fields.push(Arc::new(Field::new(
+                IVM_FANOUT_POS_COLUMN,
+                DataType::Int64,
+                false,
+            )));
+            fields.push(Arc::new(Field::new(
+                IVM_ROW_KINDS_COLUMN,
+                DataType::Utf8,
+                false,
+            )));
+            fields.push(Arc::new(Field::new(
+                IVM_EPOCH_COLUMN,
+                DataType::Int64,
+                false,
+            )));
+            Arc::new(Schema::new(fields))
+        };
+        // SELECT DISTINCT maintains as a count-only SUM/COUNT view: keys
+        // plus sum_v / count_v / __ivm_nonnull_count and the bookkeeping.
+        let sum_count_schema = |table: &lakesoul_ivm::IvmTable| {
+            Arc::new(Schema::new(vec![
+                text_field(&table.schema, "table_id"),
+                text_field(&table.schema, "partition_desc"),
+                Arc::new(Field::new(
+                    lakesoul_ivm::IVM_SUM_COLUMN,
+                    DataType::Int64,
+                    true,
+                )),
+                Arc::new(Field::new(
+                    lakesoul_ivm::IVM_COUNT_COLUMN,
+                    DataType::Int64,
+                    false,
+                )),
+                Arc::new(Field::new(
+                    lakesoul_ivm::IVM_NONNULL_COUNT_COLUMN,
+                    DataType::Int64,
+                    false,
+                )),
+                Arc::new(Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false)),
+                Arc::new(Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false)),
+            ]))
+        };
+        let ready_schema = Arc::new(Schema::new(vec![
+            text_field(&part_table.schema, "table_id"),
+            text_field(&part_table.schema, "partition_desc"),
+            Arc::new(Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false)),
+            Arc::new(Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false)),
+        ]));
+        // Joined refs x ops x ready (multi-way join), del_max (per-path max
+        // delete position), lookup (joined left-joined to del_max) and the
+        // active row projection over the lookup. Schemas are computed with
+        // the same helpers the executor derives its expectations from.
+        let joined_columns: Vec<lakesoul_ivm::MultiJoinColumn> = [
+            (0, "table_id", "table_id"),
+            (0, "partition_desc", "partition_desc"),
+            (0, "commit_id", "commit_id"),
+            (0, "commit_pos", "commit_pos"),
+            (1, "op_pos", "op_pos"),
+            (1, "path", "path"),
+            (1, "size", "size"),
+            (1, "file_exist_cols", "file_exist_cols"),
+            (1, "timestamp", "commit_ts"),
+            (1, "is_del", "is_del"),
+            (1, "file_op", "file_op"),
+        ]
+        .iter()
+        .map(|(source, column, name)| lakesoul_ivm::MultiJoinColumn {
+            source: *source,
+            column: column.to_string(),
+            name: name.to_string(),
+        })
+        .collect();
+        let joined_source_pks: Vec<Vec<String>> = vec![
+            vec![
+                "table_id".to_string(),
+                "partition_desc".to_string(),
+                IVM_FANOUT_POS_COLUMN.to_string(),
+            ],
+            vec![
+                "table_id".to_string(),
+                "partition_desc".to_string(),
+                "commit_id".to_string(),
+                IVM_FANOUT_POS_COLUMN.to_string(),
+            ],
+            vec!["table_id".to_string(), "partition_desc".to_string()],
+        ];
+        let joined_schema = lakesoul_ivm::multi_join_mv_schema_for(
+            &[
+                refs_schema.clone(),
+                ops_schema.clone(),
+                ready_schema.clone(),
+            ],
+            &joined_source_pks,
+            &joined_columns,
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        let joined_pk = lakesoul_ivm::multi_join_primary_keys(&joined_source_pks);
+        let del_max_schema = lakesoul_ivm::min_max_groups_mv_schema_for(
+            &joined_schema,
+            &[
+                "table_id".to_string(),
+                "partition_desc".to_string(),
+                "path".to_string(),
+            ],
+            &[],
+            None,
+            Some("commit_pos * 4294967296 + op_pos"),
+            lakesoul_ivm::MinMaxKind::Max,
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        let del_max_value_column = del_max_schema
+            .fields()
+            .iter()
+            .find(|f| {
+                ![
+                    "table_id",
+                    "partition_desc",
+                    "path",
+                    IVM_ROW_KINDS_COLUMN,
+                    IVM_EPOCH_COLUMN,
+                ]
+                .contains(&f.name().as_str())
+            })
+            .map(|f| f.name().clone())
+            .unwrap_or_else(|| "value".to_string());
+        self.ivm_del_max_column = Some(del_max_value_column.clone());
+        let lookup_output_columns: Vec<lakesoul_ivm::JoinOutputColumn> = [
+            (lakesoul_ivm::JoinSide::Left, "commit_id", "commit_id"),
+            (lakesoul_ivm::JoinSide::Left, "commit_pos", "commit_pos"),
+            (lakesoul_ivm::JoinSide::Left, "op_pos", "op_pos"),
+            (lakesoul_ivm::JoinSide::Left, "size", "size"),
+            (
+                lakesoul_ivm::JoinSide::Left,
+                "file_exist_cols",
+                "file_exist_cols",
+            ),
+            (lakesoul_ivm::JoinSide::Left, "commit_ts", "commit_ts"),
+            (lakesoul_ivm::JoinSide::Left, "is_del", "is_del"),
+            (lakesoul_ivm::JoinSide::Left, "file_op", "file_op"),
+            (
+                lakesoul_ivm::JoinSide::Right,
+                del_max_value_column.as_str(),
+                "max_del",
+            ),
+        ]
+        .iter()
+        .map(|(side, column, name)| lakesoul_ivm::JoinOutputColumn {
+            side: *side,
+            column: column.to_string(),
+            name: name.to_string(),
+        })
+        .collect();
+        let lookup_schema = lakesoul_ivm::wide_lookup_join_view_schema_for(
+            &joined_schema,
+            &del_max_schema,
+            &joined_pk,
+            &[
+                "partition_desc".to_string(),
+                "path".to_string(),
+                "table_id".to_string(),
+            ],
+            &lakesoul_ivm::JoinKeyExprs::default(),
+            &lookup_output_columns,
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        let active_schema = {
+            let selected = [
+                "table_id",
+                "partition_desc",
+                "commit_id",
+                "commit_pos",
+                "op_pos",
+                "path",
+                "size",
+                "file_exist_cols",
+                "commit_ts",
+            ];
+            let mut fields: Vec<Arc<Field>> = selected
+                .iter()
+                .map(|name| {
+                    lookup_schema
+                        .field_with_name(name)
+                        .map(|f| Arc::new(f.clone()))
+                        .unwrap_or_else(|_| {
+                            Arc::new(Field::new(*name, DataType::Utf8, true))
+                        })
+                })
+                .collect();
+            for key in &joined_pk {
+                if !selected.contains(&key.as_str()) {
+                    fields.push(Arc::new(
+                        lookup_schema.field_with_name(key).cloned().unwrap_or_else(
+                            |_| Field::new(key.clone(), DataType::Utf8, true),
+                        ),
+                    ));
                 }
-                // Preserve every surviving add, including repeated paths, as in Spark replay.
-                active_files.sort_by_key(|file| Reverse(file.level));
-                Ok(LoadedSnapshot::from_discovery(
-                    group.table.clone(),
-                    group.partition.clone(),
-                    active_files,
-                ))
-            })(&group);
-            match built {
-                Ok(snapshot) => snapshots.push(snapshot),
-                Err(error) => {
-                    metrics::counter!("lakesoul_compaction_invalid_partitions_total")
-                        .increment(1);
-                    warn!(table = %group.table.table_id, partition = %group.partition.partition_desc, %error,
-                          "skipping compaction partition with invalid active files");
+            }
+            fields.push(Arc::new(Field::new(
+                IVM_ROW_KINDS_COLUMN,
+                DataType::Utf8,
+                false,
+            )));
+            fields.push(Arc::new(Field::new(
+                IVM_EPOCH_COLUMN,
+                DataType::Int64,
+                false,
+            )));
+            Arc::new(Schema::new(fields))
+        };
+        let tables: Vec<(&str, SchemaRef, Vec<String>, Vec<String>)> = vec![
+            (
+                "compaction_heads",
+                heads_schema,
+                vec!["table_id".into(), "partition_desc".into()],
+                vec!["table_id".into(), "partition_desc".into()],
+            ),
+            (
+                "compaction_refs",
+                refs_schema,
+                vec![
+                    "table_id".into(),
+                    "partition_desc".into(),
+                    IVM_FANOUT_POS_COLUMN.into(),
+                ],
+                vec!["table_id".into(), "partition_desc".into()],
+            ),
+            (
+                "compaction_ops_raw",
+                ops_raw_schema,
+                vec![
+                    "table_id".into(),
+                    "partition_desc".into(),
+                    "commit_id".into(),
+                    IVM_FANOUT_POS_COLUMN.into(),
+                ],
+                vec![
+                    "table_id".into(),
+                    "partition_desc".into(),
+                    "commit_id".into(),
+                ],
+            ),
+            (
+                "compaction_ops",
+                ops_schema,
+                vec![
+                    "table_id".into(),
+                    "partition_desc".into(),
+                    "commit_id".into(),
+                    IVM_FANOUT_POS_COLUMN.into(),
+                ],
+                vec![
+                    "table_id".into(),
+                    "partition_desc".into(),
+                    "commit_id".into(),
+                ],
+            ),
+            (
+                "compaction_bad_refs",
+                Arc::new(Schema::new(vec![
+                    text_field(&part_table.schema, "table_id"),
+                    text_field(&part_table.schema, "partition_desc"),
+                    Arc::new(Field::new("commit_id", DataType::Utf8, true)),
+                    Arc::new(Field::new(IVM_FANOUT_POS_COLUMN, DataType::Int64, false)),
+                    Arc::new(Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false)),
+                    Arc::new(Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false)),
+                ])),
+                vec![
+                    "table_id".into(),
+                    "partition_desc".into(),
+                    IVM_FANOUT_POS_COLUMN.into(),
+                ],
+                vec!["table_id".into(), "partition_desc".into()],
+            ),
+            (
+                "compaction_refs_keys",
+                sum_count_schema(&part_table),
+                vec!["table_id".into(), "partition_desc".into()],
+                vec!["table_id".into(), "partition_desc".into()],
+            ),
+            (
+                "compaction_bad_keys",
+                sum_count_schema(&part_table),
+                vec!["table_id".into(), "partition_desc".into()],
+                vec!["table_id".into(), "partition_desc".into()],
+            ),
+            (
+                "compaction_ready",
+                ready_schema,
+                vec!["table_id".into(), "partition_desc".into()],
+                vec!["table_id".into(), "partition_desc".into()],
+            ),
+            (
+                "compaction_joined",
+                joined_schema,
+                joined_pk.clone(),
+                vec![
+                    "__pk0_table_id".to_string(),
+                    "__pk0_partition_desc".to_string(),
+                ],
+            ),
+            (
+                "compaction_del_max",
+                del_max_schema,
+                vec![
+                    "table_id".to_string(),
+                    "partition_desc".to_string(),
+                    "path".to_string(),
+                ],
+                vec![
+                    "table_id".to_string(),
+                    "partition_desc".to_string(),
+                    "path".to_string(),
+                ],
+            ),
+            (
+                "compaction_lookup",
+                lookup_schema,
+                joined_pk.clone(),
+                vec![
+                    "__pk0_table_id".to_string(),
+                    "__pk0_partition_desc".to_string(),
+                ],
+            ),
+            (
+                "compaction_active",
+                active_schema,
+                joined_pk,
+                vec![
+                    "__pk0_table_id".to_string(),
+                    "__pk0_partition_desc".to_string(),
+                ],
+            ),
+        ];
+        for (name, schema, primary_keys, bucket_columns) in &tables {
+            if source
+                .get_table_info_by_table_name(name, &ns_name)
+                .await
+                .map_err(|error| invalid(error.to_string()))?
+                .is_some()
+            {
+                continue;
+            }
+            runtime
+                .create_table(
+                    IvmTableOptions::new(
+                        *name,
+                        format!("{parent_path}/{name}"),
+                        schema.clone(),
+                    )
+                    .with_namespace(ns_name.clone())
+                    .with_domain(part_info.domain.clone())
+                    .with_creator(part_info.creator.clone())
+                    .with_primary_keys(primary_keys.clone())
+                    .with_bucket_columns(bucket_columns.clone())
+                    .with_cdc_column(IVM_ROW_KINDS_COLUMN),
+                )
+                .await
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+        // Register every table the statements reference (the three mirror
+        // tables plus the six views) under both its bare name and its
+        // mirror-namespace-qualified name.
+        let table_info_info = source
+            .get_table_info_by_table_name("table_info", &ns_name)
+            .await
+            .map_err(|error| invalid(error.to_string()))?
+            .ok_or_else(|| {
+                invalid(format!("mirror table_info not found in {ns_name}"))
+            })?;
+        let mut registered: Vec<IvmTable> = vec![
+            part_table,
+            commits_table,
+            IvmTable::from_table_info(&table_info_info)
+                .map_err(|error| invalid(error.to_string()))?,
+        ];
+        for (name, ..) in &tables {
+            let info = source
+                .get_table_info_by_table_name(name, &ns_name)
+                .await
+                .map_err(|error| invalid(error.to_string()))?
+                .ok_or_else(|| invalid(format!("discovery view {name} not found")))?;
+            registered.push(
+                IvmTable::from_table_info(&info)
+                    .map_err(|error| invalid(error.to_string()))?,
+            );
+        }
+        for table in registered {
+            let provider: Arc<dyn datafusion::catalog::TableProvider> =
+                Arc::new(runtime.table_provider(&table));
+            session
+                .register_table(table.table_name.as_str(), provider.clone())
+                .map_err(|error| invalid(error.to_string()))?;
+            let qualified = format!("{ns_name}.{}", table.table_name);
+            session
+                .register_table(qualified.as_str(), provider.clone())
+                .map_err(|error| invalid(error.to_string()))?;
+            registrations.lock().unwrap().push((qualified, provider));
+        }
+        self.ivm_runtime = Some(runtime);
+        self.ivm_session = Some(session);
+        let executor = self.ivm_executor();
+        for statement in self
+            .ivm_statements(&ns, self.ivm_del_max_column.as_deref().unwrap_or("value"))
+        {
+            executor
+                .execute(&statement)
+                .await
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "ivm"))]
+    pub async fn ensure_ivm_views(
+        &mut self,
+        _source: &lakesoul_metadata::MetaDataClient,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Refresh the mirror-view chain and read back the active snapshots.
+    /// Partitions whose table metadata is missing, excluded, or whose
+    /// snapshot repeats a commit id are skipped (the plain-SQL scan's
+    /// readiness verdicts, enforced here in Rust where the aggregate
+    /// views cannot express them).
+    #[cfg(feature = "ivm")]
+    pub async fn scan_ivm_snapshots(&self) -> Result<Vec<LoadedSnapshot>> {
+        let ns_name = self.mirror_namespace()?.to_owned();
+        let ns = format!("\"{ns_name}\"");
+        let statements = self
+            .ivm_statements(&ns, self.ivm_del_max_column.as_deref().unwrap_or("value"));
+        self.ivm_executor()
+            .execute(statements.last().expect("active statement"))
+            .await
+            .map_err(|error| invalid(error.to_string()))?;
+        let session = self.ivm_session.as_ref().expect("IVM session ensured");
+
+        let mut heads: BTreeMap<(String, String), PartitionInfo> = BTreeMap::new();
+        let heads_sql = format!(
+            "SELECT table_id, partition_desc, version, commit_op, timestamp, \
+                    mirror_snapshot(snapshot) AS ids, expression, domain, pinned \
+             FROM {ns}.compaction_heads"
+        );
+        for batch in session.sql(&heads_sql).await?.collect().await? {
+            for i in 0..batch.num_rows() {
+                let row = Row(&batch, i);
+                let partition = PartitionInfo {
+                    table_id: row.text("table_id")?,
+                    partition_desc: row.text("partition_desc")?,
+                    version: i32::try_from(row.value("version")?)?,
+                    snapshot: snapshot_ids(row.value("ids")?)?,
+                    commit_op: CommitOp::from_str_name(&row.text("commit_op")?)
+                        .ok_or_else(|| invalid("invalid commit_op"))?
+                        as i32,
+                    timestamp: row.i64("timestamp")?,
+                    expression: row.text("expression")?,
+                    domain: row.text("domain")?,
+                    pinned: bool::try_from(row.value("pinned")?)?,
+                };
+                heads.insert(
+                    (partition.table_id.clone(), partition.partition_desc.clone()),
+                    partition,
+                );
+            }
+        }
+        let mut tables: HashMap<String, TableInfo> = HashMap::new();
+        let tables_sql = format!("SELECT * FROM {ns}.table_info");
+        for batch in session.sql(&tables_sql).await?.collect().await? {
+            for i in 0..batch.num_rows() {
+                let row = Row(&batch, i);
+                let table = table_info_from_row(&row, "domain")?;
+                if tables.insert(table.table_id.clone(), table).is_some() {
+                    return Err(invalid("duplicate mirrored table_id"));
                 }
             }
         }
-        Ok(snapshots)
+        let excluded = |table: &TableInfo| {
+            (!self.config.include_mirror_namespace && table.table_namespace == ns_name)
+                || self
+                    .config
+                    .excluded_namespaces
+                    .contains(&table.table_namespace)
+                || self
+                    .config
+                    .excluded_tables
+                    .contains(&(table.table_namespace.clone(), table.table_name.clone()))
+        };
+        let mut groups: BTreeMap<(String, String), DiscoveryGroup> = BTreeMap::new();
+        let mut seen_commits: HashMap<(String, String, String), i64> = HashMap::new();
+        let mut invalid_groups: BTreeSet<(String, String)> = BTreeSet::new();
+        let active_sql = format!(
+            "SELECT table_id, partition_desc, commit_id, commit_pos, op_pos, \
+                    path, size, file_exist_cols, commit_ts \
+             FROM {ns}.compaction_active"
+        );
+        for batch in session.sql(&active_sql).await?.collect().await? {
+            for i in 0..batch.num_rows() {
+                let row = Row(&batch, i);
+                let key = (row.text("table_id")?, row.text("partition_desc")?);
+                if invalid_groups.contains(&key) {
+                    continue;
+                }
+                let commit_id = row.text("commit_id")?;
+                let commit_pos = row.i64("commit_pos")?;
+                let seen_key = (key.0.clone(), key.1.clone(), commit_id);
+                match seen_commits.get(&seen_key) {
+                    Some(existing) if *existing != commit_pos => {
+                        invalid_groups.insert(key);
+                        continue;
+                    }
+                    _ => {
+                        seen_commits.insert(seen_key, commit_pos);
+                    }
+                }
+                let group = match groups.entry(key.clone()) {
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        entry.into_mut()
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let (Some(partition), Some(table)) =
+                            (heads.get(&key).cloned(), tables.get(&key.0).cloned())
+                        else {
+                            invalid_groups.insert(key);
+                            continue;
+                        };
+                        if excluded(&table) {
+                            invalid_groups.insert(key);
+                            continue;
+                        }
+                        entry.insert(DiscoveryGroup {
+                            table,
+                            partition,
+                            files: Vec::new(),
+                        })
+                    }
+                };
+                group.files.push(DiscoveryGroupFile {
+                    commit_pos,
+                    op_pos: row.i64("op_pos")?,
+                    path: row.text("path")?,
+                    size: row.i64("size")?,
+                    file_exist_cols: row.text("file_exist_cols")?,
+                    timestamp: row.i64("commit_ts")?,
+                });
+            }
+        }
+        groups.retain(|key, _| !invalid_groups.contains(key));
+        if !invalid_groups.is_empty() {
+            metrics::counter!("lakesoul_compaction_invalid_partitions_total")
+                .increment(invalid_groups.len() as u64);
+        }
+        Ok(finish_discovery_groups(groups.into_values().collect()))
     }
+}
+
+/// One active file before level/bucket derivation, in replay order terms.
+pub(super) struct DiscoveryGroupFile {
+    pub(super) commit_pos: i64,
+    pub(super) op_pos: i64,
+    pub(super) path: String,
+    pub(super) size: i64,
+    pub(super) file_exist_cols: String,
+    pub(super) timestamp: i64,
+}
+
+/// All active files of one ready head partition, before level/bucket
+/// derivation. Shared by the plain-SQL scan and the IVM scan.
+pub(super) struct DiscoveryGroup {
+    pub(super) table: TableInfo,
+    pub(super) partition: PartitionInfo,
+    pub(super) files: Vec<DiscoveryGroupFile>,
+}
+
+/// Validate per-partition buckets/levels and build snapshots. A partition
+/// failing validation is skipped (counted), never fatal to the scan.
+pub(super) fn finish_discovery_groups(
+    groups: Vec<DiscoveryGroup>,
+) -> Vec<LoadedSnapshot> {
+    let mut snapshots = Vec::with_capacity(groups.len());
+    for group in &groups {
+        let built = (|group: &DiscoveryGroup| -> Result<LoadedSnapshot> {
+            let buckets = bucket_count(&group.table)?;
+            let mut files: Vec<&DiscoveryGroupFile> = group.files.iter().collect();
+            files.sort_by_key(|file| (file.commit_pos, file.op_pos));
+            let mut active_files = Vec::with_capacity(files.len());
+            for file in files {
+                let level = file_level(&group.table.table_path, &file.path)?;
+                let filename = file.path.rsplit('/').next().unwrap_or_default();
+                let bucket_id =
+                    DataFileInfo::parse_bucket_id(filename).filter(|id| *id >= 0);
+                if let Some(count) = buckets
+                    && bucket_id.is_none_or(|id| id as usize >= count)
+                {
+                    return Err(invalid(format!(
+                        "invalid compaction bucket for {} (table {})",
+                        file.path, group.table.table_id
+                    )));
+                }
+                active_files.push(CompactionFile {
+                    level,
+                    file: DataFileInfo {
+                        bucket_id,
+                        path: file.path.clone(),
+                        file_op: "add".into(),
+                        size: file.size,
+                        file_exist_cols: file.file_exist_cols.clone(),
+                        modification_time: file.timestamp,
+                        partition_desc: group.partition.partition_desc.clone(),
+                    },
+                });
+            }
+            // Preserve every surviving add, including repeated paths, as in Spark replay.
+            active_files.sort_by_key(|file| Reverse(file.level));
+            Ok(LoadedSnapshot::from_discovery(
+                group.table.clone(),
+                group.partition.clone(),
+                active_files,
+            ))
+        })(group);
+        match built {
+            Ok(snapshot) => snapshots.push(snapshot),
+            Err(error) => {
+                metrics::counter!("lakesoul_compaction_invalid_partitions_total")
+                    .increment(1);
+                warn!(table = %group.table.table_id, partition = %group.partition.partition_desc, %error,
+                      "skipping compaction partition with invalid active files");
+            }
+        }
+    }
+    snapshots
 }
 
 #[cfg(test)]

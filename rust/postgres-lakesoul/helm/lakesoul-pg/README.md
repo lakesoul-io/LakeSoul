@@ -129,6 +129,16 @@ for Kubernetes worker discovery. `historyRetentionSeconds` and
 `discardRetentionSeconds` default to one day and one hour; set them to the
 retention policy of the deployment.
 
+By default (`cache.enabled`) the chart also provisions a dynamically
+provisioned PVC (`cache.size`, `cache.storageClassName` — empty uses the
+cluster default StorageClass — or point `cache.existingClaim` at a prepared
+claim) and mounts it at `cache.path`. The process runs with
+`LAKESOUL_CACHE=1` and `LAKESOUL_CACHE_PATH` set to that mount, so the IVM
+discovery refreshes use the pk-locator disk cache (indexes and
+read-through pages) and it survives pod restarts. Set `cache.enabled=false`
+to run without the cache; keyed lookups then fall back to per-bucket scans
+and refreshes get slower as tables grow.
+
 ## Values worth checking
 
 - `coordinator.replicas` is fixed at `1`.

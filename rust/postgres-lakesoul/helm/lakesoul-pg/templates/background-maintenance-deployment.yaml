@@ -83,6 +83,12 @@ spec:
                 fieldRef:
                   fieldPath: metadata.namespace
             {{- end }}
+            {{- if .Values.backgroundMaintenance.cache.enabled }}
+            - name: LAKESOUL_CACHE
+              value: "1"
+            - name: LAKESOUL_CACHE_PATH
+              value: {{ .Values.backgroundMaintenance.cache.path | quote }}
+            {{- end }}
             {{- with .Values.backgroundMaintenance.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -95,8 +101,17 @@ spec:
           volumeMounts:
             - name: scratch
               mountPath: /var/scratch
+            {{- if .Values.backgroundMaintenance.cache.enabled }}
+            - name: cache
+              mountPath: {{ .Values.backgroundMaintenance.cache.path | quote }}
+            {{- end }}
             {{- include "lakesoul-pg.warehouseVolumeMount" . | nindent 12 }}
       volumes:
+        {{- if .Values.backgroundMaintenance.cache.enabled }}
+        - name: cache
+          persistentVolumeClaim:
+            claimName: {{ .Values.backgroundMaintenance.cache.existingClaim | default (printf "%s-background-maintenance-cache" (include "lakesoul-pg.fullname" .)) }}
+        {{- end }}
         - name: scratch
           ephemeral:
             volumeClaimTemplate:

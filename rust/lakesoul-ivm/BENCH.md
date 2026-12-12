@@ -397,3 +397,79 @@ Two follow-ups from the state-read experiment:
 * Pin the environment (same machine, same PostgreSQL, same RustFS) when
   comparing runs; object-store latency and OS caches dominate small-change
   rounds.
+
+## Compaction discovery chain (compaction shape, 2026-12)
+
+`--shape compaction` seeds synthetic mirror tables (`partition_info`,
+`data_commit_info`, `table_info`) at `P` partitions × `H` commits × `K` ops
+and maintains the coordinator's nine discovery views (heads top-k, refs and
+ops fan-outs, ops projection, readiness anti-join/distinct chain, joined
+multi-join, del-max aggregate, lookup, active row projection) with the
+executor. Each round applies one scenario delta (`noop`, `append`, `flip`,
+`deletepath`, `newpartition`) touching a single partition, refreshes the
+active statement (upstream chain included), and asserts the active view
+agrees row-for-row with the plain-SQL replay. `--profile test-fast`, local
+storage; indicative only.
+
+Incremental refresh per round (median of the printed rounds):
+
+| scenario | scale | incr | files read | rows scanned | rows written |
+|---|---|---|---|---|---|
+| noop | P=10..10000, H=5..20 | 125–170 ms (flat) | 0 | 0 | 0 |
+| append (Δ=1 commit) | P=10/100/1000, H=20, K=5 | 1.73 s / 1.86 s / 2.71 s → ~2.0–2.5 s at P=1000 | 112 | 2414 | 848 |
+| append | P=10000, H=20, K=5 (~1M joined rows) | 11.6 s → 7.2 s → 6.1 s (3.6 s with `LAKESOUL_CACHE=1`) | 112 | 2414 | 848 |
+| append | P=100, H=100, K=5 | 2.45 s | 112 | 11214 | 4048 |
+| flip (P=1000) | H=20, K=5 | 2.6–2.9 s → 2.1 s | 112–140 | ~2500 | ~860 |
+| deletepath (P=1000) | H=20, K=5 | 3.2 s → 2.5 s | ~152 | 4218 | 862 |
+| newpartition (P=1000) | H=20, K=5 | 2.5 s → 2.0 s | 112 | 201 | 44 |
+
+Readings:
+
+* **IO is delta-local**: files read / rows scanned / rows written are constant
+  abscissa P at fixed delta (scanned and written scale with the *affected
+  partition's* snapshot `H×K` — tuple recompute amplification — not with the
+  table); a fresh partition scans 201 rows total.
+* **Wall time is not delta-local yet**: at ~1M joined rows one append refresh
+  takes ~12 s while scanning 2414 rows. Per-view epochs attribute most of it
+  to `joined` (5.8–6.3 s) and `del_max` (1.6 s). (An earlier reading blamed
+  the legacy full-frame recompute path; instrumentation showed the keyed
+  walk *is* taken for every changed source. The actual costs were repeated
+  pk-locator file opens inside the walk: a narrow-index probe plus a PK
+  probe per edge, per-refresh maintenance of four index tables, and an
+  old-tuples MV lookup that could not route by bucket for sources other
+  than source 0, opening every MV file per changed source.)
+* **Multi-join fast-path fixes** (joined epoch at ~1M rows: 5.8 s → ~1.1 s;
+  at P=1000 ~790 ms → ~265 ms): plain edges whose keys are a prefix of the
+  target source's primary key no longer build a narrow join-key index —
+  the walk probes the source PK locator directly (refs→ops, refs→ready),
+  and only the refs-by-`commit_id` edge keeps an index; the old-tuples
+  lookup key is extended with the MV identity columns tied to the changed
+  source by join equalities (every MV tuple satisfies them, so the match
+  is unchanged) so bucket routing applies to every source; binary index
+  probes prune partition groups by the plain key columns when the index
+  is range-partitioned; `IvmTable::has_current_files` short-circuits the
+  index seed check.
+* **Value-count (del_max) refresh fixes**: the refresh CTE was executed
+  three times per refresh, each time repeating the before-image lookup
+  over the joined MV and scanning the whole group state table for the
+  epoch replay guard (`already`). The before image is now materialized
+  once, and the replay guard reads a keyed lookup restricted to the
+  affected counts keys (the only keys that can appear in `state_ins`).
+  del_max epoch at ~1M rows: ~1.7 s → ~0.68 s (cache off) / ~0.40 s
+  (cache on); files read and rows scanned drop accordingly. The lookup
+  join refresh showed no repeated-execution waste — its remaining cost
+  (~1.1 s cache-off / ~0.55 s cache-on at 1M) is the inherent per-probe
+  take over the joined/output MV bucket files, which the pk locator
+  (cache on) bounds but does not eliminate on Parquet. Enabling
+  `LAKESOUL_CACHE` for the maintenance process (Helm `extraEnv`) halves
+  the whole chain at 1M (6.1 s → 3.6 s) and is the recorded deployment
+  follow-up; it is not set by default in the binary because the switch
+  is presence-based (any value enables) and the cache path/size are
+  deployment choices. The fixed ~130 ms zero-delta chain overhead
+  dominates small scales.
+* Two runtime fixes came out of building this shape: multi-join *rebuild*
+  now sorts its output by the identity columns before writing (the writer
+  requires PK order; the incremental path already sorted), and semi/anti
+  refresh selects right columns with `column_expr` instead of `col()` (the
+  latter lowercases unquoted identifiers and loses the mixed-case `rowKinds`
+  change column).

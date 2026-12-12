@@ -131,7 +131,37 @@ compaction/update commit, and active files are the live working set;
 streaming the scan in `(table_id, partition_desc)` order is a follow-up if
 memory becomes a concern.
 
-## Phase 2 (future): IVM-maintained discovery
+## Phase 2 (implemented): IVM-maintained discovery
+
+Implemented as a follow-up change on top of phase 1:
+
+- `lakesoul-ivm` gained a fan-out view kind (one `unnest` of a list column or
+  scalar-UDF call over one keyed source; MV identity is the parent PK plus
+  `__ivm_pos`). Refresh diffs each changed parent's decoded element list
+  against the children the MV already holds, so append-mostly snapshots cost
+  one row per append. Every other `UNNEST` shape keeps the hard refusal.
+- The coordinator bootstraps six views in the mirror namespace —
+  `compaction_heads` (top-k over `partition_info`), `compaction_refs`
+  (fan-out of `mirror_snapshot_refs`), `compaction_ops_raw` (fan-out of
+  `mirror_file_ops` over committed commits), `compaction_ops` (row
+  projection adding `is_del`), `compaction_ready` (readiness decomposed into
+  anti-join + distinct-keys views, since an aggregate over the lookup join
+  only routes to derived steps), and `compaction_active` (join + window +
+  filter over derived steps). Each tick refreshes the chain from the active
+  statement upstream-first and scans the views; snapshot-id duplication and
+  missing table metadata are gated in Rust at scan time.
+- Because the LakeSoul catalog hides IVM-internal tables, discovery plans
+  against a plain session with mirror UDFs and every discovery table
+  registered as a provider; a session factory hands out fresh clones of it
+  for refresh/fallback planning.
+- `--compaction-discovery ivm|sql` (default `ivm`). Fallback chain per tick:
+  IVM → plain-SQL scan → legacy per-partition discovery, each failure
+  counted (`lakesoul_compaction_discovery_fallback_total`).
+- One IVM runtime bug fixed along the way: semi/anti refresh selected right
+  columns with `col()`, which lowercases unquoted identifiers and loses the
+  mixed-case `rowKinds` change column; it now uses `column_expr`.
+
+The original phase-2 analysis follows for reference.
 
 Replay cost is still O(all snapshot ops) per tick in phase 1. The
 incremental form of the same SQL is obstructed by exactly one thing: the IVM
