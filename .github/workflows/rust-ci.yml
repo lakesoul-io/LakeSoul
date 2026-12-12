@@ -155,6 +155,14 @@ jobs:
       - name: Init PG
         run: |
           ./script/meta_init_for_local_test.sh -j 1
+      # The #[cfg(test)] deferred-maintenance hook publishes verified vector
+      # source proofs.  Tenant base roles receive broad ALL TABLES grants from
+      # meta_rbac_init.sql, which the source-proof guard rejects; revoke their
+      # ledger writes in this disposable CI database only.
+      - name: Restrict vector ledger writes for tests
+        run: |
+          PGPASSWORD=lakesoul_test psql -h localhost -U lakesoul_test -d lakesoul_test \
+            -c "REVOKE INSERT, UPDATE, DELETE ON TABLE index_commit, index_shard FROM base_admin_role, base_user_role"
       - name: Install Protoc
         uses: ./.github/actions/setup-protoc
       # Compile every test target with the one shared TEST_ARGS so the target
