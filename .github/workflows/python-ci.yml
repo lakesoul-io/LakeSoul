@@ -176,6 +176,14 @@ jobs:
       - name: Init PG
         run: |
           ./script/meta_init_for_local_test.sh -j 2
+      # The deferred vector maintenance tests publish verified source proofs.
+      # meta_rbac_init.sql grants every base role broad ALL TABLES writes in
+      # this disposable CI database, which the trusted-ledger guard rejects;
+      # revoke tenant ledger writes for tests only (production RBAC unchanged).
+      - name: Restrict vector ledger writes for tests
+        run: |
+          PGPASSWORD=lakesoul_test psql -h localhost -U lakesoul_test -d lakesoul_test \
+            -c "REVOKE INSERT, UPDATE, DELETE ON TABLE index_commit, index_shard FROM base_admin_role, base_user_role"
       - name: Install Protoc
         uses: ./.github/actions/setup-protoc
       - name: Install uv
@@ -203,6 +211,9 @@ jobs:
           cp rust/target/x86_64-unknown-linux-gnu/test-fast/liblakesoul_io_c.so rust/target/release/
           cp rust/target/x86_64-unknown-linux-gnu/test-fast/liblakesoul_metadata_c.so rust/target/release/
           cp rust/target/x86_64-unknown-linux-gnu/test-fast/liblakesoul_python.so python/src/lakesoul/_lib.abi3.so
+      - name: Export extension digest for the tests
+        run: |
+          echo "LAKESOUL_TEST_EXTENSION_SHA256=$(sha256sum python/src/lakesoul/_lib.abi3.so | cut -d' ' -f1)" >> "$GITHUB_ENV"
       - name: pytest
         env:
           LAKESOUL_SOURCE_DIR: ${{ github.workspace }}
