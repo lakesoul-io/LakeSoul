@@ -127,3 +127,12 @@ rust/lakesoul-vector/ann-benchmarks/
 
 # Generated local benchmark working directory (tracked bench sources/results stay tracked)
 /rust/lakesoul-datafusion/benches/
+
+# Local ANN benchmark data/outputs (not published)
+python/examples/vector-search/ann_hdf5_bench/
+
+# Python bytecode / tool caches
+*.py[cod]
+*.pyo
+.pytest_cache/
+.ruff_cache/
