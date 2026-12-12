@@ -124,3 +124,6 @@ rust/lakesoul-vector/ann-benchmarks/
 
 # Process-level vector SSD cache (defaults to the working directory)
 /lakesoul_cache_dir/
+
+# Generated local benchmark working directory (tracked bench sources/results stay tracked)
+/rust/lakesoul-datafusion/benches/
