@@ -160,6 +160,8 @@ table.rebuild_vector_index(
 
 `rebuild_vector_index` 会捕获 `IndexSourceSnapshot` source proof，并记录 canonical `covered_files`：因此 rebuild 之后的 repack、GC 与 derived layout 维护都能继续工作；它使用 `get_data_files_by_table_id()` 的 active 文件集（不是仅新文件或旧 coverage），与 worker 自动 rebuild 的数据源一致。
 
+RBAC 部署中，该显式重建会发布 verified 向量元数据，因此必须以元数据表 owner 或 `BYPASSRLS` 服务角色执行；租户 session 会收到明确的 "metadata owner or a BYPASSRLS service role" 错误。见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
+
 模块级构建 API（适合后台任务/调度器）：
 
 ```python

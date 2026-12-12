@@ -42,8 +42,12 @@ print(hits.to_pydict())
 ```
 
 - `create_table(..., vector_index=[...])` stores the configuration in the
-  `vector_index_columns` property; `write_arrow` and `write_daft` then build or
-  incrementally update the index for the affected shards.
+  `vector_index_columns` property. In the deferred mode, `write_arrow` and
+  `write_daft` only commit data; a `lakesoul-vector-maintenance` worker
+  publishes the index asynchronously (queries fall back to an exact scan until
+  the source proof is ready). In RBAC deployments the worker and explicit
+  rebuilds must connect as the metadata table owner or a `BYPASSRLS` service
+  role; see [Workspace and RBAC](../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
 - `table.search` returns an Arrow table ordered by distance. The default
   `rerank="index"` never reads the vector column; `rerank="exact"` re-ranks the
   candidates against the stored vectors. `table.search_batch` runs many queries

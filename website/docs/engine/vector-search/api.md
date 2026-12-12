@@ -164,6 +164,8 @@ Queries are unaffected during a rebuild: the new generation is published atomica
 
 `rebuild_vector_index` captures an `IndexSourceSnapshot` source proof and records the canonical `covered_files`: repack, GC and derived layout maintenance therefore keep working after a rebuild; it uses the active file set from `get_data_files_by_table_id()` (not just new files or the old coverage), matching the data source of a worker auto-rebuild.
 
+In RBAC deployments this explicit rebuild publishes verified vector metadata, so it must run as the metadata table owner or a `BYPASSRLS` service role; a tenant session receives an explicit "metadata owner or a BYPASSRLS service role" error. See [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
+
 Module-level build API (suited to background tasks/schedulers):
 
 ```python

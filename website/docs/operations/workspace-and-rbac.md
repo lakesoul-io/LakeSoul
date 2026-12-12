@@ -92,6 +92,41 @@ PGPASSWORD=lakesoul_test psql -h localhost -p 5432 -U lakesoul_test \
   -f script/meta_rbac_init.sql lakesoul_test
 ```
 
+## Index metadata and vector maintenance
+
+Text and vector indexes share the `index_shard` / `index_commit` ledger in
+`public`. The RBAC script keeps the tenant `SELECT/INSERT/UPDATE/DELETE` grants
+on those tables: a tenant maintains the text index of its own tables in its own
+session, including the ledger ID sequences. Vector-kind rows (`kind = 'vector'`)
+are service-owned by restrictive row-level security policies: tenant
+`INSERT`/`UPDATE` of vector shards or commits is rejected, while `DELETE` stays
+allowed so dropping a table or index can remove the caller's own ledger rows.
+Tenants can still read the ledger and `index_source_snapshot` proofs, so vector
+search keeps using the verified index fast path.
+
+Vector index publication therefore runs as the metadata table owner or a
+`BYPASSRLS` service role, for example a role that holds
+`base_super_admin_role`:
+
+- `lakesoul-vector-maintenance` (daemon or `--once`);
+- explicit `table.rebuild_vector_index()`;
+- vector-object GC and other derived-layout maintenance.
+
+A tenant session that tries to publish vector metadata receives an explicit
+`vector maintenance requires the metadata owner or a BYPASSRLS service role`
+error; normal writes are unaffected because they commit data only and the
+worker publishes the index asynchronously. Explicit GC from a tenant session is
+not admitted (it returns without reclaiming anything); schedule it with a
+service-role connection.
+
+These policies only control index control-plane metadata. Data files, commits,
+snapshots, MOR/CDC and time travel are unchanged.
+
+Existing RBAC deployments must re-run `script/meta_rbac_init.sql` after
+upgrading to install the kind-scoped policies and the ledger sequence grants.
+The runtime guard fails closed with an "apply the current RBAC script" error
+when tenant ledger writes exist but those policies are missing.
+
 ## Create a workspace
 
 A workspace is created by the metadata super administrator with

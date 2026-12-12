@@ -128,6 +128,8 @@ lakesoul-vector-maintenance --table-id <table-uuid> --once \
 
 worker 会对新文件做 catch-up、LIRE 局部折叠，并在 `变更行数/存活行数 > shard_max_delta_ratio` 时做整 shard 重训；发布成功后写入 `index_source_snapshot`（source proof），单条查询才能安全走索引快路径。
 
+> **RBAC 部署**：worker 必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接（例如持有 `base_super_admin_role` 的角色）；租户可以查询索引，但不能发布向量元数据。见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
+
 ### 3.2 一次性显式重建（测试/离线）
 
 ```python
@@ -139,6 +141,8 @@ table.rebuild_vector_index(column="embedding")
 ```
 
 **注意**：`table.build_vector_index()` 的增量路径是 legacy coverage commit，不写 source proof；在 deferred/balanced 表上，如果只用它，单条 `rerank=index` 可能退化成 exact 全表扫描（结果仍正确但慢）。一次性场景优先用 `rebuild_vector_index()`，或 build 后再跑一次 worker `--once`。`build_table_index(..., rebuild=True)` 现在会走 proof-publishing rebuild。
+
+> `rebuild_vector_index()` 遵循同样的权限规则：RBAC 部署中需以元数据表 owner 或 `BYPASSRLS` 服务角色执行，或交给 worker 发布。
 
 ### 3.3 确认索引已生效
 
@@ -266,7 +270,8 @@ print(report["objects_deleted"], report["bytes_deleted"])
 3. 一次性建索引优先 `table.rebuild_vector_index()`（发布 source proof）；只用 `build_vector_index()` 的 legacy 增量路径时，再跑一次 worker `--once`；
 4. 需要长跑 upsert 时保持 maintenance worker 运行，并设置合适的 `shard_max_delta_ratio`；
 5. 关注 segK、GC 回收与桶体积；auto-GC 不保证回收 same-generation 旧对象，需周期显式 GC；
-6. SQL 排序方向匹配 metric：L2 升序、IP 降序；需要更高召回用 `rerank="exact"`。
+6. SQL 排序方向匹配 metric：L2 升序、IP 降序；需要更高召回用 `rerank="exact"`；
+7. RBAC 部署中，worker、显式 rebuild 和显式 GC 都要以元数据表 owner 或 `BYPASSRLS` 服务角色运行；租户可查询但不能发布向量元数据。
 
 ## 8. 删除与重建
 

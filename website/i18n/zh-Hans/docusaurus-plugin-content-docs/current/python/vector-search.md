@@ -48,7 +48,7 @@ table = catalog.create_table(
     }],
 )
 
-# 2. 写入：数据提交后自动增量维护索引
+# 2. 写入：只提交数据；索引由维护 worker 或显式 build 异步发布
 table.write_arrow(batch)
 
 # 3. 检索：默认 index-only（不读向量列，更快）；rerank="exact" 做精确重排
@@ -70,5 +70,7 @@ table.drop_vector_index(column="embedding")    # 删除索引，不删除数据
 table.recreate_vector_index(column="embedding", dim=768)  # 重新声明 + 重建
 table.gc_dropped_vector_index_objects()        # 清理已 drop 索引的对象（幂等）
 ```
+
+deferred 模式下写路径只提交数据；索引由 `lakesoul-vector-maintenance` worker 异步发布（source proof 就绪前查询回退 exact scan）。RBAC 部署中，worker 与显式 rebuild 必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接，见[工作空间与 RBAC](../operations/workspace-and-rbac.md#索引元数据与向量维护)。
 
 索引构建参数（`nlist` / `total_bits` / `metric` / `rebuild_mode` / `max_delta_ratio` 等）的默认值、缓存与调优见[配置](../engine/vector-search/configuration.md)；建表、写入、scan 等通用 API 见[核心 API](./core-api.md)。

@@ -111,6 +111,8 @@ Stale splits are harmless for correctness — the exact verification pass drops 
 
 When a table has text index properties, `write_arrow` and `write_daft` build or update the index automatically after the files are committed, and compact the shards that drifted. Each write appends a **delta split** for the new files, so repeated writes are incremental.
 
+Text-index maintenance runs in the caller's tenant session: the RBAC ledger policies keep text-kind `index_shard` / `index_commit` rows writable by the tenant that owns the table, while vector-index publication is service-owned. See [Workspace and RBAC](../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
+
 ```python
 table.write_arrow(batch1)  # first write: builds the base index
 table.write_arrow(batch2)  # second write: incremental delta split

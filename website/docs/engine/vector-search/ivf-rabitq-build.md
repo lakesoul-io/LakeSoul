@@ -87,7 +87,7 @@ write the object store → commit index_commit (segments, mutation chain, header
 | `lakesoul-vector-maintenance --once` / daemon | production index publication | claim/lease/staging catch-up, local folding and ratio retraining |
 | Python `build_table_index("vector", rebuild=True)` | benchmarks/tests | equivalent to rebuild; used by the bench harness |
 
-**In deferred mode the write path never builds the index**: writes commit data only (typically ~50 ms) and the worker or the explicit entry points above publish index updates. See [Upsert and Compaction](upsert-compaction.md).
+**In deferred mode the write path never builds the index**: writes commit data only (typically ~50 ms) and the worker or the explicit entry points above publish index updates. In RBAC deployments every publication entry point above requires the metadata table owner or a `BYPASSRLS` service role; tenants can read the index but do not publish vector metadata. See [Upsert and Compaction](upsert-compaction.md) and [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
 
 ## 5. Build optimization checklist (ordered by gain)
 

@@ -13,7 +13,10 @@
 - auto-GC 在长历史下可能一直 deferred（16 MiB history 预算 + same-generation 排除），
   生产需要在维护窗口周期执行 `table.gc_vector_index_objects(...)`；
 - 教程为了单机可重复运行会显式调用 `rebuild_vector_index()` 发布 proof；生产环境
-  应保持 `lakesoul-vector-maintenance` worker 常驻。
+  应保持 `lakesoul-vector-maintenance` worker 常驻；
+- **多租户/RBAC 部署**中，worker、显式 `rebuild_vector_index()` 和显式 GC 需以
+  元数据表 owner 或 `BYPASSRLS` 服务角色运行；租户角色可以读向量索引、可以维护
+  自己的文本索引，但直接发布向量元数据会被拒绝。
 
 不变量：教程只操作向量 sidecar、向量元数据和公开 API，不修改原生数据文件、
 事务 CAS、MOR/CDC、快照、分区和 catalog 语义。
@@ -32,7 +35,8 @@
 
 ## 启动维护 worker
 
-生产环境需要让 `lakesoul-vector-maintenance` 常驻；它负责 catch-up、LIRE 局部折叠、ratio 触发的 generation 重训，并发布 source proof。worker 使用与 Python 相同的 `LAKESOUL_PG_*` 环境变量和对象存储选项。
+生产环境需要让 `lakesoul-vector-maintenance` 常驻；它负责 catch-up、LIRE 局部折叠、ratio 触发的 generation 重训，并发布 source proof。worker 使用与 Python 相同的 `LAKESOUL_PG_*` 环境变量和对象存储选项。RBAC 部署
+中该账号必须是元数据表 owner 或 `BYPASSRLS` 服务角色。
 
 ```bash
 # 对象存储选项文件；本地路径可省略 --object-store-options
@@ -68,6 +72,7 @@ lakesoul-vector-maintenance --table-id <table-uuid> --stats \
 ## 前置条件
 
 - PostgreSQL 元数据库（`script/meta_init.sql` + `script/metadata-migrations/V400000*.sql`）；
+  如启用多租户/RBAC，再执行 `script/meta_rbac_init.sql`（本教程默认用 owner 连接）；
 - LakeSoul Python 扩展（需要 `ci-unify` feature）；
 - MinIO / S3 或本地路径；
 - 可选：`psycopg` + `pgvector`（pgwire 示例）。

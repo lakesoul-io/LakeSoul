@@ -44,6 +44,13 @@ lakesoul-vector-maintenance --table-id <uuid> --trigger-consolidation \
   --object-store-options /path/to/options.json
 ```
 
+> The worker connects with a metadata role that can publish vector metadata:
+> the metadata table owner or a `BYPASSRLS` service role. In RBAC deployments
+> `--once` and consolidation invoked from a tenant session are rejected;
+> explicit GC from a tenant session is not admitted (it reclaims nothing). Use
+> the service-role connection documented in
+> [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
+
 ## 3. What one maintenance round does
 
 ### 3.1 Catch-up (DATA → index)
@@ -121,6 +128,8 @@ produced **197 passes, 26,334 objects / 30.7 GB reclaimed**, kept the index buck
 
 `grace_seconds=0` suits controlled benchmarks/maintenance windows; production should use a grace covering the read-protection window (e.g. 300–3600 s) or run in an off-peak window. The index is a rebuildable sidecar; GC correctness is bounded by source proof/lease/grace.
 
+In RBAC deployments explicit GC must run with a service-role connection (metadata owner or `BYPASSRLS`); from a tenant session the pass is not admitted and reclaims nothing.
+
 ### 5.3 Size reference (1000 rounds, 600k rows)
 
 - Periodic-GC plateau: bucket **240–880 MB**;
@@ -145,7 +154,8 @@ The inline bottleneck is object-store upload plus per-shard build/rebuild serial
 - The write path never rolls back data when index publication fails; the index is rebuildable;
 - Old inline tables: the next write is treated as deferred; queries fall back to exact until the worker/explicit build publishes proof;
 - New tables: automatically deferred+balanced; keep the worker running for automatic maintenance;
-- Need the index immediately: use explicit `rebuild_vector_index()` (one-shot, not inline maintenance).
+- Need the index immediately: use explicit `rebuild_vector_index()` (one-shot, not inline maintenance);
+- In RBAC deployments the vector ledger is service-owned: tenants write data and text-index rows and read vector metadata, but publish/GC vector metadata only through the metadata owner or a `BYPASSRLS` service role.
 
 ## 8. Troubleshooting
 

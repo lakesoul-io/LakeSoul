@@ -44,6 +44,8 @@ lakesoul-vector-maintenance --table-id <uuid> --trigger-consolidation \
   --object-store-options /path/to/options.json
 ```
 
+> worker 必须以能发布向量元数据的 role 连接：元数据表 owner 或 `BYPASSRLS` 服务角色。RBAC 部署中，租户 session 调用 `--once`、consolidation 会被拒绝；租户 session 的显式 GC 不会被准入（不回收任何对象）。请使用[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)中说明的服务角色连接。
+
 ## 3. 一轮维护做了什么
 
 ### 3.1 catch-up（DATA → 索引）
@@ -122,6 +124,8 @@ table.gc_vector_index_objects(column="vec", grace_seconds=0.0, keep_generations=
 
 注意：`grace_seconds=0` 适合可控基准/维护窗口；生产建议用覆盖读保护窗口的 grace（如 300–3600 s），或在低峰维护窗口执行。索引是可重建 sidecar，GC 的正确性边界由 source proof/lease/grace 保证。
 
+RBAC 部署中，显式 GC 必须用服务角色连接（元数据表 owner 或 `BYPASSRLS`）；租户 session 的 pass 不会被准入，也不会回收任何对象。
+
 ### 5.3 体积参考（1000 轮、600k 行）
 
 - 周期 GC 平台：桶 **240–880 MB**；
@@ -146,7 +150,8 @@ inline 的瓶颈是对象存储上传 + 每个 shard 的构建/重建都在写�
 - 写路径在索引发布失败时不回滚数据；索引可重建；
 - 旧 inline 表：下一次写入按 deferred 处理；查询回退 exact，直到 worker/显式 build 发布 proof；
 - 新表：自动 deferred+balanced；保持 worker 常驻即可自动维护；
-- 需要立即索引：显式 `rebuild_vector_index()`（一次性、发布 source proof，不属于 inline 维护）；legacy `build_vector_index()` 需再跑 worker `--once`。
+- 需要立即索引：显式 `rebuild_vector_index()`（一次性、发布 source proof，不属于 inline 维护）；legacy `build_vector_index()` 需再跑 worker `--once`；
+- RBAC 部署中向量账本属于服务端：租户可以写数据和文本索引行、读取向量元数据，但只有元数据表 owner 或 `BYPASSRLS` 服务角色可以发布/GC 向量元数据。
 
 ## 8. 故障排查
 

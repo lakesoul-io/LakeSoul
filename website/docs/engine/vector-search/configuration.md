@@ -46,7 +46,7 @@ Tuning rules of thumb:
 
 ## Maintenance and compaction
 
-Vector index maintenance has a single **deferred** mode: the write paths (the Rust/DataFusion writer and the Python SDK) only commit data and no longer build/rebuild the vector index; the index is published by a long-running maintenance worker (`lakesoul-vector-maintenance`) through the existing claim/lease/staging control plane, LIRE local folding and ratio-based retraining. Without a worker, queries fall back to an exact scan based on availability (or an index+exact hybrid for files already covered); results stay correct but there is no index speedup. `table.build_vector_index()` / `table.rebuild_vector_index()` remain one-shot build entry points for operations/testing only.
+Vector index maintenance has a single **deferred** mode: the write paths (the Rust/DataFusion writer and the Python SDK) only commit data and no longer build/rebuild the vector index; the index is published by a long-running maintenance worker (`lakesoul-vector-maintenance`) through the existing claim/lease/staging control plane, LIRE local folding and ratio-based retraining. Without a worker, queries fall back to an exact scan based on availability (or an index+exact hybrid for files already covered); results stay correct but there is no index speedup. `table.build_vector_index()` / `table.rebuild_vector_index()` remain one-shot build entry points for operations/testing only. In RBAC deployments the worker and explicit builds must connect as the metadata table owner or a `BYPASSRLS` service role; see [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
 
 All thresholds are ratios; they do not change with dataset size.
 

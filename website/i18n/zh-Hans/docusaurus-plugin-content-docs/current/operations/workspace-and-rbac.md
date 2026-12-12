@@ -59,6 +59,35 @@ PGPASSWORD=lakesoul_test psql -h localhost -p 5432 -U lakesoul_test \
   -f script/meta_rbac_init.sql lakesoul_test
 ```
 
+## 索引元数据与向量维护
+
+文本索引和向量索引共用 `public` 下的 `index_shard` / `index_commit` 账本。
+RBAC 脚本保留租户对这两张表的 `SELECT/INSERT/UPDATE/DELETE` 权限：租户在
+自己的 session 里维护自己表的文本索引，包括账本插入所需的 ID 序列。向量行
+（`kind = 'vector'`）由行级 restrictive 策略约束为服务端所有：租户对 vector
+shard/commit 的 `INSERT`/`UPDATE` 会被拒绝；`DELETE` 仍允许，因为删除表或索引
+时需要在调用者 session 里清理自己的账本行。租户仍可读取账本和
+`index_source_snapshot` proof，因此向量检索继续走 verified index 快路径。
+
+因此，向量索引发布必须以元数据表 owner 或 `BYPASSRLS` 服务角色运行，例如持有
+`base_super_admin_role` 的角色：
+
+- `lakesoul-vector-maintenance`（daemon 或 `--once`）；
+- 显式 `table.rebuild_vector_index()`；
+- 向量对象 GC 及其他 derived layout 维护。
+
+租户 session 尝试发布向量元数据时会得到明确错误
+`vector maintenance requires the metadata owner or a BYPASSRLS service role`；
+正常写入不受影响——写路径只提交数据，索引由 worker 异步发布。租户 session 的
+显式 GC 不会被准入（直接返回、不回收任何对象），需要用服务角色连接来调度。
+
+这些策略只作用于索引控制面元数据；数据文件、commit、snapshot、MOR/CDC 和
+time travel 均未改变。
+
+已启用 RBAC 的存量部署升级后必须重新执行 `script/meta_rbac_init.sql`，安装
+kind-scoped 策略与账本序列授权。若存在租户账本写权限但缺少这些策略，运行时
+guard 会 fail closed，并提示应用当前版本的 RBAC 脚本。
+
 ## 创建工作空间
 
 工作空间由 metadata 超级管理员通过 `script/meta_rbac_add_domain.sql` 创建：
