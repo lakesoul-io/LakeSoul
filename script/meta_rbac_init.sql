@@ -1301,6 +1301,11 @@ $$;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO base_super_admin_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO base_admin_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO base_user_role;
+-- Vector index ledgers are service-owned: tenants may read through the RLS
+-- policies, but only trusted metadata roles may write commits/shards.  This is
+-- required by the verified source-proof guard (index_source_snapshot proofs
+-- cannot authenticate a ledger writable by tenants).
+REVOKE INSERT, UPDATE, DELETE ON TABLE index_commit, index_shard FROM base_admin_role, base_user_role;
 
 -- admins are not allowed to modify global_config table
 REVOKE INSERT, UPDATE, DELETE ON TABLE global_config FROM base_admin_role;
