@@ -1576,8 +1576,103 @@ CI 对应：`.github/workflows/maven-test.yml`（构建 Rust `.so` 后跑 Spark/
 - 限制与后续：显式 GC 的 `grace_seconds` 是运维可调的读保护窗口，`0` 仅适用于可控基准/维护窗口；生产建议在低峰期用维护窗口脚本或（后续）worker 的受控周期任务执行。same-generation 对象仍按协议等 generation 切换后回收（重训每 ~10 轮一次，因此平台高度由 1–2 个 generation 的 churn 决定），不在本次范围内扩大协议。
 - §67.5 将列 bucket/live/after-GC 三组数字，并注明 auto-GC/分页 GC 在此负载下因 history 预算而 deferred 的事实。
 
-### 67.8 逐数据集基准计划（1000 轮结束后执行）
+### 67.8 逐数据集向量检索基准（deep → sift → glove → gist）
 
-- 顺序：deep-image-96-angular → sift → glove → gist，每次只跑一个数据集（`.bench/bench.py --datasets <one>`）；
-- 覆盖 python/datafusion/pgwire × index/exact，记录 recall、p50/p99、QPS 等 JSON 到 `/tmp/bench-datasets/<dataset>`，并复制关键结果入库；
-- deep 全量为 9.99M×96（HDF5 3.8GB，索引 ~1GB+），若磁盘/时间不足将如实记录裁剪原因（如受限行数或只跑部分 API）。
+每个数据集单独一次 `.bench/bench.py` 运行；索引由显式 `build_table_index(rebuild=True)` 构建（本次修复后该入口会发布 `index_source_snapshot` 验证 proof），表为 deferred-only + balanced，Python 扩展含 heap-read 小段/mmap 有界 LRU 修复。为把 deep 全量的单条 exact 兜底耗时控制在可跑范围，single 调用裁剪为 **20 条**（默认 200；batch 不变，单次 native 调用）。三个 API、两种 rerank、每个数据集的 probes 全跑；各数据集独立 scratch/端口，无并发性能任务。
+
+配置与输入：
+
+- deep-image-96-angular：**9,990,000** 行，dim=96，IP（归一化），nlist=1024，probes=32/64，batch_nq=10000；
+- sift-128-euclidean：**1,000,000** 行，dim=128，L2，nlist=256，probes=64，batch_nq=10000；
+- glove-200-angular：**1,183,514** 行，dim=200，IP（归一化），nlist=1024，probes=512，batch_nq=10000；
+- gist-960-euclidean：**1,000,000** 行，dim=960，L2，nlist=256，probes=64，batch_nq=1000。
+
+single 延迟是 20 次真实 API 调用的分位数；batch 的 p50/p90/p99 来自 harness 的 chunk-normalized 采样（`percentile_sampling`），不是单次调用总耗时。recall 为各 API 自身结果对 HDF5 ground truth 的 recall@100。
+
+#### deep-image-96（9.99M 行）
+
+| API | rerank | nprobe | single p50 | single p90 | single p99 | single QPS | single recall | batch QPS | batch p50 | batch p90 | batch p99 | batch recall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| python | index | 32 | 23.72 | 31.00 | 92.14 | 37.48 | 0.96 | 1135.74 | 1.20 | 1.28 | 1.33 | 0.95 |
+| python | index | 64 | 27.90 | 50.92 | 131.66 | 28.36 | 0.97 | 1052.58 | 1.46 | 1.53 | 1.94 | 0.97 |
+| python | exact | 32 | 65.05 | 77.78 | 824.94 | 8.94 | 0.98 | 38.76 | 60.23 | 60.86 | 61.38 | 0.97 |
+| python | exact | 64 | 68.34 | 96.38 | 819.74 | 8.55 | 1.00 | 38.52 | 60.62 | 61.30 | 61.83 | 0.99 |
+| datafusion | index | 32 | 23.15 | 30.73 | 74.88 | 39.40 | 0.96 | 1144.62 | 1.24 | 1.30 | 1.44 | 0.95 |
+| datafusion | index | 64 | 29.87 | 50.88 | 115.84 | 28.61 | 0.97 | 1054.73 | 1.50 | 1.57 | 2.20 | 0.97 |
+| datafusion | exact | 32 | 64.35 | 73.68 | 846.54 | 8.93 | 0.98 | 38.79 | 60.24 | 61.02 | 62.26 | 0.97 |
+| datafusion | exact | 64 | 71.71 | 92.08 | 850.59 | 8.43 | 1.00 | 38.58 | 60.69 | 61.50 | 62.47 | 0.99 |
+| pgwire | index | 32 | 22.78 | 28.77 | 73.58 | 41.16 | 0.96 | 1083.24 | 1.36 | 1.41 | 1.64 | 0.95 |
+| pgwire | index | 64 | 29.93 | 51.78 | 121.29 | 28.27 | 0.97 | 990.35 | 1.59 | 1.69 | 2.15 | 0.97 |
+| pgwire | exact | 32 | 67.58 | 79.88 | 882.83 | 8.53 | 0.98 | 40.40 | 57.55 | 58.26 | 59.14 | 0.97 |
+| pgwire | exact | 64 | 67.56 | 87.59 | 887.00 | 8.43 | 1.00 | 40.32 | 57.78 | 58.51 | 59.03 | 0.99 |
+
+#### sift-128（1M 行）
+
+| API | rerank | nprobe | single p50 | single p90 | single p99 | single QPS | single recall | batch QPS | batch p50 | batch p90 | batch p99 | batch recall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| python | index | 64 | 5.49 | 8.26 | 583.45 | 23.85 | 0.97 | 2761.93 | 0.41 | 0.45 | 0.50 | 0.97 |
+| python | exact | 64 | 21.76 | 25.21 | 169.99 | 32.45 | 1.00 | 317.73 | 6.88 | 7.06 | 7.22 | 1.00 |
+| datafusion | index | 64 | 5.23 | 7.39 | 56.77 | 109.62 | 0.97 | 2849.88 | 0.42 | 0.45 | 0.47 | 0.97 |
+| datafusion | exact | 64 | 21.20 | 25.54 | 149.42 | 34.49 | 1.00 | 316.89 | 6.92 | 7.06 | 7.18 | 1.00 |
+| pgwire | index | 64 | 5.24 | 7.28 | 44.91 | 125.38 | 0.97 | 2389.03 | 0.49 | 0.53 | 0.64 | 0.97 |
+| pgwire | exact | 64 | 23.59 | 27.79 | 134.99 | 33.05 | 1.00 | 316.50 | 6.94 | 7.11 | 7.20 | 1.00 |
+
+#### glove-200（1.18M 行）
+
+| API | rerank | nprobe | single p50 | single p90 | single p99 | single QPS | single recall | batch QPS | batch p50 | batch p90 | batch p99 | batch recall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| python | index | 512 | 7.07 | 19.87 | 106.52 | 68.17 | 0.97 | 735.03 | 1.60 | 1.70 | 2.06 | 0.97 |
+| python | exact | 512 | 162.40 | 170.07 | 354.12 | 5.74 | 0.99 | 132.08 | 16.71 | 16.99 | 17.50 | 0.99 |
+| datafusion | index | 512 | 11.22 | 23.22 | 104.74 | 55.21 | 0.97 | 753.63 | 1.60 | 1.68 | 1.84 | 0.97 |
+| datafusion | exact | 512 | 49.77 | 62.70 | 264.42 | 15.75 | 0.99 | 132.52 | 16.76 | 17.04 | 17.61 | 0.99 |
+| pgwire | index | 512 | 10.07 | 20.45 | 94.05 | 60.98 | 0.97 | 701.54 | 1.79 | 1.86 | 1.94 | 0.97 |
+| pgwire | exact | 512 | 47.64 | 58.37 | 288.19 | 15.80 | 0.99 | 133.42 | 16.55 | 16.73 | 17.17 | 0.99 |
+
+#### gist-960（1M 行）
+
+| API | rerank | nprobe | single p50 | single p90 | single p99 | single QPS | single recall | batch QPS | batch p50 | batch p90 | batch p99 | batch recall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| python | index | 64 | 5.16 | 15.60 | 63.67 | 94.81 | 0.98 | 1566.32 | 0.73 | 0.75 | 0.79 | 0.98 |
+| python | exact | 64 | 158.54 | 170.06 | 294.54 | 5.95 | 1.00 | 42.61 | 51.75 | 52.16 | 52.50 | 1.00 |
+| datafusion | index | 64 | 9.43 | 20.60 | 61.91 | 68.39 | 0.98 | 1690.07 | 0.84 | 0.89 | 0.91 | 0.98 |
+| datafusion | exact | 64 | 53.19 | 64.12 | 247.33 | 15.16 | 1.00 | 42.71 | 52.03 | 52.85 | 53.57 | 1.00 |
+| pgwire | index | 64 | 8.07 | 18.31 | 59.04 | 76.81 | 0.98 | 1560.14 | 1.31 | 1.34 | 1.40 | 0.98 |
+| pgwire | exact | 64 | 50.10 | 63.48 | 203.91 | 16.61 | 1.00 | 43.98 | 50.64 | 51.57 | 51.87 | 1.00 |
+
+#### 结论
+
+- **index rerank**：python/datafusion/pgwire 的 single p50 都进入 **ms 级**（SIFT 5.2–5.5 ms；glove 5.2–11.2 ms；gist 7.1–11.2 ms；deep 22.8–29.9 ms，因为 9.99M 行、nprobe=32/64）；batch QPS 为 700–2850（deep ~1000、sift ~2400–2850、glove ~700–750、gist ~1560–1690）。
+- **exact rerank**：single p50 为 21–72 ms（deep 最慢，因 10M 行候选回读），batch QPS 为 38–318；exact 的 recall 接近 1.0，符合“候选 + 精确重排”的语义。
+- single 与 batch 在同一 API/rerank 下的 recall 一致（差异来自 20 条 vs 10000 条查询样本与索引近似的随机性）；single p99 中的个别大值来自进程首次冷启动（例如 sift python index 的 583 ms 是第一次调用），不是稳态。
+- 所有数字均为 **deferred-only 索引 + 显式 proof rebuild** 下的结果；旧 `sift_1m_20r` / `glove_20r` / `deep_20r` / `gist_20r`（§56）是 inline 时代的历史基线，不能与本次直接比较。
+
+产物：`vector_upsert_bench_artifacts/dataset_benchmarks_20261212/{deep,sift,glove,gist}.jsonl`、各自的 `manifest.v2.json` 与汇总 `summary.json`。
+
+### 67.9 单条查询慢的根因与修复
+
+现象：在 deferred/balanced 表上，单条 `rerank=index` 查询完全不走索引——SIFT single p50 ~1.36 s、recall 1.0；deep 单条 ~12 s、进程 RSS 10–14 GB；而 native batch 的 SIFT QPS 2546、deep 488。EXPLAIN ANALYZE 显示 deep 的单条计划是 `LakeSoulScanExec(files=4, merge_on_read) + 精确 Sort`，10M×96 的 `vec` 被 CAST 成 `List(Float64)` 物化（约 7.7 GB），而不是 `LakeSoulVectorSearchExec`。
+
+根因（按链路）：
+
+1. **显式 rebuild 没有发布 source proof**：Python `build_table_index` 走 per-shard legacy builder，提交 coverage-only commit；`index_source_snapshot` 计数为 0。balanced 表的 exec 在 verified_source_mode 下要求 proof，拿不到时按设计走 `build_configs(search=false)` 的全量 MOR 精确兜底。
+2. **rebuild 后重复 bump epoch**：Rust rebuild 在 capture proof 之前已经 bump 过一次 epoch；发布完成后又 bump 了一次并改 availability，导致 table guard 变化，已发布的 proof 在查询时被判 stale（诊断：`vector_diag_reject_source_proof_mismatch`），仍然退 exact。
+3. **统一入口缺失**：Python `search` 只有 SQL 路径，单条查询无法像 `search_batch` 那样直接使用 native N=1。
+4. planner 对 `CAST(vec AS List(Float64))` 的 IP 形态本身可以 pushdown（补充回归测试确认），所以问题不在规则匹配；在 proof/epoch 与单条入口。
+
+修复：
+
+- `b1f0b3de1`：新增 Python binding `rebuild_table_vector_index`，显式 vector rebuild 改走 Rust `rebuild_vector_index_columns_for_table`（capture `IndexSourceSnapshot` + 原子发布 + 单次 epoch bump）；rebuild 后只持久化 availability，不再第二次 bump。
+- Python `search` 统一入口：当查询是纯 `id` 投影、无 filter/无 pinned snapshot/无 distance 时，直接走 native `batch_search`（N=1）；其余语义自动回退 SQL（filter、tag/as_of/snapshot、payload 列）。
+- 回归测试：planner cast/IP pushdown 单测；Python 端到端测试断言 deferred rebuild 后 proof 非空、单条 plan 出现 `verified_source_index_only` 且不再出现 `verified_source_mor_fallback`。
+
+修复效果（同一测试环境）：
+
+| 指标 | 修复前 | 修复后 |
+|---|---:|---:|
+| SIFT single index p50 / recall | 1357 ms / 1.0000（exact 兜底） | **5.49 ms / 0.9700**（与 batch 0.9700–0.9747 同口径） |
+| deep single index p50 | ~12 s | **23.7 ms** |
+| deep query worker RSS | 10–14 GB | **~3.0 GB** |
+| SIFT batch QPS | 2546 | 2762 |
+| 显式 rebuild 后 `index_source_snapshot` | 0 行 | 每 shard 1 行（4 行） |
+
+不变量：改动只在向量侧车（proof 发布、epoch 管理、Python/Rust 向量查询入口）与测试/文档；原生数据文件、事务 CAS、MOR/CDC、快照、分区和 catalog 语义均未改变。

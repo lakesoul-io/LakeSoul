@@ -1204,6 +1204,85 @@ class LakeSoulTable:
         )
         return sql
 
+    def _native_id_only_search(
+        self,
+        query: Sequence[float],
+        session: LakeSoulSession,
+        *,
+        column: str | None,
+        top_k: int,
+        metric: str | None,
+        rerank: str,
+        nprobe: int | None,
+        exact_overfetch: int | None,
+        columns: Sequence[str] | None,
+        to: OutputFormat | None,
+    ) -> Any | None:
+        """Serve a primary-key-only single query from the native batch entry.
+
+        The SQL search path and the native batch entry share the same index
+        window, so for a projection of just ``id`` the native entry (with
+        ``nq=1``) is the most direct route: it skips SQL planning and payload
+        columns entirely.  Anything the native entry does not cover - filters,
+        pinned snapshots/tags, distance output or payload columns - returns
+        ``None`` so the caller keeps the SQL path.
+        """
+        if rerank not in ("index", "exact"):
+            return None
+        if not (
+            self.primary_keys == ("id",)
+            and "id" in self.schema.names
+            and pa.types.is_int64(self.schema.field("id").type)
+            and hasattr(session, "batch_search")
+        ):
+            return None
+        sql, resolved_column, resolved_metric = self._vector_search_sql(
+            query,
+            column=column,
+            top_k=top_k,
+            metric=metric,
+            columns=columns,
+        )
+        del sql
+        table_names = [field.name for field in self.schema]
+        if columns is None:
+            selected = [name for name in table_names if name != resolved_column]
+        else:
+            selected = [str(name) for name in columns]
+            unknown = [name for name in selected if name not in table_names]
+            if unknown:
+                raise ValueError(
+                    f"unknown column(s) in columns: {unknown}; the table has "
+                    f"{table_names}"
+                )
+        if selected != ["id"]:
+            return None
+        requested_nprobe = nprobe if nprobe is not None else session.nprobe
+        _validate_int_option("nprobe", requested_nprobe, minimum=1)
+        overfetch = 2 if exact_overfetch is None else int(exact_overfetch)
+        if overfetch < 1:
+            raise ValueError("exact_overfetch must be >= 1")
+        try:
+            result = session.batch_search(
+                self.name,
+                [list(query)],
+                namespace=self.namespace,
+                column=resolved_column,
+                top_k=int(top_k),
+                nprobe=int(requested_nprobe),
+                parallelism=1,
+                batch_size=0,
+                exact=rerank == "exact",
+                exact_overfetch=overfetch,
+                metric=resolved_metric,
+            )
+        except Exception:  # noqa: BLE001 - keep the SQL path for any native miss
+            return None
+        ids = result.ids[0] if result.ids else []
+        return convert(
+            pa.table({"id": pa.array(ids, type=self.schema.field("id").type)}), to
+        )
+
     def search(
         self,
         query: Sequence[float],
@@ -1276,6 +1355,21 @@ class LakeSoulTable:
             )
         query_session = self._search_session(session)
         pinned = snapshot is not None or tag is not None or as_of is not None
+        if not pinned and filter is None and not with_distance:
+            native = self._native_id_only_search(
+                query,
+                query_session,
+                column=column,
+                top_k=top_k,
+                metric=metric,
+                rerank=rerank,
+                nprobe=nprobe,
+                exact_overfetch=exact_overfetch,
+                columns=columns,
+                to=to,
+            )
+            if native is not None:
+                return native
         alias: str | None = None
         if pinned:
             alias = query_session.register_snapshot(

@@ -39,6 +39,7 @@ the pressure heads and `maintenance_queue` are idle. One dataset runs at a time.
 | `sift_100r_post_dedup_fix.json` | SIFT 100k, 100 rounds, 200 queries | 100 | post-dedup-fix 100-round acceptance (§61.3): p50 2.13–2.58 ms (median 2.26), p99 ≤14.38 ms, recall 0.9824–0.9858, segK=1 |
 | `sift_deferred_20r_migration.json` | SIFT 100k, 20 rounds, 200 queries | 20 | deferred 20-round recheck **after** removing inline auto-maintenance (§67.4): write median 51 ms, amplification 6.25×, recall 0.9824–0.9840, p50 2.28–2.70 ms, segK=1, GC reclaimed 107.8 MB |
 | `sift_1000r_deferred_fixed.json` | SIFT 100k → 600k, 1000 rounds, 100 queries | 1000 | final deferred 1000-round run on the mmap-fixed build (§67.5): recall 0.9823–0.9909, p50 median 2.89 ms, segK always 1, 46 retrains, maps max 1,349, periodic explicit GC reclaimed 26,334 objects / 30.7 GB; auto-GC 7,330 passes all deferred (history budget) |
+| `dataset_benchmarks_20261212/` | deep (9.99M), sift (1M), glove (1.18M), gist (1M) | query-only | per-dataset python/datafusion/pgwire × index/exact benchmark after the single-query proof fix (§67.8): e.g. sift single index p50 5.49 ms (was 1357 ms), deep 23.7 ms (was ~12 s), batch 700–2850 QPS; single_nq cropped to 20 and recorded in the manifests |
 
 ## Derived write-amplification table
 

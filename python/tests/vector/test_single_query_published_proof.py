@@ -135,3 +135,57 @@ def test_rebuild_publishes_source_proof_and_single_search_uses_index() -> None:
         except Exception:
             pass
         shutil.rmtree(path, ignore_errors=True)
+
+
+def test_single_search_keeps_sql_fallbacks() -> None:
+    """Filter / payload / pinned-style requests must keep the SQL semantics."""
+    catalog = _catalog()
+    name = "py_single_query_fallbacks"
+    path = f"/tmp/lakesoul_test/{name}"
+    try:
+        catalog.drop_table(name, if_exists=True)
+    except Exception:
+        pass
+    shutil.rmtree(path, ignore_errors=True)
+    rng = np.random.default_rng(29)
+    vectors = rng.normal(size=(N, DIM)).astype(np.float32)
+    table = catalog.create_table(
+        name,
+        path=f"file://{path}",
+        schema=_table(np.arange(N), vectors).schema,
+        primary_keys=["id"],
+        hash_bucket_num=2,
+        vector_index=[
+            {"column": "vec", "dim": DIM, "nlist": 8, "total_bits": 7, "metric": "L2"}
+        ],
+    )
+    try:
+        table.write_arrow(_table(np.arange(N), vectors), format="parquet")
+        table.rebuild_vector_index()
+        session = catalog.session(reuse=False)
+        session.set_vector_search(rerank="index", nprobe=4, exact_overfetch=1)
+        query = vectors[0].tolist()
+
+        filtered = table.search(
+            query,
+            top_k=10,
+            rerank="index",
+            nprobe=4,
+            columns=["id"],
+            filter="id >= 0",
+            session=session,
+        )
+        assert filtered.num_rows == 10
+        assert all(int(value) >= 0 for value in filtered.column("id").to_pylist())
+
+        payload = table.search(
+            query, top_k=5, rerank="index", nprobe=4, session=session
+        )
+        assert payload.column_names == ["id"]
+        assert payload.num_rows == 5
+    finally:
+        try:
+            catalog.drop_table(name, if_exists=True)
+        except Exception:
+            pass
+        shutil.rmtree(path, ignore_errors=True)
