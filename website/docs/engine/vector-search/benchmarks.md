@@ -36,7 +36,7 @@ See [Configuration](configuration.md), [API reference](api.md), [Architecture an
 Highlights:
 
 - **Index queries are now millisecond-level**: SIFT single p50 5.2–5.5 ms, gist 5.2–9.4 ms, deep (9.99M×96) 22.8–29.9 ms; glove single p50 5.9–8.9 ms at nprobe 64/128 (7–11 ms at 512). Batch QPS: sift 2389–2850, gist 1560–1690, deep 990–1145; glove depends strongly on nprobe: 64 → 1679–1880, 128 → 1298–1443, 512 → 701–754.
-- **Glove needs a nprobe trade-off**: recall is 0.8664 at nprobe=64, 0.9148 at 128 and 0.9719 at 512. At 512 each query probes about 591k rows, 4x more than 128 and 8x more than 64. Recommendation: lower the default from 512 to **128** (recall 0.9148 with 1298–1443 batch QPS); raise to 256/512 only when higher recall is required.
+- **Glove needs a nprobe trade-off**: recall is 0.8664 at nprobe=64, 0.9148 at 128, 0.9516 at 256 and 0.9719 at 512. At 512 each query probes about 591k rows, 4x more than 128 and 8x more than 64. Recommendation: lower the default from 512 to **128** (recall 0.9148 with 1298–1443 batch QPS); use **256** (recall 0.9516, ~1015 batch QPS) or 512 when higher recall is required.
 - **Exact rerank is dominated by candidate reads**: single p50 21–162 ms (SIFT 21–24 ms; deep 64–72 ms; glove/gist higher because of the payload reads, about 48–162 ms), batch QPS 38–318; exact recall approaches 1.0.
 - **python/datafusion/pgwire are within the same order of magnitude**; differences come from encoding and cold start, not from the index.
 - **1000-round deferred upsert/compaction**: recall 0.9823–0.9909, p50 median 2.89 ms, segK always 1, 46 retrains; the periodic explicit GC reclaimed 26,334 objects / 30.7 GB and kept the bucket at 240–880 MB.
@@ -150,6 +150,7 @@ nprobe=64/128 (recommended, index) comparison:
 | datafusion | 128 | 8.87 | 16.51 | 56.96 | 75.15 | 0.9260 | 1405.31 | 0.83 | 0.86 | 0.89 | 0.9148 |
 | pgwire | 64 | 8.13 | 11.63 | 51.30 | 89.53 | 0.8745 | 1678.68 | 0.80 | 0.84 | 1.03 | 0.8664 |
 | pgwire | 128 | 8.62 | 15.26 | 59.15 | 77.73 | 0.9260 | 1298.44 | 1.02 | 1.06 | 1.10 | 0.9148 |
+| python | 256 | 6.11 | 17.89 | 81.96 | 78.9 | 0.9580 | 1015 | 1.06 | 1.11 | 1.14 | 0.9516 |
 | python | 64 | 5.92 | 9.69 | 57.11 | 105.22 | 0.8745 | 1815.11 | 0.59 | 0.61 | 0.65 | 0.8664 |
 | python | 128 | 6.02 | 13.66 | 64.43 | 89.38 | 0.9260 | 1443.06 | 0.81 | 0.86 | 1.03 | 0.9148 |
 
@@ -178,7 +179,7 @@ nprobe=512 (reference, index + exact):
 ### 4.5 Observations
 
 - **API entries**: for the same dataset/parameters, python/datafusion/pgwire index single QPS and latency are in the same order of magnitude; at glove nprobe=128 the batch QPS is 1443/1405/1298 respectively, smaller than the nprobe effect.
-- **Glove nprobe choice**: 64 for throughput (batch 1679–1880 QPS, recall 0.8664); 128 as the balance (1298–1443 QPS, recall 0.9148); 512 for higher recall (701–754 QPS, recall 0.9719). A default of 128 is recommended, adjusted to the application's recall target.
+- **Glove nprobe choice**: 64 for throughput (batch 1679–1880 QPS, recall 0.8664); 128 as the balance (1298–1443 QPS, recall 0.9148); 256 for higher recall (~1015 QPS, recall 0.9516); 512 for the highest recall (701–754 QPS, recall 0.9719). A default of 128 is recommended, adjusted to the application's recall target.
 - **Exact rerank cost**: deep exact batch is only ~38–40 QPS (each candidate reads the 10M-row payload); sift exact batch ~317, gist ~43, glove ~132–133.
 - **p99 spikes**: the occasional 500–900 ms single p99 values are first-call cold starts (snapshot/segment loading), not steady state.
 - **Single vs batch recall**: consistent for the same settings (20 vs 10000 query samples differ slightly; the returned IDs for the same query were verified to match).

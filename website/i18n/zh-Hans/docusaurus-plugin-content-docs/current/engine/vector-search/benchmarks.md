@@ -36,7 +36,7 @@ SPDX-License-Identifier: Apache-2.0
 要点：
 
 - **index 查询已全面进入 ms 级**：SIFT single p50 5.2–5.5 ms、gist 5.2–9.4 ms、deep（9.99M×96）22.8–29.9 ms；glove 在 nprobe=64/128 时 single p50 5.9–8.9 ms（nprobe=512 时约 7–11 ms）。batch QPS：sift 2389–2850、gist 1560–1690、deep 990–1145；glove 随 nprobe 变化很大：64 → 1679–1880、128 → 1298–1443、512 → 701–754。
-- **glove 的 nprobe 需要取舍**：nprobe=64 recall 0.8664、128 recall 0.9148、512 recall 0.9719；512 每条约探测 59 万行，是 128 的 4 倍、64 的 8 倍。默认建议从 512 降到 **128**（recall 0.9148，batch 仍 1298–1443 QPS），需要更高召回再调回 256/512。
+- **glove 的 nprobe 需要取舍**：nprobe=64 recall 0.8664、128 recall 0.9148、256 recall 0.9516、512 recall 0.9719；512 每条约探测 59 万行，是 128 的 4 倍、64 的 8 倍。默认建议从 512 降到 **128**（recall 0.9148，batch 1298–1443 QPS）；需要更高召回时用 **256**（recall 0.9516，batch ~1015 QPS）或 512。
 - **exact 是候选回表成本**：single p50 21–162 ms（SIFT 21–24 ms；deep 64–72 ms；glove/gist 因 dim/行数回表更高，约 48–162 ms），batch QPS 38–318；exact recall 接近 1.0。
 - **python/datafusion/pgwire 三个入口数量级一致**；差异主要来自入口编码与冷启动，不是索引差异。
 - **1000 轮 deferred upsert/compaction**：recall 0.9823–0.9909、p50 中位 2.89 ms、segK 恒为 1、46 次重训；周期显式 GC 回收 26,334 objects / 30.7 GB，桶 240–880 MB。
@@ -150,6 +150,7 @@ nprobe=64/128（推荐，index）对照：
 | datafusion | 128 | 8.87 | 16.51 | 56.96 | 75.15 | 0.9260 | 1405.31 | 0.83 | 0.86 | 0.89 | 0.9148 |
 | pgwire | 64 | 8.13 | 11.63 | 51.30 | 89.53 | 0.8745 | 1678.68 | 0.80 | 0.84 | 1.03 | 0.8664 |
 | pgwire | 128 | 8.62 | 15.26 | 59.15 | 77.73 | 0.9260 | 1298.44 | 1.02 | 1.06 | 1.10 | 0.9148 |
+| python | 256 | 6.11 | 17.89 | 81.96 | 78.9 | 0.9580 | 1015 | 1.06 | 1.11 | 1.14 | 0.9516 |
 | python | 64 | 5.92 | 9.69 | 57.11 | 105.22 | 0.8745 | 1815.11 | 0.59 | 0.61 | 0.65 | 0.8664 |
 | python | 128 | 6.02 | 13.66 | 64.43 | 89.38 | 0.9260 | 1443.06 | 0.81 | 0.86 | 1.03 | 0.9148 |
 
@@ -178,7 +179,7 @@ nprobe=512（历史参考，index + exact）：
 ### 4.5 观察
 
 - **API 入口差异**：同一数据集/参数下 python/datafusion/pgwire 的 index single QPS 与延迟在同一数量级；glove nprobe=128 时 batch QPS 分别为 1443/1405/1298，说明入口差异小于 nprobe 带来的差异。
-- **glove 的 nprobe 选择**：64 追求吞吐（batch 1679–1880 QPS，recall 0.8664）；128 平衡（1298–1443 QPS，recall 0.9148）；512 高召回（701–754 QPS，recall 0.9719）。生产默认建议 128，按业务 recall 目标再调。
+- **glove 的 nprobe 选择**：64 追求吞吐（batch 1679–1880 QPS，recall 0.8664）；128 平衡（1298–1443 QPS，recall 0.9148）；256 较高召回（~1015 QPS，recall 0.9516）；512 高召回（701–754 QPS，recall 0.9719）。生产默认建议 128，按业务 recall 目标再调。
 - **exact 的代价**：deep 的 exact batch 只有 ~38–40 QPS（每次候选回表 10M 行数据）；sift exact batch ~317、gist ~43、glove ~132–133。
 - **p99 尖峰**：single p99 中 500–900 ms 的个别值来自进程首次冷启动（snapshot/segment 加载），不是稳态。
 - **single 与 batch 的 recall**：同一设置下一致（single 的 20 条样本与 batch 的 10000 条样本会有采样差异；同一 query 的返回 ID 已验证一致）。

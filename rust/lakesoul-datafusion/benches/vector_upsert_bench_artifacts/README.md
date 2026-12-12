@@ -41,6 +41,7 @@ the pressure heads and `maintenance_queue` are idle. One dataset runs at a time.
 | `sift_1000r_deferred_fixed.json` | SIFT 100k → 600k, 1000 rounds, 100 queries | 1000 | final deferred 1000-round run on the mmap-fixed build (§67.5): recall 0.9823–0.9909, p50 median 2.89 ms, segK always 1, 46 retrains, maps max 1,349, periodic explicit GC reclaimed 26,334 objects / 30.7 GB; auto-GC 7,330 passes all deferred (history budget) |
 | `dataset_benchmarks_20261212/` | deep (9.99M), sift (1M), glove (1.18M), gist (1M) | query-only | per-dataset python/datafusion/pgwire × index/exact benchmark after the single-query proof fix (§67.8): e.g. sift single index p50 5.49 ms (was 1357 ms), deep 23.7 ms (was ~12 s), batch 700–2850 QPS; single_nq cropped to 20 and recorded in the manifests |
 | `dataset_benchmarks_20261212/glove_nprobe_64_128.jsonl` | glove 1.18M | query-only | glove nprobe=64/128 index sweep at the same batch_nq=10000: batch 1679–1880 / 1298–1443 QPS, recall 0.8664 / 0.9148 (nprobe=512 reference: 701–754 QPS, recall 0.9719) |
+| `dataset_benchmarks_20261212/glove_nprobe_256.jsonl` | glove 1.18M | query-only | glove nprobe=256 index: batch ~1015 QPS, recall 0.9516, single p50 6.11 ms (recall climbs 0.8664 → 0.9148 → 0.9516 → 0.9719 for nprobe 64/128/256/512) |
 
 ## Derived write-amplification table
 
