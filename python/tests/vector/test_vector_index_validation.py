@@ -193,9 +193,7 @@ def test_create_table_accepts_narrow_rabitq_widths(tmp_path) -> None:
             schema=_table_schema(),
             primary_keys=["id"],
             hash_bucket_num=2,
-            vector_index=[
-                {"column": "vec", "dim": DIM, "nlist": 2, "total_bits": 5}
-            ],
+            vector_index=[{"column": "vec", "dim": DIM, "nlist": 2, "total_bits": 5}],
         )
     finally:
         try:
@@ -476,7 +474,13 @@ def test_create_table_folds_mixed_case_vector_index_column(tmp_path) -> None:
             schema=schema,
             primary_keys=["ID"],
             vector_index=[
-                {"column": "Vec", "dim": DIM, "nlist": 8, "total_bits": 7, "metric": "L2"}
+                {
+                    "column": "Vec",
+                    "dim": DIM,
+                    "nlist": 8,
+                    "total_bits": 7,
+                    "metric": "L2",
+                }
             ],
         )
         assert table.vector_index_columns == ("vec",)

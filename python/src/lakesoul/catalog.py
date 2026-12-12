@@ -61,6 +61,8 @@ def _validate_int_option(name: str, value: Any, *, minimum: int | None = None) -
         raise TypeError(f"{name} must be an integer, got {value!r}")
     if minimum is not None and value < minimum:
         raise ValueError(f"{name} must be >= {minimum}, got {value}")
+
+
 PhysicalFormat = Literal["parquet", "vortex", "vortex-compact"]
 #: Table properties that tune the Vortex layout of the columns declared in
 #: ``vector_index_columns``.  Other columns keep the Vortex writer defaults.
@@ -562,8 +564,7 @@ class LakeSoulCatalog:
             if maintenance is None:
                 props["vector_index_maintenance"] = "deferred"
             elif not (
-                isinstance(maintenance, str)
-                and maintenance.lower() == "deferred"
+                isinstance(maintenance, str) and maintenance.lower() == "deferred"
             ):
                 raise ValueError(
                     "vector_index_maintenance="
@@ -1435,7 +1436,11 @@ class LakeSoulTable:
         raw_configs = self.properties.get("vector_index_columns")
         if raw_configs:
             try:
-                parsed = json.loads(raw_configs) if isinstance(raw_configs, str) else raw_configs
+                parsed = (
+                    json.loads(raw_configs)
+                    if isinstance(raw_configs, str)
+                    else raw_configs
+                )
                 if isinstance(parsed, dict):
                     parsed = [parsed]
                 if isinstance(parsed, list):
@@ -1466,13 +1471,9 @@ class LakeSoulTable:
                     "pass query explicitly"
                 )
             else:
-                raise ValueError(
-                    f"column {column!r} is not a fixed-size vector column"
-                )
+                raise ValueError(f"column {column!r} is not a fixed-size vector column")
         warmup_query = (
-            [float(value) for value in query]
-            if query is not None
-            else [0.0] * int(dim)
+            [float(value) for value in query] if query is not None else [0.0] * int(dim)
         )
         started = time.perf_counter()
         self.search(
@@ -2247,6 +2248,7 @@ class LakeSoulTable:
         """
         folded_column = _case_fold_identifier(column)
         existing = self._vector_config_for(folded_column) or {}
+
         def keep(value: Any, key: str, default: Any) -> Any:
             return value if value is not None else existing.get(key, default)
 
@@ -2258,7 +2260,9 @@ class LakeSoulTable:
             "metric": keep(metric, "metric", "L2"),
             "rotator_type": keep(rotator_type, "rotator_type", "FhtKac"),
             "seed": int(keep(seed, "seed", 42)),
-            "use_faster_config": bool(keep(use_faster_config, "use_faster_config", True)),
+            "use_faster_config": bool(
+                keep(use_faster_config, "use_faster_config", True)
+            ),
         }
         if "rebuild_mode" in existing:
             config["rebuild_mode"] = existing["rebuild_mode"]
@@ -2322,9 +2326,7 @@ class LakeSoulTable:
             partitions = list(partitions)
         configs = _index.table_index_configs(self, "vector")
         columns = (
-            [column]
-            if column is not None
-            else [entry["column"] for entry in configs]
+            [column] if column is not None else [entry["column"] for entry in configs]
         )
         if not columns:
             raise ValueError(

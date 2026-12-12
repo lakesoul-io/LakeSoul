@@ -78,8 +78,11 @@ def _native_fingerprint(table: Any, root: Path) -> tuple[Any, Any, str]:
         if "_vector_index" in path.parts:
             continue
         files.append(
-            (str(path.relative_to(root)), path.stat().st_size,
-             hashlib.sha256(path.read_bytes()).hexdigest())
+            (
+                str(path.relative_to(root)),
+                path.stat().st_size,
+                hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
         )
     rows = _native_rows(table)
     sink = pa.BufferOutputStream()
@@ -105,7 +108,9 @@ def _require_current_extension() -> None:
         assert actual == expected_info, (actual, expected_info)
     head = subprocess.run(
         ["git", "-C", str(Path(__file__).resolve().parents[3]), "rev-parse", "HEAD"],
-        capture_output=True, text=True, check=True,
+        capture_output=True,
+        text=True,
+        check=True,
     ).stdout.strip()
     reported = re.search(r"\(commit ([0-9a-f]{12,40}),", actual)
     assert reported and head.startswith(reported.group(1)), (actual, head)
@@ -133,11 +138,28 @@ def _lease_ids(prefix: str, owner: str) -> set[str]:
         f"AND index_prefix={quote(prefix)} AND owner={quote(owner)}"
     )
     result = subprocess.run(
-        [psql, "-X", "--no-psqlrc", "-tA", "--set=ON_ERROR_STOP=1",
-         "--host", parsed.hostname, "--port", str(parsed.port or 5432),
-         "--username", username, "--dbname", parsed.path.lstrip("/"),
-         "--command", sql],
-        env=env, capture_output=True, text=True, check=False, timeout=10,
+        [
+            psql,
+            "-X",
+            "--no-psqlrc",
+            "-tA",
+            "--set=ON_ERROR_STOP=1",
+            "--host",
+            parsed.hostname,
+            "--port",
+            str(parsed.port or 5432),
+            "--username",
+            username,
+            "--dbname",
+            parsed.path.lstrip("/"),
+            "--command",
+            sql,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
     )
     assert result.returncode == 0, (
         "read-only lease observation failed: " + result.stderr
@@ -188,12 +210,18 @@ class Fixture:
         truth = min(
             visible,
             key=lambda row: (
-                sum((x - y) ** 2 for x, y in zip(row["vec"], query)), row["id"]
+                sum((x - y) ** 2 for x, y in zip(row["vec"], query)),
+                row["id"],
             ),
         )
         found = self.table.search(
-            query, column="vec", top_k=1, rerank="exact", nprobe=NLIST,
-            exact_overfetch=ROWS + 8, columns=["id", "vec", "payload"],
+            query,
+            column="vec",
+            top_k=1,
+            rerank="exact",
+            nprobe=NLIST,
+            exact_overfetch=ROWS + 8,
+            columns=["id", "vec", "payload"],
             session=session,
         ).to_pylist()
         assert found == [truth], (found, truth)
@@ -210,24 +238,38 @@ def fixture(tmp_path: Path):
     name = f"sdk_upsert_exact_pins_{uuid4().hex}"
     root = tmp_path / name
     table = catalog.create_table(
-        name, path=root.as_uri(), schema=SCHEMA, primary_keys=["id"],
+        name,
+        path=root.as_uri(),
+        schema=SCHEMA,
+        primary_keys=["id"],
         hash_bucket_num=1,
         properties={"index_maintenance": "deferred"},
-        vector_index=[{
-            "column": "vec", "dim": DIM, "nlist": NLIST,
-            "total_bits": 7, "metric": "L2", "seed": 42,
-            "use_faster_config": False, "rebuild_mode": "none",
-            "gc_enabled": False,
-        }],
+        vector_index=[
+            {
+                "column": "vec",
+                "dim": DIM,
+                "nlist": NLIST,
+                "total_bits": 7,
+                "metric": "L2",
+                "seed": 42,
+                "use_faster_config": False,
+                "rebuild_mode": "none",
+                "gc_enabled": False,
+            }
+        ],
     )
     state = Fixture(catalog, table, root, str(root / "_vector_index/vec/-5/0"), {})
     try:
-        state.write([
-            {"id": index,
-             "vec": [10.0 + index * 0.5 + dim / 64.0 for dim in range(DIM)],
-             "payload": index}
-            for index in range(ROWS)
-        ])
+        state.write(
+            [
+                {
+                    "id": index,
+                    "vec": [10.0 + index * 0.5 + dim / 64.0 for dim in range(DIM)],
+                    "payload": index,
+                }
+                for index in range(ROWS)
+            ]
+        )
         state.build()
         yield state
     finally:
@@ -240,9 +282,7 @@ def test_repeated_pk_upserts_manual_build_and_session_runtime_churn(fixture: Fix
         query = [radius + dim / 64.0 for dim in range(DIM)]
         fixture.write([{"id": 7, "vec": query, "payload": 1000 + revision}])
         fixture.build()
-        with _detached_vector_reader(
-            fixture.table, query=query, top_k=1
-        ) as reader:
+        with _detached_vector_reader(fixture.table, query=query, top_k=1) as reader:
             candidate = reader.read_all().to_pylist()
         assert candidate == [fixture.expected[7]], (
             "direct public vector-reader candidates must use the newest vector"
@@ -278,13 +318,15 @@ def _detached_vector_reader(
     values = [0.0] * DIM if query is None else query
     return (
         table.scan(batch_size=1, thread_count=1)
-        .options(reader_options={
-            "vector_search_column": "vec",
-            "vector_search_query": ",".join(str(value) for value in values),
-            "vector_search_top_k": str(top_k),
-            "vector_search_nprobe": str(NLIST),
-            "prefetch_size": "0",
-        })
+        .options(
+            reader_options={
+                "vector_search_column": "vec",
+                "vector_search_query": ",".join(str(value) for value in values),
+                "vector_search_top_k": str(top_k),
+                "vector_search_nprobe": str(NLIST),
+                "prefetch_size": "0",
+            }
+        )
         .to_reader()
     )
 
@@ -388,13 +430,15 @@ def test_sdk_reader_pins_only_selected_vector_requests(tmp_path: Path):
         rows = []
         for row_id in range(ROWS):
             vector = [10.0 + row_id * 0.5 + dim / 64.0 for dim in range(DIM)]
-            rows.append({
-                "id": row_id,
-                "vec": vector,
-                "payload": row_id,
-                "unused_vec": vector,
-                "body": "fox" if row_id in text_ids else "cat",
-            })
+            rows.append(
+                {
+                    "id": row_id,
+                    "vec": vector,
+                    "payload": row_id,
+                    "unused_vec": vector,
+                    "body": "fox" if row_id in text_ids else "cat",
+                }
+            )
         table.write_arrow(
             pa.Table.from_pylist(rows, schema=schema),
             format="vortex",
@@ -417,27 +461,34 @@ def test_sdk_reader_pins_only_selected_vector_requests(tmp_path: Path):
             before = _lease_ids(prefix, owner)
             with reader(vector_options) as text_reader:
                 assert not (_lease_ids(prefix, owner) - before), vector_options
-                assert sorted(text_reader.read_all().column("id").to_pylist()) == text_ids
+                assert (
+                    sorted(text_reader.read_all().column("id").to_pylist()) == text_ids
+                )
 
         # Both columns have published indexes. A valid list selects just vec
         # even when a second, complete shorthand request is also present.
         before = _lease_ids(prefix, owner)
         unused_before = _lease_ids(unused_prefix, owner)
         query = ",".join(["0"] * DIM)
-        with reader({
-            "vector_search_requests": json.dumps(
-                [{"column": "vec", "query": query, "top_k": ROWS}]
-            ),
-            "vector_search_column": "unused_vec",
-            "vector_search_query": query,
-            "vector_search_nprobe": str(NLIST),
-        }) as mixed_reader:
+        with reader(
+            {
+                "vector_search_requests": json.dumps(
+                    [{"column": "vec", "query": query, "top_k": ROWS}]
+                ),
+                "vector_search_column": "unused_vec",
+                "vector_search_query": query,
+                "vector_search_nprobe": str(NLIST),
+            }
+        ) as mixed_reader:
             first = mixed_reader.read_next_batch()
             owned_ids = _lease_ids(prefix, owner) - before
             assert owned_ids
             assert not (_lease_ids(unused_prefix, owner) - unused_before)
             batches = [first, *list(mixed_reader)]
-            assert sorted(pa.Table.from_batches(batches).column("id").to_pylist()) == text_ids
+            assert (
+                sorted(pa.Table.from_batches(batches).column("id").to_pylist())
+                == text_ids
+            )
         _assert_released(prefix, owner, owned_ids)
     finally:
         catalog.drop_table(name, if_exists=True)

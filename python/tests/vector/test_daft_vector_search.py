@@ -590,8 +590,20 @@ def test_daft_multi_vector_search_fusion_respects_scan_filter() -> None:
         schema=schema,
         primary_keys=["id"],
         vector_index=[
-            {"column": "vec_a", "dim": dim, "nlist": 8, "total_bits": 7, "metric": "L2"},
-            {"column": "vec_b", "dim": dim, "nlist": 8, "total_bits": 7, "metric": "L2"},
+            {
+                "column": "vec_a",
+                "dim": dim,
+                "nlist": 8,
+                "total_bits": 7,
+                "metric": "L2",
+            },
+            {
+                "column": "vec_b",
+                "dim": dim,
+                "nlist": 8,
+                "total_bits": 7,
+                "metric": "L2",
+            },
         ],
     )
     try:
@@ -636,6 +648,7 @@ def test_daft_multi_vector_search_fusion_respects_scan_filter() -> None:
     finally:
         table.drop()
         shutil.rmtree(table_path, ignore_errors=True)
+
 
 def test_daft_multi_vector_search_fusion() -> None:
     """Two indexed columns: intersected candidates, weighted fused distance."""

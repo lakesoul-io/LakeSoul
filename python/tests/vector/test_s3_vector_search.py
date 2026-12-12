@@ -68,7 +68,9 @@ def test_s3_catalog_search_uses_catalog_object_store():
         [
             pa.field("id", pa.int64(), nullable=False),
             pa.field("payload", pa.string(), nullable=False),
-            pa.field("vec", pa.list_(pa.field("item", pa.float32()), DIM), nullable=False),
+            pa.field(
+                "vec", pa.list_(pa.field("item", pa.float32()), DIM), nullable=False
+            ),
         ]
     )
     rng = np.random.default_rng(7)
@@ -83,7 +85,15 @@ def test_s3_catalog_search_uses_catalog_object_store():
             path=f"s3://{BUCKET}/{name}",
             schema=schema,
             primary_keys=["id"],
-            vector_index=[{"column": "vec", "dim": DIM, "nlist": 8, "total_bits": 7, "metric": "IP"}],
+            vector_index=[
+                {
+                    "column": "vec",
+                    "dim": DIM,
+                    "nlist": 8,
+                    "total_bits": 7,
+                    "metric": "IP",
+                }
+            ],
         )
         table.write_arrow(
             pa.record_batch(
@@ -99,7 +109,11 @@ def test_s3_catalog_search_uses_catalog_object_store():
         table.rebuild_vector_index()
         # Default catalog session: no per-call session/options are supplied, so
         # the catalog itself must have forwarded the S3 configuration.
-        got = table.search(query, column="vec", top_k=5, rerank="index", nprobe=8).column("id").to_pylist()
+        got = (
+            table.search(query, column="vec", top_k=5, rerank="index", nprobe=8)
+            .column("id")
+            .to_pylist()
+        )
         assert len(got) == 5
         assert len(set(got) & expected) >= 3
     finally:
@@ -117,7 +131,9 @@ def test_s3_partitioned_search_projects_partition_columns():
             pa.field("id", pa.int64(), nullable=False),
             pa.field("grp", pa.string(), nullable=False),
             pa.field("payload", pa.string(), nullable=False),
-            pa.field("vec", pa.list_(pa.field("item", pa.float32()), DIM), nullable=False),
+            pa.field(
+                "vec", pa.list_(pa.field("item", pa.float32()), DIM), nullable=False
+            ),
         ]
     )
     rng = np.random.default_rng(11)
@@ -133,7 +149,15 @@ def test_s3_partitioned_search_projects_partition_columns():
             schema=schema,
             primary_keys=["id"],
             partition_by=["grp"],
-            vector_index=[{"column": "vec", "dim": DIM, "nlist": 8, "total_bits": 7, "metric": "IP"}],
+            vector_index=[
+                {
+                    "column": "vec",
+                    "dim": DIM,
+                    "nlist": 8,
+                    "total_bits": 7,
+                    "metric": "IP",
+                }
+            ],
         )
         table.write_arrow(
             pa.record_batch(
@@ -151,7 +175,12 @@ def test_s3_partitioned_search_projects_partition_columns():
         got = table.search(query, column="vec", top_k=5, rerank="index", nprobe=8)
         assert "grp" in got.column_names
         assert got.num_rows == 5
-        assert all(part == f"p{int(i) % 2}" for i, part in zip(got.column("id").to_pylist(), got.column("grp").to_pylist()))
+        assert all(
+            part == f"p{int(i) % 2}"
+            for i, part in zip(
+                got.column("id").to_pylist(), got.column("grp").to_pylist()
+            )
+        )
         assert len(set(got.column("id").to_pylist()) & expected) >= 3
     finally:
         cat.drop_table(name, if_exists=True)

@@ -67,7 +67,9 @@ def test_explicit_build_publishes_vector_index_available():
     schema = pa.schema(
         [
             pa.field("id", pa.int64(), nullable=False),
-            pa.field("vec", pa.list_(pa.field("item", pa.float32()), DIM), nullable=False),
+            pa.field(
+                "vec", pa.list_(pa.field("item", pa.float32()), DIM), nullable=False
+            ),
         ]
     )
     rng = np.random.default_rng(3)
@@ -80,7 +82,9 @@ def test_explicit_build_publishes_vector_index_available():
         primary_keys=["id"],
         hash_bucket_num=2,
         properties={"vector_index_maintenance": "deferred"},
-        vector_index=[{"column": "vec", "dim": DIM, "nlist": 8, "total_bits": 7, "metric": "IP"}],
+        vector_index=[
+            {"column": "vec", "dim": DIM, "nlist": 8, "total_bits": 7, "metric": "IP"}
+        ],
     )
     try:
         # A deferred declaration starts unavailable so the planner cannot push

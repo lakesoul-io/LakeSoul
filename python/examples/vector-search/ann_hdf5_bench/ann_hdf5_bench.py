@@ -71,7 +71,9 @@ def pg_env() -> dict[str, str]:
             for line in script.read_text().splitlines():
                 line = line.strip().removeprefix("export ").strip()
                 if line.startswith("LAKESOUL_PG_PASSWORD="):
-                    env["LAKESOUL_PG_PASSWORD"] = line.split("=", 1)[1].strip().strip("'\"")
+                    env["LAKESOUL_PG_PASSWORD"] = (
+                        line.split("=", 1)[1].strip().strip("'\"")
+                    )
     env.setdefault("LAKESOUL_CACHE", "0")
     return env
 
@@ -247,7 +249,9 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
             end = min(start + args.batch, len(base))
             t0 = time.perf_counter()
             table.write_arrow(
-                make_batch(list(range(start, end)), base[start:end], vector_type, schema)
+                make_batch(
+                    list(range(start, end)), base[start:end], vector_type, schema
+                )
             )
             load_ms.append((time.perf_counter() - t0) * 1000.0)
         # Automatic vector index maintenance runs asynchronously after a
@@ -258,9 +262,7 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
         if args.deferred_maintenance:
             started = time.perf_counter()
             table.rebuild_vector_index()
-            deferred_maintenance_ms = round(
-                (time.perf_counter() - started) * 1000.0, 1
-            )
+            deferred_maintenance_ms = round((time.perf_counter() - started) * 1000.0, 1)
         if args.settle_seconds > 0:
             time.sleep(args.settle_seconds)
         load_index_bytes = directory_size(table_root / "_vector_index")
@@ -338,7 +340,9 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
         for _ in range(args.rounds):
             overwrite = rng.choice(len(base), size=args.batch // 2, replace=False)
             append = rng.integers(0, len(base), size=args.batch - len(overwrite))
-            ids = [int(i) for i in overwrite] + list(range(next_id, next_id + len(append)))
+            ids = [int(i) for i in overwrite] + list(
+                range(next_id, next_id + len(append))
+            )
             next_id += len(append)
             vectors = np.vstack([base[overwrite], base[append]]).astype(np.float32)
             rng.shuffle(ids)
@@ -347,7 +351,12 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
             pairs = list(zip(ids, vectors))
             t0 = time.perf_counter()
             table.write_arrow(
-                make_batch([p[0] for p in pairs], np.stack([p[1] for p in pairs]), vector_type, schema)
+                make_batch(
+                    [p[0] for p in pairs],
+                    np.stack([p[1] for p in pairs]),
+                    vector_type,
+                    schema,
+                )
             )
             upserts.append((time.perf_counter() - t0) * 1000.0)
             new_ids = [row_id for row_id, _ in pairs if row_id >= len(base)]
@@ -355,9 +364,7 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
                 new_vectors = np.stack(
                     [vector for row_id, vector in pairs if row_id >= len(base)]
                 ).astype(np.float32)
-                extras.append(
-                    (np.asarray(new_ids, dtype=np.int64), new_vectors)
-                )
+                extras.append((np.asarray(new_ids, dtype=np.int64), new_vectors))
             for row_id, vector in pairs:
                 if row_id < len(base):
                     base[row_id] = vector
@@ -406,9 +413,7 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
             "gc_error": gc_error,
             "index_bytes_before_gc": gc_bytes_before,
             "index_bytes_after_gc": directory_size(table_root / "_vector_index"),
-            "index_bytes_after_rebuild": directory_size(
-                table_root / "_vector_index"
-            ),
+            "index_bytes_after_rebuild": directory_size(table_root / "_vector_index"),
             "summary": rebuild,
             "repeat_summary": rebuild_again,
         }
@@ -423,6 +428,7 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
         shutil.rmtree(REPO_ROOT / "lakesoul_cache_dir", ignore_errors=True)
         try:
             import resource
+
             usage = resource.getrusage(resource.RUSAGE_SELF)
             result["process"] = {
                 "cpu_user_s": round(usage.ru_utime, 2),
@@ -434,7 +440,9 @@ def run_group(name, group, base, query, dim, metric, args, env, out_dir):
             pass
         result["cleaned"] = True
         out_path = out_dir / f"{tag}.json"
-        out_path.write_text(json.dumps(result, indent=2, ensure_ascii=False, default=str))
+        out_path.write_text(
+            json.dumps(result, indent=2, ensure_ascii=False, default=str)
+        )
         print(f"result: {out_path}", flush=True)
     return result
 
@@ -548,12 +556,20 @@ def main(argv=None):
     for name in datasets:
         print(f"=== loading {name} ===", flush=True)
         base, query, dim, metric = load_dataset(name, args.base_size, args.queries)
-        print(f"loaded base={base.shape} query={query.shape} dim={dim} metric={metric}", flush=True)
+        print(
+            f"loaded base={base.shape} query={query.shape} dim={dim} metric={metric}",
+            flush=True,
+        )
         for gname, cfg in groups.items():
             args.nlist = cfg["nlist"]
             args.nprobe = cfg["nprobe"]
-            print(f"--- {name}/{gname}: nlist={args.nlist} nprobe={args.nprobe} ---", flush=True)
-            result = run_group(name, gname, base, query, dim, metric, args, env, out_dir)
+            print(
+                f"--- {name}/{gname}: nlist={args.nlist} nprobe={args.nprobe} ---",
+                flush=True,
+            )
+            result = run_group(
+                name, gname, base, query, dim, metric, args, env, out_dir
+            )
             results.append(result)
             print(
                 json.dumps(

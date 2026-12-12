@@ -157,9 +157,7 @@ def _native_multi_search_frame(
             )
         select_list = ", ".join(table._sql_identifier(name) for name in selected)
         if with_distance:
-            select_list += (
-                f", ({expr}) AS {table._sql_identifier(_DISTANCE_COLUMN)}"
-            )
+            select_list += f", ({expr}) AS {table._sql_identifier(_DISTANCE_COLUMN)}"
         table_ref = (
             f'"lakesoul".{table._sql_identifier(table.namespace)}.'
             f"{table._sql_identifier(table.name)}"
@@ -587,7 +585,6 @@ def multi_vector_search(
             _DISTANCE_COLUMN, pa.array(fused[order].astype(np.float32))
         )
     return daft.from_arrow(chosen)
-
 
 
 def _dedup_columns(names: Sequence[str]) -> list[str]:

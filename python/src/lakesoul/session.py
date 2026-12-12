@@ -272,7 +272,9 @@ class LakeSoulSession:
             if value is None:
                 continue
             if isinstance(value, bool) or not isinstance(value, int):
-                raise TypeError(f"vector_search.{key} must be an integer, got {value!r}")
+                raise TypeError(
+                    f"vector_search.{key} must be an integer, got {value!r}"
+                )
             if key != "parallelism" and value < 1:
                 raise ValueError(f"vector_search.{key} must be >= 1, got {value}")
 

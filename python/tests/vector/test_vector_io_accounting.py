@@ -43,7 +43,9 @@ def _batch(ids: np.ndarray, vectors: np.ndarray) -> pa.Table:
         {
             "id": pa.array(np.asarray(ids, dtype=np.int64), type=pa.int64()),
             "vec": pa.FixedSizeListArray.from_arrays(
-                pa.array(np.asarray(vectors, dtype=np.float32).reshape(-1), type=pa.float32()),
+                pa.array(
+                    np.asarray(vectors, dtype=np.float32).reshape(-1), type=pa.float32()
+                ),
                 DIM,
             ),
         }

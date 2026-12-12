@@ -54,11 +54,13 @@ def _table(ids: np.ndarray, vectors: np.ndarray) -> pa.Table:
 
 
 def _pg_url() -> str:
-    return os.environ.get(
-        "LAKESOUL_PG_URL",
-        "postgresql://lakesoul_test:lakesoul_test@localhost:5432/lakesoul_test",
-    ).replace("jdbc:postgresql://", "postgresql://").replace(
-        "?stringtype=unspecified", ""
+    return (
+        os.environ.get(
+            "LAKESOUL_PG_URL",
+            "postgresql://lakesoul_test:lakesoul_test@localhost:5432/lakesoul_test",
+        )
+        .replace("jdbc:postgresql://", "postgresql://")
+        .replace("?stringtype=unspecified", "")
     )
 
 
@@ -125,7 +127,8 @@ def test_rebuild_publishes_source_proof_and_single_search_uses_index() -> None:
             query, top_k=10, metric="L2", columns=["id"]
         )
         plan = "\n".join(
-            str(row["plan"]) for row in session.sql("EXPLAIN ANALYZE " + sql).to_pylist()
+            str(row["plan"])
+            for row in session.sql("EXPLAIN ANALYZE " + sql).to_pylist()
         )
         assert "verified_source_index_only=1" in plan
         assert "verified_source_mor_fallback" not in plan

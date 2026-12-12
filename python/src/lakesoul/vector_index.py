@@ -651,6 +651,7 @@ def rerank_by_distance(
 
     return table.take(pa.array(top_indices.tolist(), type=pa.int64()))
 
+
 def estimate_vector_index_size(
     shard_vector_counts: Sequence[int],
     *,
@@ -683,9 +684,7 @@ def estimate_vector_index_size(
     )
 
 
-def estimate_vector_key_bytes(
-    schema: Any, pk_columns: Sequence[str]
-) -> int | None:
+def estimate_vector_key_bytes(schema: Any, pk_columns: Sequence[str]) -> int | None:
     """Arrow-row encoded primary-key width, for :func:`estimate_vector_index_size`.
 
     Returns ``None`` for variable-width key columns (strings/binary), where the

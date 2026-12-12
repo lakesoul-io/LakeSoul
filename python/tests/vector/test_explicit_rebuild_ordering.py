@@ -50,7 +50,9 @@ def _batch(ids: np.ndarray, vectors: np.ndarray) -> pa.Table:
         {
             "id": pa.array(np.asarray(ids, dtype=np.int64), type=pa.int64()),
             "vec": pa.FixedSizeListArray.from_arrays(
-                pa.array(np.asarray(vectors, dtype=np.float32).reshape(-1), type=pa.float32()),
+                pa.array(
+                    np.asarray(vectors, dtype=np.float32).reshape(-1), type=pa.float32()
+                ),
                 DIM,
             ),
         }
@@ -105,7 +107,9 @@ def test_inline_rebuild_keeps_commit_order() -> None:
                         top_k=1,
                         rerank="index",
                         session=session,
-                    ).column("id")[0].as_py()
+                    )
+                    .column("id")[0]
+                    .as_py()
                 )
                 for row in range(UPDATES)
             ]

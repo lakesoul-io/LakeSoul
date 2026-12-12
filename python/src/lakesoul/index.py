@@ -333,7 +333,11 @@ def build_shard(
     spec = index_kind_spec(kind)
     try:
         return spec.build_shard(
-            store_config, list(file_paths), list(pk_columns), config, rebuild,
+            store_config,
+            list(file_paths),
+            list(pk_columns),
+            config,
+            rebuild,
             table_id=table_id,
         )
     except TypeError:
@@ -466,10 +470,9 @@ def build_table_index(
         # worker's proof-publishing rebuild entry instead.
         _, pk_columns = client.get_partition_and_pk_cols(table_info)
         if not pk_columns:
-            raise ValueError(
-                "a vector index requires a table with a primary key"
-            )
+            raise ValueError("a vector index requires a table with a primary key")
         from ._lib.vector import rebuild_table_vector_index as _rebuild
+
         columns = [config["column"] for config in configs]
         _rebuild(store_config, table_info.table_id, list(pk_columns), columns)
         # The Rust rebuild already publishes the availability flag and captures
@@ -559,7 +562,11 @@ def incremental_build_index(
         for (partition_desc, bucket_id), files in sorted(shards.items()):
             try:
                 result = build_shard(
-                    kind, store_config, sorted(files), pk_columns, config,
+                    kind,
+                    store_config,
+                    sorted(files),
+                    pk_columns,
+                    config,
                     table_id=getattr(table, "table_id", None),
                 )
                 if result == "ok":
