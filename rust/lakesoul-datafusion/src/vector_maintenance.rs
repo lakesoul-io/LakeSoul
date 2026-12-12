@@ -2316,7 +2316,6 @@ pub async fn consolidate_claimed_vector_clusters(
                     .unwrap_or(0)
                     .saturating_add(1);
                 #[allow(clippy::type_complexity)]
-                #[allow(clippy::type_complexity)]
                 let specs: Vec<(
                     u32,
                     Vec<f32>,

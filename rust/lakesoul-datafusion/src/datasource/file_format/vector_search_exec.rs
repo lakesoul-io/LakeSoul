@@ -180,11 +180,7 @@ fn verified_source_base_matches(
     ) else {
         return false;
     };
-    if identity_prefix != expected_prefix || proof_prefix != expected_prefix {
-        return false;
-    }
-
-    true
+    identity_prefix == expected_prefix && proof_prefix == expected_prefix
 }
 
 fn verified_source_proof_matches(
