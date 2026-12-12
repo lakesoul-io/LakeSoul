@@ -30,6 +30,41 @@
 | [vector_upsert_compaction.ipynb](vector_upsert_compaction.ipynb) | deferred upsert、显式 maintenance/rebuild、LIRE 局部折叠与 generation 重训说明、GC |
 | [vector_upsert_compaction_bench.ipynb](vector_upsert_compaction_bench.ipynb) | Deferred 写延迟 P50/P95、rebuild/GC 成本、维护前后 index/exact 查询延迟 |
 
+## 启动维护 worker
+
+生产环境需要让 `lakesoul-vector-maintenance` 常驻；它负责 catch-up、LIRE 局部折叠、ratio 触发的 generation 重训，并发布 source proof。worker 使用与 Python 相同的 `LAKESOUL_PG_*` 环境变量和对象存储选项。
+
+```bash
+# 对象存储选项文件；本地路径可省略 --object-store-options
+cat > /tmp/lakesoul-object-store.json <<'JSON'
+{"fs.s3a.bucket":"your-bucket","fs.s3a.endpoint":"http://127.0.0.1:9000",
+ "fs.s3a.access.key":"minioadmin","fs.s3a.secret.key":"minioadmin",
+ "fs.s3a.path.style.access":"true"}
+JSON
+
+export LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_bench?stringtype=unspecified'
+export LAKESOUL_PG_USERNAME=lakesoul_test LAKESOUL_PG_PASSWORD=lakesoul_test
+
+# 常驻 worker：maintenance 模式（20ms poll、有界 consolidation）
+lakesoul-vector-maintenance --profile maintenance \
+  --object-store-options /tmp/lakesoul-object-store.json
+
+# 或只对一张表做一次 catch-up 后退出
+lakesoul-vector-maintenance --table-id <table-uuid> --once \
+  --object-store-options /tmp/lakesoul-object-store.json
+
+# 只读查看维护水位（不执行写操作）
+lakesoul-vector-maintenance --table-id <table-uuid> --stats \
+  --object-store-options /tmp/lakesoul-object-store.json
+```
+
+说明：
+
+- 写窗口希望最高 catch-up 优先级时用 `--profile online`（consolidation deferred）；维护窗口用 `--profile maintenance`；
+- 需要强制一次 consolidation：`--trigger-consolidation`；
+- worker 本身不保证 auto-GC 回收 same-generation 旧对象；长跑时仍需按维护窗口执行 `gc_vector_index_objects(grace_seconds=..., keep_generations=1)`；
+- 升级扩展/代码后重启 worker，并确认它使用同一份 PG/对象存储配置。
+
 ## 前置条件
 
 - PostgreSQL 元数据库（`script/meta_init.sql` + `script/metadata-migrations/V400000*.sql`）；
