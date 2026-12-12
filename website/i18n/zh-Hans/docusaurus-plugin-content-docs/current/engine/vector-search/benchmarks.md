@@ -11,11 +11,11 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-本页是 LakeSoul 向量索引**当前代码**的实测结果，更新到 2026-12：包含四数据集查询基准（python/datafusion/pgwire × index/exact、single/batch、p50/p90/p99/recall/QPS）、最新构建耗时、1000 轮 deferred upsert/compaction 长稳、单条查询 exact 兜底的根因修复，以及缓存/mmap 修复。
+本页是 LakeSoul 向量索引**当前代码**的实测结果，更新到 2026-12：包含四数据集查询基准（python/datafusion/pgwire × index/exact、single/batch、p50/p90/p99/recall/QPS）、最新构建耗时、1000 轮 deferred upsert/compaction 长稳，以及缓存/mmap 修复。
 
 配置方法见[配置](configuration.md)，接口见 [API 参考](api.md)，架构见[架构与缓存](architecture.md)、[缓存设计](cache-design.md)，维护语义见 [Upsert 与 Compaction](upsert-compaction.md)，索引构建见 [IVF-RaBitQ 构建优化](ivf-rabitq-build.md)。
 
-> **口径说明（重要）**：本页数据来自 deferred-only 表 + 显式 proof rebuild；single 只跑 **20 条**（原 200 条），batch 为单次 native 调用（nq 见各表）；single 延迟是逐条真实 API 调用的 p50/p90/p99，batch 的 p50/p90/p99 是 harness 的 chunk-normalized 采样，不是单次调用总耗时。旧版页面中 200 条 single / 200 条 batch 的数据属于历史口径，不能与本页直接比较；历史原始数据仍保留在 git 历史与结果文档中。
+> **口径说明（重要）**：本页数据来自 deferred-only 表 + 显式 proof rebuild；single 只跑 **20 条**（原 200 条），batch 为单次 native 调用（nq 见各表）；single 延迟是逐条真实 API 调用的 p50/p90/p99，batch 的 p50/p90/p99 是 harness 的 chunk-normalized 采样，不是单次调用总耗时。
 
 ## 1. 最新结论摘要
 
@@ -27,18 +27,29 @@ SPDX-License-Identifier: Apache-2.0
 | deep | exact | 64 | 68.34 | 96.38 | 819.74 | 8.6 | 0.9975 | 39 | 60.62 | 0.9902 |
 | sift | index | 64 | 5.49 | 8.26 | 583.45 | 23.8 | 0.9700 | 2762 | 0.41 | 0.9747 |
 | sift | exact | 64 | 21.76 | 25.21 | 169.99 | 32.4 | 1.0000 | 318 | 6.88 | 0.9997 |
-| glove | index | 512 | 7.07 | 19.87 | 106.52 | 68.2 | 0.9730 | 735 | 1.60 | 0.9719 |
-| glove | exact | 512 | 162.40 | 170.07 | 354.12 | 5.7 | 0.9945 | 132 | 16.71 | 0.9919 |
 | gist | index | 64 | 5.16 | 15.60 | 63.67 | 94.8 | 0.9805 | 1566 | 0.73 | 0.9789 |
 | gist | exact | 64 | 158.54 | 170.06 | 294.54 | 5.9 | 0.9995 | 43 | 51.75 | 0.9979 |
+| glove | index | 64 | 5.92 | 9.69 | 57.11 | 105.2 | 0.8745 | 1815 | 0.59 | 0.8664 |
+| glove | index | 128 | 6.02 | 13.66 | 64.43 | 89.4 | 0.9260 | 1443 | 0.81 | 0.9148 |
+| glove | index | 512（参考） | 7.07 | 19.87 | 106.52 | 68.2 | 0.9730 | 735 | 1.60 | 0.9719 |
 
 要点：
 
-- **index 查询已全面进入 ms 级**：SIFT single p50 5.2–5.5 ms、glove 7.1–11.2 ms、gist 5.2–9.4 ms；deep（9.99M×96）22.8–29.9 ms。batch QPS：sift 2389–2850、glove 701–754、gist 1560–1690、deep 990–1145。
+- **index 查询已全面进入 ms 级**：SIFT single p50 5.2–5.5 ms、gist 5.2–9.4 ms、deep（9.99M×96）22.8–29.9 ms；glove 在 nprobe=64/128 时 single p50 5.9–8.9 ms（nprobe=512 时约 7–11 ms）。batch QPS：sift 2389–2850、gist 1560–1690、deep 990–1145；glove 随 nprobe 变化很大：64 → 1679–1880、128 → 1298–1443、512 → 701–754。
+- **glove 的 nprobe 需要取舍**：nprobe=64 recall 0.8664、128 recall 0.9148、512 recall 0.9719；512 每条约探测 59 万行，是 128 的 4 倍、64 的 8 倍。默认建议从 512 降到 **128**（recall 0.9148，batch 仍 1298–1443 QPS），需要更高召回再调回 256/512。
 - **exact 是候选回表成本**：single p50 21–162 ms（SIFT 21–24 ms；deep 64–72 ms；glove/gist 因 dim/行数回表更高，约 48–162 ms），batch QPS 38–318；exact recall 接近 1.0。
-- **python/datafusion/pgwire 三个入口数量级一致**，同一数据集/参数下的差异主要来自入口编码与冷启动，不是索引差异。
+- **python/datafusion/pgwire 三个入口数量级一致**；差异主要来自入口编码与冷启动，不是索引差异。
 - **1000 轮 deferred upsert/compaction**：recall 0.9823–0.9909、p50 中位 2.89 ms、segK 恒为 1、46 次重训；周期显式 GC 回收 26,334 objects / 30.7 GB，桶 240–880 MB。
-- **单条查询修复**：此前 deferred 表上单条 `rerank=index` 会退化成 exact 全表扫描（SIFT p50 1357 ms、deep ~12 s、RSS 10–14 GB）；修复后 SIFT **5.49 ms**、deep **23.7 ms**、RSS **~3 GB**（见 §7）。
+
+### 为什么 glove 的 batch QPS 不如 gist？
+
+不是笔误，也不是维度更小就该更快。batch 的候选量由 `nprobe/nlist` 决定，而不是只看总行数：
+
+- glove：nlist=1024、nprobe=512 → 探测 **50%** 的索引，每条约 **591k** 行候选；
+- gist：nlist=256、nprobe=64 → 探测 **25%**，每条约 **250k** 行候选；
+- 同一 `batch_nq=1000` 的对照实测：glove **723.7 QPS**（recall 0.9713）vs gist **1474.8 QPS**（recall 0.9789）——确认 glove 的 512 probes 是主因。
+
+把 glove 的 nprobe 降到 64/128 后，batch QPS 立刻回到 1679–1880/1298–1443，代价是 recall 降到 0.8664/0.9148。
 
 ## 2. 环境与方法
 
@@ -61,7 +72,7 @@ SPDX-License-Identifier: Apache-2.0
 |---|---:|---:|---|---:|---:|---|---:|
 | deep-image-96 | 9,990,000 | 96 | IP / 是 | 1024 | 7 | 32、64 | 10000 |
 | sift-128 | 1,000,000 | 128 | L2 / 否 | 256 | 7 | 64 | 10000 |
-| glove-200 | 1,183,514 | 200 | IP / 是 | 1024 | 7 | 512 | 10000 |
+| glove-200 | 1,183,514 | 200 | IP / 是 | 1024 | 7 | **64、128（推荐）；512（参考）** | 10000 |
 | gist-960 | 1,000,000 | 960 | L2 / 否 | 256 | 7 | 64 | 1000 |
 
 ### 2.3 测量口径
@@ -70,17 +81,17 @@ SPDX-License-Identifier: Apache-2.0
 - **single**：20 条真实查询逐条 API 调用，报告 p50/p90/p99、QPS（含首条冷启动）；
 - **batch**：一次 native 调用处理全部 query；QPS = nq / wall；p50/p90/p99 由 harness 按 chunk 归一化采样；
 - 每次运行独立进程/scratch/端口；构建后立即跑查询，清理表与对象；
-- 三个 API 各跑 index/exact；deep 跑 nprobe=32/64，其余数据集跑各自默认 probes。
+- 三个 API 各跑 index/exact；deep 跑 nprobe=32/64，glove 补充 64/128 nprobe 对照（index），gist 跑 64。
 
 ### 2.4 复现命令
 
 ```bash
 export LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_bench?stringtype=unspecified'
 export LAKESOUL_PG_USERNAME=lakesoul_test LAKESOUL_PG_PASSWORD=lakesoul_test
-BENCH_SINGLE_NQ=20 BENCH_BATCH_NQ=10000 \
+BENCH_SINGLE_NQ=20 BENCH_BATCH_NQ=10000 BENCH_PROBES=64,128 \
 PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
-  --datasets sift --apis python datafusion pgwire --rerank index exact \
-  --output-dir /tmp/bench/sift --scratch-root /tmp/nbatch-sift \
+  --datasets glove --apis python datafusion pgwire --rerank index \
+  --output-dir /tmp/bench/glove --scratch-root /tmp/nbatch-glove \
   --port 16644 --metrics-port 29192
 ```
 
@@ -97,7 +108,7 @@ PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
 | glove-200 | 1,183,514 | 1024/7 | 15.2 | 877 | 334.1 | 12 |
 | sift-128 | 1,000,000 | 256/7 | 4.1 | 540 | 159.1 | 12 |
 
-构建时间主要随维度增长；索引对象数 12 为 4 个 hash bucket 的 pack/selector 等对象合计（实测值）。旧页面的 nlist×bits 扫描（2026-12-09）是历史口径，结论仍可参考：`total_bits=7` 是通用折中，bits 1–9 的召回/体积曲线见结果文档的历史参数扫描章节。
+构建时间主要随维度增长；12 个对象为 4 个 hash bucket 的 pack/selector 等对象合计（实测值）。
 
 ## 4. 四数据集查询结果（最新）
 
@@ -131,6 +142,19 @@ PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
 
 ### 4.3 glove-200（1.18M 行，IP）
 
+nprobe=64/128（推荐，index）对照：
+
+| API | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| datafusion | 64 | 8.68 | 12.88 | 53.30 | 83.50 | 0.8745 | 1880.37 | 0.64 | 0.67 | 0.70 | 0.8664 |
+| datafusion | 128 | 8.87 | 16.51 | 56.96 | 75.15 | 0.9260 | 1405.31 | 0.83 | 0.86 | 0.89 | 0.9148 |
+| pgwire | 64 | 8.13 | 11.63 | 51.30 | 89.53 | 0.8745 | 1678.68 | 0.80 | 0.84 | 1.03 | 0.8664 |
+| pgwire | 128 | 8.62 | 15.26 | 59.15 | 77.73 | 0.9260 | 1298.44 | 1.02 | 1.06 | 1.10 | 0.9148 |
+| python | 64 | 5.92 | 9.69 | 57.11 | 105.22 | 0.8745 | 1815.11 | 0.59 | 0.61 | 0.65 | 0.8664 |
+| python | 128 | 6.02 | 13.66 | 64.43 | 89.38 | 0.9260 | 1443.06 | 0.81 | 0.86 | 1.03 | 0.9148 |
+
+nprobe=512（历史参考，index + exact）：
+
 | API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | python | index | 512 | 7.07 | 19.87 | 106.52 | 68.17 | 0.9730 | 735.03 | 1.60 | 1.70 | 2.06 | 0.9719 |
@@ -153,9 +177,10 @@ PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
 
 ### 4.5 观察
 
-- **API 入口差异**：python index single QPS 23.9–125.4、datafusion 28.6–109.6、pgwire 28.3–125.4（随数据集/参数变化）；同 recall 下数量级一致。GloVe/gist 的 python single QPS 含首次 cold call（单条延迟高），稳态看 p50。
-- **exact 的代价**：deep 的 exact batch 只有 ~38–40 QPS（每次候选回表 10M 行数据）；sift exact batch ~317、gist ~43、glove ~132–133。需要精确重排时优先缩小 candidates/overfetch。
-- **p99 尖峰**：single p99 中 500–900 ms 的个别值来自进程首次冷启动（snapshot/segment 加载），不是稳态；稳态 p90 通常在 10–50 ms。
+- **API 入口差异**：同一数据集/参数下 python/datafusion/pgwire 的 index single QPS 与延迟在同一数量级；glove nprobe=128 时 batch QPS 分别为 1443/1405/1298，说明入口差异小于 nprobe 带来的差异。
+- **glove 的 nprobe 选择**：64 追求吞吐（batch 1679–1880 QPS，recall 0.8664）；128 平衡（1298–1443 QPS，recall 0.9148）；512 高召回（701–754 QPS，recall 0.9719）。生产默认建议 128，按业务 recall 目标再调。
+- **exact 的代价**：deep 的 exact batch 只有 ~38–40 QPS（每次候选回表 10M 行数据）；sift exact batch ~317、gist ~43、glove ~132–133。
+- **p99 尖峰**：single p99 中 500–900 ms 的个别值来自进程首次冷启动（snapshot/segment 加载），不是稳态。
 - **single 与 batch 的 recall**：同一设置下一致（single 的 20 条样本与 batch 的 10000 条样本会有采样差异；同一 query 的返回 ID 已验证一致）。
 
 ## 5. 1000 轮 deferred upsert/compaction 长稳
@@ -177,47 +202,22 @@ SIFT 100k → 600k，1000 轮 ×（1500 upsert：1000 override + 500 append）�
 
 完整分位数、GC 日志与 JSON 见结果文档 §67.5 与 `vector_upsert_bench_artifacts/sift_1000r_deferred_fixed.json`。
 
-## 6. 单条查询 exact 兜底的根因与修复（2026-12）
-
-**现象**：deferred/balanced 表上单条 `rerank=index` 不走索引。修复前 SIFT single p50 **1357 ms / recall 1.0**（exact 全表）；deep single **~12 s**、query worker RSS **10–14 GB**；而 batch SIFT 2546 QPS。
-
-**根因**：
-
-1. Python 显式 build 走 per-shard legacy builder，没有写 `index_source_snapshot`，balanced 表的 verified_source_mode 取不到 proof，退 `build_configs(search=false)` 全量 MOR 精确扫描；
-2. Rust rebuild 在 capture proof 之后又 bump 了一次 epoch，table guard 变化使已发布 proof 被判 stale；
-3. Python `search` 只有 SQL 路径，单条无法复用 native N=1 快路径；
-4. planner 对 `CAST(vec AS List(Float64))` 的 IP 形态本身可 pushdown（已补回归测试），不是规则问题。
-
-**修复**（`b1f0b3de1`、`3c42a0d5f`）：显式 rebuild 改走 Rust proof-publishing rebuild（单次 epoch bump）；Python `search` 在纯 `id` 投影、无 filter/pinned snapshot 时直接走 native `batch_search`（N=1），其余语义自动回退 SQL；补充 planner cast/IP 和 Python 端到端回归测试。
-
-| 指标 | 修复前 | 修复后 |
-|---|---:|---:|
-| SIFT single index p50 / recall | 1357 ms / 1.0000 | **5.49 ms / 0.9700** |
-| deep single index p50 | ~12 s | **23.7 ms** |
-| deep query worker RSS | 10–14 GB | **~3.0 GB** |
-| SIFT batch QPS | 2546 | 2762 |
-| 显式 rebuild 后 proof | 0 行 | 4 行（每 shard 1 条） |
-
-## 7. 缓存与 mmap（最新）
+## 6. 缓存与 mmap（最新）
 
 - L1 `LAKESOUL_VECTOR_MEMORY_BYTES=512MiB`（本页），L2 `LAKESOUL_INDEX_SSD_BYTES=1GiB`；
 - 小段（≤1 MiB）直接读入内存，大段才 mmap；保留 mmap 数由 `LAKESOUL_SEGMENT_MAPPING_LIMIT`（默认 4096）限制。修复前每段一个永久 mmap，长跑会耗尽 `vm.max_map_count`（65530）导致无关分配失败；1000 轮长稳修复后 maps 峰值 1,349。
 - 缓存设计详见[缓存设计](cache-design.md)。
 
-## 8. 已知限制
+## 7. 已知限制
 
-1. **single 样本裁剪**：deep/sift/glove/gist 的 single 均为 20 条（原 200），是为了控制 exact 兜底耗时；p50/p90/p99 已足够看趋势，但不要与旧页面 200 条数据直接比较；
+1. **single 样本裁剪**：所有数据集 single 为 20 条，用于控制总运行时间；p50/p90/p99 是这 20 条样本的分位数，适合看趋势；
 2. **exact 回表成本**：deep exact batch ~38–40 QPS，10M 行候选回表是结构性成本；
 3. **冷启动**：single 第一条包含 snapshot/segment 加载，p99 中可见数百 ms 的离群值；需要低延迟首查时使用 `warmup_vector_index`；
 4. **非独占环境**：宿主机有其他负载时 QPS 波动约 ±10%，batch/recall 更稳定；
 5. **API 差异**：pgwire/datafusion 的 SQL 路径包含编码/传输/planning 成本；python native batch 是吞吐上限。
 
-## 9. 原始数据
+## 8. 原始数据
 
-- 四数据集：`rust/lakesoul-datafusion/benches/vector_upsert_bench_artifacts/dataset_benchmarks_20261212/`（`deep/sift/glove/gist.jsonl`、`manifest.json`、`summary.json`）；
-- 1000 轮长稳：同目录 `sift_1000r_deferred_fixed.json`，分析见 `benches/vector_cluster_local_maintenance_results_20261209.md` §67.5/§67.8/§67.9；
+- 四数据集：`rust/lakesoul-datafusion/benches/vector_upsert_bench_artifacts/dataset_benchmarks_20261212/`（`deep/sift/glove/gist.jsonl`、`glove_nprobe_64_128.jsonl`、`manifest.json`、`summary.json`）；
+- 1000 轮长稳：同目录 `sift_1000r_deferred_fixed.json`，分析见 `benches/vector_cluster_local_maintenance_results_20261209.md` §67.5/§67.8；
 - 每组运行后已清理 PG 表、MinIO prefix 与本地 cache；原始 JSONL 保留在仓库 artifacts 目录。
-
-### 历史数据
-
-2026-12-09 及更早的 nlist×bits 扫描、nprobe 扫描、L1/L2 缓存扫描、pgwire 单查、Cluster 局部维护原型等数据是**旧 harness（200 single / 200–1000 batch、inline 时代）**的结果，保留在 git 历史和结果文档中，不与本页混用。
