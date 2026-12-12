@@ -205,7 +205,7 @@ fn read_row(data: &ClusterSegmentData, row: usize) -> EncodedRow {
     };
     EncodedRow {
         binary,
-        extended: data.ex_codes_packed[row].clone(),
+        extended: data.ex_codes_packed[row].to_vec(),
         factors: [
             factor(0),
             factor(1),

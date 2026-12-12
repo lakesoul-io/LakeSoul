@@ -1,8 +1,8 @@
 use super::*;
 use crate::rabitq::Metric;
-use crate::rabitq::segment::read_segment_full;
 use crate::rabitq::ivf::batch::tests::fixture;
 use crate::rabitq::key::IndexKey;
+use crate::rabitq::segment::read_segment_full;
 use object_store::memory::InMemory;
 use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use std::time::Duration;

@@ -75,10 +75,10 @@ async fn registry_ready(tx: &tokio_postgres::Transaction<'_>) -> Result<bool> {
 
 fn exact_segment_key(name: &str) -> bool {
     safe_vector_staging_key(name)
-        && name
-            .rsplit('/')
-            .next()
-            .is_some_and(|base| (base.starts_with("cluster_") || base.starts_with("pack_")) && base.ends_with(".seg"))
+        && name.rsplit('/').next().is_some_and(|base| {
+            (base.starts_with("cluster_") || base.starts_with("pack_"))
+                && base.ends_with(".seg")
+        })
 }
 
 impl IndexCatalog<VectorSegmentEntry> {

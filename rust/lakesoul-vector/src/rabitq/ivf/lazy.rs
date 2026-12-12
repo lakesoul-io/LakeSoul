@@ -100,8 +100,9 @@ impl ClusterCache {
             return;
         }
         let entries = &self.entries;
-        self.order
-            .retain(|(key, stamp)| entries.get(key).map(|entry| entry.stamp) == Some(*stamp));
+        self.order.retain(|(key, stamp)| {
+            entries.get(key).map(|entry| entry.stamp) == Some(*stamp)
+        });
     }
 
     fn put(&mut self, key: ClusterKey, value: Arc<LoadedCluster>) {
@@ -114,13 +115,8 @@ impl ClusterCache {
         }
         let stamp = self.clock;
         self.clock += 1;
-        self.entries.insert(
-            key.clone(),
-            CacheEntry {
-                value,
-                stamp,
-            },
-        );
+        self.entries
+            .insert(key.clone(), CacheEntry { value, stamp });
         self.order.push_back((key, stamp));
         self.bytes = self.bytes.saturating_add(bytes);
         while self.bytes > self.max_bytes {
@@ -154,7 +150,9 @@ pub fn cluster_cache_stats() -> (u64, u64, u64, usize, usize) {
                 .map(|cache| (cache.bytes, cache.max_bytes))
                 .unwrap_or((0, 0))
         })
-        .fold((0usize, 0usize), |acc, item| (acc.0 + item.0, acc.1 + item.1));
+        .fold((0usize, 0usize), |acc, item| {
+            (acc.0 + item.0, acc.1 + item.1)
+        });
     (
         CACHE_HITS.load(Ordering::Relaxed),
         CACHE_MISSES.load(Ordering::Relaxed),
@@ -254,7 +252,10 @@ impl LazyIvfIndex {
             Ok(Some(entries)) if entries.len() == entry_list.len() => Some(entries),
             Ok(_) => None,
             Err(error) => {
-                tracing::debug!("selector artifact unavailable ({}), falling back", error);
+                tracing::debug!(
+                    "selector artifact unavailable ({}), falling back",
+                    error
+                );
                 None
             }
         };
@@ -422,7 +423,8 @@ impl LazyIvfIndex {
             }
             let cache_key = istore.segment_cache_key(&entry.segment_filename);
             let mut data = if split_enabled
-                && let Some(mapping) = crate::rabitq::segment::map_cached_segment(&cache_key)
+                && let Some(mapping) =
+                    crate::rabitq::segment::map_cached_segment(&cache_key)
             {
                 let header = 4 + cache_key.len();
                 let segment_bytes = &mapping[header..];
@@ -431,8 +433,11 @@ impl LazyIvfIndex {
                 data.ex_split_key = Some(cache_key.clone());
                 data
             } else {
-                crate::rabitq::segment::read_segment_full(&istore, &entry.segment_filename)
-                    .await?
+                crate::rabitq::segment::read_segment_full(
+                    &istore,
+                    &entry.segment_filename,
+                )
+                .await?
             };
             data.birth_version = entry.birth_version;
             datas.push(data);

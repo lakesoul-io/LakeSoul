@@ -248,7 +248,6 @@ impl QuerySlot {
         self.prepared = None;
         self.error = Some(error);
     }
-
 }
 
 impl IvfRabitqIndex {
@@ -806,8 +805,9 @@ fn scan_cluster_block_major(
                     )
                 {
                     diagnostics.refinements += 1;
-                    let total_term =
-                        precomputed.binary_scale * ip[lane] + ex_dot + precomputed.kbx_sum_q;
+                    let total_term = precomputed.binary_scale * ip[lane]
+                        + ex_dot
+                        + precomputed.kbx_sum_q;
                     distance = cluster.f_add_ex[position]
                         + probe.g_add
                         + cluster.f_rescale_ex[position] * total_term;

@@ -926,10 +926,10 @@ pub fn build_cluster_segments(
     header: &crate::rabitq::segment::IndexHeader,
     clusters: &[(u32, Vec<f32>, Vec<(crate::rabitq::key::IndexKey, Vec<f32>)>)],
 ) -> Result<Vec<crate::rabitq::segment::ClusterSegmentData>, String> {
+    use crate::rabitq::RabitqConfig;
     use crate::rabitq::ivf::cluster::ClusterData;
     use crate::rabitq::quantizer::{QuantizeScratch, quantize_with_centroid_parts_into};
     use crate::rabitq::rotation::DynamicRotator;
-    use crate::rabitq::RabitqConfig;
 
     const CONTEXT: &str = "build_cluster_segments";
     if clusters.is_empty() {
@@ -952,7 +952,8 @@ pub fn build_cluster_segments(
             ));
         }
         let rotated_centroid = rotator.rotate(centroid);
-        let mut cluster = ClusterData::new(rotated_centroid, header.padded_dim, header.ex_bits);
+        let mut cluster =
+            ClusterData::new(rotated_centroid, header.padded_dim, header.ex_bits);
         let mut scratch = QuantizeScratch::new(header.padded_dim);
         for (key, raw) in rows {
             if raw.len() != header.dim {
@@ -976,20 +977,22 @@ pub fn build_cluster_segments(
             );
         }
         cluster.flush_build_pending();
-        out.push(crate::rabitq::segment::ClusterSegmentData::from_cluster_data(
-            *cluster_id,
-            0,
-            cluster.centroid,
-            header.padded_dim,
-            header.ex_bits,
-            cluster.ids,
-            cluster.batch_data,
-            cluster.ex_codes_packed,
-            cluster.f_add_ex,
-            cluster.f_rescale_ex,
-            cluster.delta,
-            cluster.vl,
-        ));
+        out.push(
+            crate::rabitq::segment::ClusterSegmentData::from_cluster_data(
+                *cluster_id,
+                0,
+                cluster.centroid,
+                header.padded_dim,
+                header.ex_bits,
+                cluster.ids,
+                cluster.batch_data,
+                cluster.ex_codes_packed,
+                cluster.f_add_ex,
+                cluster.f_rescale_ex,
+                cluster.delta,
+                cluster.vl,
+            ),
+        );
     }
     Ok(out)
 }

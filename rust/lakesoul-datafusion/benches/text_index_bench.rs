@@ -733,6 +733,7 @@ fn table_config(args: &Args, rebuild_mode: &str, ratio: f32) -> TextIndexTableCo
         management: IndexManagementConfig {
             rebuild_mode: rebuild_mode.to_string(),
             max_delta_ratio: ratio,
+            shard_max_delta_ratio: 0.1,
             // Production defaults: superseded generations are collected
             // after the grace period, so index size includes files still
             // protected for in-flight readers.

@@ -939,7 +939,7 @@ impl IvfRabitqIndex {
                 batch_data: Vec::new(),
                 ex_codes_packed: ExCodeStore::default(),
                 ex_spans: Vec::new(),
-                                f_add_ex: Vec::new(),
+                f_add_ex: Vec::new(),
                 f_rescale_ex: Vec::new(),
                 delta: Vec::new(),
                 vl: Vec::new(),
@@ -1686,10 +1686,8 @@ impl IvfRabitqIndex {
                 "DEBUG LOAD: Cluster {}: Loading {} ex_codes_packed",
                 i, num_vectors
             );
-            let keep_ex_codes = std::env::var("LAKESOUL_VECTOR_EX_CODES")
-                .ok()
-                .as_deref()
-                != Some("0");
+            let keep_ex_codes =
+                std::env::var("LAKESOUL_VECTOR_EX_CODES").ok().as_deref() != Some("0");
             let mut ex_codes_packed = ExCodeStore::with_capacity(num_vectors);
             for j in 0..num_vectors {
                 let ex_code_len =
@@ -1748,7 +1746,7 @@ impl IvfRabitqIndex {
 
             let mut cluster = ClusterData {
                 ex_spans: Vec::new(),
-                                centroid,
+                centroid,
                 ids_version: vec![0; ids.len()],
                 ids_birth: vec![0; ids.len()],
                 ids,
@@ -2780,8 +2778,12 @@ impl IvfRabitqIndex {
             .enumerate()
             .map(|(cluster_id, cluster)| (cluster_id as u32, cluster.centroid.clone()))
             .collect();
-        crate::rabitq::segment::write_selector_versioned(istore, &entries, self.padded_dim)
-            .await
+        crate::rabitq::segment::write_selector_versioned(
+            istore,
+            &entries,
+            self.padded_dim,
+        )
+        .await
     }
 
     /// Load only the requested clusters from the index segments.
@@ -2868,9 +2870,9 @@ impl IvfRabitqIndex {
         for segments in cluster_map.values() {
             let mut datas = Vec::with_capacity(segments.len());
             for entry in segments {
-                let mut data = decoded.next().ok_or(
-                    RabitqError::InvalidPersistence("bulk segment count mismatch"),
-                )?;
+                let mut data = decoded.next().ok_or(RabitqError::InvalidPersistence(
+                    "bulk segment count mismatch",
+                ))?;
                 data.birth_version = entry.birth_version;
                 datas.push(data);
             }
@@ -3130,7 +3132,7 @@ impl crate::rabitq::segment::ClusterSegmentData {
             ex_payload: 0,
             ex_split_key: None,
             ex_len_prefix: true,
-                        f_add_ex,
+            f_add_ex,
             f_rescale_ex,
             delta,
             vl,

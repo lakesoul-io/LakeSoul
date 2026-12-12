@@ -1265,17 +1265,16 @@ impl LakeSoulTableProvider {
             .map(|value| serde_json::from_str::<serde_json::Value>(value))
             .transpose()
             .map_err(|error| report!("invalid vector_maintenance JSON: {error}"))?;
-        if let Some(policy) = &vector_maintenance {
-            if !policy.is_object()
+        if let Some(policy) = &vector_maintenance
+            && (!policy.is_object()
                 || !matches!(
                     policy.get("mode").and_then(|mode| mode.as_str()),
                     Some("balanced" | "legacy")
-                )
-            {
-                return Err(report!(
-                    "vector_maintenance expects a typed object with balanced or legacy mode"
-                ));
-            }
+                ))
+        {
+            return Err(report!(
+                "vector_maintenance expects a typed object with balanced or legacy mode"
+            ));
         }
         // Vector maintenance is deferred-only: declaring a vector index always
         // persists `vector_index_maintenance=deferred` and the balanced worker
@@ -1289,9 +1288,7 @@ impl LakeSoulTableProvider {
                     .get("format.vector_index_maintenance")
                     .or_else(|| cmd.options.get("vector_index_maintenance"))
                     .map(String::as_str);
-                if requested.is_some_and(|mode| {
-                    !mode.eq_ignore_ascii_case("deferred")
-                }) {
+                if requested.is_some_and(|mode| !mode.eq_ignore_ascii_case("deferred")) {
                     return Err(report!(
                         "vector_index_maintenance=\"{}\" is no longer supported; \
                          vector indexes are maintained by the deferred worker",
@@ -1345,9 +1342,7 @@ impl LakeSoulTableProvider {
                     .map(|value| value.to_ascii_lowercase()),
                 // Deferred declarations always start unavailable; the worker
                 // or an explicit build publishes the availability flag.
-                vector_index_available: vector_index_columns
-                    .is_some()
-                    .then_some(false),
+                vector_index_available: vector_index_columns.is_some().then_some(false),
                 vector_index_columns,
                 text_index_columns,
                 vector_index_maintenance,
@@ -1848,20 +1843,19 @@ impl LakeSoulTableProvider {
                     info.path
                 ))
             })?;
-            let location = object_store::path::Path::from_url_path(url.path())
-                .map_err(|error| {
+            let location =
+                object_store::path::Path::from_url_path(url.path()).map_err(|error| {
                     DataFusionError::Execution(format!(
                         "data file path {:?}: {error}",
                         info.path
                     ))
                 })?;
-            let last_modified = chrono::DateTime::from_timestamp_millis(
-                info.modification_time,
-            )
-            .unwrap_or_else(|| {
-                chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0)
-                    .expect("unix epoch is a valid timestamp")
-            });
+            let last_modified =
+                chrono::DateTime::from_timestamp_millis(info.modification_time)
+                    .unwrap_or_else(|| {
+                        chrono::DateTime::<chrono::Utc>::from_timestamp(0, 0)
+                            .expect("unix epoch is a valid timestamp")
+                    });
             metas.push(object_store::ObjectMeta {
                 location,
                 last_modified,
@@ -1912,19 +1906,17 @@ impl LakeSoulTableProvider {
                 });
                 continue;
             }
-            let (partition, object_metas) =
-                match self.vector_scan_file_metas(&partition).await? {
-                    Some(object_metas) => (partition, object_metas),
-                    None => listing_partition_info(
-                        partition,
-                        store.as_ref(),
-                        self.client(),
-                    )
+            let (partition, object_metas) = match self
+                .vector_scan_file_metas(&partition)
+                .await?
+            {
+                Some(object_metas) => (partition, object_metas),
+                None => listing_partition_info(partition, store.as_ref(), self.client())
                     .await
                     .map_err(|report| {
                         report.attach(self.table_info().table_name.clone())
                     })?,
-                };
+            };
             let cols = self.table_partition_cols().iter().map(|x| x.0.as_str());
             let parsed =
                 parse_partitions_for_partition_desc(&partition.partition_desc, cols);

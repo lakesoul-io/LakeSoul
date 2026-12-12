@@ -76,9 +76,9 @@ pub fn shard_index_bytes(
     // records. The 60 B/cluster constant covers magic/version/centroid/len
     // fields and segment padding.
     let segment_headers = nlist as u64 * 60;
-    centroids
-        .saturating_add(segment_headers)
-        .saturating_add(n_vectors.saturating_mul(per_vector_bytes(dim, total_bits, key_bytes)))
+    centroids.saturating_add(segment_headers).saturating_add(
+        n_vectors.saturating_mul(per_vector_bytes(dim, total_bits, key_bytes)),
+    )
 }
 
 /// Total index bytes across shards, including an allowance for delta
@@ -143,9 +143,7 @@ pub fn build_peak_bytes(
     let reservoir = (65_536u64)
         .saturating_mul(padded_dim(dim))
         .saturating_mul(4);
-    let rotation_scratch = 32_000u64
-        .saturating_mul(padded_dim(dim))
-        .saturating_mul(4);
+    let rotation_scratch = 32_000u64.saturating_mul(padded_dim(dim)).saturating_mul(4);
     // Two streamed Arrow batches plus the packed shard buffer.
     2 * 32 * 1024 * 1024 + reservoir + rotation_scratch + packed
 }

@@ -33,11 +33,7 @@ fn nearest(vector: &[f32], centroids: &[Vec<f32>]) -> usize {
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let d: f32 = c
-                .iter()
-                .zip(vector)
-                .map(|(x, y)| (x - y) * (x - y))
-                .sum();
+            let d: f32 = c.iter().zip(vector).map(|(x, y)| (x - y) * (x - y)).sum();
             (i, d)
         })
         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -89,7 +85,8 @@ async fn split_cluster_segments_preserve_or_improve_recall() {
 
     // Split cluster 0's rows (keys are the row index encoded by the builder).
     let hot_rows: Vec<usize> = (0..n).filter(|row| assignment[*row] == 0).collect();
-    let hot_vectors: Vec<Vec<f32>> = hot_rows.iter().map(|row| data[*row].clone()).collect();
+    let hot_vectors: Vec<Vec<f32>> =
+        hot_rows.iter().map(|row| data[*row].clone()).collect();
     assert!(hot_vectors.len() >= 2);
     let plan = split_cluster(&hot_vectors, 50).unwrap();
     let mut halves: Vec<Vec<(IndexKey, Vec<f32>)>> = vec![Vec::new(), Vec::new()];
@@ -104,7 +101,11 @@ async fn split_cluster_segments_preserve_or_improve_recall() {
         &header,
         &[
             (nlist as u32, plan.centroids[0].clone(), halves[0].clone()),
-            (nlist as u32 + 1, plan.centroids[1].clone(), halves[1].clone()),
+            (
+                nlist as u32 + 1,
+                plan.centroids[1].clone(),
+                halves[1].clone(),
+            ),
         ],
     )
     .unwrap();
@@ -117,11 +118,10 @@ async fn split_cluster_segments_preserve_or_improve_recall() {
         .collect();
     for data in new_segments {
         let filename = segment_filename(data.cluster_id, 0);
-        let file_size = lakesoul_vector::rabitq::segment::write_segment(
-            &istore, &filename, &data, 0,
-        )
-        .await
-        .unwrap();
+        let file_size =
+            lakesoul_vector::rabitq::segment::write_segment(&istore, &filename, &data, 0)
+                .await
+                .unwrap();
         rebuilt.push(SegmentEntry {
             cluster_id: data.cluster_id,
             segment_version: 0,
@@ -147,11 +147,8 @@ async fn split_cluster_segments_preserve_or_improve_recall() {
                 .iter()
                 .enumerate()
                 .map(|(row, v)| {
-                    let d: f32 = v
-                        .iter()
-                        .zip(query)
-                        .map(|(x, y)| (x - y) * (x - y))
-                        .sum();
+                    let d: f32 =
+                        v.iter().zip(query).map(|(x, y)| (x - y) * (x - y)).sum();
                     (d, row)
                 })
                 .collect();
@@ -160,8 +157,16 @@ async fn split_cluster_segments_preserve_or_improve_recall() {
         };
         let a = baseline.search(query, params.clone()).unwrap();
         let b = split_index.search(query, params.clone()).unwrap();
-        baseline_recall += recall(&a.iter().map(|hit| hit.id.clone()).collect::<Vec<_>>(), &truth, 10);
-        split_recall += recall(&b.iter().map(|hit| hit.id.clone()).collect::<Vec<_>>(), &truth, 10);
+        baseline_recall += recall(
+            &a.iter().map(|hit| hit.id.clone()).collect::<Vec<_>>(),
+            &truth,
+            10,
+        );
+        split_recall += recall(
+            &b.iter().map(|hit| hit.id.clone()).collect::<Vec<_>>(),
+            &truth,
+            10,
+        );
     }
     baseline_recall /= queries.len() as f64;
     split_recall /= queries.len() as f64;
@@ -276,7 +281,8 @@ async fn sift_split_cluster_recall_and_latency() {
             .map(|key| u64::from_le_bytes(key.as_bytes().try_into().unwrap()) as usize)
             .collect();
         assert!(hot_rows.len() >= 4);
-        let hot_vectors: Vec<Vec<f32>> = hot_rows.iter().map(|row| data[*row].clone()).collect();
+        let hot_vectors: Vec<Vec<f32>> =
+            hot_rows.iter().map(|row| data[*row].clone()).collect();
         let started = std::time::Instant::now();
         let plan = split_cluster(&hot_vectors, 50).unwrap();
         let split_s = started.elapsed().as_secs_f64();
@@ -306,10 +312,11 @@ async fn sift_split_cluster_recall_and_latency() {
         let mut split_bytes = 0u64;
         for data in new_segments {
             let filename = segment_filename(data.cluster_id, 0);
-            let file_size =
-                lakesoul_vector::rabitq::segment::write_segment(&istore, &filename, &data, 0)
-                    .await
-                    .unwrap();
+            let file_size = lakesoul_vector::rabitq::segment::write_segment(
+                &istore, &filename, &data, 0,
+            )
+            .await
+            .unwrap();
             split_bytes += file_size;
             rebuilt.push(SegmentEntry {
                 cluster_id: data.cluster_id,
@@ -383,7 +390,14 @@ async fn merge_two_clusters_preserves_recall() {
         .collect();
     let assignment: Vec<usize> = data.iter().map(|v| nearest(v, &centroids)).collect();
     let baseline = IvfRabitqIndex::train_with_clusters(
-        &data, &centroids, &assignment, 7, Metric::L2, RotatorType::FhtKacRotator, 42, false,
+        &data,
+        &centroids,
+        &assignment,
+        7,
+        Metric::L2,
+        RotatorType::FhtKacRotator,
+        42,
+        false,
     )
     .unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -462,7 +476,8 @@ async fn merge_two_clusters_preserves_recall() {
                 .iter()
                 .enumerate()
                 .map(|(row, v)| {
-                    let d: f32 = v.iter().zip(query).map(|(x, y)| (x - y) * (x - y)).sum();
+                    let d: f32 =
+                        v.iter().zip(query).map(|(x, y)| (x - y) * (x - y)).sum();
                     (d, row)
                 })
                 .collect();
@@ -471,8 +486,16 @@ async fn merge_two_clusters_preserves_recall() {
         };
         let a = baseline.search(query, params.clone()).unwrap();
         let b = merged.search(query, params.clone()).unwrap();
-        base_recall += recall(&a.iter().map(|h| h.id.clone()).collect::<Vec<_>>(), &truth, 10);
-        merge_recall += recall(&b.iter().map(|h| h.id.clone()).collect::<Vec<_>>(), &truth, 10);
+        base_recall += recall(
+            &a.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            &truth,
+            10,
+        );
+        merge_recall += recall(
+            &b.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            &truth,
+            10,
+        );
     }
     base_recall /= queries.len() as f64;
     merge_recall /= queries.len() as f64;
@@ -489,26 +512,59 @@ async fn sift_merge_closest_pair_recall() {
     let n = 100_000usize;
     let nlist = 256usize;
     let Some(data) = load_sift(n) else { return };
-    let batches: Vec<Vec<f32>> = data.chunks(65_536).map(|c| c.iter().flatten().copied().collect()).collect();
-    let baseline = IvfRabitqIndex::train_from_batches(&batches, DIM, n, nlist, 7, Metric::L2, RotatorType::FhtKacRotator, 42, false).unwrap();
+    let batches: Vec<Vec<f32>> = data
+        .chunks(65_536)
+        .map(|c| c.iter().flatten().copied().collect())
+        .collect();
+    let baseline = IvfRabitqIndex::train_from_batches(
+        &batches,
+        DIM,
+        n,
+        nlist,
+        7,
+        Metric::L2,
+        RotatorType::FhtKacRotator,
+        42,
+        false,
+    )
+    .unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let istore = IndexStore::new(Arc::clone(&store), "sift-merge".into());
     let (header, segments) = baseline.write_base_segments(&istore).await.unwrap();
-    let selector = lakesoul_vector::rabitq::segment::read_selector_for_header(&istore, &header).await.unwrap().unwrap();
+    let selector =
+        lakesoul_vector::rabitq::segment::read_selector_for_header(&istore, &header)
+            .await
+            .unwrap()
+            .unwrap();
     // Merge the closest centroid pair (LIRE trigger).
     let mut best = (f32::INFINITY, 0usize, 1usize);
     for a in 0..selector.len() {
         for b in a + 1..selector.len() {
-            let d: f32 = selector[a].1.iter().zip(&selector[b].1).map(|(x, y)| (x - y) * (x - y)).sum();
-            if d < best.0 { best = (d, a, b); }
+            let d: f32 = selector[a]
+                .1
+                .iter()
+                .zip(&selector[b].1)
+                .map(|(x, y)| (x - y) * (x - y))
+                .sum();
+            if d < best.0 {
+                best = (d, a, b);
+            }
         }
     }
     let (_, ia, ib) = best;
     let (id_a, cent_a) = selector[ia].clone();
     let (id_b, _) = selector[ib].clone();
     let mut rows = Vec::new();
-    for segment in segments.iter().filter(|s| s.cluster_id == id_a || s.cluster_id == id_b) {
-        let seg = lakesoul_vector::rabitq::segment::read_segment_full(&istore, &segment.segment_filename).await.unwrap();
+    for segment in segments
+        .iter()
+        .filter(|s| s.cluster_id == id_a || s.cluster_id == id_b)
+    {
+        let seg = lakesoul_vector::rabitq::segment::read_segment_full(
+            &istore,
+            &segment.segment_filename,
+        )
+        .await
+        .unwrap();
         for key in &seg.ids {
             let row = u64::from_le_bytes(key.as_bytes().try_into().unwrap()) as usize;
             rows.push((key.clone(), data[row].clone()));
@@ -524,14 +580,33 @@ async fn sift_merge_closest_pair_recall() {
     }
     let inv = 1.0 / rows.len() as f64;
     let cent_a: Vec<f32> = target.iter().map(|value| (value * inv) as f32).collect();
-    let merged = build_cluster_segments(&header, &[(nlist as u32, cent_a, rows)]).unwrap();
-    let mut rebuilt: Vec<SegmentEntry> = segments.iter().filter(|s| s.cluster_id != id_a && s.cluster_id != id_b).cloned().collect();
+    let merged =
+        build_cluster_segments(&header, &[(nlist as u32, cent_a, rows)]).unwrap();
+    let mut rebuilt: Vec<SegmentEntry> = segments
+        .iter()
+        .filter(|s| s.cluster_id != id_a && s.cluster_id != id_b)
+        .cloned()
+        .collect();
     for seg_data in merged {
         let filename = segment_filename(seg_data.cluster_id, 0);
-        let file_size = lakesoul_vector::rabitq::segment::write_segment(&istore, &filename, &seg_data, 0).await.unwrap();
-        rebuilt.push(SegmentEntry { cluster_id: seg_data.cluster_id, segment_version: 0, segment_filename: filename, num_vectors: seg_data.ids.len() as u32, file_size, data_files: Vec::new(), birth_version: 1 });
+        let file_size = lakesoul_vector::rabitq::segment::write_segment(
+            &istore, &filename, &seg_data, 0,
+        )
+        .await
+        .unwrap();
+        rebuilt.push(SegmentEntry {
+            cluster_id: seg_data.cluster_id,
+            segment_version: 0,
+            segment_filename: filename,
+            num_vectors: seg_data.ids.len() as u32,
+            file_size,
+            data_files: Vec::new(),
+            birth_version: 1,
+        });
     }
-    let merged_index = IvfRabitqIndex::load_from_segments(&istore, &header, &rebuilt).await.unwrap();
+    let merged_index = IvfRabitqIndex::load_from_segments(&istore, &header, &rebuilt)
+        .await
+        .unwrap();
     assert_eq!(merged_index.len(), n);
     let queries: Vec<Vec<f32>> = (0..20).map(|i| data[i * (n / 20)].clone()).collect();
     let params = SearchParams::new(10, 32);
@@ -540,10 +615,19 @@ async fn sift_merge_closest_pair_recall() {
         let truth = exact_top_k(&data, q, 10);
         let a = baseline.search(q, params.clone()).unwrap();
         let b = merged_index.search(q, params.clone()).unwrap();
-        base_r += recall(&a.iter().map(|h| h.id.clone()).collect::<Vec<_>>(), &truth, 10);
-        merge_r += recall(&b.iter().map(|h| h.id.clone()).collect::<Vec<_>>(), &truth, 10);
+        base_r += recall(
+            &a.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            &truth,
+            10,
+        );
+        merge_r += recall(
+            &b.iter().map(|h| h.id.clone()).collect::<Vec<_>>(),
+            &truth,
+            10,
+        );
     }
-    base_r /= queries.len() as f64; merge_r /= queries.len() as f64;
+    base_r /= queries.len() as f64;
+    merge_r /= queries.len() as f64;
     println!("sift merge baseline recall={base_r:.4} merge recall={merge_r:.4}");
     assert!(base_r - merge_r <= 0.005);
 }

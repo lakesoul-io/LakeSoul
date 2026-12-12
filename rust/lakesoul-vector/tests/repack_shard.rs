@@ -8,7 +8,9 @@
 use std::sync::Arc;
 
 use lakesoul_vector::compaction::repack_encoded_shard;
-use lakesoul_vector::{IndexKey, IndexStore, IvfRabitqIndex, Metric, RotatorType, SearchParams};
+use lakesoul_vector::{
+    IndexKey, IndexStore, IvfRabitqIndex, Metric, RotatorType, SearchParams,
+};
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
 
@@ -39,7 +41,8 @@ async fn repack_preserves_search_results_and_centroids() {
                 .iter()
                 .enumerate()
                 .map(|(i, c)| {
-                    let d: f32 = c.iter().zip(vector).map(|(x, y)| (x - y) * (x - y)).sum();
+                    let d: f32 =
+                        c.iter().zip(vector).map(|(x, y)| (x - y) * (x - y)).sum();
                     (i, d)
                 })
                 .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -63,11 +66,16 @@ async fn repack_preserves_search_results_and_centroids() {
     let source = IndexStore::new(Arc::clone(&store), "repack-source".into());
     let output = IndexStore::new(Arc::clone(&store), "repack-output".into());
     let (header, segments) = index.write_base_segments(&source).await.unwrap();
-    let (repacked, bytes) =
-        repack_encoded_shard(&source, &output, &header, &segments).await.unwrap();
+    let (repacked, bytes) = repack_encoded_shard(&source, &output, &header, &segments)
+        .await
+        .unwrap();
     assert!(bytes > 0);
     assert_eq!(repacked.len(), segments.len());
-    assert!(repacked.iter().all(|entry| entry.segment_filename.contains('#')));
+    assert!(
+        repacked
+            .iter()
+            .all(|entry| entry.segment_filename.contains('#'))
+    );
     // One pack object exists; catalog entries are ranges inside it.
     assert!(!repacked.is_empty());
     let loaded = IvfRabitqIndex::load_from_segments(&output, &header, &repacked)
@@ -151,7 +159,14 @@ async fn repack_applies_mutation_and_drops_deleted_rows() {
         })
         .collect();
     let index = IvfRabitqIndex::train_with_clusters(
-        &data, &centroids, &assignment, 7, Metric::L2, RotatorType::FhtKacRotator, 42, false,
+        &data,
+        &centroids,
+        &assignment,
+        7,
+        Metric::L2,
+        RotatorType::FhtKacRotator,
+        42,
+        false,
     )
     .unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -163,16 +178,10 @@ async fn repack_applies_mutation_and_drops_deleted_rows() {
     }
     let deleted = IndexKey::new(0u64.to_le_bytes());
     let mutation = MutationState::new(2, 1, vec![(deleted.clone(), 2)]);
-    let (repacked, _bytes) = repack_compacted_shard(
-        &source,
-        &output,
-        &header,
-        &segments,
-        &mutation,
-        2,
-    )
-    .await
-    .unwrap();
+    let (repacked, _bytes) =
+        repack_compacted_shard(&source, &output, &header, &segments, &mutation, 2)
+            .await
+            .unwrap();
     let loaded = IvfRabitqIndex::load_from_segments(&output, &header, &repacked)
         .await
         .unwrap();

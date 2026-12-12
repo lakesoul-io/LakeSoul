@@ -839,7 +839,9 @@ async fn use_exact_rerank(ctx: &datafusion::prelude::SessionContext) {
 /// The production default margin (`exact_overfetch = 2`) is tuned for large
 /// indexes; on the tiny brute-force fixtures the exact top-k needs a wider
 /// window, so these assertions do not depend on the approximate candidate set.
-fn exact_rerank_ctx(client: Arc<MetaDataClient>) -> Arc<datafusion::prelude::SessionContext> {
+fn exact_rerank_ctx(
+    client: Arc<MetaDataClient>,
+) -> Arc<datafusion::prelude::SessionContext> {
     let mut session_config = crate::create_lakesoul_session_config().unwrap();
     session_config
         .options_mut()
@@ -1457,7 +1459,8 @@ async fn sql_create_table_declares_vector_index_via_option() {
     );
     let err = ctx.sql(&bad_sql).await.unwrap_err();
     assert!(
-        err.to_string().contains("total_bits must be between 1 and 9"),
+        err.to_string()
+            .contains("total_bits must be between 1 and 9"),
         "expected an unsupported-width error, got: {err}"
     );
 

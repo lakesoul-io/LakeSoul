@@ -20,9 +20,7 @@ use lakesoul_io::vector::search::{
     LoadedShard, VectorHit, VectorShardIdentity, load_typed_shard_with_strategy,
 };
 use lakesoul_metadata::error::LakeSoulMetaDataError;
-use lakesoul_metadata::index_catalog::{
-    IndexCommitView, IndexReadLeaseGuard, VectorCatalog, VectorSegmentEntry,
-};
+use lakesoul_metadata::index_catalog::{IndexReadLeaseGuard, VectorCatalog};
 use lakesoul_metadata::transfusion::DataFileInfo;
 use lakesoul_vector::rabitq::segment::IndexHeader;
 use lakesoul_vector::{IndexKey, SegmentEntry};
@@ -217,10 +215,7 @@ fn object_identity(file: &str) -> String {
 /// of O(segments x files) — long upsert streams add data files, and expanding
 /// the shard-wide list into every segment descriptor made each query slower as
 /// the file count grew.
-fn validate_coverage(
-    active: &[String],
-    coverage: &[(String, u64)],
-) -> Result<()> {
+fn validate_coverage(active: &[String], coverage: &[(String, u64)]) -> Result<()> {
     let active: HashSet<_> = active.iter().map(|f| object_identity(f)).collect();
     let covered: HashSet<_> = coverage
         .iter()
@@ -279,18 +274,18 @@ fn batch_snapshot_cache_key(
 /// failure or an unmatchable key simply falls back to a fresh prepare.
 const BATCH_SNAPSHOT_CACHE_ENTRIES: usize = 2;
 
-static BATCH_SNAPSHOT_CACHE: LazyLock<Mutex<Vec<(String, String, Arc<NativeBatchSnapshot>)>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+#[allow(clippy::type_complexity)]
+static BATCH_SNAPSHOT_CACHE: LazyLock<
+    Mutex<Vec<(String, String, Arc<NativeBatchSnapshot>)>>,
+> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 fn cached_batch_snapshot(table_id: &str, key: &str) -> Option<Arc<NativeBatchSnapshot>> {
     let cache = BATCH_SNAPSHOT_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let entry = cache
-        .iter()
-        .find(|(cached_table, cached_key, _)| {
-            cached_table == table_id && cached_key == key
-        })?;
+    let entry = cache.iter().find(|(cached_table, cached_key, _)| {
+        cached_table == table_id && cached_key == key
+    })?;
     let snapshot = Arc::clone(&entry.2);
     drop(cache);
     if snapshot.lease.ensure_valid().is_err() {
@@ -299,7 +294,11 @@ fn cached_batch_snapshot(table_id: &str, key: &str) -> Option<Arc<NativeBatchSna
     Some(snapshot)
 }
 
-fn remember_batch_snapshot(table_id: &str, key: &str, snapshot: Arc<NativeBatchSnapshot>) {
+fn remember_batch_snapshot(
+    table_id: &str,
+    key: &str,
+    snapshot: Arc<NativeBatchSnapshot>,
+) {
     let mut cache = BATCH_SNAPSHOT_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -314,6 +313,7 @@ fn remember_batch_snapshot(table_id: &str, key: &str, snapshot: Arc<NativeBatchS
 
 /// Group the coherent metadata view by logical partition and bucket. Append
 /// files in snapshot order so merge/file precedence is independent of paths.
+#[allow(clippy::type_complexity)]
 fn snapshot_shard_files(
     table_root: &str,
     files: &[DataFileInfo],
@@ -421,8 +421,7 @@ impl NativeBatchSnapshot {
         let cacheable = !heads.shards.is_empty();
         let cache_key = batch_snapshot_cache_key(&heads, column);
         if cacheable
-            && let Some(snapshot) =
-                cached_batch_snapshot(&heads.table_id, &cache_key)
+            && let Some(snapshot) = cached_batch_snapshot(&heads.table_id, &cache_key)
         {
             return Ok(snapshot);
         }
@@ -763,8 +762,13 @@ impl NativeBatchSnapshot {
             .fetch_add(queries.len() as u64, Ordering::Relaxed);
         let mut per_query: Vec<Vec<(usize, VectorHit)>> = vec![Vec::new(); queries.len()];
         let trace_queries = std::env::var("LAKESOUL_VECTOR_QUERY_TRACE").is_ok();
-        let (mut trace_clusters, mut trace_query_clusters, mut trace_blocks, mut trace_loads, mut trace_candidates) =
-            (0usize, 0usize, 0usize, 0usize, 0usize);
+        let (
+            mut trace_clusters,
+            mut trace_query_clusters,
+            mut trace_blocks,
+            mut trace_loads,
+            mut trace_candidates,
+        ) = (0usize, 0usize, 0usize, 0usize, 0usize);
         // Probe shards concurrently: a lazy 10M batch that touches ~half the
         // clusters used to serialize 16 shard loads, so the first batch call
         // paid the whole 1.5 GB decode sequentially (~25 s). Shards are
@@ -912,9 +916,9 @@ impl NativeBatchSnapshot {
                         .segments
                         .iter()
                         .filter(|s| {
-                            s.data_files.iter().any(|f| {
-                                object_identity(f) == object_identity(file)
-                            })
+                            s.data_files
+                                .iter()
+                                .any(|f| object_identity(f) == object_identity(file))
                         })
                         .map(|s| s.birth_version)
                         .max()
@@ -1230,10 +1234,7 @@ mod tests {
         // empty, and the legacy per-segment file lists survive for the exact
         // re-rank fallback. No wire-format change is required.
         let mut old = wire;
-        old["shards"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("coverage");
+        old["shards"][0].as_object_mut().unwrap().remove("coverage");
         old["shards"][0]["segments"][0]["data_files"] =
             serde_json::json!(["table/p/-5/part-0.vortex"]);
         let parsed: NativeBatchSnapshotDescriptor = serde_json::from_value(old).unwrap();
@@ -1243,7 +1244,6 @@ mod tests {
             vec!["table/p/-5/part-0.vortex".to_string()]
         );
     }
-
 
     use super::*;
 

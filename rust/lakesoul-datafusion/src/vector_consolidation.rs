@@ -800,6 +800,7 @@ struct PreparedRun {
     mutation: MutationState,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Preparation {
     NoWork,
     Deferred,
@@ -832,6 +833,7 @@ fn trace_preparation(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(unused_assignments)]
 async fn prepare_run(
     catalog: &VectorCatalog,
     pool: &PooledClient,

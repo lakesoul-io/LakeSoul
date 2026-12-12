@@ -3750,6 +3750,7 @@ impl BlockSource {
         Some(value)
     }
 
+    #[allow(dead_code)] // kept for diagnostics and future block-precise reads
     fn row_bytes(&self, row: u64) -> Option<Arc<[u8]>> {
         let block = self.block_id(row)?;
         let block_bytes = self.get_block(block)?;

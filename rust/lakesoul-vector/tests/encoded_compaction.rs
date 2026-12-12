@@ -134,7 +134,7 @@ fn encoded_row(data: &ClusterSegmentData, row: usize) -> EncodedRow {
     EncodedRow {
         cluster_id: data.cluster_id,
         binary_code,
-        ex_code: data.ex_codes_packed[row].clone(),
+        ex_code: data.ex_codes_packed[row].to_vec(),
         factors: [
             read_factor(0),
             read_factor(1),

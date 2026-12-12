@@ -1247,9 +1247,14 @@ async fn vector_owned_options_preserve_text_defaults_and_shared_defer() -> Resul
 
     let name = format!("shared_aux_defer_{}", uuid::Uuid::new_v4().simple());
     let info = create_auxiliary_table(
-        &ctx, &client, root.path(), &name, true,
+        &ctx,
+        &client,
+        root.path(),
+        &name,
+        true,
         r#", 'vector_maintenance' '{"mode":"balanced"}', 'index_maintenance' 'deferred'"#,
-    ).await?;
+    )
+    .await?;
     let properties: serde_json::Value = serde_json::from_str(&info.properties)?;
     assert_eq!(properties["index_maintenance"], "deferred");
     assert_eq!(properties["vector_index_maintenance"], "deferred");
@@ -1279,7 +1284,8 @@ async fn vector_owned_options_preserve_text_defaults_and_shared_defer() -> Resul
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn vector_owned_deferred_failure_keeps_text_inline_and_manual_errors() -> Result<()> {
+async fn vector_owned_deferred_failure_keeps_text_inline_and_manual_errors() -> Result<()>
+{
     let root = tempfile::tempdir()?;
     let client = Arc::new(MetaDataClient::from_env().await?);
     let ctx = create_lakesoul_session_ctx_with_config(
@@ -1289,9 +1295,14 @@ async fn vector_owned_deferred_failure_keeps_text_inline_and_manual_errors() -> 
     )?;
     let name = format!("mixed_vector_failure_{}", uuid::Uuid::new_v4().simple());
     let mut info = create_auxiliary_table(
-        &ctx, &client, root.path(), &name, true,
+        &ctx,
+        &client,
+        root.path(),
+        &name,
+        true,
         r#", 'vector_maintenance' '{"mode":"balanced"}'"#,
-    ).await?;
+    )
+    .await?;
     let mut properties: serde_json::Value = serde_json::from_str(&info.properties)?;
     assert_eq!(properties["vector_index_maintenance"], "deferred");
     assert!(properties.get("index_maintenance").is_none());

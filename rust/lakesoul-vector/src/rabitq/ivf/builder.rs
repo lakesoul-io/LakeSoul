@@ -158,8 +158,7 @@ async fn write_cluster_chunk(
     flush: &mut ChunkFlush,
 ) -> Result<(), RabitqError> {
     use crate::rabitq::segment::{
-        ClusterSegmentData, pack_segment_ref, segment_filename,
-        write_segment,
+        ClusterSegmentData, pack_segment_ref, segment_filename, write_segment,
     };
 
     let version = flush.versions[cid];
@@ -183,19 +182,15 @@ async fn write_cluster_chunk(
         // Concatenate the serialized segment into the shard pack and record
         // its byte range in the filename so readers can ranged-GET exactly
         // this cluster.
-        let segment_bytes = crate::rabitq::segment::serialize_segment_auto(&data, version);
+        let segment_bytes =
+            crate::rabitq::segment::serialize_segment_auto(&data, version);
         let mut buffer = pack.bytes.lock().expect("pack buffer lock");
         let offset = buffer.len() as u64;
         let len = segment_bytes.len() as u64;
         buffer.extend_from_slice(&segment_bytes);
         drop(buffer);
         if crate::cache_config::config().index_ssd_bytes() > 0 {
-            let key = format!(
-                "{}#{}:{}",
-                flush.store.full_path(&pack.name),
-                offset,
-                len
-            );
+            let key = format!("{}#{}:{}", flush.store.full_path(&pack.name), offset, len);
             crate::rabitq::segment::warm_segment_bytes(&key, &segment_bytes);
         }
         (pack_segment_ref(&pack.name, offset, len), len)
@@ -316,10 +311,9 @@ impl IvfRabitqBuilder {
         let selector = match read_selector_for_header(istore, header).await {
             Ok(Some(entries))
                 if entries.len() == cluster_map.len()
-                    && entries
-                        .iter()
-                        .enumerate()
-                        .all(|(position, (cid, _))| usize::try_from(*cid).ok() == Some(position)) =>
+                    && entries.iter().enumerate().all(|(position, (cid, _))| {
+                        usize::try_from(*cid).ok() == Some(position)
+                    }) =>
             {
                 Some(entries)
             }
@@ -489,7 +483,9 @@ impl IvfRabitqBuilder {
         // delta build keeps writing individual segment objects and readers
         // handle both forms.
         let pack = (!matches!(
-            std::env::var("LAKESOUL_VECTOR_INDEX_FORMAT").ok().as_deref(),
+            std::env::var("LAKESOUL_VECTOR_INDEX_FORMAT")
+                .ok()
+                .as_deref(),
             Some("segments")
         ))
         .then(|| {
@@ -516,9 +512,7 @@ impl IvfRabitqBuilder {
         });
         let index = self.build(make_stream).await?;
         if let Some((_name, bytes, store, path)) = pack_upload {
-            let data = std::mem::take(
-                &mut *bytes.lock().expect("pack buffer lock"),
-            );
+            let data = std::mem::take(&mut *bytes.lock().expect("pack buffer lock"));
             if !data.is_empty() {
                 store
                     .put(&path, data.into())
@@ -630,7 +624,7 @@ impl IvfRabitqBuilder {
                         batch_data: Vec::new(),
                         ex_codes_packed: ExCodeStore::default(),
                         ex_spans: Vec::new(),
-                                                f_add_ex: Vec::new(),
+                        f_add_ex: Vec::new(),
                         f_rescale_ex: Vec::new(),
                         delta: Vec::new(),
                         vl: Vec::new(),
@@ -887,7 +881,9 @@ impl IvfRabitqBuilder {
                 // write amplification (measured ~32x object growth for one
                 // small append) while the bytes written stay the same.
                 let pack_mode = !matches!(
-                    std::env::var("LAKESOUL_VECTOR_INDEX_FORMAT").ok().as_deref(),
+                    std::env::var("LAKESOUL_VECTOR_INDEX_FORMAT")
+                        .ok()
+                        .as_deref(),
                     Some("segments")
                 );
                 let mut new_segments: Vec<SegmentEntry> = Vec::with_capacity(dirty_count);
@@ -921,7 +917,10 @@ impl IvfRabitqBuilder {
                             cluster.delta,
                             cluster.vl,
                         );
-                        let bytes = crate::rabitq::segment::serialize_segment_auto(&seg_data, new_version);
+                        let bytes = crate::rabitq::segment::serialize_segment_auto(
+                            &seg_data,
+                            new_version,
+                        );
                         let offset = pack_bytes.len() as u64;
                         let len = bytes.len() as u64;
                         if crate::cache_config::config().index_ssd_bytes() > 0 {
@@ -984,10 +983,9 @@ impl IvfRabitqBuilder {
                                     cluster.delta,
                                     cluster.vl,
                                 );
-                                let file_size = write_segment(
-                                    istore, &fname, &seg_data, new_version,
-                                )
-                                .await?;
+                                let file_size =
+                                    write_segment(istore, &fname, &seg_data, new_version)
+                                        .await?;
                                 Ok::<_, RabitqError>(SegmentEntry {
                                     cluster_id: cid,
                                     segment_version: new_version,

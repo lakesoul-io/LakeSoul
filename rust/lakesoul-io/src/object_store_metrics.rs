@@ -361,10 +361,10 @@ fn record_read_path(path: &Path, bytes: u64) {
     if !vector_io_paths_enabled() || !READ_WINDOW_OPEN.load(Ordering::Relaxed) {
         return;
     }
-    if let Ok(mut paths) = READ_PATHS.lock() {
-        if paths.len() < READ_PATHS_CAP {
-            paths.push((path.as_ref().to_string(), bytes));
-        }
+    if let Ok(mut paths) = READ_PATHS.lock()
+        && paths.len() < READ_PATHS_CAP
+    {
+        paths.push((path.as_ref().to_string(), bytes));
     }
 }
 

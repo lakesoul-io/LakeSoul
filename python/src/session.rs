@@ -284,12 +284,9 @@ impl NativeSession {
         let ctx = py
             .detach(move || {
                 let factory =
-                    LakeSoulSessionFactory::new(Arc::new(meta_client), &args)
-                        .map_err(|error| {
-                            format!(
-                                "failed to create the LakeSoul session factory: {error}"
-                            )
-                        })?;
+                    LakeSoulSessionFactory::new(Arc::new(meta_client), &args).map_err(|error| {
+                        format!("failed to create the LakeSoul session factory: {error}")
+                    })?;
                 let factory = match distributed {
                     Some(options) => factory.with_distributed(options),
                     None => factory,

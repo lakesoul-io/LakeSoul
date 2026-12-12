@@ -352,6 +352,7 @@ fn bucket_files_by_prefix(
 }
 
 /// Group trusted per-file metadata identities without consulting physical parents.
+#[allow(clippy::type_complexity)]
 fn bucket_files_by_identity(
     files: &[String],
     identities: &[VectorShardIdentity],
@@ -652,16 +653,13 @@ async fn search_vector_batch_chunk(
     // index mutations, no CDC change column (the table cannot hold delete
     // tombstones) and no active file that the commit does not list.
     let force_verify = std::env::var("LAKESOUL_VECTOR_BATCH_FORCE_VERIFY").is_ok();
-    let prefer_lazy = whole_table_prefer_lazy(
-        buckets
-            .iter()
-            .filter_map(|(prefix, _)| {
-                views
-                    .get(prefix)
-                    .and_then(Option::as_ref)
-                    .map(|view| view.as_ref())
-            }),
-    );
+    let prefer_lazy =
+        whole_table_prefer_lazy(buckets.iter().filter_map(|(prefix, _)| {
+            views
+                .get(prefix)
+                .and_then(Option::as_ref)
+                .map(|view| view.as_ref())
+        }));
     let mut shards: Vec<LoadedShard> = Vec::with_capacity(buckets.len());
     let mut shard_skip: Vec<bool> = Vec::with_capacity(buckets.len());
     let mut shard_files: Vec<Vec<String>> = Vec::with_capacity(buckets.len());
@@ -1446,7 +1444,12 @@ pub(crate) fn total_index_bytes<'a>(
     views: impl Iterator<Item = &'a IndexCommitView<VectorSegmentEntry>>,
 ) -> u64 {
     views
-        .map(|view| view.segments.iter().map(|segment| segment.file_size).sum::<u64>())
+        .map(|view| {
+            view.segments
+                .iter()
+                .map(|segment| segment.file_size)
+                .sum::<u64>()
+        })
         .sum()
 }
 
@@ -1472,9 +1475,7 @@ pub(crate) fn prefer_lazy_for_total(total_index_bytes: u64) -> Option<bool> {
     // vector budget and the whole snapshot fits the snapshot cache; otherwise
     // the snapshot cache rejects the entry and every query pays metadata/lease
     // overhead again (~0.5-1 s) on top of the resident index.
-    let eager_budget = config
-        .eager_index_budget()
-        .min(config.snapshot_bytes());
+    let eager_budget = config.eager_index_budget().min(config.snapshot_bytes());
     Some(lakesoul_vector::estimate::auto_should_use_lazy(
         total_index_bytes,
         eager_budget,
@@ -1693,11 +1694,11 @@ fn covered_files_are_active(active_files: &[String], covered_files: &[&str]) -> 
 /// Prefers the commit-level coverage; legacy commits (and artifacts whose lists
 /// are incomplete) fall back to the union of the segment descriptors, and an
 /// empty result keeps meaning "unknown", which never skips verification.
-fn shard_coverage_names<'a>(
-    view: &'a lakesoul_metadata::index_catalog::IndexCommitView<
+fn shard_coverage_names(
+    view: &lakesoul_metadata::index_catalog::IndexCommitView<
         lakesoul_metadata::index_catalog::VectorSegmentEntry,
     >,
-) -> Vec<&'a str> {
+) -> Vec<&str> {
     match view.covered_files.as_deref() {
         Some(coverage) => lakesoul_metadata::index_catalog::coverage_names(coverage),
         None => view
@@ -1767,10 +1768,10 @@ mod tests {
         can_skip_candidate_verification, can_skip_verification, candidate_files_covered,
         segments_with_coverage,
     };
+    use lakesoul_io::vector::search::VectorShardIdentity;
     use lakesoul_metadata::index_catalog::{
         CoveredDataFile, IndexCommitView, VectorSegmentEntry,
     };
-    use lakesoul_io::vector::search::VectorShardIdentity;
 
     fn commit_view(
         segments: Vec<VectorSegmentEntry>,

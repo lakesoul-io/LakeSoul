@@ -689,6 +689,7 @@ fn apply_change(latest: &mut Vec<f32>, change: &Change, dim: usize) -> BenchResu
 fn index_config(a: &Args) -> VectorIndexTableConfig {
     VectorIndexTableConfig {
         column: VECTOR.into(),
+        name: None,
         params: VectorIndexParams {
             dim: a.dim,
             nlist: a.nlist,
@@ -701,6 +702,7 @@ fn index_config(a: &Args) -> VectorIndexTableConfig {
         management: IndexManagementConfig {
             rebuild_mode: a.rebuild_mode.clone(),
             max_delta_ratio: a.max_delta_ratio,
+            shard_max_delta_ratio: 0.1,
             // No benchmark GC or cleanup: retain diagnostic objects on failure.
             gc_enabled: false,
             gc_grace_seconds: 3600,

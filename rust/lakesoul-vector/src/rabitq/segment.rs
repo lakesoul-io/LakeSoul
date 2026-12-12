@@ -113,7 +113,6 @@ struct CachedSegment {
     size: u64,
 }
 
-
 struct SegmentByteCache {
     entries: HashMap<String, CachedSegment>,
     order: VecDeque<String>,
@@ -211,22 +210,22 @@ impl SegmentByteCache {
             let _ = std::fs::remove_file(&path);
             return;
         }
-        let old = self.entries.insert(
-            key.clone(),
-            CachedSegment {
-                path,
-                size,
-            },
-        );
+        let old = self
+            .entries
+            .insert(key.clone(), CachedSegment { path, size });
         if let Some(old) = old {
             self.used = self.used.saturating_sub(old.size);
             let _ = std::fs::remove_file(&old.path);
-            if let Some(position) = self.order.iter().position(|candidate| candidate == &key) {
+            if let Some(position) =
+                self.order.iter().position(|candidate| candidate == &key)
+            {
                 self.order.remove(position);
             }
         }
         while self.used + size > self.capacity {
-            let Some(oldest) = self.order.pop_front() else { break; };
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
             if let Some(removed) = self.entries.remove(&oldest) {
                 self.used = self.used.saturating_sub(removed.size);
                 let _ = std::fs::remove_file(&removed.path);
@@ -300,9 +299,10 @@ impl std::ops::Deref for SegmentBytes {
 impl std::fmt::Debug for SegmentBytes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SegmentBytes::Owned(bytes) => {
-                f.debug_struct("SegmentBytes::Owned").field("len", &bytes.len()).finish()
-            }
+            SegmentBytes::Owned(bytes) => f
+                .debug_struct("SegmentBytes::Owned")
+                .field("len", &bytes.len())
+                .finish(),
             SegmentBytes::Mapped(mapping) => f
                 .debug_struct("SegmentBytes::Mapped")
                 .field("len", &mapping.len())
@@ -573,7 +573,9 @@ fn schedule_segment_fill(key: String, data: Vec<u8>) {
     }) else {
         return;
     };
-    let Some(path) = cache else { return; };
+    let Some(path) = cache else {
+        return;
+    };
     tokio::spawn(async move {
         let temp = path.with_extension("tmp");
         let mut file_body = segment_file_header(&key);
@@ -809,7 +811,8 @@ impl IndexStore {
             .acquire()
             .await
             .map_err(|_| RabitqError::Io("index IO semaphore closed".into()))?;
-        let (path, base) = if let Some((pack, offset, _len)) = parse_pack_segment_ref(key) {
+        let (path, base) = if let Some((pack, offset, _len)) = parse_pack_segment_ref(key)
+        {
             (self.full_path(pack), offset)
         } else {
             (self.full_path(key), 0)
@@ -822,7 +825,11 @@ impl IndexStore {
                 start..end
             })
             .collect();
-        let chunks = self.store.get_ranges(&path, &absolute).await.map_err(os_err)?;
+        let chunks = self
+            .store
+            .get_ranges(&path, &absolute)
+            .await
+            .map_err(os_err)?;
         Ok(chunks.into_iter().map(|bytes| bytes.to_vec()).collect())
     }
 
@@ -1087,7 +1094,12 @@ pub fn cached_segment_path(cache_key: &str) -> Option<PathBuf> {
 }
 
 /// Read one vector's packed ex-code bytes from a cached segment file.
-pub fn read_cached_ex_sync(cache_key: &str, offset: u64, len: usize, out: &mut Vec<u8>) -> bool {
+pub fn read_cached_ex_sync(
+    cache_key: &str,
+    offset: u64,
+    len: usize,
+    out: &mut Vec<u8>,
+) -> bool {
     let Some(path) = cached_segment_path(cache_key) else {
         return false;
     };
@@ -1177,12 +1189,7 @@ pub fn serialize_segment_v2(seg: &ClusterSegmentData, version: u32) -> Vec<u8> {
     }
     b.extend_from_slice(&(seg.batch_data.len() as u64).to_le_bytes());
     b.extend_from_slice(&seg.batch_data);
-    for values in [
-        &seg.f_add_ex,
-        &seg.f_rescale_ex,
-        &seg.delta,
-        &seg.vl,
-    ] {
+    for values in [&seg.f_add_ex, &seg.f_rescale_ex, &seg.delta, &seg.vl] {
         for value in values.iter() {
             b.extend_from_slice(&value.to_le_bytes());
         }
@@ -1220,14 +1227,25 @@ fn parse_v2_trailer(bytes: &[u8]) -> Result<(u64, u64, u32, u32, u32, u64), Rabi
     }
     let t = &bytes[bytes.len() - V2_TRAILER_LEN..];
     if t[..8] != V2_TRAILER_MAGIC {
-        return Err(RabitqError::InvalidPersistence("segment v2 trailer missing"));
+        return Err(RabitqError::InvalidPersistence(
+            "segment v2 trailer missing",
+        ));
     }
     let u64_at = |o: usize| u64::from_le_bytes(t[o..o + 8].try_into().unwrap());
     let u32_at = |o: usize| u32::from_le_bytes(t[o..o + 4].try_into().unwrap());
-    Ok((u64_at(8), u64_at(16), u32_at(24), u32_at(28), u32_at(32), u64_at(36)))
+    Ok((
+        u64_at(8),
+        u64_at(16),
+        u32_at(24),
+        u32_at(28),
+        u32_at(32),
+        u64_at(36),
+    ))
 }
 
-fn decode_segment_v2_header(r: &mut Cursor<&[u8]>) -> Result<(u32, u32, usize, usize, usize), RabitqError> {
+fn decode_segment_v2_header(
+    r: &mut Cursor<&[u8]>,
+) -> Result<(u32, u32, usize, usize, usize), RabitqError> {
     r.set_position(4);
     let cluster_id = rle!(r, u32);
     let version = rle!(r, u32);
@@ -1243,7 +1261,18 @@ fn read_core_fields(
     r: &mut Cursor<&[u8]>,
     padded_dim: usize,
     num_vectors: usize,
-) -> Result<(Vec<f32>, Vec<IndexKey>, Vec<u8>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>), RabitqError> {
+) -> Result<
+    (
+        Vec<f32>,
+        Vec<IndexKey>,
+        Vec<u8>,
+        Vec<f32>,
+        Vec<f32>,
+        Vec<f32>,
+        Vec<f32>,
+    ),
+    RabitqError,
+> {
     let mut centroid = vec![0f32; padded_dim];
     for value in &mut centroid {
         let mut b = [0u8; 4];
@@ -1284,7 +1313,9 @@ pub fn decode_segment_v2_core(core: &[u8]) -> Result<ClusterSegmentData, RabitqE
     let (centroid, ids, batch_data, f_add_ex, f_rescale_ex, delta, vl) =
         read_core_fields(&mut r, padded_dim, num_vectors)?;
     if r.position() as usize != core.len() {
-        return Err(RabitqError::InvalidPersistence("segment v2 core length mismatch"));
+        return Err(RabitqError::InvalidPersistence(
+            "segment v2 core length mismatch",
+        ));
     }
     Ok(ClusterSegmentData {
         cluster_id,
@@ -1301,7 +1332,7 @@ pub fn decode_segment_v2_core(core: &[u8]) -> Result<ClusterSegmentData, RabitqE
         ex_payload: ex_payload_len(padded_dim, ex_bits) as u32,
         ex_split_key: None,
         ex_len_prefix: false,
-                f_add_ex,
+        f_add_ex,
         f_rescale_ex,
         delta,
         vl,
@@ -1310,25 +1341,36 @@ pub fn decode_segment_v2_core(core: &[u8]) -> Result<ClusterSegmentData, RabitqE
 
 /// Full decode of a v2 segment, verifying the trailer, core CRC and every
 /// per-vector ex CRC.
-pub fn decode_segment_v2_full(bytes: &[u8], keep_ex_codes: bool) -> Result<ClusterSegmentData, RabitqError> {
+pub fn decode_segment_v2_full(
+    bytes: &[u8],
+    keep_ex_codes: bool,
+) -> Result<ClusterSegmentData, RabitqError> {
     let (core_len, ex_base, stride, nv, core_crc, crc_off) = parse_v2_trailer(bytes)?;
     let core_len = u64_to_usize(core_len)?;
     let ex_base = u64_to_usize(ex_base)?;
     let crc_off = u64_to_usize(crc_off)?;
     if core_len > bytes.len() || ex_base != core_len {
-        return Err(RabitqError::InvalidPersistence("segment v2 core offset mismatch"));
+        return Err(RabitqError::InvalidPersistence(
+            "segment v2 core offset mismatch",
+        ));
     }
     if crc32fast::hash(&bytes[..core_len]) != core_crc {
-        return Err(RabitqError::InvalidPersistence("segment v2 core checksum mismatch"));
+        return Err(RabitqError::InvalidPersistence(
+            "segment v2 core checksum mismatch",
+        ));
     }
     let mut data = decode_segment_v2_core(&bytes[..core_len])?;
     let stride = stride as usize;
     let nv = nv as usize;
     if nv != data.ids.len() || stride != data.ex_stride as usize {
-        return Err(RabitqError::InvalidPersistence("segment v2 ex layout mismatch"));
+        return Err(RabitqError::InvalidPersistence(
+            "segment v2 ex layout mismatch",
+        ));
     }
     if crc_off != ex_base + nv * stride {
-        return Err(RabitqError::InvalidPersistence("segment v2 ex crc offset mismatch"));
+        return Err(RabitqError::InvalidPersistence(
+            "segment v2 ex crc offset mismatch",
+        ));
     }
     let mut ex_codes = ExCodeStore::with_capacity(if keep_ex_codes { nv } else { 0 });
     for index in 0..nv {
@@ -1340,7 +1382,9 @@ pub fn decode_segment_v2_full(bytes: &[u8], keep_ex_codes: bool) -> Result<Clust
                 .unwrap(),
         );
         if crc32fast::hash(payload) != expected {
-            return Err(RabitqError::InvalidPersistence("segment v2 ex checksum mismatch"));
+            return Err(RabitqError::InvalidPersistence(
+                "segment v2 ex checksum mismatch",
+            ));
         }
         if keep_ex_codes {
             ex_codes.push(payload);
@@ -1357,14 +1401,20 @@ pub fn decode_segment_v2_cached(bytes: &[u8]) -> Result<ClusterSegmentData, Rabi
     let core_len = u64_to_usize(core_len)?;
     let ex_base = u64_to_usize(ex_base)?;
     if core_len > bytes.len() || ex_base != core_len {
-        return Err(RabitqError::InvalidPersistence("segment v2 core offset mismatch"));
+        return Err(RabitqError::InvalidPersistence(
+            "segment v2 core offset mismatch",
+        ));
     }
     if crc32fast::hash(&bytes[..core_len]) != core_crc {
-        return Err(RabitqError::InvalidPersistence("segment v2 core checksum mismatch"));
+        return Err(RabitqError::InvalidPersistence(
+            "segment v2 core checksum mismatch",
+        ));
     }
     let mut data = decode_segment_v2_core(&bytes[..core_len])?;
     if data.ids.len() != nv as usize || data.ex_stride != stride as u64 {
-        return Err(RabitqError::InvalidPersistence("segment v2 layout mismatch"));
+        return Err(RabitqError::InvalidPersistence(
+            "segment v2 layout mismatch",
+        ));
     }
     data.ex_base = ex_base as u64;
     Ok(data)
@@ -1382,9 +1432,8 @@ pub async fn read_segments_bulk(
 ) -> Result<Vec<ClusterSegmentData>, RabitqError> {
     use std::collections::HashMap;
 
-    let mut results: Vec<Option<ClusterSegmentData>> = (0..filenames.len())
-        .map(|_| None)
-        .collect();
+    let mut results: Vec<Option<ClusterSegmentData>> =
+        (0..filenames.len()).map(|_| None).collect();
     let mut packs: HashMap<String, Vec<usize>> = HashMap::new();
     let mut singles: Vec<usize> = Vec::new();
     for (index, filename) in filenames.iter().enumerate() {
@@ -1507,23 +1556,28 @@ pub fn parse_selector(bytes: &[u8]) -> Result<Vec<(u32, Vec<f32>)>, RabitqError>
     }
     let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
     if version != SELECTOR_VERSION {
-        return Err(RabitqError::InvalidPersistence("unsupported selector version"));
+        return Err(RabitqError::InvalidPersistence(
+            "unsupported selector version",
+        ));
     }
     let count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let padded_dim = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-    let entry_bytes = 4usize
-        .checked_add(padded_dim.saturating_mul(4))
-        .ok_or(RabitqError::InvalidPersistence("selector entry size overflow"))?;
+    let entry_bytes = 4usize.checked_add(padded_dim.saturating_mul(4)).ok_or(
+        RabitqError::InvalidPersistence("selector entry size overflow"),
+    )?;
     let expected = 16usize
         .checked_add(count.saturating_mul(entry_bytes))
         .ok_or(RabitqError::InvalidPersistence("selector size overflow"))?;
     if bytes.len() < expected {
-        return Err(RabitqError::InvalidPersistence("truncated selector artifact"));
+        return Err(RabitqError::InvalidPersistence(
+            "truncated selector artifact",
+        ));
     }
     let mut entries = Vec::with_capacity(count);
     let mut offset = 16;
     for _ in 0..count {
-        let cluster_id = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        let cluster_id =
+            u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
         offset += 4;
         let mut centroid = Vec::with_capacity(padded_dim);
         for _ in 0..padded_dim {
@@ -1981,8 +2035,14 @@ mod tests {
         assert_eq!(decoded.batch_data, vec![9; 64]);
         assert_eq!(decoded.f_add_ex, vec![1.0, 2.0]);
         assert_eq!(decoded.ex_codes_packed.len(), 2);
-        assert_eq!(decoded.ex_codes_packed.get(0), &(0..12).map(|i| 0x10 + i as u8).collect::<Vec<_>>()[..]);
-        assert_eq!(decoded.ex_codes_packed.get(1), &(0..12).map(|i| 0x80 + i as u8).collect::<Vec<_>>()[..]);
+        assert_eq!(
+            decoded.ex_codes_packed.get(0),
+            &(0..12).map(|i| 0x10 + i as u8).collect::<Vec<_>>()[..]
+        );
+        assert_eq!(
+            decoded.ex_codes_packed.get(1),
+            &(0..12).map(|i| 0x80 + i as u8).collect::<Vec<_>>()[..]
+        );
     }
 
     #[test]
@@ -2146,8 +2206,7 @@ mod tests {
             .await
             .unwrap();
         let first_ref = pack_segment_ref(name, 0, first_bytes.len() as u64);
-        let second_ref =
-            pack_segment_ref(name, second_offset, second_bytes.len() as u64);
+        let second_ref = pack_segment_ref(name, second_offset, second_bytes.len() as u64);
 
         let decoded = read_segment_full(&istore, &first_ref).await.unwrap();
         assert_eq!(decoded.cluster_id, first.cluster_id);
@@ -2156,20 +2215,28 @@ mod tests {
 
         let decoded_second = read_segment_full(&istore, &second_ref).await.unwrap();
         assert_eq!(decoded_second.batch_data, second.batch_data);
-        let (cluster_id, centroid) =
-            read_segment_centroid(&istore, &second_ref, 32).await.unwrap();
+        let (cluster_id, centroid) = read_segment_centroid(&istore, &second_ref, 32)
+            .await
+            .unwrap();
         assert_eq!(cluster_id, second.cluster_id);
         assert_eq!(centroid, second.centroid);
     }
     #[test]
     fn segment_cache_2q_only_admits_on_second_access() {
-        let root = std::env::temp_dir().join(format!("lakesoul-segcache-2q-{}", std::process::id()));
+        let root = std::env::temp_dir()
+            .join(format!("lakesoul-segcache-2q-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut cache = SegmentByteCache::new(1024 * 1024, root.clone());
         assert!(!cache.admit("idx/pack.seg#0:10"));
-        assert!(cache.entries.is_empty(), "first access must not fill the cache");
+        assert!(
+            cache.entries.is_empty(),
+            "first access must not fill the cache"
+        );
         assert!(cache.admit("idx/pack.seg#0:10"));
-        assert!(cache.entries.is_empty(), "admission alone does not insert bytes");
+        assert!(
+            cache.entries.is_empty(),
+            "admission alone does not insert bytes"
+        );
         let path = root.join("a.seg");
         std::fs::write(&path, b"0123456789").unwrap();
         cache.insert("idx/pack.seg#0:10".into(), path, 10);
@@ -2179,7 +2246,8 @@ mod tests {
 
     #[test]
     fn segment_cache_evicts_lru_and_forgets_evicted_seen() {
-        let root = std::env::temp_dir().join(format!("lakesoul-segcache-lru-{}", std::process::id()));
+        let root = std::env::temp_dir()
+            .join(format!("lakesoul-segcache-lru-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         // capacity 40, entries of 10 bytes, all below capacity/4.
         let mut cache = SegmentByteCache::new(40, root.clone());
@@ -2201,7 +2269,8 @@ mod tests {
 
     #[test]
     fn segment_cache_skips_oversized_segments() {
-        let root = std::env::temp_dir().join(format!("lakesoul-segcache-big-{}", std::process::id()));
+        let root = std::env::temp_dir()
+            .join(format!("lakesoul-segcache-big-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let mut cache = SegmentByteCache::new(100, root.clone());
         let _ = cache.admit("big");
@@ -2244,5 +2313,4 @@ mod tests {
             }
         );
     }
-
 }

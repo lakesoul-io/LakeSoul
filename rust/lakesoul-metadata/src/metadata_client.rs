@@ -4407,10 +4407,8 @@ impl MetaDataClient {
                 row.get::<_, String>(0),
                 VectorBatchShardHead {
                     commit_id: row.get(1),
-                    generation: u64::try_from(row.get::<_, i64>(2))
-                        .unwrap_or_default(),
-                    version: u64::try_from(row.get::<_, i64>(3))
-                        .unwrap_or_default(),
+                    generation: u64::try_from(row.get::<_, i64>(2)).unwrap_or_default(),
+                    version: u64::try_from(row.get::<_, i64>(3)).unwrap_or_default(),
                     mutation_head: row.get(4),
                     mutation_records: u32::try_from(row.get::<_, i32>(5))
                         .unwrap_or_default(),

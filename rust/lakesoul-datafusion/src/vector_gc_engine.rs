@@ -83,7 +83,8 @@ pub async fn delete_retired_vector_batch(
                     .split('/')
                     .any(|part| part.is_empty() || part == "." || part == "..")
                 || !relative.filename().is_some_and(|base| {
-                    (base.starts_with("cluster_") || base.starts_with("pack_")) && base.ends_with(".seg")
+                    (base.starts_with("cluster_") || base.starts_with("pack_"))
+                        && base.ends_with(".seg")
                 })
             {
                 return Err(rootcause::report!("invalid retired vector object name"));
@@ -175,8 +176,7 @@ fn mutation_generation(path: &str) -> Option<u64> {
 /// (`pack_*.seg#<off>:<len>`) are both valid; selector and mutation objects are
 /// not.
 fn vector_gc_removable_filename(name: &str) -> bool {
-    object_store::path::Path::parse(name)
-        .is_ok_and(|path| path.as_ref() == name)
+    object_store::path::Path::parse(name).is_ok_and(|path| path.as_ref() == name)
         && name
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
@@ -264,6 +264,7 @@ async fn sweep_shard_objects<F: Fn(&str) -> bool>(
     Ok((deleted_objects, deleted_bytes))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sweep_shard_objects_page<F: Fn(&str) -> bool>(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
@@ -1050,6 +1051,9 @@ mod filename_tests {
         assert!(!vector_gc_removable_filename("_selectors/abc.bin"));
         assert!(!vector_gc_removable_filename("_mutations/g1/x.delta"));
         assert!(!vector_gc_removable_filename("../cluster_1_0000_x.seg"));
-        assert_eq!(super::vector_gc_object_name("pack_1.seg#10:20"), "pack_1.seg");
+        assert_eq!(
+            super::vector_gc_object_name("pack_1.seg#10:20"),
+            "pack_1.seg"
+        );
     }
 }

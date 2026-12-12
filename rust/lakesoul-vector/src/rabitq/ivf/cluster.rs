@@ -127,15 +127,26 @@ pub(crate) const PERSIST_VERSION: u32 = 3; // V3: Unified memory layout with Clu
 /// such as `lakesoul-io`'s incremental-stream round-trip comparison. The fields
 /// stay private, so the type can only be built and inspected through the
 /// vector crate itself.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 pub struct ExCodeStore {
     data: Vec<u8>,
     offsets: Vec<u32>,
 }
 
+impl std::ops::Index<usize> for ExCodeStore {
+    type Output = [u8];
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index)
+    }
+}
+
 impl ExCodeStore {
     pub(crate) fn with_capacity(n: usize) -> Self {
-        Self { data: Vec::new(), offsets: Vec::with_capacity(n + 1) }
+        Self {
+            data: Vec::new(),
+            offsets: Vec::with_capacity(n + 1),
+        }
     }
 
     pub(crate) fn get_or_empty(&self, index: usize) -> &[u8] {
@@ -179,7 +190,9 @@ impl ExCodeStore {
     }
 
     pub(crate) fn into_vec(self) -> Vec<Vec<u8>> {
-        (0..self.len()).map(|index| self.get(index).to_vec()).collect()
+        (0..self.len())
+            .map(|index| self.get(index).to_vec())
+            .collect()
     }
 
     pub(crate) fn shrink_to_fit(&mut self) {
@@ -617,7 +630,7 @@ impl ClusterData {
             batch_data: seg.batch_data,
             ex_codes_packed: seg.ex_codes_packed,
             ex_spans,
-                        f_add_ex: seg.f_add_ex,
+            f_add_ex: seg.f_add_ex,
             f_rescale_ex: seg.f_rescale_ex,
             delta: seg.delta,
             vl: seg.vl,
@@ -708,7 +721,9 @@ impl ClusterData {
             if let Some(key) = seg.ex_split_key.clone() {
                 let count = seg.ids.len();
                 if count > 0 && seg.ex_stride > 0 && seg.ex_payload > 0 {
-                    if let Some(mapping) = crate::rabitq::segment::map_cached_segment(&key) {
+                    if let Some(mapping) =
+                        crate::rabitq::segment::map_cached_segment(&key)
+                    {
                         let body_start = 4 + key.len() as u64;
                         if crate::rabitq::segment::validate_cached_ex(
                             &mapping,
@@ -912,7 +927,7 @@ impl ClusterData {
             batch_data,
             ex_codes_packed,
             ex_spans,
-                        f_add_ex,
+            f_add_ex,
             f_rescale_ex,
             delta,
             vl,
@@ -937,7 +952,7 @@ impl ClusterData {
             batch_data: Vec::new(),
             ex_codes_packed: ExCodeStore::default(),
             ex_spans: Vec::new(),
-                        f_add_ex: Vec::new(),
+            f_add_ex: Vec::new(),
             f_rescale_ex: Vec::new(),
             delta: Vec::new(),
             vl: Vec::new(),
@@ -1072,7 +1087,7 @@ impl ClusterData {
             batch_data,
             ex_codes_packed,
             ex_spans: Vec::new(),
-                        f_add_ex,
+            f_add_ex,
             f_rescale_ex,
             delta,
             vl,

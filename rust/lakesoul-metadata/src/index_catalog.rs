@@ -2305,7 +2305,8 @@ fn safe_vector_staging_reference(key: &str) -> bool {
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
         && key.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b'#' | b':')
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'-' | b'.' | b'/' | b'#' | b':')
         })
 }
 
@@ -2560,7 +2561,8 @@ fn replace_vector_repack(
     cut_version: u64,
     staging: &str,
 ) -> Result<Vec<VectorSegmentEntry>> {
-    let bad = || vector_replacement_conflict("invalid or concurrently replaced vector repack");
+    let bad =
+        || vector_replacement_conflict("invalid or concurrently replaced vector repack");
     if selected.is_empty() || outputs.is_empty() || cut_version == 0 {
         return Err(bad());
     }
@@ -2615,7 +2617,8 @@ fn replace_vector_layout(
     cut_version: u64,
     staging: &str,
 ) -> Result<Vec<VectorSegmentEntry>> {
-    let bad = || vector_replacement_conflict("invalid or concurrently replaced vector layout");
+    let bad =
+        || vector_replacement_conflict("invalid or concurrently replaced vector layout");
     if selected.is_empty() || outputs.is_empty() || cut_version == 0 {
         return Err(bad());
     }
@@ -2644,10 +2647,14 @@ fn replace_vector_layout(
     // Every selected cluster must be complete at the cut and have no concurrent
     // tail: rewriting a centroid invalidates any segment encoded with the old one.
     for cluster in &selected_clusters {
-        let cut_cluster: Vec<&VectorSegmentEntry> =
-            cut.iter().filter(|entry| entry.cluster_id == *cluster).collect();
-        let current_cluster: Vec<&VectorSegmentEntry> =
-            current.iter().filter(|entry| entry.cluster_id == *cluster).collect();
+        let cut_cluster: Vec<&VectorSegmentEntry> = cut
+            .iter()
+            .filter(|entry| entry.cluster_id == *cluster)
+            .collect();
+        let current_cluster: Vec<&VectorSegmentEntry> = current
+            .iter()
+            .filter(|entry| entry.cluster_id == *cluster)
+            .collect();
         if cut_cluster.len() != current_cluster.len()
             || cut_cluster
                 .iter()
@@ -2673,16 +2680,17 @@ fn replace_vector_layout(
         .collect();
     let mut out_names = HashSet::new();
     let mut out_clusters = HashSet::new();
-    let coverage: Vec<String> = if selected.iter().any(|entry| entry.data_files.is_empty()) {
-        Vec::new()
-    } else {
-        selected
-            .iter()
-            .flat_map(|entry| entry.data_files.iter().cloned())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    };
+    let coverage: Vec<String> =
+        if selected.iter().any(|entry| entry.data_files.is_empty()) {
+            Vec::new()
+        } else {
+            selected
+                .iter()
+                .flat_map(|entry| entry.data_files.iter().cloned())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        };
     for output in outputs {
         if output.segment_version != 0
             || output.birth_version != cut_version
@@ -3450,10 +3458,7 @@ mod vector_layout_replacement_tests {
 
     #[test]
     fn split_replaces_one_cluster_with_two_new_ids() {
-        let cut = vec![
-            entry(0, 0, "base-0.seg", 1),
-            entry(1, 0, "base-1.seg", 1),
-        ];
+        let cut = vec![entry(0, 0, "base-0.seg", 1), entry(1, 0, "base-1.seg", 1)];
         let current = cut.clone();
         let selected = vec![cut[0].clone()];
         let outputs = vec![
@@ -3461,7 +3466,8 @@ mod vector_layout_replacement_tests {
             entry(11, 0, "stage/split-11.seg", 4),
         ];
         let merged =
-            replace_vector_layout(&cut, &current, &selected, &outputs, 4, "stage").unwrap();
+            replace_vector_layout(&cut, &current, &selected, &outputs, 4, "stage")
+                .unwrap();
         assert_eq!(merged.len(), 3);
         assert!(merged.iter().any(|entry| entry.cluster_id == 1));
         assert!(merged.iter().any(|entry| entry.cluster_id == 10));
@@ -3480,7 +3486,8 @@ mod vector_layout_replacement_tests {
         let selected = vec![cut[0].clone(), cut[1].clone()];
         let outputs = vec![entry(20, 0, "stage/merge-20.seg", 4)];
         let merged =
-            replace_vector_layout(&cut, &current, &selected, &outputs, 4, "stage").unwrap();
+            replace_vector_layout(&cut, &current, &selected, &outputs, 4, "stage")
+                .unwrap();
         assert_eq!(merged.len(), 2);
         assert!(merged.iter().any(|entry| entry.cluster_id == 2));
         assert!(merged.iter().any(|entry| entry.cluster_id == 20));
@@ -3488,43 +3495,39 @@ mod vector_layout_replacement_tests {
 
     #[test]
     fn repack_accepts_same_ids_as_pack_ranges() {
-        let cut = vec![
-            entry(0, 0, "base-0.seg", 1),
-            entry(1, 0, "base-1.seg", 1),
-        ];
+        let cut = vec![entry(0, 0, "base-0.seg", 1), entry(1, 0, "base-1.seg", 1)];
         let current = cut.clone();
         let outputs = vec![
             entry(0, 0, "stage/pack.segpack#0:100", 4),
             entry(1, 0, "stage/pack.segpack#100:100", 4),
         ];
-        let merged = replace_vector_repack(&cut, &current, &cut, &outputs, 4, "stage").unwrap();
+        let merged =
+            replace_vector_repack(&cut, &current, &cut, &outputs, 4, "stage").unwrap();
         assert_eq!(merged, outputs);
     }
 
     #[test]
     fn repack_rejects_partial_selection() {
-        let cut = vec![
-            entry(0, 0, "base-0.seg", 1),
-            entry(1, 0, "base-1.seg", 1),
-        ];
+        let cut = vec![entry(0, 0, "base-0.seg", 1), entry(1, 0, "base-1.seg", 1)];
         let current = cut.clone();
         let outputs = vec![entry(0, 0, "stage/pack.segpack#0:100", 4)];
         assert!(
-            replace_vector_repack(&cut, &current, &cut[..1], &outputs, 4, "stage").is_err()
+            replace_vector_repack(&cut, &current, &cut[..1], &outputs, 4, "stage")
+                .is_err()
         );
     }
 
     #[test]
     fn layout_rejects_reused_remaining_cluster_id() {
-        let cut = vec![
-            entry(0, 0, "base-0.seg", 1),
-            entry(1, 0, "base-1.seg", 1),
-        ];
+        let cut = vec![entry(0, 0, "base-0.seg", 1), entry(1, 0, "base-1.seg", 1)];
         let current = cut.clone();
         let selected = vec![cut[0].clone()];
         // New id 1 collides with the untouched cluster.
         let outputs = vec![entry(1, 0, "stage/split-1.seg", 4)];
-        assert!(replace_vector_layout(&cut, &current, &selected, &outputs, 4, "stage").is_err());
+        assert!(
+            replace_vector_layout(&cut, &current, &selected, &outputs, 4, "stage")
+                .is_err()
+        );
     }
 
     #[test]
@@ -3534,6 +3537,9 @@ mod vector_layout_replacement_tests {
         current.push(entry(0, 2, "delta-0.seg", 3));
         let selected = vec![cut[0].clone()];
         let outputs = vec![entry(10, 0, "stage/split-10.seg", 4)];
-        assert!(replace_vector_layout(&cut, &current, &selected, &outputs, 4, "stage").is_err());
+        assert!(
+            replace_vector_layout(&cut, &current, &selected, &outputs, 4, "stage")
+                .is_err()
+        );
     }
 }

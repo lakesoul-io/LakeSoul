@@ -68,6 +68,7 @@ pub async fn estimate_candidates_with_bounded_suffix(
     estimates
 }
 
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn table_from_definition(definition: &Value) -> Option<TableInfo> {
     let text = |key| definition.get(key)?.as_str();
     let ipc = text("table_schema_arrow_ipc")?.as_bytes();

@@ -382,16 +382,12 @@ fn table_has_vector_index(
     // refuses to publish for them, so an index-only ordered scan could ask for
     // shards that never exist. Keep the exact distance sort (and the regular
     // MOR scan) instead of rewriting the plan.
-    if let Ok(properties) =
-        serde_json::from_str::<serde_json::Value>(&info.properties)
-    {
-        let cdc = properties
-            .get("use_cdc")
-            .is_some_and(|value| match value {
-                serde_json::Value::Bool(value) => *value,
-                serde_json::Value::String(value) => value == "true",
-                _ => false,
-            });
+    if let Ok(properties) = serde_json::from_str::<serde_json::Value>(&info.properties) {
+        let cdc = properties.get("use_cdc").is_some_and(|value| match value {
+            serde_json::Value::Bool(value) => *value,
+            serde_json::Value::String(value) => value == "true",
+            _ => false,
+        });
         let change_column = properties
             .get("lakesoul_cdc_change_column")
             .and_then(serde_json::Value::as_str)

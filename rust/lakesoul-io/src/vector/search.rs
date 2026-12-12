@@ -672,7 +672,8 @@ pub fn invalidate_lazy_shard(prefix: &str) {
 /// Lazy loading is for shards whose index is too large to keep eagerly.
 /// Small/medium shards use the eager index cache, which has much lower
 /// per-query overhead. `LAKESOUL_VECTOR_LAZY_INDEX=0/1` forces either mode.
-fn lazy_index_enabled(cluster_count: usize, segments: &[SegmentEntry]) -> bool {
+#[allow(dead_code)]
+fn lazy_index_enabled(_cluster_count: usize, _segments: &[SegmentEntry]) -> bool {
     use lakesoul_vector::cache_config::LazyMode;
     match lakesoul_vector::cache_config::config().lazy_mode() {
         LazyMode::Always => true,
@@ -1283,7 +1284,7 @@ async fn load_typed_shard_impl(
     mutation_records: u32,
     expected_key_kind: u64,
     observer: Option<ShardLoadObserver<'_>>,
-    prefer_lazy: Option<bool>,
+    _prefer_lazy: Option<bool>,
 ) -> IoResult<Option<LoadedShard>> {
     let header = match IndexHeader::deserialize(header) {
         Ok(header) => header,
@@ -1296,11 +1297,6 @@ async fn load_typed_shard_impl(
             return Ok(None);
         }
     };
-    let cluster_count = segments
-        .iter()
-        .map(|segment| segment.cluster_id)
-        .collect::<HashSet<_>>()
-        .len();
     let use_lazy = match lakesoul_vector::cache_config::config().lazy_mode() {
         lakesoul_vector::LazyMode::Always => true,
         lakesoul_vector::LazyMode::Never => false,
@@ -1308,18 +1304,18 @@ async fn load_typed_shard_impl(
     };
     if use_lazy
         && let Some(lazy) = load_lazy_shard(
-        store,
-        index_prefix,
-        commit_id,
-        version,
-        &header,
-        segments,
-        mutation_head,
-        mutation_records,
-        expected_key_kind,
-        observer,
-    )
-    .await?
+            store,
+            index_prefix,
+            commit_id,
+            version,
+            &header,
+            segments,
+            mutation_head,
+            mutation_records,
+            expected_key_kind,
+            observer,
+        )
+        .await?
     {
         return Ok(Some(LoadedShard::lazy(lazy)));
     }

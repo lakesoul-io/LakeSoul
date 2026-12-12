@@ -2041,6 +2041,7 @@ fn table_config(
         management: IndexManagementConfig {
             rebuild_mode: rebuild_mode.to_string(),
             max_delta_ratio,
+            shard_max_delta_ratio: 0.1,
             gc_enabled: true,
             gc_grace_seconds: 3600,
             gc_keep_generations: 1,
@@ -2816,6 +2817,7 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         management: IndexManagementConfig {
             rebuild_mode: "auto".to_string(),
             max_delta_ratio: args.max_delta_ratio,
+            shard_max_delta_ratio: 0.1,
             gc_enabled: true,
             gc_grace_seconds: 3600,
             gc_keep_generations: 1,

@@ -56,7 +56,7 @@ use lakesoul_io::session::LakeSoulIOSession;
 use lakesoul_io::vector::search::{
     LoadedShard, OPTION_KEY_VECTOR_SHARD_IDENTITY, PreparedShardExclusions, VectorHit,
     VectorShardIdentity, VectorShardLoadEvent, cached_typed_shard_for_store,
-    load_typed_shard_with_diagnostics_and_strategy, load_typed_shard_with_strategy,
+    load_typed_shard_with_strategy,
 };
 use lakesoul_metadata::index_catalog::{
     IndexCommitView, IndexReadLeaseGuard, VectorCatalog, VectorSegmentEntry,
@@ -246,10 +246,7 @@ fn covered_file_names(view: &IndexCommitView<VectorSegmentEntry>) -> Vec<String>
             .flat_map(|segment| segment.data_files.iter().map(String::as_str))
             .collect()
     } else {
-        commit_level
-            .iter()
-            .map(|file| file.path.as_str())
-            .collect()
+        commit_level.iter().map(|file| file.path.as_str()).collect()
     };
     for file in file_paths {
         let name = file.rsplit('/').next().unwrap_or(file).to_string();
@@ -442,6 +439,7 @@ pub struct LakeSoulVectorSearchExec {
 // Keep names static and never label a metric with a table, prefix, or error.
 #[derive(Clone, Copy)]
 #[repr(usize)]
+#[allow(dead_code)] // diagnostic names are kept for trace stability even if a path is inactive
 enum VectorDiagnostic {
     Snapshot,
     Heads,
@@ -790,6 +788,7 @@ impl LakeSoulVectorSearchExec {
         }
     }
 
+    #[allow(dead_code)]
     fn record_shard_load_diagnostic(&self, event: VectorShardLoadEvent) {
         let (diagnostic, elapsed) = match event {
             VectorShardLoadEvent::EagerLoaderStarted => {
@@ -1657,8 +1656,7 @@ impl LakeSoulVectorSearchExec {
         let mut shards = Vec::with_capacity(snapshot.shards.len());
         for slot in &snapshot.shards {
             let view = &slot.view;
-            let (segments, coverage) =
-                crate::vector_batch::segments_with_coverage(view);
+            let (segments, coverage) = crate::vector_batch::segments_with_coverage(view);
             shards.push(NativeBatchShardDescriptor {
                 index_prefix: slot.prefix.clone(),
                 commit_id: view.commit_id,
@@ -1692,9 +1690,12 @@ impl LakeSoulVectorSearchExec {
             shards,
             read_lease_id: Some(guard.lease_id.to_string()),
         };
-        let worker_snapshot =
-            NativeBatchSnapshot::from_descriptor(descriptor, Arc::clone(store), &self.catalog)
-                .await?;
+        let worker_snapshot = NativeBatchSnapshot::from_descriptor(
+            descriptor,
+            Arc::clone(store),
+            &self.catalog,
+        )
+        .await?;
         let options = NativeBatchOptions {
             // The local probe keeps `top_k` candidates per shard; ask the
             // distributed window for the union so the downstream merge and
@@ -1730,8 +1731,9 @@ impl LakeSoulVectorSearchExec {
             )])),
             vec![Arc::new(arrow::array::Int64Array::from(ids))],
         )?;
-        let layout = KeyLayout::from_schema(self.file_schema.as_ref(), &self.primary_keys)
-            .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+        let layout =
+            KeyLayout::from_schema(self.file_schema.as_ref(), &self.primary_keys)
+                .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
         let codec = KeyCodec::new(layout)
             .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
         let keys = codec
@@ -1781,10 +1783,9 @@ impl LakeSoulVectorSearchExec {
             })?;
         let t_handoff = std::time::Instant::now();
         let mut handoff_ms = 0.0_f64;
-        let batches =
-            tokio::task::block_in_place(|| {
-                handoff_ms = t_handoff.elapsed().as_secs_f64() * 1000.0;
-                lakesoul_io::session::GLOBAL_RUNTIME.block_on(async {
+        let batches = tokio::task::block_in_place(|| {
+            handoff_ms = t_handoff.elapsed().as_secs_f64() * 1000.0;
+            lakesoul_io::session::GLOBAL_RUNTIME.block_on(async {
                     let timeout = crate::vector_budget::budget().search_timeout();
                     match tokio::time::timeout(
                         timeout,
@@ -1804,7 +1805,7 @@ impl LakeSoulVectorSearchExec {
                         ))),
                     }
                 })
-            });
+        });
         if std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok() {
             debug!(
                 handoff_ms,
@@ -1929,14 +1930,14 @@ impl LakeSoulVectorSearchExec {
             None => {
                 let probe_timer = self.diagnostic_timer(VectorDiagnostic::Probe);
                 let probing = probe_shards_excluding(
-            &shards,
-            &query,
-            top_k,
-            nprobe,
-            parallelism,
-            exclusions.as_deref(),
-            snapshot.verified_read_guard.clone(),
-        );
+                    &shards,
+                    &query,
+                    top_k,
+                    nprobe,
+                    parallelism,
+                    exclusions.as_deref(),
+                    snapshot.verified_read_guard.clone(),
+                );
                 // The probe owns cancellation and drains every admitted
                 // blocking task before returning; dropping this future would
                 // leave lazy I/O running.

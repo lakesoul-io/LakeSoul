@@ -8,13 +8,12 @@ use lakesoul_common::misc::SecretMap;
 use std::sync::Arc;
 
 use arrow::{
-    array::{Array, ArrayRef, AsArray, StringBuilder},
+    array::{Array, ArrayRef, AsArray},
     compute::prep_null_mask_filter,
     datatypes::{DataType, Field, Fields, Schema},
     record_batch::RecordBatch,
 };
 use arrow_arith::boolean::and;
-use arrow_cast::cast;
 use datafusion::{
     common::DFSchema, execution::context::ExecutionProps, logical_expr::Expr,
     logical_expr::physical_planning_context::PhysicalPlanningContext,

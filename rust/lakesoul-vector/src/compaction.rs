@@ -985,7 +985,9 @@ pub async fn repack_encoded_shard(
     for segment in segments {
         let data = read_segment_full(source, &segment.segment_filename)
             .await
-            .map_err(|error| format!("{CONTEXT}: read {}: {error}", segment.segment_filename))?;
+            .map_err(|error| {
+                format!("{CONTEXT}: read {}: {error}", segment.segment_filename)
+            })?;
         if data.cluster_id != segment.cluster_id
             || data.ids.len() != segment.num_vectors as usize
         {
@@ -1032,7 +1034,8 @@ pub async fn compact_cluster_data(
     selected: &[SegmentEntry],
     mutation: &MutationState,
     cut_revision: u64,
-) -> Result<(ClusterSegmentData, Vec<String>, u64, usize, usize), EncodedCompactionError> {
+) -> Result<(ClusterSegmentData, Vec<String>, u64, usize, usize), EncodedCompactionError>
+{
     if selected.is_empty() || cut_revision == 0 {
         return Err(RabitqError::InvalidPersistence(
             "encoded cluster rewrite requires a nonempty cluster and a nonzero cut revision",
@@ -1182,8 +1185,15 @@ pub async fn repack_compacted_shard(
     let mut entries = Vec::with_capacity(by_cluster.len());
     for (cluster_id, cluster_segments) in by_cluster {
         let (data, coverage, _bytes_before, _physical_before, live_after) =
-            compact_cluster_data(source, header, cluster_id, &cluster_segments, mutation, cut_revision)
-                .await?;
+            compact_cluster_data(
+                source,
+                header,
+                cluster_id,
+                &cluster_segments,
+                mutation,
+                cut_revision,
+            )
+            .await?;
         let serialized = serialize_segment_auto(&data, 0);
         let offset = bytes.len() as u64;
         let len = serialized.len() as u64;
@@ -1217,8 +1227,8 @@ pub async fn repack_compacted_shard(
 mod encoded_size_tests {
     use super::encoded_run_segment_bytes;
     use crate::rabitq::fastscan::BatchData;
-    use crate::rabitq::key::IndexKey;
     use crate::rabitq::ivf::cluster::ExCodeStore;
+    use crate::rabitq::key::IndexKey;
     use crate::rabitq::segment::{
         ClusterSegmentData, IndexHeader, serialize_segment_auto,
     };
@@ -1238,12 +1248,17 @@ mod encoded_size_tests {
         }
     }
 
-    fn segment(padded_dim: usize, ex_bits: usize, key_lens: &[usize]) -> ClusterSegmentData {
+    fn segment(
+        padded_dim: usize,
+        ex_bits: usize,
+        key_lens: &[usize],
+    ) -> ClusterSegmentData {
         let ids: Vec<IndexKey> = key_lens
             .iter()
             .map(|len| IndexKey::from(vec![b'k'; *len]))
             .collect();
-        let batch_bytes = BatchData::batch_stride(padded_dim) * key_lens.len().div_ceil(32);
+        let batch_bytes =
+            BatchData::batch_stride(padded_dim) * key_lens.len().div_ceil(32);
         let stride = crate::rabitq::segment::ex_payload_len(padded_dim, ex_bits);
         let mut ex_codes_packed = ExCodeStore::default();
         for _ in key_lens {
@@ -1278,9 +1293,12 @@ mod encoded_size_tests {
                 let data = segment(padded_dim, ex_bits, &key_lens);
                 let serialized = serialize_segment_auto(&data, 0);
                 let key_bytes: u64 = key_lens.iter().map(|len| *len as u64).sum();
-                let predicted =
-                    encoded_run_segment_bytes(&header(padded_dim, ex_bits), key_lens.len(), key_bytes)
-                        .unwrap();
+                let predicted = encoded_run_segment_bytes(
+                    &header(padded_dim, ex_bits),
+                    key_lens.len(),
+                    key_bytes,
+                )
+                .unwrap();
                 assert_eq!(
                     predicted,
                     serialized.len() as u64,

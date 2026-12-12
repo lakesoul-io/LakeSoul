@@ -113,7 +113,8 @@ impl VectorCacheConfig {
             .or_else(|| env_bytes("LAKESOUL_INDEX_CACHE_BYTES"))
             .or_else(|| env_bytes("LAKESOUL_VECTOR_INDEX_CACHE_BYTES"));
         let adaptive = explicit_memory.is_none();
-        let memory = explicit_memory.unwrap_or_else(|| adaptive_memory_bytes(total_memory));
+        let memory =
+            explicit_memory.unwrap_or_else(|| adaptive_memory_bytes(total_memory));
         let legacy_enabled = std::env::var("LAKESOUL_CACHE").ok();
         let unified =
             std::env::var(ENV_CACHE).is_ok() || std::env::var(ENV_MEMORY_BYTES).is_ok();
@@ -172,13 +173,15 @@ impl VectorCacheConfig {
         let env_percent = |name: &str| -> Option<usize> {
             std::env::var(name)
                 .ok()
-                .and_then(|value| value.trim().trim_end_matches('%').parse::<usize>().ok())
+                .and_then(|value| {
+                    value.trim().trim_end_matches('%').parse::<usize>().ok()
+                })
                 .map(|value| value.clamp(1, 100))
         };
-        let cluster_fraction = env_percent("LAKESOUL_VECTOR_CLUSTER_FRACTION")
-            .unwrap_or(CLUSTER_FRACTION);
-        let block_fraction = env_percent("LAKESOUL_VECTOR_BLOCK_FRACTION")
-            .unwrap_or(BLOCK_FRACTION);
+        let cluster_fraction =
+            env_percent("LAKESOUL_VECTOR_CLUSTER_FRACTION").unwrap_or(CLUSTER_FRACTION);
+        let block_fraction =
+            env_percent("LAKESOUL_VECTOR_BLOCK_FRACTION").unwrap_or(BLOCK_FRACTION);
         let legacy_index_memory = env_bytes("LAKESOUL_INDEX_MEMORY_BYTES")
             .or_else(|| env_bytes("LAKESOUL_INDEX_CACHE_BYTES"))
             .or_else(|| env_bytes("LAKESOUL_VECTOR_INDEX_CACHE_BYTES"));
@@ -518,7 +521,9 @@ mod tests {
 
     #[test]
     fn adaptive_defaults_split_the_machine_budget() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         clear();
         let total = 8usize * 1024 * 1024 * 1024;
         let config = VectorCacheConfig::from_env_with_total(Some(total));
@@ -535,7 +540,9 @@ mod tests {
 
     #[test]
     fn adaptive_budget_is_clamped_for_tiny_and_huge_machines() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         clear();
         // 1 GiB machine -> 40% would be 410 MiB, clamped up to 1 GiB.
         let small = VectorCacheConfig::from_env_with_total(Some(1024 * 1024 * 1024));
@@ -545,12 +552,17 @@ mod tests {
         assert_eq!(huge.memory_bytes(), 32 * 1024 * 1024 * 1024);
         // Unreadable sources fall back to 8 GiB -> 3.2 GiB.
         let fallback = VectorCacheConfig::from_env_with_total(None);
-        assert_eq!(fallback.memory_bytes(), (8u64 * 1024 * 1024 * 1024) as usize * 40 / 100);
+        assert_eq!(
+            fallback.memory_bytes(),
+            (8u64 * 1024 * 1024 * 1024) as usize * 40 / 100
+        );
     }
 
     #[test]
     fn snapshot_budget_is_not_capped_at_512_mib_for_large_tables() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         clear();
         unsafe {
             std::env::set_var(ENV_MEMORY_BYTES, "16GiB");
@@ -570,7 +582,9 @@ mod tests {
 
     #[test]
     fn legacy_index_memory_and_ssd_dir_stay_exact() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         clear();
         unsafe {
             std::env::set_var("LAKESOUL_INDEX_MEMORY_BYTES", "64MiB");
@@ -589,7 +603,9 @@ mod tests {
 
     #[test]
     fn legacy_disk_size_without_switch_is_inert() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         clear();
         unsafe {
             std::env::set_var("LAKESOUL_CACHE_SIZE", "4GiB");
@@ -608,7 +624,9 @@ mod tests {
 
     #[test]
     fn unified_budget_is_split_only_when_opted_in() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         clear();
         unsafe {
             std::env::set_var(ENV_CACHE, "1");

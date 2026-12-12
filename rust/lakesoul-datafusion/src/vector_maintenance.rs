@@ -28,8 +28,8 @@ use rootcause::{bail, report};
 
 use crate::index::store_for_files;
 use crate::vector_index::{
-    VECTOR_INDEX_EPOCH_KEY, parse_vector_index_from_table_properties,
-    shard_delta_ratio, validate_vector_index_configs,
+    VECTOR_INDEX_EPOCH_KEY, parse_vector_index_from_table_properties, shard_delta_ratio,
+    validate_vector_index_configs,
 };
 
 /// Publications include metadata-only acknowledgements, counted as deltas.
@@ -158,10 +158,12 @@ pub fn local_rewrite_targets(
         .filter(|cluster| cluster.delta_vectors > 0)
         .map(|cluster| (cluster.delta_vectors, cluster.cluster_id))
         .collect();
-    targets.sort_unstable_by(|left, right| {
-        right.0.cmp(&left.0).then(left.1.cmp(&right.1))
-    });
-    targets.into_iter().map(|(_, cluster_id)| cluster_id).collect()
+    targets
+        .sort_unstable_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    targets
+        .into_iter()
+        .map(|(_, cluster_id)| cluster_id)
+        .collect()
 }
 
 /// Explicit vector-only opt in. The flat scalar survives native engines' existing
@@ -499,6 +501,7 @@ async fn maintain_source_snapshot(
     let store = store_for_files(&table.table_path, &store_options)?;
 
     // Keep both reader paths and canonical proof identities in metadata order.
+    #[allow(clippy::type_complexity)]
     let mut groups: BTreeMap<(String, u32), (Vec<String>, Vec<String>, Vec<String>)> =
         BTreeMap::new();
     for file in &snapshot.data_files {
@@ -707,8 +710,7 @@ async fn maintain_source_snapshot(
                     Some(view) => {
                         use lakesoul_vector::rabitq::mutation::load_state;
                         use lakesoul_vector::rabitq::segment::IndexStore;
-                        let shard_store =
-                            IndexStore::new(store.clone(), prefix.clone());
+                        let shard_store = IndexStore::new(store.clone(), prefix.clone());
                         let stale = load_state(
                             &shard_store,
                             view.mutation_head.as_deref(),
@@ -759,16 +761,15 @@ async fn maintain_source_snapshot(
                         .map_err(|error| {
                             report!("vector catch-up could not read the head commit age: {error}")
                         })?;
-                    if let Some(age) = age {
-                        if age < min_interval {
-                            if std::env::var_os("LAKESOUL_VECTOR_BUCKET_TIMING").is_some()
-                            {
-                                println!(
-                                    "VECTOR_CATCHUP_THROTTLED bucket={bucket_id} age_ms={age} min_interval_ms={min_interval}"
-                                );
-                            }
-                            continue;
+                    if let Some(age) = age
+                        && age < min_interval
+                    {
+                        if std::env::var_os("LAKESOUL_VECTOR_BUCKET_TIMING").is_some() {
+                            println!(
+                                "VECTOR_CATCHUP_THROTTLED bucket={bucket_id} age_ms={age} min_interval_ms={min_interval}"
+                            );
                         }
+                        continue;
                     }
                 }
                 read_views.ensure_valid()?;
@@ -824,7 +825,11 @@ async fn maintain_source_snapshot(
             // on full rebuilds so object identities match exactly.
             if mode == CommitMode::Rebuild {
                 for segment in &mut segments {
-                    segment.data_files = proof.source_files.iter().map(|file| file.path.clone()).collect();
+                    segment.data_files = proof
+                        .source_files
+                        .iter()
+                        .map(|file| file.path.clone())
+                        .collect();
                 }
             }
             let published = if let Some(claim) = claim {
@@ -911,15 +916,13 @@ async fn maintain_source_snapshot(
     // the native/planner fast path. Without this the table property stays
     // false after worker builds and every query silently falls back to the
     // legacy scan (measured ~4x slower p99).
-    if report.published + report.rebuilt + report.delta > 0 {
-        if let Some(current) = client.get_table_info_by_table_id(table_id).await? {
-            crate::vector_index::mark_vector_index_available_for_table(
-                client,
-                &current,
-                true,
-            )
-            .await?;
-        }
+    if report.published + report.rebuilt + report.delta > 0
+        && let Some(current) = client.get_table_info_by_table_id(table_id).await?
+    {
+        crate::vector_index::mark_vector_index_available_for_table(
+            client, &current, true,
+        )
+        .await?;
     }
     Ok(report)
 }
@@ -1126,7 +1129,8 @@ async fn load_raw_vectors_for_keys(
             (
                 std::sync::Arc::clone(store),
                 StorePath::from(
-                    rest.strip_prefix(&format!("{bucket_name}/")).unwrap_or(rest),
+                    rest.strip_prefix(&format!("{bucket_name}/"))
+                        .unwrap_or(rest),
                 ),
             )
         } else {
@@ -1224,8 +1228,8 @@ pub(crate) async fn cleanup_unreferenced_selectors(
     grace_seconds: u64,
 ) -> crate::Result<usize> {
     use futures::StreamExt as _;
-    use object_store::ObjectStoreExt as _;
     use lakesoul_vector::rabitq::segment::IndexHeader;
+    use object_store::ObjectStoreExt as _;
 
     let pool = client.pooled_client().lock().await.clone();
     let rows = pool
@@ -1255,19 +1259,21 @@ pub(crate) async fn cleanup_unreferenced_selectors(
         let header: Vec<u8> = row.try_get(2)?;
         // Retain the selector while any commit that may still be read names
         // it: generations in the keep window, or superseded within grace.
-        let expired = (generation as u64) < cutoff
-            && superseded.is_some_and(|at| at <= deadline);
+        let expired =
+            (generation as u64) < cutoff && superseded.is_some_and(|at| at <= deadline);
         if expired {
             continue;
         }
-        if let Ok(header) = IndexHeader::deserialize(&header) {
-            if let Some(path) = header.selector_path {
-                referenced.insert(format!("{}/{}", index_prefix.trim_end_matches('/'), path));
-            }
+        if let Ok(header) = IndexHeader::deserialize(&header)
+            && let Some(path) = header.selector_path
+        {
+            referenced.insert(format!("{}/{}", index_prefix.trim_end_matches('/'), path));
         }
     }
-    let directory =
-        object_store::path::Path::from(format!("{}/_selectors", index_prefix.trim_end_matches('/')));
+    let directory = object_store::path::Path::from(format!(
+        "{}/_selectors",
+        index_prefix.trim_end_matches('/')
+    ));
     let mut stream = store.list(Some(&directory));
     let mut deleted = 0usize;
     while let Some(item) = stream.next().await {
@@ -1359,10 +1365,7 @@ pub async fn consolidate_claimed_vector_indexes(
     max_segments_per_cluster: usize,
 ) -> crate::Result<usize> {
     use lakesoul_vector::rabitq::mutation::load_state;
-    use lakesoul_vector::rabitq::segment::{
-        IndexStore, read_segment_full, read_selector_for_header,
-        write_selector_versioned,
-    };
+    use lakesoul_vector::rabitq::segment::IndexStore;
     if max_segments_per_cluster == 0 {
         bail!("vector segment budget must be positive");
     }
@@ -1402,7 +1405,6 @@ pub async fn consolidate_claimed_vector_indexes(
     let mut options = object_store_options.clone();
     infer_s3_bucket(&table.table_path, &mut options);
     let store = store_for_files(&table.table_path, &options)?;
-    let mut groups: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     let mut groups: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     for file in &snapshot.data_files {
         if file.partition_desc != claim.partition_desc {
@@ -1580,13 +1582,13 @@ pub async fn consolidate_claimed_vector_clusters(
     use lakesoul_vector::rabitq::cluster_maintenance::{
         build_cluster_segments, split_cluster,
     };
+    use lakesoul_vector::rabitq::mutation::load_state;
+    use lakesoul_vector::rabitq::segment::IndexStore;
     use lakesoul_vector::rabitq::segment::{
         read_segment_full, read_selector_for_header, segment_filename,
         write_selector_versioned,
     };
     use object_store::path::Path as StorePath;
-    use lakesoul_vector::rabitq::mutation::load_state;
-    use lakesoul_vector::rabitq::segment::IndexStore;
     if max_segments_per_cluster == 0 {
         bail!("vector cluster rewrite requires a positive segment target");
     }
@@ -1635,16 +1637,18 @@ pub async fn consolidate_claimed_vector_clusters(
         let path = canonical_source_path(&file.path)?;
         let bucket = source_file_bucket(&path)?;
         groups.entry(bucket).or_default().push(path);
-        raw_groups.entry(bucket).or_default().push(file.path.clone());
+        raw_groups
+            .entry(bucket)
+            .or_default()
+            .push(file.path.clone());
     }
     // Split maintenance needs the captured table schema and raw vectors; the
     // rewrite path never touches either.
-    let split_mode = std::env::var("LAKESOUL_VECTOR_CLUSTER_SPLIT")
-        .is_ok_and(|value| value == "1");
-    let (_, metadata_keys) = table
-        .partitions
-        .split_once(';')
-        .ok_or_else(|| report!("unknown table primary-key metadata; refusing vector split"))?;
+    let split_mode =
+        std::env::var("LAKESOUL_VECTOR_CLUSTER_SPLIT").is_ok_and(|value| value == "1");
+    let (_, metadata_keys) = table.partitions.split_once(';').ok_or_else(|| {
+        report!("unknown table primary-key metadata; refusing vector split")
+    })?;
     let primary_keys: Vec<String> = metadata_keys
         .split(',')
         .filter(|key| !key.is_empty())
@@ -1657,7 +1661,7 @@ pub async fn consolidate_claimed_vector_clusters(
     )?;
     let mut published = 0usize;
     for config in configs {
-        for (bucket, files) in &groups {
+        for bucket in groups.keys() {
             let prefix = canonical_index_prefix(
                 &table.table_path,
                 &claim.partition_desc,
@@ -1672,19 +1676,21 @@ pub async fn consolidate_claimed_vector_clusters(
             // chain by default; an explicit `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS`
             // re-enables the layout-only repack for operators. The chain itself
             // stays bounded between retrains by the write-path checkpoint merge.
-            let auto_repack_mutations = std::env::var("LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS")
-                .ok()
-                .and_then(|value| value.parse::<u32>().ok())
-                .unwrap_or(0);
+            let auto_repack_mutations =
+                std::env::var("LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS")
+                    .ok()
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .unwrap_or(0);
             // The version bound is off by default: same-generation versions grow
             // with every merge/delta publication, so repacking on versions would
             // turn the periodic fold into a rewrite per round. Mutation-chain
             // growth is the durable query cost; a positive value re-enables the
             // version dimension for experiments.
-            let auto_repack_versions = std::env::var("LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(0);
+            let auto_repack_versions =
+                std::env::var("LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(0);
             let pressure = RepackPressure {
                 version: view.version,
                 mutation_records: view.mutation_records,
@@ -1723,16 +1729,17 @@ pub async fn consolidate_claimed_vector_clusters(
                     format!("{}/{staging}", prefix.trim_end_matches('/')),
                 );
                 let core_segments = crate::vector_batch::segment_entries(view);
-                let (repacked, _bytes) = lakesoul_vector::compaction::repack_compacted_shard(
-                    &source,
-                    &output,
-                    &header,
-                    &core_segments,
-                    &mutation,
-                    view.version,
-                )
-                .await
-                .map_err(|error| report!("repack shard: {error}"))?;
+                let (repacked, _bytes) =
+                    lakesoul_vector::compaction::repack_compacted_shard(
+                        &source,
+                        &output,
+                        &header,
+                        &core_segments,
+                        &mutation,
+                        view.version,
+                    )
+                    .await
+                    .map_err(|error| report!("repack shard: {error}"))?;
                 let mut replacements = to_catalog_segments(&repacked);
                 for segment in &mut replacements {
                     segment.filename = format!("{staging}/{}", segment.filename);
@@ -1747,26 +1754,32 @@ pub async fn consolidate_claimed_vector_clusters(
                 }
                 // Generation-bump encoded rebuild: mutation is applied and the
                 // chain cleared, so vector GC can reclaim the old generation.
-                let proof = source_store.lookup(view.commit_id).await?.ok_or_else(|| {
-                    report!("repack requires a verified source snapshot")
-                })?;
+                let proof =
+                    source_store.lookup(view.commit_id).await?.ok_or_else(|| {
+                        report!("repack requires a verified source snapshot")
+                    })?;
                 for segment in &mut replacements {
-                    segment.data_files = proof.source_files.iter().map(|file| file.path.clone()).collect();
+                    segment.data_files = proof
+                        .source_files
+                        .iter()
+                        .map(|file| file.path.clone())
+                        .collect();
                 }
-                let committed = lakesoul_vector::vector_commit::commit_claimed_vector_build(
-                    &store,
-                    &catalog,
-                    &prefix,
-                    &view.header,
-                    replacements.clone(),
-                    Vec::new(),
-                    CommitMode::Rebuild,
-                    Some(view),
-                    &proof,
-                    claim,
-                )
-                .await?
-                .ok_or_else(|| report!("repack produced no publishable segments"))?;
+                let committed =
+                    lakesoul_vector::vector_commit::commit_claimed_vector_build(
+                        &store,
+                        &catalog,
+                        &prefix,
+                        &view.header,
+                        replacements.clone(),
+                        Vec::new(),
+                        CommitMode::Rebuild,
+                        Some(view),
+                        &proof,
+                        claim,
+                    )
+                    .await?
+                    .ok_or_else(|| report!("repack produced no publishable segments"))?;
                 read_views.ensure_valid()?;
                 if committed.generation <= view.generation {
                     bail!("repack publication was discarded");
@@ -1889,19 +1902,17 @@ pub async fn consolidate_claimed_vector_clusters(
                 let mut replacements = to_catalog_segments(&rewritten);
                 // Same coverage rule as the catalog: an empty per-segment list
                 // means the shard-level source proof covers this publication.
-                let coverage = if selected
-                    .iter()
-                    .any(|segment| segment.data_files.is_empty())
-                {
-                    Vec::new()
-                } else {
-                    selected
-                        .iter()
-                        .flat_map(|segment| segment.data_files.iter().cloned())
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .into_iter()
-                        .collect()
-                };
+                let coverage =
+                    if selected.iter().any(|segment| segment.data_files.is_empty()) {
+                        Vec::new()
+                    } else {
+                        selected
+                            .iter()
+                            .flat_map(|segment| segment.data_files.iter().cloned())
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .into_iter()
+                            .collect()
+                    };
                 for segment in &mut replacements {
                     // Rewritten rows are re-materialized at the cut revision:
                     // the newest mutation revision no longer masks them.
@@ -1988,11 +1999,8 @@ pub async fn consolidate_claimed_vector_clusters(
                         if rows_per_cluster.get(b).copied().unwrap_or(0) == 0 {
                             continue;
                         }
-                        let distance: f32 = ca
-                            .iter()
-                            .zip(cb)
-                            .map(|(x, y)| (x - y) * (x - y))
-                            .sum();
+                        let distance: f32 =
+                            ca.iter().zip(cb).map(|(x, y)| (x - y) * (x - y)).sum();
                         if best.is_none_or(|(current, _, _)| distance < current) {
                             best = Some((distance, *a, *b));
                         }
@@ -2006,10 +2014,8 @@ pub async fn consolidate_claimed_vector_clusters(
                     .and_then(|value| value.parse::<f64>().ok())
                     .unwrap_or(0.0);
                 let total_rows: u64 = rows_per_cluster.values().sum();
-                let cluster_count = rows_per_cluster
-                    .values()
-                    .filter(|rows| **rows > 0)
-                    .count();
+                let cluster_count =
+                    rows_per_cluster.values().filter(|rows| **rows > 0).count();
                 if !merge_watermark_allows(
                     rows_per_cluster.get(&cluster_a).copied().unwrap_or(0),
                     rows_per_cluster.get(&cluster_b).copied().unwrap_or(0),
@@ -2044,11 +2050,9 @@ pub async fn consolidate_claimed_vector_clusters(
                 if keys.len() < 4 {
                     continue;
                 }
-                let bucket_name = options
-                    .get("fs.s3a.bucket")
-                    .cloned()
-                    .unwrap_or_default();
-                let mut raw = load_raw_vectors_for_keys(
+                let bucket_name =
+                    options.get("fs.s3a.bucket").cloned().unwrap_or_default();
+                let raw = load_raw_vectors_for_keys(
                     &store,
                     &raw_groups[bucket],
                     &bucket_name,
@@ -2066,8 +2070,10 @@ pub async fn consolidate_claimed_vector_clusters(
                     }
                 }
                 let inverse = 1.0 / raw.len().max(1) as f64;
-                let centroid: Vec<f32> =
-                    centroid.iter().map(|value| (value * inverse) as f32).collect();
+                let centroid: Vec<f32> = centroid
+                    .iter()
+                    .map(|value| (value * inverse) as f32)
+                    .collect();
                 let rows: Vec<(lakesoul_vector::IndexKey, Vec<f32>)> =
                     keys.iter().cloned().zip(raw).collect();
                 let next_id = view
@@ -2077,21 +2083,17 @@ pub async fn consolidate_claimed_vector_clusters(
                     .max()
                     .unwrap_or(0)
                     .saturating_add(1);
-                let built = build_cluster_segments(
-                    &header,
-                    &[(next_id, centroid, rows)],
-                )
-                .map_err(|error| report!("merge encode: {error}"))?;
+                let built = build_cluster_segments(&header, &[(next_id, centroid, rows)])
+                    .map_err(|error| report!("merge encode: {error}"))?;
                 let mut new_selector: Vec<(u32, Vec<f32>)> = selector
                     .iter()
-                    .filter(|(cluster, _)| {
-                        *cluster != cluster_a && *cluster != cluster_b
-                    })
+                    .filter(|(cluster, _)| *cluster != cluster_a && *cluster != cluster_b)
                     .cloned()
                     .collect();
                 new_selector.push((next_id, built[0].centroid.clone()));
                 let selector_path =
-                    write_selector_versioned(&source, &new_selector, header.padded_dim).await?;
+                    write_selector_versioned(&source, &new_selector, header.padded_dim)
+                        .await?;
                 let mut new_header = header.clone();
                 new_header.selector_path = Some(selector_path);
                 let header_bytes = new_header.serialize();
@@ -2225,7 +2227,7 @@ pub async fn consolidate_claimed_vector_clusters(
                     && (small[0].1 as f64) < merge_threshold
                     && (small[1].1 as f64) < merge_threshold;
                 let combined = small
-                    .get(0)
+                    .first()
                     .zip(small.get(1))
                     .map(|(a, b)| a.1 + b.1)
                     .unwrap_or(u64::MAX);
@@ -2242,10 +2244,8 @@ pub async fn consolidate_claimed_vector_clusters(
                     .filter(|segment| selected_ids.contains(&segment.cluster_id))
                     .cloned()
                     .collect();
-                let bucket_name = options
-                    .get("fs.s3a.bucket")
-                    .cloned()
-                    .unwrap_or_default();
+                let bucket_name =
+                    options.get("fs.s3a.bucket").cloned().unwrap_or_default();
                 let mut raw_by_cluster = Vec::new();
                 for cluster in &selected_ids {
                     let mut keys = Vec::new();
@@ -2271,7 +2271,8 @@ pub async fn consolidate_claimed_vector_clusters(
                         &keys,
                     )
                     .await?;
-                    raw_by_cluster.push((*cluster, keys.into_iter().zip(rows).collect::<Vec<_>>()));
+                    raw_by_cluster
+                        .push((*cluster, keys.into_iter().zip(rows).collect::<Vec<_>>()));
                 }
                 if raw_by_cluster.len() != 3 {
                     continue;
@@ -2294,19 +2295,16 @@ pub async fn consolidate_claimed_vector_clusters(
                     hot_halves[plan.assignment[position] as usize]
                         .push((key.clone(), row.clone()));
                 }
-                let mut merged_small: Vec<(lakesoul_vector::IndexKey, Vec<f32>)> = Vec::new();
-                for (cluster, rows) in raw_by_cluster
-                    .iter()
-                    .filter(|(cluster, _)| *cluster != hot)
+                let mut merged_small: Vec<(lakesoul_vector::IndexKey, Vec<f32>)> =
+                    Vec::new();
+                for (cluster, rows) in
+                    raw_by_cluster.iter().filter(|(cluster, _)| *cluster != hot)
                 {
                     let _ = cluster;
                     merged_small.extend(rows.iter().cloned());
                 }
-                let groups = vec![
-                    hot_halves[0].clone(),
-                    hot_halves[1].clone(),
-                    merged_small,
-                ];
+                let groups =
+                    vec![hot_halves[0].clone(), hot_halves[1].clone(), merged_small];
                 if groups.iter().any(|rows| rows.is_empty()) {
                     continue;
                 }
@@ -2317,7 +2315,13 @@ pub async fn consolidate_claimed_vector_clusters(
                     .max()
                     .unwrap_or(0)
                     .saturating_add(1);
-                let specs: Vec<(u32, Vec<f32>, Vec<(lakesoul_vector::IndexKey, Vec<f32>)>)> = groups
+                #[allow(clippy::type_complexity)]
+                #[allow(clippy::type_complexity)]
+                let specs: Vec<(
+                    u32,
+                    Vec<f32>,
+                    Vec<(lakesoul_vector::IndexKey, Vec<f32>)>,
+                )> = groups
                     .into_iter()
                     .enumerate()
                     .map(|(index, rows)| {
@@ -2346,7 +2350,8 @@ pub async fn consolidate_claimed_vector_clusters(
                     new_selector.push((data.cluster_id, data.centroid.clone()));
                 }
                 let selector_path =
-                    write_selector_versioned(&source, &new_selector, header.padded_dim).await?;
+                    write_selector_versioned(&source, &new_selector, header.padded_dim)
+                        .await?;
                 let mut new_header = header.clone();
                 new_header.selector_path = Some(selector_path);
                 let header_bytes = new_header.serialize();
@@ -2456,11 +2461,14 @@ pub async fn consolidate_claimed_vector_clusters(
                     .iter()
                     .find(|(cluster, _)| *cluster == hot)
                     .map(|(_, centroid)| centroid.clone())
-                    .ok_or_else(|| report!("reassign hot cluster missing from selector"))?;
+                    .ok_or_else(|| {
+                        report!("reassign hot cluster missing from selector")
+                    })?;
                 let mut neighbors: Vec<(f32, u32, Vec<f32>)> = selector
                     .iter()
                     .filter(|(cluster, _)| {
-                        *cluster != hot && rows_per_cluster.get(cluster).copied().unwrap_or(0) > 0
+                        *cluster != hot
+                            && rows_per_cluster.get(cluster).copied().unwrap_or(0) > 0
                     })
                     .map(|(cluster, centroid)| {
                         let distance: f32 = centroid
@@ -2485,12 +2493,13 @@ pub async fn consolidate_claimed_vector_clusters(
                     .filter(|segment| selected_ids.contains(&segment.cluster_id))
                     .cloned()
                     .collect();
-                let bucket_name = options
-                    .get("fs.s3a.bucket")
-                    .cloned()
-                    .unwrap_or_default();
-                let mut raw_by_cluster: Vec<(u32, Vec<(lakesoul_vector::IndexKey, Vec<f32>)>)> =
-                    Vec::new();
+                let bucket_name =
+                    options.get("fs.s3a.bucket").cloned().unwrap_or_default();
+                #[allow(clippy::type_complexity)]
+                let mut raw_by_cluster: Vec<(
+                    u32,
+                    Vec<(lakesoul_vector::IndexKey, Vec<f32>)>,
+                )> = Vec::new();
                 for cluster in &selected_ids {
                     let mut keys = Vec::new();
                     for segment in selected.iter().filter(|s| s.cluster_id == *cluster) {
@@ -2532,7 +2541,9 @@ pub async fn consolidate_claimed_vector_clusters(
                 let plan = split_cluster(&hot_vectors, 50)
                     .map_err(|error| report!("reassign split: {error}"))?;
                 let mut centroids: Vec<Vec<f32>> = plan.centroids.to_vec();
-                for (_, rows) in raw_by_cluster.iter().filter(|(cluster, _)| *cluster != hot) {
+                for (_, rows) in
+                    raw_by_cluster.iter().filter(|(cluster, _)| *cluster != hot)
+                {
                     if rows.is_empty() {
                         continue;
                     }
@@ -2543,7 +2554,8 @@ pub async fn consolidate_claimed_vector_clusters(
                         }
                     }
                     let inv = 1.0 / rows.len() as f64;
-                    centroids.push(mean.iter().map(|value| (value * inv) as f32).collect());
+                    centroids
+                        .push(mean.iter().map(|value| (value * inv) as f32).collect());
                 }
                 let nearest = |row: &[f32]| -> usize {
                     let mut best = (f32::INFINITY, 0usize);
@@ -2575,22 +2587,24 @@ pub async fn consolidate_claimed_vector_clusters(
                 // reassignment must not inflate nlist, otherwise a fixed
                 // nprobe silently loses recall. Merge the closest extra
                 // groups until the output count matches the selected count.
-                let mean_of = |rows: &[(lakesoul_vector::IndexKey, Vec<f32>)]| -> Vec<f32> {
-                    let mut sum = vec![0.0f64; config.params.dim];
-                    for (_, row) in rows {
-                        for (value, slot) in row.iter().zip(sum.iter_mut()) {
-                            *slot += f64::from(*value);
+                let mean_of =
+                    |rows: &[(lakesoul_vector::IndexKey, Vec<f32>)]| -> Vec<f32> {
+                        let mut sum = vec![0.0f64; config.params.dim];
+                        for (_, row) in rows {
+                            for (value, slot) in row.iter().zip(sum.iter_mut()) {
+                                *slot += f64::from(*value);
+                            }
                         }
-                    }
-                    let inv = 1.0 / rows.len().max(1) as f64;
-                    sum.iter().map(|value| (value * inv) as f32).collect()
-                };
+                        let inv = 1.0 / rows.len().max(1) as f64;
+                        sum.iter().map(|value| (value * inv) as f32).collect()
+                    };
                 let total_affected: usize = groups.iter().map(Vec::len).sum();
                 let target_rows =
                     total_affected / groups.len().max(selected_ids.len()).max(1);
                 let balance_cap = target_rows.saturating_mul(2).max(1);
                 while groups.len() > selected_ids.len() {
-                    let means: Vec<Vec<f32>> = groups.iter().map(|rows| mean_of(rows)).collect();
+                    let means: Vec<Vec<f32>> =
+                        groups.iter().map(|rows| mean_of(rows)).collect();
                     let mut best: Option<(f32, usize, usize)> = None;
                     let mut fallback: Option<(f32, usize, usize)> = None;
                     for a in 0..means.len() {
@@ -2611,7 +2625,8 @@ pub async fn consolidate_claimed_vector_clusters(
                             }
                         }
                     }
-                    let (_, a, b) = best.or(fallback).expect("at least two groups remain");
+                    let (_, a, b) =
+                        best.or(fallback).expect("at least two groups remain");
                     let moved = groups.remove(b);
                     groups[a].extend(moved);
                 }
@@ -2622,7 +2637,12 @@ pub async fn consolidate_claimed_vector_clusters(
                     .max()
                     .unwrap_or(0)
                     .saturating_add(1);
-                let specs: Vec<(u32, Vec<f32>, Vec<(lakesoul_vector::IndexKey, Vec<f32>)>)> = groups
+                #[allow(clippy::type_complexity)]
+                let specs: Vec<(
+                    u32,
+                    Vec<f32>,
+                    Vec<(lakesoul_vector::IndexKey, Vec<f32>)>,
+                )> = groups
                     .into_iter()
                     .enumerate()
                     .map(|(index, rows)| {
@@ -2650,7 +2670,8 @@ pub async fn consolidate_claimed_vector_clusters(
                     new_selector.push((data.cluster_id, data.centroid.clone()));
                 }
                 let selector_path =
-                    write_selector_versioned(&source, &new_selector, header.padded_dim).await?;
+                    write_selector_versioned(&source, &new_selector, header.padded_dim)
+                        .await?;
                 let mut new_header = header.clone();
                 new_header.selector_path = Some(selector_path);
                 let header_bytes = new_header.serialize();
@@ -2755,7 +2776,12 @@ pub async fn consolidate_claimed_vector_clusters(
                     .and_then(|value| value.parse::<f64>().ok())
                     .unwrap_or(0.0);
                 let total_rows: u64 = sizes.values().sum();
-                if !split_watermark_allows(target_rows, total_rows, sizes.len(), split_ratio) {
+                if !split_watermark_allows(
+                    target_rows,
+                    total_rows,
+                    sizes.len(),
+                    split_ratio,
+                ) {
                     let average = total_rows as f64 / sizes.len().max(1) as f64;
                     if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
                         println!(
@@ -2804,12 +2830,9 @@ pub async fn consolidate_claimed_vector_clusters(
                             .map_err(|error| report!("split key column: {error}"))
                     })
                     .collect::<crate::Result<Vec<DataType>>>()?;
-                let bucket = bucket;
                 let raw_files = &raw_groups[bucket];
-                let bucket_name = options
-                    .get("fs.s3a.bucket")
-                    .cloned()
-                    .unwrap_or_default();
+                let bucket_name =
+                    options.get("fs.s3a.bucket").cloned().unwrap_or_default();
                 let mut sources = Vec::with_capacity(raw_files.len());
                 let mut ranks = Vec::with_capacity(raw_files.len());
                 for (rank, raw) in raw_files.iter().enumerate() {
@@ -2822,7 +2845,9 @@ pub async fn consolidate_claimed_vector_clusters(
                             .unwrap_or(rest);
                         StorePath::from(path)
                     } else {
-                        StorePath::from(raw.trim_start_matches("file://").trim_start_matches('/'))
+                        StorePath::from(
+                            raw.trim_start_matches("file://").trim_start_matches('/'),
+                        )
                     };
                     let format = PhysicalFormat::from_extension(location.as_ref())
                         .map_err(|error| report!("split source format: {error}"))?;
@@ -2850,7 +2875,9 @@ pub async fn consolidate_claimed_vector_clusters(
                 })
                 .await
                 .map_err(|error| report!("split raw-read task failed: {error}"))?
-                .ok_or_else(|| report!("split cannot resolve all cluster keys uniquely"))?;
+                .ok_or_else(|| {
+                    report!("split cannot resolve all cluster keys uniquely")
+                })?;
                 let list = array
                     .as_any()
                     .downcast_ref::<FixedSizeListArray>()
@@ -2936,12 +2963,9 @@ pub async fn consolidate_claimed_vector_clusters(
                 selector.retain(|(cluster, _)| *cluster != target_cluster);
                 selector.push((next_id, plan.centroids[0].clone()));
                 selector.push((next_id + 1, plan.centroids[1].clone()));
-                let selector_path = write_selector_versioned(
-                    &source,
-                    &selector,
-                    header.padded_dim,
-                )
-                .await?;
+                let selector_path =
+                    write_selector_versioned(&source, &selector, header.padded_dim)
+                        .await?;
                 let mut new_header = header.clone();
                 new_header.selector_path = Some(selector_path);
                 let header_bytes = new_header.serialize();
@@ -2977,7 +3001,6 @@ pub async fn consolidate_claimed_vector_clusters(
                 published += 1;
                 continue;
             }
-
         }
     }
     Ok(published)

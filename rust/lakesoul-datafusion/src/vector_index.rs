@@ -1598,13 +1598,12 @@ async fn rebuild_vector_index_for_table_impl(
         .await?
         .ok_or_else(|| report!("vector rebuild metadata snapshot disappeared"))?;
     let table_info = &snapshot.table_info;
-    let properties: serde_json::Value = serde_json::from_str(
-        if table_info.properties.trim().is_empty() {
+    let properties: serde_json::Value =
+        serde_json::from_str(if table_info.properties.trim().is_empty() {
             "{}"
         } else {
             &table_info.properties
-        },
-    )?;
+        })?;
     let index_epoch = crate::vector_maintenance::source_index_epoch(&properties)?;
     let schema_identity = if table_info.table_schema_arrow_ipc_json_hash.is_empty() {
         serde_json::to_string(&serde_json::from_str::<serde_json::Value>(
@@ -2249,8 +2248,16 @@ mod tests {
         assert!(!rebuild_triggered(&fresh, 1.0, 0.0));
         // One hot cluster is still caught by the per-cluster term.
         let hot = vec![
-            ClusterIndexStat { cluster_id: 0, base_vectors: 100, delta_vectors: 500 },
-            ClusterIndexStat { cluster_id: 1, base_vectors: 5000, delta_vectors: 0 },
+            ClusterIndexStat {
+                cluster_id: 0,
+                base_vectors: 100,
+                delta_vectors: 500,
+            },
+            ClusterIndexStat {
+                cluster_id: 1,
+                base_vectors: 5000,
+                delta_vectors: 0,
+            },
         ];
         assert!(rebuild_triggered(&hot, 1.0, 0.0));
     }

@@ -80,7 +80,7 @@ pub fn pending_files(
         || !plan.current_matches(current)
         || plan.partitions.len() != 1
         || identity.partition_desc != "-5"
-        || plan.table.partitions.split_once(';')?.0 != ""
+        || !plan.table.partitions.split_once(';')?.0.is_empty()
         || proof.partition_desc != identity.partition_desc
         || proof.bucket_id != identity.bucket_id
     {

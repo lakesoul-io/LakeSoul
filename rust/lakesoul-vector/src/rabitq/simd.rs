@@ -4062,7 +4062,9 @@ pub fn ip_packed_ex_generic_f32(
     {
         if ex_bits == 8 {
             if is_x86_feature_detected!("avx512f") {
-                return unsafe { ip_generic_u8_avx512(query, packed_ex_code, padded_dim) };
+                return unsafe {
+                    ip_generic_u8_avx512(query, packed_ex_code, padded_dim)
+                };
             }
             if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
                 return unsafe { ip_generic_u8_avx2(query, packed_ex_code, padded_dim) };
@@ -4085,14 +4087,20 @@ pub fn ip_packed_ex_generic_f32(
             }
         }
         if ex_bits <= 7 && is_x86_feature_detected!("avx512vbmi") {
-            return unsafe { ip_generic_vbmi(query, packed_ex_code, padded_dim, ex_bits) };
+            return unsafe {
+                ip_generic_vbmi(query, packed_ex_code, padded_dim, ex_bits)
+            };
         }
         // 16 codes of up to 5 bits fit in a 128-bit window plus offset.
         if ex_bits <= 7 && is_x86_feature_detected!("avx512f") {
-            return unsafe { ip_generic_avx512(query, packed_ex_code, padded_dim, ex_bits) };
+            return unsafe {
+                ip_generic_avx512(query, packed_ex_code, padded_dim, ex_bits)
+            };
         }
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-            return unsafe { ip_generic_avx2(query, packed_ex_code, padded_dim, ex_bits) };
+            return unsafe {
+                ip_generic_avx2(query, packed_ex_code, padded_dim, ex_bits)
+            };
         }
     }
     ip_generic_scalar(query, packed_ex_code, padded_dim, ex_bits)
@@ -4118,7 +4126,12 @@ fn read_u64_window(packed: &[u8], byte: usize) -> u64 {
     u64::from_le_bytes(buf)
 }
 
-fn ip_generic_scalar(query: &[f32], packed: &[u8], padded_dim: usize, ex_bits: usize) -> f32 {
+fn ip_generic_scalar(
+    query: &[f32],
+    packed: &[u8],
+    padded_dim: usize,
+    ex_bits: usize,
+) -> f32 {
     let mut sum = 0.0f32;
     for (i, &q) in query.iter().enumerate().take(padded_dim) {
         sum += q * read_bits_lsb(packed, i * ex_bits, ex_bits) as f32;
@@ -4141,10 +4154,10 @@ unsafe fn ip_generic_vbmi(
     ex_bits: usize,
 ) -> f32 {
     use std::arch::x86_64::{
-        __m128i, __m512i, _mm512_and_si512, _mm512_cvtepi32_ps, _mm512_cvtepu8_epi32,
-        _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_loadu_si512,
+        __m128i, __m512i, _mm_loadu_si128, _mm512_and_si512, _mm512_cvtepi32_ps,
+        _mm512_cvtepu8_epi32, _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_loadu_si512,
         _mm512_multishift_epi64_epi8, _mm512_reduce_add_ps, _mm512_set1_epi8,
-        _mm512_setzero_ps, _mm_loadu_si128,
+        _mm512_setzero_ps,
     };
 
     let mut control = [0i8; 64];
@@ -4223,8 +4236,8 @@ unsafe fn ip_ex1_avx512(query: &[f32], packed: &[u8], dim: usize) -> f32 {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn ip_ex1_avx2(query: &[f32], packed: &[u8], dim: usize) -> f32 {
     use std::arch::x86_64::{
-        _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
-        _mm256_setzero_ps, _mm_add_ps, _mm_cvtss_f32, _mm_hadd_ps,
+        _mm_add_ps, _mm_cvtss_f32, _mm_hadd_ps, _mm256_castps256_ps128,
+        _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps,
     };
 
     let mut acc = _mm256_setzero_ps();
@@ -4240,10 +4253,7 @@ unsafe fn ip_ex1_avx2(query: &[f32], packed: &[u8], dim: usize) -> f32 {
         acc = _mm256_fmadd_ps(bits, query_vec, acc);
         i += 8;
     }
-    let pair = _mm_add_ps(
-        _mm256_castps256_ps128(acc),
-        _mm256_extractf128_ps(acc, 1),
-    );
+    let pair = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
     let pair = _mm_hadd_ps(pair, pair);
     let pair = _mm_hadd_ps(pair, pair);
     let mut sum = _mm_cvtss_f32(pair);
@@ -4261,9 +4271,9 @@ unsafe fn ip_ex1_avx2(query: &[f32], packed: &[u8], dim: usize) -> f32 {
 #[target_feature(enable = "avx512f,avx2,fma")]
 unsafe fn ip_ex4_avx512(query: &[f32], packed: &[u8], dim: usize) -> f32 {
     use std::arch::x86_64::{
-        __m128i, _mm512_cvtepi32_ps, _mm512_cvtepu8_epi32, _mm512_fmadd_ps,
-        _mm512_loadu_ps, _mm512_reduce_add_ps, _mm512_setzero_ps, _mm_and_si128,
-        _mm_loadl_epi64, _mm_set1_epi8, _mm_srli_epi16, _mm_unpacklo_epi8,
+        __m128i, _mm_and_si128, _mm_loadl_epi64, _mm_set1_epi8, _mm_srli_epi16,
+        _mm_unpacklo_epi8, _mm512_cvtepi32_ps, _mm512_cvtepu8_epi32, _mm512_fmadd_ps,
+        _mm512_loadu_ps, _mm512_reduce_add_ps, _mm512_setzero_ps,
     };
 
     let mut acc = _mm512_setzero_ps();
@@ -4292,10 +4302,10 @@ unsafe fn ip_ex4_avx512(query: &[f32], packed: &[u8], dim: usize) -> f32 {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn ip_ex4_avx2(query: &[f32], packed: &[u8], dim: usize) -> f32 {
     use std::arch::x86_64::{
-        _mm256_castps256_ps128, _mm256_cvtepu8_epi32, _mm256_cvtepi32_ps,
-        _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps,
-        _mm_add_ps, _mm_cvtss_f32, _mm_cvtsi32_si128, _mm_hadd_ps, _mm_and_si128,
-        _mm_set1_epi8, _mm_srli_epi16, _mm_unpacklo_epi8,
+        _mm_add_ps, _mm_and_si128, _mm_cvtsi32_si128, _mm_cvtss_f32, _mm_hadd_ps,
+        _mm_set1_epi8, _mm_srli_epi16, _mm_unpacklo_epi8, _mm256_castps256_ps128,
+        _mm256_cvtepi32_ps, _mm256_cvtepu8_epi32, _mm256_extractf128_ps, _mm256_fmadd_ps,
+        _mm256_loadu_ps, _mm256_setzero_ps,
     };
 
     let mut acc = _mm256_setzero_ps();
@@ -4317,10 +4327,7 @@ unsafe fn ip_ex4_avx2(query: &[f32], packed: &[u8], dim: usize) -> f32 {
         acc = _mm256_fmadd_ps(floats, query_vec, acc);
         i += 8;
     }
-    let pair = _mm_add_ps(
-        _mm256_castps256_ps128(acc),
-        _mm256_extractf128_ps(acc, 1),
-    );
+    let pair = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
     let pair = _mm_hadd_ps(pair, pair);
     let pair = _mm_hadd_ps(pair, pair);
     let mut sum = _mm_cvtss_f32(pair);
@@ -4338,15 +4345,16 @@ unsafe fn ip_ex4_avx2(query: &[f32], packed: &[u8], dim: usize) -> f32 {
 #[target_feature(enable = "avx512f,avx2,fma")]
 unsafe fn ip_generic_u8_avx512(query: &[f32], packed: &[u8], dim: usize) -> f32 {
     use std::arch::x86_64::{
-        __m128i, _mm512_cvtepi32_ps, _mm512_cvtepu8_epi32, _mm512_fmadd_ps,
-        _mm512_loadu_ps, _mm512_reduce_add_ps, _mm512_setzero_ps, _mm_loadu_si128,
+        __m128i, _mm_loadu_si128, _mm512_cvtepi32_ps, _mm512_cvtepu8_epi32,
+        _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_reduce_add_ps, _mm512_setzero_ps,
     };
 
     let mut acc = _mm512_setzero_ps();
     let mut i = 0usize;
     while i + 64 <= dim {
         for chunk in 0..4 {
-            let bytes = _mm_loadu_si128(packed.as_ptr().add(i + chunk * 16) as *const __m128i);
+            let bytes =
+                _mm_loadu_si128(packed.as_ptr().add(i + chunk * 16) as *const __m128i);
             let ints = _mm512_cvtepu8_epi32(bytes);
             let floats = _mm512_cvtepi32_ps(ints);
             let query_vec = _mm512_loadu_ps(query.as_ptr().add(i + chunk * 16));
@@ -4367,16 +4375,17 @@ unsafe fn ip_generic_u8_avx512(query: &[f32], packed: &[u8], dim: usize) -> f32 
 #[target_feature(enable = "avx2,fma")]
 unsafe fn ip_generic_u8_avx2(query: &[f32], packed: &[u8], dim: usize) -> f32 {
     use std::arch::x86_64::{
-        __m128i, _mm256_castps256_ps128, _mm256_cvtepu8_epi32, _mm256_cvtepi32_ps,
+        __m128i, _mm_add_ps, _mm_cvtss_f32, _mm_hadd_ps, _mm_loadl_epi64,
+        _mm256_castps256_ps128, _mm256_cvtepi32_ps, _mm256_cvtepu8_epi32,
         _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps,
-        _mm_add_ps, _mm_cvtss_f32, _mm_hadd_ps, _mm_loadl_epi64,
     };
 
     let mut acc = _mm256_setzero_ps();
     let mut i = 0usize;
     while i + 32 <= dim {
         for chunk in 0..4 {
-            let bytes = _mm_loadl_epi64(packed.as_ptr().add(i + chunk * 8) as *const __m128i);
+            let bytes =
+                _mm_loadl_epi64(packed.as_ptr().add(i + chunk * 8) as *const __m128i);
             let floats = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(bytes));
             let query_vec = _mm256_loadu_ps(query.as_ptr().add(i + chunk * 8));
             acc = _mm256_fmadd_ps(floats, query_vec, acc);
@@ -4406,8 +4415,8 @@ unsafe fn ip_generic_avx2(
     ex_bits: usize,
 ) -> f32 {
     use std::arch::x86_64::{
-        _mm256_castps256_ps128, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
-        _mm256_setzero_ps, _mm_add_ps, _mm_cvtss_f32, _mm_hadd_ps,
+        _mm_add_ps, _mm_cvtss_f32, _mm_hadd_ps, _mm256_castps256_ps128,
+        _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps,
     };
 
     let mask = (1u64 << ex_bits) - 1;
@@ -4465,8 +4474,8 @@ unsafe fn ip_generic_avx512(
         match ex_bits {
             4 => unsafe {
                 use std::arch::x86_64::{
-                    __m128i, _mm_and_si128, _mm_loadl_epi64, _mm_set1_epi8, _mm_srli_epi16,
-                    _mm_unpacklo_epi8, _mm256_cvtepu8_epi16,
+                    __m128i, _mm_and_si128, _mm_loadl_epi64, _mm_set1_epi8,
+                    _mm_srli_epi16, _mm_unpacklo_epi8, _mm256_cvtepu8_epi16,
                 };
                 let raw = _mm_loadl_epi64(packed.as_ptr().add(byte) as *const __m128i);
                 let lo = _mm_and_si128(raw, _mm_set1_epi8(0x0F));
@@ -4548,9 +4557,9 @@ fn generic_any(query: &[f32], packed: &[u8], dim: usize, ex_bits: usize) -> f32 
 
 pub fn select_excode_ipfunc(ex_bits: usize) -> ExIpFunc {
     match ex_bits {
-        0 => ex0_any,   // 1-bit total (binary only)
-        2 => ex2_any,   // 3-bit total (C++ layout)
-        6 => ex6_any,   // 7-bit total (C++ layout)
+        0 => ex0_any,                     // 1-bit total (binary only)
+        2 => ex2_any,                     // 3-bit total (C++ layout)
+        6 => ex6_any,                     // 7-bit total (C++ layout)
         1 | 3 | 4 | 5 | 7 => generic_any, // 2/4/5/6/8-bit total
         8 => generic_any, // 9-bit total falls back to the scalar generic path
         _ => panic!(
@@ -4692,10 +4701,13 @@ mod dispatch_tests {
     fn generic_estimator_matches_unpacked_dot() {
         for ex_bits in [1usize, 3, 4, 5, 7, 8] {
             for dim in [16usize, 32, 200, 960] {
-                let query: Vec<f32> = (0..dim).map(|i| (i as f32 * 0.013).sin()).collect();
+                let query: Vec<f32> =
+                    (0..dim).map(|i| (i as f32 * 0.013).sin()).collect();
                 let mask = (1u16 << ex_bits) - 1;
                 let ex_code: Vec<u16> = (0..dim)
-                    .map(|i| ((i as u16).wrapping_mul(7).wrapping_add(ex_bits as u16)) & mask)
+                    .map(|i| {
+                        ((i as u16).wrapping_mul(7).wrapping_add(ex_bits as u16)) & mask
+                    })
                     .collect();
                 let mut packed = vec![0u8; (dim * ex_bits).div_ceil(8)];
                 pack_ex_code(&ex_code, &mut packed, dim, ex_bits as u8);

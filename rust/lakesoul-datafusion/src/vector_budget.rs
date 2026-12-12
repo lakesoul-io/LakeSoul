@@ -142,7 +142,11 @@ impl VectorQueryBudget {
             .clamp(1, self.budget_bytes.div_ceil(PERMIT_UNIT_BYTES).max(1));
         let units = u32::try_from(units).unwrap_or(u32::MAX).max(1);
         let semaphore = Arc::clone(&self.semaphore);
-        match tokio::time::timeout(self.queue_timeout, semaphore.acquire_many_owned(units)).await
+        match tokio::time::timeout(
+            self.queue_timeout,
+            semaphore.acquire_many_owned(units),
+        )
+        .await
         {
             Ok(Ok(permit)) => Ok(permit),
             Ok(Err(_)) => Err(DataFusionError::ResourcesExhausted(
@@ -162,9 +166,9 @@ impl VectorQueryBudget {
 fn format_bytes(bytes: u64) -> String {
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: u64 = 1024 * 1024;
-    if bytes >= GIB && bytes % GIB == 0 {
+    if bytes >= GIB && bytes.is_multiple_of(GIB) {
         format!("{} GiB", bytes / GIB)
-    } else if bytes >= MIB && bytes % MIB == 0 {
+    } else if bytes >= MIB && bytes.is_multiple_of(MIB) {
         format!("{} MiB", bytes / MIB)
     } else {
         format!("{bytes} bytes")

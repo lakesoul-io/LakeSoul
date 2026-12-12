@@ -26,12 +26,11 @@ use lakesoul_datafusion::vector_index::{
     mark_vector_index_available as mark_vector_index_available_impl,
 };
 use lakesoul_io::index::commit::ResolvedIndex;
-use lakesoul_io::object_store_metrics::{
-    MonitoredObjectStore, VectorIoSnapshot, vector_io_accounting_enabled,
-    vector_io_snapshot,
-};
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
 use lakesoul_io::index::prefix::shard_index_prefix;
+use lakesoul_io::object_store_metrics::{
+    MonitoredObjectStore, VectorIoSnapshot, vector_io_accounting_enabled, vector_io_snapshot,
+};
 use lakesoul_io::vector::builder::VectorShardIndexBuilder;
 #[cfg(feature = "ci-unify")]
 use lakesoul_metadata::MetaDataClient;
@@ -1259,11 +1258,7 @@ fn estimate_vector_index_bytes(
         .iter()
         .map(|vectors| {
             lakesoul_vector::estimate::shard_index_bytes(
-                *vectors,
-                dim,
-                total_bits,
-                nlist,
-                key_bytes,
+                *vectors, dim, total_bits, nlist, key_bytes,
             )
         })
         .collect();
@@ -1288,9 +1283,8 @@ fn estimate_vector_key_bytes(
     schema: PyArrowType<Schema>,
     pk_columns: Vec<String>,
 ) -> PyResult<Option<usize>> {
-    let layout = KeyLayout::from_schema(&schema.0, &pk_columns).map_err(|error| {
-        PyErr::new::<pyo3::exceptions::PyValueError, _>(error.to_string())
-    })?;
+    let layout = KeyLayout::from_schema(&schema.0, &pk_columns)
+        .map_err(|error| PyErr::new::<pyo3::exceptions::PyValueError, _>(error.to_string()))?;
     Ok(layout.fixed_row_width())
 }
 

@@ -758,7 +758,7 @@ impl VectorShardIndexBuilder {
 
         info!("Writing index segments...");
         let istore = self.output_store(&index_prefix);
-        let (header, mut new_segments) =
+        let (_header, mut new_segments) =
             index.write_base_segments(&istore).await.map_err(|e| {
                 warn!("Failed to write index segments: {:?}", e);
                 e
@@ -1010,6 +1010,7 @@ impl VectorShardIndexBuilder {
             .collect()
     }
 
+    #[allow(clippy::type_complexity)]
     fn read_batches_for<'a>(
         &'a self,
         files: &'a [String],
@@ -1029,6 +1030,7 @@ impl VectorShardIndexBuilder {
     /// Return every visible source key too: vector-null updates must mask old
     /// encoded copies even though the extractor emits no replacement vector.
     /// Returns `(None, [], [])` when the shard's data files hold no rows.
+    #[allow(clippy::type_complexity)]
     fn read_batches<'a>(
         &'a self,
     ) -> LocalBoxFuture<
