@@ -73,7 +73,15 @@ cargo test --profile test-fast -p postgres-lakesoul --test contracts \
 
 `LAKESOUL_TPCH_CACHE=1` starts the server with `LAKESOUL_CACHE` on a
 per-run temporary directory (`LAKESOUL_TPCH_CACHE_SIZE` sets its size, default
-`2GiB`; SF10 needs `16GiB` to keep the per-file key indexes resident).  The cache is not optional for a meaningful IVM
+`2GiB`; SF10 needs `16GiB` and SF100 `32GiB` to keep the per-file key indexes
+resident).  SF100 additionally needs `LAKESOUL_IVM_WRITE_POOL_SIZE=8GB`: the
+default 500mb writer pool cannot hold the sort reservation of a
+600M-row-scale write (q10's bootstrap fails against it).  Run SF100 under a
+memory/CPU cgroup (e.g. `systemd-run --user --scope -p MemoryMax=50G
+-p CPUQuota=800%`) — on a 62 GiB host an uncapped run plus fixture loading
+will OOM the machine — and budget several hundred GB of free disk: one
+run's derived MVs and join-key indexes accumulate across queries until
+cleanup (split the query list if disk is tight).  The cache is not optional for a meaningful IVM
 number: the persistent primary-key lookup keeps its per-file index in that
 cache, and without it every keyed probe falls back to a full state-table scan.
 In that fallback the derived join re-reads the whole source per refresh: an
@@ -163,34 +171,55 @@ table: the cost was index rebuilding, not keyed probing.
 
 ### Scale factor
 
-`q01` (four sums, three averages, one count), `q06` (global aggregate) and
-`q03` (three-table join) at SF1 and SF10, with the same 1,000-row delta per
-round (SF10 uses a 16 GiB cache):
+All twelve queries at SF1, SF10 and SF100, with the same 1,000-row delta per
+round (SF10 uses a 16 GiB cache; SF100 uses 32 GiB, eight hash buckets and
+eight generator partitions, under a 50 GiB / 8-core cgroup — see the run
+notes under the SF1 table).  Speedup is full-recompute time over incremental
+time; the SF1 column is the earlier three-round run, SF10/SF100 are
+2–3 rounds:
 
-| Query | SF1 | SF10 |
-|---|---|---|
-| `q01` | 6.14x (157 / 964 ms) | 71.05x (146 / 10,392 ms) |
-| `q06` | 4.96x (102 / 504 ms) | 38.47x (116 / 4,478 ms) |
-| `q03` | 1.22x (1,000 / 1,223 ms) | 1.64x (4,599 / 7,530 ms) |
+| Query | SF1 | SF10 | SF100 |
+|---|---|---|---|
+| `q01` | 6.14x (157 / 964 ms) | 59.39x (176 / 10,447 ms) | 600.95x (286 / 171,579 ms) |
+| `q03` | 1.22x (1,000 / 1,223 ms) | 1.82x (4,662 / 8,497 ms) | 9.16x (18,701 / 171,246 ms) |
+| `q04` | 2.29x (399 / 916 ms) | 15.91x (466 / 7,410 ms) | 64.93x (2,528 / 164,147 ms) |
+| `q05` | 1.29x (1,137 / 1,463 ms) | 3.10x (3,895 / 12,057 ms) | 5.67x (27,824 / 157,867 ms) |
+| `q06` | 4.96x (102 / 504 ms) | 28.55x (155 / 4,430 ms) | 614.51x (264 / 171,556 ms) |
+| `q07` | 1.12x (1,501 / 1,681 ms) | 2.13x (7,094 / 15,136 ms) | 32.68x (5,900 / 192,810 ms) |
+| `q09` | 3.01x (622 / 1,874 ms) | 18.85x (887 / 16,712 ms) | 15.49x (13,134 / 203,458 ms) |
+| `q10` | 2.53x (757 / 1,914 ms) | 7.96x (1,742 / 13,862 ms) | 21.33x (9,705 / 206,980 ms) |
+| `q12` | 4.14x (402 / 1,664 ms) | 31.16x (458 / 14,265 ms) | 238.76x (781 / 186,466 ms) |
+| `q14` | 3.38x (511 / 1,725 ms) | 18.73x (566 / 10,604 ms) | 102.37x (1,679 / 171,866 ms) |
+| `q16` | 0.34x (743 / 249 ms) | 2.05x (933 / 1,913 ms) | 1.99x (12,257 / 24,348 ms) |
+| `q19` | 2.59x (797 / 2,065 ms) | 2.98x (5,553 / 16,559 ms) | 5.06x (39,691 / 200,732 ms) |
+
+The pattern is consistent: single-table aggregates (`q01`, `q06`) stay flat
+in absolute time (hundreds of milliseconds at every scale) while the full
+recompute grows linearly, so the speedup grows roughly with the table.
+Multi-join queries (`q03`, `q05`, `q07`, `q19`) improve more slowly — their
+keyed walks still touch index files scattered over the whole source — but
+every query is faster incrementally from SF10 up, including `q16` (2x at
+both SF10 and SF100 after the pair-index fix below).
 
 `q01` is the scale proof for the accumulator state: its incremental refresh
-is 146 ms at SF10 against 157 ms at SF1 — the table is ten times larger and
-the refresh does not move, because it folds the delta into four state rows.
-The full recompute grows from 964 ms to 10.4 s.
+is 176 ms at SF10 and 286 ms at SF100 against 157 ms at SF1 — the table is a
+hundred times larger and the refresh barely moves, because it folds the
+delta into four state rows.  The full recompute grows from 964 ms to 171 s.
 
-`q03` improves with scale as well: the keyed refresh stays at 4.6 s while the
-full recompute grows to 7.5 s.  Before the index-cache fix below, the same
-SF10 refresh took 21.8 s (0.38x, or 83 s and 0.08x with the 2 GiB cache)
-because every session rebuilt the per-file indexes.
+`q03` improves with scale as well: the keyed refresh is 4.7 s at SF10 and
+18.7 s at SF100 while the full recompute grows to 171 s.  Before the
+index-cache fix below, the same SF10 refresh took 21.8 s (0.38x, or 83 s and
+0.08x with the 2 GiB cache) because every session rebuilt the per-file
+indexes.
 
-`q06` behaves like `q01` at scale: 116 ms at SF10 against 102 ms at SF1,
+`q06` behaves like `q01` at scale: 155 ms at SF10 and 264 ms at SF100,
 because the refresh folds 1,000 rows into the single accumulator row instead
 of re-reading the state of its one global group (the whole source).  A global
 aggregate over an empty source is still exactly one row (NULL sum, zero
 count); the merge writes it as an insert with NULL measures rather than the
 coalesced zero.
 
-The full-recompute baseline at SF10 also uses the lookup cache path only for
+The full-recompute baseline also uses the lookup cache path only for
 its scan, so the comparison is not biased by the index fix: both targets read
 the same source files, and only the incremental side performs keyed probes.
 
@@ -240,7 +269,8 @@ Two honest caveats in the numbers above:
   only the division rounding differs, so the harness casts both sides to
   `DECIMAL(28,10)` for the comparison, as TPC-H itself tolerates.
 - `q16` was slower incrementally at this delta size (0.34x at SF1, 0.93x at
-  SF10) before a pair-index fix.  Profiled by chain step, the anti-join and
+  SF10 before the pair-index fix; 2.05x at SF10 and 1.99x at SF100 after
+  it).  Profiled by chain step, the anti-join and
   distinct steps are flat in the table size; the pair-join step was not
   (423 ms at SF1, 1,754 ms at SF10), split between a full pair-index
   re-sync every refresh (410 ms at SF10) and join side-state delta
@@ -279,4 +309,4 @@ The matrix has four columns:
 Current result: all 12 `ivm-definition` rows are `incremental` or `derived`,
 and all twelve are verified end to end by the benchmark harness above
 (`EXCEPT ALL` after bootstrap and every round; `q14` at 1e-10 tolerance, see
-the results section).
+the results section) at SF0.1, SF1, SF10 and SF100.
