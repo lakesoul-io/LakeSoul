@@ -94,6 +94,7 @@ lakesoul background_maintenance \
 | `--partitions-per-tick` | `100` | 每轮最多处理的不同分区数 |
 | `--partition-ttl` | 关闭 | 同时清理 `partition.ttl` 已到期的分区 |
 | `--compaction-discovery` | `ivm` | `ivm` 增量维护展开的 mirror 视图（heads、snapshot refs、file ops、就绪状态、active 文件集）并从中读取候选；`sql` 每 tick 全量回放 mirror JSON。任一 IVM 失败都会回退到 `sql`，再回退到逐分区发现 |
+| `--cleanup-discovery` | `ivm` | 分区清理发现后端：`ivm` 在 mirror 上增量维护每个分区的 timestamp 聚合；`sql` 每 tick 扫描 mirror 统计；`legacy` 直接扫描并规划源 PostgreSQL。任一失败都会回退到下一后端 |
 | `--shadow` | 关闭 | 只预览清理决策并跳过压缩，不修改元数据和对象存储 |
 | `--metrics-addr` | — | Prometheus 监听地址（`LAKESOUL_MAINTENANCE_METRICS_ADDR`） |
 | `--discovery` | 自动推断 | `static` 或 `kubernetes`；给了 `--distributed-workers` 会推断为 `static` |
@@ -118,7 +119,7 @@ Rust 压缩支持使用默认合并语义的 hash 分桶表。Parquet 和 Vortex
 
 **discard 阶段。** 按源 PG 时钟计算，从 `discard_compressed_file_info.timestamp` 起经过 `--discard-retention-seconds`，该行就进入删除检查。候选若被以下任一项保护，就不会删除：pinned commit；保留的分区快照（pinned、时间未知、在 retention 窗口内、最新版本、或 IVM cursor/pending 引用）；以及 vector 表上未过期的 reader lease。通过检查的路径会删除对象和 `.blobref` sidecar，成功后 ack 对应的队列行；删除失败的行留在队列里，下一轮重试。
 
-**partition 阶段。** cleaner 使用 `partition_info.timestamp` 判断历史版本的年龄。版本超过历史保留窗口、早于符合清理条件的 `UpdateCommit` 或 `CompactionCommit`，并通过保护检查后，才可以清理。cleaner 在同一事务中将需要清理的文件路径加入 discard 队列，并删除已淘汰的元数据。路径已在队列中时，保留原队列时间。
+**partition 阶段。** cleaner 使用 `partition_info.timestamp` 判断历史版本的年龄。版本超过历史保留窗口、早于符合清理条件的 `UpdateCommit` 或 `CompactionCommit`，并通过保护检查后，才可以清理。cleaner 在同一事务中将需要清理的文件路径加入 discard 队列，并删除已淘汰的元数据。路径已在队列中时，保留原队列时间。候选与计划由 `--cleanup-discovery` 选择的后端从元数据镜像计算：IVM 后端增量维护每个分区的 oldest/latest/replacement timestamp 聚合，每 tick 对其求值保留窗口，再从镜像读取候选分区的版本日志。应用计划时会在同一事务内对源 PostgreSQL 复验，因此镜像滞后只会导致重规划。镜像表自身的清理仍走源 PG 路径。
 
 **分区 TTL。** 开启 `--partition-ttl` 后，如果分区最新版本的时间早于表属性 `partition.ttl`（天），整个分区会被删除。文件同样进入 discard 队列并延迟删除。同一分区优先检查 TTL。执行模式成功应用 TTL 计划，或预览模式得到可执行的 TTL 计划后，本轮结束该分区的处理。TTL 跳过或延期时，仍会检查该分区的历史版本。
 

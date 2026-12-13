@@ -125,14 +125,15 @@ pub struct BackgroundMaintenanceArgs {
         value_parser = ["ivm", "sql"]
     )]
     compaction_discovery: String,
-    /// Partition-cleanup candidate discovery backend: `sql` scans the
-    /// metadata mirror in one pass per tick (falling back to the legacy
-    /// source-PG scan/plan on any failure); `legacy` always uses the
-    /// source-PG scan and per-partition planning.
+    /// Partition-cleanup candidate discovery backend: `ivm` maintains
+    /// per-partition cleanup stats as IVM views over the mirror
+    /// (falling back to the mirror SQL scan, then to the legacy
+    /// source-PG scan/plan, on any failure); `sql` scans the mirror
+    /// in one pass per tick; `legacy` always uses source PG.
     #[arg(
         long,
         env = "LAKESOUL_CLEANUP_DISCOVERY",
-        default_value = "sql",
+        default_value = "ivm",
         value_parser = ["ivm", "sql", "legacy"]
     )]
     cleanup_discovery: String,
@@ -208,7 +209,7 @@ async fn run(args: BackgroundMaintenanceArgs) -> Result<()> {
     if args.include_mirror_namespace {
         partitions = partitions.with_include_mirror_namespace();
     }
-    let clean_discovery = if args.cleanup_discovery == "legacy" {
+    let mut clean_discovery = if args.cleanup_discovery == "legacy" {
         None
     } else {
         Some(
@@ -220,11 +221,20 @@ async fn run(args: BackgroundMaintenanceArgs) -> Result<()> {
             ),
         )
     };
-    if clean_discovery.is_some() {
-        info!(
-            cleanup_discovery = args.cleanup_discovery.as_str(),
-            "mirror cleanup discovery enabled"
-        );
+    if let Some(discovery) = clean_discovery.as_mut() {
+        if args.cleanup_discovery == "ivm" {
+            match discovery.ensure_ivm_views(&source).await {
+                Ok(()) => info!("IVM cleanup discovery views are ready"),
+                Err(error) => {
+                    warn!(%error, "IVM cleanup discovery unavailable; using mirror SQL scan")
+                }
+            }
+        } else {
+            info!(
+                cleanup_discovery = args.cleanup_discovery.as_str(),
+                "mirror cleanup discovery enabled"
+            );
+        }
     }
     let clean_runner = CleanRunner {
         config: CleanConfig {

@@ -7,19 +7,27 @@
 //! The mirror carries the same three replicated tables as compaction
 //! discovery (`partition_info`, `data_commit_info`, `table_info` in the
 //! mirror namespace), so candidate selection and per-partition planning
-//! run as SQL over the mirror instead of per-candidate source-PG log
-//! replays. The plan computation itself is the shared
+//! run over the mirror instead of per-candidate source-PG log replays.
+//! The plan computation itself is the shared
 //! `build_partition_clean_plan` in lakesoul-metadata, and applying a
 //! plan still revalidates against source PG inside the apply
 //! transaction, so a stale mirror can only cause a replan, never a
 //! wrong retirement.
 //!
-//! Mirror-generated errors propagate to the caller, whose fallback is
-//! the existing source-PG scan/plan path.
+//! Two backends, same fallback contract as compaction:
+//! - `sql`: one coarse stats scan over the mirror per tick, detail
+//!   SQL per candidate partition.
+//! - `ivm`: the stats aggregates (oldest/latest/replaced timestamps
+//!   per partition, plus a distinct view of partitions with unknown
+//!   timestamps) are maintained incrementally over a sink of the
+//!   mirror `partition_info`; the tick refreshes them and applies the
+//!   time predicates to the aggregate rows. Detail rows still come
+//!   from the mirror per candidate.
 //!
-//! Time eligibility (retention cutoff, TTL age) is evaluated here with
-//! the tick's `now_ms`, exactly as the PG planner does; only the
-//! structural inputs come from the mirror.
+//! Time eligibility (retention cutoff, TTL age) is evaluated at tick
+//! time with the tick's `now_ms` in both backends; only the structural
+//! inputs differ. Any discovery failure falls back to the SQL scan
+//! (ivm mode) or to the caller's source-PG planner (per candidate).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -37,20 +45,17 @@ use super::compaction_discovery::{
     Row, register_mirror_functions, snapshot_ids, sql_string, valid_mirror_namespace,
 };
 
+#[cfg(feature = "ivm")]
+use super::compaction_discovery::{DiscoveryRegistrations, DiscoverySessionFactory};
+
 fn invalid(msg: impl ToString) -> DataFusionError {
     DataFusionError::Execution(msg.to_string())
 }
 
-/// Mirror-based cleanup discovery. Holds the catalog session the mirror
-/// tables are registered in (the factory's local session, same as
-/// compaction's SQL scan) plus the source-PG client for the point
-/// checks a mirror cannot answer (IVM cursor/pending protections and
-/// the head-version freshness gate).
-pub struct MirrorCleanDiscovery {
-    session: Arc<SessionContext>,
-    source: MetaDataClientRef,
-    namespace: String,
-    include_mirror_namespace: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiscoveryMode {
+    Sql,
+    Ivm,
 }
 
 struct TableMeta {
@@ -88,6 +93,76 @@ fn parse_table_meta(
     }
 }
 
+/// One partition's coarse stats row, from either backend; the time
+/// predicates shared by both live in `filter_candidates`.
+struct StatsRow {
+    table_id: String,
+    partition_desc: String,
+    oldest: Option<i64>,
+    latest: Option<i64>,
+    times_known: bool,
+    replaced: Option<i64>,
+    properties: String,
+}
+
+fn filter_candidates(
+    rows: Vec<StatsRow>,
+    now_ms: i64,
+    retention_ms: i64,
+    ttl_enabled: bool,
+) -> Vec<CleanupCandidate> {
+    let cutoff = now_ms.saturating_sub(retention_ms);
+    let mut candidates = Vec::new();
+    for row in rows {
+        if row.oldest.is_some_and(|o| o < cutoff)
+            && row
+                .oldest
+                .is_some_and(|o| row.replaced.is_some_and(|r| o < r))
+        {
+            candidates.push(CleanupCandidate {
+                table_id: row.table_id.clone(),
+                partition_desc: row.partition_desc.clone(),
+                kind: CleanupKind::History,
+            });
+        }
+        if ttl_enabled {
+            let meta = parse_table_meta(&row.properties, String::new(), None);
+            if row.times_known
+                && let (Some(latest), Some(ttl_days)) = (row.latest, meta.ttl_days)
+                && i128::from(latest).saturating_add(i128::from(ttl_days) * 86_400_000)
+                    <= i128::from(now_ms)
+            {
+                candidates.push(CleanupCandidate {
+                    table_id: row.table_id,
+                    partition_desc: row.partition_desc,
+                    kind: CleanupKind::PartitionTtl,
+                });
+            }
+        }
+    }
+    candidates
+}
+
+/// Mirror-based cleanup discovery. Holds the catalog session the
+/// mirror tables are registered in (the factory's local session, same
+/// as compaction's SQL scan) plus, in IVM mode, a plain session and
+/// runtime for the stats views. The source-PG client serves the point
+/// checks a mirror cannot answer (IVM cursor/pending protections and
+/// the head-version freshness gate).
+pub struct MirrorCleanDiscovery {
+    session: Arc<SessionContext>,
+    source: MetaDataClientRef,
+    namespace: String,
+    include_mirror_namespace: bool,
+    mode: DiscoveryMode,
+    #[cfg(feature = "ivm")]
+    ivm_runtime: Option<Arc<lakesoul_ivm::IvmRuntime>>,
+    #[cfg(feature = "ivm")]
+    ivm_session: Option<SessionContext>,
+    #[cfg(feature = "ivm")]
+    ivm_value_columns: Option<(String, String, String)>,
+}
+
 impl MirrorCleanDiscovery {
     pub fn new(
         session: Arc<SessionContext>,
@@ -101,6 +176,13 @@ impl MirrorCleanDiscovery {
             source,
             namespace,
             include_mirror_namespace,
+            mode: DiscoveryMode::Sql,
+            #[cfg(feature = "ivm")]
+            ivm_runtime: None,
+            #[cfg(feature = "ivm")]
+            ivm_session: None,
+            #[cfg(feature = "ivm")]
+            ivm_value_columns: None,
         }
     }
 
@@ -114,11 +196,10 @@ impl MirrorCleanDiscovery {
         Ok(format!("\"{}\"", self.namespace))
     }
 
-    /// Coarse candidate selection over the mirror, mirroring the PG
-    /// scan's predicates. Mirror-namespace tables are never proposed
-    /// here (the mirror does not mirror itself); when
-    /// `include_mirror_namespace` is set, that subset comes from the
-    /// source-PG scan instead. Ordered by (table, partition, kind),
+    /// Coarse candidate selection. Mirror-namespace tables are never
+    /// proposed from the mirror (the mirror does not mirror itself);
+    /// when `include_mirror_namespace` is set, that subset comes from
+    /// the source-PG scan instead. Ordered by (table, partition, kind),
     /// history before TTL, as the PG scan returns them.
     pub async fn scan_candidates(
         &self,
@@ -126,64 +207,26 @@ impl MirrorCleanDiscovery {
         retention_ms: i64,
         ttl_enabled: bool,
     ) -> Result<Vec<CleanupCandidate>> {
-        let ns = self.checked_namespace()?;
-        let cutoff = now_ms.saturating_sub(retention_ms);
-        let sql = format!(
-            "WITH stats AS (
-               SELECT p.table_id AS table_id, p.partition_desc AS partition_desc,
-                      MIN(p.timestamp) AS oldest, MAX(p.timestamp) AS latest,
-                      COUNT(p.timestamp) = COUNT(*) AS times_known,
-                      MAX(p.timestamp) FILTER (WHERE p.commit_op IN ('CompactionCommit', 'UpdateCommit')) AS replaced
-               FROM {ns}.partition_info p
-               GROUP BY p.table_id, p.partition_desc
-             )
-             SELECT s.table_id, s.partition_desc, s.oldest, s.latest, s.times_known, s.replaced,
-                    t.table_path, t.properties
-             FROM stats s
-             JOIN {ns}.table_info t ON t.table_id = s.table_id
-             WHERE t.table_namespace <> {}",
-            sql_string(&self.namespace)
-        );
-        let mut candidates = Vec::new();
-        for batch in self.session.sql(&sql).await?.collect().await? {
-            for i in 0..batch.num_rows() {
-                let row = Row(&batch, i);
-                let table_id = row.text("table_id")?;
-                let partition_desc = row.text("partition_desc")?;
-                let oldest = opt_i64(&row, "oldest")?;
-                let latest = opt_i64(&row, "latest")?;
-                let replaced = opt_i64(&row, "replaced")?;
-                let times_known =
-                    matches!(row.value("times_known")?, ScalarValue::Boolean(Some(true)));
-                let meta = parse_table_meta(
-                    &row.text("properties")?,
-                    self.namespace.clone(),
-                    opt_text(&row, "table_path")?,
-                );
-                if oldest.is_some_and(|o| o < cutoff)
-                    && oldest.is_some_and(|o| replaced.is_some_and(|r| o < r))
-                {
-                    candidates.push(CleanupCandidate {
-                        table_id: table_id.clone(),
-                        partition_desc: partition_desc.clone(),
-                        kind: CleanupKind::History,
-                    });
+        let mut candidates = match self.mode {
+            DiscoveryMode::Ivm => match self.scan_candidates_ivm(now_ms).await {
+                Ok(rows) => filter_candidates(rows, now_ms, retention_ms, ttl_enabled),
+                Err(error) => {
+                    tracing::warn!(%error, "IVM cleanup scan failed; using mirror SQL scan");
+                    filter_candidates(
+                        self.scan_stats_sql().await?,
+                        now_ms,
+                        retention_ms,
+                        ttl_enabled,
+                    )
                 }
-                if ttl_enabled
-                    && times_known
-                    && let (Some(latest), Some(ttl_days)) = (latest, meta.ttl_days)
-                    && i128::from(latest)
-                        .saturating_add(i128::from(ttl_days) * 86_400_000)
-                        <= i128::from(now_ms)
-                {
-                    candidates.push(CleanupCandidate {
-                        table_id,
-                        partition_desc,
-                        kind: CleanupKind::PartitionTtl,
-                    });
-                }
-            }
-        }
+            },
+            DiscoveryMode::Sql => filter_candidates(
+                self.scan_stats_sql().await?,
+                now_ms,
+                retention_ms,
+                ttl_enabled,
+            ),
+        };
         if self.include_mirror_namespace {
             candidates.extend(
                 self.scan_mirror_namespace_candidates(now_ms, retention_ms, ttl_enabled)
@@ -204,6 +247,46 @@ impl MirrorCleanDiscovery {
         });
         candidates.dedup();
         Ok(candidates)
+    }
+
+    /// Coarse stats over the mirror tables in one SQL pass.
+    async fn scan_stats_sql(&self) -> Result<Vec<StatsRow>> {
+        let ns = self.checked_namespace()?;
+        let sql = format!(
+            "WITH stats AS (
+               SELECT p.table_id AS table_id, p.partition_desc AS partition_desc,
+                      MIN(p.timestamp) AS oldest, MAX(p.timestamp) AS latest,
+                      COUNT(p.timestamp) = COUNT(*) AS times_known,
+                      MAX(p.timestamp) FILTER (WHERE p.commit_op IN ('CompactionCommit', 'UpdateCommit')) AS replaced
+               FROM {ns}.partition_info p
+               GROUP BY p.table_id, p.partition_desc
+             )
+             SELECT s.table_id, s.partition_desc, s.oldest, s.latest, s.times_known, s.replaced,
+                    t.properties
+             FROM stats s
+             JOIN {ns}.table_info t ON t.table_id = s.table_id
+             WHERE t.table_namespace <> {}",
+            sql_string(&self.namespace)
+        );
+        let mut rows = Vec::new();
+        for batch in self.session.sql(&sql).await?.collect().await? {
+            for i in 0..batch.num_rows() {
+                let row = Row(&batch, i);
+                rows.push(StatsRow {
+                    table_id: row.text("table_id")?,
+                    partition_desc: row.text("partition_desc")?,
+                    oldest: opt_i64(&row, "oldest")?,
+                    latest: opt_i64(&row, "latest")?,
+                    times_known: matches!(
+                        row.value("times_known")?,
+                        ScalarValue::Boolean(Some(true))
+                    ),
+                    replaced: opt_i64(&row, "replaced")?,
+                    properties: row.text("properties")?,
+                });
+            }
+        }
+        Ok(rows)
     }
 
     /// The mirror tables' own cleanup candidates, from the source-PG
@@ -318,13 +401,15 @@ impl MirrorCleanDiscovery {
             false
         };
 
-        // Source-PG protections and freshness: the mirror head must be
-        // the source head, and IVM cursor/pending protections fold
-        // into each version's protected flag.
+        // Source-PG protections and freshness: a mirror behind the
+        // source head is the normal sync-lag case and is safe to plan
+        // from (apply revalidates against source PG and replans on
+        // drift); a mirror ahead of the source, or a partition the
+        // source no longer has, is inconsistent and falls back.
         let (cursors, pending, pg_head) = self.pg_protections(candidate).await?;
-        if pg_head != mirror_head {
+        if pg_head < mirror_head {
             return Err(invalid(format!(
-                "stale mirror for {} {}: mirror head {mirror_head}, source head {pg_head}",
+                "mirror ahead of source for {} {}: mirror head {mirror_head}, source head {pg_head}",
                 candidate.table_id, candidate.partition_desc
             )));
         }
@@ -397,15 +482,15 @@ impl MirrorCleanDiscovery {
             .map(|id| sql_string(&id.to_string()))
             .collect::<Vec<_>>()
             .join(", ");
+        if ids.is_empty() {
+            return Ok((BTreeMap::new(), None));
+        }
         // Flags for every referenced commit (no unnest: null file_ops
         // on uncommitted rows must not sink the query).
         let flags_sql = format!(
             "SELECT commit_id, committed, pinned FROM {ns}.data_commit_info \
              WHERE table_id = {tid} AND partition_desc = {pd} AND commit_id IN ({id_list})"
         );
-        if ids.is_empty() {
-            return Ok((BTreeMap::new(), None));
-        }
         let mut flags: BTreeMap<Uuid, (bool, Option<bool>)> = BTreeMap::new();
         let mut incomplete: Option<&'static str> = None;
         for batch in self.session.sql(&flags_sql).await?.collect().await? {
@@ -517,6 +602,385 @@ impl MirrorCleanDiscovery {
             Vec::new()
         };
         Ok((cursors, pending, head))
+    }
+
+    /// Switch to IVM candidate discovery: build the runtime and stats
+    /// views in the mirror namespace and bootstrap them once. On any
+    /// failure the discovery stays on the SQL backend and the caller
+    /// logs the fallback.
+    #[cfg(feature = "ivm")]
+    pub async fn ensure_ivm_views(
+        &mut self,
+        source: &lakesoul_metadata::MetaDataClient,
+    ) -> Result<()> {
+        use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+        use lakesoul_ivm::{
+            IVM_COUNT_COLUMN, IVM_EPOCH_COLUMN, IVM_NONNULL_COUNT_COLUMN,
+            IVM_ROW_KINDS_COLUMN, IVM_SUM_COLUMN, IvmMetadata, IvmRuntime,
+            IvmRuntimeConfig, IvmTable, IvmTableOptions, MinMaxKind,
+            min_max_groups_mv_schema_for, row_mv_schema_for,
+        };
+        let ns_name = if valid_mirror_namespace(&self.namespace) {
+            self.namespace.clone()
+        } else {
+            return Err(invalid(format!(
+                "invalid mirror namespace {:?}",
+                self.namespace
+            )));
+        };
+        let ns = format!("\"{ns_name}\"");
+        // The executor plans against this plain session: the LakeSoul
+        // catalog hides IVM-internal tables, so every table the
+        // statements reference is registered here as a provider below.
+        let mut session_config = SessionConfig::new();
+        session_config
+            .options_mut()
+            .sql_parser
+            .enable_ident_normalization = false;
+        let session = SessionContext::new_with_config(session_config);
+        register_mirror_functions(&session);
+        session
+            .sql(&format!("CREATE SCHEMA IF NOT EXISTS {ns}"))
+            .await
+            .map_err(|error| invalid(error.to_string()))?
+            .collect()
+            .await
+            .map_err(|error| invalid(error.to_string()))?;
+        let pool = source.pooled_client().lock().await.clone();
+        let registrations: DiscoveryRegistrations =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let config = IvmRuntimeConfig::from_session(&session).with_session_factory(
+            Arc::new(DiscoverySessionFactory::new(
+                session.copied_config(),
+                ns_name.clone(),
+                registrations.clone(),
+            )),
+        );
+        let runtime = Arc::new(IvmRuntime::new(
+            source.clone(),
+            IvmMetadata::from_pool(pool),
+            config,
+        ));
+        runtime
+            .init_schema()
+            .await
+            .map_err(|error| invalid(error.to_string()))?;
+        let mirror_info = |name: &'static str| {
+            let ns_name = ns_name.clone();
+            async move {
+                source
+                    .get_table_info_by_table_name(name, &ns_name)
+                    .await
+                    .map_err(|error| invalid(error.to_string()))
+            }
+        };
+        let part_info = mirror_info("partition_info").await?.ok_or_else(|| {
+            invalid(format!("mirror partition_info not found in {ns_name}"))
+        })?;
+        let commits_info = mirror_info("data_commit_info").await?.ok_or_else(|| {
+            invalid(format!("mirror data_commit_info not found in {ns_name}"))
+        })?;
+        let table_info_info = mirror_info("table_info").await?.ok_or_else(|| {
+            invalid(format!("mirror table_info not found in {ns_name}"))
+        })?;
+        let parent_path = commits_info
+            .table_path
+            .rsplit_once('/')
+            .map(|(parent, _)| parent.to_string())
+            .filter(|parent| !parent.is_empty())
+            .ok_or_else(|| invalid("mirror table path has no parent directory"))?;
+        let part_table = IvmTable::from_table_info(&part_info)
+            .map_err(|error| invalid(error.to_string()))?;
+        let commits_table = IvmTable::from_table_info(&commits_info)
+            .map_err(|error| invalid(error.to_string()))?;
+        let table_info_table = IvmTable::from_table_info(&table_info_info)
+            .map_err(|error| invalid(error.to_string()))?;
+
+        let text_field = |schema: &Schema, name: &str| -> Arc<Field> {
+            schema
+                .field_with_name(name)
+                .map(|field| Arc::new(field.clone()))
+                .unwrap_or_else(|_| Arc::new(Field::new(name, DataType::Utf8, true)))
+        };
+        let group_keys = vec!["table_id".to_string(), "partition_desc".to_string()];
+        let versions_schema = row_mv_schema_for(
+            &part_table.schema,
+            &[
+                "table_id",
+                "partition_desc",
+                "version",
+                "commit_op",
+                "timestamp",
+                "snapshot",
+                "pinned",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        let value_column_of = |schema: &SchemaRef| -> String {
+            schema
+                .fields()
+                .iter()
+                .find(|f| {
+                    !group_keys.contains(&f.name().clone())
+                        && f.name() != IVM_ROW_KINDS_COLUMN
+                        && f.name() != IVM_EPOCH_COLUMN
+                        && f.name() != IVM_SUM_COLUMN
+                        && f.name() != IVM_COUNT_COLUMN
+                        && f.name() != IVM_NONNULL_COUNT_COLUMN
+                })
+                .map(|f| f.name().clone())
+                .unwrap_or_else(|| "value".to_string())
+        };
+        let min_max_schema = |kind: MinMaxKind| -> Result<SchemaRef> {
+            min_max_groups_mv_schema_for(
+                &versions_schema,
+                &group_keys,
+                &[],
+                Some("timestamp"),
+                None,
+                kind,
+            )
+            .map_err(|error| invalid(error.to_string()))
+        };
+        let oldest_schema = min_max_schema(MinMaxKind::Min)?;
+        let latest_schema = min_max_schema(MinMaxKind::Max)?;
+        let replaced_schema = min_max_schema(MinMaxKind::Max)?;
+        let oldest_column = value_column_of(&oldest_schema);
+        let latest_column = value_column_of(&latest_schema);
+        let replaced_column = value_column_of(&replaced_schema);
+        let unknown_schema = Arc::new(Schema::new(vec![
+            text_field(&part_table.schema, "table_id"),
+            text_field(&part_table.schema, "partition_desc"),
+            Arc::new(Field::new(IVM_SUM_COLUMN, DataType::Int64, true)),
+            Arc::new(Field::new(IVM_COUNT_COLUMN, DataType::Int64, false)),
+            Arc::new(Field::new(IVM_NONNULL_COUNT_COLUMN, DataType::Int64, false)),
+            Arc::new(Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false)),
+            Arc::new(Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false)),
+        ]));
+        let tables: Vec<(&str, SchemaRef, Vec<String>, Vec<String>)> = vec![
+            (
+                "clean_versions",
+                versions_schema,
+                vec!["table_id".into(), "partition_desc".into(), "version".into()],
+                vec!["table_id".into(), "partition_desc".into()],
+            ),
+            (
+                "clean_oldest",
+                oldest_schema,
+                group_keys.clone(),
+                group_keys.clone(),
+            ),
+            (
+                "clean_latest",
+                latest_schema,
+                group_keys.clone(),
+                group_keys.clone(),
+            ),
+            (
+                "clean_replaced",
+                replaced_schema,
+                group_keys.clone(),
+                group_keys.clone(),
+            ),
+            (
+                "clean_unknown",
+                unknown_schema,
+                group_keys.clone(),
+                group_keys.clone(),
+            ),
+        ];
+        for (name, schema, primary_keys, bucket_columns) in &tables {
+            if source
+                .get_table_info_by_table_name(name, &ns_name)
+                .await
+                .map_err(|error| invalid(error.to_string()))?
+                .is_some()
+            {
+                continue;
+            }
+            runtime
+                .create_table(
+                    IvmTableOptions::new(
+                        *name,
+                        format!("{parent_path}/{name}"),
+                        schema.clone(),
+                    )
+                    .with_namespace(ns_name.clone())
+                    .with_domain(part_info.domain.clone())
+                    .with_creator(part_info.creator.clone())
+                    .with_primary_keys(primary_keys.clone())
+                    .with_bucket_columns(bucket_columns.clone())
+                    .with_cdc_column(IVM_ROW_KINDS_COLUMN),
+                )
+                .await
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+        let mut registered: Vec<IvmTable> =
+            vec![part_table, commits_table, table_info_table];
+        for (name, ..) in &tables {
+            let info = source
+                .get_table_info_by_table_name(name, &ns_name)
+                .await
+                .map_err(|error| invalid(error.to_string()))?
+                .ok_or_else(|| {
+                    invalid(format!("clean discovery view {name} not found"))
+                })?;
+            registered.push(
+                IvmTable::from_table_info(&info)
+                    .map_err(|error| invalid(error.to_string()))?,
+            );
+        }
+        for table in registered {
+            let provider: Arc<dyn datafusion::catalog::TableProvider> =
+                Arc::new(runtime.table_provider(&table));
+            session
+                .register_table(table.table_name.as_str(), provider.clone())
+                .map_err(|error| invalid(error.to_string()))?;
+            let qualified = format!("{ns_name}.{}", table.table_name);
+            session
+                .register_table(qualified.as_str(), provider.clone())
+                .map_err(|error| invalid(error.to_string()))?;
+            registrations.lock().unwrap().push((qualified, provider));
+        }
+        self.ivm_value_columns = Some((oldest_column, latest_column, replaced_column));
+        self.ivm_runtime = Some(runtime);
+        self.ivm_session = Some(session);
+        let executor = self.ivm_executor();
+        for statement in self.ivm_statements(&ns) {
+            executor
+                .execute(&statement)
+                .await
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+        self.mode = DiscoveryMode::Ivm;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "ivm"))]
+    pub async fn ensure_ivm_views(
+        &mut self,
+        _source: &lakesoul_metadata::MetaDataClient,
+    ) -> Result<()> {
+        Err(invalid("IVM feature is not enabled"))
+    }
+
+    #[cfg(feature = "ivm")]
+    fn ivm_executor(&self) -> lakesoul_ivm::IvmSqlExecutor {
+        lakesoul_ivm::IvmSqlExecutor::with_shared_runtime(
+            self.ivm_runtime.clone().expect("clean IVM runtime ensured"),
+        )
+        .with_session(self.ivm_session.clone().expect("clean IVM session ensured"))
+        .with_refresh_upstream(true)
+    }
+
+    #[cfg(feature = "ivm")]
+    fn ivm_statements(&self, ns: &str) -> Vec<String> {
+        let (oldest_column, latest_column, replaced_column) = self
+            .ivm_value_columns
+            .clone()
+            .expect("clean IVM value columns derived at ensure");
+        vec![
+            format!(
+                "INSERT INTO {ns}.clean_versions \
+                 SELECT table_id, partition_desc, version, commit_op, timestamp, snapshot, pinned \
+                 FROM {ns}.partition_info"
+            ),
+            format!(
+                "INSERT INTO {ns}.clean_oldest \
+                 SELECT table_id, partition_desc, MIN(timestamp) AS {oldest_column} \
+                 FROM {ns}.clean_versions GROUP BY table_id, partition_desc"
+            ),
+            format!(
+                "INSERT INTO {ns}.clean_latest \
+                 SELECT table_id, partition_desc, MAX(timestamp) AS {latest_column} \
+                 FROM {ns}.clean_versions GROUP BY table_id, partition_desc"
+            ),
+            format!(
+                "INSERT INTO {ns}.clean_replaced \
+                 SELECT table_id, partition_desc, MAX(timestamp) AS {replaced_column} \
+                 FROM {ns}.clean_versions \
+                 WHERE commit_op IN ('CompactionCommit', 'UpdateCommit') \
+                 GROUP BY table_id, partition_desc"
+            ),
+            format!(
+                "INSERT INTO {ns}.clean_unknown \
+                 SELECT DISTINCT table_id, partition_desc FROM {ns}.clean_versions \
+                 WHERE timestamp IS NULL"
+            ),
+        ]
+    }
+
+    /// Refresh the stats views and read candidates from them. The
+    /// aggregate statements execute upstream-first (the versions sink
+    /// refreshes on the first one, the rest are window checks), then
+    /// one join over the small per-partition aggregates applies the
+    /// same shape as the SQL scan.
+    #[cfg(feature = "ivm")]
+    async fn scan_stats_ivm(&self) -> Result<Vec<StatsRow>> {
+        let ns = self.checked_namespace()?;
+        let (oldest_column, latest_column, replaced_column) = self
+            .ivm_value_columns
+            .clone()
+            .ok_or_else(|| invalid("clean IVM views not ensured"))?;
+        let executor = self.ivm_executor();
+        for statement in self.ivm_statements(&ns) {
+            executor
+                .execute(&statement)
+                .await
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+        let session = self
+            .ivm_session
+            .as_ref()
+            .expect("clean IVM session ensured");
+        let sql = format!(
+            "SELECT o.table_id, o.partition_desc, o.{oldest_column} AS oldest, \
+                    l.{latest_column} AS latest, \
+                    u.table_id IS NULL AS times_known, \
+                    r.{replaced_column} AS replaced, t.properties \
+             FROM {ns}.clean_oldest o \
+             JOIN {ns}.clean_latest l \
+               ON l.table_id = o.table_id AND l.partition_desc = o.partition_desc \
+             LEFT JOIN {ns}.clean_replaced r \
+               ON r.table_id = o.table_id AND r.partition_desc = o.partition_desc \
+             LEFT JOIN {ns}.clean_unknown u \
+               ON u.table_id = o.table_id AND u.partition_desc = o.partition_desc \
+             JOIN {ns}.table_info t ON t.table_id = o.table_id \
+             WHERE t.table_namespace <> {}",
+            sql_string(&self.namespace)
+        );
+        let mut rows = Vec::new();
+        for batch in session.sql(&sql).await?.collect().await? {
+            for i in 0..batch.num_rows() {
+                let row = Row(&batch, i);
+                rows.push(StatsRow {
+                    table_id: row.text("table_id")?,
+                    partition_desc: row.text("partition_desc")?,
+                    oldest: opt_i64(&row, "oldest")?,
+                    latest: opt_i64(&row, "latest")?,
+                    times_known: matches!(
+                        row.value("times_known")?,
+                        ScalarValue::Boolean(Some(true))
+                    ),
+                    replaced: opt_i64(&row, "replaced")?,
+                    properties: row.text("properties")?,
+                });
+            }
+        }
+        Ok(rows)
+    }
+
+    #[cfg(feature = "ivm")]
+    async fn scan_candidates_ivm(&self, _now_ms: i64) -> Result<Vec<StatsRow>> {
+        self.scan_stats_ivm().await
+    }
+
+    #[cfg(not(feature = "ivm"))]
+    async fn scan_candidates_ivm(&self, _now_ms: i64) -> Result<Vec<StatsRow>> {
+        Err(invalid("IVM feature is not enabled"))
     }
 }
 

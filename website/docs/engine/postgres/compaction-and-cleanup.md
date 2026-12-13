@@ -110,6 +110,7 @@ lakesoul background_maintenance \
 | `--partitions-per-tick` | `100` | Maximum distinct partitions processed per cleanup tick |
 | `--partition-ttl` | off | Also drop partitions whose table property `partition.ttl` has expired |
 | `--compaction-discovery` | `ivm` | `ivm` maintains expanded mirror views (heads, snapshot refs, file ops, readiness, active files) incrementally and reads candidates from them; `sql` replays the mirror JSON in one full scan per tick. Any IVM failure falls back to `sql`, then to per-partition discovery |
+| `--cleanup-discovery` | `ivm` | Partition-cleanup discovery backend: `ivm` maintains per-partition timestamp aggregates over the mirror incrementally; `sql` scans the mirror stats per tick; `legacy` scans and plans against source PostgreSQL directly. Any failure falls back to the next backend |
 | `--shadow` | off | Preview cleanup decisions and skip compaction; no metadata or objects change |
 | `--metrics-addr` | — | Prometheus listener (`LAKESOUL_MAINTENANCE_METRICS_ADDR`) |
 | `--discovery` | inferred | `static` or `kubernetes`; inferred from `--distributed-workers` |
@@ -166,6 +167,13 @@ queue row; a failed delete leaves the row queued for the next tick.
 history window that precede a qualifying `UpdateCommit` or `CompactionCommit`.
 In the same transaction the cleaner enqueues eligible file paths and removes
 the retired metadata. Existing discard rows keep their original timestamps.
+Candidates and plans are computed from the metadata mirror selected by
+`--cleanup-discovery`: the IVM backend maintains oldest/latest/replacement
+timestamp aggregates per partition incrementally and evaluates the retention
+windows against them each tick, then reads the candidate partition's version
+log from the mirror. Applying a plan revalidates it against source PostgreSQL
+in the same transaction, so mirror lag can only cause a replan. The mirror
+tables' own cleanup still runs on the source-PG path.
 
 **Partition TTL.** With `--partition-ttl`, a partition whose latest version is
 older than its table property `partition.ttl` (days) is dropped as a whole.

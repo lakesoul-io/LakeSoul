@@ -338,15 +338,30 @@ pub(super) fn sql_string(value: &str) -> String {
 /// table provided, so fallback planning and per-refresh registrations
 /// never collide with the coordinator's executor session.
 #[cfg(feature = "ivm")]
-type DiscoveryRegistrations = std::sync::Arc<
+pub(super) type DiscoveryRegistrations = std::sync::Arc<
     std::sync::Mutex<Vec<(String, Arc<dyn datafusion::catalog::TableProvider>)>>,
 >;
 
 #[cfg(feature = "ivm")]
-struct DiscoverySessionFactory {
+pub(super) struct DiscoverySessionFactory {
     config: SessionConfig,
     namespace: String,
     registrations: DiscoveryRegistrations,
+}
+
+#[cfg(feature = "ivm")]
+impl DiscoverySessionFactory {
+    pub(super) fn new(
+        config: SessionConfig,
+        namespace: String,
+        registrations: DiscoveryRegistrations,
+    ) -> Self {
+        Self {
+            config,
+            namespace,
+            registrations,
+        }
+    }
 }
 
 #[cfg(feature = "ivm")]

@@ -214,7 +214,8 @@ async fn read_plan(
             )
             .await?
             .get::<_, bool>(0);
-    let active_readers = vector && has_active_readers(tx, table_id, lease_check_at).await?;
+    let active_readers =
+        vector && has_active_readers(tx, table_id, lease_check_at).await?;
     let ids: Vec<_> = versions
         .iter()
         .flat_map(|v| v.snapshot.iter().copied())

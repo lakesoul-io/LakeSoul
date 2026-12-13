@@ -6643,7 +6643,7 @@ fn test_clean_mirror_sql_plan_matches_source_pg_plan() {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let session = factory.create_local_session().unwrap();
-        let discovery = MirrorCleanDiscovery::new(
+        let mut discovery = MirrorCleanDiscovery::new(
             session,
             source.clone(),
             "lakesoul_meta".into(),
@@ -6675,6 +6675,23 @@ fn test_clean_mirror_sql_plan_matches_source_pg_plan() {
         );
         assert_eq!(mirror_plan.versions(), &[1]);
         assert_eq!(mirror_plan.paths(), &["old".to_string()]);
+
+        // IVM mode: bootstrap the stats views, then the incremental
+        // scan must propose the same candidate and plan identically.
+        discovery.ensure_ivm_views(&source).await?;
+        let ivm_candidates = discovery.scan_candidates(now_ms, 100, false).await?;
+        assert!(
+            ivm_candidates.contains(&candidate),
+            "IVM scan must propose the history candidate: {ivm_candidates:?}"
+        );
+        let ivm_plan = discovery.plan(&candidate, now_ms, 100).await?;
+        let PlanResult::Ready(ivm_plan) = ivm_plan else {
+            panic!("IVM-mode plan must be ready");
+        };
+        assert!(
+            ivm_plan.same_plan(&pg_plan),
+            "IVM-mode plan {ivm_plan:?} != pg plan {pg_plan:?}"
+        );
         source.drop_table(&name, "default").await?;
         Ok(())
     });
