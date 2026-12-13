@@ -413,6 +413,12 @@ async fn apply_delta(
     round_index: usize,
 ) -> Result<()> {
     let lake = format!("lakesoul.{namespace}");
+    // Every delta row carries a fresh key (round-based line numbers and
+    // partkeys), so INSERT OR REPLACE is exact here — and it matters: a
+    // plain INSERT into a keyed table pays an `InsertOnly` uniqueness
+    // check that scans every existing key (measured 2,479 ms vs 26 ms for
+    // 1,000 rows at SF10, and ~150 s at SF100).  The delta write is not
+    // what this benchmark measures.
     let dated = |from: &str,
                  partkey: &str,
                  orderkey: &str,
@@ -421,7 +427,7 @@ async fn apply_delta(
                  commit: &str,
                  receipt: &str| {
         format!(
-            "INSERT INTO {lake}.lineitem \
+            "INSERT OR REPLACE INTO {lake}.lineitem \
              SELECT {orderkey}, {partkey} AS l_partkey, \
                     {suppkey} AS l_suppkey, {round} AS l_linenumber, \
                     10.00 AS l_quantity, 1000.00 AS l_extendedprice, \
@@ -490,7 +496,7 @@ async fn apply_delta(
         )],
         Delta::OrdersWithDelayedLineitem => vec![
             format!(
-                "INSERT INTO {lake}.orders \
+                "INSERT OR REPLACE INTO {lake}.orders \
                  SELECT 900000000 + {round} * 100000 \
                           + row_number() over (order by c_custkey), \
                         1, 'O', 1000.00, DATE '1993-08-01', '1-URGENT', \
@@ -499,7 +505,7 @@ async fn apply_delta(
                        ORDER BY c_custkey LIMIT {rows}) c"
             ),
             format!(
-                "INSERT INTO {lake}.lineitem \
+                "INSERT OR REPLACE INTO {lake}.lineitem \
                  SELECT 900000000 + {round} * 100000 \
                           + row_number() over (order by c_custkey) \
                           AS l_orderkey, \
@@ -537,7 +543,7 @@ async fn apply_delta(
         )],
         Delta::LineitemFranceGermany => vec![lineitem(
             &format!(
-                "SELECT o.o_orderkey, min(s.s_suppkey) AS s_suppkey                  FROM {lake}.orders o                  JOIN {lake}.customer c ON c.c_custkey = o.o_custkey                  JOIN {lake}.nation cn ON cn.n_nationkey = c.c_nationkey                  JOIN {lake}.nation sn ON sn.n_name IN ('FRANCE', 'GERMANY')                  JOIN {lake}.supplier s ON s.s_nationkey = sn.n_nationkey                  WHERE (cn.n_name = 'FRANCE' AND sn.n_name = 'GERMANY')                     OR (cn.n_name = 'GERMANY' AND sn.n_name = 'FRANCE')                  GROUP BY o.o_orderkey LIMIT {rows}"
+                "SELECT o.o_orderkey, CASE WHEN cn.n_name = 'FRANCE' THEN g.s_suppkey ELSE f.s_suppkey END AS s_suppkey FROM (SELECT o_orderkey, o_custkey FROM {lake}.orders LIMIT 200000) o JOIN {lake}.customer c ON c.c_custkey = o.o_custkey JOIN {lake}.nation cn ON cn.n_nationkey = c.c_nationkey CROSS JOIN (SELECT min(s.s_suppkey) AS s_suppkey FROM {lake}.supplier s JOIN {lake}.nation sn ON sn.n_nationkey = s.s_nationkey WHERE sn.n_name = 'GERMANY') g CROSS JOIN (SELECT min(s.s_suppkey) AS s_suppkey FROM {lake}.supplier s JOIN {lake}.nation sn ON sn.n_nationkey = s.s_nationkey WHERE sn.n_name = 'FRANCE') f WHERE cn.n_name IN ('FRANCE', 'GERMANY') LIMIT {rows}"
             ),
             "o.o_orderkey",
             "o.s_suppkey",
@@ -555,7 +561,7 @@ async fn apply_delta(
             "1995-06-01",
         )],
         Delta::LineitemMail1994 => vec![format!(
-            "INSERT INTO {lake}.lineitem              SELECT o.o_orderkey, 1 AS l_partkey, 1 AS l_suppkey,                     {round} AS l_linenumber, 10.00 AS l_quantity,                     1000.00 AS l_extendedprice, 0.06 AS l_discount,                     0.02 AS l_tax, 'R' AS l_returnflag, 'F' AS l_linestatus,                     DATE '1994-02-01' AS l_shipdate,                     DATE '1994-02-02' AS l_commitdate,                     DATE '1994-02-03' AS l_receiptdate,                     'DELIVER IN PERSON' AS l_shipinstruct,                     'MAIL' AS l_shipmode, 'bench' AS l_comment              FROM (SELECT o_orderkey FROM {lake}.orders LIMIT {rows}) o"
+            "INSERT OR REPLACE INTO {lake}.lineitem              SELECT o.o_orderkey, 1 AS l_partkey, 1 AS l_suppkey,                     {round} AS l_linenumber, 10.00 AS l_quantity,                     1000.00 AS l_extendedprice, 0.06 AS l_discount,                     0.02 AS l_tax, 'R' AS l_returnflag, 'F' AS l_linestatus,                     DATE '1994-02-01' AS l_shipdate,                     DATE '1994-02-02' AS l_commitdate,                     DATE '1994-02-03' AS l_receiptdate,                     'DELIVER IN PERSON' AS l_shipinstruct,                     'MAIL' AS l_shipmode, 'bench' AS l_comment              FROM (SELECT o_orderkey FROM {lake}.orders LIMIT {rows}) o"
         )],
         Delta::LineitemPromoSept1995 => vec![dated(
             &format!(
@@ -570,10 +576,10 @@ async fn apply_delta(
         )],
         Delta::PartSuppBenchGroup => vec![
             format!(
-                "INSERT INTO {lake}.part                  SELECT 900000000 + {round} * 100000 + s_suppkey,                         'bench part', 'Manufacturer#1', 'Brand#99',                         'BENCH TYPE', 49, 'SM BOX', 1.00, 'bench'                  FROM (SELECT s_suppkey FROM {lake}.supplier                        WHERE s_comment NOT LIKE '%Customer%Complaints%'                        ORDER BY s_suppkey LIMIT {rows} OFFSET {rows} * {round_index}) s"
+                "INSERT OR REPLACE INTO {lake}.part                  SELECT 900000000 + {round} * 100000 + s_suppkey,                         'bench part', 'Manufacturer#1', 'Brand#99',                         'BENCH TYPE', 49, 'SM BOX', 1.00, 'bench'                  FROM (SELECT s_suppkey FROM {lake}.supplier                        WHERE s_comment NOT LIKE '%Customer%Complaints%'                        ORDER BY s_suppkey LIMIT {rows} OFFSET {rows} * {round_index}) s"
             ),
             format!(
-                "INSERT INTO {lake}.partsupp                  SELECT 900000000 + {round} * 100000 + s_suppkey,                         s_suppkey, 1, 1.00, 'bench'                  FROM (SELECT s_suppkey FROM {lake}.supplier                        WHERE s_comment NOT LIKE '%Customer%Complaints%'                        ORDER BY s_suppkey LIMIT {rows} OFFSET {rows} * {round_index}) s"
+                "INSERT OR REPLACE INTO {lake}.partsupp                  SELECT 900000000 + {round} * 100000 + s_suppkey,                         s_suppkey, 1, 1.00, 'bench'                  FROM (SELECT s_suppkey FROM {lake}.supplier                        WHERE s_comment NOT LIKE '%Customer%Complaints%'                        ORDER BY s_suppkey LIMIT {rows} OFFSET {rows} * {round_index}) s"
             ),
         ],
     };

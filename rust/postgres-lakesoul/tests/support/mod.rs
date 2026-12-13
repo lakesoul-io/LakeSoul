@@ -248,6 +248,9 @@ where
 {
     let fault = std::env::var(FAULT_ENV).ok();
     let suite_timeout = match &fixtures {
+        // SF100 bootstraps and full recomputes are minutes each; the
+        // measured queries alone exceed an hour.
+        Fixtures::Tpch(config) if config.scale == "100" => Duration::from_secs(4 * 3600),
         Fixtures::Tpch(_) => Duration::from_secs(3600),
         // Every statement that has a scan also crosses a Flight stage, so the
         // same matrix costs more than the coordinator-only run.
@@ -832,7 +835,7 @@ impl StartupState {
             .arg("--metrics-addr")
             .arg(metrics_addr.to_string())
             .arg("--worker-threads")
-            .arg("2")
+            .arg("8")
             .arg("--max-connections")
             .arg("16")
             .arg("--max-queries-per-user")

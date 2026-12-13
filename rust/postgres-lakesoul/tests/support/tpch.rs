@@ -30,6 +30,23 @@ use super::{StartupState, bounded};
 pub const TPCH_GENERATOR: &str = "tpchgen-rs@7490bbd";
 /// Generator partitions per table for the default PR workload.
 pub const TPCH_GENERATOR_PARTS: usize = 4;
+
+/// Hash buckets for the fixture at this scale.  SF100 writes with eight
+/// buckets so the keyed writer sorts eight partitions in parallel (with
+/// the default two, every large write is bottlenecked on two streams);
+/// smaller scales keep the historical two.
+fn fixture_hash_buckets(scale: &str) -> usize {
+    if scale == "100" { 8 } else { TPCH_HASH_BUCKETS }
+}
+
+/// Generator partitions for the fixture at this scale (see above).
+fn fixture_generator_parts(scale: &str) -> usize {
+    if scale == "100" {
+        8
+    } else {
+        TPCH_GENERATOR_PARTS
+    }
+}
 /// Hash buckets for the primary-key layouts.
 pub const TPCH_HASH_BUCKETS: usize = 2;
 
@@ -62,8 +79,12 @@ impl TpchConfig {
             None | Some("0.1") => "0.1",
             Some("1") => "1",
             Some("10") => "10",
+            Some("100") => "100",
             Some(other) => {
-                bail!("{} must be exactly 0.1, 1 or 10; got {other:?}", SCALE_ENV)
+                bail!(
+                    "{} must be exactly 0.1, 1, 10 or 100; got {other:?}",
+                    SCALE_ENV
+                )
             }
         };
         let layout = match env_value(LAYOUT_ENV)?.as_deref() {
@@ -101,7 +122,8 @@ fn scale_literal(scale: &str) -> Result<&'static str> {
         "0.1" => Ok("0.1"),
         "1" => Ok("1.0"),
         "10" => Ok("10.0"),
-        other => bail!("TPC-H scale must be 0.1, 1 or 10; got {other:?}"),
+        "100" => Ok("100.0"),
+        other => bail!("TPC-H scale must be 0.1, 1, 10 or 100; got {other:?}"),
     }
 }
 
@@ -110,7 +132,8 @@ fn scale_tenths(scale: &str) -> Result<u64> {
         "0.1" => Ok(1),
         "1" => Ok(10),
         "10" => Ok(100),
-        other => bail!("TPC-H scale must be 0.1, 1 or 10; got {other:?}"),
+        "100" => Ok(1000),
+        other => bail!("TPC-H scale must be 0.1, 1, 10 or 100; got {other:?}"),
     }
 }
 
@@ -226,8 +249,8 @@ impl StartupState {
         config: &TpchConfig,
     ) -> Result<()> {
         ensure!(
-            matches!(config.scale, "0.1" | "1" | "10"),
-            "TPC-H scale must be 0.1, 1 or 10; got {:?}",
+            matches!(config.scale, "0.1" | "1" | "10" | "100"),
+            "TPC-H scale must be 0.1, 1, 10 or 100; got {:?}",
             config.scale
         );
         ensure!(
@@ -243,7 +266,7 @@ impl StartupState {
         let buckets = if config.layout == "nopk" {
             "-".to_owned()
         } else {
-            TPCH_HASH_BUCKETS.to_string()
+            fixture_hash_buckets(config.scale).to_string()
         };
         let mut total_rows = 0_u64;
         let mut total_files = 0_usize;
@@ -262,7 +285,7 @@ impl StartupState {
             let parts = if matches!(spec.name, "nation" | "region") {
                 1
             } else {
-                TPCH_GENERATOR_PARTS
+                fixture_generator_parts(config.scale)
             };
             let location = format!(
                 "{}/{}/{}",
@@ -288,7 +311,7 @@ impl StartupState {
             } else {
                 format!(
                     " OPTIONS ('hashBucketNum' '{}', 'file_format' 'parquet')",
-                    TPCH_HASH_BUCKETS
+                    fixture_hash_buckets(config.scale)
                 )
             };
             let create = format!(
@@ -321,14 +344,40 @@ impl StartupState {
                 "{insert_keyword} lakesoul.{}.{} SELECT {select} FROM tpch_{}({scale}, {parts})",
                 self.namespace, spec.name, spec.name
             );
-            fixture_execute(&self.management, &insert)
-                .await
-                .with_context(|| {
-                    format!(
-                        "populate TPC-H table {} (sf={}, layout={}, parts={parts})",
-                        spec.name, config.scale, config.layout
+            // At SF100 the lineitem insert buffers its whole input in the
+            // keyed writer before sorting (~600M rows -> OOM on a 62 GiB
+            // host).  Load it in modulo slices instead; generation is
+            // repeated per slice but stays well inside the timeout.  Modulo
+            // is the only slice predicate that both partitions the table
+            // and survives the generator's filter handling: a plain
+            // `l_orderkey <= hi` upper bound pushed into the UDTF returns
+            // only the first line of each order, and `% 16` collapses to
+            // `% 8` there.
+            if config.scale == "100" && spec.name == "lineitem" && month.is_none() {
+                const SLICES: i64 = 8;
+                for slice in 0..SLICES {
+                    fixture_execute(
+                        &self.management,
+                        &format!("{insert} WHERE l_orderkey % {SLICES} = {slice}"),
                     )
-                })?;
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "populate TPC-H table {} slice {slice} (sf={}, layout={}, parts={parts})",
+                            spec.name, config.scale, config.layout
+                        )
+                    })?;
+                }
+            } else {
+                fixture_execute(&self.management, &insert)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "populate TPC-H table {} (sf={}, layout={}, parts={parts})",
+                            spec.name, config.scale, config.layout
+                        )
+                    })?;
+            }
 
             let proof = self
                 .prove_tpch_table(spec, config, month, primary_key)
@@ -361,7 +410,7 @@ impl StartupState {
             config.scale,
             config.layout,
             TPCH_GENERATOR,
-            TPCH_GENERATOR_PARTS,
+            fixture_generator_parts(config.scale),
             buckets,
             TABLES.len(),
         );
@@ -434,7 +483,7 @@ impl StartupState {
             spec.name,
             table.properties
         );
-        let expected_buckets = TPCH_HASH_BUCKETS.to_string();
+        let expected_buckets = fixture_hash_buckets(config.scale).to_string();
         match config.layout {
             "nopk" => ensure!(
                 properties.get("hashBucketNum").is_none(),
@@ -759,6 +808,7 @@ fn expected_rows(table: &str, scale: &str) -> Result<u64> {
             "0.1" => 600_572,
             "1" => 6_001_215,
             "10" => 59_986_052,
+            "100" => 600_037_902,
             other => bail!("TPC-H lineitem cardinality for unsupported scale {other:?}"),
         },
         other => bail!("unknown TPC-H table {other}"),
