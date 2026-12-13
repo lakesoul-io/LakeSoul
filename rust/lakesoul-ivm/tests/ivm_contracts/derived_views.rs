@@ -7530,13 +7530,6 @@ fn q02_schema(name: &str) -> SchemaRef {
     Arc::new(Schema::new(fields))
 }
 
-fn q02_batch(name: &str, rows: &[Vec<(&str, i64, &str)>]) -> RecordBatch {
-    // rows: (string cell, int cell, string cell2) packed per table below via
-    // dedicated builders in the test through q02_rows.
-    let _ = (name, rows);
-    unreachable!()
-}
-
 fn q02_rows(schema: SchemaRef, ints: Vec<Vec<i64>>, strs: Vec<Vec<&str>>) -> RecordBatch {
     let mut columns: Vec<Arc<dyn Array>> = Vec::new();
     let mut ints = ints.into_iter();
@@ -7854,5 +7847,586 @@ async fn semi_join_with_min_cost_equality_is_maintained() {
                 "M4".to_string()
             ),
         ]
+    );
+}
+
+fn q11_partsupp_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("pk", DataType::Int64, false),
+        Field::new("sk", DataType::Int64, false),
+        Field::new("avail", DataType::Int64, false),
+        Field::new("cost", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn q11_partsupp_batch(rows: &[(i64, i64, i64, i64, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        q11_partsupp_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.3))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.4))),
+        ],
+    )
+    .unwrap()
+}
+
+fn q11_simple_schema(pairs: &[(&str, DataType)]) -> SchemaRef {
+    let mut fields: Vec<Field> = pairs
+        .iter()
+        .map(|(name, data_type)| Field::new(*name, data_type.clone(), false))
+        .collect();
+    fields.push(Field::new(CHANGE_COLUMN, DataType::Utf8, false));
+    Arc::new(Schema::new(fields))
+}
+
+async fn read_q11_mv(runtime: &IvmRuntime, mv: &IvmTable) -> Vec<(i64, i64)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(mv)))
+        .unwrap();
+    let batches = context
+        .sql("select pk, value from mv order by pk")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let pks = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let vals = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((pks.value(row), vals.value(row)));
+        }
+    }
+    rows
+}
+
+/// The Q11 shape: a grouped aggregate whose HAVING compares against an
+/// uncorrelated scalar aggregate subquery over a join.
+#[test_log::test(tokio::test)]
+async fn having_aggregate_with_scalar_subquery_is_maintained() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let partsupp = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q11_ps_{suffix}"),
+                table_path(&dir, "q11_ps"),
+                q11_partsupp_schema(),
+            )
+            .with_primary_keys(vec!["pk".to_string(), "sk".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let supplier = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q11_s_{suffix}"),
+                table_path(&dir, "q11_s"),
+                q11_simple_schema(&[("sk", DataType::Int64), ("nk", DataType::Int64)]),
+            )
+            .with_primary_keys(vec!["sk".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let nation = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q11_n_{suffix}"),
+                table_path(&dir, "q11_n"),
+                q11_simple_schema(&[
+                    ("nk", DataType::Int64),
+                    ("nm", DataType::Utf8),
+                    ("rk", DataType::Int64),
+                ]),
+            )
+            .with_primary_keys(vec!["nk".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("pk", DataType::Int64, false),
+        Field::new("value", DataType::Int64, true),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q11_mv_{suffix}"),
+                table_path(&dir, "q11_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["pk".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT ps.pk AS pk, SUM(ps.cost * ps.avail) AS value \
+         FROM {} ps, {} s, {} n \
+         WHERE s.sk = ps.sk AND s.nk = n.nk AND n.nm = 'GERMANY' \
+         GROUP BY ps.pk \
+         HAVING SUM(ps.cost * ps.avail) > (SELECT SUM(ps2.cost * ps2.avail) * 0.0001 \
+           FROM {} ps2, {} s2, {} n2 \
+           WHERE s2.sk = ps2.sk AND s2.nk = n2.nk AND n2.nm = 'GERMANY')",
+        mv.table_name,
+        partsupp.table_name,
+        supplier.table_name,
+        nation.table_name,
+        partsupp.table_name,
+        supplier.table_name,
+        nation.table_name
+    );
+
+    nation
+        .append_batch(
+            runtime.client(),
+            q02_rows(
+                q02_schema("nation"),
+                vec![vec![10, 20], vec![1, 1]],
+                vec![vec!["GERMANY", "FRANCE"], vec!["insert", "insert"]],
+            ),
+        )
+        .await
+        .unwrap();
+    supplier
+        .append_batch(
+            runtime.client(),
+            q02_rows(
+                q11_simple_schema(&[("sk", DataType::Int64), ("nk", DataType::Int64)]),
+                vec![vec![100, 200], vec![10, 20]],
+                vec![vec!["insert", "insert"]],
+            ),
+        )
+        .await
+        .unwrap();
+    partsupp
+        .append_batch(
+            runtime.client(),
+            q11_partsupp_batch(&[
+                (1, 100, 10, 10, "insert"),
+                (1, 200, 5, 10, "insert"),
+                (2, 100, 10, 100, "insert"),
+            ]),
+        )
+        .await
+        .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(read_q11_mv(runtime, &mv).await, vec![(1, 100), (2, 1000)]);
+
+    // Zeroing part 2's Germany supply drops it under the threshold (and
+    // shrinks the threshold itself).
+    partsupp
+        .append_batch(
+            runtime.client(),
+            q11_partsupp_batch(&[(2, 100, 0, 100, "insert")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(read_q11_mv(runtime, &mv).await, vec![(1, 100)]);
+}
+
+fn q15_lineitem_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("ok", DataType::Int64, false),
+        Field::new("ln", DataType::Int64, false),
+        Field::new("sk", DataType::Int64, false),
+        Field::new("price", DataType::Int64, false),
+        Field::new("disc", DataType::Int64, false),
+        Field::new("ship", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn q15_lineitem_batch(rows: &[(i64, i64, i64, i64, i64, i64, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        q15_lineitem_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.3))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.4))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.5))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.6))),
+        ],
+    )
+    .unwrap()
+}
+
+async fn read_q15_mv(runtime: &IvmRuntime, mv: &IvmTable) -> Vec<(i64, String, i64)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(mv)))
+        .unwrap();
+    let batches = context
+        .sql("select sk, nm, total from mv order by sk")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let sks = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let nms = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let totals = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                sks.value(row),
+                nms.value(row).to_string(),
+                totals.value(row),
+            ));
+        }
+    }
+    rows
+}
+
+/// The Q15 shape: a WITH-view aggregate whose rows must equal the maximum
+/// over that same aggregate (a scalar subquery in the view's filter).
+#[test_log::test(tokio::test)]
+async fn view_filtered_by_its_own_maximum_is_maintained() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let lineitem = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q15_l_{suffix}"),
+                table_path(&dir, "q15_l"),
+                q15_lineitem_schema(),
+            )
+            .with_primary_keys(vec!["ok".to_string(), "ln".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let supplier = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q15_s_{suffix}"),
+                table_path(&dir, "q15_s"),
+                q11_simple_schema(&[("sk", DataType::Int64), ("nm", DataType::Utf8)]),
+            )
+            .with_primary_keys(vec!["sk".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("sk", DataType::Int64, false),
+        Field::new("nm", DataType::Utf8, false),
+        Field::new("total", DataType::Int64, true),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q15_mv_{suffix}"),
+                table_path(&dir, "q15_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["sk".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} \
+         WITH revenue AS (\
+           SELECT l.sk AS supplier_no, SUM(l.price - l.disc) AS total_revenue \
+           FROM {} l \
+           WHERE l.ship >= 9500 AND l.ship < 9600 \
+           GROUP BY l.sk) \
+         SELECT s.sk, s.nm, r.total_revenue AS total \
+         FROM {} s, revenue r \
+         WHERE s.sk = r.supplier_no \
+           AND r.total_revenue = (SELECT max(total_revenue) FROM revenue)",
+        mv.table_name, lineitem.table_name, supplier.table_name
+    );
+
+    supplier
+        .append_batch(
+            runtime.client(),
+            q02_rows(
+                q11_simple_schema(&[("sk", DataType::Int64), ("nm", DataType::Utf8)]),
+                vec![vec![100, 200]],
+                vec![vec!["SuppA", "SuppB"], vec!["insert", "insert"]],
+            ),
+        )
+        .await
+        .unwrap();
+    lineitem
+        .append_batch(
+            runtime.client(),
+            q15_lineitem_batch(&[
+                (1, 1, 100, 1000, 100, 9500, "insert"),
+                (1, 2, 100, 100, 0, 9500, "insert"),
+                (2, 1, 200, 500, 0, 9500, "insert"),
+            ]),
+        )
+        .await
+        .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_q15_mv(runtime, &mv).await,
+        vec![(100, "SuppA".to_string(), 1000)]
+    );
+
+    // Supplier 200 overtakes the maximum; supplier 100 drops out.
+    lineitem
+        .append_batch(
+            runtime.client(),
+            q15_lineitem_batch(&[(2, 2, 200, 800, 0, 9500, "insert")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_q15_mv(runtime, &mv).await,
+        vec![(200, "SuppB".to_string(), 1300)]
+    );
+}
+
+fn q22_customer_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("ck", DataType::Int64, false),
+        Field::new("phone", DataType::Utf8, false),
+        Field::new("bal", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn q22_customer_batch(rows: &[(i64, &str, i64, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        q22_customer_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.3))),
+        ],
+    )
+    .unwrap()
+}
+
+fn q22_orders_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("ok", DataType::Int64, false),
+        Field::new("ck", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn q22_orders_batch(rows: &[(i64, i64, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        q22_orders_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.2))),
+        ],
+    )
+    .unwrap()
+}
+
+async fn read_q22_mv(runtime: &IvmRuntime, mv: &IvmTable) -> Vec<(String, i64, i64)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(mv)))
+        .unwrap();
+    let batches = context
+        .sql("select cntrycode, numcust, totacctbal from mv order by cntrycode")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let codes = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let counts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let totals = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                codes.value(row).to_string(),
+                counts.value(row),
+                totals.value(row),
+            ));
+        }
+    }
+    rows
+}
+
+/// The Q22 shape: an uncorrelated scalar average in a WHERE filter over the
+/// same source, decorrelated as a left anti join under a grouped aggregate.
+#[test_log::test(tokio::test)]
+async fn aggregate_over_scalar_filtered_anti_join_is_maintained() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let customer = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q22_c_{suffix}"),
+                table_path(&dir, "q22_c"),
+                q22_customer_schema(),
+            )
+            .with_primary_keys(vec!["ck".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let orders = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q22_o_{suffix}"),
+                table_path(&dir, "q22_o"),
+                q22_orders_schema(),
+            )
+            .with_primary_keys(vec!["ok".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("cntrycode", DataType::Utf8, false),
+        Field::new("numcust", DataType::Int64, false),
+        Field::new("totacctbal", DataType::Int64, true),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q22_mv_{suffix}"),
+                table_path(&dir, "q22_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["cntrycode".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT substr(c.phone, 1, 2) AS cntrycode, COUNT(*) AS numcust, SUM(c.bal) AS totacctbal \
+         FROM {} c \
+         WHERE substr(c.phone, 1, 2) IN ('13', '31') \
+           AND c.bal > (SELECT avg(c2.bal) FROM {} c2 \
+             WHERE c2.bal > 0 AND substr(c2.phone, 1, 2) IN ('13', '31')) \
+           AND c.ck NOT IN (SELECT o.ck FROM {} o) \
+         GROUP BY cntrycode",
+        mv.table_name, customer.table_name, customer.table_name, orders.table_name
+    );
+
+    customer
+        .append_batch(
+            runtime.client(),
+            q22_customer_batch(&[
+                (1, "13-1", 100, "insert"),
+                (2, "31-1", 300, "insert"),
+                (3, "13-2", 500, "insert"),
+                (4, "99-1", 10000, "insert"),
+                (5, "13-3", -50, "insert"),
+            ]),
+        )
+        .await
+        .unwrap();
+    orders
+        .append_batch(runtime.client(), q22_orders_batch(&[(1, 5, "insert")]))
+        .await
+        .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_q22_mv(runtime, &mv).await,
+        vec![("13".to_string(), 1, 500)]
+    );
+
+    // The new customer's balance raises the average and itself qualifies.
+    customer
+        .append_batch(
+            runtime.client(),
+            q22_customer_batch(&[(6, "31-9", 1000, "insert")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_q22_mv(runtime, &mv).await,
+        vec![("13".to_string(), 1, 500), ("31".to_string(), 1, 1000)]
+    );
+
+    // An order for customer 3 removes it through the anti join.
+    orders
+        .append_batch(runtime.client(), q22_orders_batch(&[(2, 3, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_q22_mv(runtime, &mv).await,
+        vec![("31".to_string(), 1, 1000)]
     );
 }

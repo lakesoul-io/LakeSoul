@@ -2329,6 +2329,13 @@ pub(super) fn join_input<'a>(
                 node = &inner.input;
             }
             LogicalPlan::Filter(predicate) => {
+                // A HAVING-style filter over an aggregate carries its scalar
+                // subquery in the predicate; that is the aggregate step's
+                // own analysis (the having-lookup path), not a side filter
+                // this join can render.  Cut the whole side as a step.
+                if crate::sql::aggregates::has_scalar_subquery(&predicate.predicate) {
+                    return Err(derived_source_error("a join side", plan));
+                }
                 filter =
                     Some(combine_filter(filter, render_filter(&predicate.predicate)?));
                 node = &predicate.input;
