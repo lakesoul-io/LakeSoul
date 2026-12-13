@@ -2849,6 +2849,10 @@ async fn sql_vector_search_multi_file_bucket() {
         .execute_upsert(make_batch(&ids[..200], &first))
         .await
         .unwrap();
+    // Preserve the original two-publication fixture: explicitly drain after
+    // each data commit so the second file is a real index delta, not part of a
+    // different one-shot training sample.
+    maintain_vector_indices(&client, table_name).await;
     table
         .execute_upsert(make_batch(&ids[200..], &second))
         .await
