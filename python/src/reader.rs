@@ -82,7 +82,7 @@ async fn resolve_vector_shards(
         file_urls,
         vector_columns,
         |view| {
-            let segments: Vec<SegmentEntry> = view
+            let mut segments: Vec<SegmentEntry> = view
                 .segments
                 .iter()
                 .map(|segment| SegmentEntry {
@@ -95,6 +95,16 @@ async fn resolve_vector_shards(
                     birth_version: segment.birth_version,
                 })
                 .collect();
+            // ResolvedIndex has no commit-level coverage field. For modern
+            // commits, carry that list once on a transient descriptor for the
+            // native reader's uncovered-file fallback. Legacy commits retain
+            // their per-segment coverage.
+            if let Some(coverage) = view.covered_files.as_deref()
+                && !coverage.is_empty()
+                && let Some(segment) = segments.first_mut()
+            {
+                segment.data_files = coverage.iter().map(|file| file.path.clone()).collect();
+            }
             serde_json::to_value(&segments).ok()
         },
     )

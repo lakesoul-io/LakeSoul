@@ -1526,11 +1526,13 @@ pub(crate) fn segments_with_coverage(
     view: &IndexCommitView<VectorSegmentEntry>,
 ) -> (Vec<SegmentEntry>, Vec<(String, u64)>) {
     let coverage: Vec<(String, u64)> = match view.covered_files.as_deref() {
-        Some(files) => files
+        Some(files) if !files.is_empty() => files
             .iter()
             .map(|file| (file.path.clone(), file.birth_version))
             .collect(),
-        None => {
+        // Empty commit coverage is the legacy sentinel: older and synthetic
+        // views may carry file names only on their segment descriptors.
+        _ => {
             let mut merged: std::collections::BTreeMap<String, u64> =
                 std::collections::BTreeMap::new();
             for segment in &view.segments {

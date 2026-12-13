@@ -908,9 +908,41 @@ fn vector_configs_with_shard_ratio(
     configs
 }
 
-/// Assert that the table's vector index is committed: the
-/// `_vector_index/vec` tree contains at least one segment file (the
-/// control plane row is committed by the metadata catalog).
+/// Explicitly run the verified maintenance API for a test table. This is the
+/// same proof-publishing path used by the deferred vector maintenance service;
+/// keep these calls at the exact test write point rather than hiding them in a
+/// generic SQL or table-write helper.
+async fn maintain_vector_indices_with_primary_keys(
+    client: &MetaDataClient,
+    table_name: &str,
+    primary_keys: &[&str],
+) {
+    let table = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .expect("test table exists");
+    let primary_keys = primary_keys
+        .iter()
+        .map(|column| (*column).to_string())
+        .collect::<Vec<_>>();
+    crate::vector_maintenance::maintain_verified_vector_indexes(
+        &client,
+        &table.table_id,
+        &primary_keys,
+        &std::collections::HashMap::new(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn maintain_vector_indices(client: &MetaDataClient, table_name: &str) {
+    maintain_vector_indices_with_primary_keys(client, table_name, &["id"]).await;
+}
+
+/// Assert that the vector index is committed after the test explicitly drained
+/// deferred maintenance: the `_vector_index/vec` tree contains at least one
+/// segment file (the control plane row is committed by the metadata catalog).
 fn assert_vector_index_built(table_name: &str) {
     assert_column_index_built(table_name, "vec");
 }
@@ -1057,9 +1089,10 @@ async fn sql_vector_search_end_to_end() {
     .await
     .unwrap();
 
-    // 2. Write 200 vectors — the index is auto-built after commit. Use a
-    //    deterministic seed: the recall assertion below must not depend on the
-    //    random draw (see `seeded_vectors`).
+    // 2. Commit 200 vectors. The write path does not publish vector indexes;
+    // explicitly drain deferred maintenance below before exercising ANN SQL.
+    // Use a deterministic seed: the recall assertion must not depend on the
+    // random draw (see `seeded_vectors`).
     let n = 200u64;
     let vectors = seeded_vectors(n as usize, 7);
     let ids: Vec<u64> = (0..n).collect();
@@ -1070,10 +1103,12 @@ async fn sql_vector_search_end_to_end() {
         .execute_upsert(batch)
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 
     // 4. Query through SQL.
-    let ctx = crate::create_lakesoul_session_ctx(client, &default_args()).unwrap();
+    let ctx =
+        crate::create_lakesoul_session_ctx(client.clone(), &default_args()).unwrap();
     let query = [0.1f32, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, 0.8];
     let q = query
         .iter()
@@ -1164,8 +1199,8 @@ async fn sql_vector_search_end_to_end() {
         "cosine_distance must fall back:\n{explain}"
     );
 
-    // 7. An incremental write auto-builds delta segments: vectors written
-    //    afterwards become searchable.
+    // 7. An incremental data write stays deferred. Explicit worker catch-up
+    // publishes the delta segment so those later vectors become searchable.
     let more = random_vectors(100);
     let more_ids: Vec<u64> = (200..300).collect();
     let more_batch = make_batch(&more_ids, &more);
@@ -1175,6 +1210,7 @@ async fn sql_vector_search_end_to_end() {
         .execute_upsert(more_batch)
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
 
     let probe = more[7].clone();
     let pq = probe
@@ -1235,6 +1271,7 @@ async fn sql_vector_search_with_where_and_nprobe() {
         .execute_upsert(batch)
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 
     // A session with a custom nprobe option.
@@ -1571,12 +1608,11 @@ async fn sql_create_table_stores_file_format_option() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sql_full_chain_insert_auto_builds_index() {
+async fn sql_full_chain_insert_uses_explicit_maintenance() {
     // Full SQL chain: CREATE EXTERNAL TABLE (declaring the vector index
-    // through OPTIONS) -> INSERT OR REPLACE -> the auto index build must seal a
-    // LATEST manifest, EXPLAIN must pick LakeSoulVectorSearchExec, and the
-    // search must return rows.  `FLOAT[]` maps to List<Float32>, so this
-    // exercises the native Float32 index path.
+    // through OPTIONS) -> INSERT OR REPLACE -> explicitly drain the deferred
+    // worker -> EXPLAIN must pick LakeSoulVectorSearchExec, and search must
+    // return rows. `FLOAT[]` maps to List<Float32>, exercising the native path.
     let client = Arc::new(MetaDataClient::from_env().await.unwrap());
     let table_name = "vec_sql_chain_f32";
     let _ = client.drop_table(table_name, "default").await;
@@ -1611,6 +1647,7 @@ async fn sql_full_chain_insert_auto_builds_index() {
 
     // The index must be committed (a LATEST manifest per shard), and the
     // data column stored as Float32 lists (SQL FLOAT -> Float32).
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
     let stored = stored_vec_column_type(&ctx, table_name).await;
     assert!(
@@ -1654,7 +1691,8 @@ async fn sql_full_chain_insert_auto_builds_index() {
         "ids must come from the inserted batch: {ids:?}"
     );
 
-    // An incremental SQL insert is auto-indexed too (delta build).
+    // An incremental SQL insert is data-only; explicitly drain the worker
+    // before checking that the new delta is searchable.
     let insert2_sql = format!(
         "INSERT OR REPLACE INTO \"lakesoul\".default.{table_name}
          SELECT CAST(100 + g.value AS BIGINT),
@@ -1667,6 +1705,7 @@ async fn sql_full_chain_insert_auto_builds_index() {
         .collect()
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     let probe: Vec<f32> = [
         (0f64).sin() as f32,
         (50f64).cos() as f32,
@@ -1707,8 +1746,8 @@ async fn sql_full_chain_insert_auto_builds_index() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sql_insert_float64_vectors_converted_to_f32_before_indexing() {
     // SQL `DOUBLE[]` maps to List<Float64>: the rows stay Float64 on disk,
-    // and the auto index build converts them to Float32 (the index and its
-    // search math are float32). Without the conversion this write fails.
+    // and explicit deferred maintenance converts them to Float32 for the
+    // vector index and its search math.
     let client = Arc::new(MetaDataClient::from_env().await.unwrap());
     let table_name = "vec_sql_chain_f64";
     let _ = client.drop_table(table_name, "default").await;
@@ -1748,6 +1787,7 @@ async fn sql_insert_float64_vectors_converted_to_f32_before_indexing() {
             if matches!(f.data_type(), DataType::Float64)),
         "DOUBLE[] column should be stored as List<Float64>, got {stored:?}"
     );
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 
     let query = [0.1f32, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, 0.8];
@@ -1821,9 +1861,8 @@ async fn deferred_writes_publish_index_and_stay_queryable() {
         .await
         .unwrap();
 
-    // The unit-test fixture drains the deferred maintenance inline; each write
-    // must leave a published, queryable index instead of relying on the
-    // removed inline auto-build in the writer.
+    // Test writes are still data-only. Drain the production worker explicitly
+    // after each commit so this test can verify deferred catch-up and queries.
     let mut id = 0u64;
     let mut write = |n: usize| {
         let vectors = random_vectors(n);
@@ -1831,7 +1870,12 @@ async fn deferred_writes_publish_index_and_stay_queryable() {
         id += n as u64;
         let batch = make_batch(&ids, &vectors);
         let table = crate::lakesoul_table::LakeSoulTable::for_name(table_name);
-        Box::pin(async move { table.await.unwrap().execute_upsert(batch).await.unwrap() })
+        let table_name = table_name.to_string();
+        let client = Arc::clone(&client);
+        Box::pin(async move {
+            table.await.unwrap().execute_upsert(batch).await.unwrap();
+            maintain_vector_indices(&client, &table_name).await;
+        })
     };
     write(100).await;
     write(10).await;
@@ -1841,11 +1885,12 @@ async fn deferred_writes_publish_index_and_stay_queryable() {
         !gens.is_empty() && gens.iter().all(|g| *g >= 1),
         "deferred maintenance must publish an index: {gens:?}"
     );
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn incremental_writes_auto_rebuild_when_delta_ratio_exceeded() {
+async fn deferred_worker_rebuilds_when_delta_ratio_is_exceeded() {
     use crate::tests::create_table_with_vector_index;
 
     let client = Arc::new(MetaDataClient::from_env().await.unwrap());
@@ -1853,8 +1898,8 @@ async fn incremental_writes_auto_rebuild_when_delta_ratio_exceeded() {
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);
 
-    // Aggressive ratio: two incremental writes of ~10% drift already
-    // exceed it, so the third write must trigger a full rebuild.
+    // Aggressive ratio: two incremental writes of ~10% drift exceed it, so
+    // the next explicit worker catch-up should trigger a full shard rebuild.
     let mut configs = vector_configs();
     configs[0].management.rebuild_mode = "auto".to_string();
     configs[0].management.max_delta_ratio = 0.05;
@@ -1875,7 +1920,12 @@ async fn incremental_writes_auto_rebuild_when_delta_ratio_exceeded() {
         id += n as u64;
         let batch = make_batch(&ids, &vectors);
         let table = crate::lakesoul_table::LakeSoulTable::for_name(table_name);
-        Box::pin(async move { table.await.unwrap().execute_upsert(batch).await.unwrap() })
+        let table_name = table_name.to_string();
+        let client = Arc::clone(&client);
+        Box::pin(async move {
+            table.await.unwrap().execute_upsert(batch).await.unwrap();
+            maintain_vector_indices(&client, &table_name).await;
+        })
     };
     let mut stored = Vec::new();
     write(100, &mut stored).await;
@@ -1950,7 +2000,12 @@ async fn rebuild_mode_none_never_rebuilds() {
         let ids: Vec<u64> = (0..n).collect();
         let batch = make_batch(&ids, &vectors);
         let table = crate::lakesoul_table::LakeSoulTable::for_name(table_name);
-        Box::pin(async move { table.await.unwrap().execute_upsert(batch).await.unwrap() })
+        let table_name = table_name.to_string();
+        let client = Arc::clone(&client);
+        Box::pin(async move {
+            table.await.unwrap().execute_upsert(batch).await.unwrap();
+            maintain_vector_indices(&client, &table_name).await;
+        })
     };
 
     // A whole sequence of equal-sized writes must never bump the
@@ -1976,8 +2031,8 @@ async fn manual_rebuild_vector_index_rebuilds_all_shards() {
     let _ = client.drop_table(table_name, "default").await;
     clean_table_dir(table_name);
 
-    // Disable auto rebuild so the manual call is the only way generations
-    // bump.
+    // Disable ratio-triggered worker rebuild so the explicit manual rebuild is
+    // the only operation in this test that bumps the generation.
     let mut configs = vector_configs();
     configs[0].management.rebuild_mode = "none".to_string();
     let builder = LakeSoulIOConfigBuilder::new()
@@ -1998,13 +2053,14 @@ async fn manual_rebuild_vector_index_rebuilds_all_shards() {
         offset += 50;
         let batch = make_batch(&ids, &vectors);
         table.execute_upsert(batch).await.unwrap();
+        maintain_vector_indices(&client, table_name).await;
     }
     assert!(
         latest_generations(&client, table_name)
             .await
             .iter()
             .all(|g| *g == 1),
-        "no auto rebuild expected: {:?}",
+        "ratio-triggered worker maintenance must not rebuild: {:?}",
         latest_generations(&client, table_name).await
     );
 
@@ -2101,7 +2157,12 @@ async fn cluster_skew_triggers_rebuild_even_when_shard_ratio_is_low() {
         let ids: Vec<u64> = (start_id..start_id + vectors.len() as u64).collect();
         let batch = make_batch(&ids, &vectors);
         let table = crate::lakesoul_table::LakeSoulTable::for_name(table_name);
-        Box::pin(async move { table.await.unwrap().execute_upsert(batch).await.unwrap() })
+        let table_name = table_name.to_string();
+        let client = Arc::clone(&client);
+        Box::pin(async move {
+            table.await.unwrap().execute_upsert(batch).await.unwrap();
+            maintain_vector_indices(&client, &table_name).await;
+        })
     };
 
     // w1: 160 vectors spread evenly over the 4 anchors (40 per cluster).
@@ -2221,7 +2282,12 @@ async fn uniform_growth_does_not_trigger_per_cluster_rebuild_before_ratio() {
         let ids: Vec<u64> = (start_id..start_id + vectors.len() as u64).collect();
         let batch = make_batch(&ids, &vectors);
         let table = crate::lakesoul_table::LakeSoulTable::for_name(table_name);
-        Box::pin(async move { table.await.unwrap().execute_upsert(batch).await.unwrap() })
+        let table_name = table_name.to_string();
+        let client = Arc::clone(&client);
+        Box::pin(async move {
+            table.await.unwrap().execute_upsert(batch).await.unwrap();
+            maintain_vector_indices(&client, &table_name).await;
+        })
     };
 
     // Base 160, then three even writes of 40 (10 per cluster each):
@@ -2330,6 +2396,7 @@ async fn sql_vector_search_non_integer_primary_keys() {
         .execute_upsert(batch)
         .await
         .unwrap();
+    maintain_vector_indices_with_primary_keys(&client, table_name, &["tenant"]).await;
     assert_vector_index_built(table_name);
 
     let ctx = exact_rerank_ctx(client);
@@ -2413,6 +2480,8 @@ async fn sql_vector_search_non_integer_primary_keys() {
         .execute_upsert(batch)
         .await
         .unwrap();
+    maintain_vector_indices_with_primary_keys(&client, table_name, &["id", "tenant"])
+        .await;
     assert_vector_index_built(table_name);
 
     let ctx = exact_rerank_ctx(client);
@@ -2486,6 +2555,7 @@ async fn sql_vector_search_index_only_ordering() {
         .execute_upsert(make_batch(&ids, &vectors))
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 
     // Upsert the first 50 keys; row 0's new vector is exactly the query, so
@@ -2501,6 +2571,7 @@ async fn sql_vector_search_index_only_ordering() {
         .execute_upsert(make_batch(&updated_ids, &updated))
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
 
     let mut merged = vectors.clone();
     for (index, vector) in updated.iter().enumerate() {
@@ -2631,6 +2702,7 @@ async fn sql_vector_search_ip_index_only_ordering() {
         .execute_upsert(make_batch(&ids, &vectors))
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 
     let query = [0.1f32, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, 0.8];
@@ -2707,6 +2779,7 @@ async fn sql_vector_search_limit_offset_returns_the_exact_slice() {
         .execute_upsert(make_batch(&ids, &vectors))
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 
     let query = [0.1f32, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, 0.8];
@@ -2780,6 +2853,7 @@ async fn sql_vector_search_multi_file_bucket() {
         .execute_upsert(make_batch(&ids[200..], &second))
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 
     let ctx = crate::create_lakesoul_session_ctx(client, &default_args()).unwrap();
@@ -2865,6 +2939,7 @@ async fn sql_vector_search_multi_file_upsert_uses_newest_version() {
         .execute_upsert(make_batch(&ids, &updated))
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 
     let ctx = crate::create_lakesoul_session_ctx(client, &default_args()).unwrap();
@@ -2939,6 +3014,7 @@ async fn sql_vector_search_projects_extra_columns() {
         .execute_upsert(make_batch_with_tag(&ids, &vectors, &tags))
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 
     let ctx = crate::create_lakesoul_session_ctx(client, &default_args()).unwrap();
@@ -3062,6 +3138,7 @@ async fn sql_vector_search_filter_narrows_probe() {
         .execute_upsert(make_batch_with_tag(&ids, &vectors, &tags))
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 
     let ctx = crate::create_lakesoul_session_ctx(client, &default_args()).unwrap();
@@ -3502,6 +3579,7 @@ async fn sql_vector_search_range_partitioned_table() {
         .execute_upsert(make_partitioned_vector_batch(&parts, &ids, &vectors))
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     // A partitioned table builds one index per partition, so look for the
     // segments anywhere below the table root.
     {
@@ -3654,6 +3732,7 @@ async fn sql_vector_search_partitioned_index_ordering_projects_partition_columns
         .execute_upsert(make_partitioned_vector_batch(&parts, &ids, &vectors))
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
 
     let ctx = crate::create_lakesoul_session_ctx(client, &default_args()).unwrap();
     ctx.sql("SET lakesoul_vector_search.nprobe = 4")
@@ -3765,6 +3844,7 @@ async fn sql_vector_batch_ip_metric() {
         .execute_upsert(make_batch_int64(&ids, &vectors))
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 
     let ctx = crate::create_lakesoul_session_ctx(client, &default_args()).unwrap();
@@ -3864,10 +3944,10 @@ async fn sql_vector_search_multi_column_fusion() {
     .await
     .unwrap();
 
-    // 2. Write 200 rows; each column's index is auto-built after commit.
-    //    `vec_b` is an affine transform of `vec_a` (and `query_b` of
-    //    `query_a`), so both columns rank the same rows and the fused
-    //    recall assertions stay stable.
+    // 2. Commit 200 rows. Explicit deferred catch-up publishes both vector
+    // columns. `vec_b` is an affine transform of `vec_a` (and `query_b` of
+    // `query_a`), so both columns rank the same rows and the fused recall
+    // assertions stay stable.
     let n = 200u64;
     let vec_a = seeded_vectors(n as usize, 7);
     let transform = |value: f32| 0.5 * value + 0.05;
@@ -3883,6 +3963,7 @@ async fn sql_vector_search_multi_column_fusion() {
         .execute_upsert(batch)
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert_column_index_built(table_name, "vec_a");
     assert_column_index_built(table_name, "vec_b");
 
@@ -4003,6 +4084,7 @@ async fn sql_vector_search_multi_column_fusion_independent_columns() {
         .execute_upsert(batch)
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert_column_index_built(table_name, "vec_a");
     assert_column_index_built(table_name, "vec_b");
 
@@ -4128,6 +4210,7 @@ async fn sql_vector_search_multi_column_fusion_ip() {
         .execute_upsert(batch)
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert_column_index_built(table_name, "vec_a");
     assert_column_index_built(table_name, "vec_b");
 
@@ -4362,6 +4445,7 @@ async fn vector_search_covers_files_the_index_does_not_cover() {
     .await
     .unwrap();
     assert!(built > 0, "the deferred build must index batch A");
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 
     // Batch B: new keys 60..80 and an update of key 5, all near the query.
@@ -4569,6 +4653,7 @@ async fn sql_vector_search_defers_payload_reads() {
         .execute_upsert(batch)
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 
     let query = [0.1f32, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, 0.8];
@@ -4705,6 +4790,7 @@ async fn sql_vector_search_with_filter_above_scan_reads_payload_once() {
         .execute_upsert(batch)
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 
     let query = [0.3f32, 0.1, -0.4, 0.2, 0.5, -0.6, 0.7, -0.8];
@@ -4787,6 +4873,7 @@ async fn drop_vector_index_removes_shards_and_declaration() {
     let ids: Vec<u64> = (0..100).collect();
     let batch = make_batch(&ids, &vectors);
     table.execute_upsert(batch).await.unwrap();
+    maintain_vector_indices(&client, table_name).await;
 
     let catalog = client.vector_index_catalog();
     let prefix = std::env::current_dir()
@@ -4947,6 +5034,7 @@ async fn drop_vector_index_partitioned_table_uses_partition_dirs() {
         .execute_upsert(make_partitioned_vector_batch(&parts, &ids, &vectors))
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
 
     let prefix = std::env::current_dir()
         .unwrap()
@@ -5068,6 +5156,7 @@ async fn drop_vector_index_keep_declaration_can_rebuild() {
         .execute_upsert(make_batch(&ids, &vectors))
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
 
     let report = table
         .drop_vector_index(crate::vector_index::DropVectorIndexOptions {
@@ -5140,6 +5229,7 @@ async fn drop_table_cleans_vector_index_control_plane() {
         .execute_upsert(make_batch(&ids, &vectors))
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
 
     let catalog = client.vector_index_catalog();
     let prefix = std::env::current_dir()
@@ -5182,6 +5272,7 @@ async fn drop_table_cleans_vector_index_control_plane() {
         .execute_upsert(make_batch(&ids, &vectors))
         .await
         .unwrap();
+    maintain_vector_indices(&client, table_name).await;
     assert!(
         !catalog.list_shards_under(&prefix).await.unwrap().is_empty(),
         "recreated table must build a fresh index"

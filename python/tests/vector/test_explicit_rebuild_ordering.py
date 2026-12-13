@@ -2,17 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Explicit rebuilds must rank newer data files above older versions.
+"""Explicit vector builds must rank newer data files above older versions.
 
 The LakeSoul vector builder assigns a source rank to every data file in the
 order it receives them, and the reader keeps the highest-rank version of a
-primary key.  The explicit build/rebuild path (``build_vector_index``) rebuilds
-a shard from its active file list once the delta/base drift crosses
-``max_delta_ratio``; if it re-sorts that list before rebuilding, the ranks no
-longer follow commit order, so stale vectors can beat the current ones and
-recall drops with every rebuild.  Regression for the ordering fix in
-``lakesoul._lib.vector``.  Writes are deferred-only, so each round publishes
-the index explicitly.
+primary key. If an explicit build re-sorts the active file list before
+building, the ranks no longer follow commit order, so stale vectors can beat
+the current ones and recall drops. This test verifies the explicit
+``build_vector_index`` path after every deferred data write.
 
 Requires a live PostgreSQL metadata store; the local file:// store keeps the
 test self-contained.
@@ -59,9 +56,9 @@ def _batch(ids: np.ndarray, vectors: np.ndarray) -> pa.Table:
     )
 
 
-def test_inline_rebuild_keeps_commit_order() -> None:
+def test_explicit_build_keeps_commit_order() -> None:
     catalog = _catalog()
-    table_name = "py_inline_rebuild_order"
+    table_name = "py_explicit_build_order"
     table_path = f"/tmp/lakesoul_test/{table_name}"
     try:
         catalog.drop_table(table_name, if_exists=True)
@@ -84,8 +81,8 @@ def test_inline_rebuild_keeps_commit_order() -> None:
                 "total_bits": 7,
                 "metric": "L2",
                 "rebuild_mode": "auto",
-                # Any delta crosses the ratio, so every inline write rebuilds
-                # the shard from its complete active file list.
+                # Any delta crosses the threshold when the explicit build
+                # compacts the shard from its complete active file list.
                 "max_delta_ratio": 1e-6,
             }
         ],
@@ -114,7 +111,7 @@ def test_inline_rebuild_keeps_commit_order() -> None:
                 for row in range(UPDATES)
             ]
             assert hits == updated.tolist(), (
-                f"round {round_index + 1}: stale versions won the rebuild; "
+                f"round {round_index + 1}: stale versions won the explicit build; "
                 f"hits={hits} updated={updated.tolist()}"
             )
     finally:

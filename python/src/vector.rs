@@ -513,7 +513,7 @@ fn run_shard_vector_index(
                     // primary key.  Never re-sort here: the metadata list is
                     // commit-ordered, while sorting scrambles the ranks so a
                     // stale vector can beat the current one (observed as a
-                    // steady recall drop with every inline rebuild).
+                    // steady recall drop after repeated rebuilds).
                     all_files.extend(new_files.iter().cloned());
                     let mut seen = HashSet::new();
                     all_files.retain(|file| seen.insert(file.clone()));

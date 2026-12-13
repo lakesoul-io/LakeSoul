@@ -86,6 +86,19 @@ impl Fixture {
             .execute_upsert(batch)
             .await
             .unwrap();
+        crate::vector_maintenance::maintain_verified_vector_indexes(
+            &client,
+            &client
+                .get_table_info_by_table_name(&name, "default")
+                .await
+                .unwrap()
+                .unwrap()
+                .table_id,
+            &["id".to_string()],
+            &HashMap::new(),
+        )
+        .await
+        .unwrap();
         let context = crate::create_lakesoul_session_ctx(
             client.clone(),
             &crate::cli::CoreArgs {

@@ -74,10 +74,9 @@ def write_lakesoul(
 
     from lakesoul.daft.index_build import _is_lakesoul_table
 
-    # Fail before writing/committing if an auto-build cannot be satisfied
-    # (e.g. a vector_index_columns property without a usable primary key).
-    # Placeholder/fake tables (unit tests) are skipped; the post-commit
-    # auto-build applies the same guard.
+    # Fail before writing/committing if text auto-maintenance cannot be
+    # satisfied. Vector maintenance is deferred and its explicit builders
+    # validate their own configuration.
     if auto_build_vector_index and _is_lakesoul_table(table):
         table._require_index_writable()
 

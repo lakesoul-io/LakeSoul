@@ -156,7 +156,8 @@ fn updated_table_sql_reuses_locator_namespace() {
                     payload BIGINT NOT NULL\
                  ) STORED AS LAKESOUL LOCATION '{}' \
                  OPTIONS ('vector_index_columns' '{vector_option}', \
-                          'hashBucketNum' '1', 'file_format' 'vortex')",
+                          'vector_maintenance' '{{\"mode\":\"legacy\"}}', \
+                           'hashBucketNum' '1', 'file_format' 'vortex')",
                 location.display(),
             ))
             .await
@@ -169,6 +170,12 @@ fn updated_table_sql_reuses_locator_namespace() {
                 .await
                 .unwrap()
                 .unwrap();
+            assert!(
+                !lakesoul_datafusion::vector_maintenance::balanced_policy_enabled(
+                    &info.properties
+                ),
+                "the locator reuse test requires the legacy (non-verified) candidate fallback"
+            );
             let table = LakeSoulTable::try_new_with_client_and_table_info(
                 Arc::clone(&client),
                 info.clone(),
@@ -183,6 +190,14 @@ fn updated_table_sql_reuses_locator_namespace() {
                 ))
                 .await
                 .unwrap();
+            lakesoul_datafusion::vector_maintenance::maintain_verified_vector_indexes(
+                &client,
+                &info.table_id,
+                &["id".to_string()],
+                &std::collections::HashMap::new(),
+            )
+            .await
+            .unwrap();
             // A legacy key-only query caches a lazy-capable snapshot. That
             // cache entry must own an exact CID pin even after collect returns;
             // the old executor kept only its parsed shard handle here.
@@ -216,6 +231,14 @@ fn updated_table_sql_reuses_locator_namespace() {
                 .execute_upsert(batch(UPDATED_START, UPDATED_END, true))
                 .await
                 .unwrap();
+            lakesoul_datafusion::vector_maintenance::maintain_verified_vector_indexes(
+                &client,
+                &info.table_id,
+                &["id".to_string()],
+                &std::collections::HashMap::new(),
+            )
+            .await
+            .unwrap();
 
             let catalog = client.vector_index_catalog();
             let prefixes = catalog.list_shards_under(&info.table_path).await.unwrap();

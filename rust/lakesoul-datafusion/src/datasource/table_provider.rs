@@ -1127,8 +1127,9 @@ impl LakeSoulTableProvider {
 
         // The `vector_index_columns` option declares vector indexes at
         // creation time (JSON array, as in the Python SDK); it is validated
-        // against the schema and stored as a table property so writes
-        // auto-build the indexes.
+        // against the schema and stored as a table property; the vector
+        // index is published by the deferred maintenance worker or an
+        // explicit build, not by the data write.
         // Table-factory options arrive with a `format.` prefix (like
         // `format.use_cdc`); accept both forms.
         let vector_index_columns = cmd
@@ -1382,8 +1383,8 @@ impl LakeSoulTableProvider {
         });
         // The object-store options captured on the session (`fs.s3a.*`, …)
         // must reach the table's io config: stores built outside the session
-        // runtime — the vector search scan's native reader and the vector
-        // index auto-build after a commit — construct them from this map.
+        // runtime — the vector search scan's native reader and deferred
+        // vector-index maintenance worker — construct them from this map.
         let object_store_options =
             LakeSoulProviderOptions::from_session(session_state).object_store_options;
         let io_config = create_io_config_builder_from_table_info(

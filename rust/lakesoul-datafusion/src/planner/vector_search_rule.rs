@@ -392,10 +392,9 @@ fn table_has_vector_index(
             .get("lakesoul_cdc_change_column")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|column| !column.is_empty());
-        // An inline (non-worker-owned) CDC table still builds its index in the
-        // write call, and the candidate path drops tombstones. Only the
-        // worker-owned shapes refuse to publish for CDC tables, so only those
-        // must keep the exact sort.
+        // Deferred worker-owned CDC tables have no published index and keep
+        // the exact sort. Legacy or explicitly built indexes continue through
+        // the candidate path, which applies tombstone visibility.
         let worker_owned = properties
             .get("vector_index_maintenance")
             .and_then(serde_json::Value::as_str)

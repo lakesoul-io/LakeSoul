@@ -2161,50 +2161,6 @@ pub async fn maintain_indexes(
     ));
     text_build.await?;
 
-    // Unit tests have no maintenance worker process.  Run the worker's verified
-    // catch-up synchronously so a write followed by a query exercises the real
-    // deferred publication path (catch-up + LIRE) instead of waiting for a
-    // daemon.  This block is compiled out of production binaries.
-    #[cfg(test)]
-    if crate::vector_index::parse_vector_index_from_table_properties(
-        &fresh_info.properties,
-    )
-    .map(|configs| !configs.is_empty())
-    .unwrap_or(false)
-    {
-        let table_id = fresh_info.table_id.clone();
-        let primary_keys = primary_keys.to_vec();
-        let object_store_options = (*object_store_options).clone();
-        let touched: Vec<String> = (*index_files).keys().cloned().collect();
-        let client = Arc::clone(client);
-        let maintenance = tokio::task::spawn_blocking(move || {
-            lakesoul_io::session::GLOBAL_RUNTIME.block_on(
-                crate::vector_maintenance::maintain_verified_vector_partitions(
-                    &client,
-                    &table_id,
-                    &primary_keys,
-                    &object_store_options,
-                    &touched,
-                ),
-            )
-        })
-        .await;
-        // Deferred maintenance is derived state: a failed index publication
-        // must never turn a committed data write into a failure.
-        match maintenance {
-            Ok(Ok(_)) => {}
-            Ok(Err(report)) => {
-                warn!(
-                    table_name,
-                    "test vector maintenance did not publish: {report}"
-                );
-            }
-            Err(error) => {
-                warn!(table_name, "test vector maintenance task failed: {error}");
-            }
-        }
-    }
-
     Ok(())
 }
 

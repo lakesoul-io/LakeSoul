@@ -1634,6 +1634,12 @@ async fn vector_table_functions_respect_rls_and_column_grants() -> Result<()> {
                 ))
                 .await
                 .context("vector-rls: insert rows")?;
+            // Publish through the trusted metadata connection. Alice and Bob
+            // still run their queries through the tenant authorization path.
+            ensure!(
+                h.catch_up_vector_index(&rls_table).await? > 0,
+                "vector-rls: maintenance must publish the fixture index"
+            );
             alice
                 .batch_execute(&format!(
                     "ALTER TABLE {rls_table} ENABLE ROW LEVEL SECURITY"
@@ -1713,6 +1719,10 @@ async fn vector_table_functions_respect_rls_and_column_grants() -> Result<()> {
                 ))
                 .await
                 .context("vector-target: insert row")?;
+            ensure!(
+                h.catch_up_vector_index(&target_table).await? > 0,
+                "vector-target: maintenance must publish the fixture index"
+            );
 
             // Connect after every ACL/policy change: a new connection loads a
             // fresh ACL view, while an existing one may keep the five-second

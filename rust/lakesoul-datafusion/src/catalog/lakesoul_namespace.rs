@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::{Debug, Formatter};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use datafusion::catalog::SchemaProvider;
@@ -49,10 +49,10 @@ struct CachedTableProvider {
     provider: Arc<dyn TableProvider>,
 }
 
-type TableProviderCache = Mutex<HashMap<(String, String, usize), CachedTableProvider>>;
-
-static TABLE_PROVIDER_CACHE: LazyLock<TableProviderCache> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Default)]
+pub(super) struct TableProviderCache {
+    entries: Mutex<HashMap<(String, String, usize), CachedTableProvider>>,
+}
 
 const TABLE_PROVIDER_CACHE_ENTRIES: usize = 256;
 
@@ -88,49 +88,55 @@ fn provider_options_fingerprint(options: &LakeSoulProviderOptions) -> String {
     )
 }
 
-fn cached_table_provider(
-    namespace: &str,
-    name: &str,
-    table_info: &TableInfo,
-    provider_options: &str,
-    client: usize,
-) -> Option<Arc<dyn TableProvider>> {
-    let cache = TABLE_PROVIDER_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let entry = cache.get(&(namespace.to_string(), name.to_string(), client))?;
-    if &entry.table_info != table_info
-        || entry.provider_options != provider_options
-        || entry.client != client
-    {
-        return None;
+impl TableProviderCache {
+    fn get(
+        &self,
+        namespace: &str,
+        name: &str,
+        table_info: &TableInfo,
+        provider_options: &str,
+        client: usize,
+    ) -> Option<Arc<dyn TableProvider>> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = entries.get(&(namespace.to_string(), name.to_string(), client))?;
+        if &entry.table_info != table_info
+            || entry.provider_options != provider_options
+            || entry.client != client
+        {
+            return None;
+        }
+        Some(Arc::clone(&entry.provider))
     }
-    Some(Arc::clone(&entry.provider))
-}
 
-fn store_table_provider(
-    namespace: &str,
-    name: &str,
-    table_info: TableInfo,
-    provider_options: String,
-    client: usize,
-    provider: Arc<dyn TableProvider>,
-) {
-    let mut cache = TABLE_PROVIDER_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if cache.len() >= TABLE_PROVIDER_CACHE_ENTRIES {
-        cache.clear();
+    fn store(
+        &self,
+        namespace: &str,
+        name: &str,
+        table_info: TableInfo,
+        provider_options: String,
+        client: usize,
+        provider: Arc<dyn TableProvider>,
+    ) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if entries.len() >= TABLE_PROVIDER_CACHE_ENTRIES {
+            entries.clear();
+        }
+        entries.insert(
+            (namespace.to_string(), name.to_string(), client),
+            CachedTableProvider {
+                table_info,
+                provider_options,
+                client,
+                provider,
+            },
+        );
     }
-    cache.insert(
-        (namespace.to_string(), name.to_string(), client),
-        CachedTableProvider {
-            table_info,
-            provider_options,
-            client,
-            provider,
-        },
-    );
 }
 
 /// A [`SchemaProvider`] that query from LakeSoul metadata.
@@ -140,6 +146,7 @@ pub struct LakeSoulNamespace {
     namespace: String,
     /// Namespace/table view backing the synchronous listing methods.
     snapshot: Arc<CatalogSnapshot>,
+    table_provider_cache: Arc<TableProviderCache>,
     /// PostgreSQL schema this view resolves. `public` uses the shared
     /// namespace snapshot; a custom schema is PG-only and has no
     /// `table_name_id` rows.
@@ -177,6 +184,22 @@ impl LakeSoulNamespace {
         namespace: &str,
         snapshot: Arc<CatalogSnapshot>,
     ) -> Self {
+        Self::with_snapshot_and_provider_cache(
+            meta_data_client_ref,
+            provider_options,
+            namespace,
+            snapshot,
+            Arc::new(TableProviderCache::default()),
+        )
+    }
+
+    pub(super) fn with_snapshot_and_provider_cache(
+        meta_data_client_ref: MetaDataClientRef,
+        provider_options: LakeSoulProviderOptions,
+        namespace: &str,
+        snapshot: Arc<CatalogSnapshot>,
+        table_provider_cache: Arc<TableProviderCache>,
+    ) -> Self {
         debug!(
             "LakeSoulNamespace::new - Creating new namespace: {}",
             namespace
@@ -186,6 +209,7 @@ impl LakeSoulNamespace {
             provider_options,
             namespace: namespace.to_string(),
             snapshot,
+            table_provider_cache,
             pg_schema: PUBLIC_PG_SCHEMA.to_string(),
             schema_tables: Mutex::new(BTreeSet::new()),
             schema_domains: Mutex::new(HashMap::new()),
@@ -209,6 +233,7 @@ impl LakeSoulNamespace {
             provider_options,
             namespace: namespace.to_string(),
             snapshot,
+            table_provider_cache: Arc::new(TableProviderCache::default()),
             pg_schema: schema.to_string(),
             schema_tables: Mutex::new(tables.into_iter().collect()),
             schema_domains: Mutex::new(domains.into_iter().collect()),
@@ -533,7 +558,7 @@ impl SchemaProvider for LakeSoulNamespace {
         let options_fingerprint =
             cache_enabled.then(|| provider_options_fingerprint(&self.provider_options));
         if let Some(options) = options_fingerprint.as_deref()
-            && let Some(provider) = cached_table_provider(
+            && let Some(provider) = self.table_provider_cache.get(
                 &self.namespace,
                 &name,
                 table.table_info().as_ref(),
@@ -557,7 +582,7 @@ impl SchemaProvider for LakeSoulNamespace {
             .await
             .map_err(|e| DataFusionError::External(e.into_boxed_error()))?;
         if let Some(options) = options_fingerprint {
-            store_table_provider(
+            self.table_provider_cache.store(
                 &self.namespace,
                 &name,
                 table.table_info().as_ref().clone(),

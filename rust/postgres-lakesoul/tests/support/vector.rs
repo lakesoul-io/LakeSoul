@@ -17,13 +17,15 @@ use datafusion::arrow::array::{Array, Float32Array, Int64Array, ListArray};
 use datafusion::arrow::record_batch::RecordBatch;
 use lakesoul_common::IndexKind;
 use lakesoul_datafusion::index::store_for_files;
+use lakesoul_datafusion::vector_maintenance::maintain_verified_vector_indexes;
 use lakesoul_io::index::prefix::shard_index_prefix;
-use lakesoul_vector::rabitq::segment::read_segment_full;
+use lakesoul_metadata::MetaDataClient;
+use lakesoul_vector::rabitq::segment::{parse_pack_segment_ref, read_segment_full};
 use lakesoul_vector::{IndexHeader, IndexStore, Metric};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use super::{
-    OPERATION_TIMEOUT, StartupState, bounded, ensure_eq, management_execute,
+    Harness, OPERATION_TIMEOUT, StartupState, bounded, ensure_eq, management_execute,
     management_row_count,
 };
 
@@ -44,7 +46,7 @@ const SEED: u64 = 42;
 
 /// Corpus table without an index: the exact search oracle.
 pub const PLAIN_TABLE: &str = "vector_plain";
-/// Corpus table with one auto-built, committed IVF+RaBitQ index.
+/// Corpus table with one explicitly built, committed IVF+RaBitQ index.
 pub const ANN_TABLE: &str = "vector_ann";
 /// Fixed-value table for codec, distance and NULL cases (no index).
 pub const VALUES_TABLE: &str = "vector_values";
@@ -71,6 +73,42 @@ pub fn corpus_vector(id: usize) -> [f32; DIM] {
         0.25,
         -0.25,
     ]
+}
+
+impl Harness {
+    /// Run one verified maintenance pass after the caller has published data.
+    pub async fn catch_up_vector_index(&self, table: &str) -> Result<usize> {
+        catch_up_vector_index(&self.state.meta, &self.lake_namespace, table).await
+    }
+}
+
+async fn catch_up_vector_index(
+    client: &MetaDataClient,
+    namespace: &str,
+    table: &str,
+) -> Result<usize> {
+    bounded(OPERATION_TIMEOUT, "publish verified vector index", async {
+        let info = client
+            .get_table_info_by_table_name(table, namespace)
+            .await
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or_else(|| {
+                format!("vector fixture table {namespace}.{table} is missing")
+            })?;
+        let (_, primary_keys) =
+            lakesoul_metadata::transfusion::parse_table_info_partitions(&info.partitions);
+        maintain_verified_vector_indexes(
+            client,
+            &info.table_id,
+            &primary_keys,
+            &HashMap::new(),
+        )
+        .await
+        .map(|report| report.published)
+        .map_err(|error| format!("{error:?}"))
+    })
+    .await
+    .with_context(|| format!("maintain vector index for {namespace}.{table}"))
 }
 
 impl StartupState {
@@ -149,9 +187,13 @@ impl StartupState {
         )?;
         let expected = corpus_rows();
         let files = self.verify_persisted(table, &expected).await?;
-        // The insert above commits the data and, for the indexed table, the
-        // auto-built index: both must be complete before this returns.
+        // The data write leaves the vector index unpublished. Run the same
+        // verified maintenance pass a worker would before starting the server.
         if indexed {
+            self.verify_no_index(table).await?;
+            let published =
+                catch_up_vector_index(&self.meta, &self.namespace, table).await?;
+            ensure_eq("published vector fixture shards", published, 1)?;
             self.verify_committed_index(table, &files).await?;
         } else {
             self.verify_no_index(table).await?;
@@ -379,7 +421,7 @@ impl StartupState {
         })
         .await?;
         let view = view.ok_or_else(|| {
-            anyhow!("{table}: the insert committed no vector index shard at {prefix}")
+            anyhow!("{table}: verified maintenance published no vector shard at {prefix}")
         })?;
 
         let header = IndexHeader::deserialize(&view.header).map_err(|error| {
@@ -411,22 +453,44 @@ impl StartupState {
         })?;
         let istore = IndexStore::new(store, prefix.clone());
 
-        let active: BTreeSet<&str> = files.iter().map(String::as_str).collect();
-        let mut covered: BTreeSet<&str> = BTreeSet::new();
+        let active: BTreeSet<&Path> = files
+            .iter()
+            .map(|file| local_file(file))
+            .collect::<Result<_>>()?;
+        let mut covered: BTreeSet<&Path> = view
+            .covered_files
+            .iter()
+            .flatten()
+            .map(|file| local_file(&file.path))
+            .collect::<Result<_>>()?;
         // Counts recorded by the commit and counts read from its payloads: the
         // two must agree.
         let mut stored_by_cluster: BTreeMap<u32, usize> = BTreeMap::new();
         let mut vectors = 0usize;
         for segment in &view.segments {
-            let path = Path::new(&prefix).join(&segment.filename);
-            let size = std::fs::metadata(&path)
+            let packed = parse_pack_segment_ref(&segment.filename);
+            let object = packed.map_or(segment.filename.as_str(), |(name, _, _)| name);
+            let path = Path::new(&prefix).join(object);
+            let object_size = std::fs::metadata(&path)
                 .with_context(|| {
                     format!(
-                        "{table}: committed segment {} does not exist",
+                        "{table}: committed object {} does not exist",
                         path.display()
                     )
                 })?
                 .len();
+            let size = if let Some((_, offset, len)) = packed {
+                ensure!(
+                    offset
+                        .checked_add(len)
+                        .is_some_and(|end| end <= object_size),
+                    "{table}: packed segment {} extends beyond its {object_size}-byte object",
+                    segment.filename
+                );
+                len
+            } else {
+                object_size
+            };
             ensure!(
                 size == segment.file_size,
                 "{table}: segment {} is {size} bytes, commit records {}",
@@ -434,12 +498,13 @@ impl StartupState {
                 segment.file_size
             );
             for covered_file in &segment.data_files {
+                let data_path = local_file(covered_file)?;
                 ensure!(
-                    active.contains(covered_file.as_str()),
+                    active.contains(data_path),
                     "{table}: segment {} claims unrelated data file {covered_file}",
                     segment.filename
                 );
-                covered.insert(covered_file.as_str());
+                covered.insert(data_path);
             }
             let stored =
                 bounded(OPERATION_TIMEOUT, "read committed index segment", async {

@@ -100,7 +100,7 @@ def test_explicit_build_publishes_vector_index_available():
             ],
             schema=schema,
         )
-        table.write_arrow(batch, auto_build_vector_index=False)
+        table.write_arrow(batch)
         result = table.build_vector_index(column="vec", nlist=8, total_bits=7)
         assert result["status"] == "ok"
 

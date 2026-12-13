@@ -204,20 +204,22 @@ impl IndexCacheEntry for CachedVectorIndex {
     }
 }
 
-/// Query-independent coverage of one immutable vector commit.  Match the
-/// basename/unknown-coverage contract in `lakesoul_common::index::pending_files`.
+/// Query-independent coverage of one immutable vector commit. Coverage is
+/// derived from the current resolved descriptor on each request, not stored in
+/// the shared payload cache: another catalog bridge may have primed that cache
+/// without the commit-level coverage that this request carries.
 #[derive(Default)]
-struct CoveredFiles {
-    names: HashSet<String>,
+struct CoveredFiles<'a> {
+    names: HashSet<&'a str>,
 }
 
-impl CoveredFiles {
-    fn from_segments(segments: &[SegmentEntry]) -> Self {
+impl<'a> CoveredFiles<'a> {
+    fn from_segments(segments: &'a [SegmentEntry]) -> Self {
         Self {
             names: segments
                 .iter()
                 .flat_map(|segment| &segment.data_files)
-                .map(|file| file.rsplit('/').next().unwrap_or(file).to_owned())
+                .map(|file| file.rsplit('/').next().unwrap_or(file.as_str()))
                 .collect(),
         }
     }
@@ -233,11 +235,6 @@ impl CoveredFiles {
             .cloned()
             .collect()
     }
-
-    fn memory_bytes(&self) -> usize {
-        self.names.capacity() * (std::mem::size_of::<String>() + 1)
-            + self.names.iter().map(String::capacity).sum::<usize>()
-    }
 }
 
 // Keep the public CachedVectorIndex shape unchanged. The private cache entry
@@ -246,7 +243,6 @@ struct LoadedVectorShard {
     index: Arc<IvfRabitqIndex>,
     commit_id: i64,
     bytes: usize,
-    covered: CoveredFiles,
     dim: usize,
     metric: Metric,
     /// Key layout the shard was built with; a cache hit must not serve a
@@ -260,7 +256,7 @@ impl IndexCacheEntry for LoadedVectorShard {
     }
 
     fn memory_bytes(&self) -> usize {
-        self.bytes + self.covered.memory_bytes() + std::mem::size_of::<Self>()
+        self.bytes + std::mem::size_of::<Self>()
     }
 }
 
@@ -370,6 +366,18 @@ async fn load_resolved_shard(
     resolved: &ResolvedIndex,
     expected_key_kind: u64,
 ) -> IoResult<Option<Arc<LoadedVectorShard>>> {
+    Ok(
+        load_resolved_shard_with_segments(store, resolved, expected_key_kind)
+            .await?
+            .map(|(shard, _segments)| shard),
+    )
+}
+
+async fn load_resolved_shard_with_segments(
+    store: &Arc<dyn ObjectStore>,
+    resolved: &ResolvedIndex,
+    expected_key_kind: u64,
+) -> IoResult<Option<(Arc<LoadedVectorShard>, Vec<SegmentEntry>)>> {
     if !resolved.is_kind(IndexKind::Vector) {
         return Err(rootcause::report!(
             "resolved index '{}' is not a vector index",
@@ -396,7 +404,7 @@ async fn load_resolved_shard(
             ));
         }
     };
-    load_shard(
+    let Some(shard) = load_shard(
         store,
         &resolved.index_prefix,
         resolved.commit_id,
@@ -408,7 +416,11 @@ async fn load_resolved_shard(
         expected_key_kind,
         None,
     )
-    .await
+    .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((shard, segments)))
 }
 
 /// Load (or take from the cache) one shard described by its typed commit
@@ -469,7 +481,6 @@ async fn load_shard(
                 if let Some(observe) = observe {
                     observe(VectorShardLoadEvent::EagerLoaderStarted);
                 }
-                let covered = CoveredFiles::from_segments(&segments);
                 // Index files are immutable: route their reads through the
                 // persistent local SSD cache.  This only wraps index loading; the
                 // session object store used for data files is left untouched.
@@ -509,7 +520,6 @@ async fn load_shard(
                     index: Arc::new(index),
                     commit_id,
                     bytes,
-                    covered,
                     dim: header.dim,
                     metric: header.metric,
                     key_kind: header.key_kind,
@@ -1464,7 +1474,8 @@ async fn search_matching_shard(
 ) -> IoResult<Option<Vec<VectorHit>>> {
     let t_load = std::time::Instant::now();
     let load_profile = std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok();
-    let Some(entry) = load_resolved_shard(store, resolved, expected_key_kind).await?
+    let Some((entry, segments)) =
+        load_resolved_shard_with_segments(store, resolved, expected_key_kind).await?
     else {
         return Ok(None);
     };
@@ -1494,13 +1505,12 @@ async fn search_matching_shard(
         );
     }
 
-    // The index is built after each commit, so a commit whose build is
-    // deferred or failed leaves newer files outside it.  A row in those files
-    // has no index entry, and narrowing to the index's keys alone would
-    // silently drop it: score them exactly and merge them in.
-    // Coverage is immutable with the pinned index commit, but the active
-    // files are request-specific and must be checked even on a cache hit.
-    let pending = entry.covered.pending(file_paths);
+    // Coverage is derived from the caller's commit descriptor, not the shared
+    // loaded-index cache. A cache hit may have been populated by a reader with
+    // an older representation that omitted commit-level coverage; that must
+    // not suppress exact scoring of this request's uncovered files.
+    let covered = CoveredFiles::from_segments(&segments);
+    let pending = covered.pending(file_paths);
     if !pending.is_empty() {
         let Some(tail) = uncovered_file_candidates(
             &pending,
@@ -1931,7 +1941,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_coverage_preserves_pending_file_contract() {
+    fn request_coverage_preserves_pending_file_contract() {
         let segments = vec![
             segment(&["s3://bucket/old/a.vortex", "file:///old/b.vortex"]),
             segment(&["a.vortex"]),
@@ -1958,7 +1968,6 @@ mod tests {
             vec!["new/c.vortex", "new/c.vortex"]
         );
         assert!(CoveredFiles::default().pending(&active).is_empty());
-        assert!(covered.memory_bytes() > 0);
     }
 
     async fn fixture() -> (Arc<dyn ObjectStore>, ResolvedIndex) {
@@ -2215,48 +2224,105 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loaded_entry_reuses_coverage_but_checks_current_active_files() {
-        let (store, resolved) = fixture().await;
-        let first = load_resolved_shard(&store, &resolved, 7)
+    async fn request_coverage_is_independent_of_cached_payload_load_order() {
+        let (store, mut resolved_without_coverage) = fixture().await;
+        let mut covered_segments: Vec<SegmentEntry> =
+            resolved_without_coverage.segments_as().unwrap();
+        for segment in &mut covered_segments {
+            segment.data_files.clear();
+        }
+        resolved_without_coverage.segments =
+            serde_json::to_value(&covered_segments).unwrap();
+
+        // Prime the shared payload cache through a compatibility caller that
+        // does not have the shard's source coverage.
+        let primed = load_resolved_shard(&store, &resolved_without_coverage, 7)
             .await
             .unwrap()
             .unwrap();
-        let second = load_resolved_shard(&store, &resolved, 7)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(Arc::ptr_eq(&first, &second));
-        assert!(first.covered.pending(&["base.vortex".into()]).is_empty());
+        let legacy_segments: Vec<SegmentEntry> =
+            resolved_without_coverage.segments_as().unwrap();
+        assert!(
+            CoveredFiles::from_segments(&legacy_segments)
+                .pending(&["base.vortex".into(), "new.vortex".into()])
+                .is_empty()
+        );
+
+        // The DataFusion/Python bridge carries the current commit's coverage
+        // on one transient descriptor. It must still be observed even when
+        // another reader loaded the same commit first.
+        let mut resolved_with_coverage = resolved_without_coverage.clone();
+        let mut segments: Vec<SegmentEntry> =
+            resolved_with_coverage.segments_as().unwrap();
+        segments[0].data_files.push("base.vortex".into());
+        resolved_with_coverage.segments = serde_json::to_value(&segments).unwrap();
+        let (cached, current_segments) =
+            load_resolved_shard_with_segments(&store, &resolved_with_coverage, 7)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(Arc::ptr_eq(&primed, &cached));
+        assert!(
+            load_resolved_shard(&store, &resolved_with_coverage, 8)
+                .await
+                .unwrap()
+                .is_none(),
+            "cache hits must still validate the requested key layout"
+        );
         assert_eq!(
-            second
-                .covered
+            CoveredFiles::from_segments(&current_segments)
                 .pending(&["base.vortex".into(), "new.vortex".into()]),
             vec!["new.vortex"]
         );
         assert!(
-            load_resolved_shard(&store, &resolved, 8)
-                .await
-                .unwrap()
-                .is_none()
+            CoveredFiles::from_segments(&current_segments)
+                .pending(&["base.vortex".into()])
+                .is_empty()
         );
 
-        let mut next = resolved.clone();
-        next.commit_id += 1;
-        next.version += 1;
-        let mut segments: Vec<SegmentEntry> = next.segments_as().unwrap();
-        for entry in &mut segments {
-            entry.data_files.push("new.vortex".into());
+        // Reverse the order: priming with coverage first cannot make a later
+        // request use stale coverage from the cached decoded payload either.
+        let (reverse_store, mut reverse_without_coverage) = fixture().await;
+        let mut reverse_segments: Vec<SegmentEntry> =
+            reverse_without_coverage.segments_as().unwrap();
+        for segment in &mut reverse_segments {
+            segment.data_files.clear();
         }
-        next.segments = serde_json::to_value(segments).unwrap();
-        let updated = load_resolved_shard(&store, &next, 7)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!Arc::ptr_eq(&first, &updated));
-        assert!(updated.covered.pending(&["new.vortex".into()]).is_empty());
+        reverse_without_coverage.segments =
+            serde_json::to_value(&reverse_segments).unwrap();
+        let mut reverse_with_coverage = reverse_without_coverage.clone();
+        let mut reverse_segments: Vec<SegmentEntry> =
+            reverse_with_coverage.segments_as().unwrap();
+        reverse_segments[0].data_files.push("base.vortex".into());
+        reverse_with_coverage.segments = serde_json::to_value(&reverse_segments).unwrap();
+        let (coverage_primed, _) =
+            load_resolved_shard_with_segments(&reverse_store, &reverse_with_coverage, 7)
+                .await
+                .unwrap()
+                .unwrap();
+        let (coverage_reused, current_segments) =
+            load_resolved_shard_with_segments(&reverse_store, &reverse_with_coverage, 7)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(Arc::ptr_eq(&coverage_primed, &coverage_reused));
         assert_eq!(
-            first.covered.pending(&["new.vortex".into()]),
+            CoveredFiles::from_segments(&current_segments)
+                .pending(&["base.vortex".into(), "new.vortex".into()]),
             vec!["new.vortex"]
+        );
+        let (_, missing_coverage_segments) = load_resolved_shard_with_segments(
+            &reverse_store,
+            &reverse_without_coverage,
+            7,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            CoveredFiles::from_segments(&missing_coverage_segments)
+                .pending(&["base.vortex".into(), "new.vortex".into()])
+                .is_empty()
         );
     }
 
@@ -2621,7 +2687,6 @@ mod tests {
                     index: Arc::new(index),
                     commit_id: 1,
                     bytes: 0,
-                    covered: CoveredFiles::default(),
                     dim: header.dim,
                     metric,
                     key_kind: header.key_kind,

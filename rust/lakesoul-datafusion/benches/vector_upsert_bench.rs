@@ -1756,8 +1756,8 @@ async fn run_case(
         "index_state": last_index_state, "memory": process_memory(), "data_preserved": true}))
 }
 
-// Separate from run_case: the API owns inline index maintenance, so this path
-// never calls write_data or auto_build_vector_index and cannot fabricate a split.
+// Separate from run_case: measure only the public deferred data-write API.
+// Index publication belongs to a separately scheduled maintenance worker.
 async fn run_execute_case(
     a: &Args,
     client: MetaDataClientRef,
@@ -1783,7 +1783,7 @@ async fn run_execute_case(
     reporter.emit(
         json!({"event": "table_created", "case": case, "table": table_name,
         "table_root": table.table_info().table_path, "metadata_create_ms": create_ms,
-        "format": "vortex", "index_maintenance": "inline", "gc_enabled": false}),
+        "format": "vortex", "index_maintenance": "deferred", "gc_enabled": false}),
     )?;
     let catalog = client.vector_index_catalog();
     let mut latest = Vec::with_capacity(a.n * a.dim);
@@ -1913,7 +1913,7 @@ async fn run_execute_case(
             "timestamp_unix_ms": unix_ms(),
             "api_ack_unix_ms": ack_unix_ms,
             "tdata_ms": null, "tindex_ms": null, "primitive_tdata_plus_tindex_ms": null,
-            "boundary": "LakeSoulTable::execute_upsert(batch) only; inline index maintenance",
+            "boundary": "LakeSoulTable::execute_upsert(batch) only; deferred vector maintenance",
             "input_rows": change.ids.len(), "overwrites": change.overwrites,
             "appends": change.ids.len() - change.overwrites,
             "logical_rows_after_success": if api_error.is_none() {
@@ -3399,7 +3399,7 @@ async fn run(a: &Args, profile_subscriber_initialized: bool) -> BenchResult<()> 
         "measurement": if a.pilot_action.is_some() { "staged-vector-only-pilot" }
         else if a.write_entry == WriteEntry::Primitive {
             "primitive-writer-metadata-plus-explicit-index-refresh"
-        } else { "whole-execute-upsert-with-inline-index-maintenance" },
+        } else { "whole-execute-upsert-with-deferred-vector-maintenance" },
         "execute_upsert_measured": a.pilot_action.is_none() && a.write_entry == WriteEntry::ExecuteUpsert,
         "vector_diagnostics_enabled": vector_diagnostics_enabled(),
         "vector_diagnostic_tracing_subscriber_initialized": profile_subscriber_initialized,

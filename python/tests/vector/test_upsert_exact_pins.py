@@ -4,7 +4,8 @@
 
 """Public SDK upsert/build/read regression for a freshly built ci-unify extension.
 
-Run against an explicitly configured local metadata database. The parent runner
+Run against the local metadata database selected by LAKESOUL_PG_* or the
+SDK's default local test configuration. The parent runner
 must set LAKESOUL_TEST_EXTENSION_SHA256 from the freshly built native artifact,
 not from a previously installed wheel. LAKESOUL_TEST_EXTENSION_BUILD_INFO may
 also pin the exact new build-info string; its source commit must match HEAD.
@@ -116,23 +117,50 @@ def _require_current_extension() -> None:
     assert reported and head.startswith(reported.group(1)), (actual, head)
 
 
+def _metadata_connection_settings() -> tuple[str, str, str]:
+    """Mirror Rust SDK metadata connection precedence for read-only psql probes."""
+    default_url = (
+        "jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtype=unspecified"
+    )
+    default_username = "lakesoul_test"
+    default_password = "lakesoul_test"
+    config_path = os.environ.get("lakesoul_home")
+    if config_path is not None:
+        properties: dict[str, str] = {}
+        for line in Path(config_path).read_text().splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                properties[key] = value
+        return (
+            properties.get("lakesoul.pg.url", "").strip() or default_url,
+            properties.get("lakesoul.pg.username", default_username),
+            properties.get("lakesoul.pg.password", default_password),
+        )
+
+    return (
+        os.environ.get("LAKESOUL_PG_URL", default_url),
+        os.environ.get("LAKESOUL_PG_USERNAME", default_username),
+        os.environ.get("LAKESOUL_PG_PASSWORD", default_password),
+    )
+
+
 def _lease_ids(prefix: str, owner: str) -> set[str]:
     """Observe exact-pin lifetime without modifying index/source metadata."""
     psql = shutil.which("psql")
     assert psql, "psql is required for exact-pin release observations"
-    configured = os.environ.get("LAKESOUL_PG_URL", "")
-    assert configured, "set LAKESOUL_PG_URL explicitly to the isolated local test DB"
+    configured, username, password = _metadata_connection_settings()
     parsed = urlparse(configured.removeprefix("jdbc:"))
     assert parsed.scheme in {"postgres", "postgresql"}
     assert parsed.hostname in {"localhost", "127.0.0.1", "::1"}, (
-        "this regression is restricted to an explicitly configured local test DB"
+        "this regression is restricted to a local test DB"
     )
-    username = os.environ.get("LAKESOUL_PG_USERNAME") or parsed.username
-    assert username, "configure the local metadata username"
     env = os.environ.copy()
-    env["PGPASSWORD"] = os.environ.get("LAKESOUL_PG_PASSWORD") or parsed.password or ""
+    env["PGPASSWORD"] = password
     env["PGOPTIONS"] = "-c default_transaction_read_only=on -c statement_timeout=5000"
-    quote = lambda value: "'" + value.replace("'", "''") + "'"
+
+    def quote(value: str) -> str:
+        return "'" + value.replace("'", "''") + "'"
+
     sql = (
         "SELECT lease_id FROM index_read_lease WHERE kind='vector' "
         f"AND index_prefix={quote(prefix)} AND owner={quote(owner)}"
@@ -231,8 +259,7 @@ class Fixture:
 @pytest.fixture
 def fixture(tmp_path: Path):
     _require_current_extension()
-    # Validate observation prerequisites before creating table metadata.
-    assert os.environ.get("LAKESOUL_PG_URL"), "configure the isolated metadata DB"
+    # Lease observations use the same local defaults as the SDK connection.
     assert shutil.which("psql"), "psql is required to observe exact pin release"
     catalog = LakeSoulCatalog.from_env()
     name = f"sdk_upsert_exact_pins_{uuid4().hex}"

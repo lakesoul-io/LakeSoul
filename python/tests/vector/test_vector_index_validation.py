@@ -2,12 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Regression: vector index configuration is validated before metadata.
+"""Regression: vector-index configuration is validated before metadata.
 
-create_table(vector_index=...) must reject configurations the auto-build
+create_table(vector_index=...) must reject configurations the explicit builder
 cannot satisfy (no primary key, non-integer id, wrong vector column type or
-dimension) *before* the table metadata is created — not after a data commit
-when write_arrow/write_daft auto-build reads primary_keys[0].
+dimension) before table metadata is created. Vector data writes are deferred
+and never invoke a vector builder inline.
 """
 
 from __future__ import annotations
@@ -310,7 +310,7 @@ def test_create_table_valid_config_creates_and_explicit_build(tmp_path) -> None:
 def test_sparse_write_preserves_omitted_vector_and_text_indexes(
     tmp_path, write_api: str, format: str
 ) -> None:
-    """Omitted indexed values survive; included columns still auto-build."""
+    """Omitted indexed values survive; present text values auto-maintain."""
     import daft
 
     from lakesoul.daft import text_search, vector_search

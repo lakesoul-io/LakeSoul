@@ -941,7 +941,7 @@ impl LakeSoulVectorSearchExec {
                 if let Some(prefix_leases) = leases_by_prefix.get(index_prefix.as_str()) {
                     leases.extend(prefix_leases.iter().cloned());
                 }
-                let segments: Vec<SegmentEntry> = view
+                let mut segments: Vec<SegmentEntry> = view
                     .segments
                     .iter()
                     .map(|segment| SegmentEntry {
@@ -954,6 +954,17 @@ impl LakeSoulVectorSearchExec {
                         birth_version: segment.birth_version,
                     })
                     .collect();
+                // `ResolvedIndex` predates commit-level coverage. When the
+                // catalog has the compact commit-level list, carry it once on
+                // a transient descriptor for the native reader's uncovered-file
+                // fallback. Legacy descriptors retain their per-segment lists.
+                if let Some(coverage) = view.covered_files.as_deref()
+                    && !coverage.is_empty()
+                    && let Some(segment) = segments.first_mut()
+                {
+                    segment.data_files =
+                        coverage.iter().map(|file| file.path.clone()).collect();
+                }
                 resolved_shards.push(ResolvedIndex {
                     kind: IndexKind::Vector,
                     index_prefix: index_prefix.to_string(),

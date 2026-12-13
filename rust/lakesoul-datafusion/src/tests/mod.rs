@@ -189,14 +189,13 @@ pub(crate) async fn create_table_with_file_format(
 }
 
 /// Create a LakeSoul table that declares vector indexes through the
-/// `vector_index_columns` table property, so writes auto-build the indexes
-/// (same semantics as the Python SDK's `vector_index` argument).
+/// `vector_index_columns` table property. Writes commit data only; use the
+/// deferred maintenance entry point explicitly when a test needs a published
+/// vector index.
 ///
 /// The configuration is validated against the table schema and primary
-/// keys *before* any metadata is created.
-/// Like [`create_table_with_vector_index`], with an explicit
-/// `index_maintenance` table property (`deferred` skips inline builds, so a
-/// test can control exactly when the index is built).
+/// keys *before* any metadata is created. An optional maintenance mode is
+/// persisted for the deferred worker; it does not enable write-inline builds.
 #[allow(dead_code)] // used for test
 pub(crate) async fn create_table_with_vector_index_mode(
     client: MetaDataClientRef,

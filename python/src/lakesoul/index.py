@@ -11,10 +11,9 @@ Every index kind (vector, text, ...) shares the same orchestration:
 2. configs are read from the ``{kind}_index_columns`` table property,
 3. files are grouped by ``(partition_desc, hash_bucket_id)`` shard,
 4. each shard is built by the kind's native builder,
-5. the same drivers serve explicit builds (``build_partition_index`` /
-   ``build_table_index``) and the post-write auto-build
-   (``incremental_build_index``),
-6. after a build, ``compact_index`` rebuilds the shards whose delta
+5. explicit builds use ``build_partition_index`` / ``build_table_index``;
+   post-write callers use ``incremental_build_index`` for text indexes,
+6. after text-index writes, ``compact_index`` rebuilds shards whose delta
    history outweighs their compacted base back into a single split.
 
 Kind-specific modules (``lakesoul.vector_index``, ``lakesoul.text_index``)
@@ -537,9 +536,16 @@ def incremental_build_index(
 ) -> int:
     """Build/update configured index shards from freshly written files.
 
+    This low-level helper is callable by explicit maintenance code for either
+    index kind. The catalog's post-write auto-maintenance dispatcher only calls
+    it for text; vector writes are deferred to the maintenance worker. Normal
+    explicit vector API users should use ``table.build_vector_index`` or
+    ``table.rebuild_vector_index`` so availability/proof publication semantics
+    are preserved.
+
     Files are grouped by ``(partition_desc, hash_bucket_id)`` and the native
-    builder performs a delta update when a commit already exists.  Returns
-    the number of shards built; raises if any shard fails.
+    builder performs a delta update when a commit already exists. Returns the
+    number of shards built; raises if any shard fails.
     """
     configs = table_index_configs(table, kind)
     if column is not None:

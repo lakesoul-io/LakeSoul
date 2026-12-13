@@ -6,7 +6,7 @@
 //! clears metadata. Real workers assert probe task ownership and Flight input,
 //! rather than inferring distribution from matching results or elapsed time.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -546,6 +546,20 @@ async fn seed(
         .execute_upsert(batch)
         .await
         .unwrap();
+    let table_id = client
+        .get_table_info_by_table_name(&name, "default")
+        .await
+        .unwrap()
+        .unwrap()
+        .table_id;
+    crate::vector_maintenance::maintain_verified_vector_indexes(
+        &client,
+        &table_id,
+        &["id".to_string()],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap();
     let context =
         crate::create_lakesoul_session_ctx(client.clone(), &CoreArgs::default()).unwrap();
     let provider = context

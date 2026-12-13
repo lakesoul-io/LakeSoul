@@ -24,7 +24,6 @@ import glob
 import os
 import struct
 import tempfile
-from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -253,8 +252,9 @@ def test_e2e_glove_catalog():
     shutil.rmtree(table_path, ignore_errors=True)
 
     # 1. Create table + write via Catalog with 4 hash buckets.
-    #    vector_index stores the config as a table property; write_arrow
-    #    detects it and builds the index automatically.
+    #    vector_index stores the configuration as a table property; the
+    #    deferred write path only commits data and an explicit build publishes
+    #    the index below.
     table = cat.create_table(
         table_name,
         path=f"file://{table_path}",
@@ -274,15 +274,14 @@ def test_e2e_glove_catalog():
     table.build_vector_index(column="vec")
     print(f"[1/7] Table created + {n_train} rows written (4 buckets)")
 
-    # 2. write_arrow should have auto-built the index for every bucket.
-    #    Verify the per-bucket index directories exist.
+    # 2. Verify the explicit build published per-bucket index directories.
     import glob
 
     n_shards = 0
     for f in glob.glob(f"{table_path}/_vector_index/vec/**/*.seg", recursive=True):
         n_shards += 1
     assert n_shards >= 2, f"Expected ≥2 shard indexes built, got {n_shards}"
-    print(f"[2/7] Index auto-built after write: {n_shards} shard(s)")
+    print(f"[2/7] Explicit build published {n_shards} shard index(es)")
 
     # 3. Read via table.scan() with vector search — each per-bucket reader
     #    searches its own index. Merge + re-rank happens in Python.
@@ -326,7 +325,7 @@ def test_e2e_glove_catalog():
     print(f"[4/7] Initial search: Recall@{top_k}={recall:.2f}")
     assert recall >= 0.5, f"Recall@{top_k} should be ≥ 0.5, got {recall:.2f}"
 
-    # 5. Incremental write + index update (should update all bucket indexes)
+    # 5. Incremental data write + explicit index update (updates all buckets).
     more_train = read_fvecs(TRAIN_PATH, 700)[500:]  # IDs 500-699
     batch2 = _make_record_batch(more_train, dim, id_start=500)
     table.write_arrow(batch2, batch_size=8192, thread_num=2)
@@ -336,8 +335,8 @@ def test_e2e_glove_catalog():
         f"(IDs 500-{500 + len(more_train) - 1})"
     )
 
-    # 6. The write_arrow above already performed an incremental index update
-    #    (delta segments). Verify more segments exist than the base build.
+    # 6. The explicit build above appended delta segments. Verify more
+    #    segments exist than after the initial build.
     seg_files = glob.glob(f"{table_path}/_vector_index/vec/**/*.seg", recursive=True)
     n_segments = len(seg_files)
     assert n_segments >= n_shards + 1, (
@@ -383,7 +382,7 @@ def test_e2e_glove_catalog():
 
 
 def test_e2e_s3_incremental():
-    """Test S3 (MinIO) storage + write_arrow auto-builds the vector index.
+    """Test S3 (MinIO) storage + explicit vector-index builds after writes.
 
     Skipped unless LAKESOUL_S3_TEST=1 (set in CI).
     """
@@ -442,12 +441,13 @@ def test_e2e_s3_incremental():
         ],
     )
 
-    # 2. write_arrow auto-builds the vector index (params from table props).
+    # 2. Deferred write commits data only; explicitly publish the vector index.
     batch1 = _make_record_batch(train, dim)
     write_result = table.write_arrow(batch1, batch_size=8192, thread_num=2)
+    table.build_vector_index(column="vec")
     n_files = len(write_result.files) if write_result.files else 0
     print(
-        f"[1/6] Initial write + auto-build: {write_result.row_count} rows, "
+        f"[1/6] Initial write + explicit build: {write_result.row_count} rows, "
         f"{n_files} file(s) written"
     )
     assert n_files >= 2, f"Expected >=2 files, got {n_files}"
@@ -482,11 +482,12 @@ def test_e2e_s3_incremental():
     print(f"[3/6] Recall@{top_k}={recall:.2f}")
     assert recall >= 0.5, f"Recall@{top_k} too low: {recall:.2f}"
 
-    # 4. Incremental write_arrow auto-builds delta segments (params from props).
+    # 4. Deferred write commits new files; explicitly append their index data.
     more_train = read_fvecs(TRAIN_PATH, 700)[500:]  # IDs 500-699
     batch2 = _make_record_batch(more_train, dim, id_start=500)
     write_result2 = table.write_arrow(batch2, batch_size=8192, thread_num=2)
-    print(f"[4/6] Incremental write + auto-build: {write_result2.row_count} rows")
+    table.build_vector_index(column="vec")
+    print(f"[4/6] Incremental write + explicit build: {write_result2.row_count} rows")
 
     # 5. Search with a broader top_k to capture new vectors from delta
     # segments spread across only a subset of clusters.
@@ -517,7 +518,7 @@ def test_e2e_s3_incremental():
         f"No new vectors in {len(all_candidate_ids)} candidates"
     )
 
-    print(f"[6/6] S3 + incremental test PASSED")
+    print("[6/6] S3 + incremental test PASSED")
 
     table.drop()
 

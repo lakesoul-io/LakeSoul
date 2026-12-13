@@ -2647,8 +2647,7 @@ fn perturbed_query() -> [f32; 8] {
     query
 }
 
-/// Create a LakeSoul table with one indexed `FLOAT[]` column and `rows`
-/// generated rows; the insert auto-builds the vector index.
+/// Table creation persists the deferred vector-maintenance policy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_table_persists_deferred_vector_maintenance() {
     let unique = std::time::SystemTime::now()

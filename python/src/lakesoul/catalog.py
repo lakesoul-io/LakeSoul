@@ -8,7 +8,6 @@ import json
 import math
 import logging
 import numbers
-import os
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -1921,20 +1920,19 @@ class LakeSoulTable:
         return result
 
     def _auto_build_after_write(self, result: WriteResult) -> None:
-        """Update configured indexes for an already committed write."""
+        """Update configured text indexes for an already committed write."""
         file_infos = list(result.files)
-        if not file_infos:
+        if not file_infos or not _index.table_index_configs(self, "text"):
             return
-        properties = self.properties
-        for kind in _index.configured_index_kinds(properties):
-            if kind == "vector":
-                # Deferred-only: the maintenance worker owns catch-up and
-                # local folding; the write path never builds the vector index.
-                continue
-            self._auto_build_index_kind(kind, file_infos)
+        self._auto_build_index_kind("text", file_infos)
 
     def _auto_build_index_kind(self, kind: str, file_infos: list[FileInfo]) -> None:
-        if _index.find_index_kind_spec(kind) is None:
+        """Incrementally maintain a configured text index after a data commit.
+
+        Vector index maintenance is deferred-only; no path in this helper may
+        publish vector ledger entries, even if called directly with that kind.
+        """
+        if kind != "text" or _index.find_index_kind_spec(kind) is None:
             return
         for config in _index.table_index_configs(self, kind):
             column = config["column"]
@@ -2568,24 +2566,21 @@ class LakeSoulTable:
         return self._index_configs("text")
 
     def _require_index_writable(self) -> None:
-        """Validate the configured indexes against the table before writing.
+        """Validate write-time automatic indexes against the table.
 
-        ``create_table`` rejects invalid configurations up front; this guards
-        pre-existing tables (e.g. created before validation existed, or via
-        other engines) so an auto-build failure surfaces *before* data is
-        written and committed, instead of post-commit.
+        Vector indexes are deferred and are not validated/built on data writes;
+        the worker or an explicit build owns their publication. This pre-write
+        check only protects configured indexes maintained inline, currently
+        text, so an index failure cannot block a native data commit.
         """
         for kind in _index.configured_index_kinds(self.properties):
-            if _index.find_index_kind_spec(kind) is None:
+            if kind != "text" or _index.find_index_kind_spec(kind) is None:
                 continue
             configs = self._index_configs(kind)
             if configs:
                 _index.validate_index_configs(
                     kind, configs, self.schema, self.primary_keys
                 )
-
-    # Kept for callers written before the generic entry point.
-    _require_vector_index_writable = _require_index_writable
 
     def _partition_desc(self, partitions: Mapping[str, str]) -> str:
         """Construct the partition descriptor in the table's partition order."""
@@ -3250,9 +3245,8 @@ def _validate_vector_index_configs(
     primary-key column, whose ``arrow-row`` encoding forms the index key
     (any scalar type is accepted, and composite keys use every listed
     column), and Float32 vector columns whose ``FixedSizeList`` size matches
-    the configured ``dim``.  Raises ``ValueError`` so callers fail *before*
-    creating metadata or committing data, rather than in a post-commit
-    auto-build step.
+    the configured ``dim``. Raises ``ValueError`` so callers fail before
+    creating metadata or invoking an explicit vector build.
     """
     if not configs:
         return

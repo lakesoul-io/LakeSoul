@@ -811,7 +811,7 @@ impl LakeSoulSessionFactory {
         // Object-store options (`fs.s3a.*`, `fs.defaultFS`, …) must be
         // reachable beyond the warehouse store registered on the session
         // runtime: readers that build their own io session — the vector
-        // search scan — and the vector index auto-build after a commit
+        // search scan — and deferred vector-index maintenance workers
         // construct their stores from the table's io config, which would
         // otherwise carry no credentials at all.
         // Native batch SQL orchestrates bounded windows on the coordinator;
