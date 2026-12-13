@@ -8232,6 +8232,315 @@ async fn view_filtered_by_its_own_maximum_is_maintained() {
     );
 }
 
+fn q11h_items_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("grp", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn q11h_items_batch(rows: &[(i64, i64, i64, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        q11h_items_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.3))),
+        ],
+    )
+    .unwrap()
+}
+
+async fn read_q11h_mv(runtime: &IvmRuntime, mv: &IvmTable) -> Vec<(i64, i64)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(mv)))
+        .unwrap();
+    let batches = context
+        .sql("select grp, total from mv order by grp")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let grps = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let totals = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((grps.value(row), totals.value(row)));
+        }
+    }
+    rows
+}
+
+/// The Q11 shape over a keyed source: a grouped sum filtered by a global
+/// scalar aggregate over the same source.  Raising the global total must
+/// drop groups that fall below the new threshold even though they have no
+/// source delta of their own.
+#[test_log::test(tokio::test)]
+async fn having_global_threshold_drops_unaffected_groups() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let items = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q11h_items_{suffix}"),
+                table_path(&dir, "q11h_items"),
+                q11h_items_schema(),
+            )
+            .with_primary_keys(vec!["id".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Int64, false),
+        Field::new("total", DataType::Int64, true),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q11h_mv_{suffix}"),
+                table_path(&dir, "q11h_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["grp".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} \
+         SELECT grp, sum(val) AS total FROM {} \
+         GROUP BY grp \
+         HAVING sum(val) * 10 > (SELECT sum(val) FROM {})",
+        mv.table_name, items.table_name, items.table_name
+    );
+
+    items
+        .append_batch(
+            runtime.client(),
+            q11h_items_batch(&[
+                (1, 1, 60, "insert"),
+                (2, 2, 30, "insert"),
+                (3, 3, 10, "insert"),
+            ]),
+        )
+        .await
+        .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    // total = 100: grp1 (600 > 100) and grp2 (300 > 100) pass, grp3 does not.
+    assert_eq!(read_q11h_mv(runtime, &mv).await, vec![(1, 60), (2, 30)]);
+
+    // grp2 grows to 600, total to 670: grp1 (600 > 670 false) drops out
+    // without any delta of its own.
+    items
+        .append_batch(runtime.client(), q11h_items_batch(&[(4, 2, 570, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(read_q11h_mv(runtime, &mv).await, vec![(2, 600)]);
+}
+
+fn q20s_sup_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("nref", DataType::Int64, false),
+        Field::new("nm", DataType::Utf8, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn q20s_sup_batch(rows: &[(i64, i64, &str, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        q20s_sup_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.2))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.3))),
+        ],
+    )
+    .unwrap()
+}
+
+fn q20s_nat_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("nid", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn q20s_nat_batch(rows: &[(i64, &str, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        q20s_nat_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.2))),
+        ],
+    )
+    .unwrap()
+}
+
+async fn read_q20s_mv(runtime: &IvmRuntime, mv: &IvmTable) -> Vec<(i64, String)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(mv)))
+        .unwrap();
+    let batches = context
+        .sql("select id, nm from mv order by id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let nms = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((ids.value(row), nms.value(row).to_string()));
+        }
+    }
+    rows
+}
+
+/// A single-sided inner join (only left columns selected) compiles to a
+/// membership semi join.  With differently named keys (`nref` vs `nid`) the
+/// spec must keep the right key names; dropping them made the runtime
+/// validate `nref` against the right schema and fail.
+#[test_log::test(tokio::test)]
+async fn membership_join_with_differently_named_keys_is_maintained() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let sup = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q20s_sup_{suffix}"),
+                table_path(&dir, "q20s_sup"),
+                q20s_sup_schema(),
+            )
+            .with_primary_keys(vec!["id".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let nat = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q20s_nat_{suffix}"),
+                table_path(&dir, "q20s_nat"),
+                q20s_nat_schema(),
+            )
+            .with_primary_keys(vec!["nid".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("nm", DataType::Utf8, false),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q20s_mv_{suffix}"),
+                table_path(&dir, "q20s_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["id".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT id, nm FROM {} , {} \
+         WHERE nref = nid AND label = 'CANADA'",
+        mv.table_name, sup.table_name, nat.table_name
+    );
+
+    sup.append_batch(
+        runtime.client(),
+        q20s_sup_batch(&[
+            (1, 10, "A", "insert"),
+            (2, 20, "B", "insert"),
+            (3, 10, "C", "insert"),
+        ]),
+    )
+    .await
+    .unwrap();
+    nat.append_batch(
+        runtime.client(),
+        q20s_nat_batch(&[(10, "CANADA", "insert"), (20, "FRANCE", "insert")]),
+    )
+    .await
+    .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_q20s_mv(runtime, &mv).await,
+        vec![(1, "A".to_string()), (3, "C".to_string())]
+    );
+
+    nat.append_batch(
+        runtime.client(),
+        q20s_nat_batch(&[(30, "CANADA", "insert")]),
+    )
+    .await
+    .unwrap();
+    sup.append_batch(runtime.client(), q20s_sup_batch(&[(4, 30, "D", "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_q20s_mv(runtime, &mv).await,
+        vec![
+            (1, "A".to_string()),
+            (3, "C".to_string()),
+            (4, "D".to_string())
+        ]
+    );
+}
+
 fn q22_customer_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("ck", DataType::Int64, false),
@@ -8428,5 +8737,533 @@ async fn aggregate_over_scalar_filtered_anti_join_is_maintained() {
     assert_eq!(
         read_q22_mv(runtime, &mv).await,
         vec![("31".to_string(), 1, 1000)]
+    );
+}
+
+fn q02_decimal_batch(rows: &[(i64, i64, i128, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("pk", DataType::Int64, false),
+            Field::new("sk", DataType::Int64, false),
+            Field::new("cost", DataType::Decimal128(15, 2), false),
+            Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+        ])),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+            Arc::new(
+                Decimal128Array::from_iter_values(rows.iter().map(|r| r.2))
+                    .with_precision_and_scale(15, 2)
+                    .unwrap(),
+            ),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.3))),
+        ],
+    )
+    .unwrap()
+}
+
+/// Two Europe nations supply the same part: the minimum must be taken over
+/// both, and a cost update must move the qualifying row.
+#[test_log::test(tokio::test)]
+async fn semi_join_min_cost_across_two_europe_nations_is_maintained() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    async fn q02_table(
+        runtime: &IvmRuntime,
+        dir: &tempfile::TempDir,
+        suffix: &str,
+        table: &str,
+        pks: &[&str],
+    ) -> IvmTable {
+        runtime
+            .create_table(
+                IvmTableOptions::new(
+                    format!("ivm_q02b_{table}_{suffix}"),
+                    table_path(dir, &format!("q02b_{table}")),
+                    q02_schema(table),
+                )
+                .with_primary_keys(pks.iter().map(|s| s.to_string()).collect())
+                .with_cdc_column(CHANGE_COLUMN),
+            )
+            .await
+            .unwrap()
+    }
+    let region = q02_table(&runtime, &dir, &suffix, "region", &["rk"]).await;
+    let nation = q02_table(&runtime, &dir, &suffix, "nation", &["nk"]).await;
+    let supplier = q02_table(&runtime, &dir, &suffix, "supplier", &["sk"]).await;
+    let part = q02_table(&runtime, &dir, &suffix, "part", &["pk"]).await;
+    let partsupp = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q02b_ps_{suffix}"),
+                table_path(&dir, "q02b_ps"),
+                Arc::new(Schema::new(vec![
+                    Field::new("pk", DataType::Int64, false),
+                    Field::new("sk", DataType::Int64, false),
+                    Field::new("cost", DataType::Decimal128(15, 2), false),
+                    Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+                ])),
+            )
+            .with_primary_keys(vec!["pk".to_string(), "sk".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("bal", DataType::Int64, false),
+        Field::new("sname", DataType::Utf8, false),
+        Field::new("nname", DataType::Utf8, false),
+        Field::new("pk", DataType::Int64, false),
+        Field::new("mfgr", DataType::Utf8, false),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q02b_mv_{suffix}"),
+                table_path(&dir, "q02b_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["pk".to_string(), "sname".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT s.bal, s.sname, n.nname, p.pk, p.mfgr \
+         FROM {} p, {} ps, {} s, {} n, {} r \
+         WHERE p.pk = ps.pk AND s.sk = ps.sk AND p.size = 15 AND p.typ LIKE '%BRASS' \
+           AND s.nk = n.nk AND n.rk = r.rk AND r.nm = 'EUROPE' \
+           AND ps.cost = (SELECT min(ps2.cost) FROM {} ps2, {} s2, {} n2, {} r2 \
+             WHERE p.pk = ps2.pk AND s2.sk = ps2.sk AND s2.nk = n2.nk AND n2.rk = r2.rk AND r2.nm = 'EUROPE')",
+        mv.table_name,
+        part.table_name,
+        partsupp.table_name,
+        supplier.table_name,
+        nation.table_name,
+        region.table_name,
+        partsupp.table_name,
+        supplier.table_name,
+        nation.table_name,
+        region.table_name
+    );
+
+    region
+        .append_batch(
+            runtime.client(),
+            q02_rows(
+                q02_schema("region"),
+                vec![vec![1, 2]],
+                vec![vec!["EUROPE", "AMERICA"], vec!["insert", "insert"]],
+            ),
+        )
+        .await
+        .unwrap();
+    nation
+        .append_batch(
+            runtime.client(),
+            q02_rows(
+                q02_schema("nation"),
+                vec![vec![10, 20, 30], vec![1, 2, 1]],
+                vec![
+                    vec!["FRANCE", "BRAZIL", "RUSSIA"],
+                    vec!["insert", "insert", "insert"],
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+    supplier
+        .append_batch(
+            runtime.client(),
+            q02_rows(
+                q02_schema("supplier"),
+                vec![vec![100, 200, 300], vec![10, 20, 30], vec![500, 900, 700]],
+                vec![
+                    vec!["SuppA", "SuppB", "SuppC"],
+                    vec!["insert", "insert", "insert"],
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+    part.append_batch(
+        runtime.client(),
+        q02_rows(
+            q02_schema("part"),
+            vec![vec![1, 2], vec![15, 15]],
+            vec![
+                vec!["M1", "M2"],
+                vec!["RED BRASS", "BLUE BRASS"],
+                vec!["insert", "insert"],
+            ],
+        ),
+    )
+    .await
+    .unwrap();
+    partsupp
+        .append_batch(
+            runtime.client(),
+            q02_decimal_batch(&[
+                (1, 100, 5000, "insert"),
+                (1, 200, 1000, "insert"),
+                (1, 300, 4500, "insert"),
+                (2, 100, 4000, "insert"),
+                (2, 200, 500, "insert"),
+                (2, 300, 3500, "insert"),
+            ]),
+        )
+        .await
+        .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    assert_eq!(
+        read_q02_mv(runtime, &mv).await,
+        vec![
+            (
+                700,
+                "SuppC".to_string(),
+                "RUSSIA".to_string(),
+                1,
+                "M1".to_string()
+            ),
+            (
+                700,
+                "SuppC".to_string(),
+                "RUSSIA".to_string(),
+                2,
+                "M2".to_string()
+            ),
+        ]
+    );
+
+    // Part 1's Russia cost rises above the France cost; part 2 loses its
+    // Russia supply row entirely.  Both qualifying rows switch to SuppA.
+    partsupp
+        .append_batch(
+            runtime.client(),
+            q02_decimal_batch(&[(1, 300, 6000, "insert"), (2, 300, 3500, "delete")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(
+        read_q02_mv(runtime, &mv).await,
+        vec![
+            (
+                500,
+                "SuppA".to_string(),
+                "FRANCE".to_string(),
+                1,
+                "M1".to_string()
+            ),
+            (
+                500,
+                "SuppA".to_string(),
+                "FRANCE".to_string(),
+                2,
+                "M2".to_string()
+            ),
+        ]
+    );
+}
+
+fn q02c_schema(table: &str) -> SchemaRef {
+    let dec = DataType::Decimal128(15, 2);
+    let i64t = DataType::Int64;
+    let txt = DataType::Utf8;
+    let fields = match table {
+        "part" => vec![
+            Field::new("p_partkey", i64t.clone(), false),
+            Field::new("p_mfgr", txt.clone(), false),
+            Field::new("p_size", DataType::Int32, false),
+            Field::new("p_type", txt.clone(), false),
+        ],
+        "supplier" => vec![
+            Field::new("s_suppkey", i64t.clone(), false),
+            Field::new("s_name", txt.clone(), false),
+            Field::new("s_address", txt.clone(), false),
+            Field::new("s_nationkey", i64t.clone(), false),
+            Field::new("s_phone", txt.clone(), false),
+            Field::new("s_acctbal", dec.clone(), false),
+            Field::new("s_comment", txt.clone(), false),
+        ],
+        "partsupp" => vec![
+            Field::new("ps_partkey", i64t.clone(), false),
+            Field::new("ps_suppkey", i64t.clone(), false),
+            Field::new("ps_supplycost", dec.clone(), false),
+        ],
+        "nation" => vec![
+            Field::new("n_nationkey", i64t.clone(), false),
+            Field::new("n_name", txt.clone(), false),
+            Field::new("n_regionkey", i64t.clone(), false),
+        ],
+        _ => vec![
+            Field::new("r_regionkey", i64t.clone(), false),
+            Field::new("r_name", txt.clone(), false),
+        ],
+    };
+    let mut fields = fields;
+    fields.push(Field::new(CHANGE_COLUMN, DataType::Utf8, false));
+    Arc::new(Schema::new(fields))
+}
+
+fn q02c_batch(
+    table: &str,
+    ints: Vec<Vec<i64>>,
+    strs: Vec<Vec<&str>>,
+    decs: Vec<Vec<i128>>,
+) -> RecordBatch {
+    let schema = q02c_schema(table);
+    let mut columns: Vec<Arc<dyn Array>> = Vec::new();
+    let mut ints = ints.into_iter();
+    let mut strs = strs.into_iter();
+    let mut decs = decs.into_iter();
+    for field in schema.fields() {
+        match field.data_type() {
+            DataType::Int64 => {
+                columns.push(Arc::new(Int64Array::from_iter_values(ints.next().unwrap())))
+            }
+            DataType::Int32 => {
+                columns.push(Arc::new(arrow_array::Int32Array::from_iter_values(
+                    ints.next()
+                        .unwrap()
+                        .into_iter()
+                        .map(|v| v as i32)
+                        .collect::<Vec<_>>(),
+                )))
+            }
+            DataType::Decimal128(15, 2) => columns.push(Arc::new(
+                Decimal128Array::from_iter_values(decs.next().unwrap())
+                    .with_precision_and_scale(15, 2)
+                    .unwrap(),
+            )),
+            _ => columns.push(Arc::new(StringArray::from_iter_values(
+                strs.next().unwrap(),
+            ))),
+        }
+    }
+    RecordBatch::try_new(schema, columns).unwrap()
+}
+
+/// The bench Q02 shape verbatim: real column names (differently named join
+/// keys), decimal costs, two hash buckets, four suppliers per part.
+#[test_log::test(tokio::test)]
+async fn semi_join_min_cost_bench_shape_is_maintained() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    async fn q02c_table(
+        runtime: &IvmRuntime,
+        dir: &tempfile::TempDir,
+        suffix: &str,
+        table: &str,
+        pks: &[&str],
+    ) -> IvmTable {
+        let mut options = IvmTableOptions::new(
+            format!("ivm_q02c_{table}_{suffix}"),
+            table_path(dir, &format!("q02c_{table}")),
+            q02c_schema(table),
+        )
+        .with_primary_keys(pks.iter().map(|s| s.to_string()).collect())
+        .with_cdc_column(CHANGE_COLUMN);
+        options.hash_bucket_num = "2".to_string();
+        runtime.create_table(options).await.unwrap()
+    }
+    let region = q02c_table(&runtime, &dir, &suffix, "region", &["r_regionkey"]).await;
+    let nation = q02c_table(&runtime, &dir, &suffix, "nation", &["n_nationkey"]).await;
+    let supplier = q02c_table(&runtime, &dir, &suffix, "supplier", &["s_suppkey"]).await;
+    let part = q02c_table(&runtime, &dir, &suffix, "part", &["p_partkey"]).await;
+    let partsupp = q02c_table(
+        &runtime,
+        &dir,
+        &suffix,
+        "partsupp",
+        &["ps_partkey", "ps_suppkey"],
+    )
+    .await;
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("s_acctbal", DataType::Decimal128(15, 2), false),
+        Field::new("s_name", DataType::Utf8, false),
+        Field::new("n_name", DataType::Utf8, false),
+        Field::new("p_partkey", DataType::Int64, false),
+        Field::new("p_mfgr", DataType::Utf8, false),
+        Field::new("s_address", DataType::Utf8, false),
+        Field::new("s_phone", DataType::Utf8, false),
+        Field::new("s_comment", DataType::Utf8, false),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q02c_mv_{suffix}"),
+                table_path(&dir, "q02c_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["p_partkey".to_string(), "s_name".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT s.s_acctbal, s.s_name, n.n_name, p.p_partkey, p.p_mfgr, s.s_address, s.s_phone, s.s_comment \
+         FROM {} p, {} ps, {} s, {} n, {} r \
+         WHERE p.p_partkey = ps.ps_partkey AND s.s_suppkey = ps.ps_suppkey AND p.p_size = 15 AND p.p_type LIKE '%BRASS' \
+           AND s.s_nationkey = n.n_nationkey AND n.n_regionkey = r.r_regionkey AND r.r_name = 'EUROPE' \
+           AND ps.ps_supplycost = (SELECT min(ps2.ps_supplycost) FROM {} ps2, {} s2, {} n2, {} r2 \
+             WHERE p.p_partkey = ps2.ps_partkey AND s2.s_suppkey = ps2.ps_suppkey AND s2.s_nationkey = n2.n_nationkey AND n2.n_regionkey = r2.r_regionkey AND r2.r_name = 'EUROPE')",
+        mv.table_name,
+        part.table_name,
+        partsupp.table_name,
+        supplier.table_name,
+        nation.table_name,
+        region.table_name,
+        partsupp.table_name,
+        supplier.table_name,
+        nation.table_name,
+        region.table_name
+    );
+
+    region
+        .append_batch(
+            runtime.client(),
+            q02c_batch(
+                "region",
+                vec![vec![3, 1]],
+                vec![vec!["EUROPE", "AMERICA"], vec!["insert", "insert"]],
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+    nation
+        .append_batch(
+            runtime.client(),
+            q02c_batch(
+                "nation",
+                vec![vec![10, 20, 30, 40], vec![3, 1, 3, 3]],
+                vec![
+                    vec!["FRANCE", "BRAZIL", "RUSSIA", "UNITED KINGDOM"],
+                    vec!["insert", "insert", "insert", "insert"],
+                ],
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+    supplier
+        .append_batch(
+            runtime.client(),
+            q02c_batch(
+                "supplier",
+                vec![vec![100, 200, 300, 7], vec![10, 20, 30, 40]],
+                vec![
+                    vec!["SuppA", "SuppB", "SuppC", "SuppD"],
+                    vec!["addrA", "addrB", "addrC", "addrD"],
+                    vec!["phoneA", "phoneB", "phoneC", "phoneD"],
+                    vec!["commentA", "commentB", "commentC", "commentD"],
+                    vec!["insert", "insert", "insert", "insert"],
+                ],
+                vec![vec![50000, 90000, 70000, 682035]],
+            ),
+        )
+        .await
+        .unwrap();
+    part.append_batch(
+        runtime.client(),
+        q02c_batch(
+            "part",
+            vec![vec![323], vec![15]],
+            vec![vec!["Manufacturer#4"], vec!["RED BRASS"], vec!["insert"]],
+            vec![],
+        ),
+    )
+    .await
+    .unwrap();
+    // France(A) 50.00, Brazil(B) 10.00, Russia(C) 45.00, UK(D) 40.00:
+    // the Europe minimum is SuppD (UK) at 40.00.
+    partsupp
+        .append_batch(
+            runtime.client(),
+            q02c_batch(
+                "partsupp",
+                vec![vec![323, 323, 323, 323], vec![100, 200, 300, 7]],
+                vec![vec!["insert", "insert", "insert", "insert"]],
+                vec![vec![5000, 1000, 4500, 4000]],
+            ),
+        )
+        .await
+        .unwrap();
+
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(&mv)))
+        .unwrap();
+    let batches = context
+        .sql("select s_acctbal, s_name, n_name, p_partkey, p_mfgr from mv order by p_partkey")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let bals = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        let snames = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let nnames = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let pks = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let mfgrs = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((
+                bals.value(row),
+                snames.value(row).to_string(),
+                nnames.value(row).to_string(),
+                pks.value(row),
+                mfgrs.value(row).to_string(),
+            ));
+        }
+    }
+    assert_eq!(
+        rows,
+        vec![(
+            682035,
+            "SuppD".to_string(),
+            "UNITED KINGDOM".to_string(),
+            323,
+            "Manufacturer#4".to_string()
+        )]
     );
 }
