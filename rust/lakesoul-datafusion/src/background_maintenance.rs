@@ -19,7 +19,7 @@ use lakesoul_metadata::{
 };
 use tokio::{sync::Mutex, time::Instant};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::{
     MetaDataClient,
@@ -125,6 +125,17 @@ pub struct BackgroundMaintenanceArgs {
         value_parser = ["ivm", "sql"]
     )]
     compaction_discovery: String,
+    /// Partition-cleanup candidate discovery backend: `sql` scans the
+    /// metadata mirror in one pass per tick (falling back to the legacy
+    /// source-PG scan/plan on any failure); `legacy` always uses the
+    /// source-PG scan and per-partition planning.
+    #[arg(
+        long,
+        env = "LAKESOUL_CLEANUP_DISCOVERY",
+        default_value = "sql",
+        value_parser = ["ivm", "sql", "legacy"]
+    )]
+    cleanup_discovery: String,
     #[arg(long, default_value = "100")]
     discard_page_size: NonZeroUsize,
     #[arg(long, default_value = "100")]
@@ -197,6 +208,24 @@ async fn run(args: BackgroundMaintenanceArgs) -> Result<()> {
     if args.include_mirror_namespace {
         partitions = partitions.with_include_mirror_namespace();
     }
+    let clean_discovery = if args.cleanup_discovery == "legacy" {
+        None
+    } else {
+        Some(
+            crate::distributed::clean_discovery::MirrorCleanDiscovery::new(
+                clean_session.clone(),
+                source.clone(),
+                args.mirror_namespace.clone(),
+                args.include_mirror_namespace,
+            ),
+        )
+    };
+    if clean_discovery.is_some() {
+        info!(
+            cleanup_discovery = args.cleanup_discovery.as_str(),
+            "mirror cleanup discovery enabled"
+        );
+    }
     let clean_runner = CleanRunner {
         config: CleanConfig {
             period: Duration::from_secs(args.clean_period_seconds),
@@ -208,6 +237,7 @@ async fn run(args: BackgroundMaintenanceArgs) -> Result<()> {
         source: source.clone(),
         partitions,
         discard: DiscardCleaner::new(source.clone(), clean_session.runtime_env()),
+        discovery: clean_discovery,
         cursor: Mutex::default(),
     };
     let shutdown = CancellationToken::new();
@@ -345,6 +375,9 @@ struct CleanRunner {
     source: MetaDataClientRef,
     partitions: PartitionCleaner,
     discard: DiscardCleaner,
+    /// Mirror-SQL discovery when enabled; every error falls back to
+    /// the source-PG scan/plan below for that tick/candidate.
+    discovery: Option<crate::distributed::clean_discovery::MirrorCleanDiscovery>,
     cursor: Mutex<Cursor>,
 }
 
@@ -374,6 +407,56 @@ impl CleanRunner {
             tokio::select! {
                 _ = shutdown.cancelled() => return Ok(()),
                 _ = tokio::time::sleep_until(deadline) => {}
+            }
+        }
+    }
+
+    /// Candidate scan: mirror SQL when discovery is enabled, source PG
+    /// otherwise (and on any mirror failure, for the whole tick).
+    async fn scan_candidates(&self, now_ms: i64) -> Result<Vec<CleanupCandidate>> {
+        if let Some(discovery) = &self.discovery {
+            match discovery
+                .scan_candidates(
+                    now_ms,
+                    self.partitions.retention_ms(),
+                    self.partitions.ttl_enabled(),
+                )
+                .await
+            {
+                Ok(candidates) => return Ok(candidates),
+                Err(error) => {
+                    warn!(%error, "mirror cleanup scan failed; using source PG");
+                }
+            }
+        }
+        self.partitions.scan_cleanup_candidates(now_ms).await
+    }
+
+    /// First-attempt plan for a candidate: mirror detail when enabled.
+    async fn plan_candidate(
+        &self,
+        candidate: &CleanupCandidate,
+        now_ms: i64,
+    ) -> Result<PlanResult> {
+        match &self.discovery {
+            Some(discovery) => {
+                discovery
+                    .plan(candidate, now_ms, self.partitions.retention_ms())
+                    .await
+            }
+            None => self.plan_source(candidate, now_ms).await,
+        }
+    }
+
+    async fn plan_source(
+        &self,
+        candidate: &CleanupCandidate,
+        now_ms: i64,
+    ) -> Result<PlanResult> {
+        match candidate.kind {
+            CleanupKind::History => self.partitions.plan_history(candidate, now_ms).await,
+            CleanupKind::PartitionTtl => {
+                self.partitions.plan_partition_ttl(candidate, now_ms).await
             }
         }
     }
@@ -451,7 +534,7 @@ impl CleanRunner {
                 }
                 continue;
             }
-            let candidates = match self.partitions.scan_cleanup_candidates(now_ms).await {
+            let candidates = match self.scan_candidates(now_ms).await {
                 Ok(candidates) => candidates,
                 Err(error) => {
                     error!(%error, "partition scan failed");
@@ -471,15 +554,16 @@ impl CleanRunner {
                 'partition_kinds: for candidate in candidates {
                     let mut replans = 0;
                     loop {
-                        let plan = match candidate.kind {
-                            CleanupKind::History => {
-                                self.partitions.plan_history(&candidate, now_ms).await
+                        let plan = if replans == 0 {
+                            match self.plan_candidate(&candidate, now_ms).await {
+                                Ok(plan) => Ok(plan),
+                                Err(error) => {
+                                    warn!(%error, ?candidate, "mirror cleanup plan failed; using source PG");
+                                    self.plan_source(&candidate, now_ms).await
+                                }
                             }
-                            CleanupKind::PartitionTtl => {
-                                self.partitions
-                                    .plan_partition_ttl(&candidate, now_ms)
-                                    .await
-                            }
+                        } else {
+                            self.plan_source(&candidate, now_ms).await
                         };
                         let plan = match plan {
                             Ok(PlanResult::Ready(plan)) => plan,

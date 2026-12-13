@@ -73,7 +73,7 @@ fn invalid(msg: impl ToString) -> DataFusionError {
 
 /// The namespace is interpolated into the discovery SQL, so keep it to a
 /// simple, unquoted identifier shape.
-fn valid_mirror_namespace(namespace: &str) -> bool {
+pub(super) fn valid_mirror_namespace(namespace: &str) -> bool {
     let mut characters = namespace.chars();
     matches!(characters.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
         && characters.all(|c| c == '_' || c.is_ascii_alphanumeric())
@@ -225,16 +225,16 @@ pub(super) fn register_mirror_functions(ctx: &SessionContext) {
     }
 }
 
-struct Row<'a>(&'a RecordBatch, usize);
+pub(super) struct Row<'a>(pub(super) &'a RecordBatch, pub(super) usize);
 impl Row<'_> {
-    fn value(&self, name: &str) -> Result<ScalarValue> {
+    pub(super) fn value(&self, name: &str) -> Result<ScalarValue> {
         let col = self
             .0
             .column_by_name(name)
             .ok_or_else(|| invalid(format!("missing mirror column {name}")))?;
         ScalarValue::try_from_array(col, self.1)
     }
-    fn text(&self, name: &str) -> Result<String> {
+    pub(super) fn text(&self, name: &str) -> Result<String> {
         match self.value(name)? {
             ScalarValue::Utf8(s)
             | ScalarValue::Utf8View(s)
@@ -242,7 +242,7 @@ impl Row<'_> {
             other => Err(invalid(format!("expected text for {name}, got {other:?}"))),
         }
     }
-    fn i64(&self, name: &str) -> Result<i64> {
+    pub(super) fn i64(&self, name: &str) -> Result<i64> {
         i64::try_from(self.value(name)?)
     }
 }
@@ -286,7 +286,7 @@ fn bucket_count(table: &TableInfo) -> Result<Option<usize>> {
     }
 }
 
-fn snapshot_ids(value: ScalarValue) -> Result<Vec<entity::Uuid>> {
+pub(super) fn snapshot_ids(value: ScalarValue) -> Result<Vec<entity::Uuid>> {
     let ScalarValue::List(ids) = value else {
         return Err(invalid("expected UUID list"));
     };
@@ -329,7 +329,7 @@ fn table_info_from_row(row: &Row, domain_column: &str) -> Result<TableInfo> {
     })
 }
 
-fn sql_string(value: &str) -> String {
+pub(super) fn sql_string(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 

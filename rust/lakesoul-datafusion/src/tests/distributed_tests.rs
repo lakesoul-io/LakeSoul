@@ -6331,6 +6331,355 @@ fn test_compaction_ivm_discovery_matches_sql_scan_and_publishes() {
     });
 }
 
+/// Mirror-SQL cleanup discovery must reproduce the source-PG planner
+/// exactly: same candidates, and a plan whose retired
+/// versions/commits/paths match the PG plan on identical metadata
+/// (the head xmin differs by construction and same_plan ignores it).
+#[test]
+fn test_clean_mirror_sql_plan_matches_source_pg_plan() {
+    use crate::distributed::clean_discovery::MirrorCleanDiscovery;
+    use arrow::array::{BooleanArray, Int64Array, RecordBatch, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use lakesoul_ivm::{IvmRuntime, IvmTable};
+    use lakesoul_metadata::partition_cleanup::{
+        CleanupCandidate, CleanupKind, PlanResult,
+    };
+    use lakesoul_metadata_proto::entity::{FileOp, TableInfo};
+
+    run_distributed_test(async {
+        let source = Arc::new(MetaDataClient::from_env().await?.primary_only().await);
+        let suffix = uuid::Uuid::new_v4().simple();
+        let name = format!("clean_disc_{suffix}");
+        create_table_with_file_format(
+            source.clone(),
+            &name,
+            LakeSoulIOConfigBuilder::new()
+                .with_schema(pk_schema())
+                .with_primary_keys(vec!["id".into()])
+                .with_hash_bucket_num("1")
+                .build(),
+            PhysicalFormat::Parquet,
+        )
+        .await?;
+        upsert_pk(&name, vec![1, 2], vec![10, 20]).await?;
+        let table = source
+            .get_table_info_by_table_name(&name, "default")
+            .await?
+            .unwrap();
+
+        // Replace the generated log with the deterministic fixture the
+        // metadata planner tests use: v1 (ts=2, Append, [c1]) and v2
+        // (ts=3, UpdateCommit, [c2]); c1 adds old+shared, c2 adds
+        // shared+new and deletes old.
+        let c1 = "00000000-0000-0000-0000-000000000001";
+        let c2 = "00000000-0000-0000-0000-000000000002";
+        let pool = source.pooled_client().lock().await.clone();
+        let db = pool.get(lakesoul_metadata::QueryType::RW).await?;
+        db.batch_execute(&format!(
+            "delete from partition_info where table_id='{tid}';
+             delete from data_commit_info where table_id='{tid}';
+             update table_info set properties='{{\"partition.ttl\":\"1\"}}' where table_id='{tid}';
+             insert into data_commit_info(table_id,partition_desc,commit_id,file_ops,commit_op,committed,pinned,timestamp)
+             values ('{tid}','', '{c1}',
+               array[row('old','add',10,'')::public.data_file_op,row('shared','add',10,'')::public.data_file_op],
+               'AppendCommit',true,false,2),
+              ('{tid}','', '{c2}',
+               array[row('shared','add',10,'')::public.data_file_op,row('new','add',10,'')::public.data_file_op,row('old','del',10,'')::public.data_file_op],
+               'UpdateCommit',true,false,3);
+             insert into partition_info(table_id,partition_desc,version,timestamp,snapshot,commit_op,pinned)
+             values ('{tid}','',1,2,array['{c1}'::uuid],'AppendCommit',false),
+                    ('{tid}','',2,3,array['{c2}'::uuid],'UpdateCommit',false);",
+            tid = table.table_id,
+        ))
+        .await?;
+
+        // Mirror tables seeded from the same PG rows, JSON-encoded
+        // exactly like the replication subscription lands them.
+        let runtime = Arc::new(IvmRuntime::from_env().await?);
+        let dir = std::env::temp_dir().join(format!("lakesoul-clean-disc-{suffix}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nn = |name: &str, ty: DataType| Field::new(name, ty, false);
+        let mirror_tables: Vec<(String, SchemaRef, Vec<String>)> = vec![
+            (
+                "table_info".into(),
+                Arc::new(Schema::new(vec![
+                    nn("table_id", DataType::Utf8),
+                    Field::new("table_namespace", DataType::Utf8, true),
+                    Field::new("table_name", DataType::Utf8, true),
+                    Field::new("table_path", DataType::Utf8, true),
+                    Field::new("table_schema", DataType::Utf8, true),
+                    Field::new("properties", DataType::Utf8, true),
+                    Field::new("partitions", DataType::Utf8, true),
+                    Field::new("domain", DataType::Utf8, true),
+                    Field::new("table_schema_arrow_ipc", DataType::Binary, true),
+                    Field::new("table_schema_arrow_ipc_json_hash", DataType::Utf8, true),
+                    Field::new("creator", DataType::Utf8, true),
+                    Field::new("rowKinds", DataType::Utf8, true),
+                ])),
+                vec!["table_id".into()],
+            ),
+            (
+                "partition_info".into(),
+                Arc::new(Schema::new(vec![
+                    nn("table_id", DataType::Utf8),
+                    nn("partition_desc", DataType::Utf8),
+                    nn("version", DataType::Int32),
+                    Field::new("commit_op", DataType::Utf8, true),
+                    Field::new("timestamp", DataType::Int64, true),
+                    Field::new("snapshot", DataType::Utf8, true),
+                    Field::new("expression", DataType::Utf8, true),
+                    Field::new("domain", DataType::Utf8, true),
+                    nn("pinned", DataType::Boolean),
+                    Field::new("rowKinds", DataType::Utf8, true),
+                ])),
+                vec!["table_id".into(), "partition_desc".into(), "version".into()],
+            ),
+            (
+                "data_commit_info".into(),
+                Arc::new(Schema::new(vec![
+                    nn("table_id", DataType::Utf8),
+                    nn("partition_desc", DataType::Utf8),
+                    nn("commit_id", DataType::Utf8),
+                    Field::new("file_ops", DataType::Utf8, true),
+                    Field::new("commit_op", DataType::Utf8, true),
+                    Field::new("committed", DataType::Boolean, true),
+                    Field::new("timestamp", DataType::Int64, true),
+                    Field::new("domain", DataType::Utf8, true),
+                    nn("pinned", DataType::Boolean),
+                    Field::new("rowKinds", DataType::Utf8, true),
+                ])),
+                vec![
+                    "table_id".into(),
+                    "partition_desc".into(),
+                    "commit_id".into(),
+                ],
+            ),
+        ];
+        let _ = source
+            .create_namespace(lakesoul_metadata_proto::entity::Namespace {
+                namespace: "lakesoul_meta".to_string(),
+                properties: "{}".to_string(),
+                comment: String::new(),
+                domain: "public".to_string(),
+                creator: "lakesoul_test".to_string(),
+            })
+            .await;
+        for (tname, _, _) in &mirror_tables {
+            let _ = source.drop_table(tname, "lakesoul_meta").await;
+        }
+        let mut mirror_tables_created: Vec<IvmTable> = Vec::new();
+        for (tname, schema, pk) in &mirror_tables {
+            let (table_schema, ipc, hash) =
+                lakesoul_common::ser::arrow_java::schema_to_metadata_parts(schema);
+            let table_id = format!("table_{}", uuid::Uuid::new_v4());
+            source
+                .create_table(TableInfo {
+                    table_id: table_id.clone(),
+                    table_name: tname.clone(),
+                    table_path: format!("file://{}/mirror/{tname}", dir.display()),
+                    table_schema,
+                    table_schema_arrow_ipc: ipc,
+                    table_schema_arrow_ipc_json_hash: hash,
+                    table_namespace: "lakesoul_meta".to_string(),
+                    pg_schema: "public".to_string(),
+                    properties: "{\"hashBucketNum\":\"4\",\"file_format\":\"parquet\",\
+                                \"lakesoul_cdc_change_column\":\"rowKinds\"}"
+                        .to_string(),
+                    partitions: format!(";{}", pk.join(",")),
+                    domain: "public".to_string(),
+                    creator: "lakesoul_test".to_string(),
+                })
+                .await?;
+            let info = source.get_table_info_by_table_id(&table_id).await?.unwrap();
+            mirror_tables_created.push(IvmTable::from_table_info(&info)?);
+        }
+        let text = |values: &[&str]| Arc::new(StringArray::from(values.to_vec()));
+        let table = source
+            .get_table_info_by_table_id(&table.table_id)
+            .await?
+            .unwrap();
+        {
+            let t = &mirror_tables_created[0];
+            let b = RecordBatch::try_new(
+                t.schema.clone(),
+                vec![
+                    text(&[&table.table_id]),
+                    text(&[&table.table_namespace]),
+                    text(&[&table.table_name]),
+                    text(&[&table.table_path]),
+                    text(&[&table.table_schema]),
+                    text(&[&table.properties]),
+                    text(&[&table.partitions]),
+                    text(&[&table.domain]),
+                    Arc::new(arrow::array::BinaryArray::from(vec![
+                        table.table_schema_arrow_ipc.as_slice(),
+                    ])),
+                    text(&[&table.table_schema_arrow_ipc_json_hash]),
+                    text(&[&table.creator]),
+                    text(&["insert"]),
+                ],
+            )?;
+            t.append_batch(runtime.client(), b).await?;
+        }
+        // get_all_partition_info returns only the head version; cleanup
+        // needs the full log, so read every version row directly.
+        let version_rows = db
+            .query(
+                "select version,timestamp,commit_op,snapshot,pinned,expression,domain,partition_desc \
+                 from partition_info where table_id=$1 order by version",
+                &[&table.table_id],
+            )
+            .await?;
+        for version_row in &version_rows {
+            let snapshot_ids: Vec<uuid::Uuid> = version_row
+                .try_get::<_, Option<Vec<Option<uuid::Uuid>>>>(3)?
+                .and_then(|ids| ids.into_iter().collect())
+                .expect("fixture snapshots are complete");
+            let ids: Vec<String> = snapshot_ids.iter().map(|u| u.to_string()).collect();
+            let partition_desc: String = version_row.get(7);
+            let t = &mirror_tables_created[1];
+            let b = RecordBatch::try_new(
+                t.schema.clone(),
+                vec![
+                    text(&[&table.table_id]),
+                    text(&[&partition_desc]),
+                    Arc::new(arrow::array::Int32Array::from(vec![
+                        version_row.get::<_, i32>(0),
+                    ])),
+                    text(&[version_row
+                        .get::<_, Option<String>>(2)
+                        .as_deref()
+                        .unwrap_or_default()]),
+                    Arc::new(Int64Array::from(vec![
+                        version_row.get::<_, Option<i64>>(1).unwrap_or_default(),
+                    ])),
+                    text(&[&serde_json::to_string(&ids)?]),
+                    text(&[version_row
+                        .get::<_, Option<String>>(5)
+                        .as_deref()
+                        .unwrap_or_default()]),
+                    text(&[version_row
+                        .get::<_, Option<String>>(6)
+                        .as_deref()
+                        .unwrap_or_default()]),
+                    Arc::new(BooleanArray::from(vec![
+                        version_row.get::<_, Option<bool>>(4).unwrap_or(false),
+                    ])),
+                    text(&["insert"]),
+                ],
+            )?;
+            t.append_batch(runtime.client(), b).await?;
+            for id in &ids {
+                let commit = source
+                    .get_single_data_commit_info(&table.table_id, &partition_desc, id)
+                    .await?
+                    .unwrap();
+                let ops: Vec<_> = commit
+                    .file_ops
+                    .iter()
+                    .map(|op| {
+                        serde_json::json!({
+                            "path": op.path,
+                            "size": op.size,
+                            "file_exist_cols": op.file_exist_cols,
+                            "file_op": FileOp::try_from(op.file_op).unwrap().as_str_name()
+                        })
+                    })
+                    .collect();
+                let t = &mirror_tables_created[2];
+                let b = RecordBatch::try_new(
+                    t.schema.clone(),
+                    vec![
+                        text(&[&commit.table_id]),
+                        text(&[&commit.partition_desc]),
+                        text(&[id.as_str()]),
+                        text(&[&serde_json::to_string(&ops)?]),
+                        text(&[commit.commit_op().as_str_name()]),
+                        Arc::new(BooleanArray::from(vec![commit.committed])),
+                        Arc::new(Int64Array::from(vec![commit.timestamp])),
+                        text(&[&commit.domain]),
+                        Arc::new(BooleanArray::from(vec![commit.pinned])),
+                        text(&["insert"]),
+                    ],
+                )?;
+                t.append_batch(runtime.client(), b).await?;
+            }
+        }
+
+        let factory =
+            LakeSoulSessionFactory::new(source.clone(), &Default::default()).unwrap();
+        // The catalog snapshot refreshes in the background; wait until a
+        // fresh session actually sees the seeded rows before scanning.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let visible = match factory
+                .create_local_session()
+                .unwrap()
+                .sql("SELECT count(*) AS n FROM lakesoul_meta.partition_info")
+                .await
+            {
+                Ok(df) => df.collect().await.map(|batches| {
+                    batches.iter().map(|b| b.num_rows()).sum::<usize>() > 0
+                        && batches
+                            .iter()
+                            .flat_map(|b| {
+                                b.columns()[0]
+                                    .as_any()
+                                    .downcast_ref::<arrow::array::Int64Array>()
+                                    .map(|a| a.values().iter().sum::<i64>())
+                            })
+                            .sum::<i64>()
+                            >= 2
+                }),
+                Err(error) => Err(error),
+            };
+            if matches!(visible, Ok(true)) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "catalog never exposed the seeded mirror rows"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let session = factory.create_local_session().unwrap();
+        let discovery = MirrorCleanDiscovery::new(
+            session,
+            source.clone(),
+            "lakesoul_meta".into(),
+            false,
+        );
+        let now_ms = 90_000_000;
+        let candidate = CleanupCandidate {
+            table_id: table.table_id.clone(),
+            partition_desc: String::new(),
+            kind: CleanupKind::History,
+        };
+        let mirrored = discovery.scan_candidates(now_ms, 100, false).await?;
+        assert!(
+            mirrored.contains(&candidate),
+            "mirror scan must propose the history candidate: {mirrored:?}"
+        );
+        let pg_plan = source
+            .plan_partition_cleanup(&candidate, now_ms, 100)
+            .await?;
+        let mirror_plan = discovery.plan(&candidate, now_ms, 100).await?;
+        let (PlanResult::Ready(pg_plan), PlanResult::Ready(mirror_plan)) =
+            (pg_plan, mirror_plan)
+        else {
+            panic!("both planners must produce a ready plan here");
+        };
+        assert!(
+            mirror_plan.same_plan(&pg_plan),
+            "mirror plan {mirror_plan:?} != pg plan {pg_plan:?}"
+        );
+        assert_eq!(mirror_plan.versions(), &[1]);
+        assert_eq!(mirror_plan.paths(), &["old".to_string()]);
+        source.drop_table(&name, "default").await?;
+        Ok(())
+    });
+}
+
 /// A network partition between the coordinator and a worker during a
 /// distributed IVM refresh must fail the statement without publishing rows;
 /// once the link is restored the retry completes the same window.
