@@ -6335,6 +6335,7 @@ fn test_compaction_ivm_discovery_matches_sql_scan_and_publishes() {
 /// exactly: same candidates, and a plan whose retired
 /// versions/commits/paths match the PG plan on identical metadata
 /// (the head xmin differs by construction and same_plan ignores it).
+#[cfg(feature = "ivm")]
 #[test]
 fn test_clean_mirror_sql_plan_matches_source_pg_plan() {
     use crate::distributed::clean_discovery::MirrorCleanDiscovery;
