@@ -6698,6 +6698,392 @@ fn test_clean_mirror_sql_plan_matches_source_pg_plan() {
     });
 }
 
+/// Scaling probe for IVM cleanup discovery (manual, `#[ignore]`):
+/// at P partitions × H versions, time `scan_candidates` (stats-chain
+/// refresh + candidate scan) with no delta and with a one-partition
+/// delta, IVM mode vs mirror-SQL mode. The IVM numbers should stay
+/// flat in P at fixed delta; the SQL numbers group-by the whole
+/// mirror version log every tick.
+#[cfg(feature = "ivm")]
+#[test]
+#[ignore]
+fn test_clean_ivm_scan_scaling_bench() {
+    use crate::distributed::clean_discovery::MirrorCleanDiscovery;
+    use arrow::array::{BooleanArray, Int64Array, RecordBatch, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use lakesoul_ivm::{IvmRuntime, IvmTable};
+    use lakesoul_metadata_proto::entity::TableInfo;
+
+    run_distributed_test(async {
+        let source = Arc::new(MetaDataClient::from_env().await?.primary_only().await);
+        let runtime = Arc::new(IvmRuntime::from_env().await?);
+        let suffix = uuid::Uuid::new_v4().simple();
+        let dir = std::env::temp_dir().join(format!("lakesoul-clean-bench-{suffix}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nn = |name: &str, ty: DataType| Field::new(name, ty, false);
+        let mirror_schemas: Vec<(String, SchemaRef, Vec<String>)> = vec![
+            (
+                "table_info".into(),
+                Arc::new(Schema::new(vec![
+                    nn("table_id", DataType::Utf8),
+                    Field::new("table_namespace", DataType::Utf8, true),
+                    Field::new("table_name", DataType::Utf8, true),
+                    Field::new("table_path", DataType::Utf8, true),
+                    Field::new("table_schema", DataType::Utf8, true),
+                    Field::new("properties", DataType::Utf8, true),
+                    Field::new("partitions", DataType::Utf8, true),
+                    Field::new("domain", DataType::Utf8, true),
+                    Field::new("table_schema_arrow_ipc", DataType::Binary, true),
+                    Field::new("table_schema_arrow_ipc_json_hash", DataType::Utf8, true),
+                    Field::new("creator", DataType::Utf8, true),
+                    Field::new("rowKinds", DataType::Utf8, true),
+                ])),
+                vec!["table_id".into()],
+            ),
+            (
+                "partition_info".into(),
+                Arc::new(Schema::new(vec![
+                    nn("table_id", DataType::Utf8),
+                    nn("partition_desc", DataType::Utf8),
+                    nn("version", DataType::Int32),
+                    Field::new("commit_op", DataType::Utf8, true),
+                    Field::new("timestamp", DataType::Int64, true),
+                    Field::new("snapshot", DataType::Utf8, true),
+                    Field::new("expression", DataType::Utf8, true),
+                    Field::new("domain", DataType::Utf8, true),
+                    nn("pinned", DataType::Boolean),
+                    Field::new("rowKinds", DataType::Utf8, true),
+                ])),
+                vec!["table_id".into(), "partition_desc".into(), "version".into()],
+            ),
+            (
+                "data_commit_info".into(),
+                Arc::new(Schema::new(vec![
+                    nn("table_id", DataType::Utf8),
+                    nn("partition_desc", DataType::Utf8),
+                    nn("commit_id", DataType::Utf8),
+                    Field::new("file_ops", DataType::Utf8, true),
+                    Field::new("commit_op", DataType::Utf8, true),
+                    Field::new("committed", DataType::Boolean, true),
+                    Field::new("timestamp", DataType::Int64, true),
+                    Field::new("domain", DataType::Utf8, true),
+                    nn("pinned", DataType::Boolean),
+                    Field::new("rowKinds", DataType::Utf8, true),
+                ])),
+                vec![
+                    "table_id".into(),
+                    "partition_desc".into(),
+                    "commit_id".into(),
+                ],
+            ),
+        ];
+        let _ = source
+            .create_namespace(lakesoul_metadata_proto::entity::Namespace {
+                namespace: "lakesoul_meta".to_string(),
+                properties: "{}".to_string(),
+                comment: String::new(),
+                domain: "public".to_string(),
+                creator: "lakesoul_test".to_string(),
+            })
+            .await;
+        let drop_all = |source: &MetaDataClient| {
+            let source = source.clone();
+            async move {
+                for stale in [
+                    "table_info",
+                    "partition_info",
+                    "data_commit_info",
+                    "clean_versions",
+                    "clean_oldest",
+                    "clean_latest",
+                    "clean_replaced",
+                    "clean_unknown",
+                ] {
+                    let _ = source.drop_table(stale, "lakesoul_meta").await;
+                }
+            }
+        };
+        let base_ts: i64 = 1_700_000_000_000;
+        let versions_per_partition: i32 = 20;
+        let now_ms = base_ts + 100_000;
+        let retention_ms: i64 = 31_536_000_000;
+        let fake_table = "clean-bench-table";
+        for partitions in [100usize, 1_000, 10_000] {
+            drop_all(&source).await;
+            let mut tables: Vec<IvmTable> = Vec::new();
+            for (tname, schema, pk) in &mirror_schemas {
+                let (table_schema, ipc, hash) =
+                    lakesoul_common::ser::arrow_java::schema_to_metadata_parts(schema);
+                let table_id = format!("table_{}", uuid::Uuid::new_v4());
+                source
+                    .create_table(TableInfo {
+                        table_id: table_id.clone(),
+                        table_name: tname.clone(),
+                        table_path: format!("file://{}/mirror/{tname}", dir.display()),
+                        table_schema,
+                        table_schema_arrow_ipc: ipc,
+                        table_schema_arrow_ipc_json_hash: hash,
+                        table_namespace: "lakesoul_meta".to_string(),
+                        pg_schema: "public".to_string(),
+                        properties:
+                            "{\"hashBucketNum\":\"4\",\"file_format\":\"parquet\",\
+                                    \"lakesoul_cdc_change_column\":\"rowKinds\"}"
+                                .to_string(),
+                        partitions: format!(";{}", pk.join(",")),
+                        domain: "public".to_string(),
+                        creator: "lakesoul_test".to_string(),
+                    })
+                    .await?;
+                let info = source.get_table_info_by_table_id(&table_id).await?.unwrap();
+                tables.push(IvmTable::from_table_info(&info)?);
+            }
+            let text = |values: &[&str]| Arc::new(StringArray::from(values.to_vec()));
+            // table_info: one row for the fake user table.
+            {
+                let b = RecordBatch::try_new(
+                    tables[0].schema.clone(),
+                    vec![
+                        text(&[fake_table]),
+                        text(&["default"]),
+                        text(&["bench"]),
+                        text(&["file:///bench"]),
+                        text(&["[]"]),
+                        text(&["{}"]),
+                        text(&[";"]),
+                        text(&["public"]),
+                        Arc::new(arrow::array::BinaryArray::from(vec![b"".as_slice()])),
+                        text(&[""]),
+                        text(&["lakesoul_test"]),
+                        text(&["insert"]),
+                    ],
+                )?;
+                tables[0].append_batch(runtime.client(), b).await?;
+            }
+            // Versions + commits in chunks.
+            let total = partitions * versions_per_partition as usize;
+            let chunk = 8192usize;
+            let mut done = 0usize;
+            while done < total {
+                let n = chunk.min(total - done);
+                let mut pds: Vec<String> = Vec::new();
+                let mut vers: Vec<i32> = Vec::new();
+                let mut ops_: Vec<String> = Vec::new();
+                let mut tss: Vec<i64> = Vec::new();
+                let mut snaps: Vec<String> = Vec::new();
+                let mut cids: Vec<String> = Vec::new();
+                let mut cops: Vec<String> = Vec::new();
+                let mut cts: Vec<i64> = Vec::new();
+                for idx in done..done + n {
+                    let p = idx / versions_per_partition as usize;
+                    let v = (idx % versions_per_partition as usize) as i32 + 1;
+                    let pd = format!("p={p:05}");
+                    let cid = uuid::Uuid::from_u128(((p as u128) << 32) | v as u128)
+                        .to_string();
+                    let op = if v == versions_per_partition {
+                        "CompactionCommit"
+                    } else {
+                        "AppendCommit"
+                    };
+                    pds.push(pd);
+                    vers.push(v);
+                    ops_.push(op.to_string());
+                    tss.push(base_ts + i64::from(v) * 1000);
+                    snaps.push(serde_json::json!([cid]).to_string());
+                    cids.push(cid);
+                    cops.push(
+                        serde_json::json!([{
+                            "path": format!("/data/{p}/{v}.parquet"),
+                            "file_op": "add",
+                            "size": 10,
+                            "file_exist_cols": "id"
+                        }])
+                        .to_string(),
+                    );
+                    cts.push(base_ts + i64::from(v) * 1000);
+                }
+                let sa = |v: Vec<String>| Arc::new(StringArray::from(v));
+                let rep = |s: &str| Arc::new(StringArray::from(vec![s.to_string(); n]));
+                let b = RecordBatch::try_new(
+                    tables[1].schema.clone(),
+                    vec![
+                        sa(vec![fake_table.to_string(); n]),
+                        sa(pds.clone()),
+                        Arc::new(arrow::array::Int32Array::from(vers.clone())),
+                        sa(ops_.clone()),
+                        Arc::new(Int64Array::from(tss.clone())),
+                        sa(snaps.clone()),
+                        rep(""),
+                        rep("public"),
+                        Arc::new(BooleanArray::from(vec![false; n])),
+                        rep("insert"),
+                    ],
+                )?;
+                tables[1].append_batch(runtime.client(), b).await?;
+                let b = RecordBatch::try_new(
+                    tables[2].schema.clone(),
+                    vec![
+                        sa(vec![fake_table.to_string(); n]),
+                        sa(pds),
+                        sa(cids),
+                        sa(cops),
+                        sa(ops_),
+                        Arc::new(BooleanArray::from(vec![true; n])),
+                        Arc::new(Int64Array::from(cts)),
+                        rep("public"),
+                        Arc::new(BooleanArray::from(vec![false; n])),
+                        rep("insert"),
+                    ],
+                )?;
+                tables[2].append_batch(runtime.client(), b).await?;
+                done += n;
+            }
+            let factory =
+                LakeSoulSessionFactory::new(source.clone(), &Default::default()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                let visible = match factory
+                    .create_local_session()
+                    .unwrap()
+                    .sql("SELECT count(*) AS n FROM lakesoul_meta.partition_info")
+                    .await
+                {
+                    Ok(df) => df.collect().await.map(|batches| {
+                        batches
+                            .iter()
+                            .flat_map(|b| {
+                                b.column(0)
+                                    .as_any()
+                                    .downcast_ref::<arrow::array::Int64Array>()
+                                    .map(|a| a.values().iter().sum::<i64>())
+                            })
+                            .sum::<i64>()
+                            >= total as i64
+                    }),
+                    Err(error) => Err(error),
+                };
+                if matches!(visible, Ok(true)) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "catalog never exposed seeded mirror rows at P={partitions}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let mut ivm_discovery = MirrorCleanDiscovery::new(
+                factory.create_local_session().unwrap(),
+                source.clone(),
+                "lakesoul_meta".into(),
+                false,
+            );
+            let t0 = std::time::Instant::now();
+            ivm_discovery.ensure_ivm_views(&source).await?;
+            eprintln!(
+                "CLEANBENCH P={partitions} H={versions_per_partition} bootstrap_ms={}",
+                t0.elapsed().as_millis()
+            );
+            let sql_discovery = MirrorCleanDiscovery::new(
+                factory.create_local_session().unwrap(),
+                source.clone(),
+                "lakesoul_meta".into(),
+                false,
+            );
+            let median = |mut v: Vec<u128>| {
+                v.sort();
+                v[v.len() / 2]
+            };
+            let mut ivm_noop = Vec::new();
+            let mut sql_noop = Vec::new();
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                let c = ivm_discovery
+                    .scan_candidates(now_ms, retention_ms, false)
+                    .await?;
+                assert!(c.is_empty());
+                ivm_noop.push(t.elapsed().as_millis());
+                let t = std::time::Instant::now();
+                let c = sql_discovery
+                    .scan_candidates(now_ms, retention_ms, false)
+                    .await?;
+                assert!(c.is_empty());
+                sql_noop.push(t.elapsed().as_millis());
+            }
+            eprintln!(
+                "CLEANBENCH P={partitions} noop ivm_ms={} sql_ms={}",
+                median(ivm_noop),
+                median(sql_noop)
+            );
+            let mut ivm_delta = Vec::new();
+            let mut sql_delta = Vec::new();
+            for round in 0..3usize {
+                let p = round * 977 % partitions;
+                let v = versions_per_partition + 1 + round as i32;
+                let pd = format!("p={p:05}");
+                let cid =
+                    uuid::Uuid::from_u128(((p as u128) << 32) | 9000 + round as u128)
+                        .to_string();
+                let b = RecordBatch::try_new(
+                    tables[1].schema.clone(),
+                    vec![
+                        text(&[fake_table]),
+                        text(&[pd.as_str()]),
+                        Arc::new(arrow::array::Int32Array::from(vec![v])),
+                        text(&["AppendCommit"]),
+                        Arc::new(Int64Array::from(vec![now_ms])),
+                        text(&[&serde_json::json!([cid.as_str()]).to_string()]),
+                        text(&[""]),
+                        text(&["public"]),
+                        Arc::new(BooleanArray::from(vec![false])),
+                        text(&["insert"]),
+                    ],
+                )?;
+                tables[1].append_batch(runtime.client(), b).await?;
+                let ops_json = serde_json::json!([{
+                    "path": format!("/data/{p}/{v}.parquet"),
+                    "file_op": "add",
+                    "size": 10,
+                    "file_exist_cols": "id"
+                }])
+                .to_string();
+                let b = RecordBatch::try_new(
+                    tables[2].schema.clone(),
+                    vec![
+                        text(&[fake_table]),
+                        text(&[pd.as_str()]),
+                        text(&[cid.as_str()]),
+                        text(&[ops_json.as_str()]),
+                        text(&["AppendCommit"]),
+                        Arc::new(BooleanArray::from(vec![true])),
+                        Arc::new(Int64Array::from(vec![now_ms])),
+                        text(&["public"]),
+                        Arc::new(BooleanArray::from(vec![false])),
+                        text(&["insert"]),
+                    ],
+                )?;
+                tables[2].append_batch(runtime.client(), b).await?;
+                let t = std::time::Instant::now();
+                let c = ivm_discovery
+                    .scan_candidates(now_ms, retention_ms, false)
+                    .await?;
+                assert!(c.is_empty());
+                ivm_delta.push(t.elapsed().as_millis());
+                let t = std::time::Instant::now();
+                let c = sql_discovery
+                    .scan_candidates(now_ms, retention_ms, false)
+                    .await?;
+                assert!(c.is_empty());
+                sql_delta.push(t.elapsed().as_millis());
+            }
+            eprintln!(
+                "CLEANBENCH P={partitions} delta1part ivm_ms={} sql_ms={}",
+                median(ivm_delta),
+                median(sql_delta)
+            );
+        }
+        Ok(())
+    });
+}
+
 /// A network partition between the coordinator and a worker during a
 /// distributed IVM refresh must fail the statement without publishing rows;
 /// once the link is restored the retry completes the same window.
