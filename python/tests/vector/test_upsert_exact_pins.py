@@ -5,11 +5,15 @@
 """Public SDK upsert/build/read regression for a freshly built ci-unify extension.
 
 Run against the local metadata database selected by LAKESOUL_PG_* or the
-SDK's default local test configuration. The parent runner
-must set LAKESOUL_TEST_EXTENSION_SHA256 from the freshly built native artifact,
-not from a previously installed wheel. LAKESOUL_TEST_EXTENSION_BUILD_INFO may
-also pin the exact new build-info string; its source commit must match HEAD.
-Missing native capabilities fail the core tests.
+SDK's default local test configuration. The freshly built native artifact is
+discovered on disk (the CI zigbuild output or the local ``maturin develop``
+output) and must equal the imported extension byte for byte, so a stale
+installed wheel or an un-recopied artifact fails instead of silently testing
+old code. The build-info commit must also match HEAD. Setting
+LAKESOUL_TEST_EXTENSION_SHA256 optionally pins the digest explicitly;
+LAKESOUL_TEST_EXTENSION_BUILD_INFO optionally pins the build-info string. In CI
+with neither a discoverable artifact nor the explicit digest the suite refuses
+to run. Missing native capabilities fail the core tests.
 
 Native row deletion has no public non-Spark SDK method. The index-only
 ``delete_by_primary_keys`` helper is deliberately not used as a native-delete
@@ -92,16 +96,52 @@ def _native_fingerprint(table: Any, root: Path) -> tuple[Any, Any, str]:
     return order, tuple(files), hashlib.sha256(sink.getvalue()).hexdigest()
 
 
+def _in_github_ci() -> bool:
+    return os.environ.get("GITHUB_ACTIONS") == "true"
+
+
+# Build outputs that are copied into ``python/src/lakesoul/_lib.abi3.so``.
+# The zigbuild entry is what CI workflows produce; the second one is the local
+# ``maturin develop --profile test-fast`` output.
+_EXTENSION_ARTIFACT_CANDIDATES = (
+    "rust/target/x86_64-unknown-linux-gnu/test-fast/liblakesoul_python.so",
+    "rust/target/test-fast/liblakesoul_python.so",
+)
+
+
+def _fresh_extension_artifact() -> Path | None:
+    root = Path(__file__).resolve().parents[3]
+    for relative in _EXTENSION_ARTIFACT_CANDIDATES:
+        candidate = root / relative
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _require_current_extension() -> None:
+    imported = Path(_lib.__file__)
+    actual_digest = hashlib.sha256(imported.read_bytes()).hexdigest()
     expected_digest = os.environ.get("LAKESOUL_TEST_EXTENSION_SHA256")
-    assert expected_digest, (
-        "set LAKESOUL_TEST_EXTENSION_SHA256 from the freshly built current "
-        "extension artifact before installing it into the private test environment"
-    )
-    actual_digest = hashlib.sha256(Path(_lib.__file__).read_bytes()).hexdigest()
-    assert actual_digest == expected_digest, (
-        "imported extension differs from the freshly built native artifact"
-    )
+    if expected_digest:
+        assert actual_digest == expected_digest, (
+            "imported extension differs from the freshly built native artifact"
+        )
+    else:
+        artifact = _fresh_extension_artifact()
+        if artifact is None:
+            if _in_github_ci():
+                # Never let CI run against an unverified extension: a stale
+                # source-tree copy would otherwise pass silently.
+                pytest.fail(
+                    "CI found neither a freshly built liblakesoul_python.so "
+                    "artifact nor LAKESOUL_TEST_EXTENSION_SHA256"
+                )
+        else:
+            artifact_digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+            assert actual_digest == artifact_digest, (
+                "imported extension is not the freshly built native artifact: "
+                f"{imported} != {artifact}"
+            )
     assert native_session_available(), "current extension requires --features ci-unify"
     actual = getattr(_lib, "__build_info__", "")
     expected_info = os.environ.get("LAKESOUL_TEST_EXTENSION_BUILD_INFO")
