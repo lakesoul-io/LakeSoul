@@ -1529,8 +1529,14 @@ impl IvmRuntime {
             )
         };
 
+        // The bookkeeping columns are re-added by the `with_column` calls
+        // below; selecting them by name fails against a `?table?`-qualified
+        // frame schema (the step MV scan), so leave them out here.
         let output_columns = semi_anti_output_columns(view)
             .iter()
+            .filter(|column| {
+                *column != IVM_ROW_KINDS_COLUMN && *column != IVM_EPOCH_COLUMN
+            })
             .map(|column| col(column.as_str()))
             .collect::<Vec<_>>();
         let insert_base = left_now
@@ -1870,8 +1876,14 @@ impl IvmRuntime {
         } else {
             JoinType::LeftSemi
         };
+        // The bookkeeping columns are re-added by the `with_column` calls
+        // below; selecting them by name fails against a `?table?`-qualified
+        // frame schema (the step MV scan), so leave them out here.
         let output_columns = semi_anti_output_columns(view)
             .iter()
+            .filter(|column| {
+                *column != IVM_ROW_KINDS_COLUMN && *column != IVM_EPOCH_COLUMN
+            })
             .map(|column| col(column.as_str()))
             .collect::<Vec<_>>();
         let rows = if view.count_mode {
