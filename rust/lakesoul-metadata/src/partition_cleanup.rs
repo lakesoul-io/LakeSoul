@@ -50,6 +50,22 @@ impl PartitionCleanPlan {
     pub fn candidate(&self) -> &CleanupCandidate {
         &self.candidate
     }
+    /// Plan equality for apply-time revalidation. A mirror-derived plan
+    /// carries no source-PG xmin for its head row (the mirror does not
+    /// replicate it), so the xmin string is excluded; the head version
+    /// and every retired version/commit/path must still match exactly.
+    pub fn same_plan(&self, other: &Self) -> bool {
+        self.candidate == other.candidate
+            && self.now_ms == other.now_ms
+            && self.retention_ms == other.retention_ms
+            && self.head.0 == other.head.0
+            && self.table_path == other.table_path
+            && self.ttl_days == other.ttl_days
+            && self.needs_reader_guard == other.needs_reader_guard
+            && self.versions == other.versions
+            && self.commits == other.commits
+            && self.paths == other.paths
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -66,18 +82,26 @@ pub enum ApplyResult {
     Deferred(&'static str),
 }
 
-struct Version {
-    number: i32,
-    timestamp: Option<i64>,
-    snapshot: Vec<Uuid>,
-    op: String,
-    protected: bool,
+/// One partition version row as fetched for planning, from source PG or
+/// from the metadata mirror. `protected` already folds in every
+/// protection source the caller applies (pinned, IVM cursor/pending
+/// protections); the builder only interprets the flag.
+pub struct VersionRow {
+    pub number: i32,
+    pub timestamp: Option<i64>,
+    pub snapshot: Vec<Uuid>,
+    pub op: String,
+    pub protected: bool,
 }
 
-struct Commit {
-    retained_paths: BTreeSet<String>,
-    paths: BTreeSet<String>,
-    pinned: bool,
+/// One referenced commit as fetched for planning: every distinct file
+/// path it touches (`paths`) and the subset that stays live while the
+/// commit is retained (`retained_paths`: non-delete ops, plus delete ops
+/// of pinned commits).
+pub struct CommitRow {
+    pub retained_paths: BTreeSet<String>,
+    pub paths: BTreeSet<String>,
+    pub pinned: bool,
 }
 
 async fn has_active_readers(
@@ -174,7 +198,7 @@ async fn read_plan(
         else {
             return Ok(PlanResult::Deferred("incomplete partition snapshot"));
         };
-        versions.push(Version {
+        versions.push(VersionRow {
             number: r.get(0),
             timestamp: r.get(1),
             snapshot,
@@ -182,34 +206,131 @@ async fn read_plan(
             protected: r.get(4),
         });
     }
+    let has_uncommitted = ttl
+        && tx
+            .query_one(
+                "select exists(select 1 from data_commit_info where table_id=$1 and partition_desc=$2 and committed is not true)",
+                &[table_id, part],
+            )
+            .await?
+            .get::<_, bool>(0);
+    let active_readers = vector && has_active_readers(tx, table_id, lease_check_at).await?;
+    let ids: Vec<_> = versions
+        .iter()
+        .flat_map(|v| v.snapshot.iter().copied())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut commits = BTreeMap::new();
+    let mut commits_incomplete: Option<&'static str> = None;
+    for r in tx
+        .query(
+            "select commit_id, pinned, committed and file_ops is not null,
+        array(select distinct f.path from unnest(file_ops) f),
+        array(select distinct f.path from unnest(file_ops) f
+              where f.file_op is distinct from 'del' or pinned is not false)
+        from data_commit_info
+        where table_id=$1 and partition_desc=$2 and commit_id=any($3)",
+            &[table_id, part, &ids],
+        )
+        .await?
+    {
+        if r.get::<_, Option<bool>>(2) != Some(true) {
+            commits_incomplete.get_or_insert("incomplete referenced commit");
+            continue;
+        }
+        let paths = r.try_get::<_, Vec<Option<String>>>(3)?;
+        let Some(paths) = paths.into_iter().collect::<Option<BTreeSet<_>>>() else {
+            commits_incomplete.get_or_insert("missing file path");
+            continue;
+        };
+        if paths.contains("") {
+            commits_incomplete.get_or_insert("empty file path");
+            continue;
+        }
+        commits.insert(
+            r.get::<_, Uuid>(0),
+            CommitRow {
+                retained_paths: r.try_get::<_, Vec<String>>(4)?.into_iter().collect(),
+                pinned: r.get::<_, Option<bool>>(1).unwrap_or(true),
+                paths,
+            },
+        );
+    }
+    Ok(build_partition_clean_plan(
+        candidate,
+        now_ms,
+        retention_ms,
+        Some(table_path),
+        ttl_days,
+        vector,
+        active_readers,
+        head,
+        versions,
+        has_uncommitted,
+        commits,
+        commits_incomplete,
+    ))
+}
+
+/// The pure core of `read_plan`: given one partition's version log, its
+/// referenced commits, and the protections/flags the caller folded in,
+/// decide the retirement set. Shared by the source-PG planner (which
+/// fetches these rows from PG) and the mirror-SQL/IVM discovery (which
+/// fetches the same rows from the metadata mirror), so both paths must
+/// produce identical plans on identical inputs.
+///
+/// `commits_incomplete` is the first fetch-level defect reason, if any;
+/// a merely short `commits` map (rows absent entirely) is reported here
+/// as "missing referenced commit". `active_readers` is only consulted
+/// for vector tables, at the same point the PG planner checks leases.
+#[allow(clippy::too_many_arguments)]
+pub fn build_partition_clean_plan(
+    candidate: &CleanupCandidate,
+    now_ms: i64,
+    retention_ms: i64,
+    table_path: Option<String>,
+    ttl_days: Option<i32>,
+    vector: bool,
+    active_readers: bool,
+    head: (i32, String),
+    versions: Vec<VersionRow>,
+    has_uncommitted: bool,
+    commits: BTreeMap<Uuid, CommitRow>,
+    commits_incomplete: Option<&'static str>,
+) -> PlanResult {
+    let ttl = candidate.kind == CleanupKind::PartitionTtl;
+    if ttl && ttl_days.is_none() {
+        return PlanResult::Skip;
+    }
+    let Some(table_path) = table_path.filter(|s| !s.is_empty()) else {
+        return PlanResult::Deferred("missing table path");
+    };
     if ttl {
         let cutoff = now_ms.saturating_sub(i64::from(ttl_days.unwrap()) * 86_400_000);
         if versions
             .iter()
             .any(|v| v.timestamp.is_none_or(|t| t > cutoff))
         {
-            return Ok(PlanResult::Skip);
+            return PlanResult::Skip;
         }
-        if tx.query_one(
-            "select exists(select 1 from data_commit_info where table_id=$1 and partition_desc=$2 and committed is not true)",
-            &[table_id, part],
-        ).await?.get::<_, bool>(0) {
-            return Ok(PlanResult::Deferred("uncommitted partition write"));
+        if has_uncommitted {
+            return PlanResult::Deferred("uncommitted partition write");
         }
         if versions.iter().any(|v| v.protected) {
-            return Ok(PlanResult::Deferred("protected partition"));
+            return PlanResult::Deferred("protected partition");
         }
     }
     // A replacement row stays an anchor when the publisher carried concurrent
     // appends into its snapshot: those appends follow the replacement commit
     // and the retained set below keeps their commits and files.
-    let is_anchor = |v: &Version| {
+    let is_anchor = |v: &VersionRow| {
         !v.snapshot.is_empty()
             && matches!(v.op.as_str(), "UpdateCommit" | "CompactionCommit")
     };
     let anchor = versions.iter().rev().find(|v| is_anchor(v));
     if !ttl && anchor.and_then(|v| v.timestamp).is_none() {
-        return Ok(PlanResult::Skip);
+        return PlanResult::Skip;
     }
     let cutoff = now_ms.saturating_sub(retention_ms);
     let selected: BTreeSet<_> = versions
@@ -226,10 +347,13 @@ async fn read_plan(
         .map(|v| v.number)
         .collect();
     if selected.is_empty() {
-        return Ok(PlanResult::Skip);
+        return PlanResult::Skip;
     }
-    if vector && has_active_readers(tx, table_id, lease_check_at).await? {
-        return Ok(PlanResult::Deferred("active reader"));
+    if vector && active_readers {
+        return PlanResult::Deferred("active reader");
+    }
+    if let Some(reason) = commits_incomplete {
+        return PlanResult::Deferred(reason);
     }
     let ids: Vec<_> = versions
         .iter()
@@ -237,43 +361,11 @@ async fn read_plan(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let mut commits = BTreeMap::new();
-    for r in tx
-        .query(
-            "select commit_id, pinned, committed and file_ops is not null,
-        array(select distinct f.path from unnest(file_ops) f),
-        array(select distinct f.path from unnest(file_ops) f
-              where f.file_op is distinct from 'del' or pinned is not false)
-        from data_commit_info
-        where table_id=$1 and partition_desc=$2 and commit_id=any($3)",
-            &[table_id, part, &ids],
-        )
-        .await?
-    {
-        if r.get::<_, Option<bool>>(2) != Some(true) {
-            return Ok(PlanResult::Deferred("incomplete referenced commit"));
-        }
-        let paths = r.try_get::<_, Vec<Option<String>>>(3)?;
-        let Some(paths) = paths.into_iter().collect::<Option<BTreeSet<_>>>() else {
-            return Ok(PlanResult::Deferred("missing file path"));
-        };
-        if paths.contains("") {
-            return Ok(PlanResult::Deferred("empty file path"));
-        }
-        commits.insert(
-            r.get::<_, Uuid>(0),
-            Commit {
-                retained_paths: r.try_get::<_, Vec<String>>(4)?.into_iter().collect(),
-                pinned: r.get::<_, Option<bool>>(1).unwrap_or(true),
-                paths,
-            },
-        );
-    }
     if commits.len() != ids.len() {
-        return Ok(PlanResult::Deferred("missing referenced commit"));
+        return PlanResult::Deferred("missing referenced commit");
     }
     if ttl && commits.values().any(|c| c.pinned) {
-        return Ok(PlanResult::Deferred("pinned commit"));
+        return PlanResult::Deferred("pinned commit");
     }
     let retained: BTreeSet<_> = versions
         .iter()
@@ -311,9 +403,9 @@ async fn read_plan(
         .cloned()
         .collect();
     if !ttl && !paths.is_empty() && kept_paths.is_empty() {
-        return Ok(PlanResult::Deferred("empty retained file list"));
+        return PlanResult::Deferred("empty retained file list");
     }
-    Ok(PlanResult::Ready(PartitionCleanPlan {
+    PlanResult::Ready(PartitionCleanPlan {
         candidate: candidate.clone(),
         now_ms,
         retention_ms,
@@ -327,7 +419,7 @@ async fn read_plan(
             .filter(|id| !retained.contains(id))
             .collect(),
         paths: paths.into_iter().collect(),
-    }))
+    })
 }
 
 async fn scan_candidates(
@@ -527,7 +619,7 @@ async fn apply(tx: &Transaction<'_>, plan: &PartitionCleanPlan) -> Result<ApplyR
         None
     };
     match read_plan(tx, key, plan.now_ms, plan.retention_ms, lease_check_at).await? {
-        PlanResult::Ready(current) if current == *plan => {}
+        PlanResult::Ready(current) if plan.same_plan(&current) => {}
         PlanResult::Deferred(reason) => return Ok(ApplyResult::Deferred(reason)),
         _ => return Ok(ApplyResult::Replan),
     }
