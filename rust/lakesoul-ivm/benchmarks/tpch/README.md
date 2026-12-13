@@ -24,7 +24,7 @@ or audit requirements.
 
 ## Query set
 
-The checked-in set is the first benchmark tranche:
+The checked-in set is 21 of the 22 queries, in two tranches:
 
 | Query | Shape | Analyzer result |
 |---|---|---|
@@ -40,17 +40,37 @@ The checked-in set is the first benchmark tranche:
 | `q14` | 2-table join + conditional aggregate + division | `derived` (join materialized) |
 | `q16` | 2-table join + `COUNT(DISTINCT)` + anti join | `derived` (join + anti-join steps materialized) |
 | `q19` | 2-table join + `OR` filter + global aggregate | `derived` (join materialized) |
+| `q08` | 4-table join + conditional aggregate + division | `derived` (join materialized) |
+| `q11` | 3-table join + aggregate + `HAVING` scalar subquery | `derived` (join + lookup steps materialized) |
+| `q13` | left join + aggregate + `count` distribution | `derived` (join materialized) |
+| `q15` | CTE aggregate + join + `= (SELECT max(...))` | `derived` (aggregate + join steps materialized) |
+| `q17` | aggregate + correlated scalar subquery in `WHERE` | `derived` (scalar step materialized) |
+| `q18` | 3-table join + aggregate + `HAVING` quantity subquery | `derived` (join + semi steps materialized) |
+| `q20` | `IN` over nested semi/scalar subqueries + join | `derived` (semi/scalar steps materialized) |
+| `q21` | 4-table join + `EXISTS`/`NOT EXISTS` + aggregate | `derived` (semi/anti steps materialized) |
+| `q22` | aggregate + `IN` over a filtered aggregate | `derived` (filter/aggregate steps materialized) |
 
 `derived` means the analyzer asks the executor to materialize an internal
 derived view (a keyed join or projection) and re-analyze the outer statement.
 The executor does this automatically; it is still incremental maintenance, not
 a Tier-2 full recompute.
 
-The remaining TPC-H queries are outside the first tranche because they need
-correlated scalar subqueries in `WHERE`/`HAVING`, aggregate subqueries in
-`IN`, or nested subqueries (`q02`, `q11`, `q15`, `q17`, `q18`, `q20`, `q22`).
-`q08` needs the same decimal cast and can be added after verification; `q13`
-and `q21` are candidate additions once the derived-view path is exercised.
+The second tranche (`q08`, `q11`, `q13`, `q15`, `q17`, `q18`, `q20`, `q21`,
+`q22`) exercises the scalar-subquery derived steps: the analyzer
+materializes the subquery's aggregate as its own view and joins its result
+back, for correlated scalars in `WHERE`/`HAVING`, `IN` membership, and
+`EXISTS`/`NOT EXISTS` alike.  Of the 22 queries only `q02` is excluded: at
+bench scale the server scan itself returns a phantom row for its
+parts-expensive-supplier join (also visible in the full-recompute target),
+so incremental and full disagree through no fault of the maintenance path;
+the shape is covered at integration scale instead.
+
+Target tables are created with `WITH (use_cdc = true,
+lakesoul_cdc_change_column = 'rowKinds')`: the maintenance writer emits
+`tombstone` (`rowKinds = 'delete'`) rows, and catalog scans only honor them
+when the table declares the CDC column — without it a pure delete resurrects
+as a regular row.  The harness DDL carries the option for exactly this
+reason.
 
 ## First end-to-end results
 
@@ -175,23 +195,49 @@ All twelve queries at SF1, SF10 and SF100, with the same 1,000-row delta per
 round (SF10 uses a 16 GiB cache; SF100 uses 32 GiB, eight hash buckets and
 eight generator partitions, under a 50 GiB / 8-core cgroup — see the run
 notes under the SF1 table).  Speedup is full-recompute time over incremental
-time; the SF1 column is the earlier three-round run, SF10/SF100 are
-2–3 rounds:
+time; the SF1 column is the latest three-round run (with the CDC target
+DDL above), SF10/SF100 are 2–3 rounds from the earlier scale run:
 
 | Query | SF1 | SF10 | SF100 |
 |---|---|---|---|
-| `q01` | 6.14x (157 / 964 ms) | 59.39x (176 / 10,447 ms) | 600.95x (286 / 171,579 ms) |
-| `q03` | 1.22x (1,000 / 1,223 ms) | 1.82x (4,662 / 8,497 ms) | 9.16x (18,701 / 171,246 ms) |
-| `q04` | 2.29x (399 / 916 ms) | 15.91x (466 / 7,410 ms) | 64.93x (2,528 / 164,147 ms) |
-| `q05` | 1.29x (1,137 / 1,463 ms) | 3.10x (3,895 / 12,057 ms) | 5.67x (27,824 / 157,867 ms) |
-| `q06` | 4.96x (102 / 504 ms) | 28.55x (155 / 4,430 ms) | 614.51x (264 / 171,556 ms) |
-| `q07` | 1.12x (1,501 / 1,681 ms) | 2.13x (7,094 / 15,136 ms) | 32.68x (5,900 / 192,810 ms) |
-| `q09` | 3.01x (622 / 1,874 ms) | 18.85x (887 / 16,712 ms) | 15.49x (13,134 / 203,458 ms) |
-| `q10` | 2.53x (757 / 1,914 ms) | 7.96x (1,742 / 13,862 ms) | 21.33x (9,705 / 206,980 ms) |
-| `q12` | 4.14x (402 / 1,664 ms) | 31.16x (458 / 14,265 ms) | 238.76x (781 / 186,466 ms) |
-| `q14` | 3.38x (511 / 1,725 ms) | 18.73x (566 / 10,604 ms) | 102.37x (1,679 / 171,866 ms) |
-| `q16` | 0.34x (743 / 249 ms) | 2.05x (933 / 1,913 ms) | 1.99x (12,257 / 24,348 ms) |
-| `q19` | 2.59x (797 / 2,065 ms) | 2.98x (5,553 / 16,559 ms) | 5.06x (39,691 / 200,732 ms) |
+| `q01` | 8.25x (156 / 1,284 ms) | 59.39x (176 / 10,447 ms) | 600.95x (286 / 171,579 ms) |
+| `q03` | 1.16x (1,178 / 1,368 ms) | 1.82x (4,662 / 8,497 ms) | 9.16x (18,701 / 171,246 ms) |
+| `q04` | 3.04x (379 / 1,152 ms) | 15.91x (466 / 7,410 ms) | 64.93x (2,528 / 164,147 ms) |
+| `q05` | 1.62x (1,050 / 1,703 ms) | 3.10x (3,895 / 12,057 ms) | 5.67x (27,824 / 157,867 ms) |
+| `q06` | 6.67x (126 / 841 ms) | 28.55x (155 / 4,430 ms) | 614.51x (264 / 171,556 ms) |
+| `q07` | 2.10x (952 / 1,998 ms) | 2.13x (7,094 / 15,136 ms) | 32.68x (5,900 / 192,810 ms) |
+| `q09` | 2.86x (771 / 2,205 ms) | 18.85x (887 / 16,712 ms) | 15.49x (13,134 / 203,458 ms) |
+| `q10` | 2.51x (837 / 2,102 ms) | 7.96x (1,742 / 13,862 ms) | 21.33x (9,705 / 206,980 ms) |
+| `q12` | 4.48x (452 / 2,026 ms) | 31.16x (458 / 14,265 ms) | 238.76x (781 / 186,466 ms) |
+| `q14` | 3.36x (479 / 1,608 ms) | 18.73x (566 / 10,604 ms) | 102.37x (1,679 / 171,866 ms) |
+| `q16` | 0.36x (810 / 292 ms) | 2.05x (933 / 1,913 ms) | 1.99x (12,257 / 24,348 ms) |
+| `q19` | 3.29x (768 / 2,528 ms) | 2.98x (5,553 / 16,559 ms) | 5.06x (39,691 / 200,732 ms) |
+
+The second tranche (scalar-subquery shapes) at SF1, same protocol
+(1,000-row-class deltas, one warmup, three rounds; `q11`/`q17`/`q20` deltas
+are sized to cross their thresholds):
+
+| Query | SF1 |
+|---|---|
+| `q08` | 0.81x (2,339 / 1,892 ms) |
+| `q11` | 0.56x (738 / 413 ms) |
+| `q13` | 1.03x (356 / 368 ms) |
+| `q15` | 4.64x (697 / 3,232 ms) |
+| `q17` | 3.34x (523 / 1,747 ms) |
+| `q18` | 1.60x (1,141 / 1,823 ms) |
+| `q20` | 2.03x (522 / 1,060 ms) |
+| `q21` | 2.62x (990 / 2,595 ms) |
+| `q22` | 0.13x (1,423 / 189 ms) |
+
+SF10/SF100 numbers for the second tranche are not recorded yet.  Two shapes
+are structurally slower than a full recompute at SF1 and are expected to
+stay so until their refresh paths grow a cheaper re-evaluation: `q11`
+(global `HAVING` lookup — any change to the lookup aggregate re-evaluates
+every group over the full derived source) and `q22` (the `IN` filter is
+recomputed over the customer aggregate on every refresh).  `q08`'s
+incremental path recomputes its conditional aggregates over the joined
+derived source as well; at SF1 that costs slightly more than the full
+query, which is a single pass.
 
 The pattern is consistent: single-table aggregates (`q01`, `q06`) stay flat
 in absolute time (hundreds of milliseconds at every scale) while the full

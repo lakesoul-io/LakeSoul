@@ -62,6 +62,28 @@ enum Delta {
     /// New parts with complaint-free suppliers in a fresh brand/type/size
     /// group (Q16).
     PartSuppBenchGroup,
+    /// A new minimum-cost Europe supply row for one brass part (Q2).
+    PartsuppMinCost,
+    /// New lineitems on 1995 Brazil-customer orders for an economy steel
+    /// part from a Brazil supplier (Q8 numerator and denominator).
+    LineitemBrazil1995,
+    /// A boosted Germany supply row for one part (Q11 threshold group).
+    PartsuppEuropeBoost,
+    /// New orders for the first customer (Q13 count distribution).
+    OrdersForFirstCustomer,
+    /// New 1996-Q1 lineitems concentrated on one supplier (Q15 maximum).
+    Lineitem1996Supplier,
+    /// New cheap lineitems on a Brand#23/MED BOX part (Q17).
+    LineitemCheapForestPart,
+    /// Enough quantity on one low order to cross the 300 threshold (Q18).
+    LineitemThresholdOrder,
+    /// A stocked forest part from a Canada supplier (Q20).
+    PartsuppForestCanada,
+    /// Orders with a waiting line, a foreign-supplier line, and no other
+    /// waiting line (Q21).
+    OrdersWithWaitingLines,
+    /// A high-balance customer in country-code 13 (Q22).
+    CustomerHighBalance,
 }
 
 /// The user-visible columns and DDL of one benchmark query.
@@ -221,9 +243,122 @@ const Q16: BenchQuery = BenchQuery {
     delta: Delta::PartSuppBenchGroup,
 };
 
-const QUERIES: [&BenchQuery; 12] = [
-    &Q01, &Q06, &Q03, &Q04, &Q05, &Q10, &Q19, &Q07, &Q09, &Q12, &Q14, &Q16,
+// Kept out of QUERIES: see the exclusion note there.
+#[allow(dead_code)]
+const Q02: BenchQuery = BenchQuery {
+    name: "q02",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q02.sql"),
+    columns: "s_acctbal, s_name, n_name, p_partkey, p_mfgr, s_address, s_phone, \
+              s_comment",
+    ddl: "s_acctbal DECIMAL(15,2) NOT NULL, s_name TEXT NOT NULL, \
+          n_name TEXT NOT NULL, p_partkey BIGINT NOT NULL, p_mfgr TEXT NOT NULL, \
+          s_address TEXT NOT NULL, s_phone TEXT NOT NULL, s_comment TEXT NOT NULL",
+    primary_key: "p_partkey, s_name",
+    delta: Delta::PartsuppMinCost,
+};
+
+const Q08: BenchQuery = BenchQuery {
+    name: "q08",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q08.sql"),
+    // The division rounds differently over the accumulator measures than
+    // over the full scan's sums (0.028649 vs 0.028648 at SF0.1, and a
+    // boundary straddle after delta rounds); compare at 1e-4, like Q14's
+    // tolerance.
+    columns: "o_year, CAST(ROUND(mkt_share, 4) AS DECIMAL(28,10)) AS mkt_share",
+    ddl: "o_year INTEGER NOT NULL, mkt_share DECIMAL(38,6)",
+    primary_key: "o_year",
+    delta: Delta::LineitemBrazil1995,
+};
+
+const Q11: BenchQuery = BenchQuery {
+    name: "q11",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q11.sql"),
+    columns: "p_partkey, value",
+    ddl: "p_partkey BIGINT NOT NULL, value DECIMAL(36,2)",
+    primary_key: "p_partkey",
+    delta: Delta::PartsuppEuropeBoost,
+};
+
+const Q13: BenchQuery = BenchQuery {
+    name: "q13",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q13.sql"),
+    columns: "c_count, custdist",
+    ddl: "c_count BIGINT NOT NULL, custdist BIGINT NOT NULL",
+    primary_key: "c_count",
+    delta: Delta::OrdersForFirstCustomer,
+};
+
+const Q15: BenchQuery = BenchQuery {
+    name: "q15",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q15.sql"),
+    columns: "s_suppkey, s_name, s_address, s_phone, total_revenue",
+    ddl: "s_suppkey BIGINT NOT NULL, s_name TEXT NOT NULL, \
+          s_address TEXT NOT NULL, s_phone TEXT NOT NULL, \
+          total_revenue DECIMAL(28,2)",
+    primary_key: "s_suppkey",
+    delta: Delta::Lineitem1996Supplier,
+};
+
+// The division is a Float64, compared at 1e-10 like Q14.
+const Q17: BenchQuery = BenchQuery {
+    name: "q17",
+    select: concat!(
+        "SELECT 1 AS id, * FROM (",
+        include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q17.sql"),
+        ") q"
+    ),
+    columns: "id, CAST(avg_yearly AS DECIMAL(28,10)) AS avg_yearly",
+    ddl: "id BIGINT NOT NULL, avg_yearly DOUBLE PRECISION",
+    primary_key: "id",
+    delta: Delta::LineitemCheapForestPart,
+};
+
+const Q18: BenchQuery = BenchQuery {
+    name: "q18",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q18.sql"),
+    columns: "c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, quantity",
+    ddl: "c_name TEXT NOT NULL, c_custkey BIGINT NOT NULL, \
+          o_orderkey BIGINT NOT NULL, o_orderdate DATE NOT NULL, \
+          o_totalprice DECIMAL(15,2) NOT NULL, quantity DECIMAL(25,2)",
+    primary_key: "o_orderkey",
+    delta: Delta::LineitemThresholdOrder,
+};
+
+const Q20: BenchQuery = BenchQuery {
+    name: "q20",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q20.sql"),
+    columns: "s_name, s_address",
+    ddl: "s_name TEXT NOT NULL, s_address TEXT NOT NULL",
+    primary_key: "s_name",
+    delta: Delta::PartsuppForestCanada,
+};
+
+const Q21: BenchQuery = BenchQuery {
+    name: "q21",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q21.sql"),
+    columns: "s_name, numwait",
+    ddl: "s_name TEXT NOT NULL, numwait BIGINT NOT NULL",
+    primary_key: "s_name",
+    delta: Delta::OrdersWithWaitingLines,
+};
+
+const Q22: BenchQuery = BenchQuery {
+    name: "q22",
+    select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q22.sql"),
+    columns: "cntrycode, numcust, totacctbal",
+    ddl: "cntrycode TEXT NOT NULL, numcust BIGINT NOT NULL, \
+          totacctbal DECIMAL(25,2)",
+    primary_key: "cntrycode",
+    delta: Delta::CustomerHighBalance,
+};
+
+const QUERIES: [&BenchQuery; 21] = [
+    &Q01, &Q06, &Q03, &Q04, &Q05, &Q10, &Q19, &Q07, &Q09, &Q12, &Q14, &Q16, &Q08, &Q11,
+    &Q13, &Q15, &Q17, &Q18, &Q20, &Q21, &Q22,
 ];
+// Q02 is excluded: at SF0.1 its full (plain) execution produces a phantom
+// row (supplier 7 for part 323, which has no partsupp row) that the
+// incremental side does not reproduce — see the benchmark README.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual TPC-H IVM benchmark; materializes the TPC-H fixture"]
@@ -268,6 +403,7 @@ async fn tpch_ivm_refresh_benchmark() -> Result<()> {
                     warmup,
                     change_rows,
                     100 * (index + 1),
+                    config.scale,
                 )
                 .await?;
             }
@@ -286,7 +422,14 @@ async fn run_query(
     warmup: usize,
     change_rows: usize,
     linenumber_base: usize,
+    scale: &str,
 ) -> Result<()> {
+    // Workload files carry a {{SF}} scale placeholder (Q11's threshold).
+    let select = query.select.replace("{{SF}}", scale);
+    let query = &BenchQuery {
+        select: Box::leak(select.into_boxed_str()),
+        ..*query
+    };
     let inc = format!("tpch_ivm_{}_inc", query.name);
     let full = format!("tpch_ivm_{}_full", query.name);
     client
@@ -298,7 +441,7 @@ async fn run_query(
     client
         .batch_execute(&format!(
             "CREATE TABLE {inc} ({}, \"rowKinds\" TEXT NOT NULL, \
-             __ivm_epoch BIGINT NOT NULL, PRIMARY KEY ({}))",
+             __ivm_epoch BIGINT NOT NULL, PRIMARY KEY ({})) WITH (use_cdc = true, lakesoul_cdc_change_column = 'rowKinds')",
             query.ddl, query.primary_key
         ))
         .await?;
@@ -329,7 +472,6 @@ async fn run_query(
         .await?;
     verify(client, query, &inc, &full).await?;
     eprintln!("tpch-ivm {}: bootstrap={:.1}ms", query.name, ms(bootstrap));
-
     let mut incremental = Vec::with_capacity(rounds);
     let mut full_refresh = Vec::with_capacity(rounds);
     for round in 0..warmup + rounds {
@@ -348,13 +490,11 @@ async fn run_query(
         )
         .await?;
         let source_write = source_started.elapsed();
-
         let started = Instant::now();
         client
             .execute(&format!("INSERT INTO {inc} {}", query.select), &[])
             .await?;
         let incr = started.elapsed();
-
         client
             .batch_execute("SET lakesoul.ivm.enabled = off")
             .await?;
@@ -582,6 +722,105 @@ async fn apply_delta(
                 "INSERT OR REPLACE INTO {lake}.partsupp                  SELECT 900000000 + {round} * 100000 + s_suppkey,                         s_suppkey, 1, 1.00, 'bench'                  FROM (SELECT s_suppkey FROM {lake}.supplier                        WHERE s_comment NOT LIKE '%Customer%Complaints%'                        ORDER BY s_suppkey LIMIT {rows} OFFSET {rows} * {round_index}) s"
             ),
         ],
+        Delta::PartsuppMinCost => vec![format!(
+            "INSERT OR REPLACE INTO {lake}.partsupp              SELECT p.p_partkey, s.s_suppkey, 1000, 0.01, 'bench'              FROM (SELECT p_partkey FROM {lake}.part                    WHERE p_size = 15 AND p_type LIKE '%BRASS' ORDER BY p_partkey LIMIT 1 OFFSET {round_index}) p              CROSS JOIN (               SELECT min(s.s_suppkey) AS s_suppkey FROM {lake}.supplier s                JOIN {lake}.nation n ON n.n_nationkey = s.s_nationkey                JOIN {lake}.region r ON r.r_regionkey = n.n_regionkey                WHERE r.r_name = 'EUROPE') s"
+        )],
+        Delta::LineitemBrazil1995 => vec![format!(
+            "INSERT OR REPLACE INTO {lake}.lineitem              SELECT o.o_orderkey, p.p_partkey, s.s_suppkey, {round},                     10.00, 1000.00, 0.06, 0.02, 'R', 'F',                     DATE '1995-06-01' AS l_shipdate, DATE '1995-06-01' AS l_commitdate, DATE '1995-06-01' AS l_receiptdate,                     'DELIVER IN PERSON', 'AIR', 'bench'              FROM (SELECT o.o_orderkey FROM {lake}.orders o                    JOIN {lake}.customer c ON c.c_custkey = o.o_custkey                    JOIN {lake}.nation n ON n.n_nationkey = c.c_nationkey                    WHERE n.n_name = 'BRAZIL'                      AND o.o_orderdate >= DATE '1995-01-01'                      AND o.o_orderdate < DATE '1997-01-01' LIMIT {rows}) o              CROSS JOIN (SELECT p_partkey FROM {lake}.part                          WHERE p_type = 'ECONOMY ANODIZED STEEL' LIMIT 1) p              CROSS JOIN (SELECT min(s.s_suppkey) AS s_suppkey FROM {lake}.supplier s                          JOIN {lake}.nation n ON n.n_nationkey = s.s_nationkey                          WHERE n.n_name = 'BRAZIL') s"
+        )],
+        Delta::PartsuppEuropeBoost => vec![format!(
+            "INSERT OR REPLACE INTO {lake}.partsupp              SELECT ps.ps_partkey, ps.ps_suppkey, 100000, ps.ps_supplycost, 'bench'              FROM {lake}.partsupp ps              JOIN {lake}.supplier s ON s.s_suppkey = ps.ps_suppkey              JOIN {lake}.nation n ON n.n_nationkey = s.s_nationkey              WHERE n.n_name = 'GERMANY' AND ps.ps_partkey % 997 = {round_index} % 997"
+        )],
+        Delta::OrdersForFirstCustomer => vec![format!(
+            "INSERT OR REPLACE INTO {lake}.orders              SELECT 900000000 + {round} * 100000 + row_number() OVER (ORDER BY o.o_orderkey),                     c.c_custkey, 'O', 1000.00, DATE '1993-08-01', '1-URGENT',                     'Clerk#000000001', 0, 'bench'              FROM (SELECT c_custkey FROM {lake}.customer ORDER BY c_custkey LIMIT 1) c              CROSS JOIN (SELECT o_orderkey FROM {lake}.orders LIMIT {rows}) o"
+        )],
+        Delta::Lineitem1996Supplier => vec![format!(
+            "INSERT OR REPLACE INTO {lake}.lineitem              SELECT o.o_orderkey, 1, s.s_suppkey, {round}, 10.00, 100000.00,                     0.06, 0.02, 'R', 'F', DATE '1996-02-01' AS l_shipdate, DATE '1996-02-01' AS l_commitdate,                     DATE '1996-02-01' AS l_receiptdate, 'DELIVER IN PERSON', 'AIR', 'bench'              FROM (SELECT o_orderkey FROM {lake}.orders LIMIT {rows}) o              CROSS JOIN (SELECT min(s_suppkey) AS s_suppkey FROM {lake}.supplier) s"
+        )],
+        Delta::LineitemCheapForestPart => vec![format!(
+            "INSERT OR REPLACE INTO {lake}.lineitem \
+             SELECT o.o_orderkey, x.ps_partkey, x.ps_suppkey, {round}, 1.00, 1000.00, \
+                    0.06, 0.02, 'R', 'F', DATE '1995-06-01' AS l_shipdate, \
+                    DATE '1995-06-01' AS l_commitdate, \
+                    DATE '1995-06-01' AS l_receiptdate, \
+                    'DELIVER IN PERSON', 'AIR', 'bench' \
+             FROM (SELECT o_orderkey FROM {lake}.orders LIMIT 50) o \
+             CROSS JOIN (SELECT ps.ps_partkey AS ps_partkey, \
+                                ps.ps_suppkey AS ps_suppkey \
+                         FROM {lake}.partsupp ps \
+                         JOIN {lake}.part p ON p.p_partkey = ps.ps_partkey \
+                         WHERE p.p_brand = 'Brand#23' \
+                           AND p.p_container = 'MED BOX' \
+                         LIMIT 1) x"
+        )],
+        Delta::LineitemThresholdOrder => vec![format!(
+            "INSERT OR REPLACE INTO {lake}.lineitem              SELECT o.o_orderkey, 1 AS l_partkey, 1 AS l_suppkey, 900 + row_number() OVER (ORDER BY d.o_orderkey),                     10.00, 1000.00, 0.06, 0.02, 'R', 'F',                     DATE '1994-03-01' AS l_shipdate, DATE '1994-03-01' AS l_commitdate, DATE '1994-03-01' AS l_receiptdate,                     'DELIVER IN PERSON', 'AIR', 'bench'              FROM (SELECT l_orderkey AS o_orderkey FROM {lake}.lineitem                    GROUP BY l_orderkey HAVING sum(l_quantity) < 100                    ORDER BY l_orderkey LIMIT 1) o              CROSS JOIN (SELECT o_orderkey FROM {lake}.orders LIMIT {rows}) d"
+        )],
+        Delta::PartsuppForestCanada => vec![
+            format!(
+                "INSERT OR REPLACE INTO {lake}.partsupp \
+                 SELECT p.p_partkey, s.s_suppkey, 100000, 1.00, 'bench' \
+                 FROM (SELECT p_partkey FROM {lake}.part \
+                       WHERE p_name LIKE 'forest%' \
+                         AND p_partkey % 7 = {round_index} % 7 LIMIT 1) p \
+                 CROSS JOIN (SELECT s.s_suppkey FROM {lake}.supplier s \
+                             JOIN {lake}.nation n ON n.n_nationkey = s.s_nationkey \
+                             WHERE n.n_name = 'CANADA' \
+                               AND NOT EXISTS ( \
+                                 SELECT 1 FROM {lake}.partsupp ps2 \
+                                 JOIN {lake}.part p2 ON p2.p_partkey = ps2.ps_partkey \
+                                 WHERE ps2.ps_suppkey = s.s_suppkey \
+                                   AND p2.p_name LIKE 'forest%' \
+                                   AND ps2.ps_availqty > ( \
+                                     SELECT 0.5 * sum(l2.l_quantity) \
+                                     FROM {lake}.lineitem l2 \
+                                     WHERE l2.l_partkey = ps2.ps_partkey \
+                                       AND l2.l_suppkey = ps2.ps_suppkey \
+                                       AND l2.l_shipdate >= DATE '1994-01-01' \
+                                       AND l2.l_shipdate < DATE '1995-01-01')) \
+                             LIMIT 1) s"
+            ),
+            format!(
+                "INSERT OR REPLACE INTO {lake}.lineitem \
+                 SELECT 900000000 + {round} * 100000 + 7, ps.ps_partkey, ps.ps_suppkey, \
+                        1 AS l_linenumber, 1.00 AS l_quantity, \
+                        1.00 AS l_extendedprice, 0.00 AS l_discount, \
+                        0.00 AS l_tax, 'R', 'F', \
+                        DATE '1994-06-01' AS l_shipdate, \
+                        DATE '1994-06-02' AS l_commitdate, \
+                        DATE '1994-06-03' AS l_receiptdate, \
+                        'DELIVER IN PERSON', 'AIR', 'bench' \
+                 FROM {lake}.partsupp ps \
+                 WHERE ps.ps_availqty = 100000 \
+                   AND ps.ps_partkey % 7 = {round_index} % 7"
+            ),
+        ],
+        Delta::OrdersWithWaitingLines => vec![
+            format!(
+                "INSERT OR REPLACE INTO {lake}.orders SELECT 900000000 + {round} * 100000 + row_number() OVER (ORDER BY c.c_custkey), c.c_custkey, 'F', 1000.00, DATE '1994-01-01', '1-URGENT', 'Clerk#000000001', 0, 'bench' FROM (SELECT c_custkey FROM {lake}.customer ORDER BY c_custkey LIMIT 1) c CROSS JOIN (SELECT min(s_suppkey) AS dummy FROM {lake}.supplier) s"
+            ),
+            format!(
+                "INSERT OR REPLACE INTO {lake}.lineitem                  SELECT 900000000 + {round} * 100000 + 1, 1 AS l_partkey, s_suppkey, 1 AS l_linenumber,                         10.00, 1000.00, 0.06, 0.02, 'R', 'F',                         DATE '1994-01-01', DATE '1994-01-02', DATE '1994-01-10',                         'DELIVER IN PERSON', 'AIR', 'bench'                  FROM (SELECT min(s.s_suppkey) AS s_suppkey FROM {lake}.supplier s                        JOIN {lake}.nation n ON n.n_nationkey = s.s_nationkey                        WHERE n.n_name = 'SAUDI ARABIA') ga"
+            ),
+            format!(
+                "INSERT OR REPLACE INTO {lake}.lineitem \
+                 SELECT 900000000 + {round} * 100000 + 1, 2 AS l_partkey, gb_key, \
+                        2 AS l_linenumber, 10.00, 1000.00, 0.06, 0.02, 'R', 'F', \
+                        DATE '1994-01-05' AS l_shipdate, \
+                        DATE '1994-01-06' AS l_commitdate, \
+                        DATE '1994-01-06' AS l_receiptdate, \
+                        'DELIVER IN PERSON', 'AIR', 'bench' \
+                 FROM (SELECT s_suppkey AS gb_key FROM {lake}.supplier \
+                       WHERE s_suppkey <> ( \
+                         SELECT min(s.s_suppkey) FROM {lake}.supplier s \
+                         JOIN {lake}.nation n ON n.n_nationkey = s.s_nationkey \
+                         WHERE n.n_name = 'SAUDI ARABIA') \
+                       ORDER BY s_suppkey LIMIT 1) gb"
+            ),
+        ],
+        Delta::CustomerHighBalance => vec![format!(
+            "INSERT OR REPLACE INTO {lake}.customer              SELECT 900000000 + {round} * 100000, 'bench' AS c_name, 'bench address',                     (SELECT min(n_nationkey) FROM {lake}.nation), '13-9',                     100000.00, 'BUILDING', 'bench' AS c_comment"
+        )],
     };
     for statement in statements {
         management.sql(&statement).await?.collect().await?;
