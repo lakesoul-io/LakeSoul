@@ -77,10 +77,13 @@ schema comment 存在 `pg.schemas.comment`，通过 `pg_description`/
 自定义名字时先 DROP 再重建。用 `ALTER TABLE ... SET (text_index_columns =
 '[]')` 删除文本声明不会清理索引文件；请改用 `DROP INDEX`。
 
-自定义 schema 会记录创建者与所属 domain。namespace 的读者可以使用该
-schema，但只有 owner 或所属 domain 的管理员可以在其中建对象或删除它；
-`has_schema_privilege(schema, 'USAGE'|'CREATE')` 按此规则返回。`public` 仍
-沿用 namespace 写权限。显式 `GRANT`/`REVOKE ON SCHEMA` 未建模。
+自定义 schema 会记录创建者与所属 domain。在获得显式授权之前，namespace
+的读者可以使用该 schema，但只有 owner 或所属 domain 的管理员可以在其中
+建对象或删除它。显式 `GRANT`/`REVOKE ON SCHEMA`（`USAGE`/`CREATE`、
+`WITH GRANT OPTION`、`CASCADE`/`RESTRICT`）随后按被授权者替换该默认；
+第一次授权会把旧默认物化为一行 domain 级 `USAGE`。
+`has_schema_privilege(schema, 'USAGE'|'CREATE')` 按有效规则返回。
+`public` 仍沿用 namespace 写权限，不接受 schema ACL。
 `ALTER SCHEMA ... RENAME TO` 只改目录；表数据保留 warehouse 中原路径。
 `SET search_path` / `SET SCHEMA` 按 PostgreSQL
 语义解析未限定关系名：先 `pg_temp`，再 `pg_catalog`（除非 path 显式列出），
@@ -125,8 +128,8 @@ schema，但只有 owner 或所属 domain 的管理员可以在其中建对象�
   和 `ALTER INDEX ... RENAME`；已声明的 vector/text 索引请用 `REINDEX TABLE`
   或 `REINDEX INDEX`
 - `COMMENT ON VIEW`
-- `GRANT`/`REVOKE ... ON SCHEMA`；schema 访问由创建者/domain 和 namespace
-  权限决定
+- `GRANT`/`REVOKE ... ON SCHEMA public`；schema 权限不是 `USAGE`、`CREATE`
+  或 `ALL`；跨 domain 的 `CREATE` 授权
 - `SET LOCAL search_path` / `SET LOCAL SCHEMA`；请使用 `SET search_path`，
   它作用于连接的后续语句
 - DDL 里的 `STORED AS` / `LOCATION`（改用 `WITH (file_format = ...)`）

@@ -30,7 +30,7 @@ use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire;
 use lakesoul_metadata::acl::{
     AclChange, AclGranteeKind, AclRevokeScope, ColumnPrivilegeKind, Privilege,
-    TableAccess,
+    SchemaAccess, SchemaAclChange, TableAccess,
 };
 use lakesoul_metadata::{LakeSoulMetaDataError, MetaDataClientRef};
 use pgwire::api::ClientInfo;
@@ -76,6 +76,8 @@ enum Target {
     /// `ALL TABLES IN SCHEMA ...`, resolved from the namespace's table list
     /// when the statement executes.
     AllTablesInSchema(Vec<String>),
+    /// `ON SCHEMA ...`: schema names in the statement's database.
+    Schemas(Vec<String>),
 }
 
 /// A grantee as written in SQL, before the table's domain is known.
@@ -116,6 +118,10 @@ struct ParsedAcl {
     /// REVOKE leaves this `None`.
     table: Option<AclAction>,
     columns: Vec<ColumnSpec>,
+    /// `ON SCHEMA` only: USAGE was named.
+    schema_usage: bool,
+    /// `ON SCHEMA` only: CREATE was named.
+    schema_create: bool,
     target: Target,
     grantees: Vec<GranteeSpec>,
     /// `WITH GRANT OPTION` on a GRANT.
@@ -351,6 +357,11 @@ impl AclStatementHook {
                     "GRANT requires a domain on the connection".to_string(),
                 )
             })?;
+        if matches!(parsed.target, Target::Schemas(_)) {
+            return self
+                .execute_schemas(parsed, session_context, client, &acl, &session_domain)
+                .await;
+        }
         if let Target::AllTablesInSchema(schemas) = &parsed.target {
             for schema in schemas {
                 crate::ddl::schema_for(session_context, &self.namespace, schema)?;
@@ -359,6 +370,8 @@ impl AclStatementHook {
         let tables = match &parsed.target {
             Target::Tables(names) => self.resolve_named(&acl, names).await?,
             Target::AllTablesInSchema(schemas) => self.resolve_all(&acl, schemas).await?,
+            // Handled by the early return above.
+            Target::Schemas(_) => unreachable!("schema grants use execute_schemas"),
         };
         // A delegated grantor acts as the effective user after SET ROLE. The
         // owner/space-admin bypass still requires the token to act in the
@@ -394,6 +407,82 @@ impl AclStatementHook {
             }
         }
 
+        Ok(Response::Execution(Tag::new(parsed.verb())))
+    }
+
+    /// `GRANT`/`REVOKE ... ON SCHEMA ...`: schema USAGE/CREATE privileges.
+    async fn execute_schemas(
+        &self,
+        parsed: ParsedAcl,
+        session_context: &SessionContext,
+        client: &mut dyn HookClient,
+        acl: &PgAclSession,
+        session_domain: &str,
+    ) -> PgWireResult<Response> {
+        let Target::Schemas(schemas) = &parsed.target else {
+            unreachable!("execute_schemas target");
+        };
+        let mut accesses = Vec::with_capacity(schemas.len());
+        for schema in schemas {
+            if schema.eq_ignore_ascii_case(lakesoul_metadata::PUBLIC_PG_SCHEMA) {
+                return Err(feature_not_supported(
+                    "GRANT/REVOKE ON SCHEMA public is not supported: public \
+                     follows the namespace privilege"
+                        .to_string(),
+                ));
+            }
+            crate::ddl::schema_for(session_context, &self.namespace, schema)?;
+            let Some(access) = acl.view().schema_access(&self.namespace, schema) else {
+                return Err(user_error(
+                    INSUFFICIENT_PRIVILEGE,
+                    format!("permission denied for schema {schema}"),
+                ));
+            };
+            accesses.push(access);
+        }
+        // A delegated grantor acts as the effective user after SET ROLE.
+        let actor = crate::policy_rules::policy_session(session_context)
+            .map(|policy| policy.current_user())
+            .unwrap_or_else(|| self.user.clone());
+        for access in &accesses {
+            require_schema_grantable(access, &parsed, session_domain)?;
+        }
+        let roles = crate::policy_rules::policy_session(session_context)
+            .map(|policy| policy.roles())
+            .unwrap_or_default();
+        let changes = build_schema_changes(
+            &parsed,
+            &accesses,
+            &actor,
+            session_domain,
+            roles.as_ref(),
+        )?;
+        self.client
+            .apply_schema_acl_changes(&changes)
+            .await
+            .map_err(|error| match error {
+                LakeSoulMetaDataError::PermissionDenied(message) => {
+                    user_error(INSUFFICIENT_PRIVILEGE, message)
+                }
+                LakeSoulMetaDataError::NotFound(message) => user_error("3F000", message),
+                LakeSoulMetaDataError::DependentObjects(message) => {
+                    user_error("2BP01", message)
+                }
+                other => {
+                    user_error("XX000", format!("updating schema ACLs failed: {other}"))
+                }
+            })?;
+
+        if let Some(session) = client.session_extensions().get::<ConnectionSession>() {
+            match session.session.refresh_acl_now().await {
+                Ok(true) => session.settings.bump(),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
+                    "refreshing schema ACLs after {} failed: {error}",
+                    parsed.verb()
+                ),
+            }
+        }
         Ok(Response::Execution(Tag::new(parsed.verb())))
     }
 
@@ -863,18 +952,28 @@ fn parse_grant(
         ));
     }
     if matches!(grant.objects.as_ref(), Some(GrantObjects::Schemas(_))) {
-        return Err(feature_not_supported(
-            "GRANT/REVOKE ON SCHEMA is not supported: schema access follows \
-             its creator/domain and the namespace privilege; grant table \
-             privileges instead"
-                .to_string(),
-        ));
+        let (schema_usage, schema_create) =
+            schema_privileges(&grant.privileges, "GRANT")?;
+        return Ok(ParsedAcl {
+            grant: true,
+            table: None,
+            columns: Vec::new(),
+            schema_usage,
+            schema_create,
+            target: parse_targets(grant.objects.as_ref(), database, context)?,
+            grantees: parse_grantees(&grant.grantees)?,
+            grant_option: grant.with_grant_option,
+            grant_option_only: false,
+            cascade: false,
+        });
     }
     let (table, columns) = grant_parts(&grant.privileges)?;
     Ok(ParsedAcl {
         grant: true,
         table,
         columns,
+        schema_usage: false,
+        schema_create: false,
         target: parse_targets(grant.objects.as_ref(), database, context)?,
         grantees: parse_grantees(&grant.grantees)?,
         grant_option: grant.with_grant_option,
@@ -898,18 +997,31 @@ fn parse_revoke(
         None => false,
     };
     if matches!(revoke.objects.as_ref(), Some(GrantObjects::Schemas(_))) {
-        return Err(feature_not_supported(
-            "GRANT/REVOKE ON SCHEMA is not supported: schema access follows \
-             its creator/domain and the namespace privilege; grant table \
-             privileges instead"
-                .to_string(),
-        ));
+        let (schema_usage, schema_create) =
+            schema_privileges(&revoke.privileges, "REVOKE")?;
+        return Ok(ParsedAcl {
+            grant: false,
+            table: None,
+            columns: Vec::new(),
+            schema_usage,
+            schema_create,
+            target: parse_targets(revoke.objects.as_ref(), database, context)?,
+            grantees: parse_grantees(&revoke.grantees)?,
+            grant_option: false,
+            grant_option_only,
+            cascade: matches!(
+                revoke.cascade,
+                Some(datafusion::sql::sqlparser::ast::CascadeOption::Cascade)
+            ),
+        });
     }
     let (table, columns) = revoke_parts(&revoke.privileges)?;
     Ok(ParsedAcl {
         grant: false,
         table,
         columns,
+        schema_usage: false,
+        schema_create: false,
         target: parse_targets(revoke.objects.as_ref(), database, context)?,
         grantees: parse_grantees(&revoke.grantees)?,
         grant_option: false,
@@ -928,6 +1040,37 @@ fn column_names(columns: &[Ident]) -> PgWireResult<Vec<String>> {
         ));
     }
     columns.iter().map(normalize_column_ident).collect()
+}
+
+/// USAGE/CREATE/ALL for an `ON SCHEMA` statement. Returns `(usage, create)`.
+fn schema_privileges(privileges: &Privileges, verb: &str) -> PgWireResult<(bool, bool)> {
+    let (mut usage, mut create) = (false, false);
+    match privileges {
+        Privileges::All { .. } => {
+            usage = true;
+            create = true;
+        }
+        Privileges::Actions(actions) => {
+            for action in actions {
+                match action {
+                    Action::Usage => usage = true,
+                    Action::Create { .. } => create = true,
+                    other => {
+                        return Err(feature_not_supported(format!(
+                            "{verb} ON SCHEMA supports only USAGE, CREATE or ALL; \
+                             privilege {other} is not a schema privilege"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    if !usage && !create {
+        return Err(feature_not_supported(format!(
+            "{verb} ON SCHEMA requires USAGE, CREATE or ALL"
+        )));
+    }
+    Ok((usage, create))
 }
 
 fn grant_parts(
@@ -1113,8 +1256,34 @@ fn parse_targets(
             }
             Ok(Target::AllTablesInSchema(parsed))
         }
+        GrantObjects::Schemas(names) => {
+            let mut parsed = Vec::with_capacity(names.len());
+            for schema in names {
+                match name_parts(schema)?.as_slice() {
+                    [schema] => {
+                        crate::ddl::validate_schema_name(schema)?;
+                        if !parsed.iter().any(|existing| existing == schema) {
+                            parsed.push(schema.clone());
+                        }
+                    }
+                    _ => {
+                        return Err(feature_not_supported(
+                            "cross-database GRANT/REVOKE is not supported".to_string(),
+                        ));
+                    }
+                }
+            }
+            if parsed.is_empty() {
+                return Err(feature_not_supported(
+                    "GRANT/REVOKE requires at least one schema".to_string(),
+                ));
+            }
+            Ok(Target::Schemas(parsed))
+        }
         _ => Err(feature_not_supported(
-            "only tables and ALL TABLES IN SCHEMA <schema> are supported".to_string(),
+            "only tables, ALL TABLES IN SCHEMA <schema> and SCHEMA <schema> \
+             are supported"
+                .to_string(),
         )),
     }
 }
@@ -1338,6 +1507,117 @@ fn require_visible(
         )));
     }
     Ok(access)
+}
+
+fn build_schema_changes(
+    parsed: &ParsedAcl,
+    accesses: &[SchemaAccess],
+    granted_by: &str,
+    session_domain: &str,
+    roles: &crate::role_catalog::RoleDirectory,
+) -> PgWireResult<Vec<SchemaAclChange>> {
+    let mut changes = Vec::new();
+    for access in accesses {
+        let privileged = access.can_ddl() && access.domain == session_domain;
+        for grantee in &parsed.grantees {
+            let (mut grantee_kind, mut grantee_domain, grantee_name) =
+                grantee.resolve(&access.domain);
+            if grantee_kind == AclGranteeKind::User
+                && roles
+                    .role_by_name(&grantee_name)
+                    .is_some_and(|role| !role.can_login)
+            {
+                grantee_kind = AclGranteeKind::Group;
+                grantee_domain = access.domain.clone();
+            }
+            if parsed.grant {
+                if parsed.schema_create && grantee_domain != access.domain {
+                    return Err(feature_not_supported(
+                        "a cross-domain schema grant can only be USAGE; \
+                         grant CREATE to a role in the schema's domain instead"
+                            .to_string(),
+                    ));
+                }
+                changes.push(SchemaAclChange::Grant {
+                    namespace: access.namespace.clone(),
+                    schema: access.schema.clone(),
+                    grantee_domain,
+                    grantee_kind,
+                    grantee: grantee_name,
+                    usage: parsed.schema_usage,
+                    create_priv: parsed.schema_create,
+                    usage_grant_option: parsed.grant_option && parsed.schema_usage,
+                    create_grant_option: parsed.grant_option && parsed.schema_create,
+                    granted_by: granted_by.to_string(),
+                });
+            } else {
+                changes.push(SchemaAclChange::Revoke {
+                    namespace: access.namespace.clone(),
+                    schema: access.schema.clone(),
+                    grantee_domain,
+                    grantee_kind,
+                    grantee: grantee_name,
+                    usage: parsed.schema_usage,
+                    create_priv: parsed.schema_create,
+                    grant_option_only: parsed.grant_option_only,
+                    cascade: parsed.cascade,
+                    privileged,
+                    granted_by: granted_by.to_string(),
+                });
+            }
+        }
+    }
+    Ok(changes)
+}
+
+/// Check that the effective user may perform the statement on this schema.
+///
+/// The owner or a domain administrator acting in the schema's domain may
+/// grant and revoke anything. Otherwise a GRANT needs the matching explicit
+/// grant option; a `REVOKE GRANT OPTION FOR` needs the option it removes;
+/// and a plain REVOKE is checked against the stored grantor chain in
+/// `apply_schema_acl_changes`.
+fn require_schema_grantable(
+    access: &SchemaAccess,
+    parsed: &ParsedAcl,
+    session_domain: &str,
+) -> PgWireResult<()> {
+    if access.can_ddl() && access.domain == session_domain {
+        return Ok(());
+    }
+    let deny = || {
+        user_error(
+            INSUFFICIENT_PRIVILEGE,
+            format!("permission denied for schema {}", access.schema),
+        )
+    };
+    if parsed.grant {
+        if parsed.schema_usage && !(access.usage_granted && access.usage_grant_option) {
+            return Err(deny());
+        }
+        if parsed.schema_create && !(access.create_granted && access.create_grant_option)
+        {
+            return Err(deny());
+        }
+        return Ok(());
+    }
+    if parsed.grant_option_only {
+        let usage_ok =
+            !parsed.schema_usage || (access.usage_granted && access.usage_grant_option);
+        let create_ok = !parsed.schema_create
+            || (access.create_granted && access.create_grant_option);
+        let allowed = if parsed.schema_usage && parsed.schema_create {
+            usage_ok || create_ok
+        } else if parsed.schema_usage {
+            usage_ok
+        } else {
+            create_ok
+        };
+        if !allowed {
+            return Err(deny());
+        }
+    }
+    Ok(())
 }
 
 /// Check that the effective user may perform the statement on this table.
@@ -1575,6 +1855,38 @@ mod tests {
             Target::AllTablesInSchema(ref schemas)
                 if schemas == &["marts".to_string()]
         ));
+    }
+
+    #[test]
+    fn parses_schema_privileges() {
+        let parsed = parse_acl_test("GRANT USAGE ON SCHEMA marts TO bob")
+            .expect("grant")
+            .expect("valid");
+        assert!(parsed.schema_usage && !parsed.schema_create);
+        assert!(matches!(
+            parsed.target,
+            Target::Schemas(ref schemas) if schemas == &["marts".to_string()]
+        ));
+
+        let parsed = parse_acl_test("GRANT CREATE ON SCHEMA marts TO bob")
+            .expect("grant")
+            .expect("valid");
+        assert!(!parsed.schema_usage && parsed.schema_create);
+
+        let parsed = parse_acl_test("GRANT ALL PRIVILEGES ON SCHEMA marts TO PUBLIC")
+            .expect("grant")
+            .expect("valid");
+        assert!(parsed.schema_usage && parsed.schema_create);
+        assert_eq!(parsed.grantees, vec![GranteeSpec::Public]);
+
+        let parsed = parse_acl_test("REVOKE USAGE ON SCHEMA marts FROM PUBLIC")
+            .expect("revoke")
+            .expect("valid");
+        assert!(parsed.schema_usage && !parsed.schema_create && !parsed.grant);
+
+        let parsed =
+            parse_acl_test("GRANT SELECT ON SCHEMA marts TO bob").expect("grant");
+        assert!(parsed.is_err(), "SELECT is not a schema privilege");
     }
 
     #[test]

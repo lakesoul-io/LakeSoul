@@ -337,9 +337,12 @@ Policies:
 这些虚拟表不会出现在 `information_schema.tables` 的列表中。
 
 `has_*_privilege` 函数只对当前会话用户作答；显式传入其他用户返回 `false`。
-`has_schema_privilege` 的 `USAGE` 要求 namespace 可读，`CREATE` 要求 schema 的
-创建者或所属 domain 管理员；`has_database_privilege` 的 `CONNECT` / `TEMP` 要求
-namespace 可读，`CREATE` 要求 namespace 可写。
+`has_schema_privilege` 的 `USAGE` 要求 namespace 可读，`CREATE` 来自 schema
+创建者、所属 domain 管理员或显式 `GRANT CREATE ON SCHEMA`（schema 存在显式
+授权后，`USAGE` 同样来自显式行，并以 namespace 权限为上限）；
+`has_database_privilege` 的 `CONNECT` / `TEMP` 要求 namespace 可读，
+`CREATE` 要求 namespace 可写。`psql \dn+` 显示每个 schema 的 `nspacl`：
+owner 的隐式 `UC` 条目加显式授权行。
 
 `psql \dp` 读取 `pg_class.relacl`，显示所有显式表级授权；没有适用显式行时
 回退到当前用户的隐式条目。例如 `{bob=r/alice}`；grant option 会在权限字母后

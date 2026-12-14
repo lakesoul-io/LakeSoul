@@ -111,6 +111,10 @@ pub(crate) fn register_udfs(
     )));
     context.register_udf(ScalarUDF::from(PgDatabasePrivilege::new(policy.clone())));
     context.register_udf(ScalarUDF::from(PgClassRelacl::new(policy.clone())));
+    context.register_udf(ScalarUDF::from(PgSchemaAcl::new(
+        policy.clone(),
+        Arc::clone(&schemas),
+    )));
     context.register_udf(ScalarUDF::from(PgAttributeAttacl::new(policy.clone())));
     context.register_udf(ScalarUDF::from(PgClassComment::new(Arc::clone(&comments))));
     context.register_udf(ScalarUDF::from(PgAttributeComment::new(comments)));
@@ -549,11 +553,29 @@ impl PgSchemaPrivilege {
             let owner =
                 same_domain && !entry.creator.is_empty() && entry.creator == current;
             let admin = view.is_domain_admin(&entry.domain);
-            let can_use = namespace_access.privilege.can_read();
+            // Published explicit grants survive staged owner changes.
+            let published = view.schema_access(&policy.database, schema);
+            let explicit = published.as_ref().is_some_and(|access| access.explicit);
+            let usage_granted = published
+                .as_ref()
+                .is_some_and(|access| access.usage_granted);
+            let create_granted = published
+                .as_ref()
+                .is_some_and(|access| access.create_granted);
+            let privileged = owner || admin;
+            let can_use = if explicit && !privileged && !entry.is_public() {
+                namespace_access.privilege.can_read() && usage_granted
+            } else {
+                namespace_access.privilege.can_read()
+            };
             let can_create = if entry.is_public() {
                 namespace_access.privilege.can_write()
+            } else if explicit {
+                same_domain
+                    && (privileged
+                        || (create_granted && namespace_access.privilege.can_write()))
             } else {
-                same_domain && (owner || admin)
+                same_domain && privileged
             };
             (can_use, can_create)
         } else {
@@ -871,6 +893,151 @@ impl ScalarUDFImpl for PgClassRelacl {
         }
         Ok(ColumnarValue::Array(Arc::new(builder.finish())))
     }
+}
+
+/// `pg_namespace.nspacl` as aclitem text for psql `\dn+`: the owner's
+/// implicit entry plus every explicit `pg.schema_acl` row.
+#[derive(Debug)]
+struct PgSchemaAcl {
+    policy: Option<Arc<PolicySession>>,
+    schemas: Arc<SchemaCatalog>,
+}
+
+impl PgSchemaAcl {
+    fn new(policy: Option<Arc<PolicySession>>, schemas: Arc<SchemaCatalog>) -> Self {
+        Self { policy, schemas }
+    }
+}
+
+impl PartialEq for PgSchemaAcl {
+    fn eq(&self, other: &Self) -> bool {
+        (match (&self.policy, &other.policy) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }) && Arc::ptr_eq(&self.schemas, &other.schemas)
+    }
+}
+
+impl Eq for PgSchemaAcl {}
+
+impl std::hash::Hash for PgSchemaAcl {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if let Some(policy) = &self.policy {
+            Arc::as_ptr(policy).hash(state);
+        }
+        Arc::as_ptr(&self.schemas).hash(state);
+    }
+}
+
+impl ScalarUDFImpl for PgSchemaAcl {
+    fn name(&self) -> &str {
+        "lakesoul_schema_acl"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::exact(vec![DataType::Utf8], Volatility::Stable)
+            });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let names = args.args[0].clone().into_array(args.number_rows)?;
+        let names = names
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| {
+                DataFusionError::Plan(
+                    "schema ACL lookup requires a text schema name".to_string(),
+                )
+            })?;
+        let mut builder = datafusion::arrow::array::StringBuilder::new();
+        for index in 0..args.number_rows {
+            let value = match (&self.policy, names.is_null(index)) {
+                (Some(policy), false) => {
+                    let schema = names.value(index);
+                    let view = policy.view();
+                    view.schema_access(&policy.database, schema).map(|access| {
+                        let owner = self
+                            .schemas
+                            .schema_owner(schema)
+                            .unwrap_or_else(|| access.creator.clone());
+                        nspacl_text(&access, &owner, &policy.current_user())
+                    })
+                }
+                _ => None,
+            };
+            match value {
+                Some(value) => builder.append_value(value),
+                None => builder.append_null(),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+    }
+}
+
+/// PostgreSQL `nspacl` letters: `U`=USAGE, `C`=CREATE, `*` after a letter
+/// carrying the grant option.
+fn nspacl_text(
+    access: &lakesoul_metadata::acl::SchemaAccess,
+    owner: &str,
+    current_user: &str,
+) -> String {
+    let creator = if owner.is_empty() {
+        current_user
+    } else {
+        owner
+    };
+    let mut entries: Vec<(String, String)> =
+        vec![(creator.to_string(), format!("UC/{creator}"))];
+    if access.is_public() {
+        entries.push((String::new(), format!("U/{creator}")));
+    }
+    for grant in &access.schema_grants {
+        if !grant.usage && !grant.create_priv {
+            continue;
+        }
+        let grantee = match grant.grantee_kind {
+            lakesoul_metadata::acl::AclGranteeKind::Domain => String::new(),
+            lakesoul_metadata::acl::AclGranteeKind::User
+            | lakesoul_metadata::acl::AclGranteeKind::Group => grant.grantee.clone(),
+        };
+        let mut letters = String::new();
+        if grant.create_priv {
+            letters.push('C');
+            if grant.create_grant_option {
+                letters.push('*');
+            }
+        }
+        if grant.usage {
+            letters.push('U');
+            if grant.usage_grant_option {
+                letters.push('*');
+            }
+        }
+        let grantor = if grant.granted_by.is_empty() {
+            creator
+        } else {
+            grant.granted_by.as_str()
+        };
+        entries.push((grantee, format!("{letters}/{grantor}")));
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    entries.dedup();
+    format!(
+        "{{{}}}",
+        entries
+            .into_iter()
+            .map(|(grantee, rest)| format!("{grantee}={rest}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
 }
 
 /// `pg_class` comment for one relation, read from `table_info.properties`.
@@ -2301,7 +2468,7 @@ fn rewrite_namespace_query(sql: &str) -> Option<String> {
     let lower = rewritten.to_ascii_lowercase();
     let start = lower.find("array_to_string(n.nspacl")?;
     let end = rewritten[start..].find(')')? + start;
-    rewritten.replace_range(start..=end, "n.nspacl");
+    rewritten.replace_range(start..=end, "lakesoul_schema_acl(n.nspname)");
     // The namespace query is the first rewrite that matched, so the comment
     // call must be handled here rather than by the later `or_else` fallback.
     Some(rewrite_comment_functions(&rewritten).unwrap_or(rewritten))
@@ -4520,7 +4687,9 @@ ORDER BY 1;";
                 .to_ascii_lowercase()
                 .contains("array_to_string(n.nspacl")
         );
-        assert!(rewritten.contains("n.nspacl AS \"Access privileges\""));
+        assert!(
+            rewritten.contains("lakesoul_schema_acl(n.nspname) AS \"Access privileges\"")
+        );
         assert!(rewritten.contains("lakesoul_schema_owner(n.nspname) AS \"Owner\""));
         assert!(rewritten.contains("pg_namespace'::regclass"));
         assert!(!rewritten.contains("obj_description(n.oid"));

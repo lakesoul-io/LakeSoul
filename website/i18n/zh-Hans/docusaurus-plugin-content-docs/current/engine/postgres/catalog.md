@@ -193,7 +193,23 @@ DROP SCHEMA IF EXISTS marts;
 - `CREATE SCHEMA AUTHORIZATION` 和 `ALTER SCHEMA ... OWNER TO` 设置 schema owner。`--rbac` 下角色必须存在，且当前用户必须能 `SET ROLE` 到该角色；没有 `--rbac` 时接受该名称。
 - `DROP SCHEMA` 只接受空 schema。`DROP SCHEMA ... CASCADE` 先删除 schema 内所有表和视图，再删除 schema。`DROP SCHEMA public` 和 `ALTER SCHEMA public` 返回 `0A000`；`COMMENT ON SCHEMA public` 存储为 namespace comment。
 - `ALTER SCHEMA ... RENAME TO` 只改目录。表数据仍保留 warehouse 中原路径（与 PostgreSQL 一致：rename schema 不搬文件）。
-- schema 记录创建者和 domain。namespace 读者拥有 `USAGE`；只有创建者或 domain 管理员可以在其中创建对象或删除它。`has_schema_privilege(schema, 'USAGE'|'CREATE')` 报告这一规则。暂未建模显式 `GRANT`/`REVOKE ON SCHEMA`；`public` 沿用 namespace 写权限。
+- schema 记录创建者和 domain。在它获得显式授权之前，namespace 读者拥有 `USAGE`，只有创建者或 domain 管理员可以在其中创建对象或删除它；`has_schema_privilege(schema, 'USAGE'|'CREATE')` 报告有效规则。
+- 显式 schema ACL 已支持：
+
+  ```sql
+  GRANT USAGE, CREATE ON SCHEMA marts TO bob;
+  GRANT USAGE ON SCHEMA marts TO team_b.carol WITH GRANT OPTION;
+  REVOKE USAGE ON SCHEMA marts FROM PUBLIC;
+  REVOKE GRANT OPTION FOR USAGE ON SCHEMA marts FROM bob;
+  ```
+
+  `USAGE` 与 `CREATE` 互相独立，`ALL PRIVILEGES` 同时授予两者。某 schema 的第一次授权会把旧默认物化为一行 domain 级 `USAGE`，因此给一个用户授 `CREATE` 不会锁死其他 namespace 读者；`REVOKE USAGE FROM PUBLIC` 才移除该默认。没有 schema `USAGE` 时，即使有表授权也无法访问其中的表。规则如下：
+
+  - schema owner 与其 domain 管理员恒有两项权限（隐式、不可撤销）；schema DDL（drop/rename/owner/comment）仍要求 owner 或 domain 管理员身份，仅有 `CREATE` 授权不够。
+  - namespace 权限仍是上限：`USAGE` 还需要 namespace 可读，显式 `CREATE` 授权还需要 namespace 可写。
+  - `PUBLIC` 表示 schema 所属 domain 的全体用户（与表授权同一映射）；跨 domain 用户写作 `domain.user`，跨 domain 只能授 `USAGE`。
+  - 转授沿用表授权的 grantor 链：持有 `WITH GRANT OPTION` 者可再授权，`RESTRICT` 在存在从属授权时拒绝撤销，`CASCADE` 一并撤销。
+  - `GRANT`/`REVOKE ON SCHEMA public` 被拒绝，`public` 沿用 namespace 写权限。授权要求 `--rbac`，且与表授权一样在事务块外执行。`psql \dn+` 会显示最终的 `nspacl`。
 - schema 名为小写、不能包含 `.`、不能以 `pg_` 开头；`public`、`pg_catalog`、`information_schema` 是保留名称。
 - 另一个连接创建的 schema，要等本连接的 catalog 快照刷新后才可见；新连接立即可见。需要马上使用时请重新连接。
 
@@ -232,7 +248,7 @@ CREATE INDEX daily_sales_idx ON marts.daily_sales USING hnsw (embedding);
 
 - 一个连接一个 database。三段式名称必须是当前 database；跨 database 读写会被拒绝。
 - 未实现 `DROP DATABASE`。
-- 未实现显式 `GRANT`/`REVOKE ON SCHEMA`；schema 访问仍按 creator/domain 规则和 namespace 权限判定。
+- `GRANT`/`REVOKE ON SCHEMA public` 不支持；`public` 沿用 namespace 权限。schema 授权与表授权一样在事务块外执行。
 - 拒绝 `SET LOCAL search_path`；`SET search_path` 不随 `ROLLBACK` 恢复。
 - prepared statement 在 `Parse` 阶段绑定 relation 名；修改 path 后需要重新 Parse。
 - `pg_table_is_visible` 始终把可见 relation 报告为 visible，因此 psql 列表不按 path 过滤。

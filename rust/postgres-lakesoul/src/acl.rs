@@ -650,11 +650,39 @@ fn pending_schema_access(
             .is_none_or(|cluster| entry.domain == cluster);
     let owner = same_domain && !entry.creator.is_empty() && entry.creator == user;
     let admin = view.is_domain_admin(&entry.domain);
-    let can_use = namespace_access.privilege.can_read();
+    // Published explicit grants survive a staged owner/comment change; a
+    // schema created inside the block has none yet (legacy rules).
+    let published = view.schema_access(namespace, schema);
+    let explicit = published.as_ref().is_some_and(|access| access.explicit);
+    let usage_granted = published
+        .as_ref()
+        .is_some_and(|access| access.usage_granted);
+    let create_granted = published
+        .as_ref()
+        .is_some_and(|access| access.create_granted);
+    let usage_grant_option = published
+        .as_ref()
+        .is_some_and(|access| access.usage_grant_option);
+    let create_grant_option = published
+        .as_ref()
+        .is_some_and(|access| access.create_grant_option);
+    let schema_grants = published
+        .as_ref()
+        .map(|access| access.schema_grants.clone())
+        .unwrap_or_default();
+    let privileged = owner || admin;
+    let can_use = if explicit && !privileged && !entry.is_public() {
+        namespace_access.privilege.can_read() && usage_granted
+    } else {
+        namespace_access.privilege.can_read()
+    };
     let can_create = if entry.is_public() {
         namespace_access.privilege.can_write()
+    } else if explicit {
+        same_domain
+            && (privileged || (create_granted && namespace_access.privilege.can_write()))
     } else {
-        same_domain && (owner || admin)
+        same_domain && privileged
     };
     Some(Some(SchemaAccess {
         namespace: namespace.to_string(),
@@ -665,6 +693,12 @@ fn pending_schema_access(
         admin,
         can_use,
         can_create,
+        explicit,
+        usage_granted,
+        create_granted,
+        usage_grant_option,
+        create_grant_option,
+        schema_grants,
     }))
 }
 

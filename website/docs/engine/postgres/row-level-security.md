@@ -376,9 +376,13 @@ administrators always hold it). These virtual tables are not listed in
 
 The `has_*_privilege` functions answer only for the session user; an explicit
 other-user argument returns `false`. `has_schema_privilege` requires namespace
-read for `USAGE` and schema ownership (or a domain administrator) for `CREATE`;
+read for `USAGE` and reports `CREATE` from schema ownership, a domain
+administrator, or an explicit `GRANT CREATE ON SCHEMA` (once a schema has
+explicit grants, `USAGE` likewise comes from explicit rows, with the
+namespace privilege as the cap).
 `has_database_privilege` maps `CONNECT` and `TEMP` to namespace read and
-`CREATE` to namespace write.
+`CREATE` to namespace write. `psql \dn+` shows each schema's `nspacl`:
+the owner's implicit `UC` entry plus the explicit rows.
 
 `psql \dp` reads `pg_class.relacl` and shows every explicit table grant; when
 no explicit row applies to the session user it falls back to the implicit

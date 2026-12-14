@@ -250,11 +250,41 @@ DROP SCHEMA IF EXISTS marts;
 - `ALTER SCHEMA ... RENAME TO` updates the catalog only. Table data keeps its
   existing path under the warehouse (as with PostgreSQL, where renaming a
   schema does not move files).
-- A schema records its creator and domain. Namespace readers get `USAGE`; only
-  the creator or a domain administrator may create objects in it or drop it.
-  `has_schema_privilege(schema, 'USAGE'|'CREATE')` reports this rule.
-  Explicit `GRANT`/`REVOKE ON SCHEMA` is not modeled yet; `public` follows the
-  namespace write rule.
+- A schema records its creator and domain. Until it receives an explicit
+  grant, namespace readers get `USAGE`; only the creator or a domain
+  administrator may create objects in it or drop it.
+  `has_schema_privilege(schema, 'USAGE'|'CREATE')` reports the effective rule.
+- Explicit schema ACLs are supported:
+
+  ```sql
+  GRANT USAGE, CREATE ON SCHEMA marts TO bob;
+  GRANT USAGE ON SCHEMA marts TO team_b.carol WITH GRANT OPTION;
+  REVOKE USAGE ON SCHEMA marts FROM PUBLIC;
+  REVOKE GRANT OPTION FOR USAGE ON SCHEMA marts FROM bob;
+  ```
+
+  `USAGE` and `CREATE` are independent; `ALL PRIVILEGES` grants both. The
+  first grant on a schema materializes the legacy default as a domain-wide
+  `USAGE` row, so granting `CREATE` to one user does not lock out the other
+  namespace readers; `REVOKE USAGE FROM PUBLIC` then removes that default.
+  Without schema `USAGE`, a table in the schema is unreachable even with a
+  table grant. Rules:
+
+  - The schema owner and a domain administrator of its domain always hold both
+    privileges implicitly; they cannot be revoked, and schema DDL
+    (drop/rename/owner/comment) still requires ownership or domain admin
+    rights — a `CREATE` grant alone is not enough.
+  - The namespace privilege remains an upper bound: schema access also needs
+    namespace read (for `USAGE`) or write (for an explicit `CREATE` grant).
+  - `PUBLIC` means every user of the schema's domain (the same mapping as
+    table grants); cross-domain users are named `domain.user`. A cross-domain
+    grant may only be `USAGE`.
+  - Delegation follows the table grantor chain: `WITH GRANT OPTION` holders
+    may re-grant, `RESTRICT` refuses a revoke with dependent grants, and
+    `CASCADE` revokes them.
+  - `GRANT`/`REVOKE ON SCHEMA public` is refused; `public` keeps the namespace
+    write rule. Grants require `--rbac` and, like table grants, run outside
+    transaction blocks. `psql \dn+` shows the resulting `nspacl`.
 - Schema names are lower-case, may not contain `.`, may not start with `pg_`,
   and `public`, `pg_catalog` and `information_schema` are reserved.
 - A schema created by another connection becomes visible to this connection
@@ -304,8 +334,9 @@ including `public`, custom schemas and the virtual schemas.
 - One connection, one database. A three-part name must name the current
   database; cross-database reads and writes are refused.
 - `DROP DATABASE` is not implemented.
-- Explicit `GRANT`/`REVOKE ON SCHEMA` is not implemented; schema access still
-  follows the creator/domain rule and the namespace privilege.
+- `GRANT`/`REVOKE ON SCHEMA public` is not supported; `public` follows the
+  namespace privilege. Schema grants run outside transaction blocks, like
+  table grants.
 - `SET LOCAL search_path` is refused; `SET search_path` is not rolled back.
 - Prepared statements bind relation names at `Parse`; parse again after
   changing the path.
