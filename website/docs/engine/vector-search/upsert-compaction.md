@@ -592,7 +592,7 @@ The publication fence therefore stays closed even after the drop tombstone is re
 
 - **Content-addressed selector GC** (`_selectors/*.bin`): every removed selector is registered as a retired+deleted tombstone with the shard owner evidence; when the registry is not provisioned the selector sweep defers the deletion instead of removing unregistered objects;
 - **Unpublished build-output rollback** (`_builds/...` after a failed build or lost pin): every removed staged object is registered as a retired+deleted tombstone; without a provisioned registry the staged objects are kept instead of being deleted unregistered;
-- **`DROP TABLE` / `DROP PARTITION`**: the metadata cascade retires and acknowledges every registry-tracked vector object under the removed table/partition path in the same transaction, so no live registry row survives the drop. Object files remain owned by the native table/partition directory cleanup (the same lifecycle as data files), so these DDL paths perform no object-store I/O in the metadata layer.
+- **`DROP TABLE` / `DROP PARTITION`**: `SECURITY DEFINER` delete triggers on `table_info` / `partition_info`, owned by the metadata schema owner, retire and acknowledge every registry-tracked vector object under the removed table/partition path in the same transaction, so no live registry row survives the drop even when the DDL runs in a tenant session; the tenant needs no privileges on the owner-only registry. Object files remain owned by the native table/partition directory cleanup (the same lifecycle as data files), so these DDL paths perform no object-store I/O in the metadata layer.
 
 **Validated operational recipe**
 

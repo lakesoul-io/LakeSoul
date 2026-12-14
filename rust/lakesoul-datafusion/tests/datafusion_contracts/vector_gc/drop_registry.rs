@@ -471,3 +471,114 @@ async fn table_drop_retires_registry_rows_and_keeps_siblings() {
 
     drop_table(&client, &sibling).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tenant_table_drop_retires_registry_without_registry_privileges() {
+    // DROP TABLE runs in the tenant session (e.g. Flink/Spark RBAC tests and
+    // multi-tenant deployments), while the GC registry is owner-only. The
+    // SECURITY DEFINER delete trigger on table_info must close the ledger
+    // without granting the tenant any registry privilege.
+    let client = Arc::new(MetaDataClient::from_env().await.expect("metadata client"));
+    let pool = client.pooled_client().lock().await.clone();
+    let superuser: bool = pool
+        .query(
+            "select rolsuper from pg_catalog.pg_roles where rolname = current_user",
+            QueryType::RW,
+            &[],
+        )
+        .await
+        .expect("read current role")[0]
+        .get(0);
+    if !superuser {
+        eprintln!("skipping tenant drop trigger test: current role is not a superuser");
+        return;
+    }
+
+    let root = tempfile::tempdir().expect("temp fixture root");
+    let info = create_table_with_properties(
+        &client,
+        drop_table_path(root.path(), "tenant-drop"),
+        "{}".to_string(),
+    )
+    .await;
+    let prefix = publish_proven_generations(&client, &info, "p=0", &[OLD_SEGMENT]).await;
+    assert_eq!(live_rows(&client, &prefix).await, 2);
+
+    let role = format!("vector_drop_probe_{}", uuid::Uuid::new_v4().simple());
+    pool.batch_execute(
+        &format!(
+            "create role {role} nologin bypassrls; \
+             grant usage on schema public to {role}; \
+             grant select, delete on public.table_info to {role};"
+        ),
+        QueryType::RW,
+    )
+    .await
+    .expect("create probe role");
+    let can_touch_registry: bool = pool
+        .query_opt(
+            "select has_table_privilege($1, 'public.vector_gc_object_registry', 'UPDATE')",
+            QueryType::RW,
+            &[&role],
+        )
+        .await
+        .expect("check registry privilege")
+        .expect("privilege row")
+        .get(0);
+    assert!(
+        !can_touch_registry,
+        "probe tenant must not have update privilege on the owner-only registry"
+    );
+
+    let mut conn = pool.get(QueryType::RW).await.expect("probe connection");
+    let tx = conn.transaction().await.expect("probe transaction");
+    tx.batch_execute(&format!("set local role {role}"))
+        .await
+        .expect("assume probe tenant");
+    tx.execute(
+        "delete from public.table_info where table_id = $1",
+        &[&info.table_id],
+    )
+    .await
+    .expect("tenant table_info delete must succeed through the definer trigger");
+    tx.batch_execute("reset role")
+        .await
+        .expect("return to owner role");
+    let retired: bool = tx
+        .query_one(
+            "select retired_at is not null and deleted_at is not null \
+             from public.vector_gc_object_registry \
+             where index_prefix = $1 and filename = $2",
+            &[&prefix, &OLD_SEGMENT.to_owned()],
+        )
+        .await
+        .expect("read retired row")
+        .get(0);
+    assert!(
+        retired,
+        "tenant table drop must retire and acknowledge registry rows"
+    );
+    let live: i64 = tx
+        .query_one(
+            "select count(*) from public.vector_gc_object_registry \
+             where left(index_prefix, length($1)) = $1 and retired_at is null",
+            &[&format!("{prefix}/")],
+        )
+        .await
+        .expect("count live rows")
+        .get(0);
+    assert_eq!(live, 0, "no live registry row may survive the tenant drop");
+    tx.rollback().await.expect("rollback tenant probe");
+
+    pool.batch_execute(
+        &format!(
+            "revoke all on public.table_info from {role}; \
+             revoke all on schema public from {role}; \
+             drop role {role};"
+        ),
+        QueryType::RW,
+    )
+    .await
+    .expect("drop probe role");
+    drop_table(&client, &info).await;
+}

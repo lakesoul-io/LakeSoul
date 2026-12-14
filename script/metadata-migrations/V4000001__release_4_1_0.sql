@@ -2273,3 +2273,147 @@ create table if not exists pg.schema_acl
 );
 create index if not exists pg_schema_acl_grantee_index
     on pg.schema_acl (grantee_domain, grantee_kind, grantee, schema_namespace, schema_name);
+
+-- ---------------------------------------------------------------------------
+-- Vector GC registry retirement on table / partition drops
+-- ---------------------------------------------------------------------------
+-- Table and partition DDL runs in the caller's session, while the GC registry
+-- is owner-only. These SECURITY DEFINER triggers (owned by the metadata schema
+-- owner) close the registry ledger for the removed table/partition path in the
+-- same metadata transaction, so tenant DROP TABLE / DROP PARTITION neither
+-- needs registry privileges nor leaves live registry rows behind. Object files
+-- remain owned by the native table/partition directory cleanup.
+create or replace function public.vector_gc_drop_matches(
+    index_prefix text,
+    table_path text,
+    partition_desc text
+)
+returns boolean
+language plpgsql
+immutable
+set search_path = pg_catalog, pg_temp
+as $vector_gc_drop_matches$
+declare
+    trimmed text := pg_catalog.rtrim(coalesce(table_path, ''), '/');
+    base text;
+    part text;
+    prefix text;
+    rest text;
+    slash integer;
+    partition_path text;
+begin
+    if index_prefix is null then
+        return false;
+    end if;
+    if trimmed like 's3://%' or trimmed like 's3a://%' then
+        trimmed := pg_catalog.substr(trimmed, pg_catalog.strpos(trimmed, '://') + 3);
+        if pg_catalog.strpos(trimmed, '/') = 0 then
+            trimmed := '';
+        else
+            trimmed := pg_catalog.substr(trimmed, pg_catalog.strpos(trimmed, '/') + 1);
+        end if;
+    elsif trimmed like 'file://%' then
+        trimmed := pg_catalog.substr(trimmed, 8);
+    end if;
+    base := pg_catalog.rtrim(trimmed, '/');
+    if base = '' then
+        return false;
+    end if;
+    if partition_desc is null then
+        prefix := base || '/';
+        return pg_catalog.left(index_prefix, pg_catalog.length(prefix)) = prefix;
+    end if;
+    part := pg_catalog.btrim(coalesce(partition_desc, ''), '/');
+    if part = '' or part = '-5' then
+        partition_path := '-5';
+    else
+        partition_path := pg_catalog.replace(part, ',', '/');
+    end if;
+    prefix := base || '/_vector_index/';
+    if pg_catalog.left(index_prefix, pg_catalog.length(prefix)) <> prefix then
+        return false;
+    end if;
+    rest := pg_catalog.substr(index_prefix, pg_catalog.length(prefix) + 1);
+    slash := pg_catalog.strpos(rest, '/');
+    if slash = 0 then
+        return false;
+    end if;
+    rest := pg_catalog.substr(rest, slash + 1);
+    return pg_catalog.left(rest, pg_catalog.length(partition_path) + 1)
+           = partition_path || '/';
+end;
+$vector_gc_drop_matches$;
+
+create or replace function public.vector_gc_table_drop_guard()
+returns trigger
+language plpgsql
+security definer
+set search_path = pg_catalog, public, pg_temp
+as $vector_gc_table_drop_guard$
+begin
+    update public.vector_gc_object_registry
+       set owner_table_id = coalesce(owner_table_id, old.table_id),
+           owner_table_path = coalesce(owner_table_path, old.table_path),
+           retired_at = now(),
+           delete_after = now(),
+           deleted_at = clock_timestamp()
+     where retired_at is null
+       and public.vector_gc_drop_matches(index_prefix, old.table_path, null);
+    update public.vector_gc_object_registry
+       set deleted_at = clock_timestamp()
+     where retired_at is not null
+       and deleted_at is null
+       and claim_token is null
+       and (delete_after is null or delete_after <= clock_timestamp())
+       and public.vector_gc_drop_matches(index_prefix, old.table_path, null);
+    return old;
+end;
+$vector_gc_table_drop_guard$;
+
+create or replace function public.vector_gc_partition_drop_guard()
+returns trigger
+language plpgsql
+security definer
+set search_path = pg_catalog, public, pg_temp
+as $vector_gc_partition_drop_guard$
+declare
+    table_path text;
+begin
+    select t.table_path into table_path
+      from public.table_info t
+     where t.table_id = old.table_id;
+    if table_path is null then
+        return old;
+    end if;
+    update public.vector_gc_object_registry
+       set owner_table_id = coalesce(owner_table_id, old.table_id),
+           owner_table_path = coalesce(owner_table_path, table_path),
+           retired_at = now(),
+           delete_after = now(),
+           deleted_at = clock_timestamp()
+     where retired_at is null
+       and public.vector_gc_drop_matches(index_prefix, table_path, old.partition_desc);
+    update public.vector_gc_object_registry
+       set deleted_at = clock_timestamp()
+     where retired_at is not null
+       and deleted_at is null
+       and claim_token is null
+       and (delete_after is null or delete_after <= clock_timestamp())
+       and public.vector_gc_drop_matches(index_prefix, table_path, old.partition_desc);
+    return old;
+end;
+$vector_gc_partition_drop_guard$;
+
+drop trigger if exists vector_gc_table_drop_retire on public.table_info;
+create trigger vector_gc_table_drop_retire
+    after delete on public.table_info
+    for each row execute function public.vector_gc_table_drop_guard();
+
+drop trigger if exists vector_gc_partition_drop_retire on public.partition_info;
+create trigger vector_gc_partition_drop_retire
+    after delete on public.partition_info
+    for each row execute function public.vector_gc_partition_drop_guard();
+
+revoke all on function public.vector_gc_drop_matches(text, text, text) from public;
+revoke all on function public.vector_gc_table_drop_guard() from public;
+revoke all on function public.vector_gc_partition_drop_guard() from public;

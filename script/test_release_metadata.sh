@@ -39,12 +39,14 @@ BEGIN
            AND p.proname IN (
                'vector_gc_commit_guard',
                'vector_gc_registry_guard',
-               'vector_gc_lease_guard')
+               'vector_gc_lease_guard',
+               'vector_gc_table_drop_guard',
+               'vector_gc_partition_drop_guard')
            AND p.prokind = 'f'
            AND p.pronargs = 0
            AND p.prorettype = 'trigger'::pg_catalog.regtype
-           AND p.prosecdef) <> 3 THEN
-        RAISE EXCEPTION 'fresh meta_init.sql must install all three SECURITY DEFINER vector_gc_* trigger functions';
+           AND p.prosecdef) <> 5 THEN
+        RAISE EXCEPTION 'fresh meta_init.sql must install all five SECURITY DEFINER vector_gc_* trigger functions';
     END IF;
 
     IF EXISTS (
@@ -52,7 +54,9 @@ BEGIN
           FROM (VALUES
               ('vector_gc_commit_guard'),
               ('vector_gc_registry_guard'),
-              ('vector_gc_lease_guard')
+              ('vector_gc_lease_guard'),
+              ('vector_gc_table_drop_guard'),
+              ('vector_gc_partition_drop_guard')
           ) AS expfn(function_name)
          WHERE NOT EXISTS (
              SELECT 1
@@ -66,14 +70,16 @@ BEGIN
                 AND p.prosecdef
          )
     ) THEN
-        RAISE EXCEPTION 'fresh meta_init.sql is missing one of the three expected vector_gc_* trigger functions';
+        RAISE EXCEPTION 'fresh meta_init.sql is missing one of the five expected vector_gc_* trigger functions';
     END IF;
 
     FOR expected IN
         SELECT * FROM (VALUES
             ('index_commit', 'vector_gc_register_commit_refs', 'vector_gc_commit_guard'),
             ('vector_gc_object_registry', 'vector_gc_registry_lifecycle', 'vector_gc_registry_guard'),
-            ('index_lease', 'vector_gc_index_lease_fence', 'vector_gc_lease_guard')
+            ('index_lease', 'vector_gc_index_lease_fence', 'vector_gc_lease_guard'),
+            ('table_info', 'vector_gc_table_drop_retire', 'vector_gc_table_drop_guard'),
+            ('partition_info', 'vector_gc_partition_drop_retire', 'vector_gc_partition_drop_guard')
         ) AS t(relname, tgname, function_name)
     LOOP
         IF NOT EXISTS (
@@ -101,9 +107,27 @@ BEGIN
            AND t.tgname IN (
                'vector_gc_register_commit_refs',
                'vector_gc_registry_lifecycle',
-               'vector_gc_index_lease_fence')
-           AND NOT t.tgisinternal) <> 3 THEN
-        RAISE EXCEPTION 'fresh meta_init.sql must install exactly the three expected vector GC triggers';
+               'vector_gc_index_lease_fence',
+               'vector_gc_table_drop_retire',
+               'vector_gc_partition_drop_retire')
+           AND NOT t.tgisinternal) <> 5 THEN
+        RAISE EXCEPTION 'fresh meta_init.sql must install exactly the five expected vector GC triggers';
+    END IF;
+
+    -- Table/partition drops retire registry rows through these SECURITY DEFINER
+    -- triggers, so tenant DDL never needs privileges on the owner-only registry.
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_proc p
+          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'public'
+           AND p.proname = 'vector_gc_drop_matches'
+           AND p.prokind = 'f'
+           AND p.pronargs = 3
+           AND NOT p.prosecdef
+           AND pg_catalog.pg_get_functiondef(p.oid) LIKE '%_vector_index/%'
+    ) THEN
+        RAISE EXCEPTION 'fresh meta_init.sql is missing the vector_gc_drop_matches helper';
     END IF;
 
     -- The publication guard must fence dropped prefixes and normalize packed

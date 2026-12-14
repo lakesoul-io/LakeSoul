@@ -592,7 +592,7 @@ lakesoul vector_maintenance \
 
 - **内容寻址 selector GC**（`_selectors/*.bin`）：每个被删 selector 都登记为 retired+deleted 墓碑并带上 shard owner 证据；registry 未初始化时选择器回收会推迟删除，不会删除未登记对象；
 - **未发布构建产物回滚**（构建失败/丢 pin 后的 `_builds/...`）：每个被删 staged 对象都登记为 retired+deleted 墓碑；registry 未初始化时保留 staged 对象，不做未登记删除；
-- **`DROP TABLE` / `DROP PARTITION`**：元数据级联在同一事务里把被删表/分区路径下所有 registry 行退休并确认，drop 后不留下 live registry 行。对象文件仍由原生表/分区目录清理负责（与数据文件同一生命周期），因此这些 DDL 在元数据层不做对象存储 I/O。
+- **`DROP TABLE` / `DROP PARTITION`**：由元数据 owner 持有的 `table_info` / `partition_info` 上的 `SECURITY DEFINER` 删除触发器，在同一事务里把被删表/分区路径下所有 registry 行退休并确认；即使 DDL 在租户会话执行也不会留下 live registry 行，且租户不需要 owner-only registry 的任何权限。对象文件仍由原生表/分区目录清理负责（与数据文件同一生命周期），因此这些 DDL 在元数据层不做对象存储 I/O。
 
 **验证过的运维配方**
 

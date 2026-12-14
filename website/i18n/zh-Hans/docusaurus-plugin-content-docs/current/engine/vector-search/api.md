@@ -801,11 +801,11 @@ Python 多列检索通过 Daft 的 `multi_vector_search` 或低层 `vector_searc
 - 显式重建与物理清理通过同一 prefix 锁协调，清理发现原 drop 已被重建取代时拒绝删除新对象；
 - 状态机：`tombstoned → control_plane_deleted → objects_pending → tombstone_retained / completed`（失败为 `objects_failed`，可由 GC 重试）；
 - `gc_dropped_vector_index_objects()` 会登记并确认它扫掉的每个对象、保留 tombstone，可重复执行，幂等；
-- `drop_table` 级联清理索引控制面（`index_shard / index_commit / index_lease / index_drop`），并在同一元数据事务里把该表路径下所有被 GC registry 跟踪的向量对象置为 retired+deleted（无 live 行残留）；对象文件本身仍由表目录清理负责（与数据文件同一生命周期），因此 DROP TABLE 不做对象存储 I/O；
+- `drop_table` 级联清理索引控制面（`index_shard / index_commit / index_lease / index_drop`），并在同一元数据事务里通过 `table_info` / `partition_info` 上由元数据 owner 持有的 `SECURITY DEFINER` 删除触发器，把该表路径下所有被 GC registry 跟踪的向量对象置为 retired+deleted（无 live 行残留），租户执行 DDL 不需要 registry 权限；对象文件本身仍由表目录清理负责（与数据文件同一生命周期），因此 DROP TABLE 不做对象存储 I/O；
 
 **索引文件 GC**
 
-向量对象回收只走 registry：发布触发器登记每个被引用对象名，分页 GC（`lakesoul vector_maintenance --gc-vector-index-pages`）退役旧 generation 对象、等待 pin/租约与 grace 后删除并确认墓碑；显式 `DROP VECTOR INDEX` 清理按上文登记自己的删除。内容寻址 selector GC（`_selectors/*.bin`）和未发布 `_builds/...` 产物回滚也会把删除的每个对象登记为 retired+deleted 墓碑，registry 未初始化时则推迟删除。表/分区 drop 在同一元数据事务里把被删路径下的 registry 行全部退休并确认。旧的/direct 向量 GC 入口已禁用并返回明确错误——生命周期与运维配方见[维护页](upsert-compaction.md) 7。
+向量对象回收只走 registry：发布触发器登记每个被引用对象名，分页 GC（`lakesoul vector_maintenance --gc-vector-index-pages`）退役旧 generation 对象、等待 pin/租约与 grace 后删除并确认墓碑；显式 `DROP VECTOR INDEX` 清理按上文登记自己的删除。内容寻址 selector GC（`_selectors/*.bin`）和未发布 `_builds/...` 产物回滚也会把删除的每个对象登记为 retired+deleted 墓碑，registry 未初始化时则推迟删除。表/分区 drop 在同一元数据事务里通过 `table_info` / `partition_info` 上 owner 持有的 `SECURITY DEFINER` 删除触发器，把被删路径下的 registry 行全部退休并确认；租户 DDL 可用且 registry 仍保持 owner-only。旧的/direct 向量 GC 入口已禁用并返回明确错误——生命周期与运维配方见[维护页](upsert-compaction.md) 7。
 
 ## 9. Rust API（简要）
 
