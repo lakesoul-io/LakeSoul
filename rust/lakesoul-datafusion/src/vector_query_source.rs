@@ -66,8 +66,13 @@ impl VectorQuerySource {
                 == proof.schema.arrow_ipc_json_hash
             && serde_json::from_str::<serde_json::Value>(&self.table.properties)
                 .ok()
+                .map(|properties| {
+                    lakesoul_metadata::index_source::stable_table_properties(&properties)
+                })
                 .as_ref()
-                == Some(&proof.table_properties)
+                == Some(&lakesoul_metadata::index_source::stable_table_properties(
+                    &proof.table_properties,
+                ))
     }
 
     pub fn exact_proof_matches(&self, proof: &IndexSourceSnapshot) -> bool {
