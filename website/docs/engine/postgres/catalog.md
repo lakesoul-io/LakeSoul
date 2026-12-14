@@ -223,20 +223,37 @@ Schemas are created inside the current database:
 ```sql
 CREATE SCHEMA marts;
 CREATE SCHEMA IF NOT EXISTS marts;
+CREATE SCHEMA marts AUTHORIZATION alice;
+CREATE SCHEMA AUTHORIZATION alice;    -- schema name defaults to alice
+
+ALTER SCHEMA marts RENAME TO analytics;
+ALTER SCHEMA marts OWNER TO alice;
+COMMENT ON SCHEMA marts IS 'analytics marts';
+COMMENT ON SCHEMA marts IS NULL;
 
 DROP SCHEMA marts;               -- only when empty
+DROP SCHEMA marts CASCADE;       -- drops its tables and views
 DROP SCHEMA IF EXISTS marts;
 ```
 
-- `CREATE SCHEMA` and `DROP SCHEMA` participate in explicit transaction blocks:
-  a peer cannot see the schema before `COMMIT`, and `ROLLBACK` removes it.
-- `DROP SCHEMA` accepts only empty schemas. `DROP SCHEMA ... CASCADE`,
-  `ALTER SCHEMA` and `COMMENT ON SCHEMA` are refused with `0A000`. Drop the
-  tables and views first.
+- Schema DDL participates in explicit transaction blocks: a peer cannot see a
+  create, rename, owner change, comment or drop before `COMMIT`, and `ROLLBACK`
+  restores the previous state. A cascaded drop is restored with its tables,
+  views, rows and comments.
+- `CREATE SCHEMA AUTHORIZATION` and `ALTER SCHEMA ... OWNER TO` set the schema
+  owner. Under `--rbac` the role must exist and the current user must be able to
+  `SET ROLE` to it; without `--rbac` the name is accepted.
+- `DROP SCHEMA` accepts only empty schemas. `DROP SCHEMA ... CASCADE` drops
+  every table and view in the schema and then the schema itself. `DROP SCHEMA
+  public` and `ALTER SCHEMA public` are refused with `0A000`; `COMMENT ON
+  SCHEMA public` is stored as the namespace comment.
+- `ALTER SCHEMA ... RENAME TO` updates the catalog only. Table data keeps its
+  existing path under the warehouse (as with PostgreSQL, where renaming a
+  schema does not move files).
 - A schema records its creator and domain. Namespace readers get `USAGE`; only
   the creator or a domain administrator may create objects in it or drop it.
   `has_schema_privilege(schema, 'USAGE'|'CREATE')` reports this rule.
-  Explicit `GRANT`/`REVOKE ON SCHEMA` is not modeled. `public` follows the
+  Explicit `GRANT`/`REVOKE ON SCHEMA` is not modeled yet; `public` follows the
   namespace write rule.
 - Schema names are lower-case, may not contain `.`, may not start with `pg_`,
   and `public`, `pg_catalog` and `information_schema` are reserved.
@@ -287,8 +304,8 @@ including `public`, custom schemas and the virtual schemas.
 - One connection, one database. A three-part name must name the current
   database; cross-database reads and writes are refused.
 - `DROP DATABASE` is not implemented.
-- `DROP SCHEMA ... CASCADE`, `ALTER SCHEMA`, `COMMENT ON SCHEMA`,
-  `CREATE SCHEMA AUTHORIZATION` and schema grants are not implemented.
+- Explicit `GRANT`/`REVOKE ON SCHEMA` is not implemented; schema access still
+  follows the creator/domain rule and the namespace privilege.
 - `SET LOCAL search_path` is refused; `SET search_path` is not rolled back.
 - Prepared statements bind relation names at `Parse`; parse again after
   changing the path.

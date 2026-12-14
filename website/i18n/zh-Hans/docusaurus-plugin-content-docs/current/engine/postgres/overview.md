@@ -76,7 +76,7 @@ cargo run -p lakesoul -- pg_endpoint --port 5433 \
 | 领域 | 支持 |
 | --- | --- |
 | **连接** | PostgreSQL wire protocol、simple 与 extended query protocol、`pg_catalog`、`psql \d` |
-| **DDL** | `CREATE DATABASE [IF NOT EXISTS]`、`CREATE SCHEMA [IF NOT EXISTS]`、删除空 schema 的 `DROP SCHEMA`、`CREATE TABLE`/`CREATE TABLE AS`/`CREATE VIEW`、`DROP TABLE`/`DROP VIEW`、向量/文本索引的 `CREATE INDEX`、`REINDEX TABLE`、主键、`PARTITIONED BY`、`WITH (...)` 选项 |
+| **DDL** | `CREATE DATABASE [IF NOT EXISTS]`、`CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION]`、`DROP SCHEMA [CASCADE]`、`ALTER SCHEMA ... RENAME/OWNER TO`、`COMMENT ON SCHEMA`、`CREATE TABLE`/`CREATE TABLE AS`/`CREATE VIEW`、`DROP TABLE`/`DROP VIEW`、向量/文本索引的 `CREATE INDEX`、`REINDEX TABLE`、主键、`PARTITIONED BY`、`WITH (...)` 选项 |
 | **写入** | `INSERT ... VALUES`（含 `RETURNING`）、`INSERT ... SELECT`、`COPY ... FROM STDIN`、主键表上的 `UPDATE`（CDC 写 tombstone 加新行）、`DELETE`（CDC tombstone、分区清空和分区重写）、`TRUNCATE`（含 `PARTITION (...)`）、`ON CONFLICT DO NOTHING`、通用 `ON CONFLICT ... DO UPDATE`（部分列、表达式和 conflict `WHERE`） |
 | **查询** | DataFusion SQL 表面，包括 join、聚合、窗口、CTE 和集合运算 |
 | **检索** | 兼容 pgvector 的向量操作符、BM25 的 `text_score` |
@@ -88,7 +88,7 @@ cargo run -p lakesoul -- pg_endpoint --port 5433 \
 
 ## 不支持
 
-`COPY ... TO` 文件、`COPY ... FROM` 文件、`DROP DATABASE`、`DROP SCHEMA ... CASCADE`、`DELETE ... USING`、非 `READ COMMITTED` 隔离级别，以及多语句 simple-query batch 里的写入，都会以 SQLSTATE `0A000` 被拒绝。显式事务块里的写入使用 deferred publication；Phase 1 中非 CDC `DELETE` 重写和 `TRUNCATE` 在事务块内会被拒绝。完整列表见[兼容性矩阵](compatibility.md)。
+`COPY ... TO` 文件、`COPY ... FROM` 文件、`DROP DATABASE`、`DELETE ... USING`、非 `READ COMMITTED` 隔离级别，以及多语句 simple-query batch 里的写入，都会以 SQLSTATE `0A000` 被拒绝。显式事务块里的写入使用 deferred publication；Phase 1 中非 CDC `DELETE` 重写和 `TRUNCATE` 在事务块内会被拒绝。完整列表见[兼容性矩阵](compatibility.md)。
 
 ## 下一步
 

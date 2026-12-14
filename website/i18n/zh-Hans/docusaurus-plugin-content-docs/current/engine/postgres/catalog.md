@@ -176,14 +176,24 @@ Schema 在当前 database 内创建：
 ```sql
 CREATE SCHEMA marts;
 CREATE SCHEMA IF NOT EXISTS marts;
+CREATE SCHEMA marts AUTHORIZATION alice;
+CREATE SCHEMA AUTHORIZATION alice;    -- schema 名默认取 alice
+
+ALTER SCHEMA marts RENAME TO analytics;
+ALTER SCHEMA marts OWNER TO alice;
+COMMENT ON SCHEMA marts IS 'analytics marts';
+COMMENT ON SCHEMA marts IS NULL;
 
 DROP SCHEMA marts;               -- 只能删除空 schema
+DROP SCHEMA marts CASCADE;       -- 连同其中的表和视图一起删除
 DROP SCHEMA IF EXISTS marts;
 ```
 
-- `CREATE SCHEMA` 和 `DROP SCHEMA` 参与显式事务块：提交前其他连接看不到，`ROLLBACK` 会删除它。
-- `DROP SCHEMA` 只接受空 schema。`DROP SCHEMA ... CASCADE`、`ALTER SCHEMA`、`COMMENT ON SCHEMA` 返回 `0A000`；请先删除其中的表和视图。
-- schema 记录创建者和 domain。namespace 读者拥有 `USAGE`；只有创建者或 domain 管理员可以在其中创建对象或删除它。`has_schema_privilege(schema, 'USAGE'|'CREATE')` 报告这一规则。未建模显式 `GRANT`/`REVOKE ON SCHEMA`。`public` 沿用 namespace 写权限。
+- Schema DDL 参与显式事务块：提交前其他连接看不到 create、rename、owner、comment 或 drop；`ROLLBACK` 恢复之前的状态。cascade drop 回滚时会连同表、视图、行和注释一起恢复。
+- `CREATE SCHEMA AUTHORIZATION` 和 `ALTER SCHEMA ... OWNER TO` 设置 schema owner。`--rbac` 下角色必须存在，且当前用户必须能 `SET ROLE` 到该角色；没有 `--rbac` 时接受该名称。
+- `DROP SCHEMA` 只接受空 schema。`DROP SCHEMA ... CASCADE` 先删除 schema 内所有表和视图，再删除 schema。`DROP SCHEMA public` 和 `ALTER SCHEMA public` 返回 `0A000`；`COMMENT ON SCHEMA public` 存储为 namespace comment。
+- `ALTER SCHEMA ... RENAME TO` 只改目录。表数据仍保留 warehouse 中原路径（与 PostgreSQL 一致：rename schema 不搬文件）。
+- schema 记录创建者和 domain。namespace 读者拥有 `USAGE`；只有创建者或 domain 管理员可以在其中创建对象或删除它。`has_schema_privilege(schema, 'USAGE'|'CREATE')` 报告这一规则。暂未建模显式 `GRANT`/`REVOKE ON SCHEMA`；`public` 沿用 namespace 写权限。
 - schema 名为小写、不能包含 `.`、不能以 `pg_` 开头；`public`、`pg_catalog`、`information_schema` 是保留名称。
 - 另一个连接创建的 schema，要等本连接的 catalog 快照刷新后才可见；新连接立即可见。需要马上使用时请重新连接。
 
@@ -222,7 +232,7 @@ CREATE INDEX daily_sales_idx ON marts.daily_sales USING hnsw (embedding);
 
 - 一个连接一个 database。三段式名称必须是当前 database；跨 database 读写会被拒绝。
 - 未实现 `DROP DATABASE`。
-- 未实现 `DROP SCHEMA ... CASCADE`、`ALTER SCHEMA`、`COMMENT ON SCHEMA`、`CREATE SCHEMA AUTHORIZATION` 和 schema grant。
+- 未实现显式 `GRANT`/`REVOKE ON SCHEMA`；schema 访问仍按 creator/domain 规则和 namespace 权限判定。
 - 拒绝 `SET LOCAL search_path`；`SET search_path` 不随 `ROLLBACK` 恢复。
 - prepared statement 在 `Parse` 阶段绑定 relation 名；修改 path 后需要重新 Parse。
 - `pg_table_is_visible` 始终把可见 relation 报告为 visible，因此 psql 列表不按 path 过滤。

@@ -104,6 +104,7 @@ pub fn register_pg_catalog_shims(
     comments: Arc<crate::comment::CommentCatalog>,
     views: Arc<crate::view_catalog::ViewCatalog>,
     indexes: Arc<crate::pg_index::PgIndexCatalog>,
+    schemas: Arc<crate::schema_catalog::SchemaCatalog>,
     search_path: crate::search_path::SearchPathHandle,
 ) {
     context.register_udf(ScalarUDF::from(PgRelationIsPublishable));
@@ -149,7 +150,9 @@ pub fn register_pg_catalog_shims(
         policy.clone(),
         search_path,
     )));
-    crate::catalog_compat::register_udfs(context, policy, comments, views, indexes);
+    crate::catalog_compat::register_udfs(
+        context, policy, comments, views, indexes, schemas,
+    );
     // Replaces DataFusion's strftime-based `to_char`: PostgreSQL patterns
     // (`YYYY-MM-DD`) are not chrono patterns, and the old function silently
     // returned the pattern text for them. `register_udf` alone leaves the

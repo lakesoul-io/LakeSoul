@@ -361,22 +361,45 @@ impl PgSession {
                 );
             }
         }
-        if let Some(catalog) = self
-            .context
-            .state()
-            .catalog_list()
-            .catalog(&self.identity.database)
-            && let Some(catalog) = catalog
-                .as_ref()
-                .downcast_ref::<crate::catalog::PgLakeSoulCatalog>()
-        {
-            for (schema, change) in &ddl.schemas {
-                if matches!(change, crate::ddl_transaction::SchemaChange::Drop { .. }) {
-                    catalog.deregister_pg_schema(schema);
-                }
+        let schemas_changed = !ddl.schemas.is_empty()
+            || !ddl.schema_drops.is_empty()
+            || ddl.public_comment.is_some();
+        self.catalog_snapshot.refresh_after_write();
+        if schemas_changed {
+            if let Some(catalog) = self
+                .context
+                .state()
+                .catalog_list()
+                .catalog(&self.identity.database)
+                && let Some(catalog) = catalog
+                    .as_ref()
+                    .downcast_ref::<crate::catalog::PgLakeSoulCatalog>()
+            {
+                catalog.sync_pg_schemas(
+                    &self.catalog_snapshot.schemas(&self.identity.database),
+                );
+            }
+            if let Some(catalog) = crate::schema_catalog::schema_catalog(&self.context)
+                && let Err(error) = catalog.refresh().await
+            {
+                tracing::warn!(%error, "reloading schema metadata after DDL failed");
+            }
+            if let Some(catalog) = crate::view_catalog::view_catalog(&self.context)
+                && let Err(error) = catalog.load_all().await
+            {
+                tracing::warn!(%error, "reloading views after schema DDL failed");
+            }
+            if let Some(catalog) = crate::comment::comment_catalog(&self.context)
+                && let Err(error) = catalog.refresh().await
+            {
+                tracing::warn!(%error, "reloading comments after schema DDL failed");
+            }
+            if let Some(catalog) = crate::pg_index::index_catalog(&self.context)
+                && let Err(error) = catalog.refresh().await
+            {
+                tracing::warn!(%error, "reloading indexes after schema DDL failed");
             }
         }
-        self.catalog_snapshot.refresh_after_write();
         if let Err(error) = self.refresh_acl_now().await {
             tracing::warn!(%error, "refreshing ACLs after table DDL failed");
         }
@@ -821,6 +844,14 @@ impl PgSessionFactory {
             .extensions
             .insert((*effective_user).clone());
         let transaction = crate::transaction::shared();
+        let schema_catalog = Arc::new(crate::schema_catalog::SchemaCatalog::new(
+            Arc::clone(&self.meta_client),
+            identity.database.clone(),
+            Arc::clone(&transaction),
+        ));
+        config.set_extension(Arc::new(crate::schema_catalog::PgSchemaCatalog(
+            Arc::clone(&schema_catalog),
+        )));
         let domains: Vec<String> = token_domain.clone().into_iter().collect();
         let acl_session = acl.as_ref().map(|acl| {
             Arc::new(crate::acl::PgAclSession {
@@ -903,6 +934,7 @@ impl PgSessionFactory {
             Arc::clone(&comment_catalog),
             Arc::clone(&view_catalog),
             Arc::clone(&index_catalog),
+            Arc::clone(&schema_catalog),
         )));
         builder = builder.with_relation_planners(planners);
         if let Some(policy) = &policy {
@@ -1055,6 +1087,7 @@ impl PgSessionFactory {
             Arc::clone(&comment_catalog),
             Arc::clone(&view_catalog),
             Arc::clone(&index_catalog),
+            Arc::clone(&schema_catalog),
             search_path.clone(),
         );
         // pgvector syntax (`<->`, `<#>`, `<=>` and `'[...]'` literals).  The
@@ -1070,6 +1103,10 @@ impl PgSessionFactory {
             .map_err(|error| report!("pgvector install: {error}"))?;
         view_catalog.attach_context(&context);
         comment_catalog.attach_context(&context);
+        schema_catalog.attach_context(&context);
+        if let Err(error) = schema_catalog.refresh().await {
+            tracing::warn!(%error, "loading PostgreSQL schema metadata failed");
+        }
         if let Err(error) = view_catalog.load_all().await {
             tracing::warn!(%error, "loading PostgreSQL views failed");
         }

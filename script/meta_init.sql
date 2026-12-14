@@ -915,6 +915,7 @@ create table if not exists pg.schemas
     schema_name      text not null,
     creator          text not null default '',
     domain           text not null default 'public',
+    comment          text,
     created_at       timestamptz not null default now(),
     primary key (schema_namespace, schema_name)
 );

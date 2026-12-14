@@ -10,7 +10,7 @@
 //! `obj_description` queries, schema isolation, type changes and transaction
 //! staging.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 
 use crate::support::{self, Harness};
 
@@ -61,18 +61,6 @@ async fn column_comment(
         ),
     )
     .await
-}
-
-async fn error_code(h: &Harness, sql: &str) -> Result<String> {
-    match h.lake.simple_query(sql).await {
-        Ok(_) => bail!("expected {sql} to fail"),
-        Err(error) => {
-            let db = error
-                .as_db_error()
-                .with_context(|| format!("expected a server error for {sql}"))?;
-            Ok(db.code().code().to_string())
-        }
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -270,10 +258,17 @@ async fn comment_contract() -> Result<()> {
                 "ROLLBACK must restore the previous table comment"
             );
 
+            command(h, "COMMENT ON SCHEMA comment_schema IS 'schema comment'")
+                .await?;
             ensure!(
-                error_code(h, "COMMENT ON SCHEMA comment_schema IS 'x'").await?
-                    == "0A000",
-                "schema comments remain refused"
+                text(
+                    h,
+                    "SELECT obj_description(n.oid, 'pg_namespace') \
+                     FROM pg_namespace n WHERE n.nspname = 'comment_schema'"
+                )
+                .await?
+                    == Some("schema comment".to_string()),
+                "schema comments are stored in the schema registry"
             );
 
             command(h, "DROP TABLE comment_schema.comment_same").await?;

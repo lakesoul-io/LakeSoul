@@ -18,7 +18,8 @@
 //!   `has_any_column_privilege` UDFs and adds `has_column_privilege`;
 //! * appends table/column comments to `pg_class`/`pg_attribute` and
 //!   synthesizes `pg_description` from the Arrow field metadata
-//!   (`spark_comment`) and `table_info.properties.comment`.
+//!   (`spark_comment`), `table_info.properties.comment` and
+//!   `pg.schemas.comment` (with `namespace.comment` for `public`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -53,6 +54,7 @@ use crate::pg_index::{
     PgClassWithIndexes, PgGetIndexDef, PgIndexCatalog, PgIndexTable, PgIndexesTable,
 };
 use crate::policy_rules::PolicySession;
+use crate::schema_catalog::SchemaCatalog;
 use crate::view_catalog::ViewCatalog;
 
 const PG_CATALOG: &str = "pg_catalog";
@@ -76,6 +78,7 @@ pub(crate) fn register_udfs(
     comments: Arc<CommentCatalog>,
     views: Arc<ViewCatalog>,
     indexes: Arc<PgIndexCatalog>,
+    schemas: Arc<SchemaCatalog>,
 ) {
     context.register_udf(ScalarUDF::from(PgClassRls::new(
         "lakesoul_pg_relrowsecurity",
@@ -102,12 +105,17 @@ pub(crate) fn register_udfs(
         PrivilegeScope::Column,
         policy.clone(),
     )));
-    context.register_udf(ScalarUDF::from(PgSchemaPrivilege::new(policy.clone())));
+    context.register_udf(ScalarUDF::from(PgSchemaPrivilege::new(
+        policy.clone(),
+        Arc::clone(&schemas),
+    )));
     context.register_udf(ScalarUDF::from(PgDatabasePrivilege::new(policy.clone())));
     context.register_udf(ScalarUDF::from(PgClassRelacl::new(policy.clone())));
     context.register_udf(ScalarUDF::from(PgAttributeAttacl::new(policy.clone())));
     context.register_udf(ScalarUDF::from(PgClassComment::new(Arc::clone(&comments))));
     context.register_udf(ScalarUDF::from(PgAttributeComment::new(comments)));
+    context.register_udf(ScalarUDF::from(PgSchemaComment::new(Arc::clone(&schemas))));
+    context.register_udf(ScalarUDF::from(PgSchemaOwner(schemas)));
     context.register_udf(ScalarUDF::from(PgViewDefinition::new(Arc::clone(&views))));
     context.register_udf(ScalarUDF::from(PgViewOwner::new(Arc::clone(&views))));
     context.register_udf(ScalarUDF::from(PgGetViewDef::new(views)));
@@ -505,11 +513,12 @@ fn parse_privilege_text(value: &str) -> (String, bool) {
 #[derive(Debug)]
 struct PgSchemaPrivilege {
     policy: Option<Arc<PolicySession>>,
+    schemas: Arc<SchemaCatalog>,
 }
 
 impl PgSchemaPrivilege {
-    fn new(policy: Option<Arc<PolicySession>>) -> Self {
-        Self { policy }
+    fn new(policy: Option<Arc<PolicySession>>, schemas: Arc<SchemaCatalog>) -> Self {
+        Self { policy, schemas }
     }
 
     fn allows(&self, user: Option<&str>, schema: &str, privilege: &str) -> bool {
@@ -527,13 +536,36 @@ impl PgSchemaPrivilege {
             return true;
         }
         let view = policy.view();
-        let Some(access) = view.schema_access(&policy.database, schema) else {
-            return false;
+        let (can_use, can_create) = if self.schemas.is_pending(schema) {
+            let Some(entry) = self.schemas.pending_entry(schema) else {
+                return false;
+            };
+            let Some(namespace_access) = view.namespace_access(&policy.database) else {
+                return false;
+            };
+            let same_domain = entry.is_public()
+                || policy.domains.iter().any(|domain| domain == &entry.domain);
+            let current = policy.current_user();
+            let owner =
+                same_domain && !entry.creator.is_empty() && entry.creator == current;
+            let admin = view.is_domain_admin(&entry.domain);
+            let can_use = namespace_access.privilege.can_read();
+            let can_create = if entry.is_public() {
+                namespace_access.privilege.can_write()
+            } else {
+                same_domain && (owner || admin)
+            };
+            (can_use, can_create)
+        } else {
+            let Some(access) = view.schema_access(&policy.database, schema) else {
+                return false;
+            };
+            (access.can_use, access.can_create)
         };
         match privilege.to_ascii_uppercase().as_str() {
-            "USAGE" => access.can_use,
-            "CREATE" => access.can_create,
-            "ALL" => access.can_use && access.can_create,
+            "USAGE" => can_use,
+            "CREATE" => can_create,
+            "ALL" => can_use && can_create,
             _ => false,
         }
     }
@@ -541,11 +573,11 @@ impl PgSchemaPrivilege {
 
 impl PartialEq for PgSchemaPrivilege {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.policy, &other.policy) {
+        (match (&self.policy, &other.policy) {
             (Some(left), Some(right)) => Arc::ptr_eq(left, right),
             (None, None) => true,
             _ => false,
-        }
+        }) && Arc::ptr_eq(&self.schemas, &other.schemas)
     }
 }
 
@@ -556,6 +588,7 @@ impl std::hash::Hash for PgSchemaPrivilege {
         if let Some(policy) = &self.policy {
             Arc::as_ptr(policy).hash(state);
         }
+        Arc::as_ptr(&self.schemas).hash(state);
     }
 }
 
@@ -914,6 +947,137 @@ impl ScalarUDFImpl for PgClassComment {
                 .table_comment(schemas.value(index), tables.value(index))
             {
                 Some(comment) => builder.append_value(comment),
+                None => builder.append_null(),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+    }
+}
+
+/// Schema comment for one `pg_namespace` row, read from `pg.schemas` (or the
+/// namespace row for the implicit `public` schema).
+#[derive(Debug)]
+struct PgSchemaComment {
+    schemas: Arc<SchemaCatalog>,
+}
+
+impl PgSchemaComment {
+    fn new(schemas: Arc<SchemaCatalog>) -> Self {
+        Self { schemas }
+    }
+}
+
+impl PartialEq for PgSchemaComment {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.schemas, &other.schemas)
+    }
+}
+
+impl Eq for PgSchemaComment {}
+
+impl std::hash::Hash for PgSchemaComment {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.schemas).hash(state);
+    }
+}
+
+impl ScalarUDFImpl for PgSchemaComment {
+    fn name(&self) -> &str {
+        "lakesoul_schema_comment"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::exact(vec![DataType::Utf8], Volatility::Stable)
+            });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let schemas = args.args[0].clone().into_array(args.number_rows)?;
+        let schemas =
+            schemas
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "schema comment lookup requires a text schema name".to_string(),
+                    )
+                })?;
+        let mut builder = StringBuilder::new();
+        for index in 0..args.number_rows {
+            if schemas.is_null(index) {
+                builder.append_null();
+                continue;
+            }
+            match self.schemas.schema_comment(schemas.value(index)) {
+                Some(comment) => builder.append_value(comment),
+                None => builder.append_null(),
+            }
+        }
+        Ok(ColumnarValue::Array(Arc::new(builder.finish())))
+    }
+}
+
+/// Schema owner for psql's `\dn+` owner column.
+#[derive(Debug)]
+struct PgSchemaOwner(Arc<SchemaCatalog>);
+
+impl PartialEq for PgSchemaOwner {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PgSchemaOwner {}
+
+impl std::hash::Hash for PgSchemaOwner {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+impl ScalarUDFImpl for PgSchemaOwner {
+    fn name(&self) -> &str {
+        "lakesoul_schema_owner"
+    }
+
+    fn signature(&self) -> &Signature {
+        static SIGNATURE: std::sync::LazyLock<Signature> =
+            std::sync::LazyLock::new(|| {
+                Signature::exact(vec![DataType::Utf8], Volatility::Stable)
+            });
+        &SIGNATURE
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DFResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        let schemas = args.args[0].clone().into_array(args.number_rows)?;
+        let schemas =
+            schemas
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .ok_or_else(|| {
+                    DataFusionError::Plan(
+                        "schema owner lookup requires a text schema name".to_string(),
+                    )
+                })?;
+        let mut builder = StringBuilder::new();
+        for index in 0..args.number_rows {
+            if schemas.is_null(index) {
+                builder.append_null();
+                continue;
+            }
+            match self.0.schema_owner(schemas.value(index)) {
+                Some(owner) => builder.append_value(owner),
                 None => builder.append_null(),
             }
         }
@@ -1826,8 +1990,8 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
 /// `\dt+`/`\dv+` call `obj_description(c.oid, 'pg_class')`. The qualified
 /// catalog shape is rewritten to the `attcomment`/`relcomment` columns the
 /// planners append; a direct OID call is rewritten to a scalar subquery over
-/// the synthesized `pg_description` table. Namespace comments have no storage
-/// yet and are left as the NULL-returning stub.
+/// the synthesized `pg_description` table. Namespace comments use the same
+/// `pg_description` rows with `classoid = pg_namespace`.
 fn rewrite_comment_functions(sql: &str) -> Option<String> {
     let mut sql = sql.to_string();
     let mut changed = false;
@@ -2028,6 +2192,14 @@ fn comment_replacement(args: &[String], kind: CommentFunction) -> Option<String>
                 .strip_prefix("pg_catalog.")
                 .unwrap_or(catalog.as_str())
                 .to_string();
+            if catalog == "pg_namespace" {
+                return Some(format!(
+                    "(SELECT max(description) FROM pg_catalog.pg_description \
+                     WHERE objoid = ({}) AND objsubid = 0 \
+                       AND classoid = 'pg_catalog.pg_namespace'::regclass)",
+                    args[0]
+                ));
+            }
             if catalog != "pg_class" {
                 return None;
             }
@@ -2106,20 +2278,33 @@ fn qualified_member(expression: &str, member: &str) -> Option<String> {
 
 /// psql `\dn+`: the stock `pg_namespace.nspacl` is text, not an array, so
 /// `array_to_string(nspacl, ...)` cannot be planned. Keep the same projection
-/// and pass the text through; comments are answered by the
-/// `obj_description` stub.
+/// and pass the text through. The owner comes from `pg.schemas` rather than
+/// the stock hard-coded `pg_get_userbyid`, and the comment is answered by the
+/// `pg_description` plan.
 fn rewrite_namespace_query(sql: &str) -> Option<String> {
     let lower = sql.to_ascii_lowercase();
     if !lower.contains("obj_description(n.oid, 'pg_namespace')") {
         return None;
     }
+    let mut rewritten = sql.to_string();
+    for function in ["pg_catalog.pg_get_userbyid", "pg_get_userbyid"] {
+        if let Some(start) = rewritten.to_ascii_lowercase().find(function) {
+            let after = start + function.len();
+            let Some(close) = rewritten[after..].find(')') else {
+                continue;
+            };
+            let end = after + close + 1;
+            rewritten.replace_range(start..end, "lakesoul_schema_owner(n.nspname)");
+            break;
+        }
+    }
+    let lower = rewritten.to_ascii_lowercase();
     let start = lower.find("array_to_string(n.nspacl")?;
-    let end = sql[start..].find(')')? + start;
-    let mut rewritten = String::with_capacity(sql.len());
-    rewritten.push_str(&sql[..start]);
-    rewritten.push_str("n.nspacl");
-    rewritten.push_str(&sql[end + 1..]);
-    Some(rewritten)
+    let end = rewritten[start..].find(')')? + start;
+    rewritten.replace_range(start..=end, "n.nspacl");
+    // The namespace query is the first rewrite that matched, so the comment
+    // call must be handled here rather than by the later `or_else` fallback.
+    Some(rewrite_comment_functions(&rewritten).unwrap_or(rewritten))
 }
 
 /// psql `\du`: the membership column is an `ARRAY(SELECT ...)` over
@@ -2294,6 +2479,7 @@ pub(crate) struct PgCatalogAclPlanner {
     comments: Arc<CommentCatalog>,
     views: Arc<ViewCatalog>,
     indexes: Arc<PgIndexCatalog>,
+    schemas: Arc<SchemaCatalog>,
 }
 
 impl PgCatalogAclPlanner {
@@ -2302,12 +2488,14 @@ impl PgCatalogAclPlanner {
         comments: Arc<CommentCatalog>,
         views: Arc<ViewCatalog>,
         indexes: Arc<PgIndexCatalog>,
+        schemas: Arc<SchemaCatalog>,
     ) -> Self {
         Self {
             policy,
             comments,
             views,
             indexes,
+            schemas,
         }
     }
 }
@@ -2339,7 +2527,7 @@ impl RelationPlanner for PgCatalogAclPlanner {
             let table = parts.last().copied().unwrap_or_default();
             match table {
                 "pg_description" => {
-                    let plan = pg_description_plan(&self.comments)?;
+                    let plan = pg_description_plan(&self.comments, &self.schemas)?;
                     return Ok(RelationPlanning::Planned(Box::new(
                         PlannedRelation::new(plan, alias.clone()),
                     )));
@@ -2969,17 +3157,84 @@ fn pg_attribute_plan(
 /// The stock table is empty. Rows carry the same synthetic `pg_class` OID a
 /// `pg_class` scan reports, so clients can join `objoid = c.oid` and filter
 /// `classoid = 'pg_catalog.pg_class'::regclass` exactly as they do on PostgreSQL.
-fn pg_description_plan(comments: &Arc<CommentCatalog>) -> DFResult<LogicalPlan> {
+fn pg_description_plan(
+    comments: &Arc<CommentCatalog>,
+    schemas: &Arc<SchemaCatalog>,
+) -> DFResult<LogicalPlan> {
     let classoid = pg_class_oid_plan(comments)?;
     let tables = pg_table_descriptions(comments, classoid.clone())?;
     let columns = pg_column_descriptions(comments, classoid)?;
+    let namespaces = pg_schema_descriptions(comments, schemas)?;
     LogicalPlanBuilder::from(tables)
         .union(columns)?
+        .union(namespaces)?
         .alias(TableReference::Partial {
             schema: PG_CATALOG.into(),
             table: "pg_description".into(),
         })?
         .build()
+}
+
+/// Schema comments in `pg_description`, joined to `pg_namespace` so the
+/// `objoid` is the same synthetic OID the namespace scan reports.
+fn pg_schema_descriptions(
+    comments: &Arc<CommentCatalog>,
+    schemas: &Arc<SchemaCatalog>,
+) -> DFResult<LogicalPlan> {
+    let namespace = pg_scan(comments, "pg_namespace", "n")?;
+    let classoid = pg_relation_oid_plan(comments, "pg_namespace")?;
+    let joined = LogicalPlanBuilder::from(namespace)
+        .cross_join(classoid)?
+        .project(vec![
+            pg_column("n", "oid").alias("objoid"),
+            DfExpr::Column(Column::new(None::<TableReference>, "classoid"))
+                .alias("classoid"),
+            pg_int(0).alias("objsubid"),
+            scalar(
+                PgSchemaComment::new(Arc::clone(schemas)),
+                vec![pg_column("n", "nspname")],
+            )
+            .alias("description"),
+        ])?
+        .filter(
+            DfExpr::Column(Column::new(None::<TableReference>, "description"))
+                .is_not_null(),
+        )?
+        .build()?;
+    Ok(joined)
+}
+
+/// The synthetic `pg_class` OID of one catalog relation.
+fn pg_relation_oid_plan(
+    comments: &Arc<CommentCatalog>,
+    relation: &str,
+) -> DFResult<LogicalPlan> {
+    let class = pg_scan(comments, "pg_class", "lakesoul_cls")?;
+    let namespace = pg_scan(comments, "pg_namespace", "lakesoul_nsp")?;
+    let joined = LogicalPlanBuilder::from(class)
+        .join(
+            namespace,
+            JoinType::Inner,
+            (
+                vec![Column::new(
+                    Some(TableReference::from("lakesoul_cls")),
+                    "relnamespace",
+                )],
+                vec![Column::new(
+                    Some(TableReference::from("lakesoul_nsp")),
+                    "oid",
+                )],
+            ),
+            None,
+        )?
+        .filter(
+            pg_column("lakesoul_nsp", "nspname")
+                .eq(pg_string(PG_CATALOG))
+                .and(pg_column("lakesoul_cls", "relname").eq(pg_string(relation))),
+        )?
+        .project(vec![pg_column("lakesoul_cls", "oid").alias("classoid")])?
+        .build()?;
+    Ok(joined)
 }
 
 fn pg_scan(
@@ -4266,7 +4521,9 @@ ORDER BY 1;";
                 .contains("array_to_string(n.nspacl")
         );
         assert!(rewritten.contains("n.nspacl AS \"Access privileges\""));
-        assert!(rewritten.contains("obj_description(n.oid, 'pg_namespace')"));
+        assert!(rewritten.contains("lakesoul_schema_owner(n.nspname) AS \"Owner\""));
+        assert!(rewritten.contains("pg_namespace'::regclass"));
+        assert!(!rewritten.contains("obj_description(n.oid"));
     }
 
     #[test]
@@ -4305,10 +4562,10 @@ ORDER BY 1;";
                 .expect("direct regclass lookup");
         assert!(regclass.contains("objoid = ('comment_schema.t'::regclass)"));
 
-        assert!(
-            rewrite("SELECT obj_description(1, 'pg_namespace')").is_none(),
-            "namespace comments have no storage yet"
-        );
+        let namespace = rewrite("SELECT obj_description(1, 'pg_namespace')")
+            .expect("direct namespace lookup");
+        assert!(namespace.contains("FROM pg_catalog.pg_description"));
+        assert!(namespace.contains("pg_namespace'::regclass"));
 
         let description = rewrite(
             "SELECT description FROM pg_description \
