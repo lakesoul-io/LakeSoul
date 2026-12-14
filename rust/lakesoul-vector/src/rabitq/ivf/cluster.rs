@@ -149,14 +149,6 @@ impl ExCodeStore {
         }
     }
 
-    pub(crate) fn get_or_empty(&self, index: usize) -> &[u8] {
-        if index + 1 < self.offsets.len() {
-            self.get(index)
-        } else {
-            &[]
-        }
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.offsets.len().saturating_sub(1)
     }
@@ -187,12 +179,6 @@ impl ExCodeStore {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &[u8]> {
         (0..self.len()).map(move |index| self.get(index))
-    }
-
-    pub(crate) fn into_vec(self) -> Vec<Vec<u8>> {
-        (0..self.len())
-            .map(|index| self.get(index).to_vec())
-            .collect()
     }
 
     pub(crate) fn shrink_to_fit(&mut self) {

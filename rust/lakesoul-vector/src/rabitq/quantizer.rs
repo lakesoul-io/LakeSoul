@@ -593,9 +593,6 @@ impl QuantizedVector {
         ex_code
     }
 
-    /// Ensure unpacked caches are populated (No-op in memory-optimized version)
-    pub fn ensure_unpacked_cache(&mut self) {}
-
     /// Calculate heap memory usage in bytes
     pub fn heap_size(&self) -> usize {
         self.binary_code_packed.capacity() * std::mem::size_of::<u8>()

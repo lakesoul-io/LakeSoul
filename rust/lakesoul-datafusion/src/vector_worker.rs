@@ -472,14 +472,6 @@ impl VectorWorkerReport {
     }
 }
 
-/// Read live table and latest partition frontiers from PostgreSQL, then enqueue
-/// missing or stale vector targets. This bypasses metadata caches and replicas.
-pub async fn reconcile_vector_maintenance(
-    client: &MetaDataClientRef,
-) -> crate::Result<usize> {
-    reconcile_tables(client, None, false).await
-}
-
 async fn reconcile_tables(
     client: &MetaDataClientRef,
     table_id: Option<&str>,

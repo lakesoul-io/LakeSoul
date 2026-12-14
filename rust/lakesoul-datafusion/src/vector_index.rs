@@ -46,11 +46,10 @@ use lakesoul_metadata::index_source::{
 };
 use lakesoul_metadata_proto::entity::TableInfo;
 use lakesoul_vector::vector_commit::{
-    commit_vector_build, commit_vector_build_with_source, delete_vector_keys,
+    commit_vector_build, commit_vector_build_with_source,
 };
 use lakesoul_vector::{
-    IndexKey, IndexStore, Metric, RabitqError, RotatorType, SegmentEntry,
-    VectorIndexConfig,
+    IndexStore, Metric, RabitqError, RotatorType, SegmentEntry, VectorIndexConfig,
 };
 use rootcause::{bail, report};
 use tracing::warn;
@@ -1502,27 +1501,6 @@ async fn auto_build_vector_index_impl(
         }
     }
     Ok(built)
-}
-
-/// Durably delete index keys from one shard.
-///
-/// Deleted rows reappear in search results if they are still present in the
-/// table's data files, so callers must delete/update the rows first (or run
-/// [`rebuild_vector_index`] afterwards to physically drop them).
-///
-/// Returns whether a commit was published.
-pub async fn delete_vector_index_keys(
-    store: &Arc<dyn ObjectStore>,
-    catalog: &VectorCatalog,
-    index_prefix: &str,
-    keys: &[IndexKey],
-) -> Result<bool> {
-    delete_vector_keys(store, catalog, index_prefix, keys)
-        .await
-        .map(|outcome| outcome.is_some())
-        .map_err(|error| {
-            report!("failed to delete vector index keys at '{index_prefix}': {error}")
-        })
 }
 
 /// Rebuild every vector index shard of a table from scratch (fresh

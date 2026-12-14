@@ -388,6 +388,7 @@ impl SegmentMappingCache {
         }
     }
 
+    #[cfg(test)]
     fn stats(&self) -> SegmentMappingStats {
         SegmentMappingStats {
             cached: self.maps.len(),
@@ -406,14 +407,6 @@ fn segment_mappings() -> &'static Mutex<SegmentMappingCache> {
 pub struct SegmentMappingStats {
     pub cached: usize,
     pub limit: usize,
-}
-
-/// Current retained-mapping cache size and cap.
-pub fn segment_mapping_stats() -> SegmentMappingStats {
-    match segment_mappings().lock() {
-        Ok(cache) => cache.stats(),
-        Err(poisoned) => poisoned.into_inner().stats(),
-    }
 }
 
 /// Memory-map a cached segment and validate the embedded key. Map failures
@@ -801,38 +794,6 @@ impl IndexStore {
             .size as u64)
     }
 
-    /// Read several byte ranges of one segment in a single object-store call.
-    pub async fn segment_ranges(
-        &self,
-        key: &str,
-        ranges: Vec<Range<u64>>,
-    ) -> Result<Vec<Vec<u8>>, RabitqError> {
-        let _permit = index_io_semaphore()
-            .acquire()
-            .await
-            .map_err(|_| RabitqError::Io("index IO semaphore closed".into()))?;
-        let (path, base) = if let Some((pack, offset, _len)) = parse_pack_segment_ref(key)
-        {
-            (self.full_path(pack), offset)
-        } else {
-            (self.full_path(key), 0)
-        };
-        let absolute: Vec<Range<u64>> = ranges
-            .into_iter()
-            .map(|range| {
-                let start = base.saturating_add(range.start);
-                let end = base.saturating_add(range.end);
-                start..end
-            })
-            .collect();
-        let chunks = self
-            .store
-            .get_ranges(&path, &absolute)
-            .await
-            .map_err(os_err)?;
-        Ok(chunks.into_iter().map(|bytes| bytes.to_vec()).collect())
-    }
-
     /// Return a `StorePath` by prepending the prefix to `relative`.
     #[inline]
     pub fn full_path(&self, relative: &str) -> StorePath {
@@ -1006,17 +967,7 @@ pub struct SegmentEntry {
     pub birth_version: u64,
 }
 
-impl SegmentEntry {
-    /// Highest segment version per cluster.
-    pub fn latest_versions(segments: &[SegmentEntry]) -> BTreeMap<u32, u32> {
-        let mut versions = BTreeMap::new();
-        for segment in segments {
-            let entry = versions.entry(segment.cluster_id).or_insert(0);
-            *entry = (*entry).max(segment.segment_version);
-        }
-        versions
-    }
-}
+impl SegmentEntry {}
 
 /// Cursor contents of one segment file.
 #[derive(Debug, Clone)]
@@ -1091,73 +1042,6 @@ pub fn cached_segment_path(cache_key: &str) -> Option<PathBuf> {
     }
     let root = PathBuf::from(crate::cache_config::config().index_ssd_path());
     Some(root.join("segments").join(format!("{hash:016x}.seg")))
-}
-
-/// Read one vector's packed ex-code bytes from a cached segment file.
-pub fn read_cached_ex_sync(
-    cache_key: &str,
-    offset: u64,
-    len: usize,
-    out: &mut Vec<u8>,
-) -> bool {
-    let Some(path) = cached_segment_path(cache_key) else {
-        return false;
-    };
-    thread_local! {
-        static OPEN_FILES: std::cell::RefCell<HashMap<String, std::fs::File>> =
-            std::cell::RefCell::new(HashMap::new());
-    }
-    OPEN_FILES.with(|files| {
-        let mut files = files.borrow_mut();
-        let file = if let Some(file) = files.get(cache_key) {
-            file
-        } else {
-            // Bound per-thread handles: deep tables touch thousands of
-            // segments, which would otherwise exhaust RLIMIT_NOFILE.
-            if files.len() >= 32 {
-                files.clear();
-            }
-            let Ok(file) = std::fs::File::open(&path) else {
-                return false;
-            };
-            files.insert(cache_key.to_string(), file);
-            files.get(cache_key).unwrap()
-        };
-        let header = 4usize + cache_key.as_bytes().len();
-        out.resize(len, 0);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            file.read_exact_at(out, header as u64 + offset).is_ok()
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (file, header, offset);
-            false
-        }
-    })
-}
-
-/// Decode one serialized segment; used by single-object and pack-bulk reads.
-/// Read `count` little-endian f32 values in one pass, updating the checksum.
-///
-/// The per-value `rle!` loop costs a `read_exact` call per f32; a segment holds
-/// ~8 values per vector, so a cold shard paid millions of tiny reads.
-fn read_f32_values(
-    r: &mut Cursor<&[u8]>,
-    h: &mut crc32fast::Hasher,
-    count: usize,
-) -> Result<Vec<f32>, RabitqError> {
-    let byte_len = count
-        .checked_mul(4)
-        .ok_or_else(|| RabitqError::InvalidPersistence("segment f32 count overflow"))?;
-    let mut bytes = vec![0u8; byte_len];
-    r.read_exact(&mut bytes)?;
-    h.update(&bytes);
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect())
 }
 
 pub fn decode_segment_bytes(bytes: &[u8]) -> Result<ClusterSegmentData, RabitqError> {

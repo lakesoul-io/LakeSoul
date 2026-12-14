@@ -379,33 +379,6 @@ async fn load_state_impl<const EAGER_QUERY: bool>(
     })
 }
 
-/// Object keys referenced by the current mutation chain, for GC retention.
-pub async fn chain_keys(
-    istore: &IndexStore,
-    head: Option<&str>,
-) -> Result<Vec<String>, RabitqError> {
-    let mut keys = Vec::new();
-    let mut cursor = head.map(str::to_string);
-    let mut seen = HashSet::new();
-    while let Some(key) = cursor {
-        if !seen.insert(key.clone()) {
-            return Err(RabitqError::InvalidPersistence("mutation chain cycle"));
-        }
-        let record = read_record::<false>(istore, &key).await?;
-        cursor = match &record {
-            MutationRecord::Delta(batch) => batch.parent.clone(),
-            MutationRecord::Checkpoint(_) => None,
-        };
-        keys.push(key);
-        if keys.len() > 4096 {
-            return Err(RabitqError::InvalidPersistence(
-                "mutation chain is too long",
-            ));
-        }
-    }
-    Ok(keys)
-}
-
 fn checksum(body: &[u8]) -> u32 {
     let mut hasher = Hasher::new();
     hasher.update(body);

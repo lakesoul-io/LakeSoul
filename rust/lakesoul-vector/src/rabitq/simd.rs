@@ -1124,48 +1124,6 @@ fn lowbit(x: usize) -> usize {
     x & (!x + 1)
 }
 
-/// Pack lookup table for fast distance estimation
-/// For each 4 dimensions, precompute 16 possible values (2^4 combinations)
-/// This avoids multiplication during search
-///
-/// The LUT is stored as i8 values for SIMD shuffle operations
-///
-/// # Arguments
-/// * `query` - Rotated query vector (scaled appropriately)
-/// * `lut` - Output lookup table as i8 (size: dim/4 * 16)
-#[allow(dead_code)]
-pub fn pack_lut_i8(query: &[f32], lut: &mut [i8]) {
-    assert!(
-        query.len().is_multiple_of(4),
-        "Query dimension must be multiple of 4"
-    );
-    let num_codebook = query.len() / 4;
-    assert_eq!(
-        lut.len(),
-        num_codebook * 16,
-        "LUT size must be num_codebook * 16"
-    );
-
-    for i in 0..num_codebook {
-        let q_offset = i * 4;
-        let lut_offset = i * 16;
-
-        // Keep the intermediate values in a stack f32 array: reading the i8
-        // back at every step adds a store->load stall and an extra conversion.
-        let mut sums = [0f32; 16];
-        lut[lut_offset] = 0;
-        for j in 1..16 {
-            let prev_idx = j - lowbit(j);
-            // Same result as `sum.round() as i8`, but trunc(x ± 0.5) lowers to
-            // a single ROUNDSS instead of LLVM's expanded round-away-from-zero.
-            let raw = sums[prev_idx] + query[q_offset + KPOS[j]];
-            let v = (raw + 0.5f32.copysign(raw)).trunc().clamp(-128.0, 127.0);
-            sums[j] = v;
-            lut[lut_offset + j] = v as i8;
-        }
-    }
-}
-
 /// Pack lookup table as f32 (for non-SIMD paths)
 pub fn pack_lut_f32(query: &[f32], lut: &mut [f32]) {
     assert!(
@@ -3996,18 +3954,6 @@ mod cpp_compat_tests {
 /// # Returns
 /// Inner product sum as f32
 pub type ExIpFunc = fn(&[f32], &[u8], usize, usize) -> f32;
-
-/// Inner product function for ex_bits=0 (binary-only RaBitQ)
-///
-/// When ex_bits=0, all ex-codes are zero, so the dot product is always 0.0
-#[inline]
-pub fn ip_packed_ex0_f32(
-    _query: &[f32],
-    _packed_ex_code: &[u8],
-    _padded_dim: usize,
-) -> f32 {
-    0.0 // All ex-codes are zero when ex_bits=0
-}
 
 /// Select the appropriate ex-code inner product function based on ex_bits
 ///

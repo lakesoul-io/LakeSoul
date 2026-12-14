@@ -554,67 +554,6 @@ async fn load_shard(
     Ok(Some(entry))
 }
 
-/// Search one shard from its typed catalog pieces.
-///
-/// Same contract as [`search_resolved_shard`], except that the caller passes
-/// the parsed header and segment list instead of the serialized transport
-/// form.  The DataFusion layer keeps the typed view in memory, so a
-/// single-query scan no longer serializes the whole segment list (one entry
-/// per cluster, i.e. thousands per shard) and parses it back.
-#[allow(clippy::too_many_arguments)]
-pub async fn search_typed_shard(
-    store: &Arc<dyn ObjectStore>,
-    index_prefix: &str,
-    commit_id: i64,
-    version: u64,
-    header: &[u8],
-    segments: &[SegmentEntry],
-    mutation_head: Option<String>,
-    mutation_records: u32,
-    query: &[f32],
-    top_k: usize,
-    nprobe: usize,
-    parallelism: usize,
-    expected_key_kind: u64,
-) -> IoResult<Option<Vec<VectorHit>>> {
-    let header = match IndexHeader::deserialize(header) {
-        Ok(header) => header,
-        Err(e) => {
-            warn!(
-                "vector index at '{}' has an unreadable header ({}); scanning \
-                 without the index",
-                index_prefix, e
-            );
-            return Ok(None);
-        }
-    };
-    let Some(entry) = load_shard(
-        store,
-        index_prefix,
-        commit_id,
-        version,
-        &header,
-        segments,
-        mutation_head.as_deref(),
-        mutation_records,
-        expected_key_kind,
-        None,
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-    let hits = search_loaded_index(
-        &entry.index,
-        index_prefix,
-        query,
-        top_k,
-        nprobe,
-        parallelism,
-    )?;
-    Ok(Some(hits))
-}
-
 /// Lazy-cluster shards are cached separately from the eager index cache: the
 /// handle is only a centroid selector plus a reference to the shared cluster
 /// cache, so it stays small even for a 10M-row index.
@@ -1246,37 +1185,6 @@ pub async fn load_typed_shard_with_strategy(
         mutation_records,
         expected_key_kind,
         None,
-        prefer_lazy,
-    )
-    .await
-}
-
-/// Like [`load_typed_shard_with_diagnostics`], with a query-wide strategy.
-#[allow(clippy::too_many_arguments)]
-pub async fn load_typed_shard_with_diagnostics_and_strategy(
-    store: &Arc<dyn ObjectStore>,
-    index_prefix: &str,
-    commit_id: i64,
-    version: u64,
-    header: &[u8],
-    segments: &[SegmentEntry],
-    mutation_head: Option<&str>,
-    mutation_records: u32,
-    expected_key_kind: u64,
-    observer: &(dyn Fn(VectorShardLoadEvent) + Sync),
-    prefer_lazy: Option<bool>,
-) -> IoResult<Option<LoadedShard>> {
-    load_typed_shard_impl(
-        store,
-        index_prefix,
-        commit_id,
-        version,
-        header,
-        segments,
-        mutation_head,
-        mutation_records,
-        expected_key_kind,
-        Some(observer),
         prefer_lazy,
     )
     .await
