@@ -24,11 +24,12 @@ or audit requirements.
 
 ## Query set
 
-The checked-in set is 21 of the 22 queries, in two tranches:
+The checked-in set is all 22 queries, in two tranches:
 
 | Query | Shape | Analyzer result |
 |---|---|---|
 | `q01` | single-table aggregate | `incremental` |
+| `q02` | 5-table join + correlated min-cost scalar subquery | `derived` (join + scalar steps materialized) |
 | `q03` | 3-table join + aggregate | `derived` (join materialized) |
 | `q04` | semi join + aggregate | `derived` (join materialized) |
 | `q05` | 6-table join + aggregate | `derived` (join materialized) |
@@ -59,11 +60,12 @@ The second tranche (`q08`, `q11`, `q13`, `q15`, `q17`, `q18`, `q20`, `q21`,
 `q22`) exercises the scalar-subquery derived steps: the analyzer
 materializes the subquery's aggregate as its own view and joins its result
 back, for correlated scalars in `WHERE`/`HAVING`, `IN` membership, and
-`EXISTS`/`NOT EXISTS` alike.  Of the 22 queries only `q02` is excluded: at
-bench scale the server scan itself returns a phantom row for its
-parts-expensive-supplier join (also visible in the full-recompute target),
-so incremental and full disagree through no fault of the maintenance path;
-the shape is covered at integration scale instead.
+`EXISTS`/`NOT EXISTS` alike.  `q02` (correlated minimum in the filter)
+joined the set after the CDC-target fix below: its earlier "phantom row"
+divergence was the same missing `use_cdc` declaration — stale winner rows
+resurrected in both targets (the incremental sink's tombstones and the full
+target's `DELETE` markers were both ignored by catalog scans) — not a scan
+or repartitioning defect.  It now passes at SF0.1/SF1/SF10.
 
 Target tables are created with `WITH (use_cdc = true,
 lakesoul_cdc_change_column = 'rowKinds')`: the maintenance writer emits
@@ -191,7 +193,8 @@ table: the cost was index rebuilding, not keyed probing.
 
 ### Scale factor
 
-All twelve queries at SF1, SF10 and SF100, with the same 1,000-row delta per
+The original twelve queries at SF1, SF10 and SF100 (plus `q02` at SF1/SF10),
+with the same 1,000-row delta per
 round (SF10 uses a 16 GiB cache; SF100 uses 32 GiB, eight hash buckets and
 eight generator partitions, under a 50 GiB / 8-core cgroup — see the run
 notes under the SF1 table).  Speedup is full-recompute time over incremental
@@ -201,6 +204,7 @@ DDL above), SF10/SF100 are 2–3 rounds from the earlier scale run:
 | Query | SF1 | SF10 | SF100 |
 |---|---|---|---|
 | `q01` | 8.25x (156 / 1,284 ms) | 59.39x (176 / 10,447 ms) | 600.95x (286 / 171,579 ms) |
+| `q02` | 0.91x (534 / 483 ms) | 4.51x (711 / 3,204 ms) | not run |
 | `q03` | 1.16x (1,178 / 1,368 ms) | 1.82x (4,662 / 8,497 ms) | 9.16x (18,701 / 171,246 ms) |
 | `q04` | 3.04x (379 / 1,152 ms) | 15.91x (466 / 7,410 ms) | 64.93x (2,528 / 164,147 ms) |
 | `q05` | 1.62x (1,050 / 1,703 ms) | 3.10x (3,895 / 12,057 ms) | 5.67x (27,824 / 157,867 ms) |

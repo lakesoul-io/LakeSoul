@@ -243,8 +243,6 @@ const Q16: BenchQuery = BenchQuery {
     delta: Delta::PartSuppBenchGroup,
 };
 
-// Kept out of QUERIES: see the exclusion note there.
-#[allow(dead_code)]
 const Q02: BenchQuery = BenchQuery {
     name: "q02",
     select: include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q02.sql"),
@@ -352,13 +350,10 @@ const Q22: BenchQuery = BenchQuery {
     delta: Delta::CustomerHighBalance,
 };
 
-const QUERIES: [&BenchQuery; 21] = [
-    &Q01, &Q06, &Q03, &Q04, &Q05, &Q10, &Q19, &Q07, &Q09, &Q12, &Q14, &Q16, &Q08, &Q11,
-    &Q13, &Q15, &Q17, &Q18, &Q20, &Q21, &Q22,
+const QUERIES: [&BenchQuery; 22] = [
+    &Q02, &Q01, &Q06, &Q03, &Q04, &Q05, &Q10, &Q19, &Q07, &Q09, &Q12, &Q14, &Q16, &Q08,
+    &Q11, &Q13, &Q15, &Q17, &Q18, &Q20, &Q21, &Q22,
 ];
-// Q02 is excluded: at SF0.1 its full (plain) execution produces a phantom
-// row (supplier 7 for part 323, which has no partsupp row) that the
-// incremental side does not reproduce — see the benchmark README.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual TPC-H IVM benchmark; materializes the TPC-H fixture"]
