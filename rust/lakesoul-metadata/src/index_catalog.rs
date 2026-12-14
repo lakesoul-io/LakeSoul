@@ -2732,10 +2732,59 @@ async fn delete_kind_under_pattern<C: tokio_postgres::GenericClient + Sync>(
     Ok(())
 }
 
+/// Close the vector GC registry ledger for every object under a removed
+/// table/partition path.
+///
+/// Table and partition drops remove the index control plane in this same
+/// metadata transaction; object files themselves stay owned by the native
+/// table/partition directory cleanup (the same lifecycle as data files), so
+/// this performs no object-store I/O. Every registry-tracked object under the
+/// removed path becomes a retired+deleted tombstone and no live row survives
+/// the drop; rows with an active delete claim are left to their owner.
+async fn retire_vector_registry_under_pattern<C: tokio_postgres::GenericClient + Sync>(
+    client: &C,
+    pattern: &str,
+    table_id: Option<&str>,
+    table_path: Option<&str>,
+) -> Result<()> {
+    let installed: bool = client
+        .query_one(
+            "select pg_catalog.to_regclass('public.vector_gc_object_registry') is not null",
+            &[],
+        )
+        .await?
+        .get(0);
+    if !installed {
+        return Ok(());
+    }
+    client
+        .execute(
+            "update public.vector_gc_object_registry set \
+                owner_table_id=coalesce(owner_table_id, $2), \
+                owner_table_path=coalesce(owner_table_path, $3), \
+                retired_at=now(), delete_after=now(), deleted_at=clock_timestamp() \
+             where left(index_prefix, length($1)) = $1 and retired_at is null",
+            &[&pattern, &table_id, &table_path],
+        )
+        .await?;
+    client
+        .execute(
+            "update public.vector_gc_object_registry set deleted_at=clock_timestamp() \
+             where left(index_prefix, length($1)) = $1 \
+               and retired_at is not null and deleted_at is null \
+               and claim_token is null \
+               and (delete_after is null or delete_after <= clock_timestamp())",
+            &[&pattern],
+        )
+        .await?;
+    Ok(())
+}
+
 /// Best-effort cleanup for a table path when `table_info` is already gone.
 pub(crate) async fn clean_for_table_path<C: tokio_postgres::GenericClient + Sync>(
     client: &C,
     table_path: &str,
+    table_id: Option<&str>,
 ) -> Result<()> {
     let normalized = normalize_index_prefix(table_path);
     let normalized = normalized.trim_end_matches('/');
@@ -2746,6 +2795,8 @@ pub(crate) async fn clean_for_table_path<C: tokio_postgres::GenericClient + Sync
     for kind in IndexKind::ALL {
         delete_kind_under_pattern(client, kind, &pattern).await?;
     }
+    retire_vector_registry_under_pattern(client, &pattern, table_id, Some(table_path))
+        .await?;
     Ok(())
 }
 
@@ -2764,7 +2815,8 @@ pub(crate) async fn clean_for_table_id(
         return Ok(());
     };
     let table_path: String = row.get(0);
-    clean_for_table_path::<tokio_postgres::Client>(client, &table_path).await
+    clean_for_table_path::<tokio_postgres::Client>(client, &table_path, Some(table_id))
+        .await
 }
 
 /// Best-effort partition-level cleanup for the drop path.
@@ -2798,6 +2850,13 @@ pub(crate) async fn clean_for_partition(
         delete_kind_under_pattern::<tokio_postgres::Client>(client, kind, &pattern)
             .await?;
     }
+    retire_vector_registry_under_pattern::<tokio_postgres::Client>(
+        client,
+        &pattern,
+        Some(table_id),
+        Some(&table_path),
+    )
+    .await?;
     Ok(())
 }
 

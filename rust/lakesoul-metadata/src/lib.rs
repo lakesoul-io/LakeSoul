@@ -2266,8 +2266,12 @@ pub async fn execute_update(
                 .execute(&statement, &[&params[0], &params[1]])
                 .await?;
             if count > 0 {
-                crate::index_catalog::clean_for_table_path(&transaction, &params[1])
-                    .await?;
+                crate::index_catalog::clean_for_table_path(
+                    &transaction,
+                    &params[1],
+                    Some(&params[0]),
+                )
+                .await?;
             }
             transaction.commit().await?;
             Ok(count)

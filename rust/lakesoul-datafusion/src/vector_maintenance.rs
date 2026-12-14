@@ -1035,17 +1035,26 @@ fn to_resolved_index(
 /// retained while any catalog commit (including older generations awaiting
 /// reader-pin expiry) still names it, so pinned readers never lose their
 /// artifact.
+///
+/// Every selector deletion is registered in the vector GC registry as a
+/// retired+deleted tombstone in the same call. Without a provisioned registry
+/// the sweep defers instead of deleting unregistered objects.
 pub(crate) async fn cleanup_unreferenced_selectors(
     client: &MetaDataClient,
     store: &std::sync::Arc<dyn object_store::ObjectStore>,
     index_prefix: &str,
     keep_generations: u64,
     grace_seconds: u64,
+    owner: &lakesoul_metadata::index_catalog::VectorGcAdmissionOwner,
 ) -> crate::Result<usize> {
     use futures::StreamExt as _;
     use lakesoul_vector::rabitq::segment::IndexHeader;
     use object_store::ObjectStoreExt as _;
 
+    let catalog = client.vector_index_catalog();
+    if !catalog.vector_gc_registry_ready().await? {
+        return Ok(0);
+    }
     let pool = client.pooled_client().lock().await.clone();
     let rows = pool
         .query(
@@ -1082,7 +1091,7 @@ pub(crate) async fn cleanup_unreferenced_selectors(
         if let Ok(header) = IndexHeader::deserialize(&header)
             && let Some(path) = header.selector_path
         {
-            referenced.insert(format!("{}/{}", index_prefix.trim_end_matches('/'), path));
+            referenced.insert(path);
         }
     }
     let directory = object_store::path::Path::from(format!(
@@ -1090,20 +1099,36 @@ pub(crate) async fn cleanup_unreferenced_selectors(
         index_prefix.trim_end_matches('/')
     ));
     let mut stream = store.list(Some(&directory));
-    let mut deleted = 0usize;
+    let mut removed: Vec<(String, u64)> = Vec::new();
+    let trimmed = index_prefix.trim_end_matches('/');
+    let full_prefix = format!("{trimmed}/");
     while let Some(item) = stream.next().await {
         let meta = item?;
         let key = meta.location.to_string();
-        if referenced.contains(&key) {
+        let relative = key
+            .strip_prefix(&full_prefix)
+            .or_else(|| key.strip_prefix(trimmed.trim_start_matches('/')))
+            .map(|rest| rest.trim_start_matches('/').to_owned())
+            .ok_or_else(|| {
+                report!(
+                    "selector object {key} is outside its shard prefix {index_prefix}"
+                )
+            })?;
+        if referenced.contains(&relative) {
             continue;
         }
         match store.delete(&meta.location).await {
-            Ok(()) => deleted += 1,
+            Ok(()) => removed.push((relative, meta.size)),
             Err(object_store::Error::NotFound { .. }) => {}
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(deleted)
+    if !removed.is_empty() {
+        catalog
+            .record_deleted_vector_objects(index_prefix, Some(owner), &removed)
+            .await?;
+    }
+    Ok(removed.len())
 }
 
 fn to_catalog_segments(

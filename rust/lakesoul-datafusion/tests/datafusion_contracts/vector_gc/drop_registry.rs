@@ -340,3 +340,134 @@ async fn drop_registration_tombstones_objects_and_fences_publication() {
 
     drop_table(&client, &info).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn record_deleted_objects_tombstones_only_listed_names() {
+    let client = Arc::new(MetaDataClient::from_env().await.expect("metadata client"));
+    let root = tempfile::tempdir().expect("temp fixture root");
+    let info = create_table_with_properties(
+        &client,
+        drop_table_path(root.path(), "record-deleted"),
+        "{}".to_string(),
+    )
+    .await;
+    let prefix = publish_proven_generations(&client, &info, "p=0", &[OLD_SEGMENT]).await;
+    let owner = drop_owner(&info, &prefix);
+    let catalog = client.vector_index_catalog();
+    assert_eq!(live_rows(&client, &prefix).await, 2);
+
+    // Record deletions of one live object and one never-published object.
+    let recorded = catalog
+        .record_deleted_vector_objects(
+            &prefix,
+            Some(&owner),
+            &[
+                (PACK_OBJECT.to_owned(), 10u64),
+                (OLD_SEGMENT.to_owned(), 4u64),
+            ],
+        )
+        .await
+        .expect("record deleted objects");
+    assert_eq!(recorded, 2);
+    assert_eq!(
+        registry_row(&client, &prefix, OLD_SEGMENT).await,
+        Some((
+            true,
+            true,
+            Some(info.table_id.clone()),
+            Some("vec".to_owned())
+        )),
+        "a listed live row must become a retired+deleted tombstone"
+    );
+    assert_eq!(
+        registry_row(&client, &prefix, PACK_OBJECT).await,
+        Some((
+            true,
+            true,
+            Some(info.table_id.clone()),
+            Some("vec".to_owned())
+        )),
+        "a never-published object gets a retired+deleted tombstone"
+    );
+    assert_eq!(
+        registry_row(&client, &prefix, CURRENT_SEGMENT).await,
+        Some((false, false, None, None)),
+        "unlisted live rows must stay live"
+    );
+
+    // Invalid keys are rejected before any row is written.
+    assert!(
+        catalog
+            .record_deleted_vector_objects(
+                &prefix,
+                None,
+                &[("../escape".to_owned(), 1u64)],
+            )
+            .await
+            .is_err(),
+        "unsafe object names must be rejected"
+    );
+
+    // Repeating the call is idempotent and preserves the existing tombstones.
+    let before = retired_at(&client, &prefix, OLD_SEGMENT).await;
+    catalog
+        .record_deleted_vector_objects(
+            &prefix,
+            Some(&owner),
+            &[
+                (PACK_OBJECT.to_owned(), 10u64),
+                (OLD_SEGMENT.to_owned(), 4u64),
+            ],
+        )
+        .await
+        .expect("repeat record");
+    assert_eq!(before, retired_at(&client, &prefix, OLD_SEGMENT).await);
+
+    drop_table(&client, &info).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn table_drop_retires_registry_rows_and_keeps_siblings() {
+    let client = Arc::new(MetaDataClient::from_env().await.expect("metadata client"));
+    let root = tempfile::tempdir().expect("temp fixture root");
+    let dropped = create_table_with_properties(
+        &client,
+        drop_table_path(root.path(), "table-drop"),
+        "{}".to_string(),
+    )
+    .await;
+    let sibling = create_table_with_properties(
+        &client,
+        drop_table_path(root.path(), "table-drop-sibling"),
+        "{}".to_string(),
+    )
+    .await;
+    let dropped_prefix =
+        publish_proven_generations(&client, &dropped, "p=0", &[OLD_SEGMENT]).await;
+    let sibling_prefix =
+        publish_proven_generations(&client, &sibling, "p=0", &[OLD_SEGMENT]).await;
+    assert_eq!(live_rows(&client, &dropped_prefix).await, 2);
+    assert_eq!(live_rows(&client, &sibling_prefix).await, 2);
+
+    client
+        .delete_table_by_table_info_cascade(&dropped)
+        .await
+        .expect("drop table");
+
+    // The dropped table's vector registry rows are closed in the same
+    // metadata transaction (no live rows, all retired and acknowledged).
+    assert_eq!(live_rows(&client, &dropped_prefix).await, 0);
+    for name in [OLD_SEGMENT, CURRENT_SEGMENT] {
+        assert_eq!(
+            registry_row(&client, &dropped_prefix, name)
+                .await
+                .map(|(retired, deleted, _, _)| (retired, deleted)),
+            Some((true, true)),
+            "{name} must be retired and acknowledged by the table drop"
+        );
+    }
+    // A sibling table at another path is untouched.
+    assert_eq!(live_rows(&client, &sibling_prefix).await, 2);
+
+    drop_table(&client, &sibling).await;
+}

@@ -435,13 +435,22 @@ pub async fn sweep_vector_index_pages(
         }
         // Selectors are content-addressed and only referenced through commit
         // headers. Once no commit row names a selector it is safe to remove;
-        // helpers skip objects still named by any retained generation.
+        // helpers skip objects still named by any retained generation and
+        // register every removed selector as a GC-registry tombstone.
+        let selector_owner = lakesoul_metadata::index_catalog::VectorGcAdmissionOwner {
+            table_id: target.table_id.clone(),
+            table_path: target.table_path.clone(),
+            table_properties: target.properties.clone(),
+            column: target.column.clone(),
+            index_epoch: target.index_epoch,
+        };
         if let Err(error) = crate::vector_maintenance::cleanup_unreferenced_selectors(
             client.as_ref(),
             &store,
             &target.prefix,
             target.keep_generations as u64,
             grace,
+            &selector_owner,
         )
         .await
             && std::env::var("LAKESOUL_VECTOR_GC_TRACE").is_ok()
@@ -722,6 +731,150 @@ mod tests {
         assert_eq!(after, VectorGcReport::default());
         client
             .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
+            .await
+            .unwrap();
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn selector_gc_registers_deleted_selectors_and_keeps_referenced_ones() {
+        use lakesoul_metadata::QueryType;
+        use lakesoul_metadata::index_catalog::VectorGcAdmissionOwner;
+        use lakesoul_vector::rabitq::rotation::DynamicRotator;
+        use lakesoul_vector::{IndexHeader, Metric, RotatorType};
+
+        let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+        let root = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4();
+        let table_path = root
+            .path()
+            .join(format!("selector-gc-{id}"))
+            .to_string_lossy()
+            .into_owned();
+        let info = TableInfo {
+            table_id: format!("table_{id}"),
+            table_name: format!("selector_gc_{}", id.simple()),
+            table_namespace: "default".into(),
+            table_path: table_path.clone(),
+            table_schema: "[]".into(),
+            properties: serde_json::json!({
+                "vector_maintenance": {"mode": "balanced"}
+            })
+            .to_string(),
+            partitions: ";id".into(),
+            domain: "public".into(),
+            ..Default::default()
+        };
+        client.create_table(info.clone()).await.unwrap();
+        let prefix =
+            canonical_index_prefix(&table_path, "-5", 0, IndexKind::Vector, "vec")
+                .unwrap();
+        let rotator = DynamicRotator::new(64, RotatorType::FhtKacRotator, 42);
+        let header = IndexHeader {
+            dim: rotator.dim(),
+            padded_dim: rotator.padded_dim(),
+            metric: Metric::L2,
+            rotator_type: rotator.rotator_type(),
+            rotator_data: rotator.serialize(),
+            ex_bits: 0,
+            total_bits: 1,
+            key_kind: 1,
+            selector_path: Some("_selectors/keep.bin".into()),
+        };
+        let catalog = client.vector_index_catalog();
+        catalog
+            .commit(
+                &prefix,
+                &header.serialize(),
+                &[VectorSegmentEntry {
+                    cluster_id: 0,
+                    segment_version: 0,
+                    filename: "cluster_live.seg".into(),
+                    num_vectors: 1,
+                    file_size: 3,
+                    data_files: vec![],
+                    birth_version: 1,
+                }],
+                CommitMode::Rebuild,
+            )
+            .await
+            .unwrap();
+        let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let kept = Path::from(format!(
+            "{}/_selectors/keep.bin",
+            prefix.trim_end_matches('/')
+        ));
+        let dead = Path::from(format!(
+            "{}/_selectors/dead.bin",
+            prefix.trim_end_matches('/')
+        ));
+        store
+            .put(&kept, bytes::Bytes::from_static(b"keep").into())
+            .await
+            .unwrap();
+        store
+            .put(&dead, bytes::Bytes::from_static(b"dead").into())
+            .await
+            .unwrap();
+        let properties: serde_json::Value =
+            serde_json::from_str(&info.properties).unwrap();
+        let owner = VectorGcAdmissionOwner {
+            table_id: info.table_id.clone(),
+            table_path: table_path.clone(),
+            table_properties: properties,
+            column: "vec".into(),
+            index_epoch: 0,
+        };
+        let deleted = crate::vector_maintenance::cleanup_unreferenced_selectors(
+            &client, &store, &prefix, 1, 0, &owner,
+        )
+        .await
+        .unwrap();
+        assert_eq!(deleted, 1);
+        assert!(
+            store.head(&kept).await.is_ok(),
+            "a selector referenced by a retained commit must stay"
+        );
+        assert!(
+            store.head(&dead).await.is_err(),
+            "an unreferenced selector must be deleted"
+        );
+        let pool = client.pooled_client().lock().await.clone();
+        let dead_name = "_selectors/dead.bin".to_owned();
+        let row = pool
+            .query_opt(
+                "select retired_at is not null, deleted_at is not null, owner_table_id \
+                 from public.vector_gc_object_registry \
+                 where index_prefix=$1 and filename=$2",
+                QueryType::RW,
+                &[&prefix, &dead_name],
+            )
+            .await
+            .unwrap()
+            .expect("deleted selector must be registered");
+        assert!(row.get::<_, bool>(0), "selector tombstone must be retired");
+        assert!(
+            row.get::<_, bool>(1),
+            "selector tombstone must be acknowledged"
+        );
+        assert_eq!(
+            row.get::<_, Option<String>>(2).as_deref(),
+            Some(info.table_id.as_str())
+        );
+        let kept_name = "_selectors/keep.bin".to_owned();
+        let kept_row = pool
+            .query_opt(
+                "select 1 from public.vector_gc_object_registry \
+                 where index_prefix=$1 and filename=$2",
+                QueryType::RW,
+                &[&prefix, &kept_name],
+            )
+            .await
+            .unwrap();
+        assert!(
+            kept_row.is_none(),
+            "retained selector must not be tombstoned"
+        );
+        client
+            .delete_table_by_table_info_cascade(&info)
             .await
             .unwrap();
     }

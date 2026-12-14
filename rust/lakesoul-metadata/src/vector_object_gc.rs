@@ -699,6 +699,127 @@ impl IndexCatalog<VectorSegmentEntry> {
         tx.commit().await?;
         Ok(live_retired as usize + written + acknowledged as usize)
     }
+
+    /// Record vector objects physically deleted by code paths that have no
+    /// `index_drop` tombstone (content-addressed selector GC and unpublished
+    /// build-output rollback).
+    ///
+    /// Each name becomes a retired+deleted tombstone. A live row for the same
+    /// name is retired and acknowledged in the same transaction; a row already
+    /// retired is acknowledged only when its not-before watermark has passed
+    /// and no delete claim is active. Rows with an active claim are left to
+    /// their owner so the bounded GC ACK protocol is not bypassed.
+    pub async fn record_deleted_vector_objects(
+        &self,
+        index_prefix: &str,
+        owner: Option<&VectorGcAdmissionOwner>,
+        objects: &[(String, u64)],
+    ) -> Result<usize> {
+        if self.core.kind != IndexKind::Vector {
+            return Err(vector_replacement_conflict(
+                "deleted vector object registration requires vector catalog",
+            ));
+        }
+        if objects.is_empty() {
+            return Ok(0);
+        }
+        let mut names: Vec<String> = Vec::with_capacity(objects.len());
+        let mut sizes: Vec<i64> = Vec::with_capacity(objects.len());
+        let mut seen = std::collections::HashSet::new();
+        for (filename, bytes) in objects {
+            if !safe_dropped_object_key(filename) {
+                return Err(vector_replacement_conflict(
+                    "deleted vector object name is not a safe relative key",
+                ));
+            }
+            if !seen.insert(filename.as_str()) {
+                continue;
+            }
+            names.push(filename.clone());
+            sizes.push(i64::try_from(*bytes).map_err(|_| {
+                vector_replacement_conflict("deleted vector object size overflows")
+            })?);
+        }
+        let owner_table_id = owner.map(|owner| owner.table_id.as_str());
+        let owner_table_path = owner.map(|owner| owner.table_path.as_str());
+        let owner_properties = owner.map(|owner| &owner.table_properties);
+        let owner_column = owner.map(|owner| owner.column.as_str());
+        let owner_epoch = match owner {
+            Some(owner) => Some(
+                i64::try_from(owner.index_epoch)
+                    .map_err(|_| vector_replacement_conflict("GC epoch overflows"))?,
+            ),
+            None => None,
+        };
+        self.core.ensure_tables().await?;
+        let prefix = normalize_index_prefix(index_prefix);
+        let pool = self.core.client.lock().await.primary_only();
+        let mut conn = pool.get(QueryType::RW).await?;
+        let tx = conn
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        tx.batch_execute("set local lock_timeout='2s'; set local statement_timeout='5s'")
+            .await?;
+        super::read_lease::lock_index_prefix(&tx, IndexKind::Vector, &prefix).await?;
+        if !registry_ready(&tx).await? {
+            tx.rollback().await?;
+            return Err(vector_replacement_conflict(
+                "the vector GC registry is not provisioned; apply the 4.1 metadata migration before deleting vector index objects",
+            ));
+        }
+        let mut written = 0usize;
+        for (name_chunk, size_chunk) in names.chunks(1024).zip(sizes.chunks(1024)) {
+            let inserted = tx
+                .execute(
+                    "insert into public.vector_gc_object_registry \
+                      (index_prefix,filename,declared_bytes,owner_table_id,owner_table_path, \
+                       owner_properties,owner_column,owner_epoch,retired_at,delete_after,deleted_at) \
+                     select $1, obj.filename, obj.declared_bytes, $2, $3, $4, $5, $6, \
+                            now(), now(), clock_timestamp() \
+                       from unnest($7::text[], $8::bigint[]) as obj(filename, declared_bytes) \
+                     on conflict (index_prefix, filename) do update set \
+                       owner_table_id=coalesce(vector_gc_object_registry.owner_table_id, excluded.owner_table_id), \
+                       owner_table_path=coalesce(vector_gc_object_registry.owner_table_path, excluded.owner_table_path), \
+                       owner_properties=coalesce(vector_gc_object_registry.owner_properties, excluded.owner_properties), \
+                       owner_column=coalesce(vector_gc_object_registry.owner_column, excluded.owner_column), \
+                       owner_epoch=coalesce(vector_gc_object_registry.owner_epoch, excluded.owner_epoch), \
+                       retired_at=excluded.retired_at, delete_after=excluded.delete_after, \
+                       deleted_at=excluded.deleted_at \
+                     where vector_gc_object_registry.retired_at is null",
+                    &[
+                        &prefix,
+                        &owner_table_id,
+                        &owner_table_path,
+                        &owner_properties,
+                        &owner_column,
+                        &owner_epoch,
+                        &name_chunk,
+                        &size_chunk,
+                    ],
+                )
+                .await?;
+            written =
+                written.saturating_add(usize::try_from(inserted).unwrap_or(usize::MAX));
+        }
+        let mut acknowledged = 0u64;
+        for name_chunk in names.chunks(1024) {
+            acknowledged += tx
+                .execute(
+                    "update public.vector_gc_object_registry \
+                        set deleted_at=clock_timestamp() \
+                      where index_prefix=$1 and filename = any($2::text[]) \
+                        and retired_at is not null and deleted_at is null \
+                        and claim_token is null \
+                        and (delete_after is null or delete_after <= clock_timestamp())",
+                    &[&prefix, &name_chunk],
+                )
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(written.saturating_add(usize::try_from(acknowledged).unwrap_or(usize::MAX)))
+    }
 }
 
 /// A dropped object's prefix-relative key must fit the registry's identity

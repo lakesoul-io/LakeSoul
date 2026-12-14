@@ -394,7 +394,12 @@ async fn delete_table_by_table_id_cascade_in_transaction(
             &[&expected.table_id],
         )
         .await?;
-    crate::index_catalog::clean_for_table_path(transaction, &expected.table_path).await?;
+    crate::index_catalog::clean_for_table_path(
+        transaction,
+        &expected.table_path,
+        Some(&expected.table_id),
+    )
+    .await?;
     transaction
         .execute(
             "delete from table_info where table_id = $1::TEXT and table_path = $2::TEXT",
@@ -1308,8 +1313,10 @@ impl MetaDataClient {
     ) -> Result<()> {
         // Vector-index control-plane rows have no FK to table_info.  Clean
         // them here so dropping and recreating a table at the same path does
-        // not inherit old shards or drop tombstones.  Object files are left
-        // to the table-directory cleanup / maintenance path.
+        // not inherit old shards or drop tombstones.  The metadata cascade
+        // also retires and acknowledges the table path's GC-registry rows;
+        // object files are left to the table-directory cleanup / maintenance
+        // path (the same lifecycle as native data files).
         let catalog = self.vector_index_catalog();
         for prefix in catalog.list_shards_under(&table_info.table_path).await? {
             let _ = catalog.delete_shard(&prefix).await?;
@@ -1399,7 +1406,12 @@ impl MetaDataClient {
                 &[&table_id],
             )
             .await?;
-        crate::index_catalog::clean_for_table_path(&transaction, table_path).await?;
+        crate::index_catalog::clean_for_table_path(
+            &transaction,
+            table_path,
+            Some(table_id),
+        )
+        .await?;
         transaction
             .execute(
                 "delete from table_info where table_id = $1::TEXT and table_path = $2::TEXT",

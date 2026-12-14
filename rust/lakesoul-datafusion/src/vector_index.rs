@@ -1284,13 +1284,57 @@ fn to_catalog_segments(
 async fn discard_unpublished_vector_segments(
     store: &Arc<dyn ObjectStore>,
     outcome: &ShardBuildOutcome,
+    catalog: Option<&VectorCatalog>,
 ) {
+    if outcome.new_segments.is_empty() {
+        return;
+    }
+    // Unpublished build outputs are still vector index objects: deleting them
+    // outside the GC registry would leave an unregistered deletion behind.
+    // Without a provisioned registry keep them for a later registered sweep.
+    if let Some(catalog) = catalog {
+        match catalog.vector_gc_registry_ready().await {
+            Ok(true) => {}
+            Ok(false) => {
+                warn!(
+                    prefix = %outcome.index_prefix,
+                    "vector GC registry is not provisioned; keeping unpublished segments instead of deleting them unregistered"
+                );
+                return;
+            }
+            Err(error) => {
+                warn!(
+                    prefix = %outcome.index_prefix,
+                    %error,
+                    "could not check the vector GC registry; keeping unpublished segments"
+                );
+                return;
+            }
+        }
+    }
     let istore = IndexStore::new(store.clone(), outcome.index_prefix.clone());
+    let mut removed: Vec<(String, u64)> = Vec::new();
     for segment in &outcome.new_segments {
         let object = istore.full_path(&segment.segment_filename);
-        if let Err(error) = store.delete(&object).await {
-            warn!(%object, %error, "could not remove unpublished vector segment");
+        match store.delete(&object).await {
+            Ok(()) => removed.push((segment.segment_filename.clone(), segment.file_size)),
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(error) => {
+                warn!(%object, %error, "could not remove unpublished vector segment");
+            }
         }
+    }
+    if let Some(catalog) = catalog
+        && !removed.is_empty()
+        && let Err(error) = catalog
+            .record_deleted_vector_objects(&outcome.index_prefix, None, &removed)
+            .await
+    {
+        warn!(
+            prefix = %outcome.index_prefix,
+            %error,
+            "could not register discarded unpublished vector segments in the GC registry"
+        );
     }
 }
 
@@ -1300,6 +1344,7 @@ async fn await_auto_vector_build(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
     check_base_pin: impl Fn() -> lakesoul_metadata::Result<()>,
+    catalog: Option<&VectorCatalog>,
     build: impl Future<Output = std::result::Result<ShardBuildOutcome, RabitqError>>,
 ) -> Option<std::result::Result<ShardBuildOutcome, RabitqError>> {
     if let Err(error) = check_base_pin() {
@@ -1310,7 +1355,7 @@ async fn await_auto_vector_build(
     if let Err(error) = check_base_pin() {
         warn!(%prefix, %error, "deferring vector index build: base pin lost");
         if let Ok(outcome) = &result {
-            discard_unpublished_vector_segments(store, outcome).await;
+            discard_unpublished_vector_segments(store, outcome, catalog).await;
         }
         return None;
     }
@@ -1456,9 +1501,14 @@ async fn auto_build_vector_index_impl(
             };
             let mut commit_mode = plan.mode;
             let build_started = std::time::Instant::now();
-            let Some(result) =
-                await_auto_vector_build(&store, &prefix, check_base_pin, builder.build())
-                    .await
+            let Some(result) = await_auto_vector_build(
+                &store,
+                &prefix,
+                check_base_pin,
+                Some(catalog),
+                builder.build(),
+            )
+            .await
             else {
                 continue;
             };
@@ -1487,9 +1537,14 @@ async fn auto_build_vector_index_impl(
                     )
                     .with_index_prefix(prefix.clone())
                     .rebuild();
-                    let Some(result) =
-                        await_auto_vector_build(&store, &prefix, check_base_pin, rebuild)
-                            .await
+                    let Some(result) = await_auto_vector_build(
+                        &store,
+                        &prefix,
+                        check_base_pin,
+                        Some(catalog),
+                        rebuild,
+                    )
+                    .await
                     else {
                         continue;
                     };
@@ -1516,7 +1571,8 @@ async fn auto_build_vector_index_impl(
                 to_catalog_segments(&outcome.new_segments, &covered_files);
             if let Err(error) = check_base_pin() {
                 warn!(%prefix, %error, "deferring vector index publication: base pin lost");
-                discard_unpublished_vector_segments(&store, &outcome).await;
+                discard_unpublished_vector_segments(&store, &outcome, Some(catalog))
+                    .await;
                 continue;
             }
             // Hold the pin through mutation sidecar preparation and catalog CAS.
@@ -2127,7 +2183,7 @@ mod tests {
     async fn auto_vector_build_does_not_poll_work_with_an_invalid_pin() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let result =
-            await_auto_vector_build(&store, "vector", || test_pin(false), async {
+            await_auto_vector_build(&store, "vector", || test_pin(false), None, async {
                 panic!("invalid pin must prevent base IO")
             })
             .await;
@@ -2149,8 +2205,12 @@ mod tests {
         }
         let valid = std::cell::Cell::new(true);
         let finished = std::cell::Cell::new(false);
-        let result =
-            await_auto_vector_build(&store, "vector", || test_pin(valid.get()), async {
+        let result = await_auto_vector_build(
+            &store,
+            "vector",
+            || test_pin(valid.get()),
+            None,
+            async {
                 valid.set(false);
                 tokio::task::yield_now().await;
                 // The builder must finish this write before the caller can discard it.
@@ -2173,8 +2233,9 @@ mod tests {
                     }],
                     upserted_keys: Vec::new(),
                 })
-            })
-            .await;
+            },
+        )
+        .await;
         assert!(result.is_none());
         assert!(
             finished.get(),
@@ -2183,6 +2244,57 @@ mod tests {
         assert!(store.head(&unpublished).await.is_err());
         assert!(store.head(&base).await.is_ok());
         assert!(store.head(&native).await.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn discard_unpublished_segments_registers_registry_tombstones() {
+        let client = lakesoul_metadata::MetaDataClient::from_env().await.unwrap();
+        let catalog = client.vector_index_catalog();
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let prefix = format!("discard-unpublished-{}", uuid::Uuid::new_v4().simple());
+        let filename = "_builds/stage/pack_discard.seg";
+        let object = IndexStore::new(store.clone(), prefix.clone()).full_path(filename);
+        store
+            .put(&object, bytes::Bytes::from_static(b"seg").into())
+            .await
+            .unwrap();
+        let outcome = ShardBuildOutcome {
+            index_prefix: prefix.clone(),
+            header: Vec::new(),
+            new_segments: vec![SegmentEntry {
+                cluster_id: 0,
+                segment_version: 0,
+                segment_filename: filename.into(),
+                num_vectors: 1,
+                file_size: 3,
+                data_files: vec![],
+                birth_version: 0,
+            }],
+            upserted_keys: Vec::new(),
+        };
+        discard_unpublished_vector_segments(&store, &outcome, Some(&catalog)).await;
+        assert!(
+            store.head(&object).await.is_err(),
+            "the unpublished staged output must be removed"
+        );
+        let pool = client.pooled_client().lock().await.clone();
+        let name = filename.to_owned();
+        let row = pool
+            .query_opt(
+                "select retired_at is not null, deleted_at is not null \
+                 from public.vector_gc_object_registry \
+                 where index_prefix=$1 and filename=$2",
+                lakesoul_metadata::QueryType::RW,
+                &[&prefix, &name],
+            )
+            .await
+            .unwrap()
+            .expect("discarded staged object must be registered");
+        assert!(row.get::<_, bool>(0), "staged tombstone must be retired");
+        assert!(
+            row.get::<_, bool>(1),
+            "staged tombstone must be acknowledged"
+        );
     }
 
     #[tokio::test]
@@ -2194,6 +2306,7 @@ mod tests {
                 &store,
                 "vector",
                 || test_pin(valid.get()),
+                None,
                 async {
                     valid.set(!lost);
                     tokio::task::yield_now().await;
