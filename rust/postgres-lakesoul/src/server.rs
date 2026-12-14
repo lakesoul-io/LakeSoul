@@ -542,6 +542,7 @@ impl LakeSoulQueryRouter {
                 // not a transaction: undo it (and delete what it staged)
                 // before this statement can stage into it.
                 crate::transaction::reconcile(&state, client.transaction_status()).await;
+                crate::transaction::expire_idle_block(&state).await?;
                 // The SQL text is only known here: `RUST_LOG=info,lakesoul_sql=debug`
                 // turns it on without enabling debug for every target.
                 debug!(
@@ -1942,6 +1943,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         // See the simple-query path: a block the client never learned about
         // must not receive this statement.
         crate::transaction::reconcile(&state, client.transaction_status()).await;
+        crate::transaction::expire_idle_block(&state).await?;
         let portal = message
             .name
             .clone()

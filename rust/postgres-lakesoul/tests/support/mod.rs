@@ -196,6 +196,20 @@ where
     run_fixture_suite(Fixtures::Ivm, suite).await
 }
 
+/// Run one suite with `--max-staged-files-per-transaction` /
+/// `--max-staged-bytes-per-transaction` set on the server, so the front-end
+/// staged-write limits are exercised through real statements.
+pub async fn run_staged_limit_suite<F>(
+    files: Option<usize>,
+    bytes: Option<u64>,
+    suite: F,
+) -> Result<()>
+where
+    F: for<'a> FnOnce(&'a Harness) -> Pin<Box<dyn Future<Output = Result<()>> + 'a>>,
+{
+    run_fixture_suite(Fixtures::StagedLimit { files, bytes }, suite).await
+}
+
 /// Prepare the pinned TPC-H dataset before the real PG server loads its catalog.
 pub async fn run_tpch_suite<F>(config: tpch::TpchConfig, suite: F) -> Result<()>
 where
@@ -239,6 +253,11 @@ enum Fixtures {
     /// The base tables behind `--jwt-auth --rbac`, plus one namespace in
     /// [`RBAC_TEAM_A`] and one in [`RBAC_TEAM_B`].
     Rbac,
+    /// The base tables with the staged-write limits enabled on the server.
+    StagedLimit {
+        files: Option<usize>,
+        bytes: Option<u64>,
+    },
     Tpch(tpch::TpchConfig),
 }
 
@@ -378,6 +397,10 @@ struct StartupState {
     jwt: Option<Arc<JwtServer>>,
     /// Start the server with `--rbac` as well.
     rbac: bool,
+    /// `--max-staged-files-per-transaction` for a staged-limit suite.
+    staged_files_limit: Option<usize>,
+    /// `--max-staged-bytes-per-transaction` for a staged-limit suite.
+    staged_bytes_limit: Option<u64>,
     /// `(domain, namespace)` for each namespace created in a domain of its
     /// own; their teardown is `extra_namespaces`'.
     domain_namespaces: Vec<(String, String)>,
@@ -464,6 +487,8 @@ impl StartupState {
             ivm: false,
             jwt: None,
             rbac: false,
+            staged_files_limit: None,
+            staged_bytes_limit: None,
             domain_namespaces: Vec::new(),
             created_tables: Vec::new(),
             extra_namespaces: Vec::new(),
@@ -497,6 +522,10 @@ impl StartupState {
             Fixtures::Ivm => {
                 self.ivm = true;
                 self.create_ivm_fixtures().await?;
+            }
+            Fixtures::StagedLimit { files, bytes } => {
+                self.staged_files_limit = files;
+                self.staged_bytes_limit = bytes;
             }
             Fixtures::Distributed => {
                 // A distributed `INSERT` suite: the base fixtures, served by
@@ -866,6 +895,12 @@ impl StartupState {
             // Controlled startup failure: clap rejects the unknown option and
             // the child exits non-zero before readiness.
             command.arg("--sql-compat-injected-startup-failure");
+        }
+        if let Some(files) = self.staged_files_limit {
+            command.args(["--max-staged-files-per-transaction", &files.to_string()]);
+        }
+        if let Some(bytes) = self.staged_bytes_limit {
+            command.args(["--max-staged-bytes-per-transaction", &bytes.to_string()]);
         }
         let child = command.spawn().with_context(|| {
             format!("spawn {}", env!("CARGO_BIN_EXE_postgres-lakesoul"))
