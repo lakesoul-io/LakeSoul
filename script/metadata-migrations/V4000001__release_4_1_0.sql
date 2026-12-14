@@ -943,6 +943,7 @@ create table if not exists pg.schemas
     schema_name      text not null,
     creator          text not null default '',
     domain           text not null default 'public',
+    comment          text,
     created_at       timestamptz not null default now(),
     primary key (schema_namespace, schema_name)
 );
@@ -953,7 +954,8 @@ create table if not exists pg.schemas
 -- every writer.
 alter table pg.schemas
     add column if not exists creator text not null default '',
-    add column if not exists domain text not null default 'public';
+    add column if not exists domain text not null default 'public',
+    add column if not exists comment text;
 
 update pg.schemas s
 set creator = coalesce(nullif(s.creator, ''), n.creator, ''),

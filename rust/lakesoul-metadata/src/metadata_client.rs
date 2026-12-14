@@ -678,7 +678,7 @@ pub enum PgViewChange {
     Drop { view_id: String },
 }
 
-/// One PostgreSQL-only schema create or drop staged in a block.
+/// One PostgreSQL-only schema change staged in a block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PgSchemaChange {
     /// Register the schema. `if_not_exists` mirrors the SQL so a concurrent
@@ -690,6 +690,9 @@ pub enum PgSchemaChange {
         creator: String,
         /// Domain the creator belongs to; schema DDL is restricted to it.
         domain: String,
+        /// The comment stored with the schema, when the create and its
+        /// `COMMENT ON SCHEMA` are published together.
+        comment: Option<String>,
         if_not_exists: bool,
     },
     /// Remove the schema registration after all contained tables and views
@@ -700,6 +703,45 @@ pub enum PgSchemaChange {
         schema: String,
         if_exists: bool,
     },
+    /// Rename the schema and every table and view that lives in it.
+    ///
+    /// The metadata transaction updates `pg.schemas`, `table_info.pg_schema`
+    /// and `pg.views.view_schema` together, so a peer cannot observe a table
+    /// in the old schema after the rename commits.
+    Rename {
+        namespace: String,
+        schema: String,
+        new_schema: String,
+    },
+    /// Transfer schema ownership without touching its tables or views.
+    SetOwner {
+        namespace: String,
+        schema: String,
+        creator: String,
+    },
+    /// Set or clear the schema comment (`None` means `IS NULL`).
+    SetComment {
+        namespace: String,
+        schema: String,
+        comment: Option<String>,
+    },
+}
+
+/// One namespace comment staged in a block. `public` is an implicit schema,
+/// so `COMMENT ON SCHEMA public` is stored on the namespace row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceCommentChange {
+    pub namespace: String,
+    pub comment: Option<String>,
+}
+
+/// The owner, domain and comment of one PostgreSQL-only schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgSchemaInfo {
+    pub schema: String,
+    pub creator: String,
+    pub domain: String,
+    pub comment: Option<String>,
 }
 
 /// Everything one PostgreSQL transaction block publishes at `COMMIT`.
@@ -718,8 +760,10 @@ pub struct MetadataChangeSet {
     pub data: Vec<TransactionTableCommit>,
     /// View DDL staged in the block, in statement order.
     pub views: Vec<PgViewChange>,
-    /// PostgreSQL-only schema creates and drops staged in the block.
+    /// PostgreSQL-only schema DDL staged in the block.
     pub schemas: Vec<PgSchemaChange>,
+    /// Namespace comments staged in the block (the implicit `public` schema).
+    pub namespace_comments: Vec<NamespaceCommentChange>,
 }
 
 impl MetadataChangeSet {
@@ -730,6 +774,7 @@ impl MetadataChangeSet {
             && self.data.is_empty()
             && self.views.is_empty()
             && self.schemas.is_empty()
+            && self.namespace_comments.is_empty()
     }
 }
 
@@ -3048,6 +3093,7 @@ impl MetaDataClient {
             mut data,
             views,
             schemas,
+            namespace_comments,
         } = changes;
         validate_and_sort_data_commits(&mut data)?;
         validate_metadata_changes(&creates, &alters, &drops, &data)?;
@@ -3084,13 +3130,37 @@ impl MetaDataClient {
             }
         }
 
-        // Register new schemas before the tables that live in them.
-        Self::apply_pg_schema_creates(transaction, &schemas).await?;
+        // Schema DDL takes a short metadata lock. A concurrent CREATE TABLE
+        // must not insert a row into a schema that is being renamed or
+        // dropped between the object scan and this transaction.
+        if schemas.iter().any(|change| {
+            matches!(
+                change,
+                PgSchemaChange::Rename { .. } | PgSchemaChange::Drop { .. }
+            )
+        }) {
+            transaction
+                .batch_execute(
+                    "lock table pg.schemas, table_info, pg.views \
+                     in share row exclusive mode",
+                )
+                .await?;
+        }
 
-        // DROP first permits DROP and CREATE of the same name in one block.
+        // Drop contained objects before their schema. Table drops come before
+        // schema drops so `DROP SCHEMA ... CASCADE` can publish the whole set
+        // in one transaction, and view drops do the same for views.
         for table in &drops {
             delete_table_by_table_id_cascade_in_transaction(transaction, table).await?;
         }
+        Self::apply_pg_view_drops(transaction, &views).await?;
+        Self::apply_pg_schema_drops(transaction, &schemas).await?;
+
+        // A rename is visible to every table and view change below, so it runs
+        // after drops freed a target name and before creates use the new name.
+        Self::apply_pg_schema_renames(transaction, &schemas).await?;
+        Self::apply_pg_schema_creates(transaction, &schemas).await?;
+
         for table in &creates {
             insert_table_atomic_in_transaction(transaction, table).await?;
         }
@@ -3100,8 +3170,8 @@ impl MetaDataClient {
         let commit_ids =
             commit_data_commits_in_transaction(transaction, &data, false).await?;
         Self::apply_pg_view_changes(transaction, &views).await?;
-        // Drop schemas only after the tables and views they contained are gone.
-        Self::apply_pg_schema_drops(transaction, &schemas).await?;
+        Self::apply_pg_schema_metadata(transaction, &schemas).await?;
+        Self::apply_namespace_comments(transaction, &namespace_comments).await?;
         Ok(commit_ids)
     }
 
@@ -3116,6 +3186,7 @@ impl MetaDataClient {
                 schema,
                 creator,
                 domain,
+                comment,
                 if_not_exists,
             } = change
             else {
@@ -3124,15 +3195,187 @@ impl MetaDataClient {
             let inserted = transaction
                 .execute(
                     "insert into pg.schemas \
-                       (schema_namespace, schema_name, creator, domain) \
-                     values ($1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT) \
+                       (schema_namespace, schema_name, creator, domain, comment) \
+                     values ($1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT, $5::TEXT) \
                      on conflict do nothing",
-                    &[namespace, schema, creator, domain],
+                    &[namespace, schema, creator, domain, comment],
                 )
                 .await?;
             if inserted == 0 && !*if_not_exists {
                 return Err(LakeSoulMetaDataError::AlreadyExists(format!(
                     "schema \"{schema}\" already exists"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Rename schemas and move every table and view with them.
+    async fn apply_pg_schema_renames(
+        transaction: &(impl tokio_postgres::GenericClient + Sync),
+        schemas: &[PgSchemaChange],
+    ) -> Result<()> {
+        let renames: Vec<(&str, &str, &str)> = schemas
+            .iter()
+            .filter_map(|change| {
+                let PgSchemaChange::Rename {
+                    namespace,
+                    schema,
+                    new_schema,
+                } = change
+                else {
+                    return None;
+                };
+                Some((namespace.as_str(), schema.as_str(), new_schema.as_str()))
+            })
+            .collect();
+        if renames.is_empty() {
+            return Ok(());
+        }
+        // A rename chain such as `a -> b; b -> c` has targets that are also
+        // sources. Move every source to a temporary name first, then assign
+        // the final names, so map iteration order cannot collide.
+        let sources: std::collections::HashSet<&str> =
+            renames.iter().map(|(_, schema, _)| *schema).collect();
+        for (namespace, _, new_schema) in &renames {
+            let target = transaction
+                .query_opt(
+                    "select 1 from pg.schemas \
+                     where schema_namespace = $1::TEXT and schema_name = $2::TEXT",
+                    &[namespace, new_schema],
+                )
+                .await?;
+            if target.is_some() && !sources.contains(new_schema) {
+                return Err(LakeSoulMetaDataError::AlreadyExists(format!(
+                    "schema \"{new_schema}\" already exists"
+                )));
+            }
+        }
+        let mut moves = Vec::with_capacity(renames.len());
+        for (namespace, schema, new_schema) in renames {
+            let temporary = format!("__lakesoul_rename_{}", uuid::Uuid::new_v4());
+            let renamed = transaction
+                .execute(
+                    "update pg.schemas set schema_name = $3::TEXT \
+                     where schema_namespace = $1::TEXT and schema_name = $2::TEXT",
+                    &[&namespace, &schema, &temporary],
+                )
+                .await?;
+            if renamed == 0 {
+                return Err(LakeSoulMetaDataError::NotFound(format!(
+                    "schema \"{schema}\" does not exist"
+                )));
+            }
+            transaction
+                .execute(
+                    "update table_info set pg_schema = $3::TEXT \
+                     where table_namespace = $1::TEXT and pg_schema = $2::TEXT",
+                    &[&namespace, &schema, &temporary],
+                )
+                .await?;
+            transaction
+                .execute(
+                    "update pg.views set view_schema = $3::TEXT \
+                     where view_namespace = $1::TEXT and view_schema = $2::TEXT",
+                    &[&namespace, &schema, &temporary],
+                )
+                .await?;
+            moves.push((namespace, temporary, new_schema));
+        }
+        for (namespace, temporary, new_schema) in moves {
+            transaction
+                .execute(
+                    "update pg.schemas set schema_name = $3::TEXT \
+                     where schema_namespace = $1::TEXT and schema_name = $2::TEXT",
+                    &[&namespace, &temporary, &new_schema],
+                )
+                .await?;
+            transaction
+                .execute(
+                    "update table_info set pg_schema = $3::TEXT \
+                     where table_namespace = $1::TEXT and pg_schema = $2::TEXT",
+                    &[&namespace, &temporary, &new_schema],
+                )
+                .await?;
+            transaction
+                .execute(
+                    "update pg.views set view_schema = $3::TEXT \
+                     where view_namespace = $1::TEXT and view_schema = $2::TEXT",
+                    &[&namespace, &temporary, &new_schema],
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Apply schema owner and comment updates after create/rename.
+    async fn apply_pg_schema_metadata(
+        transaction: &(impl tokio_postgres::GenericClient + Sync),
+        schemas: &[PgSchemaChange],
+    ) -> Result<()> {
+        for change in schemas {
+            match change {
+                PgSchemaChange::SetOwner {
+                    namespace,
+                    schema,
+                    creator,
+                } => {
+                    let updated = transaction
+                        .execute(
+                            "update pg.schemas set creator = $3::TEXT \
+                             where schema_namespace = $1::TEXT \
+                               and schema_name = $2::TEXT",
+                            &[namespace, schema, creator],
+                        )
+                        .await?;
+                    if updated == 0 {
+                        return Err(LakeSoulMetaDataError::NotFound(format!(
+                            "schema \"{schema}\" does not exist"
+                        )));
+                    }
+                }
+                PgSchemaChange::SetComment {
+                    namespace,
+                    schema,
+                    comment,
+                } => {
+                    let updated = transaction
+                        .execute(
+                            "update pg.schemas set comment = $3::TEXT \
+                             where schema_namespace = $1::TEXT \
+                               and schema_name = $2::TEXT",
+                            &[namespace, schema, comment],
+                        )
+                        .await?;
+                    if updated == 0 {
+                        return Err(LakeSoulMetaDataError::NotFound(format!(
+                            "schema \"{schema}\" does not exist"
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Stage the implicit `public` schema comment on its namespace row.
+    async fn apply_namespace_comments(
+        transaction: &(impl tokio_postgres::GenericClient + Sync),
+        comments: &[NamespaceCommentChange],
+    ) -> Result<()> {
+        for change in comments {
+            let updated = transaction
+                .execute(
+                    "update namespace set comment = coalesce($2::TEXT, '') \
+                     where namespace = $1::TEXT",
+                    &[&change.namespace, &change.comment],
+                )
+                .await?;
+            if updated == 0 {
+                return Err(LakeSoulMetaDataError::NotFound(format!(
+                    "database \"{}\" does not exist",
+                    change.namespace
                 )));
             }
         }
@@ -3188,6 +3431,27 @@ impl MetaDataClient {
                 return Err(LakeSoulMetaDataError::NotFound(format!(
                     "schema \"{schema}\" does not exist"
                 )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop views before their schema is dropped (used by `DROP SCHEMA
+    /// ... CASCADE`).
+    async fn apply_pg_view_drops(
+        transaction: &(impl tokio_postgres::GenericClient + Sync),
+        views: &[PgViewChange],
+    ) -> Result<()> {
+        for change in views {
+            if let PgViewChange::Drop { view_id } = change {
+                let deleted = transaction
+                    .execute("delete from pg.views where view_id = $1::TEXT", &[view_id])
+                    .await?;
+                if deleted == 0 {
+                    return Err(LakeSoulMetaDataError::NotFound(format!(
+                        "view {view_id} no longer exists"
+                    )));
+                }
             }
         }
         Ok(())
@@ -3270,19 +3534,8 @@ impl MetaDataClient {
                         )));
                     }
                 }
-                PgViewChange::Drop { view_id } => {
-                    let deleted = transaction
-                        .execute(
-                            "delete from pg.views where view_id = $1::TEXT",
-                            &[view_id],
-                        )
-                        .await?;
-                    if deleted == 0 {
-                        return Err(LakeSoulMetaDataError::NotFound(format!(
-                            "view {view_id} no longer exists"
-                        )));
-                    }
-                }
+                // Drops run before schema drops, in `apply_pg_view_drops`.
+                PgViewChange::Drop { .. } => {}
             }
         }
         Ok(())
@@ -3810,6 +4063,90 @@ impl MetaDataClient {
             Err(error) => return Err(error),
         };
         Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    /// The PostgreSQL schemas with the ownership and comment metadata the PG
+    /// front end exposes through `pg_namespace` and `pg_description`.
+    pub async fn list_pg_schema_infos(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<PgSchemaInfo>> {
+        let pool = self.pooled_client();
+        let pool = pool.lock().await.clone();
+        let rows = match pool
+            .query(
+                "select schema_name, coalesce(creator, ''), coalesce(domain, 'public'),
+                        comment
+                 from pg.schemas
+                 where schema_namespace = $1::TEXT order by schema_name",
+                QueryType::RW,
+                &[&namespace],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            // A database that predates the comment column still exposes the
+            // registry; the migration adds the column on the next upgrade.
+            Err(LakeSoulMetaDataError::PostgresError(error))
+                if error.code()
+                    == Some(&tokio_postgres::error::SqlState::UNDEFINED_COLUMN) =>
+            {
+                let rows = pool
+                    .query(
+                        "select schema_name, coalesce(creator, ''),
+                                coalesce(domain, 'public')
+                         from pg.schemas
+                         where schema_namespace = $1::TEXT order by schema_name",
+                        QueryType::RW,
+                        &[&namespace],
+                    )
+                    .await?;
+                return Ok(rows
+                    .iter()
+                    .map(|row| PgSchemaInfo {
+                        schema: row.get(0),
+                        creator: row.get(1),
+                        domain: row.get(2),
+                        comment: None,
+                    })
+                    .collect());
+            }
+            Err(LakeSoulMetaDataError::PostgresError(error))
+                if error.code()
+                    == Some(&tokio_postgres::error::SqlState::UNDEFINED_TABLE) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(rows
+            .iter()
+            .map(|row| PgSchemaInfo {
+                schema: row.get(0),
+                creator: row.get(1),
+                domain: row.get(2),
+                comment: row.get(3),
+            })
+            .collect())
+    }
+
+    /// Update the namespace comment used by the implicit `public` schema.
+    pub async fn update_namespace_comment(
+        &self,
+        namespace: &str,
+        comment: Option<&str>,
+    ) -> Result<bool> {
+        let pool = self.pooled_client();
+        let pool = pool.lock().await.clone();
+        let updated = pool
+            .execute(
+                "update namespace set comment = coalesce($2::TEXT, '') \
+                 where namespace = $1::TEXT",
+                QueryType::RW,
+                &[&namespace, &comment],
+            )
+            .await?;
+        Ok(updated > 0)
     }
 
     /// The names of the tables in non-public PostgreSQL schemas of a

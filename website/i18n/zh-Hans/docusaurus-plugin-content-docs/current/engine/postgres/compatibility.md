@@ -27,7 +27,7 @@ LakeSoul 是 **PostgreSQL-native，不是 drop-in 的 PostgreSQL**。wire protoc
 | 领域 | 语句 |
 | --- | --- |
 | 查询 | 带 join、聚合、窗口、CTE、`UNION`/`INTERSECT`/`EXCEPT`、子查询的 `SELECT` |
-| DDL | `CREATE SCHEMA [IF NOT EXISTS]`、空 schema 的 `DROP SCHEMA [IF EXISTS]`、`CREATE TABLE`、`CREATE TABLE AS`、会话级 `CREATE TEMP TABLE [AS]`、`CREATE [OR REPLACE] VIEW`、`ALTER VIEW ... AS`、`DROP TABLE`/`DROP VIEW`、视图 rename、`ALTER TABLE` schema evolution（加列/加宽列、`SET`/`RESET` 支持的选项）、`COMMENT ON TABLE/COLUMN`、`CREATE TABLE ... COMMENT`、`ADD COLUMN ... COMMENT`、向量/文本索引的 `CREATE INDEX`、`DROP INDEX`、`REINDEX TABLE`/`REINDEX INDEX`、主键、`PARTITIONED BY`、`WITH (...)` |
+| DDL | `CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION]`、`DROP SCHEMA [IF EXISTS] [CASCADE]`、`ALTER SCHEMA ... RENAME/OWNER TO`、`COMMENT ON SCHEMA`、`CREATE TABLE`、`CREATE TABLE AS`、会话级 `CREATE TEMP TABLE [AS]`、`CREATE [OR REPLACE] VIEW`、`ALTER VIEW ... AS`、`DROP TABLE`/`DROP VIEW`、视图 rename、`ALTER TABLE` schema evolution（加列/加宽列、`SET`/`RESET` 支持的选项）、`COMMENT ON TABLE/COLUMN`、`CREATE TABLE ... COMMENT`、`ADD COLUMN ... COMMENT`、向量/文本索引的 `CREATE INDEX`、`DROP INDEX`、`REINDEX TABLE`/`REINDEX INDEX`、主键、`PARTITIONED BY`、`WITH (...)` |
 | 写入 | `INSERT ... VALUES` 与 `INSERT ... SELECT`（均支持 `RETURNING *`/列引用）、`COPY ... FROM STDIN`（TEXT、CSV 和 binary）和 `COPY ... TO STDOUT`（TEXT、CSV 和 binary）、主键表上的 `UPDATE`（CDC 写 tombstone 加新行）、dbt snapshot 使用的单源等值 `UPDATE ... FROM`（其他形态会被拒绝）、`DELETE`（CDC tombstone、分区清空或分区重写）和 `TRUNCATE`（含 `PARTITION (...)`）、`ON CONFLICT DO NOTHING`、通用 `ON CONFLICT ... DO UPDATE`（部分列、表达式和 conflict `WHERE`） |
 | 安全 | 行级安全（`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`）、`CREATE`/`ALTER`/`DROP POLICY`、列级 `GRANT`/`REVOKE`、`pg_policy`/`pg_policies`、`pg_class.relacl`、`information_schema.table_privileges`/`column_privileges` 和 `has_*_privilege` 函数；需要 `--rbac` |
 | 订阅 | `CREATE SUBSCRIPTION`、`ALTER SUBSCRIPTION ... ENABLE/DISABLE`、`DROP SUBSCRIPTION`，把源 PostgreSQL 逻辑复制到 LakeSoul CDC 表 |
@@ -46,8 +46,9 @@ LakeSoul 是 **PostgreSQL-native，不是 drop-in 的 PostgreSQL**。wire protoc
 
 `public` 是 Spark/Flink 共享层。其他 PostgreSQL schema 是同一 LakeSoul
 namespace 内的 PostgreSQL-only 分组；Spark、Flink 和 S3 路径看不到其中的表。
-`CREATE SCHEMA` 和 `DROP SCHEMA` 参与显式事务块。`DROP SCHEMA` 只接受空
-schema，且未实现 `CASCADE`。ACL、GRANT 和行策略按
+schema 的 create、rename、owner、comment 和 drop 参与显式事务块。
+`DROP SCHEMA` 只接受空 schema，除非用 `CASCADE` 先删除其中的表和视图。
+ACL、GRANT 和行策略按
 `(namespace, schema, table)` 解析，因此同名的 public 与自定义 schema 表拥有
 独立的访问规则。索引声明、`REINDEX` 和索引维护按 catalog 解析到的表身份
 定位，`marts.t` 上的 vector/text 索引不会影响 `public.t`；
@@ -60,8 +61,9 @@ public 与自定义 schema 表各自报告 ACL/RLS 状态；`information_schema.
 `spark_comment`，因此 Spark、Flink、Presto 与 PostgreSQL 看到同一份注释。
 `COMMENT ON TABLE/COLUMN`、`CREATE TABLE ... COMMENT` 和
 `ADD COLUMN ... COMMENT` 会写入；`col_description`/`obj_description` 读取。
-view 和 schema comment 尚未存储。relation/schema 名不能包含 `.`（会让
-`schema.table` key 产生歧义），以 `pg_` 开头的 schema 名保留。
+schema comment 存在 `pg.schemas.comment`，通过 `pg_description`/
+`obj_description` 暴露；view comment 尚未存储。relation/schema 名不能包含
+`.`（会让 `schema.table` key 产生歧义），以 `pg_` 开头的 schema 名保留。
 
 向量/文本索引是带名字的 PostgreSQL relation。`CREATE INDEX name` 把名字写进
 `{kind}_index_columns` 的声明条目；Spark、Flink 或 Python SDK 创建的声明没有
@@ -79,8 +81,8 @@ view 和 schema comment 尚未存储。relation/schema 名不能包含 `.`（会
 schema，但只有 owner 或所属 domain 的管理员可以在其中建对象或删除它；
 `has_schema_privilege(schema, 'USAGE'|'CREATE')` 按此规则返回。`public` 仍
 沿用 namespace 写权限。显式 `GRANT`/`REVOKE ON SCHEMA` 未建模。
-`DROP SCHEMA ... CASCADE`、`ALTER SCHEMA` 和 `COMMENT ON SCHEMA` 返回
-`0A000`，需要先清空 schema。`SET search_path` / `SET SCHEMA` 按 PostgreSQL
+`ALTER SCHEMA ... RENAME TO` 只改目录；表数据保留 warehouse 中原路径。
+`SET search_path` / `SET SCHEMA` 按 PostgreSQL
 语义解析未限定关系名：先 `pg_temp`，再 `pg_catalog`（除非 path 显式列出），
 最后按 path 顺序解析。未限定的 `CREATE TABLE`/`CREATE VIEW` 使用
 `current_schema()`；`ALTER`、`DROP`、`COMMENT`、`GRANT`、`TRUNCATE`、`COPY`、
@@ -122,9 +124,7 @@ schema，但只有 owner 或所属 domain 的管理员可以在其中建对象�
 - btree/hash/GiST/BRIN 索引、表达式/多列/部分索引、`REINDEX SCHEMA/DATABASE`
   和 `ALTER INDEX ... RENAME`；已声明的 vector/text 索引请用 `REINDEX TABLE`
   或 `REINDEX INDEX`
-- `CREATE SCHEMA AUTHORIZATION`、`DROP SCHEMA ... CASCADE`、`ALTER SCHEMA`、
-  `COMMENT ON SCHEMA`、`COMMENT ON VIEW`；需要先用 `DROP TABLE`/`DROP VIEW`
-  清空 schema
+- `COMMENT ON VIEW`
 - `GRANT`/`REVOKE ... ON SCHEMA`；schema 访问由创建者/domain 和 namespace
   权限决定
 - `SET LOCAL search_path` / `SET LOCAL SCHEMA`；请使用 `SET search_path`，

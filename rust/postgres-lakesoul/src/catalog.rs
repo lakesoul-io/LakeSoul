@@ -176,6 +176,20 @@ impl PgLakeSoulCatalog {
     pub fn deregister_pg_schema(&self, name: &str) -> Option<Arc<PgPublicSchema>> {
         self.custom_schemas.write().remove(name)
     }
+
+    /// Reconcile the published custom-schema providers with the snapshot's
+    /// schema names after a transaction block commits schema DDL.
+    pub fn sync_pg_schemas(&self, names: &[String]) {
+        let mut schemas = self.custom_schemas.write();
+        schemas.retain(|name, _| names.iter().any(|candidate| candidate == name));
+        for name in names {
+            if name != PUBLIC_SCHEMA {
+                schemas
+                    .entry(name.clone())
+                    .or_insert_with(|| self.build_pg_schema(name));
+            }
+        }
+    }
 }
 
 /// `public` schema of one PostgreSQL database: LakeSoul tables plus foreign
@@ -638,6 +652,27 @@ impl CatalogProvider for PgLakeSoulCatalog {
             "cannot drop schemas in a read-only LakeSoul session".to_string(),
         ))
     }
+}
+
+/// Refresh the shared snapshot and reconcile this connection's published
+/// custom-schema providers after schema DDL.
+pub(crate) async fn refresh_pg_schemas(
+    context: &datafusion::prelude::SessionContext,
+    database: &str,
+    snapshot: &Arc<CatalogSnapshot>,
+) -> Result<()> {
+    snapshot.refresh().await.map_err(|error| {
+        DataFusionError::Execution(format!(
+            "refreshing the catalog snapshot failed: {error}"
+        ))
+    })?;
+    let names = snapshot.schemas(database);
+    if let Some(catalog) = context.state().catalog_list().catalog(database)
+        && let Some(catalog) = catalog.as_ref().downcast_ref::<PgLakeSoulCatalog>()
+    {
+        catalog.sync_pg_schemas(&names);
+    }
+    Ok(())
 }
 
 /// The empty schema [`SEARCH_PATH_MISS_SCHEMA`] resolves to.
