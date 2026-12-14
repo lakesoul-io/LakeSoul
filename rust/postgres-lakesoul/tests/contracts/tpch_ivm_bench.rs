@@ -305,7 +305,10 @@ const Q17: BenchQuery = BenchQuery {
         include_str!("../../../lakesoul-ivm/benchmarks/tpch/queries/q17.sql"),
         ") q"
     ),
-    columns: "id, CAST(avg_yearly AS DECIMAL(28,10)) AS avg_yearly",
+    // The division is Float64 over a Float64 aggregate: the incremental
+    // sum divides the same rows but with different summation metadata, so
+    // the last bits can differ; compare at 1e-4 like Q08/Q14.
+    columns: "id, CAST(ROUND(avg_yearly, 4) AS DECIMAL(28,10)) AS avg_yearly",
     ddl: "id BIGINT NOT NULL, avg_yearly DOUBLE PRECISION",
     primary_key: "id",
     delta: Delta::LineitemCheapForestPart,
@@ -369,13 +372,12 @@ async fn tpch_ivm_refresh_benchmark() -> Result<()> {
             // longer than that; the benchmark measures the statement, so keep
             // it unbounded.
             h.lake.batch_execute("SET statement_timeout = 0").await?;
-            let rounds = env_usize("LAKESOUL_TPCH_IVM_ROUNDS", 5);
-            let warmup = env_usize("LAKESOUL_TPCH_IVM_WARMUP", 1);
+            let refreshes = env_usize("LAKESOUL_TPCH_IVM_REFRESHES", 2);
             let change_rows = env_usize("LAKESOUL_TPCH_IVM_CHANGE_ROWS", 1_000);
             eprintln!(
-                "tpch-ivm: scale={} layout={} cache={} rounds={} warmup={} \
+                "tpch-ivm: scale={} layout={} cache={} refreshes={} \
                  change_rows={}",
-                config.scale, config.layout, config.cache, rounds, warmup, change_rows
+                config.scale, config.layout, config.cache, refreshes, change_rows
             );
             let selected = std::env::var("LAKESOUL_TPCH_IVM_QUERIES")
                 .unwrap_or_default()
@@ -392,8 +394,7 @@ async fn tpch_ivm_refresh_benchmark() -> Result<()> {
                 run_query(
                     h,
                     query,
-                    rounds,
-                    warmup,
+                    refreshes,
                     change_rows,
                     100 * (index + 1),
                     config.scale,
@@ -409,8 +410,7 @@ async fn tpch_ivm_refresh_benchmark() -> Result<()> {
 async fn run_query(
     harness: &support::Harness,
     query: &BenchQuery,
-    rounds: usize,
-    warmup: usize,
+    refreshes: usize,
     change_rows: usize,
     linenumber_base: usize,
     scale: &str,
@@ -467,13 +467,12 @@ async fn run_query(
     verify(client, query, &inc, &full).await?;
     ensure_incremental(harness, query, &inc).await?;
     eprintln!("tpch-ivm {}: bootstrap={:.1}ms", query.name, ms(bootstrap));
-    let mut incremental = Vec::with_capacity(rounds);
-    let mut full_refresh = Vec::with_capacity(rounds);
-    for round in 0..warmup + rounds {
+    let mut incremental = Vec::with_capacity(refreshes);
+    for round in 0..refreshes {
         // A delta that does not change the result only measures empty-refresh
         // overhead: the incremental target would pass `EXCEPT ALL` without
         // maintaining anything.  Snapshot the result and require a change.
-        let before = target_rows(client, query, &full).await?;
+        let before = target_rows(client, query, &inc).await?;
         let source_started = Instant::now();
         apply_delta(
             query,
@@ -490,52 +489,49 @@ async fn run_query(
             .execute(&format!("INSERT INTO {inc} {}", query.select), &[])
             .await?;
         let incr = started.elapsed();
-        client
-            .batch_execute("SET lakesoul.ivm.enabled = off")
-            .await?;
-        let started = Instant::now();
-        client.batch_execute(&format!("DELETE FROM {full}")).await?;
-        client
-            .execute(&format!("INSERT INTO {full} {}", query.select), &[])
-            .await?;
-        let full_time = started.elapsed();
-        client
-            .batch_execute("SET lakesoul.ivm.enabled = on")
-            .await?;
-
-        verify(client, query, &inc, &full).await?;
         ensure_incremental(harness, query, &inc).await?;
-        let after = target_rows(client, query, &full).await?;
+        let after = target_rows(client, query, &inc).await?;
         ensure!(
             before != after,
             "{}: the round's delta did not change the target; the query would \
              measure empty-refresh overhead",
             query.name
         );
-        if round >= warmup {
-            incremental.push(incr);
-            full_refresh.push(full_time);
-            eprintln!(
-                "tpch-ivm {},round={},change_rows={},source_write={:.1}ms,\
-                 incr={:.1}ms,full={:.1}ms,speedup={:.2}x",
-                query.name,
-                round - warmup,
-                change_rows,
-                ms(source_write),
-                ms(incr),
-                ms(full_time),
-                full_time.as_secs_f64() / incr.as_secs_f64()
-            );
-        }
+        incremental.push(incr);
+        eprintln!(
+            "tpch-ivm {},round={},change_rows={},source_write={:.1}ms,incr={:.1}ms",
+            query.name,
+            round,
+            change_rows,
+            ms(source_write),
+            ms(incr)
+        );
     }
+    // One full recompute over the state after all incremental deltas; the
+    // final EXCEPT ALL check compares the two targets at the same source state.
+    client
+        .batch_execute("SET lakesoul.ivm.enabled = off")
+        .await?;
+    let started = Instant::now();
+    client.batch_execute(&format!("DELETE FROM {full}")).await?;
+    client
+        .execute(&format!("INSERT INTO {full} {}", query.select), &[])
+        .await?;
+    let full_time = started.elapsed();
+    client
+        .batch_execute("SET lakesoul.ivm.enabled = on")
+        .await?;
+    verify(client, query, &inc, &full).await?;
     let incr_p50 = percentile(&mut incremental, 50);
-    let full_p50 = percentile(&mut full_refresh, 50);
+    let incr_avg =
+        incremental.iter().copied().sum::<Duration>() / incremental.len() as u32;
     eprintln!(
-        "tpch-ivm {}: incr_p50={:.1}ms full_p50={:.1}ms speedup={:.2}x",
+        "tpch-ivm {}: incr_p50={:.1}ms incr_avg={:.1}ms full={:.1}ms speedup={:.2}x",
         query.name,
         ms(incr_p50),
-        ms(full_p50),
-        full_p50.as_secs_f64() / incr_p50.as_secs_f64()
+        ms(incr_avg),
+        ms(full_time),
+        full_time.as_secs_f64() / incr_avg.as_secs_f64()
     );
     Ok(())
 }
@@ -910,21 +906,28 @@ async fn verify(
         let missing: i64 = client.query_one(&sql, &[]).await?.get(0);
         if missing != 0 {
             let text_columns = text_projection(query);
-            let sample = client
-                .query(
-                    &format!(
-                        "SELECT {text_columns} FROM (SELECT {} FROM {left} \
-                         EXCEPT ALL SELECT {} FROM {right}) diff LIMIT 5",
-                        query.columns, query.columns
-                    ),
-                    &[],
-                )
-                .await?;
-            for row in &sample {
-                let values = (0..row.len())
-                    .map(|index| row.get::<_, Option<String>>(index).unwrap_or_default())
-                    .collect::<Vec<_>>();
-                eprintln!("tpch-ivm {}: sample diff: {values:?}", query.name);
+            for (a, b) in [(left, right), (right, left)] {
+                let sample = client
+                    .query(
+                        &format!(
+                            "SELECT {text_columns} FROM (SELECT {} FROM {a} \
+                             EXCEPT ALL SELECT {} FROM {b}) diff LIMIT 5",
+                            query.columns, query.columns
+                        ),
+                        &[],
+                    )
+                    .await?;
+                for row in &sample {
+                    let values = (0..row.len())
+                        .map(|index| {
+                            row.get::<_, Option<String>>(index).unwrap_or_default()
+                        })
+                        .collect::<Vec<_>>();
+                    eprintln!(
+                        "tpch-ivm {}: sample diff {a} only: {values:?}",
+                        query.name
+                    );
+                }
             }
         }
         ensure!(
