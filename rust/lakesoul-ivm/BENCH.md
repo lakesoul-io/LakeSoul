@@ -423,6 +423,35 @@ Incremental refresh per round (median of the printed rounds):
 | deletepath (P=1000) | H=20, K=5 | 3.2 s → 2.5 s | ~152 | 4218 | 862 |
 | newpartition (P=1000) | H=20, K=5 | 2.5 s → 2.0 s | 112 | 201 | 44 |
 
+### View layout and cache (1M rows, 2026-12)
+
+The discovery view tables use the default 4 hash buckets.  A keyed probe
+without the persistent pk locator reads the whole bucket slice, so each
+refresh touches roughly a quarter of its MV even when the delta is one
+commit.  Raising the view bucket count (`BENCH_BUCKETS=64`) and enabling the
+disk cache changes the 1M-row chain (P=10000, H=20, K=5, delta = 1 appended commit) as
+follows:
+
+| configuration | chain refresh | active-view scan | full SQL replay |
+|---|---|---|---|
+| 4 buckets, cache off (default) | 6.6 s | 0.15 s | 1.1 s |
+| 64 buckets, cache off | 3.6 s | 0.18 s | 1.2 s |
+| 64 buckets, cache on | 1.9 s warm (2.5 s cold) | 0.16 s | 1.1 s |
+
+Per-view epochs at 64 buckets + cache: heads 156, refs 38, ops_raw 35,
+ops 98, refs_keys 124, bad_refs 245, ready 78, joined 338, del_max 242,
+lookup 207, active 110 ms.  Layout is the dominant lever for the
+probe-bound views (ops 700 -> 98 ms, active 930 -> 110 ms, joined
+1109 -> 338 ms); `bad_refs` and `heads` barely improve because their
+refresh still scans the mirror side instead of probing the changed
+partition.  Even the best configuration stays above the local replay:
+eleven view refreshes each pay planning, a file write and a metadata
+commit, and the coordinator scans the whole active view every tick.  On
+local disk the one-pass replay is therefore the cheaper backend at 1M
+rows; the IVM backend's bounded IO pays off where a tick must not re-read
+the whole mirror (object storage), which is what the deployment default
+targets.
+
 Readings:
 
 * **IO is delta-local**: files read / rows scanned / rows written are constant

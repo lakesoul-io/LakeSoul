@@ -603,6 +603,8 @@ Usage: ivm_bench [OPTIONS]
   --ops-per-commit <N>          file ops per commit, compaction shape (default 5)
   --scenario <S>                compaction delta per round: noop | append | flip |
                                 deletepath | newpartition (default append)
+  BENCH_BUCKETS=<N>             hash buckets for the compaction-shape view tables
+                                (environment variable, default 4)
   --hot-partition <N>           the partition all partitioned changes hit (default 0)
   --skew <F>                    hot-group share for the skew shape (default 0.8)
   --storage <local|s3>          table storage (default s3)
@@ -2251,22 +2253,18 @@ async fn run_compaction_shape(
         ),
     ];
     let mut views: Vec<IvmTable> = Vec::new();
+    let bench_buckets = std::env::var("BENCH_BUCKETS").ok();
     for (short, schema, pk, buckets) in &view_defs {
-        views.push(
-            runtime
-                .create_table(
-                    IvmTableOptions::new(
-                        name(short),
-                        format!("{root}/{short}"),
-                        schema.clone(),
-                    )
-                    .with_primary_keys(pk.iter().map(|s| s.to_string()).collect())
-                    .with_bucket_columns(buckets.iter().map(|s| s.to_string()).collect())
-                    .with_cdc_column(IVM_ROW_KINDS_COLUMN)
-                    .with_file_format(args.format),
-                )
-                .await?,
-        );
+        let mut options =
+            IvmTableOptions::new(name(short), format!("{root}/{short}"), schema.clone())
+                .with_primary_keys(pk.iter().map(|s| s.to_string()).collect())
+                .with_bucket_columns(buckets.iter().map(|s| s.to_string()).collect())
+                .with_cdc_column(IVM_ROW_KINDS_COLUMN)
+                .with_file_format(args.format);
+        if let Some(buckets) = &bench_buckets {
+            options.hash_bucket_num = buckets.clone();
+        }
+        views.push(runtime.create_table(options).await?);
     }
     for (short, schema, pk, buckets) in [
         (
@@ -2303,17 +2301,16 @@ async fn run_compaction_shape(
             ],
         ),
     ] {
-        views.push(
-            runtime
-                .create_table(
-                    IvmTableOptions::new(name(short), format!("{root}/{short}"), schema)
-                        .with_primary_keys(pk)
-                        .with_bucket_columns(buckets)
-                        .with_cdc_column(IVM_ROW_KINDS_COLUMN)
-                        .with_file_format(args.format),
-                )
-                .await?,
-        );
+        let mut options =
+            IvmTableOptions::new(name(short), format!("{root}/{short}"), schema)
+                .with_primary_keys(pk)
+                .with_bucket_columns(buckets)
+                .with_cdc_column(IVM_ROW_KINDS_COLUMN)
+                .with_file_format(args.format);
+        if let Some(buckets) = &bench_buckets {
+            options.hash_bucket_num = buckets.clone();
+        }
+        views.push(runtime.create_table(options).await?);
     }
     let vn = |idx: usize| views[idx].table_name.clone();
     // heads, refs, ops_raw, ops, bad_refs, refs_keys, bad_keys, ready, joined, del_max, lookup, active
@@ -2916,6 +2913,7 @@ async fn run_compaction_shape(
         let full_ms = ms(full_start.elapsed());
         let mut full_io = io_delta(&before, &recorder.snapshot());
         full_io.rows_scanned = replay_rows as u64;
+        let scan_start = Instant::now();
         let active_count: usize = session
             .sql(&format!("SELECT * FROM {}", vn(11)))
             .await?
@@ -2924,6 +2922,11 @@ async fn run_compaction_shape(
             .iter()
             .map(|b| b.num_rows())
             .sum();
+        let active_scan_ms = ms(scan_start.elapsed());
+        eprintln!(
+            "round {round}: active scan={} rows={active_count}",
+            format_ms(active_scan_ms)
+        );
         assert_eq!(
             active_count, replay_rows,
             "round {round}: active view disagrees with the SQL replay"
