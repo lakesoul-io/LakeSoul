@@ -449,6 +449,9 @@ impl DdlChanges {
             if key.starts_with(&old_prefix) {
                 alter.expected.pg_schema = new.to_string();
                 alter.final_info.pg_schema = new.to_string();
+                if alter.update.pg_schema.as_deref() == Some(old) {
+                    alter.update.pg_schema = Some(new.to_string());
+                }
                 let suffix = &key[old_prefix.len()..];
                 self.alters.insert(format!("{new_prefix}{suffix}"), alter);
             } else {
@@ -472,9 +475,55 @@ impl DdlChanges {
                         view.view_schema = new.to_string();
                     }
                 }
+                PgViewChange::SetSchema { new_schema, .. } => {
+                    if new_schema == old {
+                        *new_schema = new.to_string();
+                    }
+                }
                 _ => {}
             }
         }
+    }
+
+    /// Move one table's staged entry to `new_key` under `new_schema`.
+    ///
+    /// A table created in the block keeps its create entry; a published
+    /// table gains (or extends) a definition alteration carrying the new
+    /// `pg_schema`. Returns the effective table info at the new location.
+    pub(crate) fn move_table(
+        &mut self,
+        old_key: &str,
+        new_key: &str,
+        new_schema: &str,
+        expected: TableInfo,
+    ) -> TableInfo {
+        if let Some(mut create) = self.creates.remove(old_key) {
+            create.table_info.pg_schema = new_schema.to_string();
+            let info = create.table_info.clone();
+            self.creates.insert(new_key.to_string(), create);
+            return info;
+        }
+        if let Some(mut alter) = self.alters.remove(old_key) {
+            alter.update.pg_schema = Some(new_schema.to_string());
+            alter.final_info.pg_schema = new_schema.to_string();
+            let info = alter.final_info.clone();
+            self.alters.insert(new_key.to_string(), alter);
+            return info;
+        }
+        let update = TableDefinitionUpdate {
+            pg_schema: Some(new_schema.to_string()),
+            ..Default::default()
+        };
+        let final_info = apply_update(&expected, &update);
+        self.alters.insert(
+            new_key.to_string(),
+            PendingAlter {
+                expected,
+                update,
+                final_info: final_info.clone(),
+            },
+        );
+        final_info
     }
 
     /// Record an owner change, materializing the published state when needed.
@@ -595,6 +644,7 @@ fn view_change_id(change: &PgViewChange) -> Option<&str> {
         }
         PgViewChange::Rename { view_id, .. }
         | PgViewChange::SetOwner { view_id, .. }
+        | PgViewChange::SetSchema { view_id, .. }
         | PgViewChange::Drop { view_id } => Some(view_id.as_str()),
     }
 }
@@ -640,6 +690,9 @@ pub(crate) fn apply_update(
     if let Some(properties) = &update.properties {
         updated.properties = properties.to_string();
     }
+    if let Some(pg_schema) = &update.pg_schema {
+        updated.pg_schema = pg_schema.clone();
+    }
     updated
 }
 
@@ -653,6 +706,9 @@ pub(crate) fn merge_update(
     }
     if later.properties.is_some() {
         first.properties = later.properties;
+    }
+    if later.pg_schema.is_some() {
+        first.pg_schema = later.pg_schema;
     }
 }
 

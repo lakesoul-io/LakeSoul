@@ -253,6 +253,10 @@ DROP SCHEMA IF EXISTS marts;
 - `ALTER SCHEMA ... RENAME TO` updates the catalog only. Table data keeps its
   existing path under the warehouse (as with PostgreSQL, where renaming a
   schema does not move files).
+- `ALTER TABLE <relation> SET SCHEMA <schema>` moves one table or view to
+  another schema; it requires ownership of the relation and `CREATE` on the
+  target schema, leaves the physical table path unchanged, and updates which
+  engines see a table when it crosses `public`. See [DDL](ddl.md).
 - A schema records its creator and domain. Until it receives an explicit
   grant, namespace readers get `USAGE`; only the creator or a domain
   administrator may create objects in it or drop it.

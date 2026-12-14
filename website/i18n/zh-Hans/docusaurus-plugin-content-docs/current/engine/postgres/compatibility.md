@@ -27,9 +27,9 @@ LakeSoul 是 **PostgreSQL-native，不是 drop-in 的 PostgreSQL**。wire protoc
 | 领域 | 语句 |
 | --- | --- |
 | 查询 | 带 join、聚合、窗口、CTE、`UNION`/`INTERSECT`/`EXCEPT`、子查询的 `SELECT` |
-| DDL | `CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION]`、`DROP SCHEMA [IF EXISTS] [CASCADE]`、`ALTER SCHEMA ... RENAME/OWNER TO`、`COMMENT ON SCHEMA`、`CREATE TABLE`、`CREATE TABLE AS`、会话级 `CREATE TEMP TABLE [AS]`、`CREATE [OR REPLACE] VIEW`、`ALTER VIEW ... AS`、`DROP TABLE`/`DROP VIEW`、视图 rename、`ALTER TABLE` schema evolution（加列/加宽列、`SET`/`RESET` 支持的选项）、`COMMENT ON TABLE/COLUMN`、`CREATE TABLE ... COMMENT`、`ADD COLUMN ... COMMENT`、向量/文本索引的 `CREATE INDEX`、`DROP INDEX`、`REINDEX TABLE`/`REINDEX INDEX`、主键、`PARTITIONED BY`、`WITH (...)` |
+| DDL | `CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION]`、`DROP SCHEMA [IF EXISTS] [CASCADE]`、`ALTER SCHEMA ... RENAME/OWNER TO`、`COMMENT ON SCHEMA`、`CREATE TABLE`、`CREATE TABLE AS`、会话级 `CREATE TEMP TABLE [AS]`、`CREATE [OR REPLACE] VIEW`、`ALTER VIEW ... AS`、`DROP TABLE`/`DROP VIEW`、视图 rename、`ALTER TABLE ... SET SCHEMA`、`ALTER TABLE` schema evolution（加列/加宽列、`SET`/`RESET` 支持的选项）、`COMMENT ON TABLE/COLUMN`、`CREATE TABLE ... COMMENT`、`ADD COLUMN ... COMMENT`、向量/文本索引的 `CREATE INDEX`、`DROP INDEX`、`REINDEX TABLE`/`REINDEX INDEX`、主键、`PARTITIONED BY`、`WITH (...)` |
 | 写入 | `INSERT ... VALUES` 与 `INSERT ... SELECT`（均支持 `RETURNING *`/列引用）、`COPY ... FROM STDIN`（TEXT、CSV 和 binary）和 `COPY ... TO STDOUT`（TEXT、CSV 和 binary）、主键表上的 `UPDATE`（CDC 写 tombstone 加新行）、dbt snapshot 使用的单源等值 `UPDATE ... FROM`（其他形态会被拒绝）、`DELETE`（CDC tombstone、分区清空或分区重写）和 `TRUNCATE`（含 `PARTITION (...)`）、`ON CONFLICT DO NOTHING`、通用 `ON CONFLICT ... DO UPDATE`（部分列、表达式和 conflict `WHERE`） |
-| 安全 | 行级安全（`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`）、`CREATE`/`ALTER`/`DROP POLICY`、列级 `GRANT`/`REVOKE`、`pg_policy`/`pg_policies`、`pg_class.relacl`、`information_schema.table_privileges`/`column_privileges` 和 `has_*_privilege` 函数；需要 `--rbac` |
+| 安全 | 行级安全（`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`）、`CREATE`/`ALTER`/`DROP POLICY`、表/列/schema/database 级 `GRANT`/`REVOKE`、`pg_policy`/`pg_policies`、`pg_class.relacl`、`pg_namespace.nspacl`、`information_schema.table_privileges`/`column_privileges` 和 `has_*_privilege` 函数；需要 `--rbac` |
 | 订阅 | `CREATE SUBSCRIPTION`、`ALTER SUBSCRIPTION ... ENABLE/DISABLE`、`DROP SUBSCRIPTION`，把源 PostgreSQL 逻辑复制到 LakeSoul CDC 表 |
 | 事务 | Autocommit、`READ COMMITTED`；LakeSoul 写入使用 deferred publication 的 `BEGIN`/`COMMIT`/`ROLLBACK` |
 | 目录 | `pg_catalog`、`information_schema`、`psql \d`/`\dt`/`\l`/`\dn`、`pg_cursors`、`pg_settings`、`pg_roles`、`pg_description`、`pg_views`、`pg_get_viewdef`、`pg_index`、`pg_indexes`、`pg_get_indexdef`、psql `\di`/`\d` 的索引段、`current_database()`、`current_user`/`session_user`、`to_regtype`、`current_setting`/`set_config`、`psycopg2` dialect 下的 SQLAlchemy reflection |
@@ -130,6 +130,9 @@ schema comment 存在 `pg.schemas.comment`，通过 `pg_description`/
 - `COMMENT ON VIEW`
 - `GRANT`/`REVOKE ... ON SCHEMA public`；schema 权限不是 `USAGE`、`CREATE`
   或 `ALL`；跨 domain 的 `CREATE` 授权
+- 针对其他 database、public 域 database、跨域 grantee 或带 `WITH GRANT OPTION`
+  的 `GRANT`/`REVOKE ... ON DATABASE`；权限不是 `CONNECT`、`TEMPORARY`、`CREATE`
+  或 `ALL`
 - `SET LOCAL search_path` / `SET LOCAL SCHEMA`；请使用 `SET search_path`，
   它作用于连接的后续语句
 - DDL 里的 `STORED AS` / `LOCATION`（改用 `WITH (file_format = ...)`）

@@ -159,6 +159,20 @@ DROP VIEW large_orders;
 `ALTER TABLE ... OWNER TO` 可以把表或视图转给同域的其他启用用户；当前 owner
 或空间管理员可以执行转交。
 
+表或视图可以通过 `ALTER TABLE <relation> SET SCHEMA <schema>` 在 schema 之间
+移动（视图同样使用该语句）：
+
+```sql
+ALTER TABLE orders SET SCHEMA analytics;
+ALTER TABLE analytics.high_orders SET SCHEMA marts;
+```
+
+需要拥有该关系（或属于其所在域的空间管理员）并且对目标 schema 有 `CREATE`
+权限。目标 schema 必须存在，且不能已有同名关系；缺失关系遵循 `IF EXISTS`。
+物理数据路径不会改变，与 PostgreSQL 只改目录名的语义一致。在 `public` 与自定义
+schema 之间移动还会改变哪些引擎能看到该表（`public` 与 Spark/Flink 共享），且该
+操作参与事务块。
+
 ## DROP TABLE
 
 ```sql

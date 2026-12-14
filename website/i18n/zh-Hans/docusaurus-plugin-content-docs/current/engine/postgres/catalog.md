@@ -193,6 +193,7 @@ DROP SCHEMA IF EXISTS marts;
 - `CREATE SCHEMA AUTHORIZATION` 和 `ALTER SCHEMA ... OWNER TO` 设置 schema owner。`--rbac` 下角色必须存在，且当前用户必须能 `SET ROLE` 到该角色；没有 `--rbac` 时接受该名称。
 - `DROP SCHEMA` 只接受空 schema。`DROP SCHEMA ... CASCADE` 先删除 schema 内所有表和视图，再删除 schema。`DROP SCHEMA public` 和 `ALTER SCHEMA public` 返回 `0A000`；`COMMENT ON SCHEMA public` 存储为 namespace comment。
 - `ALTER SCHEMA ... RENAME TO` 只改目录。表数据仍保留 warehouse 中原路径（与 PostgreSQL 一致：rename schema 不搬文件）。
+- `ALTER TABLE <relation> SET SCHEMA <schema>` 把单个表或视图移到其他 schema；需要该关系的所有权以及目标 schema 的 `CREATE` 权限，不改变物理表路径；跨越 `public` 时会同步更新其他引擎是否可见。见[DDL](ddl.md)。
 - schema 记录创建者和 domain。在它获得显式授权之前，namespace 读者拥有 `USAGE`，只有创建者或 domain 管理员可以在其中创建对象或删除它；`has_schema_privilege(schema, 'USAGE'|'CREATE')` 报告有效规则。
 - 显式 schema ACL 已支持：
 

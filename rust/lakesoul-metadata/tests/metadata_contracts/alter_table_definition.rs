@@ -64,6 +64,7 @@ fn schema_update(tag: &str) -> TableDefinitionUpdate {
             format!("hash-{tag}"),
         )),
         properties: None,
+        pg_schema: None,
     }
 }
 
@@ -91,6 +92,7 @@ async fn matching_definition_is_replaced_and_the_rest_kept() -> Result<()> {
             &TableDefinitionUpdate {
                 schema: None,
                 properties: Some(properties.clone()),
+                pg_schema: None,
             },
         )
         .await?;

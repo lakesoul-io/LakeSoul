@@ -725,6 +725,38 @@ pub enum SchemaAclChange {
     },
 }
 
+/// One atomic database (namespace) ACL mutation. A LakeSoul namespace is a
+/// PostgreSQL database, so `GRANT ... ON DATABASE` maps onto
+/// `namespace_acl`: `CREATE`/`ALL` map to `rw`; `CONNECT`/`TEMPORARY` map to
+/// `ro` (the same mapping `has_database_privilege` already reports).
+#[derive(Debug, Clone)]
+pub enum NamespaceAclChange {
+    Grant {
+        namespace: String,
+        grantee_domain: String,
+        grantee_kind: AclGranteeKind,
+        grantee: String,
+        privilege: Privilege,
+        granted_by: String,
+    },
+    Revoke {
+        namespace: String,
+        grantee_domain: String,
+        grantee_kind: AclGranteeKind,
+        grantee: String,
+        scope: AclRevokeScope,
+        granted_by: String,
+    },
+}
+
+impl NamespaceAclChange {
+    fn namespace(&self) -> &str {
+        match self {
+            Self::Grant { namespace, .. } | Self::Revoke { namespace, .. } => namespace,
+        }
+    }
+}
+
 impl SchemaAclChange {
     fn namespace(&self) -> &str {
         match self {
@@ -3591,6 +3623,179 @@ impl MetaDataClient {
                         granted_by,
                     )
                     .await?;
+                }
+            }
+        }
+
+        transaction.commit().await?;
+        Ok(())
+    }
+}
+
+impl MetaDataClient {
+    /// Apply database (namespace) ACL mutations atomically.
+    ///
+    /// Namespace rows are share-locked in name order. Public-domain
+    /// namespaces are open and take no ACL; every grantee must belong to the
+    /// namespace's own domain. A revoke never deletes the row: `none` hides
+    /// the namespace from a same-domain user, `ro` leaves read access.
+    pub async fn apply_namespace_acl_changes(
+        &self,
+        changes: &[NamespaceAclChange],
+    ) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut namespaces: Vec<&str> =
+            changes.iter().map(NamespaceAclChange::namespace).collect();
+        namespaces.sort_unstable();
+        namespaces.dedup();
+
+        let pooled = self.pooled_client();
+        let guard = pooled.lock().await;
+        let mut connection = guard.get(QueryType::RW).await?;
+        let transaction = connection.transaction().await?;
+
+        let mut domains: HashMap<String, String> = HashMap::new();
+        for namespace in namespaces {
+            let row = transaction
+                .query_opt(
+                    "select domain from namespace where namespace = $1::TEXT for share",
+                    &[&namespace],
+                )
+                .await?;
+            let Some(row) = row else {
+                transaction.rollback().await?;
+                return Err(LakeSoulMetaDataError::NotFound(format!(
+                    "database \"{namespace}\" does not exist"
+                )));
+            };
+            let domain: String = row.get(0);
+            if is_public_domain(&domain) {
+                transaction.rollback().await?;
+                return Err(LakeSoulMetaDataError::PermissionDenied(
+                    "public databases are open and take no ACL".to_string(),
+                ));
+            }
+            domains.insert(namespace.to_string(), domain);
+        }
+
+        for change in changes {
+            let namespace = change.namespace();
+            let domain = domains.get(namespace).ok_or_else(|| {
+                LakeSoulMetaDataError::Internal(format!(
+                    "database ACL change for unvalidated namespace {namespace}"
+                ))
+            })?;
+            let (grantee_domain, grantee_kind, grantee) = match change {
+                NamespaceAclChange::Grant {
+                    grantee_domain,
+                    grantee_kind,
+                    grantee,
+                    ..
+                }
+                | NamespaceAclChange::Revoke {
+                    grantee_domain,
+                    grantee_kind,
+                    grantee,
+                    ..
+                } => (grantee_domain, grantee_kind, grantee),
+            };
+            if grantee.is_empty() || grantee_domain.is_empty() {
+                transaction.rollback().await?;
+                return Err(LakeSoulMetaDataError::PermissionDenied(
+                    "an ACL grantee and its domain cannot be empty".to_string(),
+                ));
+            }
+            if *grantee_kind == AclGranteeKind::Domain
+                && (grantee != "*" || grantee_domain != domain)
+            {
+                transaction.rollback().await?;
+                return Err(LakeSoulMetaDataError::PermissionDenied(
+                    "a public grant applies to the database's own domain only"
+                        .to_string(),
+                ));
+            }
+            if grantee_domain != domain {
+                transaction.rollback().await?;
+                return Err(LakeSoulMetaDataError::PermissionDenied(
+                    "a database grant must be in the database's domain".to_string(),
+                ));
+            }
+            match change {
+                NamespaceAclChange::Grant {
+                    privilege,
+                    granted_by,
+                    ..
+                } => {
+                    if *privilege == Privilege::None {
+                        transaction.rollback().await?;
+                        return Err(LakeSoulMetaDataError::PermissionDenied(
+                            "a grant must be ro or rw".to_string(),
+                        ));
+                    }
+                    transaction
+                        .execute(
+                            "insert into namespace_acl \
+                               (namespace, grantee_domain, grantee_kind, grantee, \
+                                privilege, granted_by) \
+                             values ($1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT, \
+                                     $5::TEXT, $6::TEXT) \
+                             on conflict \
+                                 (namespace, grantee_domain, grantee_kind, grantee) \
+                             do update set \
+                                 privilege = case \
+                                     when excluded.privilege = 'rw' then 'rw' \
+                                     when namespace_acl.privilege = 'rw' then 'rw' \
+                                     else 'ro' \
+                                 end, \
+                                 granted_by = excluded.granted_by, \
+                                 updated_at = now()",
+                            &[
+                                &namespace,
+                                grantee_domain,
+                                &grantee_kind.as_str(),
+                                grantee,
+                                &privilege.as_str(),
+                                granted_by,
+                            ],
+                        )
+                        .await?;
+                }
+                NamespaceAclChange::Revoke {
+                    scope, granted_by, ..
+                } => {
+                    let initial = match scope {
+                        AclRevokeScope::All | AclRevokeScope::Read => "none",
+                        AclRevokeScope::Write => "ro",
+                    };
+                    transaction
+                        .execute(
+                            "insert into namespace_acl \
+                               (namespace, grantee_domain, grantee_kind, grantee, \
+                                privilege, granted_by) \
+                             values ($1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT, \
+                                     $5::TEXT, $6::TEXT) \
+                             on conflict \
+                                 (namespace, grantee_domain, grantee_kind, grantee) \
+                             do update set \
+                                 privilege = case \
+                                     when excluded.privilege = 'none' then 'none' \
+                                     when namespace_acl.privilege = 'none' then 'none' \
+                                     else 'ro' \
+                                 end, \
+                                 granted_by = excluded.granted_by, \
+                                 updated_at = now()",
+                            &[
+                                &namespace,
+                                grantee_domain,
+                                &grantee_kind.as_str(),
+                                grantee,
+                                &initial,
+                                granted_by,
+                            ],
+                        )
+                        .await?;
                 }
             }
         }

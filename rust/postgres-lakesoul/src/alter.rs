@@ -635,6 +635,7 @@ pub(crate) fn plan_alter(
         schema: (schema != current).then(|| schema_to_metadata_parts(&schema)),
         properties: (properties != original_properties)
             .then(|| serde_json::Value::Object(properties)),
+        pg_schema: None,
     };
     Ok((update, notices))
 }

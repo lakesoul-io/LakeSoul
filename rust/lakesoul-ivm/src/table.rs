@@ -926,6 +926,7 @@ impl IvmTable {
             let update = TableDefinitionUpdate {
                 schema: Some(schema_to_metadata_parts(&schema)),
                 properties: None,
+                pg_schema: None,
             };
             match Box::pin(client.alter_table_definition(&info, &update)).await {
                 Ok(()) => {
@@ -2914,6 +2915,7 @@ mod epoch_column_tests {
                 &TableDefinitionUpdate {
                     schema: Some(schema_to_metadata_parts(&widened)),
                     properties: None,
+                    pg_schema: None,
                 },
             )
             .await
