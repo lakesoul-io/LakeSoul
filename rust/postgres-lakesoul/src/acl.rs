@@ -622,6 +622,86 @@ fn schema_write_domain_allows(acl: &PgAclSession, access: &SchemaAccess) -> bool
     }
 }
 
+/// A schema's effective access while a block has staged owner/rename/create
+/// changes. `None` means the block has no opinion and the published ACL view
+/// is authoritative; `Some(None)` means the block made the schema disappear.
+fn pending_schema_access(
+    session: &SessionContext,
+    namespace: &str,
+    schema: &str,
+) -> Option<Option<SchemaAccess>> {
+    let schemas = crate::schema_catalog::schema_catalog(session)?;
+    if !schemas.is_pending(schema) {
+        return None;
+    }
+    let acl = pg_acl(session)?;
+    let view = acl.view();
+    let namespace_access = view.namespace_access(namespace)?;
+    let Some(entry) = schemas.pending_entry(schema) else {
+        return Some(None);
+    };
+    let user = crate::policy_rules::policy_session(session)
+        .map(|policy| policy.current_user())
+        .unwrap_or_default();
+    let same_domain = entry.is_public()
+        || acl
+            .cluster_domain
+            .as_deref()
+            .is_none_or(|cluster| entry.domain == cluster);
+    let owner = same_domain && !entry.creator.is_empty() && entry.creator == user;
+    let admin = view.is_domain_admin(&entry.domain);
+    // Published explicit grants survive a staged owner/comment change; a
+    // schema created inside the block has none yet (legacy rules).
+    let published = view.schema_access(namespace, schema);
+    let explicit = published.as_ref().is_some_and(|access| access.explicit);
+    let usage_granted = published
+        .as_ref()
+        .is_some_and(|access| access.usage_granted);
+    let create_granted = published
+        .as_ref()
+        .is_some_and(|access| access.create_granted);
+    let usage_grant_option = published
+        .as_ref()
+        .is_some_and(|access| access.usage_grant_option);
+    let create_grant_option = published
+        .as_ref()
+        .is_some_and(|access| access.create_grant_option);
+    let schema_grants = published
+        .as_ref()
+        .map(|access| access.schema_grants.clone())
+        .unwrap_or_default();
+    let privileged = owner || admin;
+    let can_use = if explicit && !privileged && !entry.is_public() {
+        namespace_access.privilege.can_read() && usage_granted
+    } else {
+        namespace_access.privilege.can_read()
+    };
+    let can_create = if entry.is_public() {
+        namespace_access.privilege.can_write()
+    } else if explicit {
+        same_domain
+            && (privileged || (create_granted && namespace_access.privilege.can_write()))
+    } else {
+        same_domain && privileged
+    };
+    Some(Some(SchemaAccess {
+        namespace: namespace.to_string(),
+        schema: schema.to_string(),
+        domain: entry.domain,
+        creator: entry.creator,
+        owner,
+        admin,
+        can_use,
+        can_create,
+        explicit,
+        usage_granted,
+        create_granted,
+        usage_grant_option,
+        create_grant_option,
+        schema_grants,
+    }))
+}
+
 /// Require that the user may create objects in a PostgreSQL schema.
 ///
 /// `public` keeps the namespace-write rule. A custom schema is created by its
@@ -637,6 +717,24 @@ pub(crate) fn require_schema_create(
     };
     if schema.eq_ignore_ascii_case(lakesoul_metadata::PUBLIC_PG_SCHEMA) {
         return require_namespace_write(session, namespace);
+    }
+    if let Some(pending) = pending_schema_access(session, namespace, schema) {
+        let Some(access) = pending else {
+            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".to_string(),
+                "3F000".to_string(),
+                format!("schema \"{schema}\" does not exist"),
+            ))));
+        };
+        return if access.can_create && schema_write_domain_allows(&acl, &access) {
+            Ok(())
+        } else {
+            Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".to_string(),
+                INSUFFICIENT_PRIVILEGE.to_string(),
+                format!("permission denied for schema {schema}"),
+            ))))
+        };
     }
     // Resolve existence first: a missing schema is 3F000, while an existing
     // schema the ACL view has not refreshed yet is a permission decision.
@@ -684,6 +782,24 @@ pub(crate) fn require_schema_ddl(
             "0A000",
             "cannot drop the public schema".to_string(),
         ));
+    }
+    if let Some(pending) = pending_schema_access(session, namespace, schema) {
+        let Some(access) = pending else {
+            return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".to_string(),
+                "3F000".to_string(),
+                format!("schema \"{schema}\" does not exist"),
+            ))));
+        };
+        return if access.can_ddl() && schema_write_domain_allows(&acl, &access) {
+            Ok(())
+        } else {
+            Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".to_string(),
+                INSUFFICIENT_PRIVILEGE.to_string(),
+                format!("permission denied for schema {schema}"),
+            ))))
+        };
     }
     let view = acl.view();
     let Some(access) = view.schema_access(namespace, schema) else {

@@ -21,14 +21,15 @@ transaction. `ROLLBACK` deletes the staged files.
 
 - `BEGIN` / `COMMIT` / `ROLLBACK` are accepted. Reads inside a block see the
   published snapshot plus that block's staged writes.
-- `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`, `CREATE SCHEMA` and
-  `DROP SCHEMA` are staged in a block and published by `COMMIT` in the same
-  metadata transaction as the block's data writes. A peer sees nothing before
-  the commit, and `ROLLBACK` leaves no table, schema or file behind. A
-  `CREATE TABLE` is immediately usable by later statements of the same block,
-  including a schema created earlier in that block. `DROP SCHEMA` accepts only
-  empty schemas and checks the block's pending tables and views as well as
-  published metadata.
+- Table and schema DDL (`CREATE`/`DROP`/`ALTER TABLE`, `CREATE SCHEMA`,
+  `ALTER SCHEMA`, `COMMENT ON SCHEMA` and `DROP SCHEMA`) is staged in a block
+  and published by `COMMIT` in the same metadata transaction as the block's
+  data writes. A peer sees nothing before the commit, and `ROLLBACK` leaves no
+  table, schema or file behind. A `CREATE TABLE` is immediately usable by
+  later statements of the same block, including a schema created earlier in
+  that block. `DROP SCHEMA` accepts only empty schemas unless `CASCADE` drops
+  their tables and views; both forms check the block's pending objects as well
+  as published metadata.
 - `SAVEPOINT`, `RELEASE SAVEPOINT` and `ROLLBACK TO SAVEPOINT` are supported.
   A savepoint captures the block's staged data, table DDL and schema DDL;
   `ROLLBACK TO SAVEPOINT` discards the changes after it and recovers a failed

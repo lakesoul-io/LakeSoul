@@ -90,8 +90,8 @@ your_project:
   `generate_schema_name`。
 - `create_schema`、`list_schemas` 和 `check_schema_exists` 使用服务端的 schema
   registry，因此空 schema 对每个线程的连接都可见。
-- `drop_schema` 只能删除空 schema；非空 schema 需要先清空
-  （未实现 `DROP SCHEMA CASCADE`）。
+- `drop_schema` 使用 `DROP SCHEMA ... CASCADE`，因此残留模型、视图或旧 relation
+  的 schema 可以直接清理。
 - 未限定的模型和 source 名称会按会话 `search_path` 解析。若某个模型必须
   与连接 path 无关地访问另一个 schema，仍建议显式写 schema 限定名。
 - ACL、GRANT 和行策略按 `(namespace, schema, table)` 解析，因此 `public.t` 与

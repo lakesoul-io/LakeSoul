@@ -110,6 +110,7 @@ lakesoul background_maintenance \
 | `--partitions-per-tick` | `100` | Maximum distinct partitions processed per cleanup tick |
 | `--partition-ttl` | off | Also drop partitions whose table property `partition.ttl` has expired |
 | `--compaction-discovery` | `ivm` | `ivm` maintains expanded mirror views (heads, snapshot refs, file ops, readiness, active files) incrementally and reads candidates from them; `sql` replays the mirror JSON in one full scan per tick. Any IVM failure falls back to `sql`, then to per-partition discovery |
+| `--cleanup-discovery` | `ivm` | Partition-cleanup discovery backend: `ivm` maintains per-partition timestamp aggregates over the mirror incrementally; `sql` scans the mirror stats per tick; `legacy` scans and plans against source PostgreSQL directly. Any failure falls back to the next backend |
 | `--shadow` | off | Preview cleanup decisions and skip compaction; no metadata or objects change |
 | `--metrics-addr` | — | Prometheus listener (`LAKESOUL_MAINTENANCE_METRICS_ADDR`) |
 | `--discovery` | inferred | `static` or `kubernetes`; inferred from `--distributed-workers` |
@@ -166,6 +167,13 @@ queue row; a failed delete leaves the row queued for the next tick.
 history window that precede a qualifying `UpdateCommit` or `CompactionCommit`.
 In the same transaction the cleaner enqueues eligible file paths and removes
 the retired metadata. Existing discard rows keep their original timestamps.
+Candidates and plans are computed from the metadata mirror selected by
+`--cleanup-discovery`: the IVM backend maintains oldest/latest/replacement
+timestamp aggregates per partition incrementally and evaluates the retention
+windows against them each tick, then reads the candidate partition's version
+log from the mirror. Applying a plan revalidates it against source PostgreSQL
+in the same transaction, so mirror lag can only cause a replan. The mirror
+tables' own cleanup still runs on the source-PG path.
 
 **Partition TTL.** With `--partition-ttl`, a partition whose latest version is
 older than its table property `partition.ttl` (days) is dropped as a whole.
@@ -196,6 +204,57 @@ Rust cleaner and the Flink async clean service against the same discard queue
 at the same time; choose one cleaner per database. See
 [Async clean service](../../operations/async-clean-service.md) for the Flink
 job.
+
+## Discovery cost at scale
+
+Both discovery loops maintain their mirror aggregates incrementally, so a
+tick's cost tracks the change since the last tick rather than the total
+mirror size. The measurements below are from local bench runs (test-fast
+build, local filesystem, December 2026); each round applies one small
+delta — one appended commit for compaction, one new partition version for
+cleanup — and measures refresh plus scan.
+
+Compaction discovery (10,000 partitions × 20 commits × 5 ops, about 1M
+active files; delta = 1 appended commit):
+
+| Mode | Incremental refresh | Full SQL replay |
+| --- | --- | --- |
+| Disk cache off | ~6.0 s | ~1.1 s |
+| Disk cache on (`LAKESOUL_CACHE`, the Helm default) | ~3.5 s | ~1.1 s |
+
+Cleanup discovery (mirror `partition_info` rows; delta = 1 new version in
+one partition):
+
+| Mirror rows | IVM, no delta | IVM, 1-partition delta | SQL scan, no delta | SQL scan, delta |
+| --- | --- | --- | --- | --- |
+| 200k (10k × 20) | 137 ms | 1.20 s | 144 ms | 113 ms |
+| 1M (10k × 100) | 115 ms | 1.83 s | 492 ms | 474 ms |
+
+Reading these numbers:
+
+- Rows scanned and written per incremental round are constant
+  (compaction: 1,875 scanned / 840 written at every scale measured),
+  independent of mirror size. The full replay scans all 1,000,010 rows.
+- IVM refresh time depends on the delta size plus a fixed per-refresh
+  overhead (a zero-delta tick costs ~130 ms at any mirror size, for both
+  loops). Growing the clean mirror 5× (200k → 1M rows) raised the delta
+  refresh only ~1.5× (1.20 s → 1.83 s), while the SQL scan grew ~3.4×.
+- At 1M rows on local disk a full SQL replay/scan is still cheaper
+  wall-clock than one IVM refresh. The IVM advantage is bounded IO per
+  tick: on remote object storage the SQL backend re-reads the whole
+  mirror JSON every tick, so its cost grows linearly with total
+  metadata, while the IVM cost stays near-constant as the mirror grows.
+- Enabling the disk cache roughly halves the compaction refresh. The
+  Helm chart does this by default via the cache PVC (see
+  `backgroundMaintenance.cache`). With the cache on, the first round
+  after bootstrap also builds pk-locator indexes for new files;
+  steady-state rounds are stable (compaction: ~3.3–3.5 s at 1M rows
+  across rounds 1–4). At 2M active files the cache-on refresh is
+  ~6.9 s against a ~2.1 s replay: rows scanned stay constant, but
+  locator take cost grows mildly with file size, so the wall-clock
+  crossover against a local full scan is at larger mirrors than
+  1–2M rows. The crossover arrives much earlier against remote
+  object storage, where the replay re-reads the whole mirror.
 
 ## Sizing the retention windows
 

@@ -28,7 +28,7 @@ covered today.
 | Area | Statements |
 | --- | --- |
 | Queries | `SELECT` with joins, aggregates, windows, CTEs, `UNION`/`INTERSECT`/`EXCEPT`, subqueries |
-| DDL | `CREATE DATABASE [IF NOT EXISTS]` for LakeSoul namespaces, `CREATE SCHEMA [IF NOT EXISTS]`, `DROP SCHEMA [IF EXISTS]` for empty schemas, `CREATE TABLE`, `CREATE TABLE AS`, session-local `CREATE TEMP TABLE [AS]`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW ... AS`, `DROP TABLE`/`DROP VIEW`, view rename, `ALTER TABLE` schema evolution (add/widen columns, `SET`/`RESET` supported options), `COMMENT ON TABLE/COLUMN`, `CREATE TABLE ... COMMENT`, `ADD COLUMN ... COMMENT`, `CREATE INDEX` for vector/text declarations, `DROP INDEX`, `REINDEX TABLE`/`REINDEX INDEX`, primary keys, `PARTITIONED BY`, `WITH (...)` |
+| DDL | `CREATE DATABASE [IF NOT EXISTS]` for LakeSoul namespaces, `CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION]`, `DROP SCHEMA [IF EXISTS] [CASCADE]`, `ALTER SCHEMA ... RENAME/OWNER TO`, `COMMENT ON SCHEMA`, `CREATE TABLE`, `CREATE TABLE AS`, session-local `CREATE TEMP TABLE [AS]`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW ... AS`, `DROP TABLE`/`DROP VIEW`, view rename, `ALTER TABLE` schema evolution (add/widen columns, `SET`/`RESET` supported options), `COMMENT ON TABLE/COLUMN`, `CREATE TABLE ... COMMENT`, `ADD COLUMN ... COMMENT`, `CREATE INDEX` for vector/text declarations, `DROP INDEX`, `REINDEX TABLE`/`REINDEX INDEX`, primary keys, `PARTITIONED BY`, `WITH (...)` |
 | Writes | `INSERT ... VALUES` and `INSERT ... SELECT` (both with `RETURNING *`/column references), `COPY ... FROM STDIN` (TEXT, CSV and binary) and `COPY ... TO STDOUT` (TEXT, CSV and binary), `UPDATE` on primary-key tables (CDC writes a tombstone plus a new row version), the single-source equality form of `UPDATE ... FROM` that dbt snapshots use (other shapes are refused), `DELETE` (CDC tombstone, partition clear or partition rewrite) and `TRUNCATE` (including `PARTITION (...)`), `ON CONFLICT DO NOTHING`, general `ON CONFLICT ... DO UPDATE` (partial column lists, expressions and conflict `WHERE`) |
 | Security | Row-level security (`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`), `CREATE`/`ALTER`/`DROP POLICY`, column-level `GRANT`/`REVOKE`, `pg_policy`/`pg_policies`, `pg_class.relacl`, `information_schema.table_privileges`/`column_privileges` and the `has_*_privilege` functions; requires `--rbac` |
 | Subscriptions | `CREATE SUBSCRIPTION`, `ALTER SUBSCRIPTION ... ENABLE/DISABLE`, `DROP SUBSCRIPTION` for logical replication into a LakeSoul CDC table |
@@ -48,9 +48,10 @@ paragraphs below record compatibility details.
 
 `public` is the shared Spark/Flink layer. Other PostgreSQL schemas are
 PostgreSQL-only groupings inside the same LakeSoul namespace; Spark, Flink and
-the S3 path do not see their tables. `CREATE SCHEMA` and `DROP SCHEMA`
-participate in explicit transaction blocks. `DROP SCHEMA` accepts only empty
-schemas and does not implement `CASCADE`. ACLs, grants and row policies are
+the S3 path do not see their tables. Schema create, rename, owner changes,
+comments and drops participate in explicit transaction blocks. `DROP SCHEMA`
+accepts only empty schemas unless `CASCADE` drops its tables and views first.
+ACLs, grants and row policies are
 resolved per `(namespace, schema, table)`, so same-named public and custom
 relations have independent access rules. Index declarations, `REINDEX` and
 index maintenance use the table identity the catalog resolved, so a vector or
@@ -65,7 +66,9 @@ view names. Table comments are stored in
 metadata `spark_comment`, so Spark, Flink and Presto see the same comments as
 PostgreSQL. `COMMENT ON TABLE`/`COLUMN`, `CREATE TABLE ... COMMENT` and
 `ADD COLUMN ... COMMENT` write them; `col_description` and `obj_description`
-read them. View and schema comments are not stored. Relation and schema names
+read them. Schema comments are stored in `pg.schemas.comment` and exposed by
+`pg_description`/`obj_description`; view comments are not stored. Relation and
+schema names
 may not contain `.` (it would make `schema.table` keys ambiguous), and schema
 names starting with `pg_` are reserved.
 
@@ -85,12 +88,16 @@ another engine keeps its default name; drop and recreate it to choose one.
 Removing a text declaration with `ALTER TABLE ... SET (text_index_columns =
 '[]')` does not delete its files; use `DROP INDEX`.
 
-A custom schema records the creating user and domain. Namespace readers may
-use it, but only its owner or a domain administrator may create objects in it
-or drop it; `has_schema_privilege(schema, 'USAGE'|'CREATE')` reports that rule.
-`public` keeps the namespace-write rule. Explicit `GRANT`/`REVOKE ON SCHEMA`
-is not modeled. `DROP SCHEMA ... CASCADE`, `ALTER SCHEMA` and
-`COMMENT ON SCHEMA` are refused with `0A000`; empty the schema first.
+A custom schema records the creating user and domain. Until it receives an
+explicit grant, namespace readers may use it, but only its owner or a domain
+administrator may create objects in it or drop it. Explicit
+`GRANT`/`REVOKE ON SCHEMA` (`USAGE`/`CREATE`, `WITH GRANT OPTION`,
+`CASCADE`/`RESTRICT`) then replaces that default per grantee; the first
+grant materializes the legacy default as a domain-wide `USAGE` row.
+`has_schema_privilege(schema, 'USAGE'|'CREATE')` reports the effective rule.
+`public` keeps the namespace-write rule and takes no schema ACL.
+`ALTER SCHEMA ... RENAME TO` changes only the catalog; table
+data keeps its existing warehouse path.
 `SET search_path` / `SET SCHEMA` resolve unqualified relation names the way
 PostgreSQL does: `pg_temp`, then `pg_catalog` (unless the path places it
 explicitly), then the path. Unqualified `CREATE TABLE`/`CREATE VIEW` targets use
@@ -143,11 +150,9 @@ These return SQLSTATE `0A000` rather than being silently ignored:
 - btree/hash/GiST/BRIN indexes, expression, multi-column and partial indexes,
   `REINDEX SCHEMA/DATABASE` and `ALTER INDEX ... RENAME`; use `REINDEX TABLE`
   or `REINDEX INDEX` for the declared vector/text indexes
-- `CREATE SCHEMA AUTHORIZATION`, `DROP SCHEMA ... CASCADE`, `ALTER SCHEMA`,
-  `COMMENT ON SCHEMA` and `COMMENT ON VIEW`; empty the schema with
-  `DROP TABLE`/`DROP VIEW` first
-- `GRANT`/`REVOKE ... ON SCHEMA`; schema access follows its creator/domain and
-  the namespace privilege
+- `COMMENT ON VIEW`
+- `GRANT`/`REVOKE ... ON SCHEMA public`; privileges other than `USAGE`,
+  `CREATE` and `ALL` on a schema; a cross-domain `CREATE` grant
 - `SET LOCAL search_path` / `SET LOCAL SCHEMA`; use `SET search_path`, which
   applies to the rest of the connection
 - `STORED AS` / `LOCATION` in DDL (use `WITH (file_format = ...)`)

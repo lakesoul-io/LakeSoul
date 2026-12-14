@@ -370,6 +370,79 @@ def seed_mirror(catalog: LakeSoulCatalog, mirror: dict, table_name: str) -> None
     )
 
 
+def seed_synthetic_mirror(mirror, spec: dict) -> None:
+    """Replicate hand-inserted PG metadata into the mirror tables.
+
+    The update-commit scenario inserts its metadata directly into
+    source PG; mirror-based cleanup discovery needs the same rows in
+    ``lakesoul_meta`` (what the production sync loop would land).
+    """
+    table_id = spec["table_id"]
+    partition_desc = spec["partition_desc"]
+    write_rows(
+        mirror["table_info"],
+        [
+            {
+                "table_id": table_id,
+                "table_namespace": "default",
+                "table_name": spec["table_name"],
+                "table_path": spec["table_path"],
+                "table_schema": "[]",
+                "properties": "{}",
+                "partitions": ";",
+                "domain": "public",
+                "rowKinds": "insert",
+            }
+        ],
+    )
+    write_rows(
+        mirror["data_commit_info"],
+        [
+            {
+                "table_id": table_id,
+                "partition_desc": partition_desc,
+                "commit_id": commit["commit_id"],
+                "file_ops": json.dumps(
+                    [
+                        {
+                            "path": path,
+                            "file_op": op,
+                            "size": 1,
+                            "file_exist_cols": "id",
+                        }
+                        for path, op in commit["ops"]
+                    ]
+                ),
+                "commit_op": commit["commit_op"],
+                "committed": True,
+                "timestamp": commit["timestamp"],
+                "domain": "public",
+                "pinned": False,
+                "rowKinds": "insert",
+            }
+            for commit in spec["commits"]
+        ],
+    )
+    write_rows(
+        mirror["partition_info"],
+        [
+            {
+                "table_id": table_id,
+                "partition_desc": partition_desc,
+                "version": partition["version"],
+                "commit_op": partition["commit_op"],
+                "timestamp": partition["timestamp"],
+                "snapshot": json.dumps([partition["commit_id"]]),
+                "domain": "public",
+                "pinned": False,
+                "rowKinds": "insert",
+            }
+            for partition in spec["partitions"]
+        ],
+    )
+    log(f"mirrored synthetic table {table_id} for update-commit scenario")
+
+
 def build_catalog() -> LakeSoulCatalog:
     return LakeSoulCatalog(
         pg_url=PG_URL,
@@ -449,6 +522,47 @@ def assert_ivm_views_registered() -> None:
             f"expected at least {len(IVM_VIEW_TABLES)} registered IVM views, found {views}"
         )
     log(f"IVM discovery views registered: {views}")
+
+
+CLEAN_READY_LINE = "IVM cleanup discovery views are ready"
+CLEAN_UNAVAILABLE_LINE = "IVM cleanup discovery unavailable"
+CLEAN_VIEW_TABLES = (
+    "clean_versions",
+    "clean_oldest",
+    "clean_latest",
+    "clean_replaced",
+    "clean_unknown",
+)
+
+
+def wait_clean_discovery_ready(maintenance, timeout: float = 120.0) -> None:
+    """Cleanup discovery must also come up on the IVM path, not fall back."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if maintenance.poll() is not None:
+            fail(f"maintenance exited with {maintenance.returncode}")
+        text = read_log("maintenance")
+        if CLEAN_UNAVAILABLE_LINE in text:
+            fail("IVM cleanup discovery fell back to the mirror SQL scan")
+        if CLEAN_READY_LINE in text:
+            log("IVM cleanup discovery views are ready")
+            return
+        time.sleep(0.5)
+    fail(f"maintenance log never reported cleanup IVM readiness within {timeout}s")
+
+
+def assert_clean_views_registered() -> None:
+    names = ", ".join(f"'{name}'" for name in CLEAN_VIEW_TABLES)
+    tables = int(
+        psql(
+            "select count(*) from table_info "
+            "where table_namespace = 'lakesoul_meta' "
+            f"and table_name in ({names});"
+        )
+    )
+    if tables != len(CLEAN_VIEW_TABLES):
+        fail(f"expected {len(CLEAN_VIEW_TABLES)} clean_* view tables, found {tables}")
+    log(f"IVM cleanup discovery views registered: {tables}")
 
 
 def s3_store():
@@ -871,6 +985,7 @@ def scenario_mirror_lag_compaction(catalog, mirror, maintenance) -> dict:
             "name": name,
             "table": table,
             "base": base,
+            "mirror": mirror,
             "initial_files": initial_files,
             "carried_commits": carried_commits,
             "append_paths": append_paths,
@@ -895,6 +1010,7 @@ def scenario_clean_anchor_with_appends(catalog, ctx: dict) -> None:
     """
     table = ctx["table"]
     base = ctx["base"]
+    mirror = ctx["mirror"]
     head_version = ctx["head_version"]
     head_snapshot = ctx["head_snapshot"]
     carried_commits = ctx["carried_commits"]
@@ -903,12 +1019,32 @@ def scenario_clean_anchor_with_appends(catalog, ctx: dict) -> None:
     compaction_commit = head_snapshot[0]
     pg_now_ms = "(extract(epoch from clock_timestamp()) * 1000)::bigint"
 
+    # The mirror is frozen at the lag version from the previous
+    # scenario; catch it up to the published head first (what the
+    # sync loop would land), then age on both sides.
+    seed_mirror(catalog, mirror, ctx["name"])
+
     # Age every version before the anchor beyond the 24h history window.  The
     # carried append has no partition row of its own in the anchor snapshot;
     # deleting its version row must not delete its commit or files.
     psql(
         f"update partition_info set timestamp={pg_now_ms}-172800000 "
         f"where table_id='{table.id}' and version<{head_version}"
+    )
+    aged_ms = int(time.time() * 1000) - 172_800_000
+    mirror_rows = (
+        catalog.table("partition_info", namespace="lakesoul_meta")
+        .scan()
+        .to_arrow_table()
+        .to_pylist()
+    )
+    write_rows(
+        mirror["partition_info"],
+        [
+            {**row, "timestamp": aged_ms, "rowKinds": "insert"}
+            for row in mirror_rows
+            if row["table_id"] == table.id and row["version"] < head_version
+        ],
     )
 
     def old_versions_gone() -> bool:
@@ -1133,6 +1269,8 @@ def run() -> None:
         )
         wait_ivm_discovery_ready(maintenance)
         assert_ivm_views_registered()
+        wait_clean_discovery_ready(maintenance)
+        assert_clean_views_registered()
 
         deadline = time.time() + TIMEOUT
         compactions = 0
@@ -1219,12 +1357,14 @@ def run() -> None:
         scenario_protected_discard(catalog, mirror, use_tag=True)
         scenario_protected_discard(catalog, mirror, use_tag=False)
         # Age the old version beyond the cleaner's 24-hour history window.
-        # Source-PG discovery reads both versions directly; no Flink broadcast.
+        # The scenario writes source PG directly; mirror_seed replicates
+        # the same rows so mirror-based cleanup discovery can see them.
         scenarios.scenario_update_commit(
             execute_sql=psql,
             warehouse=WAREHOUSE,
             wait_for_broadcast=False,
             history_age_ms=2 * 86_400_000,
+            mirror_seed=lambda spec: seed_synthetic_mirror(mirror, spec),
         )
         for file_format in ("parquet", "vortex", "vortex-compact"):
             scenario_blob(catalog, mirror, file_format)

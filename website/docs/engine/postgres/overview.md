@@ -111,7 +111,7 @@ for the metadata database and the first table.
 | Area | Support |
 | --- | --- |
 | **Connectivity** | PostgreSQL wire protocol, simple and extended query protocol, `pg_catalog`, `psql \d` |
-| **DDL** | `CREATE DATABASE [IF NOT EXISTS]`, `CREATE SCHEMA [IF NOT EXISTS]`, `DROP SCHEMA` for empty schemas, `CREATE TABLE`/`CREATE TABLE AS`/`CREATE VIEW`, `DROP TABLE`/`DROP VIEW`, `CREATE INDEX` for vector/text indexes, `REINDEX TABLE`, primary keys, `PARTITIONED BY`, `WITH (...)` options |
+| **DDL** | `CREATE DATABASE [IF NOT EXISTS]`, `CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION]`, `DROP SCHEMA [CASCADE]`, `ALTER SCHEMA ... RENAME/OWNER TO`, `COMMENT ON SCHEMA`, `CREATE TABLE`/`CREATE TABLE AS`/`CREATE VIEW`, `DROP TABLE`/`DROP VIEW`, `CREATE INDEX` for vector/text indexes, `REINDEX TABLE`, primary keys, `PARTITIONED BY`, `WITH (...)` options |
 | **Writes** | `INSERT ... VALUES` (including `RETURNING`), `INSERT ... SELECT`, `COPY ... FROM STDIN`, `UPDATE` on primary-key tables (CDC writes a tombstone plus a new row), `DELETE` (CDC tombstones, partition clears and rewrites), `TRUNCATE` (including `PARTITION (...)`), `ON CONFLICT DO NOTHING`, general `ON CONFLICT ... DO UPDATE` (partial columns, expressions and conflict `WHERE`) |
 | **Queries** | The DataFusion SQL surface, including joins, aggregates, windows, CTEs and set operations |
 | **Search** | pgvector-compatible vector operators, `text_score` for BM25 |
@@ -124,7 +124,7 @@ for the metadata database and the first table.
 ## What does not
 
 `COPY ... TO` a file, `COPY ... FROM` a file, `DROP DATABASE`,
-`DROP SCHEMA ... CASCADE`, `DELETE ... USING`, non-`READ COMMITTED` isolation,
+`DELETE ... USING`, non-`READ COMMITTED` isolation,
 and writes inside a multi-statement simple-query batch are refused with SQLSTATE
 `0A000`. Writes inside an explicit block use deferred publication; a non-CDC
 `DELETE` rewrite and `TRUNCATE` are refused there in Phase 1. See the

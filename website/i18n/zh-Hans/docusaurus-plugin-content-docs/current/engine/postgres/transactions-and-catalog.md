@@ -16,11 +16,13 @@ SPDX-License-Identifier: Apache-2.0
 端点支持 **autocommit** 和显式事务块，可见性为 **READ COMMITTED**。事务块内的写入会先写文件，但直到 `COMMIT` 才发布元数据；其他连接在提交前看不到任何数据。`COMMIT` 在一个元数据事务中发布所有表的 staged 写入；`ROLLBACK` 删除 staged 文件。
 
 - 支持 `BEGIN` / `COMMIT` / `ROLLBACK`。块内读取会看到已发布快照加上本块已 staged 的写入。
-- `CREATE TABLE`、`DROP TABLE`、`ALTER TABLE`、`CREATE SCHEMA` 和
-  `DROP SCHEMA` 会在块内 staged，并在 `COMMIT` 时与数据写入在同一个元数据
-  事务中发布。提交前其他连接看不到；`ROLLBACK` 不会留下表、schema 或文件。
-  `CREATE TABLE` 之后的同块语句可以立即使用新表，也可以使用同块中先创建的
-  schema。`DROP SCHEMA` 只接受空 schema，并且同时检查块内暂存的表和视图。
+- 表和 schema DDL（`CREATE`/`DROP`/`ALTER TABLE`、`CREATE SCHEMA`、
+  `ALTER SCHEMA`、`COMMENT ON SCHEMA` 和 `DROP SCHEMA`）会在块内 staged，并在
+  `COMMIT` 时与数据写入在同一个元数据事务中发布。提交前其他连接看不到；
+  `ROLLBACK` 不会留下表、schema 或文件。`CREATE TABLE` 之后的同块语句可以
+  立即使用新表，也可以使用同块中先创建的 schema。`DROP SCHEMA` 只接受空
+  schema，除非用 `CASCADE` 先删除其中的表和视图；两种形式都会检查块内暂存
+  对象和已发布元数据。
 - 支持 `SAVEPOINT`、`RELEASE SAVEPOINT`、`ROLLBACK TO SAVEPOINT`。savepoint
   会记录本块已 staged 的数据、表 DDL 和 schema DDL；`ROLLBACK TO SAVEPOINT`
   丢弃其后的修改，并可从失败事务中恢复。

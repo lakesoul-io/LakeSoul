@@ -621,8 +621,12 @@ pub struct NamespaceAccess {
 ///
 /// `public` is implicit: it is synthesized from the namespace access and has
 /// no `pg.schemas` row. A custom schema is owned by its creator in the
-/// creator's domain; namespace readers may use it, but only the owner or a
-/// domain administrator may create objects in it or drop it.
+/// creator's domain. With no explicit `pg.schema_acl` rows the legacy rules
+/// apply: namespace readers may use it, but only the owner or a domain
+/// administrator may create objects in it or drop it. Once explicit rows
+/// exist, non-owner/non-admin access comes from those rows (the first grant
+/// materializes a domain-wide USAGE row preserving the legacy default).
+/// The namespace privilege remains an upper bound either way.
 #[derive(Debug, Clone)]
 pub struct SchemaAccess {
     pub namespace: String,
@@ -631,10 +635,22 @@ pub struct SchemaAccess {
     pub creator: String,
     pub owner: bool,
     pub admin: bool,
-    /// The session may see and use the schema (namespace read).
+    /// The session may see and use the schema.
     pub can_use: bool,
     /// The session may create objects in the schema.
     pub can_create: bool,
+    /// Explicit `pg.schema_acl` rows exist for this schema.
+    pub explicit: bool,
+    /// The session's explicit USAGE grant applies (before namespace capping).
+    pub usage_granted: bool,
+    /// The session's explicit CREATE grant applies (before namespace capping).
+    pub create_granted: bool,
+    /// `WITH GRANT OPTION` on the session's explicit USAGE grant.
+    pub usage_grant_option: bool,
+    /// `WITH GRANT OPTION` on the session's explicit CREATE grant.
+    pub create_grant_option: bool,
+    /// Every explicit schema ACL row, for `nspacl` reflection.
+    pub schema_grants: Vec<SchemaGrant>,
 }
 
 impl SchemaAccess {
@@ -642,8 +658,84 @@ impl SchemaAccess {
         is_public_domain(&self.domain)
     }
 
+    /// Schema DDL (drop/rename/owner/comment) requires ownership or domain
+    /// admin rights; an explicit CREATE grant is not enough.
     pub fn can_ddl(&self) -> bool {
-        self.can_create
+        self.owner || self.admin
+    }
+
+    /// Whether the session may delegate USAGE (owner/admin bypass included).
+    pub fn can_grant_usage(&self) -> bool {
+        self.can_ddl() || (self.usage_granted && self.usage_grant_option)
+    }
+
+    /// Whether the session may delegate CREATE (owner/admin bypass included).
+    pub fn can_grant_create(&self) -> bool {
+        self.can_ddl() || (self.create_granted && self.create_grant_option)
+    }
+}
+
+/// One explicit schema ACL row, kept for catalog reflection (`nspacl`).
+#[derive(Debug, Clone)]
+pub struct SchemaGrant {
+    pub grantee_domain: String,
+    pub grantee_kind: AclGranteeKind,
+    pub grantee: String,
+    pub usage: bool,
+    pub create_priv: bool,
+    pub usage_grant_option: bool,
+    pub create_grant_option: bool,
+    pub granted_by: String,
+    /// Whether this row applies to the user whose ACL view was loaded.
+    pub applies: bool,
+}
+
+/// One atomic schema ACL mutation, applied by
+/// [`MetaDataClient::apply_schema_acl_changes`].
+#[derive(Debug, Clone)]
+pub enum SchemaAclChange {
+    /// Grant USAGE and/or CREATE (additive, like PostgreSQL).
+    Grant {
+        namespace: String,
+        schema: String,
+        grantee_domain: String,
+        grantee_kind: AclGranteeKind,
+        grantee: String,
+        usage: bool,
+        create_priv: bool,
+        usage_grant_option: bool,
+        create_grant_option: bool,
+        granted_by: String,
+    },
+    /// Revoke USAGE and/or CREATE. `grant_option_only` removes only the
+    /// grant option(s). `cascade` also revokes grants the grantee issued.
+    Revoke {
+        namespace: String,
+        schema: String,
+        grantee_domain: String,
+        grantee_kind: AclGranteeKind,
+        grantee: String,
+        usage: bool,
+        create_priv: bool,
+        grant_option_only: bool,
+        cascade: bool,
+        /// The caller owns or administers the schema.
+        privileged: bool,
+        granted_by: String,
+    },
+}
+
+impl SchemaAclChange {
+    fn namespace(&self) -> &str {
+        match self {
+            Self::Grant { namespace, .. } | Self::Revoke { namespace, .. } => namespace,
+        }
+    }
+
+    fn schema(&self) -> &str {
+        match self {
+            Self::Grant { schema, .. } | Self::Revoke { schema, .. } => schema,
+        }
     }
 }
 
@@ -1046,6 +1138,55 @@ impl AclView {
                 &[],
             )
             .await?;
+        // Explicit schema ACL rows, grouped by (namespace, schema). A
+        // pre-migration database has no pg.schema_acl yet; treat that as
+        // "no explicit rows" instead of failing every ACL load.
+        let has_schema_acl: bool = connection
+            .query_one(
+                "select exists (
+                     select 1 from information_schema.tables
+                     where table_schema = 'pg' and table_name = 'schema_acl'
+                 )",
+                &[],
+            )
+            .await?
+            .get(0);
+        let mut schema_grant_map: HashMap<(String, String), Vec<SchemaGrant>> =
+            HashMap::new();
+        if has_schema_acl {
+            let grant_rows = connection
+                .query(
+                    "select schema_namespace, schema_name, grantee_domain,
+                            grantee_kind, grantee, usage, create_priv,
+                            usage_grant_option, create_grant_option, granted_by,
+                            (grantee_kind <> 'group'
+                             or lakesoul_user_is_role($1, grantee))
+                     from pg.schema_acl",
+                    &[&user],
+                )
+                .await?;
+            for row in &grant_rows {
+                let namespace: String = row.get(0);
+                let schema: String = row.get(1);
+                let grantee_domain: String = row.get(2);
+                let grantee_kind = AclGranteeKind::parse(&row.get::<_, String>(3));
+                let grantee: String = row.get(4);
+                schema_grant_map
+                    .entry((namespace, schema.to_ascii_lowercase()))
+                    .or_default()
+                    .push(SchemaGrant {
+                        grantee_domain,
+                        grantee_kind,
+                        grantee,
+                        usage: row.get(5),
+                        create_priv: row.get(6),
+                        usage_grant_option: row.get(7),
+                        create_grant_option: row.get(8),
+                        granted_by: row.get(9),
+                        applies: row.get(10),
+                    });
+            }
+        }
         let mut schemas = HashMap::with_capacity(schema_rows.len());
         for row in &schema_rows {
             let namespace: String = row.get(0);
@@ -1071,14 +1212,54 @@ impl AclView {
             let same_domain = domains.iter().any(|candidate| candidate == &domain);
             let owner = same_domain && !creator.is_empty() && creator == user;
             let admin = domain_admins.contains(&domain);
-            let can_use = namespace_access.privilege.can_read();
+            let key = (namespace.clone(), schema.to_ascii_lowercase());
+            let mut grants = schema_grant_map.remove(&key).unwrap_or_default();
+            for grant in &mut grants {
+                grant.applies = match grant.grantee_kind {
+                    AclGranteeKind::User => {
+                        grant.applies
+                            && domains.iter().any(|d| d == &grant.grantee_domain)
+                            && grant.grantee == user
+                    }
+                    AclGranteeKind::Domain => {
+                        same_domain
+                            && grant.grantee_domain == domain
+                            && grant.grantee == "*"
+                    }
+                    AclGranteeKind::Group => grant.applies,
+                };
+            }
+            let usage_granted = grants.iter().any(|grant| grant.applies && grant.usage);
+            let create_granted = grants
+                .iter()
+                .any(|grant| grant.applies && grant.create_priv);
+            let usage_grant_option = grants
+                .iter()
+                .any(|grant| grant.applies && grant.usage && grant.usage_grant_option);
+            let create_grant_option = grants.iter().any(|grant| {
+                grant.applies && grant.create_priv && grant.create_grant_option
+            });
+            // Public-domain schemas keep the namespace rules; explicit rows
+            // there are catalog-visible only. Other schemas with rows switch
+            // to explicit mode for non-owner/non-admin users.
+            let explicit = !grants.is_empty() && !is_public_domain(&domain);
+            let privileged = owner || admin;
+            let can_use = if explicit && !privileged {
+                namespace_access.privilege.can_read() && usage_granted
+            } else {
+                namespace_access.privilege.can_read()
+            };
             let can_create = if is_public_domain(&domain) {
                 namespace_access.privilege.can_write()
+            } else if explicit {
+                same_domain
+                    && (privileged
+                        || (create_granted && namespace_access.privilege.can_write()))
             } else {
-                same_domain && (owner || admin)
+                same_domain && privileged
             };
             schemas.insert(
-                (namespace.clone(), schema.to_ascii_lowercase()),
+                key,
                 SchemaAccess {
                     namespace,
                     schema,
@@ -1088,6 +1269,12 @@ impl AclView {
                     admin,
                     can_use,
                     can_create,
+                    explicit,
+                    usage_granted,
+                    create_granted,
+                    usage_grant_option,
+                    create_grant_option,
+                    schema_grants: grants,
                 },
             );
         }
@@ -1473,6 +1660,87 @@ async fn load_table_extras(
     Ok(extras)
 }
 
+/// Whether an explicit schema ACL denies `user` USAGE on this schema,
+/// for the live table lookups that bypass the cached `AclView`. Legacy
+/// (no rows), public-domain schemas, and owner/admin identities never deny.
+async fn explicit_schema_usage_denied(
+    connection: &PgConnection<'_>,
+    user: &str,
+    domains: &[String],
+    namespace: &str,
+    schema: &str,
+) -> Result<bool> {
+    if schema.eq_ignore_ascii_case(PUBLIC_PG_SCHEMA) {
+        return Ok(false);
+    }
+    let Some(row) = connection
+        .query_opt(
+            "select coalesce(creator, ''), domain
+             from pg.schemas
+             where schema_namespace = $1::TEXT and schema_name = $2::TEXT",
+            &[&namespace, &schema],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    let creator: String = row.get(0);
+    let domain: String = row.get(1);
+    if is_public_domain(&domain) {
+        return Ok(false);
+    }
+    let same_domain = domains.iter().any(|candidate| candidate == &domain);
+    let owner = same_domain && !creator.is_empty() && creator == user;
+    let admin: bool = connection
+        .query_opt(
+            "select exists (select 1 from domain_admin
+                           where domain = $1::TEXT and user_name = $2::TEXT)",
+            &[&domain, &user],
+        )
+        .await?
+        .map(|row| row.get(0))
+        .unwrap_or(false);
+    if owner || admin {
+        return Ok(false);
+    }
+    let has_rows: bool = connection
+        .query_opt(
+            "select exists (select 1 from pg.schema_acl
+                            where schema_namespace = $1::TEXT
+                              and schema_name = $2::TEXT)",
+            &[&namespace, &schema],
+        )
+        .await?
+        .map(|row| row.get(0))
+        .unwrap_or(false);
+    if !has_rows {
+        return Ok(false);
+    }
+    let usage: bool = connection
+        .query_opt(
+            "select exists (
+                 select 1 from pg.schema_acl a
+                 where a.schema_namespace = $1::TEXT
+                   and a.schema_name = $2::TEXT
+                   and a.usage
+                   and ((a.grantee_kind = 'user'
+                         and a.grantee_domain = any($4)
+                         and a.grantee = $3)
+                        or (a.grantee_kind = 'domain'
+                            and a.grantee_domain = $5::TEXT
+                            and $5::TEXT = any($4)
+                            and a.grantee = '*')
+                        or (a.grantee_kind = 'group'
+                            and lakesoul_user_is_role($3, a.grantee)))
+             )",
+            &[&namespace, &schema, &user, &domains, &domain],
+        )
+        .await?
+        .map(|row| row.get(0))
+        .unwrap_or(false);
+    Ok(!usage)
+}
+
 impl AclView {
     /// Resolve one table live, bypassing the cached view. Used when a table
     /// created by another engine is not in the view yet.
@@ -1609,6 +1877,20 @@ impl AclView {
             select_grant_option,
             write_grant_option,
         );
+        if explicit_schema_usage_denied(
+            &connection,
+            user,
+            domains,
+            &access.namespace.clone(),
+            &access.schema.clone(),
+        )
+        .await?
+        {
+            access.privilege = Privilege::None;
+            access.select_grant_option = false;
+            access.write_grant_option = false;
+            access.columns = ColumnPrivileges::default();
+        }
         Ok(Some(access))
     }
 
@@ -1742,6 +2024,20 @@ impl AclView {
             select_grant_option,
             write_grant_option,
         );
+        if explicit_schema_usage_denied(
+            &connection,
+            user,
+            domains,
+            &access.namespace.clone(),
+            &access.schema.clone(),
+        )
+        .await?
+        {
+            access.privilege = Privilege::None;
+            access.select_grant_option = false;
+            access.write_grant_option = false;
+            access.columns = ColumnPrivileges::default();
+        }
         Ok(Some(access))
     }
 
@@ -1774,13 +2070,25 @@ impl AclView {
                 admin: namespace_access.admin,
                 can_use: namespace_access.privilege.can_read(),
                 can_create: namespace_access.privilege.can_write(),
+                explicit: false,
+                usage_granted: false,
+                create_granted: false,
+                usage_grant_option: false,
+                create_grant_option: false,
+                schema_grants: Vec::new(),
             });
         }
         let mut access = self
             .schemas
             .get(&(namespace.to_string(), schema.to_ascii_lowercase()))?
             .clone();
-        access.can_use = namespace_access.privilege.can_read();
+        // Recompute USAGE against the current namespace privilege: in
+        // explicit mode a non-privileged user also needs an explicit grant.
+        access.can_use = if access.explicit && !access.can_ddl() {
+            namespace_access.privilege.can_read() && access.usage_granted
+        } else {
+            namespace_access.privilege.can_read()
+        };
         Some(access)
     }
 
@@ -1852,6 +2160,16 @@ impl AclView {
         if !namespace_privilege.can_read() {
             access.select_grant_option = false;
         }
+        // Schema USAGE is a further upper bound: without it the table is not
+        // reachable through this schema at all.
+        if let Some(schema_access) = self.schema_access(namespace, schema)
+            && !schema_access.can_use
+        {
+            access.privilege = Privilege::None;
+            access.select_grant_option = false;
+            access.write_grant_option = false;
+            access.columns = ColumnPrivileges::default();
+        }
         Some(access)
     }
 
@@ -1870,6 +2188,11 @@ impl AclView {
         table: &str,
     ) -> bool {
         if !self.namespace_privilege(namespace).can_read() {
+            return false;
+        }
+        if let Some(schema_access) = self.schema_access(namespace, schema)
+            && !schema_access.can_use
+        {
             return false;
         }
         self.table_access_in_schema(namespace, schema, table)
@@ -3039,6 +3362,413 @@ impl MetaDataClient {
         transaction.commit().await?;
         Ok(())
     }
+
+    /// Apply schema ACL mutations atomically.
+    ///
+    /// All touched `pg.schemas` rows are share-locked in (namespace, schema)
+    /// order first. For the first explicit mutation of a schema in the
+    /// public domain the legacy default is skipped (public-domain schemas
+    /// always follow namespace rules); for any other schema a domain-wide
+    /// USAGE row is materialized first so switching to explicit mode does
+    /// not by itself revoke the legacy namespace-reader default. Rows are
+    /// never deleted on revoke: an all-false row keeps the schema in
+    /// explicit mode.
+    pub async fn apply_schema_acl_changes(
+        &self,
+        changes: &[SchemaAclChange],
+    ) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut keys: Vec<(&str, &str)> = changes
+            .iter()
+            .map(|change| (change.namespace(), change.schema()))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+
+        let pooled = self.pooled_client();
+        let guard = pooled.lock().await;
+        let mut connection = guard.get(QueryType::RW).await?;
+        let transaction = connection.transaction().await?;
+
+        let mut schemas: HashMap<(String, String), (String, String)> = HashMap::new();
+        for (namespace, schema) in &keys {
+            if schema.eq_ignore_ascii_case(PUBLIC_PG_SCHEMA) {
+                transaction.rollback().await?;
+                return Err(LakeSoulMetaDataError::PermissionDenied(
+                    "GRANT/REVOKE ON SCHEMA public is not supported".to_string(),
+                ));
+            }
+            let row = transaction
+                .query_opt(
+                    "select domain, coalesce(creator, '')
+                     from pg.schemas
+                     where schema_namespace = $1::TEXT
+                       and schema_name = $2::TEXT
+                     for share",
+                    &[namespace, schema],
+                )
+                .await?;
+            let Some(row) = row else {
+                transaction.rollback().await?;
+                return Err(LakeSoulMetaDataError::NotFound(format!(
+                    "schema \"{schema}\" does not exist"
+                )));
+            };
+            schemas.insert(
+                (namespace.to_string(), schema.to_string()),
+                (row.get(0), row.get(1)),
+            );
+        }
+
+        // Materialize the legacy default once per schema before the first
+        // explicit mutation touches it.
+        for (namespace, schema) in &keys {
+            let (domain, creator) = schemas
+                .get(&(namespace.to_string(), schema.to_string()))
+                .cloned()
+                .unwrap_or_default();
+            if is_public_domain(&domain) {
+                continue;
+            }
+            let count: i64 = transaction
+                .query_one(
+                    "select count(*) from pg.schema_acl
+                     where schema_namespace = $1::TEXT and schema_name = $2::TEXT",
+                    &[namespace, schema],
+                )
+                .await?
+                .get(0);
+            if count == 0 {
+                let granted_by = if creator.is_empty() {
+                    changes
+                        .iter()
+                        .find_map(|change| match change {
+                            SchemaAclChange::Grant { granted_by, .. }
+                            | SchemaAclChange::Revoke { granted_by, .. } => {
+                                Some(granted_by.clone())
+                            }
+                        })
+                        .unwrap_or_default()
+                } else {
+                    creator
+                };
+                transaction
+                    .execute(
+                        "insert into pg.schema_acl
+                           (schema_namespace, schema_name, grantee_domain,
+                            grantee_kind, grantee, usage, create_priv,
+                            usage_grant_option, create_grant_option, granted_by)
+                         values ($1::TEXT, $2::TEXT, $3::TEXT, 'domain', '*',
+                                 true, false, false, false, $4::TEXT)
+                         on conflict do nothing",
+                        &[namespace, schema, &domain, &granted_by],
+                    )
+                    .await?;
+            }
+        }
+
+        for change in changes {
+            let namespace = change.namespace().to_string();
+            let schema = change.schema().to_string();
+            let (schema_domain, _) = schemas
+                .get(&(namespace.clone(), schema.clone()))
+                .cloned()
+                .unwrap_or_default();
+            let (grantee_domain, grantee_kind, grantee) = match change {
+                SchemaAclChange::Grant {
+                    grantee_domain,
+                    grantee_kind,
+                    grantee,
+                    ..
+                }
+                | SchemaAclChange::Revoke {
+                    grantee_domain,
+                    grantee_kind,
+                    grantee,
+                    ..
+                } => (grantee_domain, grantee_kind, grantee),
+            };
+            if grantee.is_empty() || grantee_domain.is_empty() {
+                transaction.rollback().await?;
+                return Err(LakeSoulMetaDataError::PermissionDenied(
+                    "an ACL grantee and its domain cannot be empty".to_string(),
+                ));
+            }
+            if *grantee_kind == AclGranteeKind::Domain
+                && (grantee != "*" || grantee_domain != &schema_domain)
+            {
+                transaction.rollback().await?;
+                return Err(LakeSoulMetaDataError::PermissionDenied(
+                    "a domain grant applies to the schema's own domain only".to_string(),
+                ));
+            }
+            match change {
+                SchemaAclChange::Grant {
+                    usage,
+                    create_priv,
+                    usage_grant_option,
+                    create_grant_option,
+                    granted_by,
+                    ..
+                } => {
+                    if !usage && !create_priv {
+                        transaction.rollback().await?;
+                        return Err(LakeSoulMetaDataError::PermissionDenied(
+                            "a schema grant must name USAGE or CREATE".to_string(),
+                        ));
+                    }
+                    if *create_priv && grantee_domain != &schema_domain {
+                        transaction.rollback().await?;
+                        return Err(LakeSoulMetaDataError::PermissionDenied(
+                            "a cross-domain schema grant can only be USAGE".to_string(),
+                        ));
+                    }
+                    transaction
+                        .execute(
+                            "insert into pg.schema_acl
+                               (schema_namespace, schema_name, grantee_domain,
+                                grantee_kind, grantee, usage, create_priv,
+                                usage_grant_option, create_grant_option, granted_by)
+                             values ($1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT,
+                                     $5::TEXT, $6::BOOLEAN, $7::BOOLEAN,
+                                     $8::BOOLEAN, $9::BOOLEAN, $10::TEXT)
+                             on conflict
+                                 (schema_namespace, schema_name, grantee_domain,
+                                  grantee_kind, grantee)
+                             do update set
+                                 usage = pg.schema_acl.usage or excluded.usage,
+                                 create_priv =
+                                     pg.schema_acl.create_priv
+                                     or excluded.create_priv,
+                                 usage_grant_option =
+                                     pg.schema_acl.usage_grant_option
+                                     or (excluded.usage
+                                         and excluded.usage_grant_option),
+                                 create_grant_option =
+                                     pg.schema_acl.create_grant_option
+                                     or (excluded.create_priv
+                                         and excluded.create_grant_option),
+                                 granted_by = excluded.granted_by,
+                                 updated_at = now()",
+                            &[
+                                &namespace,
+                                &schema,
+                                grantee_domain,
+                                &grantee_kind.as_str(),
+                                grantee,
+                                usage,
+                                create_priv,
+                                usage_grant_option,
+                                create_grant_option,
+                                granted_by,
+                            ],
+                        )
+                        .await?;
+                }
+                SchemaAclChange::Revoke {
+                    usage,
+                    create_priv,
+                    grant_option_only,
+                    cascade,
+                    privileged,
+                    granted_by,
+                    ..
+                } => {
+                    revoke_schema_acl(
+                        &transaction,
+                        &namespace,
+                        &schema,
+                        grantee_domain,
+                        grantee_kind.as_str(),
+                        grantee,
+                        *usage,
+                        *create_priv,
+                        *grant_option_only,
+                        *cascade,
+                        *privileged,
+                        granted_by,
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        transaction.commit().await?;
+        Ok(())
+    }
+}
+
+/// Load one schema ACL row for update, with its grantor.
+async fn load_schema_grant_row(
+    tx: &tokio_postgres::Transaction<'_>,
+    namespace: &str,
+    schema: &str,
+    grantee_domain: &str,
+    grantee_kind: &str,
+    grantee: &str,
+) -> Result<Option<(bool, bool, bool, bool, String)>> {
+    let row = tx
+        .query_opt(
+            "select usage, create_priv, usage_grant_option,
+                    create_grant_option, granted_by
+             from pg.schema_acl
+             where schema_namespace = $1::TEXT
+               and schema_name = $2::TEXT
+               and grantee_domain = $3::TEXT
+               and grantee_kind = $4::TEXT
+               and grantee = $5::TEXT
+             for update",
+            &[
+                &namespace,
+                &schema,
+                &grantee_domain,
+                &grantee_kind,
+                &grantee,
+            ],
+        )
+        .await?;
+    Ok(row.map(|row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4))))
+}
+
+/// Revoke a schema grant, optionally cascading through the grantor chain.
+///
+/// Mirrors `revoke_table_acl`: a non-privileged actor may revoke only rows
+/// they granted (or a grant to themselves); `RESTRICT` refuses while
+/// dependent grants issued by the grantee exist in scope; `CASCADE`
+/// revokes them too. Grant-option-only revokes keep the privilege.
+#[allow(clippy::too_many_arguments)]
+async fn revoke_schema_acl(
+    tx: &tokio_postgres::Transaction<'_>,
+    namespace: &str,
+    schema: &str,
+    grantee_domain: &str,
+    grantee_kind: &str,
+    grantee: &str,
+    revoke_usage: bool,
+    revoke_create: bool,
+    grant_option_only: bool,
+    cascade: bool,
+    privileged: bool,
+    actor: &str,
+) -> Result<()> {
+    let mut queue: VecDeque<(String, String, String)> = VecDeque::new();
+    queue.push_back((
+        grantee_domain.to_string(),
+        grantee_kind.to_string(),
+        grantee.to_string(),
+    ));
+    let mut visited: HashSet<(String, String, String)> = HashSet::new();
+    let mut first = true;
+    while let Some((domain, kind, name)) = queue.pop_front() {
+        if !visited.insert((domain.clone(), kind.clone(), name.clone())) {
+            continue;
+        }
+        let Some((_, _, _, _, granted_by)) =
+            load_schema_grant_row(tx, namespace, schema, &domain, &kind, &name).await?
+        else {
+            first = false;
+            continue;
+        };
+        let self_revoke = kind == AclGranteeKind::User.as_str() && name == actor;
+        if first && !privileged && granted_by != actor && !self_revoke {
+            return Err(LakeSoulMetaDataError::PermissionDenied(format!(
+                "permission denied to revoke privileges on schema {schema}"
+            )));
+        }
+        // Dependent grants: rows the revoked grantee issued, in scope.
+        let rows = tx
+            .query(
+                "select grantee_domain, grantee_kind, grantee, usage,
+                        create_priv, usage_grant_option, create_grant_option
+                 from pg.schema_acl
+                 where schema_namespace = $1::TEXT
+                   and schema_name = $2::TEXT
+                   and granted_by = $3::TEXT",
+                &[&namespace, &schema, &name],
+            )
+            .await?;
+        let in_scope =
+            |usage: bool, create_priv: bool, usage_opt: bool, create_opt: bool| -> bool {
+                (revoke_usage && (usage || (grant_option_only && usage_opt)))
+                    || (revoke_create
+                        && (create_priv || (grant_option_only && create_opt)))
+            };
+        let mut dependents: Vec<(String, String, String)> = Vec::new();
+        for row in &rows {
+            if in_scope(row.get(3), row.get(4), row.get(5), row.get(6)) {
+                dependents.push((row.get(0), row.get(1), row.get(2)));
+            }
+        }
+        if !dependents.is_empty() && !cascade {
+            return Err(LakeSoulMetaDataError::DependentObjects(format!(
+                "cannot revoke privileges on schema {schema}: dependent \
+                 privileges exist (use CASCADE)"
+            )));
+        }
+        if cascade {
+            for dependent in dependents {
+                queue.push_back(dependent);
+            }
+        }
+        if first && grant_option_only {
+            tx.execute(
+                "update pg.schema_acl
+                 set usage_grant_option = case when $6::BOOLEAN then false
+                                               else usage_grant_option end,
+                     create_grant_option = case when $7::BOOLEAN then false
+                                                else create_grant_option end,
+                     updated_at = now()
+                 where schema_namespace = $1::TEXT
+                   and schema_name = $2::TEXT
+                   and grantee_domain = $3::TEXT
+                   and grantee_kind = $4::TEXT
+                   and grantee = $5::TEXT",
+                &[
+                    &namespace,
+                    &schema,
+                    &domain,
+                    &kind,
+                    &name,
+                    &revoke_usage,
+                    &revoke_create,
+                ],
+            )
+            .await?;
+        } else {
+            tx.execute(
+                "update pg.schema_acl
+                 set usage = case when $6::BOOLEAN then false else usage end,
+                     usage_grant_option =
+                         case when $6::BOOLEAN then false
+                              else usage_grant_option end,
+                     create_priv =
+                         case when $7::BOOLEAN then false else create_priv end,
+                     create_grant_option =
+                         case when $7::BOOLEAN then false
+                              else create_grant_option end,
+                     updated_at = now()
+                 where schema_namespace = $1::TEXT
+                   and schema_name = $2::TEXT
+                   and grantee_domain = $3::TEXT
+                   and grantee_kind = $4::TEXT
+                   and grantee = $5::TEXT",
+                &[
+                    &namespace,
+                    &schema,
+                    &domain,
+                    &kind,
+                    &name,
+                    &revoke_usage,
+                    &revoke_create,
+                ],
+            )
+            .await?;
+        }
+        first = false;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]

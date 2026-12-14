@@ -67,6 +67,7 @@ mod policy;
 mod policy_rules;
 mod read_only;
 mod role_catalog;
+mod schema_catalog;
 mod search_path;
 mod server;
 mod session;

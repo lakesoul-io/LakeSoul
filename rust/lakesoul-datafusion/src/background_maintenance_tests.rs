@@ -170,6 +170,7 @@ impl Fixture {
                 self.client.clone(),
                 Arc::new(RuntimeEnv::default()),
             ),
+            discovery: None,
             cursor: Mutex::default(),
         }
     }
@@ -419,6 +420,7 @@ async fn s3_runner_deletes_warehouse_objects_and_keeps_foreign_bucket_paths() ->
         partitions: PartitionCleaner::new(client.clone(), Duration::from_secs(86_400))
             .expect("one day fits in i64 milliseconds"),
         discard: DiscardCleaner::new(client.clone(), session.runtime_env()),
+        discovery: None,
         cursor: Mutex::default(),
     };
     let shutdown = CancellationToken::new();

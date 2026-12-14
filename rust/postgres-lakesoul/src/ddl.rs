@@ -29,12 +29,12 @@ use datafusion::datasource::ViewTable;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::prelude::SessionContext;
 use datafusion::sql::sqlparser::ast::{
-    AlterTable, AlterTableOperation, ColumnDef, ColumnOption, CommentDef, CommentObject,
-    ConstraintCharacteristics, CreateTable, CreateTableOptions, CreateView,
-    DataType as SqlDataType, ExactNumberInfo, Expr, HiveDistributionStyle, Ident,
-    IndexColumn, IndexOption, IndexType, ObjectName, ObjectType, Owner, Query,
-    RenameTableNameKind, SchemaName, SqlOption, Statement, TableConstraint, TimezoneInfo,
-    UnaryOperator, Value, ViewColumnDef,
+    AlterSchema, AlterSchemaOperation, AlterTable, AlterTableOperation, ColumnDef,
+    ColumnOption, CommentDef, CommentObject, ConstraintCharacteristics, CreateTable,
+    CreateTableOptions, CreateView, DataType as SqlDataType, ExactNumberInfo, Expr,
+    HiveDistributionStyle, Ident, IndexColumn, IndexOption, IndexType, ObjectName,
+    ObjectType, Owner, Query, RenameTableNameKind, SchemaName, SqlOption, Statement,
+    TableConstraint, TimezoneInfo, UnaryOperator, Value, ViewColumnDef,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser;
@@ -66,6 +66,7 @@ use uuid::Uuid;
 
 use crate::catalog::{PUBLIC_SCHEMA, PgDatabaseCatalogList};
 use crate::pg_error::user_error;
+use crate::schema_catalog::{SchemaCatalog, SchemaEntry, schema_catalog};
 use crate::server::ConnectionSession;
 use crate::session_settings::{SessionSettingsHook, settings_generation};
 use crate::view_catalog::{ViewCatalog, view_catalog, view_schema};
@@ -135,6 +136,16 @@ pub(crate) fn schema_for(
             format!("schema \"{schema}\" does not exist"),
         )
     })
+}
+
+/// Whether the connection catalog currently resolves a schema.
+fn catalog_schema_exists(context: &SessionContext, database: &str, schema: &str) -> bool {
+    context
+        .state()
+        .catalog_list()
+        .catalog(database)
+        .and_then(|catalog| catalog.schema(schema))
+        .is_some()
 }
 
 /// One PostgreSQL relation name: the schema and the table.
@@ -319,21 +330,42 @@ fn comment_column_target(
     Ok((table, column))
 }
 
-/// The single identifier of a `CREATE SCHEMA` name.
-fn simple_schema_name(name: &SchemaName) -> PgWireResult<String> {
-    let SchemaName::Simple(name) = name else {
-        return Err(feature_not_supported(
-            "CREATE SCHEMA AUTHORIZATION is not supported".to_string(),
-        ));
+/// The schema name and owner of a `CREATE SCHEMA` statement.
+///
+/// `CREATE SCHEMA AUTHORIZATION role` names the schema after the role when no
+/// explicit name is given, matching PostgreSQL.
+fn schema_target(
+    name: &SchemaName,
+    default_owner: &str,
+) -> PgWireResult<(String, String)> {
+    let (schema, owner) = match name {
+        SchemaName::Simple(name) => {
+            let schema = simple_object_name(name, "CREATE SCHEMA")?;
+            (schema, default_owner.to_string())
+        }
+        SchemaName::UnnamedAuthorization(role) => {
+            let owner = normalize_ident(role)?;
+            (owner.clone(), owner)
+        }
+        SchemaName::NamedAuthorization(name, role) => {
+            let schema = simple_object_name(name, "CREATE SCHEMA")?;
+            (schema, normalize_ident(role)?)
+        }
     };
+    validate_schema_name(&schema)?;
+    validate_relation_name(&owner)?;
+    Ok((schema, owner))
+}
+
+/// One unqualified name from an object name.
+fn simple_object_name(name: &ObjectName, verb: &str) -> PgWireResult<String> {
     let parts = name_parts(name)?;
-    let [schema] = parts.as_slice() else {
-        return Err(feature_not_supported(
-            "CREATE SCHEMA accepts one schema name".to_string(),
-        ));
+    let [name] = parts.as_slice() else {
+        return Err(feature_not_supported(format!(
+            "{verb} accepts one schema name"
+        )));
     };
-    validate_schema_name(schema)?;
-    Ok(schema.clone())
+    Ok(name.clone())
 }
 
 /// Reject names that cannot be a PostgreSQL schema in this front end.
@@ -380,6 +412,14 @@ impl DropTarget {
             Self::Temp(name) | Self::Table(PgName { table: name, .. }) => name,
         }
     }
+}
+
+/// The objects a schema still owns, with staged DDL folded in.
+struct SchemaObjects {
+    tables: Vec<TableInfo>,
+    views: Vec<PgViewInfo>,
+    created_tables: Vec<String>,
+    created_views: Vec<String>,
 }
 
 /// Answers database and table DDL through LakeSoul metadata.
@@ -470,7 +510,8 @@ impl DdlStatementHook {
         schema_for(context, &self.database, schema)
     }
 
-    /// The user and domain a new schema belongs to.
+    /// The effective user (after `SET ROLE`) and domain a new schema belongs
+    /// to.
     ///
     /// Under `--rbac` the token's group is the creator's domain; the server's
     /// write domain is only a fallback for non-RBAC or pre-cluster sessions.
@@ -481,15 +522,115 @@ impl DdlStatementHook {
             .options()
             .extensions
             .get::<crate::session::PgIdentityConfig>();
-        let creator = identity
-            .map(|identity| identity.user.clone())
-            .filter(|user| !user.is_empty())
-            .unwrap_or_else(|| self.user.clone());
+        let creator = self.effective_user(context);
         let domain = identity
             .and_then(|identity| identity.domain.clone())
             .or_else(|| self.domain.clone())
             .unwrap_or_else(|| PUBLIC_SCHEMA.to_string());
         (creator, domain)
+    }
+
+    fn effective_user(&self, context: &SessionContext) -> String {
+        crate::policy_rules::policy_session(context)
+            .map(|policy| policy.current_user())
+            .unwrap_or_else(|| self.user.clone())
+    }
+
+    /// Require that the current user may act as `owner`.
+    ///
+    /// PostgreSQL lets a schema be created for, or transferred to, a role the
+    /// current user can `SET ROLE` to. Without `--rbac` there is no role
+    /// directory, so the name is accepted as before.
+    async fn require_assignable_role(
+        &self,
+        context: &SessionContext,
+        owner: &str,
+    ) -> PgWireResult<()> {
+        let Some(policy) = crate::policy_rules::policy_session(context) else {
+            return Ok(());
+        };
+        policy
+            .reload_roles(self.client.as_ref())
+            .await
+            .map_err(|error| {
+                user_error(INTERNAL_ERROR, format!("reading role membership: {error}"))
+            })?;
+        let roles = policy.roles();
+        let current = policy.current_user();
+        // JWT-only users need no `pg_roles` row to own objects under their
+        // own name; only a different role must exist in the directory.
+        if owner == current {
+            return Ok(());
+        }
+        if roles.role_by_name(owner).is_none() {
+            return Err(user_error(
+                "42704",
+                format!("role \"{owner}\" does not exist"),
+            ));
+        }
+        if roles
+            .role_by_name(&current)
+            .is_some_and(|role| role.superuser)
+            || roles
+                .effective_role_names(&current)
+                .iter()
+                .any(|role| role == owner)
+        {
+            Ok(())
+        } else {
+            Err(user_error(
+                crate::acl::INSUFFICIENT_PRIVILEGE,
+                format!("permission denied to set role \"{owner}\""),
+            ))
+        }
+    }
+
+    fn schema_catalog(&self, context: &SessionContext) -> Option<Arc<SchemaCatalog>> {
+        schema_catalog(context)
+    }
+
+    fn schema_entry(
+        &self,
+        context: &SessionContext,
+        schema: &str,
+    ) -> Option<SchemaEntry> {
+        self.schema_catalog(context)
+            .and_then(|catalog| catalog.entry(schema))
+    }
+
+    /// Resolve a schema's owner/comment, falling back to a live registry read
+    /// when a peer created it after this connection's last refresh.
+    async fn live_schema_entry(
+        &self,
+        context: &SessionContext,
+        schema: &str,
+    ) -> PgWireResult<Option<SchemaEntry>> {
+        if let Some(catalog) = self.schema_catalog(context)
+            && catalog.is_pending(schema)
+        {
+            return Ok(catalog.entry(schema));
+        }
+        if let Some(entry) = self.schema_entry(context, schema) {
+            return Ok(Some(entry));
+        }
+        let infos = self
+            .client
+            .list_pg_schema_infos(&self.database)
+            .await
+            .map_err(|error| {
+                user_error(INTERNAL_ERROR, format!("reading schemas: {error}"))
+            })?;
+        if let Some(info) = infos.iter().find(|info| info.schema == schema) {
+            return Ok(Some(SchemaEntry {
+                creator: info.creator.clone(),
+                domain: info.domain.clone(),
+                comment: info.comment.clone(),
+            }));
+        }
+        if catalog_schema_exists(context, &self.database, schema) {
+            return Ok(Some(SchemaEntry::default()));
+        }
+        Ok(None)
     }
 
     /// Table name from a PG object name, resolved through `search_path`.
@@ -1664,9 +1805,11 @@ impl DdlStatementHook {
                 ));
             };
             for (table, info) in &targets {
-                state.ddl.views.push(PgViewChange::Drop {
-                    view_id: info.view_id.clone(),
-                });
+                if !state.ddl.discard_view_changes(&info.view_id) {
+                    state.ddl.views.push(PgViewChange::Drop {
+                        view_id: info.view_id.clone(),
+                    });
+                }
                 state.catalog.hide_view(table.qualified());
             }
         } else {
@@ -1800,6 +1943,312 @@ impl DdlStatementHook {
         Ok(Some(Response::Execution(Tag::new("ALTER TABLE"))))
     }
 
+    async fn alter_schema(
+        &self,
+        alter: &AlterSchema,
+        context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+    ) -> PgWireResult<Response> {
+        if alter.if_exists {
+            return Err(feature_not_supported(
+                "ALTER SCHEMA IF EXISTS is not supported by PostgreSQL".to_string(),
+            ));
+        }
+        let schema = simple_object_name(&alter.name, "ALTER SCHEMA")?;
+        validate_schema_name(&schema)?;
+        if schema == PUBLIC_SCHEMA {
+            return Err(feature_not_supported(
+                "cannot alter the public schema".to_string(),
+            ));
+        }
+        let [operation] = alter.operations.as_slice() else {
+            return Err(feature_not_supported(
+                "ALTER SCHEMA accepts one RENAME or OWNER TO operation".to_string(),
+            ));
+        };
+        let Some(published) = self.live_schema_entry(context, &schema).await? else {
+            return Err(user_error(
+                INVALID_SCHEMA_NAME,
+                format!("schema \"{schema}\" does not exist"),
+            ));
+        };
+        crate::acl::require_schema_ddl(context, &self.database, &schema)?;
+
+        match operation {
+            AlterSchemaOperation::Rename { name } => {
+                let new_schema = simple_object_name(name, "ALTER SCHEMA RENAME")?;
+                validate_schema_name(&new_schema)?;
+                if new_schema == schema {
+                    return Err(user_error(
+                        DUPLICATE_SCHEMA,
+                        format!("schema \"{schema}\" already exists"),
+                    ));
+                }
+                if self
+                    .live_schema_entry(context, &new_schema)
+                    .await?
+                    .is_some()
+                {
+                    return Err(user_error(
+                        DUPLICATE_SCHEMA,
+                        format!("schema \"{new_schema}\" already exists"),
+                    ));
+                }
+                if let Some(transaction) = transaction {
+                    self.stage_schema_rename(
+                        &schema,
+                        &new_schema,
+                        published,
+                        context,
+                        transaction,
+                    )
+                    .await?;
+                } else {
+                    let changes = MetadataChangeSet {
+                        schemas: vec![PgSchemaChange::Rename {
+                            namespace: self.database.clone(),
+                            schema: schema.clone(),
+                            new_schema: new_schema.clone(),
+                        }],
+                        ..Default::default()
+                    };
+                    self.client
+                        .commit_metadata_transaction(changes)
+                        .await
+                        .map_err(|error| match &error {
+                            LakeSoulMetaDataError::AlreadyExists(_) => user_error(
+                                DUPLICATE_SCHEMA,
+                                format!("schema \"{new_schema}\" already exists"),
+                            ),
+                            LakeSoulMetaDataError::NotFound(_) => user_error(
+                                INVALID_SCHEMA_NAME,
+                                format!("schema \"{schema}\" does not exist"),
+                            ),
+                            _ => user_error(
+                                INTERNAL_ERROR,
+                                format!("renaming schema \"{schema}\": {error}"),
+                            ),
+                        })?;
+                    if let Err(error) = crate::catalog::refresh_pg_schemas(
+                        context,
+                        &self.database,
+                        &self.catalog_snapshot,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            %error,
+                            "refreshing schemas after ALTER SCHEMA failed"
+                        );
+                    }
+                    if let Some(schemas) = self.schema_catalog(context) {
+                        schemas.remove(&schema);
+                        schemas.upsert(&new_schema, published);
+                    }
+                    if let Some(views) = crate::view_catalog::view_catalog(context)
+                        && let Err(error) = views.load_all().await
+                    {
+                        tracing::warn!(%error, "reloading views after ALTER SCHEMA failed");
+                    }
+                    if let Some(comments) = crate::comment::comment_catalog(context)
+                        && let Err(error) = comments.refresh().await
+                    {
+                        tracing::warn!(
+                            %error,
+                            "reloading comments after ALTER SCHEMA failed"
+                        );
+                    }
+                    if let Some(indexes) = crate::pg_index::index_catalog(context)
+                        && let Err(error) = indexes.refresh().await
+                    {
+                        tracing::warn!(%error, "reloading indexes after ALTER SCHEMA failed");
+                    }
+                }
+            }
+            AlterSchemaOperation::OwnerTo { owner } => {
+                let owner = self.resolve_owner(context, owner)?;
+                self.require_assignable_role(context, &owner).await?;
+                if owner == published.creator {
+                    return Ok(Response::Execution(Tag::new("ALTER SCHEMA")));
+                }
+                if let Some(transaction) = transaction {
+                    let mut block = transaction.lock();
+                    let Some(state) = block.as_mut() else {
+                        return Err(user_error(
+                            INTERNAL_ERROR,
+                            "the transaction block ended while ALTER SCHEMA was running"
+                                .to_string(),
+                        ));
+                    };
+                    state.ddl.record_schema_owner(&schema, owner, published);
+                } else {
+                    let changes = MetadataChangeSet {
+                        schemas: vec![PgSchemaChange::SetOwner {
+                            namespace: self.database.clone(),
+                            schema: schema.clone(),
+                            creator: owner.clone(),
+                        }],
+                        ..Default::default()
+                    };
+                    self.client
+                        .commit_metadata_transaction(changes)
+                        .await
+                        .map_err(|error| {
+                            user_error(
+                                INTERNAL_ERROR,
+                                format!("altering owner of schema \"{schema}\": {error}"),
+                            )
+                        })?;
+                    if let Some(schemas) = self.schema_catalog(context) {
+                        if schemas.published_entry(&schema).is_some() {
+                            schemas.set_owner(&schema, owner.clone());
+                        } else {
+                            schemas.upsert(
+                                &schema,
+                                SchemaEntry {
+                                    creator: owner,
+                                    ..published
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            other => {
+                return Err(feature_not_supported(format!(
+                    "ALTER SCHEMA operation {other} is not supported"
+                )));
+            }
+        }
+        Ok(Response::Execution(Tag::new("ALTER SCHEMA")))
+    }
+
+    fn resolve_owner(
+        &self,
+        context: &SessionContext,
+        owner: &Owner,
+    ) -> PgWireResult<String> {
+        match owner {
+            Owner::Ident(ident) => normalize_ident(ident),
+            Owner::CurrentRole | Owner::CurrentUser => Ok(self.effective_user(context)),
+            Owner::SessionUser => Ok(self.user.clone()),
+        }
+    }
+
+    async fn stage_schema_rename(
+        &self,
+        schema: &str,
+        new_schema: &str,
+        published: SchemaEntry,
+        context: &SessionContext,
+        transaction: &crate::transaction::SharedTransaction,
+    ) -> PgWireResult<()> {
+        let options = LakeSoulProviderOptions::from_session(&context.state());
+        let provider = self.schema_provider(context, schema)?;
+        let mut tables = Vec::new();
+        for name in provider.table_names() {
+            let Some(table) = provider
+                .table(&name)
+                .await
+                .map_err(|error| PgWireError::ApiError(Box::new(error)))?
+            else {
+                continue;
+            };
+            let Some(lake) = table.as_ref().downcast_ref::<LakeSoulTableProvider>()
+            else {
+                // Views and foreign tables keep their own provider path.
+                continue;
+            };
+            let mut info = lake.table_info().as_ref().clone();
+            info.pg_schema = new_schema.to_string();
+            let rebuilt = lake
+                .with_pending_table_info(options.clone(), Arc::new(info))
+                .await
+                .map_err(|error| {
+                    user_error(
+                        INTERNAL_ERROR,
+                        format!(
+                            "rebuilding table \"{name}\" after ALTER SCHEMA: {error}"
+                        ),
+                    )
+                })?;
+            tables.push((
+                name,
+                Arc::new(rebuilt) as Arc<dyn datafusion::catalog::TableProvider>,
+            ));
+        }
+        let mut views = Vec::new();
+        if let Some(catalog) = crate::view_catalog::view_catalog(context) {
+            for info in catalog
+                .infos()
+                .into_iter()
+                .filter(|info| info.view_schema == schema)
+            {
+                let provider = catalog.provider_for(&info).await.map_err(|error| {
+                    user_error(
+                        INTERNAL_ERROR,
+                        format!(
+                            "rebuilding view \"{}\" after ALTER SCHEMA: {error}",
+                            info.view_name
+                        ),
+                    )
+                })?;
+                let mut info = info;
+                info.view_schema = new_schema.to_string();
+                views.push((info.view_name.clone(), provider, info));
+            }
+        }
+
+        let mut block = transaction.lock();
+        let Some(state) = block.as_mut() else {
+            return Err(user_error(
+                INTERNAL_ERROR,
+                "the transaction block ended while ALTER SCHEMA was running".to_string(),
+            ));
+        };
+        state.catalog.rename_schema(schema, new_schema);
+        state.catalog.hide_schema(schema.to_string());
+        if state.catalog.schema(new_schema).is_none() {
+            let catalog = context
+                .state()
+                .catalog_list()
+                .catalog(&self.database)
+                .and_then(|catalog| {
+                    catalog
+                        .as_ref()
+                        .downcast_ref::<crate::catalog::PgLakeSoulCatalog>()
+                        .map(|catalog| catalog.build_pg_schema(new_schema))
+                })
+                .ok_or_else(|| {
+                    user_error(
+                        INTERNAL_ERROR,
+                        "the connection catalog is not a LakeSoul catalog".to_string(),
+                    )
+                })?;
+            state
+                .catalog
+                .register_schema(new_schema.to_string(), catalog);
+        }
+        for (name, provider) in tables {
+            state.catalog.register(
+                crate::ddl_transaction::pending_key(new_schema, &name),
+                provider,
+            );
+        }
+        for (name, provider, info) in views {
+            state.catalog.register_view(
+                crate::ddl_transaction::pending_key(new_schema, &name),
+                provider,
+                info,
+            );
+        }
+        state.ddl.rename_pending_relations(schema, new_schema);
+        state
+            .ddl
+            .record_schema_rename(schema, new_schema, published);
+        Ok(())
+    }
+
     async fn create_schema(
         &self,
         if_not_exists: bool,
@@ -1807,9 +2256,10 @@ impl DdlStatementHook {
         context: &SessionContext,
         transaction: Option<&crate::transaction::SharedTransaction>,
     ) -> PgWireResult<Response> {
-        let name = simple_schema_name(schema_name)?;
         crate::acl::require_namespace_write(context, &self.database)?;
         let (creator, domain) = self.schema_owner(context);
+        let (name, owner) = schema_target(schema_name, &creator)?;
+        self.require_assignable_role(context, &owner).await?;
         let catalog = context
             .state()
             .catalog_list()
@@ -1889,13 +2339,13 @@ impl DdlStatementHook {
             state.ddl.record_schema_create(
                 &name,
                 if_not_exists,
-                creator.clone(),
+                owner.clone(),
                 domain.clone(),
             );
         } else {
             let created = self
                 .client
-                .create_pg_schema_if_not_exists(&self.database, &name, &creator, &domain)
+                .create_pg_schema_if_not_exists(&self.database, &name, &owner, &domain)
                 .await
                 .map_err(|error| {
                     user_error(
@@ -1910,6 +2360,16 @@ impl DdlStatementHook {
                 ));
             }
             catalog.register_pg_schema(&name);
+            if let Some(schemas) = self.schema_catalog(context) {
+                schemas.upsert(
+                    &name,
+                    SchemaEntry {
+                        creator: owner,
+                        domain: domain.clone(),
+                        comment: None,
+                    },
+                );
+            }
             if let Err(error) = self.catalog_snapshot.refresh().await {
                 tracing::warn!(%error, "catalog refresh after CREATE SCHEMA failed");
             }
@@ -1925,13 +2385,6 @@ impl DdlStatementHook {
         context: &SessionContext,
         transaction: Option<&crate::transaction::SharedTransaction>,
     ) -> PgWireResult<Response> {
-        if cascade {
-            return Err(feature_not_supported(
-                "DROP SCHEMA ... CASCADE is not supported: drop the tables and \
-                 views in the schema first"
-                    .to_string(),
-            ));
-        }
         // A schema is a namespace object; dropping one is DDL on the database,
         // not a read. Namespace write is the upper bound; the per-schema
         // owner/domain check runs below once the target is resolved.
@@ -2016,23 +2469,30 @@ impl DdlStatementHook {
             // The local provider listing is a snapshot; emptiness must be
             // decided from live metadata plus this block's staged table and
             // view changes, so neither a peer's object nor a table created
-            // earlier in the block is orphaned.
-            if self
-                .schema_has_objects(schema, transaction)
-                .await
-                .map_err(|error| {
-                    user_error(
-                        INTERNAL_ERROR,
-                        format!("reading schema \"{schema}\": {error}"),
-                    )
-                })?
-            {
-                return Err(user_error(
-                    DEPENDENT_OBJECTS,
-                    format!(
-                        "cannot drop schema \"{schema}\" because other objects depend on it"
-                    ),
-                ));
+            // earlier in the block is orphaned. CASCADE resolves the same
+            // objects and stages their drops instead.
+            if !cascade {
+                let objects =
+                    self.schema_objects(schema, transaction)
+                        .await
+                        .map_err(|error| {
+                            user_error(
+                                INTERNAL_ERROR,
+                                format!("reading schema \"{schema}\": {error}"),
+                            )
+                        })?;
+                if !objects.tables.is_empty()
+                    || !objects.views.is_empty()
+                    || !objects.created_tables.is_empty()
+                    || !objects.created_views.is_empty()
+                {
+                    return Err(user_error(
+                        DEPENDENT_OBJECTS,
+                        format!(
+                            "cannot drop schema \"{schema}\" because other objects depend on it"
+                        ),
+                    ));
+                }
             }
             targets.push(schema.to_string());
         }
@@ -2041,20 +2501,47 @@ impl DdlStatementHook {
         }
 
         if let Some(transaction) = transaction {
-            let mut block = transaction.lock();
-            let Some(state) = block.as_mut() else {
-                return Err(user_error(
-                    INTERNAL_ERROR,
-                    "the transaction block ended while DROP SCHEMA was running"
-                        .to_string(),
-                ));
-            };
             for schema in targets {
-                state.catalog.hide_schema(schema.clone());
-                state.ddl.record_schema_drop(&schema, if_exists);
+                if cascade {
+                    self.stage_schema_cascade(&schema, if_exists, transaction)
+                        .await?;
+                } else {
+                    let mut block = transaction.lock();
+                    let Some(state) = block.as_mut() else {
+                        return Err(user_error(
+                            INTERNAL_ERROR,
+                            "the transaction block ended while DROP SCHEMA was running"
+                                .to_string(),
+                        ));
+                    };
+                    state.catalog.remove_schema(&schema);
+                    state.catalog.hide_schema(schema.clone());
+                    state.ddl.record_schema_drop(&schema, if_exists);
+                }
             }
         } else {
+            let mut drops = Vec::new();
+            let mut views = Vec::new();
+            if cascade {
+                for schema in &targets {
+                    let objects =
+                        self.schema_objects(schema, None).await.map_err(|error| {
+                            user_error(
+                                INTERNAL_ERROR,
+                                format!("reading schema \"{schema}\": {error}"),
+                            )
+                        })?;
+                    drops.extend(objects.tables);
+                    views.extend(objects.views.into_iter().map(|view| {
+                        PgViewChange::Drop {
+                            view_id: view.view_id,
+                        }
+                    }));
+                }
+            }
             let changes = MetadataChangeSet {
+                drops,
+                views,
                 schemas: targets
                     .iter()
                     .map(|schema| PgSchemaChange::Drop {
@@ -2079,6 +2566,26 @@ impl DdlStatementHook {
                 })?;
             for schema in &targets {
                 catalog.deregister_pg_schema(schema);
+                if let Some(schemas) = self.schema_catalog(context) {
+                    schemas.remove(schema);
+                }
+            }
+            if cascade {
+                if let Some(views) = crate::view_catalog::view_catalog(context)
+                    && let Err(error) = views.load_all().await
+                {
+                    tracing::warn!(%error, "reloading views after DROP SCHEMA failed");
+                }
+                if let Some(comments) = crate::comment::comment_catalog(context)
+                    && let Err(error) = comments.refresh().await
+                {
+                    tracing::warn!(%error, "reloading comments after DROP SCHEMA failed");
+                }
+                if let Some(indexes) = crate::pg_index::index_catalog(context)
+                    && let Err(error) = indexes.refresh().await
+                {
+                    tracing::warn!(%error, "reloading indexes after DROP SCHEMA failed");
+                }
             }
             if let Err(error) = self.catalog_snapshot.refresh().await {
                 tracing::warn!(%error, "catalog refresh after DROP SCHEMA failed");
@@ -2087,36 +2594,180 @@ impl DdlStatementHook {
         Ok(Response::Execution(Tag::new("DROP SCHEMA")))
     }
 
-    /// Whether a schema still owns a table or view, including objects this
-    /// block created or dropped but has not published yet.
-    async fn schema_has_objects(
+    /// The published tables and views of a schema, with the block's staged
+    /// creates and drops folded in.
+    async fn schema_objects(
         &self,
         schema: &str,
         transaction: Option<&crate::transaction::SharedTransaction>,
-    ) -> Result<bool, LakeSoulMetaDataError> {
-        let mut tables: Vec<String> = self
+    ) -> Result<SchemaObjects, LakeSoulMetaDataError> {
+        let published_schema = transaction
+            .and_then(|transaction| {
+                let block = transaction.lock();
+                block.as_ref().and_then(|state| {
+                    state
+                        .ddl
+                        .schema_state(schema)
+                        .and_then(|state| state.original.clone())
+                })
+            })
+            .unwrap_or_else(|| schema.to_string());
+        let mut tables = self
             .client
-            .list_table_infos_by_schema(&self.database, schema)
-            .await?
-            .into_iter()
-            .map(|table| table.table_name)
-            .collect();
-        let mut views: Vec<String> = self
+            .list_table_infos_by_schema(&self.database, &published_schema)
+            .await?;
+        let mut views: Vec<PgViewInfo> = self
             .client
             .list_pg_views(&self.database)
             .await?
             .into_iter()
-            .filter(|view| view.view_schema == schema)
-            .map(|view| view.view_name)
+            .filter(|view| view.view_schema == published_schema)
             .collect();
+        if published_schema != schema {
+            for table in &mut tables {
+                table.pg_schema = schema.to_string();
+            }
+            for view in &mut views {
+                view.view_schema = schema.to_string();
+            }
+        }
+        let mut created_tables = Vec::new();
+        let mut created_views = Vec::new();
         if let Some(transaction) = transaction {
             let block = transaction.lock();
             if let Some(state) = block.as_ref() {
-                tables = state.catalog.table_names(schema, tables);
-                views = state.catalog.merge_view_names(schema, views);
+                let prefix = format!("{schema}.");
+                tables.retain(|table| {
+                    !state
+                        .ddl
+                        .drops
+                        .contains_key(&format!("{schema}.{}", table.table_name))
+                });
+                for table in &mut tables {
+                    if let Some(alter) = state
+                        .ddl
+                        .alters
+                        .get(&format!("{schema}.{}", table.table_name))
+                    {
+                        *table = alter.expected.clone();
+                    }
+                }
+                created_tables = state
+                    .ddl
+                    .creates
+                    .keys()
+                    .filter(|key| key.starts_with(&prefix))
+                    .cloned()
+                    .collect();
+                let published: std::collections::HashSet<String> =
+                    views.iter().map(|view| view.view_id.clone()).collect();
+                views.retain(|view| {
+                    !state.ddl.views.iter().any(|change| {
+                        matches!(
+                            change,
+                            PgViewChange::Drop { view_id } if view_id == &view.view_id
+                        )
+                    })
+                });
+                for change in &state.ddl.views {
+                    match change {
+                        PgViewChange::Create(info) | PgViewChange::Replace(info)
+                            if info.view_schema == schema
+                                && !published.contains(&info.view_id) =>
+                        {
+                            created_views.push(info.view_id.clone());
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
-        Ok(!tables.is_empty() || !views.is_empty())
+        Ok(SchemaObjects {
+            tables,
+            views,
+            created_tables,
+            created_views,
+        })
+    }
+
+    /// Stage the cascade drop of one schema: every published table and view is
+    /// dropped, and objects created earlier in the block are removed from the
+    /// overlay and their staged data discarded.
+    async fn stage_schema_cascade(
+        &self,
+        schema: &str,
+        if_exists: bool,
+        transaction: &crate::transaction::SharedTransaction,
+    ) -> PgWireResult<()> {
+        let objects = self
+            .schema_objects(schema, Some(transaction))
+            .await
+            .map_err(|error| {
+                user_error(
+                    INTERNAL_ERROR,
+                    format!("reading schema \"{schema}\": {error}"),
+                )
+            })?;
+        let mut block = transaction.lock();
+        let Some(state) = block.as_mut() else {
+            return Err(user_error(
+                INTERNAL_ERROR,
+                "the transaction block ended while DROP SCHEMA was running".to_string(),
+            ));
+        };
+        for table in objects.tables {
+            let key = format!("{schema}.{}", table.table_name);
+            if !state.ddl.drops.contains_key(&key) {
+                state.ddl.comments_changed |= crate::comment::table_has_comments(&table);
+                state.ddl.drops.insert(key, table);
+            }
+        }
+        for key in &objects.created_tables {
+            if let Some(create) = state.ddl.creates.remove(key) {
+                state
+                    .ddl
+                    .discarded
+                    .insert(create.table_info.table_id.clone());
+            }
+        }
+        let created_views: std::collections::HashSet<&str> =
+            objects.created_views.iter().map(String::as_str).collect();
+        state
+            .ddl
+            .alters
+            .retain(|key, _| !key.starts_with(&format!("{schema}.")));
+        if !objects.views.is_empty() {
+            state.ddl.comments_changed = true;
+        }
+        for view in &objects.views {
+            if !state.ddl.views.iter().any(|change| {
+                matches!(
+                    change,
+                    PgViewChange::Drop { view_id } if view_id == &view.view_id
+                )
+            }) {
+                state.ddl.views.push(PgViewChange::Drop {
+                    view_id: view.view_id.clone(),
+                });
+            }
+        }
+        state.ddl.views.retain(|change| {
+            let view_id = match change {
+                PgViewChange::Create(info) | PgViewChange::Replace(info) => &info.view_id,
+                PgViewChange::Rename { view_id, .. }
+                | PgViewChange::SetOwner { view_id, .. }
+                | PgViewChange::Drop { view_id } => view_id,
+            };
+            if created_views.contains(view_id.as_str()) {
+                return false;
+            }
+            !objects.views.iter().any(|view| &view.view_id == view_id)
+                || matches!(change, PgViewChange::Drop { .. })
+        });
+        state.catalog.remove_schema(schema);
+        state.catalog.hide_schema(schema.to_string());
+        state.ddl.record_schema_drop(schema, if_exists);
+        Ok(())
     }
 
     fn upsert_table_comments(&self, context: &SessionContext, info: &TableInfo) {
@@ -2509,6 +3160,10 @@ impl DdlStatementHook {
                 self.comment_column(object_name, comment, context, transaction)
                     .await
             }
+            CommentObject::Schema => {
+                self.comment_schema(object_name, comment, context, transaction)
+                    .await
+            }
             other => Err(feature_not_supported(format!(
                 "COMMENT ON {other} is not supported"
             ))),
@@ -2658,6 +3313,103 @@ impl DdlStatementHook {
             transaction,
         )
         .await?;
+        Ok(Response::Execution(Tag::new("COMMENT")))
+    }
+
+    async fn comment_schema(
+        &self,
+        object_name: &ObjectName,
+        comment: Option<&str>,
+        context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+    ) -> PgWireResult<Response> {
+        let schema = simple_object_name(object_name, "COMMENT ON SCHEMA")?;
+        validate_schema_name(&schema)?;
+        if schema == PUBLIC_SCHEMA {
+            crate::acl::require_namespace_write(context, &self.database)?;
+            let comment = comment.map(str::to_string);
+            if let Some(transaction) = transaction {
+                let mut block = transaction.lock();
+                let Some(state) = block.as_mut() else {
+                    return Err(user_error(
+                        INTERNAL_ERROR,
+                        "the transaction block ended while COMMENT was running"
+                            .to_string(),
+                    ));
+                };
+                state.ddl.record_public_comment(comment);
+            } else {
+                let updated = self
+                    .client
+                    .update_namespace_comment(&self.database, comment.as_deref())
+                    .await
+                    .map_err(|error| {
+                        user_error(
+                            INTERNAL_ERROR,
+                            format!("updating the public schema comment: {error}"),
+                        )
+                    })?;
+                if !updated {
+                    return Err(user_error(
+                        INVALID_CATALOG_NAME,
+                        format!("database \"{}\" does not exist", self.database),
+                    ));
+                }
+                if let Some(schemas) = self.schema_catalog(context) {
+                    schemas.set_comment(PUBLIC_SCHEMA, comment);
+                }
+            }
+            return Ok(Response::Execution(Tag::new("COMMENT")));
+        }
+        let Some(published) = self.live_schema_entry(context, &schema).await? else {
+            return Err(user_error(
+                INVALID_SCHEMA_NAME,
+                format!("schema \"{schema}\" does not exist"),
+            ));
+        };
+        crate::acl::require_schema_ddl(context, &self.database, &schema)?;
+        let comment = comment.map(str::to_string);
+        if let Some(transaction) = transaction {
+            let mut block = transaction.lock();
+            let Some(state) = block.as_mut() else {
+                return Err(user_error(
+                    INTERNAL_ERROR,
+                    "the transaction block ended while COMMENT was running".to_string(),
+                ));
+            };
+            state.ddl.record_schema_comment(&schema, comment, published);
+        } else {
+            let changes = MetadataChangeSet {
+                schemas: vec![PgSchemaChange::SetComment {
+                    namespace: self.database.clone(),
+                    schema: schema.clone(),
+                    comment: comment.clone(),
+                }],
+                ..Default::default()
+            };
+            self.client
+                .commit_metadata_transaction(changes)
+                .await
+                .map_err(|error| {
+                    user_error(
+                        INTERNAL_ERROR,
+                        format!("commenting on schema \"{schema}\": {error}"),
+                    )
+                })?;
+            if let Some(schemas) = self.schema_catalog(context) {
+                if schemas.published_entry(&schema).is_some() {
+                    schemas.set_comment(&schema, comment);
+                } else {
+                    schemas.upsert(
+                        &schema,
+                        SchemaEntry {
+                            comment,
+                            ..published
+                        },
+                    );
+                }
+            }
+        }
         Ok(Response::Execution(Tag::new("COMMENT")))
     }
 
@@ -3032,12 +3784,37 @@ impl DdlStatementHook {
             database_options(statement)?;
             return Ok(());
         }
-        if matches!(statement, Statement::AlterSchema(_)) {
-            return Err(feature_not_supported(
-                "ALTER SCHEMA is not supported: schema rename/owner changes have \
-                 no LakeSoul metadata representation"
-                    .to_string(),
-            ));
+        if let Statement::AlterSchema(alter) = statement {
+            if alter.if_exists {
+                return Err(feature_not_supported(
+                    "ALTER SCHEMA IF EXISTS is not supported by PostgreSQL".to_string(),
+                ));
+            }
+            let schema = simple_object_name(&alter.name, "ALTER SCHEMA")?;
+            validate_schema_name(&schema)?;
+            if schema == PUBLIC_SCHEMA {
+                return Err(feature_not_supported(
+                    "cannot alter the public schema".to_string(),
+                ));
+            }
+            let [operation] = alter.operations.as_slice() else {
+                return Err(feature_not_supported(
+                    "ALTER SCHEMA accepts one RENAME or OWNER TO operation".to_string(),
+                ));
+            };
+            match operation {
+                AlterSchemaOperation::Rename { name } => {
+                    let new_schema = simple_object_name(name, "ALTER SCHEMA RENAME")?;
+                    validate_schema_name(&new_schema)?;
+                }
+                AlterSchemaOperation::OwnerTo { .. } => {}
+                other => {
+                    return Err(feature_not_supported(format!(
+                        "ALTER SCHEMA operation {other} is not supported"
+                    )));
+                }
+            }
+            return Ok(());
         }
         if let Statement::Comment {
             object_type,
@@ -3047,11 +3824,9 @@ impl DdlStatementHook {
         {
             match object_type {
                 CommentObject::Schema => {
-                    return Err(feature_not_supported(
-                        "COMMENT ON SCHEMA is not supported: the schema registry \
-                         has no comment column"
-                            .to_string(),
-                    ));
+                    let schema = simple_object_name(object_name, "COMMENT ON SCHEMA")?;
+                    validate_schema_name(&schema)?;
+                    return Ok(());
                 }
                 CommentObject::Table => {
                     let table = self.target(object_name, session_context)?;
@@ -3088,7 +3863,7 @@ impl DdlStatementHook {
             ..
         } = statement
         {
-            simple_schema_name(schema_name)?;
+            schema_target(schema_name, &self.effective_user(session_context))?;
             if with.is_some()
                 || options.as_ref().is_some_and(|options| !options.is_empty())
             {
@@ -3105,13 +3880,7 @@ impl DdlStatementHook {
             ..
         } = statement
         {
-            if *cascade {
-                return Err(feature_not_supported(
-                    "DROP SCHEMA ... CASCADE is not supported: drop the tables \
-                     and views in the schema first"
-                        .to_string(),
-                ));
-            }
+            let _ = cascade;
             for name in names {
                 let parts = name_parts(name)?;
                 let [schema] = parts.as_slice() else {
@@ -3317,11 +4086,10 @@ impl DdlStatementHook {
                 )
                 .await
             }
-            Statement::AlterSchema(_) => Err(feature_not_supported(
-                "ALTER SCHEMA is not supported: schema rename/owner changes have \
-                 no LakeSoul metadata representation"
-                    .to_string(),
-            )),
+            Statement::AlterSchema(alter) => {
+                self.alter_schema(alter, session_context, block.as_ref())
+                    .await
+            }
             Statement::Comment {
                 object_type,
                 object_name,

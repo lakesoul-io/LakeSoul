@@ -714,37 +714,335 @@ async fn text(client: &tokio_postgres::Client, sql: &str) -> Result<String> {
     row.try_get(0).with_context(|| format!("SQL={sql}"))
 }
 
-/// Schema DDL that LakeSoul cannot represent is refused explicitly instead
-/// of falling through to the generic read-only error.
+/// `DROP SCHEMA ... CASCADE` drops tables, views and the schema atomically,
+/// and a rollback restores all of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn schema_ddl_refusals() -> Result<()> {
+async fn schema_drop_cascade_contract() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            let schema = format!("cascade_{}", uuid::Uuid::new_v4().simple());
+            command(h, &format!("CREATE SCHEMA {schema}")).await?;
+            command(h, &format!("CREATE TABLE {schema}.t (id INT PRIMARY KEY)")).await?;
+            command(
+                h,
+                &format!("CREATE VIEW {schema}.v AS SELECT * FROM {schema}.t"),
+            )
+            .await?;
+            command(h, &format!("INSERT INTO {schema}.t VALUES (1)")).await?;
+
+            command(h, "BEGIN").await?;
+            command(h, &format!("DROP SCHEMA {schema} CASCADE")).await?;
+            expect_sqlstate(
+                h,
+                &format!("SELECT * FROM {schema}.t"),
+                "42P01",
+                "the dropped table must be gone inside the block",
+            )
+            .await?;
+            command(h, "ROLLBACK").await?;
+            ensure_eq!(
+                scalar(&h.lake, &format!("SELECT count(*) FROM {schema}.t")).await?,
+                1,
+                "ROLLBACK must restore the cascaded table and its rows"
+            );
+
+            command(h, &format!("DROP SCHEMA {schema} CASCADE")).await?;
+            ensure_eq!(
+                scalar(
+                    &h.lake,
+                    &format!(
+                        "SELECT count(*) FROM pg_namespace WHERE nspname = '{schema}'"
+                    )
+                )
+                .await?,
+                0,
+                "the cascaded schema must be gone"
+            );
+            ensure_eq!(
+                scalar(
+                    &h.lake,
+                    &format!(
+                        "SELECT count(*) FROM information_schema.tables \
+                         WHERE table_schema = '{schema}'"
+                    )
+                )
+                .await?,
+                0,
+                "the cascaded tables must be gone"
+            );
+            expect_sqlstate(
+                h,
+                "DROP SCHEMA public CASCADE",
+                "0A000",
+                "public cannot be dropped",
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// Schema comments are stored in `pg.schemas`, exposed through
+/// `pg_description`/`obj_description`, and follow transaction blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_comment_contract() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            let schema = format!("comment_{}", uuid::Uuid::new_v4().simple());
+            command(h, &format!("CREATE SCHEMA {schema}")).await?;
+            command(h, &format!("COMMENT ON SCHEMA {schema} IS 'first'")).await?;
+            ensure_eq!(
+                text(
+                    &h.lake,
+                    &format!(
+                        "SELECT obj_description(n.oid, 'pg_namespace') \
+                         FROM pg_namespace n WHERE n.nspname = '{schema}'"
+                    )
+                )
+                .await?,
+                "first",
+                "obj_description must report the schema comment"
+            );
+            ensure_eq!(
+                text(
+                    &h.lake,
+                    &format!(
+                        "SELECT description FROM pg_description d \
+                         JOIN pg_namespace n ON n.oid = d.objoid \
+                         WHERE n.nspname = '{schema}'"
+                    )
+                )
+                .await?,
+                "first",
+                "pg_description must expose the schema comment"
+            );
+
+            command(h, "BEGIN").await?;
+            command(h, &format!("COMMENT ON SCHEMA {schema} IS 'in block'")).await?;
+            ensure_eq!(
+                text(
+                    &h.lake,
+                    &format!(
+                        "SELECT obj_description(n.oid, 'pg_namespace') \
+                         FROM pg_namespace n WHERE n.nspname = '{schema}'"
+                    )
+                )
+                .await?,
+                "in block",
+                "the block must see its staged comment"
+            );
+            command(h, "ROLLBACK").await?;
+            ensure_eq!(
+                text(
+                    &h.lake,
+                    &format!(
+                        "SELECT obj_description(n.oid, 'pg_namespace') \
+                         FROM pg_namespace n WHERE n.nspname = '{schema}'"
+                    )
+                )
+                .await?,
+                "first",
+                "ROLLBACK must restore the previous comment"
+            );
+
+            command(h, &format!("COMMENT ON SCHEMA {schema} IS NULL")).await?;
+            ensure_eq!(
+                scalar(
+                    &h.lake,
+                    &format!(
+                        "SELECT count(*) FROM pg_namespace n \
+                         WHERE n.nspname = '{schema}' \
+                           AND obj_description(n.oid, 'pg_namespace') IS NULL"
+                    )
+                )
+                .await?,
+                1,
+                "COMMENT ... IS NULL must clear the comment"
+            );
+            command(h, "COMMENT ON SCHEMA public IS 'shared'").await?;
+            ensure_eq!(
+                text(
+                    &h.lake,
+                    "SELECT obj_description(n.oid, 'pg_namespace') \
+                     FROM pg_namespace n WHERE n.nspname = 'public'"
+                )
+                .await?,
+                "shared",
+                "the public schema comment maps to the namespace comment"
+            );
+            command(h, "COMMENT ON SCHEMA public IS NULL").await?;
+            command(h, &format!("DROP SCHEMA {schema}")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// `CREATE SCHEMA ... AUTHORIZATION`, `ALTER SCHEMA ... OWNER TO` and
+/// `ALTER SCHEMA ... RENAME TO` update the registry and move the relations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_alter_contract() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            let user = text(&h.lake, "SELECT current_user").await?;
+            let schema = format!("alter_{}", uuid::Uuid::new_v4().simple());
+            let renamed = format!("{schema}_renamed");
+            command(h, &format!("CREATE SCHEMA {schema} AUTHORIZATION {user}")).await?;
+            let info = h
+                .meta()
+                .list_pg_schema_infos(&h.lake_namespace)
+                .await?
+                .into_iter()
+                .find(|info| info.schema == schema)
+                .expect("created schema must be registered");
+            ensure_eq!(info.creator, user, "AUTHORIZATION must set the owner");
+
+            command(h, &format!("ALTER SCHEMA {schema} OWNER TO {user}")).await?;
+            command(h, &format!("ALTER SCHEMA {schema} RENAME TO {renamed}")).await?;
+            ensure_eq!(
+                scalar(
+                    &h.lake,
+                    &format!(
+                        "SELECT count(*) FROM pg_namespace WHERE nspname = '{schema}'"
+                    )
+                )
+                .await?,
+                0,
+                "the old schema name must disappear"
+            );
+            ensure_eq!(
+                scalar(
+                    &h.lake,
+                    &format!(
+                        "SELECT count(*) FROM pg_namespace WHERE nspname = '{renamed}'"
+                    )
+                )
+                .await?,
+                1,
+                "the new schema name must appear"
+            );
+
+            command(h, &format!("CREATE TABLE {renamed}.t (id INT PRIMARY KEY)")).await?;
+            command(h, &format!("INSERT INTO {renamed}.t VALUES (7)")).await?;
+            command(
+                h,
+                &format!("CREATE VIEW {renamed}.v AS SELECT * FROM {renamed}.t"),
+            )
+            .await?;
+            command(h, &format!("COMMENT ON SCHEMA {renamed} IS 'kept'")).await?;
+            command(h, "BEGIN").await?;
+            let third = format!("{schema}_third");
+            command(h, &format!("ALTER SCHEMA {renamed} RENAME TO {third}")).await?;
+            ensure_eq!(
+                scalar(&h.lake, &format!("SELECT count(*) FROM {third}.t")).await?,
+                1,
+                "a renamed schema must resolve its tables inside the block"
+            );
+            command(h, &format!("INSERT INTO {third}.t VALUES (8)")).await?;
+            command(h, "ROLLBACK").await?;
+            ensure_eq!(
+                scalar(&h.lake, &format!("SELECT count(*) FROM {renamed}.t")).await?,
+                1,
+                "ROLLBACK must restore the schema name, table and rows"
+            );
+            expect_sqlstate(
+                h,
+                &format!("SELECT * FROM {third}.t"),
+                "42P01",
+                "the rolled-back name must not resolve",
+            )
+            .await?;
+            ensure_eq!(
+                text(
+                    &h.lake,
+                    &format!(
+                        "SELECT obj_description(n.oid, 'pg_namespace') \
+                         FROM pg_namespace n WHERE n.nspname = '{renamed}'"
+                    )
+                )
+                .await?,
+                "kept",
+                "a rename must keep the schema comment"
+            );
+
+            expect_sqlstate(
+                h,
+                "ALTER SCHEMA public RENAME TO public_x",
+                "0A000",
+                "public cannot be renamed",
+            )
+            .await?;
+            expect_sqlstate(
+                h,
+                &format!("ALTER SCHEMA {schema}_missing RENAME TO x"),
+                "3F000",
+                "a missing schema must be reported",
+            )
+            .await?;
+
+            command(h, &format!("DROP SCHEMA {renamed} CASCADE")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// A block can reuse a schema name after renaming the old schema away; the
+/// metadata transaction must order the renames without a collision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_rename_swap_contract() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            let first = format!("swap_a_{}", uuid::Uuid::new_v4().simple());
+            let second = format!("swap_b_{}", uuid::Uuid::new_v4().simple());
+            let temporary = format!("swap_tmp_{}", uuid::Uuid::new_v4().simple());
+            command(h, &format!("CREATE SCHEMA {first}")).await?;
+            command(h, &format!("CREATE SCHEMA {second}")).await?;
+            command(h, &format!("CREATE TABLE {first}.t (id INT)")).await?;
+            command(h, &format!("INSERT INTO {first}.t VALUES (1)")).await?;
+
+            command(h, "BEGIN").await?;
+            command(h, &format!("ALTER SCHEMA {first} RENAME TO {temporary}")).await?;
+            command(h, &format!("ALTER SCHEMA {second} RENAME TO {first}")).await?;
+            command(h, &format!("ALTER SCHEMA {temporary} RENAME TO {second}")).await?;
+            command(h, "COMMIT").await?;
+
+            ensure_eq!(
+                scalar(&h.lake, &format!("SELECT count(*) FROM {second}.t")).await?,
+                1,
+                "the swapped schema must keep its table and rows"
+            );
+            ensure_eq!(
+                scalar(
+                    &h.lake,
+                    &format!(
+                        "SELECT count(*) FROM pg_namespace \
+                         WHERE nspname IN ('{first}', '{second}', '{temporary}')"
+                    )
+                )
+                .await?,
+                2,
+                "the temporary rename name must not remain"
+            );
+            command(h, &format!("DROP SCHEMA {first} CASCADE")).await?;
+            command(h, &format!("DROP SCHEMA {second} CASCADE")).await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// Invalid schema names are refused instead of falling through to the
+/// generic read-only error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_ddl_validation() -> Result<()> {
     support::run_suite(|h| {
         Box::pin(async move {
             let schema = format!("ddl_refuse_{}", uuid::Uuid::new_v4().simple());
             command(h, &format!("CREATE SCHEMA {schema}")).await?;
             command(h, &format!("CREATE TABLE {schema}.t (id INT)")).await?;
 
-            expect_sqlstate(
-                h,
-                &format!("DROP SCHEMA {schema} CASCADE"),
-                "0A000",
-                "DROP SCHEMA ... CASCADE must be refused",
-            )
-            .await?;
-            expect_sqlstate(
-                h,
-                &format!("COMMENT ON SCHEMA {schema} IS 'x'"),
-                "0A000",
-                "COMMENT ON SCHEMA must be refused",
-            )
-            .await?;
-            expect_sqlstate(
-                h,
-                &format!("ALTER SCHEMA {schema} RENAME TO {schema}_x"),
-                "0A000",
-                "ALTER SCHEMA must be refused",
-            )
-            .await?;
             command(h, &format!("SET SCHEMA '{schema}'")).await?;
             ensure_eq!(
                 text(&h.lake, "SHOW search_path").await?,
@@ -807,9 +1105,8 @@ async fn schema_ddl_refusals() -> Result<()> {
 }
 
 /// psql's `\dn+` probes namespace comments through `obj_description`.
-/// LakeSoul stores table/column comments, but the schema registry has no
-/// comment column, so this namespace probe must answer NULL rather than
-/// failing the whole catalog query.
+/// An OID that names no schema answers NULL instead of failing the whole
+/// catalog query.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_comment_probe_is_null() -> Result<()> {
     support::run_suite(|h| {

@@ -266,6 +266,7 @@ def scenario_update_commit(
     warehouse=WAREHOUSE,
     wait_for_broadcast=True,
     history_age_ms=600_000,
+    mirror_seed=None,
 ) -> None:
     """The clean job must keep files re-added by an UpdateCommit.
 
@@ -377,6 +378,51 @@ def scenario_update_commit(
             insert_partition(-1, "CompactionCommit", compaction_commit, old_commit_ms)
             + ";"
         )
+
+        # Mirror-based cleanup discovery cannot see rows written only to
+        # source PG; when the caller provides a mirror seeder, replicate
+        # the same metadata there (what the production sync loop does).
+        if mirror_seed is not None:
+            mirror_seed(
+                {
+                    "table_id": table_id,
+                    "table_name": name,
+                    "table_path": base,
+                    "partition_desc": "-5",
+                    "commits": [
+                        {
+                            "commit_id": compaction_commit,
+                            "commit_op": "CompactionCommit",
+                            "timestamp": old_commit_ms,
+                            "ops": [(shared_uri, "add"), (expired_uri, "add")],
+                        },
+                        {
+                            "commit_id": update_commit,
+                            "commit_op": "UpdateCommit",
+                            "timestamp": now_ms,
+                            "ops": [
+                                (shared_uri, "add"),
+                                (updated_uri, "add"),
+                                (expired_uri, "del"),
+                            ],
+                        },
+                    ],
+                    "partitions": [
+                        {
+                            "version": 0,
+                            "commit_op": "UpdateCommit",
+                            "commit_id": update_commit,
+                            "timestamp": now_ms,
+                        },
+                        {
+                            "version": -1,
+                            "commit_op": "CompactionCommit",
+                            "commit_id": compaction_commit,
+                            "timestamp": old_commit_ms,
+                        },
+                    ],
+                }
+            )
 
         def current_files() -> set[str]:
             return _list_files(base)
