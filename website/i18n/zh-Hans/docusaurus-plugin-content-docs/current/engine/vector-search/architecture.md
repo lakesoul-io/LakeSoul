@@ -242,7 +242,7 @@ if pending 非空:
 
 L1 / L2 只影响速度，对象存储是唯一事实来源；所有缓存条目都可以在任意时刻丢弃并从 L3 重新构建。
 
-> 术语：**向量检索的两级缓存 = L1（进程内存）+ L2（索引段缓存，`LAKESOUL_CACHE_SIZE`）**。数据湖自身的缓存（`LAKESOUL_CACHE_*`）不在本页范围内，见[配置](configuration.md)。
+> 术语：**向量检索的两级缓存 = L1（进程内存）+ L2（索引段缓存，`LAKESOUL_INDEX_SSD_BYTES`）**。数据湖自身的缓存（`LAKESOUL_CACHE_*`）不在本页范围内，见[配置](configuration.md)。
 
 ### 缓存设计原则：带宽受限与缓存局部性
 
@@ -261,7 +261,7 @@ L1 / L2 只影响速度，对象存储是唯一事实来源；所有缓存条目
 
 ### 5.1 L1：进程内存缓存
 
-L1 由多个子缓存组成，全部位于进程内，共享 `LAKESOUL_VECTOR_MEMORY_BYTES` 预算（默认 `512MiB`），按字节加权 LRU 淘汰：
+L1 由多个子缓存组成，全部位于进程内，共享 `LAKESOUL_VECTOR_MEMORY_BYTES` 预算（未显式设置时按机器内存自适应：约 40%，clamp 到 1–32 GiB），按字节加权 LRU 淘汰：
 
 **cluster cache**
 
@@ -280,7 +280,7 @@ L1 由多个子缓存组成，全部位于进程内，共享 `LAKESOUL_VECTOR_ME
 
 **L1 预算**
 
-使用统一的 `LAKESOUL_VECTOR_CACHE` / `LAKESOUL_VECTOR_MEMORY_BYTES` 配置面时（默认 `512MiB`）：
+使用统一的 `LAKESOUL_VECTOR_CACHE` / `LAKESOUL_VECTOR_MEMORY_BYTES` 配置面时（未显式设置内存预算则自适应）：
 
 ```text
 LAKESOUL_VECTOR_MEMORY_BYTES
@@ -297,7 +297,7 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 索引段是不可变整文件；缓存在本地 SSD 后，按需加载的 cluster 可以直接 mmap，而不必每次从对象存储整段下载。这是“core 常驻 + ex 零拷贝”的前提，也是向量检索的 L2。
 
 - 缓存粒度是**整个索引文件**（segment / mutation），不是 4 MiB 数据页；
-- L2 容量由 `LAKESOUL_CACHE_SIZE` 控制（旧名 `LAKESOUL_INDEX_SSD_BYTES` 保留为兼容别名）：向量缓存开启时默认 **1GiB**（未显式设置时），设 `0` 关闭；目录由 `LAKESOUL_CACHE_PATH` 给出（旧名 `LAKESOUL_INDEX_SSD_DIR`），默认其下 `index-cache`；
+- L2 容量由 `LAKESOUL_INDEX_SSD_BYTES` 控制：向量缓存开启时默认 **1GiB**（未显式设置时），设 `0` 关闭；目录优先取 `LAKESOUL_INDEX_SSD_DIR`，未设置时统一配置面下为 `<LAKESOUL_CACHE_PATH>/index-cache`；注意它与通用 DiskCache（`LAKESOUL_CACHE_SIZE`）是两份独立预算；
 - 保留的 `mmap` 数量默认有界（LRU 上限 4096，可用 `LAKESOUL_SEGMENT_MAPPING_LIMIT` 覆盖 64..16384）。只看字节预算不安全：1GiB 缓存装大量小（~15KB）IVF 段会保留数万个映射，可能耗尽 `vm.max_map_count`（常见 65530），之后任何需要新映射的分配都会失败；被淘汰的映射会在下次按需重新建立；
 - build 阶段会把 segment 同步写入该缓存；读取时优先 mmap 本地文件，命中失败再回源对象存储；
 - 单 segment 簇且文件命中：L1 只保留 core（binary/ids/标量），候选 ex 按偏移从 mmap 零拷贝切片；多 segment（base + delta）簇或文件未命中：整段 resident 解码；
@@ -354,7 +354,7 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 
 | 缓存 | 建议 | 理由 |
 |---|---|---|
-| 索引段缓存（`LAKESOUL_CACHE_SIZE`，独立预算；旧名 `LAKESOUL_INDEX_SSD_BYTES` 为兼容别名） | ≥ 索引字节数（GIST 883MB、Deep 1.50GB），至少覆盖热 shard | 只有文件命中才走 core 常驻 + ex 零拷贝；不配时全部 resident，GIST 从 154 降到 44 QPS |
+| 索引段缓存（`LAKESOUL_INDEX_SSD_BYTES`，独立预算） | ≥ 索引字节数（GIST 883MB、Deep 1.50GB），至少覆盖热 shard | 只有文件命中才走 core 常驻 + ex 零拷贝；不配时全部 resident，GIST 从 154 降到 44 QPS |
 | L1（`LAKESOUL_VECTOR_MEMORY_BYTES`） | 默认 512MiB 够用；Deep 建议 ≥1GiB | GIST 的 core 很小，256MiB 已约 151 QPS；Deep 256MiB 87.6 → 1GiB 128.0 → 2GiB 145.8 QPS |
 | 冷启动 | 预热代表查询或提前填充索引缓存 | 首次查询按 resident 读取，冷启动延迟显著更高 |
 
@@ -387,6 +387,10 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 | ⑤ 查询可见 | 查询 | 下一次 `resolve` 看到新 commit；未被该 commit 覆盖的活动文件由 reader 精确补分 | commit_id | 旧 commit 在 lease/grace 内仍可读，支持回滚 |
 
 关键点：**数据文件不可变、索引对象不可变、catalog commit 是唯一可见性开关**。因此 upsert 在索引侧不是原地修改，而是“追加 delta + 更新 mutation 掩码 + 发布新 commit”，而且**数据提交与索引就绪互不依赖**。
+
+> 显式构建要区分两个入口：Python 的 `table.build_vector_index()` 走 per-shard builder，只写 **coverage-only** 提交、不写 `index_source_snapshot`，因此 deferred/balanced 表用它构建后仍无法走“验证过的单条 index-only”快路径；`table.rebuild_vector_index()`、`REINDEX TABLE` 与维护 worker 走同一条发布路径，会写源覆盖证明并推进 epoch。
+
+> 显式构建要区分两个入口：Python 的 `table.build_vector_index()` 走 per-shard builder，只写 **coverage-only** 提交、不写 `index_source_snapshot`，因此 deferred/balanced 表用它构建后仍无法走“验证过的单条 index-only”快路径；`table.rebuild_vector_index()`、`REINDEX TABLE` 与维护 worker 走同一条发布路径，会写源覆盖证明并推进 epoch。
 
 ### 9.2 base / delta / mutation 的协作
 
@@ -534,7 +538,7 @@ table.search_batch(
 ### 11.4 缓存设计要点（详见第 5 节）
 
 - **L1**：cluster cache（按 commit_id 失效、singleflight、按字节 LRU）、snapshot、decoded block、block source/句柄；
-- **L2**：`LAKESOUL_CACHE_SIZE` 控制的索引段缓存（旧名 `LAKESOUL_INDEX_SSD_BYTES`），按整文件缓存、mmap 读取、原子 rename 写入、LRU 淘汰；
+- **L2**：`LAKESOUL_INDEX_SSD_BYTES` 控制的索引段缓存（与通用 DiskCache 的 `LAKESOUL_CACHE_SIZE` 相互独立），按整文件缓存、mmap 读取、原子 rename 写入、LRU 淘汰；
 - **L3**：对象存储；`_vector_index/` 读取绕过数据湖 page cache，避免一次性冷 shard 污染缓存预算；
 - 缓存只影响速度：任何一层缺失/损坏都会回退到下一层，对象存储永远是唯一事实来源。
 

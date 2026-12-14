@@ -118,7 +118,7 @@ Absolute numbers vary with hardware, object store and concurrency; see [Benchmar
 ## 9. Diagnostics and FAQ
 
 - **Query does not use the index**: check `vector_index_available`, whether source proof covers the current data version, and whether drop/rebuild advanced the epoch; deferred tables need the worker to publish;
-- **p50 grows over rounds**: check for duplicate probing, snapshot reuse and segment count (segK should be bounded by `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`);
+- **p50 grows over rounds**: check for duplicate probing, snapshot reuse and segment count (segK is bounded by the maintenance worker segment targets: `--profile maintenance` keeps 2 segments per cluster and the `target_segments` watermark is 8; `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` only applies to the Python incremental build path, not to queries);
 - **p99 spikes**: concurrent GC/rebuild, object-store jitter and L2 misses amplify p99; use `LAKESOUL_VECTOR_*_TIMING`/`VECTOR_READ_PHASE` to break it down;
 - **Too few filtered rows**: check overfetch, tombstone/CDC semantics and candidate coverage; the filtered path never trades correctness for speed;
 - **CDC tables**: the maintenance worker does not auto-publish CDC-table indexes; use an explicit build/dedicated MOR path. Query results still follow the native CDC read.

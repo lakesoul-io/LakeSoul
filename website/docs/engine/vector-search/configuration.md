@@ -42,7 +42,7 @@ Tuning rules of thumb:
 - `hash_bucket_num` (table creation option): 4–16 for parallel builds on large tables, 1–2 for small tables; it is not a field of the index JSON.
 - `rebuild_mode=auto` combined with `max_delta_ratio` suits tables whose data distribution drifts; `none` suits append-only tables with a stable distribution.
 
-> The Python SDK and the Rust/DataFusion write paths share the same drift policy: with `rebuild_mode=auto`, a rebuild can be triggered by the per-cluster `max_delta_ratio` or by the shard-level `shard_max_delta_ratio`, and a rebuild uses the full active data files of that shard. If you reuse an old query session after a write/rebuild, you may read a stale snapshot; reopen the session when verifying, or set `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`.
+> The drift policy is evaluated on the **catch-up/explicit-build path** (the data write path only commits data): with `rebuild_mode=auto`, a rebuild can be triggered by the per-cluster `max_delta_ratio` or by the shard-level `shard_max_delta_ratio` (balanced tables use the latter, signalled by the mutation chain), and a rebuild uses the full active data files of that shard. If you reuse an old query session after a write/rebuild, you may read a stale snapshot; reopen the session when verifying, or set `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`.
 
 ## Maintenance and compaction
 
@@ -76,11 +76,11 @@ catalog.create_table(
 
 Tables with `vector_maintenance_mode=balanced` are handled automatically by the worker:
 
-- **rebalance**: split when a hot cluster > 2×avg, merge when a small cluster < 0.5×avg; the pair is completed within one publish and `nlist` is preserved;
+- **Legacy local-maintenance switches**: the hot-split / small-merge / boundary reassign / balance-aware rebalance implementations and switches still exist (see the worker environment table below), but **the current maintenance worker does not call them**; the default CONSOLIDATE for balanced tables is the same-generation fold described next;
 - **Local rewrite (the default path, and the default behavior of CONSOLIDATE)**: tables with `vector_index_maintenance=deferred` get indexes published by the worker along with a source proof; for every cluster that receives delta postings, the worker folds its current postings + new vectors (applying the durable mutation) into **one new v0 base segment**, atomically replacing that cluster's layout within the same generation. One publish packs all clusters folded in this round into the same pack object; clusters without deltas keep their segments untouched, so the maintenance cost is proportional to the **number of changed rows**, not the shard size. No switch is needed;
-- **Whole-shard retraining is only for global drift**: for deferred + balanced tables with a positive `shard_max_delta_ratio`, all centroids are retrained only when the shard-level ratio is exceeded (the threshold is a ratio and independent of data volume); local drift is handled by the local rewrite within the same claim. No extra switch is needed — the table properties already express the intent. Inline automatic maintenance has been removed: the write path no longer rebuilds the index, and `K` (`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`, default 2, 0 disables) now only bounds the worker's local rewrite target and explicit incremental builds; an explicit rebuild must preserve the data commit order of the active file list (the builder assigns source rank in list order, where a larger rank is newer, so reordering lets old versions override new ones and lowers recall);
+- **Whole-shard retraining is only for global drift**: for deferred + balanced tables with a positive `shard_max_delta_ratio`, all centroids are retrained only when the shard-level ratio is exceeded (the threshold is a ratio and independent of data volume); local drift is handled by the local rewrite within the same claim. No extra switch is needed — the table properties already express the intent. Inline automatic maintenance has been removed: the write path no longer rebuilds the index. The worker's segment target comes from `--max-segments-per-cluster` (profile presets: online 8 / maintenance 2) and the `target_segments` watermark; `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` (default 2, 0 disables) only bounds the **Python incremental build path**, it is not a query-side limit. An explicit rebuild must preserve the data commit order of the active file list (the builder assigns source rank in list order, where a larger rank is newer, so reordering lets old versions override new ones and lowers recall);
 - **Periodic full retraining (to preserve quality under long-running upserts)**: local folding makes the drift signal based on delta segments permanently 0, so the worker instead uses the durable mutation chain as the signal — the entries in the chain are exactly "the keys changed since the last retraining", and local folding does **not** clear the chain. When `changed rows / live rows > shard_max_delta_ratio` (default 0.1), the shard is fully retrained (re-run k-means, atomically switch to a new generation; mutations are applied, the chain is cleared and the object layout is reset). The retraining cadence therefore scales with the **change ratio** rather than the absolute row count: 100k rows with 2% changed per round retrain about every 5 rounds; 1M rows with 0.2% changed per round retrain about every 50 rounds. The switch is atomic, and queries keep reading the old generation until it happens.
-- `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` (default `0`, enabled explicitly by operators) is the "pure layout repack that reuses the current centroids"; `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` is still disabled by default (versions within a generation grow with every publish, so repacking by version degenerates into a full rewrite every round). `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` (default 2) is the query-visible segment target `K` and only controls the local rewrite target;
+- `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` and `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` both default to `0` (disabled); they are operator-only experiment switches for a "pure layout repack that reuses the current centroids". Balanced tables bound object count with same-generation folding plus GC, not with repack;
 - **GC**: reclaim pack/segment/staging objects of old generations and selectors no longer referenced by any commit.
 
 ### Worker and explicit maintenance
@@ -92,7 +92,7 @@ The worker entry point is `lakesoul-vector-maintenance` (Rust):
 lakesoul-vector-maintenance --table-id <table_id> --once --profile=online \
   --object-store-options /path/to/options.json
 
-# Run maintenance (balanced tables rebalance/repack automatically)
+# Run one maintenance round (same-generation folding + ratio retraining)
 lakesoul-vector-maintenance --table-id <table_id> --trigger-consolidation
 lakesoul-vector-maintenance --table-id <table_id> --once --profile=maintenance \
   --object-store-options /path/to/options.json
@@ -117,26 +117,26 @@ lakesoul-vector-maintenance --profile=maintenance --poll-millis 100 \
 ### Migrating from inline
 
 - New tables: `create_table(vector_index=...)` automatically persists `vector_index_maintenance=deferred` and `vector_maintenance_mode=balanced`; no extra properties are needed;
-- Legacy inline tables: tables whose property still says `inline`, or that lack the maintenance properties, are treated as deferred on the next write — writes only commit data and no longer rebuild the index; queries fall back to exact scan until the worker publishes source proof. Running the worker once (or `table.build_vector_index()`) migrates them; keep the worker running afterwards;
-- No worker: vector queries remain correct (exact fallback) but get no index speedup; `table.build_vector_index()` only publishes a one-shot index snapshot for the current data version.
+- Legacy inline tables: tables whose property still says `inline`, or that lack the maintenance properties, are treated as deferred on the next write — writes only commit data and no longer rebuild the index; queries fall back to exact scan until the worker publishes source proof. Running the worker once (or `table.rebuild_vector_index()` / `REINDEX TABLE`) migrates them; keep the worker running afterwards;
+- No worker: vector queries remain correct (exact fallback) but get no index speedup; `table.build_vector_index()` only writes a coverage-only commit (legacy) — use `table.rebuild_vector_index()` for the verified fast path.
 
 ### Worker environment variables
 
 | Variable | Default | Effect |
 |---|---|---|
-| `LAKESOUL_VECTOR_CLUSTER_SPLIT` | off | `1`: explicit split maintenance |
-| `LAKESOUL_VECTOR_CLUSTER_MERGE` | off | `1`: explicit merge maintenance |
-| `LAKESOUL_VECTOR_CLUSTER_REASSIGN` | off | `1`: boundary vector reassign (keeps nlist) |
-| `LAKESOUL_VECTOR_CLUSTER_REBALANCE` | off | `1`: balance-aware rebalance via paired split/merge |
-| `LAKESOUL_VECTOR_CLUSTER_REPACK` | off | `1`: generation repack (encoded rebuild) |
+| `LAKESOUL_VECTOR_CLUSTER_SPLIT` | off | `1`: explicit split maintenance (legacy explicit path; the worker does not call it by default) |
+| `LAKESOUL_VECTOR_CLUSTER_MERGE` | off | `1`: explicit merge maintenance (legacy explicit path) |
+| `LAKESOUL_VECTOR_CLUSTER_REASSIGN` | off | `1`: boundary vector reassign, keeps nlist (legacy explicit path) |
+| `LAKESOUL_VECTOR_CLUSTER_REBALANCE` | off | `1`: balance-aware rebalance via paired split/merge (legacy explicit path) |
+| `LAKESOUL_VECTOR_CLUSTER_REPACK` | off | `1`: generation repack, encoded rebuild (legacy explicit path) |
 | `LAKESOUL_VECTOR_CLUSTER_REWRITE` | off | Deprecated: local COW rewrite is the worker's default CONSOLIDATE behavior and needs no switch |
-| `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` / `LAKESOUL_VECTOR_MERGE_MAX_RATIO` | `0` (no limit) | Watermark ratio for split/merge (relative to the shard's average row count) |
+| `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` / `LAKESOUL_VECTOR_MERGE_MAX_RATIO` | `0` (no limit) | Watermark ratio for split/merge (legacy explicit path; relative to the shard's average row count) |
 | `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` | `0` (disabled) | Automatically repack when the number of versions in a generation exceeds this value; disabled by default to avoid a full rewrite every round given the publish frequency within one generation |
-| `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` | `8` | Automatically repack when the mutation chain length exceeds this value (fold and clear the chain); `0` disables |
-| `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` | `2` | Query-visible segment target `K`: when exceeded, the cluster is locally COW-rewritten; `0` disables |
+| `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` | `0` (disabled) | Automatically repack when the mutation chain length exceeds this value (fold and clear the chain); a positive value enables it |
+| `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` | `2` | Cluster segment bound for the **Python incremental build path** only: when reached, the shard is rebuilt from its complete active files; `0` disables. Query-side behaviour is not bounded by it |
 | `LAKESOUL_VECTOR_WORKER_TRACE` | off | `1`: print maintenance decisions and commit traces |
 
-`split/merge/reassign/rewrite/repack` are explicit switches; balanced tables rebalance and repack automatically without them, but the explicit actions remain available for operational debugging.
+`split/merge/reassign/rewrite/repack` are **legacy explicit** switches (not the balanced default path): balanced tables use same-generation folding plus ratio retraining and need none of them; they remain available for controlled experiments and debugging.
 
 ## Cache layers
 
@@ -183,7 +183,7 @@ These must be set **before** `import lakesoul` (configuration is parsed once at 
 | Variable | Default | Effect |
 |---|---|---|
 | `LAKESOUL_VECTOR_CACHE` | on | Master switch for the vector cache; `0` / `false` disables L1 and the L2 index segment cache (index-only gets slower, exact falls back to the reader) |
-| `LAKESOUL_VECTOR_MEMORY_BYTES` | `512MiB` | Total L1 budget, split internally across cluster / snapshot / block |
+| `LAKESOUL_VECTOR_MEMORY_BYTES` | adaptive when unset (~40% of machine memory, clamped to 1–32 GiB) | Total L1 budget, split internally across cluster / snapshot / block |
 | `LAKESOUL_CACHE` | unset | Enables the local-disk cache (read-through page cache, decoded-block L2, PK locator cache); any value enables it, and capacity is determined by `LAKESOUL_CACHE_SIZE`. The decoded-block L2 of the exact path and the native batch exact fast path depend on it |
 | `LAKESOUL_CACHE_PATH` | `lakesoul_cache_dir` | Root directory of the general DiskCache (data pages, PK index, decoded blocks); not the vector L2 |
 | `LAKESOUL_CACHE_SIZE` | `1GiB` (when `LAKESOUL_CACHE` is enabled) | Capacity of the general DiskCache; `0` disables it |
@@ -255,7 +255,7 @@ In multi-node deployments, the visibility of drop / rebuild / a new epoch is aff
 |---|---|---|
 | `LAKESOUL_VECTOR_INDEX_LEASE_TTL_SECS` | `300` | TTL (seconds) of the reader lease for an interactive single query; the native batch read lease is fixed at a 120-second TTL with a 30-second renewal |
 | `LAKESOUL_VECTOR_EXACT_OVERFETCH` | takes the session setting (10) | Process-level override of the candidate multiplier per bucket in exact mode |
-| `LAKESOUL_INDEX_GC_EVERY` | `16` | Amortize one index file GC every N writes |
+| `LAKESOUL_INDEX_GC_EVERY` | `16` | The index publication path (catch-up/explicit build) amortizes one bounded index-file GC every N index writes |
 | `LAKESOUL_VECTOR_SEARCH_PROFILE` | off | When set, prints per-bucket timings (troubleshooting) |
 | `LAKESOUL_VECTOR_QUERY_TRACE` | off | When set, prints `clusters / block_reads / candidates / lazy_loads` per query and the native batch fallback reason |
 | `LAKESOUL_VECTOR_SNAPSHOT_CACHE` | on | Set to `0` to disable the query snapshot cache; after a write/rebuild it is recommended to disable it or reopen the session when reusing an old session |
@@ -304,4 +304,4 @@ There is no separate payload directory (the exact path no longer generates whole
 | cache configuration has no effect | set after `import lakesoul` | restart the process and set it before import |
 | `IndexSsd` has no effect | only `LAKESOUL_CACHE_SIZE` was set | explicitly set `LAKESOUL_INDEX_SSD_BYTES` |
 | low recall | `nprobe` / `total_bits` too small | increase the parameters or rebuild the index |
-| slow writes | every small batch triggers an index build | `auto_build_vector_index=False`, build once after batching |
+| slow writes | every small batch triggers a **text** index build (vector indexes are off the write path) | set `auto_build_vector_index=False` for text and build once after batching; vector indexes are left to the worker |

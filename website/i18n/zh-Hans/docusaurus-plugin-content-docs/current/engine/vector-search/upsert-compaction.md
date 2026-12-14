@@ -141,11 +141,11 @@ lakesoul-vector-maintenance --once --table-id <table_id>
 lakesoul index_runner --index-maintenance-poll-ms 5000
 ```
 
-若希望“写完立刻可检索”，用显式构建（一次性、同步，不属于后台维护）：
+若希望“写完立刻可检索”，用显式构建（一次性、同步，不属于后台维护）。注意两个入口语义不同：
 
 ```python
-table.build_vector_index()      # 兜住尚未覆盖的文件并发布源覆盖证明
-# 或者从头重训：table.rebuild_vector_index()
+table.build_vector_index()      # legacy coverage-only：不写 source proof，deferred/balanced 表仍不走验证过的单条快路径
+table.rebuild_vector_index()    # 与 worker/REINDEX 同路径：发布源覆盖证明并推进 epoch（推荐）
 ```
 
 psql 也可以：首次 `CREATE INDEX` 就是显式构建，`REINDEX TABLE` 是重建。
@@ -526,7 +526,7 @@ RBAC 部署中显式 GC 必须用服务角色连接；租户 session 的回收�
 
 1. 升级后旧表的下一次写入自动按 `deferred` 处理，不会静默重建；
 2. 迁移前查询回退精确扫描，结果正确；
-3. 跑一次维护（`lakesoul-vector-maintenance --once`）或显式构建（`table.build_vector_index()` / `REINDEX TABLE`）补齐覆盖；
+3. 跑一次维护（`lakesoul-vector-maintenance --once`）或显式 `table.rebuild_vector_index()` / `REINDEX TABLE` 补齐覆盖（`build_vector_index()` 只写 coverage-only 提交，不发布源覆盖证明）；
 4. 需要立即生效的线上表，优先用显式 `rebuild_vector_index()`（一次性、发布源覆盖证明）。
 
 ## 9. 故障排查

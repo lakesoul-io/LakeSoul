@@ -234,7 +234,7 @@ rows = conn.execute(
 
 worker 收到 delta 后，对“被触达的 cluster”做 LIRE 局部 COW 折叠：把该 cluster 的 base + 新向量合并成新的 v0 base segment，以原子布局替换发布；未变化的 cluster 仍指向原 segment。成本与变更量相关，而不是整表重写。
 
-`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）约束每个 cluster 的查询可见段数，段数超限时 worker 会触发局部折叠，保证 segK 有界（1000 轮长稳实测恒为 1）。
+维护 worker 按段数/字节/mutation 链水位做同代折叠（`--profile maintenance` 每 cluster 目标 2 段），把 segK 压回常数级（1000 轮长稳实测恒为 1）；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）只约束 **Python 增量构建路径**的段数，不是查询侧限制。
 
 ### 6.2 generation 重训
 

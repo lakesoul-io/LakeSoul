@@ -240,7 +240,7 @@ Writes still go through Python/SQL/Spark/Flink. See the [API reference](api.md#3
 
 When a delta arrives, the worker performs LIRE local copy-on-write folding on the clusters it touches: the cluster's base vectors and the new vectors become a new v0 base segment published by atomic layout replacement; untouched clusters keep their old segments. The cost follows the changed volume, not a full-table rewrite.
 
-`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` (default 2, 0 disables) caps the query-visible segments per cluster; when exceeded, the worker folds locally, keeping segK bounded (always 1 in the 1000-round run).
+The maintenance worker folds clusters inside the same generation by segment/byte/mutation-chain watermarks (`--profile maintenance` targets 2 segments per cluster), keeping segK bounded (always 1 in the 1000-round run); `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` (default 2, 0 disables) only bounds the **Python incremental build path**, not queries.
 
 ### 6.2 Generation retraining
 

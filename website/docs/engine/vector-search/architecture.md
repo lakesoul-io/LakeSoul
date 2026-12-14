@@ -232,7 +232,7 @@ The vector cache is **in-process** and divided into three tiers:
 
 L1 / L2 only affect speed; the object store is the single source of truth; all cache entries can be dropped at any time and rebuilt from L3.
 
-> Terminology: **the two-level cache of vector search = L1 (process memory) + L2 (index segment cache, `LAKESOUL_CACHE_SIZE`)**. The data lake's own cache (`LAKESOUL_CACHE_*`) is out of scope for this page; see [Configuration](configuration.md).
+> Terminology: **the two-level cache of vector search = L1 (process memory) + L2 (index segment cache, `LAKESOUL_INDEX_SSD_BYTES`)**. The data lake's own cache (`LAKESOUL_CACHE_*`) is out of scope for this page; see [Configuration](configuration.md).
 
 ### Cache design principles: bandwidth-bound and cache locality
 
@@ -251,7 +251,7 @@ Cluster load path for a single query:
 
 ### 5.1 L1: process-memory cache
 
-L1 consists of several sub-caches, all inside the process, sharing the `LAKESOUL_VECTOR_MEMORY_BYTES` budget (default `512MiB`) and evicted by a byte-weighted LRU:
+L1 consists of several sub-caches, all inside the process, sharing the `LAKESOUL_VECTOR_MEMORY_BYTES` budget (when unset it adapts to the machine: ~40% of memory, clamped to 1–32 GiB) and evicted by a byte-weighted LRU:
 
 **cluster cache**
 
@@ -270,7 +270,7 @@ L1 consists of several sub-caches, all inside the process, sharing the `LAKESOUL
 
 **L1 budget**
 
-When using the unified `LAKESOUL_VECTOR_CACHE` / `LAKESOUL_VECTOR_MEMORY_BYTES` configuration surface (default `512MiB`):
+When using the unified `LAKESOUL_VECTOR_CACHE` / `LAKESOUL_VECTOR_MEMORY_BYTES` configuration surface (memory adapts when not set):
 
 ```text
 LAKESOUL_VECTOR_MEMORY_BYTES
@@ -287,7 +287,7 @@ With the legacy configuration surface (only the old variables set, unified surfa
 Index segments are immutable whole files; once cached on local SSD, an on-demand cluster can be mmap'd directly instead of downloading the whole segment from the object store every time. This is the prerequisite for "core resident + ex zero-copy", and it is the vector L2.
 
 - the cache granularity is the **whole index file** (segment / mutation), not a 4 MiB data page;
-- L2 capacity is controlled by `LAKESOUL_CACHE_SIZE` (the old `LAKESOUL_INDEX_SSD_BYTES` remains a compatible alias): **1GiB** by default when the vector cache is enabled (unless explicitly set); `0` disables it; the directory comes from `LAKESOUL_CACHE_PATH` (old name `LAKESOUL_INDEX_SSD_DIR`) and defaults to `index-cache` under it;
+- L2 capacity is controlled by `LAKESOUL_INDEX_SSD_BYTES`: **1GiB** by default when the vector cache is enabled (unless explicitly set); `0` disables it; the directory takes `LAKESOUL_INDEX_SSD_DIR` first and otherwise defaults to `<LAKESOUL_CACHE_PATH>/index-cache` under the unified surface. This budget is separate from the generic DiskCache (`LAKESOUL_CACHE_SIZE`);
 - the number of retained `mmap`s is bounded by default (LRU limit 4096, overridable via `LAKESOUL_SEGMENT_MAPPING_LIMIT` within 64..16384). The byte budget alone is unsafe: a 1GiB cache holding many small (~15KB) IVF segments would retain tens of thousands of mappings, possibly exhausting `vm.max_map_count` (commonly 65530), after which any allocation needing a new mapping fails; evicted mappings are re-established on demand next time;
 - the build phase writes segments into this cache synchronously; on reads it prefers to mmap the local file, and falls back to the object store on a miss;
 - single-segment cluster with a file hit: L1 keeps only the core (binary/ids/scalars) and candidate ex is sliced zero-copy from the mmap by offset; multi-segment (base + delta) clusters, or a file miss: the whole segment is decoded resident;
@@ -344,7 +344,7 @@ In-process cache hit statistics (hits/misses/evictions) are exposed via metrics;
 
 | Cache | Recommendation | Rationale |
 |---|---|---|
-| index segment cache (`LAKESOUL_CACHE_SIZE`, a separate budget; old name `LAKESOUL_INDEX_SSD_BYTES` is a compatible alias) | ≥ index bytes (GIST 883MB, Deep 1.50GB), at least covering hot shards | only a file hit gives core-resident + ex zero-copy; without it everything is resident, and GIST drops from 154 to 44 QPS |
+| index segment cache (`LAKESOUL_INDEX_SSD_BYTES`, a separate budget) | ≥ index bytes (GIST 883MB, Deep 1.50GB), at least covering hot shards | only a file hit gives core-resident + ex zero-copy; without it everything is resident, and GIST drops from 154 to 44 QPS |
 | L1 (`LAKESOUL_VECTOR_MEMORY_BYTES`) | the default 512MiB is enough; for Deep, ≥1GiB is recommended | GIST's core is small, and 256MiB already gives about 151 QPS; Deep 256MiB 87.6 → 1GiB 128.0 → 2GiB 145.8 QPS |
 | cold start | warm up with representative queries or pre-fill the index cache | the first query reads resident, so cold-start latency is significantly higher |
 
@@ -377,6 +377,8 @@ The vector index is a **sidecar built after the fact**: the write path only comm
 | ⑤ Query visibility | Query | The next `resolve` sees the new commit; active files not covered by that commit are exactly scored by the reader | commit_id | old commits stay readable within lease/grace, enabling rollback |
 
 Key point: **data files are immutable, index objects are immutable, and the catalog commit is the only visibility switch**. Upsert on the index side is therefore not an in-place update but "append a delta + update the mutation mask + publish a new commit", and **data commit and index readiness do not depend on each other**.
+
+> Explicit builds differ by entry point: Python `table.build_vector_index()` uses the per-shard builder and writes **coverage-only** commits without `index_source_snapshot`, so a deferred/balanced table built this way still cannot use the verified single-query index-only fast path; `table.rebuild_vector_index()`, `REINDEX TABLE` and the maintenance worker share one publication path that writes the source proof and bumps the epoch.
 
 ### 9.2 How base / delta / mutation cooperate
 
@@ -522,7 +524,7 @@ read shard data → sampled/streaming k-means (nlist centroids)
 ### 11.4 Cache design highlights (see Section 5 for details)
 
 - **L1**: cluster cache (invalidated by commit_id, singleflight, byte-wise LRU), snapshot, decoded block, block source/handles;
-- **L2**: the index segment cache controlled by `LAKESOUL_CACHE_SIZE` (old name `LAKESOUL_INDEX_SSD_BYTES`), caching whole files, read via mmap, written via atomic rename, evicted by LRU;
+- **L2**: the index segment cache controlled by `LAKESOUL_INDEX_SSD_BYTES` (independent of the generic DiskCache `LAKESOUL_CACHE_SIZE`), caching whole files, read via mmap, written via atomic rename, evicted by LRU;
 - **L3**: object store; `_vector_index/` reads bypass the data-lake page cache, avoiding one-shot cold shards polluting the cache budget;
 - the cache only affects speed: a miss/corruption at any tier falls back to the next tier, and the object store is always the single source of truth.
 

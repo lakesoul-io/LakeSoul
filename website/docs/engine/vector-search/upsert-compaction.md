@@ -141,11 +141,11 @@ lakesoul-vector-maintenance --once --table-id <table_id>
 lakesoul index_runner --index-maintenance-poll-ms 5000
 ```
 
-For "searchable right after the write", use an explicit build (one-shot, synchronous, not background maintenance):
+For "searchable right after the write", use an explicit build (one-shot, synchronous, not background maintenance). The two entry points differ:
 
 ```python
-table.build_vector_index()      # covers pending files and publishes the source proof
-# or retrain from scratch: table.rebuild_vector_index()
+table.build_vector_index()      # legacy coverage-only: no source proof, so deferred/balanced tables stay off the verified single-query fast path
+table.rebuild_vector_index()    # same path as the worker/REINDEX: publishes the source proof and bumps the epoch (recommended)
 ```
 
 psql works too: the first `CREATE INDEX` is an explicit build, `REINDEX TABLE` rebuilds.
@@ -528,7 +528,7 @@ In RBAC deployments explicit GC must use a service-role connection; a tenant-ses
 
 1. After the upgrade, the next write to an old table is treated as `deferred`; nothing is silently rebuilt;
 2. Until then queries fall back to exact scans and stay correct;
-3. Run one maintenance round (`lakesoul-vector-maintenance --once`) or build explicitly (`table.build_vector_index()` / `REINDEX TABLE`) to publish coverage;
+3. Run one maintenance round (`lakesoul-vector-maintenance --once`) or use explicit `table.rebuild_vector_index()` / `REINDEX TABLE` to publish coverage (`build_vector_index()` only writes a coverage-only commit and publishes no source proof);
 4. For online tables that need it immediately, prefer the explicit one-shot `rebuild_vector_index()` (it publishes the source proof).
 
 ## 9. Troubleshooting

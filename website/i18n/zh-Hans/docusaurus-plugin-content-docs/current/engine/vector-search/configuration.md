@@ -42,7 +42,7 @@ SPDX-License-Identifier: Apache-2.0
 - `hash_bucket_num`（建表选项）：大表 4–16 并行构建，小表 1–2；不是索引 JSON 的字段。
 - `rebuild_mode=auto` 配合 `max_delta_ratio` 适合数据分布会漂移的表；`none` 适合只追加、分布稳定的表。
 
-> Python SDK 与 Rust/DataFusion 写入路径共享同一套漂移策略：`rebuild_mode=auto` 时可被 per-cluster `max_delta_ratio` 或 shard 级 `shard_max_delta_ratio` 触发，重建时使用该 shard 的完整 active 数据文件。写入/重建后如果复用旧的查询 session，可能读到旧快照；验证时重开 session 或设置 `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`。
+> 漂移策略在**补建/显式构建路径**上评估（数据写路径只提交数据）：`rebuild_mode=auto` 时可被 per-cluster `max_delta_ratio` 或 shard 级 `shard_max_delta_ratio` 触发（balanced 表使用后者、信号来自 mutation 链），重建读取该 shard 的完整 active 数据文件。构建/重建后如果复用旧的查询 session，可能读到旧快照；验证时重开 session 或设置 `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`。
 
 ## 维护与压缩
 
@@ -76,23 +76,23 @@ catalog.create_table(
 
 `vector_maintenance_mode=balanced` 的表会由 worker 自动执行：
 
-- **rebalance**：hot cluster > 2×avg 时 split，small cluster < 0.5×avg 时 merge，一次发布内成对完成并保持 nlist；
+- **旧版局部维护开关（legacy）**：hot split / small merge / 边界 reassign / balance-aware rebalance 的实现与开关仍保留在代码里（见下方 worker 环境变量表），但**当前维护 worker 不调用**它们；balanced 表的默认 CONSOLIDATE 是下一条的同代折叠；
 - **局部重构（默认路径，CONSOLIDATE 的默认行为）**：`vector_index_maintenance=deferred` 的表由 worker 发布带 source proof 的索引；凡收到 delta posting 的 cluster，worker 会把它当前的 posting + 新向量（应用 durable mutation）折叠成**一份新的 v0 base segment**，在同一 generation 内原子替换该 cluster 的 layout。一次发布把本轮所有被折叠的 cluster 打进同一个 pack 对象；没有 delta 的 cluster 保持原段不动，所以维护成本与**变更行数**成正比、与 shard 大小无关。不需要任何开关；
-- **整 shard 重训只用于全局漂移**：deferred + balanced 且配置了正 `shard_max_delta_ratio` 的表，只有 shard 级比例被超过时才重训全部 centroid（阈值是比例、与数据量无关），局部漂移由同一 claim 内的 local rewrite 处理；不需要额外开关，表属性已表达意图。inline 自动维护已移除：写路径不再重建索引，`K`（`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`，默认 2，0 关闭）现在只约束 worker 的局部重写目标与显式增量构建；显式重建必须保持 active 文件列表的 data commit 顺序（builder 按列表顺序分配 source rank、rank 越大越新，重排序会让旧版本压过新版本并使 recall 下降）；
+- **整 shard 重训只用于全局漂移**：deferred + balanced 且配置了正 `shard_max_delta_ratio` 的表，只有 shard 级比例被超过时才重训全部 centroid（阈值是比例、与数据量无关），局部漂移由同一 claim 内的 local rewrite 处理；不需要额外开关，表属性已表达意图。inline 自动维护已移除：写路径不再重建索引。worker 的段数目标由 `--max-segments-per-cluster`（profile 预设：online 8 / maintenance 2）与水位 `target_segments` 决定；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）只作用于 **Python 增量构建路径**的 cluster 段数上界，不是查询侧限制。显式重建必须保持 active 文件列表的 data commit 顺序（builder 按列表顺序分配 source rank、rank 越大越新，重排序会让旧版本压过新版本并使 recall 下降）；
 - **周期性全量重训（保证长时间 upsert 质量）**：局部折叠会让基于 delta 段的漂移信号永远为 0，因此 worker 改用 durable mutation 链作为信号——链中的 entry 恰好是“自上次重训以来变更的 key”，且局部折叠**不会**清链。当 `变更行数 / 存活行数 > shard_max_delta_ratio`（默认 0.1）时，对该 shard 做全量重训（重新 k-means、新 generation 原子切换；同时应用 mutation、清空链、重置对象布局）。重训节奏因此随**变更比例**而非绝对行数缩放：10 万行、每轮 2% 变更约 5 轮一次；100 万行、每轮 0.2% 变更约 50 轮一次。切换是原子的，查询在切换前继续读旧 generation。
-- `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS`（默认 `0`，运维显式开启）才是“复用当前 centroid 的纯布局 repack”；`LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` 默认仍关闭（同 generation 的 version 随每次发布增长，按 version repack 会退化成每轮全量重写）。`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2）是查询可见段数目标 `K`，只控制局部重写的目标；
+- `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` 与 `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` 默认都是 `0`（关闭），只是运维显式开启的“复用当前 centroid 的纯布局 repack”实验开关；balanced 表的对象数由同代折叠 + GC 控制，不依赖 repack；
 - **GC**：回收旧 generation 的 pack/segment/staging 对象与不再被任何 commit 引用的 selector。
 
 ### worker 与显式维护
 
-worker 入口为 `lakesoul-vector-maintenance`（Rust）：
+worker 入口为 `lakesoul-vector-maintenance`（Rust）。注意 pg 端点内置的 `index_runner` 只扫 `index_maintenance=deferred` 的表，**不会**接管新表（`vector_index_maintenance=deferred`）的向量索引：
 
 ```bash
 # 追平数据并构建待处理 shard（在线写入后）
 lakesoul-vector-maintenance --table-id <table_id> --once --profile=online \
   --object-store-options /path/to/options.json
 
-# 执行维护（balanced 表自动 rebalance/repack）
+# 执行一轮维护（同代折叠 + 按比例重训）
 lakesoul-vector-maintenance --table-id <table_id> --trigger-consolidation
 lakesoul-vector-maintenance --table-id <table_id> --once --profile=maintenance \
   --object-store-options /path/to/options.json
@@ -117,26 +117,26 @@ lakesoul-vector-maintenance --profile=maintenance --poll-millis 100 \
 ### 从 inline 迁移
 
 - 新建表：`create_table(vector_index=...)` 自动持久化 `vector_index_maintenance=deferred` 与 `vector_maintenance_mode=balanced`，无需额外属性；
-- 旧 inline 表：属性仍写 `inline` 或缺少维护属性的表，在下一次写入时按 deferred 处理——写入只提交数据、不再重建索引；查询在 worker 发布 source proof 前回退 exact scan。跑一次 worker（或 `table.build_vector_index()`）即可迁移，之后保持 worker 常驻；
-- 没有 worker：向量查询仍正确（exact fallback），但不会有索引加速；`table.build_vector_index()` 只对当前数据版本发布一次性索引快照。
+- 旧 inline 表：属性仍写 `inline` 或缺少维护属性的表，在下一次写入时按 deferred 处理——写入只提交数据、不再重建索引；查询在 worker 发布 source proof 前回退 exact scan。跑一次 worker（或 `table.rebuild_vector_index()` / `REINDEX TABLE`）即可迁移，之后保持 worker 常驻；
+- 没有 worker：向量查询仍正确（exact fallback），但不会有索引加速；`table.build_vector_index()` 只写 coverage-only 提交（legacy），需要验证过的快路径时用 `table.rebuild_vector_index()`。
 
 ### worker 环境变量
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
-| `LAKESOUL_VECTOR_CLUSTER_SPLIT` | 关 | `1`：显式 split 维护 |
-| `LAKESOUL_VECTOR_CLUSTER_MERGE` | 关 | `1`：显式 merge 维护 |
-| `LAKESOUL_VECTOR_CLUSTER_REASSIGN` | 关 | `1`：边界向量 reassign（保持 nlist） |
-| `LAKESOUL_VECTOR_CLUSTER_REBALANCE` | 关 | `1`：成对 split/merge 的 balance-aware rebalance |
-| `LAKESOUL_VECTOR_CLUSTER_REPACK` | 关 | `1`：generation repack（encoded rebuild） |
+| `LAKESOUL_VECTOR_CLUSTER_SPLIT` | 关 | `1`：显式 split 维护（legacy 显式路径，worker 默认不调用） |
+| `LAKESOUL_VECTOR_CLUSTER_MERGE` | 关 | `1`：显式 merge 维护（legacy 显式路径） |
+| `LAKESOUL_VECTOR_CLUSTER_REASSIGN` | 关 | `1`：边界向量 reassign（legacy 显式路径，保持 nlist） |
+| `LAKESOUL_VECTOR_CLUSTER_REBALANCE` | 关 | `1`：成对 split/merge 的 balance-aware rebalance（legacy 显式路径） |
+| `LAKESOUL_VECTOR_CLUSTER_REPACK` | 关 | `1`：generation repack（encoded rebuild，legacy 显式路径） |
 | `LAKESOUL_VECTOR_CLUSTER_REWRITE` | 关 | 已废弃：局部 COW 重写是 worker 的默认 CONSOLIDATE 行为，无需开关 |
 | `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` / `LAKESOUL_VECTOR_MERGE_MAX_RATIO` | `0`（不限制） | split/merge 的 watermark 比例（相对 shard 平均行数） |
 | `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` | `0`（关闭） | generation 内 version 超过该值时自动 repack；默认关闭，避免同 generation 发布频次导致每轮全量重写 |
-| `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` | `8` | mutation 链记录数超过该值时自动 repack（折叠并清空链）；`0` 关闭 |
-| `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` | `2` | 查询可见段数目标 `K`：超过时对该 cluster 做局部 COW 重写；`0` 关闭 |
+| `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` | `0`（关闭） | mutation 链记录数超过该值时自动 repack（折叠并清空链）；设置正数才启用 |
+| `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` | `2` | 仅 Python 增量构建路径的 cluster 段数上界：达到时按完整 active 文件重建该 shard；`0` 关闭。查询侧不受它约束 |
 | `LAKESOUL_VECTOR_WORKER_TRACE` | 关 | `1`：打印维护决策与提交轨迹 |
 
-`split/merge/reassign/rewrite/repack` 是显式开关；balanced 表不需要这些开关也能自动 rebalance + repack，但显式动作仍可用于运维调试。
+`split/merge/reassign/rewrite/repack` 是 **legacy 显式维护**开关（非 balanced 默认路径）：balanced 表的默认维护是同代折叠 + 比例重训，不需要这些开关；它们仍可用于对照实验或运维调试。
 
 ## 缓存层级
 
@@ -183,7 +183,7 @@ exact 路径的候选行读取同样不经过 read-through page cache：候选�
 | 变量 | 默认 | 作用 |
 |---|---|---|
 | `LAKESOUL_VECTOR_CACHE` | 开 | 向量缓存总开关；`0` / `false` 关闭 L1 与 L2 索引段缓存（index-only 变慢，exact 回退 reader） |
-| `LAKESOUL_VECTOR_MEMORY_BYTES` | `512MiB` | L1 总预算，内部按 cluster / snapshot / block 分配 |
+| `LAKESOUL_VECTOR_MEMORY_BYTES` | 未设置时自适应（约 40% 机器内存，clamp 1–32 GiB） | L1 总预算，内部按 cluster / snapshot / block 分配 |
 | `LAKESOUL_CACHE` | 未设置 | 本地盘缓存（read-through page cache、decoded block L2、PK locator 缓存）的启用开关；设置任意值即启用，容量由 `LAKESOUL_CACHE_SIZE` 决定。exact 路径的 decoded-block L2 与原生 batch exact 快速路径依赖它 |
 | `LAKESOUL_CACHE_PATH` | `lakesoul_cache_dir` | 通用 DiskCache 根目录（数据页、PK index、decoded block），不是向量 L2 |
 | `LAKESOUL_CACHE_SIZE` | `1GiB`（启用 `LAKESOUL_CACHE` 时） | 通用 DiskCache 容量；`0` 关闭该缓存 |
@@ -255,7 +255,7 @@ exact 路径按 block 解码候选行（不是整文件 payload）。以下变�
 |---|---|---|
 | `LAKESOUL_VECTOR_INDEX_LEASE_TTL_SECS` | `300` | 交互式单查 reader lease 的 TTL（秒）；原生 batch 的读租约固定为 120 秒 TTL、30 秒续租 |
 | `LAKESOUL_VECTOR_EXACT_OVERFETCH` | 取会话设置（10） | 进程级覆盖 exact 模式每 bucket 的候选倍数 |
-| `LAKESOUL_INDEX_GC_EVERY` | `16` | 每 N 次写入摊销执行一次索引文件 GC |
+| `LAKESOUL_INDEX_GC_EVERY` | `16` | 索引发布路径（补建/显式构建）每 N 次索引写摊销执行一次有界索引文件 GC |
 | `LAKESOUL_VECTOR_SEARCH_PROFILE` | 关闭 | 设置后打印每个 bucket 的耗时（排障） |
 | `LAKESOUL_VECTOR_QUERY_TRACE` | 关闭 | 设置后打印每 query 的 `clusters / block_reads / candidates / lazy_loads` 及 native batch fallback 原因 |
 | `LAKESOUL_VECTOR_SNAPSHOT_CACHE` | 开 | 设为 `0` 关闭查询快照缓存；写入/rebuild 后复用旧 session 时建议关闭或重开 session |
@@ -304,4 +304,4 @@ rm -rf "$LAKESOUL_INDEX_SSD_DIR"   # 向量 L2：索引段缓存
 | 缓存配置不生效 | 在 `import lakesoul` 之后才设置 | 重启进程，在 import 前设置 |
 | `IndexSsd` 不生效 | 只设置了 `LAKESOUL_CACHE_SIZE` | 显式设置 `LAKESOUL_INDEX_SSD_BYTES` |
 | 召回低 | `nprobe` / `total_bits` 小 | 调大参数或重建索引 |
-| 写入慢 | 每个小批都触发索引构建 | `auto_build_vector_index=False`，批量后统一补建 |
+| 写入慢 | 每个小批都触发了文本索引构建（向量索引已不在写路径） | 文本索引用 `auto_build_vector_index=False` 批量后统一补建；向量索引交给 worker |
