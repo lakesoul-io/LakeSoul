@@ -304,6 +304,23 @@ catch-up 每轮只追加“新文件对应的 delta 段”，并不重写旧段�
 
 compaction 就是**把同一代内、同一 cluster 的多个段合并成一个更大的 v0 段**，把 segK 压回常数级。它**不改 generation，不重训 centroid**——那是第 4.4 节的重训。
 
+这套问题在文献里有成熟的名字与解法。SPFresh（SOSP'23）把这类维护称为 **LIRE：Lightweight Incremental RE-balancing**，并明确把它视为"高维空间中的一种 compaction"（论文原话：*Essentially, LIRE can be considered as an efficient compaction technique in the high-dimensional space*）。论文针对的正是上面的现象：
+
+- 基于 cluster 的索引（如 SPANN）每次更新只在"最近的 posting"尾部追加，单次代价很小；
+- 但 posting 会变长（查询要扫更多向量，尾部延迟上升），质心却固定不变（分布漂移后 recall 下降）；
+- 业界普遍做法是周期性**全局重建**兜底：论文实测 10 亿向量的 DiskANN 重建需要 1100 GB 内存、32 核、2 天。
+
+LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting assignment）**——每个向量都应属于离它最近的 posting：
+
+| 操作 | 论文中的触发与做法 |
+|---|---|
+| `Insert` / `Delete` | 外部接口：新向量追加到最近 posting 尾部；删除记版本（version map / 墓碑），查询过滤，物理删除留到局部重建 |
+| `Split` | posting 超过长度上限时一分为二（生成两个新质心），随后触发 reassign |
+| `Merge` | posting 低于下限时与最近的 posting 合并、删掉一个质心，随后触发 reassign |
+| `Reassign` | 只搬"边界向量"：用两条 NPA 必要条件筛出可能因新质心而归属变化的少量向量，重新编码到最近的 posting |
+
+论文还证明了 split-reassign 会收敛，并用 in-place updater、local rebuilder、block controller 三个模块把维护挪出前台更新关键路径（版本化的块保证查询看到一致的 posting 视图）。这些机制与我们的实现有明确对应关系，见 4.3 末尾的对照表。
+
 ### 4.3 一次局部合并（LIRE）具体改了什么
 
 ![一次局部合并：cluster C7 的 base 段与两个 delta 段（segK=3）在同一个 generation 内被折叠成一个 v0 段（segK=1）；读 base 与 delta、应用 mutation 链、按 source rank 取每个主键的最新向量、重新编码；发布时只替换 C7 的段列表，其他 cluster 仍指向原段，本轮被合并的 cluster 打进一个 pack 对象](./img/vector-compaction-fold.zh.svg)
@@ -323,6 +340,31 @@ compaction 就是**把同一代内、同一 cluster 的多个段合并成一个�
 - **代价与“被触达 cluster 的当前数据量”成正比**，与整 shard 数据量无关；
 - **查询不会看到半个合并**：发布是原子的，读取要么全看到旧布局、要么全看到新布局；
 - **不影响数据文件**：合并的输入是索引段与 mutation 链，不读也不写数据文件。
+
+#### 与 LIRE 论文的对应关系
+
+我们的实现保留了 LIRE 的完整工具集，但**默认路径是其中一个简化子集**：
+
+| LIRE（SPFresh，SOSP'23） | LakeSoul 实现 | 默认启用 |
+|---|---|---|
+| `Insert`：追加到最近 posting | 写路径追加数据文件；catch-up 为未覆盖文件写 delta 段（写路径本身不建索引） | 是 |
+| `Delete`：version map / 墓碑 | durable mutation 链 + 查询期可见性掩码；物理丢弃发生在折叠或重训时 | 是 |
+| `Split`：posting 过长一分为二 | `split_cluster`：最远点初始化 + Lloyd 迭代，要求平衡比 `min/max ≥ 0.4`（最多 2048 次单点搬迁）；`LAKESOUL_VECTOR_CLUSTER_SPLIT=1` 显式触发 | 否（legacy 显式开关） |
+| `Merge`：与最近 posting 合并 | 只合并**最近质心对**，且两个 cluster 的行数都不超过 shard 平均 × 比例（`LAKESOUL_VECTOR_MERGE_MAX_RATIO`）；新质心为加权均值；`LAKESOUL_VECTOR_CLUSTER_MERGE=1` | 否（legacy 显式开关） |
+| `Reassign`：NPA 两条必要条件 | `cluster_maintenance.rs` 实现 Eq1/Eq2：旧 posting 中"仍可能以旧质心最近"的向量、邻居 posting 中"可能被新质心反超"的向量才进入检查；只重编码这部分边界向量 | 否（legacy 显式开关） |
+| 局部重编码（local rebuilding） | 同代折叠：把收到 delta 的 cluster 重编码成新的 v0 段，**不改质心** | 是（balanced 默认） |
+| version map / block controller | 不可变段对象 + `index_commit(generation, version)` 的 CAS + `index_read_lease` + 原子布局替换 | 是 |
+| 全局重建兜底 | 按 mutation 链比例触发整 shard 重训（新 generation） | 是 |
+
+三个关键差异，决定了我们的默认路径与论文不同：
+
+1. **对象存储不支持原地改写**。论文在本地 SSD 上原地改 posting；我们写不可变段再原子替换布局，因此"把多段折叠成一段"比"split/merge 原地改写 posting"更贴合存储模型。
+2. **我们是 append-only + LSM 风格的 delta**。论文插入直接进 posting，不存在"段越积越多"的问题；我们必须把 delta 收敛，否则 segK 随写入轮次增长。
+3. **全局漂移的兜底不同**。论文靠持续的 LIRE 让质心贴合分布；我们在折叠之外用"mutation 链比例 → 新 generation 重训"兜底（第 4.4 节）。
+
+因此：**LIRE 是完整协议，本文的"同代折叠"是它在不可变对象存储上的默认子集**；需要改变 cluster 的划分或数量时，才使用 legacy 的 split / merge / reassign 开关（它们会改写 selector 与 cluster 归属，代价明显高于折叠）。
+
+> 参考：Xu et al., *SPFresh: Incremental In-Place Update for Billion-Scale Vector Search*, SOSP 2023（[ACM DL](https://dl.acm.org/doi/10.1145/3600006.3613166)、[arXiv:2410.14452](https://arxiv.org/abs/2410.14452)）。
 
 ### 4.4 什么时候必须全量重训（新 generation）
 
@@ -559,7 +601,7 @@ RBAC 部署中显式 GC 必须用服务角色连接；租户 session 的回收�
 | catch-up | 把新数据文件纳入索引的过程 |
 | delta 段 | 只包含新写入向量的段 |
 | base 段（v0） | 合并后的段，包含主键与完整编码 |
-| 局部合并（LIRE / compaction） | 同一代内把某 cluster 的多个段重写成一个 base 段 |
+| 局部合并（LIRE / compaction） | LIRE = SPFresh（SOSP'23）的轻量增量再平衡协议；本实现默认取其"局部重编码"子集：同一代内把某 cluster 的多个段重写成一个 base 段，不改质心 |
 | 重训（retrain） | 重新 k-means，产生新 generation，全局替换 |
 | mutation 链 | 记录自上次重训以来变更主键的 durable 对象，是重训信号 |
 | segK | 一次查询需要读取的段数，应被合并控制在常数级 |

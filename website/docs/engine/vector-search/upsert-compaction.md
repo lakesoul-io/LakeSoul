@@ -304,6 +304,23 @@ Catch-up only appends "delta segments for new files"; it does not rewrite old se
 
 Compaction **merges several segments of the same cluster and the same generation into one larger v0 segment**, holding segK near a constant. It does **not** change the generation and does **not** retrain centroids — that is section 4.4.
 
+This problem has a well-known name and solution in the literature. SPFresh (SOSP'23) calls this maintenance **LIRE: Lightweight Incremental RE-balancing**, and describes it explicitly as "an efficient compaction technique in the high-dimensional space". The paper targets exactly the effect above:
+
+- A cluster-based index (such as SPANN) appends each update to the tail of its nearest posting, so a single update is cheap;
+- but postings keep growing (a query scans more vectors, tail latency rises) while centroids stay fixed (recall drops as the distribution drifts);
+- the common industry answer is a periodic **global rebuild**: the paper measures 1100 GB of memory, 32 cores and 2 days to rebuild a one-billion-vector DiskANN index.
+
+LIRE replaces the global rebuild with five operations whose goal is to preserve **NPA (nearest posting assignment)** — every vector belongs to the posting nearest to it:
+
+| Operation | Trigger and behaviour in the paper |
+|---|---|
+| `Insert` / `Delete` | External interfaces: a new vector is appended to its nearest posting; deletes record a version (version map / tombstone), queries filter it out, and the physical removal waits for local rebuild |
+| `Split` | When a posting exceeds its length limit it is split into two (two new centroids), which triggers reassignment |
+| `Merge` | When a posting falls below the lower threshold it merges with its nearest posting, dropping one centroid, which triggers reassignment |
+| `Reassign` | Only boundary vectors move: two necessary NPA conditions select the small set of vectors whose nearest posting may have changed, and they are re-encoded into their new nearest posting |
+
+The paper also proves split-reassign convergence and moves maintenance off the foreground update path with an in-place updater, a local rebuilder and a block controller (versioned blocks give queries a consistent posting view). These mechanisms map onto our implementation as described at the end of 4.3.
+
 ### 4.3 What one local fold (LIRE) changes
 
 ![One local compaction: cluster C7's base segment plus two delta segments (segK=3) are folded into a single v0 segment (segK=1) inside the same generation — read base and deltas, apply the mutation chain, pick each key's newest vector by source rank, re-encode; the publish replaces only C7's segment list, other clusters keep their segments, and every cluster folded in the round goes into one pack object](/img/vector-compaction-fold.en.svg)
@@ -323,6 +340,31 @@ Key properties:
 - **Cost is proportional to the data of the touched clusters**, not to the shard size;
 - **Queries never see half a fold**: publication is atomic, so a reader sees either the old layout or the new one;
 - **Data files are untouched**: the inputs are index segments and the mutation chain only.
+
+#### Mapping onto the LIRE paper
+
+Our implementation keeps LIRE's full toolbox, but **its default path is a simplified subset**:
+
+| LIRE (SPFresh, SOSP'23) | LakeSoul implementation | On by default |
+|---|---|---|
+| `Insert`: append to the nearest posting | The write path appends data files; catch-up writes delta segments for uncovered files (the write path itself builds no index) | Yes |
+| `Delete`: version map / tombstone | Durable mutation chain + query-time visibility mask; physical removal happens during folding or retraining | Yes |
+| `Split`: split an oversized posting | `split_cluster`: farthest-point initialisation + Lloyd iterations, requiring a balance ratio `min/max ≥ 0.4` (at most 2048 single-point moves); triggered by `LAKESOUL_VECTOR_CLUSTER_SPLIT=1` | No (legacy explicit switch) |
+| `Merge`: merge with the nearest posting | Merges only the **closest centroid pair**, and only when both clusters are at or below the shard average × a ratio (`LAKESOUL_VECTOR_MERGE_MAX_RATIO`); the new centroid is the weighted mean; `LAKESOUL_VECTOR_CLUSTER_MERGE=1` | No (legacy explicit switch) |
+| `Reassign`: two NPA necessary conditions | `cluster_maintenance.rs` implements Eq1/Eq2: only vectors in the old posting that may still be closest to the old centroid, and vectors in neighbouring postings that a new centroid may have overtaken, need a check; only those boundary vectors are re-encoded | No (legacy explicit switch) |
+| Local rebuilding | Same-generation folding: clusters that received deltas are re-encoded into a new v0 segment **without retraining centroids** | Yes (balanced default) |
+| version map / block controller | Immutable segment objects + `index_commit(generation, version)` CAS + `index_read_lease` + atomic layout replacement | Yes |
+| Global-rebuild backstop | Full-shard retrain on the mutation-chain ratio (new generation) | Yes |
+
+Three differences explain why our default path differs from the paper:
+
+1. **Object storage cannot rewrite in place.** The paper edits postings in place on local SSD; we write immutable segments and swap the layout atomically, so "fold several segments into one" fits the storage model better than "split/merge a posting in place" does.
+2. **We are append-only with LSM-style deltas.** The paper inserts straight into a posting and never accumulates segments; we must converge deltas or segK grows with every write round.
+3. **The global-drift backstop differs.** The paper relies on continuous LIRE to keep centroids aligned with the distribution; besides folding we rely on "mutation-chain ratio → new-generation retrain" (section 4.4).
+
+So: **LIRE is the full protocol, and our same-generation folding is its default subset on immutable object storage.** Only when the clustering itself must change do we use the legacy split / merge / reassign switches (they rewrite the selector and cluster membership, and cost noticeably more than folding).
+
+> Reference: Xu et al., *SPFresh: Incremental In-Place Update for Billion-Scale Vector Search*, SOSP 2023 ([ACM DL](https://dl.acm.org/doi/10.1145/3600006.3613166), [arXiv:2410.14452](https://arxiv.org/abs/2410.14452)).
 
 ### 4.4 When a full retrain (new generation) is required
 
@@ -561,7 +603,7 @@ In RBAC deployments explicit GC must use a service-role connection; a tenant-ses
 | catch-up | The process of bringing newly committed data files into the index |
 | delta segment | A segment holding only newly written vectors |
 | base segment (v0) | A merged segment holding keys and their full encoding |
-| Local fold (LIRE / compaction) | Rewriting one cluster's several segments into a single base segment inside the same generation |
+| Local fold (LIRE / compaction) | LIRE is SPFresh's (SOSP'23) lightweight incremental re-balancing protocol; our default is its local re-encoding subset: rewrite one cluster's several segments into a single base segment inside the same generation, without retraining centroids |
 | Retrain | Re-running k-means to produce a new generation and replacing the layout globally |
 | Mutation chain | A durable object recording keys changed since the last retrain; the retrain signal |
 | segK | Segments a query must read; folding keeps it near a constant |
