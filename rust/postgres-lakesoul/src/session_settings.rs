@@ -292,6 +292,8 @@ impl SessionDefaults {
             // Stored in `PgParameters`, not in the session config; the
             // caller already reset the override.
             TIME_TRAVEL_PARAMETER => return Ok(false),
+            // Also stored in `PgParameters`; the caller already reset it.
+            crate::transaction::IDLE_TIMEOUT_PARAMETER => return Ok(false),
             // pgvector spells the vector-search probe count as
             // `ivfflat.probes`; both names address the same option.
             "ivfflat.probes" => {
@@ -492,6 +494,16 @@ impl SessionSettingsHook {
                     }
                 }
                 Some(assign_row_security(values, client))
+            }
+            Set::SingleAssignment {
+                scope,
+                hivevar: false,
+                variable,
+                values,
+            } if normalized_parameter(variable)
+                .eq_ignore_ascii_case(crate::transaction::IDLE_TIMEOUT_PARAMETER) =>
+            {
+                Some(assign_idle_timeout(scope, values, client))
             }
             Set::SetTimeZone { local, value } => {
                 if *local {
@@ -1231,6 +1243,71 @@ fn invalid_row_security_value(value: &str) -> PgWireError {
         "ERROR".to_string(),
         INVALID_PARAMETER_VALUE.to_string(),
         format!("invalid value for parameter \"row_security\": \"{value}\""),
+    )))
+}
+
+/// `SET idle_in_transaction_session_timeout = ...`.
+///
+/// The value is canonicalised to `<ms>ms` (or `0` to disable) and stored in
+/// `PgParameters`, the same map `set_config` writes: `SHOW` and the
+/// statement-boundary check in [`crate::transaction::expire_idle_block`] then
+/// read the same spelling. `SET LOCAL` is accepted but, like every setting
+/// except the time zone, is not rolled back with the block yet.
+fn assign_idle_timeout(
+    scope: &Option<ContextModifier>,
+    values: &[Expr],
+    client: &mut dyn HookClient,
+) -> PgWireResult<Response> {
+    if matches!(scope, Some(ContextModifier::Global)) {
+        return Err(feature_not_supported(
+            "SET GLOBAL is not supported: use SET or SET SESSION".to_string(),
+        ));
+    }
+    if values.len() != 1 {
+        return Err(invalid_idle_timeout_value(
+            &values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ));
+    }
+    let raw = match &values[0] {
+        Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("default") => None,
+        Expr::Value(literal) => Some(
+            literal
+                .clone()
+                .into_string()
+                .unwrap_or_else(|| expr_text(&values[0])),
+        ),
+        other => Some(expr_text(other)),
+    };
+    let millis = match raw.as_deref().map(str::trim) {
+        None => 0,
+        Some(raw) => crate::transaction::parse_timeout_millis(raw)
+            .ok_or_else(|| invalid_idle_timeout_value(raw))?,
+    };
+    if let Some(session) = client.session_extensions().get::<ConnectionSession>() {
+        let parameters = &session.session.parameters;
+        if millis == 0 {
+            parameters.reset(crate::transaction::IDLE_TIMEOUT_PARAMETER);
+        } else {
+            parameters.set(
+                crate::transaction::IDLE_TIMEOUT_PARAMETER,
+                &format!("{millis}ms"),
+            );
+        }
+    }
+    Ok(Response::Execution(Tag::new("SET")))
+}
+
+fn invalid_idle_timeout_value(value: &str) -> PgWireError {
+    PgWireError::UserError(Box::new(ErrorInfo::new(
+        "ERROR".to_string(),
+        INVALID_PARAMETER_VALUE.to_string(),
+        format!(
+            "invalid value for parameter \"idle_in_transaction_session_timeout\": \"{value}\""
+        ),
     )))
 }
 

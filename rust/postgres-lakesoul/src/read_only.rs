@@ -46,6 +46,15 @@
 //! applying. The same check runs at connection startup
 //! ([`rejected_startup_isolation`]), where a conflicting request is a
 //! `FATAL` error.
+//!
+//! `SET TRANSACTION ISOLATION LEVEL` inside a block that has already staged a
+//! write reports PostgreSQL's `25001` instead: PostgreSQL validates the level
+//! in the GUC's assign hook, which refuses a *changing* level once a snapshot
+//! exists ("must be called before any query") while assigning the current
+//! level again stays legal. LakeSoul fixes the level at `READ COMMITTED`, so a
+//! staged write — the statement that has taken a metadata snapshot — is the
+//! state in which the requested change is a `25001` rather than the `0A000`
+//! support boundary.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -229,6 +238,42 @@ impl QueryHook for PortalCloseCleanup {
 struct ReadCommittedOnlyGuard;
 
 impl ReadCommittedOnlyGuard {
+    /// The error for an isolation request, or `None` when the statement asks
+    /// for nothing this server refuses.
+    fn isolation_response(
+        statement: &Statement,
+        client: &dyn ClientInfo,
+    ) -> Option<PgWireError> {
+        let level = Self::unsupported_isolation(statement)?;
+        Some(if Self::level_changes_after_a_write(statement, client) {
+            isolation_change_after_a_query()
+        } else {
+            isolation_error(&level)
+        })
+    }
+
+    /// Whether PostgreSQL would answer `25001` to this isolation assignment.
+    ///
+    /// Only `SET TRANSACTION` is considered: `SET SESSION CHARACTERISTICS`
+    /// sets the session default and `BEGIN` opens a block, so neither is
+    /// "after a query" here. A block that staged a write has taken a metadata
+    /// snapshot, which is what PostgreSQL's check keys on.
+    fn level_changes_after_a_write(
+        statement: &Statement,
+        client: &dyn ClientInfo,
+    ) -> bool {
+        let Statement::Set(Set::SetTransaction { session: false, .. }) = statement else {
+            return false;
+        };
+        let Some(session) = client.session_extensions().get::<ConnectionSession>() else {
+            return false;
+        };
+        let block = session.transaction.lock();
+        block
+            .as_ref()
+            .is_some_and(|state| !state.pending.is_empty() || !state.ddl.is_empty())
+    }
+
     /// The unsupported isolation level requested by `statement`, if any.
     fn unsupported_isolation(statement: &Statement) -> Option<String> {
         match statement {
@@ -315,6 +360,19 @@ fn isolation_error(level: &str) -> PgWireError {
     )))
 }
 
+/// PostgreSQL's `25001` for a level change once the block has a snapshot.
+///
+/// The message is PostgreSQL's own (`call_enum_check_hook`, `guc.c`): the
+/// check keys on the GUC, not on the statement, so the text still says "before
+/// any query" even though the level and the statement are already known.
+fn isolation_change_after_a_query() -> PgWireError {
+    PgWireError::UserError(Box::new(ErrorInfo::new(
+        "ERROR".to_string(),
+        "25001".to_string(),
+        "SET TRANSACTION ISOLATION LEVEL must be called before any query".to_string(),
+    )))
+}
+
 /// Startup counterpart of the isolation guard: refuses connections whose
 /// startup parameters request a default isolation level stronger than
 /// `READ COMMITTED`. Clients pass it either as a plain startup GUC or
@@ -376,24 +434,18 @@ impl QueryHook for ReadCommittedOnlyGuard {
         &'a self,
         statement: &'a Statement,
         _session_context: &'a SessionContext,
-        _client: &'a mut dyn HookClient,
+        client: &'a mut dyn HookClient,
     ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
-        Box::pin(async move {
-            Self::unsupported_isolation(statement)
-                .map(|level| Err(isolation_error(&level)))
-        })
+        Box::pin(async move { Self::isolation_response(statement, client).map(Err) })
     }
 
     fn handle_extended_parse_query<'a>(
         &'a self,
         statement: &'a Statement,
         _session_context: &'a SessionContext,
-        _client: &'a (dyn ClientInfo + Send + Sync),
+        client: &'a (dyn ClientInfo + Send + Sync),
     ) -> futures::future::BoxFuture<'a, Option<PgWireResult<LogicalPlan>>> {
-        Box::pin(async move {
-            Self::unsupported_isolation(statement)
-                .map(|level| Err(isolation_error(&level)))
-        })
+        Box::pin(async move { Self::isolation_response(statement, client).map(Err) })
     }
 
     fn handle_extended_query<'a>(
@@ -402,12 +454,9 @@ impl QueryHook for ReadCommittedOnlyGuard {
         _logical_plan: &'a LogicalPlan,
         _params: &'a ParamValues,
         _session_context: &'a SessionContext,
-        _client: &'a mut dyn HookClient,
+        client: &'a mut dyn HookClient,
     ) -> futures::future::BoxFuture<'a, Option<PgWireResult<Response>>> {
-        Box::pin(async move {
-            Self::unsupported_isolation(statement)
-                .map(|level| Err(isolation_error(&level)))
-        })
+        Box::pin(async move { Self::isolation_response(statement, client).map(Err) })
     }
 }
 

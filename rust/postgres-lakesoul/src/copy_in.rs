@@ -619,6 +619,7 @@ where
     // not receive this write. The write now starts on the first batch, so
     // reconcile before the COPY can plan it rather than at CopyDone.
     crate::transaction::reconcile(&connection, client.transaction_status()).await;
+    crate::transaction::expire_idle_block(&connection).await?;
     let mut state = plan_copy_state(request, session_context, client).await?;
     let execution = connection
         .cancellation

@@ -563,6 +563,7 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
     cancel::register_query_metrics();
     jobs::register_metrics();
     limits::register_limit_metrics();
+    transaction::register_metrics();
     alter::register_metrics();
     auth::register_metrics();
     let meta_client = Arc::new(MetaDataClient::from_env().await?);
