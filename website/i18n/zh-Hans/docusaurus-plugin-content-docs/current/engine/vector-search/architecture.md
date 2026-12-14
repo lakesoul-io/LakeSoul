@@ -557,7 +557,7 @@ table.search_batch(
 |---|---|
 | 追求低延迟/高吞吐 | `rerank='index'`，`nprobe` 从 32–64 起调；L2 缓存 ≥ 索引字节数 |
 | 追求高 recall | 提高 `nprobe`、`total_bits`，或 `rerank='exact'` + `exact_overfetch` |
-| 写多/更新多 | 让 `lakesoul-vector-maintenance` 常驻（balanced 表）；必要时调小 `shard_max_delta_ratio` |
+| 写多/更新多 | 让 `lakesoul vector_maintenance` 常驻（balanced 表）；必要时调小 `shard_max_delta_ratio` |
 | 漂移均匀 | 依赖 shard 级 `shard_max_delta_ratio`（默认 0.1，可降到 0.02–0.05） |
 | 对象数/桶体积增长 | 排显式 GC（`gc_vector_index_objects` 或 CLI 分页 GC）；自动回收在长跑中会 defer |
 | 索引一直不生效 | 查 `--stats` 的 `lease_owner` / `pending_*`，并确认 worker 角色有发布权限；新表向量索引不由 `index_runner` 接管 |

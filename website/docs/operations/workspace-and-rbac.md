@@ -108,7 +108,7 @@ Vector index publication therefore runs as the metadata table owner or a
 `BYPASSRLS` service role, for example a role that holds
 `base_super_admin_role`:
 
-- `lakesoul-vector-maintenance` (daemon or `--once`);
+- `lakesoul vector_maintenance` (daemon or `--once`);
 - explicit `table.rebuild_vector_index()`;
 - vector-object GC and other derived-layout maintenance.
 

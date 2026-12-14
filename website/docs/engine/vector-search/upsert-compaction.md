@@ -125,10 +125,10 @@ print(session.explain(sql))                   # no LakeSoulVectorSearchExec here
 
 ```bash
 # A: long-running maintenance process (recommended in production), see section 3
-lakesoul-vector-maintenance --profile maintenance
+lakesoul vector_maintenance --profile maintenance
 
 # B: process one round and exit (operations, testing, one-off catch-up)
-lakesoul-vector-maintenance --once --table-id <table_id>
+lakesoul vector_maintenance --once --table-id <table_id>
 
 # C: catch-up only, no consolidation (this is what the pg endpoint embeds; here it runs resident)
 lakesoul index_runner --index-maintenance-poll-ms 5000
@@ -158,7 +158,7 @@ print(session.explain(sql))                          # now contains LakeSoulVect
 You can also read the maintenance-queue watermarks directly (read-only diagnostics; nothing is claimed or modified):
 
 ```bash
-lakesoul-vector-maintenance --stats --table-id <table_id>
+lakesoul vector_maintenance --stats --table-id <table_id>
 ```
 
 ```json
@@ -186,15 +186,15 @@ Read it like this: `pending_versions` / `pending_epochs` at zero and `state` bac
 
 There are **two different** background processes and they are easy to confuse:
 
-| | Index runner (`lakesoul index_runner`) | Vector maintenance (`lakesoul-vector-maintenance`) |
+| | Index runner (`lakesoul index_runner`) | Vector maintenance (`lakesoul vector_maintenance`) |
 |---|---|---|
-| Responsibility | Builds files that are **not yet covered** (the basic form of catch-up) | Full maintenance: catch-up + local folding + ratio retrain |
-| Trigger | Scans tables with `index_maintenance=deferred` | Claims maintenance-queue work (`INDEX_CATCHUP` / `CONSOLIDATE`) |
-| Good for | Embedded in the pg endpoint; simplest deployment | Daily maintenance of continuously upserted tables |
-| Idempotent | Yes (skips files already covered by the source proof) | Yes (claim/lease gives one owner per shard) |
-| Tables covered | Tables with `index_maintenance=deferred` (usually text-index tables) | Tables with `vector_index_maintenance=deferred` (the default for new tables) |
+| Responsibility | Catches up text indexes and coverage-only vector indexes ineligible for the balanced worker | Catches up and folds balanced vector indexes, and retrains them when the shard threshold is reached |
+| Trigger | Scans tables with `index_maintenance=deferred` | Reconciles eligible tables and claims `INDEX_CATCHUP` and `CONSOLIDATE` work |
+| Deployment | Can run as a child of the PostgreSQL endpoint | Runs as a separate process for continuous vector maintenance |
+| Progress | Skips files already covered by the index | Uses a lease to fence each claimed partition |
+| Tables covered | Tables with `index_maintenance=deferred` | Non-CDC tables with a vector index and a balanced policy |
 
-> Important: **the index runner does not take over vector indexes of new tables** — it only scans `index_maintenance=deferred`. To maintain a new table automatically, run `lakesoul-vector-maintenance` (or build explicitly with `build_vector_index()` / `REINDEX TABLE`). With only the pg endpoint deployed, vector indexes require an explicit build.
+On a table with both properties, the index runner services the text indexes and the vector worker publishes the vector source proofs. See [Enable maintenance on an existing table](configuration.md#enable-maintenance-on-an-existing-table) to opt in through SQL.
 
 ### 3.1 Deployment options
 
@@ -233,22 +233,22 @@ export AWS_ACCESS_KEY_ID=...
 export AWS_SECRET_ACCESS_KEY=...
 
 # Resident in production: one process can serve every table (omit --table-id)
-lakesoul-vector-maintenance --profile maintenance
+lakesoul vector_maintenance --profile maintenance
 
 # Scope it to one table
-lakesoul-vector-maintenance --profile maintenance --table-id <uuid>
+lakesoul vector_maintenance --profile maintenance --table-id <uuid>
 
 # Drain once and exit
-lakesoul-vector-maintenance --once
+lakesoul vector_maintenance --once
 
 # Enqueue one CONSOLIDATE explicitly (no data writes; vector-side only)
-lakesoul-vector-maintenance --table-id <uuid> --trigger-consolidation
+lakesoul vector_maintenance --table-id <uuid> --trigger-consolidation
 ```
 
 Object-store options can also come from a file, avoiding secrets on the command line:
 
 ```bash
-lakesoul-vector-maintenance --profile maintenance \
+lakesoul vector_maintenance --profile maintenance \
   --object-store-options /etc/lakesoul/object-store.json
 ```
 
@@ -421,7 +421,7 @@ Rule of thumb: **online during write-heavy periods, maintenance in a maintenance
 
 - **An online-only deployment never compacts.** Segment counts keep growing between retrains and query latency drifts up;
 - The growth is not unbounded: retraining runs in the catch-up stage and is not gated by this switch. When the mutation-chain ratio crosses its threshold the whole shard is retrained, a fresh base is written and the segment count resets to one per cluster. Tables with little churn (ratio persistently below 0.1) never retrain, so those are the ones that **need a maintenance window**;
-- A completed-but-skipped consolidation is only queued again when a new data version appears. To force a round now, run `lakesoul-vector-maintenance --table-id <uuid> --trigger-consolidation` with a maintenance-configured worker.
+- A completed-but-skipped consolidation is only queued again when a new data version appears. To force a round now, run `lakesoul vector_maintenance --table-id <uuid> --trigger-consolidation` with a maintenance-configured worker.
 
 So there are two correct production shapes: ① keep a maintenance worker resident (slightly worse write tail, constant segment count); ② run online during write peaks and a maintenance cron in off-peak windows to drain debt. Measured, the maintenance profile converged 1008 segments to 760, cut publications from 996 to 510 and left ANN recall at 0.975.
 
@@ -431,17 +431,17 @@ So there are two correct production shapes: ① keep a maintenance worker reside
 
 ```bash
 # Queue watermarks: pending_versions / pending_epochs / attempts / last_error
-lakesoul-vector-maintenance --stats --table-id <uuid>
+lakesoul vector_maintenance --stats --table-id <uuid>
 
 # Physical watermarks: segment and byte counts of the current shards (up to 4096)
-lakesoul-vector-maintenance --stats --stats-shard-limit 128 --table-id <uuid>
+lakesoul vector_maintenance --stats --stats-shard-limit 128 --table-id <uuid>
 ```
 
 Object-store read/write counters (fold write amplification) print when the process exits:
 
 ```bash
 export LAKESOUL_VECTOR_IO_ACCOUNT=1
-lakesoul-vector-maintenance --once
+lakesoul vector_maintenance --once
 # VECTOR_IO_ACCOUNT {"gets":...,"put_bytes":...,"segment_gets":...,"data_bytes":...}
 ```
 
@@ -501,7 +501,7 @@ There are two paths:
 **1) Automatic reclaim (inside the worker, off by default)**
 
 ```bash
-lakesoul-vector-maintenance --table-id <uuid> --vector-gc-auto
+lakesoul vector_maintenance --table-id <uuid> --vector-gc-auto
 ```
 
 Bounded passes reclaim by generation/lease/grace. It requires a table scope and is off by default.
@@ -517,14 +517,16 @@ table.gc_vector_index_objects(column="vec", grace_seconds=300.0, keep_generation
 CLI (paginated, resumable, fits a maintenance window on large tables):
 
 ```bash
-lakesoul-vector-maintenance \
+lakesoul vector_maintenance \
   --table-id <uuid> \
   --gc-vector-index-pages --apply-vector-gc \
   --gc-cursor-file /var/lib/lakesoul/gc-cursor.json \
   --gc-pages 4 --gc-page-shards 2 --gc-page-objects 256
 ```
 
-`--apply-vector-gc` is the second confirmation for deletion; without it the command errors. `--gc-cursor-file` records progress so a rerun continues.
+`--apply-vector-gc` confirms deletion. `--gc-cursor-file` records the last completed page so a rerun can resume.
+
+The command checks the metadata registry and its GC fence before loading or creating the cursor. If either is missing or fails validation, it exits with a nonzero code and writes `status=deferred_registry_unready` to stderr. Check metadata provisioning and the registry's ownership, grants and triggers before retrying. An admitted sweep with zero objects deleted still reports its progress as JSON. Once an object is retired, its registry tombstone reserves the name permanently to prevent delayed publishers from reusing it, so the registry grows with the number of retired object names.
 
 **Measured limits of long runs (root-caused, not guesses)**
 

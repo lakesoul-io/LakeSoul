@@ -72,7 +72,7 @@ shard/commit 的 `INSERT`/`UPDATE` 会被拒绝；`DELETE` 仍允许，因为删
 因此，向量索引发布必须以元数据表 owner 或 `BYPASSRLS` 服务角色运行，例如持有
 `base_super_admin_role` 的角色：
 
-- `lakesoul-vector-maintenance`（daemon 或 `--once`）；
+- `lakesoul vector_maintenance`（daemon 或 `--once`）；
 - 显式 `table.rebuild_vector_index()`；
 - 向量对象 GC 及其他 derived layout 维护。
 

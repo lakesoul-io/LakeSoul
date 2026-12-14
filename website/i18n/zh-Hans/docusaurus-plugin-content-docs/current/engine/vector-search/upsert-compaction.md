@@ -125,10 +125,10 @@ print(session.explain(sql))                   # 计划里没有 LakeSoulVectorSe
 
 ```bash
 # 入口 A：常驻维护进程（生产推荐），见第 3 节
-lakesoul-vector-maintenance --profile maintenance
+lakesoul vector_maintenance --profile maintenance
 
 # 入口 B：只处理一轮就退出（运维/测试/一次性补数据）
-lakesoul-vector-maintenance --once --table-id <table_id>
+lakesoul vector_maintenance --once --table-id <table_id>
 
 # 入口 C：只做补建、不做后续合并（pg 端点内置的就是它；这里常驻）
 lakesoul index_runner --index-maintenance-poll-ms 5000
@@ -158,7 +158,7 @@ print(session.explain(sql))                          # 计划中出现 LakeSoulV
 也可以直接看维护队列水位（只读诊断，不会认领或修改任何数据）：
 
 ```bash
-lakesoul-vector-maintenance --stats --table-id <table_id>
+lakesoul vector_maintenance --stats --table-id <table_id>
 ```
 
 ```json
@@ -186,15 +186,15 @@ lakesoul-vector-maintenance --stats --table-id <table_id>
 
 后台有**两个不同职责**的进程，容易混淆，先分清：
 
-| | 索引 runner（`lakesoul index_runner`） | 向量维护进程（`lakesoul-vector-maintenance`） |
+| | 索引 runner（`lakesoul index_runner`） | 向量维护进程（`lakesoul vector_maintenance`） |
 |---|---|---|
-| 职责 | 补建**尚未被覆盖**的数据文件（catch-up 的基础形态） | 完整维护：catch-up + 局部合并 + 比例重训 |
-| 触发 | 按 `index_maintenance=deferred` 扫表 | 认领维护队列（`INDEX_CATCHUP` / `CONSOLIDATE`） |
-| 适合 | pg 端点内置、最简部署 | 长跑 upsert 表的日常维护 |
-| 是否幂等 | 是（按源覆盖证明跳过已覆盖文件） | 是（claim/lease 保证同一 shard 只有一个 owner） |
-| 覆盖的表 | `index_maintenance=deferred` 的表（多为文本索引表） | `vector_index_maintenance=deferred` 的表（新表默认） |
+| 职责 | 补建文本索引，以及向量 worker 无法接管的向量索引，记录文件覆盖范围 | 为 balanced 向量索引补建并合并段，达到阈值时重训 |
+| 触发 | 扫描 `index_maintenance=deferred` 的表 | 对符合条件的表对账，认领 `INDEX_CATCHUP` 与 `CONSOLIDATE` 任务 |
+| 部署 | 可以作为 PostgreSQL 端点的子进程运行 | 独立进程，负责持续的向量维护 |
+| 进度控制 | 跳过索引已覆盖的文件 | 用租约约束每个分区的任务认领者 |
+| 覆盖的表 | 配置 `index_maintenance=deferred` 的表 | 有向量索引声明、启用了 balanced 策略且未开启 CDC 的表 |
 
-> 关键区别：**新表的向量索引不会由 `index_runner` 接管**——它只扫 `index_maintenance=deferred`。新表要自动维护，必须跑 `lakesoul-vector-maintenance`（或显式 `build_vector_index()` / `REINDEX TABLE`）。只部署 pg 端点时，向量索引只能靠显式构建。
+同一张表可以同时启用两类维护。通用 runner 维护文本索引，向量 worker 发布向量索引的源覆盖证明。已有表的启用方法见[向量检索配置](configuration.md#为已有表启用向量维护)。
 
 ### 3.1 部署方式
 
@@ -233,22 +233,22 @@ export AWS_ACCESS_KEY_ID=...
 export AWS_SECRET_ACCESS_KEY=...
 
 # 生产常驻：一个进程可服务所有表（省略 --table-id）
-lakesoul-vector-maintenance --profile maintenance
+lakesoul vector_maintenance --profile maintenance
 
 # 只跑一张表
-lakesoul-vector-maintenance --profile maintenance --table-id <uuid>
+lakesoul vector_maintenance --profile maintenance --table-id <uuid>
 
 # 一次性把债还完再退出
-lakesoul-vector-maintenance --once
+lakesoul vector_maintenance --once
 
 # 显式排队一次 CONSOLIDATE（不写数据，只触发向量侧合并）
-lakesoul-vector-maintenance --table-id <uuid> --trigger-consolidation
+lakesoul vector_maintenance --table-id <uuid> --trigger-consolidation
 ```
 
 对象存储选项也可以放文件，避免命令行泄露密钥：
 
 ```bash
-lakesoul-vector-maintenance --profile maintenance \
+lakesoul vector_maintenance --profile maintenance \
   --object-store-options /etc/lakesoul/object-store.json
 ```
 
@@ -421,7 +421,7 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
 
 - **只部署 online = 从不做 compaction**。段数在两次重训之间会持续上涨，查询延迟随之上升；
 - 段数并非无界：catch-up 阶段的重训不受该开关影响，mutation 链比例超阈值时会整 shard 重训、写全新 base，段数被重置回每 cluster 1 段。写少或变更比例长期低于 0.1 的表不会触发重训，这类表**只能靠 maintenance 窗口合并**；
-- 合并请求被"应答完成"后，只有出现新的数据版本才会重新排队。若想立刻补一轮合并，用 `lakesoul-vector-maintenance --table-id <uuid> --trigger-consolidation`（需 maintenance 配置的 worker 执行）。
+- 合并请求被"应答完成"后，只有出现新的数据版本才会重新排队。若想立刻补一轮合并，用 `lakesoul vector_maintenance --table-id <uuid> --trigger-consolidation`（需 maintenance 配置的 worker 执行）。
 
 所以生产上的两种正确形态是：① 常驻 maintenance（写尾延迟略差、段数恒定）；② 写高峰跑 online、低峰跑 maintenance 定时任务追债。实测 maintenance profile 把 1008 段收敛到 760 段、发布次数 996 → 510、ANN recall 0.975 不变。
 
@@ -431,17 +431,17 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
 
 ```bash
 # 队列水位：pending_versions / pending_epochs / attempts / last_error
-lakesoul-vector-maintenance --stats --table-id <uuid>
+lakesoul vector_maintenance --stats --table-id <uuid>
 
 # 物理水位：当前 shard 的段数、字节数（最多 4096 个 shard）
-lakesoul-vector-maintenance --stats --stats-shard-limit 128 --table-id <uuid>
+lakesoul vector_maintenance --stats --stats-shard-limit 128 --table-id <uuid>
 ```
 
 对象存储读写计数（合并写放大）在进程退出时打印：
 
 ```bash
 export LAKESOUL_VECTOR_IO_ACCOUNT=1
-lakesoul-vector-maintenance --once
+lakesoul vector_maintenance --once
 # VECTOR_IO_ACCOUNT {"gets":...,"put_bytes":...,"segment_gets":...,"data_bytes":...}
 ```
 
@@ -501,7 +501,7 @@ session.explain(table.to_sql(query, top_k=10))    # 计划里是否出现 LakeSo
 **1）自动回收（worker 内，默认关闭）**
 
 ```bash
-lakesoul-vector-maintenance --table-id <uuid> --vector-gc-auto
+lakesoul vector_maintenance --table-id <uuid> --vector-gc-auto
 ```
 
 按 generation/lease/grace 做有界回收。注意它需要限定表范围，且默认关闭。
@@ -517,14 +517,16 @@ table.gc_vector_index_objects(column="vec", grace_seconds=300.0, keep_generation
 CLI（分页、可断点续跑，适合大表维护窗口）：
 
 ```bash
-lakesoul-vector-maintenance \
+lakesoul vector_maintenance \
   --table-id <uuid> \
   --gc-vector-index-pages --apply-vector-gc \
   --gc-cursor-file /var/lib/lakesoul/gc-cursor.json \
   --gc-pages 4 --gc-page-shards 2 --gc-page-objects 256
 ```
 
-`--apply-vector-gc` 是删除的二次确认，缺了它命令会直接报错；`--gc-cursor-file` 记录进度，重跑继续。
+`--apply-vector-gc` 用于确认删除。`--gc-cursor-file` 保存最近一页的进度，便于重跑时继续。
+
+命令在读取或创建进度文件之前检查元数据库的 GC 注册表和安全限制。缺少对象或校验未通过时，命令以非零状态退出，并在标准错误中输出 `status=deferred_registry_unready`。请检查元数据库的初始化、迁移、对象归属、授权和触发器，再重试。已获准运行但没有可删除对象时，命令仍以 JSON 报告进度。对象退役后，注册表会保留永久墓碑，防止过期的发布任务重新引用该对象名，因此注册表会随退役对象名的数量增长。
 
 **长跑的实测限制（已定位，不是猜测）**
 

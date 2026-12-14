@@ -43,7 +43,7 @@ print(hits.to_pydict())
 
 - `create_table(..., vector_index=[...])` stores the configuration in the
   `vector_index_columns` property. In the deferred mode, `write_arrow` and
-  `write_daft` only commit data; a `lakesoul-vector-maintenance` worker
+  `write_daft` only commit data; a `lakesoul vector_maintenance` worker
   publishes the index asynchronously (queries fall back to an exact scan until
   the source proof is ready). In RBAC deployments the worker and explicit
   rebuilds must connect as the metadata table owner or a `BYPASSRLS` service

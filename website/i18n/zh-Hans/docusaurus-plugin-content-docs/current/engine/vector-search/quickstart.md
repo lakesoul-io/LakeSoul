@@ -32,7 +32,7 @@ export LAKESOUL_PG_PASSWORD='lakesoul_test'
 
 ## 1. 建表并声明向量列
 
-向量列必须是 `Float32` 定长列表，`dim` 与列长度一致。`vector_index=` 会写入表属性 `vector_index_columns`；新表自动持久化 `vector_index_maintenance=deferred` 和 `vector_maintenance_mode=balanced`，写入不会内联建索引。
+向量列必须是 `Float32` 定长列表，`dim` 与列长度一致。`vector_index=` 会写入表属性 `vector_index_columns`；新表自动持久化 `vector_index_maintenance=deferred` 和 `vector_maintenance_mode=balanced`，写路径只提交数据。
 
 ```python
 import numpy as np
@@ -118,11 +118,11 @@ cat > /tmp/lakesoul-object-store.json <<'JSON'
 JSON
 
 # 常驻 worker（maintenance 模式：20ms 轮询、有界 consolidation）
-lakesoul-vector-maintenance --profile maintenance \
+lakesoul vector_maintenance --profile maintenance \
   --object-store-options /tmp/lakesoul-object-store.json
 
 # 或对单表做一次 catch-up 后退出（适合脚本/测试）
-lakesoul-vector-maintenance --table-id <table-uuid> --once \
+lakesoul vector_maintenance --table-id <table-uuid> --once \
   --object-store-options /tmp/lakesoul-object-store.json
 ```
 
@@ -243,7 +243,7 @@ worker 收到 delta 后，对“被触达的 cluster”做 LIRE 局部 COW 折�
 强制触发一次 consolidation（测试/运维）：
 
 ```bash
-lakesoul-vector-maintenance --table-id <table-uuid> --trigger-consolidation \
+lakesoul vector_maintenance --table-id <table-uuid> --trigger-consolidation \
   --object-store-options /tmp/lakesoul-object-store.json
 ```
 

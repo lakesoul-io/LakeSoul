@@ -84,7 +84,7 @@ flush_pending：生成不可变 segment（SEGV2 格式，v2 段支持 core 常�
 |---|---|---|
 | `table.build_vector_index(column=..., rebuild=False)` | 一次性增量构建/补建 | 只处理未覆盖的新文件并追加 delta segment；该路径不写 source proof，需要单条快路径时再跑 worker `--once` |
 | `table.build_vector_index(..., rebuild=True)` / `rebuild_vector_index()` | 全量重训 | 从 active files 重新训练 centroid，新 generation 原子切换并写 source proof |
-| `lakesoul-vector-maintenance --once` / daemon | 生产内索引发布 | 通过 claim/lease/staging 做 catch-up、局部折叠、比例重训 |
+| `lakesoul vector_maintenance --once` / daemon | 生产内索引发布 | 通过 claim/lease/staging 做 catch-up、局部折叠、比例重训 |
 | Python `build_table_index("vector", rebuild=True)` | 基准/测试驱动 | 与上面 rebuild 等价，bench 脚本使用该入口 |
 
 **deferred 模式下写路径不会构建索引**：写入只提交数据（通常 ~50 ms），索引由维护 worker 或上述显式入口发布。RBAC 部署中，上述所有发布入口都需要元数据表 owner 或 `BYPASSRLS` 服务角色；租户可以读取索引，但不能发布向量元数据。详见 [Upsert 与 Compaction](upsert-compaction.md) 与[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。

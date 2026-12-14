@@ -5,7 +5,7 @@
 
 ## 当前语义（2026-12）
 
-- 向量索引是表上的**可重建 sidecar**；写路径只提交数据，**不再 inline 自动建索引**；
+- 向量索引是表上的**可重建 sidecar**；写路径只提交数据；
 - 索引由 maintenance worker 或显式 `table.rebuild_vector_index()` 发布；后者会写
   `index_source_snapshot`（source proof），单条 `rerank=index` 查询依赖它走索引快路径；
 - upsert 在原生数据层按 merge-on-read 追加版本；worker 用 LIRE 局部折叠 +
@@ -13,7 +13,7 @@
 - auto-GC 在长历史下可能一直 deferred（16 MiB history 预算 + same-generation 排除），
   生产需要在维护窗口周期执行 `table.gc_vector_index_objects(...)`；
 - 教程为了单机可重复运行会显式调用 `rebuild_vector_index()` 发布 proof；生产环境
-  应保持 `lakesoul-vector-maintenance` worker 常驻；
+  应保持 `lakesoul vector_maintenance` worker 常驻；
 - **多租户/RBAC 部署**中，worker、显式 `rebuild_vector_index()` 和显式 GC 需以
   元数据表 owner 或 `BYPASSRLS` 服务角色运行；租户角色可以读向量索引、可以维护
   自己的文本索引，但直接发布向量元数据会被拒绝。
@@ -35,7 +35,7 @@
 
 ## 启动维护 worker
 
-生产环境需要让 `lakesoul-vector-maintenance` 常驻；它负责 catch-up、LIRE 局部折叠、ratio 触发的 generation 重训，并发布 source proof。worker 使用与 Python 相同的 `LAKESOUL_PG_*` 环境变量和对象存储选项。RBAC 部署
+生产环境需要让 `lakesoul vector_maintenance` 常驻；它负责 catch-up、LIRE 局部折叠、ratio 触发的 generation 重训，并发布 source proof。worker 使用与 Python 相同的 `LAKESOUL_PG_*` 环境变量和对象存储选项。RBAC 部署
 中该账号必须是元数据表 owner 或 `BYPASSRLS` 服务角色。
 
 ```bash
@@ -50,15 +50,15 @@ export LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_bench?stringty
 export LAKESOUL_PG_USERNAME=lakesoul_test LAKESOUL_PG_PASSWORD=lakesoul_test
 
 # 常驻 worker：maintenance 模式（20ms poll、有界 consolidation）
-lakesoul-vector-maintenance --profile maintenance \
+lakesoul vector_maintenance --profile maintenance \
   --object-store-options /tmp/lakesoul-object-store.json
 
 # 或只对一张表做一次 catch-up 后退出
-lakesoul-vector-maintenance --table-id <table-uuid> --once \
+lakesoul vector_maintenance --table-id <table-uuid> --once \
   --object-store-options /tmp/lakesoul-object-store.json
 
 # 只读查看维护水位（不执行写操作）
-lakesoul-vector-maintenance --table-id <table-uuid> --stats \
+lakesoul vector_maintenance --table-id <table-uuid> --stats \
   --object-store-options /tmp/lakesoul-object-store.json
 ```
 
@@ -71,8 +71,8 @@ lakesoul-vector-maintenance --table-id <table-uuid> --stats \
 
 ## 前置条件
 
-- PostgreSQL 元数据库（`script/meta_init.sql` + `script/metadata-migrations/V400000*.sql`）；
-  如启用多租户/RBAC，再执行 `script/meta_rbac_init.sql`（本教程默认用 owner 连接）；
+- 已初始化的 PostgreSQL 元数据库。可使用本页的初始化脚本，新库由 `script/meta_init.sql` 初始化，已有库由 `script/metadata_migrate.py migrate` 升级。
+  如启用多租户/RBAC，再执行 `script/meta_rbac_init.sql`（本教程默认用 owner 连接）。
 - LakeSoul Python 扩展（需要 `ci-unify` feature）；
 - MinIO / S3 或本地路径；
 - 可选：`psycopg` + `pgvector`（pgwire 示例）。
@@ -89,7 +89,7 @@ PGHOST=127.0.0.1 PGPORT=5432 PGUSER=lakesoul_test PGPASSWORD=... \
   ./setup_tutorial_db.sh lakesoul_tutorial
 ```
 
-脚本会执行 `script/meta_init.sql` 与 `script/metadata-migrations/V400000*.sql`，最后打印需要 `source`/导出的 `LAKESOUL_PG_*` 变量。设置之后重启 Jupyter kernel，再运行 notebook。
+脚本用 `metadata_migrate.py` 校验并应用迁移，并检查向量 GC 注册表、函数、触发器及向量元数据读策略。失败时会显示 PostgreSQL 错误并退出。成功后，在 shell 或 notebook 中设置脚本打印的 `LAKESOUL_PG_*` 变量，再重启 Jupyter kernel。
 
 ## 常见报错对照
 
@@ -98,5 +98,5 @@ PGHOST=127.0.0.1 PGPORT=5432 PGUSER=lakesoul_test PGPASSWORD=... \
 | 第 1 个 code cell 的元数据自检报错 / `table not found` 但写入成功 | 连到了旧 schema 的库，或扩展/内核版本过旧 | 用脚本重建库；重启 kernel；确认扩展已按当前源码重建（`cd python && maturin develop`） |
 | `column ... does not exist`（如 `covered_files`、`creator`） | 缺 `script/metadata-migrations/V400000*` | 对目标库执行脚本（可重复执行） |
 | `AlreadyExistsError` | 上次运行残留演示表 | notebook 的 `ensure_demo()`/清理 cell 会自动清理；或手动 `catalog.drop_table(...)` |
-| 单条 `rerank=index` 很慢（退 exact） | 显式 build 没有发布 source proof | 改用 `rebuild_vector_index()`，或 build 后跑 `lakesoul-vector-maintenance --once` |
+| 单条 `rerank=index` 很慢（退 exact） | 显式 build 没有发布 source proof | 改用 `rebuild_vector_index()`，或 build 后跑 `lakesoul vector_maintenance --once` |
 | 查询结果能看到旧版本 | 复用了旧 session/快照 | 重新创建 session 后再验证；索引发布是异步的 |

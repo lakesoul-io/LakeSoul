@@ -408,20 +408,20 @@ Parameters: `top_k`, `nprobe`, `column` (optional for a single column), `metric`
 - repack: within a generation, `version > LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` (default 8) → pack into 1 pack/shard, apply mutations, generation+1;
 - GC: reclaim old-generation objects and selectors no longer referenced by commits.
 
-**Worker CLI** (`lakesoul-vector-maintenance`):
+**Worker CLI** (`lakesoul vector_maintenance`):
 
 ```bash
 # Online catch-up
-lakesoul-vector-maintenance --table-id <id> --once --profile=online \
+lakesoul vector_maintenance --table-id <id> --once --profile=online \
   --object-store-options options.json
 
 # Balanced table maintenance
-lakesoul-vector-maintenance --table-id <id> --trigger-consolidation
-lakesoul-vector-maintenance --table-id <id> --once --profile=maintenance \
+lakesoul vector_maintenance --table-id <id> --trigger-consolidation
+lakesoul vector_maintenance --table-id <id> --once --profile=maintenance \
   --object-store-options options.json
 
 # Paged GC
-lakesoul-vector-maintenance --table-id <id> --gc-vector-index-pages \
+lakesoul vector_maintenance --table-id <id> --gc-vector-index-pages \
   --apply-vector-gc --gc-pages 20 --gc-page-objects 4096 \
   --gc-cursor-file /tmp/vector-gc.json --object-store-options options.json
 ```

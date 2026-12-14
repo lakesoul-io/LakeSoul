@@ -46,7 +46,7 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 维护与压缩
 
-索引维护是 **deferred 单一模式**：写路径（Rust/DataFusion writer 与 Python SDK）只提交数据，不再构建/重建向量索引；索引由常驻维护 worker（`lakesoul-vector-maintenance`）通过既有 claim/lease/staging 控制面、LIRE 局部折叠与比例重训发布。没有 worker 时查询按 availability 回退 exact scan（或对已覆盖文件走 index+exact 混合），结果正确但无索引加速；`table.build_vector_index()` / `table.rebuild_vector_index()` 只作为运维/测试的一次性构建入口。RBAC 部署中，worker 和显式 build 必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接；见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
+索引维护是 **deferred 单一模式**：写路径（Rust/DataFusion writer 与 Python SDK）只提交数据，不再构建/重建向量索引；索引由常驻维护 worker（`lakesoul vector_maintenance`）通过既有 claim/lease/staging 控制面、LIRE 局部折叠与比例重训发布。没有 worker 时查询按 availability 回退 exact scan（或对已覆盖文件走 index+exact 混合），结果正确但无索引加速；`table.build_vector_index()` / `table.rebuild_vector_index()` 只作为运维/测试的一次性构建入口。RBAC 部署中，worker 和显式 build 必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接；见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
 
 阈值全部是比例值，不随数据集大小变化。
 
@@ -83,24 +83,40 @@ catalog.create_table(
 - `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` 与 `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` 默认都是 `0`（关闭），只是运维显式开启的“复用当前 centroid 的纯布局 repack”实验开关；balanced 表的对象数由同代折叠 + GC 控制，不依赖 repack；
 - **GC**：回收旧 generation 的 pack/segment/staging 对象与不再被任何 commit 引用的 selector。
 
+### 为已有表启用向量维护
+
+对于已声明 `vector_index_columns` 的非 CDC 表，用拥有表 DDL 权限的账号通过 LakeSoul 的 PostgreSQL 端点执行：
+
+```sql
+ALTER TABLE docs SET (vector_index_maintenance = 'deferred');
+```
+
+这条语句会在同一个事务中设置 `vector_index_maintenance=deferred` 和 `vector_maintenance_mode=balanced`。首次变更时推进 `vector_index_epoch`，并将索引标记为不可用，直到索引发布当前版本的源覆盖证明。两项属性已经就绪时，重复执行不会推进 epoch 或重置可用状态。worker 会在下次对账时发现这张表，也可以运行 `lakesoul vector_maintenance --table-id <table_id> --once --profile=maintenance` 开始补建。
+
+| 属性 | 用途 |
+|---|---|
+| `vector_index_maintenance` | 设为 `deferred` 表示向量索引由后台维护。 |
+| `vector_maintenance_mode` | 设为 `balanced` 后，向量 worker 会接管。缺少此属性时，结构化属性 `vector_maintenance: {"mode": "balanced"}` 也能启用该策略。 |
+| `index_maintenance` | 通用 `index_runner` 的选表条件。它维护文本索引，也能为向量 worker 无法接管的表构建只记录文件覆盖范围的向量索引。缺少 `vector_index_available` 时，查询规划器也会参考 `index_maintenance=deferred` 来判断初始可用性。 |
+
 ### worker 与显式维护
 
-worker 入口为 `lakesoul-vector-maintenance`（Rust）。注意 pg 端点内置的 `index_runner` 只扫 `index_maintenance=deferred` 的表，**不会**接管新表（`vector_index_maintenance=deferred`）的向量索引：
+用 `lakesoul vector_maintenance` 为符合条件的 `balanced` 向量索引发布源覆盖证明。通用 `lakesoul index_runner` 将此类向量索引交给向量 worker，并继续维护同一张表上配置为后台维护的文本索引。
 
 `--profile` 是**同一个 worker 的两套调度预设**（不是两套实现，也不是表属性）：`online`（50 ms 轮询、只做 catch-up、合并推迟）与 `maintenance`（20 ms 轮询、开启局部折叠（只折叠收到 delta 的 cluster））。省略 `--profile` 则不套用任何预设，回到逐项显式配置。注意 online 会把 `CONSOLIDATE` 标记完成但不执行合并：**只跑 online 等于从不 compaction**，段数只会在重训之间增长（表格见[维护页](upsert-compaction.md)），需要 maintenance 窗口或 `--trigger-consolidation` 补做。
 
 ```bash
 # 追平数据并构建待处理 shard（在线写入后）
-lakesoul-vector-maintenance --table-id <table_id> --once --profile=online \
+lakesoul vector_maintenance --table-id <table_id> --once --profile=online \
   --object-store-options /path/to/options.json
 
 # 执行一轮维护（同代折叠 + 按比例重训）
-lakesoul-vector-maintenance --table-id <table_id> --trigger-consolidation
-lakesoul-vector-maintenance --table-id <table_id> --once --profile=maintenance \
+lakesoul vector_maintenance --table-id <table_id> --trigger-consolidation
+lakesoul vector_maintenance --table-id <table_id> --once --profile=maintenance \
   --object-store-options /path/to/options.json
 
 # 显式 GC（分页扫描，安全删除旧 generation 对象）
-lakesoul-vector-maintenance --table-id <table_id> --gc-vector-index-pages \
+lakesoul vector_maintenance --table-id <table_id> --gc-vector-index-pages \
   --apply-vector-gc --gc-pages 20 --gc-page-objects 4096 \
   --gc-cursor-file /tmp/vector-gc.json \
   --object-store-options /path/to/options.json
@@ -110,7 +126,7 @@ lakesoul-vector-maintenance --table-id <table_id> --gc-vector-index-pages \
 
 ```bash
 # 一个进程可服务所有表（省略 --table-id）；多进程通过 claim/lease 协同
-lakesoul-vector-maintenance --profile=maintenance --poll-millis 100 \
+lakesoul vector_maintenance --profile=maintenance --poll-millis 100 \
   --vector-gc-auto=true --object-store-options /path/to/options.json
 ```
 

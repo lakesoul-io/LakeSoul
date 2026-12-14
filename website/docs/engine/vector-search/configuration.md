@@ -46,7 +46,7 @@ Tuning rules of thumb:
 
 ## Maintenance and compaction
 
-Vector index maintenance has a single **deferred** mode: the write paths (the Rust/DataFusion writer and the Python SDK) only commit data and no longer build/rebuild the vector index; the index is published by a long-running maintenance worker (`lakesoul-vector-maintenance`) through the existing claim/lease/staging control plane, LIRE local folding and ratio-based retraining. Without a worker, queries fall back to an exact scan based on availability (or an index+exact hybrid for files already covered); results stay correct but there is no index speedup. `table.build_vector_index()` / `table.rebuild_vector_index()` remain one-shot build entry points for operations/testing only. In RBAC deployments the worker and explicit builds must connect as the metadata table owner or a `BYPASSRLS` service role; see [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
+Vector index maintenance has a single **deferred** mode: the write paths (the Rust/DataFusion writer and the Python SDK) only commit data and no longer build/rebuild the vector index; the index is published by a long-running maintenance worker (`lakesoul vector_maintenance`) through the existing claim/lease/staging control plane, LIRE local folding and ratio-based retraining. Without a worker, queries fall back to an exact scan based on availability (or an index+exact hybrid for files already covered); results stay correct but there is no index speedup. `table.build_vector_index()` / `table.rebuild_vector_index()` remain one-shot build entry points for operations/testing only. In RBAC deployments the worker and explicit builds must connect as the metadata table owner or a `BYPASSRLS` service role; see [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
 
 All thresholds are ratios; they do not change with dataset size.
 
@@ -83,24 +83,40 @@ Tables with `vector_maintenance_mode=balanced` are handled automatically by the 
 - `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` and `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` both default to `0` (disabled); they are operator-only experiment switches for a "pure layout repack that reuses the current centroids". Balanced tables bound object count with same-generation folding plus GC, not with repack;
 - **GC**: reclaim pack/segment/staging objects of old generations and selectors no longer referenced by any commit.
 
+### Enable maintenance on an existing table
+
+For a non-CDC table that already declares `vector_index_columns`, run this SQL through the LakeSoul PostgreSQL endpoint with table DDL permission.
+
+```sql
+ALTER TABLE docs SET (vector_index_maintenance = 'deferred');
+```
+
+This sets `vector_index_maintenance=deferred` and `vector_maintenance_mode=balanced` atomically. The first change advances `vector_index_epoch` and marks the index unavailable until a fresh source proof is published. Repeating the statement with both settings already in place leaves the epoch and availability intact. The worker discovers the table on its next reconciliation, or you can run `lakesoul vector_maintenance --table-id <table_id> --once --profile=maintenance` to start catch-up.
+
+| Property | How it is used |
+|---|---|
+| `vector_index_maintenance` | The value `deferred` declares background vector ownership. |
+| `vector_maintenance_mode` | The value `balanced` opts into the vector worker. The typed form `vector_maintenance: {"mode": "balanced"}` also selects the policy when the scalar property is absent. |
+| `index_maintenance` | Selects tables for the general `index_runner`, which maintains text indexes and can build coverage-only vectors for tables ineligible for the balanced worker. The planner also honors `index_maintenance=deferred` as an availability default when `vector_index_available` is absent. |
+
 ### Worker and explicit maintenance
 
-The worker entry point is `lakesoul-vector-maintenance` (Rust). Note that the pg endpoint's embedded `index_runner` only scans tables with `index_maintenance=deferred`, so it does **not** take over vector indexes of new tables (`vector_index_maintenance=deferred`).
+Use `lakesoul vector_maintenance` for source-verified maintenance of balanced vector indexes. The general `lakesoul index_runner` leaves eligible vector indexes to this worker and still services deferred text indexes on the same table.
 
 `--profile` is **two scheduling presets for the same worker** (not two implementations, and not a table property): `online` (50 ms poll, catch-up only, compaction deferred) and `maintenance` (20 ms poll, local folding of clusters with deltas enabled). Omitting `--profile` applies no preset and falls back to explicit per-flag configuration. Note that online marks `CONSOLIDATE` complete without running merges: **an online-only deployment never compacts**, and segment counts only grow between retrains (see the table in [Upsert and compaction](upsert-compaction.md)); use a maintenance window or `--trigger-consolidation` to catch up.
 
 ```bash
 # Catch up data and build pending shards (after online writes)
-lakesoul-vector-maintenance --table-id <table_id> --once --profile=online \
+lakesoul vector_maintenance --table-id <table_id> --once --profile=online \
   --object-store-options /path/to/options.json
 
 # Run one maintenance round (same-generation folding + ratio retraining)
-lakesoul-vector-maintenance --table-id <table_id> --trigger-consolidation
-lakesoul-vector-maintenance --table-id <table_id> --once --profile=maintenance \
+lakesoul vector_maintenance --table-id <table_id> --trigger-consolidation
+lakesoul vector_maintenance --table-id <table_id> --once --profile=maintenance \
   --object-store-options /path/to/options.json
 
 # Explicit GC (paged scan, safely deletes old-generation objects)
-lakesoul-vector-maintenance --table-id <table_id> --gc-vector-index-pages \
+lakesoul vector_maintenance --table-id <table_id> --gc-vector-index-pages \
   --apply-vector-gc --gc-pages 20 --gc-page-objects 4096 \
   --gc-cursor-file /tmp/vector-gc.json \
   --object-store-options /path/to/options.json
@@ -110,7 +126,7 @@ lakesoul-vector-maintenance --table-id <table_id> --gc-vector-index-pages \
 
 ```bash
 # One process can serve all tables (omit --table-id); multiple processes coordinate via claim/lease
-lakesoul-vector-maintenance --profile=maintenance --poll-millis 100 \
+lakesoul vector_maintenance --profile=maintenance --poll-millis 100 \
   --vector-gc-auto=true --object-store-options /path/to/options.json
 ```
 

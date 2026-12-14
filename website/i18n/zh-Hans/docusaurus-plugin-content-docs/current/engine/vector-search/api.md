@@ -404,20 +404,20 @@ rows = df.collect().to_arrow()
 - repack：generation 内 `version > LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS`（默认 8）→ 打包为 1 pack/shard、应用 mutation、generation+1；
 - GC：回收旧 generation 对象和不再被 commit 引用的 selector。
 
-**worker CLI**（`lakesoul-vector-maintenance`）：
+**worker CLI**（`lakesoul vector_maintenance`）：
 
 ```bash
 # 在线追平
-lakesoul-vector-maintenance --table-id <id> --once --profile=online \
+lakesoul vector_maintenance --table-id <id> --once --profile=online \
   --object-store-options options.json
 
 # balanced 表维护
-lakesoul-vector-maintenance --table-id <id> --trigger-consolidation
-lakesoul-vector-maintenance --table-id <id> --once --profile=maintenance \
+lakesoul vector_maintenance --table-id <id> --trigger-consolidation
+lakesoul vector_maintenance --table-id <id> --once --profile=maintenance \
   --object-store-options options.json
 
 # 分页 GC
-lakesoul-vector-maintenance --table-id <id> --gc-vector-index-pages \
+lakesoul vector_maintenance --table-id <id> --gc-vector-index-pages \
   --apply-vector-gc --gc-pages 20 --gc-page-objects 4096 \
   --gc-cursor-file /tmp/vector-gc.json --object-store-options options.json
 ```

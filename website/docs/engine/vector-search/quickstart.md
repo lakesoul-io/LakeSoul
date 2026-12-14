@@ -32,7 +32,7 @@ Locally, `./script/meta_init_for_local_test.sh -j 1` initializes the test databa
 
 ## 1. Create a table and declare the vector column
 
-The vector column must be a fixed-size `Float32` list whose length equals `dim`. `vector_index=` is persisted into the `vector_index_columns` property. New tables automatically persist `vector_index_maintenance=deferred` and `vector_maintenance_mode=balanced`; writes never build the index inline.
+The vector column must be a fixed-size `Float32` list whose length equals `dim`. `vector_index=` is persisted into the `vector_index_columns` property. New tables automatically persist `vector_index_maintenance=deferred` and `vector_maintenance_mode=balanced`; the write path only commits data.
 
 ```python
 import numpy as np
@@ -118,11 +118,11 @@ cat > /tmp/lakesoul-object-store.json <<'JSON'
 JSON
 
 # Long-running worker (maintenance profile: 20 ms poll, bounded consolidation)
-lakesoul-vector-maintenance --profile maintenance \
+lakesoul vector_maintenance --profile maintenance \
   --object-store-options /tmp/lakesoul-object-store.json
 
 # Or a one-shot catch-up for one table (scripts/tests)
-lakesoul-vector-maintenance --table-id <table-uuid> --once \
+lakesoul vector_maintenance --table-id <table-uuid> --once \
   --object-store-options /tmp/lakesoul-object-store.json
 ```
 
@@ -249,7 +249,7 @@ Local folding erases the drift signal carried by deltas. The worker therefore tr
 Trigger one consolidation explicitly (testing/operations):
 
 ```bash
-lakesoul-vector-maintenance --table-id <table-uuid> --trigger-consolidation \
+lakesoul vector_maintenance --table-id <table-uuid> --trigger-consolidation \
   --object-store-options /tmp/lakesoul-object-store.json
 ```
 

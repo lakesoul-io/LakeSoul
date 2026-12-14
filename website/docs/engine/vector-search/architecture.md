@@ -543,7 +543,7 @@ read shard data → sampled/streaming k-means (nlist centroids)
 |---|---|
 | low latency/high throughput | `rerank='index'`, tune `nprobe` starting from 32–64; L2 cache ≥ index bytes |
 | high recall | increase `nprobe`, `total_bits`, or use `rerank='exact'` + `exact_overfetch` |
-| write/update heavy | keep `lakesoul-vector-maintenance` resident (balanced tables); lower `shard_max_delta_ratio` when needed |
+| write/update heavy | keep `lakesoul vector_maintenance` resident (balanced tables); lower `shard_max_delta_ratio` when needed |
 | uniform drift | rely on the shard-level `shard_max_delta_ratio` (default 0.1, can be lowered to 0.02–0.05) |
 | object count/bucket growth | schedule explicit GC (`gc_vector_index_objects` or the paginated CLI); automatic reclaim defers in long runs |
 | index never becomes usable | check `lease_owner` / `pending_*` in `--stats` and that the worker role may publish; new-table vector indexes are not handled by `index_runner` |
