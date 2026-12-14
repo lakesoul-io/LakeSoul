@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="624" viewBox="0 0 1180 624" role="img" aria-label="Retrain and reclaim: when the generation changes and when old objects may go">
+  <defs>
+    <marker id="rg-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#8aa4bd"/></marker>
+    <marker id="rg-ab" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#38bdf8"/></marker>
+    <marker id="rg-ag" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#34d399"/></marker>
+    <marker id="rg-ap" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#a78bfa"/></marker>
+    <pattern id="rg-grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M 28 0 L 0 0 0 28" fill="none" stroke="#14243a" stroke-width="1"/></pattern>
+    <style>
+      .title { font: 600 18px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .h { font: 600 14.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .t { font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #bfd3e6; }
+      .s { font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #8aa4bd; }
+      .mono { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #8aa4bd; }
+      .band { font: 600 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #67e8f9; letter-spacing: .08em; }
+    </style>
+  </defs>
+  <rect width="100%" height="100%" fill="#0a101c"/>
+  <rect width="100%" height="100%" fill="url(#rg-grid)"/>
+  <text class="title" x="36" y="40">Retrain and reclaim: when the generation changes and when old objects may go</text>
+  <text class="s" x="36" y="62">Local folding never retrains centroids; a full-shard retrain is driven by the mutation-chain ratio; retired objects wait for read leases and grace.</text>
+
+  <text class="band" x="54" y="96">① CONTINUOUS UPSERTS INSIDE ONE GENERATION</text>
+  <rect x="54" y="110" width="196" height="70" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="70" y="134">g1 · centroids trained</text><text class="s" x="70" y="156">nlist fixed per generation</text>
+  <path d="M 250 145 L 282 145" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#rg-ab)"/>
+  <rect x="288" y="124" width="74" height="42" rx="8" fill="#1a1330" stroke="#a78bfa"/><text class="mono" x="298" y="150">delta v1</text>
+  <rect x="370" y="124" width="74" height="42" rx="8" fill="#1a1330" stroke="#a78bfa"/><text class="mono" x="380" y="150">delta v2</text>
+  <rect x="452" y="124" width="74" height="42" rx="8" fill="#1a1330" stroke="#a78bfa"/><text class="mono" x="462" y="150">delta v3</text>
+  <text class="s" x="534" y="150">…</text>
+  <rect x="556" y="110" width="240" height="70" rx="10" fill="#12162e" stroke="#a78bfa"/>
+  <text class="h" x="572" y="134">mutation chain</text><text class="s" x="572" y="156">keys changed since last retrain</text>
+  <path d="M 796 145 L 828 145" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#rg-ap)"/>
+  <rect x="834" y="110" width="292" height="70" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="850" y="134">Local folding rewrites segments only</text><text class="s" x="850" y="156">the chain is kept, so the drift signal survives</text>
+
+  <text class="band" x="54" y="220">② RATIO OVER THRESHOLD → FULL-SHARD RETRAIN</text>
+  <rect x="54" y="234" width="330" height="94" rx="10" fill="#1a1330" stroke="#a78bfa"/>
+  <text class="h" x="70" y="258">Retrain trigger</text>
+  <text class="mono" x="70" y="278">stale_rows / live_rows</text>
+  <text class="mono" x="70" y="296">&gt; shard_max_delta_ratio</text>
+  <text class="s" x="70" y="318">default 0.1; a ratio, not a row count</text>
+  <path d="M 384 274 L 422 274" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#rg-ap)"/>
+  <rect x="428" y="234" width="330" height="94" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="444" y="258">Retrain (new generation)</text>
+  <text class="s" x="444" y="280">re-read active files, re-run k-means</text>
+  <text class="s" x="444" y="302">re-quantize and publish the g2 commit</text>
+  <path d="M 758 274 L 796 274" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#rg-ab)"/>
+  <rect x="802" y="234" width="324" height="94" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="818" y="258">Atomic switch + clear the chain</text>
+  <text class="s" x="818" y="280">queries keep reading the old generation until then</text>
+  <text class="s" x="818" y="302">retired objects become reclaimable</text>
+
+  <text class="band" x="54" y="350">③ RECLAIMING OLD OBJECTS</text>
+  <rect x="54" y="364" width="330" height="86" rx="10" fill="#0d1727" stroke="#1e3a52"/>
+  <text class="h" x="70" y="388">Old generation objects</text>
+  <text class="s" x="70" y="410">old packs / commits / source proofs</text>
+  <text class="s" x="70" y="432">no longer referenced by the current commit</text>
+  <path d="M 384 407 L 422 407" stroke="#8aa4bd" stroke-width="1.5" marker-end="url(#rg-a)"/>
+  <rect x="428" y="364" width="330" height="86" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="444" y="388">Read leases + grace</text>
+  <text class="mono" x="444" y="410">index_read_lease</text>
+  <text class="s" x="444" y="432">nothing is deleted before readers finish</text>
+  <path d="M 758 407 L 796 407" stroke="#8aa4bd" stroke-width="1.5" marker-end="url(#rg-a)"/>
+  <rect x="802" y="364" width="324" height="86" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="818" y="388">Deletable</text>
+  <text class="s" x="818" y="410">automatic or explicit reclaim</text>
+  <text class="s" x="818" y="432">index objects only; data is untouched</text>
+
+  <rect x="54" y="470" width="560" height="72" rx="10" fill="#2a2110" stroke="#fbbf24" stroke-dasharray="5 4"/>
+  <text class="h" x="70" y="494">Why automatic reclaim often deletes nothing</text>
+  <text class="s" x="70" y="516">1024-commit / 16 MiB history budget; same-generation replacements excluded;</text>
+  <text class="s" x="70" y="534">measured in the 1000-round run: 7,330 passes, objects_deleted = 0</text>
+  <rect x="634" y="470" width="492" height="72" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="650" y="494">Recommended: schedule explicit reclaim</text>
+  <text class="mono" x="650" y="516">table.gc_vector_index_objects(column="vec", grace_seconds=300)</text>
+  <text class="mono" x="650" y="534">--gc-vector-index-pages --apply-vector-gc --gc-cursor-file …</text>
+
+  <rect x="54" y="558" width="352" height="46" rx="10" fill="#12162e" stroke="#a78bfa"/>
+  <text class="s" x="70" y="586">1000 rounds: 46 retrains (about every 21 rounds)</text>
+  <rect x="426" y="558" width="352" height="46" rx="10" fill="#12162e" stroke="#a78bfa"/>
+  <text class="s" x="442" y="586">explicit GC: 197 passes / 26,334 objects / 30.7 GB</text>
+  <rect x="798" y="558" width="328" height="46" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="s" x="814" y="586">bucket plateau 240–880 MB (peak ~1.24 GB)</text>
+</svg>

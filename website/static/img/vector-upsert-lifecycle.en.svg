@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="672" viewBox="0 0 1180 672" role="img" aria-label="Commit first, index later: one upsert end to end">
+  <defs>
+    <marker id="lc-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#8aa4bd"/></marker>
+    <marker id="lc-ab" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#38bdf8"/></marker>
+    <marker id="lc-ag" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#34d399"/></marker>
+    <marker id="lc-ap" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#a78bfa"/></marker>
+    <pattern id="lc-grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M 28 0 L 0 0 0 28" fill="none" stroke="#14243a" stroke-width="1"/></pattern>
+    <style>
+      .title { font: 600 18px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .h { font: 600 14.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .t { font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #bfd3e6; }
+      .s { font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #8aa4bd; }
+      .mono { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #8aa4bd; }
+      .band { font: 600 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #67e8f9; letter-spacing: .08em; }
+    </style>
+  </defs>
+  <rect width="100%" height="100%" fill="#0a101c"/>
+  <rect width="100%" height="100%" fill="url(#lc-grid)"/>
+  <text class="title" x="36" y="40">Commit first, index later: one upsert end to end</text>
+  <text class="s" x="36" y="62">The write path commits data only; a worker builds the index asynchronously and publishes the source proof; queries stay exact either way.</text>
+
+  <text class="band" x="54" y="96">① WRITE PATH · SYNC · DATA ONLY</text>
+  <rect x="54" y="110" width="190" height="66" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="70" y="134">Client write</text><text class="s" x="70" y="156">upsert / INSERT</text>
+  <path d="M 244 143 L 282 143" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#lc-ab)"/>
+  <rect x="288" y="110" width="248" height="66" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="304" y="134">Immutable data files</text><text class="s" x="304" y="156">Vortex append + MOR view</text>
+  <path d="M 536 143 L 574 143" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#lc-ab)"/>
+  <rect x="580" y="110" width="248" height="66" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="596" y="134">Metadata commit (CAS)</text><text class="s" x="596" y="156">visible as soon as committed</text>
+  <path d="M 828 143 L 866 143" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#lc-ab)"/>
+  <rect x="872" y="110" width="254" height="66" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="888" y="134">Write returns</text><text class="s" x="888" y="156">no index wait, no data rollback</text>
+  <text class="s" x="54" y="200">Right now the data is queryable while the index may not cover these new files — that is a normal state, not a failure.</text>
+
+  <text class="band" x="54" y="240">② BACKGROUND BUILD · ASYNC · CLAIM + LEASE</text>
+  <rect x="54" y="254" width="196" height="72" rx="10" fill="#12162e" stroke="#a78bfa"/>
+  <text class="h" x="70" y="278">Maintenance queue</text><text class="mono" x="70" y="298">desired_source_version</text><text class="s" x="70" y="316">enqueued on reconcile</text>
+  <path d="M 250 290 L 288 290" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#lc-ap)"/>
+  <rect x="294" y="254" width="196" height="72" rx="10" fill="#12162e" stroke="#a78bfa"/>
+  <text class="h" x="310" y="278">Worker claim</text><text class="mono" x="310" y="298">claim_maintenance_actions</text><text class="s" x="310" y="316">one owner per shard</text>
+  <path d="M 490 290 L 528 290" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#lc-ap)"/>
+  <rect x="534" y="254" width="214" height="72" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="550" y="278">catch-up</text><text class="s" x="550" y="298">uncovered files → delta segments</text><text class="s" x="550" y="316">source rank in commit order</text>
+  <path d="M 748 290 L 786 290" stroke="#34d399" stroke-width="1.6" marker-end="url(#lc-ag)"/>
+  <rect x="792" y="254" width="334" height="72" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="808" y="278">Publish the source proof</text><text class="mono" x="808" y="298">index_commit + index_source_snapshot</text><text class="s" x="808" y="316">same transaction; usable immediately</text>
+
+  <path d="M 641 326 L 641 356" stroke="#34d399" stroke-width="1.6" marker-end="url(#lc-ag)"/>
+  <text class="s" x="650" y="346">segments / bytes / mutation chain over watermark</text>
+  <rect x="294" y="360" width="250" height="76" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="310" y="384">CONSOLIDATE (local fold)</text><text class="s" x="310" y="404">same generation: many → one v0</text><text class="s" x="310" y="422">atomic replace; others untouched</text>
+  <path d="M 544 398 L 582 398" stroke="#34d399" stroke-width="1.6" marker-end="url(#lc-ag)"/>
+  <rect x="588" y="360" width="250" height="76" rx="10" fill="#1a1330" stroke="#a78bfa"/>
+  <text class="h" x="604" y="384">Ratio-based retrain</text><text class="s" x="604" y="404">mutation chain / live rows &gt; 0.1</text><text class="s" x="604" y="422">new generation: re-run k-means</text>
+  <path d="M 838 398 L 876 398" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#lc-ap)"/>
+  <rect x="882" y="360" width="244" height="76" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="898" y="384">Queries hit ANN</text><text class="mono" x="898" y="404">vector_index_available=true</text><text class="s" x="898" y="422">uncovered files still exact-scored</text>
+
+  <text class="band" x="54" y="482">③ QUERY · STILL CORRECT WITHOUT A READY INDEX</text>
+  <rect x="54" y="496" width="206" height="78" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="70" y="520">Query planning</text><text class="mono" x="70" y="540">ORDER BY distance LIMIT k</text><text class="s" x="70" y="558">nprobe / rerank</text>
+  <path d="M 260 535 L 298 535" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#lc-ab)"/>
+  <rect x="304" y="496" width="214" height="78" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="320" y="520">Index usable?</text><text class="mono" x="320" y="540">available · epoch · CDC</text><text class="s" x="320" y="558">otherwise fall back</text>
+  <path d="M 518 520 L 556 520" stroke="#34d399" stroke-width="1.6" marker-end="url(#lc-ag)"/>
+  <rect x="562" y="496" width="266" height="78" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="578" y="520">ANN candidates + exact scoring</text><text class="s" x="578" y="540">candidates inside the pinned commit</text><text class="s" x="578" y="558">uncovered files scored exactly</text>
+  <path d="M 828 535 L 866 535" stroke="#34d399" stroke-width="1.6" marker-end="url(#lc-ag)"/>
+  <rect x="872" y="496" width="254" height="78" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="888" y="520">Exact top-k</text><text class="s" x="888" y="540">same result with or without the index</text><text class="s" x="888" y="558">only latency differs</text>
+
+  <path d="M 411 574 L 411 606 L 562 606" stroke="#8aa4bd" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#lc-a)"/>
+  <text class="s" x="352" y="596">unavailable / CDC / epoch</text>
+  <rect x="562" y="586" width="266" height="44" rx="10" fill="#2a2110" stroke="#fbbf24" stroke-dasharray="5 4"/>
+  <text class="t" x="578" y="614">Full exact scan (same result, higher latency)</text>
+  <text class="s" x="54" y="656">The index is only an accelerator: when it is unusable the planner leaves the fast path, and correctness comes from the data columns and MOR semantics.</text>
+</svg>

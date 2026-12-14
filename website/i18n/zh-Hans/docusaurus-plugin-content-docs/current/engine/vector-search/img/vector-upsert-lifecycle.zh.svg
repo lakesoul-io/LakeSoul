@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="672" viewBox="0 0 1180 672" role="img" aria-label="先提交、后建索引：一次 upsert 的完整生命周期">
+  <defs>
+    <marker id="lc-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#8aa4bd"/></marker>
+    <marker id="lc-ab" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#38bdf8"/></marker>
+    <marker id="lc-ag" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#34d399"/></marker>
+    <marker id="lc-ap" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#a78bfa"/></marker>
+    <pattern id="lc-grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M 28 0 L 0 0 0 28" fill="none" stroke="#14243a" stroke-width="1"/></pattern>
+    <style>
+      .title { font: 600 18px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .h { font: 600 14.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .t { font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #bfd3e6; }
+      .s { font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #8aa4bd; }
+      .mono { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #8aa4bd; }
+      .band { font: 600 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #67e8f9; letter-spacing: .08em; }
+    </style>
+  </defs>
+  <rect width="100%" height="100%" fill="#0a101c"/>
+  <rect width="100%" height="100%" fill="url(#lc-grid)"/>
+  <text class="title" x="36" y="40">先提交、后建索引：一次 upsert 的完整生命周期</text>
+  <text class="s" x="36" y="62">写路径只提交数据；worker 异步补建索引并发布源覆盖证明；查询在两种路径下都给精确结果。</text>
+
+  <text class="band" x="54" y="96">① 写入路径 · 同步 · 只提交数据</text>
+  <rect x="54" y="110" width="190" height="66" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="70" y="134">客户端写入</text><text class="s" x="70" y="156">upsert / INSERT</text>
+  <path d="M 244 143 L 282 143" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#lc-ab)"/>
+  <rect x="288" y="110" width="248" height="66" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="304" y="134">不可变数据文件</text><text class="s" x="304" y="156">Vortex 追加 + MOR 视图</text>
+  <path d="M 536 143 L 574 143" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#lc-ab)"/>
+  <rect x="580" y="110" width="248" height="66" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="596" y="134">元数据提交（CAS）</text><text class="s" x="596" y="156">提交即对外可见</text>
+  <path d="M 828 143 L 866 143" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#lc-ab)"/>
+  <rect x="872" y="110" width="254" height="66" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="888" y="134">写入返回</text><text class="s" x="888" y="156">不等索引；失败不回滚数据</text>
+  <text class="s" x="54" y="200">此刻：数据可查，索引可能还没有覆盖这批新文件 —— 这是正常状态，不是故障。</text>
+
+  <text class="band" x="54" y="240">② 后台补建 · 异步 · claim + lease</text>
+  <rect x="54" y="254" width="196" height="72" rx="10" fill="#12162e" stroke="#a78bfa"/>
+  <text class="h" x="70" y="278">维护队列</text><text class="mono" x="70" y="298">desired_source_version</text><text class="s" x="70" y="316">worker 对账后入队</text>
+  <path d="M 250 290 L 288 290" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#lc-ap)"/>
+  <rect x="294" y="254" width="196" height="72" rx="10" fill="#12162e" stroke="#a78bfa"/>
+  <text class="h" x="310" y="278">worker 认领</text><text class="mono" x="310" y="298">claim_maintenance_actions</text><text class="s" x="310" y="316">单 shard 单 owner</text>
+  <path d="M 490 290 L 528 290" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#lc-ap)"/>
+  <rect x="534" y="254" width="214" height="72" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="550" y="278">catch-up</text><text class="s" x="550" y="298">未覆盖文件 → delta 段</text><text class="s" x="550" y="316">按提交顺序建 source rank</text>
+  <path d="M 748 290 L 786 290" stroke="#34d399" stroke-width="1.6" marker-end="url(#lc-ag)"/>
+  <rect x="792" y="254" width="334" height="72" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="808" y="278">发布源覆盖证明</text><text class="mono" x="808" y="298">index_commit + index_source_snapshot</text><text class="s" x="808" y="316">同一事务；成功即可被查询使用</text>
+
+  <path d="M 641 326 L 641 356" stroke="#34d399" stroke-width="1.6" marker-end="url(#lc-ag)"/>
+  <text class="s" x="650" y="346">段数 / 字节 / mutation 链超水位</text>
+  <rect x="294" y="360" width="250" height="76" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="310" y="384">CONSOLIDATE 局部合并</text><text class="s" x="310" y="404">同一代：多段 → 一个 v0 段</text><text class="s" x="310" y="422">原子替换，未触达 cluster 不动</text>
+  <path d="M 544 398 L 582 398" stroke="#34d399" stroke-width="1.6" marker-end="url(#lc-ag)"/>
+  <rect x="588" y="360" width="250" height="76" rx="10" fill="#1a1330" stroke="#a78bfa"/>
+  <text class="h" x="604" y="384">按比例重训</text><text class="s" x="604" y="404">mutation 链 / 存活行 &gt; 0.1</text><text class="s" x="604" y="422">新 generation：重新 k-means</text>
+  <path d="M 838 398 L 876 398" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#lc-ap)"/>
+  <rect x="882" y="360" width="244" height="76" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="898" y="384">查询命中 ANN</text><text class="mono" x="898" y="404">vector_index_available=true</text><text class="s" x="898" y="422">未覆盖文件仍逐行精确补分</text>
+
+  <text class="band" x="54" y="482">③ 查询 · 索引缺失或落后时依然正确</text>
+  <rect x="54" y="496" width="206" height="78" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="70" y="520">查询规划</text><text class="mono" x="70" y="540">ORDER BY distance LIMIT k</text><text class="s" x="70" y="558">nprobe / rerank</text>
+  <path d="M 260 535 L 298 535" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#lc-ab)"/>
+  <rect x="304" y="496" width="214" height="78" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="320" y="520">索引可用？</text><text class="mono" x="320" y="540">available · epoch · CDC</text><text class="s" x="320" y="558">不一致则回退</text>
+  <path d="M 518 520 L 556 520" stroke="#34d399" stroke-width="1.6" marker-end="url(#lc-ag)"/>
+  <text class="s" x="528" y="510">可用</text>
+  <rect x="562" y="496" width="266" height="78" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="578" y="520">ANN 候选 + 精确补分</text><text class="s" x="578" y="540">索引提交绑定的快照内取候选</text><text class="s" x="578" y="558">覆盖外文件逐行精确打分</text>
+  <path d="M 828 535 L 866 535" stroke="#34d399" stroke-width="1.6" marker-end="url(#lc-ag)"/>
+  <rect x="872" y="496" width="254" height="78" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="888" y="520">精确 top-k</text><text class="s" x="888" y="540">结果与是否走索引无关</text><text class="s" x="888" y="558">差别只有延迟</text>
+
+  <path d="M 411 574 L 411 606 L 562 606" stroke="#8aa4bd" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#lc-a)"/>
+  <text class="s" x="420" y="596">不可用 / CDC / epoch 不一致</text>
+  <rect x="562" y="586" width="266" height="44" rx="10" fill="#2a2110" stroke="#fbbf24" stroke-dasharray="5 4"/>
+  <text class="t" x="578" y="614">全量精确扫描（结果相同，延迟更高）</text>
+  <text class="s" x="54" y="656">索引只是加速器：规划器在索引不可用时自动退出快路径，正确性由数据列与 MOR 语义保证。</text>
+</svg>

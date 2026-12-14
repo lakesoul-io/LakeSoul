@@ -5,164 +5,556 @@ sidebar_label: Upsert and compaction
 
 # Upsert and compaction (vector-index maintenance)
 
-This page describes how the vector index is maintained over LSM/MOR upserts: the deferred write path, delta appends, LIRE local folding, generation ratio retraining, GC and operations. See [IVF-RaBitQ build](ivf-rabitq-build.md) for construction and [Query optimization](query-optimization.md) for searches.
+This page explains how the vector index stays usable on a table that is continuously upserted: what the write path does, who builds the index and when, how index segments are merged (compaction), when a full retrain is required, and how to observe and reclaim objects. See [IVF-RaBitQ build](ivf-rabitq-build.md) for construction parameters, [Query optimization](query-optimization.md) for search settings and [Benchmarks](benchmarks.md) for measurements.
 
-## 1. Premise: the vector index is a rebuildable sidecar
+After reading it you should be able to answer five questions:
 
-LakeSoul upserts are handled by the native layer: immutable data files + PostgreSQL metadata + merge-on-read (MOR), CAS transaction commits, tombstones/CDC semantics, and unchanged snapshot/time-travel/partition/catalog behavior.
+1. After a write, why is the index not immediately usable — and are query results still correct?
+2. Who builds the index in the background, how is it deployed, and how do I confirm it is working?
+3. Why do index segments multiply, what exactly does compaction change, and what does it cost?
+4. When must the whole shard be retrained instead of locally folded?
+5. The index directory keeps growing: which knobs exist and what should I do?
 
-The vector index only does two things:
+## 0. Four words first
 
-1. record which data files are already covered (source proof);
-2. provide ANN candidate primary keys.
+The index side has few concepts, but these four run through the whole page. The rest of the text uses exactly these names.
 
-It can therefore be appended to, rewritten, discarded or rebuilt without affecting committed data — the premise for not changing lakehouse core semantics. All vector maintenance goes through the existing control plane: `index_shard` / `index_commit` / `index_source_snapshot` / `index_read_lease` / staging (`_builds/...`).
+| Term | Meaning | Where it lives |
+|---|---|---|
+| **Source proof** | Metadata written with an index commit that declares *which data files of the snapshot this index covers* | Written in the same transaction as the index commit; queries read it to decide whether the index is usable |
+| **Segment** | The smallest readable index object: a batch of primary keys plus their vector encoding (v0), organized per cluster | Objects under `_vector_index/<column>/<bucket>/<generation>/...` |
+| **Cluster** | An IVF bucket; there are `nlist` of them, and one cluster may map to several segments | Cluster id inside segments |
+| **Generation** | The index version produced by a **full retrain**. Local folding stays inside one generation; switching generation is the global retrain | The `<generation>` path component; switched atomically |
 
-## 2. Deferred single maintenance mode
+> Naming: the table property calls this mode `deferred` (literally "postponed"). This page calls it **"commit first, index later"**, or the action **"background build"**. It means one thing only: **the write path commits data, and a background process builds the index afterwards**. The data layer — data files, transactions/CAS, MOR/CDC, snapshots, partitions, catalog — is untouched.
 
-All write paths (Rust/DataFusion writer, Python `write_arrow`, daft writer) **only commit data**; they never build or rebuild the index inline:
+## 1. Conclusion: writes commit data, a worker builds the index
 
-- One write round is typically ~50 ms (median **53 ms** in the 1000-round run);
-- New tables persist `vector_index_maintenance=deferred` and `vector_maintenance_mode=balanced`; an explicit `inline` value is rejected;
-- The maintenance worker (daemon or scheduled `--once`) publishes the index through claim/lease/staging;
-- Queries fall back to exact scan until the source proof exists, staying correct;
-- `build_vector_index()` / `rebuild_vector_index()` are explicit one-shot build/rebuild entry points, not inline maintenance.
+A write does two things: write immutable data files, commit metadata. The index is not on the write path.
 
-Worker entry points:
+![The commit-first, index-later lifecycle: the write path only commits data files and metadata; a background worker claims maintenance-queue work with a lease, builds delta segments for uncovered files and publishes the source proof, then folds clusters locally within the same generation at the occupancy watermark and retrains on the mutation-chain ratio; queries still return exact top-k while the index is missing or behind](/img/vector-upsert-lifecycle.en.svg)
 
-```bash
-# Long-running production worker (one process can serve all tables; omit --table-id)
-lakesoul-vector-maintenance --profile maintenance \
-  --object-store-options /path/to/options.json
+Three invariants; every detail below follows from them:
 
-# One-shot catch-up for one table
-lakesoul-vector-maintenance --table-id <uuid> --once \
-  --object-store-options /path/to/options.json
+1. **The data commit never waits for the index.** A failed index publication does not roll back data and does not block the next write; the index is a rebuildable sidecar.
+2. **Query correctness does not depend on the index.** The index only supplies *candidate primary keys*; final distances come from the data column, and files the index does not cover are scored exactly.
+3. **Maintenance writes index objects and index metadata only.** It does not touch data files or transactions; it goes through `index_shard` / `index_commit` / `index_source_snapshot` / `index_read_lease` and `_builds/…` staging.
 
-# Trigger one CONSOLIDATE explicitly (operations/testing)
-lakesoul-vector-maintenance --table-id <uuid> --trigger-consolidation \
-  --object-store-options /path/to/options.json
+One consequence matters: **an index that lags behind is a normal state, not a failure.** While it lags, queries get slower (exact scan) but stay correct.
+
+## 2. From write to searchable: a complete example
+
+A small table walks through create → write → index not ready → build → searchable. The Python and psql forms are equivalent.
+
+### 2.1 Create the table
+
+Python:
+
+```python
+from lakesoul import LakeSoulCatalog
+import pyarrow as pa
+
+catalog = LakeSoulCatalog.from_env()
+table = catalog.create_table(
+    "demo_vec",
+    path="file:///tmp/demo_vec",
+    schema=pa.schema([
+        pa.field("id", pa.int64(), nullable=False),
+        pa.field("vec", pa.list_(pa.float32(), 8)),
+        pa.field("payload", pa.int64()),
+    ]),
+    primary_keys=["id"],
+    hash_bucket_num=1,
+    vector_index=[{"column": "vec", "dim": 8, "nlist": 64}],
+)
+
+print(table.properties["vector_index_maintenance"])  # deferred
+print(table.properties["vector_maintenance_mode"])   # balanced
+print(table.properties["vector_index_available"])    # False
 ```
 
-> The worker connects with a metadata role that can publish vector metadata:
-> the metadata table owner or a `BYPASSRLS` service role. In RBAC deployments
-> `--once` and consolidation invoked from a tenant session are rejected;
-> explicit GC from a tenant session is not admitted (it reclaims nothing). Use
-> the service-role connection documented in
-> [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
+The psql equivalent:
 
-## 3. What one maintenance round does
+```sql
+CREATE TABLE demo_vec (
+  id      bigint primary key,
+  vec     vector(8),
+  payload bigint
+) WITH (
+  vector_index_columns = '[{"column":"vec","dim":8,"nlist":64}]'
+);
+```
 
-### 3.1 Catch-up (DATA → index)
+Creation writes three properties automatically; you don't set them by hand:
 
-1. The worker discovers a new data version for a partition from the maintenance queue/watermark;
-2. It reads the new data files and assigns source ranks in commit order;
-3. It builds delta segments for uncovered files into staging and commits a new `index_commit` plus `index_source_snapshot` (source proof);
-4. After publication `vector_index_available` stays consistent with the epoch/guard and queries can use the index immediately.
-
-### 3.2 LIRE local COW folding (compaction)
-
-When a cluster receives delta postings the worker rewrites it **inside the same generation**:
-
-- It folds the cluster's current base vectors and new vectors (applying the durable mutation chain) into **one new v0 base segment**;
-- The new commit is published by atomic layout replacement: untouched clusters still point to their old segments;
-- One publication packs all folded clusters of the round into **one pack object**, reducing object count and write amplification;
-- The cost scales with the current data of the touched clusters, not the whole shard — much cheaper than a full rebuild.
-
-**Segment bound**: `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` (default 2, 0 disables) caps the query-visible segments per cluster; the worker folds locally when the cap is exceeded, so queries never slow down linearly with unbounded segments.
-
-### 3.3 Generation ratio retraining (preventing centroid drift)
-
-Local folding absorbs delta signals into the base, so the delta-based drift signal disappears. Full-shard retraining therefore uses the **durable mutation chain**:
-
-- The mutation chain records keys changed since the last retrain; local folding does **not** clear it;
-- When `changed rows / live rows > shard_max_delta_ratio` (default 0.1), the shard is fully retrained: re-run k-means, create a new generation, switch atomically, apply mutations, clear the chain and reset the object layout;
-- Retraining scales with the **change ratio**, not absolute row count: 100k rows with 2% changed per round retrain about every 5 rounds; the 1000-round SIFT run retrained **46 times** (about every 21 rounds);
-- The switch is atomic: queries keep reading the old generation until it completes, and the source proof prevents mixing.
-
-### 3.4 Concurrency control and fencing
-
-- Each shard has one claim/lease owner at a time (`claim_maintenance_actions`); staging artifacts carry the lease token and publication validates source proof/guard/epoch;
-- Commits use CAS/optimistic concurrency; if the source data or index head changed, the publication is abandoned and retried without overwriting another writer;
-- `index_read_lease` protects queries reading an old snapshot; GC checks leases and grace before deleting.
-
-## 4. Operational parameters and tuning
-
-| Parameter | Default | Notes |
+| Property | Automatic value | Purpose |
 |---|---|---|
-| `vector_index_maintenance` | `deferred` (auto on new tables) | the only supported vector maintenance mode |
-| `vector_maintenance_mode` | `balanced` (auto on new tables) | the worker takes over catch-up/folding/retraining |
-| `shard_max_delta_ratio` | 0.1 | full-shard retrain threshold (ratio, data-size independent) |
-| `max_delta_ratio` | 1.0 | per-cluster rebuild threshold for explicit incremental builds/non-balanced tables |
-| `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` | 2 | query-visible segments per cluster; 0 disables |
-| `LAKESOUL_VECTOR_MEMORY_BYTES` | deployment | vector process memory budget |
-| `LAKESOUL_INDEX_SSD_BYTES` | 1 GiB | L2 segment cache (see cache design) |
-| `--profile` | `maintenance` | worker profile: `online` (50 ms poll, catch-up first) or `maintenance` (20 ms poll, bounded consolidation) |
+| `vector_index_maintenance` | `deferred` | Declares that a background process builds this index; **an explicit `inline` is rejected** |
+| `vector_maintenance_mode` | `balanced` | Lets the maintenance worker own the table (otherwise only one-shot builds happen) |
+| `vector_index_available` | `false` | Tells the planner to stay off the index until it is published |
 
-- High write volume/churn: shorten the worker poll interval or run more workers (claims coordinate per table/partition);
-- Recall drifting down: check whether retraining fires (mutation chain/ratio); temporarily lower `shard_max_delta_ratio` for more frequent retraining (higher cost);
-- CDC/deletes: the worker does not auto-publish CDC-table indexes; use an explicit build or a dedicated path; query results follow native MOR/CDC semantics.
+Trying to restore the old build-inside-the-write behaviour fails explicitly:
 
-## 5. GC: why explicit reclamation is needed
+```text
+ERROR: vector_index_maintenance="inline" is no longer supported;
+       vector indexes are maintained by the deferred worker
+```
 
-Index objects are immutable MVCC-style objects: every publication writes new packs/commits/selectors/source proofs, and objects superseded by a newer commit/generation become garbage. There are two reclaim paths:
+### 2.2 Write data
 
-1. **Automatic GC** (worker background passes): bounded passes reclaim by generation/lease/grace;
-2. **Explicit GC**: `table.gc_vector_index_objects(column="vec", grace_seconds=..., keep_generations=1)` (Python/operations) or paginated explicit GC.
+```python
+rows = pa.table({
+    "id": list(range(10_000)),
+    "vec": [[i * 0.001 + d for d in range(8)] for i in range(10_000)],
+    "payload": list(range(10_000)),
+})
+table.write_arrow(rows)   # data only; median one round was 53 ms over 1000 rounds
+```
 
-### 5.1 Measured limitation of long runs (root-caused)
+After this step the data files and metadata are committed (`SELECT count(*)` already returns 10,000), but the index directory has no usable index commit yet.
 
-- Auto-GC may delete nothing in a long run: `retire_vector_objects` has a **1024-commit / 16 MiB segments-json history budget**; each local fold writes a commit describing thousands of segments, so after a few hundred rounds history reaches ~125 MB and auto-GC conservatively defers (1000-round run: auto-GC **7,330 passes, objects_deleted=0**);
-- Paginated explicit GC is subject to the same admission limit; the protocol also **deliberately excludes same-generation replacement objects**, so old packs in the same generation can only be reclaimed after a generation switch; the retrain period (~20 rounds) sets the plateau height;
-- Production/long runs must therefore schedule **explicit GC** (maintenance window) as a backstop.
+### 2.3 Confirm "not ready, but correct"
 
-### 5.2 Validated operational recipe
+```python
+print(table.properties["vector_index_available"])   # False
+result = table.search([0.0] * 8, top_k=3)           # correct: exact scan
+```
 
-In the 1000-round SIFT run, running every three minutes:
+Check the plan with `EXPLAIN`: `LakeSoulVectorSearchExec` is **absent**, and you get a plain scan plus a sort:
+
+```python
+session = catalog.session()
+sql = table.to_sql([0.0] * 8, top_k=3)        # the SQL that will actually run
+print(session.explain(sql))                   # no LakeSoulVectorSearchExec here
+```
+
+### 2.4 Build the index (three entry points, pick by situation)
+
+```bash
+# A: long-running maintenance process (recommended in production), see section 3
+lakesoul-vector-maintenance --profile maintenance
+
+# B: process one round and exit (operations, testing, one-off catch-up)
+lakesoul-vector-maintenance --once --table-id <table_id>
+
+# C: catch-up only, no consolidation (this is what the pg endpoint embeds; here it runs resident)
+lakesoul index_runner --index-maintenance-poll-ms 5000
+```
+
+For "searchable right after the write", use an explicit build (one-shot, synchronous, not background maintenance):
+
+```python
+table.build_vector_index()      # covers pending files and publishes the source proof
+# or retrain from scratch: table.rebuild_vector_index()
+```
+
+psql works too: the first `CREATE INDEX` is an explicit build, `REINDEX TABLE` rebuilds.
+
+```sql
+CREATE INDEX demo_vec_idx ON demo_vec USING hnsw (vec);
+REINDEX TABLE demo_vec;
+```
+
+### 2.5 Confirm the index is usable
+
+```python
+print(table.properties["vector_index_available"])   # True
+print(session.explain(sql))                          # now contains LakeSoulVectorSearchExec
+```
+
+You can also read the maintenance-queue watermarks directly (read-only diagnostics; nothing is claimed or modified):
+
+```bash
+lakesoul-vector-maintenance --stats --table-id <table_id>
+```
+
+```json
+{
+  "table_name": "demo_vec",
+  "partition": "",
+  "state": "idle",
+  "requested_actions": 0,
+  "desired_source_version": 12,
+  "completed_source_version": 12,
+  "pending_versions": 0,
+  "index_epoch": 3,
+  "completed_index_epoch": 3,
+  "pending_epochs": 0,
+  "attempts": 0,
+  "last_error": null,
+  "lease_owner": null,
+  "age_ms": 812.4
+}
+```
+
+Read it like this: `pending_versions` / `pending_epochs` at zero and `state` back to `idle` mean the index has caught up; a non-null `last_error` means retries are in progress and the worker log is the next place to look.
+
+## 3. Who builds the index: two roles, three deployments
+
+There are **two different** background processes and they are easy to confuse:
+
+| | Index runner (`lakesoul index_runner`) | Vector maintenance (`lakesoul-vector-maintenance`) |
+|---|---|---|
+| Responsibility | Builds files that are **not yet covered** (the basic form of catch-up) | Full maintenance: catch-up + local folding + ratio retrain |
+| Trigger | Scans tables with `index_maintenance=deferred` | Claims maintenance-queue work (`INDEX_CATCHUP` / `CONSOLIDATE`) |
+| Good for | Embedded in the pg endpoint; simplest deployment | Daily maintenance of continuously upserted tables |
+| Idempotent | Yes (skips files already covered by the source proof) | Yes (claim/lease gives one owner per shard) |
+| Tables covered | Tables with `index_maintenance=deferred` (usually text-index or legacy tables) | Tables with `vector_index_maintenance=deferred` (the default for new tables) |
+
+> Important: **the index runner does not take over vector indexes of new tables** — it only scans `index_maintenance=deferred`. To maintain a new table automatically, run `lakesoul-vector-maintenance` (or build explicitly with `build_vector_index()` / `REINDEX TABLE`). With only the pg endpoint deployed, vector indexes require an explicit build.
+
+### 3.1 Deployment options
+
+**Option 1: embedded in the pg endpoint (default)**
+
+The pg endpoint defaults to `--index-maintenance-executor local` and supervises an `index_runner` child, so nothing extra is deployed:
+
+```bash
+lakesoul pg_endpoint --warehouse-prefix s3://bucket/lakesoul ...
+```
+
+**Option 2: external process (a Kubernetes Deployment, for example)**
+
+```bash
+lakesoul pg_endpoint --index-maintenance-executor external ...
+# and elsewhere, running as a resident process
+lakesoul index_runner --index-runner-id index-runner-0 \
+  --index-maintenance-poll-ms 5000 --index-lease-ttl-ms 60000
+```
+
+In `external` mode the endpoint builds nothing itself and only warns that an external runner is required; `off` disables it entirely (queries then always fall back to exact scans).
+
+**Option 3: the vector maintenance process (recommended for balanced tables)**
+
+```bash
+# Metadata and service credentials first (see 3.3)
+export LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtype=unspecified'
+export LAKESOUL_PG_USERNAME=lakesoul_test
+export LAKESOUL_PG_PASSWORD=lakesoul_test
+
+# Object storage uses the same CoreArgs flags and environment variables
+export LAKESOUL_WAREHOUSE=s3://lakesoul-data/warehouse
+export AWS_ENDPOINT=http://127.0.0.1:9000
+export AWS_BUCKET=lakesoul-data
+export AWS_ACCESS_KEY_ID=...
+export AWS_SECRET_ACCESS_KEY=...
+
+# Resident in production: one process can serve every table (omit --table-id)
+lakesoul-vector-maintenance --profile maintenance
+
+# Scope it to one table
+lakesoul-vector-maintenance --profile maintenance --table-id <uuid>
+
+# Drain once and exit
+lakesoul-vector-maintenance --once
+
+# Enqueue one CONSOLIDATE explicitly (no data writes; vector-side only)
+lakesoul-vector-maintenance --table-id <uuid> --trigger-consolidation
+```
+
+Object-store options can also come from a file, avoiding secrets on the command line:
+
+```bash
+lakesoul-vector-maintenance --profile maintenance \
+  --object-store-options /etc/lakesoul/object-store.json
+```
+
+### 3.2 Permissions
+
+The worker must connect as a role **that can publish vector metadata**: the metadata table owner, or a `BYPASSRLS` service role.
+
+- In RBAC deployments, a tenant session calling `--once`, `--trigger-consolidation` or explicit GC is rejected (or admitted but reclaims nothing);
+- Tenants write data, write text-index rows and read vector metadata, but **cannot** publish or reclaim vector metadata.
+
+See [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance) for the roles.
+
+### 3.3 Leases, idempotency and logs
+
+- At most one claim/lease owner per shard at a time (`claim_maintenance_actions`); staging artifacts carry the lease token and publication re-validates the source proof/guard/epoch.
+- Commits use CAS; if the source data or index head moved, the publication is abandoned and retried, **never overwriting another writer's output**.
+- Running several workers is therefore safe: they idle against each other instead of duplicating work.
+- Start-up logs confirm it is working:
+
+```text
+INFO index maintenance runner started runner=index-runner-2742916 poll_ms=5000 lease_ttl_ms=60000
+INFO start serving on 127.0.0.1:... (max_connections=...)
+```
+
+Failures log `deferred index build failed` with `namespace` / `table` / `error`; retry counts and `last_error` are visible in `--stats`.
+
+## 4. What one maintenance round actually does
+
+### 4.1 Catch-up: data files → index coverage
+
+1. The worker first **reconciles**: for every partition it compares the metadata's `desired_source_version` / `completed_source_version`, the index epoch and the data frontier, and calls `enqueue_maintenance` when it is behind (the write path itself does not enqueue); then it claims work by claim/lease;
+2. It reads the new data files and assigns **source ranks in commit order** (this order decides which version of a primary key wins; it must not be shuffled);
+3. It builds delta segments for files **not already covered** by the existing index, into staging;
+4. It commits a new `index_commit` plus `index_source_snapshot` (the source proof) in one transaction;
+5. After publication `vector_index_available` matches the epoch/guard and queries can use the index immediately.
+
+**Only uncovered files are processed** — that is what makes this safe to repeat: re-running, running concurrently, or retrying after a crash never indexes the same batch twice.
+
+### 4.2 Why compaction is still needed
+
+Catch-up only appends "delta segments for new files"; it does not rewrite old segments. With continuous writes a cluster accumulates many segments:
+
+- the number of segments a query must read (segK) grows with the number of write rounds, and latency grows with it;
+- every segment carries its own header/metadata, so the object count inflates;
+- with too many segments, publishing the metadata itself becomes expensive.
+
+Compaction **merges several segments of the same cluster and the same generation into one larger v0 segment**, holding segK near a constant. It does **not** change the generation and does **not** retrain centroids — that is section 4.4.
+
+### 4.3 What one local fold (LIRE) changes
+
+![One local compaction: cluster C7's base segment plus two delta segments (segK=3) are folded into a single v0 segment (segK=1) inside the same generation — read base and deltas, apply the mutation chain, pick each key's newest vector by source rank, re-encode; the publish replaces only C7's segment list, other clusters keep their segments, and every cluster folded in the round goes into one pack object](/img/vector-compaction-fold.en.svg)
+
+For a cluster that "needs to be merged":
+
+1. Read the cluster's current base segment and all delta segments;
+2. Apply the durable mutation chain (keys changed since the last retrain) so the visible version is correct;
+3. Resolve every key's **newest** vector by segment order;
+4. Re-encode into a **new v0 base segment** (same generation's codebook, no retraining);
+5. Write it to staging and pack every cluster folded in this round into **one pack object** (fewer objects);
+6. Publish the new commit by **atomic layout replacement**: only the touched clusters' segment lists change, **untouched clusters keep pointing at their old segments**;
+7. Old segments are not deleted immediately; they wait for a generation switch, read-lease release and grace, then GC reclaims them (section 7).
+
+Key properties:
+
+- **Cost is proportional to the data of the touched clusters**, not to the shard size;
+- **Queries never see half a fold**: publication is atomic, so a reader sees either the old layout or the new one;
+- **Data files are untouched**: the inputs are index segments and the mutation chain only.
+
+### 4.4 When a full retrain (new generation) is required
+
+Local folding absorbs deltas into the base, so the "delta ratio" drift signal disappears. Left alone, centroids would stay at the values trained during the first build and probe quality would decay under long-running upserts.
+
+Retraining therefore watches the **durable mutation chain**:
+
+```text
+keys changed since the last retrain / live keys > shard_max_delta_ratio   (default 0.1)
+```
+
+- The mutation chain is recorded by the write path, **local folding does not clear it** — only a retrain does;
+- When triggered: re-run k-means → new generation → atomic switch → apply mutations → clear the chain → reset the object layout;
+- The cadence scales with the **change ratio**, not absolute rows: 100k rows with 2% changed per round retrain about every 4–5 rounds;
+- In the 1000-round SIFT run (100k → 600k rows) this fired **46 times**, roughly every 21 rounds.
+
+Tables without balanced maintenance still use the per-cluster `max_delta_ratio` (default 1.0): "rebuild when one cluster's delta share passes the threshold".
+
+![Retrain and reclaim: deltas keep appending inside one generation while local folding only rewrites segments and keeps the mutation chain; once stale/live passes shard_max_delta_ratio the whole shard retrains, switches to a new generation atomically and clears the chain; retired objects wait for read leases and grace before automatic or explicit reclaim — automatic reclaim often defers in long runs because of the history budget and same-generation exclusion, so explicit GC is the backstop](/img/vector-compaction-retrain-gc.en.svg)
+
+### 4.5 Admission budget (how much one round may do)
+
+Every round runs inside a budget; the remainder is left for the next round, so maintenance cannot overwhelm object storage:
+
+| Budget | Default | Meaning |
+|---|---:|---|
+| `max_shards` | 8 | Shards one claim may touch |
+| `max_runs` | 4 | Compactions admitted per claim (including failed attempts) |
+| `max_runs_per_publication` | 4 | Segments merged per publication (measured: 2→4 cut the maintenance window from 78.7 s to 52.1 s) |
+| `max_attempts_per_shard` | 2 | Attempts per shard per round |
+| `max_segments` | 4096 | Segment descriptors in one cut |
+| `max_metadata_bytes` | 4 MiB | Serialized metadata bytes per cut |
+| `max_proof_bytes` | 2 MiB | Serialized source-proof bytes |
+| `max_mutation_records` | 64 | Mutation records carried by one fold |
+| `max_input_bytes` / `max_output_bytes` | 32 MiB / 32 MiB | Input/output limits of one encoded compaction |
+| `max_rows` | 32,768 | Rows per compaction |
+| `max_duration` | 20 s | Admission deadline for a claim (admitted uploads/publications finish) |
+
+These are **safety valves**, not tuning knobs: they keep a single maintenance round from monopolising object storage and metadata transactions on a very large table.
+
+### 4.6 What triggers a fold (watermark signals)
+
+With balanced maintenance enabled, folding is driven by **real occupancy**, not just "is there debt":
+
+| Signal | Default | Meaning |
+|---|---:|---|
+| `target_segments` | 8 | Merge when a cluster has more segments than this |
+| `target_bytes` | 8 MiB | Merge when encoded delta bytes per cluster exceed this |
+| `target_mutation_records` | 16 | Merge when the mutation chain is longer than this (a stale-record proxy) |
+
+Any of the three puts the shard into this round's fold candidates; `--trigger-consolidation` queues one round explicitly, ignoring the watermarks.
+
+### 4.7 The online and maintenance profiles
+
+| | `--profile online` | `--profile maintenance` |
+|---|---|---|
+| Poll interval | 50 ms | 20 ms |
+| Bounded consolidation | off (catch-up only) | on |
+| Watermark consolidation | off | on |
+| Segments per cluster target | 8 | 2 |
+| Fits | write-heavy windows, maintenance yields | maintenance windows, draining debt |
+
+Rule of thumb: **online during write-heavy periods, maintenance in a maintenance window**; a single resident process can also stay on maintenance, at a small write-tail cost. Measured, the maintenance profile converged 1008 segments to 760, cut publications from 996 to 510 and left ANN recall at 0.975.
+
+> `--profile` sets four catch-up switches per window (`LAKESOUL_VECTOR_DEFER_CONSOLIDATION`, `LAKESOUL_VECTOR_LAGGING_PUBLICATION`, `LAKESOUL_VECTOR_CATCHUP_MIN_INTERVAL_MS`, `LAKESOUL_VECTOR_CONSOLIDATION_SKIP_OVER_BUDGET`). Changing those variables by hand is advanced tuning; read the controlled comparisons in [Benchmarks](benchmarks.md) first.
+
+### 4.8 Observing one fold
+
+```bash
+# Queue watermarks: pending_versions / pending_epochs / attempts / last_error
+lakesoul-vector-maintenance --stats --table-id <uuid>
+
+# Physical watermarks: segment and byte counts of the current shards (up to 4096)
+lakesoul-vector-maintenance --stats --stats-shard-limit 128 --table-id <uuid>
+```
+
+Object-store read/write counters (fold write amplification) print when the process exits:
+
+```bash
+export LAKESOUL_VECTOR_IO_ACCOUNT=1
+lakesoul-vector-maintenance --once
+# VECTOR_IO_ACCOUNT {"gets":...,"put_bytes":...,"segment_gets":...,"data_bytes":...}
+```
+
+`segment_*` is index-segment IO and `data_*` is data-file IO — a fold should only grow the former.
+
+## 5. Queries when the index is not ready
+
+Three cases; all are correct, only the path differs:
+
+| Situation | Planner behaviour | Correctness |
+|---|---|---|
+| No index was ever published (`vector_index_available=false`) | No index path at all: scan plus sort | Exact result |
+| An index exists but newer data has been committed | Index supplies candidates, **and active files not covered by the index commit are scored exactly** | Exact result (the common "index is behind" case) |
+| Index epoch/guard/proof inconsistent, or a CDC table | Fall back to exact scan | Exact result |
+
+The second row is the core guarantee: an index commit is **bound to a snapshot**, and a query runs a hybrid read of "covered files from the index + exact scoring for uncovered files", so an index can never return wrong answers for newly committed data.
+
+How to confirm:
+
+```python
+table.properties["vector_index_available"]        # is the index usable
+session.explain(table.to_sql(query, top_k=10))    # does the plan contain LakeSoulVectorSearchExec
+```
+
+Readers have one more layer of protection: a query holds an `index_read_lease`, and GC or same-generation retirement must wait for the lease to be released plus grace, so a long query never loses the objects it is reading.
+
+## 6. Parameters and tuning
+
+| Property / flag | Default | Meaning | When to change |
+|---|---|---|---|
+| `vector_index_columns` | none | Vector index declarations (JSON array) | At table/column creation |
+| `vector_index_maintenance` | `deferred` (auto) | **The only supported mode**; an explicit `inline` errors | Leave it alone |
+| `vector_maintenance_mode` | `balanced` (auto) | Lets the maintenance worker own the table | Remove it to fall back to manual builds |
+| `vector_index_available` | `false` (set to `true` on publish) | Planner gate, maintained by the system | Never edit by hand |
+| `shard_max_delta_ratio` | 0.1 | Full-shard retrain threshold (a ratio, size-independent) | Lower it when recall drifts (more retrains, more cost) |
+| `max_delta_ratio` | 1.0 | Per-cluster rebuild threshold on non-balanced tables | Only meaningful off the balanced path |
+| `--profile` | `maintenance` | `online` (50 ms, catch-up only) / `maintenance` (20 ms, with folding) | Use online while writes dominate |
+| `--table-id` | none (all tables) | Scope the process to one table | Per-table isolation |
+| `--stats-shard-limit` | 0 | Include physical watermarks in `--stats` (needs `--table-id`, max 4096) | Debugging segment counts |
+| `--max-segments-per-cluster` | from the profile (online 8 / maintenance 2) | Segments retained per cluster (hidden advanced flag) | Usually leave it |
+| `LAKESOUL_VECTOR_MEMORY_BYTES` | deployment | Vector process memory budget (L1) | Large indexes / high query concurrency |
+| `LAKESOUL_VECTOR_CACHE` | off | Master switch for the segment cache (read path) | Turn on for long runs |
+| `LAKESOUL_CACHE_SIZE` / `LAKESOUL_CACHE_PATH` | 0 / unset | L2 segment cache size and path | Use together with the switch above |
+
+Three rules of thumb:
+
+1. **High write volume and churn**: shorten the poll interval or run one process per table (claims prevent duplication); switch to the maintenance profile to drain debt.
+2. **Recall drifts down over time**: first check whether a retrain ever fired (does `index_epoch` in `--stats` grow); if not, lower `shard_max_delta_ratio` temporarily.
+3. **CDC / delete-heavy tables**: the worker does not take over their vector indexes; build explicitly. Query results always follow native MOR/CDC semantics.
+
+## 7. GC: why index objects need separate reclamation
+
+Index objects are immutable MVCC-style objects: every publication writes new packs / commits / source proofs, and objects superseded by a newer version become garbage. Their lifetime differs from data files — they are **not** reclaimed as a side effect of a data commit, so they need their own reclamation.
+
+There are two paths:
+
+**1) Automatic reclaim (inside the worker, off by default)**
+
+```bash
+lakesoul-vector-maintenance --table-id <uuid> --vector-gc-auto
+```
+
+Bounded passes reclaim by generation/lease/grace. It requires a table scope and is off by default.
+
+**2) Explicit reclaim (recommended, controllable)**
+
+Python (one table, one shot):
+
+```python
+table.gc_vector_index_objects(column="vec", grace_seconds=300.0, keep_generations=1)
+```
+
+CLI (paginated, resumable, fits a maintenance window on large tables):
+
+```bash
+lakesoul-vector-maintenance \
+  --table-id <uuid> \
+  --gc-vector-index-pages --apply-vector-gc \
+  --gc-cursor-file /var/lib/lakesoul/gc-cursor.json \
+  --gc-pages 4 --gc-page-shards 2 --gc-page-objects 256
+```
+
+`--apply-vector-gc` is the second confirmation for deletion; without it the command errors. `--gc-cursor-file` records progress so a rerun continues.
+
+**Measured limits of long runs (root-caused, not guesses)**
+
+- `retire_vector_objects` has a **1024-commit / 16 MiB segments-json history budget**; every local fold writes a commit describing thousands of segments, so after a few hundred rounds history reaches ~125 MiB and automatic reclaim conservatively defers;
+- In the 1000-round run automatic reclaim ran **7,330 passes with `objects_deleted=0`**;
+- Paginated explicit reclaim is subject to the same admission limit, and the protocol **deliberately excludes same-generation replacement objects** — old packs of the same generation can only be reclaimed after a generation switch. The retrain period (~20 rounds) therefore sets the plateau height.
+
+**Validated operational recipe**
+
+In the 1000-round SIFT run, executing every three minutes:
 
 ```python
 table.gc_vector_index_objects(column="vec", grace_seconds=0.0, keep_generations=1)
 ```
 
-produced **197 passes, 26,334 objects / 30.7 GB reclaimed**, kept the index bucket at a **240–880 MB** plateau (down from a ~1.24 GB peak) and disk at 12–29 GB; recall/p50/segK were unaffected (recall 0.9823–0.9909, p50 median 2.89 ms, segK=1).
+gave **197 passes reclaiming 26,334 objects / 30.7 GB**, held the index bucket at a **240–880 MB** plateau (down from a ~1.24 GB peak) and disk at 12–29 GB; queries were unaffected (recall 0.9823–0.9909, p50 median 2.89 ms, segK=1).
 
-`grace_seconds=0` suits controlled benchmarks/maintenance windows; production should use a grace covering the read-protection window (e.g. 300–3600 s) or run in an off-peak window. The index is a rebuildable sidecar; GC correctness is bounded by source proof/lease/grace.
+`grace_seconds=0` only suits controlled benchmarks/maintenance windows; production should use a grace covering the read-protection window (300–3600 s, for example) or run in an off-peak window.
 
-In RBAC deployments explicit GC must run with a service-role connection (metadata owner or `BYPASSRLS`); from a tenant session the pass is not admitted and reclaims nothing.
+**Size reference (1000 rounds / 600k rows)**
 
-### 5.3 Size reference (1000 rounds, 600k rows)
+- Periodic-GC plateau: bucket 240–880 MB;
+- After the final rebuild: 815 MB; after the final explicit GC: **568 MB / 135 packs**;
+- Post-GC queries: p50 3.57 ms, p99 5.54 ms, recall 0.99;
+- For comparison, SIFT 100k live encoded vectors are ~30 MB — most of the bucket is history, so **do not read bucket size as index data size**.
 
-- Periodic-GC plateau: bucket **240–880 MB**;
-- After the final rebuild: **815 MB**; after the final explicit GC: **568 MB / 135 packs**;
-- Post-GC queries: p50 **3.57 ms**, p99 **5.54 ms**, recall **0.99**;
-- For comparison, SIFT 100k live encoded data is ~30 MB; most of the bucket is history/pending-reclaim objects — do not read bucket size as "index data size".
+In RBAC deployments explicit GC must use a service-role connection; a tenant-session pass is not admitted and deletes nothing.
 
-## 6. Why not inline automatic maintenance
+## 8. Invariants and migration
 
-Measured cost of inline (building the index inside the write path):
+**Invariants**
 
-| Mode | One write round | Write amplification (strict writer bytes) | segK |
-|---|---:|---:|---:|
-| inline | 0.5–2 s (2 s+ on retrain rounds) | 13.05× | 2–8 |
-| deferred + worker | **50–63 ms** | **6.25×** | **1** |
+- Vector maintenance writes sidecar objects and vector-specific metadata only: **it does not change data files, transactions/CAS, MOR/CDC, snapshots/time travel, partitioning or catalog semantics**;
+- A failed index publication never rolls back data; the index is rebuildable;
+- The write path does not wait for the index; query correctness does not depend on it;
+- Text-index write-time maintenance is unaffected — only vector indexes are "commit first, index later".
 
-The inline bottleneck is object-store upload plus per-shard build/rebuild serialized in the write call; deferred moves maintenance off the critical path and coordinates with claim/lease, avoiding multi-writer contention. After migration, old inline tables are treated as deferred (never silently rebuilt); run the worker once or do an explicit build to migrate. See results document §67 and [Benchmarks](benchmarks.md) for the decision and data.
+**Migrating from the old (build-inside-write) model**
 
-## 7. Invariants and migration advice
+1. After the upgrade, the next write to an old table is treated as `deferred`; nothing is silently rebuilt;
+2. Until then queries fall back to exact scans and stay correct;
+3. Run one maintenance round (`lakesoul-vector-maintenance --once`) or build explicitly (`table.build_vector_index()` / `REINDEX TABLE`) to publish coverage;
+4. For online tables that need it immediately, prefer the explicit one-shot `rebuild_vector_index()` (it publishes the source proof).
 
-- Vector maintenance only writes sidecar objects and vector-specific metadata; it **does not change native data files, transactions/CAS, MOR/CDC, snapshots, partitioning or catalog semantics**;
-- The write path never rolls back data when index publication fails; the index is rebuildable;
-- Old inline tables: the next write is treated as deferred; queries fall back to exact until the worker/explicit build publishes proof;
-- New tables: automatically deferred+balanced; keep the worker running for automatic maintenance;
-- Need the index immediately: use explicit `rebuild_vector_index()` (one-shot, not inline maintenance);
-- In RBAC deployments the vector ledger is service-owned: tenants write data and text-index rows and read vector metadata, but publish/GC vector metadata only through the metadata owner or a `BYPASSRLS` service role.
+## 9. Troubleshooting
 
-## 8. Troubleshooting
+| Symptom | Look at (command) | Reading |
+|---|---|---|
+| Queries always run exact scans | `table.properties["vector_index_available"]`; `session.explain(sql)` | `false` means never published: run the worker or build explicitly; if `true` but no `LakeSoulVectorSearchExec`, check for a CDC table or an epoch mismatch |
+| New data seems "invisible to the index" | `SELECT count(*)` and `completed_source_version` from `--stats` | The data commit is independent of the index; query results come from the data, and a lagging index only costs latency |
+| Queue debt never drains | `pending_versions` / `pending_epochs` / `attempts` in `--stats --table-id <uuid>` | `attempts` growing with a non-null `last_error`: read the worker log; an empty `lease_owner` means no worker is running |
+| Segment count/latency grows | `max_cluster_segments` from `--stats --stats-shard-limit 128`; confirm the profile | Not converging: make sure the maintenance profile (with folding) is used, or run `--trigger-consolidation` |
+| Recall drops | Does `index_epoch` in `--stats` grow; `shard_max_delta_ratio` | No growth means retraining never fired: the chain/ratio signal is off, or the table is not on balanced maintenance |
+| Index directory keeps growing | Automatic-reclaim counters (`VECTOR_GC_AUTO` logs); is explicit GC scheduled | Deferring is a known limitation; schedule explicit GC as in section 7 |
+| Writes became slow | Is an explicit build still called in the write loop; worker load; object-store IO | The write path must not build indexes; if it does, fix the caller |
+| Worker won't start / no permission | Start-up log and `--stats` | Under RBAC it must use the metadata owner or a `BYPASSRLS` service role |
 
-| Symptom | Check |
+## 10. Glossary
+
+| Term | One-line explanation |
 |---|---|
-| Queries always fall back to exact | `vector_index_available`, source-proof coverage, epoch/guard, worker liveness, whether the table is CDC |
-| Index bucket keeps growing | whether auto-GC is fully deferred (`VECTOR_GC_AUTO` in daemon logs), whether explicit GC is scheduled, whether generations switch |
-| Segment count/latency grows | segK metric, whether CONSOLIDATE ran, `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` |
-| Recall drops | whether retraining fired (mutation/ratio), whether build order was disturbed, stale sources |
-| Writes are slow | leftover old inline paths/explicit builds on the write path, worker polling/load, object-store I/O |
+| Commit first, index later (`deferred`) | Writes commit data only; a background process builds the index afterwards |
+| Source proof | Declares which data files an index commit covers; queries use it to decide usability |
+| catch-up | The process of bringing newly committed data files into the index |
+| delta segment | A segment holding only newly written vectors |
+| base segment (v0) | A merged segment holding keys and their full encoding |
+| Local fold (LIRE / compaction) | Rewriting one cluster's several segments into a single base segment inside the same generation |
+| Retrain | Re-running k-means to produce a new generation and replacing the layout globally |
+| Mutation chain | A durable object recording keys changed since the last retrain; the retrain signal |
+| segK | Segments a query must read; folding keeps it near a constant |
+| `vector_index_epoch` | Version of the index declaration, used to validate planning and publication |

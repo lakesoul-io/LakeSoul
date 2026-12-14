@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="624" viewBox="0 0 1180 624" role="img" aria-label="重训与回收：何时换 generation，旧对象何时可删">
+  <defs>
+    <marker id="rg-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#8aa4bd"/></marker>
+    <marker id="rg-ab" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#38bdf8"/></marker>
+    <marker id="rg-ag" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#34d399"/></marker>
+    <marker id="rg-ap" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#a78bfa"/></marker>
+    <pattern id="rg-grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M 28 0 L 0 0 0 28" fill="none" stroke="#14243a" stroke-width="1"/></pattern>
+    <style>
+      .title { font: 600 18px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .h { font: 600 14.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .t { font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #bfd3e6; }
+      .s { font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #8aa4bd; }
+      .mono { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #8aa4bd; }
+      .band { font: 600 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #67e8f9; letter-spacing: .08em; }
+    </style>
+  </defs>
+  <rect width="100%" height="100%" fill="#0a101c"/>
+  <rect width="100%" height="100%" fill="url(#rg-grid)"/>
+  <text class="title" x="36" y="40">重训与回收：何时换 generation，旧对象何时可删</text>
+  <text class="s" x="36" y="62">局部合并不改变质心；整 shard 重训由 mutation 链比例触发；旧代对象要等读租约 + grace 之后才能回收。</text>
+
+  <text class="band" x="54" y="96">① 同一 generation 内持续 upsert</text>
+  <rect x="54" y="110" width="196" height="70" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="70" y="134">g1 · 质心已训练</text><text class="s" x="70" y="156">本代不再改变 nlist 质心</text>
+  <path d="M 250 145 L 282 145" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#rg-ab)"/>
+  <rect x="288" y="124" width="74" height="42" rx="8" fill="#1a1330" stroke="#a78bfa"/><text class="mono" x="302" y="150">delta v1</text>
+  <rect x="370" y="124" width="74" height="42" rx="8" fill="#1a1330" stroke="#a78bfa"/><text class="mono" x="384" y="150">delta v2</text>
+  <rect x="452" y="124" width="74" height="42" rx="8" fill="#1a1330" stroke="#a78bfa"/><text class="mono" x="466" y="150">delta v3</text>
+  <text class="s" x="534" y="150">…</text>
+  <rect x="556" y="110" width="240" height="70" rx="10" fill="#12162e" stroke="#a78bfa"/>
+  <text class="h" x="572" y="134">mutation 链</text><text class="s" x="572" y="156">记录自上次重训以来变更的主键</text>
+  <path d="M 796 145 L 828 145" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#rg-ap)"/>
+  <rect x="834" y="110" width="292" height="70" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="850" y="134">局部合并只折叠段</text><text class="s" x="850" y="156">链不清空：漂移信号仍然保留</text>
+
+  <text class="band" x="54" y="220">② 比例超过阈值 → 整 shard 重训</text>
+  <rect x="54" y="234" width="330" height="94" rx="10" fill="#1a1330" stroke="#a78bfa"/>
+  <text class="h" x="70" y="258">重训判据</text>
+  <text class="mono" x="70" y="278">stale_rows / live_rows</text>
+  <text class="mono" x="70" y="296">&gt; shard_max_delta_ratio</text>
+  <text class="s" x="70" y="318">默认 0.1；按比例而非行数，规模无关</text>
+  <path d="M 384 274 L 422 274" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#rg-ap)"/>
+  <rect x="428" y="234" width="330" height="94" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="444" y="258">重训（新 generation）</text>
+  <text class="s" x="444" y="280">重读 active 文件，重新 k-means</text>
+  <text class="s" x="444" y="302">重新量化，发布 g2 的索引提交</text>
+  <path d="M 758 274 L 796 274" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#rg-ab)"/>
+  <rect x="802" y="234" width="324" height="94" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="818" y="258">原子切换 + 清空链</text>
+  <text class="s" x="818" y="280">切换前查询继续读旧代，不混用</text>
+  <text class="s" x="818" y="302">旧代对象从此进入待回收状态</text>
+
+  <text class="band" x="54" y="350">③ 旧对象回收</text>
+  <rect x="54" y="364" width="330" height="86" rx="10" fill="#0d1727" stroke="#1e3a52"/>
+  <text class="h" x="70" y="388">旧 generation 对象</text>
+  <text class="s" x="70" y="410">旧 pack / commit / 源覆盖证明</text>
+  <text class="s" x="70" y="432">不再被当前提交引用</text>
+  <path d="M 384 407 L 422 407" stroke="#8aa4bd" stroke-width="1.5" marker-end="url(#rg-a)"/>
+  <rect x="428" y="364" width="330" height="86" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="444" y="388">读租约 + grace</text>
+  <text class="mono" x="444" y="410">index_read_lease</text>
+  <text class="s" x="444" y="432">长查询读完之前不删除</text>
+  <path d="M 758 407 L 796 407" stroke="#8aa4bd" stroke-width="1.5" marker-end="url(#rg-a)"/>
+  <rect x="802" y="364" width="324" height="86" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="818" y="388">可删除</text>
+  <text class="s" x="818" y="410">自动回收 / 显式回收两条路径</text>
+  <text class="s" x="818" y="432">只删索引对象，不动数据</text>
+
+  <rect x="54" y="470" width="560" height="72" rx="10" fill="#2a2110" stroke="#fbbf24" stroke-dasharray="5 4"/>
+  <text class="h" x="70" y="494">自动回收为什么常常什么都不删</text>
+  <text class="s" x="70" y="516">1024 commit / 16 MiB 历史预算；同一代替换对象被协议排除；</text>
+  <text class="s" x="70" y="534">1000 轮长跑实测 7,330 次 pass、objects_deleted = 0</text>
+  <rect x="634" y="470" width="492" height="72" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="h" x="650" y="494">推荐：安排显式回收</text>
+  <text class="mono" x="650" y="516">table.gc_vector_index_objects(column="vec", grace_seconds=300)</text>
+  <text class="mono" x="650" y="534">--gc-vector-index-pages --apply-vector-gc --gc-cursor-file …</text>
+
+  <rect x="54" y="558" width="352" height="46" rx="10" fill="#12162e" stroke="#a78bfa"/>
+  <text class="s" x="70" y="586">1000 轮重训 46 次（约每 21 轮一次）</text>
+  <rect x="426" y="558" width="352" height="46" rx="10" fill="#12162e" stroke="#a78bfa"/>
+  <text class="s" x="442" y="586">显式 GC：197 pass / 26,334 objects / 30.7 GB</text>
+  <rect x="798" y="558" width="328" height="46" rx="10" fill="#0b2a22" stroke="#34d399"/>
+  <text class="s" x="814" y="586">桶体积平台 240–880 MB（峰值 ~1.24 GB）</text>
+</svg>
