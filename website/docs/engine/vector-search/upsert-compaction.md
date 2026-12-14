@@ -556,12 +556,53 @@ gave **197 passes reclaiming 26,334 objects / 30.7 GB**, held the index bucket a
 
 `grace_seconds=0` only suits controlled benchmarks/maintenance windows; production should use a grace covering the read-protection window (300–3600 s, for example) or run in an off-peak window.
 
-**Size reference (1000 rounds / 600k rows)**
+**How bucket size actually changes: model and the SIFT 1000-round run**
 
-- Periodic-GC plateau: bucket 240–880 MB;
-- After the final rebuild: 815 MB; after the final explicit GC: **568 MB / 135 packs**;
-- Post-GC queries: p50 3.57 ms, p99 5.54 ms, recall 0.99;
-- For comparison, SIFT 100k live encoded vectors are ~30 MB — most of the bucket is history, so **do not read bucket size as index data size**.
+The index directory (the "bucket" below) neither grows linearly forever nor equals the live data size. It has three parts:
+
+```text
+Dir(t) = L(t) + R(t) + O(t)
+
+L(t)  | live index bytes      ≈ rows_live(t) × b_v        (b_v = encoded bytes per vector)
+R(t)  | published, unreclaimed = Σ bytes(packs/commits/proofs not yet reclaimed)
+O(t)  | staging orphans and failed-retry leftovers (normally ≈ 0)
+```
+
+`R(t)` **grows** with every maintenance publication (a fold writes a new pack + commit + source proof) and **shrinks** only when GC runs and the object satisfies "generation switched + read lease released + grace expired". The key constraint: **replaced packs of the same generation cannot be reclaimed** (the protocol deliberately excludes same-generation replacement objects), so between two retrains `R` only grows:
+
+```text
+plateau height ≈ P × T_retrain
+P        = bytes added per round ≈ Σ(encoded bytes of clusters folded this round)
+T_retrain ≈ rounds between retrains, set by shard_max_delta_ratio (≈21 rounds measured)
+```
+
+Consequence: **explicit GC only reclaims already-expired objects and cannot lower the plateau**. The plateau is set by "publication volume per round × retrain period"; to actually shrink it, switch generation (retrain/rebuild) and then GC.
+
+The SIFT 1000-round experiment (same dataset as section 5 of [Benchmarks](benchmarks.md)):
+
+| Item | Setting / result |
+|---|---|
+| Data | SIFT 100k → 600k rows, 1000 rounds × 1500 upserts (1000 override + 500 append) |
+| Index | nlist=1024, total_bits=7, `shard_max_delta_ratio=0.1`, `K=2`, balanced daemon |
+| GC | explicit GC every 3 minutes (`grace=0, keep_generations=1`) |
+| Live index `L` | 600k rows × ≈300 B/row ≈ **180 MB** (~30 MB at 100k, from which `b_v` is inferred) |
+| Plateau bucket size | **240–880 MB** ⇒ retained history `R` ≈ 60–700 MB |
+| Implied publication volume | `P ≈ R / T_retrain ≈ 3–33 MB/round` (at 600k rows) |
+| Retrains | 46 (about every 21 rounds); only after a generation switch do old objects become reclaimable |
+| Periodic explicit GC total | 197 passes reclaiming **26,334 objects / 30.7 GB** |
+| Final state | after rebuild 815 MB (old and new generation coexist) → after the final explicit GC **568 MB / 135 packs** (~4.2 MB/pack) |
+| Automatic reclaim | 7,330 passes with `objects_deleted=0`: same-generation objects cannot be deleted and the history budget (1024 commits / 16 MiB) defers |
+| Query impact | after the bucket fell from a ~1.24 GB peak to the plateau: recall 0.9823–0.9909, p50 median 2.89 ms, segK always 1 |
+
+The curve has three phases; matching them to operational actions makes the size easy to judge:
+
+| Phase | Shape | Cause | What to do |
+|---|---|---|---|
+| ① Linear growth | bucket grows roughly per round; segK may rise too | publication outpaces reclaim, or no generation switch yet | keep the worker running; confirm the maintenance profile is folding |
+| ② Plateau | oscillates in 240–880 MB | periodic GC reclaim ≈ publication volume; the rest is "unreclaimable until the next generation switch" | normal state, no action |
+| ③ Step down after retrain/rebuild | briefly up (old and new generation coexist), then a sharp drop after GC | a new generation unlocks the old objects → explicit GC removes them | run one explicit GC after a retrain/rebuild (as in 815 MB → 568 MB above) |
+
+> Do not read bucket size as "index data size": the live part is only ~180 MB; the rest is history and pre-switch residue. Judge health by `L` (≈rows × `b_v`), whether the `R` plateau is stable, and `--stats`' `max_cluster_segments` — not by the absolute number.
 
 In RBAC deployments explicit GC must use a service-role connection; a tenant-session pass is not admitted and deletes nothing.
 
