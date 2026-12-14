@@ -490,7 +490,12 @@ async fn append_index_tail(
         ids: vec![key],
         vectors: vector(row, Some(10_000.0)),
     })?;
-    let (output_header, mut deltas, keys) = builder.flush_with_mutations(&source).await?;
+    let (mut output_header, mut deltas, keys) =
+        builder.flush_with_mutations(&source).await?;
+    // Delta builds keep the base selector reference; the reloaded index
+    // carries no selector path, so restore it before comparing/publishing the
+    // header exactly like the production incremental builder does.
+    output_header.selector_path = header.selector_path.clone();
     assert_eq!(output_header.serialize(), cut.header);
     assert_eq!(deltas.len(), 1);
     deltas[0].data_files = delta_files;
@@ -1004,13 +1009,48 @@ async fn one_corrupt_run_prevents_publishing_other_successful_runs() -> Result<(
     let runs = first_two_delta_runs(&cut, 2);
     assert_eq!(runs.len(), 2);
     let victim = &runs[1][0];
+    // Packed publications store several cluster segments in one immutable
+    // object and reference each as `<pack>#<offset>:<len>`; corrupt the core
+    // of this segment's own range so only its published CRC breaks.
+    let (object, offset, length) =
+        match lakesoul_vector::rabitq::segment::parse_pack_segment_ref(&victim.filename) {
+            Some((pack, offset, length)) => {
+                (pack.to_owned(), offset as usize, length as usize)
+            }
+            None => (
+                victim.filename.clone(),
+                0,
+                usize::try_from(victim.file_size)?,
+            ),
+        };
     let path = Path::from(format!(
         "{}/{}",
         fixture.prefix.trim_end_matches('/'),
-        victim.filename
+        object
     ));
     let mut body = fixture.store.get(&path).await?.bytes().await?.to_vec();
-    *body.last_mut().expect("SEG2 checksum byte") ^= 1;
+    let segment = body
+        .get(offset..offset + length)
+        .ok_or_else(|| rootcause::report!("pack range outside the object"))?
+        .to_vec();
+    // The persisted v2 layout ends with a trailer whose magic is followed by
+    // the core section length; flip the last core byte so the published core
+    // CRC no longer matches. The trailer itself (and its own fields) stay
+    // readable, so the failure is exactly a checksum mismatch.
+    let trailer = segment
+        .windows(8)
+        .rposition(|window| window == b"LSV2TRLR")
+        .ok_or_else(|| rootcause::report!("corrupt target has no v2 trailer"))?;
+    let core_len = u64::from_le_bytes(
+        segment
+            .get(trailer + 8..trailer + 16)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| rootcause::report!("corrupt target has no core length"))?,
+    );
+    let core_len = usize::try_from(core_len)?;
+    *body
+        .get_mut(offset + core_len - 1)
+        .ok_or_else(|| rootcause::report!("corrupt byte outside the pack object"))? ^= 1;
     fixture.store.put(&path, body.into()).await?;
     let claim = fixture.claim().await?;
     let mut budget = vector_consolidation::VectorConsolidationBudget::default();

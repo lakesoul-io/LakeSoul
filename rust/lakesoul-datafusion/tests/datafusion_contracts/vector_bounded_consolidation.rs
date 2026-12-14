@@ -18,7 +18,6 @@ use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::SessionContext;
 use lakesoul_common::IndexKind;
 use lakesoul_datafusion::cli::CoreArgs;
-use lakesoul_datafusion::index::gc::gc_shard_page;
 use lakesoul_datafusion::lakesoul_table::LakeSoulTable;
 use lakesoul_datafusion::{
     MetaDataClient, create_lakesoul_session_config,
@@ -501,26 +500,43 @@ fn segment_path(prefix: &str, filename: &str) -> object_store::path::Path {
     object_store::path::Path::from(format!("{}/{filename}", prefix.trim_end_matches('/')))
 }
 
-async fn collect_index_objects(
+/// Stored object name of a catalog segment descriptor: packed publications
+/// reference `<pack>#<offset>:<len>` while the object itself has no range.
+fn segment_object_name(filename: &str) -> &str {
+    lakesoul_vector::rabitq::segment::parse_pack_segment_ref(filename)
+        .map(|(pack, _, _)| pack)
+        .unwrap_or(filename)
+}
+
+async fn segment_object_exists(fixture: &Fixture, filename: &str) -> Result<bool> {
+    let path = segment_path(&fixture.prefix, segment_object_name(filename));
+    Ok(fixture.store.get(&path).await.is_ok())
+}
+
+/// Run one bounded page of the only supported vector-object deletion path.
+///
+/// Generic/legacy shard sweeps refuse vector prefixes (the vector GC contracts
+/// pin that down): physical vector cleanup is driven by the durable retirement
+/// registry. Artifacts replaced inside the current generation are deliberately
+/// not reclaimable there — only a generation switch makes older objects
+/// eligible — so this page must never delete the shard's live segments.
+async fn collect_registry_retirements(
     fixture: &Fixture,
     catalog: &lakesoul_metadata::index_catalog::VectorCatalog,
-) -> Result<()> {
-    let page = gc_shard_page(
+) -> Result<lakesoul_datafusion::vector_gc_engine::IndexGcPageReport> {
+    lakesoul_datafusion::vector_gc_engine::gc_proven_vector_page(
         &fixture.store,
         catalog,
         &fixture.prefix,
         Duration::ZERO,
         1,
-        &|name| name.starts_with("cluster_") && name.ends_with(".seg"),
         None,
-        usize::MAX,
+        256,
     )
-    .await?;
-    assert!(
-        page.object_cursor.is_none(),
-        "test scan bound must cover the small local shard"
-    );
-    Ok(())
+    .await?
+    .ok_or_else(|| {
+        rootcause::report!("registry-backed vector GC admission was not discoverable")
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -668,16 +684,17 @@ async fn encoded_runs_preserve_lagging_source_pending_tail_and_pinned_lazy_cut()
     let obsolete: Vec<_> = old_names.difference(&new_names).copied().collect();
     assert!(
         !obsolete.is_empty(),
-        "fixture needs old delta objects to reclaim"
+        "fixture needs old delta objects to fence"
     );
-    collect_index_objects(&fixture, &catalog).await?;
+    let pinned_page = collect_registry_retirements(&fixture, &catalog).await?;
+    assert_eq!(
+        (pinned_page.objects_deleted, pinned_page.commits_deleted),
+        (0, 0),
+        "a same-generation replacement is not reclaimable, let alone while pinned"
+    );
     for name in &obsolete {
         assert!(
-            fixture
-                .store
-                .get(&segment_path(&fixture.prefix, name))
-                .await
-                .is_ok(),
+            segment_object_exists(&fixture, name).await?,
             "the exact pinned old CID keeps {name} alive"
         );
     }
@@ -700,28 +717,26 @@ async fn encoded_runs_preserve_lagging_source_pending_tail_and_pinned_lazy_cut()
         "encoded replacement preserves the previous live-key distance scores"
     );
 
-    // The old LazyIvfIndex first reads cluster payloads above while its exact
-    // CID remains pinned. After release, the same zero-grace collector may reap
-    // only those obsolete index segments.
+    // The old LazyIvfIndex reads the pinned cluster payloads above. After the
+    // pin is released the registry still keeps same-generation replacements
+    // fenced: the protocol only reclaims objects whose generation was switched
+    // out, so the pass must be a no-op and must not touch the live view either.
     pin.release().await?;
-    collect_index_objects(&fixture, &catalog).await?;
+    let released_page = collect_registry_retirements(&fixture, &catalog).await?;
+    assert_eq!(
+        (released_page.objects_deleted, released_page.commits_deleted),
+        (0, 0),
+        "only a generation switch makes replaced vector objects reclaimable"
+    );
     for name in &obsolete {
         assert!(
-            fixture
-                .store
-                .get(&segment_path(&fixture.prefix, name))
-                .await
-                .is_err(),
-            "released obsolete index segment should be collectable: {name}"
+            segment_object_exists(&fixture, name).await?,
+            "same-generation objects are fenced, never deleted in place: {name}"
         );
     }
     for segment in &after.segments {
         assert!(
-            fixture
-                .store
-                .get(&segment_path(&fixture.prefix, &segment.filename))
-                .await
-                .is_ok(),
+            segment_object_exists(&fixture, &segment.filename).await?,
             "the current index view remains intact"
         );
     }
@@ -777,6 +792,21 @@ async fn final_catchup_requeues_four_bucket_debt_until_idle_without_more_native_
         .await?
         .unwrap();
     let target = native_before.partitions[0].version;
+    // A deferred declaration starts at epoch 0, but the first worker build
+    // flips `vector_index_available` (an epoch-bumping table-property change)
+    // before capturing its source proof, so the steady-state target epoch is
+    // the one currently persisted. Derive it instead of assuming 0.
+    let target_epoch = {
+        let info = f
+            .client
+            .get_table_info_by_table_id(&f.info.table_id)
+            .await?
+            .expect("fixture table metadata");
+        serde_json::from_str::<serde_json::Value>(&info.properties)?
+            .get("vector_index_epoch")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0)
+    };
     let native_files = f.native_file_signature().await?;
     let native_contents = native_before
         .data_files
@@ -814,8 +844,8 @@ async fn final_catchup_requeues_four_bucket_debt_until_idle_without_more_native_
     assert_eq!(status.requested_actions, MaintenanceActions::CONSOLIDATE);
     assert_eq!(status.state, MaintenanceState::Pending);
     assert_eq!(status.completed_source_version, target);
-    assert_eq!(status.completed_index_epoch, 0);
-    let target_key = format!("v{target}:e0");
+    assert_eq!(status.completed_index_epoch, target_epoch);
+    let target_key = format!("v{target}:e{target_epoch}");
     let checkpoint = &status.progress["targets"][&target_key]["vector_consolidation"];
     assert_eq!(checkpoint["pass_has_debt"], true);
     assert_eq!(checkpoint["remaining"], true);
@@ -859,7 +889,7 @@ async fn final_catchup_requeues_four_bucket_debt_until_idle_without_more_native_
             .await?
             .unwrap();
         assert_eq!(status.completed_source_version, target);
-        assert_eq!(status.completed_index_epoch, 0);
+        assert_eq!(status.completed_index_epoch, target_epoch);
         if status.state == MaintenanceState::Idle {
             assert_eq!(status.requested_actions.bits(), 0);
             idle = true;
@@ -1300,11 +1330,15 @@ async fn catchup_only_crash_before_receipt_keeps_consolidation_durable() -> Resu
         resumed.catchup.published, 0,
         "retry observes the already committed source proof"
     );
-    assert_eq!(resumed.catchup.noop, 4);
     assert!(
         resumed.consolidated_runs > 0,
         "durable intent must survive the missing receipt"
     );
+    assert_eq!(
+        resumed.deferred_catchup, 1,
+        "a published physical stage yields catch-up to its own pass: {resumed:?}"
+    );
+    let mut catchup_noop = 0;
     let mut idle = false;
     for pass in 0..12 {
         let status = f
@@ -1327,8 +1361,13 @@ async fn catchup_only_crash_before_receipt_keeps_consolidation_durable() -> Resu
         .await?;
         assert_eq!(report.failed, 0, "{report:?}");
         assert_eq!(report.catchup.published, 0);
+        catchup_noop += report.catchup.noop;
     }
     assert!(idle);
+    assert_eq!(
+        catchup_noop, 4,
+        "the deferred catch-up pass observes the committed proof for all four buckets"
+    );
     for (prefix, proof) in proofs {
         let view = catalog.resolve(&prefix).await?.unwrap();
         assert!(view.segments.len() <= 8);
@@ -1843,7 +1882,10 @@ async fn watermark_worker_converges_without_manual_passes() -> Result<()> {
     use lakesoul_metadata::maintenance::MaintenanceState;
 
     let fixture = Fixture::with_layout(1, NLIST).await?;
-    fixture.add_verified_rewrites(7).await?;
+    // The automatic policy admits work only above its occupancy target
+    // (default 8 segments per cluster), so 7 rewrites (base + 7 deltas) would
+    // sit exactly at the target. One more rewrite creates real debt.
+    fixture.add_verified_rewrites(9).await?;
     let before = fixture.exact_view().await?;
     assert!(before.segments.len() > 8, "fixture must start with debt");
     let snapshot = fixture

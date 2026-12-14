@@ -1909,14 +1909,24 @@ impl IndexCatalog<VectorSegmentEntry> {
                 "invalid predecessor mutation chain",
             ));
         }
-        // A run replacement rewrites artifacts of the same data snapshot, so the
+        // A replacement rewrites artifacts of the same data snapshot, so the
         // commit-level coverage is exactly the cut's. Inheriting it keeps the
-        // publication metadata small: the descriptors then need no per-segment
-        // copy of the file list (the provenance was already validated above).
+        // publication metadata small: the descriptors *this publication
+        // created* then need no per-segment copy of the file list (the
+        // provenance was already validated above).  Carried-over descriptors
+        // keep the lists they were published with, so an untouched segment
+        // keeps its exact identity across the publication: readers, GC and
+        // the next replacement must still recognize it.
         let cut_coverage = parse_coverage(cut.try_get(6)?)?;
         if cut_coverage.is_some() {
+            let carried: HashSet<&str> = current_segments
+                .iter()
+                .map(|segment| segment.filename.as_str())
+                .collect();
             for segment in &mut segments {
-                segment.data_files.clear();
+                if !carried.contains(segment.filename.as_str()) {
+                    segment.data_files.clear();
+                }
             }
         }
         let json = serde_json::to_value(&segments)?;
@@ -2933,7 +2943,7 @@ async fn vector_gc_current_owner(
              'path',t.table_path,'schema',t.table_schema,'partitions',t.partitions, \
              'ipc',encode(coalesce(t.table_schema_arrow_ipc,''::bytea),'hex'), \
              'hash',coalesce(t.table_schema_arrow_ipc_json_hash,''), \
-             'properties',t.properties::jsonb)::text,'UTF8')) \
+             'properties',(t.properties::jsonb - 'vector_index_epoch' - 'vector_index_available'))::text,'UTF8')) \
            and not exists (select 1 from index_drop d where d.kind='vector' and d.index_prefix=$1)",
         &[&index_prefix, &expected.table_id, &expected.table_path, expected.table_properties,
           &expected.column, &epoch, &INDEX_SOURCE_PROTOCOL_VERSION],

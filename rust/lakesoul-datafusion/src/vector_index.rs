@@ -28,7 +28,7 @@ use futures::future::LocalBoxFuture;
 use lakesoul_common::misc::SecretMap;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
@@ -103,30 +103,98 @@ pub fn vector_index_available(properties: &str) -> bool {
     !deferred
 }
 
+/// Process-local view of whether a table's declared vector index is usable.
+#[derive(Clone, Copy)]
+struct VectorIndexAvailability {
+    /// `vector_index_epoch` of the table properties this state came from.
+    ///
+    /// The epoch is persisted together with the availability flag and is
+    /// bumped by every transition (drop with `keep_declaration`, re-declare,
+    /// rebuild), so it orders snapshots of the same table.
+    epoch: u64,
+    available: bool,
+}
+
 /// Tables whose declaration exists but whose index is not usable yet.
 ///
 /// Keyed by `table_id`: PostgreSQL custom schemas allow the same
 /// `(namespace, table_name)` in several schemas, so a name key would let
 /// `marts.t` mark `public.t` unavailable (or the other way round).
-static UNAVAILABLE_TABLES: LazyLock<Mutex<HashSet<String>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+///
+/// Every entry records the `vector_index_epoch` it was derived from.  A
+/// provider is built from a table-metadata snapshot that may predate an
+/// index build, so an observation of an older epoch must not overwrite the
+/// state a build/redeclare has already published (writes and maintenance
+/// build throw-away providers from the `LakeSoulTable` they were called on,
+/// and those snapshots must not demote the planner's fast path).
+static VECTOR_INDEX_AVAILABILITY: LazyLock<
+    Mutex<HashMap<String, VectorIndexAvailability>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Record whether a table's declared vector index is currently usable.
-pub fn set_vector_index_available(table_id: &str, available: bool) {
-    if let Ok(mut tables) = UNAVAILABLE_TABLES.lock() {
-        if available {
+/// Record an authoritative availability transition.
+///
+/// `epoch` is the `vector_index_epoch` the caller persisted together with the
+/// flag, so a concurrent, older transition cannot overwrite this state.
+fn set_vector_index_available(table_id: &str, epoch: u64, available: bool) {
+    apply_vector_index_availability(table_id, epoch, available)
+}
+
+/// Record the availability observed on a table-properties snapshot.
+///
+/// Unlike [`set_vector_index_available`] the snapshot may be stale; a state
+/// recorded from a newer epoch wins.
+pub fn observe_vector_index_available(table_id: &str, properties: &str) {
+    let declares = serde_json::from_str::<serde_json::Value>(properties)
+        .ok()
+        .and_then(|value| value.get(VECTOR_INDEX_COLUMNS_KEY).cloned())
+        .is_some_and(|value| match value {
+            serde_json::Value::String(raw) => {
+                let raw = raw.trim();
+                !raw.is_empty() && raw != "[]"
+            }
+            serde_json::Value::Array(columns) => !columns.is_empty(),
+            _ => true,
+        });
+    let available = vector_index_available(properties);
+    let epoch = vector_index_epoch(properties);
+    if !declares && available {
+        // A table without a vector declaration never consults this state;
+        // keep the map bounded by tables that can actually use it.  Only a
+        // snapshot at least as new as the recorded state may forget it: a
+        // stale provider must not erase a drop/redeclare tombstone.
+        if let Ok(mut tables) = VECTOR_INDEX_AVAILABILITY.lock()
+            && tables
+                .get(table_id)
+                .is_none_or(|state| state.epoch <= epoch)
+        {
             tables.remove(table_id);
-        } else {
-            tables.insert(table_id.to_string());
         }
+        return;
+    }
+    apply_vector_index_availability(table_id, epoch, available);
+}
+
+fn apply_vector_index_availability(table_id: &str, epoch: u64, available: bool) {
+    if let Ok(mut tables) = VECTOR_INDEX_AVAILABILITY.lock() {
+        if tables
+            .get(table_id)
+            .is_some_and(|state| state.epoch > epoch)
+        {
+            return;
+        }
+        tables.insert(
+            table_id.to_string(),
+            VectorIndexAvailability { epoch, available },
+        );
     }
 }
 
 /// Whether a table has a declaration but no usable index.
 pub fn is_vector_index_unavailable(table_id: &str) -> bool {
-    UNAVAILABLE_TABLES
+    VECTOR_INDEX_AVAILABILITY
         .lock()
-        .map(|tables| tables.contains(table_id))
+        .ok()
+        .and_then(|tables| tables.get(table_id).map(|state| !state.available))
         .unwrap_or(false)
 }
 
@@ -960,7 +1028,11 @@ async fn drop_vector_index_inner(
         }
         return Err(error);
     }
-    set_vector_index_available(&table_info.table_id, options.keep_declaration);
+    set_vector_index_available(
+        &table_info.table_id,
+        report.epoch,
+        options.keep_declaration,
+    );
 
     crate::catalog::metadata_cache::invalidate_table(
         &table_info.table_namespace,
@@ -1563,8 +1635,9 @@ async fn rebuild_vector_index_for_table_impl(
     }
     // A rebuild changes the index generation; bump the epoch so snapshot
     // caches keyed by the table epoch cannot serve the old generation.
-    let _ = bump_vector_index_epoch_and_state(client, &table_info, Some(true)).await?;
-    set_vector_index_available(&table_info.table_id, true);
+    let availability_epoch =
+        bump_vector_index_epoch_and_state(client, &table_info, Some(true)).await?;
+    set_vector_index_available(&table_info.table_id, availability_epoch, true);
     if primary_keys.is_empty() {
         bail!("a vector index requires a table with a primary key");
     }
@@ -1716,7 +1789,11 @@ async fn rebuild_vector_index_for_table_impl(
     // would fall back to an exact full scan.  Only make the final visibility
     // durable; the earlier bump owns cache invalidation.
     if rebuilt > 0 {
-        set_vector_index_available(&table_info.table_id, true);
+        set_vector_index_available(
+            &table_info.table_id,
+            vector_index_epoch(&table_info.properties),
+            true,
+        );
         crate::catalog::metadata_cache::invalidate_table(
             &table_info.table_namespace,
             &table_info.table_name,
@@ -1774,11 +1851,16 @@ pub async fn mark_vector_index_available_for_table(
         .and_then(|value| value.get(VECTOR_INDEX_AVAILABLE_KEY).cloned())
         .is_some();
     if flag_present && vector_index_available(&table_info.properties) == available {
-        set_vector_index_available(&table_info.table_id, available);
+        set_vector_index_available(
+            &table_info.table_id,
+            vector_index_epoch(&table_info.properties),
+            available,
+        );
         return Ok(());
     }
-    bump_vector_index_epoch_and_state(client, &table_info, Some(available)).await?;
-    set_vector_index_available(&table_info.table_id, available);
+    let availability_epoch =
+        bump_vector_index_epoch_and_state(client, &table_info, Some(available)).await?;
+    set_vector_index_available(&table_info.table_id, availability_epoch, available);
     crate::catalog::metadata_cache::invalidate_table(
         &table_info.table_namespace,
         &table_info.table_name,
@@ -1917,6 +1999,45 @@ mod tests {
         assert!(!vector_index_available(
             r#"{"vector_index_available":false}"#
         ));
+    }
+
+    #[test]
+    fn stale_provider_snapshot_cannot_demote_published_availability() {
+        let table = format!("table_availability_{}", uuid::Uuid::new_v4().simple());
+        // The first worker build publishes the flag (epoch 1). A provider built
+        // from the pre-build `LakeSoulTable` snapshot still carries the
+        // deferred declaration (epoch 0) and must not send the planner back to
+        // the legacy scan: writes build throw-away providers from stale
+        // metadata and would otherwise poison every later query in the process.
+        set_vector_index_available(&table, 1, true);
+        observe_vector_index_available(
+            &table,
+            r#"{"vector_index_columns":"[{\"column\":\"vec\"}]","vector_index_available":false,"vector_index_maintenance":"deferred"}"#,
+        );
+        assert!(!is_vector_index_unavailable(&table));
+        // A newer transition still wins: dropping the declaration with
+        // `keep_declaration=true` bumps the epoch and makes it unavailable.
+        set_vector_index_available(&table, 2, false);
+        assert!(is_vector_index_unavailable(&table));
+        // An observation at a newer epoch is applied; a stale one is not.
+        observe_vector_index_available(
+            &table,
+            r#"{"vector_index_columns":"[{\"column\":\"vec\"}]","vector_index_available":true,"vector_index_epoch":3}"#,
+        );
+        assert!(!is_vector_index_unavailable(&table));
+        observe_vector_index_available(
+            &table,
+            r#"{"vector_index_columns":"[{\"column\":\"vec\"}]","vector_index_available":false,"vector_index_epoch":1}"#,
+        );
+        assert!(!is_vector_index_unavailable(&table));
+        // A table without a vector declaration never needs a cached entry; a
+        // stale snapshot may not erase a newer drop tombstone either.
+        let no_index = format!("table_availability_{}", uuid::Uuid::new_v4().simple());
+        set_vector_index_available(&no_index, 4, false);
+        observe_vector_index_available(&no_index, r#"{"vector_index_epoch":2}"#);
+        assert!(is_vector_index_unavailable(&no_index));
+        observe_vector_index_available(&no_index, r#"{"vector_index_epoch":5}"#);
+        assert!(!is_vector_index_unavailable(&no_index));
     }
 
     #[tokio::test]

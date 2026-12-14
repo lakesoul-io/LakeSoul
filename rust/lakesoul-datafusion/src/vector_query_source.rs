@@ -266,8 +266,17 @@ mod tests {
         let (mut plan, proof) = fixture();
         Arc::make_mut(&mut plan.table).table_schema = "changed".into();
         assert!(!plan.exact_proof_matches(&proof));
+        // Vector-owned derived properties move with availability/epoch
+        // publication and are not part of the captured source definition, so
+        // they must not invalidate an otherwise exact proof.
         let (mut plan, proof) = fixture();
-        Arc::make_mut(&mut plan.table).properties = "{\"vector_index_epoch\":1}".into();
+        Arc::make_mut(&mut plan.table).properties =
+            "{\"vector_index_epoch\":1,\"vector_index_available\":true}".into();
+        assert!(plan.exact_proof_matches(&proof));
+        // A stable (non-derived) property change still binds the definition.
+        let (mut plan, proof) = fixture();
+        Arc::make_mut(&mut plan.table).properties =
+            "{\"vector_maintenance\":{\"mode\":\"legacy\"}}".into();
         assert!(!plan.exact_proof_matches(&proof));
     }
 }
