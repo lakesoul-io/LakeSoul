@@ -6995,19 +6995,27 @@ fn test_clean_ivm_scan_scaling_bench() {
             };
             let mut ivm_noop = Vec::new();
             let mut sql_noop = Vec::new();
-            for _ in 0..3 {
+            for round in 0..3 {
                 let t = std::time::Instant::now();
                 let c = ivm_discovery
                     .scan_candidates(now_ms, retention_ms, false)
                     .await?;
                 assert!(c.is_empty());
-                ivm_noop.push(t.elapsed().as_millis());
+                let ms = t.elapsed().as_millis();
+                eprintln!(
+                    "CLEANBENCH P={partitions} H={versions_per_partition} noop round={round} ivm_ms={ms}"
+                );
+                ivm_noop.push(ms);
                 let t = std::time::Instant::now();
                 let c = sql_discovery
                     .scan_candidates(now_ms, retention_ms, false)
                     .await?;
                 assert!(c.is_empty());
-                sql_noop.push(t.elapsed().as_millis());
+                let ms = t.elapsed().as_millis();
+                eprintln!(
+                    "CLEANBENCH P={partitions} H={versions_per_partition} noop round={round} sql_ms={ms}"
+                );
+                sql_noop.push(ms);
             }
             eprintln!(
                 "CLEANBENCH P={partitions} noop ivm_ms={} sql_ms={}",
@@ -7067,13 +7075,21 @@ fn test_clean_ivm_scan_scaling_bench() {
                     .scan_candidates(now_ms, retention_ms, false)
                     .await?;
                 assert!(c.is_empty());
-                ivm_delta.push(t.elapsed().as_millis());
+                let ms = t.elapsed().as_millis();
+                eprintln!(
+                    "CLEANBENCH P={partitions} H={versions_per_partition} delta round={round} ivm_ms={ms}"
+                );
+                ivm_delta.push(ms);
                 let t = std::time::Instant::now();
                 let c = sql_discovery
                     .scan_candidates(now_ms, retention_ms, false)
                     .await?;
                 assert!(c.is_empty());
-                sql_delta.push(t.elapsed().as_millis());
+                let ms = t.elapsed().as_millis();
+                eprintln!(
+                    "CLEANBENCH P={partitions} H={versions_per_partition} delta round={round} sql_ms={ms}"
+                );
+                sql_delta.push(ms);
             }
             eprintln!(
                 "CLEANBENCH P={partitions} delta1part ivm_ms={} sql_ms={}",

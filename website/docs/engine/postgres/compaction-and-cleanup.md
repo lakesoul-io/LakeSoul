@@ -246,7 +246,15 @@ Reading these numbers:
   metadata, while the IVM cost stays near-constant as the mirror grows.
 - Enabling the disk cache roughly halves the compaction refresh. The
   Helm chart does this by default via the cache PVC (see
-  `backgroundMaintenance.cache`).
+  `backgroundMaintenance.cache`). With the cache on, the first round
+  after bootstrap also builds pk-locator indexes for new files;
+  steady-state rounds are stable (compaction: ~3.3–3.5 s at 1M rows
+  across rounds 1–4). At 2M active files the cache-on refresh is
+  ~6.9 s against a ~2.1 s replay: rows scanned stay constant, but
+  locator take cost grows mildly with file size, so the wall-clock
+  crossover against a local full scan is at larger mirrors than
+  1–2M rows. The crossover arrives much earlier against remote
+  object storage, where the replay re-reads the whole mirror.
 
 ## Sizing the retention windows
 
