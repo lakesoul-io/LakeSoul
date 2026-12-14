@@ -191,37 +191,6 @@ pub struct IndexSourcePublication<'a> {
     pub source: &'a crate::index_source::IndexSourceSnapshot,
 }
 
-/// A staged, physical-only delta-run replacement. The caller must keep the
-/// exact cut read lease alive through publication. Native DATA and its source
-/// frontier are never published by this operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VectorReplacementMode {
-    Runs,
-    Clusters,
-    Layout,
-    Repack,
-}
-
-/// Cluster-layout replacement: split one cluster into two new ids, or merge
-/// several clusters into one, with a new header/selector reference.
-pub struct VectorClusterRepack<'a> {
-    pub cut: &'a IndexCommitView<VectorSegmentEntry>,
-    pub cut_lease_id: Uuid,
-    pub selected: &'a [VectorSegmentEntry],
-    pub replacements: &'a [VectorSegmentEntry],
-    pub staging_prefix: &'a str,
-}
-
-pub struct VectorClusterLayoutReplacement<'a> {
-    pub cut: &'a IndexCommitView<VectorSegmentEntry>,
-    pub cut_lease_id: Uuid,
-    /// New header bytes (must carry the selector path for the new layout).
-    pub header: &'a [u8],
-    pub selected: &'a [VectorSegmentEntry],
-    pub replacements: &'a [VectorSegmentEntry],
-    pub staging_prefix: &'a str,
-}
-
 pub struct VectorRunReplacement<'a> {
     pub cut: &'a IndexCommitView<VectorSegmentEntry>,
     pub cut_lease_id: Uuid,
@@ -1622,79 +1591,6 @@ impl IndexCatalog<VectorSegmentEntry> {
         }))
     }
 
-    /// Replace staged encoded delta runs while preserving every newer tail
-    /// entry and the newest mutation chain. This is not native DATA publication.
-    /// Runtime orchestration must not enable same-generation removal until all
-    /// vector readers use exact-CID pins; generation-only cold leases are unsafe.
-    /// Replace whole clusters (their v0 anchor plus every delta) with new v0
-    /// segment(s), preserving the shard codebook, mutation chain and every
-    /// unaffected cluster. Used by cluster-local rewrites that change neither
-    /// centroid nor codebook.
-    pub async fn commit_vector_cluster_replacement(
-        &self,
-        index_prefix: &str,
-        replacement: VectorRunReplacement<'_>,
-        claim: &crate::maintenance::MaintenanceClaim,
-    ) -> Result<IndexCommitView<VectorSegmentEntry>> {
-        self.commit_vector_replacement_inner(
-            index_prefix,
-            replacement,
-            claim,
-            VectorReplacementMode::Clusters,
-            None,
-        )
-        .await
-    }
-
-    /// Replace whole cluster layouts (split/merge) with a new header and new
-    /// cluster ids, preserving the mutation chain and unaffected clusters.
-    pub async fn commit_vector_cluster_layout_replacement(
-        &self,
-        index_prefix: &str,
-        replacement: VectorClusterLayoutReplacement<'_>,
-        claim: &crate::maintenance::MaintenanceClaim,
-    ) -> Result<IndexCommitView<VectorSegmentEntry>> {
-        self.commit_vector_replacement_inner(
-            index_prefix,
-            VectorRunReplacement {
-                cut: replacement.cut,
-                cut_lease_id: replacement.cut_lease_id,
-                selected: replacement.selected,
-                replacements: replacement.replacements,
-                staging_prefix: replacement.staging_prefix,
-            },
-            claim,
-            VectorReplacementMode::Layout,
-            Some(replacement.header),
-        )
-        .await
-    }
-
-    /// Replace all segments of a shard with a repacked set of the same cluster
-    /// ids (same codebook/layout), so split-created objects collapse into one
-    /// pack without retraining.
-    pub async fn commit_vector_cluster_repack(
-        &self,
-        index_prefix: &str,
-        replacement: VectorClusterRepack<'_>,
-        claim: &crate::maintenance::MaintenanceClaim,
-    ) -> Result<IndexCommitView<VectorSegmentEntry>> {
-        self.commit_vector_replacement_inner(
-            index_prefix,
-            VectorRunReplacement {
-                cut: replacement.cut,
-                cut_lease_id: replacement.cut_lease_id,
-                selected: replacement.selected,
-                replacements: replacement.replacements,
-                staging_prefix: replacement.staging_prefix,
-            },
-            claim,
-            VectorReplacementMode::Repack,
-            None,
-        )
-        .await
-    }
-
     /// Replace encoded delta runs, preserving newer tails and unaffected clusters.
     pub async fn commit_vector_run_replacement(
         &self,
@@ -1702,14 +1598,8 @@ impl IndexCatalog<VectorSegmentEntry> {
         replacement: VectorRunReplacement<'_>,
         claim: &crate::maintenance::MaintenanceClaim,
     ) -> Result<IndexCommitView<VectorSegmentEntry>> {
-        self.commit_vector_replacement_inner(
-            index_prefix,
-            replacement,
-            claim,
-            VectorReplacementMode::Runs,
-            None,
-        )
-        .await
+        self.commit_vector_replacement_inner(index_prefix, replacement, claim)
+            .await
     }
 
     async fn commit_vector_replacement_inner(
@@ -1717,8 +1607,6 @@ impl IndexCatalog<VectorSegmentEntry> {
         index_prefix: &str,
         replacement: VectorRunReplacement<'_>,
         claim: &crate::maintenance::MaintenanceClaim,
-        mode: VectorReplacementMode,
-        header_override: Option<&[u8]>,
     ) -> Result<IndexCommitView<VectorSegmentEntry>> {
         use crate::maintenance::MaintenanceActions;
         if self.core.kind != IndexKind::Vector
@@ -1859,49 +1747,19 @@ impl IndexCatalog<VectorSegmentEntry> {
                 "encoded replacement crossed generation/header",
             ));
         }
-        let header = match header_override {
-            Some(header) => header.to_vec(),
-            None => header,
-        };
         let version = old_version.checked_add(1).ok_or_else(|| {
             vector_replacement_conflict("encoded catalog revision overflow")
         })?;
         let cut_segments = parse_segments::<VectorSegmentEntry>(cut.try_get(3)?)?;
         let current_segments = parse_segments::<VectorSegmentEntry>(current.try_get(4)?)?;
-        let mut segments = match mode {
-            VectorReplacementMode::Runs => replace_vector_runs(
-                &cut_segments,
-                &current_segments,
-                replacement.selected,
-                replacement.replacements,
-                cut_version as u64,
-                replacement.staging_prefix,
-            )?,
-            VectorReplacementMode::Clusters => replace_vector_clusters(
-                &cut_segments,
-                &current_segments,
-                replacement.selected,
-                replacement.replacements,
-                cut_version as u64,
-                replacement.staging_prefix,
-            )?,
-            VectorReplacementMode::Repack => replace_vector_repack(
-                &cut_segments,
-                &current_segments,
-                replacement.selected,
-                replacement.replacements,
-                cut_version as u64,
-                replacement.staging_prefix,
-            )?,
-            VectorReplacementMode::Layout => replace_vector_layout(
-                &cut_segments,
-                &current_segments,
-                replacement.selected,
-                replacement.replacements,
-                cut_version as u64,
-                replacement.staging_prefix,
-            )?,
-        };
+        let mut segments = replace_vector_runs(
+            &cut_segments,
+            &current_segments,
+            replacement.selected,
+            replacement.replacements,
+            cut_version as u64,
+            replacement.staging_prefix,
+        )?;
         let mutation_head: Option<String> = current.try_get(5)?;
         let mutation_records: i32 = current.try_get(6)?;
         if mutation_records < 0 || mutation_head.is_some() != (mutation_records > 0) {
@@ -1944,7 +1802,6 @@ impl IndexCatalog<VectorSegmentEntry> {
             &claim.partition_desc,
             &prefix,
             claim.index_epoch,
-            mode == VectorReplacementMode::Layout,
         )
         .await?;
         if !crate::maintenance::validate_claim_in_transaction(&tx, claim).await?
@@ -2346,283 +2203,6 @@ fn replace_vector_runs(
                 .collect::<Vec<_>>()
         };
         if output.data_files != coverage {
-            return Err(bad());
-        }
-    }
-    let mut merged = current
-        .iter()
-        .filter(|entry| !selected_names.contains(entry.filename.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    merged.extend_from_slice(outputs);
-    merged.sort_by_key(CatalogSegment::sort_key);
-    Ok(merged)
-}
-
-fn replace_vector_clusters(
-    cut: &[VectorSegmentEntry],
-    current: &[VectorSegmentEntry],
-    selected: &[VectorSegmentEntry],
-    outputs: &[VectorSegmentEntry],
-    cut_version: u64,
-    staging: &str,
-) -> Result<Vec<VectorSegmentEntry>> {
-    let bad = || {
-        vector_replacement_conflict("invalid or concurrently replaced encoded cluster")
-    };
-    if selected.len() < 2 || outputs.is_empty() || cut_version == 0 {
-        return Err(bad());
-    }
-    let mut names = HashSet::new();
-    let mut versions = HashSet::new();
-    for entry in current {
-        if !names.insert(entry.filename.as_str())
-            || !versions.insert((entry.cluster_id, entry.segment_version))
-        {
-            return Err(bad());
-        }
-    }
-    let mut selected_names = HashSet::new();
-    let mut groups = std::collections::BTreeMap::<u32, Vec<&VectorSegmentEntry>>::new();
-    for entry in selected {
-        if entry.birth_version == 0
-            || entry.birth_version > cut_version
-            || !selected_names.insert(entry.filename.as_str())
-            || !cut.contains(entry)
-            || !current.contains(entry)
-        {
-            return Err(bad());
-        }
-        groups.entry(entry.cluster_id).or_default().push(entry);
-    }
-    if groups.len() != outputs.len() {
-        return Err(bad());
-    }
-    let mut out_names = HashSet::new();
-    let mut clusters = HashSet::new();
-    for output in outputs {
-        let entries = groups.get_mut(&output.cluster_id).ok_or_else(bad)?;
-        entries.sort_by_key(|entry| entry.segment_version);
-        // The selection must be the complete cluster at the cut: exactly one
-        // v0 anchor and every delta up to the cut.
-        if entries.first().map(|entry| entry.segment_version) != Some(0)
-            || entries
-                .iter()
-                .filter(|entry| entry.segment_version == 0)
-                .count()
-                != 1
-        {
-            return Err(bad());
-        }
-        if !clusters.insert(output.cluster_id)
-            || output.segment_version != 0
-            || output.birth_version != cut_version
-            || output.num_vectors > entries.iter().map(|entry| entry.num_vectors).sum()
-            || output.file_size == 0
-            // Packed references (`<pack>#<offset>:<len>`) are accepted here:
-            // one local-rewrite publication folds several clusters into a
-            // single pack object, exactly like a repack publication does.
-            || !safe_vector_staging_reference(&output.filename)
-            || !output.filename.starts_with(&format!("{staging}/"))
-            || names.contains(output.filename.as_str())
-            || !out_names.insert(output.filename.as_str())
-        {
-            return Err(bad());
-        }
-        // No concurrent tail may have been appended to a cluster whose
-        // centroid/codebook we rewrite.
-        let cut_cluster: Vec<&VectorSegmentEntry> = cut
-            .iter()
-            .filter(|entry| entry.cluster_id == output.cluster_id)
-            .collect();
-        let current_cluster: Vec<&VectorSegmentEntry> = current
-            .iter()
-            .filter(|entry| entry.cluster_id == output.cluster_id)
-            .collect();
-        if cut_cluster.len() != current_cluster.len()
-            || cut_cluster
-                .iter()
-                .zip(current_cluster.iter())
-                .any(|(a, b)| a != b)
-            || entries.len() != cut_cluster.len()
-        {
-            return Err(bad());
-        }
-        let coverage = if entries.iter().any(|entry| entry.data_files.is_empty()) {
-            Vec::new()
-        } else {
-            entries
-                .iter()
-                .flat_map(|entry| entry.data_files.iter().cloned())
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-        };
-        if output.data_files != coverage {
-            return Err(bad());
-        }
-    }
-    let mut merged = current
-        .iter()
-        .filter(|entry| !selected_names.contains(entry.filename.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    merged.extend_from_slice(outputs);
-    merged.sort_by_key(CatalogSegment::sort_key);
-    Ok(merged)
-}
-
-fn replace_vector_repack(
-    cut: &[VectorSegmentEntry],
-    current: &[VectorSegmentEntry],
-    selected: &[VectorSegmentEntry],
-    outputs: &[VectorSegmentEntry],
-    cut_version: u64,
-    staging: &str,
-) -> Result<Vec<VectorSegmentEntry>> {
-    let bad =
-        || vector_replacement_conflict("invalid or concurrently replaced vector repack");
-    if selected.is_empty() || outputs.is_empty() || cut_version == 0 {
-        return Err(bad());
-    }
-    let mut selected_names = HashSet::new();
-    for entry in selected {
-        if entry.birth_version == 0
-            || entry.birth_version > cut_version
-            || !selected_names.insert(entry.filename.as_str())
-            || !cut.contains(entry)
-            || !current.contains(entry)
-        {
-            return Err(bad());
-        }
-    }
-    if selected.len() != current.len()
-        || current
-            .iter()
-            .any(|entry| !selected_names.contains(entry.filename.as_str()))
-    {
-        return Err(bad());
-    }
-    let selected_clusters: HashSet<u32> =
-        selected.iter().map(|entry| entry.cluster_id).collect();
-    let mut out_names = HashSet::new();
-    let mut out_clusters = HashSet::new();
-    for output in outputs {
-        if output.segment_version != 0
-            || output.birth_version != cut_version
-            || output.file_size == 0
-            || !safe_vector_staging_reference(&output.filename)
-            || !output.filename.starts_with(&format!("{staging}/"))
-            || !out_names.insert(output.filename.as_str())
-            || !out_clusters.insert(output.cluster_id)
-            || !selected_clusters.contains(&output.cluster_id)
-        {
-            return Err(bad());
-        }
-    }
-    if out_clusters != selected_clusters {
-        return Err(bad());
-    }
-    let mut merged = outputs.to_vec();
-    merged.sort_by_key(CatalogSegment::sort_key);
-    Ok(merged)
-}
-
-fn replace_vector_layout(
-    cut: &[VectorSegmentEntry],
-    current: &[VectorSegmentEntry],
-    selected: &[VectorSegmentEntry],
-    outputs: &[VectorSegmentEntry],
-    cut_version: u64,
-    staging: &str,
-) -> Result<Vec<VectorSegmentEntry>> {
-    let bad =
-        || vector_replacement_conflict("invalid or concurrently replaced vector layout");
-    if selected.is_empty() || outputs.is_empty() || cut_version == 0 {
-        return Err(bad());
-    }
-    let mut names = HashSet::new();
-    let mut versions = HashSet::new();
-    for entry in current {
-        if !names.insert(entry.filename.as_str())
-            || !versions.insert((entry.cluster_id, entry.segment_version))
-        {
-            return Err(bad());
-        }
-    }
-    let mut selected_names = HashSet::new();
-    let mut selected_clusters = HashSet::new();
-    for entry in selected {
-        if entry.birth_version == 0
-            || entry.birth_version > cut_version
-            || !selected_names.insert(entry.filename.as_str())
-            || !cut.contains(entry)
-            || !current.contains(entry)
-        {
-            return Err(bad());
-        }
-        selected_clusters.insert(entry.cluster_id);
-    }
-    // Every selected cluster must be complete at the cut and have no concurrent
-    // tail: rewriting a centroid invalidates any segment encoded with the old one.
-    for cluster in &selected_clusters {
-        let cut_cluster: Vec<&VectorSegmentEntry> = cut
-            .iter()
-            .filter(|entry| entry.cluster_id == *cluster)
-            .collect();
-        let current_cluster: Vec<&VectorSegmentEntry> = current
-            .iter()
-            .filter(|entry| entry.cluster_id == *cluster)
-            .collect();
-        if cut_cluster.len() != current_cluster.len()
-            || cut_cluster
-                .iter()
-                .zip(current_cluster.iter())
-                .any(|(a, b)| a != b)
-            || !selected.iter().any(|entry| entry.cluster_id == *cluster)
-                && !cut_cluster.is_empty()
-        {
-            return Err(bad());
-        }
-        let selected_in_cluster = selected
-            .iter()
-            .filter(|entry| entry.cluster_id == *cluster)
-            .count();
-        if selected_in_cluster != cut_cluster.len() {
-            return Err(bad());
-        }
-    }
-    let remaining_clusters: HashSet<u32> = current
-        .iter()
-        .filter(|entry| !selected_names.contains(entry.filename.as_str()))
-        .map(|entry| entry.cluster_id)
-        .collect();
-    let mut out_names = HashSet::new();
-    let mut out_clusters = HashSet::new();
-    let coverage: Vec<String> =
-        if selected.iter().any(|entry| entry.data_files.is_empty()) {
-            Vec::new()
-        } else {
-            selected
-                .iter()
-                .flat_map(|entry| entry.data_files.iter().cloned())
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect()
-        };
-    for output in outputs {
-        if output.segment_version != 0
-            || output.birth_version != cut_version
-            || output.file_size == 0
-            || !safe_vector_staging_key(&output.filename)
-            || !output.filename.starts_with(&format!("{staging}/"))
-            || names.contains(output.filename.as_str())
-            || !out_names.insert(output.filename.as_str())
-            || !out_clusters.insert(output.cluster_id)
-            || selected_clusters.contains(&output.cluster_id)
-            || remaining_clusters.contains(&output.cluster_id)
-            || output.data_files != coverage
-        {
             return Err(bad());
         }
     }

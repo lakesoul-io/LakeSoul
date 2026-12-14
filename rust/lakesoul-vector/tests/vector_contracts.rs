@@ -17,15 +17,6 @@ mod vector_commit_catalog;
 #[path = "vector_contracts/bounded_encoded_compaction.rs"]
 mod bounded_encoded_compaction;
 
-#[path = "vector_contracts/cluster_local_rewrite.rs"]
-mod cluster_local_rewrite;
-
-#[path = "vector_contracts/cluster_maintenance_cost.rs"]
-mod cluster_maintenance_cost;
-
-#[path = "vector_contracts/cluster_split_recall.rs"]
-mod cluster_split_recall;
-
 #[path = "vector_contracts/empty_anchor_repack.rs"]
 mod empty_anchor_repack;
 
@@ -34,9 +25,6 @@ mod encoded_compaction;
 
 #[path = "vector_contracts/fetch_embedding_upsert.rs"]
 mod fetch_embedding_upsert;
-
-#[path = "vector_contracts/gist_split_recall.rs"]
-mod gist_split_recall;
 
 #[path = "vector_contracts/pending_key_mask.rs"]
 mod pending_key_mask;
