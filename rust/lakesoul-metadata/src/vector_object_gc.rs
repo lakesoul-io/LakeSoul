@@ -358,10 +358,18 @@ impl IndexCatalog<VectorSegmentEntry> {
             // (`pack_x.seg#<off>:<len>`) while the registry fences object
             // names, so normalize to the stored object name.
             let filename = filename.split('#').next().unwrap_or(&filename).to_owned();
+            // Only exact, unambiguous segment objects are deletable. Synthetic
+            // or legacy descriptors (for example a bare data-file name that a
+            // fixture publishes as a segment) are not ownership evidence: skip
+            // them instead of failing the whole retirement page.
             if !exact_segment_key(&filename) || min_bytes <= 0 || min_bytes != max_bytes {
-                return Err(vector_replacement_conflict(
-                    "retired vector object identity/size is invalid or ambiguous",
-                ));
+                if std::env::var_os("LAKESOUL_VECTOR_GC_TRACE").is_some() {
+                    eprintln!(
+                        "VECTOR_GC_SKIP_UNPROVEN prefix={prefix:?} filename={filename:?} \
+                         min_bytes={min_bytes} max_bytes={max_bytes}"
+                    );
+                }
+                continue;
             }
             if protected.iter().any(|base| {
                 filename == *base
