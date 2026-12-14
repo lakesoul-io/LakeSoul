@@ -119,7 +119,7 @@ lakesoul-vector-maintenance --profile=maintenance --poll-millis 100 \
 ### Migrating from inline
 
 - New tables: `create_table(vector_index=...)` automatically persists `vector_index_maintenance=deferred` and `vector_maintenance_mode=balanced`; no extra properties are needed;
-- Legacy inline tables: tables whose property still says `inline`, or that lack the maintenance properties, are treated as deferred on the next write — writes only commit data and no longer rebuild the index; queries fall back to exact scan until the worker publishes source proof. Running the worker once (or `table.rebuild_vector_index()` / `REINDEX TABLE`) migrates them; keep the worker running afterwards;
+- Legacy inline tables: the write path no longer builds the index, but it also **does not hand the table to the worker automatically** — the worker only processes tables with both `vector_index_maintenance=deferred` and `vector_maintenance_mode=balanced`, and tables created by the old version have neither. After the upgrade the index freezes at its old state (queries stay correct; uncovered files are exactly scored). To migrate, add those two properties (there is currently no ALTER option for them, so the metadata properties must be updated), then run the worker once or `table.rebuild_vector_index()` / `REINDEX TABLE` to publish the source proof, and keep the worker running afterwards;
 - No worker: vector queries remain correct (exact fallback) but get no index speedup; `table.build_vector_index()` only writes a coverage-only commit (legacy) — use `table.rebuild_vector_index()` for the verified fast path.
 
 ### Worker environment variables

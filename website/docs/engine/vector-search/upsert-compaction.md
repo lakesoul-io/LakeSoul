@@ -617,10 +617,28 @@ In RBAC deployments explicit GC must use a service-role connection; a tenant-ses
 
 **Migrating from the old (build-inside-write) model**
 
-1. After the upgrade, the next write to an old table is treated as `deferred`; nothing is silently rebuilt;
-2. Until then queries fall back to exact scans and stay correct;
-3. Run one maintenance round (`lakesoul-vector-maintenance --once`) or use explicit `table.rebuild_vector_index()` / `REINDEX TABLE` to publish coverage (`build_vector_index()` only writes a coverage-only commit and publishes no source proof);
-4. For online tables that need it immediately, prefer the explicit one-shot `rebuild_vector_index()` (it publishes the source proof).
+"Migration" does not move data: data files, snapshots, time travel, partitions and the catalog are unchanged. Exactly one thing changed — the old version built/updated the vector index **synchronously inside the write path**, while the new version delegates that to the background maintenance worker. So migrating means making an existing table "maintained" again and publishing one source proof.
+
+What happens to a legacy table after the upgrade:
+
+- Writes no longer trigger any index build. Nothing fails and data is committed as usual, but **the index freezes at the state it had before the upgrade**;
+- If the property still says `vector_index_maintenance=inline`, that value is no longer executed and can no longer be set through DDL (an explicit attempt is rejected);
+- **The table is not taken over automatically**: the worker only processes tables that have both `vector_index_maintenance=deferred` and `vector_maintenance_mode=balanced`; tables created by the old version have neither, and a write does not add them;
+- With the property absent, `vector_index_available` defaults to true, so queries still try the old index: covered files go through the index and uncovered files are exactly scored — **results stay correct, but the index never advances**.
+
+Three migration routes:
+
+| Route | What to do | When it fits |
+|---|---|---|
+| A. Hand it to the worker (recommended) | Add `vector_index_maintenance=deferred` + `vector_maintenance_mode=balanced` to the table properties (new tables persist these automatically; for old tables there is currently no ALTER option, so the metadata properties must be updated), then run one `lakesoul-vector-maintenance --once` or `table.rebuild_vector_index()` to publish the source proof, and keep the worker resident | Long-running tables with continuous writes |
+| B. Manual maintenance (legacy) | Leave the properties alone: periodically call `table.rebuild_vector_index()` / `REINDEX TABLE` (both publish the source proof), or `build_vector_index()` for incremental builds (coverage-only commit, so the verified fast path stays off) | Low update frequency, no worker deployment |
+| C. Re-declare the index | `SELECT lakesoul_drop_vector_index(...)` then `ALTER TABLE ... SET (vector_index_columns = ...)` to declare it again (epoch+1, `vector_index_available=false`), then `REINDEX TABLE` to build | The indexed column or parameters (nlist/total_bits) must change |
+
+Verifying the migration:
+
+- `--stats` reports `pending_versions = 0` and an empty `lease_owner`;
+- `EXPLAIN` shows an index scan rather than the exact ordered scan;
+- `LAKESOUL_VECTOR_QUERY_TRACE=1` no longer prints a fallback reason.
 
 ## 9. Troubleshooting
 

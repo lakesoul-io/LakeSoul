@@ -119,7 +119,7 @@ lakesoul-vector-maintenance --profile=maintenance --poll-millis 100 \
 ### 从 inline 迁移
 
 - 新建表：`create_table(vector_index=...)` 自动持久化 `vector_index_maintenance=deferred` 与 `vector_maintenance_mode=balanced`，无需额外属性；
-- 旧 inline 表：属性仍写 `inline` 或缺少维护属性的表，在下一次写入时按 deferred 处理——写入只提交数据、不再重建索引；查询在 worker 发布 source proof 前回退 exact scan。跑一次 worker（或 `table.rebuild_vector_index()` / `REINDEX TABLE`）即可迁移，之后保持 worker 常驻；
+- 旧 inline 表：写路径不再构建索引，但**也不会自动被 worker 接管**——worker 只处理同时具备 `vector_index_maintenance=deferred` 与 `vector_maintenance_mode=balanced` 的表，旧版本建的表两者都没有。升级后索引冻结在旧状态（查询仍正确，未覆盖文件精确补分）；要迁移需补上这两个属性（旧表暂无能设置它们的 ALTER 选项，需更新元数据属性），再跑一次 worker 或 `table.rebuild_vector_index()` / `REINDEX TABLE` 发布 source proof，之后保持 worker 常驻；
 - 没有 worker：向量查询仍正确（exact fallback），但不会有索引加速；`table.build_vector_index()` 只写 coverage-only 提交（legacy），需要验证过的快路径时用 `table.rebuild_vector_index()`。
 
 ### worker 环境变量

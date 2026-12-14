@@ -615,10 +615,28 @@ RBAC 部署中显式 GC 必须用服务角色连接；租户 session 的回收�
 
 **从旧版本（写内建索引）迁移**
 
-1. 升级后旧表的下一次写入自动按 `deferred` 处理，不会静默重建；
-2. 迁移前查询回退精确扫描，结果正确；
-3. 跑一次维护（`lakesoul-vector-maintenance --once`）或显式 `table.rebuild_vector_index()` / `REINDEX TABLE` 补齐覆盖（`build_vector_index()` 只写 coverage-only 提交，不发布源覆盖证明）；
-4. 需要立即生效的线上表，优先用显式 `rebuild_vector_index()`（一次性、发布源覆盖证明）。
+"迁移"不是搬数据：数据文件、快照、时间旅行、分区与 catalog 都不变。变化只有一处——旧版本在**写路径里同步构建/更新**向量索引，新版本把这件事交给后台维护 worker。所以迁移 = 让已存在的表重新获得"被维护的索引"，并发布一次源覆盖证明。
+
+升级后旧表会发生什么：
+
+- 写入不再触发任何索引构建。旧表不报错、数据照常提交，但**索引冻结在升级前的最后状态**；
+- 若属性里还写着 `vector_index_maintenance=inline`：该值不再被执行，也不能再通过 DDL 设置（显式设置会被拒绝）；
+- **旧表不会被自动接管**：worker 只处理同时具备 `vector_index_maintenance=deferred` 与 `vector_maintenance_mode=balanced` 的表，旧版本建的表两者都没有，写入也不会替它补上；
+- 属性缺失时 `vector_index_available` 默认为 true，查询仍会尝试使用旧索引：已覆盖文件走索引、未覆盖文件精确补分——**结果正确，但索引不会再前进**。
+
+三条迁移路线：
+
+| 路线 | 做法 | 适合 |
+|---|---|---|
+| A. 交给后台 worker（推荐） | 把表属性补成 `vector_index_maintenance=deferred` + `vector_maintenance_mode=balanced`（新版本建表会自动写入；旧表目前没有对应的 ALTER 选项，需要更新元数据属性），然后跑一轮 `lakesoul-vector-maintenance --once` 或 `table.rebuild_vector_index()` 发布源覆盖证明，之后保持 worker 常驻 | 长期在线、持续写入 |
+| B. 手工维护（legacy） | 不改属性：定期 `table.rebuild_vector_index()` / `REINDEX TABLE`（均发布源覆盖证明），或 `build_vector_index()` 做增量构建（只写 coverage-only 提交，验证过的快路径不生效） | 索引更新频率低、不打算部署 worker |
+| C. 重建索引声明 | `SELECT lakesoul_drop_vector_index(...)` 之后 `ALTER TABLE ... SET (vector_index_columns = ...)` 重新声明（epoch+1、`vector_index_available=false`），再 `REINDEX TABLE` 构建 | 需要改索引列或参数（nlist/total_bits 等） |
+
+验证迁移完成：
+
+- `--stats` 显示 `pending_versions = 0`、`lease_owner` 为空；
+- `EXPLAIN` 能看到索引扫描节点，而不是 exact ordered scan；
+- `LAKESOUL_VECTOR_QUERY_TRACE=1` 的查询不再打印 fallback 原因。
 
 ## 9. 故障排查
 
