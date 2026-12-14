@@ -151,17 +151,6 @@ pub async fn delete_retired_vector_batch(
     Ok(report)
 }
 
-/// List the objects of a shard that may be removed: files of this index kind
-/// that are unreferenced and last modified before the grace cutoff, plus
-/// mutation sidecars of generations this pass dropped.
-/// Retained catalog entries may carry a byte range (`pack_x.seg#0:13724`);
-/// object listings only expose the file name. Compare on the file name.
-/// Whether a vector-object name is a removable segment payload.
-///
-/// Staging-scoped names (`_builds/<lease>/cluster_*.seg`) and packed references
-/// (`pack_*.seg#<off>:<len>`) are both valid; selector and mutation objects are
-/// not.
-
 #[allow(clippy::too_many_arguments)]
 /// Delete only exact object names carried by admitted, retired source proofs.
 /// Unlike the generic directory sweep, this never treats an arbitrary old file

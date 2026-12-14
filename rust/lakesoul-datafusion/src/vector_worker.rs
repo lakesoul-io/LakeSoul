@@ -1237,7 +1237,7 @@ async fn execute_vector_claim(
             // the claim receipt, so a deferred page resumes on the next poll.
             let consolidation_budget =
                 crate::vector_consolidation::VectorConsolidationBudget {
-                    max_runs_per_publication: runs_per_publication.max(1).min(4),
+                    max_runs_per_publication: runs_per_publication.clamp(1, 4),
                     aggregate_run_budget,
                     watermark: watermark_consolidation.then(
                         crate::vector_consolidation::ConsolidationWatermark::default,

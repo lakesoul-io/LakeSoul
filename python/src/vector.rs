@@ -1086,8 +1086,6 @@ fn gc_shard_vector_index(
     grace_seconds: f64,
     keep_generations: usize,
 ) -> PyResult<Py<PyAny>> {
-    use pyo3::types::PyDict;
-
     if file_paths.is_empty() {
         return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
             "gc_shard_vector_index requires at least one active data file",
