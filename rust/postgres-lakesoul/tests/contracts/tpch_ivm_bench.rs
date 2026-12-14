@@ -390,9 +390,7 @@ async fn tpch_ivm_refresh_benchmark() -> Result<()> {
                     continue;
                 }
                 run_query(
-                    &h.lake,
-                    h.management(),
-                    &h.lake_namespace,
+                    h,
                     query,
                     rounds,
                     warmup,
@@ -409,9 +407,7 @@ async fn tpch_ivm_refresh_benchmark() -> Result<()> {
 }
 
 async fn run_query(
-    client: &Client,
-    management: &SessionContext,
-    namespace: &str,
+    harness: &support::Harness,
     query: &BenchQuery,
     rounds: usize,
     warmup: usize,
@@ -419,6 +415,9 @@ async fn run_query(
     linenumber_base: usize,
     scale: &str,
 ) -> Result<()> {
+    let client = &harness.lake;
+    let management = harness.management();
+    let namespace = &harness.lake_namespace;
     // Workload files carry a {{SF}} scale placeholder (Q11's threshold).
     let select = query.select.replace("{{SF}}", scale);
     let query = &BenchQuery {
@@ -466,6 +465,7 @@ async fn run_query(
         .batch_execute("SET lakesoul.ivm.enabled = on")
         .await?;
     verify(client, query, &inc, &full).await?;
+    ensure_incremental(harness, query, &inc).await?;
     eprintln!("tpch-ivm {}: bootstrap={:.1}ms", query.name, ms(bootstrap));
     let mut incremental = Vec::with_capacity(rounds);
     let mut full_refresh = Vec::with_capacity(rounds);
@@ -504,6 +504,7 @@ async fn run_query(
             .await?;
 
         verify(client, query, &inc, &full).await?;
+        ensure_incremental(harness, query, &inc).await?;
         let after = target_rows(client, query, &full).await?;
         ensure!(
             before != after,
@@ -752,28 +753,21 @@ async fn apply_delta(
             "INSERT OR REPLACE INTO {lake}.lineitem              SELECT o.o_orderkey, 1 AS l_partkey, 1 AS l_suppkey, 900 + row_number() OVER (ORDER BY d.o_orderkey),                     10.00, 1000.00, 0.06, 0.02, 'R', 'F',                     DATE '1994-03-01' AS l_shipdate, DATE '1994-03-01' AS l_commitdate, DATE '1994-03-01' AS l_receiptdate,                     'DELIVER IN PERSON', 'AIR', 'bench'              FROM (SELECT l_orderkey AS o_orderkey FROM {lake}.lineitem                    GROUP BY l_orderkey HAVING sum(l_quantity) < 100                    ORDER BY l_orderkey LIMIT 1) o              CROSS JOIN (SELECT o_orderkey FROM {lake}.orders LIMIT {rows}) d"
         )],
         Delta::PartsuppForestCanada => vec![
+            // Add a fresh Canada supplier rather than relying on the
+            // generated data still having a supplier without a qualifying
+            // forest partsupp; a new s_name always changes Q20's result.
+            format!(
+                "INSERT OR REPLACE INTO {lake}.supplier \
+                 SELECT 900000000 + {round}, 'bench-canada-{round}', 'bench address', \
+                        n.n_nationkey, '000-000-0000', 1000.00, 'bench' \
+                 FROM {lake}.nation n WHERE n.n_name = 'CANADA'"
+            ),
             format!(
                 "INSERT OR REPLACE INTO {lake}.partsupp \
-                 SELECT p.p_partkey, s.s_suppkey, 100000, 1.00, 'bench' \
+                 SELECT p.p_partkey, 900000000 + {round}, 100000, 1.00, 'bench' \
                  FROM (SELECT p_partkey FROM {lake}.part \
                        WHERE p_name LIKE 'forest%' \
-                         AND p_partkey % 7 = {round_index} % 7 LIMIT 1) p \
-                 CROSS JOIN (SELECT s.s_suppkey FROM {lake}.supplier s \
-                             JOIN {lake}.nation n ON n.n_nationkey = s.s_nationkey \
-                             WHERE n.n_name = 'CANADA' \
-                               AND NOT EXISTS ( \
-                                 SELECT 1 FROM {lake}.partsupp ps2 \
-                                 JOIN {lake}.part p2 ON p2.p_partkey = ps2.ps_partkey \
-                                 WHERE ps2.ps_suppkey = s.s_suppkey \
-                                   AND p2.p_name LIKE 'forest%' \
-                                   AND ps2.ps_availqty > ( \
-                                     SELECT 0.5 * sum(l2.l_quantity) \
-                                     FROM {lake}.lineitem l2 \
-                                     WHERE l2.l_partkey = ps2.ps_partkey \
-                                       AND l2.l_suppkey = ps2.ps_suppkey \
-                                       AND l2.l_shipdate >= DATE '1994-01-01' \
-                                       AND l2.l_shipdate < DATE '1995-01-01')) \
-                             LIMIT 1) s"
+                       ORDER BY p_partkey LIMIT 1 OFFSET {round_index}) p"
             ),
             format!(
                 "INSERT OR REPLACE INTO {lake}.lineitem \
@@ -786,8 +780,7 @@ async fn apply_delta(
                         DATE '1994-06-03' AS l_receiptdate, \
                         'DELIVER IN PERSON', 'AIR', 'bench' \
                  FROM {lake}.partsupp ps \
-                 WHERE ps.ps_availqty = 100000 \
-                   AND ps.ps_partkey % 7 = {round_index} % 7"
+                 WHERE ps.ps_suppkey = 900000000 + {round}"
             ),
         ],
         Delta::OrdersWithWaitingLines => vec![
@@ -940,6 +933,29 @@ async fn verify(
             query.name
         );
     }
+    Ok(())
+}
+
+/// Fail the benchmark when the query's incremental target (or one of its
+/// derived steps) is a Tier-2 full-recompute fallback: those numbers would
+/// measure a full recompute instead of incremental maintenance.
+async fn ensure_incremental(
+    harness: &support::Harness,
+    query: &BenchQuery,
+    inc: &str,
+) -> Result<()> {
+    let prefix = format!("{inc}__");
+    let fallbacks = harness
+        .ivm_fallbacks()
+        .await?
+        .into_iter()
+        .filter(|(name, _)| name == inc || name.starts_with(&prefix))
+        .collect::<Vec<_>>();
+    ensure!(
+        fallbacks.is_empty(),
+        "{}: the benchmark target fell back to full recompute: {fallbacks:?}",
+        query.name
+    );
     Ok(())
 }
 

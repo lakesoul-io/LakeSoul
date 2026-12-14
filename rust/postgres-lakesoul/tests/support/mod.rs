@@ -339,6 +339,33 @@ impl Harness {
         &self.state.meta
     }
 
+    /// The IVM views in this suite's namespace that use the Tier-2 fallback
+    /// (full recompute) instead of incremental maintenance.
+    pub async fn ivm_fallbacks(&self) -> Result<Vec<(String, String)>> {
+        let pool = self.state.meta.pooled_client();
+        let client = {
+            let guard = pool.lock().await;
+            guard.clone()
+        };
+        let rows = client
+            .query(
+                "select t.table_name, coalesce(v.spec->>'reason', '')
+                 from ivm.views v
+                 join table_info t on t.table_id = v.view_id
+                 where t.table_namespace = $1
+                   and v.spec->>'kind' = 'fallback'
+                 order by t.table_name",
+                lakesoul_metadata::QueryType::RO,
+                &[&self.lake_namespace],
+            )
+            .await
+            .map_err(|error| anyhow!("list IVM fallback views: {error}"))?;
+        Ok(rows
+            .iter()
+            .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+            .collect())
+    }
+
     async fn shutdown(self) -> CleanupOutcome {
         let Harness {
             lake,
