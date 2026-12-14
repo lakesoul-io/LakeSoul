@@ -76,11 +76,10 @@ catalog.create_table(
 
 `vector_maintenance_mode=balanced` 的表会由 worker 自动执行：
 
-- **显式局部维护开关**：hot split / small merge / 边界 reassign / balance-aware rebalance 的实现与开关保留在代码里（见下方 worker 环境变量表），但**默认维护路径不调用**它们；balanced 表的默认 CONSOLIDATE 是下一条的同代折叠；
+- **没有 split/merge/reassign 开关**：已发布的维护路径只做同代合并（折叠 / encoded-run 替换）与按漂移触发的整 shard 重训；cluster 级 split、merge、边界 reassign 不在其中，也没有任何环境变量能触发它们；
 - **局部重构（默认路径，CONSOLIDATE 的默认行为）**：`vector_index_maintenance=deferred` 的表由 worker 发布带 source proof 的索引；凡收到 delta posting 的 cluster，worker 会把它当前的 posting + 新向量（应用 durable mutation）折叠成**一份新的 v0 base segment**，在同一 generation 内原子替换该 cluster 的 layout。一次发布把本轮所有被折叠的 cluster 打进同一个 pack 对象；没有 delta 的 cluster 保持原段不动，所以维护成本与**变更行数**成正比、与 shard 大小无关。不需要任何开关；
-- **整 shard 重训只用于全局漂移**：deferred + balanced 且配置了正 `shard_max_delta_ratio` 的表，只有 shard 级比例被超过时才重训全部 centroid（阈值是比例、与数据量无关），局部漂移由同一 claim 内的 local rewrite 处理；不需要额外开关，表属性已表达意图；写路径不做任何索引构建。worker 的折叠范围由“该 cluster 是否收到 delta”决定（见[维护页](upsert-compaction.md) 4.6）；`--max-segments-per-cluster`（profile 预设：online 8 / maintenance 2）只影响显式 merge/split 的宽度；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）只作用于 **Python 增量构建路径**的 cluster 段数上界，不是查询侧限制。显式重建必须保持 active 文件列表的 data commit 顺序（builder 按列表顺序分配 source rank、rank 越大越新，重排序会让旧版本压过新版本并使 recall 下降）；
+- **整 shard 重训只用于全局漂移**：deferred + balanced 且配置了正 `shard_max_delta_ratio` 的表，只有 shard 级比例被超过时才重训全部 centroid（阈值是比例、与数据量无关），局部漂移由同一 claim 内的 local rewrite 处理；不需要额外开关，表属性已表达意图；写路径不做任何索引构建。worker 的折叠范围由“该 cluster 是否收到 delta”决定（见[维护页](upsert-compaction.md) 4.6）；`--max-segments-per-cluster`（profile 预设：online 8 / maintenance 2）是每个 cluster 的段数阈值，超过后 maintenance profile 才准入合并；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）只作用于 **Python 增量构建路径**的 cluster 段数上界，不是查询侧限制。显式重建必须保持 active 文件列表的 data commit 顺序（builder 按列表顺序分配 source rank、rank 越大越新，重排序会让旧版本压过新版本并使 recall 下降）；
 - **周期性全量重训（保证长时间 upsert 质量）**：局部折叠会让基于 delta 段的漂移信号永远为 0，因此 worker 改用 durable mutation 链作为信号——链中的 entry 恰好是“自上次重训以来变更的 key”，且局部折叠**不会**清链。当 `变更行数 / 存活行数 > shard_max_delta_ratio`（默认 0.1）时，对该 shard 做全量重训（重新 k-means、新 generation 原子切换；同时应用 mutation、清空链、重置对象布局）。重训节奏因此随**变更比例**而非绝对行数缩放：10 万行、每轮 2% 变更约 5 轮一次；100 万行、每轮 0.2% 变更约 50 轮一次。切换是原子的，查询在切换前继续读旧 generation。
-- `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` 与 `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` 默认都是 `0`（关闭），只是运维显式开启的“复用当前 centroid 的纯布局 repack”实验开关；balanced 表的对象数由同代折叠 + GC 控制，不依赖 repack；
 - **GC**：回收旧 generation 的 pack/segment/staging 对象与不再被任何 commit 引用的 selector。
 
 ### 为已有表启用向量维护

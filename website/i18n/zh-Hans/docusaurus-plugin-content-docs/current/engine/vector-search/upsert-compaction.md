@@ -342,9 +342,7 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
 |---|---|---|
 | `Insert`：追加到最近 posting | 写路径追加数据文件；catch-up 为未覆盖文件写 delta 段（写路径本身不建索引） | 是 |
 | `Delete`：version map / 墓碑 | durable mutation 链 + 查询期可见性掩码；物理丢弃发生在折叠或重训时 | 是 |
-| `Split`：posting 过长一分为二 | `split_cluster`：最远点初始化 + Lloyd 迭代，要求平衡比 `min/max ≥ 0.4`（最多 2048 次单点搬迁）；`LAKESOUL_VECTOR_CLUSTER_SPLIT=1` 显式触发 | 否（显式开关） |
-| `Merge`：与最近 posting 合并 | 只合并**最近质心对**，且两个 cluster 的行数都不超过 shard 平均 × 比例（`LAKESOUL_VECTOR_MERGE_MAX_RATIO`）；新质心为加权均值；`LAKESOUL_VECTOR_CLUSTER_MERGE=1` | 否（显式开关） |
-| `Reassign`：NPA 两条必要条件 | `cluster_maintenance.rs` 实现 Eq1/Eq2：旧 posting 中"仍可能以旧质心最近"的向量、邻居 posting 中"可能被新质心反超"的向量才进入检查；只重编码这部分边界向量 | 否（显式开关） |
+| `Split` / `Merge` / `Reassign` | **不属于已发布的维护路径**：cluster 级 split/merge/reassign 原型已移除，质心归属只能通过整 shard 重训（4.4 节）或 `REINDEX TABLE` 改变 | 否 |
 | 局部重编码（local rebuilding） | 同代折叠：把收到 delta 的 cluster 重编码成新的 v0 段，**不改质心** | 是（balanced 默认） |
 | version map / block controller | 不可变段对象 + `index_commit(generation, version)` 的 CAS + `index_read_lease` + 原子布局替换 | 是 |
 | 全局重建兜底 | 按 mutation 链比例触发整 shard 重训（新 generation） | 是 |
@@ -355,7 +353,7 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
 2. **我们是 append-only + LSM 风格的 delta**。论文插入直接进 posting，不存在"段越积越多"的问题；我们必须把 delta 收敛，否则 segK 随写入轮次增长。
 3. **全局漂移的兜底不同**。论文靠持续的 LIRE 让质心贴合分布；我们在折叠之外用"mutation 链比例 → 新 generation 重训"兜底（第 4.4 节）。
 
-因此：**LIRE 是完整协议，本文的"同代折叠"是它在不可变对象存储上的默认子集**；需要改变 cluster 的划分或数量时，才使用显式的 split / merge / reassign 开关（它们会改写 selector 与 cluster 归属，代价明显高于折叠）。
+因此：**LIRE 是完整协议，我们发布的实现保留的是它在不可变对象存储上的同代合并子集**；质心归属本身只能通过整 shard 重训（4.4 节）改变，没有原地 split/merge/reassign 路径。
 
 > 参考：Xu et al., *SPFresh: Incremental In-Place Update for Billion-Scale Vector Search*, SOSP 2023（[ACM DL](https://dl.acm.org/doi/10.1145/3600006.3613166)、[arXiv:2410.14452](https://arxiv.org/abs/2410.14452)）。
 
@@ -384,10 +382,11 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
 
 | 上限 | 默认 | 含义 |
 |---|---:|---|
-| 每 publication 的 cluster 数 | 64 | 一次发布最多折叠 64 个 cluster；`LAKESOUL_VECTOR_CLUSTER_REWRITE_BATCH` 可覆盖 |
-| 每 claim 的 publication 数 | 8 | 一个 claim 最多连发 8 轮；`LAKESOUL_VECTOR_CLUSTER_REWRITE_PUBLICATIONS` 可覆盖 |
-| 每 claim 输入字节 | 256 MiB | 累计读入的段字节上限，超了本轮停止 |
-| 每个 cluster 的折叠结果 | 1 段 | 没有“合并宽度”概念：一次把该 cluster 的全部 delta 折进 base |
+| 每 claim 的 shard 数（`maintenance` profile） | 8 | 有界 encoded-run 合并每个 claim 最多访问 8 个 shard 前缀 |
+| 每 claim 的 encoded run 数 | 4 | 硬性准入预算；每个 run 是一个 cluster 的 delta 栈，被替换成 1 个段 |
+| 每次同 cut 发布的 run 数 | 4 | worker 默认（`consolidation_runs_per_publication`）；更大的批次仍只发布一个 commit |
+| 每个 run 的预算 | 32 MiB 输入/输出、32k 行、4 MiB key | 单个 run 必须落在预算内，否则顺延到下一个 claim |
+| claim 截止时间 | 20 s | 到截止时间停止准入；已准入的上传/发布继续完成 |
 
 剩余债务不会丢：claim 的 report 记录 `remaining` / `deferred_shards`，下一个 claim 继续。
 

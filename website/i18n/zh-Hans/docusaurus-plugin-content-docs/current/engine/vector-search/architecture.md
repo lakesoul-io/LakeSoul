@@ -421,9 +421,9 @@ balanced 表由维护 worker 做局部合并：把同一 cluster 的 base 与多
 6. 以**原子布局替换**发布：只替换被触达 cluster 的段列表，**未触达的 cluster 仍指向原段**；
 7. 旧段不立即删除，等代切换 + 读租约 + grace 之后由 GC 回收。
 
-触发是 **claim 驱动**的：维护窗口的 worker 认领到带 `CONSOLIDATE` 的 claim 后，把本轮 `delta_vectors > 0` 的 cluster 作为候选（按 delta 数量降序）；每 publication 最多折叠 64 个 cluster、每 claim 最多 8 次 publication、累计输入 ≤256 MiB，超出的留到下一次 claim。`--trigger-consolidation` 可按当前版本人工排队一轮。没有 delta 的 cluster 与数据文件都不动。
+合并是 **claim 驱动**的：维护窗口的 worker 认领到带 `CONSOLIDATE` 的 claim 后执行。`maintenance` profile 把 claim 花在有界的 encoded-run 替换上（每 claim 最多 8 个 shard、4 个 run、20 s 截止；每个 run 受 32 MiB / 32k 行预算约束）；没有 profile 的旧 worker 路径在本地折叠 `delta_vectors > 0` 的 cluster。`--trigger-consolidation` 可按当前版本人工排队一轮。没有 delta 的 cluster 与数据文件都不动。
 
-> hot split / small merge / balance-aware reassign 的代码保留在 `lakesoul-vector`，但**默认维护流程不调用**；生产路径以同代折叠为准。需要改变质心分布时走 9.4 的重训。
+> cluster 的 split / merge / 边界 reassign 以及自动 generation repack **不属于已发布的维护路径**。需要改变质心分布本身时，走 9.4 的重训（或 `REINDEX TABLE`）。
 
 ### 9.4 何时需要整 shard 重训（新 generation）
 
@@ -431,7 +431,6 @@ balanced 表由维护 worker 做局部合并：把同一 cluster 的 base 与多
 |---|---|---|---|
 | balanced 表比例重训 | 自上次重训以来变更主键数 / 存活主键数 > `shard_max_delta_ratio`（默认 0.1，0 关闭） | 全 shard 重训：重读 active 文件、重新 k-means、新 generation、清空 mutation 链 | 修正全局漂移；局部合并不清空链，信号不会丢 |
 | 非 balanced 表 per-cluster | 任一 cluster `delta/base > max_delta_ratio`（默认 1.0） | 全 shard rebuild | 只在补建/显式构建路径上评估 |
-| 对象膨胀（显式构建路径） | generation 内 `version > LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS`（默认 8）或 mutation 记录超限 | encoded repack：同 codebook 打包、应用 mutation、generation+1 | balanced 表改由折叠 + GC 控制对象数 |
 | 运维显式 | `REINDEX TABLE` / `rebuild_vector_index()` | 重训并立即发布 | 不等 worker，适合线上即时修复 |
 
 ### 9.5 三种“重写”的区别
@@ -439,7 +438,6 @@ balanced 表由维护 worker 做局部合并：把同一 cluster 的 base 与多
 | 类型 | 是否重新训练 | generation | 代价 | 用途 |
 |---|---|---|---|---|
 | 局部折叠（LIRE） | 否，同 codebook | 不变 | 低（只重写被触达 cluster） | 合并段、应用 mutation、把 segK 压回常数级 |
-| encoded repack | 否 | +1（显式构建路径） | 低（只重写对象） | 同 codebook 打包、让旧代可 GC、控制对象数 |
 | 重训（rebuild） | 是，重新 k-means + 重新量化 | +1 | 高（读全 shard 数据） | 漂移修复、质量下降、配置变更、mutation 链过长 |
 
 1000 轮 SIFT 长跑（10 万 → 60 万行）实测：重训 46 次（约每 21 轮一次），周期显式 GC 把索引桶压到 240–880 MB 平台；数字与复现方法见[性能基准](benchmarks.md)。
@@ -548,7 +546,7 @@ table.search_batch(
 - 补建只读未覆盖文件，不重写历史；源覆盖证明让它可以重复执行、并发执行、崩溃后重试；
 - 同代局部折叠只替换被触达 cluster 的段，并把一轮的所有折叠打进一个 pack，降低对象数与写放大；
 - 用 mutation 链比例触发重训，避免局部折叠把漂移信号吃掉；重训代价随变更比例而非数据量增长；
-- 分批折叠：只重写收到 delta 的 cluster，每 publication 最多 64 个 cluster、每 claim 最多 8 次 publication、累计输入 ≤256 MiB，保证单个 claim 在租约内完成；
+- 有界合并：`maintenance` profile 每 claim 最多跨 8 个 shard 替换 4 个 encoded run，每个 run 受 32 MiB / 32k 行预算约束；旧的折叠路径只重写收到 delta 的 cluster，保证单个 claim 在租约内完成；
 - GC 只回收 keep+grace 之前的旧代对象，selector 无 commit 引用时才回收；自动回收受历史预算限制，长跑需显式 GC 兜底。
 
 ## 12. 实测与调优速查

@@ -342,9 +342,7 @@ Our implementation keeps LIRE's full toolbox, but **its default path is a simpli
 |---|---|---|
 | `Insert`: append to the nearest posting | The write path appends data files; catch-up writes delta segments for uncovered files (the write path itself builds no index) | Yes |
 | `Delete`: version map / tombstone | Durable mutation chain + query-time visibility mask; physical removal happens during folding or retraining | Yes |
-| `Split`: split an oversized posting | `split_cluster`: farthest-point initialisation + Lloyd iterations, requiring a balance ratio `min/max ≥ 0.4` (at most 2048 single-point moves); triggered by `LAKESOUL_VECTOR_CLUSTER_SPLIT=1` | No (explicit switch) |
-| `Merge`: merge with the nearest posting | Merges only the **closest centroid pair**, and only when both clusters are at or below the shard average × a ratio (`LAKESOUL_VECTOR_MERGE_MAX_RATIO`); the new centroid is the weighted mean; `LAKESOUL_VECTOR_CLUSTER_MERGE=1` | No (explicit switch) |
-| `Reassign`: two NPA necessary conditions | `cluster_maintenance.rs` implements Eq1/Eq2: only vectors in the old posting that may still be closest to the old centroid, and vectors in neighbouring postings that a new centroid may have overtaken, need a check; only those boundary vectors are re-encoded | No (explicit switch) |
+| `Split` / `Merge` / `Reassign` | Not part of the shipped maintenance path: the cluster-level split/merge/reassign prototype was removed, so centroid membership only changes through a full retrain (§4.4) or `REINDEX TABLE` | No |
 | Local rebuilding | Same-generation folding: clusters that received deltas are re-encoded into a new v0 segment **without retraining centroids** | Yes (balanced default) |
 | version map / block controller | Immutable segment objects + `index_commit(generation, version)` CAS + `index_read_lease` + atomic layout replacement | Yes |
 | Global-rebuild backstop | Full-shard retrain on the mutation-chain ratio (new generation) | Yes |
@@ -355,7 +353,7 @@ Three differences explain why our default path differs from the paper:
 2. **We are append-only with LSM-style deltas.** The paper inserts straight into a posting and never accumulates segments; we must converge deltas or segK grows with every write round.
 3. **The global-drift backstop differs.** The paper relies on continuous LIRE to keep centroids aligned with the distribution; besides folding we rely on "mutation-chain ratio → new-generation retrain" (section 4.4).
 
-So: **LIRE is the full protocol, and our same-generation folding is its default subset on immutable object storage.** Only when the clustering itself must change do we use the explicit split / merge / reassign switches (they rewrite the selector and cluster membership, and cost noticeably more than folding).
+So: **LIRE is the full protocol, and our shipped implementation keeps its same-generation consolidation subset on immutable object storage.** Centroid membership itself changes only through a full retrain (§4.4), never through in-place split/merge/reassign.
 
 > Reference: Xu et al., *SPFresh: Incremental In-Place Update for Billion-Scale Vector Search*, SOSP 2023 ([ACM DL](https://dl.acm.org/doi/10.1145/3600006.3613166), [arXiv:2410.14452](https://arxiv.org/abs/2410.14452)).
 
@@ -384,10 +382,11 @@ A claim folds in **batches** and leaves the remainder for the next claim, so eve
 
 | Cap | Default | Meaning |
 |---|---:|---|
-| Clusters per publication | 64 | At most 64 clusters are folded into one publication; override with `LAKESOUL_VECTOR_CLUSTER_REWRITE_BATCH` |
-| Publications per claim | 8 | A claim publishes at most 8 rounds; override with `LAKESOUL_VECTOR_CLUSTER_REWRITE_PUBLICATIONS` |
-| Input bytes per claim | 256 MiB | Cumulative bytes of segments read; the claim stops once exceeded |
-| Result per cluster | 1 segment | There is no "merge width": one fold absorbs every delta the cluster has |
+| Shards per claim (`maintenance` profile) | 8 | Bounded encoded-run consolidation visits at most 8 shard prefixes per claim |
+| Encoded runs per claim | 4 | Hard admission budget; each run is one cluster's delta stack replaced by one segment |
+| Runs per same-cut publication | 4 | Worker default (`consolidation_runs_per_publication`); a larger batch still publishes one commit |
+| Per-run budget | 32 MiB input/output, 32k rows, 4 MiB keys | One run must fit this budget or it is deferred to the next claim |
+| Claim deadline | 20 s | Admission stops at the deadline; an admitted upload/publication drains |
 
 Debt is never lost: the claim report records `remaining` / `deferred_shards` and the next claim continues.
 

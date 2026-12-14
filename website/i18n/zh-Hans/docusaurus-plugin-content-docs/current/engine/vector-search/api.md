@@ -158,7 +158,7 @@ table.rebuild_vector_index(
 
 重建期间查询服务不受影响：新 generation 原子发布，reader 在解析到新 commit 时切换；旧 generation 由 GC 回收。
 
-`rebuild_vector_index` 会捕获 `IndexSourceSnapshot` source proof，并记录 canonical `covered_files`：因此 rebuild 之后的 repack、GC 与 derived layout 维护都能继续工作；它使用 `get_data_files_by_table_id()` 的 active 文件集（不是仅新文件或旧 coverage），与 worker 自动 rebuild 的数据源一致。
+`rebuild_vector_index` 会捕获 `IndexSourceSnapshot` source proof，并记录 canonical `covered_files`：因此 rebuild 之后的 registry GC 与 derived layout 维护都能继续工作；它使用 `get_data_files_by_table_id()` 的 active 文件集（不是仅新文件或旧 coverage），与 worker 自动 rebuild 的数据源一致。
 
 RBAC 部署中，该显式重建会发布 verified 向量元数据，因此必须以元数据表 owner 或 `BYPASSRLS` 服务角色执行；租户 session 会收到明确的 "metadata owner or a BYPASSRLS service role" 错误。见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
 
@@ -400,9 +400,11 @@ rows = df.collect().to_arrow()
 
 **balanced 表自动维护**：表属性 `vector_maintenance_mode=balanced` 时，worker 自动执行：
 
-- balance-aware rebalance：hot cluster > 2×avg → split，small cluster < 0.5×avg → merge，成对发布并保持 nlist；
-- repack：generation 内 `version > LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS`（默认 8）→ 打包为 1 pack/shard、应用 mutation、generation+1；
-- GC：回收旧 generation 对象和不再被 commit 引用的 selector。
+- 同代合并：在当前 generation 内折叠/替换 delta 段，查询不会读到无限增长的 delta 栈（`maintenance` profile 用有界的 encoded-run 替换，旧的 worker 路径在本地折叠被触达的 cluster）；
+- 漂移重训：自上次重训以来变更的 key 超过 `shard_max_delta_ratio`（默认 0.1）时，整 shard 重训并原子切换到新 generation；
+- GC：通过 registry 回收已被证明发布退役的对象（见下方分页 GC 命令）。
+
+cluster 的 split / merge / 边界 reassign 以及自动 generation repack **不属于已发布的维护路径**；需要改变质心分布时走上面的重训（或 `REINDEX TABLE`）。
 
 **worker CLI**（`lakesoul vector_maintenance`）：
 
@@ -422,18 +424,10 @@ lakesoul vector_maintenance --table-id <id> --gc-vector-index-pages \
   --gc-cursor-file /tmp/vector-gc.json --object-store-options options.json
 ```
 
-**显式维护开关**（env）：
+**维护诊断**（env）：
 
 | 变量 | 作用 |
 |---|---|
-| `LAKESOUL_VECTOR_CLUSTER_SPLIT=1` | 显式 split 维护 |
-| `LAKESOUL_VECTOR_CLUSTER_MERGE=1` | 显式 merge 维护 |
-| `LAKESOUL_VECTOR_CLUSTER_REASSIGN=1` | 边界向量 reassign（保持 nlist） |
-| `LAKESOUL_VECTOR_CLUSTER_REBALANCE=1` | 成对 split/merge rebalance |
-| `LAKESOUL_VECTOR_CLUSTER_REPACK=1` | generation repack |
-| `LAKESOUL_VECTOR_CLUSTER_REWRITE=1` | worker 接管 cluster 局部维护 |
-| `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` / `LAKESOUL_VECTOR_MERGE_MAX_RATIO` | 相对 shard 平均大小的比例门槛，默认 0（不限制） |
-| `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` | 自动 repack 的 version 阈值，默认 8，0 关闭 |
 | `LAKESOUL_VECTOR_WORKER_TRACE=1` | 打印维护决策/提交轨迹 |
 
 **查询诊断**：

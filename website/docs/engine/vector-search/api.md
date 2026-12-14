@@ -162,7 +162,7 @@ table.rebuild_vector_index(
 
 Queries are unaffected during a rebuild: the new generation is published atomically and readers switch when they resolve the new commit; the old generation is reclaimed by GC.
 
-`rebuild_vector_index` captures an `IndexSourceSnapshot` source proof and records the canonical `covered_files`: repack, GC and derived layout maintenance therefore keep working after a rebuild; it uses the active file set from `get_data_files_by_table_id()` (not just new files or the old coverage), matching the data source of a worker auto-rebuild.
+`rebuild_vector_index` captures an `IndexSourceSnapshot` source proof and records the canonical `covered_files`: registry-backed GC and derived layout maintenance therefore keep working after a rebuild; it uses the active file set from `get_data_files_by_table_id()` (not just new files or the old coverage), matching the data source of a worker auto-rebuild.
 
 In RBAC deployments this explicit rebuild publishes verified vector metadata, so it must run as the metadata table owner or a `BYPASSRLS` service role; a tenant session receives an explicit "metadata owner or a BYPASSRLS service role" error. See [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
 
@@ -404,9 +404,11 @@ Parameters: `top_k`, `nprobe`, `column` (optional for a single column), `metric`
 
 **Balanced table automatic maintenance**: with the table property `vector_maintenance_mode=balanced`, the worker automatically performs:
 
-- balance-aware rebalance: hot cluster > 2×avg → split, small cluster < 0.5×avg → merge, published in pairs while keeping nlist;
-- repack: within a generation, `version > LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` (default 8) → pack into 1 pack/shard, apply mutations, generation+1;
-- GC: reclaim old-generation objects and selectors no longer referenced by commits.
+- same-generation consolidation: delta segments are folded or replaced inside the current generation so a query never reads an unbounded delta stack (the `maintenance` profile uses bounded encoded-run replacement; the legacy worker path folds the touched clusters locally);
+- drift retraining: when keys changed since the last retrain exceed `shard_max_delta_ratio` (default 0.1), the shard is retrained and atomically switched to a new generation;
+- GC: registry-backed reclamation of the objects that proven publications retired (see the paged GC command below).
+
+Cluster split / merge / boundary reassignment and automatic generation repack are not part of the shipped maintenance path; a centroid-distribution change is handled by the retrain above (or `REINDEX TABLE`).
 
 **Worker CLI** (`lakesoul vector_maintenance`):
 
@@ -426,18 +428,10 @@ lakesoul vector_maintenance --table-id <id> --gc-vector-index-pages \
   --gc-cursor-file /tmp/vector-gc.json --object-store-options options.json
 ```
 
-**Explicit maintenance switches** (env):
+**Maintenance diagnostics** (env):
 
 | Variable | Effect |
 |---|---|
-| `LAKESOUL_VECTOR_CLUSTER_SPLIT=1` | Explicit split maintenance |
-| `LAKESOUL_VECTOR_CLUSTER_MERGE=1` | Explicit merge maintenance |
-| `LAKESOUL_VECTOR_CLUSTER_REASSIGN=1` | Boundary-vector reassign (keeps nlist) |
-| `LAKESOUL_VECTOR_CLUSTER_REBALANCE=1` | Paired split/merge rebalance |
-| `LAKESOUL_VECTOR_CLUSTER_REPACK=1` | Generation repack |
-| `LAKESOUL_VECTOR_CLUSTER_REWRITE=1` | Worker takes over cluster-local maintenance |
-| `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` / `LAKESOUL_VECTOR_MERGE_MAX_RATIO` | Ratio against the shard average, default 0 (unlimited) |
-| `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` | Version threshold for automatic repack, default 8, 0 disables |
 | `LAKESOUL_VECTOR_WORKER_TRACE=1` | Print maintenance decisions/commit traces |
 
 **Query diagnostics**:

@@ -409,9 +409,9 @@ For balanced tables the maintenance worker folds a cluster's base and delta segm
 6. Publish by **atomic layout replacement**: only the touched clusters' segment lists change, **untouched clusters keep their old segments**;
 7. Old segments are not deleted immediately; they wait for a generation switch + read-lease release + grace, then GC reclaims them.
 
-Folding is **claim-driven**: a maintenance-window worker reclaims a claim carrying `CONSOLIDATE` and folds the clusters with `delta_vectors > 0` (highest delta count first); at most 64 clusters per publication, 8 publications per claim and 256 MiB of input per claim, with the remainder left for the next claim. `--trigger-consolidation` queues one round for the current version. Clusters without deltas and data files stay untouched.
+Consolidation is **claim-driven**: a maintenance-window worker reclaims a claim carrying `CONSOLIDATE`. The `maintenance` profile spends the claim on bounded encoded-run replacement (at most 8 shards, 4 encoded runs, and a 20 s deadline per claim; each run is bounded by 32 MiB/32k rows); the legacy worker path (no profile) folds the clusters with `delta_vectors > 0` locally. `--trigger-consolidation` queues one round for the current version. Clusters without deltas and data files stay untouched.
 
-> The hot-split / small-merge / balance-aware reassign code is present in `lakesoul-vector`, but **the default maintenance flow does not call it**; production relies on same-generation folding. When centroid distribution must change, use the retrain path in 9.4.
+> Cluster split / merge / boundary reassignment and the automatic generation repack prototype are **not part of the shipped maintenance path**. When the centroid distribution itself must change, use the retrain path in 9.4 (or `REINDEX TABLE`).
 
 ### 9.4 When a full-shard retrain (new generation) is required
 
@@ -419,7 +419,6 @@ Folding is **claim-driven**: a maintenance-window worker reclaims a claim carryi
 |---|---|---|---|
 | balanced-table ratio retrain | keys changed since the last retrain / live keys > `shard_max_delta_ratio` (default 0.1, 0 disables) | full-shard retrain: re-read active files, re-run k-means, new generation, clear the mutation chain | fixes global drift; local folding keeps the chain, so the signal survives |
 | non-balanced per-cluster | any cluster `delta/base > max_delta_ratio` (default 1.0) | full-shard rebuild | evaluated on the catch-up/explicit-build path only |
-| object growth (explicit-build path) | within a generation `version > LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` (default 8) or too many mutation records | encoded repack: pack under the same codebook, apply mutations, generation+1 | balanced tables bound object count via folding + GC instead |
 | explicit operations | `REINDEX TABLE` / `rebuild_vector_index()` | retrain and publish immediately | no worker wait; good for immediate online repair |
 
 ### 9.5 The three kinds of "rewrite"
@@ -427,7 +426,6 @@ Folding is **claim-driven**: a maintenance-window worker reclaims a claim carryi
 | Kind | Retrains? | Generation | Cost | Use |
 |---|---|---|---|---|
 | local fold (LIRE) | No, same codebook | unchanged | Low (only touched clusters are rewritten) | merge segments, apply mutations, keep segK near a constant |
-| encoded repack | No | +1 (explicit-build path) | Low (objects only) | pack under the same codebook, make old generations GC-able, bound object count |
 | retrain (rebuild) | Yes, k-means + requantization | +1 | High (reads all shard data) | drift repair, quality degradation, configuration changes, over-long mutation chains |
 
 In the 1000-round SIFT run (100k → 600k rows) the shard was retrained 46 times (about every 21 rounds), and periodic explicit GC held the index bucket at a 240–880 MB plateau; see [Benchmarks](benchmarks.md) for the numbers and how to reproduce them.
@@ -534,7 +532,7 @@ read shard data → sampled/streaming k-means (nlist centroids)
 - Catch-up reads only uncovered files and never rewrites history; the source proof makes it repeatable, concurrent-safe and crash-retryable;
 - Same-generation local folding replaces only the touched clusters' segments and packs every fold of a round into one object, cutting object count and write amplification;
 - Retraining is triggered by the mutation-chain ratio so local folding cannot swallow the drift signal; the cost scales with the change ratio, not the dataset size;
-- Batched folding: only clusters that received deltas are rewritten, at most 64 clusters per publication, 8 publications per claim and 256 MiB of input, so a claim finishes inside its lease;
+- Bounded consolidation: the `maintenance` profile replaces at most 4 encoded delta runs across 8 shards per claim, and each run is capped at 32 MiB / 32k rows; the legacy fold path rewrites only clusters that received deltas, so a claim finishes inside its lease;
 - GC reclaims old-generation objects only after keep+grace, and a selector only when no commit references it; automatic reclaim is bounded by the history budget, so long runs need explicit GC as a backstop.
 
 ## 12. Measurements and tuning cheat sheet
