@@ -7566,7 +7566,7 @@ async fn global_aggregate_over_correlated_scalar_is_maintained() {
         "INSERT INTO {} SELECT 1 AS id, SUM(l.price) / 7.0 AS promo \
          FROM {} l, {} p \
          WHERE p.pk = l.pk AND p.brand = 'Brand#23' AND p.container = 'MED BOX' \
-           AND l.qty < (SELECT avg(l2.qty) FROM {} l2 WHERE l2.pk = p.pk)",
+           AND l.qty < (SELECT 0.2 * avg(l2.qty) FROM {} l2 WHERE l2.pk = p.pk)",
         mv.table_name, lineitem.table_name, part.table_name, lineitem.table_name
     );
 
@@ -7583,8 +7583,8 @@ async fn global_aggregate_over_correlated_scalar_is_maintained() {
         .append_batch(
             runtime.client(),
             q17_lineitem_batch(&[
-                (1, 1, 1, 10, 100, "insert"),
-                (1, 2, 1, 20, 200, "insert"),
+                (1, 1, 1, 1, 100, "insert"),
+                (1, 2, 1, 10, 200, "insert"),
                 (1, 3, 1, 30, 300, "insert"),
                 (2, 1, 2, 1, 999, "insert"),
             ]),
@@ -7599,12 +7599,12 @@ async fn global_aggregate_over_correlated_scalar_is_maintained() {
         vec![(1, Some(100.0 / 7.0))]
     );
 
-    // The new line lowers part 1's average to 16.25, so its own row (qty 5)
-    // now passes the comparison too.
+    // The new line lowers part 1's average to 10.75 (threshold 2.15), so
+    // its own row (qty 2) now passes the comparison too.
     lineitem
         .append_batch(
             runtime.client(),
-            q17_lineitem_batch(&[(1, 4, 1, 5, 50, "insert")]),
+            q17_lineitem_batch(&[(1, 4, 1, 2, 50, "insert")]),
         )
         .await
         .unwrap();
