@@ -1134,6 +1134,24 @@ struct ClaimExecution {
     advance_source: bool,
 }
 
+/// Whether the worker must acknowledge `CONSOLIDATE` without merging.
+///
+/// The online profile exports `LAKESOUL_VECTOR_DEFER_CONSOLIDATION=1` at
+/// process start; both the legacy local-fold path and the bounded encoded-run
+/// path honour it so write-drain windows never compete with physical merges.
+/// Unset/false keeps the historical behaviour of running consolidation.
+fn defer_consolidation_enabled() -> bool {
+    defer_consolidation_from(
+        std::env::var("LAKESOUL_VECTOR_DEFER_CONSOLIDATION")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn defer_consolidation_from(value: Option<&str>) -> bool {
+    value.map(|value| value != "0").unwrap_or(false)
+}
+
 async fn execute_vector_claim(
     client: MetaDataClientRef,
     claim: &MaintenanceClaim,
@@ -1197,9 +1215,7 @@ async fn execute_vector_claim(
         // this mode the CONSOLIDATE bit is completed without running merges and
         // the catch-up stage below still runs; compaction happens in its own
         // maintenance window (a worker started without this switch).
-        let deferred_consolidation = std::env::var("LAKESOUL_VECTOR_DEFER_CONSOLIDATION")
-            .map(|value| value != "0")
-            .unwrap_or(false);
+        let deferred_consolidation = defer_consolidation_enabled();
         if deferred_consolidation {
             work.report.consolidation_elapsed = started.elapsed();
             work.report.consolidation_admitted_runs = 0;
@@ -1656,19 +1672,43 @@ async fn execute_legacy_vector_claim(
     }
 
     if claim.actions.bits() & MaintenanceActions::CONSOLIDATE.bits() != 0 {
-        stages.consolidated_shards = consolidate_claimed_vector_indexes(
-            client.as_ref(),
-            claim,
-            options,
-            max_segments_per_cluster,
-        )
-        .await?;
-        receipt["vector_consolidation"] = json!({
-            "shards_consolidated": stages.consolidated_shards,
-            "max_segments_per_cluster": max_segments_per_cluster,
-        });
-        if !client.record_maintenance_progress(claim, &receipt).await? {
-            bail!("vector maintenance claim was lost after consolidation")
+        // Write-drain windows (the online profile) export
+        // `LAKESOUL_VECTOR_DEFER_CONSOLIDATION=1`: automatic compaction must
+        // not share the write-path drain lane. The legacy path has no bounded
+        // cursor, so the action is acknowledged without merging, exactly like
+        // the bounded path. An unset switch (the legacy rollout default) keeps
+        // the local fold.
+        let deferred_consolidation = defer_consolidation_enabled();
+        if deferred_consolidation {
+            if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
+                println!(
+                    "VECTOR_CONSOLIDATION_DEFERRED claim_actions={:?}",
+                    claim.actions
+                );
+            }
+            receipt["vector_consolidation"] = json!({
+                "bounded": false,
+                "deferred": true,
+                "max_segments_per_cluster": max_segments_per_cluster,
+            });
+            if !client.record_maintenance_progress(claim, &receipt).await? {
+                bail!("vector maintenance claim was lost after deferred consolidation")
+            }
+        } else {
+            stages.consolidated_shards = consolidate_claimed_vector_indexes(
+                client.as_ref(),
+                claim,
+                options,
+                max_segments_per_cluster,
+            )
+            .await?;
+            receipt["vector_consolidation"] = json!({
+                "shards_consolidated": stages.consolidated_shards,
+                "max_segments_per_cluster": max_segments_per_cluster,
+            });
+            if !client.record_maintenance_progress(claim, &receipt).await? {
+                bail!("vector maintenance claim was lost after consolidation")
+            }
         }
     }
 
@@ -2086,6 +2126,14 @@ mod bounded_scheduler_tests {
         assert_eq!(report.microbatch_waiting, 3);
         assert_eq!(report.microbatch_next_wake, Some(Duration::from_millis(20)));
         assert_eq!(report.claimed, 0);
+    }
+
+    #[test]
+    fn defer_consolidation_switch_parses_profile_values() {
+        assert!(!defer_consolidation_from(None));
+        assert!(!defer_consolidation_from(Some("0")));
+        assert!(defer_consolidation_from(Some("1")));
+        assert!(defer_consolidation_from(Some("true")));
     }
 
     #[test]
