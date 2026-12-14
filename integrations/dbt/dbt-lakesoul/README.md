@@ -36,6 +36,9 @@ First usable version. Supported:
   - `incremental_strategy='merge'` and the default strategy with a simple
     `unique_key`
   - `on_schema_change` `ignore`, `fail` and `append_new_columns`
+  - `grants` config on models, seeds and snapshots (requires an `--rbac`
+    endpoint; grants run after the model commits, outside the transaction,
+    and are issued without a revoke diff because relations are recreated)
   - `--full-refresh`
 
 Explicitly not supported yet:
@@ -44,7 +47,6 @@ Explicitly not supported yet:
 - dbt clone
 - `search_path`-dependent unqualified SQL (use schema-qualified relations)
 - enforced model contracts
-- grants
 - btree or unique indexes
 - table rename (`ALTER TABLE <table> RENAME`); view rename is supported
 - incremental `microbatch`, custom strategies, predicates

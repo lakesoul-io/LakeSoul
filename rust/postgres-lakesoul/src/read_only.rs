@@ -348,7 +348,7 @@ pub(crate) fn rejected_startup_isolation(
 /// `options` startup string. Backslash escaping inside libpq options is not
 /// supported; the GUC values relevant here (isolation level keywords or
 /// their numeric aliases) contain no whitespace.
-fn libpq_option(name: &str, options: &str) -> Option<String> {
+pub(crate) fn libpq_option(name: &str, options: &str) -> Option<String> {
     let mut tokens = options.split_whitespace();
     while let Some(token) = tokens.next() {
         let Some(rest) = token.strip_prefix("-c") else {
@@ -842,6 +842,22 @@ mod tests {
                 "sql: {sql}"
             );
         }
+    }
+
+    #[test]
+    fn libpq_options_extract_search_path() {
+        // psycopg2/dlt form: `-csearch_path=dataset,public`.
+        assert_eq!(
+            libpq_option("search_path", "-csearch_path=marts,public").as_deref(),
+            Some("marts,public")
+        );
+        // Spaced form and case-insensitive name.
+        assert_eq!(
+            libpq_option("search_path", "-c Search_Path=marts").as_deref(),
+            Some("marts")
+        );
+        assert_eq!(libpq_option("search_path", "-cstatement_timeout=5"), None);
+        assert_eq!(libpq_option("search_path", ""), None);
     }
 
     #[tokio::test]

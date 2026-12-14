@@ -86,7 +86,7 @@ public, pg_catalog
 2. `pg_catalog` 在 path 之前，除非 path 显式列出它。
 3. 其余 path 条目按顺序搜索。
 
-path 保存在连接内，不写入 LakeSoul metadata。`SET search_path` 只影响当前连接；新连接重新使用默认 path。
+path 保存在连接内，不写入 LakeSoul metadata。`SET search_path` 只影响当前连接；新连接重新使用默认 path。客户端也可以在启动包中预置：既可传 `search_path` 启动参数，也可写进 libpq 的 `options` 字符串（`-csearch_path=marts,public`，即 psycopg2/dlt 的形式）；该值成为连接的初始 path，`RESET search_path` 恢复的也是它。
 
 ### 各类语句使用的 schema
 

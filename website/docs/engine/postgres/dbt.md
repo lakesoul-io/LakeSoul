@@ -29,6 +29,8 @@ The adapter lives in
   strategy when `unique_key` is simple
 - `on_schema_change`: `ignore`, `fail`, `append_new_columns`
 - `persist_docs` for table and column descriptions
+- `grants` config on models, seeds and snapshots (requires an `--rbac`
+  endpoint; see [Grants](#grants))
 - custom PostgreSQL schemas, including empty-schema creation before models
 - `--full-refresh`
 - `dbt compile`, `dbt parse`, `dbt show`, `dbt debug`
@@ -37,7 +39,7 @@ Not supported yet:
 
 - materialized views
 - enforced contracts
-- grants and indexes
+- indexes
 - table rename (`ALTER TABLE <table> RENAME`); view rename is supported
 - incremental `microbatch`, custom strategies and predicates
 - expressions in `unique_key`
@@ -98,6 +100,20 @@ absent from `table_name_id`, so other engines cannot see them.
   different schema regardless of the connection's path.
 - ACLs, grants and row policies are resolved per `(namespace, schema, table)`,
   so `public.t` and `marts.t` have independent access rules.
+
+### Grants
+
+The `grants` config (`+grants` in `dbt_project.yml`, or per model) is applied
+with one `GRANT` statement per privilege after the model transaction commits,
+because the endpoint refuses `GRANT` inside a transaction block. The commits
+mirror the incremental upsert path: if a grant fails, the model itself is
+already published. Grants are issued directly without a revoke diff: models
+are dropped and recreated, so previous grants never carry over (the same
+assumption dbt-postgres makes with `copy_grants=False`). This requires an
+endpoint started with `--rbac` and a token user; without `--rbac` the
+endpoint refuses `GRANT` and the run fails. Schema-level privileges for
+post-hooks (`GRANT USAGE ON SCHEMA ...`) use the endpoint's schema ACLs; see
+[Catalog and schemas](catalog.md#schema-ddl).
 
 ## How models are built
 
