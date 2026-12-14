@@ -51,99 +51,6 @@ pub use read_lease::{
 /// Maximum number of publish attempts per commit.
 pub const COMMIT_RETRIES: usize = 3;
 
-/// DDL for the index control-plane tables.
-///
-/// Canonical copy lives in `script/meta_init.sql`; this constant lets tests
-/// and tools bootstrap a database without applying the full metadata schema.
-pub const CREATE_TABLES_SQL: &str = r#"
-create table if not exists index_shard
-(
-    shard_id     bigserial primary key,
-    kind         text not null,
-    index_prefix text not null,
-    unique (kind, index_prefix)
-);
-
-create table if not exists index_commit
-(
-    commit_id     bigserial primary key,
-    shard_id      bigint      not null references index_shard (shard_id) on delete cascade,
-    generation    bigint      not null,
-    version       bigint      not null,
-    header        bytea       not null,
-    segments      jsonb       not null default '[]'::jsonb,
-    mutation_head text,
-    mutation_records integer   not null default 0,
-    created_at    timestamptz not null default now(),
-    superseded_at timestamptz,
-    unique (shard_id, generation, version)
-);
-
-alter table index_commit add column if not exists mutation_head text;
-alter table index_commit add column if not exists mutation_records integer not null default 0;
-
--- A vector commit records its shard-level file coverage once here instead of
--- repeating the list inside every segment descriptor. NULL keeps the legacy
--- per-segment behaviour for commits (and index kinds) that never populate it.
-alter table index_commit add column if not exists covered_files jsonb;
-
-
-create index if not exists index_commit_shard_key_index
-    on index_commit (shard_id, generation desc, version desc);
-
-create table if not exists index_lease
-(
-    lease_id    uuid primary key,
-    shard_id    bigint      not null references index_shard (shard_id) on delete cascade,
-    generation  bigint      not null,
-    version     bigint      not null,
-    owner       text        not null,
-    acquired_at timestamptz not null default now(),
-    expires_at  timestamptz not null
-);
-
-create index if not exists index_lease_expiry_index
-    on index_lease (shard_id, expires_at);
-
--- Request read leases deliberately have no foreign key to index_shard or
--- index_commit: logical drop may remove both while an active request still
--- needs their immutable objects.
-create table if not exists index_read_lease
-(
-    lease_id     uuid        not null,
-    kind         text        not null,
-    index_prefix text        not null,
-    shard_id     bigint      not null,
-    commit_id    bigint      not null,
-    generation   bigint      not null,
-    version      bigint      not null,
-    owner        text        not null,
-    data_files   text[]      not null default '{}',
-    acquired_at  timestamptz not null default clock_timestamp(),
-    expires_at   timestamptz not null,
-    primary key (lease_id, kind, index_prefix)
-);
-alter table index_read_lease add column if not exists data_files text[] not null default '{}';
-create index if not exists index_read_lease_expiry_index
-    on index_read_lease (kind, index_prefix, expires_at);
-
--- Tombstones written by drop-index.  A stale writer that still carries the
--- old table property must not recreate a shard while the drop is running;
--- the row is removed once the physical cleanup has finished.
-create table if not exists index_drop
-(
-    kind         text not null,
-    index_prefix text not null,
-    dropped_at   timestamptz not null default now(),
-    reason       text,
-    primary key (kind, index_prefix)
-);
-
-alter table index_drop add column if not exists drop_id uuid;
-alter table index_drop add column if not exists state text not null default 'tombstoned';
-alter table index_drop add column if not exists updated_at timestamptz not null default now();
-"#;
-
 /// One artifact referenced by an index commit.
 ///
 /// Defined in `lakesoul-common` so index kind crates can implement it
@@ -1503,7 +1410,9 @@ impl<S: CatalogSegment> IndexCatalog<S> {
 
 #[path = "vector_object_gc.rs"]
 mod object_gc;
-pub use object_gc::{RetiredVectorObject, VectorObjectRetirementBatch};
+pub use object_gc::{
+    RetiredVectorObject, VectorGcAdmissionOwner, VectorObjectRetirementBatch,
+};
 
 /// Vector-specific analysis on top of the generic catalog.
 impl IndexCatalog<VectorSegmentEntry> {

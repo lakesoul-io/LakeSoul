@@ -15,9 +15,10 @@
 //!   a default, appended at the end;
 //! * `ALTER [COLUMN] name [SET DATA] TYPE type`: a lossless widening;
 //! * `ALTER [COLUMN] name DROP NOT NULL` on a non-key column;
-//! * `SET (option = value, ...)` / `RESET (option, ...)` for the writer-tuning
-//!   options that do not change the physical layout; `SET` only where a
-//!   writer applies them (the Vortex layout of vector index columns).
+//! * `SET (option = value, ...)` / `RESET (option, ...)` for supported table
+//!   options that leave the physical layout intact, including the Vortex
+//!   writer options and `SET (vector_index_maintenance = 'deferred')` to opt
+//!   an existing vector index into balanced maintenance.
 //!
 //! Everything else is refused before metadata is touched, with `0A000` unless
 //! PostgreSQL has a more specific SQLSTATE. Several actions in one statement
@@ -49,6 +50,7 @@ use lakesoul_datafusion::vector_index::{
     VECTOR_INDEX_AVAILABLE_KEY, VECTOR_INDEX_COLUMNS_KEY, VECTOR_INDEX_EPOCH_KEY,
     parse_vector_index_columns, vector_index_epoch,
 };
+use lakesoul_datafusion::vector_maintenance::balanced_visibility_supported;
 use lakesoul_io::file_format::PhysicalFormat;
 use lakesoul_metadata::{
     LakeSoulMetaDataError, MetaDataClientRef, QueryType, TableDefinitionUpdate,
@@ -71,13 +73,13 @@ const SERIALIZATION_FAILURE: &str = "40001";
 const UNDEFINED_TABLE: &str = "42P01";
 const INTERNAL_ERROR: &str = "XX000";
 
-/// Options `SET (...)`/`RESET (...)` may change: writer tuning only. Every
-/// other option `CREATE TABLE` accepts decides how existing data is laid out
-/// or read, so changing it would misread the files already written.
+/// Options `ALTER TABLE` may change without altering how existing data files
+/// are laid out or read. Vector maintenance is an opt-in for a declared index.
 const MUTABLE_OPTIONS: &[&str] = &[
     "vortex_row_block_size",
     "vortex_data_block_target_bytes",
     "index_maintenance",
+    "vector_index_maintenance",
     "vector_index_columns",
     "text_index_columns",
 ];
@@ -295,6 +297,13 @@ fn option_change(entry: &SqlOption) -> PgWireResult<(String, Option<String>)> {
     let name = key.value.to_lowercase();
     check_mutable_option(&name)?;
     if matches!(value, Expr::Value(literal) if literal.value == Value::Null) {
+        if name == "vector_index_maintenance" {
+            return Err(feature_not_supported(
+                "ALTER TABLE can enable vector_index_maintenance with SET \
+                 (vector_index_maintenance = 'deferred')"
+                    .to_string(),
+            ));
+        }
         return Ok((name, None));
     }
     let (name, value) = table_option(entry)?;
@@ -455,6 +464,7 @@ pub(crate) fn plan_alter(
     let original_properties = properties.clone();
     let mut schema: Schema = current.clone();
     let mut notices = Vec::new();
+    let mut enable_vector_maintenance = false;
     for action in actions {
         match action {
             AlterAction::AddColumn {
@@ -529,6 +539,10 @@ pub(crate) fn plan_alter(
             }
             AlterAction::Options(changes) => {
                 for (key, value) in changes {
+                    if key == "vector_index_maintenance" {
+                        enable_vector_maintenance = true;
+                        continue;
+                    }
                     match value {
                         Some(value) => {
                             check_option_takes_effect(table, key, |name| {
@@ -572,37 +586,80 @@ pub(crate) fn plan_alter(
              SELECT lakesoul_drop_vector_index(...) so index files are cleaned up"
         )));
     }
-    if vector_changed && let Some(raw) = &vector_after {
-        let Some(canonical) = crate::index_ddl::canonical_index_property(
+    if (vector_changed || enable_vector_maintenance)
+        && let Some(raw) = &vector_after
+    {
+        let canonical = crate::index_ddl::canonical_index_property(
             table,
             VECTOR_INDEX_COLUMNS_KEY,
             raw,
             &schema,
             &layout.primary_keys,
         )?
-        else {
+        .ok_or_else(|| {
+            if vector_changed {
+                feature_not_supported(format!(
+                    "ALTER TABLE on \"{table}\" cannot remove vector_index_columns: use \
+                     SELECT lakesoul_drop_vector_index(...) so index files are cleaned up"
+                ))
+            } else {
+                feature_not_supported(format!(
+                    "ALTER TABLE on \"{table}\" requires at least one declared vector index"
+                ))
+            }
+        })?;
+        if vector_changed {
+            properties.insert(
+                VECTOR_INDEX_COLUMNS_KEY.to_string(),
+                serde_json::Value::String(crate::index_ddl::inherit_index_names(
+                    &canonical,
+                    vector_before.as_deref(),
+                )),
+            );
+        }
+    }
+    let maintenance_changed = if enable_vector_maintenance {
+        if vector_after.is_none() {
             return Err(feature_not_supported(format!(
-                "ALTER TABLE on \"{table}\" cannot remove vector_index_columns: use \
-                 SELECT lakesoul_drop_vector_index(...) so index files are cleaned up"
+                "ALTER TABLE on \"{table}\" requires vector_index_columns to enable vector maintenance"
             )));
-        };
-        properties.insert(
-            VECTOR_INDEX_COLUMNS_KEY.to_string(),
-            serde_json::Value::String(crate::index_ddl::inherit_index_names(
-                &canonical,
-                vector_before.as_deref(),
-            )),
-        );
-        let next =
-            vector_index_epoch(&serde_json::to_string(&properties).unwrap_or_default())
-                + 1;
+        }
+        if !balanced_visibility_supported(&serde_json::to_string(&properties).unwrap()) {
+            return Err(feature_not_supported(format!(
+                "ALTER TABLE on \"{table}\" requires a non-CDC table to enable balanced vector maintenance"
+            )));
+        }
+        let maintenance = [
+            ("vector_index_maintenance", "deferred"),
+            ("vector_maintenance_mode", "balanced"),
+        ];
+        let changed = maintenance.iter().any(|(key, value)| {
+            properties.get(*key).and_then(|current| current.as_str()) != Some(*value)
+        });
+        for (key, value) in maintenance {
+            properties
+                .insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
+        }
+        changed
+    } else {
+        false
+    };
+    if vector_changed || maintenance_changed {
+        let next = vector_index_epoch(&table_info.properties)
+            .checked_add(1)
+            .filter(|epoch| i64::try_from(*epoch).is_ok())
+            .ok_or_else(|| {
+                user_error(
+                    INVALID_TABLE_DEFINITION,
+                    "vector_index_epoch exhausted".to_owned(),
+                )
+            })?;
         properties.insert(
             VECTOR_INDEX_EPOCH_KEY.to_string(),
             serde_json::Value::Number(next.into()),
         );
-        // `ALTER TABLE SET` only declares the new index; it does not build
-        // it.  Keep the planner on the exact ordered scan until `REINDEX`
-        // (or a deferred-runner build) marks the declaration available.
+        // The worker builds a source proof for this epoch. Until a matching
+        // index is available, queries use the exact ordered scan.
         properties.insert(
             VECTOR_INDEX_AVAILABLE_KEY.to_string(),
             serde_json::Value::Bool(false),
@@ -1172,6 +1229,59 @@ mod tests {
             rewrite_reset_options("ALTER TABLE t RESET (vortex_data_block_target_bytes)")
                 .unwrap();
         assert!(plan_on(&vector_table(), &reset).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn enable_vector_maintenance_on_an_existing_index() {
+        let mut info = vector_with_properties(serde_json::json!({
+            "index_maintenance": "deferred",
+            "vector_index_epoch": 7,
+            "vector_index_available": true,
+        }));
+        let sql = "ALTER TABLE t SET (vector_index_maintenance = 'DEFERRED')";
+        let before: serde_json::Value = serde_json::from_str(&info.properties).unwrap();
+        let (update, _) = plan_on(&info, sql).unwrap();
+        assert!(update.schema.is_none());
+        let properties = update.properties.unwrap();
+        assert_eq!(properties["vector_index_maintenance"], "deferred");
+        assert_eq!(properties["vector_maintenance_mode"], "balanced");
+        assert_eq!(properties["vector_index_epoch"], 8);
+        assert_eq!(properties["vector_index_available"], false);
+        assert_eq!(
+            properties["vector_index_columns"],
+            before["vector_index_columns"]
+        );
+        assert_eq!(properties["index_maintenance"], before["index_maintenance"]);
+        assert_eq!(
+            properties["vortex_row_block_size"],
+            before["vortex_row_block_size"]
+        );
+
+        info.properties = properties.to_string();
+        assert!(plan_on(&info, sql).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn enabling_vector_maintenance_validates_options_and_table_definition() {
+        let enable = "ALTER TABLE t SET (vector_index_maintenance = 'deferred')";
+        let cdc = vector_with_properties(serde_json::json!({"use_cdc": true}));
+        let empty =
+            vector_with_properties(serde_json::json!({"vector_index_columns": "[]"}));
+        for table in [base(), empty, cdc] {
+            assert_eq!(code(&plan_on(&table, enable).unwrap_err()), "0A000");
+        }
+        let unsupported = "ALTER TABLE t SET (vector_index_maintenance = 'unsupported')";
+        assert_eq!(
+            code(&plan_on(&vector_table(), unsupported).unwrap_err()),
+            "22023"
+        );
+        let reset =
+            rewrite_reset_options("ALTER TABLE t RESET (vector_index_maintenance)")
+                .unwrap();
+        assert_eq!(
+            code(&plan_on(&vector_table(), &reset).unwrap_err()),
+            "0A000"
+        );
     }
 
     #[test]

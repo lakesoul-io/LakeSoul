@@ -10,6 +10,27 @@ use super::*;
 /// One committed deletion intent claimed by a collector. A generation is never
 /// authority to invent object paths: only this exact filename is eligible.
 #[derive(Debug, Clone)]
+pub struct VectorGcAdmissionOwner {
+    pub table_id: String,
+    pub table_path: String,
+    pub table_properties: serde_json::Value,
+    pub column: String,
+    pub index_epoch: u64,
+}
+
+impl VectorGcAdmissionOwner {
+    pub fn admission(&self) -> VectorGcAdmission<'_> {
+        VectorGcAdmission {
+            table_id: &self.table_id,
+            table_path: &self.table_path,
+            table_properties: &self.table_properties,
+            column: &self.column,
+            index_epoch: self.index_epoch,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct RetiredVectorObject {
     pub index_prefix: String,
     pub filename: String,
@@ -22,6 +43,8 @@ pub struct RetiredVectorObject {
 #[derive(Debug, Clone, Default)]
 pub struct VectorObjectRetirementBatch {
     pub objects_retired: usize,
+    /// A full candidate/claim page means another pass may have more work.
+    pub more_work: bool,
     pub claimed: Vec<RetiredVectorObject>,
 }
 
@@ -31,7 +54,7 @@ pub struct VectorObjectRetirementBatch {
 async fn registry_ready(tx: &tokio_postgres::Transaction<'_>) -> Result<bool> {
     let row = tx.query_one(
         "select exists (select 1 from pg_catalog.pg_class r \
-          join pg_catalog.pg_class native on native.oid='public.table_info'::regclass \
+          join pg_catalog.pg_class native on native.oid=pg_catalog.to_regclass('public.table_info') \
           where r.oid=pg_catalog.to_regclass('public.vector_gc_object_registry') \
             and r.relkind='r' and r.relpersistence='p' and r.relowner=native.relowner \
             and not exists(select 1 from pg_catalog.aclexplode(r.relacl) a \
@@ -62,9 +85,9 @@ async fn registry_ready(tx: &tokio_postgres::Transaction<'_>) -> Result<bool> {
               join pg_catalog.pg_proc f on f.oid=t.tgfoid \
               where not t.tgisinternal and t.tgenabled='O' and f.proowner=native.relowner \
                 and f.prosecdef and f.pronamespace='public'::regnamespace \
-                and ((t.tgrelid='public.index_commit'::regclass \
+                and ((t.tgrelid=pg_catalog.to_regclass('public.index_commit') \
                       and t.tgname='vector_gc_register_commit_refs' and f.proname='vector_gc_commit_guard' and t.tgtype=23) \
-                  or (t.tgrelid='public.index_lease'::regclass \
+                  or (t.tgrelid=pg_catalog.to_regclass('public.index_lease') \
                       and t.tgname='vector_gc_index_lease_fence' and f.proname='vector_gc_lease_guard' and t.tgtype=7) \
                   or (t.tgrelid=r.oid and t.tgname='vector_gc_registry_lifecycle' \
                       and f.proname='vector_gc_registry_guard' and t.tgtype=27)))=3)",
@@ -82,45 +105,94 @@ fn exact_segment_key(name: &str) -> bool {
 }
 
 impl IndexCatalog<VectorSegmentEntry> {
-    /// Install only the vector-object ledger/publication fence. Existing Native
-    /// schema, permissions and lock order are not changed. Explicit owner setup
-    /// is required; collectors never install/repair the protocol implicitly.
-    pub async fn install_vector_gc_registry(&self) -> Result<()> {
+    /// Return whether the provisioned vector-GC registry and its publication
+    /// fences are ready for use. This is intentionally read-only: production
+    /// binaries must not install or repair metadata schema at runtime.
+    pub async fn vector_gc_registry_ready(&self) -> Result<bool> {
         if self.core.kind != IndexKind::Vector {
             return Err(vector_replacement_conflict(
-                "vector GC installation requires vector catalog",
+                "vector GC readiness requires vector catalog",
+            ));
+        }
+        let pool = self.core.client.lock().await.primary_only();
+        let mut conn = pool.get(QueryType::RW).await?;
+        let tx = conn.transaction().await?;
+        let ready = registry_ready(&tx).await?;
+        tx.commit().await?;
+        Ok(ready)
+    }
+
+    /// Discover the current table/source-proof owner for one vector shard.
+    /// This is read-only and returns no admission for legacy, incomplete,
+    /// ambiguous, or stale proofs. Retirement revalidates these fields in its
+    /// own transaction before tombstoning any filename.
+    pub async fn discover_vector_gc_admission(
+        &self,
+        index_prefix: &str,
+    ) -> Result<Option<VectorGcAdmissionOwner>> {
+        if self.core.kind != IndexKind::Vector {
+            return Err(vector_replacement_conflict(
+                "vector GC admission requires vector catalog",
             ));
         }
         self.core.ensure_tables().await?;
         let pool = self.core.client.lock().await.primary_only();
-        let mut conn = pool.get(QueryType::RW).await?;
-        let tx = conn.transaction().await?;
-        let trusted: bool = tx
-            .query_one(
-                "select exists(select 1 from pg_catalog.pg_class native \
-              join pg_catalog.pg_roles role on role.rolname=current_user \
-              where native.oid='public.table_info'::regclass \
-                and (role.rolsuper or native.relowner=role.oid))",
-                &[],
+        let rows = pool
+            .query(
+                "select p.proof,p.table_id,p.partition_desc,p.column_name,p.bucket_id, \
+                    p.source_partition_version,p.index_epoch,p.schema_identity,p.codebook_id, \
+                    p.protocol_version,p.visibility_complete,t.table_id as current_table_id, \
+                    t.table_path as current_table_path,t.properties::jsonb as current_properties \
+                 from public.table_info t \
+                 join index_shard s on s.kind='vector' and s.index_prefix=$1 \
+                 join lateral (select commit_id,superseded_at from index_commit \
+                     where shard_id=s.shard_id order by generation desc,version desc limit 1) c on true \
+                 join public.index_source_snapshot p on p.commit_id=c.commit_id and p.table_id=t.table_id \
+                 where c.superseded_at is null and p.visibility_complete \
+                   and p.protocol_version=$2 and p.table_id=t.table_id limit 2",
+                QueryType::RW,
+                &[&index_prefix, &crate::index_source::INDEX_SOURCE_PROTOCOL_VERSION],
             )
-            .await?
-            .try_get(0)?;
-        if !trusted {
-            return Err(vector_replacement_conflict(
-                "vector GC installation requires the metadata owner",
-            ));
+            .await?;
+        if rows.len() != 1 {
+            return Ok(None);
         }
-        tx.batch_execute(include_str!(
-            "../../../script/metadata-migrations/V4000007__vector_gc_registry.sql"
-        ))
-        .await?;
-        if !registry_ready(&tx).await? {
-            return Err(vector_replacement_conflict(
-                "vector GC registry/fence did not pass owner validation",
-            ));
+        let row = &rows[0];
+        let proof = match crate::index_source::decode_proof(row) {
+            Ok(proof) => proof,
+            Err(_) => return Ok(None),
+        };
+        let table_id: String = row.try_get("current_table_id")?;
+        let table_path: String = row.try_get("current_table_path")?;
+        let table_properties: serde_json::Value = row.try_get("current_properties")?;
+        let column: String = row.try_get("column_name")?;
+        let index_epoch: i64 = row.try_get("index_epoch")?;
+        let Ok(epoch) = u64::try_from(index_epoch) else {
+            return Ok(None);
+        };
+        let canonical_path = crate::index_source::canonical_source_path(&table_path)?;
+        let prefix_matches = match proof.index_prefix() {
+            Ok(proof_prefix) => proof_prefix == index_prefix,
+            Err(_) => false,
+        };
+        if proof.validate().is_err()
+            || proof.table_id != table_id
+            || proof.table_path != canonical_path.trim_end_matches('/')
+            || proof.table_properties != table_properties
+            || proof.column != column
+            || proof.index_epoch != index_epoch
+            || !proof.visibility_complete
+            || !prefix_matches
+        {
+            return Ok(None);
         }
-        tx.commit().await?;
-        Ok(())
+        Ok(Some(VectorGcAdmissionOwner {
+            table_id,
+            table_path,
+            table_properties,
+            column,
+            index_epoch: epoch,
+        }))
     }
 
     /// Mark exact proven objects from old generations, then claim ready intents.
@@ -282,6 +354,10 @@ impl IndexCatalog<VectorSegmentEntry> {
             let max_bytes: i64 = row.try_get(2)?;
             let source_commit_id: i64 = row.try_get(3)?;
             let source_generation: i64 = row.try_get(4)?;
+            // Packed references carry a byte range in the catalog
+            // (`pack_x.seg#<off>:<len>`) while the registry fences object
+            // names, so normalize to the stored object name.
+            let filename = filename.split('#').next().unwrap_or(&filename).to_owned();
             if !exact_segment_key(&filename) || min_bytes <= 0 || min_bytes != max_bytes {
                 return Err(vector_replacement_conflict(
                     "retired vector object identity/size is invalid or ambiguous",
@@ -333,6 +409,7 @@ impl IndexCatalog<VectorSegmentEntry> {
             &[&prefix,&expected.table_id,&expected.table_path,expected.table_properties,&expected.column,&epoch,&retained,
               &limit,&token,&delete_lease.as_secs_f64(),&protected],
         ).await?;
+        batch.more_work = rows.len() >= max_objects;
         for row in rows {
             let filename: String = row.try_get(0)?;
             let bytes: i64 = row.try_get(1)?;

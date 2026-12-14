@@ -10,7 +10,7 @@
 //! would publish. It does not touch an object store or the catalog.
 //!
 //! Run with:
-//! `cargo test -p lakesoul-vector --test cluster_maintenance_cost -- --ignored --nocapture`
+//! `cargo -q test --profile test-fast -p lakesoul-vector --test vector_contracts -- cluster_maintenance_cost:: --ignored --nocapture`
 
 use std::sync::Arc;
 use std::time::Instant;

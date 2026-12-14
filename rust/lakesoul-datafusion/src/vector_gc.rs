@@ -10,7 +10,6 @@ use std::time::Duration;
 use lakesoul_common::IndexKind;
 use lakesoul_io::index::prefix::canonical_index_prefix;
 use lakesoul_metadata::MetaDataClientRef;
-use lakesoul_metadata::index_catalog::VectorGcAdmission;
 use lakesoul_metadata::index_source::canonical_source_path;
 use rootcause::bail;
 use serde::{Deserialize, Serialize};
@@ -326,8 +325,14 @@ pub async fn sweep_vector_index_pages(
             ..Default::default()
         });
     }
-    if max_pages > 100 || max_shards > 16 || max_objects_per_shard > 4096 {
-        bail!("manual vector GC bounds exceeded (pages<=100, shards<=16, objects<=4096)");
+    if !client
+        .vector_index_catalog()
+        .vector_gc_registry_ready()
+        .await?
+    {
+        bail!(
+            "vector GC registry/fences are missing or not owner-secured; deletion deferred"
+        );
     }
     let targets = collect_gc_targets(&client, cursor.table_id.as_deref()).await?;
     if targets.is_empty() {
@@ -396,13 +401,6 @@ pub async fn sweep_vector_index_pages(
             &target.prefix,
             Duration::from_secs(grace),
             target.keep_generations,
-            &VectorGcAdmission {
-                table_id: &target.table_id,
-                table_path: &target.table_path,
-                table_properties: &target.properties,
-                column: &target.column,
-                index_epoch: target.index_epoch,
-            },
             cursor
                 .object_cursors
                 .get(&target.prefix)

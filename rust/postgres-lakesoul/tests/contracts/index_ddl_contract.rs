@@ -188,6 +188,42 @@ async fn index_ddl_creates_and_rebuilds() -> Result<()> {
                 .batch_execute("REINDEX TABLE index_ddl_alter")
                 .await?;
 
+            // Enable the vector worker for the existing declaration through
+            // the PostgreSQL endpoint. Verify metadata and query fallback.
+            let identity = h.table_identity("index_ddl_alter").await?;
+            let properties = || async {
+                let row = h
+                    .reference
+                    .query_one(
+                        "SELECT properties FROM public.table_info WHERE table_id = $1",
+                        &[&identity.table_id],
+                    )
+                    .await?;
+                Ok::<serde_json::Value, anyhow::Error>(row.try_get(0)?)
+            };
+            let before = properties().await?;
+            ensure!(before.get("vector_maintenance_mode").is_none());
+            let enable = "ALTER TABLE index_ddl_alter SET (vector_index_maintenance = 'deferred')";
+            h.lake.execute(enable, &[]).await?;
+            let enabled = properties().await?;
+            ensure!(enabled["vector_index_maintenance"] == "deferred");
+            ensure!(enabled["vector_maintenance_mode"] == "balanced");
+            ensure!(enabled["vector_index_columns"] == before["vector_index_columns"]);
+            ensure!(enabled["vector_index_available"] == false);
+            let epoch_before = before["vector_index_epoch"].as_u64().expect("existing epoch");
+            ensure!(enabled["vector_index_epoch"].as_u64() == Some(epoch_before + 1));
+            h.lake.execute(enable, &[]).await?;
+            ensure!(properties().await? == enabled, "enabling twice is idempotent");
+            let exact = h
+                .lake
+                .query_one(
+                    "SELECT id FROM index_ddl_alter \
+                     ORDER BY v <-> '[1,0,0,0]'::vector(4) LIMIT 1",
+                    &[],
+                )
+                .await?;
+            ensure!(exact.get::<_, i64>(0) == 1, "query before the worker publishes a proof");
+
             h.lake
                 .batch_execute(
                     "CREATE TABLE index_ddl_deferred_index (\

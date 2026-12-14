@@ -164,17 +164,10 @@ pub async fn gc_shard_now<S: CatalogSegment, F: Fn(&str) -> bool>(
     keep_file: &F,
 ) -> Result<IndexGcReport> {
     if catalog.kind() == lakesoul_common::IndexKind::Vector {
-        return crate::vector_gc_engine::gc_shard_now(
-            store,
-            catalog,
-            prefix,
-            grace,
-            keep_generations,
-            keep_file,
-        )
-        .await;
+        return Err(rootcause::report!(
+            "direct vector GC is disabled; use registry-backed vector GC"
+        ));
     }
-
     Ok(catalog
         .with_gc_cleanup(prefix, grace, keep_generations, |plan| async move {
             let mut report = IndexGcReport {

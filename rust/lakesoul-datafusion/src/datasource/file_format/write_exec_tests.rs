@@ -375,7 +375,7 @@ fn index_failure_is_not_reported_as_a_commit_failure() {
             &["index_type=\"vector\""],
         ),
         None,
-        "the deferred write path no longer records an inline vector index build:\n{rendered}"
+        "the deferred write path does not record a vector index build:\n{rendered}"
     );
 }
 

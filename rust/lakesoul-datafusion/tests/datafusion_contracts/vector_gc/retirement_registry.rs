@@ -11,9 +11,9 @@
 //! rejection), not the later delete claim/ACK path.
 //!
 //! Covered:
-//! 1. install twice is idempotent; native vector commits register live rows; a
-//!    proven retirement leaves a pinned retired generation alone and retires it
-//!    after the exact pin is released.
+//! 1. the provisioned registry and owner-only fences are present; native vector
+//!    commits register live rows. A proven retirement leaves a pinned retired
+//!    generation alone and retires it after the exact pin is released.
 //! 2. a retired filename cannot be resurrected via the catalog (new source
 //!    proof, expected current) nor by an old-binary direct `index_commit`
 //!    INSERT; the registry tombstone remains.
@@ -40,7 +40,6 @@ use lakesoul_metadata::transfusion::DataFileInfo;
 use lakesoul_metadata::{MetaDataClient, MetaDataClientRef, QueryType};
 use lakesoul_metadata_proto::entity::TableInfo;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 
 use super::{create_table_with_properties, publish_proven_generations, segment};
 
@@ -49,24 +48,57 @@ const LEGAL_ADMISSION_OLD: &str = "cluster_0000_0002_admission_old.seg";
 const LEGAL_UNPROVEN_OLD: &str = "cluster_0000_0003_unproven.seg";
 const LEGAL_NEW_LIVE: &str = "cluster_0000_0004_new_live.seg";
 
-static REGISTRY_INSTALL: Mutex<bool> = Mutex::const_new(false);
-
-/// Install the owner-only registry/fence exactly once per test binary and
-/// prove that a second explicit installation is a no-op.
-async fn ensure_registry(client: &MetaDataClientRef) {
-    let mut installed = REGISTRY_INSTALL.lock().await;
-    if !*installed {
-        let catalog = client.vector_index_catalog();
-        catalog
-            .install_vector_gc_registry()
-            .await
-            .expect("install vector GC registry/fence");
-        catalog
-            .install_vector_gc_registry()
-            .await
-            .expect("install vector GC registry/fence twice");
-        *installed = true;
-    }
+async fn assert_registry_provisioned(client: &MetaDataClientRef) {
+    let pool = client.pooled_client().lock().await.clone();
+    let conn = pool.get(QueryType::RW).await.expect("metadata connection");
+    let row = conn
+        .query_one(
+            "select registry.relowner = native.relowner,
+                    not exists (
+                        select 1 from pg_catalog.aclexplode(registry.relacl) acl
+                        where acl.grantee = 0
+                    ),
+                    (select count(*) from pg_catalog.pg_roles role
+                     where role.rolname in ('base_super_admin_role', 'base_admin_role', 'base_user_role')),
+                    not exists (
+                        select 1 from pg_catalog.pg_roles role
+                        cross join unnest(array['SELECT', 'INSERT', 'UPDATE', 'DELETE',
+                                               'TRUNCATE', 'REFERENCES', 'TRIGGER']) privilege
+                        where role.rolname in ('base_super_admin_role', 'base_admin_role', 'base_user_role')
+                          and pg_catalog.has_table_privilege(role.oid, registry.oid, privilege)
+                    ),
+                    (select count(*) from pg_catalog.pg_trigger trigger
+                     join pg_catalog.pg_proc func on func.oid = trigger.tgfoid
+                     join pg_catalog.pg_namespace ns on ns.oid = func.pronamespace
+                     where not trigger.tgisinternal and trigger.tgenabled = 'O'
+                       and func.prosecdef and func.proowner = native.relowner and ns.nspname = 'public'
+                       and (trigger.tgrelid, trigger.tgname, func.proname) in (
+                           ('public.index_commit'::regclass, 'vector_gc_register_commit_refs', 'vector_gc_commit_guard'),
+                           ('public.index_lease'::regclass, 'vector_gc_index_lease_fence', 'vector_gc_lease_guard'),
+                           (registry.oid, 'vector_gc_registry_lifecycle', 'vector_gc_registry_guard')
+                       ))
+             from pg_catalog.pg_class registry, pg_catalog.pg_class native
+             where registry.oid = 'public.vector_gc_object_registry'::regclass
+               and native.oid = 'public.table_info'::regclass",
+            &[],
+        )
+        .await
+        .expect("the metadata init scripts must provision the GC registry");
+    assert!(
+        row.get::<_, bool>(0),
+        "registry must share the metadata owner"
+    );
+    assert!(row.get::<_, bool>(1), "PUBLIC must not access the registry");
+    assert_eq!(row.get::<_, i64>(2), 3, "run the metadata RBAC initializer");
+    assert!(
+        row.get::<_, bool>(3),
+        "tenant roles must not access the registry"
+    );
+    assert_eq!(
+        row.get::<_, i64>(4),
+        3,
+        "all three owner fences must be installed"
+    );
 }
 
 fn balanced_properties() -> String {
@@ -290,13 +322,13 @@ async fn drop_table(client: &MetaDataClientRef, info: &TableInfo) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. install/live/retirement with pin release.
+// 1. Provisioning, live registration and retirement with pin release.
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn install_is_idempotent_live_registration_and_pin_release_retire_once() {
+async fn provisioned_registry_registers_live_objects_and_pin_release_retires_once() {
     let client = Arc::new(MetaDataClient::from_env().await.expect("metadata client"));
-    ensure_registry(&client).await;
+    assert_registry_provisioned(&client).await;
 
     let root = tempfile::tempdir().expect("temp fixture root");
     let properties = balanced_properties();
@@ -367,7 +399,7 @@ async fn install_is_idempotent_live_registration_and_pin_release_retire_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retired_filename_cannot_resurrect_via_catalog_or_legacy_sql() {
     let client = Arc::new(MetaDataClient::from_env().await.expect("metadata client"));
-    ensure_registry(&client).await;
+    assert_registry_provisioned(&client).await;
 
     let root = tempfile::tempdir().expect("temp fixture root");
     let properties = balanced_properties();
@@ -462,7 +494,7 @@ async fn retired_filename_cannot_resurrect_via_catalog_or_legacy_sql() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_repeatable_read_snapshot_cannot_resurrect_retired_name() {
     let client = Arc::new(MetaDataClient::from_env().await.expect("metadata client"));
-    ensure_registry(&client).await;
+    assert_registry_provisioned(&client).await;
 
     let root = tempfile::tempdir().expect("temp fixture root");
     let properties = balanced_properties();
@@ -562,7 +594,7 @@ async fn stale_repeatable_read_snapshot_cannot_resurrect_retired_name() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registry_tombstone_is_immutable_live_rows_stay_live_and_admission_defers() {
     let client = Arc::new(MetaDataClient::from_env().await.expect("metadata client"));
-    ensure_registry(&client).await;
+    assert_registry_provisioned(&client).await;
 
     let root = tempfile::tempdir().expect("temp fixture root");
     let properties = balanced_properties();

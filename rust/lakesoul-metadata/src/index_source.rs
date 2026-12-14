@@ -23,10 +23,6 @@ use crate::{
     LakeSoulMetaDataError, PooledClient, QueryType, Result, VectorBatchMetadata,
 };
 
-/// Base proof DDL for installation. Apply V4000006 before using the relation.
-pub const CREATE_TABLES_SQL: &str =
-    include_str!("../../../script/metadata-migrations/V4000003__vector_maintenance.sql");
-
 // Bind runtime checks to the native catalog in public. Checking the resolved
 // OIDs as well prevents a temporary or search-path shadow from supplying data.
 macro_rules! secured_vector_relation {
@@ -314,7 +310,7 @@ pub(crate) async fn require_vector_metadata_writer(
     let row = tx.query_one(query, &[]).await?;
     if !row.try_get::<_, bool>(0)? {
         return Err(conflict(
-            "vector metadata requires secured owner installation (migration V4000006)",
+            "vector metadata requires the provisioned owner-only metadata schema (run meta_init.sql and the metadata migration runner)",
         ));
     }
     if !row.try_get::<_, bool>(1)? {
@@ -1333,6 +1329,10 @@ pub(crate) fn decode_proof(row: &Row) -> Result<IndexSourceSnapshot> {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/vector_metadata.rs"]
+mod vector_metadata_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1362,13 +1362,8 @@ mod tests {
         ))
         .await?;
         for ddl in [
-            CREATE_TABLES_SQL,
-            include_str!(
-                "../../../script/metadata-migrations/V4000004__maintenance_queue.sql"
-            ),
-            include_str!(
-                "../../../script/metadata-migrations/V4000006__vector_metadata_security.sql"
-            ),
+            vector_metadata_fixture::source_and_queue_ddl(),
+            vector_metadata_fixture::security_ddl(),
         ] {
             tx.batch_execute(ddl).await?;
         }

@@ -3062,10 +3062,6 @@ mod policy_tests {
         assert!(deferred_worker_owns_index(
             &serde_json::json!({"vector_index_maintenance": "DEFERRED"})
         ));
-        // Legacy `inline` is not worker-owned: it is migrated to deferred.
-        assert!(!deferred_worker_owns_index(
-            &serde_json::json!({"vector_index_maintenance": "inline"})
-        ));
         assert!(!deferred_worker_owns_index(&serde_json::json!({})));
     }
 

@@ -9,17 +9,17 @@ use lakesoul_metadata::error::Result;
 use lakesoul_metadata::maintenance::{
     MaintenanceActions, MaintenanceRequest, enqueue_in_transaction,
 };
-use lakesoul_metadata::{MetaDataClient, QueryType};
+use lakesoul_metadata::{
+    MetaDataClient, PRIMARY_URL_ENV_KEY, PRIMARY_URL_PROP_KEY, QueryType,
+    pg_config_from_env,
+};
 use tokio_postgres::{Client, NoTls, Transaction, error::SqlState};
 use uuid::Uuid;
 
-const PROOF_DDL: &str =
-    include_str!("../../../script/metadata-migrations/V4000003__vector_maintenance.sql");
-const QUEUE_DDL: &str =
-    include_str!("../../../script/metadata-migrations/V4000004__maintenance_queue.sql");
-const SECURITY_DDL: &str = include_str!(
-    "../../../script/metadata-migrations/V4000006__vector_metadata_security.sql"
-);
+#[path = "../support/vector_metadata.rs"]
+mod vector_metadata_fixture;
+use vector_metadata_fixture::{security_ddl, source_and_queue_ddl};
+
 const ADMIN_URL: &str = "LAKESOUL_VECTOR_METADATA_SECURITY_TEST_ADMIN_URL";
 
 fn private_name(label: &str) -> String {
@@ -36,8 +36,7 @@ async fn setup(tx: &Transaction<'_>, schema: &str) -> Result<()> {
          insert into index_commit values (1), (2), (3);"
     ))
     .await?;
-    tx.batch_execute(PROOF_DDL).await?;
-    tx.batch_execute(QUEUE_DDL).await?;
+    tx.batch_execute(source_and_queue_ddl()).await?;
     Ok(())
 }
 
@@ -79,14 +78,14 @@ async fn upgrade_quarantines_legacy_rows_once_and_preserves_nonvector_work() -> 
              values ('first','mixed',7,'pending')",
             &[],
         ).await?;
-        let error = mixed.batch_execute(SECURITY_DDL).await.unwrap_err();
+        let error = mixed.batch_execute(security_ddl()).await.unwrap_err();
         assert_eq!(
             error.code(),
             Some(&SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE)
         );
         mixed.rollback().await?;
     }
-    tx.batch_execute(SECURITY_DDL).await?;
+    tx.batch_execute(security_ddl()).await?;
 
     let row = tx
         .query_one(
@@ -110,7 +109,7 @@ async fn upgrade_quarantines_legacy_rows_once_and_preserves_nonvector_work() -> 
          insert into maintenance_queue(table_id, partition_desc, requested_actions, state)
             values ('first','-5',2,'pending');",
     ).await?;
-    tx.batch_execute(SECURITY_DDL).await?;
+    tx.batch_execute(security_ddl()).await?;
     let row = tx
         .query_one(
             "select visibility_complete, (select count(*) from maintenance_queue)
@@ -131,23 +130,22 @@ async fn upgrade_quarantines_legacy_rows_once_and_preserves_nonvector_work() -> 
         MaintenanceActions::INDEX_CATCHUP,
         0,
     )?;
-    assert!(
-        enqueue_in_transaction(&tx, &request)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("secured owner installation")
-    );
+    assert!(matches!(
+        enqueue_in_transaction(&tx, &request).await,
+        Err(lakesoul_metadata::LakeSoulMetaDataError::CommitConflict(message))
+            if message.contains("provisioned owner-only metadata schema")
+    ));
     tx.rollback().await?;
     Ok(())
 }
 
-async fn privileged_test_connection() -> Result<Option<Client>> {
-    let Ok(url) = std::env::var(ADMIN_URL) else {
-        eprintln!(
-            "set {ADMIN_URL} to a disposable PostgreSQL superuser URL for role coverage"
-        );
-        return Ok(None);
+async fn privileged_test_connection() -> Result<Client> {
+    let url = match std::env::var(ADMIN_URL) {
+        Ok(url) => url,
+        Err(std::env::VarError::NotPresent) => {
+            pg_config_from_env(PRIMARY_URL_PROP_KEY, PRIMARY_URL_ENV_KEY)?
+        }
+        Err(error) => panic!("invalid {ADMIN_URL}: {error}"),
     };
     let (client, connection) = tokio_postgres::connect(&url, NoTls).await?;
     tokio::spawn(async move { connection.await.expect("test PostgreSQL connection") });
@@ -157,21 +155,17 @@ async fn privileged_test_connection() -> Result<Option<Client>> {
             &[],
         )
         .await?;
-    if !role.get::<_, bool>(0) {
-        eprintln!(
-            "{ADMIN_URL} requires a superuser for ownership-transfer and SET ROLE tests"
-        );
-        return Ok(None);
-    }
-    Ok(Some(client))
+    assert!(
+        role.get::<_, bool>(0),
+        "use a disposable PostgreSQL superuser for ownership-transfer and SET ROLE tests, or set {ADMIN_URL}"
+    );
+    Ok(client)
 }
 
 #[tokio::test]
 async fn vector_permissions_follow_native_visibility_and_deny_tenant_writes() -> Result<()>
 {
-    let Some(mut client) = privileged_test_connection().await? else {
-        return Ok(());
-    };
+    let mut client = privileged_test_connection().await?;
     let mut tx = client.transaction().await?;
     let schema = private_name("schema");
     let owner = private_name("owner");
@@ -199,7 +193,7 @@ async fn vector_permissions_follow_native_visibility_and_deny_tenant_writes() ->
         untrusted
             .batch_execute(&format!("set local role {alice}"))
             .await?;
-        let error = untrusted.batch_execute(SECURITY_DDL).await.unwrap_err();
+        let error = untrusted.batch_execute(security_ddl()).await.unwrap_err();
         assert_eq!(error.code(), Some(&SqlState::INSUFFICIENT_PRIVILEGE));
         untrusted.rollback().await?;
     }
@@ -217,7 +211,7 @@ async fn vector_permissions_follow_native_visibility_and_deny_tenant_writes() ->
         untrusted
             .batch_execute(&format!("alter {kind} {object} owner to {alice}"))
             .await?;
-        let error = untrusted.batch_execute(SECURITY_DDL).await.unwrap_err();
+        let error = untrusted.batch_execute(security_ddl()).await.unwrap_err();
         assert!(
             error
                 .as_db_error()
@@ -227,7 +221,7 @@ async fn vector_permissions_follow_native_visibility_and_deny_tenant_writes() ->
     }
     // The installer is the superuser, the actual metadata owner is a NOLOGIN
     // ordinary role, and the vector objects started out owned by the installer.
-    tx.batch_execute(SECURITY_DDL).await?;
+    tx.batch_execute(security_ddl()).await?;
     tx.batch_execute(&format!("set local role {owner}")).await?;
     insert_proofs(&tx).await?;
     tx.batch_execute(

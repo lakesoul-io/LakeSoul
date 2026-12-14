@@ -45,9 +45,19 @@ const BASE_ROWS: usize = 64;
 const ZERO_QUERY: &str = "ARRAY[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]";
 type HitSignature = Vec<(IndexKey, u32, u64, u32)>;
 
-// The snapshot cache has only two slots. Run this binary's fixtures serially
-// so assertions on cold and warm plans are independent of test scheduling.
-static SNAPSHOT_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// Use a fresh snapshot cache for each case so other contract suites cannot
+// evict its cold and warm plans from the two-entry process-wide cache.
+const CHILD: &str = "LAKESOUL_TEST_VECTOR_PENDING_TAIL_CHILD";
+
+fn run_isolated_case(test: &str) -> bool {
+    if std::env::var_os(CHILD).is_some() {
+        return false;
+    }
+    super::run_isolated_test(&format!("vector_pending_tail::{test}"), |command| {
+        command.env(CHILD, "1");
+    });
+    true
+}
 
 struct QueryResult {
     ids: Vec<i64>,
@@ -780,7 +790,11 @@ async fn changed_snapshot_case(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cold_planned_snapshot_survives_changed_data_and_concurrent_consolidation()
 -> Result<()> {
-    let _serial = SNAPSHOT_TEST.lock().await;
+    if run_isolated_case(
+        "cold_planned_snapshot_survives_changed_data_and_concurrent_consolidation",
+    ) {
+        return Ok(());
+    }
     for width in [1, 4] {
         let fixture = Fixture::new().await?;
         let result = changed_snapshot_case(&fixture, width, false).await;
@@ -794,7 +808,11 @@ async fn cold_planned_snapshot_survives_changed_data_and_concurrent_consolidatio
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn warm_planned_snapshot_survives_changed_data_and_concurrent_consolidation()
 -> Result<()> {
-    let _serial = SNAPSHOT_TEST.lock().await;
+    if run_isolated_case(
+        "warm_planned_snapshot_survives_changed_data_and_concurrent_consolidation",
+    ) {
+        return Ok(());
+    }
     for width in [1, 4] {
         let fixture = Fixture::new().await?;
         let result = changed_snapshot_case(&fixture, width, true).await;
@@ -807,7 +825,9 @@ async fn warm_planned_snapshot_survives_changed_data_and_concurrent_consolidatio
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vector_diagnostics_attribute_cold_warm_and_moved_plan() -> Result<()> {
-    let _serial = SNAPSHOT_TEST.lock().await;
+    if run_isolated_case("vector_diagnostics_attribute_cold_warm_and_moved_plan") {
+        return Ok(());
+    }
     let fixture = Fixture::new().await?;
     fixture
         .table
@@ -926,7 +946,11 @@ async fn vector_diagnostics_attribute_cold_warm_and_moved_plan() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_upserts_shadow_base_and_previous_tail_outside_tail_top_k() -> Result<()>
 {
-    let _serial = SNAPSHOT_TEST.lock().await;
+    if run_isolated_case(
+        "repeated_upserts_shadow_base_and_previous_tail_outside_tail_top_k",
+    ) {
+        return Ok(());
+    }
     let fixture = Fixture::new().await?;
     fixture
         .table
@@ -958,7 +982,9 @@ async fn repeated_upserts_shadow_base_and_previous_tail_outside_tail_top_k() -> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_null_tail_vector_excludes_the_old_nearest_key() -> Result<()> {
-    let _serial = SNAPSHOT_TEST.lock().await;
+    if run_isolated_case("explicit_null_tail_vector_excludes_the_old_nearest_key") {
+        return Ok(());
+    }
     let fixture = Fixture::new().await?;
     fixture
         .table
@@ -975,7 +1001,9 @@ async fn explicit_null_tail_vector_excludes_the_old_nearest_key() -> Result<()> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_column_tail_preserves_inherited_vector_via_full_mor() -> Result<()> {
-    let _serial = SNAPSHOT_TEST.lock().await;
+    if run_isolated_case("partial_column_tail_preserves_inherited_vector_via_full_mor") {
+        return Ok(());
+    }
     let fixture = Fixture::new().await?;
     fixture
         .table

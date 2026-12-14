@@ -1237,7 +1237,7 @@ async fn vector_owned_options_preserve_text_defaults_and_shared_defer() -> Resul
             STORED AS LAKESOUL LOCATION '{}'
             OPTIONS ('file_format' 'vortex', 'hashBucketNum' '1',
                      'vector_index_columns' '{inline_config}',
-                     'vector_index_maintenance' 'inline')"#,
+                     'vector_index_maintenance' 'unsupported')"#,
         root.path().join(&inline_name).display(),
     );
     assert!(

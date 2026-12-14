@@ -1098,51 +1098,10 @@ fn gc_shard_vector_index(
             "grace_seconds must be a finite non-negative number",
         ));
     }
-    let store = create_object_store(&store_config)?;
-    let index_prefix = shard_index_prefix(&file_paths, IndexKind::Vector, &vector_column);
-    let dict_prefix = index_prefix.clone();
-    let runtime = Runtime::new().map_err(|error| {
-        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-            "failed to create tokio runtime: {error}"
-        ))
-    })?;
-    let report = runtime.block_on(async move {
-        let client = MetaDataClient::from_env().await.map_err(|error| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "vector index GC requires metadata access: {error}"
-            ))
-        })?;
-        let catalog = client.vector_index_catalog();
-        // Drop this process's snapshot-cache guards so the leases they hold are
-        // released; otherwise a rebuild-then-GC call in one process waits for
-        // the 5-minute lease TTL.
-        lakesoul_datafusion::vector_gc_engine::clear_vector_snapshot_cache();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        lakesoul_datafusion::vector_gc_engine::gc_shard_now(
-            &store,
-            &catalog,
-            &index_prefix,
-            std::time::Duration::from_secs_f64(grace_seconds),
-            keep_generations,
-            &|name: &str| {
-                (name.starts_with("cluster_") || name.starts_with("pack_"))
-                    && name.ends_with(".seg")
-            },
-        )
-        .await
-        .map_err(|error| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "vector index GC failed: {error}"
-            ))
-        })
-    })?;
-    let dict = PyDict::new(py);
-    dict.set_item("index_prefix", dict_prefix)?;
-    dict.set_item("commits_deleted", report.commits_deleted)?;
-    dict.set_item("objects_deleted", report.objects_deleted)?;
-    dict.set_item("bytes_deleted", report.bytes_deleted)?;
-    dict.set_item("orphan_shards_deleted", report.orphan_shards_deleted)?;
-    Ok(dict.into_any().unbind())
+    let _ = (&py, &store_config, &vector_column, keep_generations);
+    Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
+        "direct vector index GC is disabled; use `lakesoul vector_maintenance --gc-vector-index-pages` with a provisioned GC registry",
+    ))
 }
 
 #[cfg(feature = "ci-unify")]

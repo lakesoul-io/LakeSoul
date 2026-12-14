@@ -443,7 +443,7 @@ async fn build_table(
                 else {
                     return Ok(0);
                 };
-                lakesoul_datafusion::index_maintenance::build_pending_indices_for_table_with_options(
+                lakesoul_datafusion::index_maintenance::build_pending_runner_indices_for_table(
                     meta,
                     table_info,
                     object_store_options,

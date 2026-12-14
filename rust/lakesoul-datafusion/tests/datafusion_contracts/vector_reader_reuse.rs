@@ -4,9 +4,8 @@
 
 //! Repeated vector SQL reads after an update reuse the consumer's locator cache.
 //!
-//! This separate test binary sets its cache environment before starting any
-//! runtime. It creates only a UUID-named table in a temporary directory and
-//! never runs global metadata cleanup. Run it against an isolated test database.
+//! The contract starts a fresh copy of this test with its cache settings and
+//! uses a UUID-named table in a temporary directory.
 
 use std::sync::Arc;
 
@@ -108,19 +107,28 @@ async fn query_rows(ctx: &SessionContext, sql: &str) -> Vec<(i64, i64)> {
     rows
 }
 
+const CHILD: &str = "LAKESOUL_TEST_VECTOR_READER_REUSE_CHILD";
+
 #[test]
 fn updated_table_sql_reuses_locator_namespace() {
-    let root = tempfile::tempdir().unwrap();
-    // SAFETY: this is the only test in this binary; no runtime or worker
-    // thread exists until all process-wide cache settings have been supplied.
-    unsafe {
-        std::env::set_var("LAKESOUL_CACHE", "1");
-        std::env::set_var("LAKESOUL_VECTOR_CACHE", "1");
-        std::env::set_var("LAKESOUL_VECTOR_SNAPSHOT_CACHE", "1");
-        std::env::set_var("LAKESOUL_VECTOR_INDEX_ONLY", "1");
-        std::env::set_var("LAKESOUL_CACHE_SIZE", "64MiB");
-        std::env::set_var("LAKESOUL_CACHE_PATH", root.path().join("cache"));
-    }
+    let Some(table_root) = std::env::var_os(CHILD) else {
+        let root = tempfile::tempdir().unwrap();
+        super::run_isolated_test(
+            "vector_reader_reuse::updated_table_sql_reuses_locator_namespace",
+            |command| {
+                command
+                    .env(CHILD, root.path())
+                    .env("LAKESOUL_CACHE", "1")
+                    .env("LAKESOUL_VECTOR_CACHE", "1")
+                    .env("LAKESOUL_VECTOR_SNAPSHOT_CACHE", "1")
+                    .env("LAKESOUL_VECTOR_INDEX_ONLY", "1")
+                    .env("LAKESOUL_CACHE_SIZE", "64MiB")
+                    .env("LAKESOUL_CACHE_PATH", root.path().join("cache"));
+            },
+        );
+        return;
+    };
+    let table_root = std::path::PathBuf::from(table_root);
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -149,7 +157,7 @@ fn updated_table_sql_reuses_locator_namespace() {
                 "gc_enabled": false,
             }])
             .to_string();
-            let location = root.path().join("table");
+            let location = table_root.join("table");
             ctx.sql(&format!(
                 "CREATE EXTERNAL TABLE {table_ref} (\
                     id BIGINT NOT NULL PRIMARY KEY, vec FLOAT[] NOT NULL, \

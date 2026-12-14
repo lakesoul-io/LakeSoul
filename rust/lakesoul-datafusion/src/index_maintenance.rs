@@ -105,7 +105,26 @@ pub fn build_pending_indices_for_table_with_options(
         client,
         table_info,
         object_store_options,
-        true,
+        |_| true,
+    )
+}
+
+/// Build indexes selected by the general `index_runner`. Leave vector indexes
+/// eligible for source-verified maintenance to the vector worker.
+pub fn build_pending_runner_indices_for_table(
+    client: MetaDataClientRef,
+    table_info: TableInfo,
+    object_store_options: SecretMap,
+) -> LocalBoxFuture<'static, Result<usize>> {
+    build_pending_indices_for_table_selected(
+        client,
+        table_info,
+        object_store_options,
+        |table| {
+            let properties = &table.properties;
+            !(crate::vector_maintenance::balanced_policy_enabled(properties)
+                && crate::vector_maintenance::balanced_visibility_supported(properties))
+        },
     )
 }
 
@@ -120,7 +139,7 @@ pub fn build_pending_text_indices_for_table(
         client,
         table_info,
         SecretMap::default(),
-        false,
+        |_| false,
     )
 }
 
@@ -128,7 +147,7 @@ fn build_pending_indices_for_table_selected(
     client: MetaDataClientRef,
     table_info: TableInfo,
     object_store_options: SecretMap,
-    include_vector: bool,
+    include_vector: impl FnOnce(&TableInfo) -> bool + 'static,
 ) -> LocalBoxFuture<'static, Result<usize>> {
     let future: LocalBoxFuture<'static, Result<usize>> = Box::pin(async move {
         let Some(table_info) = client
@@ -138,6 +157,7 @@ fn build_pending_indices_for_table_selected(
         else {
             return Ok(0);
         };
+        let include_vector = include_vector(&table_info);
         build_pending_indices_for_table_impl(
             client,
             table_info,

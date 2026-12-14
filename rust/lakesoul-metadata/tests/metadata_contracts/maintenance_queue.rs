@@ -799,8 +799,16 @@ async fn action_scoped_claims_leave_data_work_pending() -> Result<()> {
             i32::MAX,
         ))
         .await?;
+    // Scope the claim to this test's table: the shared contract database can
+    // contain ready rows from concurrently running maintenance-queue tests.
     let claims = client
-        .claim_maintenance_actions("index-worker", 1, Duration::from_secs(60), indexes)
+        .claim_maintenance_actions_for_table(
+            "index-worker",
+            &info.table_id,
+            1,
+            Duration::from_secs(60),
+            indexes,
+        )
         .await?;
     assert_eq!(claims.len(), 1);
     let claim = &claims[0];

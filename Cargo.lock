@@ -5412,9 +5412,15 @@ dependencies = [
  "clap",
  "lakesoul-build-info",
  "lakesoul-datafusion",
+ "lakesoul-io",
+ "lakesoul-metadata",
  "lakesoul-observability",
  "lakesoul-worker",
  "postgres-lakesoul",
+ "rootcause",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

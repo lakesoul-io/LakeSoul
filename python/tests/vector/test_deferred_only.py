@@ -103,7 +103,7 @@ def test_create_table_rejects_inline_maintenance(tmp_path) -> None:
                 path=f"file://{path}",
                 schema=_batch().schema,
                 primary_keys=["id"],
-                properties={"vector_index_maintenance": "inline"},
+                properties={"vector_index_maintenance": "unsupported"},
                 vector_index=[
                     {"column": "vec", "dim": DIM, "nlist": 4, "total_bits": 7}
                 ],

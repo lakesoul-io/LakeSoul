@@ -1357,7 +1357,13 @@ $$;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO base_super_admin_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO base_admin_role;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO base_user_role;
--- Index ledger tables are shared by vector and text indexes.  Tenant roles
+-- The vector GC registry contains owner/table paths and is also the permanent
+-- non-resurrection fence. It is deliberately not a tenant-facing catalog: only
+-- its metadata-table owner (or a service role with equivalent ownership) may
+-- read or mutate it. This includes base_super_admin_role despite BYPASSRLS.
+REVOKE ALL PRIVILEGES ON TABLE public.vector_gc_object_registry
+    FROM PUBLIC, base_super_admin_role, base_admin_role, base_user_role;
+-- Index ledger tables are shared by vector and text indexes. Tenant roles
 -- keep their table grants because a tenant owns and maintains the text index
 -- of its own tables; the restrictive vector-ledger policies above keep
 -- vector-kind ledger rows service-owned instead of revoking the shared table

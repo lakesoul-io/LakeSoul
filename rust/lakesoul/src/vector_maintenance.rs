@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Durable vector maintenance daemon. No service starts merely by linking the library.
+//! Vector maintenance role for the packaged `lakesoul` executable.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -195,13 +196,21 @@ impl Args {
     }
 }
 
-fn main() {
-    let outcome = run();
+/// Parse and run vector maintenance with the packaged command name.
+pub(crate) fn run_with_args<I, T>(
+    bin_name: &str,
+    args: I,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let args = Args::parse_from(
+        std::iter::once(OsString::from(bin_name)).chain(args.into_iter().map(Into::into)),
+    );
+    let outcome = run(args);
     dump_object_store_accounting();
-    if let Err(error) = outcome {
-        eprintln!("vector maintenance failed: {error}");
-        std::process::exit(1);
-    }
+    outcome.map_err(|error| format!("vector maintenance failed: {error}").into())
 }
 
 /// Prints the object-store request/byte totals when the accounting switch is
@@ -227,8 +236,7 @@ fn dump_object_store_accounting() {
     );
 }
 
-fn run() -> Result<(), rootcause::Report> {
-    let args = Args::parse();
+fn run(args: Args) -> Result<(), rootcause::Report> {
     let config = args.resolve_config()?;
     install_profile_environment(args.profile);
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -265,6 +273,19 @@ fn install_profile_environment(profile: Option<AutoCompactionProfile>) {
     }
 }
 
+/// Fail before creating or updating the cursor when the metadata deletion
+/// fence is missing or failed its trust checks.
+fn require_gc_registry(ready: bool) -> Result<(), rootcause::Report> {
+    if !ready {
+        return Err(rootcause::report!(
+            "status=deferred_registry_unready: vector GC registry/fence is missing or untrusted; \
+             provision the metadata schema (script/metadata_migrate.py migrate) and verify \
+             registry ownership, privileges, and triggers before retrying"
+        ));
+    }
+    Ok(())
+}
+
 async fn run_async(
     args: Args,
     config: VectorWorkerConfig,
@@ -298,6 +319,8 @@ async fn run_async(
                 "explicit vector GC requires --apply-vector-gc"
             ));
         }
+        let catalog = client.vector_index_catalog();
+        require_gc_registry(catalog.vector_gc_registry_ready().await?)?;
         let table_id = args.table_id.as_deref().expect("clap requires --table-id");
         let cursor_path = args
             .gc_cursor_file
@@ -334,6 +357,11 @@ async fn run_async(
                 usize::from(args.gc_page_objects),
             )
             .await?;
+            if page.shards_deferred > 0 {
+                // Distinguish an unavailable metadata fence from normal
+                // deferrals, such as an active reader or contention.
+                require_gc_registry(catalog.vector_gc_registry_ready().await?)?;
+            }
             total.pages_scanned += page.pages_scanned;
             total.shards_scanned += page.shards_scanned;
             total.shards_deferred += page.shards_deferred;
@@ -435,10 +463,16 @@ mod tests {
 
     #[test]
     fn vector_gc_is_explicit_bounded_and_requires_apply_and_cursor() {
-        assert!(Args::try_parse_from(["worker", "--gc-vector-index-pages"]).is_err());
         assert!(
             Args::try_parse_from([
-                "worker",
+                "lakesoul vector_maintenance",
+                "--gc-vector-index-pages"
+            ])
+            .is_err()
+        );
+        assert!(
+            Args::try_parse_from([
+                "lakesoul vector_maintenance",
                 "--gc-vector-index-pages",
                 "--table-id",
                 "table_a",
@@ -449,7 +483,7 @@ mod tests {
             "physical deletion requires a separate apply confirmation"
         );
         let parsed = Args::try_parse_from([
-            "worker",
+            "lakesoul vector_maintenance",
             "--gc-vector-index-pages",
             "--apply-vector-gc",
             "--table-id",
@@ -469,7 +503,7 @@ mod tests {
         assert_eq!(parsed.gc_page_objects, 128);
         assert!(
             Args::try_parse_from([
-                "worker",
+                "lakesoul vector_maintenance",
                 "--gc-vector-index-pages",
                 "--apply-vector-gc",
                 "--table-id",
@@ -484,16 +518,28 @@ mod tests {
     }
 
     #[test]
+    fn vector_gc_has_an_explicit_error_for_an_unready_registry() {
+        let error = require_gc_registry(false).unwrap_err().to_string();
+        assert!(
+            error.contains("status=deferred_registry_unready"),
+            "{error}"
+        );
+        assert!(error.contains("metadata_migrate.py migrate"), "{error}");
+        assert!(require_gc_registry(true).is_ok());
+    }
+
+    #[test]
     fn stats_and_trigger_consolidation_are_explicit_modes() {
-        let default = Args::try_parse_from(["worker"]).unwrap();
+        let default = Args::try_parse_from(["lakesoul vector_maintenance"]).unwrap();
         assert!(!default.stats);
         assert!(!default.trigger_consolidation);
-        let stats = Args::try_parse_from(["worker", "--stats"]).unwrap();
+        let stats =
+            Args::try_parse_from(["lakesoul vector_maintenance", "--stats"]).unwrap();
         assert!(stats.stats);
         assert_eq!(stats.table_id, None);
         assert!(
             Args::try_parse_from([
-                "worker",
+                "lakesoul vector_maintenance",
                 "--trigger-consolidation",
                 "--table-id",
                 "table_a",
@@ -502,17 +548,26 @@ mod tests {
             .trigger_consolidation
         );
         assert!(
-            Args::try_parse_from(["worker", "--trigger-consolidation"]).is_err(),
+            Args::try_parse_from([
+                "lakesoul vector_maintenance",
+                "--trigger-consolidation"
+            ])
+            .is_err(),
             "manual consolidation trigger requires a table id"
         );
         assert_eq!(default.stats_shard_limit, 0);
         assert!(
-            Args::try_parse_from(["worker", "--stats-shard-limit", "8"]).is_err(),
+            Args::try_parse_from([
+                "lakesoul vector_maintenance",
+                "--stats-shard-limit",
+                "8"
+            ])
+            .is_err(),
             "shard statistics require --stats"
         );
         assert_eq!(
             Args::try_parse_from([
-                "worker",
+                "lakesoul vector_maintenance",
                 "--stats",
                 "--table-id",
                 "table_a",
@@ -529,42 +584,54 @@ mod tests {
     #[test]
     fn profile_parsing_accepts_the_two_profiles_and_rejects_unknown_values() {
         assert_eq!(
-            Args::try_parse_from(["worker", "--profile=online"])
+            Args::try_parse_from(["lakesoul vector_maintenance", "--profile=online"])
                 .unwrap()
                 .profile,
             Some(AutoCompactionProfile::Online)
         );
         assert_eq!(
-            Args::try_parse_from(["worker", "--profile", "maintenance"])
-                .unwrap()
-                .profile,
+            Args::try_parse_from([
+                "lakesoul vector_maintenance",
+                "--profile",
+                "maintenance"
+            ])
+            .unwrap()
+            .profile,
             Some(AutoCompactionProfile::Maintenance)
         );
         assert_eq!(
-            Args::try_parse_from(["worker"]).unwrap().profile,
+            Args::try_parse_from(["lakesoul vector_maintenance"])
+                .unwrap()
+                .profile,
             None,
             "no profile means no preset"
         );
-        let error = Args::try_parse_from(["worker", "--profile=offline"]).unwrap_err();
+        let error =
+            Args::try_parse_from(["lakesoul vector_maintenance", "--profile=offline"])
+                .unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
     }
 
     #[test]
     fn profile_expansion_applies_to_the_resolved_worker_config() {
-        let online = Args::try_parse_from(["worker", "--profile=online"])
-            .unwrap()
-            .resolve_config()
-            .unwrap();
+        let online =
+            Args::try_parse_from(["lakesoul vector_maintenance", "--profile=online"])
+                .unwrap()
+                .resolve_config()
+                .unwrap();
         assert_eq!(online.poll_interval(), Duration::from_millis(50));
         assert!(!online.bounded_consolidation);
         assert!(!online.watermark_consolidation);
         assert_eq!(online.max_segments_per_cluster, 8);
         assert!(!online.vector_gc_auto);
 
-        let maintenance = Args::try_parse_from(["worker", "--profile=maintenance"])
-            .unwrap()
-            .resolve_config()
-            .unwrap();
+        let maintenance = Args::try_parse_from([
+            "lakesoul vector_maintenance",
+            "--profile=maintenance",
+        ])
+        .unwrap()
+        .resolve_config()
+        .unwrap();
         assert_eq!(maintenance.poll_interval(), Duration::from_millis(20));
         assert!(maintenance.bounded_consolidation);
         assert!(maintenance.watermark_consolidation);
@@ -575,7 +642,7 @@ mod tests {
     #[test]
     fn explicit_advanced_flags_override_the_cli_profile() {
         let config = Args::try_parse_from([
-            "worker",
+            "lakesoul vector_maintenance",
             "--profile=online",
             "--poll-millis",
             "200",
@@ -594,7 +661,7 @@ mod tests {
 
         // The optional-value form can turn a preset-on switch off.
         let disabled = Args::try_parse_from([
-            "worker",
+            "lakesoul vector_maintenance",
             "--profile=maintenance",
             "--bounded-consolidation=false",
             "--watermark-consolidation=false",
@@ -608,7 +675,7 @@ mod tests {
 
         // The GC switch is preset off and can be turned on explicitly.
         let gc = Args::try_parse_from([
-            "worker",
+            "lakesoul vector_maintenance",
             "--profile=online",
             "--table-id",
             "table_a",
@@ -622,7 +689,7 @@ mod tests {
 
     #[test]
     fn omitted_profile_keeps_the_previous_cli_defaults() {
-        let parsed = Args::try_parse_from(["worker"]).unwrap();
+        let parsed = Args::try_parse_from(["lakesoul vector_maintenance"]).unwrap();
         let config = parsed.resolve_config().unwrap();
         assert_eq!(config.table_id, None);
         assert_eq!(config.claim_limit, 1);
@@ -645,10 +712,20 @@ mod tests {
         assert_eq!(config.consolidation_runs_per_publication, 4);
         assert!(!config.aggregate_run_budget);
         assert!(
-            Args::try_parse_from(["worker", "--consolidation-runs-per-publication", "2"])
-                .is_err()
+            Args::try_parse_from([
+                "lakesoul vector_maintenance",
+                "--consolidation-runs-per-publication",
+                "2"
+            ])
+            .is_err()
         );
-        assert!(Args::try_parse_from(["worker", "--aggregate-run-budget"]).is_err());
+        assert!(
+            Args::try_parse_from([
+                "lakesoul vector_maintenance",
+                "--aggregate-run-budget"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -675,16 +752,21 @@ mod tests {
     fn bounded_suffix_requires_microbatch_opt_in() {
         let flag = "--microbatch-bounded-suffix";
         assert!(
-            !Args::try_parse_from(["worker"])
+            !Args::try_parse_from(["lakesoul vector_maintenance"])
                 .unwrap()
                 .microbatch_bounded_suffix
         );
         assert!(
-            Args::try_parse_from(["worker", "--bounded-consolidation", flag]).is_err()
+            Args::try_parse_from([
+                "lakesoul vector_maintenance",
+                "--bounded-consolidation",
+                flag
+            ])
+            .is_err()
         );
         assert!(
             Args::try_parse_from([
-                "worker",
+                "lakesoul vector_maintenance",
                 "--bounded-consolidation",
                 "--microbatch",
                 flag,
@@ -696,17 +778,20 @@ mod tests {
 
     #[test]
     fn ready_consolidation_poll_is_scoped_to_the_daemon() {
-        let default = Args::try_parse_from(["worker"]).unwrap();
+        let default = Args::try_parse_from(["lakesoul vector_maintenance"]).unwrap();
         assert_eq!(default.ready_consolidation_poll_ms, None);
-        let unscoped =
-            Args::try_parse_from(["worker", "--ready-consolidation-poll-ms", "250"])
-                .unwrap();
+        let unscoped = Args::try_parse_from([
+            "lakesoul vector_maintenance",
+            "--ready-consolidation-poll-ms",
+            "250",
+        ])
+        .unwrap();
         assert!(
             unscoped.resolve_config().is_err(),
             "ready polling needs bounded consolidation and a table scope"
         );
         let mut args = vec![
-            "worker",
+            "lakesoul vector_maintenance",
             "--bounded-consolidation",
             "--table-id",
             "table_a",
@@ -727,19 +812,22 @@ mod tests {
 
     #[test]
     fn microbatch_is_explicit_and_allows_time_only_or_threshold_policies() {
-        let default = Args::try_parse_from(["worker"]).unwrap();
+        let default = Args::try_parse_from(["lakesoul vector_maintenance"]).unwrap();
         assert!(default.microbatch_policy().is_none());
         assert_eq!(default.bounded_consolidation, None);
-        let time_only =
-            Args::try_parse_from(["worker", "--bounded-consolidation", "--microbatch"])
-                .unwrap()
-                .microbatch_policy()
-                .unwrap();
+        let time_only = Args::try_parse_from([
+            "lakesoul vector_maintenance",
+            "--bounded-consolidation",
+            "--microbatch",
+        ])
+        .unwrap()
+        .microbatch_policy()
+        .unwrap();
         assert_eq!(time_only.min_rows, None);
         assert_eq!(time_only.min_bytes, None);
         assert_eq!(time_only.max_wait, Duration::from_millis(1000));
         let thresholds = Args::try_parse_from([
-            "worker",
+            "lakesoul vector_maintenance",
             "--bounded-consolidation",
             "--microbatch",
             "--microbatch-min-rows",
@@ -760,7 +848,7 @@ mod tests {
     #[test]
     fn microbatch_rejects_unenabled_options_and_invalid_limits() {
         assert!(
-            Args::try_parse_from(["worker", "--microbatch"])
+            Args::try_parse_from(["lakesoul vector_maintenance", "--microbatch"])
                 .unwrap()
                 .resolve_config()
                 .is_err(),
@@ -768,20 +856,27 @@ mod tests {
         );
         // A profile can satisfy that prerequisite without repeating the flag.
         assert!(
-            Args::try_parse_from(["worker", "--profile=maintenance", "--microbatch"])
-                .unwrap()
-                .resolve_config()
-                .is_ok()
+            Args::try_parse_from([
+                "lakesoul vector_maintenance",
+                "--profile=maintenance",
+                "--microbatch"
+            ])
+            .unwrap()
+            .resolve_config()
+            .is_ok()
         );
         for option in [
             "--microbatch-min-rows",
             "--microbatch-min-bytes",
             "--microbatch-max-wait-ms",
         ] {
-            assert!(Args::try_parse_from(["worker", option, "1"]).is_err());
+            assert!(
+                Args::try_parse_from(["lakesoul vector_maintenance", option, "1"])
+                    .is_err()
+            );
             assert!(
                 Args::try_parse_from([
-                    "worker",
+                    "lakesoul vector_maintenance",
                     "--bounded-consolidation",
                     "--microbatch",
                     option,
@@ -792,7 +887,7 @@ mod tests {
         }
         assert!(
             Args::try_parse_from([
-                "worker",
+                "lakesoul vector_maintenance",
                 "--bounded-consolidation",
                 "--microbatch",
                 "--microbatch-max-wait-ms",

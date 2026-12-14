@@ -61,9 +61,7 @@ use crate::index::config::{
     IndexTableConfig, index_columns_to_json, parse_index_columns,
     parse_index_from_table_properties,
 };
-use crate::index::gc::{
-    IndexGcOptions, IndexGcReport, gc_index_shards, gc_shard_now, should_run_write_gc,
-};
+use crate::index::gc::{IndexGcOptions, IndexGcReport, gc_index_shards};
 use crate::index::store_for_files;
 
 pub use crate::index::gc::DEFAULT_GC_GRACE_SECONDS;
@@ -1422,23 +1420,11 @@ async fn auto_build_vector_index_impl(
                 warn!(%prefix, %error, "could not release vector writer base pin");
             }
             built += 1;
-            let mut gc_ms = 0.0;
-            if management.gc_enabled && should_run_write_gc(management.gc_grace_seconds) {
-                let gc_started = std::time::Instant::now();
-                if let Err(error) = gc_shard_now(
-                    &store,
-                    catalog,
-                    &prefix,
-                    Duration::from_secs(management.gc_grace_seconds),
-                    management.gc_keep_generations,
-                    &is_vector_segment_file,
-                )
-                .await
-                {
-                    warn!("vector index gc failed for '{prefix}': {error}");
-                }
-                gc_ms = gc_started.elapsed().as_secs_f64() * 1000.0;
-            }
+            let gc_ms = 0.0;
+            // Vector object deletion must go through the registry-backed paged
+            // retirement protocol. The write path never performs physical vector
+            // GC; operators use lakesoul vector_maintenance --gc-vector-index-pages.
+            let _ = management.gc_enabled;
             debug!(
                 prefix = %prefix,
                 rebuilt = should_rebuild,
@@ -1929,7 +1915,7 @@ mod tests {
             r#"{"vector_index_available":true,"vector_index_maintenance":"deferred"}"#
         ));
         assert!(!vector_index_available(
-            r#"{"vector_index_available":false,"vector_index_maintenance":"inline"}"#
+            r#"{"vector_index_available":false}"#
         ));
     }
 

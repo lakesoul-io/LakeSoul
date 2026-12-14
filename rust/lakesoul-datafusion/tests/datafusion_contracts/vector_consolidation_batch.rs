@@ -19,6 +19,7 @@ use lakesoul_datafusion::{
 };
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
 use lakesoul_io::index::prefix::canonical_index_prefix;
+use lakesoul_metadata::QueryType;
 use lakesoul_metadata::index_catalog::{
     CommitMode, IndexCommitView, VectorRunReplacement, VectorSegmentEntry,
 };
@@ -208,6 +209,28 @@ impl Fixture {
             .resolve_vector_primary(&self.prefix)
             .await?
             .unwrap())
+    }
+
+    // Commit IDs come from a database-wide sequence. Count the actual
+    // publications for this shard so unrelated tests can run concurrently.
+    async fn assert_one_publication(
+        &self,
+        previous: &IndexCommitView<VectorSegmentEntry>,
+        current: &IndexCommitView<VectorSegmentEntry>,
+    ) -> Result<()> {
+        let pool = self.client.pooled_client().lock().await.clone();
+        let conn = pool.get(QueryType::RW).await?;
+        let row = conn
+            .query_one(
+                "select count(*) from index_commit c
+                 join index_shard s on s.shard_id = c.shard_id
+                 where s.kind = 'vector' and s.index_prefix = $1
+                   and c.commit_id > $2 and c.commit_id <= $3",
+                &[&self.prefix, &previous.commit_id, &current.commit_id],
+            )
+            .await?;
+        assert_eq!(row.get::<_, i64>(0), 1, "one CID per same-cut run batch");
+        Ok(())
     }
 
     async fn proof(&self, commit_id: i64) -> Result<IndexSourceSnapshot> {
@@ -595,11 +618,7 @@ async fn widths_one_two_four_publish_one_cid_and_preserve_scores() -> Result<()>
             assert_eq!(report.published_shards, 1);
             assert_eq!(report.published_runs, width);
             let current = fixture.cut().await?;
-            assert_eq!(
-                current.commit_id,
-                old.commit_id + 1,
-                "one CID per same-cut run batch"
-            );
+            fixture.assert_one_publication(&old, &current).await?;
             let new_entries = current
                 .segments
                 .iter()
@@ -884,7 +903,9 @@ async fn run_budget_is_aggregate_not_multiplied_by_publication_width() -> Result
     .await?;
     assert_eq!((report.published_shards, report.published_runs), (1, 1));
     assert!(report.remaining);
-    assert_eq!(fixture.cut().await?.commit_id, before.commit_id + 1);
+    fixture
+        .assert_one_publication(&before, &fixture.cut().await?)
+        .await?;
     assert!(
         fixture
             .client
@@ -957,7 +978,7 @@ async fn staged_multi_run_publication_preserves_a_newer_index_tail_and_mutation_
             &claim,
         )
         .await?;
-    assert_eq!(next.commit_id, latest.commit_id + 1);
+    fixture.assert_one_publication(&latest, &next).await?;
     assert_eq!(next.version, latest.version + 1);
     assert_eq!(next.mutation_head, latest.mutation_head);
     assert_eq!(next.mutation_records, latest.mutation_records);
