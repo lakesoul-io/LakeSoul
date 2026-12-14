@@ -139,15 +139,21 @@ For SIMD friendliness, the vectors of each cluster are packed **32 at a time**: 
 
 ### 3.3 base / delta segments, fresh / incremental / rebuild
 
+All of these build actions happen during **index catch-up or an explicit build**; the data write path commits data only and never builds an index:
+
 - **base segment** (`segment_version = 0`): one per cluster, containing the centroid and the initial vectors; a rebuild writes a fresh set of base segments;
 - **delta segment** (`segment_version = max + 1`): contains only newly added vectors and is merged with the base at query time;
 - **fresh build**: when there is no base, re-read all active files of the shard, train centroids with K-Means, quantize in a streaming fashion and write the base;
-- **incremental build**: read only the base centroids, rotate new vectors → find the nearest centroid → quantize → flush as delta;
+- **incremental build (catch-up)**: read only the base centroids, rotate new vectors → find the nearest centroid → quantize → flush as delta;
 - **rebuild**: re-read all active files of the shard, retrain centroids, write a brand-new base, move to a new generation and clear the mutation chain; the old generation is reclaimed by GC.
 
 ### 3.4 Automatic rebuild and on-demand cluster loading
 
-With `rebuild_mode = "auto"` (the default), every write first checks whether the `delta_vectors / base_vectors` ratio of **any cluster** exceeds `max_delta_ratio` (default 1.0); if so, the whole shard is rebuilt, retraining centroids and compacting mutations. `rebuild_mode = "none"` only appends deltas.
+With `rebuild_mode = "auto"` (the default) the maintenance process evaluates drift during **catch-up/build**, not on every data write:
+
+- **balanced tables** (the default for new tables, `vector_maintenance_mode=balanced`) use the **mutation-chain ratio**: keys changed since the last retrain / live keys > `shard_max_delta_ratio` (default 0.1) retrains the whole shard. Local folding never clears the chain, so the drift signal survives;
+- **non-balanced tables** keep the per-cluster `delta_vectors / base_vectors > max_delta_ratio` (default 1.0);
+- `rebuild_mode = "none"` only appends deltas and never retrains.
 
 **On-demand cluster loading**: a query loads only the clusters it actually probes (centroids stay resident; cluster data is read on demand), avoiding loading the full index for every query. There is no eager/lazy switch; the old `LAKESOUL_VECTOR_LAZY_INDEX` has been removed. If the file of a single-segment cluster is already in the local index cache (IndexSsdCache), the cluster keeps only the core resident (binary/ids/scalars) and candidate ex is read zero-copy from the mmap; multi-segment (base + delta) clusters, or clusters that miss the cache, are decoded whole resident.
 
@@ -226,7 +232,7 @@ The vector cache is **in-process** and divided into three tiers:
 
 L1 / L2 only affect speed; the object store is the single source of truth; all cache entries can be dropped at any time and rebuilt from L3.
 
-> Terminology: **the two-level cache of vector search = L1 (process memory) + L2 (index segment cache, `LAKESOUL_INDEX_SSD_BYTES`)**. The data lake's own cache (`LAKESOUL_CACHE_*`) is out of scope for this page; see [Configuration](configuration.md).
+> Terminology: **the two-level cache of vector search = L1 (process memory) + L2 (index segment cache, `LAKESOUL_CACHE_SIZE`)**. The data lake's own cache (`LAKESOUL_CACHE_*`) is out of scope for this page; see [Configuration](configuration.md).
 
 ### Cache design principles: bandwidth-bound and cache locality
 
@@ -281,7 +287,7 @@ With the legacy configuration surface (only the old variables set, unified surfa
 Index segments are immutable whole files; once cached on local SSD, an on-demand cluster can be mmap'd directly instead of downloading the whole segment from the object store every time. This is the prerequisite for "core resident + ex zero-copy", and it is the vector L2.
 
 - the cache granularity is the **whole index file** (segment / mutation), not a 4 MiB data page;
-- `LAKESOUL_INDEX_SSD_BYTES` is the L2 capacity: **1GiB** by default when the vector cache is enabled (unless explicitly set); `0` disables it; the directory `LAKESOUL_INDEX_SSD_DIR` defaults to `<LAKESOUL_CACHE_PATH>/index-cache`;
+- L2 capacity is controlled by `LAKESOUL_CACHE_SIZE` (the old `LAKESOUL_INDEX_SSD_BYTES` remains a compatible alias): **1GiB** by default when the vector cache is enabled (unless explicitly set); `0` disables it; the directory comes from `LAKESOUL_CACHE_PATH` (old name `LAKESOUL_INDEX_SSD_DIR`) and defaults to `index-cache` under it;
 - the number of retained `mmap`s is bounded by default (LRU limit 4096, overridable via `LAKESOUL_SEGMENT_MAPPING_LIMIT` within 64..16384). The byte budget alone is unsafe: a 1GiB cache holding many small (~15KB) IVF segments would retain tens of thousands of mappings, possibly exhausting `vm.max_map_count` (commonly 65530), after which any allocation needing a new mapping fails; evicted mappings are re-established on demand next time;
 - the build phase writes segments into this cache synchronously; on reads it prefers to mmap the local file, and falls back to the object store on a miss;
 - single-segment cluster with a file hit: L1 keeps only the core (binary/ids/scalars) and candidate ex is sliced zero-copy from the mmap by offset; multi-segment (base + delta) clusters, or a file miss: the whole segment is decoded resident;
@@ -316,7 +322,7 @@ In-process cache hit statistics (hits/misses/evictions) are exposed via metrics;
 - **Commit concurrency**: `index_commit` has `unique(shard_id, generation, version)`; commits validate `expected`, and on conflict the caller rewrites the sidecar and retries; random segment suffixes prevent overwrites.
 - **Read consistency**: a query first `resolve`s to a `commit_id` and loads the segment list of that commit; it holds a lease during loading (default 300 seconds for a single query, overridable via `LAKESOUL_VECTOR_INDEX_LEASE_TTL_SECS`) and can release it once loading finishes and the data is cached; native batch / fixed-snapshot reads use `index_read_lease` (120 s TTL, renewed every 30 s), and a failed renewal cancels the batch query.
 - **drop tombstone**: `drop_vector_index` deletes only the derived index. By default it removes the declaration; when the declaration is kept, `vector_index_available=false` and the planner automatically falls back to a normal scan. drop writes a tombstone to prevent old writers from rebuilding, and bumps `vector_index_epoch` to invalidate metadata/snapshot/L1/lazy caches; physical cleanup waits for the grace period and active read leases to be released, and failed/delayed cleanup can be retried idempotently by GC.
-- **GC**: `gc_vector_index` keeps `keep_generations` (default 1) generations per shard and deletes commit rows whose `superseded_at` is older than the grace period (default 3600 seconds) plus segments that are no longer referenced / `_mutations/` of old generations; the write path amortizes execution via `LAKESOUL_INDEX_GC_EVERY` (default every 16 writes).
+- **GC**: `gc_vector_index` keeps `keep_generations` (default 1) generations per shard and deletes commit rows whose `superseded_at` is older than the grace period (default 3600 seconds) plus segments that are no longer referenced / `_mutations/` of old generations; the index publication path (catch-up/explicit build) amortizes one bounded scan via `LAKESOUL_INDEX_GC_EVERY` (default every 16 index writes). Note that automatic reclaim is bounded by the history budget in long runs; schedule explicit GC as described in [Upsert and compaction](upsert-compaction.md).
 - **Build failure**: index build failures are reported/logged but do not roll back committed data; segments produced by a successful build whose commit failed become orphans and are reclaimed by a later GC.
 
 ## 7. Design trade-offs
@@ -338,7 +344,7 @@ In-process cache hit statistics (hits/misses/evictions) are exposed via metrics;
 
 | Cache | Recommendation | Rationale |
 |---|---|---|
-| index segment cache (`LAKESOUL_INDEX_SSD_BYTES`, a separate budget) | ≥ index bytes (GIST 883MB, Deep 1.50GB), at least covering hot shards | only a file hit gives core-resident + ex zero-copy; without it everything is resident, and GIST drops from 154 to 44 QPS |
+| index segment cache (`LAKESOUL_CACHE_SIZE`, a separate budget; old name `LAKESOUL_INDEX_SSD_BYTES` is a compatible alias) | ≥ index bytes (GIST 883MB, Deep 1.50GB), at least covering hot shards | only a file hit gives core-resident + ex zero-copy; without it everything is resident, and GIST drops from 154 to 44 QPS |
 | L1 (`LAKESOUL_VECTOR_MEMORY_BYTES`) | the default 512MiB is enough; for Deep, ≥1GiB is recommended | GIST's core is small, and 256MiB already gives about 151 QPS; Deep 256MiB 87.6 → 1GiB 128.0 → 2GiB 145.8 QPS |
 | cold start | warm up with representative queries or pre-fill the index cache | the first query reads resident, so cold-start latency is significantly higher |
 
@@ -356,22 +362,27 @@ In-process cache hit statistics (hits/misses/evictions) are exposed via metrics;
 
 ## 9. Write, upsert and compaction architecture
 
-### 9.1 Full state machine of one write
+The vector index is a **sidecar built after the fact**: the write path only commits data, and a background maintenance process (or an explicit build) publishes coverage later. See [Upsert and compaction](upsert-compaction.md) for the full lifecycle; the figure below is the corresponding data flow and state machine:
 
-| Phase | What it does | Artefact | Failure/retry semantics |
-|---|---|---|---|
-| Data commit | LakeSoul writes Parquet/Vortex and commits a data commit | data files + data commit | data succeeds first; the index is derived, so a failure does not roll back data |
-| Index build | read new files → rotate → nearest-centroid assignment → quantize → write delta/base segments | staging segments under `_builds/<lease>/` | build failure affects only the index and can be retried; staging orphans are reclaimed by GC |
-| Publish | catalog transaction CAS: insert a new `(generation, version)` commit referencing segments/header/coverage/mutation | `index_commit` row | version conflict → re-resolve and retry; old commits are never overwritten |
-| Query visibility | the next `resolve` sees the new commit | new commit_id | old commits remain readable, enabling rollback |
+![The commit-first, index-later lifecycle: the write path only commits data files and metadata; a worker reconciles and enqueues work, then catches up by building delta segments and publishing the source proof; it folds clusters locally at the occupancy watermark and retrains on the mutation-chain ratio; queries still return exact top-k while the index is missing or behind](/img/vector-upsert-lifecycle.en.svg)
 
-Key point: **data files are immutable, index objects are immutable, and the catalog commit is the only visibility switch**. Therefore "upsert" on the index side is not an in-place modification but "append a delta + update the mutation mask + publish a new commit".
+### 9.1 Write and build: two phases, five states
+
+| Phase | Who runs it | What it does | Artefact | Failure/retry semantics |
+|---|---|---|---|---|
+| ① Data commit (sync) | Writer (SQL/Python/pgwire/DataFusion writer) | Write immutable data files + commit a data commit | data files + data commit | data lands first; **the write path builds no index**, and an index failure never rolls data back |
+| ② Reconcile and enqueue (async) | Maintenance worker | Compare `desired_source_version` / `completed_source_version`, index epoch and the data frontier; `enqueue_maintenance` when behind | maintenance-queue row | idempotent; duplicate requests are merged |
+| ③ Catch-up | Worker / `index_runner` / explicit build | Read uncovered files → rotate → nearest centroid → quantize → staging delta segments | staging under `_builds/<lease>/` | build failures affect the index only and can be retried; staging orphans are reclaimed by GC |
+| ④ Publish (CAS) | Same as above | Write `index_commit` + `index_source_snapshot` (source proof) in one transaction | new commit row | conflict → re-resolve and retry; old commits are never overwritten |
+| ⑤ Query visibility | Query | The next `resolve` sees the new commit; active files not covered by that commit are exactly scored by the reader | commit_id | old commits stay readable within lease/grace, enabling rollback |
+
+Key point: **data files are immutable, index objects are immutable, and the catalog commit is the only visibility switch**. Upsert on the index side is therefore not an in-place update but "append a delta + update the mutation mask + publish a new commit", and **data commit and index readiness do not depend on each other**.
 
 ### 9.2 How base / delta / mutation cooperate
 
 - **base segment** (`segment_version=0`): one per cluster, containing the centroid and the initial vectors;
 - **delta segment** (`segment_version>0`): contains only newly written/updated vectors, appended to the corresponding cluster;
-- **mutation chain**: records the keys that were upserted/deleted and their revisions; a visibility mask is built when a query loads the index:
+- **mutation chain**: records the keys that were upserted/deleted and their revisions. It has two uses: building the query-time visibility mask, and acting as the drift signal for full-shard retraining:
 
 ```text
 visible(key) = no such key in mutation
@@ -379,29 +390,45 @@ visible(key) = no such key in mutation
 ```
 
 - multiple physical copies of the same key are deduplicated by `(key, birth_version)`, keeping the copy with the larger `birth_version`;
-- when the mutation chain is corrupt or unreadable, the query falls back to an exact scan and never returns results containing deleted keys.
+- when the mutation chain is corrupt or unreadable, the query falls back to an exact scan and never returns results containing deleted keys;
+- local folding **never** clears the mutation chain — only a retrain does, which is what makes the retrain cadence track real drift.
 
-### 9.3 Local maintenance: split / merge / reassign
+### 9.3 Local compaction: folding clusters inside one generation
 
-Local maintenance replaces only a few cluster segments and does not rewrite the whole shard: a hot cluster is split into 2, two small clusters are merged into 1, and nlist is preserved within the same layout commit; after a split/merge, boundary vectors are reassigned between the old posting and neighboring postings. All three actions are **atomic layout replacements within the same generation** and are completely transparent to the query side.
+![One local compaction: cluster C7's base segment and two delta segments (segK=3) are folded into one v0 segment (segK=1) inside the same generation — read base and deltas, apply the mutation chain, pick each key's newest vector by source rank, re-encode; the publish replaces only C7's segment list, other clusters keep their segments, and every cluster folded in the round goes into one pack object](/img/vector-compaction-fold.en.svg)
 
-### 9.4 When to compact / rebuild (all ratio thresholds, independent of dataset size)
+For balanced tables the maintenance worker folds a cluster's base and delta segments into one new v0 segment **without retraining centroids and without changing the generation**:
+
+1. Read the cluster's base and all deltas (bounded by the `max_segments` budget);
+2. Apply the durable mutation chain so every key resolves to its newest version;
+3. Take each key's newest vector in segment order (source rank);
+4. Re-encode one v0 base segment with the same codebook;
+5. Pack every cluster folded in this round into **one pack object**;
+6. Publish by **atomic layout replacement**: only the touched clusters' segment lists change, **untouched clusters keep their old segments**;
+7. Old segments are not deleted immediately; they wait for a generation switch + read-lease release + grace, then GC reclaims them.
+
+Folding is driven by **real occupancy**: a cluster with more than `target_segments` (default 8) segments, more than 8 MiB of encoded deltas, or a mutation chain longer than 16 enters the round's candidates; `lakesoul-vector-maintenance --trigger-consolidation` queues one round manually. The admission budget is a safety valve (`max_shards=8`, `max_runs=4`, `max_runs_per_publication=4`, `max_duration=20s`, …) and anything over it is left for the next round.
+
+> The old hot-split / small-merge / balance-aware reassign code is still present in `lakesoul-vector`, but **the current maintenance worker no longer calls it**; production relies on same-generation folding. When centroid distribution must change, use the retrain path in 9.4.
+
+### 9.4 When a full-shard retrain (new generation) is required
 
 | Trigger | Condition | Action | Impact |
 |---|---|---|---|
-| per-cluster drift | any cluster `delta/base > max_delta_ratio` (default 1.0) | full rebuild of that shard | retrains centroids, fixes hot spots/local drift |
-| shard-level drift | `sum(delta)/sum(base) > shard_max_delta_ratio` (default 0.1, 0 disables) | full rebuild of that shard | covers uniform/random drift (per-cluster checks miss it) |
-| object growth | within a generation `version > LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` (default 8) | encoded repack | packs into 1 pack/shard under the same codebook, applies mutations, generation+1 |
-| explicit ops | `split/merge/reassign/repack/rebuild` switches | corresponding local maintenance | controllable entry points; thresholds are still validated inside the worker |
+| balanced-table ratio retrain | keys changed since the last retrain / live keys > `shard_max_delta_ratio` (default 0.1, 0 disables) | full-shard retrain: re-read active files, re-run k-means, new generation, clear the mutation chain | fixes global drift; local folding keeps the chain, so the signal survives |
+| non-balanced per-cluster | any cluster `delta/base > max_delta_ratio` (default 1.0) | full-shard rebuild | evaluated on the catch-up/explicit-build path only |
+| object growth (legacy explicit path) | within a generation `version > LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` (default 8) or too many mutation records | encoded repack: pack under the same codebook, apply mutations, generation+1 | balanced tables bound object count via folding + GC instead |
+| explicit operations | `REINDEX TABLE` / `rebuild_vector_index()` | retrain and publish immediately | no worker wait; good for immediate online repair |
 
-### 9.4 The two kinds of "rebuild"
+### 9.5 The three kinds of "rewrite"
 
-| Kind | Retrains? | Cost | Use |
-|---|---|---|---|
-| **encoded repack** | No, reuses the codebook | Low (only rewrites objects) | merge segments, apply mutations, make old generations GC-able, control object count |
-| **rebuild** | Yes, re-runs k-means + requantization | High (reads all shard data) | drift repair, quality degradation, configuration changes, over-long mutation chains |
+| Kind | Retrains? | Generation | Cost | Use |
+|---|---|---|---|---|
+| local fold (LIRE) | No, same codebook | unchanged | Low (only touched clusters are rewritten) | merge segments, apply mutations, keep segK near a constant |
+| encoded repack | No | +1 (legacy explicit-build path) | Low (objects only) | pack under the same codebook, make old generations GC-able, bound object count |
+| retrain (rebuild) | Yes, k-means + requantization | +1 | High (reads all shard data) | drift repair, quality degradation, configuration changes, over-long mutation chains |
 
-In production, daily operation is dominated by delta + local rebalance + periodic repack; rebuild is a quality-repair tool. Measured on four datasets at 100k: after enabling `shard_max_delta_ratio=0.02`, recall under long-round upserts stays near the baseline (SIFT 0.9813–0.9841 vs 0.9842, GLOVE/GIST/DEEP stable), and the final rebuild+GC converges to 4 packs.
+In the 1000-round SIFT run (100k → 600k rows) the shard was retrained 46 times (about every 21 rounds), and periodic explicit GC held the index bucket at a 240–880 MB plateau; see [Benchmarks](benchmarks.md) for the numbers and how to reproduce them.
 
 ## 10. Query execution design: what one query actually does
 
@@ -434,16 +461,16 @@ table.search_batch(
 1. **Planning**: DataFusion recognizes the ANN shape (ORDER BY distance LIMIT k) or goes straight to the batch entry point;
 2. **Shard resolution**: resolve the shard's `commit_id / header / segments / mutation` by `(partition, bucket)`;
 3. **Consistency**: acquire a lease/pin; the lease is valid during loading and can be released after entering the cache;
-4. **Native batch decision**: if `vector_index_available` and the commit's `covered_files` == the current snapshot file set → native batch; otherwise fall back to exact scan;
+4. **Coverage decision**: take `vector_index_available` and the commit's `covered_files`; active files not covered by that commit are exactly scored by the reader, and the "skip candidate verification" shortcut is enabled only with complete coverage; when the index is unusable the whole query falls back to an exact scan;
 5. **Probing**: the selector picks the `nprobe` nearest clusters; cluster data is loaded on demand (L1 hit → L2 mmap → L3 object store);
 6. **FastScan**: 32 vectors per batch for 1-bit coarse estimation, then lower-bound pruning and ex-code refinement for candidates;
 7. **Merge and row lookup**: dedupe across shards by `IndexKey` (keep the larger `birth_version`) → mutation mask → pk locator to locate rows → merge-on-read → index-only ranking or exact re-ranking → global top-k.
 
 ### 10.3 Boundary between native batch and fallback
 
-- native batch requires the commit's recorded covered file set to be **exactly equal** to the query snapshot, to avoid missing or duplicate reads;
-- when a delta has just been written and the index is not yet published, `pending = snapshot files - covered` is non-empty, and the query exactly scores the pending files (`birth_version=u64::MAX`) to keep new rows visible;
-- when the index is unavailable (dropped/deferred), coverage does not match, or the mutation chain is corrupt, it falls back to exact scan — correctness first;
+- A query first `resolve`s to one index commit, and **the index only covers the files of that commit**; active files this query sees that the commit does not cover are exactly scored by the reader per request (`birth_version=u64::MAX`), so a lagging index never misses newly committed rows;
+- The "skip candidate verification" shortcut (`can_skip_candidate_verification` / `can_skip_verification`) applies only when coverage is **complete**, there is no CDC column and the mutation chain is empty; with pending files the verification stays on and recovers missed candidates;
+- When the index is unavailable (dropped/never published), the epoch/guard disagrees, the mutation chain is corrupt, or the primary-key schema (`key_kind`) changed, the planner/reader falls back to an exact scan — correctness first;
 - `LAKESOUL_VECTOR_QUERY_TRACE=1` prints per-query `clusters / query_clusters / block_reads / lazy_loads / candidates` plus fallback reasons, for diagnosing performance issues.
 
 ### 10.4 Window design for batch queries
@@ -495,17 +522,18 @@ read shard data → sampled/streaming k-means (nlist centroids)
 ### 11.4 Cache design highlights (see Section 5 for details)
 
 - **L1**: cluster cache (invalidated by commit_id, singleflight, byte-wise LRU), snapshot, decoded block, block source/handles;
-- **L2**: the index segment cache controlled by `LAKESOUL_INDEX_SSD_BYTES`, caching whole files, read via mmap, written via atomic rename, evicted by LRU;
+- **L2**: the index segment cache controlled by `LAKESOUL_CACHE_SIZE` (old name `LAKESOUL_INDEX_SSD_BYTES`), caching whole files, read via mmap, written via atomic rename, evicted by LRU;
 - **L3**: object store; `_vector_index/` reads bypass the data-lake page cache, avoiding one-shot cold shards polluting the cache budget;
 - the cache only affects speed: a miss/corruption at any tier falls back to the next tier, and the object store is always the single source of truth.
 
 ### 11.5 upsert/compaction-side optimizations
 
-- incremental builds read only new files and do not rewrite history;
-- layout publication within the same generation replaces only a few cluster segments;
-- balance-aware rebalance performs paired split/merge within one commit, preserving nlist so the probe budget under a fixed nprobe is not diluted;
-- encoded repack packs under the same codebook, applies mutations and clears the chain, making old generations GC-able and bounding the object count;
-- GC reclaims only old generations before keep+grace, and reclaims a selector when no commit references it.
+- **Zero index cost on the write path**: a data commit writes files and metadata only; the maintenance worker builds the index afterwards;
+- Catch-up reads only uncovered files and never rewrites history; the source proof makes it repeatable, concurrent-safe and crash-retryable;
+- Same-generation local folding replaces only the touched clusters' segments and packs every fold of a round into one object, cutting object count and write amplification;
+- Retraining is triggered by the mutation-chain ratio so local folding cannot swallow the drift signal; the cost scales with the change ratio, not the dataset size;
+- Watermark-driven folding (segments/bytes/chain length) plus admission budgets keep the maintenance process from overwhelming object storage;
+- GC reclaims old-generation objects only after keep+grace, and a selector only when no commit references it; automatic reclaim is bounded by the history budget, so long runs need explicit GC as a backstop.
 
 ## 12. Measurements and tuning cheat sheet
 
@@ -513,12 +541,13 @@ read shard data → sampled/streaming k-means (nlist centroids)
 |---|---|
 | low latency/high throughput | `rerank='index'`, tune `nprobe` starting from 32–64; L2 cache ≥ index bytes |
 | high recall | increase `nprobe`, `total_bits`, or use `rerank='exact'` + `exact_overfetch` |
-| write/update heavy | enable `rebuild_mode=auto`, set sensible `max_delta_ratio` and `shard_max_delta_ratio`; periodic repack |
+| write/update heavy | keep `lakesoul-vector-maintenance` resident (balanced tables); lower `shard_max_delta_ratio` when needed |
 | uniform drift | rely on the shard-level `shard_max_delta_ratio` (default 0.1, can be lowered to 0.02–0.05) |
-| object count growth | `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` (default 8) auto repack + GC |
+| object count/bucket growth | schedule explicit GC (`gc_vector_index_objects` or the paginated CLI); automatic reclaim defers in long runs |
+| index never becomes usable | check `lease_owner` / `pending_*` in `--stats` and that the worker role may publish; new-table vector indexes are not handled by `index_runner` |
 | verify query path | `LAKESOUL_VECTOR_QUERY_TRACE=1` to see fallbacks; after a write reopen the session or set `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0` |
 
-For the query interface and SQL syntax see the [API reference](api.md), for cache/index parameters see [Configuration](configuration.md), and for measured numbers see [Benchmarks](benchmarks.md).
+For the query interface and SQL syntax see the [API reference](api.md), for cache/index parameters see [Configuration](configuration.md), for measured numbers see [Benchmarks](benchmarks.md), and for maintenance/GC operations see [Upsert and compaction](upsert-compaction.md).
 
 ## Related documents
 
