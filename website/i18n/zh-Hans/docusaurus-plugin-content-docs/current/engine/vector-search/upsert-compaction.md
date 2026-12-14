@@ -450,6 +450,17 @@ claim receipt 保存合并游标（`vector_consolidation.resume_after`、`pass_h
 
 选型建议：**写入密集时段用 online，维护窗口用 maintenance**；一个常驻进程也可以固定用 maintenance，代价是写尾延迟略差。实测 maintenance profile 把 1008 段收敛到 760 段、发布次数 996 → 510、ANN recall 0.975 不变。
 
+**`--profile` × `rebuild_mode`。** 选哪条同代合并路径由 worker 配置决定（`--profile maintenance` 或显式 `--bounded-consolidation`）；`rebuild_mode` 是表列配置，只决定 catch-up 时是否自动重训。两者的组合如下：
+
+| 场景 | 同代合并路径 | 自动重训 |
+|---|---|---|
+| `--profile maintenance`，`rebuild_mode=auto`（默认） | 有界 encoded-run 合并 + 占用水位 | 按漂移比例触发，与有界合并并存 |
+| `--profile maintenance`，`rebuild_mode=none` | 有界 encoded-run 合并 + 占用水位 | 关闭（只靠合并压段；适合隔离测试或不希望重训的表） |
+| `--profile online`（关闭有界路径；profile 导出 `LAKESOUL_VECTOR_DEFER_CONSOLIDATION=1`） | 走旧路径的本地 cluster 折叠，但合并被推迟：`CONSOLIDATE` 只应答完成、不执行合并 | 仍按 `rebuild_mode` 在 catch-up 触发 |
+| 无 profile 且未开 `--bounded-consolidation`（旧路径 rollout） | 除非 `LAKESOUL_VECTOR_DEFER_CONSOLIDATION` 要求推迟，否则执行旧路径本地 cluster 折叠 | 仍按 `rebuild_mode` 在 catch-up 触发 |
+
+生产上通常正是 `--profile maintenance` + `rebuild_mode=auto`：全局漂移由重训处理，同代 delta 债由有界合并按水位与预算折叠。`rebuild_mode=none` 不会切换合并路径，它只关闭自动重训。`LAKESOUL_VECTOR_DEFER_CONSOLIDATION=1` 同样会让有界维护 worker 推迟合并（例如 online profile 下又显式开了 `--bounded-consolidation`）。
+
 **online 到底会不会合并？** 不会。online 会设置 `LAKESOUL_VECTOR_DEFER_CONSOLIDATION=1`，worker 认领到带 `CONSOLIDATE` 的 claim 时**只把它标记为完成、不执行任何合并**（这是为了让合并不占用写入排空通道）。因此：
 
 - **只部署 online = 从不做 compaction**。段数在两次重训之间会持续上涨，查询延迟随之上升；
@@ -576,6 +587,12 @@ lakesoul vector_maintenance \
 - `retire_vector_objects` 有 **1024 次提交 / 16 MiB segments-json** 的历史预算；每轮局部合并写一条描述上千个段的 commit，几百轮后历史达 ~125 MiB，自动回收会保守 defer；
 - 1000 轮长跑中自动回收跑了 **7,330 次 pass、`objects_deleted=0`**；
 - 分页显式回收也受同一准入限制，且协议**刻意排除同代替换对象**——同代的旧 pack 要等 generation 切换后才能回收。所以清理平台的“高度”由重训周期（约 20 轮）决定。
+
+**`DROP VECTOR INDEX` 也会写 registry 墓碑**
+
+显式 drop 路径不是周期 GC，但同样维护持久台账。`purge_files=True` 时，清理先列出前缀并把它下面的每个对象——段、pack、`_builds` staging、mutation/selector 旁路文件——登记为 `vector_gc_object_registry` 的 retired 行（`retired_at`、owner 证据、声明字节数）；被删除 commit 遗留的 live 行在同一事务里退休。对象扫描完成后确认这些行（`deleted_at`）；登记之后才出现的对象会在确认阶段直接插入为 retired+deleted 墓碑。`gc_dropped_vector_index_objects()` 重试时执行同样两阶段。registry 必须已初始化（4.1 迁移 / `meta_init.sql`）；缺失时向量 drop 清理 fail closed，不会删除未登记对象。
+
+因此即使 drop tombstone 释放，发布栅栏仍然闭合：`index_drop` 存在期间，`index_commit` 触发器拒绝进入该前缀的任何发布（即使 registry 从未见过该对象名）；保留声明的 drop 或显式 re-declare 清掉前缀 tombstone 后，任何引用已 retired 段/pack 对象名的发布仍被拒绝——packed 引用会先归一化为对象名；新对象名正常发布，re-declare 后的重建不受影响。内容寻址的 selector 产物（`_selectors/<hash>.bin`、旧版 `selector_v1.bin`）可能被后续重建以同名重写；它们的 drop 墓碑保留为历史删除记录，而发布栅栏针对的是段/pack 对象名与被 drop 的前缀。
 
 **验证过的运维配方**
 

@@ -331,7 +331,7 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 
 - **提交并发**：`index_commit` 有 `unique(shard_id, generation, version)`；提交校验 `expected`，冲突时调用方重写 sidecar 并重试；segment 随机后缀避免覆盖。
 - **读一致性**：查询先 `resolve` 到某个 `commit_id`，加载该 commit 的 segment 列表；加载期间持有 lease（单查默认 300 秒，可用 `LAKESOUL_VECTOR_INDEX_LEASE_TTL_SECS` 覆盖），加载完成进入缓存后即可释放；原生 batch / 固定快照读使用 `index_read_lease`（120 秒 TTL、30 秒续租），续租失败取消批查询。
-- **drop tombstone**：`drop_vector_index` 只删派生索引。默认移除声明；保留声明时 `vector_index_available=false`，planner 自动回退普通扫描。drop 写入 tombstone 阻止旧 writer 重建，递增 `vector_index_epoch` 使 metadata/snapshot/L1/lazy 缓存失效；物理清理等待 grace 与活跃读租约释放，失败/延迟的清理可由 GC 幂等重试。
+- **drop tombstone**：`drop_vector_index` 只删派生索引。默认移除声明；保留声明时 `vector_index_available=false`，planner 自动回退普通扫描。drop 写入 tombstone 阻止旧 writer 重建，递增 `vector_index_epoch` 使 metadata/snapshot/L1/lazy 缓存失效；物理清理等待 grace 与活跃读租约释放，删除前把每个被删对象登记为 registry retired 墓碑、删除后再确认（`gc_dropped_vector_index_objects` 重试时重复这两阶段）。发布触发器拒绝进入已 drop 前缀的向量提交，并在前缀 tombstone 释放后继续拒绝引用已 retired 段/pack 对象名的发布（packed 字节范围引用归一化为对象名）；数据文件与湖仓写/提交路径不受影响。
 - **GC**：`gc_vector_index` 每个 shard 保留 `keep_generations`（默认 1）个 generation，删除 `superseded_at` 超过 grace（默认 3600 秒）的 commit 行和不再被引用的 segment / 旧 generation 的 `_mutations/`；索引发布路径（补建/显式构建）按 `LAKESOUL_INDEX_GC_EVERY`（默认每 16 次索引写）摊销执行一次有界扫描；注意长跑中自动回收受历史预算限制，需按[维护页](upsert-compaction.md)安排显式 GC 兜底。
 - **构建失败**：索引构建失败会报错/记录，但不回滚已提交的数据；构建成功但提交失败产生的 segment 成为孤儿，由后续 GC 回收。
 

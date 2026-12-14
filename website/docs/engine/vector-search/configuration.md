@@ -102,7 +102,7 @@ This sets `vector_index_maintenance=deferred` and `vector_maintenance_mode=balan
 
 Use `lakesoul vector_maintenance` for source-verified maintenance of balanced vector indexes. The general `lakesoul index_runner` leaves eligible vector indexes to this worker and still services deferred text indexes on the same table.
 
-`--profile` is **two scheduling presets for the same worker** (not two implementations, and not a table property): `online` (50 ms poll, catch-up only, compaction deferred) and `maintenance` (20 ms poll, bounded encoded-run consolidation with watermark admission enabled). Omitting `--profile` applies no preset and falls back to explicit per-flag configuration. Note that online marks `CONSOLIDATE` complete without running merges: **an online-only deployment never compacts**, and segment counts only grow between retrains (see the table in [Upsert and compaction](upsert-compaction.md)); use a maintenance window or `--trigger-consolidation` to catch up.
+`--profile` is **two scheduling presets for the same worker** (not two implementations, and not a table property): `online` (50 ms poll, catch-up only, compaction deferred) and `maintenance` (20 ms poll, bounded encoded-run consolidation with watermark admission enabled). Omitting `--profile` applies no preset and falls back to explicit per-flag configuration. Note that online marks `CONSOLIDATE` complete without running merges: **an online-only deployment never compacts**, and segment counts only grow between retrains (see the table in [Upsert and compaction](upsert-compaction.md), including the profile × `rebuild_mode` matrix in 4.7); use a maintenance window or `--trigger-consolidation` to catch up.
 
 ```bash
 # Catch up data and build pending shards (after online writes)

@@ -795,15 +795,17 @@ Python 多列检索通过 Daft 的 `multi_vector_search` 或低层 `vector_searc
 - 默认从 `vector_index_columns` 移除声明；`keep_declaration=True` 时保留声明但把 `vector_index_available` 置为 `false`，planner 自动回退普通扫描，`rebuild` / `declare` 会重新置为 `true`；
 - 每次 drop / re-declare 递增表属性 `vector_index_epoch`；本进程的 metadata cache、snapshot cache（key 含 epoch）、L1 index cache、lazy shard cache 都会失效；其他节点在下次刷新 table_info 后看到新 epoch；
 - `index_drop` tombstone 阻止旧 writer 把索引重建回来：`ensure_shard` 看到 tombstone 返回 `IndexDropped`，`commit_vector_build` 直接 no-op；数据写入不会因为索引 drop 失败；
+- `purge_files=True` 时，清理会在删除前把被 drop 前缀下的每个对象（段、pack、`_builds` staging、mutation/selector 旁路文件）登记进 `vector_gc_object_registry` 为 retired 墓碑，删除后再确认（`deleted_at`）；被删除 commit 遗留的 live 行会在同一事务里退休，因此 drop 后不会留下 live 行。`gc_dropped_vector_index_objects()` 的重试路径执行同样的登记+确认两阶段；
+- 数据库层栅栏：`index_drop` tombstone 存在期间，`index_commit` 触发器拒绝任何进入该前缀的向量发布（即使 registry 从未见过该对象名）；保留声明的 drop 或 re-declare 清掉前缀 tombstone 后，引用已 retired 段/pack 对象名的发布仍被拒绝（packed 字节范围引用会先归一化成对象名），新对象名可正常发布。drop 清理要求 registry 已初始化（4.1 迁移 / `meta_init.sql`）；缺失时清理 fail closed，不会删除未登记对象；
 - `purge_files=True` 时物理清理等待 `grace_seconds` 与活跃读租约释放；`wait_for_cleanup=False` 时控制面立即删除、返回 `cleanup="deferred"` 和 `drop_id`，后台任务继续清理对象；进程退出后状态保留，可再次调用 GC；
 - 显式重建与物理清理通过同一 prefix 锁协调，清理发现原 drop 已被重建取代时拒绝删除新对象；
 - 状态机：`tombstoned → control_plane_deleted → objects_pending → tombstone_retained / completed`（失败为 `objects_failed`，可由 GC 重试）；
-- `gc_dropped_vector_index_objects()` 只删除对象、保留 tombstone，可重复执行，幂等；
-- `drop_table` 级联清理索引控制面（`index_shard / index_commit / index_lease / index_drop`），但不删除对象文件。
+- `gc_dropped_vector_index_objects()` 会登记并确认它扫掉的每个对象、保留 tombstone，可重复执行，幂等；
+- `drop_table` 级联清理索引控制面（`index_shard / index_commit / index_lease / index_drop`），但不删除对象文件，也不把这些对象登记进 GC registry（由表目录清理负责）。
 
 **索引文件 GC**
 
-写入提交后，被取代且超过宽限期（`gc_grace_seconds`，默认 1 小时）且没有活跃租约的 generation 会被清理；写入路径按 `LAKESOUL_INDEX_GC_EVERY`（默认 16 次写）摊销执行 GC；也可以显式调用 Rust `gc_vector_index` API 按需清理。
+向量对象回收只走 registry：发布触发器登记每个被引用对象名，分页 GC（`lakesoul vector_maintenance --gc-vector-index-pages`）退役旧 generation 对象、等待 pin/租约与 grace 后删除并确认墓碑；显式 `DROP VECTOR INDEX` 清理按上文登记自己的删除。旧的/direct 向量 GC 入口已禁用并返回明确错误——生命周期与运维配方见[维护页](upsert-compaction.md) 7。
 
 ## 9. Rust API（简要）
 

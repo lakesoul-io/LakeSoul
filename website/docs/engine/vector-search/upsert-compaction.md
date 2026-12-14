@@ -450,6 +450,17 @@ Two clarifications:
 
 Rule of thumb: **online during write-heavy periods, maintenance in a maintenance window**; a single resident process can also stay on maintenance, at a small write-tail cost. Measured, the maintenance profile converged 1008 segments to 760, cut publications from 996 to 510 and left ANN recall at 0.975.
 
+**Profile × `rebuild_mode`.** Bounded consolidation is selected by the worker configuration (`--profile maintenance`, or an explicit `--bounded-consolidation`), while `rebuild_mode` is a per-column table setting that only controls automatic retraining during catch-up. The two combine as follows:
+
+| Scenario | Same-generation consolidation | Automatic retraining |
+|---|---|---|
+| `--profile maintenance`, `rebuild_mode=auto` (default) | bounded encoded-run consolidation + occupancy watermark | triggered by the drift ratio; coexists with bounded consolidation |
+| `--profile maintenance`, `rebuild_mode=none` | bounded encoded-run consolidation + occupancy watermark | disabled (only consolidation compacts segments; useful to isolate compaction or for tables that should not retrain) |
+| `--profile online` (bounded path off; the profile exports `LAKESOUL_VECTOR_DEFER_CONSOLIDATION=1`) | legacy local cluster fold is selected, but consolidation is deferred: `CONSOLIDATE` is acknowledged without merging | still triggered by `rebuild_mode` during catch-up |
+| No profile and no `--bounded-consolidation` (legacy rollout) | legacy local cluster fold runs unless `LAKESOUL_VECTOR_DEFER_CONSOLIDATION` defers it | still triggered by `rebuild_mode` during catch-up |
+
+Production usually runs `--profile maintenance` with `rebuild_mode=auto`: global drift is handled by retraining and same-generation delta debt is folded by bounded consolidation under the watermark and budgets. `rebuild_mode=none` does not select the consolidation path — it only turns off automatic retraining. `LAKESOUL_VECTOR_DEFER_CONSOLIDATION=1` also defers a bounded maintenance worker (for example an explicit `--bounded-consolidation` override under the online profile).
+
 **Does online ever compact?** No. The online profile sets `LAKESOUL_VECTOR_DEFER_CONSOLIDATION=1`, so when the worker claims a job carrying `CONSOLIDATE` it **marks the action complete without running any merge** — that is what keeps compaction out of the write-drain lane. Consequently:
 
 - **An online-only deployment never compacts.** Segment counts keep growing between retrains and query latency drifts up;
@@ -576,6 +587,12 @@ The command checks the metadata registry and its GC fence before loading or crea
 - `retire_vector_objects` has a **1024-commit / 16 MiB segments-json history budget**; every local fold writes a commit describing thousands of segments, so after a few hundred rounds history reaches ~125 MiB and automatic reclaim conservatively defers;
 - In the 1000-round run automatic reclaim ran **7,330 passes with `objects_deleted=0`**;
 - Paginated explicit reclaim is subject to the same admission limit, and the protocol **deliberately excludes same-generation replacement objects** — old packs of the same generation can only be reclaimed after a generation switch. The retrain period (~20 rounds) therefore sets the plateau height.
+
+**`DROP VECTOR INDEX` also writes registry tombstones**
+
+The explicit drop path is not a periodic GC sweep, but it keeps the same durable inventory. With `purge_files=True`, cleanup first lists the prefix and registers every object — segments, pack objects, `_builds` staging, mutation/selector sidecars — as a retired row (`retired_at`, owner evidence, declared size) in `vector_gc_object_registry`; live rows left by the deleted commits are retired in the same transaction. After the object sweep the rows are acknowledged (`deleted_at`), and objects that appeared after the registration listing are inserted as retired+deleted tombstones. A retry through `gc_dropped_vector_index_objects()` runs the same two phases. The registry must be provisioned (4.1 migration / `meta_init.sql`); without it, vector drop cleanup fails closed instead of deleting unregistered objects.
+
+The publication fence therefore stays closed even after the drop tombstone is released: while `index_drop` exists the `index_commit` trigger rejects any publication into the prefix (even an object name the registry has never seen), and once a declaration-preserving drop or an explicit re-declare clears it, every publication reference to a retired segment/pack object name is still rejected — packed references are normalized to their object name first. Fresh names publish normally, so the rebuild after re-declare is unaffected. Content-addressed selector artifacts (`_selectors/<hash>.bin`, legacy `selector_v1.bin`) can be rewritten by a later rebuild under the same name; their drop tombstone remains the historical deletion record, while segment/pack names and the dropped prefix are the publication fences.
 
 **Validated operational recipe**
 

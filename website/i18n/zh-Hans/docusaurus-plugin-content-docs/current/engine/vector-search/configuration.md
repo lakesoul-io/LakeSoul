@@ -102,7 +102,7 @@ ALTER TABLE docs SET (vector_index_maintenance = 'deferred');
 
 用 `lakesoul vector_maintenance` 为符合条件的 `balanced` 向量索引发布源覆盖证明。通用 `lakesoul index_runner` 将此类向量索引交给向量 worker，并继续维护同一张表上配置为后台维护的文本索引。
 
-`--profile` 是**同一个 worker 的两套调度预设**（不是两套实现，也不是表属性）：`online`（50 ms 轮询、只做 catch-up、合并推迟）与 `maintenance`（20 ms 轮询、开启有界 encoded-run 合并与占用水位准入）。省略 `--profile` 则不套用任何预设，回到逐项显式配置。注意 online 会把 `CONSOLIDATE` 标记完成但不执行合并：**只跑 online 等于从不 compaction**，段数只会在重训之间增长（表格见[维护页](upsert-compaction.md)），需要 maintenance 窗口或 `--trigger-consolidation` 补做。
+`--profile` 是**同一个 worker 的两套调度预设**（不是两套实现，也不是表属性）：`online`（50 ms 轮询、只做 catch-up、合并推迟）与 `maintenance`（20 ms 轮询、开启有界 encoded-run 合并与占用水位准入）。省略 `--profile` 则不套用任何预设，回到逐项显式配置。注意 online 会把 `CONSOLIDATE` 标记完成但不执行合并：**只跑 online 等于从不 compaction**，段数只会在重训之间增长（表格见[维护页](upsert-compaction.md)，含 4.7 节的 `--profile` × `rebuild_mode` 组合矩阵），需要 maintenance 窗口或 `--trigger-consolidation` 补做。
 
 ```bash
 # 追平数据并构建待处理 shard（在线写入后）
