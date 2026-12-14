@@ -128,7 +128,7 @@ table.write_daft(daft_df)       # Daft write: text indexes are still maintained 
 ```
 
 - Data files and index files are both immutable; updates are done by appending + merge-on-read;
-- Vector index writes always commit data only (deferred single mode): the maintenance worker publishes the index after catch-up + LIRE local folding + ratio-based retraining; before publication, queries fall back to an exact scan and results are still correct;
+- Vector index writes always commit data only (deferred single mode): the maintenance worker publishes the index after catch-up + same-generation consolidation (local fold or bounded encoded-run replacement) + ratio-based retraining; before publication, queries fall back to an exact scan and results are still correct;
 - `rebuild_mode=auto` / `max_delta_ratio` / `shard_max_delta_ratio` are maintenance policy thresholds: the worker uses the durable mutation-chain ratio to decide whole-shard retraining, while an explicit incremental build still decides by per-cluster `max_delta_ratio`;
 - Text indexes are still maintained automatically by the writer (unless `index_maintenance = 'deferred'`);
 - Reusing an old query session after writes/rebuilds may read an old snapshot; for consistency verification, reopen the session or set `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`.
@@ -404,7 +404,7 @@ Parameters: `top_k`, `nprobe`, `column` (optional for a single column), `metric`
 
 **Balanced table automatic maintenance**: with the table property `vector_maintenance_mode=balanced`, the worker automatically performs:
 
-- same-generation consolidation: delta segments are folded or replaced inside the current generation so a query never reads an unbounded delta stack (the `maintenance` profile uses bounded encoded-run replacement; the legacy worker path folds the touched clusters locally);
+- same-generation consolidation: delta segments are folded or replaced inside the current generation so a query never reads an unbounded delta stack (the `maintenance` profile uses bounded encoded-run replacement with per-claim budgets, one atomic same-cut publication per batch and a durable resume cursor — see [Upsert and compaction](upsert-compaction.md) 4.5; the legacy worker path folds the touched clusters locally);
 - drift retraining: when keys changed since the last retrain exceed `shard_max_delta_ratio` (default 0.1), the shard is retrained and atomically switched to a new generation;
 - GC: registry-backed reclamation of the objects that proven publications retired (see the paged GC command below).
 

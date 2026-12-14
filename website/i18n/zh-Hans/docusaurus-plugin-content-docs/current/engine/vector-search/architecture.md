@@ -159,7 +159,7 @@ segment 只有一种生产格式 **v2**（不可变，magic `LSV2`）：core 区
 
 `rebuild_mode = "auto"`（默认）时，维护进程在 **catch-up / 补建阶段**评估漂移并决定是否 rebuild，而不是在每次数据写入时：
 
-- **balanced 表**（新表默认 `vector_maintenance_mode=balanced`）用 **mutation 链比例**：自上次重训以来的变更主键数 / 存活主键数 > `shard_max_delta_ratio`（默认 0.1）时整 shard 重训。局部折叠不会清空 mutation 链，所以漂移信号不会丢；
+- **balanced 表**（新表默认 `vector_maintenance_mode=balanced`）用 **mutation 链比例**：自上次重训以来的变更主键数 / 存活主键数 > `shard_max_delta_ratio`（默认 0.1）时整 shard 重训。同代合并不会清空 mutation 链，所以漂移信号不会丢；
 - **非 balanced 表**沿用 per-cluster 的 `delta_vectors / base_vectors > max_delta_ratio`（默认 1.0）；
 - `rebuild_mode = "none"` 只追加 delta，不重训。
 
@@ -405,7 +405,7 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 
 - 同一个 key 的多个物理副本按 `(key, birth_version)` 去重，保留 `birth_version` 更大的副本；
 - mutation 链损坏或不可读时，查询回退精确扫描，绝不返回含已删除 key 的结果；
-- 局部合并**不会**清空 mutation 链，只有重训才会——这是重训节奏能反映真实漂移的前提。
+- 同代合并**不会**清空 mutation 链，只有重训才会——这是重训节奏能反映真实漂移的前提。
 
 ### 9.3 局部合并（compaction）：同一代内折叠 cluster
 
@@ -421,7 +421,7 @@ balanced 表由维护 worker 做局部合并：把同一 cluster 的 base 与多
 6. 以**原子布局替换**发布：只替换被触达 cluster 的段列表，**未触达的 cluster 仍指向原段**；
 7. 旧段不立即删除，等代切换 + 读租约 + grace 之后由 GC 回收。
 
-合并是 **claim 驱动**的：维护窗口的 worker 认领到带 `CONSOLIDATE` 的 claim 后执行。`maintenance` profile 把 claim 花在有界的 encoded-run 替换上（每 claim 最多 8 个 shard、4 个 run、20 s 截止；每个 run 受 32 MiB / 32k 行预算约束）；没有 profile 的旧 worker 路径在本地折叠 `delta_vectors > 0` 的 cluster。`--trigger-consolidation` 可按当前版本人工排队一轮。没有 delta 的 cluster 与数据文件都不动。
+合并是 **claim 驱动**的：维护窗口的 worker 认领到带 `CONSOLIDATE` 的 claim 后执行。`maintenance` profile 把 claim 花在**有界 encoded-run 替换**上：每 claim 最多 8 个 shard、4 个 run、20 s 截止，每个 run 受 32 MiB / 32k 行 / 4 MiB key 预算约束。同一 cut 准入的所有 run 通过**一次原子替换提交**（一个 CID）发布，受精确 cut pin 与 claim staging 保护；坏 run、预算超限、替换数量不匹配或 pin 失效都会推迟整批，不会发布部分 CID。claim receipt 保存持久化游标（`resume_after`、`pass_has_debt`）供下一个 claim 续跑；已发布物理工作的 claim 只完成 `CONSOLIDATE`，把 `INDEX_CATCHUP` 让给下一次对账 pass。没有 profile 的旧 worker 路径在本地折叠 `delta_vectors > 0` 的 cluster。`--trigger-consolidation` 可按当前版本人工排队一轮。没有 delta 的 cluster 与数据文件都不动。
 
 > cluster 的 split / merge / 边界 reassign 以及自动 generation repack **不属于已发布的维护路径**。需要改变质心分布本身时，走 9.4 的重训（或 `REINDEX TABLE`）。
 
@@ -544,8 +544,8 @@ table.search_batch(
 
 - **写路径零索引成本**：数据提交只写文件与元数据，索引由维护 worker 事后补建；
 - 补建只读未覆盖文件，不重写历史；源覆盖证明让它可以重复执行、并发执行、崩溃后重试；
-- 同代局部折叠只替换被触达 cluster 的段，并把一轮的所有折叠打进一个 pack，降低对象数与写放大；
-- 用 mutation 链比例触发重训，避免局部折叠把漂移信号吃掉；重训代价随变更比例而非数据量增长；
+- 同代合并只替换被触达 cluster 的段（局部折叠，或有界 encoded-run 替换——每批一次同 cut 原子发布），降低对象数与写放大；
+- 用 mutation 链比例触发重训，避免同代合并把漂移信号吃掉；重训代价随变更比例而非数据量增长；
 - 有界合并：`maintenance` profile 每 claim 最多跨 8 个 shard 替换 4 个 encoded run，每个 run 受 32 MiB / 32k 行预算约束；旧的折叠路径只重写收到 delta 的 cluster，保证单个 claim 在租约内完成；
 - GC 只回收 keep+grace 之前的旧代对象，selector 无 commit 引用时才回收；自动回收受历史预算限制，长跑需显式 GC 兜底。
 

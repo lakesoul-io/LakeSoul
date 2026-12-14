@@ -46,7 +46,7 @@ SPDX-License-Identifier: Apache-2.0
 
 ## 维护与压缩
 
-索引维护是 **deferred 单一模式**：写路径（Rust/DataFusion writer 与 Python SDK）只提交数据，不再构建/重建向量索引；索引由常驻维护 worker（`lakesoul vector_maintenance`）通过既有 claim/lease/staging 控制面、LIRE 局部折叠与比例重训发布。没有 worker 时查询按 availability 回退 exact scan（或对已覆盖文件走 index+exact 混合），结果正确但无索引加速；`table.build_vector_index()` / `table.rebuild_vector_index()` 只作为运维/测试的一次性构建入口。RBAC 部署中，worker 和显式 build 必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接；见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
+索引维护是 **deferred 单一模式**：写路径（Rust/DataFusion writer 与 Python SDK）只提交数据，不再构建/重建向量索引；索引由常驻维护 worker（`lakesoul vector_maintenance`）通过既有 claim/lease/staging 控制面、同代合并（局部折叠或有界 encoded-run 替换）与比例重训发布。没有 worker 时查询按 availability 回退 exact scan（或对已覆盖文件走 index+exact 混合），结果正确但无索引加速；`table.build_vector_index()` / `table.rebuild_vector_index()` 只作为运维/测试的一次性构建入口。RBAC 部署中，worker 和显式 build 必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接；见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
 
 阈值全部是比例值，不随数据集大小变化。
 
@@ -77,9 +77,9 @@ catalog.create_table(
 `vector_maintenance_mode=balanced` 的表会由 worker 自动执行：
 
 - **没有 split/merge/reassign 开关**：已发布的维护路径只做同代合并（折叠 / encoded-run 替换）与按漂移触发的整 shard 重训；cluster 级 split、merge、边界 reassign 不在其中，也没有任何环境变量能触发它们；
-- **局部重构（默认路径，CONSOLIDATE 的默认行为）**：`vector_index_maintenance=deferred` 的表由 worker 发布带 source proof 的索引；凡收到 delta posting 的 cluster，worker 会把它当前的 posting + 新向量（应用 durable mutation）折叠成**一份新的 v0 base segment**，在同一 generation 内原子替换该 cluster 的 layout。一次发布把本轮所有被折叠的 cluster 打进同一个 pack 对象；没有 delta 的 cluster 保持原段不动，所以维护成本与**变更行数**成正比、与 shard 大小无关。不需要任何开关；
-- **整 shard 重训只用于全局漂移**：deferred + balanced 且配置了正 `shard_max_delta_ratio` 的表，只有 shard 级比例被超过时才重训全部 centroid（阈值是比例、与数据量无关），局部漂移由同一 claim 内的 local rewrite 处理；不需要额外开关，表属性已表达意图；写路径不做任何索引构建。worker 的折叠范围由“该 cluster 是否收到 delta”决定（见[维护页](upsert-compaction.md) 4.6）；`--max-segments-per-cluster`（profile 预设：online 8 / maintenance 2）是每个 cluster 的段数阈值，超过后 maintenance profile 才准入合并；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）只作用于 **Python 增量构建路径**的 cluster 段数上界，不是查询侧限制。显式重建必须保持 active 文件列表的 data commit 顺序（builder 按列表顺序分配 source rank、rank 越大越新，重排序会让旧版本压过新版本并使 recall 下降）；
-- **周期性全量重训（保证长时间 upsert 质量）**：局部折叠会让基于 delta 段的漂移信号永远为 0，因此 worker 改用 durable mutation 链作为信号——链中的 entry 恰好是“自上次重训以来变更的 key”，且局部折叠**不会**清链。当 `变更行数 / 存活行数 > shard_max_delta_ratio`（默认 0.1）时，对该 shard 做全量重训（重新 k-means、新 generation 原子切换；同时应用 mutation、清空链、重置对象布局）。重训节奏因此随**变更比例**而非绝对行数缩放：10 万行、每轮 2% 变更约 5 轮一次；100 万行、每轮 0.2% 变更约 50 轮一次。切换是原子的，查询在切换前继续读旧 generation。
+- **同代合并（CONSOLIDATE 的默认行为）**：`vector_index_maintenance=deferred` 的表由 worker 发布带 source proof 的索引。`maintenance` profile 执行**有界 encoded-run 合并**：在每 claim 预算内把一个 cluster 的 delta run 替换成同 codebook 的一个段，每批只发布一次同 cut 原子提交，claim receipt 保存恢复游标，物理发布后把数据 catch-up 顺延到下一个 pass（上限与流程见[维护页](upsert-compaction.md) 4.5）。旧路径（无 profile / 关闭有界合并）则把每个被触达 cluster 的当前 posting + 新向量（应用 durable mutation）折叠成**一份新的 v0 base segment**，在同一 generation 内原子替换该 cluster 的 layout。两条路径都让未触达的 cluster 保持原段不动，所以维护成本与**变更行数**成正比、与 shard 大小无关；
+- **整 shard 重训只用于全局漂移**：deferred + balanced 且配置了正 `shard_max_delta_ratio` 的表，只有 shard 级比例被超过时才重训全部 centroid（阈值是比例、与数据量无关），局部漂移由同一 claim 内的 local rewrite 处理；不需要额外开关，表属性已表达意图；写路径不做任何索引构建。worker 的合并范围由哪些 cluster 收到 delta/形成 run 决定（见[维护页](upsert-compaction.md) 4.6）；`--max-segments-per-cluster`（profile 预设：online 8 / maintenance 2）是每个 cluster 的段数阈值，超过后才产生合并工作，同时也是合并后段数的下限（base + 1 个替换段）；`maintenance` profile 还会叠加占用水位做准入；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）只作用于 **Python 增量构建路径**的 cluster 段数上界，不是查询侧限制。显式重建必须保持 active 文件列表的 data commit 顺序（builder 按列表顺序分配 source rank、rank 越大越新，重排序会让旧版本压过新版本并使 recall 下降）；
+- **周期性全量重训（保证长时间 upsert 质量）**：同代合并会让基于 delta 段的漂移信号永远为 0，因此 worker 改用 durable mutation 链作为信号——链中的 entry 恰好是“自上次重训以来变更的 key”，且合并**不会**清链。当 `变更行数 / 存活行数 > shard_max_delta_ratio`（默认 0.1）时，对该 shard 做全量重训（重新 k-means、新 generation 原子切换；同时应用 mutation、清空链、重置对象布局）。重训节奏因此随**变更比例**而非绝对行数缩放：10 万行、每轮 2% 变更约 5 轮一次；100 万行、每轮 0.2% 变更约 50 轮一次。切换是原子的，查询在切换前继续读旧 generation。
 - **GC**：回收旧 generation 的 pack/segment/staging 对象与不再被任何 commit 引用的 selector。
 
 ### 为已有表启用向量维护
@@ -102,14 +102,14 @@ ALTER TABLE docs SET (vector_index_maintenance = 'deferred');
 
 用 `lakesoul vector_maintenance` 为符合条件的 `balanced` 向量索引发布源覆盖证明。通用 `lakesoul index_runner` 将此类向量索引交给向量 worker，并继续维护同一张表上配置为后台维护的文本索引。
 
-`--profile` 是**同一个 worker 的两套调度预设**（不是两套实现，也不是表属性）：`online`（50 ms 轮询、只做 catch-up、合并推迟）与 `maintenance`（20 ms 轮询、开启局部折叠（只折叠收到 delta 的 cluster））。省略 `--profile` 则不套用任何预设，回到逐项显式配置。注意 online 会把 `CONSOLIDATE` 标记完成但不执行合并：**只跑 online 等于从不 compaction**，段数只会在重训之间增长（表格见[维护页](upsert-compaction.md)），需要 maintenance 窗口或 `--trigger-consolidation` 补做。
+`--profile` 是**同一个 worker 的两套调度预设**（不是两套实现，也不是表属性）：`online`（50 ms 轮询、只做 catch-up、合并推迟）与 `maintenance`（20 ms 轮询、开启有界 encoded-run 合并与占用水位准入）。省略 `--profile` 则不套用任何预设，回到逐项显式配置。注意 online 会把 `CONSOLIDATE` 标记完成但不执行合并：**只跑 online 等于从不 compaction**，段数只会在重训之间增长（表格见[维护页](upsert-compaction.md)），需要 maintenance 窗口或 `--trigger-consolidation` 补做。
 
 ```bash
 # 追平数据并构建待处理 shard（在线写入后）
 lakesoul vector_maintenance --table-id <table_id> --once --profile=online \
   --object-store-options /path/to/options.json
 
-# 执行一轮维护（同代折叠 + 按比例重训）
+# 执行一轮维护（有界同代合并 + 按比例重训）
 lakesoul vector_maintenance --table-id <table_id> --trigger-consolidation
 lakesoul vector_maintenance --table-id <table_id> --once --profile=maintenance \
   --object-store-options /path/to/options.json

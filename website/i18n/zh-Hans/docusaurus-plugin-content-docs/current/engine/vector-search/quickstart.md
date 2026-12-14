@@ -126,7 +126,7 @@ lakesoul vector_maintenance --table-id <table-uuid> --once \
   --object-store-options /tmp/lakesoul-object-store.json
 ```
 
-worker 会对新文件做 catch-up、LIRE 局部折叠，并在 `变更行数/存活行数 > shard_max_delta_ratio` 时做整 shard 重训；发布成功后写入 `index_source_snapshot`（source proof），单条查询才能安全走索引快路径。
+worker 会对新文件做 catch-up、同代合并（局部折叠或有界 encoded-run 替换），并在 `变更行数/存活行数 > shard_max_delta_ratio` 时做整 shard 重训；发布成功后写入 `index_source_snapshot`（source proof），单条查询才能安全走索引快路径。
 
 > **RBAC 部署**：worker 必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接（例如持有 `base_super_admin_role` 的角色）；租户可以查询索引，但不能发布向量元数据。见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
 
@@ -230,11 +230,11 @@ rows = conn.execute(
 
 ## 6. Upsert、Compaction 与 GC
 
-### 6.1 局部折叠（同一 generation）
+### 6.1 同代合并
 
-worker 收到 delta 后，对“被触达的 cluster”做 LIRE 局部 COW 折叠：把该 cluster 的 base + 新向量合并成新的 v0 base segment，以原子布局替换发布；未变化的 cluster 仍指向原 segment。成本与变更量相关，而不是整表重写。
+worker 收到 delta 后，在同一 generation 内合并“被触达的 cluster”。旧路径把该 cluster 的 base 与新向量折叠成新的 v0 base segment；`maintenance` profile 执行**有界 encoded-run 合并**：在每 claim 预算内把一个 cluster 的 delta run 替换成同 codebook 的一个段（详见[维护页](upsert-compaction.md) 4.5）——每批一次同 cut 原子发布、每 claim 最多 8 个 shard / 4 个 run / 20 s、恢复游标保存在 claim receipt 中、物理发布后把数据 catch-up 顺延到下一个 pass。未变化的 cluster 仍指向原 segment；成本与变更量相关，而不是整表重写。
 
-维护 worker 对收到 delta 的 cluster 做同代折叠（maintenance profile），把 segK 压回常数级（1000 轮长稳实测恒为 1）；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）只约束 **Python 增量构建路径**的段数，不是查询侧限制。
+占用水位只在超过目标时准入（`target_segments=8`、`target_bytes=8 MiB`、`target_mutation_records=16`）；`--max-segments-per-cluster`（maintenance profile 为 2）是每个 cluster 的段数阈值与合并后的段数下限。由此把 segK 压回常数级（1000 轮长稳实测恒为 1）；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）只约束 **Python 增量构建路径**的段数，不是查询侧限制。
 
 ### 6.2 generation 重训
 

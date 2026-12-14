@@ -84,7 +84,7 @@ write the object store → commit index_commit (segments, mutation chain, header
 |---|---|---|
 | `table.build_vector_index(column=..., rebuild=False)` | one-shot incremental build/catch-up | only processes uncovered files; appends delta segments (coverage-only; no source proof) |
 | `table.build_vector_index(..., rebuild=True)` / `rebuild_vector_index()` | full retrain | retrains centroids from active files and switches to a new generation atomically |
-| `lakesoul vector_maintenance --once` / daemon | production index publication | claim/lease/staging catch-up, local folding and ratio retraining |
+| `lakesoul vector_maintenance --once` / daemon | production index publication | claim/lease/staging catch-up, same-generation consolidation (fold / bounded encoded-run replacement) and ratio retraining |
 | Python `build_table_index("vector", rebuild=True)` | benchmarks/tests | equivalent to rebuild; used by the bench harness |
 
 **In deferred mode the write path never builds the index**: writes commit data only (typically ~50 ms) and the worker or the explicit entry points above publish index updates. In RBAC deployments every publication entry point above requires the metadata table owner or a `BYPASSRLS` service role; tenants can read the index but do not publish vector metadata. See [Upsert and Compaction](upsert-compaction.md) and [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
@@ -96,7 +96,7 @@ write the object store → commit index_commit (segments, mutation chain, header
 3. **Deterministic sampling with a fixed seed**: builds are reproducible and comparable across rebuilds/rollbacks;
 4. **Shard parallelism**: four hash buckets give four-way parallelism, cutting build time roughly linearly;
 5. **Incremental delta builds**: catch-up indexes only new files and does not rewrite history;
-6. **Local folding instead of full rebuild**: LIRE rewrites only clusters that received deltas (see Upsert), so build cost scales with the change volume;
+6. **Same-generation consolidation instead of full rebuild**: only clusters/runs that received deltas are rewritten (local fold or bounded encoded-run replacement, see Upsert), so maintenance cost scales with the change volume;
 7. **Generation-retrain throttling**: a full shard retrain fires only when `changed_rows/live_rows > shard_max_delta_ratio` (default 0.1), avoiding a full rewrite every round;
 8. **Sensible nlist/bits**: larger `nlist` raises recall but costs build time/memory; `total_bits=7` is the default compromise and 1–9 is tunable (≤5 bits suits memory-constrained cases);
 9. **Control object-store write amplification**: merge segments per publication to reduce index commits and object count;

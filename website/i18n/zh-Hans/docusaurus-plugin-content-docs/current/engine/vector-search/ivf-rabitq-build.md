@@ -84,7 +84,7 @@ flush_pending：生成不可变 segment（SEGV2 格式，v2 段支持 core 常�
 |---|---|---|
 | `table.build_vector_index(column=..., rebuild=False)` | 一次性增量构建/补建 | 只处理未覆盖的新文件并追加 delta segment；该路径不写 source proof，需要单条快路径时再跑 worker `--once` |
 | `table.build_vector_index(..., rebuild=True)` / `rebuild_vector_index()` | 全量重训 | 从 active files 重新训练 centroid，新 generation 原子切换并写 source proof |
-| `lakesoul vector_maintenance --once` / daemon | 生产内索引发布 | 通过 claim/lease/staging 做 catch-up、局部折叠、比例重训 |
+| `lakesoul vector_maintenance --once` / daemon | 生产内索引发布 | 通过 claim/lease/staging 做 catch-up、同代合并（局部折叠或有界 encoded-run 替换）、比例重训 |
 | Python `build_table_index("vector", rebuild=True)` | 基准/测试驱动 | 与上面 rebuild 等价，bench 脚本使用该入口 |
 
 **deferred 模式下写路径不会构建索引**：写入只提交数据（通常 ~50 ms），索引由维护 worker 或上述显式入口发布。RBAC 部署中，上述所有发布入口都需要元数据表 owner 或 `BYPASSRLS` 服务角色；租户可以读取索引，但不能发布向量元数据。详见 [Upsert 与 Compaction](upsert-compaction.md) 与[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
@@ -96,7 +96,7 @@ flush_pending：生成不可变 segment（SEGV2 格式，v2 段支持 core 常�
 3. **确定性采样与固定种子**：构建结果可复现，重建/回滚可对比；
 4. **shard 并行**：4 个 hash bucket 天然四路并行，构建时间近似线性下降；
 5. **增量 delta 构建**：catch-up 只索引新文件，不重写历史段；
-6. **局部折叠代替全量重建**：LIRE 只重写收到 delta 的 cluster（见 Upsert 文档），构建成本 ∝ 变更量；
+6. **同代合并代替全量重建**：只重写收到 delta 的 cluster/run（局部折叠或有界 encoded-run 替换，见 Upsert 文档），维护成本 ∝ 变更量；
 7. **generation 重训节流**：整 shard 重训只在 `changed_rows/live_rows > shard_max_delta_ratio` 时触发，默认 0.1；避免每轮全量重写；
 8. **合理 nlist/bits**：`nlist` 越大召回越高但构建/内存越大；`total_bits` 7 是默认折中，1–9 可调（5 位以下适合内存敏感场景）；
 9. **对象存储写放大控制**：一次 publication 尽量合并 segment，减少 index commit 与对象数量；

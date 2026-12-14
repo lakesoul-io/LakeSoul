@@ -297,6 +297,8 @@ catch-up 每轮只追加“新文件对应的 delta 段”，并不重写旧段�
 
 compaction 就是**把同一代内、同一 cluster 的多个段合并成一个更大的 v0 段**，把 segK 压回常数级。它**不改 generation，不重训 centroid**——那是第 4.4 节的重训。
 
+已发布的维护路径有两套同代实现，都不重训质心、都不读原始向量：旧 worker 路径的**局部折叠**（4.3 节）把 cluster 的 base 与 delta 折叠成一个新的 v0 段；`maintenance` profile 的**有界 encoded-run 合并**（4.5 节）则在显式批量预算下，把 cluster 的 delta run（两个及以上 delta 段）替换成同 codebook 的一个新段。
+
 这套问题在文献里有成熟的名字与解法。SPFresh（SOSP'23）把这类维护称为 **LIRE：Lightweight Incremental RE-balancing**，并明确把它视为"高维空间中的一种 compaction"（论文原话：*Essentially, LIRE can be considered as an efficient compaction technique in the high-dimensional space*）。论文针对的正是上面的现象：
 
 - 基于 cluster 的索引（如 SPANN）每次更新只在"最近的 posting"尾部追加，单次代价很小；
@@ -343,7 +345,7 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
 | `Insert`：追加到最近 posting | 写路径追加数据文件；catch-up 为未覆盖文件写 delta 段（写路径本身不建索引） | 是 |
 | `Delete`：version map / 墓碑 | durable mutation 链 + 查询期可见性掩码；物理丢弃发生在折叠或重训时 | 是 |
 | `Split` / `Merge` / `Reassign` | **不属于已发布的维护路径**：cluster 级 split/merge/reassign 原型已移除，质心归属只能通过整 shard 重训（4.4 节）或 `REINDEX TABLE` 改变 | 否 |
-| 局部重编码（local rebuilding） | 同代折叠：把收到 delta 的 cluster 重编码成新的 v0 段，**不改质心** | 是（balanced 默认） |
+| 局部重编码（local rebuilding） | **不改质心**的同代合并：旧路径把 cluster 的 base + delta 折叠成新 v0 段；`maintenance` profile 在批量预算内把 cluster 的 delta run 替换成 1 个段（4.5 节） | 是（balanced 默认） |
 | version map / block controller | 不可变段对象 + `index_commit(generation, version)` 的 CAS + `index_read_lease` + 原子布局替换 | 是 |
 | 全局重建兜底 | 按 mutation 链比例触发整 shard 重训（新 generation） | 是 |
 
@@ -376,21 +378,51 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
 
 ![重训与回收：同一 generation 内 delta 不断追加、局部合并只折叠段而不清空 mutation 链；当 stale/live 超过 shard_max_delta_ratio 时整 shard 重训并原子切到新 generation、清空链；旧代对象要等读租约与 grace 过期后才能被自动或显式回收——自动回收在长跑中常因历史预算与同代排除而 defer，需要显式 GC 兜底](./img/vector-compaction-retrain-gc.zh.svg)
 
-### 4.5 一次 claim 最多合并多少（批量上限）
+### 4.5 有界合并（bounded consolidation）：有预算上限的合并发布
 
-一次 claim 的合并是**分批执行**的，超出的部分留到下一个 claim，保证单个 claim 在租约内做完：
+`maintenance` profile 以**有界 encoded-run 合并**（`consolidate_claimed_vector_runs`）执行 `CONSOLIDATE`：只处理不可变的已编码段，不读原始向量，不改质心。一个 **run** 是某个 cluster 的 delta 栈（两个及以上 delta 段）；准入一个 run 就把它替换成**一个同 codebook 的新段**，base 段与所有未触达的 cluster 保持不变。每个 claim 只准入有限的一批，每批通过**一次同 cut 原子替换提交**发布。
 
-| 上限 | 默认 | 含义 |
+| 预算 | 默认 | 含义 |
 |---|---:|---|
-| 每 claim 的 shard 数（`maintenance` profile） | 8 | 有界 encoded-run 合并每个 claim 最多访问 8 个 shard 前缀 |
-| 每 claim 的 encoded run 数 | 4 | 硬性准入预算；每个 run 是一个 cluster 的 delta 栈，被替换成 1 个段 |
-| 每次同 cut 发布的 run 数 | 4 | worker 默认（`consolidation_runs_per_publication`）；更大的批次仍只发布一个 commit |
-| 每个 run 的预算 | 32 MiB 输入/输出、32k 行、4 MiB key | 单个 run 必须落在预算内，否则顺延到下一个 claim |
+| 每 claim 访问的 shard 数 | 8 | 一次 claim 最多准备 8 个 shard 前缀 |
+| 每 claim 准入的 encoded run 数 | 4 | 硬性准入预算（`max_runs`）；每个 run 是一个 cluster 的 delta 栈 |
+| 每次同 cut 发布的 run 数 | worker 默认 4（`CONSOLIDATION_RUNS_PER_PUBLICATION`，1..=4） | 同一 cut 准入的所有 run 合成一个 commit 发布；更大的批次仍只产生一个 CID |
+| 每个 run 的预算 | 32 MiB 输入、32 MiB 输出、32k 行、4 MiB key | 放不下的 run 顺延到下一个 claim，不做部分合并 |
+| cut 元数据 / source proof | 4 MiB / 2 MiB | 一个 cut 的描述符与证明大小上限 |
+| mutation 链 | 64 条记录、4 MiB 对象 | 更长的链留给重训（4.4 节） |
+| 每 shard 可重试 cut 冲突 | 2 次 | cut/head 前进了就基于新视图重试 |
 | claim 截止时间 | 20 s | 到截止时间停止准入；已准入的上传/发布继续完成 |
 
-剩余债务不会丢：claim 的 report 记录 `remaining` / `deferred_shards`，下一个 claim 继续。
+这些是预算常量而不是 CLI 开关：运维只选 `--profile`（或 `--bounded-consolidation` / `--max-segments-per-cluster` 做显式覆盖），worker 按 profile 与 claim receipt 推导预算。
 
-### 4.6 什么时候会触发 base + delta 的合并
+**一批 = 一次原子发布**
+
+- 同一 cut 准入的所有 run 都写到该 claim 的 `_builds/...` 命名空间、注册到 claim，并由一次 `commit_vector_run_replacement` 发布；
+- 提交对精确 cut（`cut_id`、generation/version/header/mutation 链）做 CAS 并要求 live 的 exact-cut 读 pin，因此并发的 catch-up 或 tail 发布会触发整批重试，不会叠在旧 cut 上；
+- 只替换被选中 run 的描述符：未替换的段以及更新的并发 tail 保持精确身份，`data_files` 与 mutation 链不变；
+- 坏 run（校验和不匹配）、预算超限、替换数量不匹配或 pin 失效都会**推迟整批**：不会发布部分 CID，且该 shard 在本 claim 停止合并。
+
+**持久化游标与债务**
+
+claim receipt 保存合并游标（`vector_consolidation.resume_after`、`pass_has_debt`、`remaining`、`deferred_shards`、`publication_conflicts`），因此崩溃、租约过期或小页处理都会在下一个 claim 从下一个 shard 前缀继续，而不是从头重来。债务不会丢：report 记录 `remaining` 与 `deferred_shards`，`--trigger-consolidation` 可显式再排队一轮。
+
+**物理进度让路给数据 catch-up**
+
+当同时携带两个动作的 claim 确实发布了合并工作时，bounded worker 只完成 `CONSOLIDATE`，记录 `vector_catchup.deferred`（`deferred_catchup`），把 `INDEX_CATCHUP` 留到下一次对账 pass 执行。这样物理重写与数据文件 catch-up 分属两个 pass；本 claim 没发布任何合并工作时则直接进入 catch-up。`online` profile 完全不合并（4.7 节）。
+
+**准入：占用水位或阈值**
+
+`maintenance` profile 开启占用水位：用抓取到的 shard 视图中的三个真实信号对照 `target_segments = 8`、`target_bytes = 8 MiB`（编码后的 delta 字节）、`target_mutation_records = 16` 决定准入。
+
+- 所有信号都不超过目标 → 跳过（`no_work`，不发布）；
+- 任一信号超过目标 → 按配置宽度准入；
+- 任一信号达到目标的 2 倍及以上 → 批量宽度 +1（最多 4）。
+
+段数阈值 `--max-segments-per-cluster`（profile 预设：online 8 / maintenance 2）仍要求 cluster 超过阈值才产生工作，并决定合并后的段数下限（base + 1 个替换段）。未启用水位（旧阈值模式）时仅用阈值准入；`aggregate_run_budget` 可选择把未用容量共享给兼容的 run。两种策略收敛到同一段数下限；契约 A/B 中水位策略所需轮数至少少 30%。
+
+有界合并**不做**什么：不重训质心（全局漂移由 4.4 节重训处理）、不读原生数据文件、不删除对象（删除由第 7 节 registry GC 负责）。索引落后于新数据时，查询仍通过 pending tail 保持正确（第 5 节）。
+
+### 4.6 什么时候会触发合并
 
 分两层看：
 
@@ -398,11 +430,11 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
    - 数据版本前进 → 对账发现落后 → 入队（请求带 `INDEX_CATCHUP | CONSOLIDATE`）；
    - 人工 `--trigger-consolidation` 按当前版本直接排队（不判断“是否需要”）；
    - 当前 worker 必须处于维护配置（maintenance profile，或未设 `LAKESOUL_VECTOR_DEFER_CONSOLIDATION`）。online profile 会把该动作标记完成但不执行合并。
-2. **哪些 cluster 会被合并（cluster 层）**：claim 内取 `delta_vectors > 0` 的 cluster（至少含一个 delta 段），按 delta 数量降序；该 cluster 必须能取到完整段集合（base + 全部 delta，至少 2 段）。**没有 delta 的 cluster 不动**；整个 shard 都没有 delta 时本轮 `no_work`。
+2. **哪些 cluster 会被合并（cluster 层）**：`maintenance` profile 下，候选 run 是至少含两个 delta 段的 cluster，由预算与占用水位（4.5 节）决定是否准入；旧折叠路径取 `delta_vectors > 0` 的 cluster，按 delta 数量降序，且必须能取到完整段集合（base + 全部 delta，至少 2 段）。**没有 delta 的 cluster 不动**；整个 shard 都没有可合并 run 时本轮 `no_work`。
 
 补充两点：
 
-- `--max-segments-per-cluster`（profile 预设：online 8 / maintenance 2）**不参与**这条默认折叠路径——折叠总是把该 cluster 归一到 1 段；它只影响显式 merge / split 维护的宽度；
+- `--max-segments-per-cluster`（profile 预设：online 8 / maintenance 2）是每个 cluster 的段数阈值：只有超过阈值才会产生合并工作，`maintenance` profile 还会叠加占用水位（4.5 节）；它同时决定合并后的段数下限（base + 1 个替换段）。它不再配置任何 split/merge 维护；
 - 非 balanced / 显式构建路径的触发是另一套：per-cluster `delta/base > max_delta_ratio`（默认 1.0）触发整 shard 重建，见 4.4。
 
 ### 4.7 online / maintenance 两个 profile
@@ -410,8 +442,10 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
 | | `--profile online` | `--profile maintenance` |
 |---|---|---|
 | 轮询间隔 | 50 ms | 20 ms |
-| 执行 `CONSOLIDATE`（合并） | 否（标记完成但跳过） | 是 |
-| 显式 merge/split 的段数目标 | 8 | 2 |
+| 执行 `CONSOLIDATE` | 否（标记完成但跳过） | 是：有界 encoded-run 替换（4.5 节） |
+| 准入策略 | 无（推迟） | 占用水位（8 段 / 8 MiB / 16 条 mutation） |
+| 合并阈值 `--max-segments-per-cluster` | 8 | 2 |
+| 物理发布后的数据 catch-up | 不适用 | 顺延到下一次对账 pass |
 | 适用 | 写入优先，维护让路 | 维护优先，追赶债 |
 
 选型建议：**写入密集时段用 online，维护窗口用 maintenance**；一个常驻进程也可以固定用 maintenance，代价是写尾延迟略差。实测 maintenance profile 把 1008 段收敛到 760 段、发布次数 996 → 510、ANN recall 0.975 不变。
@@ -426,7 +460,17 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
 
 > `--profile` 会把四个 catch-up 开关按窗口一次性写好（`LAKESOUL_VECTOR_DEFER_CONSOLIDATION`、`LAKESOUL_VECTOR_LAGGING_PUBLICATION`、`LAKESOUL_VECTOR_CATCHUP_MIN_INTERVAL_MS`、`LAKESOUL_VECTOR_CONSOLIDATION_SKIP_OVER_BUDGET`）。手工改这些环境变量属于高级调参，先看 [性能基准](benchmarks.md) 的对照数据。
 
-### 4.8 观测一次合并
+### 4.8 观测合并
+
+设置 `LAKESOUL_VECTOR_WORKER_TRACE=1` 时，有界合并逐阶段打印：
+
+```text
+VECTOR_CONSOLIDATION_SETUP table_definition_ms=... shard_page_ms=... shards=... over_budget=...
+VECTOR_CONSOLIDATION_PREP prefix=... reason=no_work|watermark_skip|budget|... cut_ms=... work_ms=...
+VECTOR_CONSOLIDATION_RESULT runs=... shards=... deferred=... remaining=... elapsed_ms=...
+VECTOR_CONSOLIDATION_DEFER prefix=... budget=... length_mismatch=... replacements=... selected=...
+VECTOR_CONSOLIDATION_CLAIM actions=... completed=... runs=...
+```
 
 ```bash
 # 队列水位：pending_versions / pending_epochs / attempts / last_error
@@ -624,7 +668,7 @@ RBAC 部署中显式 GC 必须用服务角色连接；租户 session 的回收�
 | catch-up | 把新数据文件纳入索引的过程 |
 | delta 段 | 只包含新写入向量的段 |
 | base 段（v0） | 合并后的段，包含主键与完整编码 |
-| 局部合并（LIRE / compaction） | LIRE = SPFresh（SOSP'23）的轻量增量再平衡协议；本实现默认取其"局部重编码"子集：同一代内把某 cluster 的多个段重写成一个 base 段，不改质心 |
+| 局部合并（LIRE / compaction） | 不改质心的同代合并：旧路径把某 cluster 的 base + delta 折叠成一个新 v0 段；`maintenance` profile 在批量预算内把 cluster 的 delta run 替换成 1 个段（4.5 节） |
 | 重训（retrain） | 重新 k-means，产生新 generation，全局替换 |
 | mutation 链 | 记录自上次重训以来变更主键的 durable 对象，是重训信号 |
 | segK | 一次查询需要读取的段数，应被合并控制在常数级 |

@@ -393,7 +393,7 @@ visible(key) = no such key in mutation
 
 - multiple physical copies of the same key are deduplicated by `(key, birth_version)`, keeping the copy with the larger `birth_version`;
 - when the mutation chain is corrupt or unreadable, the query falls back to an exact scan and never returns results containing deleted keys;
-- local folding **never** clears the mutation chain — only a retrain does, which is what makes the retrain cadence track real drift.
+- same-generation consolidation **never** clears the mutation chain — only a retrain does, which is what makes the retrain cadence track real drift.
 
 ### 9.3 Local compaction: folding clusters inside one generation
 
@@ -409,7 +409,7 @@ For balanced tables the maintenance worker folds a cluster's base and delta segm
 6. Publish by **atomic layout replacement**: only the touched clusters' segment lists change, **untouched clusters keep their old segments**;
 7. Old segments are not deleted immediately; they wait for a generation switch + read-lease release + grace, then GC reclaims them.
 
-Consolidation is **claim-driven**: a maintenance-window worker reclaims a claim carrying `CONSOLIDATE`. The `maintenance` profile spends the claim on bounded encoded-run replacement (at most 8 shards, 4 encoded runs, and a 20 s deadline per claim; each run is bounded by 32 MiB/32k rows); the legacy worker path (no profile) folds the clusters with `delta_vectors > 0` locally. `--trigger-consolidation` queues one round for the current version. Clusters without deltas and data files stay untouched.
+Consolidation is **claim-driven**: a maintenance-window worker reclaims a claim carrying `CONSOLIDATE`. The `maintenance` profile spends the claim on **bounded encoded-run replacement**: at most 8 shards, 4 encoded runs and a 20 s deadline per claim, each run bounded by 32 MiB / 32k rows / 4 MiB keys. All runs admitted for the same cut are published by **one atomic replacement commit** (one CID) under the exact cut pin and claim staging; a corrupt run, budget overflow, length mismatch or lost pin defers the whole batch, so no partial CID is published. The claim receipt keeps a durable cursor (`resume_after`, `pass_has_debt`) that the next claim resumes from, and a claim that published physical work completes only `CONSOLIDATE`, yielding `INDEX_CATCHUP` to the next reconciliation pass. The legacy worker path (no profile) folds the clusters with `delta_vectors > 0` locally. `--trigger-consolidation` queues one round for the current version. Clusters without deltas and data files stay untouched.
 
 > Cluster split / merge / boundary reassignment and the automatic generation repack prototype are **not part of the shipped maintenance path**. When the centroid distribution itself must change, use the retrain path in 9.4 (or `REINDEX TABLE`).
 
@@ -417,7 +417,7 @@ Consolidation is **claim-driven**: a maintenance-window worker reclaims a claim 
 
 | Trigger | Condition | Action | Impact |
 |---|---|---|---|
-| balanced-table ratio retrain | keys changed since the last retrain / live keys > `shard_max_delta_ratio` (default 0.1, 0 disables) | full-shard retrain: re-read active files, re-run k-means, new generation, clear the mutation chain | fixes global drift; local folding keeps the chain, so the signal survives |
+| balanced-table ratio retrain | keys changed since the last retrain / live keys > `shard_max_delta_ratio` (default 0.1, 0 disables) | full-shard retrain: re-read active files, re-run k-means, new generation, clear the mutation chain | fixes global drift; same-generation consolidation keeps the chain, so the signal survives |
 | non-balanced per-cluster | any cluster `delta/base > max_delta_ratio` (default 1.0) | full-shard rebuild | evaluated on the catch-up/explicit-build path only |
 | explicit operations | `REINDEX TABLE` / `rebuild_vector_index()` | retrain and publish immediately | no worker wait; good for immediate online repair |
 
@@ -530,8 +530,8 @@ read shard data → sampled/streaming k-means (nlist centroids)
 
 - **Zero index cost on the write path**: a data commit writes files and metadata only; the maintenance worker builds the index afterwards;
 - Catch-up reads only uncovered files and never rewrites history; the source proof makes it repeatable, concurrent-safe and crash-retryable;
-- Same-generation local folding replaces only the touched clusters' segments and packs every fold of a round into one object, cutting object count and write amplification;
-- Retraining is triggered by the mutation-chain ratio so local folding cannot swallow the drift signal; the cost scales with the change ratio, not the dataset size;
+- Same-generation consolidation replaces only the touched clusters' segments (local fold, or bounded encoded-run replacement with one atomic same-cut publication per batch), cutting object count and write amplification;
+- Retraining is triggered by the mutation-chain ratio so same-generation consolidation cannot swallow the drift signal; the cost scales with the change ratio, not the dataset size;
 - Bounded consolidation: the `maintenance` profile replaces at most 4 encoded delta runs across 8 shards per claim, and each run is capped at 32 MiB / 32k rows; the legacy fold path rewrites only clusters that received deltas, so a claim finishes inside its lease;
 - GC reclaims old-generation objects only after keep+grace, and a selector only when no commit references it; automatic reclaim is bounded by the history budget, so long runs need explicit GC as a backstop.
 

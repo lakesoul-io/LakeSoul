@@ -297,6 +297,8 @@ Catch-up only appends "delta segments for new files"; it does not rewrite old se
 
 Compaction **merges several segments of the same cluster and the same generation into one larger v0 segment**, holding segK near a constant. It does **not** change the generation and does **not** retrain centroids — that is section 4.4.
 
+The shipped maintenance path has two same-generation implementations, both without retraining and without reading raw vectors: the **local cluster fold** used by the legacy worker path (§4.3), which merges a cluster's base and deltas into one new v0 segment, and **bounded encoded-run consolidation** used by the `maintenance` profile (§4.5), which replaces a cluster's delta run (two or more delta segments) with one segment of the same codebook under explicit batch budgets.
+
 This problem has a well-known name and solution in the literature. SPFresh (SOSP'23) calls this maintenance **LIRE: Lightweight Incremental RE-balancing**, and describes it explicitly as "an efficient compaction technique in the high-dimensional space". The paper targets exactly the effect above:
 
 - A cluster-based index (such as SPANN) appends each update to the tail of its nearest posting, so a single update is cheap;
@@ -343,7 +345,7 @@ Our implementation keeps LIRE's full toolbox, but **its default path is a simpli
 | `Insert`: append to the nearest posting | The write path appends data files; catch-up writes delta segments for uncovered files (the write path itself builds no index) | Yes |
 | `Delete`: version map / tombstone | Durable mutation chain + query-time visibility mask; physical removal happens during folding or retraining | Yes |
 | `Split` / `Merge` / `Reassign` | Not part of the shipped maintenance path: the cluster-level split/merge/reassign prototype was removed, so centroid membership only changes through a full retrain (§4.4) or `REINDEX TABLE` | No |
-| Local rebuilding | Same-generation folding: clusters that received deltas are re-encoded into a new v0 segment **without retraining centroids** | Yes (balanced default) |
+| Local rebuilding | Same-generation consolidation **without retraining centroids**: the legacy path folds a cluster's base + deltas into a new v0 segment; the `maintenance` profile replaces a cluster's delta run with one segment under batch budgets (§4.5) | Yes (balanced default) |
 | version map / block controller | Immutable segment objects + `index_commit(generation, version)` CAS + `index_read_lease` + atomic layout replacement | Yes |
 | Global-rebuild backstop | Full-shard retrain on the mutation-chain ratio (new generation) | Yes |
 
@@ -376,33 +378,63 @@ Tables without balanced maintenance still use the per-cluster `max_delta_ratio` 
 
 ![Retrain and reclaim: deltas keep appending inside one generation while local folding only rewrites segments and keeps the mutation chain; once stale/live passes shard_max_delta_ratio the whole shard retrains, switches to a new generation atomically and clears the chain; retired objects wait for read leases and grace before automatic or explicit reclaim — automatic reclaim often defers in long runs because of the history budget and same-generation exclusion, so explicit GC is the backstop](/img/vector-compaction-retrain-gc.en.svg)
 
-### 4.5 How much one claim may fold (batch caps)
+### 4.5 Bounded consolidation: budget-capped merge publication
 
-A claim folds in **batches** and leaves the remainder for the next claim, so every claim finishes inside its lease:
+The `maintenance` profile executes `CONSOLIDATE` as **bounded encoded-run consolidation** (`consolidate_claimed_vector_runs`) over immutable encoded segments — no raw-vector reads and no centroid change. A **run** is one cluster's delta stack (two or more delta segments); admitting a run replaces it with a **single segment** of the same codebook, keeping the base segment and every untouched cluster. Each claim admits a bounded batch, and every batch publishes through **one atomic same-cut replacement commit**.
 
-| Cap | Default | Meaning |
+| Budget | Default | Meaning |
 |---|---:|---|
-| Shards per claim (`maintenance` profile) | 8 | Bounded encoded-run consolidation visits at most 8 shard prefixes per claim |
-| Encoded runs per claim | 4 | Hard admission budget; each run is one cluster's delta stack replaced by one segment |
-| Runs per same-cut publication | 4 | Worker default (`consolidation_runs_per_publication`); a larger batch still publishes one commit |
-| Per-run budget | 32 MiB input/output, 32k rows, 4 MiB keys | One run must fit this budget or it is deferred to the next claim |
-| Claim deadline | 20 s | Admission stops at the deadline; an admitted upload/publication drains |
+| Shards visited per claim | 8 | At most 8 shard prefixes are prepared in one claim |
+| Encoded runs admitted per claim | 4 | Hard admission budget (`max_runs`); each run is one cluster's delta stack |
+| Runs per same-cut publication | worker default 4 (`CONSOLIDATION_RUNS_PER_PUBLICATION`, 1..=4) | All runs admitted for one cut are published in one commit; a larger batch still yields one CID |
+| Per-run budget | 32 MiB input and 32 MiB output, 32k rows, 4 MiB key bytes | A run that does not fit is deferred instead of partially merged |
+| Cut metadata / source proof | 4 MiB / 2 MiB | Descriptor and proof sizes a cut must fit |
+| Mutation chain | 64 records, 4 MiB objects | Longer chains are left to retraining (§4.4) |
+| Retryable cut conflicts per shard | 2 attempts | A moved cut or head is re-prepared from a fresh view |
+| Claim deadline | 20 s | Admission stops at the deadline; an already admitted upload/publication drains |
 
-Debt is never lost: the claim report records `remaining` / `deferred_shards` and the next claim continues.
+These are budget constants, not CLI flags: an operator selects `--profile` (or `--bounded-consolidation` / `--max-segments-per-cluster` as explicit overrides), and the worker derives the budget from the profile plus the durable claim receipt.
 
-### 4.6 What triggers a base + delta fold
+**One batch, one atomic publication**
+
+- All runs admitted for the cut are staged under the claim's `_builds/...` namespace, registered to the claim, and published by a single `commit_vector_run_replacement`;
+- The commit CAS-checks the exact cut (`cut_id`, generation/version/header/mutation chain) and requires the live exact-cut read pin, so a concurrent catch-up or tail publication makes the batch retry instead of stacking on a stale cut;
+- Only the selected runs' descriptors are replaced: carried-over segments and a newer concurrent tail keep their exact identity, their `data_files` and the mutation chain;
+- A corrupt run (checksum mismatch), a budget overflow, a length mismatch, or a lost pin **defers the whole batch**: no partial CID is published, and consolidation stops at that shard for this claim.
+
+**Durable cursor and debt**
+
+The claim receipt keeps the consolidation cursor (`vector_consolidation.resume_after`, `pass_has_debt`, `remaining`, `deferred_shards`, `publication_conflicts`), so a crash, a lease expiry or a small page resumes from the next shard prefix on the following claim instead of restarting. Debt is never dropped: reports record `remaining` and `deferred_shards`, and `--trigger-consolidation` can enqueue a round explicitly.
+
+**Physical progress yields data catch-up**
+
+When a claim carrying both actions actually published consolidation work, the bounded worker completes only `CONSOLIDATE`, records `vector_catchup.deferred` (`deferred_catchup`) and leaves `INDEX_CATCHUP` pending for the next reconciliation pass. That keeps physical rewrites and data-file catch-up in separate passes; a claim that published nothing proceeds with catch-up directly. The `online` profile never merges at all (§4.7).
+
+**Admission: occupancy watermark or threshold**
+
+The `maintenance` profile enables the occupancy watermark: admission is decided from the captured shard view by three real signals against `target_segments = 8`, `target_bytes = 8 MiB` (encoded delta bytes) and `target_mutation_records = 16`.
+
+- all signals at or below target → skip (`no_work`, no publication);
+- any signal above target → admit at the configured width;
+- any signal at least 2× target → widen the batch by one run (up to 4).
+
+The segment threshold `--max-segments-per-cluster` (profile presets: online 8 / maintenance 2) still admits a cluster only above its threshold and sets the fold floor (base + one replacement). Without the watermark (legacy/threshold mode) admission uses the threshold alone; `aggregate_run_budget` optionally shares unused capacity across compatible runs. Both policies converge to the same segment floor; in the contract A/B the watermark policy needs at least 30% fewer rounds.
+
+What bounded consolidation does **not** do: it never retrains centroids (§4.4 handles global drift), never reads native data files, and never deletes objects (§7 registry-backed GC). While the index lags behind new data, queries stay correct through the pending tail (§5).
+
+### 4.6 What triggers consolidation
 
 Two levels are involved:
 
-1. **When the fold stage runs (claim level)**: only a claim that carries the `CONSOLIDATE` action executes folds. It appears when:
+1. **When the consolidation stage runs (claim level)**: only a claim that carries the `CONSOLIDATE` action executes consolidation. It appears when:
    - a new data version makes the worker reconcile and enqueue (`INDEX_CATCHUP | CONSOLIDATE`);
    - an operator runs `--trigger-consolidation`, which queues the current version directly without asking whether it is needed;
-   - the worker is configured for maintenance (maintenance profile, or `LAKESOUL_VECTOR_DEFER_CONSOLIDATION` unset). The online profile marks the action complete without folding.
-2. **Which clusters get folded (cluster level)**: clusters with `delta_vectors > 0` (at least one delta segment), highest delta count first; the cluster must be selectable as a complete segment set (base + all deltas, at least 2 segments). **Clusters without deltas are untouched**, and a shard with no deltas at all is `no_work` for the round.
+   - the worker is configured for maintenance (maintenance profile, or `LAKESOUL_VECTOR_DEFER_CONSOLIDATION` unset). The online profile marks the action complete without merging.
+2. **Which clusters get consolidated (cluster level)**: in the `maintenance` profile, candidate runs are clusters with at least two delta segments, admitted by the budget and the occupancy watermark (§4.5); in the legacy fold path, clusters with `delta_vectors > 0` are folded, highest delta count first, and each must be selectable as a complete segment set (base + all deltas, at least 2 segments). **Clusters without deltas are untouched**, and a shard with no eligible run is `no_work` for the round.
 
 Two clarifications:
 
-- `--max-segments-per-cluster` (profile presets: online 8 / maintenance 2) does **not** take part in this default fold path — a fold always normalises the cluster to one segment; the value only sets the width of explicit merge / split maintenance;
+- `--max-segments-per-cluster` (profile presets: online 8 / maintenance 2) is the per-cluster segment threshold: work is admitted only above it, and the `maintenance` profile additionally applies the occupancy watermark (§4.5); it sets the floor of a consolidated cluster (base + one replacement). It no longer configures any split/merge maintenance;
 - the non-balanced / explicit-build path triggers differently: a per-cluster `delta/base > max_delta_ratio` (default 1.0) rebuilds the whole shard, as described in 4.4.
 
 ### 4.7 The online and maintenance profiles
@@ -410,8 +442,10 @@ Two clarifications:
 | | `--profile online` | `--profile maintenance` |
 |---|---|---|
 | Poll interval | 50 ms | 20 ms |
-| Runs `CONSOLIDATE` (folds) | no (marks it complete and skips) | yes |
-| Segment target for explicit merge/split | 8 | 2 |
+| Runs `CONSOLIDATE` | no (marks it complete and skips) | yes: bounded encoded-run replacement (§4.5) |
+| Admission | none (deferred) | occupancy watermark (8 segments / 8 MiB / 16 records) |
+| Consolidation threshold `--max-segments-per-cluster` | 8 | 2 |
+| Data catch-up after a physical publication | n/a | deferred to the next reconciliation pass |
 | Fits | write-heavy windows, maintenance yields | maintenance windows, draining debt |
 
 Rule of thumb: **online during write-heavy periods, maintenance in a maintenance window**; a single resident process can also stay on maintenance, at a small write-tail cost. Measured, the maintenance profile converged 1008 segments to 760, cut publications from 996 to 510 and left ANN recall at 0.975.
@@ -426,7 +460,17 @@ So there are two correct production shapes: ① keep a maintenance worker reside
 
 > `--profile` sets four catch-up switches per window (`LAKESOUL_VECTOR_DEFER_CONSOLIDATION`, `LAKESOUL_VECTOR_LAGGING_PUBLICATION`, `LAKESOUL_VECTOR_CATCHUP_MIN_INTERVAL_MS`, `LAKESOUL_VECTOR_CONSOLIDATION_SKIP_OVER_BUDGET`). Changing those variables by hand is advanced tuning; read the controlled comparisons in [Benchmarks](benchmarks.md) first.
 
-### 4.8 Observing one fold
+### 4.8 Observing consolidation
+
+With `LAKESOUL_VECTOR_WORKER_TRACE=1`, bounded consolidation prints one line per phase:
+
+```text
+VECTOR_CONSOLIDATION_SETUP table_definition_ms=... shard_page_ms=... shards=... over_budget=...
+VECTOR_CONSOLIDATION_PREP prefix=... reason=no_work|watermark_skip|budget|... cut_ms=... work_ms=...
+VECTOR_CONSOLIDATION_RESULT runs=... shards=... deferred=... remaining=... elapsed_ms=...
+VECTOR_CONSOLIDATION_DEFER prefix=... budget=... length_mismatch=... replacements=... selected=...
+VECTOR_CONSOLIDATION_CLAIM actions=... completed=... runs=...
+```
 
 ```bash
 # Queue watermarks: pending_versions / pending_epochs / attempts / last_error
@@ -626,7 +670,7 @@ In RBAC deployments explicit GC must use a service-role connection; a tenant-ses
 | catch-up | The process of bringing newly committed data files into the index |
 | delta segment | A segment holding only newly written vectors |
 | base segment (v0) | A merged segment holding keys and their full encoding |
-| Local fold (LIRE / compaction) | LIRE is SPFresh's (SOSP'23) lightweight incremental re-balancing protocol; our default is its local re-encoding subset: rewrite one cluster's several segments into a single base segment inside the same generation, without retraining centroids |
+| Local fold (LIRE / compaction) | Same-generation consolidation without retraining centroids: the legacy path folds a cluster's base + deltas into one new v0 segment; the `maintenance` profile replaces a cluster's delta run with one segment under batch budgets (§4.5) |
 | Retrain | Re-running k-means to produce a new generation and replacing the layout globally |
 | Mutation chain | A durable object recording keys changed since the last retrain; the retrain signal |
 | segK | Segments a query must read; folding keeps it near a constant |

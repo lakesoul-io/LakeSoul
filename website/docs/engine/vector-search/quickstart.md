@@ -126,7 +126,7 @@ lakesoul vector_maintenance --table-id <table-uuid> --once \
   --object-store-options /tmp/lakesoul-object-store.json
 ```
 
-The worker catches up new files, applies LIRE local folding, and retrains a whole shard when `changed rows / live rows > shard_max_delta_ratio`. Successful publications write `index_source_snapshot` (source proof), which is what allows single-query searches to use the index fast path safely.
+The worker catches up new files, applies same-generation consolidation (local fold or bounded encoded-run replacement), and retrains a whole shard when `changed rows / live rows > shard_max_delta_ratio`. Successful publications write `index_source_snapshot` (source proof), which is what allows single-query searches to use the index fast path safely.
 
 > **RBAC deployment**: the worker must connect as the metadata table owner or a
 > `BYPASSRLS` service role (for example a role that holds
@@ -236,11 +236,11 @@ Writes still go through Python/SQL/Spark/Flink. See the [API reference](api.md#3
 
 ## 6. Upsert, compaction and GC
 
-### 6.1 Local folding (same generation)
+### 6.1 Same-generation consolidation
 
-When a delta arrives, the worker performs LIRE local copy-on-write folding on the clusters it touches: the cluster's base vectors and the new vectors become a new v0 base segment published by atomic layout replacement; untouched clusters keep their old segments. The cost follows the changed volume, not a full-table rewrite.
+When a delta arrives, the worker consolidates the clusters it touches inside the same generation. The legacy path folds a cluster's base vectors and deltas into a new v0 base segment; the `maintenance` profile runs **bounded encoded-run consolidation**, replacing a cluster's delta run with one segment of the same codebook under per-claim budgets (see [Upsert and compaction](upsert-compaction.md) 4.5): one atomic same-cut publication per admitted batch, at most 8 shards / 4 runs / 20 s per claim, a durable cursor in the claim receipt, and data catch-up yielded to the next pass after physical work. Untouched clusters keep their old segments; the cost follows the changed volume, not a full-table rewrite.
 
-The maintenance worker folds clusters inside the same generation by segment/byte/mutation-chain watermarks (`--profile maintenance` targets 2 segments per cluster), keeping segK bounded (always 1 in the 1000-round run); `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` (default 2, 0 disables) only bounds the **Python incremental build path**, not queries.
+The occupancy watermark admits work only above its targets (`target_segments=8`, `target_bytes=8 MiB`, `target_mutation_records=16`); `--max-segments-per-cluster` (2 in the maintenance profile) sets the threshold and the segment floor. This keeps segK bounded (always 1 in the 1000-round run); `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` (default 2, 0 disables) only bounds the **Python incremental build path**, not queries.
 
 ### 6.2 Generation retraining
 
