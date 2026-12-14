@@ -758,3 +758,92 @@ async fn read_kvs(runtime: &IvmRuntime, mv: &IvmTable) -> Vec<(i64, i64)> {
     }
     rows
 }
+
+/// Regression: bucket routing in keyed lookups must align contribution
+/// columns by name when the caller passes them in a different order
+/// than the table primary key (the analyzer sorts join keys
+/// alphabetically; PKs keep declaration order). Positional pairing
+/// hashed (a, b) instead of (b, a), routed right-only semi/anti
+/// refreshes to the wrong bucket, and silently lost the left rows.
+#[tokio::test]
+async fn lookup_by_join_keys_routes_by_name_when_input_order_differs() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("b", DataType::Int64, false),
+        Field::new("a", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]));
+    let mut options = IvmTableOptions::new(
+        format!("ivm_route_left_{suffix}"),
+        table_path(&dir, "left"),
+        schema.clone(),
+    )
+    .with_primary_keys(vec!["b".to_string(), "a".to_string()])
+    .with_bucket_columns(vec!["b".to_string(), "a".to_string()])
+    .with_cdc_column(CHANGE_COLUMN);
+    options.hash_bucket_num = "4".to_string();
+    let table = runtime.create_table(options).await.unwrap();
+    let mut bs = Vec::new();
+    let mut as_ = Vec::new();
+    let mut vs = Vec::new();
+    for b in 0..4_i64 {
+        for a in 0..4_i64 {
+            bs.push(b);
+            as_.push(a);
+            vs.push(b * 10 + a);
+        }
+    }
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(bs.clone())),
+            Arc::new(Int64Array::from(as_.clone())),
+            Arc::new(Int64Array::from(vs.clone())),
+            Arc::new(StringArray::from(vec!["insert"; 16])),
+        ],
+    )
+    .unwrap();
+    table.append_batch(runtime.client(), batch).await.unwrap();
+    // Contribution in alphabetical (a, b) order, table keyed by (b, a).
+    let contribution = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(as_)),
+            Arc::new(Int64Array::from(bs)),
+        ],
+    )
+    .unwrap();
+    let context = lakesoul_ivm::install_keyed_lookup_planner(SessionContext::new());
+    let frame = runtime
+        .lookup_source_by_join_keys(
+            &context,
+            &table,
+            context.read_batch(contribution).unwrap(),
+            &["a".to_string(), "b".to_string()],
+            &["b".to_string(), "a".to_string()],
+            true,
+        )
+        .await
+        .unwrap();
+    let mut found = HashSet::new();
+    for batch in frame.collect().await.unwrap() {
+        let values = batch
+            .column(batch.schema().index_of("v").unwrap())
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        found.extend(values.values().iter().copied());
+    }
+    assert_eq!(
+        found,
+        vs.into_iter().collect::<HashSet<_>>(),
+        "every probed key must be found regardless of column order"
+    );
+}

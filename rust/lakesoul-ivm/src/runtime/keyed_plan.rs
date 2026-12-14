@@ -922,7 +922,7 @@ enum PkFilters {
 /// same columns.  The row encoder pairs them positionally, so a join key and a
 /// primary key listed in different orders would otherwise build the wrong
 /// tuple.  Aliased keys (different names) keep the caller's positional order.
-fn mapped_input_columns(
+pub(crate) fn mapped_input_columns(
     input_columns: &[String],
     table_columns: &[String],
 ) -> Vec<String> {
