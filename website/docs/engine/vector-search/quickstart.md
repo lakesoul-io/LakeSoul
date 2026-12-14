@@ -144,7 +144,7 @@ table.rebuild_vector_index()
 table.rebuild_vector_index(column="embedding")
 ```
 
-**Caveat**: the incremental `table.build_vector_index()` path publishes a legacy coverage-only commit without a source proof. On a deferred/balanced table, single `rerank=index` searches may then fall back to a full exact scan (still correct, but slower). For one-shot builds prefer `rebuild_vector_index()`, or run the worker `--once` afterwards. `build_table_index(..., rebuild=True)` now uses the proof-publishing rebuild.
+**Caveat**: the incremental `table.build_vector_index()` path publishes a coverage-only commit without a source proof. On a deferred/balanced table, single `rerank=index` searches may then fall back to a full exact scan (still correct, but slower). For one-shot builds prefer `rebuild_vector_index()`, or run the worker `--once` afterwards. `build_table_index(..., rebuild=True)` now uses the proof-publishing rebuild.
 
 > The same privilege rule applies to `rebuild_vector_index()`: in RBAC
 > deployments run it as the metadata table owner or a `BYPASSRLS` service role,
@@ -273,7 +273,7 @@ In the 1000-round run an explicit GC every three minutes reclaimed 26,334 object
 
 1. The table has a primary key (`Int64`/`UInt64`); the vector column is a fixed-size `Float32` list with matching `dim`;
 2. Writes commit data only; the worker or an explicit rebuild publishes the index;
-3. For one-shot builds prefer `table.rebuild_vector_index()` (publishes the source proof); when using the legacy incremental `build_vector_index()`, run the worker `--once` afterwards;
+3. For one-shot builds prefer `table.rebuild_vector_index()` (publishes the source proof); when using the incremental `build_vector_index()`, run the worker `--once` afterwards;
 4. Keep the maintenance worker running for long-running upserts and tune `shard_max_delta_ratio`;
 5. Watch segK, GC reclaim and bucket size; auto-GC does not guarantee same-generation object reclaim, so schedule periodic explicit GC;
 6. SQL ordering must match the metric: L2 ascending, IP descending; use `rerank="exact"` when recall matters more than throughput;

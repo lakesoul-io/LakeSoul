@@ -16,7 +16,7 @@
   <rect width="100%" height="100%" fill="#0a101c"/>
   <rect width="100%" height="100%" fill="url(#cf-grid)"/>
   <text class="title" x="36" y="40">一次局部合并（compaction）：同一代内把多段折叠成一段</text>
-  <text class="s" x="36" y="62">只重写水位超标的 cluster；发布是原子布局替换，未触达的 cluster 与数据文件都不动。</text>
+  <text class="s" x="36" y="62">只重写收到 delta 的 cluster；发布是原子布局替换，未触达的 cluster 与数据文件都不动。</text>
 
   <text class="band" x="54" y="96">合并前</text>
   <rect x="54" y="110" width="330" height="146" rx="10" fill="#0d2237" stroke="#38bdf8"/>
@@ -74,9 +74,9 @@
   <text class="s" x="896" y="534">减少对象数与写放大。</text>
 
   <rect x="54" y="582" width="380" height="52" rx="10" fill="#1a1330" stroke="#a78bfa"/>
-  <text class="h" x="70" y="604">触发水位</text><text class="s" x="70" y="624">段数 &gt; 8 · delta &gt; 8 MiB · mutation &gt; 16</text>
+  <text class="h" x="70" y="604">触发</text><text class="s" x="70" y="624">cluster 的 delta_vectors &gt; 0（有新 delta 段）</text>
   <rect x="454" y="582" width="380" height="52" rx="10" fill="#12162e" stroke="#a78bfa"/>
-  <text class="h" x="470" y="604">每轮预算</text><text class="s" x="470" y="624">8 shard · 4 run · 4 run/发布 · 20 s</text>
+  <text class="h" x="470" y="604">批量上限</text><text class="s" x="470" y="624">64 cluster/发布 · 8 发布/claim · 256 MiB</text>
   <rect x="854" y="582" width="272" height="52" rx="10" fill="#0b2a22" stroke="#34d399"/>
   <text class="h" x="870" y="604">maintenance profile 实测</text><text class="s" x="870" y="624">发布 996→510 · 段 1008→760</text>
 </svg>

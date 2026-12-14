@@ -16,7 +16,7 @@
   <rect width="100%" height="100%" fill="#0a101c"/>
   <rect width="100%" height="100%" fill="url(#cf-grid)"/>
   <text class="title" x="36" y="40">One local compaction: many segments folded into one, inside the same generation</text>
-  <text class="s" x="36" y="62">Only clusters over the watermark are rewritten; the publish is an atomic layout replacement, so untouched clusters and data files stay as they are.</text>
+  <text class="s" x="36" y="62">Only clusters that received deltas are rewritten; the publish is an atomic layout replacement, so untouched clusters and data files stay as they are.</text>
 
   <text class="band" x="54" y="96">BEFORE</text>
   <rect x="54" y="110" width="330" height="146" rx="10" fill="#0d2237" stroke="#38bdf8"/>
@@ -74,9 +74,9 @@
   <text class="s" x="896" y="534">fewer objects, less write amplification</text>
 
   <rect x="54" y="582" width="380" height="52" rx="10" fill="#1a1330" stroke="#a78bfa"/>
-  <text class="h" x="70" y="604">Watermarks</text><text class="s" x="70" y="624">segments &gt; 8 · delta &gt; 8 MiB · mutation &gt; 16</text>
+  <text class="h" x="70" y="604">Trigger</text><text class="s" x="70" y="624">cluster delta_vectors &gt; 0 (new delta segments)</text>
   <rect x="454" y="582" width="380" height="52" rx="10" fill="#12162e" stroke="#a78bfa"/>
-  <text class="h" x="470" y="604">Budget per round</text><text class="s" x="470" y="624">8 shards · 4 runs · 4 runs/publication · 20 s</text>
+  <text class="h" x="470" y="604">Batch caps</text><text class="s" x="470" y="624">64 clusters/pub · 8 pubs/claim · 256 MiB</text>
   <rect x="854" y="582" width="272" height="52" rx="10" fill="#0b2a22" stroke="#34d399"/>
   <text class="h" x="870" y="604">maintenance profile (measured)</text><text class="s" x="870" y="624">publications 996→510 · segments 1008→760</text>
 </svg>

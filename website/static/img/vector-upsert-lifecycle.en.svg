@@ -47,7 +47,7 @@
   <text class="h" x="808" y="278">Publish the source proof</text><text class="mono" x="808" y="298">index_commit + index_source_snapshot</text><text class="s" x="808" y="316">same transaction; usable immediately</text>
 
   <path d="M 641 326 L 641 356" stroke="#34d399" stroke-width="1.6" marker-end="url(#lc-ag)"/>
-  <text class="s" x="650" y="346">segments / bytes / mutation chain over watermark</text>
+  <text class="s" x="650" y="346">clusters that received deltas</text>
   <rect x="294" y="360" width="250" height="76" rx="10" fill="#0b2a22" stroke="#34d399"/>
   <text class="h" x="310" y="384">CONSOLIDATE (local fold)</text><text class="s" x="310" y="404">same generation: many → one v0</text><text class="s" x="310" y="422">atomic replace; others untouched</text>
   <path d="M 544 398 L 582 398" stroke="#34d399" stroke-width="1.6" marker-end="url(#lc-ag)"/>

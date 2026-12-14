@@ -47,7 +47,7 @@
   <text class="h" x="808" y="278">发布源覆盖证明</text><text class="mono" x="808" y="298">index_commit + index_source_snapshot</text><text class="s" x="808" y="316">同一事务；成功即可被查询使用</text>
 
   <path d="M 641 326 L 641 356" stroke="#34d399" stroke-width="1.6" marker-end="url(#lc-ag)"/>
-  <text class="s" x="650" y="346">段数 / 字节 / mutation 链超水位</text>
+  <text class="s" x="650" y="346">收到 delta 的 cluster</text>
   <rect x="294" y="360" width="250" height="76" rx="10" fill="#0b2a22" stroke="#34d399"/>
   <text class="h" x="310" y="384">CONSOLIDATE 局部合并</text><text class="s" x="310" y="404">同一代：多段 → 一个 v0 段</text><text class="s" x="310" y="422">原子替换，未触达 cluster 不动</text>
   <path d="M 544 398 L 582 398" stroke="#34d399" stroke-width="1.6" marker-end="url(#lc-ag)"/>

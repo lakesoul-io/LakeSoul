@@ -39,7 +39,7 @@ Key deferred behavior: **writes commit data only and the maintenance worker (or 
 
 - Queries stay correct: uncovered files go through exact scan; covered old files may use a mixed "index + exact re-read" path;
 - The planner may push `ORDER BY distance LIMIT k` down to the index-only path, so source proof is authoritative when data and index versions differ; no wrong results are returned;
-- To make the index effective immediately, call `table.rebuild_vector_index()` or keep the maintenance worker running (the legacy incremental `build_vector_index()` alone does not publish a source proof).
+- To make the index effective immediately, call `table.rebuild_vector_index()` or keep the maintenance worker running (the incremental `build_vector_index()` alone does not publish a source proof).
 
 ## 3. Candidate recall and exact validation
 

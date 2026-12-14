@@ -32,7 +32,7 @@ The index side has few concepts, but these four run through the whole page. The 
 
 A write does two things: write immutable data files, commit metadata. The index is not on the write path.
 
-![The commit-first, index-later lifecycle: the write path only commits data files and metadata; a background worker claims maintenance-queue work with a lease, builds delta segments for uncovered files and publishes the source proof, then folds clusters locally within the same generation at the occupancy watermark and retrains on the mutation-chain ratio; queries still return exact top-k while the index is missing or behind](/img/vector-upsert-lifecycle.en.svg)
+![The commit-first, index-later lifecycle: the write path only commits data files and metadata; a background worker claims maintenance-queue work with a lease, builds delta segments for uncovered files and publishes the source proof, then folds local clusters within the same generation and retrains on the mutation-chain ratio; queries still return exact top-k while the index is missing or behind](/img/vector-upsert-lifecycle.en.svg)
 
 Three invariants; every detail below follows from them:
 
@@ -89,16 +89,9 @@ Creation writes three properties automatically; you don't set them by hand:
 
 | Property | Automatic value | Purpose |
 |---|---|---|
-| `vector_index_maintenance` | `deferred` | Declares that a background process builds this index; **an explicit `inline` is rejected** |
+| `vector_index_maintenance` | `deferred` | Declares that a background process builds this index; this is the only supported value and the write path builds nothing |
 | `vector_maintenance_mode` | `balanced` | Lets the maintenance worker own the table (otherwise only one-shot builds happen) |
 | `vector_index_available` | `false` | Tells the planner to stay off the index until it is published |
-
-Trying to restore the old build-inside-the-write behaviour fails explicitly:
-
-```text
-ERROR: vector_index_maintenance="inline" is no longer supported;
-       vector indexes are maintained by the deferred worker
-```
 
 ### 2.2 Write data
 
@@ -144,7 +137,7 @@ lakesoul index_runner --index-maintenance-poll-ms 5000
 For "searchable right after the write", use an explicit build (one-shot, synchronous, not background maintenance). The two entry points differ:
 
 ```python
-table.build_vector_index()      # legacy coverage-only: no source proof, so deferred/balanced tables stay off the verified single-query fast path
+table.build_vector_index()      # coverage-only commit: no source proof, so deferred/balanced tables stay off the verified single-query fast path
 table.rebuild_vector_index()    # same path as the worker/REINDEX: publishes the source proof and bumps the epoch (recommended)
 ```
 
@@ -199,7 +192,7 @@ There are **two different** background processes and they are easy to confuse:
 | Trigger | Scans tables with `index_maintenance=deferred` | Claims maintenance-queue work (`INDEX_CATCHUP` / `CONSOLIDATE`) |
 | Good for | Embedded in the pg endpoint; simplest deployment | Daily maintenance of continuously upserted tables |
 | Idempotent | Yes (skips files already covered by the source proof) | Yes (claim/lease gives one owner per shard) |
-| Tables covered | Tables with `index_maintenance=deferred` (usually text-index or legacy tables) | Tables with `vector_index_maintenance=deferred` (the default for new tables) |
+| Tables covered | Tables with `index_maintenance=deferred` (usually text-index tables) | Tables with `vector_index_maintenance=deferred` (the default for new tables) |
 
 > Important: **the index runner does not take over vector indexes of new tables** — it only scans `index_maintenance=deferred`. To maintain a new table automatically, run `lakesoul-vector-maintenance` (or build explicitly with `build_vector_index()` / `REINDEX TABLE`). With only the pg endpoint deployed, vector indexes require an explicit build.
 
@@ -349,9 +342,9 @@ Our implementation keeps LIRE's full toolbox, but **its default path is a simpli
 |---|---|---|
 | `Insert`: append to the nearest posting | The write path appends data files; catch-up writes delta segments for uncovered files (the write path itself builds no index) | Yes |
 | `Delete`: version map / tombstone | Durable mutation chain + query-time visibility mask; physical removal happens during folding or retraining | Yes |
-| `Split`: split an oversized posting | `split_cluster`: farthest-point initialisation + Lloyd iterations, requiring a balance ratio `min/max ≥ 0.4` (at most 2048 single-point moves); triggered by `LAKESOUL_VECTOR_CLUSTER_SPLIT=1` | No (legacy explicit switch) |
-| `Merge`: merge with the nearest posting | Merges only the **closest centroid pair**, and only when both clusters are at or below the shard average × a ratio (`LAKESOUL_VECTOR_MERGE_MAX_RATIO`); the new centroid is the weighted mean; `LAKESOUL_VECTOR_CLUSTER_MERGE=1` | No (legacy explicit switch) |
-| `Reassign`: two NPA necessary conditions | `cluster_maintenance.rs` implements Eq1/Eq2: only vectors in the old posting that may still be closest to the old centroid, and vectors in neighbouring postings that a new centroid may have overtaken, need a check; only those boundary vectors are re-encoded | No (legacy explicit switch) |
+| `Split`: split an oversized posting | `split_cluster`: farthest-point initialisation + Lloyd iterations, requiring a balance ratio `min/max ≥ 0.4` (at most 2048 single-point moves); triggered by `LAKESOUL_VECTOR_CLUSTER_SPLIT=1` | No (explicit switch) |
+| `Merge`: merge with the nearest posting | Merges only the **closest centroid pair**, and only when both clusters are at or below the shard average × a ratio (`LAKESOUL_VECTOR_MERGE_MAX_RATIO`); the new centroid is the weighted mean; `LAKESOUL_VECTOR_CLUSTER_MERGE=1` | No (explicit switch) |
+| `Reassign`: two NPA necessary conditions | `cluster_maintenance.rs` implements Eq1/Eq2: only vectors in the old posting that may still be closest to the old centroid, and vectors in neighbouring postings that a new centroid may have overtaken, need a check; only those boundary vectors are re-encoded | No (explicit switch) |
 | Local rebuilding | Same-generation folding: clusters that received deltas are re-encoded into a new v0 segment **without retraining centroids** | Yes (balanced default) |
 | version map / block controller | Immutable segment objects + `index_commit(generation, version)` CAS + `index_read_lease` + atomic layout replacement | Yes |
 | Global-rebuild backstop | Full-shard retrain on the mutation-chain ratio (new generation) | Yes |
@@ -362,7 +355,7 @@ Three differences explain why our default path differs from the paper:
 2. **We are append-only with LSM-style deltas.** The paper inserts straight into a posting and never accumulates segments; we must converge deltas or segK grows with every write round.
 3. **The global-drift backstop differs.** The paper relies on continuous LIRE to keep centroids aligned with the distribution; besides folding we rely on "mutation-chain ratio → new-generation retrain" (section 4.4).
 
-So: **LIRE is the full protocol, and our same-generation folding is its default subset on immutable object storage.** Only when the clustering itself must change do we use the legacy split / merge / reassign switches (they rewrite the selector and cluster membership, and cost noticeably more than folding).
+So: **LIRE is the full protocol, and our same-generation folding is its default subset on immutable object storage.** Only when the clustering itself must change do we use the explicit split / merge / reassign switches (they rewrite the selector and cluster membership, and cost noticeably more than folding).
 
 > Reference: Xu et al., *SPFresh: Incremental In-Place Update for Billion-Scale Vector Search*, SOSP 2023 ([ACM DL](https://dl.acm.org/doi/10.1145/3600006.3613166), [arXiv:2410.14452](https://arxiv.org/abs/2410.14452)).
 
@@ -385,46 +378,41 @@ Tables without balanced maintenance still use the per-cluster `max_delta_ratio` 
 
 ![Retrain and reclaim: deltas keep appending inside one generation while local folding only rewrites segments and keeps the mutation chain; once stale/live passes shard_max_delta_ratio the whole shard retrains, switches to a new generation atomically and clears the chain; retired objects wait for read leases and grace before automatic or explicit reclaim — automatic reclaim often defers in long runs because of the history budget and same-generation exclusion, so explicit GC is the backstop](/img/vector-compaction-retrain-gc.en.svg)
 
-### 4.5 Admission budget (how much one round may do)
+### 4.5 How much one claim may fold (batch caps)
 
-Every round runs inside a budget; the remainder is left for the next round, so maintenance cannot overwhelm object storage:
+A claim folds in **batches** and leaves the remainder for the next claim, so every claim finishes inside its lease:
 
-| Budget | Default | Meaning |
+| Cap | Default | Meaning |
 |---|---:|---|
-| `max_shards` | 8 | Shards one claim may touch |
-| `max_runs` | 4 | Compactions admitted per claim (including failed attempts) |
-| `max_runs_per_publication` | 4 | Segments merged per publication (measured: 2→4 cut the maintenance window from 78.7 s to 52.1 s) |
-| `max_attempts_per_shard` | 2 | Attempts per shard per round |
-| `max_segments` | 4096 | Segment descriptors in one cut |
-| `max_metadata_bytes` | 4 MiB | Serialized metadata bytes per cut |
-| `max_proof_bytes` | 2 MiB | Serialized source-proof bytes |
-| `max_mutation_records` | 64 | Mutation records carried by one fold |
-| `max_input_bytes` / `max_output_bytes` | 32 MiB / 32 MiB | Input/output limits of one encoded compaction |
-| `max_rows` | 32,768 | Rows per compaction |
-| `max_duration` | 20 s | Admission deadline for a claim (admitted uploads/publications finish) |
+| Clusters per publication | 64 | At most 64 clusters are folded into one publication; override with `LAKESOUL_VECTOR_CLUSTER_REWRITE_BATCH` |
+| Publications per claim | 8 | A claim publishes at most 8 rounds; override with `LAKESOUL_VECTOR_CLUSTER_REWRITE_PUBLICATIONS` |
+| Input bytes per claim | 256 MiB | Cumulative bytes of segments read; the claim stops once exceeded |
+| Result per cluster | 1 segment | There is no "merge width": one fold absorbs every delta the cluster has |
 
-These are **safety valves**, not tuning knobs: they keep a single maintenance round from monopolising object storage and metadata transactions on a very large table.
+Debt is never lost: the claim report records `remaining` / `deferred_shards` and the next claim continues.
 
-### 4.6 What triggers a fold (watermark signals)
+### 4.6 What triggers a base + delta fold
 
-With balanced maintenance enabled, folding is driven by **real occupancy**, not just "is there debt":
+Two levels are involved:
 
-| Signal | Default | Meaning |
-|---|---:|---|
-| `target_segments` | 8 | Merge when a cluster has more segments than this |
-| `target_bytes` | 8 MiB | Merge when encoded delta bytes per cluster exceed this |
-| `target_mutation_records` | 16 | Merge when the mutation chain is longer than this (a stale-record proxy) |
+1. **When the fold stage runs (claim level)**: only a claim that carries the `CONSOLIDATE` action executes folds. It appears when:
+   - a new data version makes the worker reconcile and enqueue (`INDEX_CATCHUP | CONSOLIDATE`);
+   - an operator runs `--trigger-consolidation`, which queues the current version directly without asking whether it is needed;
+   - the worker is configured for maintenance (maintenance profile, or `LAKESOUL_VECTOR_DEFER_CONSOLIDATION` unset). The online profile marks the action complete without folding.
+2. **Which clusters get folded (cluster level)**: clusters with `delta_vectors > 0` (at least one delta segment), highest delta count first; the cluster must be selectable as a complete segment set (base + all deltas, at least 2 segments). **Clusters without deltas are untouched**, and a shard with no deltas at all is `no_work` for the round.
 
-Any of the three puts the shard into this round's fold candidates; `--trigger-consolidation` queues one round explicitly, ignoring the watermarks.
+Two clarifications:
+
+- `--max-segments-per-cluster` (profile presets: online 8 / maintenance 2) does **not** take part in this default fold path — a fold always normalises the cluster to one segment; the value only sets the width of explicit merge / split maintenance;
+- the non-balanced / explicit-build path triggers differently: a per-cluster `delta/base > max_delta_ratio` (default 1.0) rebuilds the whole shard, as described in 4.4.
 
 ### 4.7 The online and maintenance profiles
 
 | | `--profile online` | `--profile maintenance` |
 |---|---|---|
 | Poll interval | 50 ms | 20 ms |
-| Bounded consolidation | off (catch-up only) | on |
-| Watermark consolidation | off | on |
-| Segments per cluster target | 8 | 2 |
+| Runs `CONSOLIDATE` (folds) | no (marks it complete and skips) | yes |
+| Segment target for explicit merge/split | 8 | 2 |
 | Fits | write-heavy windows, maintenance yields | maintenance windows, draining debt |
 
 Rule of thumb: **online during write-heavy periods, maintenance in a maintenance window**; a single resident process can also stay on maintenance, at a small write-tail cost. Measured, the maintenance profile converged 1008 segments to 760, cut publications from 996 to 510 and left ANN recall at 0.975.
@@ -485,7 +473,7 @@ Readers have one more layer of protection: a query holds an `index_read_lease`, 
 | Property / flag | Default | Meaning | When to change |
 |---|---|---|---|
 | `vector_index_columns` | none | Vector index declarations (JSON array) | At table/column creation |
-| `vector_index_maintenance` | `deferred` (auto) | **The only supported mode**; an explicit `inline` errors | Leave it alone |
+| `vector_index_maintenance` | `deferred` (auto) | **The only supported mode** (the write path builds nothing) | Leave it alone |
 | `vector_maintenance_mode` | `balanced` (auto) | Lets the maintenance worker own the table | Remove it to fall back to manual builds |
 | `vector_index_available` | `false` (set to `true` on publish) | Planner gate, maintained by the system | Never edit by hand |
 | `shard_max_delta_ratio` | 0.1 | Full-shard retrain threshold (a ratio, size-independent) | Lower it when recall drifts (more retrains, more cost) |
@@ -606,7 +594,7 @@ The curve has three phases; matching them to operational actions makes the size 
 
 In RBAC deployments explicit GC must use a service-role connection; a tenant-session pass is not admitted and deletes nothing.
 
-## 8. Invariants and migration
+## 8. Invariants
 
 **Invariants**
 
@@ -614,31 +602,6 @@ In RBAC deployments explicit GC must use a service-role connection; a tenant-ses
 - A failed index publication never rolls back data; the index is rebuildable;
 - The write path does not wait for the index; query correctness does not depend on it;
 - Text-index write-time maintenance is unaffected — only vector indexes are "commit first, index later".
-
-**Migrating from the old (build-inside-write) model**
-
-"Migration" does not move data: data files, snapshots, time travel, partitions and the catalog are unchanged. Exactly one thing changed — the old version built/updated the vector index **synchronously inside the write path**, while the new version delegates that to the background maintenance worker. So migrating means making an existing table "maintained" again and publishing one source proof.
-
-What happens to a legacy table after the upgrade:
-
-- Writes no longer trigger any index build. Nothing fails and data is committed as usual, but **the index freezes at the state it had before the upgrade**;
-- If the property still says `vector_index_maintenance=inline`, that value is no longer executed and can no longer be set through DDL (an explicit attempt is rejected);
-- **The table is not taken over automatically**: the worker only processes tables that have both `vector_index_maintenance=deferred` and `vector_maintenance_mode=balanced`; tables created by the old version have neither, and a write does not add them;
-- With the property absent, `vector_index_available` defaults to true, so queries still try the old index: covered files go through the index and uncovered files are exactly scored — **results stay correct, but the index never advances**.
-
-Three migration routes:
-
-| Route | What to do | When it fits |
-|---|---|---|
-| A. Hand it to the worker (recommended) | Add `vector_index_maintenance=deferred` + `vector_maintenance_mode=balanced` to the table properties (new tables persist these automatically; for old tables there is currently no ALTER option, so the metadata properties must be updated), then run one `lakesoul-vector-maintenance --once` or `table.rebuild_vector_index()` to publish the source proof, and keep the worker resident | Long-running tables with continuous writes |
-| B. Manual maintenance (legacy) | Leave the properties alone: periodically call `table.rebuild_vector_index()` / `REINDEX TABLE` (both publish the source proof), or `build_vector_index()` for incremental builds (coverage-only commit, so the verified fast path stays off) | Low update frequency, no worker deployment |
-| C. Re-declare the index | `SELECT lakesoul_drop_vector_index(...)` then `ALTER TABLE ... SET (vector_index_columns = ...)` to declare it again (epoch+1, `vector_index_available=false`), then `REINDEX TABLE` to build | The indexed column or parameters (nlist/total_bits) must change |
-
-Verifying the migration:
-
-- `--stats` reports `pending_versions = 0` and an empty `lease_owner`;
-- `EXPLAIN` shows an index scan rather than the exact ordered scan;
-- `LAKESOUL_VECTOR_QUERY_TRACE=1` no longer prints a fallback reason.
 
 ## 9. Troubleshooting
 

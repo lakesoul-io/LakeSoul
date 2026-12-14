@@ -76,9 +76,9 @@ catalog.create_table(
 
 Tables with `vector_maintenance_mode=balanced` are handled automatically by the worker:
 
-- **Legacy local-maintenance switches**: the hot-split / small-merge / boundary reassign / balance-aware rebalance implementations and switches still exist (see the worker environment table below), but **the current maintenance worker does not call them**; the default CONSOLIDATE for balanced tables is the same-generation fold described next;
+- **Explicit local-maintenance switches**: the hot-split / small-merge / boundary reassign / balance-aware rebalance implementations and switches exist (see the worker environment table below), but **the default maintenance path does not call them**; the default CONSOLIDATE for balanced tables is the same-generation fold described next;
 - **Local rewrite (the default path, and the default behavior of CONSOLIDATE)**: tables with `vector_index_maintenance=deferred` get indexes published by the worker along with a source proof; for every cluster that receives delta postings, the worker folds its current postings + new vectors (applying the durable mutation) into **one new v0 base segment**, atomically replacing that cluster's layout within the same generation. One publish packs all clusters folded in this round into the same pack object; clusters without deltas keep their segments untouched, so the maintenance cost is proportional to the **number of changed rows**, not the shard size. No switch is needed;
-- **Whole-shard retraining is only for global drift**: for deferred + balanced tables with a positive `shard_max_delta_ratio`, all centroids are retrained only when the shard-level ratio is exceeded (the threshold is a ratio and independent of data volume); local drift is handled by the local rewrite within the same claim. No extra switch is needed — the table properties already express the intent. Inline automatic maintenance has been removed: the write path no longer rebuilds the index. The worker's segment target comes from `--max-segments-per-cluster` (profile presets: online 8 / maintenance 2) and the `target_segments` watermark; `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` (default 2, 0 disables) only bounds the **Python incremental build path**, it is not a query-side limit. An explicit rebuild must preserve the data commit order of the active file list (the builder assigns source rank in list order, where a larger rank is newer, so reordering lets old versions override new ones and lowers recall);
+- **Whole-shard retraining is only for global drift**: for deferred + balanced tables with a positive `shard_max_delta_ratio`, all centroids are retrained only when the shard-level ratio is exceeded (the threshold is a ratio and independent of data volume); local drift is handled by the local rewrite within the same claim. No extra switch is needed — the table properties already express the intent, and the write path builds no index at all. The worker's fold scope is decided by whether a cluster received deltas (see [Upsert and compaction](upsert-compaction.md) 4.6); `--max-segments-per-cluster` (profile presets: online 8 / maintenance 2) only sets the width of explicit merge/split maintenance; `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` (default 2, 0 disables) only bounds the **Python incremental build path**, it is not a query-side limit. An explicit rebuild must preserve the data commit order of the active file list (the builder assigns source rank in list order, where a larger rank is newer, so reordering lets old versions override new ones and lowers recall);
 - **Periodic full retraining (to preserve quality under long-running upserts)**: local folding makes the drift signal based on delta segments permanently 0, so the worker instead uses the durable mutation chain as the signal — the entries in the chain are exactly "the keys changed since the last retraining", and local folding does **not** clear the chain. When `changed rows / live rows > shard_max_delta_ratio` (default 0.1), the shard is fully retrained (re-run k-means, atomically switch to a new generation; mutations are applied, the chain is cleared and the object layout is reset). The retraining cadence therefore scales with the **change ratio** rather than the absolute row count: 100k rows with 2% changed per round retrain about every 5 rounds; 1M rows with 0.2% changed per round retrain about every 50 rounds. The switch is atomic, and queries keep reading the old generation until it happens.
 - `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` and `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` both default to `0` (disabled); they are operator-only experiment switches for a "pure layout repack that reuses the current centroids". Balanced tables bound object count with same-generation folding plus GC, not with repack;
 - **GC**: reclaim pack/segment/staging objects of old generations and selectors no longer referenced by any commit.
@@ -87,7 +87,7 @@ Tables with `vector_maintenance_mode=balanced` are handled automatically by the 
 
 The worker entry point is `lakesoul-vector-maintenance` (Rust). Note that the pg endpoint's embedded `index_runner` only scans tables with `index_maintenance=deferred`, so it does **not** take over vector indexes of new tables (`vector_index_maintenance=deferred`).
 
-`--profile` is **two scheduling presets for the same worker** (not two implementations, and not a table property): `online` (50 ms poll, catch-up only, compaction deferred) and `maintenance` (20 ms poll, watermark-driven local folding enabled). Omitting `--profile` applies no preset and falls back to explicit per-flag configuration. Note that online marks `CONSOLIDATE` complete without running merges: **an online-only deployment never compacts**, and segment counts only grow between retrains (see the table in [Upsert and compaction](upsert-compaction.md)); use a maintenance window or `--trigger-consolidation` to catch up.
+`--profile` is **two scheduling presets for the same worker** (not two implementations, and not a table property): `online` (50 ms poll, catch-up only, compaction deferred) and `maintenance` (20 ms poll, local folding of clusters with deltas enabled). Omitting `--profile` applies no preset and falls back to explicit per-flag configuration. Note that online marks `CONSOLIDATE` complete without running merges: **an online-only deployment never compacts**, and segment counts only grow between retrains (see the table in [Upsert and compaction](upsert-compaction.md)); use a maintenance window or `--trigger-consolidation` to catch up.
 
 ```bash
 # Catch up data and build pending shards (after online writes)
@@ -115,30 +115,6 @@ lakesoul-vector-maintenance --profile=maintenance --poll-millis 100 \
 ```
 
 `--vector-gc-auto=true` periodically reclaims superseded vector objects; the maintenance profile only bounds local merging, so garbage collection still requires an explicit GC or this switch.
-
-### Migrating from inline
-
-- New tables: `create_table(vector_index=...)` automatically persists `vector_index_maintenance=deferred` and `vector_maintenance_mode=balanced`; no extra properties are needed;
-- Legacy inline tables: the write path no longer builds the index, but it also **does not hand the table to the worker automatically** — the worker only processes tables with both `vector_index_maintenance=deferred` and `vector_maintenance_mode=balanced`, and tables created by the old version have neither. After the upgrade the index freezes at its old state (queries stay correct; uncovered files are exactly scored). To migrate, add those two properties (there is currently no ALTER option for them, so the metadata properties must be updated), then run the worker once or `table.rebuild_vector_index()` / `REINDEX TABLE` to publish the source proof, and keep the worker running afterwards;
-- No worker: vector queries remain correct (exact fallback) but get no index speedup; `table.build_vector_index()` only writes a coverage-only commit (legacy) — use `table.rebuild_vector_index()` for the verified fast path.
-
-### Worker environment variables
-
-| Variable | Default | Effect |
-|---|---|---|
-| `LAKESOUL_VECTOR_CLUSTER_SPLIT` | off | `1`: explicit split maintenance (legacy explicit path; the worker does not call it by default) |
-| `LAKESOUL_VECTOR_CLUSTER_MERGE` | off | `1`: explicit merge maintenance (legacy explicit path) |
-| `LAKESOUL_VECTOR_CLUSTER_REASSIGN` | off | `1`: boundary vector reassign, keeps nlist (legacy explicit path) |
-| `LAKESOUL_VECTOR_CLUSTER_REBALANCE` | off | `1`: balance-aware rebalance via paired split/merge (legacy explicit path) |
-| `LAKESOUL_VECTOR_CLUSTER_REPACK` | off | `1`: generation repack, encoded rebuild (legacy explicit path) |
-| `LAKESOUL_VECTOR_CLUSTER_REWRITE` | off | Deprecated: local COW rewrite is the worker's default CONSOLIDATE behavior and needs no switch |
-| `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` / `LAKESOUL_VECTOR_MERGE_MAX_RATIO` | `0` (no limit) | Watermark ratio for split/merge (legacy explicit path; relative to the shard's average row count) |
-| `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` | `0` (disabled) | Automatically repack when the number of versions in a generation exceeds this value; disabled by default to avoid a full rewrite every round given the publish frequency within one generation |
-| `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` | `0` (disabled) | Automatically repack when the mutation chain length exceeds this value (fold and clear the chain); a positive value enables it |
-| `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` | `2` | Cluster segment bound for the **Python incremental build path** only: when reached, the shard is rebuilt from its complete active files; `0` disables. Query-side behaviour is not bounded by it |
-| `LAKESOUL_VECTOR_WORKER_TRACE` | off | `1`: print maintenance decisions and commit traces |
-
-`split/merge/reassign/rewrite/repack` are **legacy explicit** switches (not the balanced default path): balanced tables use same-generation folding plus ratio retraining and need none of them; they remain available for controlled experiments and debugging.
 
 ## Cache layers
 

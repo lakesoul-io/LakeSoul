@@ -39,7 +39,7 @@ deferred 模式下的关键行为：**写入只提交数据，索引由维护 wo
 
 - 查询仍然正确：未覆盖的文件走 exact scan；已有覆盖的旧文件可走“索引 + exact 重查”混合路径；
 - 规划器可能把 `ORDER BY distance LIMIT k` 下推为 index-only 路径，因此数据版本与索引版本不一致时以 source proof 为准，不会返回错误结果；
-- 想让索引立即生效：调用 `table.rebuild_vector_index()`（发布 source proof）或保持维护 worker 运行；legacy 增量 `build_vector_index()` 不写 proof，单条快路径需再跑 worker `--once`。
+- 想让索引立即生效：调用 `table.rebuild_vector_index()`（发布 source proof）或保持维护 worker 运行；增量 `build_vector_index()` 不写 proof，单条快路径需再跑 worker `--once`。
 
 ## 3. 候选召回与精确校验
 
@@ -118,7 +118,7 @@ deferred 模式下的关键行为：**写入只提交数据，索引由维护 wo
 ## 9. 诊断与常见问题
 
 - **查询没走索引**：检查 `vector_index_available`、source proof 是否覆盖当前数据版本、epoch 是否被 drop/rebuild 推进；deferred 表需 worker 发布；
-- **p50 随轮次增长**：检查是否有重复探测、snapshot 是否复用、段数是否失控（segK 由维护 worker 的段数目标控制：`--profile maintenance` 每 cluster 目标 2 段、水位 `target_segments=8`；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` 只作用于 Python 增量构建路径，不约束查询）；
+- **p50 随轮次增长**：检查是否有重复探测、snapshot 是否复用、段数是否失控（segK 由维护 worker 的折叠控制：maintenance profile 会把收到 delta 的 cluster 折叠成 1 段，online 不折叠；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` 只作用于 Python 增量构建路径，不约束查询）；
 - **p99 尖峰**：GC/重建与查询并发、对象存储抖动、L2 miss 都会放大 p99；用 `LAKESOUL_VECTOR_*_TIMING`/`VECTOR_READ_PHASE` 等诊断变量分解；
 - **过滤结果不足**：检查 overfetch、墓碑/CDC 语义与候选覆盖；过滤路径不会以错误结果换速度；
 - **CDC 表**：维护 worker 不自动发布 CDC 表索引，需显式构建/专用 MOR 路径，查询结果仍以原生 CDC 读为准。

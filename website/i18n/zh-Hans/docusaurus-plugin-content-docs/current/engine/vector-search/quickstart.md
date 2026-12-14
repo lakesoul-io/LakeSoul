@@ -140,7 +140,7 @@ table.rebuild_vector_index()
 table.rebuild_vector_index(column="embedding")
 ```
 
-**注意**：`table.build_vector_index()` 的增量路径是 legacy coverage commit，不写 source proof；在 deferred/balanced 表上，如果只用它，单条 `rerank=index` 可能退化成 exact 全表扫描（结果仍正确但慢）。一次性场景优先用 `rebuild_vector_index()`，或 build 后再跑一次 worker `--once`。`build_table_index(..., rebuild=True)` 现在会走 proof-publishing rebuild。
+**注意**：`table.build_vector_index()` 的增量路径是 coverage-only commit，不写 source proof；在 deferred/balanced 表上，如果只用它，单条 `rerank=index` 可能退化成 exact 全表扫描（结果仍正确但慢）。一次性场景优先用 `rebuild_vector_index()`，或 build 后再跑一次 worker `--once`。`build_table_index(..., rebuild=True)` 现在会走 proof-publishing rebuild。
 
 > `rebuild_vector_index()` 遵循同样的权限规则：RBAC 部署中需以元数据表 owner 或 `BYPASSRLS` 服务角色执行，或交给 worker 发布。
 
@@ -234,7 +234,7 @@ rows = conn.execute(
 
 worker 收到 delta 后，对“被触达的 cluster”做 LIRE 局部 COW 折叠：把该 cluster 的 base + 新向量合并成新的 v0 base segment，以原子布局替换发布；未变化的 cluster 仍指向原 segment。成本与变更量相关，而不是整表重写。
 
-维护 worker 按段数/字节/mutation 链水位做同代折叠（`--profile maintenance` 每 cluster 目标 2 段），把 segK 压回常数级（1000 轮长稳实测恒为 1）；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）只约束 **Python 增量构建路径**的段数，不是查询侧限制。
+维护 worker 对收到 delta 的 cluster 做同代折叠（maintenance profile），把 segK 压回常数级（1000 轮长稳实测恒为 1）；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）只约束 **Python 增量构建路径**的段数，不是查询侧限制。
 
 ### 6.2 generation 重训
 
@@ -267,7 +267,7 @@ print(report["objects_deleted"], report["bytes_deleted"])
 
 1. 表必须有主键（`Int64`/`UInt64`），向量列是 `Float32` 定长列表且 `dim` 一致；
 2. 写入只提交数据；索引由 worker/显式 rebuild 发布；
-3. 一次性建索引优先 `table.rebuild_vector_index()`（发布 source proof）；只用 `build_vector_index()` 的 legacy 增量路径时，再跑一次 worker `--once`；
+3. 一次性建索引优先 `table.rebuild_vector_index()`（发布 source proof）；只用 `build_vector_index()` 的增量路径时，再跑一次 worker `--once`；
 4. 需要长跑 upsert 时保持 maintenance worker 运行，并设置合适的 `shard_max_delta_ratio`；
 5. 关注 segK、GC 回收与桶体积；auto-GC 不保证回收 same-generation 旧对象，需周期显式 GC；
 6. SQL 排序方向匹配 metric：L2 升序、IP 降序；需要更高召回用 `rerank="exact"`；

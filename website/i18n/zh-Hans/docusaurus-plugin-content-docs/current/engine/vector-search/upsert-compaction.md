@@ -32,7 +32,7 @@ sidebar_label: Upsert 与 Compaction
 
 一次写入只做两件事：写不可变数据文件、提交元数据。索引不在写路径里。
 
-![先提交、后建索引的完整生命周期：写入路径只提交数据文件与元数据；后台 worker 通过 claim/lease 认领维护队列，先做 catch-up 建 delta 段并发布源覆盖证明，再按水位做同代局部合并、按 mutation 链比例重训；查询在索引缺失或落后时仍返回精确 top-k](./img/vector-upsert-lifecycle.zh.svg)
+![先提交、后建索引的完整生命周期：写入路径只提交数据文件与元数据；后台 worker 通过 claim/lease 认领维护队列，先做 catch-up 建 delta 段并发布源覆盖证明，再做同代局部合并、按 mutation 链比例重训；查询在索引缺失或落后时仍返回精确 top-k](./img/vector-upsert-lifecycle.zh.svg)
 
 三条不变量，后文所有细节都由此推出：
 
@@ -89,16 +89,9 @@ CREATE TABLE demo_vec (
 
 | 属性 | 自动值 | 作用 |
 |---|---|---|
-| `vector_index_maintenance` | `deferred` | 声明这个索引由后台补建；**显式写 `inline` 会直接报错** |
+| `vector_index_maintenance` | `deferred` | 声明索引由后台补建；这是唯一支持的值，写路径不做任何构建 |
 | `vector_maintenance_mode` | `balanced` | 让维护 worker 接管这张表（否则只有一次性构建） |
 | `vector_index_available` | `false` | 告诉查询规划器：索引还没发布，先别走索引路径 |
-
-试图恢复旧的写内建模式会得到明确报错：
-
-```text
-ERROR: vector_index_maintenance="inline" is no longer supported;
-       vector indexes are maintained by the deferred worker
-```
 
 ### 2.2 写入数据
 
@@ -144,7 +137,7 @@ lakesoul index_runner --index-maintenance-poll-ms 5000
 若希望“写完立刻可检索”，用显式构建（一次性、同步，不属于后台维护）。注意两个入口语义不同：
 
 ```python
-table.build_vector_index()      # legacy coverage-only：不写 source proof，deferred/balanced 表仍不走验证过的单条快路径
+table.build_vector_index()      # coverage-only 提交：不写 source proof，deferred/balanced 表仍不走验证过的单条快路径
 table.rebuild_vector_index()    # 与 worker/REINDEX 同路径：发布源覆盖证明并推进 epoch（推荐）
 ```
 
@@ -199,7 +192,7 @@ lakesoul-vector-maintenance --stats --table-id <table_id>
 | 触发 | 按 `index_maintenance=deferred` 扫表 | 认领维护队列（`INDEX_CATCHUP` / `CONSOLIDATE`） |
 | 适合 | pg 端点内置、最简部署 | 长跑 upsert 表的日常维护 |
 | 是否幂等 | 是（按源覆盖证明跳过已覆盖文件） | 是（claim/lease 保证同一 shard 只有一个 owner） |
-| 覆盖的表 | `index_maintenance=deferred` 的表（多为文本索引/旧表） | `vector_index_maintenance=deferred` 的表（新表默认） |
+| 覆盖的表 | `index_maintenance=deferred` 的表（多为文本索引表） | `vector_index_maintenance=deferred` 的表（新表默认） |
 
 > 关键区别：**新表的向量索引不会由 `index_runner` 接管**——它只扫 `index_maintenance=deferred`。新表要自动维护，必须跑 `lakesoul-vector-maintenance`（或显式 `build_vector_index()` / `REINDEX TABLE`）。只部署 pg 端点时，向量索引只能靠显式构建。
 
@@ -349,9 +342,9 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
 |---|---|---|
 | `Insert`：追加到最近 posting | 写路径追加数据文件；catch-up 为未覆盖文件写 delta 段（写路径本身不建索引） | 是 |
 | `Delete`：version map / 墓碑 | durable mutation 链 + 查询期可见性掩码；物理丢弃发生在折叠或重训时 | 是 |
-| `Split`：posting 过长一分为二 | `split_cluster`：最远点初始化 + Lloyd 迭代，要求平衡比 `min/max ≥ 0.4`（最多 2048 次单点搬迁）；`LAKESOUL_VECTOR_CLUSTER_SPLIT=1` 显式触发 | 否（legacy 显式开关） |
-| `Merge`：与最近 posting 合并 | 只合并**最近质心对**，且两个 cluster 的行数都不超过 shard 平均 × 比例（`LAKESOUL_VECTOR_MERGE_MAX_RATIO`）；新质心为加权均值；`LAKESOUL_VECTOR_CLUSTER_MERGE=1` | 否（legacy 显式开关） |
-| `Reassign`：NPA 两条必要条件 | `cluster_maintenance.rs` 实现 Eq1/Eq2：旧 posting 中"仍可能以旧质心最近"的向量、邻居 posting 中"可能被新质心反超"的向量才进入检查；只重编码这部分边界向量 | 否（legacy 显式开关） |
+| `Split`：posting 过长一分为二 | `split_cluster`：最远点初始化 + Lloyd 迭代，要求平衡比 `min/max ≥ 0.4`（最多 2048 次单点搬迁）；`LAKESOUL_VECTOR_CLUSTER_SPLIT=1` 显式触发 | 否（显式开关） |
+| `Merge`：与最近 posting 合并 | 只合并**最近质心对**，且两个 cluster 的行数都不超过 shard 平均 × 比例（`LAKESOUL_VECTOR_MERGE_MAX_RATIO`）；新质心为加权均值；`LAKESOUL_VECTOR_CLUSTER_MERGE=1` | 否（显式开关） |
+| `Reassign`：NPA 两条必要条件 | `cluster_maintenance.rs` 实现 Eq1/Eq2：旧 posting 中"仍可能以旧质心最近"的向量、邻居 posting 中"可能被新质心反超"的向量才进入检查；只重编码这部分边界向量 | 否（显式开关） |
 | 局部重编码（local rebuilding） | 同代折叠：把收到 delta 的 cluster 重编码成新的 v0 段，**不改质心** | 是（balanced 默认） |
 | version map / block controller | 不可变段对象 + `index_commit(generation, version)` 的 CAS + `index_read_lease` + 原子布局替换 | 是 |
 | 全局重建兜底 | 按 mutation 链比例触发整 shard 重训（新 generation） | 是 |
@@ -362,7 +355,7 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
 2. **我们是 append-only + LSM 风格的 delta**。论文插入直接进 posting，不存在"段越积越多"的问题；我们必须把 delta 收敛，否则 segK 随写入轮次增长。
 3. **全局漂移的兜底不同**。论文靠持续的 LIRE 让质心贴合分布；我们在折叠之外用"mutation 链比例 → 新 generation 重训"兜底（第 4.4 节）。
 
-因此：**LIRE 是完整协议，本文的"同代折叠"是它在不可变对象存储上的默认子集**；需要改变 cluster 的划分或数量时，才使用 legacy 的 split / merge / reassign 开关（它们会改写 selector 与 cluster 归属，代价明显高于折叠）。
+因此：**LIRE 是完整协议，本文的"同代折叠"是它在不可变对象存储上的默认子集**；需要改变 cluster 的划分或数量时，才使用显式的 split / merge / reassign 开关（它们会改写 selector 与 cluster 归属，代价明显高于折叠）。
 
 > 参考：Xu et al., *SPFresh: Incremental In-Place Update for Billion-Scale Vector Search*, SOSP 2023（[ACM DL](https://dl.acm.org/doi/10.1145/3600006.3613166)、[arXiv:2410.14452](https://arxiv.org/abs/2410.14452)）。
 
@@ -385,46 +378,41 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
 
 ![重训与回收：同一 generation 内 delta 不断追加、局部合并只折叠段而不清空 mutation 链；当 stale/live 超过 shard_max_delta_ratio 时整 shard 重训并原子切到新 generation、清空链；旧代对象要等读租约与 grace 过期后才能被自动或显式回收——自动回收在长跑中常因历史预算与同代排除而 defer，需要显式 GC 兜底](./img/vector-compaction-retrain-gc.zh.svg)
 
-### 4.5 合并的准入预算（一轮最多做多少）
+### 4.5 一次 claim 最多合并多少（批量上限）
 
-每轮合并都在预算内执行，超出就留给下一轮，避免维护进程拖垮对象存储：
+一次 claim 的合并是**分批执行**的，超出的部分留到下一个 claim，保证单个 claim 在租约内做完：
 
-| 预算 | 默认 | 含义 |
+| 上限 | 默认 | 含义 |
 |---|---:|---|
-| `max_shards` | 8 | 一次 claim 最多触碰多少 shard |
-| `max_runs` | 4 | 一次 claim 最多准入多少次合并（含失败尝试） |
-| `max_runs_per_publication` | 4 | 一次发布最多合并多少段（实测 2→4 把维护窗口从 78.7 s 降到 52.1 s） |
-| `max_attempts_per_shard` | 2 | 同一 shard 一轮最多尝试次数 |
-| `max_segments` | 4096 | 一次 cut 的段描述符上限 |
-| `max_metadata_bytes` | 4 MiB | 一次 cut 的元数据字节上限 |
-| `max_proof_bytes` | 2 MiB | 源覆盖证明序列化上限 |
-| `max_mutation_records` | 64 | 一次合并携带的 mutation 记录上限 |
-| `max_input_bytes` / `max_output_bytes` | 32 MiB / 32 MiB | 单次编码合并的输入/输出上限 |
-| `max_rows` | 32,768 | 单次合并的最大行数 |
-| `max_duration` | 20 s | claim 的准入时限（已准入的上传/发布会跑完） |
+| 每 publication 的 cluster 数 | 64 | 一次发布最多折叠 64 个 cluster；`LAKESOUL_VECTOR_CLUSTER_REWRITE_BATCH` 可覆盖 |
+| 每 claim 的 publication 数 | 8 | 一个 claim 最多连发 8 轮；`LAKESOUL_VECTOR_CLUSTER_REWRITE_PUBLICATIONS` 可覆盖 |
+| 每 claim 输入字节 | 256 MiB | 累计读入的段字节上限，超了本轮停止 |
+| 每个 cluster 的折叠结果 | 1 段 | 没有“合并宽度”概念：一次把该 cluster 的全部 delta 折进 base |
 
-这些预算不是可调项而是**安全阀**：它们保证一次维护不会因为一张超大表而长时间占用对象存储与元数据事务。
+剩余债务不会丢：claim 的 report 记录 `remaining` / `deferred_shards`，下一个 claim 继续。
 
-### 4.6 什么时候会触发合并（watermark 信号）
+### 4.6 什么时候会触发 base + delta 的合并
 
-开启 balanced 维护后，合并由**真实水位**驱动，而不是只看“有没有债”：
+分两层看：
 
-| 信号 | 默认阈值 | 含义 |
-|---|---:|---|
-| `target_segments` | 8 | 单 cluster 段数超过此值需要合并 |
-| `target_bytes` | 8 MiB | 单 cluster 已编码 delta 字节超过此值需要合并 |
-| `target_mutation_records` | 16 | mutation 链长度超过此值（陈旧记录代理指标） |
+1. **什么时候进入合并阶段（claim 层）**：只有 claim 携带 `CONSOLIDATE` 动作才会执行合并。它来自：
+   - 数据版本前进 → 对账发现落后 → 入队（请求带 `INDEX_CATCHUP | CONSOLIDATE`）；
+   - 人工 `--trigger-consolidation` 按当前版本直接排队（不判断“是否需要”）；
+   - 当前 worker 必须处于维护配置（maintenance profile，或未设 `LAKESOUL_VECTOR_DEFER_CONSOLIDATION`）。online profile 会把该动作标记完成但不执行合并。
+2. **哪些 cluster 会被合并（cluster 层）**：claim 内取 `delta_vectors > 0` 的 cluster（至少含一个 delta 段），按 delta 数量降序；该 cluster 必须能取到完整段集合（base + 全部 delta，至少 2 段）。**没有 delta 的 cluster 不动**；整个 shard 都没有 delta 时本轮 `no_work`。
 
-三个信号任一超阈值，该 shard 就进入本轮合并候选；`--trigger-consolidation` 则是人工无视水位直接排队一轮。
+补充两点：
+
+- `--max-segments-per-cluster`（profile 预设：online 8 / maintenance 2）**不参与**这条默认折叠路径——折叠总是把该 cluster 归一到 1 段；它只影响显式 merge / split 维护的宽度；
+- 非 balanced / 显式构建路径的触发是另一套：per-cluster `delta/base > max_delta_ratio`（默认 1.0）触发整 shard 重建，见 4.4。
 
 ### 4.7 online / maintenance 两个 profile
 
 | | `--profile online` | `--profile maintenance` |
 |---|---|---|
 | 轮询间隔 | 50 ms | 20 ms |
-| bounded consolidation | 关闭（只做 catch-up） | 开启 |
-| watermark consolidation | 关闭 | 开启 |
-| 每 cluster 段数目标 | 8 | 2 |
+| 执行 `CONSOLIDATE`（合并） | 否（标记完成但跳过） | 是 |
+| 显式 merge/split 的段数目标 | 8 | 2 |
 | 适用 | 写入优先，维护让路 | 维护优先，追赶债 |
 
 选型建议：**写入密集时段用 online，维护窗口用 maintenance**；一个常驻进程也可以固定用 maintenance，代价是写尾延迟略差。实测 maintenance profile 把 1008 段收敛到 760 段、发布次数 996 → 510、ANN recall 0.975 不变。
@@ -485,7 +473,7 @@ session.explain(table.to_sql(query, top_k=10))    # 计划里是否出现 LakeSo
 | 属性 / 参数 | 默认 | 说明 | 什么时候改 |
 |---|---|---|---|
 | `vector_index_columns` | 无 | 向量索引声明（JSON 数组） | 建表/加列时 |
-| `vector_index_maintenance` | `deferred`（自动写入） | **唯一支持的模式**；显式 `inline` 直接报错 | 不要改 |
+| `vector_index_maintenance` | `deferred`（自动写入） | **唯一支持的模式**（写路径不做构建） | 不要改 |
 | `vector_maintenance_mode` | `balanced`（自动写入） | 让维护 worker 接管该表 | 不需要时可移除，退化为手动构建 |
 | `vector_index_available` | `false`（发布后置 `true`） | 查询规划开关，由系统维护 | 不要手改 |
 | `shard_max_delta_ratio` | 0.1 | 整 shard 重训阈值（比例，与数据量无关） | 召回下降时调小（更频繁重训，成本更高） |
@@ -604,7 +592,7 @@ SIFT 1000 轮实验（`benchmarks.md` 第 5 节的同一组数据）：
 
 RBAC 部署中显式 GC 必须用服务角色连接；租户 session 的回收不会被准入，也不会删除任何对象。
 
-## 8. 不变量与迁移
+## 8. 不变量
 
 **不变量**
 
@@ -612,31 +600,6 @@ RBAC 部署中显式 GC 必须用服务角色连接；租户 session 的回收�
 - 索引发布失败不回滚数据，索引可随时重建；
 - 写入路径不等待索引；查询正确性不依赖索引；
 - 文本索引的写时维护不受影响，向量索引才是“先提交、后建索引”。
-
-**从旧版本（写内建索引）迁移**
-
-"迁移"不是搬数据：数据文件、快照、时间旅行、分区与 catalog 都不变。变化只有一处——旧版本在**写路径里同步构建/更新**向量索引，新版本把这件事交给后台维护 worker。所以迁移 = 让已存在的表重新获得"被维护的索引"，并发布一次源覆盖证明。
-
-升级后旧表会发生什么：
-
-- 写入不再触发任何索引构建。旧表不报错、数据照常提交，但**索引冻结在升级前的最后状态**；
-- 若属性里还写着 `vector_index_maintenance=inline`：该值不再被执行，也不能再通过 DDL 设置（显式设置会被拒绝）；
-- **旧表不会被自动接管**：worker 只处理同时具备 `vector_index_maintenance=deferred` 与 `vector_maintenance_mode=balanced` 的表，旧版本建的表两者都没有，写入也不会替它补上；
-- 属性缺失时 `vector_index_available` 默认为 true，查询仍会尝试使用旧索引：已覆盖文件走索引、未覆盖文件精确补分——**结果正确，但索引不会再前进**。
-
-三条迁移路线：
-
-| 路线 | 做法 | 适合 |
-|---|---|---|
-| A. 交给后台 worker（推荐） | 把表属性补成 `vector_index_maintenance=deferred` + `vector_maintenance_mode=balanced`（新版本建表会自动写入；旧表目前没有对应的 ALTER 选项，需要更新元数据属性），然后跑一轮 `lakesoul-vector-maintenance --once` 或 `table.rebuild_vector_index()` 发布源覆盖证明，之后保持 worker 常驻 | 长期在线、持续写入 |
-| B. 手工维护（legacy） | 不改属性：定期 `table.rebuild_vector_index()` / `REINDEX TABLE`（均发布源覆盖证明），或 `build_vector_index()` 做增量构建（只写 coverage-only 提交，验证过的快路径不生效） | 索引更新频率低、不打算部署 worker |
-| C. 重建索引声明 | `SELECT lakesoul_drop_vector_index(...)` 之后 `ALTER TABLE ... SET (vector_index_columns = ...)` 重新声明（epoch+1、`vector_index_available=false`），再 `REINDEX TABLE` 构建 | 需要改索引列或参数（nlist/total_bits 等） |
-
-验证迁移完成：
-
-- `--stats` 显示 `pending_versions = 0`、`lease_owner` 为空；
-- `EXPLAIN` 能看到索引扫描节点，而不是 exact ordered scan；
-- `LAKESOUL_VECTOR_QUERY_TRACE=1` 的查询不再打印 fallback 原因。
 
 ## 9. 故障排查
 

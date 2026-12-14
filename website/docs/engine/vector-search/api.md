@@ -436,7 +436,7 @@ lakesoul-vector-maintenance --table-id <id> --gc-vector-index-pages \
 | `LAKESOUL_VECTOR_CLUSTER_REBALANCE=1` | Paired split/merge rebalance |
 | `LAKESOUL_VECTOR_CLUSTER_REPACK=1` | Generation repack |
 | `LAKESOUL_VECTOR_CLUSTER_REWRITE=1` | Worker takes over cluster-local maintenance |
-| `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` / `LAKESOUL_VECTOR_MERGE_MAX_RATIO` | Watermark ratio, default 0 (unlimited) |
+| `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` / `LAKESOUL_VECTOR_MERGE_MAX_RATIO` | Ratio against the shard average, default 0 (unlimited) |
 | `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` | Version threshold for automatic repack, default 8, 0 disables |
 | `LAKESOUL_VECTOR_WORKER_TRACE=1` | Print maintenance decisions/commit traces |
 

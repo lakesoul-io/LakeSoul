@@ -76,9 +76,9 @@ catalog.create_table(
 
 `vector_maintenance_mode=balanced` 的表会由 worker 自动执行：
 
-- **旧版局部维护开关（legacy）**：hot split / small merge / 边界 reassign / balance-aware rebalance 的实现与开关仍保留在代码里（见下方 worker 环境变量表），但**当前维护 worker 不调用**它们；balanced 表的默认 CONSOLIDATE 是下一条的同代折叠；
+- **显式局部维护开关**：hot split / small merge / 边界 reassign / balance-aware rebalance 的实现与开关保留在代码里（见下方 worker 环境变量表），但**默认维护路径不调用**它们；balanced 表的默认 CONSOLIDATE 是下一条的同代折叠；
 - **局部重构（默认路径，CONSOLIDATE 的默认行为）**：`vector_index_maintenance=deferred` 的表由 worker 发布带 source proof 的索引；凡收到 delta posting 的 cluster，worker 会把它当前的 posting + 新向量（应用 durable mutation）折叠成**一份新的 v0 base segment**，在同一 generation 内原子替换该 cluster 的 layout。一次发布把本轮所有被折叠的 cluster 打进同一个 pack 对象；没有 delta 的 cluster 保持原段不动，所以维护成本与**变更行数**成正比、与 shard 大小无关。不需要任何开关；
-- **整 shard 重训只用于全局漂移**：deferred + balanced 且配置了正 `shard_max_delta_ratio` 的表，只有 shard 级比例被超过时才重训全部 centroid（阈值是比例、与数据量无关），局部漂移由同一 claim 内的 local rewrite 处理；不需要额外开关，表属性已表达意图。inline 自动维护已移除：写路径不再重建索引。worker 的段数目标由 `--max-segments-per-cluster`（profile 预设：online 8 / maintenance 2）与水位 `target_segments` 决定；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）只作用于 **Python 增量构建路径**的 cluster 段数上界，不是查询侧限制。显式重建必须保持 active 文件列表的 data commit 顺序（builder 按列表顺序分配 source rank、rank 越大越新，重排序会让旧版本压过新版本并使 recall 下降）；
+- **整 shard 重训只用于全局漂移**：deferred + balanced 且配置了正 `shard_max_delta_ratio` 的表，只有 shard 级比例被超过时才重训全部 centroid（阈值是比例、与数据量无关），局部漂移由同一 claim 内的 local rewrite 处理；不需要额外开关，表属性已表达意图；写路径不做任何索引构建。worker 的折叠范围由“该 cluster 是否收到 delta”决定（见[维护页](upsert-compaction.md) 4.6）；`--max-segments-per-cluster`（profile 预设：online 8 / maintenance 2）只影响显式 merge/split 的宽度；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）只作用于 **Python 增量构建路径**的 cluster 段数上界，不是查询侧限制。显式重建必须保持 active 文件列表的 data commit 顺序（builder 按列表顺序分配 source rank、rank 越大越新，重排序会让旧版本压过新版本并使 recall 下降）；
 - **周期性全量重训（保证长时间 upsert 质量）**：局部折叠会让基于 delta 段的漂移信号永远为 0，因此 worker 改用 durable mutation 链作为信号——链中的 entry 恰好是“自上次重训以来变更的 key”，且局部折叠**不会**清链。当 `变更行数 / 存活行数 > shard_max_delta_ratio`（默认 0.1）时，对该 shard 做全量重训（重新 k-means、新 generation 原子切换；同时应用 mutation、清空链、重置对象布局）。重训节奏因此随**变更比例**而非绝对行数缩放：10 万行、每轮 2% 变更约 5 轮一次；100 万行、每轮 0.2% 变更约 50 轮一次。切换是原子的，查询在切换前继续读旧 generation。
 - `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` 与 `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` 默认都是 `0`（关闭），只是运维显式开启的“复用当前 centroid 的纯布局 repack”实验开关；balanced 表的对象数由同代折叠 + GC 控制，不依赖 repack；
 - **GC**：回收旧 generation 的 pack/segment/staging 对象与不再被任何 commit 引用的 selector。
@@ -87,7 +87,7 @@ catalog.create_table(
 
 worker 入口为 `lakesoul-vector-maintenance`（Rust）。注意 pg 端点内置的 `index_runner` 只扫 `index_maintenance=deferred` 的表，**不会**接管新表（`vector_index_maintenance=deferred`）的向量索引：
 
-`--profile` 是**同一个 worker 的两套调度预设**（不是两套实现，也不是表属性）：`online`（50 ms 轮询、只做 catch-up、合并推迟）与 `maintenance`（20 ms 轮询、开启按水位的局部折叠）。省略 `--profile` 则不套用任何预设，回到逐项显式配置。注意 online 会把 `CONSOLIDATE` 标记完成但不执行合并：**只跑 online 等于从不 compaction**，段数只会在重训之间增长（表格见[维护页](upsert-compaction.md)），需要 maintenance 窗口或 `--trigger-consolidation` 补做。
+`--profile` 是**同一个 worker 的两套调度预设**（不是两套实现，也不是表属性）：`online`（50 ms 轮询、只做 catch-up、合并推迟）与 `maintenance`（20 ms 轮询、开启局部折叠（只折叠收到 delta 的 cluster））。省略 `--profile` 则不套用任何预设，回到逐项显式配置。注意 online 会把 `CONSOLIDATE` 标记完成但不执行合并：**只跑 online 等于从不 compaction**，段数只会在重训之间增长（表格见[维护页](upsert-compaction.md)），需要 maintenance 窗口或 `--trigger-consolidation` 补做。
 
 ```bash
 # 追平数据并构建待处理 shard（在线写入后）
@@ -115,30 +115,6 @@ lakesoul-vector-maintenance --profile=maintenance --poll-millis 100 \
 ```
 
 `--vector-gc-auto=true` 周期性回收被取代的向量对象；maintenance profile 只保证局部合并有界，垃圾回收仍需显式 GC 或该开关。
-
-### 从 inline 迁移
-
-- 新建表：`create_table(vector_index=...)` 自动持久化 `vector_index_maintenance=deferred` 与 `vector_maintenance_mode=balanced`，无需额外属性；
-- 旧 inline 表：写路径不再构建索引，但**也不会自动被 worker 接管**——worker 只处理同时具备 `vector_index_maintenance=deferred` 与 `vector_maintenance_mode=balanced` 的表，旧版本建的表两者都没有。升级后索引冻结在旧状态（查询仍正确，未覆盖文件精确补分）；要迁移需补上这两个属性（旧表暂无能设置它们的 ALTER 选项，需更新元数据属性），再跑一次 worker 或 `table.rebuild_vector_index()` / `REINDEX TABLE` 发布 source proof，之后保持 worker 常驻；
-- 没有 worker：向量查询仍正确（exact fallback），但不会有索引加速；`table.build_vector_index()` 只写 coverage-only 提交（legacy），需要验证过的快路径时用 `table.rebuild_vector_index()`。
-
-### worker 环境变量
-
-| 变量 | 默认 | 作用 |
-|---|---|---|
-| `LAKESOUL_VECTOR_CLUSTER_SPLIT` | 关 | `1`：显式 split 维护（legacy 显式路径，worker 默认不调用） |
-| `LAKESOUL_VECTOR_CLUSTER_MERGE` | 关 | `1`：显式 merge 维护（legacy 显式路径） |
-| `LAKESOUL_VECTOR_CLUSTER_REASSIGN` | 关 | `1`：边界向量 reassign（legacy 显式路径，保持 nlist） |
-| `LAKESOUL_VECTOR_CLUSTER_REBALANCE` | 关 | `1`：成对 split/merge 的 balance-aware rebalance（legacy 显式路径） |
-| `LAKESOUL_VECTOR_CLUSTER_REPACK` | 关 | `1`：generation repack（encoded rebuild，legacy 显式路径） |
-| `LAKESOUL_VECTOR_CLUSTER_REWRITE` | 关 | 已废弃：局部 COW 重写是 worker 的默认 CONSOLIDATE 行为，无需开关 |
-| `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` / `LAKESOUL_VECTOR_MERGE_MAX_RATIO` | `0`（不限制） | split/merge 的 watermark 比例（相对 shard 平均行数） |
-| `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` | `0`（关闭） | generation 内 version 超过该值时自动 repack；默认关闭，避免同 generation 发布频次导致每轮全量重写 |
-| `LAKESOUL_VECTOR_AUTO_REPACK_MUTATIONS` | `0`（关闭） | mutation 链记录数超过该值时自动 repack（折叠并清空链）；设置正数才启用 |
-| `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` | `2` | 仅 Python 增量构建路径的 cluster 段数上界：达到时按完整 active 文件重建该 shard；`0` 关闭。查询侧不受它约束 |
-| `LAKESOUL_VECTOR_WORKER_TRACE` | 关 | `1`：打印维护决策与提交轨迹 |
-
-`split/merge/reassign/rewrite/repack` 是 **legacy 显式维护**开关（非 balanced 默认路径）：balanced 表的默认维护是同代折叠 + 比例重训，不需要这些开关；它们仍可用于对照实验或运维调试。
 
 ## 缓存层级
 

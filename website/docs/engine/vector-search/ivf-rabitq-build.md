@@ -82,7 +82,7 @@ write the object store → commit index_commit (segments, mutation chain, header
 
 | Entry point | Purpose | Notes |
 |---|---|---|
-| `table.build_vector_index(column=..., rebuild=False)` | one-shot incremental build/catch-up | only processes uncovered files; appends delta segments (legacy path, no source proof) |
+| `table.build_vector_index(column=..., rebuild=False)` | one-shot incremental build/catch-up | only processes uncovered files; appends delta segments (coverage-only; no source proof) |
 | `table.build_vector_index(..., rebuild=True)` / `rebuild_vector_index()` | full retrain | retrains centroids from active files and switches to a new generation atomically |
 | `lakesoul-vector-maintenance --once` / daemon | production index publication | claim/lease/staging catch-up, local folding and ratio retraining |
 | Python `build_table_index("vector", rebuild=True)` | benchmarks/tests | equivalent to rebuild; used by the bench harness |

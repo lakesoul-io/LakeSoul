@@ -364,7 +364,7 @@ In-process cache hit statistics (hits/misses/evictions) are exposed via metrics;
 
 The vector index is a **sidecar built after the fact**: the write path only commits data, and a background maintenance process (or an explicit build) publishes coverage later. See [Upsert and compaction](upsert-compaction.md) for the full lifecycle; the figure below is the corresponding data flow and state machine:
 
-![The commit-first, index-later lifecycle: the write path only commits data files and metadata; a worker reconciles and enqueues work, then catches up by building delta segments and publishing the source proof; it folds clusters locally at the occupancy watermark and retrains on the mutation-chain ratio; queries still return exact top-k while the index is missing or behind](/img/vector-upsert-lifecycle.en.svg)
+![The commit-first, index-later lifecycle: the write path only commits data files and metadata; a worker reconciles and enqueues work, then catches up by building delta segments and publishing the source proof; it folds local clusters and retrains on the mutation-chain ratio; queries still return exact top-k while the index is missing or behind](/img/vector-upsert-lifecycle.en.svg)
 
 ### 9.1 Write and build: two phases, five states
 
@@ -409,9 +409,9 @@ For balanced tables the maintenance worker folds a cluster's base and delta segm
 6. Publish by **atomic layout replacement**: only the touched clusters' segment lists change, **untouched clusters keep their old segments**;
 7. Old segments are not deleted immediately; they wait for a generation switch + read-lease release + grace, then GC reclaims them.
 
-Folding is driven by **real occupancy**: a cluster with more than `target_segments` (default 8) segments, more than 8 MiB of encoded deltas, or a mutation chain longer than 16 enters the round's candidates; `lakesoul-vector-maintenance --trigger-consolidation` queues one round manually. The admission budget is a safety valve (`max_shards=8`, `max_runs=4`, `max_runs_per_publication=4`, `max_duration=20s`, …) and anything over it is left for the next round.
+Folding is **claim-driven**: a maintenance-window worker reclaims a claim carrying `CONSOLIDATE` and folds the clusters with `delta_vectors > 0` (highest delta count first); at most 64 clusters per publication, 8 publications per claim and 256 MiB of input per claim, with the remainder left for the next claim. `--trigger-consolidation` queues one round for the current version. Clusters without deltas and data files stay untouched.
 
-> The old hot-split / small-merge / balance-aware reassign code is still present in `lakesoul-vector`, but **the current maintenance worker no longer calls it**; production relies on same-generation folding. When centroid distribution must change, use the retrain path in 9.4.
+> The hot-split / small-merge / balance-aware reassign code is present in `lakesoul-vector`, but **the default maintenance flow does not call it**; production relies on same-generation folding. When centroid distribution must change, use the retrain path in 9.4.
 
 ### 9.4 When a full-shard retrain (new generation) is required
 
@@ -419,7 +419,7 @@ Folding is driven by **real occupancy**: a cluster with more than `target_segmen
 |---|---|---|---|
 | balanced-table ratio retrain | keys changed since the last retrain / live keys > `shard_max_delta_ratio` (default 0.1, 0 disables) | full-shard retrain: re-read active files, re-run k-means, new generation, clear the mutation chain | fixes global drift; local folding keeps the chain, so the signal survives |
 | non-balanced per-cluster | any cluster `delta/base > max_delta_ratio` (default 1.0) | full-shard rebuild | evaluated on the catch-up/explicit-build path only |
-| object growth (legacy explicit path) | within a generation `version > LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` (default 8) or too many mutation records | encoded repack: pack under the same codebook, apply mutations, generation+1 | balanced tables bound object count via folding + GC instead |
+| object growth (explicit-build path) | within a generation `version > LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` (default 8) or too many mutation records | encoded repack: pack under the same codebook, apply mutations, generation+1 | balanced tables bound object count via folding + GC instead |
 | explicit operations | `REINDEX TABLE` / `rebuild_vector_index()` | retrain and publish immediately | no worker wait; good for immediate online repair |
 
 ### 9.5 The three kinds of "rewrite"
@@ -427,7 +427,7 @@ Folding is driven by **real occupancy**: a cluster with more than `target_segmen
 | Kind | Retrains? | Generation | Cost | Use |
 |---|---|---|---|---|
 | local fold (LIRE) | No, same codebook | unchanged | Low (only touched clusters are rewritten) | merge segments, apply mutations, keep segK near a constant |
-| encoded repack | No | +1 (legacy explicit-build path) | Low (objects only) | pack under the same codebook, make old generations GC-able, bound object count |
+| encoded repack | No | +1 (explicit-build path) | Low (objects only) | pack under the same codebook, make old generations GC-able, bound object count |
 | retrain (rebuild) | Yes, k-means + requantization | +1 | High (reads all shard data) | drift repair, quality degradation, configuration changes, over-long mutation chains |
 
 In the 1000-round SIFT run (100k → 600k rows) the shard was retrained 46 times (about every 21 rounds), and periodic explicit GC held the index bucket at a 240–880 MB plateau; see [Benchmarks](benchmarks.md) for the numbers and how to reproduce them.
@@ -534,7 +534,7 @@ read shard data → sampled/streaming k-means (nlist centroids)
 - Catch-up reads only uncovered files and never rewrites history; the source proof makes it repeatable, concurrent-safe and crash-retryable;
 - Same-generation local folding replaces only the touched clusters' segments and packs every fold of a round into one object, cutting object count and write amplification;
 - Retraining is triggered by the mutation-chain ratio so local folding cannot swallow the drift signal; the cost scales with the change ratio, not the dataset size;
-- Watermark-driven folding (segments/bytes/chain length) plus admission budgets keep the maintenance process from overwhelming object storage;
+- Batched folding: only clusters that received deltas are rewritten, at most 64 clusters per publication, 8 publications per claim and 256 MiB of input, so a claim finishes inside its lease;
 - GC reclaims old-generation objects only after keep+grace, and a selector only when no commit references it; automatic reclaim is bounded by the history budget, so long runs need explicit GC as a backstop.
 
 ## 12. Measurements and tuning cheat sheet

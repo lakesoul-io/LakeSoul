@@ -432,7 +432,7 @@ lakesoul-vector-maintenance --table-id <id> --gc-vector-index-pages \
 | `LAKESOUL_VECTOR_CLUSTER_REBALANCE=1` | 成对 split/merge rebalance |
 | `LAKESOUL_VECTOR_CLUSTER_REPACK=1` | generation repack |
 | `LAKESOUL_VECTOR_CLUSTER_REWRITE=1` | worker 接管 cluster 局部维护 |
-| `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` / `LAKESOUL_VECTOR_MERGE_MAX_RATIO` | watermark 比例，默认 0（不限制） |
+| `LAKESOUL_VECTOR_SPLIT_MAX_RATIO` / `LAKESOUL_VECTOR_MERGE_MAX_RATIO` | 相对 shard 平均大小的比例门槛，默认 0（不限制） |
 | `LAKESOUL_VECTOR_AUTO_REPACK_VERSIONS` | 自动 repack 的 version 阈值，默认 8，0 关闭 |
 | `LAKESOUL_VECTOR_WORKER_TRACE=1` | 打印维护决策/提交轨迹 |
 
