@@ -131,6 +131,31 @@ execute 模式必须带对象存储参数。没有 `--warehouse-prefix` 和对�
 
 每个元数据库运行一个 background maintenance 进程。不要同时使用 Rust cleaner 和 Flink async clean service 处理同一个 discard 队列；同一个库只选一个清理进程。Flink 侧说明见[异步清理服务](../../operations/async-clean-service.md)。
 
+## 规模下发现成本
+
+两个发现循环都在镜像上增量维护聚合，因此每 tick 的成本取决于与上次 tick 之间的增量，而不是镜像总量。下表来自本地 bench（test-fast 构建、本地文件系统、2026 年 12 月）：每轮施加一个小增量（compaction 为追加 1 个 commit，cleanup 为单个分区新增 1 个版本），测量刷新与扫描耗时。
+
+压缩发现（10,000 分区 × 20 commit × 5 op，约 100 万 active 文件；增量为追加 1 个 commit）：
+
+| 模式 | 增量刷新 | 全量 SQL 回放 |
+| --- | --- | --- |
+| 磁盘缓存关 | ~6.0 s | ~1.1 s |
+| 磁盘缓存开（`LAKESOUL_CACHE`，Helm 默认） | ~3.5 s | ~1.1 s |
+
+清理发现（镜像 `partition_info` 行数；增量为单个分区新增 1 个版本）：
+
+| 镜像行数 | IVM 无增量 | IVM 单分区增量 | SQL 无增量 | SQL 单分区增量 |
+| --- | --- | --- | --- | --- |
+| 200k（10k × 20） | 137 ms | 1.20 s | 144 ms | 113 ms |
+| 1M（10k × 100） | 115 ms | 1.83 s | 492 ms | 474 ms |
+
+如何读这些数字：
+
+- 每轮增量扫描/写入的行数恒定（compaction 在各测量规模均为扫描 1,875 行、写入 840 行），与镜像大小无关；全量回放扫描全部 1,000,010 行。
+- IVM 刷新耗时取决于增量大小加固定的每轮刷新开销（零增量 tick 在任何镜像规模下约 130 ms，两个循环相同）。清理镜像扩大 5 倍（200k → 1M 行）时，增量刷新仅增长约 1.5 倍（1.20 s → 1.83 s），而 SQL 扫描增长约 3.4 倍。
+- 在本地磁盘 1M 行规模下，全量 SQL 回放/扫描的墙钟时间仍低于一次 IVM 刷新。IVM 的优势是每 tick 的 IO 有界：镜像位于远程对象存储时，SQL 后端每 tick 都要重读整个镜像 JSON，成本随元数据总量线性增长，而 IVM 成本在镜像增长时保持近似恒定。
+- 打开磁盘缓存后压缩刷新约减半。Helm chart 通过 cache PVC 默认打开（见 `backgroundMaintenance.cache`）。
+
 ## retention 配置
 
 - `--discard-retention-seconds` 覆盖最长的读者：查询、快照读、IVM 回放或 vector 索引租约。它也是保留分区快照的保护窗口。

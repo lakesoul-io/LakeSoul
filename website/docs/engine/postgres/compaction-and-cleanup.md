@@ -205,6 +205,49 @@ at the same time; choose one cleaner per database. See
 [Async clean service](../../operations/async-clean-service.md) for the Flink
 job.
 
+## Discovery cost at scale
+
+Both discovery loops maintain their mirror aggregates incrementally, so a
+tick's cost tracks the change since the last tick rather than the total
+mirror size. The measurements below are from local bench runs (test-fast
+build, local filesystem, December 2026); each round applies one small
+delta — one appended commit for compaction, one new partition version for
+cleanup — and measures refresh plus scan.
+
+Compaction discovery (10,000 partitions × 20 commits × 5 ops, about 1M
+active files; delta = 1 appended commit):
+
+| Mode | Incremental refresh | Full SQL replay |
+| --- | --- | --- |
+| Disk cache off | ~6.0 s | ~1.1 s |
+| Disk cache on (`LAKESOUL_CACHE`, the Helm default) | ~3.5 s | ~1.1 s |
+
+Cleanup discovery (mirror `partition_info` rows; delta = 1 new version in
+one partition):
+
+| Mirror rows | IVM, no delta | IVM, 1-partition delta | SQL scan, no delta | SQL scan, delta |
+| --- | --- | --- | --- | --- |
+| 200k (10k × 20) | 137 ms | 1.20 s | 144 ms | 113 ms |
+| 1M (10k × 100) | 115 ms | 1.83 s | 492 ms | 474 ms |
+
+Reading these numbers:
+
+- Rows scanned and written per incremental round are constant
+  (compaction: 1,875 scanned / 840 written at every scale measured),
+  independent of mirror size. The full replay scans all 1,000,010 rows.
+- IVM refresh time depends on the delta size plus a fixed per-refresh
+  overhead (a zero-delta tick costs ~130 ms at any mirror size, for both
+  loops). Growing the clean mirror 5× (200k → 1M rows) raised the delta
+  refresh only ~1.5× (1.20 s → 1.83 s), while the SQL scan grew ~3.4×.
+- At 1M rows on local disk a full SQL replay/scan is still cheaper
+  wall-clock than one IVM refresh. The IVM advantage is bounded IO per
+  tick: on remote object storage the SQL backend re-reads the whole
+  mirror JSON every tick, so its cost grows linearly with total
+  metadata, while the IVM cost stays near-constant as the mirror grows.
+- Enabling the disk cache roughly halves the compaction refresh. The
+  Helm chart does this by default via the cache PVC (see
+  `backgroundMaintenance.cache`).
+
 ## Sizing the retention windows
 
 - Set `--discard-retention-seconds` to cover the longest-running reader (query,

@@ -6804,11 +6804,12 @@ fn test_clean_ivm_scan_scaling_bench() {
             }
         };
         let base_ts: i64 = 1_700_000_000_000;
-        let versions_per_partition: i32 = 20;
         let now_ms = base_ts + 100_000;
         let retention_ms: i64 = 31_536_000_000;
         let fake_table = "clean-bench-table";
-        for partitions in [100usize, 1_000, 10_000] {
+        for (partitions, versions_per_partition) in
+            [(100usize, 20i32), (1_000, 20), (10_000, 20), (10_000, 100)]
+        {
             drop_all(&source).await;
             let mut tables: Vec<IvmTable> = Vec::new();
             for (tname, schema, pk) in &mirror_schemas {
