@@ -977,7 +977,11 @@ async fn prepare_run(
         || proof.column != config.column_name
         || proof.bucket_id != bucket
         || proof.index_epoch != claim.index_epoch
-        || proof.table_properties != table.properties
+        || lakesoul_metadata::index_source::stable_table_properties(
+            &proof.table_properties,
+        ) != lakesoul_metadata::index_source::stable_table_properties(
+            &table.properties,
+        )
         || proof.codebook_id.is_empty()
         || !cut_definition_is_current(pool, cut.commit_id, claim).await?
     {

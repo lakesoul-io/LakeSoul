@@ -200,7 +200,9 @@ async fn estimate_suffix(
             || old.schema.partition_spec != table.partitions
             || old.schema.arrow_ipc != table.table_schema_arrow_ipc
             || old.schema.arrow_ipc_json_hash != table.table_schema_arrow_ipc_json_hash
-            || old.table_properties != *properties
+            || lakesoul_metadata::index_source::stable_table_properties(
+                &old.table_properties,
+            ) != lakesoul_metadata::index_source::stable_table_properties(properties)
         {
             return None;
         }

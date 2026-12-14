@@ -599,6 +599,24 @@ impl IndexSourceSnapshot {
 /// Only aliases with an established identity mapping are normalized. S3
 /// authorities remain part of identity; file://host is retained, not made local.
 /// Relative paths, traversal, query/fragment suffixes and unknown schemes fail.
+/// Table properties as they participate in proof identity.
+///
+/// `vector_index_available` and `vector_index_epoch` are derived state:
+/// publishing a proven index flips the availability flag, and the epoch is
+/// compared explicitly wherever it matters. Comparing them as part of the
+/// table definition made every just-published proof look stale.
+pub fn stable_table_properties(properties: &Value) -> Value {
+    match properties {
+        Value::Object(map) => {
+            let mut map = map.clone();
+            map.remove("vector_index_available");
+            map.remove("vector_index_epoch");
+            Value::Object(map)
+        }
+        other => other.clone(),
+    }
+}
+
 pub fn canonical_source_path(path: &str) -> Result<String> {
     let canonical = if let Some(rest) = path.strip_prefix("s3a://") {
         format!("s3://{rest}")
@@ -794,7 +812,8 @@ pub(crate) async fn record_source_in_transaction(
     let properties: Value = table.try_get(4)?;
     if canonical_table_path(&table.try_get::<_, String>(0)?)? != proof.table_path
         || schema != proof.schema
-        || properties != proof.table_properties
+        || stable_table_properties(&properties)
+            != stable_table_properties(&proof.table_properties)
         || index_epoch(&properties)? != proof.index_epoch
     {
         return Err(conflict(
@@ -1004,7 +1023,8 @@ pub(crate) async fn record_derived_source_from_current(
     })?;
     let current=proofs.get(&predecessor_id).ok_or_else(||conflict("encoded replacement predecessor has no complete current-protocol source proof"))?;
     if cut.schema != current.schema
-        || cut.table_properties != current.table_properties
+        || stable_table_properties(&cut.table_properties)
+            != stable_table_properties(&current.table_properties)
         || cut.schema_identity != current.schema_identity
         || cut.codebook_id != current.codebook_id
         || cut.column != current.column

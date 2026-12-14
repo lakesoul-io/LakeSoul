@@ -178,7 +178,8 @@ impl IndexCatalog<VectorSegmentEntry> {
         if proof.validate().is_err()
             || proof.table_id != table_id
             || proof.table_path != canonical_path.trim_end_matches('/')
-            || proof.table_properties != table_properties
+            || crate::index_source::stable_table_properties(&proof.table_properties)
+                != crate::index_source::stable_table_properties(&table_properties)
             || proof.column != column
             || proof.index_epoch != index_epoch
             || !proof.visibility_complete

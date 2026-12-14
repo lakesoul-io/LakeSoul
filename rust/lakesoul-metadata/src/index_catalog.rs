@@ -2947,7 +2947,8 @@ async fn vector_gc_current_owner(
     if !proof.visibility_complete
         || proof.table_id != expected.table_id
         || proof.table_path != table_path
-        || &proof.table_properties != expected.table_properties
+        || crate::index_source::stable_table_properties(&proof.table_properties)
+            != crate::index_source::stable_table_properties(expected.table_properties)
         || proof.column != expected.column
         || proof.index_epoch != epoch
         || !proof
