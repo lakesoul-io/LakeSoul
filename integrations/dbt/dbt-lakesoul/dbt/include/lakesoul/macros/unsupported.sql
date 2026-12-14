@@ -27,13 +27,44 @@
 {% endmacro %}
 
 
+{# LakeSoul drops and recreates relations, so grants never carry over
+   (the same reason dbt-postgres sets copy_grants=False). Grants are
+   therefore issued directly without a show/diff/revoke pass, and each
+   GRANT runs outside the model transaction because the endpoint refuses
+   GRANT inside a transaction block. The model is committed first, so a
+   failed grant does not roll the model back (the same tradeoff as the
+   incremental upsert path). #}
+{% macro lakesoul__copy_grants() %}
+    {{ return(False) }}
+{% endmacro %}
+
+
 {% macro lakesoul__apply_grants(relation, grant_config, should_revoke=True) %}
   {% if grant_config %}
-    {{ exceptions.raise_compiler_error(
-      "LakeSoul dbt adapter does not support grants yet; remove the grants "
-      "config from " ~ relation.render() ~ "."
-    ) }}
+    {% do adapter.commit_if_open() %}
+    {% set dcl_statement_list = get_dcl_statement_list(relation, grant_config, get_grant_sql) %}
+    {% if dcl_statement_list %}
+      {% do call_dcl_statements(dcl_statement_list) %}
+      {# Reopen a transaction for the caller: materializations end with
+         COMMIT and persist_docs/hooks still run afterwards. A plain
+         statement with auto_begin opens one through dbt's own tracking
+         (adapter.begin is not exposed to Jinja). #}
+      {% call statement('grants_txn_open') %}
+        select 1
+      {% endcall %}
+    {% endif %}
   {% endif %}
+{% endmacro %}
+
+
+{% macro lakesoul__call_dcl_statements(dcl_statement_list) %}
+    {# One statement per call: the endpoint refuses mixed DDL batches,
+       and GRANT must run outside a transaction (auto_begin=False). #}
+    {% for dcl_statement in dcl_statement_list %}
+      {% call statement('grant_' ~ loop.index, auto_begin=False) %}
+          {{ dcl_statement }};
+      {% endcall %}
+    {% endfor %}
 {% endmacro %}
 
 

@@ -1056,7 +1056,30 @@ impl LakeSoulStartupHandler {
 
         // A startup `search_path` parameter applies before the connection
         // reports its defaults, so `RESET search_path` restores it too.
-        if let Some(value) = client.metadata().get("search_path").cloned() {
+        // psycopg2/dlt pass it inside the libpq `options` string
+        // (`-csearch_path=dataset,public`), which is honored the same way.
+        let startup_search_path = client
+            .metadata()
+            .get("search_path")
+            .cloned()
+            .or_else(|| {
+                client.metadata().get("options").and_then(|options| {
+                    crate::read_only::libpq_option("search_path", options)
+                })
+            })
+            .map(|value| {
+                let value = value.trim();
+                if value.len() >= 2
+                    && value.starts_with('"')
+                    && value.ends_with('"')
+                    && !value[1..value.len() - 1].contains('"')
+                {
+                    value[1..value.len() - 1].to_string()
+                } else {
+                    value.to_string()
+                }
+            });
+        if let Some(value) = startup_search_path {
             let path =
                 crate::search_path::parse_search_path_text(&value).map_err(|error| {
                     PgWireError::UserError(Box::new(ErrorInfo::new(

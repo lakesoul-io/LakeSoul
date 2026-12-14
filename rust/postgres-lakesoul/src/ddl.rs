@@ -3847,15 +3847,21 @@ impl DdlStatementHook {
             schema_name,
             with,
             options,
+            default_collate_spec,
+            clone,
             ..
         } = statement
         {
             schema_target(schema_name, &self.effective_user(session_context))?;
             if with.is_some()
                 || options.as_ref().is_some_and(|options| !options.is_empty())
+                || default_collate_spec.is_some()
+                || clone.is_some()
             {
                 return Err(feature_not_supported(
-                    "CREATE SCHEMA options are not supported".to_string(),
+                    "CREATE SCHEMA WITH/OPTIONS collation or clone clauses \
+                     are not supported"
+                        .to_string(),
                 ));
             }
             return Ok(());
@@ -4059,6 +4065,25 @@ impl DdlStatementHook {
                     Ok(()) => self.create_database(statement, session_context).await,
                     Err(error) => Err(error),
                 }
+            }
+            Statement::CreateSchema {
+                schema_name,
+                if_not_exists,
+                with,
+                options,
+                default_collate_spec,
+                clone,
+                ..
+            } if with.is_some()
+                || options.as_ref().is_some_and(|options| !options.is_empty())
+                || default_collate_spec.is_some()
+                || clone.is_some() =>
+            {
+                Err(feature_not_supported(
+                    "CREATE SCHEMA WITH/OPTIONS collation or clone clauses \
+                     are not supported"
+                        .to_string(),
+                ))
             }
             Statement::CreateSchema {
                 schema_name,

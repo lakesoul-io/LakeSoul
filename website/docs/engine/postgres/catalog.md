@@ -115,7 +115,10 @@ Resolution follows PostgreSQL:
 
 The path is stored in the connection, not in LakeSoul metadata. `SET
 search_path` affects only the current connection; a new connection starts with
-the default path again.
+the default path again. A client may preset it in the startup packet, either
+as a `search_path` startup parameter or inside the libpq `options` string
+(`-csearch_path=marts,public`, the form psycopg2/dlt send); that value
+becomes the connection's initial path and what `RESET search_path` restores.
 
 ### What each statement uses
 

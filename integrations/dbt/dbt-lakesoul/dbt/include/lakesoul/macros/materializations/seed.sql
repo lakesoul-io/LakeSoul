@@ -46,7 +46,7 @@
 
   {{ run_hooks(post_hooks, inside_transaction=True) }}
 
-  {% do adapter.commit() %}
+  {% do adapter.commit_if_open() %}
 
   {{ run_hooks(post_hooks, inside_transaction=False) }}
 

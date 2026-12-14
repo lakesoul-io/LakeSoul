@@ -42,7 +42,7 @@
   {%- endif -%}
   {%- if relation.schema is none or relation.schema | lower != 'public' -%}
     {%- call statement('drop_schema') -%}
-      drop schema if exists {{ relation.without_identifier().include(database=False) }}
+      drop schema if exists {{ relation.without_identifier().include(database=False) }} cascade
     {%- endcall -%}
   {%- endif -%}
 {%- endmacro %}

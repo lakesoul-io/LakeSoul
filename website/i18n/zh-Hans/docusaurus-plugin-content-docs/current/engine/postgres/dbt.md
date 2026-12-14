@@ -29,6 +29,7 @@ Adapter 代码位于
   `unique_key` 的默认策略
 - `on_schema_change`：`ignore`、`fail`、`append_new_columns`
 - `persist_docs`，写入表和列描述
+- model、seed 和 snapshot 的 `grants` 配置（需要带 `--rbac` 的端点；见[授权](#授权)）
 - 自定义 PostgreSQL schema，包括建模前创建空 schema
 - `--full-refresh`
 - `dbt compile`、`dbt parse`、`dbt show`、`dbt debug`
@@ -37,7 +38,7 @@ Adapter 代码位于
 
 - materialized view
 - contract
-- grant 和 index
+- index
 - 表 rename（`ALTER TABLE <table> RENAME`）；视图 rename 已支持
 - incremental `microbatch`、自定义策略和 predicates
 - `unique_key` 中使用表达式
@@ -96,6 +97,16 @@ your_project:
   与连接 path 无关地访问另一个 schema，仍建议显式写 schema 限定名。
 - ACL、GRANT 和行策略按 `(namespace, schema, table)` 解析，因此 `public.t` 与
   `marts.t` 拥有独立的访问规则。
+
+### 授权
+
+`grants` 配置（`dbt_project.yml` 中的 `+grants` 或单个 model 的配置）在模型事务
+提交后按权限逐条执行 `GRANT`，因为端点拒绝事务块内的 `GRANT`。这一提交方式与
+incremental upsert 相同：授权失败时模型本身已经落库。授权直接下发，不做 revoke
+diff：模型会被 drop 并重建，旧授权不会带到新表（与 dbt-postgres 的
+`copy_grants=False` 同一假设）。这要求端点带 `--rbac` 并使用 token 用户；没有
+`--rbac` 时端点会拒绝 `GRANT`，本次运行失败。post-hook 中的 schema 级授权
+（`GRANT USAGE ON SCHEMA ...`）使用端点的 schema ACL，见[目录与 schema](catalog.md#schema-ddl)。
 
 ## 模型如何构建
 
