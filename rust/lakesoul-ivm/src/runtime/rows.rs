@@ -549,42 +549,14 @@ async fn validate_row_view(view: &RowView) -> Result<()> {
 
 /// Register a scalar-subquery relation under the name the rendered SQL uses.
 /// A plan produced from a PG session can carry a search_path qualifier
-/// (`public.customer`); create the catalog and schema first so the qualified
-/// name resolves against the refresh session's catalog list.
+/// (`public.customer`); the shared helper creates the catalog and schema
+/// first so the qualified name resolves.
 fn register_scalar_relation(
     context: &SessionContext,
     name: &str,
     provider: Arc<dyn datafusion::catalog::TableProvider>,
 ) -> Result<()> {
-    let reference = datafusion::common::TableReference::from(name);
-    let config = context.copied_config();
-    let catalog_name = &config.options().catalog.default_catalog;
-    let schema_name = reference
-        .schema()
-        .unwrap_or(config.options().catalog.default_schema.as_str());
-    let catalog = match context.catalog(catalog_name) {
-        Some(catalog) => catalog,
-        None => {
-            let catalog =
-                Arc::new(datafusion::catalog::memory::MemoryCatalogProvider::new());
-            context.register_catalog(catalog_name, catalog.clone());
-            catalog
-        }
-    };
-    if catalog.schema(schema_name).is_none() {
-        catalog
-            .register_schema(
-                schema_name,
-                Arc::new(datafusion::catalog::memory::MemorySchemaProvider::new()),
-            )
-            .map_err(|error| {
-                report!("cannot register scalar schema {schema_name}: {error}")
-            })?;
-    }
-    context
-        .register_table(reference, provider)
-        .map_err(|error| report!("cannot register scalar table {name}: {error}"))?;
-    Ok(())
+    super::register_relation(context, name, provider)
 }
 
 /// A session with the view's scalar subquery tables registered as empty
