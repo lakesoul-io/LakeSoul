@@ -106,6 +106,22 @@ BEGIN
         RAISE EXCEPTION 'fresh meta_init.sql must install exactly the three expected vector GC triggers';
     END IF;
 
+    -- The publication guard must fence dropped prefixes and normalize packed
+    -- byte-range references to their stored object name.
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_proc p
+          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = 'public'
+           AND p.proname = 'vector_gc_commit_guard'
+           AND pg_catalog.pg_get_functiondef(p.oid)
+               LIKE '%publication targets a dropped vector index prefix%'
+           AND pg_catalog.pg_get_functiondef(p.oid)
+               LIKE '%split_part(elem ->> ''filename'', ''#'', 1)%'
+    ) THEN
+        RAISE EXCEPTION 'fresh meta_init.sql vector_gc_commit_guard must fence dropped prefixes and normalize packed references';
+    END IF;
+
     -- V4000006 installs these two owner-filtered SELECT policies. The registry
     -- itself is intentionally owner-only via ACLs and has no RLS policy.
     IF (SELECT count(*)

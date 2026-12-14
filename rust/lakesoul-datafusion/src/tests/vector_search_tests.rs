@@ -22,7 +22,7 @@ use datafusion::logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder};
 use datafusion::optimizer::OptimizerRule;
 use datafusion::prelude::{col, lit};
 use lakesoul_io::config::LakeSoulIOConfigBuilder;
-use lakesoul_metadata::MetaDataClient;
+use lakesoul_metadata::{MetaDataClient, QueryType};
 
 use crate::cli::CoreArgs;
 use crate::planner::vector_search_rule::VectorSearchPushdownRule;
@@ -821,6 +821,55 @@ fn clean_table_dir(table_name: &str) {
             .join("default")
             .join(table_name),
     );
+}
+
+/// Every object under a table's `_vector_index` directory as
+/// `(shard prefix, prefix-relative filename)`, matching the GC registry's
+/// identity. Used to prove that a drop registers exactly what it removed.
+fn collect_vector_objects(table_name: &str) -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    let table_dir = std::env::current_dir()
+        .unwrap()
+        .join("default")
+        .join(table_name);
+    let root = table_dir.join("_vector_index");
+    let mut files = Vec::new();
+    walk(&root, &mut files);
+    let mut objects = Vec::new();
+    for file in files {
+        let Ok(relative) = file.strip_prefix(&root) else {
+            continue;
+        };
+        let parts: Vec<String> = relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let shard = format!(
+            "{}/_vector_index/{}/{}/{}",
+            table_dir.display(),
+            parts[0],
+            parts[1],
+            parts[2]
+        );
+        objects.push((shard, parts[3..].join("/")));
+    }
+    objects.sort();
+    objects
 }
 
 /// Existing exact-path tests use the old default ordering; make it explicit
@@ -4908,6 +4957,52 @@ async fn drop_vector_index_removes_shards_and_declaration() {
         "dry-run must not delete control-plane shards"
     );
 
+    let shards_before = catalog.list_shards_under(&prefix).await.unwrap();
+    assert!(!shards_before.is_empty());
+    let objects_before = collect_vector_objects(table_name);
+    assert!(
+        !objects_before.is_empty(),
+        "test setup must create vector objects to drop"
+    );
+    let table_id = client
+        .get_table_info_by_table_name(table_name, "default")
+        .await
+        .unwrap()
+        .unwrap()
+        .table_id;
+    let pool = client.pooled_client().lock().await.clone();
+    // Content-addressed selector names (`selector_v1.bin`, `_selectors/<hash>`)
+    // can be reused by a later rebuild at the same fixed test path, so an
+    // earlier drop may already own their tombstone. Every other removed object
+    // (fresh random segment names, sidecars) must carry this drop's owner.
+    let preexisting_retired: std::collections::HashSet<(String, String)> = pool
+        .query(
+            "select index_prefix, filename from public.vector_gc_object_registry \
+             where index_prefix = any($1::text[]) and retired_at is not null",
+            QueryType::RW,
+            &[&shards_before],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    let live_before: i64 = pool
+        .query_opt(
+            "select count(*) from public.vector_gc_object_registry \
+             where index_prefix = any($1::text[]) and retired_at is null",
+            QueryType::RW,
+            &[&shards_before],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0);
+    assert!(
+        live_before > 0,
+        "published vector segments must be registered as live rows"
+    );
+
     let report = table
         .drop_vector_index(crate::vector_index::DropVectorIndexOptions {
             columns: Some(vec!["vec".to_string()]),
@@ -4923,6 +5018,70 @@ async fn drop_vector_index_removes_shards_and_declaration() {
     assert!(
         catalog.list_shards_under(&prefix).await.unwrap().is_empty(),
         "drop must remove all control-plane shards"
+    );
+    // The cleanup registers every removed object in the GC registry before
+    // deleting it and acknowledges the sweep: no live row survives, and the
+    // acknowledged tombstones cover exactly the objects the drop removed.
+    let live_after: i64 = pool
+        .query_opt(
+            "select count(*) from public.vector_gc_object_registry \
+             where index_prefix = any($1::text[]) and retired_at is null",
+            QueryType::RW,
+            &[&shards_before],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0);
+    assert_eq!(live_after, 0, "drop cleanup must retire every live row");
+    assert_eq!(
+        objects_before.len() as u64,
+        report.objects_deleted,
+        "the drop must remove exactly the objects present on disk"
+    );
+    // Every removed object, including never-published sidecars, must have a
+    // retired+deleted registry tombstone with owner evidence. Content-addressed
+    // selector names may already carry a tombstone from an earlier drop at the
+    // same fixed test path; the invariant is the durable retired+deleted row.
+    for (shard, filename) in &objects_before {
+        let row = pool
+            .query_opt(
+                "select retired_at is not null, deleted_at is not null, \
+                        owner_table_id, owner_column \
+                 from public.vector_gc_object_registry \
+                 where index_prefix = $1 and filename = $2",
+                QueryType::RW,
+                &[shard, filename],
+            )
+            .await
+            .unwrap()
+            .expect("every removed object must be registered");
+        assert_eq!(
+            (row.get::<_, bool>(0), row.get::<_, bool>(1)),
+            (true, true),
+            "{shard}/{filename} must be retired and acknowledged"
+        );
+        if !preexisting_retired.contains(&(shard.clone(), filename.clone())) {
+            assert_eq!(
+                row.get::<_, Option<String>>(2).as_deref(),
+                Some(table_id.as_str()),
+                "{shard}/{filename} must carry this drop's owner"
+            );
+        }
+        assert_eq!(
+            row.get::<_, Option<String>>(3).as_deref(),
+            Some("vec"),
+            "{shard}/{filename} must carry the dropped column"
+        );
+    }
+    let old_segments: Vec<String> = objects_before
+        .iter()
+        .filter(|(_, filename)| filename.ends_with(".seg"))
+        .map(|(_, filename)| filename.clone())
+        .collect();
+    assert!(
+        !old_segments.is_empty(),
+        "the fixture must have segment objects to fence"
     );
     // Removing the declaration keeps the tombstone: a long-running writer
     // with the old table property must not recreate the prefix.
@@ -4998,6 +5157,135 @@ async fn drop_vector_index_removes_shards_and_declaration() {
         !catalog.list_shards_under(&prefix).await.unwrap().is_empty(),
         "re-declare + rebuild must publish shards"
     );
+    // Old object names stay fenced in the registry after the tombstone is
+    // released; the rebuilt index registers fresh live rows at the same prefix.
+    let still_retired: i64 = pool
+        .query_opt(
+            "select count(*) from public.vector_gc_object_registry \
+             where index_prefix = any($1::text[]) and filename = any($2::text[]) \
+               and retired_at is not null",
+            QueryType::RW,
+            &[&shards_before, &old_segments],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        still_retired as usize,
+        old_segments.len(),
+        "dropped segment names must remain retired after re-declare"
+    );
+    let rebuilt_live: i64 = pool
+        .query_opt(
+            "select count(*) from public.vector_gc_object_registry \
+             where index_prefix = any($1::text[]) and retired_at is null",
+            QueryType::RW,
+            &[&shards_before],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0);
+    assert!(
+        rebuilt_live > 0,
+        "the rebuilt index must register fresh live rows"
+    );
+
+    // purge_files=false leaves objects to the drop-GC API; that retry path
+    // must register and acknowledge everything it sweeps as well.
+    let lazy_mark: String = pool
+        .query_opt("select clock_timestamp()::text", QueryType::RW, &[])
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0);
+    let rebuilt_objects = collect_vector_objects(table_name);
+    assert!(
+        !rebuilt_objects.is_empty(),
+        "the rebuilt index must have objects"
+    );
+    let lazy = table
+        .drop_vector_index(crate::vector_index::DropVectorIndexOptions {
+            columns: Some(vec!["vec".to_string()]),
+            purge_files: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        lazy.objects_deleted, 0,
+        "purge_files=false must not delete objects inline"
+    );
+    let pending = catalog.list_dropped_under(&prefix).await.unwrap();
+    assert!(!pending.is_empty(), "lazy drop must retain its tombstones");
+    let gc = crate::vector_index::gc_dropped_vector_index_objects(
+        &client,
+        table_name,
+        "default",
+        &std::collections::HashMap::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(gc.tombstones, pending.len());
+    assert!(
+        gc.objects_deleted > 0,
+        "drop-GC must sweep the objects left by the lazy drop"
+    );
+    let live_after_gc: i64 = pool
+        .query_opt(
+            "select count(*) from public.vector_gc_object_registry \
+             where index_prefix = any($1::text[]) and retired_at is null",
+            QueryType::RW,
+            &[&pending],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0);
+    let undeleted_after_gc: i64 = pool
+        .query_opt(
+            "select count(*) from public.vector_gc_object_registry \
+             where index_prefix = any($1::text[]) \
+               and retired_at >= $2::text::timestamptz and deleted_at is null",
+            QueryType::RW,
+            &[&pending, &lazy_mark],
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        live_after_gc, 0,
+        "drop-GC must retire every live row of the swept prefix"
+    );
+    assert_eq!(
+        undeleted_after_gc, 0,
+        "drop-GC must acknowledge every object it removes"
+    );
+    assert_eq!(
+        rebuilt_objects.len() as u64,
+        gc.objects_deleted,
+        "drop-GC must sweep exactly the objects present on disk"
+    );
+    for (shard, filename) in &rebuilt_objects {
+        let row = pool
+            .query_opt(
+                "select retired_at is not null, deleted_at is not null \
+                 from public.vector_gc_object_registry \
+                 where index_prefix = $1 and filename = $2",
+                QueryType::RW,
+                &[shard, filename],
+            )
+            .await
+            .unwrap()
+            .expect("every swept object must be registered");
+        assert_eq!(
+            (row.get::<_, bool>(0), row.get::<_, bool>(1)),
+            (true, true),
+            "{shard}/{filename} must be retired and acknowledged by drop-GC"
+        );
+    }
 
     // Leave the shared test database clean: drop_table does not remove
     // index_drop rows.

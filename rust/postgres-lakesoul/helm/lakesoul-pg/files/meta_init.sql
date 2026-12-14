@@ -1228,10 +1228,13 @@ $vector_metadata_security$;
 --   takes the existing per-prefix transaction advisory lock
 --   (`lakesoul:index:vector:{prefix}`, hashtextextended(..., 73409521) -- the
 --   same lock identity used by index_read_lease/index_source), registers the
---   referenced filenames as LIVE rows with ON CONFLICT DO NOTHING, then
+--   referenced object names as LIVE rows with ON CONFLICT DO NOTHING, then
 --   SELECT ... FOR SHARE locks every referenced row and fails closed unless
---   the visible live row count equals the distinct referenced filename count
---   and no row is retired.
+--   the visible live row count equals the distinct referenced object name
+--   count and no row is retired. Packed segment references append
+--   `#<offset>:<len>` to the object name; both the raw reference and the
+--   normalized object name must be safe keys, and the registry/retirement
+--   identity is the object name.
 --   - A retired row visible to the publisher fails immediately.
 --   - A stale REPEATABLE READ snapshot makes FOR SHARE raise a serialization
 --     failure for a row GC changed after the snapshot.
@@ -1239,6 +1242,12 @@ $vector_metadata_security$;
 --     current snapshot can never be "fixed" by a negative lookup: the locked
 --     row count is short and the publication fails closed, so an old binary
 --     (or a stale publisher) cannot re-reference a tombstone.
+--   - A prefix carrying an `index_drop` tombstone is rejected before
+--     registration too, so a publication cannot enter a dropped prefix even
+--     with names the registry has never seen. `DROP VECTOR INDEX` registers
+--     every object it removes as retired (and then deleted) in the registry
+--     before clearing its own tombstone, so a later declaration/rebuild can
+--     only publish fresh names.
 -- * There is intentionally no "SELECT missing row means clean" logic anywhere
 --   in this fence or in the GC admission path that consumes it.
 -- * A legacy `index_lease` INSERT fence closes the old-binary hole: for vector
@@ -1791,13 +1800,30 @@ begin
         raise exception using errcode = '22023',
             message = 'vector GC registry: vector index prefix is not a safe object prefix';
     end if;
+    -- A dropped prefix stays fenced until an explicit declaration or rebuild
+    -- clears its tombstone: no publisher may commit into it, even with object
+    -- names that GC never retired.
+    if exists (
+        select 1 from public.index_drop as d
+         where d.kind = 'vector' and d.index_prefix = shard_prefix
+    ) then
+        raise exception using errcode = '55000',
+            message = 'vector GC registry: publication targets a dropped vector index prefix';
+    end if;
     if new.segments is null or pg_catalog.jsonb_typeof(new.segments) <> 'array' then
         raise exception using errcode = '22023',
             message = 'vector GC registry: index_commit.segments must be a JSON array';
     end if;
+    -- Registry identity is the stored object name. A packed reference appends
+    -- `#<offset>:<len>` to that name, so references are normalized before
+    -- registration and retirement matching; the raw reference must still be a
+    -- safe key, and so must the object name it points at.
     if exists (
         select 1
           from pg_catalog.jsonb_array_elements(new.segments) as elem
+         cross join lateral (
+             select pg_catalog.split_part(elem ->> 'filename', '#', 1) as object_name
+         ) as ref
          where pg_catalog.jsonb_typeof(elem) <> 'object'
             or pg_catalog.jsonb_typeof(elem -> 'filename') is distinct from 'string'
             or (elem ->> 'filename') = ''
@@ -1808,13 +1834,21 @@ begin
             or (elem ->> 'filename') ~ '(^|/)[.][.]?(/|$)'
             or (elem ->> 'filename') ~ '[[:cntrl:]]'
             or (elem ->> 'filename') ~ '/$'
+            or ref.object_name = ''
+            or pg_catalog.length(ref.object_name) > 2048
+            or pg_catalog.left(ref.object_name, 1) = '/'
+            or pg_catalog.strpos(ref.object_name, pg_catalog.chr(92)) > 0
+            or ref.object_name like '%//%'
+            or ref.object_name ~ '(^|/)[.][.]?(/|$)'
+            or ref.object_name ~ '[[:cntrl:]]'
+            or ref.object_name ~ '/$'
     ) then
         raise exception using errcode = '22023',
             message = 'vector GC registry: index_commit.segments contains an invalid object key';
     end if;
     select coalesce(
-               pg_catalog.array_agg(distinct elem ->> 'filename'
-                                    order by elem ->> 'filename'),
+               pg_catalog.array_agg(distinct pg_catalog.split_part(elem ->> 'filename', '#', 1)
+                                    order by pg_catalog.split_part(elem ->> 'filename', '#', 1)),
                array[]::text[])
       into referenced_names
       from pg_catalog.jsonb_array_elements(new.segments) as elem;

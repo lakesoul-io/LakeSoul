@@ -248,15 +248,62 @@ pub async fn gc_index_shards<S: CatalogSegment, F: Fn(&str) -> bool>(
     Ok(report)
 }
 
-/// Delete every object stored under one shard prefix.
+/// One object found under a shard prefix: its prefix-relative name (the
+/// identity used by the vector GC registry) and its stored size in bytes.
+pub type PrefixObject = (String, u64);
+
+fn prefix_object_key<'a>(
+    exact: &str,
+    child_prefix: &str,
+    location: &'a str,
+) -> Option<&'a str> {
+    if location == exact {
+        None
+    } else {
+        location.strip_prefix(child_prefix)
+    }
+}
+
+/// List every object stored under one shard prefix as prefix-relative names.
+///
+/// Object-store list is a raw string prefix match, so the exact prefix and its
+/// children are checked explicitly: a shard `_vector_index/vec` must not list
+/// a sibling `_vector_index/vec_v2`.
+pub async fn list_prefix_objects(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+) -> Result<Vec<PrefixObject>> {
+    use futures::StreamExt;
+    let path = object_store::path::Path::from(prefix.trim_end_matches('/'));
+    let exact = path.as_ref().trim_end_matches('/').to_string();
+    let child_prefix = format!("{exact}/");
+    let mut stream = store.list(Some(&path));
+    let mut objects = Vec::new();
+    while let Some(meta) = stream.next().await {
+        let meta = meta?;
+        let location = meta.location.as_ref();
+        if location != exact && !location.starts_with(&child_prefix) {
+            continue;
+        }
+        if let Some(key) = prefix_object_key(&exact, &child_prefix, location) {
+            objects.push((key.to_owned(), meta.size));
+        }
+    }
+    Ok(objects)
+}
+
+/// Delete every object stored under one shard prefix, returning the deleted
+/// object count, total bytes, and every descendant's prefix-relative name and
+/// size. The tracked names let the vector drop path register and acknowledge
+/// exactly what it removed.
 ///
 /// Object-store list is a raw string prefix match, so the exact prefix and
 /// its children are checked explicitly: a shard `_vector_index/vec` must not
 /// delete a sibling `_vector_index/vec_v2`.
-pub async fn delete_prefix_objects(
+pub async fn delete_prefix_objects_tracked(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, Vec<PrefixObject>)> {
     use futures::StreamExt;
     let path = object_store::path::Path::from(prefix.trim_end_matches('/'));
     let exact = path.as_ref().trim_end_matches('/').to_string();
@@ -264,6 +311,7 @@ pub async fn delete_prefix_objects(
     let mut stream = store.list(Some(&path));
     let mut objects = 0u64;
     let mut bytes = 0u64;
+    let mut deleted = Vec::new();
     while let Some(meta) = stream.next().await {
         let meta = meta?;
         let location = meta.location.as_ref();
@@ -292,9 +340,49 @@ pub async fn delete_prefix_objects(
         if let Some(error) = last_error {
             return Err(error.into());
         }
+        if let Some(key) = prefix_object_key(&exact, &child_prefix, location) {
+            deleted.push((key.to_owned(), meta.size));
+        }
         objects += 1;
     }
+    Ok((objects, bytes, deleted))
+}
+
+/// Delete every object stored under one shard prefix.
+///
+/// Object-store list is a raw string prefix match, so the exact prefix and
+/// its children are checked explicitly: a shard `_vector_index/vec` must not
+/// delete a sibling `_vector_index/vec_v2`.
+pub async fn delete_prefix_objects(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+) -> Result<(u64, u64)> {
+    let (objects, bytes, _) = delete_prefix_objects_tracked(store, prefix).await?;
     Ok((objects, bytes))
+}
+
+/// Delete the objects of a prefix that already carries a drop tombstone,
+/// returning the tracked descendant names for registry registration/ACK.
+///
+/// The tombstone blocks new readers; the prefix lock is held across the
+/// sweep, so a rebuild cannot clear it and publish new files between the
+/// lease check and object deletion. Shared by every index kind.
+pub async fn delete_dropped_prefix_objects_tracked<S: CatalogSegment>(
+    store: &Arc<dyn ObjectStore>,
+    catalog: &IndexCatalog<S>,
+    prefix: &str,
+) -> Result<(u64, u64, Vec<PrefixObject>)> {
+    Ok(catalog
+        .with_drop_cleanup(prefix, || async {
+            delete_prefix_objects_tracked(store, prefix)
+                .await
+                .map_err(|error| {
+                    lakesoul_metadata::LakeSoulMetaDataError::Internal(format!(
+                        "physical index cleanup failed: {error}"
+                    ))
+                })
+        })
+        .await?)
 }
 
 /// Delete the objects of a prefix that already carries a drop tombstone.
@@ -307,13 +395,7 @@ pub async fn delete_dropped_prefix_objects<S: CatalogSegment>(
     catalog: &IndexCatalog<S>,
     prefix: &str,
 ) -> Result<(u64, u64)> {
-    Ok(catalog
-        .with_drop_cleanup(prefix, || async {
-            delete_prefix_objects(store, prefix).await.map_err(|error| {
-                lakesoul_metadata::LakeSoulMetaDataError::Internal(format!(
-                    "physical index cleanup failed: {error}"
-                ))
-            })
-        })
-        .await?)
+    let (objects, bytes, _) =
+        delete_dropped_prefix_objects_tracked(store, catalog, prefix).await?;
+    Ok((objects, bytes))
 }

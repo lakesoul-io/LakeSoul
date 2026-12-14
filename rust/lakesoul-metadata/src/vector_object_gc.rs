@@ -510,4 +510,207 @@ impl IndexCatalog<VectorSegmentEntry> {
         tx.commit().await?;
         Ok(updated == 1)
     }
+
+    /// Retire every object of a dropped vector prefix before its physical
+    /// cleanup. Runs under the per-prefix lock while the drop tombstone is
+    /// still present, so an explicit rebuild that cleared the prefix cannot
+    /// race the registration. Live rows left by the deleted commits are
+    /// retired by the same transaction, and listed objects that were never
+    /// published (staging, mutation and selector sidecars) receive a tombstone
+    /// as well. A later publication can no longer reference any of them.
+    pub async fn register_dropped_vector_objects(
+        &self,
+        index_prefix: &str,
+        owner: &VectorGcAdmissionOwner,
+        objects: &[(String, u64)],
+    ) -> Result<usize> {
+        self.retire_dropped_vector_objects(index_prefix, owner, objects, false)
+            .await
+    }
+
+    /// Mark the dropped prefix objects as physically deleted after the object
+    /// sweep. Objects observed only by the sweep (created after the
+    /// registration listing) are inserted directly as retired+deleted
+    /// tombstones. Rows already retired by another collector are acknowledged
+    /// only when their not-before watermark has passed and no delete claim is
+    /// active; a claimed row is left to its owner so the ACK protocol cannot be
+    /// bypassed.
+    pub async fn finish_dropped_vector_objects(
+        &self,
+        index_prefix: &str,
+        owner: &VectorGcAdmissionOwner,
+        deleted: &[(String, u64)],
+    ) -> Result<usize> {
+        self.retire_dropped_vector_objects(index_prefix, owner, deleted, true)
+            .await
+    }
+
+    async fn retire_dropped_vector_objects(
+        &self,
+        index_prefix: &str,
+        owner: &VectorGcAdmissionOwner,
+        objects: &[(String, u64)],
+        deleted: bool,
+    ) -> Result<usize> {
+        if self.core.kind != IndexKind::Vector {
+            return Err(vector_replacement_conflict(
+                "dropped vector object cleanup requires vector catalog",
+            ));
+        }
+        let mut names: Vec<String> = Vec::with_capacity(objects.len());
+        let mut sizes: Vec<i64> = Vec::with_capacity(objects.len());
+        let mut seen = std::collections::HashSet::new();
+        for (filename, bytes) in objects {
+            if !safe_dropped_object_key(filename) {
+                return Err(vector_replacement_conflict(
+                    "dropped vector object name is not a safe relative key",
+                ));
+            }
+            if !seen.insert(filename.as_str()) {
+                continue;
+            }
+            names.push(filename.clone());
+            sizes.push(i64::try_from(*bytes).map_err(|_| {
+                vector_replacement_conflict("dropped vector object size overflows")
+            })?);
+        }
+        let epoch = i64::try_from(owner.index_epoch)
+            .map_err(|_| vector_replacement_conflict("GC epoch overflows"))?;
+        self.core.ensure_tables().await?;
+        let prefix = normalize_index_prefix(index_prefix);
+        let pool = self.core.client.lock().await.primary_only();
+        let mut conn = pool.get(QueryType::RW).await?;
+        let tx = conn
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+            .start()
+            .await?;
+        tx.batch_execute("set local lock_timeout='2s'; set local statement_timeout='5s'")
+            .await?;
+        super::read_lease::lock_index_prefix(&tx, IndexKind::Vector, &prefix).await?;
+        if !registry_ready(&tx).await? {
+            tx.rollback().await?;
+            return Err(vector_replacement_conflict(
+                "the vector GC registry is not provisioned; apply the 4.1 metadata migration before dropping vector indexes",
+            ));
+        }
+        let dropped: bool = tx
+            .query_one(
+                "select exists(select 1 from public.index_drop \
+                  where kind='vector' and index_prefix=$1)",
+                &[&prefix],
+            )
+            .await?
+            .try_get(0)?;
+        if !dropped {
+            tx.rollback().await?;
+            return Err(vector_replacement_conflict(
+                "dropped vector index tombstone is missing; cleanup was superseded by an explicit rebuild",
+            ));
+        }
+        // Retire any still-live publication row of the prefix first; an empty
+        // object listing must not leave a deleted commit's filenames publishable.
+        let live_retired = tx
+            .execute(
+                "update public.vector_gc_object_registry set \
+                    owner_table_id=$2, owner_table_path=$3, owner_properties=$4, \
+                    owner_column=$5, owner_epoch=$6, retired_at=now(), delete_after=now() \
+                 where index_prefix=$1 and retired_at is null",
+                &[
+                    &prefix,
+                    &owner.table_id,
+                    &owner.table_path,
+                    &owner.table_properties,
+                    &owner.column,
+                    &epoch,
+                ],
+            )
+            .await?;
+        let mut written = 0usize;
+        for (name_chunk, size_chunk) in names.chunks(1024).zip(sizes.chunks(1024)) {
+            let inserted = if deleted {
+                // Sweep-only objects: retired and deleted in one tombstone.
+                tx.execute(
+                    "insert into public.vector_gc_object_registry \
+                      (index_prefix,filename,declared_bytes,owner_table_id,owner_table_path, \
+                       owner_properties,owner_column,owner_epoch,retired_at,delete_after,deleted_at) \
+                     select $1, obj.filename, obj.declared_bytes, $2, $3, $4, $5, $6, \
+                            now(), now(), clock_timestamp() \
+                       from unnest($7::text[], $8::bigint[]) as obj(filename, declared_bytes) \
+                     on conflict (index_prefix, filename) do update set \
+                       owner_table_id=coalesce(vector_gc_object_registry.owner_table_id, excluded.owner_table_id), \
+                       owner_table_path=coalesce(vector_gc_object_registry.owner_table_path, excluded.owner_table_path), \
+                       owner_properties=coalesce(vector_gc_object_registry.owner_properties, excluded.owner_properties), \
+                       owner_column=coalesce(vector_gc_object_registry.owner_column, excluded.owner_column), \
+                       owner_epoch=coalesce(vector_gc_object_registry.owner_epoch, excluded.owner_epoch), \
+                       retired_at=excluded.retired_at, delete_after=excluded.delete_after, \
+                       deleted_at=excluded.deleted_at \
+                     where vector_gc_object_registry.retired_at is null",
+                    &[
+                        &prefix,
+                        &owner.table_id,
+                        &owner.table_path,
+                        &owner.table_properties,
+                        &owner.column,
+                        &epoch,
+                        &name_chunk,
+                        &size_chunk,
+                    ],
+                )
+                .await?
+            } else {
+                tx.execute(
+                    "insert into public.vector_gc_object_registry \
+                      (index_prefix,filename,declared_bytes,owner_table_id,owner_table_path, \
+                       owner_properties,owner_column,owner_epoch,retired_at,delete_after) \
+                     select $1, obj.filename, obj.declared_bytes, $2, $3, $4, $5, $6, \
+                            now(), now() \
+                       from unnest($7::text[], $8::bigint[]) as obj(filename, declared_bytes) \
+                     on conflict (index_prefix, filename) do nothing",
+                    &[
+                        &prefix,
+                        &owner.table_id,
+                        &owner.table_path,
+                        &owner.table_properties,
+                        &owner.column,
+                        &epoch,
+                        &name_chunk,
+                        &size_chunk,
+                    ],
+                )
+                .await?
+            };
+            written =
+                written.saturating_add(usize::try_from(inserted).unwrap_or(usize::MAX));
+        }
+        let acknowledged = if deleted {
+            tx.execute(
+                "update public.vector_gc_object_registry \
+                    set deleted_at=clock_timestamp() \
+                  where index_prefix=$1 and retired_at is not null \
+                    and deleted_at is null and claim_token is null \
+                    and (delete_after is null or delete_after <= clock_timestamp())",
+                &[&prefix],
+            )
+            .await?
+        } else {
+            0
+        };
+        tx.commit().await?;
+        Ok(live_retired as usize + written + acknowledged as usize)
+    }
+}
+
+/// A dropped object's prefix-relative key must fit the registry's identity
+/// column and cannot escape the prefix. Staging, mutation and selector
+/// sidecars are allowed here; only published segment references are validated
+/// as segment payloads by the publication path.
+fn safe_dropped_object_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 2048
+        && !key.starts_with('/')
+        && !key.contains('\\')
+        && !key.contains("//")
+        && !key.chars().any(char::is_control)
+        && !key.split('/').any(|part| part == "." || part == "..")
 }

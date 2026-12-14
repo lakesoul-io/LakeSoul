@@ -29,6 +29,9 @@ mod manual_safety;
 #[path = "vector_gc/retirement_registry.rs"]
 mod retirement_registry;
 
+#[path = "vector_gc/drop_registry.rs"]
+mod drop_registry;
+
 async fn create_table(client: &MetaDataClientRef, table_path: String) -> TableInfo {
     create_table_with_properties(client, table_path, "{}".to_string()).await
 }

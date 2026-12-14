@@ -38,8 +38,8 @@ use lakesoul_io::index::commit::ResolvedIndex;
 use lakesoul_io::index::prefix::{canonical_index_prefix, shard_index_prefix};
 use lakesoul_io::vector::builder::{ShardBuildOutcome, VectorShardIndexBuilder};
 use lakesoul_metadata::index_catalog::{
-    CommitMode, IndexCommitView, VectorCatalog, VectorSegmentEntry,
-    normalize_index_prefix,
+    CommitMode, IndexCommitView, VectorCatalog, VectorGcAdmissionOwner,
+    VectorSegmentEntry, normalize_index_prefix,
 };
 use lakesoul_metadata::index_source::{
     IndexSourceCapture, IndexSourceSnapshot, canonical_source_path, source_file_bucket,
@@ -984,6 +984,27 @@ async fn drop_vector_index_inner(
     report.drop_id = Some(drop_id.to_string());
     report.cleanup = "deferred".to_string();
 
+    // Registry evidence for the dropped objects: the epoch being removed and
+    // the table properties at drop time. Every shard prefix of this drop gets
+    // one owner record so the tombstones are attributable.
+    let dropped_epoch = vector_index_epoch(&table_info.properties);
+    let dropped_properties: serde_json::Value =
+        serde_json::from_str(properties_json).unwrap_or_else(|_| serde_json::json!({}));
+    let dropped_owners: HashMap<String, VectorGcAdmissionOwner> = shards
+        .iter()
+        .map(|prefix| {
+            (
+                prefix.clone(),
+                dropped_vector_owner(
+                    &table_info,
+                    &dropped_properties,
+                    dropped_epoch,
+                    prefix,
+                ),
+            )
+        })
+        .collect();
+
     // Phase 1a: install every tombstone before touching the declaration.
     // A concurrent build is blocked immediately, and a failed property
     // update can roll the tombstones back safely.
@@ -1059,6 +1080,7 @@ async fn drop_vector_index_inner(
             Arc::clone(&store),
             catalog.clone(),
             shards.clone(),
+            dropped_owners.clone(),
             options.grace,
             options.keep_declaration,
             drop_id,
@@ -1072,11 +1094,10 @@ async fn drop_vector_index_inner(
     let mut failures = Vec::new();
     for prefix in &shards {
         if options.purge_files {
-            match crate::index::gc::delete_dropped_prefix_objects(
-                &store, &catalog, prefix,
-            )
-            .await
-            {
+            let owner = dropped_owners
+                .get(prefix)
+                .expect("every dropped shard prefix has an owner record");
+            match cleanup_dropped_vector_prefix(&store, &catalog, prefix, owner).await {
                 Ok((objects, bytes)) => {
                     report.objects_deleted =
                         report.objects_deleted.saturating_add(objects);
@@ -1116,10 +1137,58 @@ async fn drop_vector_index_inner(
     Ok(report)
 }
 
+/// Register the objects of a dropped vector prefix as GC-registry tombstones,
+/// delete them under the drop tombstone, then acknowledge the deletion.
+///
+/// Registration happens before the object sweep: if the process crashes after
+/// some deletions, the tombstones already fence those names and a retry (drop
+/// again or the drop-GC API) only has to finish the sweep. Rows observed only
+/// by the sweep are registered and acknowledged in the second metadata phase.
+async fn cleanup_dropped_vector_prefix(
+    store: &Arc<dyn ObjectStore>,
+    catalog: &VectorCatalog,
+    prefix: &str,
+    owner: &VectorGcAdmissionOwner,
+) -> Result<(u64, u64)> {
+    let listed = crate::index::gc::list_prefix_objects(store, prefix).await?;
+    catalog
+        .register_dropped_vector_objects(prefix, owner, &listed)
+        .await?;
+    let (objects, bytes, deleted) =
+        crate::index::gc::delete_dropped_prefix_objects_tracked(store, catalog, prefix)
+            .await?;
+    catalog
+        .finish_dropped_vector_objects(prefix, owner, &deleted)
+        .await?;
+    Ok((objects, bytes))
+}
+
+/// Registry owner evidence for one dropped shard prefix.
+fn dropped_vector_owner(
+    table_info: &TableInfo,
+    properties: &serde_json::Value,
+    index_epoch: u64,
+    prefix: &str,
+) -> VectorGcAdmissionOwner {
+    let column = prefix
+        .split_once("/_vector_index/")
+        .and_then(|(_, rest)| rest.split('/').next())
+        .unwrap_or_default()
+        .to_owned();
+    VectorGcAdmissionOwner {
+        table_id: table_info.table_id.clone(),
+        table_path: table_info.table_path.clone(),
+        table_properties: properties.clone(),
+        column,
+        index_epoch,
+    }
+}
+
 fn spawn_drop_cleanup(
     store: Arc<dyn ObjectStore>,
     catalog: VectorCatalog,
     prefixes: Vec<String>,
+    owners: HashMap<String, VectorGcAdmissionOwner>,
     grace: Duration,
     keep_declaration: bool,
     drop_id: Uuid,
@@ -1129,7 +1198,16 @@ fn spawn_drop_cleanup(
             tokio::time::sleep(grace).await;
         }
         for prefix in prefixes {
-            match crate::index::gc::delete_dropped_prefix_objects(&store, &catalog, &prefix).await {
+            let Some(owner) = owners.get(&prefix) else {
+                warn!(
+                    drop_id = %drop_id,
+                    prefix,
+                    "deferred vector-index drop cleanup lost its registry owner; tombstone retained"
+                );
+                let _ = catalog.set_drop_state(&prefix, "objects_failed").await;
+                continue;
+            };
+            match cleanup_dropped_vector_prefix(&store, &catalog, &prefix, owner).await {
                 Ok(_) => {
                     if keep_declaration {
                         let _ = catalog.clear_dropped(&prefix).await;
@@ -1844,8 +1922,10 @@ pub struct DropGcReport {
 
 /// Sweep objects left behind by a failed or deferred vector-index drop.
 ///
-/// Tombstones are deliberately retained: they prevent a stale writer from
-/// recreating a dropped index.  An explicit rebuild claims and clears them.
+/// Every swept object is registered in the vector GC registry before deletion
+/// and acknowledged afterwards, like the inline drop path. Tombstones are
+/// deliberately retained: they prevent a stale writer from recreating a
+/// dropped index. An explicit rebuild claims and clears them.
 pub async fn gc_dropped_vector_index_objects(
     client: &lakesoul_metadata::MetaDataClient,
     table_name: &str,
@@ -1873,6 +1953,14 @@ pub async fn gc_dropped_vector_index_objects(
     let store = store_for_files(&table_info.table_path, &store_options)?;
     let catalog = client.vector_index_catalog();
     let prefixes = catalog.list_dropped_under(&table_info.table_path).await?;
+    let properties_json = if table_info.properties.trim().is_empty() {
+        "{}"
+    } else {
+        table_info.properties.as_str()
+    };
+    let properties: serde_json::Value =
+        serde_json::from_str(properties_json).unwrap_or_else(|_| serde_json::json!({}));
+    let epoch = vector_index_epoch(&table_info.properties);
     let mut report = DropGcReport {
         table_name: table_info.table_name.clone(),
         namespace: table_info.table_namespace.clone(),
@@ -1880,9 +1968,9 @@ pub async fn gc_dropped_vector_index_objects(
         ..Default::default()
     };
     for prefix in prefixes {
+        let owner = dropped_vector_owner(&table_info, &properties, epoch, &prefix);
         let (objects, bytes) =
-            crate::index::gc::delete_dropped_prefix_objects(&store, &catalog, &prefix)
-                .await?;
+            cleanup_dropped_vector_prefix(&store, &catalog, &prefix, &owner).await?;
         report.objects_deleted = report.objects_deleted.saturating_add(objects);
         report.bytes_deleted = report.bytes_deleted.saturating_add(bytes);
         // Terminal for the drop state machine; the tombstone remains the
