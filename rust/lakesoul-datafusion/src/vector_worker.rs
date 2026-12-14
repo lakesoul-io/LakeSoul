@@ -1148,9 +1148,9 @@ async fn execute_vector_claim(
     options: &HashMap<String, String>,
     max_segments_per_cluster: usize,
     bounded: bool,
-    _runs_per_publication: usize,
-    _aggregate_run_budget: bool,
-    _watermark_consolidation: bool,
+    runs_per_publication: usize,
+    aggregate_run_budget: bool,
+    watermark_consolidation: bool,
 ) -> crate::Result<ClaimExecution> {
     if !bounded {
         return Ok(ClaimExecution {
@@ -1165,7 +1165,6 @@ async fn execute_vector_claim(
             advance_source: true,
         });
     }
-    use crate::vector_consolidation::BoundedConsolidationReport;
     if claim.actions.bits() == 0 || claim.actions.bits() & !VECTOR_ACTION_BITS != 0 {
         bail!("unsupported bounded vector action mask");
     }
@@ -1197,6 +1196,7 @@ async fn execute_vector_claim(
         bail!("bounded vector receipt must be an object");
     }
     receipt.as_object_mut().expect("object").remove("staging");
+    let mut consolidation_worked = false;
     if claim.actions.contains(MaintenanceActions::CONSOLIDATE) {
         let started = Instant::now();
         // Deferred-consolidation mode: automatic compaction must not share the
@@ -1224,32 +1224,43 @@ async fn execute_vector_claim(
                 bail!("bounded claim lost after deferred consolidation");
             }
         } else {
-            // Local COW rebuilds are the default CONSOLIDATE action: dirty
-            // clusters are folded in place, and a generation-bump repack runs
-            // only when the mutation chain passes its bound. Both are bounded
-            // by the same claim/pin/staging protocol as before.
-            let published =
-                match crate::vector_maintenance::consolidate_claimed_vector_clusters(
+            // Bounded encoded consolidation replaces whole runs under the
+            // claim's run/byte budget. The previous page's cursor is durable in
+            // the claim receipt, so a deferred page resumes on the next poll.
+            let consolidation_budget =
+                crate::vector_consolidation::VectorConsolidationBudget {
+                    max_runs_per_publication: runs_per_publication.max(1).min(4),
+                    aggregate_run_budget,
+                    watermark: watermark_consolidation.then(
+                        crate::vector_consolidation::ConsolidationWatermark::default,
+                    ),
+                    start_after: receipt["vector_consolidation"]["resume_after"]
+                        .as_str()
+                        .map(str::to_owned),
+                    prior_page_debt: receipt["vector_consolidation"]["pass_has_debt"]
+                        .as_bool()
+                        .unwrap_or(false),
+                    ..Default::default()
+                };
+            let result =
+                match crate::vector_consolidation::consolidate_claimed_vector_runs(
                     client.as_ref(),
                     claim,
                     options,
                     max_segments_per_cluster,
+                    &consolidation_budget,
                 )
                 .await
                 {
-                    Ok(published) => published,
+                    Ok(result) => result,
                     Err(error) => {
                         if std::env::var("LAKESOUL_VECTOR_WORKER_TRACE").is_ok() {
-                            eprintln!("CLUSTER_REWRITE_ERROR: {error:#?}");
+                            eprintln!("BOUNDED_CONSOLIDATION_ERROR: {error:#?}");
                         }
                         return Err(error);
                     }
                 };
-            let result = BoundedConsolidationReport {
-                published_shards: published,
-                published_runs: published,
-                ..BoundedConsolidationReport::default()
-            };
+            consolidation_worked = result.published_shards > 0;
             work.report.consolidation_elapsed = started.elapsed();
             work.report.consolidated_shards = result.published_shards;
             work.report.consolidated_runs = result.published_runs;
@@ -1277,6 +1288,25 @@ async fn execute_vector_claim(
                 bail!("bounded claim lost after consolidation");
             }
         }
+    }
+    // Physical progress and data catch-up are separate bounded stages. When
+    // this claim actually published consolidation work, complete only the
+    // CONSOLIDATE action and let the next reconciliation pass perform catch-up;
+    // the claim receipt keeps the page cursor and pending evidence durable.
+    if bounded
+        && consolidation_worked
+        && claim.actions.contains(MaintenanceActions::INDEX_CATCHUP)
+    {
+        receipt["vector_catchup"] = json!({
+            "deferred": true,
+            "reason": "consolidation_work"
+        });
+        if !client.record_maintenance_progress(claim, &receipt).await? {
+            bail!("bounded claim lost while deferring catchup after consolidation");
+        }
+        work.report.deferred_catchup = 1;
+        work.report.yielded = 1;
+        return Ok(work);
     }
     let mut catchup_consolidation_pending = false;
     if claim.actions.contains(MaintenanceActions::INDEX_CATCHUP) {
