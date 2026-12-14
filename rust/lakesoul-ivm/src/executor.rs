@@ -27,6 +27,7 @@ use datafusion::catalog::TableProvider;
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::datasource::provider_as_source;
+use datafusion::logical_expr::expr::Alias;
 use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, SubqueryAlias};
 use datafusion::prelude::{Expr, SessionContext};
 use datafusion::sql::parser::DFParser;
@@ -796,21 +797,46 @@ fn derived_scan(table: &IvmTable, runtime: &IvmRuntime) -> Result<LogicalPlan> {
     .build()?)
 }
 
+/// Every relation qualifier inside a plan (table scans and subquery
+/// aliases, subquery plans included).  Used to drop a replaced subplan's
+/// stale qualifiers from column references without touching unrelated
+/// sources that happen to share a column name.
+fn plan_qualifiers(plan: &LogicalPlan) -> Vec<String> {
+    let mut qualifiers: Vec<String> = Vec::new();
+    let _ = plan.apply_with_subqueries(|node| {
+        match node {
+            LogicalPlan::TableScan(scan) => {
+                qualifiers.push(scan.table_name.table().to_string());
+            }
+            LogicalPlan::SubqueryAlias(alias) => {
+                qualifiers.push(alias.alias.table().to_string());
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    qualifiers.sort();
+    qualifiers.dedup();
+    qualifiers
+}
+
 /// Rename the column references of a rewritten plan: the materialized
 /// column of a derived view can differ from the subplan output it replaces
 /// (the aggregate layouts), so every reference to a subplan field is pointed
-/// at the MV column.  The mapping covers every source field the derived scan
-/// exposes; identity entries drop a qualifier that the replacement moved.
+/// at the MV column.
 fn rename_derived_columns(
     plan: LogicalPlan,
     mapping: &HashMap<String, String>,
 ) -> Result<LogicalPlan> {
-    // A replaced aggregate can also be referenced from inside a scalar
-    // subquery in an outer filter; descend into subquery plans so those
-    // references rename onto the step's materialized columns too.
+    // Renaming a column inside an aggregate or window expression also
+    // changes that expression's output name (`sum(c.w)` becomes `sum(w)`),
+    // while the projection above it still references the old name.  Keep the
+    // old name as an alias on the renamed expression so every parent
+    // reference stays valid.
     let transformed = plan
         .transform_up_with_subqueries(|node| {
-            node.map_expressions(|expr| {
+            let before = aggregate_output_names(&node);
+            let renamed = node.map_expressions(|expr| {
                 let renamed = expr.transform_down(|node| match &node {
                     Expr::Column(column) => {
                         // A qualified mapping key (`n1.n_name`) wins over the
@@ -830,10 +856,93 @@ fn rename_derived_columns(
                     _ => Ok(Transformed::no(node)),
                 })?;
                 Ok(renamed)
-            })
+            })?;
+            keep_output_names(renamed, &before)
         })
-        .map_err(|error| rootcause::report!("renaming the derived columns: {error}"))?;
-    Ok(transformed.data)
+        .map_err(|error| rootcause::report!("renaming the derived columns: {error}"))?
+        .data;
+    Ok(transformed)
+}
+
+/// The schema names of the aggregate/window expressions of one plan node,
+/// positionally, so a rename pass can notice that they changed.
+fn aggregate_output_names(plan: &LogicalPlan) -> Vec<(usize, String)> {
+    match plan {
+        LogicalPlan::Aggregate(aggregate) => aggregate
+            .aggr_expr
+            .iter()
+            .enumerate()
+            .map(|(index, expr)| (index, expr.schema_name().to_string()))
+            .collect(),
+        LogicalPlan::Window(window) => window
+            .window_expr
+            .iter()
+            .enumerate()
+            .map(|(index, expr)| (index, expr.schema_name().to_string()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Wrap a renamed aggregate/window expression in an alias carrying the name
+/// it had before the rename, so parents that reference the old output name
+/// keep resolving.
+fn keep_output_names(
+    transformed: Transformed<LogicalPlan>,
+    before: &[(usize, String)],
+) -> std::result::Result<Transformed<LogicalPlan>, datafusion::error::DataFusionError> {
+    if before.is_empty() {
+        return Ok(transformed);
+    }
+    let plan = transformed.data;
+    let alias_changed = |exprs: &mut Vec<Expr>| {
+        for (index, old) in before {
+            let Some(expr) = exprs.get(*index) else {
+                continue;
+            };
+            if expr.schema_name().to_string() == *old {
+                continue;
+            }
+            exprs[*index] = Expr::Alias(Alias {
+                name: old.clone(),
+                expr: Box::new(expr.clone()),
+                relation: None,
+                metadata: None,
+            });
+        }
+    };
+    let renamed = match plan {
+        LogicalPlan::Aggregate(aggregate) => {
+            let mut aggr = aggregate.aggr_expr.clone();
+            alias_changed(&mut aggr);
+            let group = aggregate.group_expr.clone();
+            let input = aggregate.input.clone();
+            LogicalPlan::Aggregate(
+                datafusion::logical_expr::Aggregate::try_new(input, group, aggr)
+                    .map_err(|error| {
+                        datafusion::error::DataFusionError::Plan(format!(
+                            "rebuilding a renamed aggregate: {error}"
+                        ))
+                    })?,
+            )
+        }
+        LogicalPlan::Window(window) => {
+            let mut exprs = window.window_expr.clone();
+            alias_changed(&mut exprs);
+            let input = window.input.clone();
+            LogicalPlan::Window(
+                datafusion::logical_expr::Window::try_new(exprs, input).map_err(
+                    |error| {
+                        datafusion::error::DataFusionError::Plan(format!(
+                            "rebuilding a renamed window: {error}"
+                        ))
+                    },
+                )?,
+            )
+        }
+        other => other,
+    };
+    Ok(Transformed::yes(renamed))
 }
 
 /// Whether a subplan can be materialized as a derived view: the join shapes
@@ -902,6 +1011,44 @@ fn sum_count_column(expr: &Expr) -> Result<&'static str> {
             "a derived view over {other}(...) is not materialized yet"
         )),
     }
+}
+
+/// An aggregate output name without identifier qualifiers and whitespace:
+/// `substr(c.phone, 1, 2)` and `substr(phone, 1, 2)` compare equal.  Used to
+/// match a projection reference against the aggregate schema name a column
+/// rename rewrote inside the expression.
+fn normalize_output_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut index = 0;
+    while index < name.len() {
+        let ch = name[index..].chars().next().unwrap_or('\0');
+        if ch.is_whitespace() {
+            index += ch.len_utf8();
+            continue;
+        }
+        if ch.is_alphabetic() || ch == '_' {
+            let start = index;
+            index += ch.len_utf8();
+            while index < name.len() {
+                let next = name[index..].chars().next().unwrap_or('\0');
+                if next.is_alphanumeric() || next == '_' {
+                    index += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if name[index..].starts_with('.') {
+                // A qualifier: drop `ident.` and keep the name after it.
+                index += 1;
+                continue;
+            }
+            out.push_str(&name[start..index]);
+            continue;
+        }
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
 }
 
 /// The rename mapping of a derived step: every subplan output field and the
@@ -997,6 +1144,19 @@ fn derived_output_mapping(
             let column = targets
                 .get(&source)
                 .cloned()
+                .or_else(|| {
+                    // A computed group key's output name carried a relation
+                    // qualifier that the derived-column rename dropped
+                    // inside the aggregate (`substr(c.phone, 1, 2)` vs
+                    // `substr(phone, 1, 2)`); compare names without
+                    // identifiers or whitespace so the materialized key
+                    // still resolves.
+                    let normalized = normalize_output_name(&source);
+                    targets
+                        .iter()
+                        .find(|(key, _)| normalize_output_name(key) == normalized)
+                        .map(|(_, value)| value.clone())
+                })
                 .unwrap_or_else(|| source.clone());
             mapping.push((field.name().clone(), column));
         }
@@ -1586,6 +1746,10 @@ impl IvmSqlExecutor {
             .state()
             .optimize(&plan)
             .map_err(|error| rootcause::report!("optimize `{select_sql}`: {error}"))?;
+        // The optimizer hoists common expressions under `__common_expr_N`
+        // aliases, a name DataFusion 56 reserves for plans; a derived step
+        // would materialize it and the refresh SQL could no longer plan.
+        let plan = crate::sql::rename_reserved_columns(&plan)?;
 
         let request = AnalyzeRequest {
             view_id: view_id.clone(),
@@ -2856,18 +3020,27 @@ impl IvmSqlExecutor {
                         .attach(UnsupportedShape));
                     }
                     plan = replaced;
-                    // Every source field the derived scan exposes is
-                    // rewritten, including the ones that keep their name:
-                    // their qualifier belonged to the replaced subplan and no
-                    // longer resolves against the scan.  Fields the MV does
-                    // not keep stay unmapped so a consumer still fails
-                    // naturally.
-                    let mut renames = mapping.into_iter().collect::<HashMap<_, _>>();
+                    // Fields the MV materializes under another name are
+                    // rewritten by their bare name.  A field that keeps its
+                    // name only needs the stale qualifier of the replaced
+                    // subplan dropped: rewriting every reference with that
+                    // bare name would strip the qualifier of unrelated
+                    // sources (a HAVING subquery's `s2.nk = n2.nk` became an
+                    // ambiguous `nk = nk`).  Fields the MV does not keep stay
+                    // unmapped so a consumer still fails naturally.
+                    let mut renames = mapping
+                        .into_iter()
+                        .filter(|(field, column)| field != column)
+                        .collect::<HashMap<_, _>>();
                     let scan_schema = scan.schema();
+                    let stale_qualifiers = plan_qualifiers(&source);
                     for field in source.schema().fields() {
-                        if scan_schema.field_with_name(None, field.name()).is_ok() {
+                        if scan_schema.field_with_name(None, field.name()).is_err() {
+                            continue;
+                        }
+                        for qualifier in &stale_qualifiers {
                             renames
-                                .entry(field.name().clone())
+                                .entry(format!("{qualifier}.{}", field.name()))
                                 .or_insert_with(|| field.name().clone());
                         }
                     }
