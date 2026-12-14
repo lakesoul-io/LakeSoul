@@ -8,13 +8,15 @@
 - 向量索引是表上的**可重建 sidecar**；写路径只提交数据；
 - 索引由 maintenance worker 或显式 `table.rebuild_vector_index()` 发布；后者会写
   `index_source_snapshot`（source proof），单条 `rerank=index` 查询依赖它走索引快路径；
-- upsert 在原生数据层按 merge-on-read 追加版本；worker 用 LIRE 局部折叠 +
-  `shard_max_delta_ratio` 触发的 generation 重训维护索引；
+- upsert 在原生数据层按 merge-on-read 追加版本；worker 用同代合并（`maintenance` profile 为有界
+  encoded-run 合并，旧路径为本地折叠）+ `shard_max_delta_ratio` 触发的 generation 重训维护索引；
 - auto-GC 在长历史下可能一直 deferred（16 MiB history 预算 + same-generation 排除），
-  生产需要在维护窗口周期执行 `table.gc_vector_index_objects(...)`；
+  生产需要在维护窗口周期执行 registry 分页回收：
+  `lakesoul vector_maintenance --table-id <uuid> --gc-vector-index-pages --apply-vector-gc --gc-cursor-file ...`
+  （旧的直接 GC API `table.gc_vector_index_objects()` 已禁用）；
 - 教程为了单机可重复运行会显式调用 `rebuild_vector_index()` 发布 proof；生产环境
   应保持 `lakesoul vector_maintenance` worker 常驻；
-- **多租户/RBAC 部署**中，worker、显式 `rebuild_vector_index()` 和显式 GC 需以
+- **多租户/RBAC 部署**中，worker、显式 `rebuild_vector_index()` 和显式分页 GC 需以
   元数据表 owner 或 `BYPASSRLS` 服务角色运行；租户角色可以读向量索引、可以维护
   自己的文本索引，但直接发布向量元数据会被拒绝。
 
@@ -30,12 +32,12 @@
 | [drop_vector_index.ipynb](drop_vector_index.ipynb) | 删除向量索引、删除后查询回退、重建与 GC |
 | [native_python_batch.ipynb](native_python_batch.ipynb) | Python 原生批量：Session/Table 入口、L2/IP、index/exact、返回结构、基线验证与清理 |
 | [native_batch_sql.ipynb](native_batch_sql.ipynb) | 一次 SQL 原生批量检索、query 表/JSON 输入、结果验证、可选 pgwire 与清理 |
-| [vector_upsert_compaction.ipynb](vector_upsert_compaction.ipynb) | deferred upsert、显式 maintenance/rebuild、LIRE 局部折叠与 generation 重训说明、GC |
-| [vector_upsert_compaction_bench.ipynb](vector_upsert_compaction_bench.ipynb) | Deferred 写延迟 P50/P95、rebuild/GC 成本、维护前后 index/exact 查询延迟 |
+| [vector_upsert_compaction.ipynb](vector_upsert_compaction.ipynb) | deferred upsert、显式 maintenance/rebuild、同代合并（局部折叠/有界 encoded-run）与 generation 重训说明、registry GC |
+| [vector_upsert_compaction_bench.ipynb](vector_upsert_compaction_bench.ipynb) | Deferred 写延迟 P50/P95、rebuild/registry 分页 GC 成本、维护前后 index/exact 查询延迟 |
 
 ## 启动维护 worker
 
-生产环境需要让 `lakesoul vector_maintenance` 常驻；它负责 catch-up、LIRE 局部折叠、ratio 触发的 generation 重训，并发布 source proof。worker 使用与 Python 相同的 `LAKESOUL_PG_*` 环境变量和对象存储选项。RBAC 部署
+生产环境需要让 `lakesoul vector_maintenance` 常驻；它负责 catch-up、同代合并（`maintenance` profile 为有界 encoded-run 合并）、ratio 触发的 generation 重训，并发布 source proof。worker 使用与 Python 相同的 `LAKESOUL_PG_*` 环境变量和对象存储选项。RBAC 部署
 中该账号必须是元数据表 owner 或 `BYPASSRLS` 服务角色。
 
 ```bash
@@ -66,7 +68,9 @@ lakesoul vector_maintenance --table-id <table-uuid> --stats \
 
 - 写窗口希望最高 catch-up 优先级时用 `--profile online`（consolidation deferred）；维护窗口用 `--profile maintenance`；
 - 需要强制一次 consolidation：`--trigger-consolidation`；
-- worker 本身不保证 auto-GC 回收 same-generation 旧对象；长跑时仍需按维护窗口执行 `gc_vector_index_objects(grace_seconds=..., keep_generations=1)`；
+- worker 本身不保证 auto-GC 回收 same-generation 旧对象；长跑时仍需按维护窗口执行 registry 分页 GC：
+  `lakesoul vector_maintenance --table-id <uuid> --gc-vector-index-pages --apply-vector-gc --gc-cursor-file <file>`
+  （旧直接 API `gc_vector_index_objects` 已禁用）；
 - 升级扩展/代码后重启 worker，并确认它使用同一份 PG/对象存储配置。
 
 ## 前置条件

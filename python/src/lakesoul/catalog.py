@@ -2297,24 +2297,12 @@ class LakeSoulTable:
         grace_seconds: float = 300.0,
         keep_generations: int = 1,
     ) -> dict[str, Any]:
-        """Reclaim superseded vector-index generations of this table.
+        """Disabled compatibility entry point for the legacy direct vector GC.
 
-        A compaction publishes a new generation and keeps the previous ones in
-        ``_vector_index/...``; this sweep deletes the generations the current
-        commit no longer references (respecting pins/leases, the
-        ``grace_seconds`` reader window and ``keep_generations``). Run it after
-        a compaction, in a maintenance window or from the background
-        maintenance job, so the index directory does not grow by one generation
-        per rebuild. Rows are unaffected: only index-derived objects are
-        removed.
-
-        Args:
-            column: vector column to sweep; ``None`` sweeps every declared
-                vector column.
-            partitions: partition descriptors (or a partition-column mapping);
-                ``None`` sweeps every partition.
-            grace_seconds: reader-protection period before object deletion.
-            keep_generations: number of recent generations to keep.
+        Use ``lakesoul vector_maintenance --gc-vector-index-pages
+        --apply-vector-gc`` for the registry-backed paged sweep, or
+        ``gc_dropped_vector_index_objects()`` for a drop retry. Calling this
+        method raises an explicit error from the native layer.
         """
         from .vector_index import gc_vector_index_objects as _gc
 

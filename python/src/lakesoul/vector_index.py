@@ -480,35 +480,16 @@ def gc_vector_index_objects(
     keep_generations: int = 1,
     store_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Reclaim superseded vector-index generations of a table.
+    """Disabled compatibility entry point for the legacy direct vector GC.
 
-    Every compaction (automatic drift rebuild or ``rebuild_vector_index``)
-    writes one complete new generation and keeps the previous one, so the
-    index directory grows by one generation per rebuild until these
-    generations are collected. This is the maintenance-side sweep: for each
-    (partition, bucket) shard it drops the generations that the current commit
-    no longer references, respecting current pins/leases, ``keep_generations``
-    and a reader-protection ``grace_seconds``.
+    Direct vector-object deletion bypassed the durable GC registry and its
+    non-resurrection fence, so the native layer now rejects this call with an
+    explicit error. Sweep retired objects through
 
-    Run it in a maintenance window (or with the object-store GC of the
-    datafusion worker). Use a grace of at least a few minutes when readers may
-    be serving the table concurrently; ``grace_seconds=0`` is appropriate for
-    an offline reclaim.
+    ``lakesoul vector_maintenance --gc-vector-index-pages --apply-vector-gc``
 
-    Args:
-        table_name: LakeSoul table name.
-        namespace: LakeSoul namespace.
-        column: vector column whose index generations should be swept.
-        partitions: partition descriptors to sweep; ``None`` means every
-            partition of the table.
-        grace_seconds: reader-protection period before objects are deleted.
-        keep_generations: number of recent generations to keep (default 1).
-        store_config: object-store configuration; ``None`` means local storage.
-
-    Returns:
-        Dict with ``status``, ``table_name``, ``namespace``, ``vector_column``
-        and aggregated ``shards_scanned`` / ``commits_deleted`` /
-        ``objects_deleted`` / ``bytes_deleted``, plus per-shard ``details``.
+    (paged, registry-backed), or use ``gc_dropped_vector_index_objects()`` to
+    finish a deferred/failed ``drop_vector_index`` cleanup.
     """
     from ._lib.vector import gc_shard_vector_index as _gc_shard
 
