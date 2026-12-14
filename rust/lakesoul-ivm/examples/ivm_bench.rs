@@ -1941,35 +1941,6 @@ async fn run_compaction_shape(
             ("file_exist_cols".to_string(), DataType::Utf8),
         ],
     )?;
-    let ops_schema = {
-        let mut fields: Vec<_> = ops_raw_schema
-            .fields()
-            .iter()
-            .filter(|f| {
-                f.name() != IVM_ROW_KINDS_COLUMN
-                    && f.name() != IVM_EPOCH_COLUMN
-                    && f.name() != IVM_FANOUT_POS_COLUMN
-            })
-            .cloned()
-            .collect();
-        fields.push(Arc::new(Field::new("is_del", DataType::Int64, false)));
-        fields.push(Arc::new(Field::new(
-            IVM_FANOUT_POS_COLUMN,
-            DataType::Int64,
-            false,
-        )));
-        fields.push(Arc::new(Field::new(
-            IVM_ROW_KINDS_COLUMN,
-            DataType::Utf8,
-            false,
-        )));
-        fields.push(Arc::new(Field::new(
-            IVM_EPOCH_COLUMN,
-            DataType::Int64,
-            false,
-        )));
-        Arc::new(Schema::new(fields))
-    };
     let sum_count_schema = |schema: &Schema| {
         let mut fields: Vec<_> = ["table_id", "partition_desc"]
             .iter()
@@ -2044,7 +2015,6 @@ async fn run_compaction_shape(
         (1, "size", "size"),
         (1, "file_exist_cols", "file_exist_cols"),
         (1, "timestamp", "commit_ts"),
-        (1, "is_del", "is_del"),
         (1, "file_op", "file_op"),
     ]
     .iter()
@@ -2071,7 +2041,7 @@ async fn run_compaction_shape(
     let joined_schema = multi_join_mv_schema_for(
         &[
             refs_schema.clone(),
-            ops_schema.clone(),
+            ops_raw_schema.clone(),
             ready_schema.clone(),
         ],
         &joined_source_pks,
@@ -2116,7 +2086,6 @@ async fn run_compaction_shape(
             "file_exist_cols",
         ),
         (lakesoul_ivm::JoinSide::Left, "commit_ts", "commit_ts"),
-        (lakesoul_ivm::JoinSide::Left, "is_del", "is_del"),
         (lakesoul_ivm::JoinSide::Left, "file_op", "file_op"),
         (
             lakesoul_ivm::JoinSide::Right,
@@ -2217,17 +2186,6 @@ async fn run_compaction_shape(
             vec!["table_id", "partition_desc", "commit_id"],
         ),
         (
-            "compaction_ops",
-            ops_schema.clone(),
-            vec![
-                "table_id",
-                "partition_desc",
-                "commit_id",
-                IVM_FANOUT_POS_COLUMN,
-            ],
-            vec!["table_id", "partition_desc", "commit_id"],
-        ),
-        (
             "compaction_bad_refs",
             bad_refs_schema,
             vec!["table_id", "partition_desc", IVM_FANOUT_POS_COLUMN],
@@ -2313,7 +2271,7 @@ async fn run_compaction_shape(
         views.push(runtime.create_table(options).await?);
     }
     let vn = |idx: usize| views[idx].table_name.clone();
-    // heads, refs, ops_raw, ops, bad_refs, refs_keys, bad_keys, ready, joined, del_max, lookup, active
+    // heads, refs, ops_raw, bad_refs, refs_keys, bad_keys, ready, joined, del_max, lookup, active
     let statements: Vec<String> = vec![
         format!(
             "INSERT INTO {} SELECT table_id, partition_desc, version, commit_op, \
@@ -2337,82 +2295,74 @@ async fn run_compaction_shape(
             vn(2)
         ),
         format!(
-            "INSERT INTO {} SELECT table_id, partition_desc, commit_id, timestamp, \
-                    op_pos, path, file_op, size, file_exist_cols, \
-                    CASE WHEN file_op = 'del' THEN 1 ELSE 0 END AS is_del \
-             FROM {}",
-            vn(3),
-            vn(2)
-        ),
-        format!(
             "INSERT INTO {} SELECT r.table_id, r.partition_desc, r.commit_id, r.__ivm_pos \
              FROM {} r WHERE NOT EXISTS (SELECT 1 FROM {cname} c \
                WHERE c.table_id = r.table_id AND c.partition_desc = r.partition_desc \
                  AND c.commit_id = r.commit_id AND c.committed)",
+            vn(3),
+            vn(1)
+        ),
+        format!(
+            "INSERT INTO {} SELECT DISTINCT table_id, partition_desc FROM {}",
             vn(4),
             vn(1)
         ),
         format!(
             "INSERT INTO {} SELECT DISTINCT table_id, partition_desc FROM {}",
             vn(5),
-            vn(1)
-        ),
-        format!(
-            "INSERT INTO {} SELECT DISTINCT table_id, partition_desc FROM {}",
-            vn(6),
-            vn(4)
+            vn(3)
         ),
         format!(
             "INSERT INTO {} SELECT k.table_id, k.partition_desc FROM {} k \
              WHERE NOT EXISTS (SELECT 1 FROM {} b \
                WHERE b.table_id = k.table_id AND b.partition_desc = k.partition_desc)",
-            vn(7),
-            vn(5),
-            vn(6)
+            vn(6),
+            vn(4),
+            vn(5)
         ),
         format!(
             "INSERT INTO {} SELECT r.table_id AS table_id, r.partition_desc AS partition_desc, \
                     r.commit_id AS commit_id, r.commit_pos AS commit_pos, \
                     o.op_pos AS op_pos, o.path AS path, o.size AS size, \
                     o.file_exist_cols AS file_exist_cols, o.timestamp AS commit_ts, \
-                    o.is_del AS is_del, o.file_op AS file_op \
+                    o.file_op AS file_op \
              FROM {} r \
              JOIN {} o ON o.table_id = r.table_id AND o.partition_desc = r.partition_desc \
               AND o.commit_id = r.commit_id \
              JOIN {} d ON d.table_id = r.table_id AND d.partition_desc = r.partition_desc",
-            vn(8),
+            vn(7),
             vn(1),
-            vn(3),
-            vn(7)
+            vn(2),
+            vn(6)
         ),
         format!(
             "INSERT INTO {} SELECT table_id, partition_desc, path, \
                     MAX(commit_pos * 4294967296 + op_pos) AS max_del \
-             FROM {} WHERE is_del = 1 \
+             FROM {} WHERE file_op = 'del' \
              GROUP BY table_id, partition_desc, path",
-            vn(9),
-            vn(8)
+            vn(8),
+            vn(7)
         ),
         format!(
             "INSERT INTO {} SELECT j.table_id, j.partition_desc, j.commit_id, \
                     j.commit_pos, j.op_pos, j.size, j.file_exist_cols, \
-                    j.commit_ts, j.is_del, j.file_op, m.{del_max_value_column} AS max_del \
+                    j.commit_ts, j.file_op, m.{del_max_value_column} AS max_del \
              FROM {} j \
              LEFT JOIN {} m ON m.table_id = j.table_id AND m.partition_desc = j.partition_desc \
               AND m.path = j.path",
-            vn(10),
-            vn(8),
             vn(9),
+            vn(7),
+            vn(8),
             del_max_value_column = del_max_value_column
         ),
         format!(
             "INSERT INTO {} SELECT table_id, partition_desc, commit_id, commit_pos, \
                     op_pos, path, size, file_exist_cols, commit_ts \
              FROM {} \
-             WHERE is_del = 0 \
+             WHERE file_op <> 'del' \
                AND (max_del IS NULL OR commit_pos * 4294967296 + op_pos > max_del)",
-            vn(11),
-            vn(10)
+            vn(10),
+            vn(9)
         ),
     ];
     let replay_sql = format!(
@@ -2915,7 +2865,7 @@ async fn run_compaction_shape(
         full_io.rows_scanned = replay_rows as u64;
         let scan_start = Instant::now();
         let active_count: usize = session
-            .sql(&format!("SELECT * FROM {}", vn(11)))
+            .sql(&format!("SELECT * FROM {}", vn(10)))
             .await?
             .collect()
             .await?
