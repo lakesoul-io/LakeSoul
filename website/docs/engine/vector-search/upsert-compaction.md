@@ -588,6 +588,12 @@ The explicit drop path is not a periodic GC sweep, but it keeps the same durable
 
 The publication fence therefore stays closed even after the drop tombstone is released: while `index_drop` exists the `index_commit` trigger rejects any publication into the prefix (even an object name the registry has never seen), and once a declaration-preserving drop or an explicit re-declare clears it, every publication reference to a retired segment/pack object name is still rejected — packed references are normalized to their object name first. Fresh names publish normally, so the rebuild after re-declare is unaffected. Content-addressed selector artifacts (`_selectors/<hash>.bin`, legacy `selector_v1.bin`) can be rewritten by a later rebuild under the same name; their drop tombstone remains the historical deletion record, while segment/pack names and the dropped prefix are the publication fences.
 
+**Other vector-object deletion paths**
+
+- **Content-addressed selector GC** (`_selectors/*.bin`): every removed selector is registered as a retired+deleted tombstone with the shard owner evidence; when the registry is not provisioned the selector sweep defers the deletion instead of removing unregistered objects;
+- **Unpublished build-output rollback** (`_builds/...` after a failed build or lost pin): every removed staged object is registered as a retired+deleted tombstone; without a provisioned registry the staged objects are kept instead of being deleted unregistered;
+- **`DROP TABLE` / `DROP PARTITION`**: the metadata cascade retires and acknowledges every registry-tracked vector object under the removed table/partition path in the same transaction, so no live registry row survives the drop. Object files remain owned by the native table/partition directory cleanup (the same lifecycle as data files), so these DDL paths perform no object-store I/O in the metadata layer.
+
 **Validated operational recipe**
 
 The 1000-round SIFT run executed the then-current direct sweep every three minutes (that API is disabled now; the registry paged sweep above reclaims the same retired generations). It gave **197 passes reclaiming 26,334 objects / 30.7 GB**, held the index bucket at a **240–880 MB** plateau (down from a ~1.24 GB peak) and disk at 12–29 GB; queries were unaffected (recall 0.9823–0.9909, p50 median 2.89 ms, segK=1).

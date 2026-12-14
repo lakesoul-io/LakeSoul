@@ -588,6 +588,12 @@ lakesoul vector_maintenance \
 
 因此即使 drop tombstone 释放，发布栅栏仍然闭合：`index_drop` 存在期间，`index_commit` 触发器拒绝进入该前缀的任何发布（即使 registry 从未见过该对象名）；保留声明的 drop 或显式 re-declare 清掉前缀 tombstone 后，任何引用已 retired 段/pack 对象名的发布仍被拒绝——packed 引用会先归一化为对象名；新对象名正常发布，re-declare 后的重建不受影响。内容寻址的 selector 产物（`_selectors/<hash>.bin`、旧版 `selector_v1.bin`）可能被后续重建以同名重写；它们的 drop 墓碑保留为历史删除记录，而发布栅栏针对的是段/pack 对象名与被 drop 的前缀。
 
+**其它向量对象删除路径**
+
+- **内容寻址 selector GC**（`_selectors/*.bin`）：每个被删 selector 都登记为 retired+deleted 墓碑并带上 shard owner 证据；registry 未初始化时选择器回收会推迟删除，不会删除未登记对象；
+- **未发布构建产物回滚**（构建失败/丢 pin 后的 `_builds/...`）：每个被删 staged 对象都登记为 retired+deleted 墓碑；registry 未初始化时保留 staged 对象，不做未登记删除；
+- **`DROP TABLE` / `DROP PARTITION`**：元数据级联在同一事务里把被删表/分区路径下所有 registry 行退休并确认，drop 后不留下 live registry 行。对象文件仍由原生表/分区目录清理负责（与数据文件同一生命周期），因此这些 DDL 在元数据层不做对象存储 I/O。
+
 **验证过的运维配方**
 
 1000 轮 SIFT 长跑当时每 3 分钟执行一次旧的直接回收（该 API 现已禁用；上面的 registry 分页回收回收的是同样的旧 generation 对象）：

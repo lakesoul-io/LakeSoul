@@ -805,11 +805,11 @@ The index control plane is a few separate tables in PostgreSQL: `index_shard` (u
 - Explicit rebuild and physical cleanup coordinate through the same prefix lock; if cleanup finds the original drop has been superseded by a rebuild, it refuses to delete the new objects;
 - State machine: `tombstoned → control_plane_deleted → objects_pending → tombstone_retained / completed` (failure is `objects_failed`, retryable by GC);
 - `gc_dropped_vector_index_objects()` registers and acknowledges every object it sweeps and keeps the tombstone; it can be run repeatedly and is idempotent;
-- `drop_table` cascades the cleanup of the index control plane (`index_shard / index_commit / index_lease / index_drop`) but does not delete object files; it does not register them in the GC registry (the table-directory cleanup owns them).
+- `drop_table` cascades the cleanup of the index control plane (`index_shard / index_commit / index_lease / index_drop`) and, in the same metadata transaction, retires and acknowledges every GC-registry-tracked vector object under the table path; object files themselves remain owned by the table-directory cleanup (the same lifecycle as data files), so DROP TABLE performs no object-store I/O;
 
 **Index file GC**
 
-Vector object reclamation is registry-backed only: the publication trigger records every referenced object name, and the paged GC (`lakesoul vector_maintenance --gc-vector-index-pages`) retires old-generation objects, waits for pins/leases and grace, deletes them and acknowledges the tombstones; explicit `DROP VECTOR INDEX` cleanup registers its own removals as described above. Legacy/direct vector GC entry points are disabled and return an explicit error — see [Upsert and compaction](upsert-compaction.md) 7 for the lifecycle and operational recipe.
+Vector object reclamation is registry-backed only: the publication trigger records every referenced object name, and the paged GC (`lakesoul vector_maintenance --gc-vector-index-pages`) retires old-generation objects, waits for pins/leases and grace, deletes them and acknowledges the tombstones; explicit `DROP VECTOR INDEX` cleanup registers its own removals as described above. Content-addressed selector GC (`_selectors/*.bin`) and the rollback of unpublished `_builds/...` outputs also register every object they remove as a retired+deleted tombstone, and defer the deletion if the registry is not provisioned. Table/partition drops retire and acknowledge every registry row under the removed path in the same metadata transaction. Legacy/direct vector GC entry points are disabled and return an explicit error — see [Upsert and compaction](upsert-compaction.md) 7 for the lifecycle and operational recipe.
 
 ## 9. Rust API (brief)
 
