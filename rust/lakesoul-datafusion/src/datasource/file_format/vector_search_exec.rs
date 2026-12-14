@@ -336,14 +336,6 @@ pub(crate) fn invalidate_snapshot_prefix(prefix: &str) {
     });
 }
 
-/// Drop cached snapshots (and their read-lease guards) so maintenance can GC
-/// a rebuilt generation in the same process instead of waiting for the TTL.
-pub fn clear_snapshot_cache() {
-    if let Ok(mut cache) = SNAPSHOT_CACHE.lock() {
-        cache.clear();
-    }
-}
-
 fn snapshot_cache_put(entry: Arc<CachedSnapshot>) {
     if entry.bytes > snapshot_cache_bytes() {
         return;

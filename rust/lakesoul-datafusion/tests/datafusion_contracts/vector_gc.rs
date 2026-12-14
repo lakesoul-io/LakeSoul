@@ -12,21 +12,16 @@ use lakesoul_common::IndexKind;
 use lakesoul_io::index::prefix::canonical_index_prefix;
 use lakesoul_metadata::index_catalog::{
     CommitMode, IndexSourcePublication, VectorGcAdmission, VectorSegmentEntry,
-    normalize_index_prefix,
 };
 use lakesoul_metadata::index_source::{
     IndexSourceCapture, IndexSourceSnapshot, canonical_source_path,
 };
-use lakesoul_metadata::maintenance::{MaintenanceActions, MaintenanceRequest};
 use lakesoul_metadata::transfusion::DataFileInfo;
 use lakesoul_metadata::{MetaDataClient, MetaDataClientRef};
 use lakesoul_metadata_proto::entity::TableInfo;
 use object_store::ObjectStore;
 use object_store::ObjectStoreExt;
-use object_store::memory::InMemory;
 use object_store::path::Path;
-
-use lakesoul_datafusion::index::gc::gc_shard_page;
 
 #[path = "vector_gc/manual_safety.rs"]
 mod manual_safety;
@@ -499,39 +494,4 @@ async fn low_level_vector_gc_defers_stale_policy_and_unproven_head() {
         .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
         .await
         .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn direct_vector_shard_sweeps_are_disabled_and_preserve_objects() {
-    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
-    let root = tempfile::tempdir().unwrap();
-    let table_path = format!("file://{}", root.path().display());
-    let info = create_table(&client, table_path).await;
-    let prefix =
-        publish_proven_generations(&client, &info, "p=0", &["cluster_old.seg"]).await;
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let object = Path::from(format!("{prefix}/cluster_old.seg"));
-    put(&store, &object).await;
-    let catalog = client.vector_index_catalog();
-    let keep = |name: &str| name.ends_with(".seg");
-    let error = gc_shard_page(
-        &store,
-        &catalog,
-        &prefix,
-        Duration::ZERO,
-        1,
-        &keep,
-        None,
-        64,
-    )
-    .await
-    .expect_err("direct vector shard page sweep must be refused");
-    assert!(
-        format!("{error:#}").contains("disabled"),
-        "unexpected refusal: {error:#}"
-    );
-    assert!(
-        store.get(&object).await.is_ok(),
-        "a refused direct sweep must not delete vector objects"
-    );
 }

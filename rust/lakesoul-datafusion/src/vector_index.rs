@@ -61,7 +61,7 @@ use crate::index::config::{
     IndexTableConfig, index_columns_to_json, parse_index_columns,
     parse_index_from_table_properties,
 };
-use crate::index::gc::{IndexGcOptions, IndexGcReport, gc_index_shards};
+
 use crate::index::store_for_files;
 
 pub use crate::index::gc::DEFAULT_GC_GRACE_SECONDS;
@@ -452,20 +452,6 @@ pub fn validate_vector_index_configs(
         }
     }
     Ok(())
-}
-
-/// Knobs for an explicit garbage collection run.
-pub type VectorIndexGcOptions = IndexGcOptions;
-
-/// What a garbage collection run did.
-pub type VectorIndexGcReport = IndexGcReport;
-
-/// Whether an object file in a shard directory belongs to the vector index.
-fn is_vector_segment_file(name: &str) -> bool {
-    // A fresh build may pack every cluster segment of a shard into one object
-    // (`pack_<id>.seg`) whose catalog entries embed byte ranges; both forms are
-    // vector index objects and must be tracked by GC/drop.
-    (name.starts_with("cluster_") || name.starts_with("pack_")) && name.ends_with(".seg")
 }
 
 /// Options for `drop_vector_index`.
@@ -1926,44 +1912,6 @@ pub async fn gc_dropped_vector_index_objects(
         let _ = catalog.set_drop_state(&prefix, "tombstone_retained").await;
     }
     Ok(report)
-}
-
-/// Garbage collect the vector index files of a table.
-///
-/// Drops expired leases and superseded generations from the catalog and
-/// deletes their segment objects once they are older than the grace period,
-/// so readers that resolved an older commit keep working.  Shards whose
-/// directory is gone (dropped partitions) have their control-plane rows
-/// removed as well.
-pub async fn gc_vector_index(
-    client: &lakesoul_metadata::MetaDataClient,
-    table_name: &str,
-    namespace: &str,
-    object_store_options: &HashMap<String, String>,
-    options: &VectorIndexGcOptions,
-) -> Result<VectorIndexGcReport> {
-    let Some(table_info) = client
-        .get_table_info_by_table_name(table_name, namespace)
-        .await?
-    else {
-        bail!("table '{namespace}.{table_name}' not found");
-    };
-    let all_active_files = client
-        .get_data_files_by_table_name(table_name, namespace)
-        .await?;
-    let Some(first_file) = all_active_files.first() else {
-        return Ok(VectorIndexGcReport::default());
-    };
-    let store = store_for_files(first_file, object_store_options)?;
-    let catalog = client.vector_index_catalog();
-    gc_index_shards(
-        &store,
-        &catalog,
-        &table_info.table_path,
-        options,
-        &is_vector_segment_file,
-    )
-    .await
 }
 
 #[cfg(test)]
