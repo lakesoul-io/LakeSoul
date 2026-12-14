@@ -85,7 +85,9 @@ Tables with `vector_maintenance_mode=balanced` are handled automatically by the 
 
 ### Worker and explicit maintenance
 
-The worker entry point is `lakesoul-vector-maintenance` (Rust):
+The worker entry point is `lakesoul-vector-maintenance` (Rust). Note that the pg endpoint's embedded `index_runner` only scans tables with `index_maintenance=deferred`, so it does **not** take over vector indexes of new tables (`vector_index_maintenance=deferred`).
+
+`--profile` is **two scheduling presets for the same worker** (not two implementations, and not a table property): `online` (50 ms poll, catch-up only, compaction deferred) and `maintenance` (20 ms poll, watermark-driven local folding enabled). Omitting `--profile` applies no preset and falls back to explicit per-flag configuration. Note that online marks `CONSOLIDATE` complete without running merges: **an online-only deployment never compacts**, and segment counts only grow between retrains (see the table in [Upsert and compaction](upsert-compaction.md)); use a maintenance window or `--trigger-consolidation` to catch up.
 
 ```bash
 # Catch up data and build pending shards (after online writes)

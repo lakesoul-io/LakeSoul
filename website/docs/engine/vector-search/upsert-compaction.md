@@ -387,6 +387,14 @@ Any of the three puts the shard into this round's fold candidates; `--trigger-co
 
 Rule of thumb: **online during write-heavy periods, maintenance in a maintenance window**; a single resident process can also stay on maintenance, at a small write-tail cost. Measured, the maintenance profile converged 1008 segments to 760, cut publications from 996 to 510 and left ANN recall at 0.975.
 
+**Does online ever compact?** No. The online profile sets `LAKESOUL_VECTOR_DEFER_CONSOLIDATION=1`, so when the worker claims a job carrying `CONSOLIDATE` it **marks the action complete without running any merge** — that is what keeps compaction out of the write-drain lane. Consequently:
+
+- **An online-only deployment never compacts.** Segment counts keep growing between retrains and query latency drifts up;
+- The growth is not unbounded: retraining runs in the catch-up stage and is not gated by this switch. When the mutation-chain ratio crosses its threshold the whole shard is retrained, a fresh base is written and the segment count resets to one per cluster. Tables with little churn (ratio persistently below 0.1) never retrain, so those are the ones that **need a maintenance window**;
+- A completed-but-skipped consolidation is only queued again when a new data version appears. To force a round now, run `lakesoul-vector-maintenance --table-id <uuid> --trigger-consolidation` with a maintenance-configured worker.
+
+So there are two correct production shapes: ① keep a maintenance worker resident (slightly worse write tail, constant segment count); ② run online during write peaks and a maintenance cron in off-peak windows to drain debt. Measured, the maintenance profile converged 1008 segments to 760, cut publications from 996 to 510 and left ANN recall at 0.975.
+
 > `--profile` sets four catch-up switches per window (`LAKESOUL_VECTOR_DEFER_CONSOLIDATION`, `LAKESOUL_VECTOR_LAGGING_PUBLICATION`, `LAKESOUL_VECTOR_CATCHUP_MIN_INTERVAL_MS`, `LAKESOUL_VECTOR_CONSOLIDATION_SKIP_OVER_BUDGET`). Changing those variables by hand is advanced tuning; read the controlled comparisons in [Benchmarks](benchmarks.md) first.
 
 ### 4.8 Observing one fold

@@ -387,6 +387,14 @@ compaction 就是**把同一代内、同一 cluster 的多个段合并成一个�
 
 选型建议：**写入密集时段用 online，维护窗口用 maintenance**；一个常驻进程也可以固定用 maintenance，代价是写尾延迟略差。实测 maintenance profile 把 1008 段收敛到 760 段、发布次数 996 → 510、ANN recall 0.975 不变。
 
+**online 到底会不会合并？** 不会。online 会设置 `LAKESOUL_VECTOR_DEFER_CONSOLIDATION=1`，worker 认领到带 `CONSOLIDATE` 的 claim 时**只把它标记为完成、不执行任何合并**（这是为了让合并不占用写入排空通道）。因此：
+
+- **只部署 online = 从不做 compaction**。段数在两次重训之间会持续上涨，查询延迟随之上升；
+- 段数并非无界：catch-up 阶段的重训不受该开关影响，mutation 链比例超阈值时会整 shard 重训、写全新 base，段数被重置回每 cluster 1 段。写少或变更比例长期低于 0.1 的表不会触发重训，这类表**只能靠 maintenance 窗口合并**；
+- 合并请求被"应答完成"后，只有出现新的数据版本才会重新排队。若想立刻补一轮合并，用 `lakesoul-vector-maintenance --table-id <uuid> --trigger-consolidation`（需 maintenance 配置的 worker 执行）。
+
+所以生产上的两种正确形态是：① 常驻 maintenance（写尾延迟略差、段数恒定）；② 写高峰跑 online、低峰跑 maintenance 定时任务追债。实测 maintenance profile 把 1008 段收敛到 760 段、发布次数 996 → 510、ANN recall 0.975 不变。
+
 > `--profile` 会把四个 catch-up 开关按窗口一次性写好（`LAKESOUL_VECTOR_DEFER_CONSOLIDATION`、`LAKESOUL_VECTOR_LAGGING_PUBLICATION`、`LAKESOUL_VECTOR_CATCHUP_MIN_INTERVAL_MS`、`LAKESOUL_VECTOR_CONSOLIDATION_SKIP_OVER_BUDGET`）。手工改这些环境变量属于高级调参，先看 [性能基准](benchmarks.md) 的对照数据。
 
 ### 4.8 观测一次合并

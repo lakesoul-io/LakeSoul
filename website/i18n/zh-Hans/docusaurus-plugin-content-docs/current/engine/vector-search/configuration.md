@@ -87,6 +87,8 @@ catalog.create_table(
 
 worker 入口为 `lakesoul-vector-maintenance`（Rust）。注意 pg 端点内置的 `index_runner` 只扫 `index_maintenance=deferred` 的表，**不会**接管新表（`vector_index_maintenance=deferred`）的向量索引：
 
+`--profile` 是**同一个 worker 的两套调度预设**（不是两套实现，也不是表属性）：`online`（50 ms 轮询、只做 catch-up、合并推迟）与 `maintenance`（20 ms 轮询、开启按水位的局部折叠）。省略 `--profile` 则不套用任何预设，回到逐项显式配置。注意 online 会把 `CONSOLIDATE` 标记完成但不执行合并：**只跑 online 等于从不 compaction**，段数只会在重训之间增长（表格见[维护页](upsert-compaction.md)），需要 maintenance 窗口或 `--trigger-consolidation` 补做。
+
 ```bash
 # 追平数据并构建待处理 shard（在线写入后）
 lakesoul-vector-maintenance --table-id <table_id> --once --profile=online \
