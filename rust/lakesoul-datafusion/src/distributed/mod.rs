@@ -71,6 +71,7 @@
 //! partitioning and aggregate modes before task splitting, and input
 //! distribution/ordering plus finalization cardinality after splitting.
 
+pub mod clean_discovery;
 pub mod codec;
 pub mod compaction;
 pub mod compaction_coordinator;

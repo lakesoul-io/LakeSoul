@@ -44,6 +44,18 @@ impl PartitionCleaner {
         self
     }
 
+    pub fn retention_ms(&self) -> i64 {
+        self.retention_ms
+    }
+
+    pub fn ttl_enabled(&self) -> bool {
+        self.ttl_enabled
+    }
+
+    pub fn include_mirror_namespace(&self) -> bool {
+        self.include_mirror_namespace
+    }
+
     pub async fn scan_cleanup_candidates(
         &self,
         now_ms: i64,
