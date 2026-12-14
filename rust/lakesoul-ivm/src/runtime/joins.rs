@@ -4960,6 +4960,13 @@ impl IvmRuntime {
                 .iter()
                 .all(|column| table_columns.iter().any(|key| key == column))
         {
+            // Align like key_rows does: when both lists name the same
+            // columns, the contribution column for a bucket column is
+            // found by name, not by the caller's positional pairing
+            // (join keys arrive alphabetically sorted while primary
+            // keys keep declaration order).
+            let mapped =
+                super::keyed_plan::mapped_input_columns(input_columns, table_columns);
             let mut columns = Vec::with_capacity(bucket_columns.len());
             for bucket_column in bucket_columns {
                 let position = table_columns
@@ -4968,7 +4975,7 @@ impl IvmRuntime {
                     .ok_or_else(|| {
                         report!("bucket column {bucket_column} is not a lookup key")
                     })?;
-                columns.push(input_columns[position].clone());
+                columns.push(mapped[position].clone());
             }
             Some(columns)
         } else {
@@ -5161,6 +5168,10 @@ impl IvmRuntime {
                 .iter()
                 .all(|column| table_columns.iter().any(|key| key == column))
         {
+            // Same alignment as key_rows: name-based when both lists
+            // name the same columns, positional for aliased keys.
+            let mapped =
+                super::keyed_plan::mapped_input_columns(input_columns, table_columns);
             let mut columns = Vec::with_capacity(bucket_columns.len());
             for bucket_column in bucket_columns {
                 let position = table_columns
@@ -5169,7 +5180,7 @@ impl IvmRuntime {
                     .ok_or_else(|| {
                         report!("bucket column {bucket_column} is not an output key")
                     })?;
-                columns.push(input_columns[position].clone());
+                columns.push(mapped[position].clone());
             }
             Some(columns)
         } else {
