@@ -20,6 +20,23 @@ pub struct ScalarTableSpec {
 pub struct RowScalarSpec {
     /// Every table the subqueries read, deduplicated by table id.
     pub tables: Vec<ScalarTableSpec>,
+    /// The scalar subqueries whose value the filter compares against, with
+    /// the direction the passing set moves as the value grows, when every
+    /// comparison is provably monotonic.  Empty when any comparison is not
+    /// (equality, mixed directions): the refresh then always re-evaluates
+    /// every row on a scalar change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<RowScalarValueSpec>,
+}
+
+/// One scalar subquery of a row filter whose monotonic direction is known.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RowScalarValueSpec {
+    /// The rendered subquery statement (`SELECT avg(...) FROM ...`).
+    pub sql: String,
+    /// True when the passing set shrinks as the scalar value grows
+    /// (`col > (subquery)`), false when it grows (`col < (subquery)`).
+    pub decreasing: bool,
 }
 
 /// The typed scalar subquery inputs of a [`RowView`]: the SQL name and table
@@ -28,6 +45,21 @@ pub struct RowScalarSpec {
 pub struct RowScalarView {
     /// `(SQL name, table)` of every subquery table.
     pub tables: Vec<(String, IvmTable)>,
+    /// The monotonic scalar subqueries of the filter (see
+    /// [`RowScalarSpec::values`]); empty disables the direction shortcut.
+    pub values: Vec<RowScalarValueSpec>,
+}
+
+/// How a scalar-filter change is re-evaluated by a keyed row refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowScalarMode {
+    /// Re-evaluate every current source row (the conservative path).
+    Full,
+    /// The scalar values did not move: only delta rows are re-evaluated.
+    DeltaOnly,
+    /// The values only moved in the direction that shrinks the passing
+    /// set: re-evaluate the delta rows plus the rows the MV holds.
+    Restricted,
 }
 
 /// A projection (and optional filter) of one source.
@@ -114,6 +146,7 @@ impl RowView {
                         table_id: table.table_id.clone(),
                     })
                     .collect(),
+                values: scalar.values.clone(),
             }),
         }
     }
@@ -653,7 +686,12 @@ impl IvmRuntime {
             // The MV is read as a streaming provider (optionally restricted
             // to the touched range partitions); the semi-joins below select
             // the affected keys, so no key list is collected.
-            let (source_now, mv, affected) = if scalar_changed {
+            let (scalar_mode, scalar_new_values) = if scalar_changed {
+                self.classify_row_scalar(view, &context).await?
+            } else {
+                (RowScalarMode::DeltaOnly, None)
+            };
+            let (source_now, mv, affected) = if scalar_mode == RowScalarMode::Full {
                 let source_now = filter_deletes(
                     self.current_table_frame(&context, &view.source)?,
                     change_column(&view.source),
@@ -704,6 +742,33 @@ impl IvmRuntime {
                     (mv, affected)
                 };
                 (source_now, mv, affected)
+            } else if scalar_mode == RowScalarMode::Restricted {
+                // The scalar values only moved in the direction that shrinks
+                // the passing set: rows outside the MV that did not change
+                // still fail, so re-evaluation covers the delta rows plus
+                // the rows the MV currently holds.
+                let mv_now = self.current_table_frame(&context, &view.mv)?;
+                let mv_keys = mv_now.clone().select(key_exprs.clone())?.distinct()?;
+                let source_for_mv = self
+                    .lookup_source_by_join_keys_null_safe(
+                        &context,
+                        &view.source,
+                        mv_keys.clone(),
+                        &view.mv.primary_keys,
+                        &view.source.primary_keys,
+                        true,
+                    )
+                    .await?;
+                let delta_clean =
+                    filter_deletes(delta.clone(), change_column(&view.source))?;
+                let source_now = delta_clean.union(source_for_mv)?.distinct()?;
+                let affected = delta
+                    .clone()
+                    .select(key_exprs.clone())?
+                    .distinct()?
+                    .union(mv_keys)?
+                    .distinct()?;
+                (source_now, mv_now, affected)
             } else {
                 // The changed keys include delete tombstones: their state row
                 // must be retracted even though no new row survives.
@@ -746,20 +811,48 @@ impl IvmRuntime {
                 .filter(col(IVM_EPOCH_COLUMN).eq(lit(epoch)))?
                 .select(key_exprs.clone())?
                 .distinct()?;
-            let inserts = passing
-                .select(output_exprs.clone())?
-                .join(already, JoinType::LeftAnti, &key_names, &key_names, None)?
-                .with_column(IVM_ROW_KINDS_COLUMN, lit("insert"))?
-                .with_column(IVM_EPOCH_COLUMN, lit(epoch))?;
-            // The deleted rows come from the MV, so they are selected by
-            // their materialized names rather than by the source expressions.
+            // Rows whose full materialized form is unchanged stay in the MV
+            // untouched: neither reinserted nor deleted.  Without this, a
+            // scalar change rewrites every passing row (delete + insert)
+            // even when the filter outcome is identical.
             let delete_exprs = row_output_columns(view)
                 .iter()
                 .map(|column| col(column.as_str()))
                 .collect::<Vec<_>>();
+            let mut compare_names: Vec<String> =
+                key_names.iter().map(|name| name.to_string()).collect();
+            for column in row_output_columns(view) {
+                if !compare_names.contains(&column) {
+                    compare_names.push(column);
+                }
+            }
+            let compare_refs: Vec<&str> =
+                compare_names.iter().map(String::as_str).collect();
+            let passing_values = passing.select(output_exprs.clone())?;
+            let inserts = passing_values
+                .clone()
+                .join(already, JoinType::LeftAnti, &key_names, &key_names, None)?
+                .join(
+                    mv.clone(),
+                    JoinType::LeftAnti,
+                    &compare_refs,
+                    &compare_refs,
+                    None,
+                )?
+                .with_column(IVM_ROW_KINDS_COLUMN, lit("insert"))?
+                .with_column(IVM_EPOCH_COLUMN, lit(epoch))?;
+            // The deleted rows come from the MV, so they are selected by
+            // their materialized names rather than by the source expressions.
             let deletes = mv
                 .join(affected, JoinType::LeftSemi, &key_names, &key_names, None)?
                 .filter(col(IVM_EPOCH_COLUMN).not_eq(lit(epoch)))?
+                .join(
+                    passing_values,
+                    JoinType::LeftAnti,
+                    &compare_refs,
+                    &compare_refs,
+                    None,
+                )?
                 .select(delete_exprs)?
                 .with_column(IVM_ROW_KINDS_COLUMN, lit("delete"))?
                 .with_column(IVM_EPOCH_COLUMN, lit(epoch))?;
@@ -787,6 +880,10 @@ impl IvmRuntime {
                 .await?
                 .commit_ids,
             );
+            if let Some(values) = &scalar_new_values {
+                commit_ids
+                    .extend(self.persist_row_scalar_values(view, values, epoch).await?);
+            }
         } else {
             // A CDC tombstone (`delete`) is not a row: an
             // append-only source cannot retract the matching insert, but the
@@ -819,6 +916,221 @@ impl IvmRuntime {
         Ok(Some(epoch))
     }
 
+    /// Classify a scalar-filter change by comparing the subquery values
+    /// against the previous refresh's persisted values: unchanged values
+    /// keep the delta-only path, values that only moved in the direction
+    /// that shrinks the passing set allow the restricted re-evaluation,
+    /// anything else re-evaluates every row.  Returns the mode and the new
+    /// values (to persist after a successful refresh).
+    async fn classify_row_scalar(
+        &self,
+        view: &RowView,
+        context: &SessionContext,
+    ) -> Result<(RowScalarMode, Option<Vec<f64>>)> {
+        let Some(scalar) = &view.scalar else {
+            return Ok((RowScalarMode::Full, None));
+        };
+        if scalar.values.is_empty() || view.mv.primary_keys != view.source.primary_keys {
+            return Ok((RowScalarMode::Full, None));
+        }
+        let mut new_values = Vec::with_capacity(scalar.values.len());
+        for value in &scalar.values {
+            let frame = match context
+                .sql(&format!("SELECT CAST(({}) AS DOUBLE) AS v", value.sql))
+                .await
+            {
+                Ok(frame) => frame,
+                Err(_) => return Ok((RowScalarMode::Full, None)),
+            };
+            let batches = match frame.collect().await {
+                Ok(batches) => batches,
+                Err(_) => return Ok((RowScalarMode::Full, None)),
+            };
+            let batch = batches.iter().find(|batch| batch.num_rows() > 0);
+            let Some(batch) = batch else {
+                return Ok((RowScalarMode::Full, None));
+            };
+            let Some(values) = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Float64Array>()
+            else {
+                return Ok((RowScalarMode::Full, None));
+            };
+            if values.is_null(0) {
+                return Ok((RowScalarMode::Full, None));
+            }
+            new_values.push(values.value(0));
+        }
+        let Some(old_values) = self.read_row_scalar_values(view).await? else {
+            return Ok((RowScalarMode::Full, Some(new_values)));
+        };
+        if old_values.len() != new_values.len() {
+            return Ok((RowScalarMode::Full, Some(new_values)));
+        }
+        let tolerance = |old: f64| 1e-9 * (1.0 + old.abs());
+        if old_values
+            .iter()
+            .zip(&new_values)
+            .all(|(old, new)| (new - old).abs() <= tolerance(*old))
+        {
+            return Ok((RowScalarMode::DeltaOnly, Some(new_values)));
+        }
+        let shrinking = old_values.iter().zip(&new_values).zip(&scalar.values).all(
+            |((old, new), spec)| {
+                if spec.decreasing {
+                    *new >= *old - tolerance(*old)
+                } else {
+                    *new <= *old + tolerance(*old)
+                }
+            },
+        );
+        if shrinking {
+            Ok((RowScalarMode::Restricted, Some(new_values)))
+        } else {
+            Ok((RowScalarMode::Full, Some(new_values)))
+        }
+    }
+
+    /// The persisted previous scalar values of a row view, aligned with
+    /// `scalar.values` by index, when a state table exists with a value for
+    /// every subquery.
+    async fn read_row_scalar_values(&self, view: &RowView) -> Result<Option<Vec<f64>>> {
+        let Some(state) = self.open_row_scalar_state(view, false).await? else {
+            return Ok(None);
+        };
+        let context = refresh_session();
+        context
+            .register_table("scalar_state", Arc::new(self.table_provider(&state)))
+            .map_err(|error| report!("cannot register scalar state: {error}"))?;
+        let batches = context
+            .sql("SELECT name, value FROM scalar_state")
+            .await
+            .map_err(|error| report!("cannot read scalar state: {error}"))?
+            .collect()
+            .await?;
+        let mut by_name: std::collections::HashMap<String, f64> =
+            std::collections::HashMap::new();
+        for batch in &batches {
+            let names = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>();
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>();
+            if let (Some(names), Some(values)) = (names, values) {
+                for row in 0..batch.num_rows() {
+                    if let Ok(parsed) = values.value(row).parse::<f64>() {
+                        by_name.insert(names.value(row).to_string(), parsed);
+                    }
+                }
+            }
+        }
+        let count = view
+            .scalar
+            .as_ref()
+            .map(|scalar| scalar.values.len())
+            .unwrap_or(0);
+        let mut values = Vec::with_capacity(count);
+        for index in 0..count {
+            match by_name.get(&index.to_string()) {
+                Some(value) => values.push(*value),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(values))
+    }
+
+    /// Open the scalar-values state table of a row view, creating and
+    /// registering it first when `create` holds and none exists yet.
+    async fn open_row_scalar_state(
+        &self,
+        view: &RowView,
+        create: bool,
+    ) -> Result<Option<IvmTable>> {
+        let scalar = view.scalar.as_ref();
+        if scalar.is_none_or(|scalar| scalar.values.is_empty()) {
+            return Ok(None);
+        }
+        if let Some(existing) = self
+            .metadata
+            .get_state(&view.view_id, StateRole::RowScalarValues)
+            .await?
+        {
+            return self.open_table_by_id(&existing.table_id).await.map(Some);
+        }
+        if !create {
+            return Ok(None);
+        }
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, false),
+            Field::new("value", DataType::Utf8, true),
+            Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+            Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+        ]));
+        let mut options = IvmTableOptions::new(
+            format!("{}__ivm_row_scalar_{suffix}", view.mv.table_name),
+            format!("{}__ivm_row_scalar_{suffix}", view.mv.table_path),
+            schema,
+        )
+        .with_namespace(view.mv.namespace.clone())
+        .with_domain(view.mv.domain.clone())
+        .with_creator(view.mv.creator.clone())
+        .with_primary_keys(vec!["name".to_string()])
+        .with_cdc_column(IVM_ROW_KINDS_COLUMN)
+        .with_file_format(crate::table::keyed_state_file_format());
+        options.hash_bucket_num = view.mv.hash_bucket_num.clone();
+        let table = create_ivm_table(&self.client, options).await?;
+        self.metadata
+            .register_state(&view.view_id, StateRole::RowScalarValues, &table)
+            .await?;
+        Ok(Some(table))
+    }
+
+    /// Persist the scalar values a successful refresh evaluated, replacing
+    /// the previous refresh's rows (delete + insert per subquery index).
+    async fn persist_row_scalar_values(
+        &self,
+        view: &RowView,
+        values: &[f64],
+        epoch: i64,
+    ) -> Result<Vec<String>> {
+        let Some(state) = self.open_row_scalar_state(view, true).await? else {
+            return Ok(Vec::new());
+        };
+        let context = refresh_session();
+        let unions = values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| format!("SELECT '{index}' AS name, '{value}' AS value"))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        // Column order must match the state table schema (the writer casts
+        // batches positionally): name, value, rowKinds, __ivm_epoch.
+        let base = context
+            .sql(&unions)
+            .await
+            .map_err(|error| report!("cannot build scalar state rows: {error}"))?;
+        let ops = base
+            .clone()
+            .with_column(IVM_ROW_KINDS_COLUMN, lit("delete"))?
+            .with_column(IVM_EPOCH_COLUMN, lit(epoch))?
+            .union(
+                base.with_column(IVM_ROW_KINDS_COLUMN, lit("insert"))?
+                    .with_column(IVM_EPOCH_COLUMN, lit(epoch))?,
+            )?
+            .sort_by(vec![
+                column_expr("name"),
+                column_expr(IVM_EPOCH_COLUMN),
+                column_expr(IVM_ROW_KINDS_COLUMN),
+            ])?;
+        let outcome = append_dataframe(&state, &self.client, ops).await?;
+        Ok(outcome.commit_ids)
+    }
+
     /// Rebuild a projection/filter view from the full source state.
     pub async fn rebuild_row(&self, view: &RowView) -> Result<i64> {
         self.register_row_view(view).await?;
@@ -830,6 +1142,11 @@ impl IvmRuntime {
         let generation = self.metadata.bump_generation(&view.view_id).await?;
         self.metadata.delete_cursors(&view.view_id).await?;
         view.mv.truncate(&self.client).await?;
+        // Persisted scalar values belong to the previous definition; the
+        // next incremental refresh re-observes and stores fresh ones.
+        if let Some(state) = self.open_row_scalar_state(view, false).await? {
+            state.truncate(&self.client).await?;
+        }
 
         let baseline = self
             .source_baseline_for_filter(&view.source, view.filter.as_deref())

@@ -3232,6 +3232,237 @@ fn combine_filters(previous: Option<String>, pushed: Option<String>) -> Option<S
 /// Build the maintained view of a grouped statement whose `HAVING` compares
 /// an aggregate against a scalar subquery over another source.
 #[allow(clippy::too_many_arguments)]
+/// Direction of a value expression as the lookup column grows: +1 grows,
+/// -1 shrinks, 0 does not depend on it.  The bool marks a compile-time
+/// constant (whose sign the direction already carries).  `None` is
+/// anything not provably monotonic (products of two varying expressions,
+/// function calls over the lookup, ...).
+fn lookup_value_direction(expr: &Expr, lookup_column: &str) -> Option<(i8, bool)> {
+    match expr {
+        Expr::Column(column) => {
+            if column.name == lookup_column {
+                Some((1, false))
+            } else {
+                Some((0, false))
+            }
+        }
+        Expr::Literal(scalar, _) => Some((scalar_sign(scalar), true)),
+        Expr::Cast(cast) => lookup_value_direction(&cast.expr, lookup_column),
+        Expr::BinaryExpr(binary) => {
+            let left = lookup_value_direction(&binary.left, lookup_column)?;
+            let right = lookup_value_direction(&binary.right, lookup_column)?;
+            match binary.op {
+                Operator::Plus => combine_add(left, right),
+                Operator::Minus => combine_add(left, (-right.0, right.1)),
+                Operator::Multiply => {
+                    if left.1 && right.1 {
+                        Some((0, true))
+                    } else if left.1 {
+                        Some((left.0 * right.0, false))
+                    } else if right.1 {
+                        Some((left.0 * right.0, false))
+                    } else {
+                        None
+                    }
+                }
+                Operator::Divide => {
+                    if right.1 && right.0 > 0 {
+                        Some((left.0, false))
+                    } else if right.1 && right.0 < 0 {
+                        Some((-left.0, false))
+                    } else if left.1 && left.0 == 0 {
+                        Some((0, true))
+                    } else {
+                        None
+                    }
+                }
+                _ => {
+                    if contains_lookup_column(expr, lookup_column) {
+                        None
+                    } else {
+                        Some((0, false))
+                    }
+                }
+            }
+        }
+        _ => {
+            if contains_lookup_column(expr, lookup_column) {
+                None
+            } else {
+                Some((0, false))
+            }
+        }
+    }
+}
+
+fn combine_add(left: (i8, bool), right: (i8, bool)) -> Option<(i8, bool)> {
+    if left.1 && right.1 {
+        // Both constant: the sum's sign is not tracked, but the combined
+        // expression is constant and independent of the lookup.
+        Some((0, true))
+    } else if left.0 == 0 {
+        Some(right)
+    } else if right.0 == 0 {
+        Some(left)
+    } else if left.0 == right.0 {
+        Some((left.0, false))
+    } else {
+        None
+    }
+}
+
+fn scalar_sign(scalar: &datafusion::scalar::ScalarValue) -> i8 {
+    use datafusion::scalar::ScalarValue;
+    let order = |value: i128| match value.cmp(&0) {
+        std::cmp::Ordering::Greater => 1i8,
+        std::cmp::Ordering::Less => -1i8,
+        std::cmp::Ordering::Equal => 0,
+    };
+    let sign = match scalar {
+        ScalarValue::Int8(Some(v)) => order(i128::from(*v)),
+        ScalarValue::Int16(Some(v)) => order(i128::from(*v)),
+        ScalarValue::Int32(Some(v)) => order(i128::from(*v)),
+        ScalarValue::Int64(Some(v)) => order(*v as i128),
+        ScalarValue::Float32(Some(v)) => {
+            if v.is_nan() {
+                0
+            } else if *v > 0.0 {
+                1
+            } else if *v < 0.0 {
+                -1
+            } else {
+                0
+            }
+        }
+        ScalarValue::Float64(Some(v)) => {
+            if v.is_nan() {
+                0
+            } else if *v > 0.0 {
+                1
+            } else if *v < 0.0 {
+                -1
+            } else {
+                0
+            }
+        }
+        ScalarValue::Decimal128(Some(v), _, _) => order(*v),
+        _ => 0,
+    };
+    match sign {
+        -1 => -1,
+        1 => 1,
+        _ => 0,
+    }
+}
+
+fn contains_lookup_column(expr: &Expr, lookup_column: &str) -> bool {
+    expr.exists(|node| {
+        Ok(matches!(node, Expr::Column(column) if column.name == lookup_column))
+    })
+    .unwrap_or(false)
+}
+
+/// Direction of a predicate's truth as the lookup value grows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PredicateDirection {
+    /// More rows pass as the lookup grows.
+    Increasing,
+    /// Fewer rows pass as the lookup grows.
+    Decreasing,
+    /// Independent of the lookup value.
+    Constant,
+}
+
+/// Whether `expr` (a HAVING predicate with the scalar subquery replaced by
+/// the lookup column) is provably monotonic in the lookup value, and if so
+/// which way its passing set moves.  `None` when not provable (equality
+/// against the lookup, mixed directions, ...).
+fn predicate_lookup_direction(
+    expr: &Expr,
+    lookup_column: &str,
+) -> Option<PredicateDirection> {
+    use PredicateDirection::{Constant, Decreasing, Increasing};
+    match expr {
+        Expr::BinaryExpr(binary) => {
+            use datafusion::logical_expr::Operator;
+            match binary.op {
+                Operator::And | Operator::Or => {
+                    let left = predicate_lookup_direction(&binary.left, lookup_column)?;
+                    let right = predicate_lookup_direction(&binary.right, lookup_column)?;
+                    Some(match (left, right) {
+                        (a, b) if a == b => a,
+                        (Constant, other) | (other, Constant) => other,
+                        _ => return None,
+                    })
+                }
+                Operator::Gt | Operator::GtEq | Operator::Lt | Operator::LtEq => {
+                    let left = lookup_value_direction(&binary.left, lookup_column)?;
+                    let right = lookup_value_direction(&binary.right, lookup_column)?;
+                    let relative = left.0 - right.0;
+                    let truth = match binary.op {
+                        Operator::Gt | Operator::GtEq => relative,
+                        _ => -relative,
+                    };
+                    match truth {
+                        1 => Some(Increasing),
+                        -1 => Some(Decreasing),
+                        _ => {
+                            if left.1 && right.1 {
+                                Some(Constant)
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if contains_lookup_column(expr, lookup_column) {
+                        None
+                    } else {
+                        Some(Constant)
+                    }
+                }
+            }
+        }
+        Expr::Not(inner) => match predicate_lookup_direction(inner, lookup_column)? {
+            Increasing => Some(Decreasing),
+            Decreasing => Some(Increasing),
+            Constant => Some(Constant),
+        },
+        Expr::Cast(cast) => predicate_lookup_direction(&cast.expr, lookup_column),
+        _ => {
+            if contains_lookup_column(expr, lookup_column) {
+                None
+            } else {
+                Some(Constant)
+            }
+        }
+    }
+}
+
+/// The combined direction of the rewritten HAVING conjuncts: decreasing
+/// only when every conjunct is decreasing or lookup-independent and at
+/// least the combination is provably decreasing.
+fn lookup_direction_decreasing(rewritten: &[Expr], lookup: &HavingSubquery) -> bool {
+    if !lookup.join_keys.is_empty() {
+        return false;
+    }
+    let mut combined = PredicateDirection::Constant;
+    for expr in rewritten {
+        let Some(direction) = predicate_lookup_direction(expr, IVM_HAVING_LOOKUP_COLUMN)
+        else {
+            return false;
+        };
+        combined = match (combined, direction) {
+            (a, b) if a == b => a,
+            (PredicateDirection::Constant, other)
+            | (other, PredicateDirection::Constant) => other,
+            _ => return false,
+        };
+    }
+    combined == PredicateDirection::Decreasing
+}
+
 fn analyze_having_aggregate(
     aggregate: &Aggregate,
     group_keys: Vec<String>,
@@ -3290,6 +3521,7 @@ fn analyze_having_aggregate(
         &aggregates,
         &[IVM_HAVING_LOOKUP_COLUMN],
     )?;
+    let decreasing = lookup_direction_decreasing(&rewritten, &lookup);
     Ok(ViewSpec::MultiAgg {
         view_id: request.view_id.clone(),
         source_table_id: source.table_id.clone(),
@@ -3315,6 +3547,7 @@ fn analyze_having_aggregate(
             right_keys: lookup.right_keys,
             column: IVM_HAVING_LOOKUP_COLUMN.to_string(),
             filter: lookup.filter,
+            decreasing,
         }),
         state_table_id: None,
         mv_state: false,

@@ -224,24 +224,40 @@ are sized to cross their thresholds):
 | Query | SF1 |
 |---|---|
 | `q08` | 0.81x (2,339 / 1,892 ms) |
-| `q11` | 0.56x (738 / 413 ms) |
+| `q11` | 0.74x (552 / 407 ms) |
 | `q13` | 1.03x (356 / 368 ms) |
 | `q15` | 4.64x (697 / 3,232 ms) |
 | `q17` | 3.34x (523 / 1,747 ms) |
 | `q18` | 1.60x (1,141 / 1,823 ms) |
 | `q20` | 2.03x (522 / 1,060 ms) |
 | `q21` | 2.62x (990 / 2,595 ms) |
-| `q22` | 0.13x (1,423 / 189 ms) |
+| `q22` | 0.28x (523 / 147 ms) |
 
 SF10/SF100 numbers for the second tranche are not recorded yet.  Two shapes
-are structurally slower than a full recompute at SF1 and are expected to
-stay so until their refresh paths grow a cheaper re-evaluation: `q11`
-(global `HAVING` lookup — any change to the lookup aggregate re-evaluates
-every group over the full derived source) and `q22` (the `IN` filter is
-recomputed over the customer aggregate on every refresh).  `q08`'s
-incremental path recomputes its conditional aggregates over the joined
-derived source as well; at SF1 that costs slightly more than the full
-query, which is a single pass.
+stay below a full recompute at SF1 and need cheaper re-evaluation before
+they improve further:
+
+- `q11` (0.56 → 0.74x) now materializes the shared join once — the outer
+  aggregate and its `HAVING` subquery used to create two identical
+  multi-join steps; the structural dedup key ignores which payload columns a
+  consumer prunes and reuses the wider step.  A global lookup change that
+  only raised the bar also restricts the source re-read to the delta groups
+  plus the MV's groups through the recomputed index instead of rescanning
+  the source.  The remaining cost is the every-round full aggregation of
+  the global lookup plus fixed per-step overhead.  Replacing that full
+  aggregation with a persisted running total was implemented and measured:
+  it is slower (the full sum costs ~50 ms while the extra state reads,
+  writes and planning cost more) and the MV-value short-circuit it enables
+  needs the aggregate values the MV already holds, so it was reverted.
+- `q22` (0.13 → 0.28x): a row view whose scalar-filter values only move in
+  the direction that shrinks the passing set now re-evaluates the delta
+  rows plus the MV's own rows instead of every source row, and unchanged
+  materialized rows are no longer delete/reinserted.  The remaining cost is
+  the semi/anti step over the customer aggregate, which still re-checks
+  every passing customer on a scalar change.
+- `q08` recomputes its conditional aggregates over the joined derived
+  source; at SF1 that costs slightly more than the full query's single
+  pass.
 
 The pattern is consistent: single-table aggregates (`q01`, `q06`) stay flat
 in absolute time (hundreds of milliseconds at every scale) while the full

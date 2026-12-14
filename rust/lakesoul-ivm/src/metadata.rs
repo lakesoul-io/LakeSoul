@@ -110,6 +110,10 @@ pub enum StateRole {
     /// An auxiliary state table (the value-count table of MIN/MAX and
     /// DISTINCT views, or a join output state).
     State,
+    /// The previous scalar-subquery values of a row view's filter, one row
+    /// per subquery.  Lets a refresh skip the full re-evaluation when the
+    /// values provably only shrink the passing set (or did not move).
+    RowScalarValues,
     /// The row-level source state of a multi-aggregate view.  It stores every
     /// current source row keyed by the group keys plus the source primary key,
     /// so an affected group can be recomputed without scanning the source.
@@ -153,6 +157,7 @@ impl StateRole {
         match self {
             StateRole::Mv => "mv",
             StateRole::State => "state",
+            StateRole::RowScalarValues => "row_scalar_values",
             StateRole::MultiAggRows => "multi_agg_rows",
             StateRole::MultiAggPartials => "multi_agg_partials",
             StateRole::RecomputedIndex => "recomputed_index",
@@ -188,6 +193,7 @@ impl StateRole {
         match value {
             "mv" => Ok(StateRole::Mv),
             "state" => Ok(StateRole::State),
+            "row_scalar_values" => Ok(StateRole::RowScalarValues),
             "multi_agg_rows" => Ok(StateRole::MultiAggRows),
             "multi_agg_partials" => Ok(StateRole::MultiAggPartials),
             "recomputed_index" => Ok(StateRole::RecomputedIndex),

@@ -8541,6 +8541,151 @@ async fn membership_join_with_differently_named_keys_is_maintained() {
     );
 }
 
+fn q22r_items_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+        Field::new(CHANGE_COLUMN, DataType::Utf8, false),
+    ]))
+}
+
+fn q22r_items_batch(rows: &[(i64, i64, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        q22r_items_schema(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.2))),
+        ],
+    )
+    .unwrap()
+}
+
+async fn read_q22r_mv(runtime: &IvmRuntime, mv: &IvmTable) -> Vec<(i64, i64)> {
+    let context = SessionContext::new();
+    context
+        .register_table("mv", Arc::new(runtime.table_provider(mv)))
+        .unwrap();
+    let batches = context
+        .sql("select id, val from mv order by id")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let mut rows = Vec::new();
+    for batch in &batches {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let vals = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            rows.push((ids.value(row), vals.value(row)));
+        }
+    }
+    rows
+}
+
+/// A row filter against a global scalar average: raising the average drops
+/// rows without any source delta of their own, lowering it readmits them,
+/// and a replace with the same value leaves the view untouched.  Exercises
+/// the scalar-direction shortcut (persisted previous values) as well as the
+/// full re-evaluation fallback.
+#[test_log::test(tokio::test)]
+async fn row_scalar_direction_re_evaluates_only_shrinking_rows() {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let dir = tempdir().unwrap();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let items = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q22r_items_{suffix}"),
+                table_path(&dir, "q22r_items"),
+                q22r_items_schema(),
+            )
+            .with_primary_keys(vec!["id".to_string()])
+            .with_cdc_column(CHANGE_COLUMN),
+        )
+        .await
+        .unwrap();
+    let mv_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+        Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+        Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+    ]));
+    let mv = runtime
+        .create_table(
+            IvmTableOptions::new(
+                format!("ivm_q22r_mv_{suffix}"),
+                table_path(&dir, "q22r_mv"),
+                mv_schema,
+            )
+            .with_primary_keys(vec!["id".to_string()])
+            .with_allow_fallback(false),
+        )
+        .await
+        .unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let statement = format!(
+        "INSERT INTO {} SELECT id, val FROM {} \
+         WHERE val > (SELECT avg(val) FROM {})",
+        mv.table_name, items.table_name, items.table_name
+    );
+
+    items
+        .append_batch(
+            runtime.client(),
+            q22r_items_batch(&[(1, 10, "insert"), (2, 20, "insert"), (3, 30, "insert")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "bootstrap");
+    // avg = 20: only val 30 passes.
+    assert_eq!(read_q22r_mv(runtime, &mv).await, vec![(3, 30)]);
+
+    // Rewriting a passing-out row with its own value leaves the average
+    // unchanged; the passing set is untouched.
+    items
+        .append_batch(runtime.client(), q22r_items_batch(&[(2, 20, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(read_q22r_mv(runtime, &mv).await, vec![(3, 30)]);
+
+    // A large row raises the average to 40: row 3 drops out without a
+    // source delta of its own.
+    items
+        .append_batch(runtime.client(), q22r_items_batch(&[(4, 100, "insert")]))
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(read_q22r_mv(runtime, &mv).await, vec![(4, 100)]);
+
+    // Small rows pull the average back down to ~20.4: row 3 readmits.
+    items
+        .append_batch(
+            runtime.client(),
+            q22r_items_batch(&[(5, 1, "insert"), (6, 1, "insert"), (7, 1, "insert")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+    assert_eq!(read_q22r_mv(runtime, &mv).await, vec![(3, 30), (4, 100)]);
+}
+
 fn q22_customer_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("ck", DataType::Int64, false),
