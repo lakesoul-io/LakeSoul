@@ -30,8 +30,8 @@ Every entry of `vector_index=` / `vector_index_columns` supports the following f
 | `rebuild_mode` | `auto` | Rebuild policy: `auto` fully rebuilds a shard when drift exceeds any threshold; `none` only appends delta segments |
 | `max_delta_ratio` | `1.0` | **Cluster-level** rebuild trigger (`delta_vectors / base_vectors`; a cluster with deltas but no base is treated as fully drifted) |
 | `shard_max_delta_ratio` | `0.1` | **Shard-level** rebuild trigger (`sum(delta)/sum(base)`); for uniform/random drift, `0` disables it |
-| `gc_enabled` | `true` | Whether to run index file GC after writes |
-| `gc_grace_seconds` | `3600` | Grace period for reclaiming a superseded generation |
+| `gc_enabled` | `true` | Whether vector index file GC is enabled for automatic/paged sweeps (the write path never builds or GCs vector objects) |
+| `gc_grace_seconds` | `3600` | Reader-protection grace before reclaiming a superseded generation (automatic/paged vector GC) |
 | `gc_keep_generations` | `1` | Number of generations to keep |
 
 Tuning rules of thumb:
@@ -62,7 +62,7 @@ catalog.create_table(
     # A new table with vector_index is persisted automatically with
     #   vector_index_maintenance=deferred
     #   vector_maintenance_mode=balanced
-    # No manual setup needed; the worker uses this to take over catch-up / LIRE folding / retraining.
+    # No manual setup needed; the worker uses this to take over catch-up / same-generation consolidation / retraining.
     properties={},
     vector_index=[{
         "column": "embedding",
@@ -248,7 +248,7 @@ In multi-node deployments, the visibility of drop / rebuild / a new epoch is aff
 |---|---|---|
 | `LAKESOUL_VECTOR_INDEX_LEASE_TTL_SECS` | `300` | TTL (seconds) of the reader lease for an interactive single query; the native batch read lease is fixed at a 120-second TTL with a 30-second renewal |
 | `LAKESOUL_VECTOR_EXACT_OVERFETCH` | takes the session setting (10) | Process-level override of the candidate multiplier per bucket in exact mode |
-| `LAKESOUL_INDEX_GC_EVERY` | `16` | The index publication path (catch-up/explicit build) amortizes one bounded index-file GC every N index writes |
+| `LAKESOUL_INDEX_GC_EVERY` | `16` | Text-index write-path GC cadence; vector index writes build nothing and vector reclamation uses the registry/paged GC instead |
 | `LAKESOUL_VECTOR_SEARCH_PROFILE` | off | When set, prints per-bucket timings (troubleshooting) |
 | `LAKESOUL_VECTOR_QUERY_TRACE` | off | When set, prints `clusters / block_reads / candidates / lazy_loads` per query and the native batch fallback reason |
 | `LAKESOUL_VECTOR_SNAPSHOT_CACHE` | on | Set to `0` to disable the query snapshot cache; after a write/rebuild it is recommended to disable it or reopen the session when reusing an old session |

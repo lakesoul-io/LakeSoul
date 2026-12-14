@@ -562,12 +562,6 @@ Bounded passes reclaim by generation/lease/grace. It requires a table scope and 
 
 **2) Explicit reclaim (recommended, controllable)**
 
-Python (one table, one shot):
-
-```python
-table.gc_vector_index_objects(column="vec", grace_seconds=300.0, keep_generations=1)
-```
-
 CLI (paginated, resumable, fits a maintenance window on large tables):
 
 ```bash
@@ -578,7 +572,7 @@ lakesoul vector_maintenance \
   --gc-pages 4 --gc-page-shards 2 --gc-page-objects 256
 ```
 
-`--apply-vector-gc` confirms deletion. `--gc-cursor-file` records the last completed page so a rerun can resume.
+`--apply-vector-gc` confirms deletion. `--gc-cursor-file` records the last completed page so a rerun can resume. The legacy direct Python/Rust sweeps (`table.gc_vector_index_objects()`, `gc_vector_index`) are disabled and return an explicit error; `gc_dropped_vector_index_objects()` remains available for drop retries.
 
 The command checks the metadata registry and its GC fence before loading or creating the cursor. If either is missing or fails validation, it exits with a nonzero code and writes `status=deferred_registry_unready` to stderr. Check metadata provisioning and the registry's ownership, grants and triggers before retrying. An admitted sweep with zero objects deleted still reports its progress as JSON. Once an object is retired, its registry tombstone reserves the name permanently to prevent delayed publishers from reusing it, so the registry grows with the number of retired object names.
 
@@ -596,13 +590,7 @@ The publication fence therefore stays closed even after the drop tombstone is re
 
 **Validated operational recipe**
 
-In the 1000-round SIFT run, executing every three minutes:
-
-```python
-table.gc_vector_index_objects(column="vec", grace_seconds=0.0, keep_generations=1)
-```
-
-gave **197 passes reclaiming 26,334 objects / 30.7 GB**, held the index bucket at a **240–880 MB** plateau (down from a ~1.24 GB peak) and disk at 12–29 GB; queries were unaffected (recall 0.9823–0.9909, p50 median 2.89 ms, segK=1).
+The 1000-round SIFT run executed the then-current direct sweep every three minutes (that API is disabled now; the registry paged sweep above reclaims the same retired generations). It gave **197 passes reclaiming 26,334 objects / 30.7 GB**, held the index bucket at a **240–880 MB** plateau (down from a ~1.24 GB peak) and disk at 12–29 GB; queries were unaffected (recall 0.9823–0.9909, p50 median 2.89 ms, segK=1).
 
 `grace_seconds=0` only suits controlled benchmarks/maintenance windows; production should use a grace covering the read-protection window (300–3600 s, for example) or run in an off-peak window.
 

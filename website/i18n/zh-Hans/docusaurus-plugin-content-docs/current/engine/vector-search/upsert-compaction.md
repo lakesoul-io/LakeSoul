@@ -562,12 +562,6 @@ lakesoul vector_maintenance --table-id <uuid> --vector-gc-auto
 
 **2）显式回收（推荐，可控）**
 
-Python（单表、一次性）：
-
-```python
-table.gc_vector_index_objects(column="vec", grace_seconds=300.0, keep_generations=1)
-```
-
 CLI（分页、可断点续跑，适合大表维护窗口）：
 
 ```bash
@@ -578,7 +572,7 @@ lakesoul vector_maintenance \
   --gc-pages 4 --gc-page-shards 2 --gc-page-objects 256
 ```
 
-`--apply-vector-gc` 用于确认删除。`--gc-cursor-file` 保存最近一页的进度，便于重跑时继续。
+`--apply-vector-gc` 用于确认删除。`--gc-cursor-file` 保存最近一页的进度，便于重跑时继续。旧的直接 Python/Rust 回收入口（`table.gc_vector_index_objects()`、`gc_vector_index`）已禁用并返回明确错误；`gc_dropped_vector_index_objects()` 仍可用于 drop 重试。
 
 命令在读取或创建进度文件之前检查元数据库的 GC 注册表和安全限制。缺少对象或校验未通过时，命令以非零状态退出，并在标准错误中输出 `status=deferred_registry_unready`。请检查元数据库的初始化、迁移、对象归属、授权和触发器，再重试。已获准运行但没有可删除对象时，命令仍以 JSON 报告进度。对象退役后，注册表会保留永久墓碑，防止过期的发布任务重新引用该对象名，因此注册表会随退役对象名的数量增长。
 
@@ -596,7 +590,7 @@ lakesoul vector_maintenance \
 
 **验证过的运维配方**
 
-1000 轮 SIFT 长跑中，每 3 分钟执行一次 `gc_vector_index_objects(column="vec", grace_seconds=0.0, keep_generations=1)`：
+1000 轮 SIFT 长跑当时每 3 分钟执行一次旧的直接回收（该 API 现已禁用；上面的 registry 分页回收回收的是同样的旧 generation 对象）：
 
 - **197 次 pass，回收 26,334 objects / 30.7 GB**；
 - 索引桶从峰值 ~1.24 GB 压到 **240–880 MB** 平台；磁盘稳定在 12–29 GB；

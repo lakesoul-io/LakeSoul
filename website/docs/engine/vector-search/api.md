@@ -815,7 +815,7 @@ Vector object reclamation is registry-backed only: the publication trigger recor
 
 ```rust
 use lakesoul_datafusion::vector_index::{
-    DropVectorIndexOptions, gc_vector_index, drop_vector_index,
+    DropVectorIndexOptions, drop_vector_index,
 };
 
 let report = drop_vector_index(
@@ -831,7 +831,7 @@ let report = drop_vector_index(
 ).await?;
 ```
 
-Table-level wrapper: `lakesoul_datafusion::lakesoul_table::LakeSoulTable` provides `rebuild_vector_index()` / `drop_vector_index(options)` / `gc_vector_index(options)` and more.
+Table-level wrapper: `lakesoul_datafusion::lakesoul_table::LakeSoulTable` provides `rebuild_vector_index()` / `drop_vector_index(options)` / `gc_dropped_vector_index_objects()`. Periodic object reclamation runs through `lakesoul vector_maintenance --gc-vector-index-pages` (the legacy `gc_vector_index` API and `table.gc_vector_index_objects()` are disabled and return an explicit error).
 
 Crate responsibilities:
 

@@ -332,7 +332,7 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 - **提交并发**：`index_commit` 有 `unique(shard_id, generation, version)`；提交校验 `expected`，冲突时调用方重写 sidecar 并重试；segment 随机后缀避免覆盖。
 - **读一致性**：查询先 `resolve` 到某个 `commit_id`，加载该 commit 的 segment 列表；加载期间持有 lease（单查默认 300 秒，可用 `LAKESOUL_VECTOR_INDEX_LEASE_TTL_SECS` 覆盖），加载完成进入缓存后即可释放；原生 batch / 固定快照读使用 `index_read_lease`（120 秒 TTL、30 秒续租），续租失败取消批查询。
 - **drop tombstone**：`drop_vector_index` 只删派生索引。默认移除声明；保留声明时 `vector_index_available=false`，planner 自动回退普通扫描。drop 写入 tombstone 阻止旧 writer 重建，递增 `vector_index_epoch` 使 metadata/snapshot/L1/lazy 缓存失效；物理清理等待 grace 与活跃读租约释放，删除前把每个被删对象登记为 registry retired 墓碑、删除后再确认（`gc_dropped_vector_index_objects` 重试时重复这两阶段）。发布触发器拒绝进入已 drop 前缀的向量提交，并在前缀 tombstone 释放后继续拒绝引用已 retired 段/pack 对象名的发布（packed 字节范围引用归一化为对象名）；数据文件与湖仓写/提交路径不受影响。
-- **GC**：`gc_vector_index` 每个 shard 保留 `keep_generations`（默认 1）个 generation，删除 `superseded_at` 超过 grace（默认 3600 秒）的 commit 行和不再被引用的 segment / 旧 generation 的 `_mutations/`；索引发布路径（补建/显式构建）按 `LAKESOUL_INDEX_GC_EVERY`（默认每 16 次索引写）摊销执行一次有界扫描；注意长跑中自动回收受历史预算限制，需按[维护页](upsert-compaction.md)安排显式 GC 兜底。
+- **GC**：对象回收走 registry。每次向量发布在 `vector_gc_object_registry` 登记段/pack 对象名；GC pass（`lakesoul vector_maintenance --gc-vector-index-pages --apply-vector-gc`，或启用时的自动 worker）退役旧 generation 对象、等待 pin/租约与 grace 后删除并确认墓碑；`DROP VECTOR INDEX` 清理会登记自己的删除（见 drop tombstone 条目）。同代替换对象要等 generation 切换后才能回收，长跑还可能超出历史预算，需按[维护页](upsert-compaction.md)安排显式分页 GC。旧的直接向量 GC（`gc_vector_index`、`table.gc_vector_index_objects`）已禁用；`LAKESOUL_INDEX_GC_EVERY` 只用于文本索引的写路径 GC。
 - **构建失败**：索引构建失败会报错/记录，但不回滚已提交的数据；构建成功但提交失败产生的 segment 成为孤儿，由后续 GC 回收。
 
 ## 7. 设计取舍
@@ -437,7 +437,8 @@ balanced 表由维护 worker 做局部合并：把同一 cluster 的 base 与多
 
 | 类型 | 是否重新训练 | generation | 代价 | 用途 |
 |---|---|---|---|---|
-| 局部折叠（LIRE） | 否，同 codebook | 不变 | 低（只重写被触达 cluster） | 合并段、应用 mutation、把 segK 压回常数级 |
+| 局部折叠（LIRE，旧路径） | 否，同 codebook | 不变 | 低（只重写被触达 cluster） | 合并段、应用 mutation、把 segK 压回常数级；无 bounded 配置时使用 |
+| 有界 encoded-run 替换（`maintenance` profile） | 否，同 codebook | 不变 | 低–中（一个 cluster 的 delta run 替换成 1 个段；每批一次同 cut 原子发布） | `--profile maintenance` 下的同代债；见[维护页](upsert-compaction.md) 4.5 |
 | 重训（rebuild） | 是，重新 k-means + 重新量化 | +1 | 高（读全 shard 数据） | 漂移修复、质量下降、配置变更、mutation 链过长 |
 
 1000 轮 SIFT 长跑（10 万 → 60 万行）实测：重训 46 次（约每 21 轮一次），周期显式 GC 把索引桶压到 240–880 MB 平台；数字与复现方法见[性能基准](benchmarks.md)。
@@ -557,7 +558,7 @@ table.search_batch(
 | 追求高 recall | 提高 `nprobe`、`total_bits`，或 `rerank='exact'` + `exact_overfetch` |
 | 写多/更新多 | 让 `lakesoul vector_maintenance` 常驻（balanced 表）；必要时调小 `shard_max_delta_ratio` |
 | 漂移均匀 | 依赖 shard 级 `shard_max_delta_ratio`（默认 0.1，可降到 0.02–0.05） |
-| 对象数/桶体积增长 | 排显式 GC（`gc_vector_index_objects` 或 CLI 分页 GC）；自动回收在长跑中会 defer |
+| 对象数/桶体积增长 | 排显式分页 GC（`lakesoul vector_maintenance --gc-vector-index-pages --apply-vector-gc`）；自动回收在长跑中会 defer |
 | 索引一直不生效 | 查 `--stats` 的 `lease_owner` / `pending_*`，并确认 worker 角色有发布权限；新表向量索引不由 `index_runner` 接管 |
 | 验证查询路径 | `LAKESOUL_VECTOR_QUERY_TRACE=1` 看 fallback；写后重开 session 或 `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0` |
 

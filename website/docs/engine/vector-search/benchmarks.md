@@ -255,7 +255,7 @@ Takeaways:
 
 ## 5. 1000-round deferred upsert/compaction
 
-SIFT 100k → 600k, 1000 rounds × (1500 upserts: 1000 override + 500 append), deferred + balanced daemon, nlist=1024, nprobe=128, K=2, `shard_max_delta_ratio=0.1`; periodic explicit GC every 3 minutes (`grace=0, keep_generations=1`).
+SIFT 100k → 600k, 1000 rounds × (1500 upserts: 1000 override + 500 append), deferred + balanced daemon, nlist=1024, nprobe=128, K=2, `shard_max_delta_ratio=0.1`; periodic explicit GC every 3 minutes (`grace=0, keep_generations=1`). The run used the direct vector GC API that has since been disabled; the registry-backed paged sweep (`lakesoul vector_maintenance --gc-vector-index-pages`) replaces it for the same retired generations.
 
 | Metric | Result |
 |---|---|

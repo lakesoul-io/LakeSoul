@@ -249,19 +249,20 @@ lakesoul vector_maintenance --table-id <table-uuid> --trigger-consolidation \
 
 ### 6.3 GC
 
-索引对象是 MVCC 风格不可变对象；旧 generation/旧 pack 需要显式或后台回收。**auto-GC 在长历史下可能一直 deferred**（`retire_vector_objects` 的 16MiB history 预算 + same-generation 对象排除）。1000 轮实测 auto-GC 7,330 次 pass 全部 `objects_deleted=0`；真正有效的是周期显式 GC：
+索引对象是 MVCC 风格不可变对象；旧 generation/旧 pack 需要显式或后台回收。**auto-GC 在长历史下可能一直 deferred**（`retire_vector_objects` 的 16MiB history 预算 + same-generation 对象排除）。1000 轮实测 auto-GC 7,330 次 pass 全部 `objects_deleted=0`；真正有效的是周期执行 registry 分页回收：
 
-```python
-# 维护窗口执行；grace 保护正在读旧快照的查询
-report = table.gc_vector_index_objects(
-    column="embedding",
-    grace_seconds=300.0,   # 生产建议 300–3600；可控基准可用 0
-    keep_generations=1,
-)
-print(report["objects_deleted"], report["bytes_deleted"])
+```bash
+# 维护窗口执行；cursor 记录已完成页，便于续跑
+lakesoul vector_maintenance --table-id <table-uuid> \
+  --gc-vector-index-pages --apply-vector-gc \
+  --gc-cursor-file /tmp/lakesoul-gc-cursor.json \
+  --gc-pages 4 --gc-page-shards 2 --gc-page-objects 256 \
+  --object-store-options /tmp/lakesoul-object-store.json
 ```
 
-1000 轮长稳中每 3 分钟显式 GC 一次，回收 26,334 objects / 30.7 GB，桶从峰值压到 240–880 MB；最终 rebuild + GC 后 568 MB / 135 packs。生产建议在低峰维护窗口执行，或把该调用接入你的调度器。
+`--apply-vector-gc` 用于确认删除；命令要求 registry 已初始化，并且只回收 registry 登记的旧 generation 对象（见[维护页](upsert-compaction.md) 7）。旧的直接 API（`gc_vector_index`、`table.gc_vector_index_objects`）已禁用并返回明确错误。
+
+上述 1000 轮长跑当时使用的是旧的直接 GC，每 3 分钟一次，回收 26,334 objects / 30.7 GB，桶稳定在 240–880 MB（最终 rebuild + GC 后 568 MB / 135 packs）。生产建议在低峰维护窗口执行分页回收，或接入你自己的调度器。
 
 ## 7. 最小可用清单
 
@@ -306,5 +307,5 @@ catalog = LakeSoulCatalog.from_env(namespace="default", object_store_options=OPT
 - [API 参考](api.md)：Python/SQL/pgwire/Rust 完整接口、删除/GC/读租约语义；
 - [配置](configuration.md)：nlist/bits、L1/L2 缓存、worker 参数；
 - [架构与缓存](architecture.md)、[缓存设计](cache-design.md)：索引如何工作、两级缓存如何调优；
-- [Upsert 与 Compaction](upsert-compaction.md)：LIRE 折叠、generation 重训、GC 细节；
+- [Upsert 与 Compaction](upsert-compaction.md)：同代合并（局部折叠 / 有界 encoded-run 替换）、generation 重训、GC 细节；
 - [性能基准](benchmarks.md)：四数据集 p50/p90/p99/QPS 与 nprobe 取舍。

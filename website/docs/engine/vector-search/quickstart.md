@@ -255,19 +255,20 @@ lakesoul vector_maintenance --table-id <table-uuid> --trigger-consolidation \
 
 ### 6.3 GC
 
-Index objects are immutable MVCC-style objects; old generations and packs need explicit or background reclaim. **Auto-GC can stay deferred for a long history** (the `retire_vector_objects` 16 MiB history budget plus same-generation exclusion). In the 1000-round run auto-GC passed 7,330 times with `objects_deleted=0`; the effective reclaim was a periodic explicit GC:
+Index objects are immutable MVCC-style objects; old generations and packs need explicit or background reclaim. **Auto-GC can stay deferred for a long history** (the `retire_vector_objects` 16 MiB history budget plus same-generation exclusion). In the 1000-round run auto-GC passed 7,330 times with `objects_deleted=0`; the effective reclaim was a periodic explicit sweep:
 
-```python
-# Run in a maintenance window; grace protects readers of old snapshots
-report = table.gc_vector_index_objects(
-    column="embedding",
-    grace_seconds=300.0,   # production 300-3600; 0 is fine for controlled benchmarks
-    keep_generations=1,
-)
-print(report["objects_deleted"], report["bytes_deleted"])
+```bash
+# Run in a maintenance window; the cursor resumes completed pages.
+lakesoul vector_maintenance --table-id <table-uuid> \
+  --gc-vector-index-pages --apply-vector-gc \
+  --gc-cursor-file /tmp/lakesoul-gc-cursor.json \
+  --gc-pages 4 --gc-page-shards 2 --gc-page-objects 256 \
+  --object-store-options /tmp/lakesoul-object-store.json
 ```
 
-In the 1000-round run an explicit GC every three minutes reclaimed 26,334 objects / 30.7 GB and kept the bucket at 240-880 MB; after the final rebuild + GC it was 568 MB / 135 packs. Schedule it in an off-peak window or from your own scheduler.
+`--apply-vector-gc` confirms deletion; the command requires the provisioned GC registry and sweeps only registry-tracked old-generation objects (see [Upsert and compaction](upsert-compaction.md) 7). The legacy direct APIs (`gc_vector_index`, `table.gc_vector_index_objects`) are disabled and return an explicit error.
+
+The 1000-round run above used that earlier direct sweep every three minutes; it reclaimed 26,334 objects / 30.7 GB and kept the bucket at 240-880 MB (after the final rebuild + GC: 568 MB / 135 packs). Schedule the paged sweep in an off-peak window or from your own scheduler.
 
 ## 7. Minimal checklist
 
@@ -312,5 +313,5 @@ The index and data use the same bucket and credentials; readers and builders mus
 - [API reference](api.md): Python/SQL/pgwire/Rust interfaces, drop/GC/read-lease semantics;
 - [Configuration](configuration.md): nlist/bits, L1/L2 caches, worker settings;
 - [Architecture and cache](architecture.md), [Cache design](cache-design.md): how the index works and how to tune the caches;
-- [Upsert and Compaction](upsert-compaction.md): LIRE folding, generation retraining, GC details;
+- [Upsert and Compaction](upsert-compaction.md): same-generation consolidation (local fold / bounded encoded-run replacement), generation retraining, GC details;
 - [Benchmarks](benchmarks.md): four-dataset p50/p90/p99/QPS and nprobe trade-offs.

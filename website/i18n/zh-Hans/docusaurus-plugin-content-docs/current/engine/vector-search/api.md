@@ -811,7 +811,7 @@ Python 多列检索通过 Daft 的 `multi_vector_search` 或低层 `vector_searc
 
 ```rust
 use lakesoul_datafusion::vector_index::{
-    DropVectorIndexOptions, gc_vector_index, drop_vector_index,
+    DropVectorIndexOptions, drop_vector_index,
 };
 
 let report = drop_vector_index(
@@ -827,7 +827,7 @@ let report = drop_vector_index(
 ).await?;
 ```
 
-表级封装：`lakesoul_datafusion::lakesoul_table::LakeSoulTable` 提供 `rebuild_vector_index()` / `drop_vector_index(options)` / `gc_vector_index(options)` 等。
+表级封装：`lakesoul_datafusion::lakesoul_table::LakeSoulTable` 提供 `rebuild_vector_index()` / `drop_vector_index(options)` / `gc_dropped_vector_index_objects()`。周期对象回收通过 `lakesoul vector_maintenance --gc-vector-index-pages` 执行（旧的 `gc_vector_index` API 与 `table.gc_vector_index_objects()` 已禁用并返回明确错误）。
 
 底层 crate 分工：
 

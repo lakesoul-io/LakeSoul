@@ -255,7 +255,7 @@ glove 不同 nprobe 的冷启动（python）：64 → 67.9 ms、128 → 75.6 ms�
 
 ## 5. 1000 轮 deferred upsert/compaction 长稳
 
-SIFT 100k → 600k，1000 轮 ×（1500 upsert：1000 override + 500 append），deferred + balanced daemon，nlist=1024、nprobe=128、K=2、`shard_max_delta_ratio=0.1`；每 3 分钟周期显式 GC（`grace=0, keep_generations=1`）。
+SIFT 100k → 600k，1000 轮 ×（1500 upsert：1000 override + 500 append），deferred + balanced daemon，nlist=1024、nprobe=128、K=2、`shard_max_delta_ratio=0.1`；每 3 分钟周期显式 GC（`grace=0, keep_generations=1`）。该长跑使用的是现已禁用的直接向量 GC API；现在由 registry 分页回收（`lakesoul vector_maintenance --gc-vector-index-pages`）回收同样的旧 generation。
 
 | 指标 | 结果 |
 |---|---|

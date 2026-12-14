@@ -30,8 +30,8 @@ SPDX-License-Identifier: Apache-2.0
 | `rebuild_mode` | `auto` | 重建策略：`auto` 在漂移超过任一阈值时对该 shard 全量 rebuild；`none` 只追加 delta segment |
 | `max_delta_ratio` | `1.0` | **cluster 级**重建触发阈值（`delta_vectors / base_vectors`；无 base 但已有 delta 的 cluster 视为完全漂移） |
 | `shard_max_delta_ratio` | `0.1` | **shard 级**重建触发阈值（`sum(delta)/sum(base)`）；用于均匀/随机漂移，`0` 关闭 |
-| `gc_enabled` | `true` | 写入后是否执行索引文件 GC |
-| `gc_grace_seconds` | `3600` | generation 被取代后的回收宽限期 |
+| `gc_enabled` | `true` | 自动/分页向量 GC 是否启用（写路径不构建也不回收向量对象） |
+| `gc_grace_seconds` | `3600` | generation 被取代后的读保护宽限期（自动/分页向量 GC） |
 | `gc_keep_generations` | `1` | 保留的 generation 数 |
 
 参数调优经验：
@@ -62,7 +62,7 @@ catalog.create_table(
     # 新建含 vector_index 的表会自动持久化
     #   vector_index_maintenance=deferred
     #   vector_maintenance_mode=balanced
-    # 无需手工设置；worker 会据此接管 catch-up / LIRE 折叠 / 重训。
+    # 无需手工设置；worker 会据此接管 catch-up / 同代合并 / 重训。
     properties={},
     vector_index=[{
         "column": "embedding",
@@ -248,7 +248,7 @@ exact 路径按 block 解码候选行（不是整文件 payload）。以下变�
 |---|---|---|
 | `LAKESOUL_VECTOR_INDEX_LEASE_TTL_SECS` | `300` | 交互式单查 reader lease 的 TTL（秒）；原生 batch 的读租约固定为 120 秒 TTL、30 秒续租 |
 | `LAKESOUL_VECTOR_EXACT_OVERFETCH` | 取会话设置（10） | 进程级覆盖 exact 模式每 bucket 的候选倍数 |
-| `LAKESOUL_INDEX_GC_EVERY` | `16` | 索引发布路径（补建/显式构建）每 N 次索引写摊销执行一次有界索引文件 GC |
+| `LAKESOUL_INDEX_GC_EVERY` | `16` | 文本索引写路径 GC 的节流；向量写入不构建索引，向量回收走 registry/分页 GC，不使用该变量 |
 | `LAKESOUL_VECTOR_SEARCH_PROFILE` | 关闭 | 设置后打印每个 bucket 的耗时（排障） |
 | `LAKESOUL_VECTOR_QUERY_TRACE` | 关闭 | 设置后打印每 query 的 `clusters / block_reads / candidates / lazy_loads` 及 native batch fallback 原因 |
 | `LAKESOUL_VECTOR_SNAPSHOT_CACHE` | 开 | 设为 `0` 关闭查询快照缓存；写入/rebuild 后复用旧 session 时建议关闭或重开 session |

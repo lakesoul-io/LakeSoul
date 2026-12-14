@@ -72,7 +72,7 @@
   <text class="s" x="70" y="534">1000 轮长跑实测 7,330 次 pass、objects_deleted = 0</text>
   <rect x="634" y="470" width="492" height="72" rx="10" fill="#0b2a22" stroke="#34d399"/>
   <text class="h" x="650" y="494">推荐：安排显式回收</text>
-  <text class="mono" x="650" y="516">table.gc_vector_index_objects(column="vec", grace_seconds=300)</text>
+  <text class="mono" x="650" y="516">lakesoul vector_maintenance --table-id &lt;uuid&gt; \</text>
   <text class="mono" x="650" y="534">--gc-vector-index-pages --apply-vector-gc --gc-cursor-file …</text>
 
   <rect x="54" y="558" width="352" height="46" rx="10" fill="#12162e" stroke="#a78bfa"/>
