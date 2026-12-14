@@ -9,7 +9,9 @@ native_table as materialized (
             'path',t.table_path,'schema',t.table_schema,'partitions',t.partitions,
             'ipc',pg_catalog.encode(coalesce(t.table_schema_arrow_ipc,''::pg_catalog.bytea),'hex'),
             'hash',coalesce(t.table_schema_arrow_ipc_json_hash,''),
-            'properties',t.properties::pg_catalog.jsonb)::pg_catalog.text,'UTF8')) as source_guard
+            'properties',(t.properties::pg_catalog.jsonb
+                - 'vector_index_available'::pg_catalog.text
+                - 'vector_index_epoch'::pg_catalog.text))::pg_catalog.text,'UTF8')) as source_guard
     from public.table_info t
     where t.table_id=$1 and pg_catalog.octet_length(coalesce(t.table_schema_arrow_ipc,''::pg_catalog.bytea))<=32768
 ),
@@ -99,7 +101,12 @@ heads as materialized (
         and h.proof->>'schema_identity'=h.schema_identity
         and h.proof->>'codebook_id'=h.codebook_id
         and h.proof->'schema'=t.expected_schema
-        and h.proof->'table_properties'=t.properties::pg_catalog.jsonb
+        and ((h.proof->'table_properties')::pg_catalog.jsonb
+                - 'vector_index_available'::pg_catalog.text
+                - 'vector_index_epoch'::pg_catalog.text)
+            =(t.properties::pg_catalog.jsonb
+                - 'vector_index_available'::pg_catalog.text
+                - 'vector_index_epoch'::pg_catalog.text)
         and h.proof-array['protocol_version','table_id','table_path','partition_desc','column','bucket_id',
             'source_partition_version','index_epoch','schema_identity','codebook_id','visibility_complete',
             'schema','table_properties','metadata_snapshot','source_files']='{}'::pg_catalog.jsonb

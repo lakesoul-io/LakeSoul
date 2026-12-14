@@ -1207,24 +1207,30 @@ impl MetaDataClient {
         let old = microbatch_status(&row)?;
         let now: DateTime<Utc> = row.try_get("db_now")?;
         let mut anchor: Option<Value> = None;
+        // The anchor records when the current target first started waiting for
+        // a batch. It must also be created for the first request of a target
+        // that is already behind (data committed before the worker enqueued
+        // it): otherwise the bounded batch estimate can never delay a claim.
         if request.actions.contains(MaintenanceActions::INDEX_CATCHUP)
             && !old
                 .requested_actions
                 .contains(MaintenanceActions::INDEX_CATCHUP)
-            && old.completed_source_version >= old.desired_source_version
-            && old.completed_index_epoch >= old.desired_index_epoch
         {
             let (version, epoch, definition) =
                 microbatch_current(&tx, &request.table_id, &request.partition_desc)
                     .await?;
+            // The caller's epoch can be stale relative to a concurrent
+            // re-declaration; the current definition already carries the
+            // authoritative epoch, and the queue upsert advances the desired
+            // epoch to it. Only a future epoch is rejected.
             if version == Some(request.desired_source_version)
-                && epoch == Some(request.desired_index_epoch)
+                && epoch.is_some_and(|current| request.desired_index_epoch <= current)
                 && definition.is_object()
                 && request.desired_source_version >= 0
             {
                 anchor = Some(serde_json::json!({
                     "table_id":request.table_id,"partition_desc":request.partition_desc,
-                    "index_epoch":request.desired_index_epoch,"definition":definition,
+                    "index_epoch":epoch.unwrap_or(request.desired_index_epoch),"definition":definition,
                     "first_source_version":request.desired_source_version,
                     "pending_since_db":now.to_rfc3339_opts(chrono::SecondsFormat::Micros,true),
                 }));
