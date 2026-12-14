@@ -88,11 +88,15 @@ another engine keeps its default name; drop and recreate it to choose one.
 Removing a text declaration with `ALTER TABLE ... SET (text_index_columns =
 '[]')` does not delete its files; use `DROP INDEX`.
 
-A custom schema records the creating user and domain. Namespace readers may
-use it, but only its owner or a domain administrator may create objects in it
-or drop it; `has_schema_privilege(schema, 'USAGE'|'CREATE')` reports that rule.
-`public` keeps the namespace-write rule. Explicit `GRANT`/`REVOKE ON SCHEMA`
-is not modeled. `ALTER SCHEMA ... RENAME TO` changes only the catalog; table
+A custom schema records the creating user and domain. Until it receives an
+explicit grant, namespace readers may use it, but only its owner or a domain
+administrator may create objects in it or drop it. Explicit
+`GRANT`/`REVOKE ON SCHEMA` (`USAGE`/`CREATE`, `WITH GRANT OPTION`,
+`CASCADE`/`RESTRICT`) then replaces that default per grantee; the first
+grant materializes the legacy default as a domain-wide `USAGE` row.
+`has_schema_privilege(schema, 'USAGE'|'CREATE')` reports the effective rule.
+`public` keeps the namespace-write rule and takes no schema ACL.
+`ALTER SCHEMA ... RENAME TO` changes only the catalog; table
 data keeps its existing warehouse path.
 `SET search_path` / `SET SCHEMA` resolve unqualified relation names the way
 PostgreSQL does: `pg_temp`, then `pg_catalog` (unless the path places it
@@ -147,8 +151,8 @@ These return SQLSTATE `0A000` rather than being silently ignored:
   `REINDEX SCHEMA/DATABASE` and `ALTER INDEX ... RENAME`; use `REINDEX TABLE`
   or `REINDEX INDEX` for the declared vector/text indexes
 - `COMMENT ON VIEW`
-- `GRANT`/`REVOKE ... ON SCHEMA`; schema access follows its creator/domain and
-  the namespace privilege
+- `GRANT`/`REVOKE ... ON SCHEMA public`; privileges other than `USAGE`,
+  `CREATE` and `ALL` on a schema; a cross-domain `CREATE` grant
 - `SET LOCAL search_path` / `SET LOCAL SCHEMA`; use `SET search_path`, which
   applies to the rest of the connection
 - `STORED AS` / `LOCATION` in DDL (use `WITH (file_format = ...)`)

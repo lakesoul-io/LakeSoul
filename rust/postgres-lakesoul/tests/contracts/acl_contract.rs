@@ -3225,11 +3225,27 @@ async fn schema_ownership_contract() -> Result<()> {
                 sqlstate(&bob, &format!("DROP SCHEMA {schema}")).await? == "42501",
                 "a non-owner must not drop another user's schema"
             );
+            // Explicit schema grants are modeled: granting CREATE flips the
+            // schema to explicit mode (with the legacy USAGE default
+            // materialized), so bob gains CREATE but keeps USAGE.
+            alice
+                .batch_execute(&format!("GRANT CREATE ON SCHEMA {schema} TO bob"))
+                .await?;
+            let bob =
+                connect_as(h, "schema-acl-create-bob", &namespace, "bob", &bob_token)
+                    .await?;
+            let bob_privileges = bob
+                .query_one(
+                    &format!(
+                        "SELECT has_schema_privilege('{schema}', 'USAGE'), \
+                                has_schema_privilege('{schema}', 'CREATE')"
+                    ),
+                    &[],
+                )
+                .await?;
             ensure!(
-                sqlstate(&alice, &format!("GRANT USAGE ON SCHEMA {schema} TO bob"))
-                    .await?
-                    == "0A000",
-                "explicit schema grants are not modeled"
+                bob_privileges.get::<_, bool>(0) && bob_privileges.get::<_, bool>(1),
+                "an explicit CREATE grant must report USAGE and CREATE"
             );
 
             alice
@@ -3238,6 +3254,256 @@ async fn schema_ownership_contract() -> Result<()> {
             alice.batch_execute(&format!("DROP TABLE {table}")).await?;
             alice
                 .batch_execute(&format!("DROP SCHEMA {schema}"))
+                .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// Explicit `GRANT`/`REVOKE ON SCHEMA`: legacy default until the first grant
+/// materializes it, then USAGE/CREATE come from `pg.schema_acl` rows (with
+/// WITH GRANT OPTION delegation), while namespace privilege stays the cap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_acl_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let dave_token = h.token("dave", RBAC_TEAM_A)?;
+            let carol_token = h.token("carol", RBAC_TEAM_B)?;
+            let namespace = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            let schema = unique("acl_schema");
+            let renamed = format!("{schema}_renamed");
+            let table = unique("acl_schema_t");
+            let qualified = format!("{schema}.{table}");
+
+            let alice =
+                connect_as(h, "schema-grant-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!("CREATE SCHEMA {schema}"))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "CREATE TABLE {qualified} (id BIGINT NOT NULL PRIMARY KEY)"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!("INSERT INTO {qualified} VALUES (1)"))
+                .await?;
+
+            // Legacy rules before any explicit grant.
+            let bob = connect_as(h, "schema-grant-bob-1", &namespace, "bob", &bob_token)
+                .await?;
+            let privileges = bob
+                .query_one(
+                    &format!(
+                        "SELECT has_schema_privilege('{schema}', 'USAGE'), \
+                                has_schema_privilege('{schema}', 'CREATE')"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                privileges.get::<_, bool>(0) && !privileges.get::<_, bool>(1),
+                "legacy access: same-domain reader has USAGE but not CREATE"
+            );
+            ensure!(
+                sqlstate(&bob, &format!("CREATE TABLE {schema}.bob_t (id INT)")).await?
+                    == "42501",
+                "legacy access: non-owner must not create in the schema"
+            );
+
+            // GRANT CREATE materializes the legacy USAGE default (snapshot
+            // PUBLIC row) and adds bob's CREATE.
+            alice
+                .batch_execute(&format!("GRANT CREATE ON SCHEMA {schema} TO bob"))
+                .await?;
+            let bob = connect_as(h, "schema-grant-bob-2", &namespace, "bob", &bob_token)
+                .await?;
+            let privileges = bob
+                .query_one(
+                    &format!(
+                        "SELECT has_schema_privilege('{schema}', 'USAGE'), \
+                                has_schema_privilege('{schema}', 'CREATE')"
+                    ),
+                    &[],
+                )
+                .await?;
+            ensure!(
+                privileges.get::<_, bool>(0) && privileges.get::<_, bool>(1),
+                "snapshot must keep legacy USAGE while adding CREATE"
+            );
+            bob.batch_execute(&format!("CREATE TABLE {schema}.bob_t (id INT)"))
+                .await?;
+            ensure!(
+                sqlstate(&bob, &format!("ALTER SCHEMA {schema} RENAME TO {renamed}"))
+                    .await?
+                    == "42501",
+                "an explicit CREATE grant must not allow schema DDL"
+            );
+
+            // Delegation: alice grants bob USAGE WITH GRANT OPTION. Once
+            // the option is revoked bob can no longer delegate; re-granting
+            // it lets bob grant to dave.
+            alice
+                .batch_execute(&format!(
+                    "GRANT USAGE ON SCHEMA {schema} TO bob WITH GRANT OPTION"
+                ))
+                .await?;
+            alice
+                .batch_execute(&format!(
+                    "REVOKE GRANT OPTION FOR USAGE ON SCHEMA {schema} FROM bob"
+                ))
+                .await?;
+            let bob = connect_as(h, "schema-grant-bob-3", &namespace, "bob", &bob_token)
+                .await?;
+            ensure!(
+                sqlstate(&bob, &format!("GRANT USAGE ON SCHEMA {schema} TO dave"))
+                    .await?
+                    == "42501",
+                "bob must not delegate after losing the grant option"
+            );
+            alice
+                .batch_execute(&format!(
+                    "GRANT USAGE ON SCHEMA {schema} TO bob WITH GRANT OPTION"
+                ))
+                .await?;
+            let bob = connect_as(h, "schema-grant-bob-3b", &namespace, "bob", &bob_token)
+                .await?;
+            bob.batch_execute(&format!("GRANT USAGE ON SCHEMA {schema} TO dave"))
+                .await?;
+
+            // REVOKE USAGE FROM PUBLIC removes the materialized default.
+            // Explicit rows (bob's own, dave's via bob) keep working; a
+            // cross-domain table grant alone is no longer enough.
+            alice
+                .batch_execute(&format!("REVOKE USAGE ON SCHEMA {schema} FROM PUBLIC"))
+                .await?;
+            let dave =
+                connect_as(h, "schema-grant-dave-1", &namespace, "dave", &dave_token)
+                    .await?;
+            let rows: i64 = dave
+                .query_one(&format!("SELECT count(*) FROM {qualified}"), &[])
+                .await?
+                .get(0);
+            ensure!(rows == 1, "dave must keep USAGE via bob's delegated grant");
+
+            alice
+                .batch_execute(&format!(
+                    "GRANT SELECT ON {qualified} TO {RBAC_TEAM_B}.carol"
+                ))
+                .await?;
+            let carol =
+                connect_as(h, "schema-grant-carol-1", &namespace, "carol", &carol_token)
+                    .await?;
+            let usage: bool = carol
+                .query_one(
+                    &format!("SELECT has_schema_privilege('{schema}', 'USAGE')"),
+                    &[],
+                )
+                .await?
+                .get(0);
+            ensure!(
+                !usage,
+                "a cross-domain table grant alone must not confer schema USAGE"
+            );
+            ensure!(
+                sqlstate(&carol, &format!("SELECT count(*) FROM {qualified}")).await?
+                    == "42P01",
+                "without schema USAGE the granted table must stay hidden"
+            );
+            ensure!(
+                sqlstate(
+                    &alice,
+                    &format!("GRANT CREATE ON SCHEMA {schema} TO {RBAC_TEAM_B}.carol")
+                )
+                .await?
+                    == "0A000",
+                "a cross-domain CREATE grant must be refused"
+            );
+            alice
+                .batch_execute(&format!(
+                    "GRANT USAGE ON SCHEMA {schema} TO {RBAC_TEAM_B}.carol"
+                ))
+                .await?;
+            let carol =
+                connect_as(h, "schema-grant-carol-2", &namespace, "carol", &carol_token)
+                    .await?;
+            let rows: i64 = carol
+                .query_one(&format!("SELECT count(*) FROM {qualified}"), &[])
+                .await?
+                .get(0);
+            ensure!(rows == 1, "explicit cross-domain USAGE must restore access");
+
+            // Unsupported forms.
+            ensure!(
+                sqlstate(&alice, &format!("GRANT SELECT ON SCHEMA {schema} TO bob"))
+                    .await?
+                    == "0A000",
+                "SELECT is not a schema privilege"
+            );
+            ensure!(
+                sqlstate(&alice, "GRANT USAGE ON SCHEMA public TO bob").await? == "0A000",
+                "the implicit public schema takes no schema ACL"
+            );
+
+            // The grantor chain restricts plain revokes while dependents
+            // exist.
+            ensure!(
+                sqlstate(&alice, &format!("REVOKE USAGE ON SCHEMA {schema} FROM bob"))
+                    .await?
+                    == "2BP01",
+                "RESTRICT must refuse while dave's delegated grant depends on bob"
+            );
+            alice
+                .batch_execute(&format!(
+                    "REVOKE USAGE ON SCHEMA {schema} FROM bob CASCADE"
+                ))
+                .await?;
+            let dave =
+                connect_as(h, "schema-grant-dave-2", &namespace, "dave", &dave_token)
+                    .await?;
+            ensure!(
+                sqlstate(&dave, &format!("SELECT count(*) FROM {qualified}")).await?
+                    == "42P01",
+                "CASCADE must revoke dave's delegated USAGE with bob's"
+            );
+
+            // Renaming a schema carries its ACL rows to the new name.
+            alice
+                .batch_execute(&format!("GRANT USAGE ON SCHEMA {schema} TO bob"))
+                .await?;
+            alice
+                .batch_execute(&format!("ALTER SCHEMA {schema} RENAME TO {renamed}"))
+                .await?;
+            let bob = connect_as(h, "schema-grant-bob-5", &namespace, "bob", &bob_token)
+                .await?;
+            let rows: i64 = bob
+                .query_one(&format!("SELECT count(*) FROM {renamed}.{table}"), &[])
+                .await?
+                .get(0);
+            ensure!(rows == 1, "schema ACL rows must follow a rename");
+
+            let acl_text: String = bob
+                .query_one(&format!("SELECT lakesoul_schema_acl('{renamed}')"), &[])
+                .await?
+                .get(0);
+            ensure!(
+                acl_text.contains("alice=UC/alice"),
+                "nspacl must show the owner entry: {acl_text}"
+            );
+            ensure!(
+                acl_text.contains("bob=CU/alice"),
+                "nspacl must show bob's explicit CREATE+USAGE row: {acl_text}"
+            );
+
+            let alice =
+                connect_as(h, "schema-grant-alice-2", &namespace, "alice", &alice_token)
+                    .await?;
+            alice
+                .batch_execute(&format!("DROP SCHEMA {renamed} CASCADE"))
                 .await?;
             Ok(())
         })

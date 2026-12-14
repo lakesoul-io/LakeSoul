@@ -919,3 +919,33 @@ create table if not exists pg.schemas
     created_at       timestamptz not null default now(),
     primary key (schema_namespace, schema_name)
 );
+
+-- Explicit schema ACL (`GRANT ... ON SCHEMA`). Two independent privileges,
+-- USAGE and CREATE, each with its own grant option, mirroring pg_namespace
+-- nspacl. A schema with no row here uses the legacy implicit rules (namespace
+-- readers may use it; only its owner or a domain admin may create objects in
+-- it). The first explicit grant materializes a domain-wide USAGE row that
+-- preserves that default, so switching to explicit mode revokes nothing by
+-- itself.
+create table if not exists pg.schema_acl
+(
+    schema_namespace      text not null,
+    schema_name           text not null,
+    grantee_domain        text not null,
+    grantee_kind          text not null,
+    grantee               text not null,
+    usage                 boolean not null default false,
+    create_priv           boolean not null default false,
+    usage_grant_option    boolean not null default false,
+    create_grant_option   boolean not null default false,
+    granted_by            text not null,
+    updated_at            timestamptz not null default now(),
+    primary key (schema_namespace, schema_name, grantee_domain, grantee_kind, grantee),
+    foreign key (schema_namespace, schema_name)
+        references pg.schemas (schema_namespace, schema_name)
+        on delete cascade on update cascade,
+    constraint pg_schema_acl_grantee_kind_check
+        check (grantee_kind in ('user', 'group', 'domain'))
+);
+create index if not exists pg_schema_acl_grantee_index
+    on pg.schema_acl (grantee_domain, grantee_kind, grantee, schema_namespace, schema_name);

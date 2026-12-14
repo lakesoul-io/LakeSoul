@@ -980,3 +980,29 @@ from pg.views v
 join namespace n on n.namespace = v.view_namespace
 where v.view_schema <> 'public'
 on conflict do nothing;
+
+-- Explicit schema ACL (`GRANT ... ON SCHEMA`). A schema with no row here uses
+-- the legacy implicit rules; the first explicit grant materializes a
+-- domain-wide USAGE row preserving that default. See meta_init.sql.
+create table if not exists pg.schema_acl
+(
+    schema_namespace      text not null,
+    schema_name           text not null,
+    grantee_domain        text not null,
+    grantee_kind          text not null,
+    grantee               text not null,
+    usage                 boolean not null default false,
+    create_priv           boolean not null default false,
+    usage_grant_option    boolean not null default false,
+    create_grant_option   boolean not null default false,
+    granted_by            text not null,
+    updated_at            timestamptz not null default now(),
+    primary key (schema_namespace, schema_name, grantee_domain, grantee_kind, grantee),
+    foreign key (schema_namespace, schema_name)
+        references pg.schemas (schema_namespace, schema_name)
+        on delete cascade on update cascade,
+    constraint pg_schema_acl_grantee_kind_check
+        check (grantee_kind in ('user', 'group', 'domain'))
+);
+create index if not exists pg_schema_acl_grantee_index
+    on pg.schema_acl (grantee_domain, grantee_kind, grantee, schema_namespace, schema_name);
