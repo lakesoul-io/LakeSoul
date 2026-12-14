@@ -1083,7 +1083,7 @@ async fn cut_definition_is_current(
           'path',t.table_path,'schema',t.table_schema,'partitions',t.partitions, \
           'ipc',encode(coalesce(t.table_schema_arrow_ipc,''::bytea),'hex'), \
           'hash',coalesce(t.table_schema_arrow_ipc_json_hash,''), \
-          'properties',t.properties::jsonb)::text,'UTF8')) \
+          'properties',(t.properties::jsonb - 'vector_index_epoch' - 'vector_index_available'))::text,'UTF8')) \
          from index_source_snapshot p join table_info t on t.table_id=p.table_id \
          where p.commit_id=$1 and p.table_id=$2 and p.partition_desc=$3 and p.index_epoch=$4",
         QueryType::RW,

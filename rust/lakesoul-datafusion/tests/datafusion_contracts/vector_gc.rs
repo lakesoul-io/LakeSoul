@@ -67,7 +67,7 @@ fn segment(filename: &str) -> VectorSegmentEntry {
         segment_version: 0,
         filename: filename.to_string(),
         num_vectors: 1,
-        file_size: 3,
+        file_size: 4,
         data_files: Vec::new(),
         birth_version: 0,
     }
@@ -238,225 +238,6 @@ async fn explicit_vector_gc_defers_unproven_head_and_preserves_all_bytes() {
         current.exists(),
         "unproven current reference is never touched"
     );
-    client
-        .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
-        .await
-        .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pages_resume_after_retained_objects_and_reclaim_idle_orphans() {
-    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
-    let id = uuid::Uuid::new_v4();
-    let table_path = format!("s3://vector-gc-test/page-{id}");
-    let info = create_table(&client, table_path.clone()).await;
-    let prefix = format!(
-        "{}/_vector_index/vec/p=1/0",
-        normalize_index_prefix(&table_path)
-    );
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let object_path = |relative: &str| Path::from(format!("{prefix}/{relative}"));
-    for relative in [
-        "a-retained.seg",
-        "b-retained.seg",
-        "c-orphan.seg",
-        "d-orphan.seg",
-    ] {
-        put(&store, &object_path(relative)).await;
-    }
-    let catalog = client.vector_index_catalog();
-    catalog
-        .commit(
-            &prefix,
-            b"header",
-            &[segment("a-retained.seg"), segment("b-retained.seg")],
-            CommitMode::Rebuild,
-        )
-        .await
-        .unwrap();
-
-    let keep_segment = |name: &str| name.ends_with(".seg");
-    let first = gc_shard_page(
-        &store,
-        &catalog,
-        &prefix,
-        Duration::ZERO,
-        1,
-        &keep_segment,
-        None,
-        1,
-    )
-    .await
-    .unwrap();
-    assert_eq!(first.objects_scanned, 1);
-    assert!(first.object_cursor.is_some());
-    assert!(store.get(&object_path("a-retained.seg")).await.is_ok());
-
-    let mut cursor = first.object_cursor;
-    let mut scanned = first.objects_scanned;
-    let mut deleted = first.objects_deleted;
-    let mut bytes_deleted = first.bytes_deleted;
-    for _ in 0..8 {
-        let page = gc_shard_page(
-            &store,
-            &catalog,
-            &prefix,
-            Duration::ZERO,
-            1,
-            &keep_segment,
-            cursor.as_deref(),
-            1,
-        )
-        .await
-        .unwrap();
-        assert!(page.objects_scanned <= 1);
-        scanned += page.objects_scanned;
-        deleted += page.objects_deleted;
-        bytes_deleted += page.bytes_deleted;
-        cursor = page.object_cursor;
-        if cursor.is_none() && page.objects_scanned == 0 {
-            break;
-        }
-    }
-    assert_eq!(scanned, 4);
-    assert_eq!(deleted, 2);
-    assert_eq!(
-        bytes_deleted, 6,
-        "two obsolete 3-byte objects were physically deleted"
-    );
-    assert!(store.get(&object_path("a-retained.seg")).await.is_ok());
-    assert!(store.get(&object_path("b-retained.seg")).await.is_ok());
-    assert!(store.get(&object_path("c-orphan.seg")).await.is_err());
-    assert!(store.get(&object_path("d-orphan.seg")).await.is_err());
-
-    client
-        .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
-        .await
-        .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn exact_nested_references_and_active_staging_are_kept() {
-    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
-    let id = uuid::Uuid::new_v4();
-    let table_path = format!("s3://vector-gc-test/staging-{id}");
-    let info = create_table(&client, table_path.clone()).await;
-    client
-        .enqueue_maintenance(
-            &MaintenanceRequest::new(
-                &info.table_id,
-                "p=1",
-                1,
-                1,
-                MaintenanceActions::INDEX_CATCHUP,
-                0,
-            )
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    let claim = client
-        .claim_maintenance_for_partition(
-            "vector-gc-test",
-            &info.table_id,
-            "p=1",
-            Duration::from_secs(60),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-
-    let prefix = format!(
-        "{}/_vector_index/vec/p=1/0",
-        normalize_index_prefix(&table_path)
-    );
-    assert!(
-        client
-            .register_index_staging(&claim, &prefix, "_builds/live")
-            .await
-            .unwrap()
-    );
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let object_path = |relative: &str| Path::from(format!("{prefix}/{relative}"));
-    for relative in [
-        "old.seg",
-        "direct.seg",
-        "_builds/live/shared.seg",
-        "_builds/published/shared.seg",
-        "_builds/live-other/shared.seg",
-        "_builds/other/direct.seg",
-        "_builds/other/notes.txt",
-    ] {
-        put(&store, &object_path(relative)).await;
-    }
-    let catalog = client.vector_index_catalog();
-    catalog
-        .commit(
-            &prefix,
-            b"header",
-            &[
-                segment("direct.seg"),
-                segment("_builds/published/shared.seg"),
-            ],
-            CommitMode::Rebuild,
-        )
-        .await
-        .unwrap();
-
-    let keep_segment = |name: &str| name.ends_with(".seg");
-    let page = gc_shard_page(
-        &store,
-        &catalog,
-        &prefix,
-        Duration::ZERO,
-        1,
-        &keep_segment,
-        None,
-        usize::MAX,
-    )
-    .await
-    .unwrap();
-    assert!(page.objects_scanned >= 7);
-    for relative in [
-        "direct.seg",
-        "_builds/live/shared.seg",
-        "_builds/published/shared.seg",
-        "_builds/other/notes.txt",
-    ] {
-        assert!(
-            store.get(&object_path(relative)).await.is_ok(),
-            "{relative}"
-        );
-    }
-    for relative in [
-        "old.seg",
-        "_builds/live-other/shared.seg",
-        "_builds/other/direct.seg",
-    ] {
-        assert!(
-            store.get(&object_path(relative)).await.is_err(),
-            "{relative}"
-        );
-    }
-
-    client.complete_maintenance(&claim).await.unwrap();
-    let idle = object_path("_builds/idle/idle.seg");
-    put(&store, &idle).await;
-    let idle_page = gc_shard_page(
-        &store,
-        &catalog,
-        &prefix,
-        Duration::ZERO,
-        1,
-        &keep_segment,
-        None,
-        usize::MAX,
-    )
-    .await
-    .unwrap();
-    assert_eq!(idle_page.commits_deleted, 0);
-    assert!(store.get(&idle).await.is_err());
-
     client
         .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
         .await
@@ -661,80 +442,6 @@ async fn periodic_gc_round_robins_deferrals_with_single_connection() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mutation_orphans_only_delete_generations_without_remaining_rows() {
-    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
-    let id = uuid::Uuid::new_v4();
-    let table_path = format!("s3://vector-gc-test/mutations-{id}");
-    let info = create_table(&client, table_path.clone()).await;
-    let prefix = format!(
-        "{}/_vector_index/vec/p=1/0",
-        normalize_index_prefix(&table_path)
-    );
-    let catalog = client.vector_index_catalog();
-    let first = catalog
-        .commit(&prefix, b"first", &[], CommitMode::Rebuild)
-        .await
-        .unwrap();
-    let lease = catalog
-        .acquire_lease(&prefix, Duration::from_secs(60), "vector-gc-test")
-        .await
-        .unwrap()
-        .unwrap();
-    let current = catalog
-        .commit(&prefix, b"current", &[], CommitMode::Rebuild)
-        .await
-        .unwrap();
-    assert!(current.generation > first.generation);
-
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let old_generation = first.generation - 1;
-    let sidecar = |generation: u64| {
-        Path::from(format!("{prefix}/_mutations/g{generation:08}/record.delta"))
-    };
-    for generation in [
-        old_generation,
-        first.generation,
-        current.generation,
-        current.generation + 1,
-    ] {
-        put(&store, &sidecar(generation)).await;
-    }
-    let note = Path::from(format!(
-        "{prefix}/_mutations/g{old_generation:08}/notes.txt"
-    ));
-    put(&store, &note).await;
-    let checkpoint = Path::from(format!(
-        "{prefix}/_mutations/g{old_generation:08}/record.checkpoint"
-    ));
-    put(&store, &checkpoint).await;
-    let page = gc_shard_page(
-        &store,
-        &catalog,
-        &prefix,
-        Duration::ZERO,
-        1,
-        &|_| false,
-        None,
-        usize::MAX,
-    )
-    .await
-    .unwrap();
-    assert_eq!(page.objects_deleted, 2);
-    assert!(store.get(&sidecar(old_generation)).await.is_err());
-    assert!(store.get(&checkpoint).await.is_err());
-    assert!(store.get(&note).await.is_ok());
-    for generation in [first.generation, current.generation, current.generation + 1] {
-        assert!(store.get(&sidecar(generation)).await.is_ok());
-    }
-
-    lease.release().await.unwrap();
-    client
-        .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
-        .await
-        .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn low_level_vector_gc_defers_stale_policy_and_unproven_head() {
     let client = Arc::new(MetaDataClient::from_env().await.unwrap());
     let root = tempfile::tempdir().unwrap();
@@ -792,4 +499,39 @@ async fn low_level_vector_gc_defers_stale_policy_and_unproven_head() {
         .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_vector_shard_sweeps_are_disabled_and_preserve_objects() {
+    let client = Arc::new(MetaDataClient::from_env().await.unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let table_path = format!("file://{}", root.path().display());
+    let info = create_table(&client, table_path).await;
+    let prefix =
+        publish_proven_generations(&client, &info, "p=0", &["cluster_old.seg"]).await;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let object = Path::from(format!("{prefix}/cluster_old.seg"));
+    put(&store, &object).await;
+    let catalog = client.vector_index_catalog();
+    let keep = |name: &str| name.ends_with(".seg");
+    let error = gc_shard_page(
+        &store,
+        &catalog,
+        &prefix,
+        Duration::ZERO,
+        1,
+        &keep,
+        None,
+        64,
+    )
+    .await
+    .expect_err("direct vector shard page sweep must be refused");
+    assert!(
+        format!("{error:#}").contains("disabled"),
+        "unexpected refusal: {error:#}"
+    );
+    assert!(
+        store.get(&object).await.is_ok(),
+        "a refused direct sweep must not delete vector objects"
+    );
 }

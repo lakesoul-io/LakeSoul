@@ -358,7 +358,7 @@ async fn manual_page_sweep_requires_explicit_table_scope() {
     let info =
         create_table_with_properties(&client, table_path, balanced_properties(300)).await;
     let prefix = publish_proven_generations(&client, &info, "p=0", &[LEGAL_DEAD]).await;
-    let candidate = write_object(&prefix, LEGAL_DEAD, b"old", Some(OLD_AGE));
+    let candidate = write_object(&prefix, LEGAL_DEAD, b"SEG2", Some(OLD_AGE));
     supersede_old_generations(&client, &prefix).await;
 
     let mut cursor = VectorGcCursor::default();
@@ -420,7 +420,7 @@ async fn unproven_head_and_foreign_root_defer_without_deleting() {
         .await
         .expect("unproven head commit");
     let unproven_candidate =
-        write_object(&unproven_prefix, LEGAL_DEAD, b"old", Some(OLD_AGE));
+        write_object(&unproven_prefix, LEGAL_DEAD, b"SEG2", Some(OLD_AGE));
     supersede_old_generations(&client, &unproven_prefix).await;
 
     let mut cursor = scoped_cursor(&unproven.table_id);
@@ -462,7 +462,7 @@ async fn unproven_head_and_foreign_root_defer_without_deleting() {
     let shared_prefix =
         publish_proven_generations(&client, &owner, "p=0", &[LEGAL_DEAD]).await;
     let shared_candidate =
-        write_object(&shared_prefix, LEGAL_DEAD, b"old", Some(OLD_AGE));
+        write_object(&shared_prefix, LEGAL_DEAD, b"SEG2", Some(OLD_AGE));
     supersede_old_generations(&client, &shared_prefix).await;
 
     let mut cursor = scoped_cursor(&owner.table_id);
@@ -554,11 +554,11 @@ async fn pinned_retired_generation_kept_until_release_then_only_legal_old_candid
         .expect("pin current first generation");
     publish_current_proven_generation(&client, &prefix, old_expected, &proof).await;
 
-    let dead = write_object(&prefix, LEGAL_DEAD, b"old", Some(OLD_AGE));
-    let fresh = write_object(&prefix, LEGAL_FRESH, b"new", None);
-    let other = write_object(&prefix, "other.seg", b"old", Some(OLD_AGE));
-    let vortex = write_object(&prefix, "data.vortex", b"old", Some(OLD_AGE));
-    let live = write_object(&prefix, CURRENT_HEAD, b"live", Some(OLD_AGE));
+    let dead = write_object(&prefix, LEGAL_DEAD, b"SEG2", Some(OLD_AGE));
+    let fresh = write_object(&prefix, LEGAL_FRESH, b"SEG2", None);
+    let other = write_object(&prefix, "other.seg", b"SEG2", Some(OLD_AGE));
+    let vortex = write_object(&prefix, "data.vortex", b"SEG2", Some(OLD_AGE));
+    let live = write_object(&prefix, CURRENT_HEAD, b"SEG2", Some(OLD_AGE));
 
     // Active staging page: registered, then physically written with old mtime.
     client
@@ -594,7 +594,7 @@ async fn pinned_retired_generation_kept_until_release_then_only_legal_old_candid
     let staged = write_object(
         &prefix,
         "_builds/live/cluster_0000_0009_staged.seg",
-        b"old",
+        b"SEG2",
         Some(OLD_AGE),
     );
 
@@ -684,8 +684,8 @@ async fn four_shards_cross_call_pages_complete_and_reclaim_each_candidate() {
             &[LEGAL_DEAD],
         )
         .await;
-        let dead = write_object(&prefix, LEGAL_DEAD, b"old", Some(OLD_AGE));
-        let live = write_object(&prefix, CURRENT_HEAD, b"live", Some(OLD_AGE));
+        let dead = write_object(&prefix, LEGAL_DEAD, b"SEG2", Some(OLD_AGE));
+        let live = write_object(&prefix, CURRENT_HEAD, b"SEG2", Some(OLD_AGE));
         supersede_old_generations(&client, &prefix).await;
         shards.push((prefix, dead, live));
     }

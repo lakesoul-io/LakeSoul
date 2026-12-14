@@ -105,12 +105,17 @@ pub async fn delete_retired_vector_batch(
                     "retired object differs from its immutable catalog size"
                 ));
             }
-            // The durable registry fence, not the object's mtime, is the
-            // authority: retirement only happens after the old generation is
-            // superseded past the reader grace, the read leases are released,
-            // and the exact name is permanently tombstoned. Keeping a second
-            // mtime window here would reject a freshly re-uploaded copy of an
-            // already-retired name, which is exactly what must not survive.
+            // A fresh object at a retired name may be a legitimate writer that
+            // was already in flight when the name was retired, so the object
+            // grace still applies before physical deletion. The durable registry
+            // tombstone keeps the name fenced; a later pass deletes the object
+            // once it ages out.
+            let cutoff = chrono::DateTime::<chrono::Utc>::from(SystemTime::now() - grace);
+            if meta.last_modified > cutoff {
+                return Err(rootcause::report!(
+                    "retired vector object is still inside its object grace window"
+                ));
+            }
             // Do not delete a Native-like file even if its path is corrupted to
             // look like a vector segment. The immutable payload must be SEG2.
             if store.get_range(&key, 0..4).await?.as_ref() != b"SEG2" {
