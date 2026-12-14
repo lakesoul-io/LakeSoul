@@ -37,7 +37,9 @@ use datafusion::sql::sqlparser::ast::{
     TableConstraint, TimezoneInfo, UnaryOperator, Value, ViewColumnDef,
 };
 use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
+use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::parser::Parser;
+use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use datafusion_postgres::QueryHook;
 use datafusion_postgres::arrow_pg::datatypes::PG_VECTOR_KEY;
 use datafusion_postgres::datafusion_pg_catalog::sql::{
@@ -381,6 +383,118 @@ pub(crate) fn validate_schema_name(schema: &str) -> PgWireResult<()> {
         ));
     }
     validate_relation_name(schema)
+}
+
+/// Rewrite `ALTER TABLE [IF EXISTS] [ONLY] name SET SCHEMA schema`, which
+/// sqlparser 0.62 cannot parse, to `... SET (lakesoul_move_to_schema =
+/// '<schema>')`. The schema identifier is normalized here (unquoted names fold
+/// to lower case) and carried as a string literal; [`move_to_schema_option`]
+/// recognizes the option. Anything else is left to the parser.
+pub(crate) fn rewrite_move_to_schema(sql: &str) -> Option<String> {
+    // Only tokenize a statement that mentions SCHEMA; every statement
+    // passes through here.
+    if !sql
+        .as_bytes()
+        .windows(6)
+        .any(|window| window.eq_ignore_ascii_case(b"schema"))
+    {
+        return None;
+    }
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize().ok()?;
+    let tokens: Vec<Token> = tokens
+        .into_iter()
+        .filter(|token| !matches!(token, Token::Whitespace(_) | Token::EOF))
+        .collect();
+    let keyword = |token: &Token, expected: Keyword| matches!(token, Token::Word(word) if word.quote_style.is_none() && word.keyword == expected);
+    let mut position = 0;
+    let mut prefix = String::from("ALTER TABLE ");
+    if !keyword(tokens.get(position)?, Keyword::ALTER)
+        || !keyword(tokens.get(position + 1)?, Keyword::TABLE)
+    {
+        return None;
+    }
+    position += 2;
+    if keyword(tokens.get(position)?, Keyword::IF) {
+        if !keyword(tokens.get(position + 1)?, Keyword::EXISTS) {
+            return None;
+        }
+        prefix.push_str("IF EXISTS ");
+        position += 2;
+    }
+    if keyword(tokens.get(position)?, Keyword::ONLY) {
+        prefix.push_str("ONLY ");
+        position += 1;
+    }
+    // The table name: identifiers separated by periods.
+    let mut expect_ident = true;
+    while let Some(token) = tokens.get(position) {
+        match token {
+            Token::Word(word) if expect_ident => {
+                if word.quote_style.is_none() && word.keyword == Keyword::SET {
+                    break;
+                }
+                prefix.push_str(&token.to_string());
+            }
+            Token::Period if !expect_ident => prefix.push('.'),
+            _ => break,
+        }
+        expect_ident = !expect_ident;
+        position += 1;
+    }
+    if expect_ident
+        || !keyword(tokens.get(position)?, Keyword::SET)
+        || !keyword(tokens.get(position + 1)?, Keyword::SCHEMA)
+    {
+        return None;
+    }
+    position += 2;
+    let Token::Word(schema) = tokens.get(position)? else {
+        return None;
+    };
+    position += 1;
+    if tokens.get(position) == Some(&Token::SemiColon) {
+        position += 1;
+    }
+    if position != tokens.len() {
+        return None;
+    }
+    let schema = if schema.quote_style.is_some() {
+        schema.value.clone()
+    } else {
+        schema.value.to_ascii_lowercase()
+    };
+    let escaped = schema.replace('\'', "''");
+    Some(format!(
+        "{prefix} SET (lakesoul_move_to_schema = '{escaped}')"
+    ))
+}
+
+/// The reserved `ALTER TABLE ... SET (lakesoul_move_to_schema = '<schema>')`
+/// option produced by [`rewrite_move_to_schema`].
+fn move_to_schema_option(alter: &AlterTable) -> PgWireResult<Option<String>> {
+    let [AlterTableOperation::SetOptionsParens { options }] = alter.operations.as_slice()
+    else {
+        return Ok(None);
+    };
+    let [SqlOption::KeyValue { key, value }] = options.as_slice() else {
+        return Ok(None);
+    };
+    if !key.value.eq_ignore_ascii_case("lakesoul_move_to_schema") {
+        return Ok(None);
+    }
+    match value {
+        Expr::Value(value) => match &value.value {
+            Value::SingleQuotedString(schema) => Ok(Some(schema.clone())),
+            _ => Err(user_error(
+                INVALID_TABLE_DEFINITION,
+                "invalid SET SCHEMA target".to_string(),
+            )),
+        },
+        _ => Err(user_error(
+            INVALID_TABLE_DEFINITION,
+            "invalid SET SCHEMA target".to_string(),
+        )),
+    }
 }
 
 /// Relation names become `schema.table` keys and path segments.
@@ -1816,6 +1930,377 @@ impl DdlStatementHook {
         Ok(Response::Execution(Tag::new("DROP VIEW")))
     }
 
+    /// `ALTER TABLE <relation> SET SCHEMA <schema>` (rewritten to the
+    /// `lakesoul_move_to_schema` option by [`rewrite_move_to_schema`]).
+    /// Returns `None` for every other `ALTER TABLE`.
+    async fn move_relation_to_schema(
+        &self,
+        alter: &AlterTable,
+        context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+        client: &mut dyn HookClient,
+    ) -> PgWireResult<Option<Response>> {
+        let Some(new_schema) = move_to_schema_option(alter)? else {
+            return Ok(None);
+        };
+        validate_schema_name(&new_schema)?;
+        let Some(table) = self.lookup_target(&alter.name, context)? else {
+            if alter.if_exists {
+                crate::alter::notice(
+                    client,
+                    format!("relation \"{}\" does not exist, skipping", alter.name),
+                )
+                .await?;
+                return Ok(Some(Response::Execution(Tag::new("ALTER TABLE"))));
+            }
+            return Err(user_error(
+                UNDEFINED_TABLE,
+                format!("relation \"{}\" does not exist", alter.name),
+            ));
+        };
+        // The target schema must exist and be a real PG schema. A schema
+        // created in this block resolves through the pending overlay.
+        if self
+            .live_schema_entry(context, &new_schema)
+            .await?
+            .is_none()
+        {
+            return Err(user_error(
+                INVALID_SCHEMA_NAME,
+                format!("schema \"{new_schema}\" does not exist"),
+            ));
+        }
+        let views = self.views(context)?;
+        let key = table.qualified();
+        let pending_view = transaction.and_then(|transaction| {
+            transaction
+                .lock()
+                .as_ref()
+                .and_then(|state| state.catalog.view_info(&key))
+        });
+        let view_info = if pending_view.is_some() {
+            pending_view
+        } else {
+            views.refresh_info(&table.schema, &table.table).await
+        };
+        if let Some(info) = view_info {
+            self.move_view_to_schema(
+                &table,
+                info,
+                &new_schema,
+                context,
+                transaction,
+                &views,
+            )
+            .await?;
+        } else {
+            let exists = self
+                .schema_provider(context, &table.schema)?
+                .table(table.bare())
+                .await
+                .map_err(|error| PgWireError::ApiError(Box::new(error)))?
+                .is_some();
+            if !exists {
+                if alter.if_exists {
+                    crate::alter::notice(
+                        client,
+                        format!("relation \"{}\" does not exist, skipping", alter.name),
+                    )
+                    .await?;
+                    return Ok(Some(Response::Execution(Tag::new("ALTER TABLE"))));
+                }
+                return Err(user_error(
+                    UNDEFINED_TABLE,
+                    format!("relation \"{}\" does not exist", alter.name),
+                ));
+            }
+            self.move_table_to_schema(&table, &new_schema, context, transaction)
+                .await?;
+        }
+        Ok(Some(Response::Execution(Tag::new("ALTER TABLE"))))
+    }
+
+    /// Whether `schema.name` already names a relation in the target schema.
+    /// Staged creates/views and drops of the open block are folded in.
+    async fn relation_exists_for_move(
+        &self,
+        context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+        schema: &str,
+        name: &str,
+    ) -> PgWireResult<bool> {
+        let key = crate::ddl_transaction::pending_key(schema, name);
+        if let Some(transaction) = transaction {
+            let block = transaction.lock();
+            if let Some(state) = block.as_ref() {
+                if state.catalog.table(&key).is_some()
+                    || state.catalog.view(&key).is_some()
+                {
+                    return Ok(true);
+                }
+                if state.catalog.is_hidden(&key) || state.catalog.is_view_hidden(&key) {
+                    // Dropped earlier in this block; the name is free again.
+                    return Ok(false);
+                }
+            }
+        }
+        if crate::pg_index::index_catalog(context)
+            .is_some_and(|indexes| indexes.name_in_use(schema, name))
+        {
+            return Ok(true);
+        }
+        let table = self
+            .client
+            .get_table_info_by_schema_and_table_name(name, &self.database, schema)
+            .await
+            .map_err(|error| {
+                user_error(INTERNAL_ERROR, format!("reading table metadata: {error}"))
+            })?;
+        if table.is_some() {
+            return Ok(true);
+        }
+        let views = self
+            .client
+            .list_pg_views(&self.database)
+            .await
+            .map_err(|error| {
+                user_error(INTERNAL_ERROR, format!("reading view metadata: {error}"))
+            })?;
+        Ok(views.iter().any(|view| {
+            view.view_schema == schema && view.view_name.eq_ignore_ascii_case(name)
+        }))
+    }
+
+    async fn move_table_to_schema(
+        &self,
+        old: &PgName,
+        new_schema: &str,
+        context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+    ) -> PgWireResult<()> {
+        let old_key = old.qualified();
+        let new_key = PgName::new(new_schema, old.table.clone()).qualified();
+        let (pending_create, pending_info) = transaction.map_or((false, None), |tx| {
+            tx.lock().as_ref().map_or((false, None), |state| {
+                (
+                    state.ddl.creates.contains_key(&old_key),
+                    state.ddl.table_info(&old_key),
+                )
+            })
+        });
+        if !pending_create {
+            crate::acl::require_table_ddl(
+                context,
+                &self.database,
+                &old.schema,
+                old.bare(),
+            )?;
+        }
+        crate::acl::require_schema_create(context, &self.database, new_schema)?;
+        if old.schema == new_schema {
+            return Ok(());
+        }
+        if self
+            .relation_exists_for_move(context, transaction, new_schema, old.bare())
+            .await?
+        {
+            return Err(user_error(
+                DUPLICATE_TABLE,
+                format!("relation \"{new_key}\" already exists"),
+            ));
+        }
+        let provider = self
+            .schema_provider(context, &old.schema)?
+            .table(old.bare())
+            .await
+            .map_err(|error| PgWireError::ApiError(Box::new(error)))?
+            .ok_or_else(|| {
+                user_error(
+                    UNDEFINED_TABLE,
+                    format!("relation \"{old}\" does not exist"),
+                )
+            })?;
+        let provider_any: &dyn std::any::Any = provider.as_ref();
+        let Some(provider) = provider_any.downcast_ref::<LakeSoulTableProvider>() else {
+            return Err(feature_not_supported(format!(
+                "ALTER TABLE on \"{old}\" is not supported: it is a foreign \
+                 table, whose definition belongs to its remote server"
+            )));
+        };
+        let current = match pending_info {
+            Some(info) => info,
+            None => provider
+                .primary_table_info()
+                .await
+                .map_err(|error| crate::alter::publish_error(old.bare(), error))?,
+        };
+        let update = TableDefinitionUpdate {
+            pg_schema: Some(new_schema.to_string()),
+            ..Default::default()
+        };
+        let final_info = crate::ddl_transaction::apply_update(&current, &update);
+        if let Some(transaction) = transaction {
+            let options = LakeSoulProviderOptions::from_session(&context.state());
+            let rebuilt = provider
+                .with_pending_table_info(options, Arc::new(final_info.clone()))
+                .await
+                .map_err(|error| {
+                    user_error(
+                        INTERNAL_ERROR,
+                        format!(
+                            "rebuilding table \"{old}\" after SET SCHEMA failed: {error}"
+                        ),
+                    )
+                })?;
+            let mut block = transaction.lock();
+            let Some(state) = block.as_mut() else {
+                return Err(user_error(
+                    INTERNAL_ERROR,
+                    "the transaction block ended while SET SCHEMA was running"
+                        .to_string(),
+                ));
+            };
+            state.ddl.comments_changed |= crate::comment::table_has_comments(&current);
+            state
+                .ddl
+                .move_table(&old_key, &new_key, new_schema, current);
+            if pending_create && state.pending_acl.created.remove(&old_key) {
+                state.pending_acl.created.insert(new_key.clone());
+            }
+            state.catalog.hide(old_key);
+            state.catalog.register(new_key, Arc::new(rebuilt));
+        } else {
+            self.client
+                .alter_table_definition(&current, &update)
+                .await
+                .map_err(|error| match error {
+                    LakeSoulMetaDataError::AlreadyExists(message) => {
+                        user_error(DUPLICATE_TABLE, message)
+                    }
+                    LakeSoulMetaDataError::CommitConflict(message) => {
+                        user_error("40001", message)
+                    }
+                    LakeSoulMetaDataError::NotFound(message) => {
+                        user_error(UNDEFINED_TABLE, message)
+                    }
+                    other => user_error(
+                        INTERNAL_ERROR,
+                        format!("moving table \"{old}\": {other}"),
+                    ),
+                })?;
+            self.refresh_after_relation_move(context, old, new_schema, &final_info)
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn move_view_to_schema(
+        &self,
+        old: &PgName,
+        mut info: PgViewInfo,
+        new_schema: &str,
+        context: &SessionContext,
+        transaction: Option<&crate::transaction::SharedTransaction>,
+        views: &Arc<ViewCatalog>,
+    ) -> PgWireResult<()> {
+        self.require_view_ownership(&info, context)?;
+        crate::acl::require_schema_create(context, &self.database, new_schema)?;
+        if old.schema == new_schema {
+            return Ok(());
+        }
+        let new_key = PgName::new(new_schema, old.table.clone()).qualified();
+        if self
+            .relation_exists_for_move(context, transaction, new_schema, old.bare())
+            .await?
+        {
+            return Err(user_error(
+                DUPLICATE_TABLE,
+                format!("relation \"{new_key}\" already exists"),
+            ));
+        }
+        let old_key = old.qualified();
+        if let Some(transaction) = transaction {
+            let provider = views
+                .table(&old.schema, &old.table)
+                .or_else(|| {
+                    transaction
+                        .lock()
+                        .as_ref()
+                        .and_then(|state| state.catalog.view(&old_key))
+                })
+                .ok_or_else(|| {
+                    user_error(
+                        INTERNAL_ERROR,
+                        format!("the provider of view \"{old}\" is missing"),
+                    )
+                })?;
+            let mut block = transaction.lock();
+            let Some(state) = block.as_mut() else {
+                return Err(user_error(
+                    INTERNAL_ERROR,
+                    "the transaction block ended while SET SCHEMA was running"
+                        .to_string(),
+                ));
+            };
+            info.view_schema = new_schema.to_string();
+            state.ddl.views.push(PgViewChange::SetSchema {
+                view_id: info.view_id.clone(),
+                new_schema: new_schema.to_string(),
+            });
+            state.catalog.hide_view(old_key);
+            state.catalog.register_view(new_key, provider, info);
+        } else {
+            self.commit_view_changes(vec![PgViewChange::SetSchema {
+                view_id: info.view_id.clone(),
+                new_schema: new_schema.to_string(),
+            }])
+            .await?;
+            info.view_schema = new_schema.to_string();
+            if let Err(error) = views.load_all().await {
+                tracing::warn!(%error, "reloading views after SET SCHEMA failed");
+            }
+            if let Some(comments) = crate::comment::comment_catalog(context)
+                && let Err(error) = comments.refresh().await
+            {
+                tracing::warn!(%error, "reloading comments after SET SCHEMA failed");
+            }
+            if let Err(error) = self.catalog_snapshot.refresh().await {
+                tracing::warn!(%error, "catalog refresh after SET SCHEMA failed");
+            }
+        }
+        Ok(())
+    }
+
+    /// Refresh the session catalogs after a non-transactional relation move.
+    async fn refresh_after_relation_move(
+        &self,
+        context: &SessionContext,
+        old: &PgName,
+        new_schema: &str,
+        info: &TableInfo,
+    ) {
+        if let Err(error) = crate::catalog::refresh_pg_schemas(
+            context,
+            &self.database,
+            &self.catalog_snapshot,
+        )
+        .await
+        {
+            tracing::warn!(%error, "refreshing schemas after SET SCHEMA failed");
+        }
+        crate::catalog::refresh_pg_schema_tables(
+            context,
+            &self.database,
+            &[old.schema.as_str(), new_schema],
+        )
+        .await;
+        if old.schema == PUBLIC_SCHEMA || new_schema == PUBLIC_SCHEMA {
+            lakesoul_datafusion::catalog::invalidate_table(&self.database, old.bare());
+        }
+        self.remove_table_comments(context, old);
+        self.upsert_table_comments(context, info);
+    }
+
     /// Rename a view through `ALTER TABLE <view> RENAME TO <new>`. Returns
     /// `None` when the target is not a view, so the ordinary `ALTER TABLE`
     /// path can report its own refusal.
@@ -2603,40 +3088,68 @@ impl DdlStatementHook {
             .client
             .list_table_infos_by_schema(&self.database, &published_schema)
             .await?;
-        let mut views: Vec<PgViewInfo> = self
-            .client
-            .list_pg_views(&self.database)
-            .await?
-            .into_iter()
-            .filter(|view| view.view_schema == published_schema)
-            .collect();
         if published_schema != schema {
             for table in &mut tables {
                 table.pg_schema = schema.to_string();
             }
-            for view in &mut views {
-                view.view_schema = schema.to_string();
+        }
+        let stored_views: std::collections::BTreeMap<String, PgViewInfo> = self
+            .client
+            .list_pg_views(&self.database)
+            .await?
+            .into_iter()
+            .map(|view| (view.view_id.clone(), view))
+            .collect();
+        let stored_view_ids: std::collections::HashSet<String> =
+            stored_views.keys().cloned().collect();
+        let mut all_views = stored_views;
+        if published_schema != schema {
+            for view in all_views.values_mut() {
+                if view.view_schema == published_schema {
+                    view.view_schema = schema.to_string();
+                }
             }
         }
+        let views: Vec<PgViewInfo>;
         let mut created_tables = Vec::new();
         let mut created_views = Vec::new();
         if let Some(transaction) = transaction {
             let block = transaction.lock();
             if let Some(state) = block.as_ref() {
                 let prefix = format!("{schema}.");
+                // Fold staged drops, moves and replacements into the schema's
+                // final object set: a table moved out does not keep the
+                // schema dependent, and a table moved in does.
                 tables.retain(|table| {
                     !state
                         .ddl
                         .drops
-                        .contains_key(&format!("{schema}.{}", table.table_name))
+                        .values()
+                        .any(|drop| drop.table_id == table.table_id)
                 });
                 for table in &mut tables {
                     if let Some(alter) = state
                         .ddl
                         .alters
-                        .get(&format!("{schema}.{}", table.table_name))
+                        .values()
+                        .find(|alter| alter.expected.table_id == table.table_id)
                     {
-                        *table = alter.expected.clone();
+                        *table = alter.final_info.clone();
+                    }
+                }
+                tables.retain(|table| table.pg_schema == schema);
+                for alter in state.ddl.alters.values() {
+                    if alter.final_info.pg_schema == schema
+                        && !state
+                            .ddl
+                            .drops
+                            .values()
+                            .any(|drop| drop.table_id == alter.final_info.table_id)
+                        && !tables
+                            .iter()
+                            .any(|table| table.table_id == alter.final_info.table_id)
+                    {
+                        tables.push(alter.final_info.clone());
                     }
                 }
                 created_tables = state
@@ -2646,29 +3159,47 @@ impl DdlStatementHook {
                     .filter(|key| key.starts_with(&prefix))
                     .cloned()
                     .collect();
-                let published: std::collections::HashSet<String> =
-                    views.iter().map(|view| view.view_id.clone()).collect();
-                views.retain(|view| {
-                    !state.ddl.views.iter().any(|change| {
-                        matches!(
-                            change,
-                            PgViewChange::Drop { view_id } if view_id == &view.view_id
-                        )
-                    })
-                });
                 for change in &state.ddl.views {
                     match change {
-                        PgViewChange::Create(info) | PgViewChange::Replace(info)
-                            if info.view_schema == schema
-                                && !published.contains(&info.view_id) =>
-                        {
-                            created_views.push(info.view_id.clone());
+                        PgViewChange::Create(info) | PgViewChange::Replace(info) => {
+                            all_views.insert(info.view_id.clone(), info.clone());
                         }
-                        _ => {}
+                        PgViewChange::Rename { view_id, new_name } => {
+                            if let Some(view) = all_views.get_mut(view_id) {
+                                view.view_name = new_name.clone();
+                            }
+                        }
+                        PgViewChange::SetOwner { view_id, creator } => {
+                            if let Some(view) = all_views.get_mut(view_id) {
+                                view.creator = creator.clone();
+                            }
+                        }
+                        PgViewChange::SetSchema {
+                            view_id,
+                            new_schema,
+                        } => {
+                            if let Some(view) = all_views.get_mut(view_id) {
+                                view.view_schema = new_schema.clone();
+                            }
+                        }
+                        PgViewChange::Drop { view_id } => {
+                            all_views.remove(view_id);
+                        }
+                    }
+                }
+                for view in all_views.values() {
+                    if view.view_schema == schema
+                        && !stored_view_ids.contains(&view.view_id)
+                    {
+                        created_views.push(view.view_id.clone());
                     }
                 }
             }
         }
+        views = all_views
+            .into_values()
+            .filter(|view| view.view_schema == schema)
+            .collect();
         Ok(SchemaObjects {
             tables,
             views,
@@ -2743,6 +3274,7 @@ impl DdlStatementHook {
                 PgViewChange::Create(info) | PgViewChange::Replace(info) => &info.view_id,
                 PgViewChange::Rename { view_id, .. }
                 | PgViewChange::SetOwner { view_id, .. }
+                | PgViewChange::SetSchema { view_id, .. }
                 | PgViewChange::Drop { view_id } => view_id,
             };
             if created_views.contains(view_id.as_str()) {
@@ -3211,6 +3743,7 @@ impl DdlStatementHook {
         let update = TableDefinitionUpdate {
             schema: None,
             properties: Some(properties),
+            pg_schema: None,
         };
         self.apply_comment_update(
             &table,
@@ -3290,6 +3823,7 @@ impl DdlStatementHook {
         let update = TableDefinitionUpdate {
             schema: Some(schema_to_metadata_parts(&schema)),
             properties: None,
+            pg_schema: None,
         };
         self.apply_comment_update(
             &table,
@@ -3895,6 +4429,12 @@ impl DdlStatementHook {
                     format!("relation \"{}\" does not exist", alter.name),
                 ));
             };
+            if let Some(new_schema) = move_to_schema_option(alter)? {
+                validate_schema_name(&new_schema)?;
+                self.schema_provider(session_context, &table.schema)?;
+                self.schema_provider(session_context, &new_schema)?;
+                return Ok(());
+            }
             if let [AlterTableOperation::OwnerTo { new_owner }] =
                 alter.operations.as_slice()
             {
@@ -4218,28 +4758,40 @@ impl DdlStatementHook {
             },
             Statement::AlterTable(alter) => {
                 match self
-                    .change_owner(alter, session_context, block.as_ref())
+                    .move_relation_to_schema(
+                        alter,
+                        session_context,
+                        block.as_ref(),
+                        client,
+                    )
                     .await
                 {
                     Ok(Some(response)) => Ok(response),
                     Ok(None) => match self
-                        .rename_view(alter, session_context, block.as_ref())
+                        .change_owner(alter, session_context, block.as_ref())
                         .await
                     {
                         Ok(Some(response)) => Ok(response),
-                        Ok(None) => match &block {
-                            Some(transaction) => {
-                                self.alter_table_staged(
-                                    alter,
-                                    session_context,
-                                    client,
-                                    transaction,
-                                )
-                                .await
-                            }
-                            None => {
-                                self.alter_table(alter, session_context, client).await
-                            }
+                        Ok(None) => match self
+                            .rename_view(alter, session_context, block.as_ref())
+                            .await
+                        {
+                            Ok(Some(response)) => Ok(response),
+                            Ok(None) => match &block {
+                                Some(transaction) => {
+                                    self.alter_table_staged(
+                                        alter,
+                                        session_context,
+                                        client,
+                                        transaction,
+                                    )
+                                    .await
+                                }
+                                None => {
+                                    self.alter_table(alter, session_context, client).await
+                                }
+                            },
+                            Err(error) => Err(error),
                         },
                         Err(error) => Err(error),
                     },
@@ -5562,6 +6114,35 @@ mod index_type_tests {
             Statement::CreateTable(create) => create,
             other => panic!("{sql}: expected CREATE TABLE, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rewrites_alter_table_set_schema() {
+        for (sql, expected) in [
+            (
+                "ALTER TABLE marts.t SET SCHEMA archive",
+                "ALTER TABLE marts.t SET (lakesoul_move_to_schema = 'archive')",
+            ),
+            (
+                "ALTER TABLE IF EXISTS ONLY \"Marts\".\"T\" SET SCHEMA \"New\"",
+                "ALTER TABLE IF EXISTS ONLY \"Marts\".\"T\" SET (lakesoul_move_to_schema = 'New')",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_move_to_schema(sql).as_deref(),
+                Some(expected),
+                "{sql}"
+            );
+            let statement = Parser::parse_sql(&PostgreSqlDialect {}, expected)
+                .expect("rewritten statement parses")
+                .remove(0);
+            let Statement::AlterTable(alter) = statement else {
+                panic!("expected ALTER TABLE: {expected}");
+            };
+            assert!(move_to_schema_option(&alter).unwrap().is_some());
+        }
+        assert!(rewrite_move_to_schema("ALTER TABLE t ADD COLUMN c INT").is_none());
+        assert!(rewrite_move_to_schema("ALTER TABLE t SET (a = 1)").is_none());
     }
 
     #[test]

@@ -360,11 +360,44 @@ impl PgSession {
                     name,
                 );
             }
+            // A table moved out of `public` was cached under its old public
+            // name; invalidate that entry too.
+            if let Some(alter) = ddl.alters.get(key)
+                && lakesoul_metadata::pg_schema_of(&alter.expected) == "public"
+            {
+                lakesoul_datafusion::catalog::invalidate_table(
+                    &self.identity.database,
+                    &alter.expected.table_name,
+                );
+            }
         }
         let schemas_changed = !ddl.schemas.is_empty()
             || !ddl.schema_drops.is_empty()
             || ddl.public_comment.is_some();
         self.catalog_snapshot.refresh_after_write();
+        let moved_schemas: Vec<(&str, &str)> = ddl
+            .alters
+            .values()
+            .filter_map(|alter| {
+                let old = lakesoul_metadata::pg_schema_of(&alter.expected);
+                let new = lakesoul_metadata::pg_schema_of(&alter.final_info);
+                (old != new).then_some((old, new))
+            })
+            .collect();
+        if !moved_schemas.is_empty() {
+            let mut schemas: Vec<&str> = moved_schemas
+                .iter()
+                .flat_map(|(old, new)| [*old, *new])
+                .collect();
+            schemas.sort_unstable();
+            schemas.dedup();
+            crate::catalog::refresh_pg_schema_tables(
+                &self.context,
+                &self.identity.database,
+                &schemas,
+            )
+            .await;
+        }
         if schemas_changed {
             if let Some(catalog) = self
                 .context

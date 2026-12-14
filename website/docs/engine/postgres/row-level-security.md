@@ -381,7 +381,8 @@ administrator, or an explicit `GRANT CREATE ON SCHEMA` (once a schema has
 explicit grants, `USAGE` likewise comes from explicit rows, with the
 namespace privilege as the cap).
 `has_database_privilege` maps `CONNECT` and `TEMP` to namespace read and
-`CREATE` to namespace write. `psql \dn+` shows each schema's `nspacl`:
+`CREATE` to namespace write, reporting the explicit `GRANT`/`REVOKE ON
+DATABASE` namespace ACL or the implicit same-domain default. `psql \dn+` shows each schema's `nspacl`:
 the owner's implicit `UC` entry plus the explicit rows.
 
 `psql \dp` reads `pg_class.relacl` and shows every explicit table grant; when

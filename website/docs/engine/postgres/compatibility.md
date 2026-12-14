@@ -28,9 +28,9 @@ covered today.
 | Area | Statements |
 | --- | --- |
 | Queries | `SELECT` with joins, aggregates, windows, CTEs, `UNION`/`INTERSECT`/`EXCEPT`, subqueries |
-| DDL | `CREATE DATABASE [IF NOT EXISTS]` for LakeSoul namespaces, `CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION]`, `DROP SCHEMA [IF EXISTS] [CASCADE]`, `ALTER SCHEMA ... RENAME/OWNER TO`, `COMMENT ON SCHEMA`, `CREATE TABLE`, `CREATE TABLE AS`, session-local `CREATE TEMP TABLE [AS]`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW ... AS`, `DROP TABLE`/`DROP VIEW`, view rename, `ALTER TABLE` schema evolution (add/widen columns, `SET`/`RESET` supported options), `COMMENT ON TABLE/COLUMN`, `CREATE TABLE ... COMMENT`, `ADD COLUMN ... COMMENT`, `CREATE INDEX` for vector/text declarations, `DROP INDEX`, `REINDEX TABLE`/`REINDEX INDEX`, primary keys, `PARTITIONED BY`, `WITH (...)` |
+| DDL | `CREATE DATABASE [IF NOT EXISTS]` for LakeSoul namespaces, `CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION]`, `DROP SCHEMA [IF EXISTS] [CASCADE]`, `ALTER SCHEMA ... RENAME/OWNER TO`, `COMMENT ON SCHEMA`, `CREATE TABLE`, `CREATE TABLE AS`, session-local `CREATE TEMP TABLE [AS]`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW ... AS`, `DROP TABLE`/`DROP VIEW`, view rename, `ALTER TABLE ... SET SCHEMA`, `ALTER TABLE` schema evolution (add/widen columns, `SET`/`RESET` supported options), `COMMENT ON TABLE/COLUMN`, `CREATE TABLE ... COMMENT`, `ADD COLUMN ... COMMENT`, `CREATE INDEX` for vector/text declarations, `DROP INDEX`, `REINDEX TABLE`/`REINDEX INDEX`, primary keys, `PARTITIONED BY`, `WITH (...)` |
 | Writes | `INSERT ... VALUES` and `INSERT ... SELECT` (both with `RETURNING *`/column references), `COPY ... FROM STDIN` (TEXT, CSV and binary) and `COPY ... TO STDOUT` (TEXT, CSV and binary), `UPDATE` on primary-key tables (CDC writes a tombstone plus a new row version), the single-source equality form of `UPDATE ... FROM` that dbt snapshots use (other shapes are refused), `DELETE` (CDC tombstone, partition clear or partition rewrite) and `TRUNCATE` (including `PARTITION (...)`), `ON CONFLICT DO NOTHING`, general `ON CONFLICT ... DO UPDATE` (partial column lists, expressions and conflict `WHERE`) |
-| Security | Row-level security (`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`), `CREATE`/`ALTER`/`DROP POLICY`, column-level `GRANT`/`REVOKE`, `pg_policy`/`pg_policies`, `pg_class.relacl`, `information_schema.table_privileges`/`column_privileges` and the `has_*_privilege` functions; requires `--rbac` |
+| Security | Row-level security (`ENABLE`/`DISABLE`/`FORCE`/`NO FORCE`), `CREATE`/`ALTER`/`DROP POLICY`, table/column/schema/database `GRANT`/`REVOKE`, `pg_policy`/`pg_policies`, `pg_class.relacl`, `pg_namespace.nspacl`, `information_schema.table_privileges`/`column_privileges` and the `has_*_privilege` functions; requires `--rbac` |
 | Subscriptions | `CREATE SUBSCRIPTION`, `ALTER SUBSCRIPTION ... ENABLE/DISABLE`, `DROP SUBSCRIPTION` for logical replication into a LakeSoul CDC table |
 | Transactions | Autocommit and `READ COMMITTED`; `BEGIN`/`COMMIT`/`ROLLBACK` with deferred publication for LakeSoul writes |
 | Catalog | `pg_catalog`, `information_schema`, `psql \d`/`\dt`/`\l`/`\dn`, `pg_cursors`, `pg_settings`, `pg_roles`, `pg_description`, `pg_views`, `pg_get_viewdef`, `pg_index`, `pg_indexes`, `pg_get_indexdef`, psql `\di`/`\d` index sections, `current_database()`, `current_user`/`session_user`, `to_regtype`, `current_setting`/`set_config`, SQLAlchemy reflection through the `psycopg2` dialect |
@@ -153,6 +153,9 @@ These return SQLSTATE `0A000` rather than being silently ignored:
 - `COMMENT ON VIEW`
 - `GRANT`/`REVOKE ... ON SCHEMA public`; privileges other than `USAGE`,
   `CREATE` and `ALL` on a schema; a cross-domain `CREATE` grant
+- `GRANT`/`REVOKE ... ON DATABASE` for another database, a public-domain
+  database, a cross-domain grantee or `WITH GRANT OPTION`; privileges other
+  than `CONNECT`, `TEMPORARY`, `CREATE` and `ALL`
 - `SET LOCAL search_path` / `SET LOCAL SCHEMA`; use `SET search_path`, which
   applies to the rest of the connection
 - `STORED AS` / `LOCATION` in DDL (use `WITH (file_format = ...)`)

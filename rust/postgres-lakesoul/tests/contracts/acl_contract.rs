@@ -3261,6 +3261,274 @@ async fn schema_ownership_contract() -> Result<()> {
     .await
 }
 
+/// `GRANT`/`REVOKE ON DATABASE` maps onto the namespace ACL:
+/// CONNECT/TEMP -> ro, CREATE/ALL -> rw, matching has_database_privilege.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn database_acl_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let erin_token = h.token("erin", RBAC_TEAM_A)?;
+            let carol_token = h.token("carol", RBAC_TEAM_B)?;
+            let namespace = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            let pool = h.meta().pooled_client();
+            {
+                let guard = pool.lock().await;
+                let connection = guard.get(lakesoul_metadata::QueryType::RW).await?;
+                connection
+                    .execute(
+                        "update namespace set creator = 'alice' where namespace = $1::TEXT",
+                        &[&namespace],
+                    )
+                    .await?;
+            }
+            let alice =
+                connect_as(h, "db-acl-alice", &namespace, "alice", &alice_token).await?;
+            let bob = connect_as(h, "db-acl-bob-1", &namespace, "bob", &bob_token).await?;
+            let privileges = |client_database: &str| {
+                format!(
+                    "SELECT has_database_privilege('{client_database}', 'CONNECT'), \
+                            has_database_privilege('{client_database}', 'CREATE')"
+                )
+            };
+            let read = |conn: Client, sql: String| async move {
+                let row = conn.query_one(&sql, &[]).await?;
+                Ok::<_, anyhow::Error>((row.get::<_, bool>(0), row.get::<_, bool>(1)))
+            };
+            ensure!(
+                read(bob, privileges(&namespace)).await? == (true, true),
+                "same-domain users start with namespace rw"
+            );
+
+            alice
+                .batch_execute(&format!(
+                    "GRANT CONNECT ON DATABASE {namespace} TO bob"
+                ))
+                .await?;
+            let bob = connect_as(h, "db-acl-bob-2", &namespace, "bob", &bob_token).await?;
+            ensure!(
+                read(bob, privileges(&namespace)).await? == (true, false),
+                "CONNECT maps to namespace ro"
+            );
+
+            let bob = connect_as(h, "db-acl-bob-3", &namespace, "bob", &bob_token).await?;
+            let create_state = sqlstate(
+                &bob,
+                &format!("GRANT CONNECT ON DATABASE {namespace} TO erin"),
+            )
+            .await?;
+            ensure!(
+                create_state == "42501",
+                "a non-owner must not grant database privileges, got {create_state}"
+            );
+
+            alice
+                .batch_execute(&format!(
+                    "GRANT CREATE ON DATABASE {namespace} TO bob"
+                ))
+                .await?;
+            let bob = connect_as(h, "db-acl-bob-4", &namespace, "bob", &bob_token).await?;
+            ensure!(
+                read(bob, privileges(&namespace)).await? == (true, true),
+                "CREATE maps to namespace rw"
+            );
+
+            alice
+                .batch_execute(&format!(
+                    "REVOKE CREATE ON DATABASE {namespace} FROM bob"
+                ))
+                .await?;
+            let bob = connect_as(h, "db-acl-bob-5", &namespace, "bob", &bob_token).await?;
+            ensure!(
+                read(bob, privileges(&namespace)).await? == (true, false),
+                "REVOKE CREATE leaves read access"
+            );
+            alice
+                .batch_execute(&format!(
+                    "REVOKE CONNECT ON DATABASE {namespace} FROM bob"
+                ))
+                .await?;
+            ensure!(
+                connect_as(h, "db-acl-bob-6", &namespace, "bob", &bob_token)
+                    .await
+                    .is_err(),
+                "REVOKE CONNECT hides the namespace from the user"
+            );
+            {
+                let guard = pool.lock().await;
+                let connection = guard.get(lakesoul_metadata::QueryType::RO).await?;
+                let privilege: String = connection
+                    .query_one(
+                        "select privilege from namespace_acl \
+                         where namespace = $1::TEXT and grantee_kind = 'user' \
+                           and grantee_domain = $2::TEXT and grantee = 'bob'",
+                        &[&namespace, &RBAC_TEAM_A],
+                    )
+                    .await?
+                    .get(0);
+                ensure!(
+                    privilege == "none",
+                    "REVOKE CONNECT stores an explicit none, got {privilege}"
+                );
+            }
+            alice
+                .batch_execute(&format!(
+                    "GRANT ALL PRIVILEGES ON DATABASE {namespace} TO PUBLIC"
+                ))
+                .await?;
+            let erin =
+                connect_as(h, "db-acl-erin-1", &namespace, "erin", &erin_token).await?;
+            ensure!(
+                read(erin, privileges(&namespace)).await? == (true, true),
+                "PUBLIC grants every user of the database's domain"
+            );
+            // A user's explicit row wins over the domain-wide PUBLIC grant.
+            alice
+                .batch_execute(&format!(
+                    "GRANT CONNECT ON DATABASE {namespace} TO bob"
+                ))
+                .await?;
+            let bob = connect_as(h, "db-acl-bob-7", &namespace, "bob", &bob_token).await?;
+            ensure!(
+                read(bob, privileges(&namespace)).await? == (true, false),
+                "bob's explicit CONNECT row overrides PUBLIC rw"
+            );
+
+            // Refused forms.
+            ensure!(
+                sqlstate(
+                    &alice,
+                    &format!("GRANT SELECT ON DATABASE {namespace} TO bob")
+                )
+                .await?
+                    == "0A000",
+                "SELECT is not a database privilege"
+            );
+            ensure!(
+                sqlstate(&alice, "GRANT CONNECT ON DATABASE other_db TO bob").await?
+                    == "0A000",
+                "cross-database grants are refused"
+            );
+            ensure!(
+                sqlstate(
+                    &alice,
+                    &format!(
+                        "GRANT CONNECT ON DATABASE {namespace} TO {RBAC_TEAM_B}.carol"
+                    )
+                )
+                .await?
+                    == "0A000",
+                "a cross-domain database grant is refused"
+            );
+            ensure!(
+                sqlstate(
+                    &alice,
+                    &format!(
+                        "GRANT CONNECT ON DATABASE {namespace} TO bob WITH GRANT OPTION"
+                    )
+                )
+                .await?
+                    == "0A000",
+                "database grants have no grant option"
+            );
+            alice.simple_query("BEGIN").await?;
+            ensure!(
+                sqlstate(
+                    &alice,
+                    &format!("GRANT CONNECT ON DATABASE {namespace} TO bob")
+                )
+                .await?
+                    == "0A000",
+                "database grants run outside transaction blocks"
+            );
+            alice.simple_query("ROLLBACK").await?;
+            let _ = carol_token;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// `ALTER TABLE ... SET SCHEMA` requires table ownership and CREATE on the
+/// target schema.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relation_set_schema_acl_contract() -> Result<()> {
+    support::run_rbac_suite(|h| {
+        Box::pin(async move {
+            let alice_token = h.token("alice", RBAC_TEAM_A)?;
+            let bob_token = h.token("bob", RBAC_TEAM_A)?;
+            let namespace = h.namespace_of(RBAC_TEAM_A)?.to_string();
+            let schema_a = format!("move_acl_a_{}", uuid::Uuid::new_v4().simple());
+            let schema_b = format!("move_acl_b_{}", uuid::Uuid::new_v4().simple());
+            let schema_c = format!("move_acl_c_{}", uuid::Uuid::new_v4().simple());
+            let alice =
+                connect_as(h, "set-schema-alice", &namespace, "alice", &alice_token)
+                    .await?;
+            for schema in [&schema_a, &schema_b, &schema_c] {
+                alice
+                    .batch_execute(&format!("CREATE SCHEMA {schema}"))
+                    .await?;
+            }
+            alice
+                .batch_execute(&format!("CREATE TABLE {schema_a}.t (id INT)"))
+                .await?;
+            alice
+                .batch_execute(&format!("CREATE TABLE {schema_c}.t (id INT)"))
+                .await?;
+
+            let bob =
+                connect_as(h, "set-schema-bob-1", &namespace, "bob", &bob_token).await?;
+            ensure!(
+                sqlstate(
+                    &bob,
+                    &format!("ALTER TABLE {schema_a}.t SET SCHEMA {schema_b}")
+                )
+                .await?
+                    == "42501",
+                "a non-owner cannot move another user's table"
+            );
+
+            // Bob owns his own table; moving it needs CREATE on the target.
+            let bob_schema = format!("bob_move_{}", uuid::Uuid::new_v4().simple());
+            bob.batch_execute(&format!("CREATE SCHEMA {bob_schema}"))
+                .await?;
+            bob.batch_execute(&format!("CREATE TABLE {bob_schema}.mine (id INT)"))
+                .await?;
+            ensure!(
+                sqlstate(
+                    &bob,
+                    &format!("ALTER TABLE {bob_schema}.mine SET SCHEMA {schema_b}")
+                )
+                .await?
+                    == "42501",
+                "moving needs CREATE on the target schema"
+            );
+            alice
+                .batch_execute(&format!("GRANT CREATE ON SCHEMA {schema_b} TO bob"))
+                .await?;
+            bob.batch_execute(&format!(
+                "ALTER TABLE {bob_schema}.mine SET SCHEMA {schema_b}"
+            ))
+            .await?;
+            // The source schema is now empty and owned by bob.
+            bob.batch_execute(&format!("CREATE TABLE {bob_schema}.mine2 (id INT)"))
+                .await?;
+            ensure!(
+                sqlstate(
+                    &bob,
+                    &format!("ALTER TABLE {bob_schema}.mine2 SET SCHEMA {schema_a}")
+                )
+                .await?
+                    == "42501",
+                "moving into a schema without CREATE stays refused"
+            );
+            Ok(())
+        })
+    })
+    .await
+}
+
 /// Explicit `GRANT`/`REVOKE ON SCHEMA`: legacy default until the first grant
 /// materializes it, then USAGE/CREATE come from `pg.schema_acl` rows (with
 /// WITH GRANT OPTION delegation), while namespace privilege stays the cap.

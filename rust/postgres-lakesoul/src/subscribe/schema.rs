@@ -500,6 +500,7 @@ pub(crate) async fn publish_evolved_schema(
             &TableDefinitionUpdate {
                 schema: Some(schema_to_metadata_parts(schema)),
                 properties: None,
+                pg_schema: None,
             },
         )
         .await

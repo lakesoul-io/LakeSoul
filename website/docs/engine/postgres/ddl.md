@@ -181,6 +181,23 @@ or rename it. `ALTER TABLE ... OWNER TO` transfers a table or view to another
 enabled user of its domain; the current owner or a space administrator performs
 the transfer.
 
+A table or view can move between schemas with
+`ALTER TABLE <relation> SET SCHEMA <schema>` (or the same statement on a
+view):
+
+```sql
+ALTER TABLE orders SET SCHEMA analytics;
+ALTER TABLE analytics.high_orders SET SCHEMA marts;
+```
+
+The relation owner (or a space administrator of its domain) and `CREATE` on
+the target schema are required. The target schema must exist and must not
+already contain a relation with that name; missing relations follow
+`IF EXISTS`. The physical data path does not change, matching PostgreSQL's
+rename-only semantics. Moving between `public` and a custom schema also
+updates which engines can see the table (`public` is shared with
+Spark/Flink), and the move participates in transaction blocks.
+
 ## DROP TABLE
 
 ```sql

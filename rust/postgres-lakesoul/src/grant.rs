@@ -29,8 +29,8 @@ use datafusion_postgres::QueryHook;
 use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire;
 use lakesoul_metadata::acl::{
-    AclChange, AclGranteeKind, AclRevokeScope, ColumnPrivilegeKind, Privilege,
-    SchemaAccess, SchemaAclChange, TableAccess,
+    AclChange, AclGranteeKind, AclRevokeScope, ColumnPrivilegeKind, NamespaceAclChange,
+    Privilege, SchemaAccess, SchemaAclChange, TableAccess,
 };
 use lakesoul_metadata::{LakeSoulMetaDataError, MetaDataClientRef};
 use pgwire::api::ClientInfo;
@@ -78,6 +78,8 @@ enum Target {
     AllTablesInSchema(Vec<String>),
     /// `ON SCHEMA ...`: schema names in the statement's database.
     Schemas(Vec<String>),
+    /// `ON DATABASE ...`: database names in the statement.
+    Databases(Vec<String>),
 }
 
 /// A grantee as written in SQL, before the table's domain is known.
@@ -122,6 +124,8 @@ struct ParsedAcl {
     schema_usage: bool,
     /// `ON SCHEMA` only: CREATE was named.
     schema_create: bool,
+    /// `ON DATABASE` only: the mapped namespace privilege action.
+    database: Option<AclAction>,
     target: Target,
     grantees: Vec<GranteeSpec>,
     /// `WITH GRANT OPTION` on a GRANT.
@@ -362,6 +366,11 @@ impl AclStatementHook {
                 .execute_schemas(parsed, session_context, client, &acl, &session_domain)
                 .await;
         }
+        if matches!(parsed.target, Target::Databases(_)) {
+            return self
+                .execute_databases(parsed, session_context, client, &acl, &session_domain)
+                .await;
+        }
         if let Target::AllTablesInSchema(schemas) = &parsed.target {
             for schema in schemas {
                 crate::ddl::schema_for(session_context, &self.namespace, schema)?;
@@ -370,8 +379,9 @@ impl AclStatementHook {
         let tables = match &parsed.target {
             Target::Tables(names) => self.resolve_named(&acl, names).await?,
             Target::AllTablesInSchema(schemas) => self.resolve_all(&acl, schemas).await?,
-            // Handled by the early return above.
+            // Handled by the early returns above.
             Target::Schemas(_) => unreachable!("schema grants use execute_schemas"),
+            Target::Databases(_) => unreachable!("database grants use execute_databases"),
         };
         // A delegated grantor acts as the effective user after SET ROLE. The
         // owner/space-admin bypass still requires the token to act in the
@@ -479,6 +489,103 @@ impl AclStatementHook {
                 Ok(false) => {}
                 Err(error) => tracing::warn!(
                     "refreshing schema ACLs after {} failed: {error}",
+                    parsed.verb()
+                ),
+            }
+        }
+        Ok(Response::Execution(Tag::new(parsed.verb())))
+    }
+
+    /// `GRANT`/`REVOKE ... ON DATABASE ...`: the database ACL is the
+    /// namespace ACL (`CREATE`/`ALL` -> `rw`, `CONNECT`/`TEMP` -> `ro`).
+    async fn execute_databases(
+        &self,
+        parsed: ParsedAcl,
+        session_context: &SessionContext,
+        client: &mut dyn HookClient,
+        acl: &PgAclSession,
+        session_domain: &str,
+    ) -> PgWireResult<Response> {
+        let Target::Databases(names) = &parsed.target else {
+            unreachable!("execute_databases target");
+        };
+        for name in names {
+            if name != &self.namespace {
+                return Err(feature_not_supported(
+                    "cross-database GRANT/REVOKE is not supported: a connection \
+                     addresses exactly one database"
+                        .to_string(),
+                ));
+            }
+        }
+        let view = acl.view();
+        let Some(access) = view.namespace_access(&self.namespace) else {
+            return Err(user_error(
+                "3D000",
+                format!("database \"{}\" does not exist", self.namespace),
+            ));
+        };
+        let database_domain = access.domain.clone();
+        if matches!(database_domain.as_str(), "public" | "lake-public") {
+            return Err(feature_not_supported(format!(
+                "database \"{}\" is open and takes no ACL",
+                self.namespace
+            )));
+        }
+        if !((access.owner || access.admin) && database_domain == session_domain) {
+            return Err(user_error(
+                INSUFFICIENT_PRIVILEGE,
+                format!("permission denied for database {}", self.namespace),
+            ));
+        }
+        if parsed.grant_option {
+            return Err(feature_not_supported(
+                "WITH GRANT OPTION is not supported for database grants".to_string(),
+            ));
+        }
+        if parsed.grant_option_only {
+            return Err(feature_not_supported(
+                "REVOKE GRANT OPTION FOR is not supported for database grants"
+                    .to_string(),
+            ));
+        }
+        let Some(action) = parsed.database else {
+            return Err(feature_not_supported(
+                "GRANT/REVOKE ON DATABASE requires CONNECT, TEMPORARY, CREATE or ALL"
+                    .to_string(),
+            ));
+        };
+        let actor = crate::policy_rules::policy_session(session_context)
+            .map(|policy| policy.current_user())
+            .unwrap_or_else(|| self.user.clone());
+        let roles = crate::policy_rules::policy_session(session_context)
+            .map(|policy| policy.roles())
+            .unwrap_or_default();
+        let changes = build_namespace_changes(
+            &parsed.grantees,
+            action,
+            &access,
+            &actor,
+            roles.as_ref(),
+        )?;
+        self.client
+            .apply_namespace_acl_changes(&changes)
+            .await
+            .map_err(|error| match error {
+                LakeSoulMetaDataError::PermissionDenied(message) => {
+                    user_error(INSUFFICIENT_PRIVILEGE, message)
+                }
+                LakeSoulMetaDataError::NotFound(message) => user_error("3D000", message),
+                other => {
+                    user_error("XX000", format!("updating database ACLs failed: {other}"))
+                }
+            })?;
+        if let Some(session) = client.session_extensions().get::<ConnectionSession>() {
+            match session.session.refresh_acl_now().await {
+                Ok(true) => session.settings.bump(),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
+                    "refreshing database ACLs after {} failed: {error}",
                     parsed.verb()
                 ),
             }
@@ -951,6 +1058,22 @@ fn parse_grant(
             "AS GRANTOR, GRANTED BY and CURRENT GRANTS are not supported".to_string(),
         ));
     }
+    if matches!(grant.objects.as_ref(), Some(GrantObjects::Databases(_))) {
+        let database_action = database_privileges(&grant.privileges, true)?;
+        return Ok(ParsedAcl {
+            grant: true,
+            table: None,
+            columns: Vec::new(),
+            schema_usage: false,
+            schema_create: false,
+            database: Some(database_action),
+            target: parse_targets(grant.objects.as_ref(), database, context)?,
+            grantees: parse_grantees(&grant.grantees)?,
+            grant_option: grant.with_grant_option,
+            grant_option_only: false,
+            cascade: false,
+        });
+    }
     if matches!(grant.objects.as_ref(), Some(GrantObjects::Schemas(_))) {
         let (schema_usage, schema_create) =
             schema_privileges(&grant.privileges, "GRANT")?;
@@ -960,6 +1083,7 @@ fn parse_grant(
             columns: Vec::new(),
             schema_usage,
             schema_create,
+            database: None,
             target: parse_targets(grant.objects.as_ref(), database, context)?,
             grantees: parse_grantees(&grant.grantees)?,
             grant_option: grant.with_grant_option,
@@ -974,6 +1098,7 @@ fn parse_grant(
         columns,
         schema_usage: false,
         schema_create: false,
+        database: None,
         target: parse_targets(grant.objects.as_ref(), database, context)?,
         grantees: parse_grantees(&grant.grantees)?,
         grant_option: grant.with_grant_option,
@@ -996,6 +1121,25 @@ fn parse_revoke(
         }
         None => false,
     };
+    if matches!(revoke.objects.as_ref(), Some(GrantObjects::Databases(_))) {
+        let database_action = database_privileges(&revoke.privileges, false)?;
+        return Ok(ParsedAcl {
+            grant: false,
+            table: None,
+            columns: Vec::new(),
+            schema_usage: false,
+            schema_create: false,
+            database: Some(database_action),
+            target: parse_targets(revoke.objects.as_ref(), database, context)?,
+            grantees: parse_grantees(&revoke.grantees)?,
+            grant_option: false,
+            grant_option_only,
+            cascade: matches!(
+                revoke.cascade,
+                Some(datafusion::sql::sqlparser::ast::CascadeOption::Cascade)
+            ),
+        });
+    }
     if matches!(revoke.objects.as_ref(), Some(GrantObjects::Schemas(_))) {
         let (schema_usage, schema_create) =
             schema_privileges(&revoke.privileges, "REVOKE")?;
@@ -1005,6 +1149,7 @@ fn parse_revoke(
             columns: Vec::new(),
             schema_usage,
             schema_create,
+            database: None,
             target: parse_targets(revoke.objects.as_ref(), database, context)?,
             grantees: parse_grantees(&revoke.grantees)?,
             grant_option: false,
@@ -1022,6 +1167,7 @@ fn parse_revoke(
         columns,
         schema_usage: false,
         schema_create: false,
+        database: None,
         target: parse_targets(revoke.objects.as_ref(), database, context)?,
         grantees: parse_grantees(&revoke.grantees)?,
         grant_option: false,
@@ -1040,6 +1186,50 @@ fn column_names(columns: &[Ident]) -> PgWireResult<Vec<String>> {
         ));
     }
     columns.iter().map(normalize_column_ident).collect()
+}
+
+/// `CONNECT`/`TEMPORARY`/`CREATE`/`ALL` for an `ON DATABASE` statement.
+/// `CONNECT` and `TEMPORARY` map to namespace read (`ro`), `CREATE` and `ALL`
+/// to namespace write (`rw`), matching `has_database_privilege`.
+fn database_privileges(privileges: &Privileges, grant: bool) -> PgWireResult<AclAction> {
+    let mut read = false;
+    let mut write = false;
+    let mut all = false;
+    match privileges {
+        Privileges::All { .. } => all = true,
+        Privileges::Actions(actions) => {
+            for action in actions {
+                match action {
+                    Action::Connect | Action::Temporary => read = true,
+                    Action::Create { .. } => write = true,
+                    other => {
+                        return Err(feature_not_supported(format!(
+                            "GRANT/REVOKE ON DATABASE supports only CONNECT, \
+                             TEMPORARY, CREATE or ALL; privilege {other} is not \
+                             a database privilege"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    if !read && !write && !all {
+        return Err(feature_not_supported(
+            "GRANT/REVOKE ON DATABASE requires CONNECT, TEMPORARY, CREATE or ALL"
+                .to_string(),
+        ));
+    }
+    if grant {
+        Ok(AclAction::Grant(if write || all {
+            Privilege::Write
+        } else {
+            Privilege::Read
+        }))
+    } else if all || read {
+        Ok(AclAction::Revoke(AclRevokeScope::All))
+    } else {
+        Ok(AclAction::Revoke(AclRevokeScope::Write))
+    }
 }
 
 /// USAGE/CREATE/ALL for an `ON SCHEMA` statement. Returns `(usage, create)`.
@@ -1280,9 +1470,33 @@ fn parse_targets(
             }
             Ok(Target::Schemas(parsed))
         }
+        GrantObjects::Databases(names) => {
+            let mut parsed = Vec::with_capacity(names.len());
+            for database in names {
+                match name_parts(database)?.as_slice() {
+                    [database] => {
+                        if !parsed.iter().any(|existing| existing == database) {
+                            parsed.push(database.clone());
+                        }
+                    }
+                    _ => {
+                        return Err(feature_not_supported(
+                            "GRANT/REVOKE ON DATABASE accepts one database name"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            if parsed.is_empty() {
+                return Err(feature_not_supported(
+                    "GRANT/REVOKE requires at least one database".to_string(),
+                ));
+            }
+            Ok(Target::Databases(parsed))
+        }
         _ => Err(feature_not_supported(
-            "only tables, ALL TABLES IN SCHEMA <schema> and SCHEMA <schema> \
-             are supported"
+            "only tables, ALL TABLES IN SCHEMA <schema>, SCHEMA <schema> and \
+             DATABASE <database> are supported"
                 .to_string(),
         )),
     }
@@ -1507,6 +1721,54 @@ fn require_visible(
         )));
     }
     Ok(access)
+}
+
+fn build_namespace_changes(
+    grantees: &[GranteeSpec],
+    action: AclAction,
+    access: &lakesoul_metadata::acl::NamespaceAccess,
+    granted_by: &str,
+    roles: &crate::role_catalog::RoleDirectory,
+) -> PgWireResult<Vec<NamespaceAclChange>> {
+    let mut changes = Vec::with_capacity(grantees.len());
+    for grantee in grantees {
+        let (mut grantee_kind, mut grantee_domain, grantee_name) =
+            grantee.resolve(&access.domain);
+        if grantee_domain != access.domain {
+            return Err(feature_not_supported(
+                "a database grant must be in the database's own domain; \
+                 use a role or a bare user name"
+                    .to_string(),
+            ));
+        }
+        if grantee_kind == AclGranteeKind::User
+            && roles
+                .role_by_name(&grantee_name)
+                .is_some_and(|role| !role.can_login)
+        {
+            grantee_kind = AclGranteeKind::Group;
+            grantee_domain = access.domain.clone();
+        }
+        match action {
+            AclAction::Grant(privilege) => changes.push(NamespaceAclChange::Grant {
+                namespace: access.namespace.clone(),
+                grantee_domain,
+                grantee_kind,
+                grantee: grantee_name,
+                privilege,
+                granted_by: granted_by.to_string(),
+            }),
+            AclAction::Revoke(scope) => changes.push(NamespaceAclChange::Revoke {
+                namespace: access.namespace.clone(),
+                grantee_domain,
+                grantee_kind,
+                grantee: grantee_name,
+                scope,
+                granted_by: granted_by.to_string(),
+            }),
+        }
+    }
+    Ok(changes)
 }
 
 fn build_schema_changes(
@@ -1887,6 +2149,48 @@ mod tests {
         let parsed =
             parse_acl_test("GRANT SELECT ON SCHEMA marts TO bob").expect("grant");
         assert!(parsed.is_err(), "SELECT is not a schema privilege");
+    }
+
+    #[test]
+    fn parses_database_privileges() {
+        let parsed = parse_acl_test("GRANT CONNECT ON DATABASE db TO bob")
+            .expect("grant")
+            .expect("valid");
+        assert!(matches!(
+            parsed.database,
+            Some(AclAction::Grant(Privilege::Read))
+        ));
+        assert!(matches!(
+            parsed.target,
+            Target::Databases(ref names) if names == &["db".to_string()]
+        ));
+
+        let parsed = parse_acl_test("GRANT CREATE, TEMPORARY ON DATABASE db TO bob")
+            .expect("grant")
+            .expect("valid");
+        assert!(matches!(
+            parsed.database,
+            Some(AclAction::Grant(Privilege::Write))
+        ));
+
+        let parsed = parse_acl_test("REVOKE ALL PRIVILEGES ON DATABASE db FROM bob")
+            .expect("revoke")
+            .expect("valid");
+        assert!(matches!(
+            parsed.database,
+            Some(AclAction::Revoke(AclRevokeScope::All))
+        ));
+
+        let parsed = parse_acl_test("REVOKE CREATE ON DATABASE db FROM bob")
+            .expect("revoke")
+            .expect("valid");
+        assert!(matches!(
+            parsed.database,
+            Some(AclAction::Revoke(AclRevokeScope::Write))
+        ));
+
+        let parsed = parse_acl_test("GRANT SELECT ON DATABASE db TO bob").expect("grant");
+        assert!(parsed.is_err(), "SELECT is not a database privilege");
     }
 
     #[test]

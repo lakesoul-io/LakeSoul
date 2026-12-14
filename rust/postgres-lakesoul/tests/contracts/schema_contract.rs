@@ -671,6 +671,221 @@ async fn schema_qualified_reads(h: &Harness) -> Result<()> {
     Ok(())
 }
 
+/// `ALTER TABLE ... SET SCHEMA`: moves a table or view between schemas,
+/// keeps the physical table path, updates `table_name_id` at the public
+/// boundary, refuses conflicts/missing targets, and participates in
+/// transaction blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn table_set_schema_contract() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            command(h, "CREATE SCHEMA set_a").await?;
+            command(h, "CREATE SCHEMA set_b").await?;
+            command(h, "CREATE SCHEMA set_c").await?;
+            command(h, "CREATE SCHEMA set_src").await?;
+            command(h, "CREATE SCHEMA set_dst").await?;
+            command(
+                h,
+                "CREATE TABLE set_a.t (id BIGINT NOT NULL PRIMARY KEY, val TEXT)",
+            )
+            .await?;
+            command(h, "INSERT INTO set_a.t VALUES (1, 'kept')").await?;
+            let before = h
+                .meta()
+                .get_table_info_by_schema_and_table_name("t", &h.lake_namespace, "set_a")
+                .await?
+                .context("set_a.t metadata")?;
+
+            command(h, "ALTER TABLE set_a.t SET SCHEMA set_b").await?;
+            ensure_eq!(
+                text(&h.lake, "SELECT val FROM set_b.t WHERE id = 1").await?,
+                "kept",
+                "the moved table keeps its rows"
+            );
+            expect_sqlstate(
+                h,
+                "SELECT count(*) FROM set_a.t",
+                "42P01",
+                "the old schema must no longer resolve the table",
+            )
+            .await?;
+            let moved = h
+                .meta()
+                .get_table_info_by_schema_and_table_name("t", &h.lake_namespace, "set_b")
+                .await?
+                .context("set_b.t metadata")?;
+            ensure_eq!(moved.pg_schema, "set_b", "metadata schema follows");
+            ensure_eq!(
+                moved.table_path,
+                before.table_path,
+                "SET SCHEMA must not move the physical data path"
+            );
+
+            // Crossing the public boundary updates table_name_id so the
+            // other engines see (or stop seeing) the table.
+            command(h, "ALTER TABLE set_b.t SET SCHEMA public").await?;
+            ensure_eq!(
+                text(&h.lake, "SELECT val FROM t WHERE id = 1").await?,
+                "kept",
+                "the table resolves in public"
+            );
+            let public_info = h
+                .meta()
+                .get_table_info_by_schema_and_table_name("t", &h.lake_namespace, "public")
+                .await?
+                .context("public t metadata")?;
+            ensure_eq!(
+                lakesoul_metadata::pg_schema_of(&public_info),
+                "public",
+                "public schema recorded"
+            );
+            command(h, "ALTER TABLE t SET SCHEMA set_b").await?;
+            expect_sqlstate(h, "SELECT count(*) FROM t", "42P01", "public lost t")
+                .await?;
+            let pool = h.meta().pooled_client();
+            let guard = pool.lock().await;
+            let connection = guard.get(lakesoul_metadata::QueryType::RO).await?;
+            let name_rows: i64 = connection
+                .query_one(
+                    "select count(*) from table_name_id \
+                     where table_id = $1::TEXT and table_namespace = $2::TEXT",
+                    &[&public_info.table_id, &h.lake_namespace],
+                )
+                .await?
+                .get(0);
+            ensure_eq!(
+                name_rows,
+                0,
+                "a table moved out of public leaves table_name_id"
+            );
+            drop(connection);
+            drop(guard);
+
+            // Views move the same way, including one created in the block.
+            command(h, "CREATE VIEW set_c.v AS SELECT 1 AS x").await?;
+            command(h, "ALTER TABLE set_c.v SET SCHEMA set_b").await?;
+            ensure_eq!(
+                scalar(&h.lake, "SELECT x FROM set_b.v").await?,
+                1,
+                "the moved view resolves in its new schema"
+            );
+            expect_sqlstate(
+                h,
+                "SELECT x FROM set_c.v",
+                "42P01",
+                "the old schema lost the view",
+            )
+            .await?;
+            command(h, "BEGIN").await?;
+            command(h, "CREATE VIEW set_c.v2 AS SELECT 2 AS y").await?;
+            command(h, "ALTER TABLE set_c.v2 SET SCHEMA set_b").await?;
+            ensure_eq!(
+                scalar(&h.lake, "SELECT y FROM set_b.v2").await?,
+                2,
+                "a view created and moved in one block is visible in-block"
+            );
+            command(h, "COMMIT").await?;
+            ensure_eq!(
+                scalar(&h.lake, "SELECT y FROM set_b.v2").await?,
+                2,
+                "the view created and moved in a block survives COMMIT"
+            );
+            expect_sqlstate(
+                h,
+                "SELECT y FROM set_c.v2",
+                "42P01",
+                "the created view did not stay in its old schema",
+            )
+            .await?;
+
+            // Name conflicts and missing objects.
+            command(h, "CREATE TABLE set_a.src (id INT)").await?;
+            command(h, "INSERT INTO set_a.src VALUES (1)").await?;
+            command(h, "CREATE TABLE set_b.src (id INT)").await?;
+            expect_sqlstate(
+                h,
+                "ALTER TABLE set_a.src SET SCHEMA set_b",
+                "42P07",
+                "a relation with the target name must refuse the move",
+            )
+            .await?;
+            ensure_eq!(
+                scalar(&h.lake, "SELECT count(*) FROM set_a.src").await?,
+                1,
+                "the refused move leaves the source table in place"
+            );
+            expect_sqlstate(
+                h,
+                "ALTER TABLE set_a.src SET SCHEMA no_such_schema",
+                "3F000",
+                "the target schema must exist",
+            )
+            .await?;
+            expect_sqlstate(
+                h,
+                "ALTER TABLE no_such_rel SET SCHEMA set_b",
+                "42P01",
+                "a missing relation is 42P01",
+            )
+            .await?;
+            command(h, "ALTER TABLE IF EXISTS no_such_rel SET SCHEMA set_b").await?;
+
+            // Transaction blocks: invisible to peers until COMMIT, ROLLBACK
+            // restores the original location, and a committed move can empty
+            // its source schema for DROP SCHEMA in the same block.
+            let peer = h.connect_lake().await?;
+            command(h, "BEGIN").await?;
+            command(h, "ALTER TABLE set_b.t SET SCHEMA set_a").await?;
+            ensure_eq!(
+                text(&h.lake, "SELECT val FROM set_a.t WHERE id = 1").await?,
+                "kept",
+                "the block sees its staged move"
+            );
+            ensure_eq!(
+                scalar(&peer, "SELECT count(*) FROM set_b.t").await?,
+                1,
+                "a peer keeps seeing the old location before COMMIT"
+            );
+            command(h, "ROLLBACK").await?;
+            ensure_eq!(
+                text(&h.lake, "SELECT val FROM set_b.t WHERE id = 1").await?,
+                "kept",
+                "ROLLBACK restores the old location"
+            );
+            expect_sqlstate(
+                h,
+                "SELECT count(*) FROM set_a.t",
+                "42P01",
+                "ROLLBACK removes the staged location",
+            )
+            .await?;
+
+            command(h, "CREATE TABLE set_src.x (id BIGINT NOT NULL PRIMARY KEY)").await?;
+            command(h, "INSERT INTO set_src.x VALUES (7)").await?;
+            command(h, "BEGIN").await?;
+            command(h, "ALTER TABLE set_src.x SET SCHEMA set_dst").await?;
+            command(h, "DROP SCHEMA set_src").await?;
+            command(h, "COMMIT").await?;
+            ensure_eq!(
+                scalar(&h.lake, "SELECT count(*) FROM set_dst.x").await?,
+                1,
+                "the table moved out before its source schema was dropped"
+            );
+            ensure_eq!(
+                scalar(
+                    &h.lake,
+                    "SELECT count(*) FROM pg_namespace WHERE nspname = 'set_src'"
+                )
+                .await?,
+                0,
+                "the emptied source schema was dropped"
+            );
+            Ok(())
+        })
+    })
+    .await
+}
+
 async fn command(h: &Harness, sql: &str) -> Result<()> {
     command_client(&h.lake, sql).await
 }

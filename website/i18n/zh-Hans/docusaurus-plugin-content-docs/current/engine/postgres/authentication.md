@@ -177,7 +177,7 @@ token 的域在启动时确定，`SET` / `RESET` 无法修改。共享 cluster �
 
 新表默认 owner 可读写、同域其他人只读。metadata 侧的 ACL 对象和策略（包括存量表的 `script/migrate_acl.sql` 一次性升级）在启用多租户时安装，见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#启用多租户)。
 
-服务接受 PostgreSQL `GRANT` / `REVOKE` 的表级和列级子集：
+服务接受 PostgreSQL `GRANT` / `REVOKE` 的表级、列级、schema 级和 database 级子集：
 
 ```sql
 GRANT SELECT ON t TO bob;
@@ -188,7 +188,13 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO bob;
 REVOKE INSERT ON t FROM bob;
 REVOKE GRANT OPTION FOR SELECT ON t FROM bob CASCADE;
 REVOKE ALL ON t FROM bob;
+GRANT USAGE, CREATE ON SCHEMA marts TO bob;
+GRANT CONNECT ON DATABASE default TO bob;
+GRANT CREATE ON DATABASE default TO bob;
 ```
+
+- `GRANT`/`REVOKE ON SCHEMA` 支持 `USAGE`、`CREATE`、`ALL`，以及 `WITH GRANT OPTION`、`CASCADE`/`RESTRICT` 和与表相同的 grantor 链；`public` 不接受 schema ACL。见[目录与 schema](catalog.md#schema-ddl)。
+- `GRANT`/`REVOKE ON DATABASE` 映射到 namespace ACL：`CONNECT`/`TEMPORARY` 对应 `ro`，`CREATE`/`ALL` 对应 `rw`（与 `has_database_privilege` 的报告一致）。只有 namespace owner 或 domain 管理员可以授权；grantee 必须在 database 所属 domain 内；目标只能是当前连接的 database；不支持 `WITH GRANT OPTION`。由于同域用户默认 namespace 权限为 `rw`，只授 `CONNECT` 会让 namespace 变成只读；`REVOKE CONNECT`/`ALL` 会写入显式 `none`。public 域的 namespace 是开放的，不接受 ACL。
 
 - `SELECT` 映射为 `ro`；`INSERT`、`UPDATE`、`DELETE`、`TRUNCATE`、`ALL` 映射为 `rw`。写权限隐含读权限。
 - 裸用户名属于表所在域；`domain.user` 是 LakeSoul 的跨域**只读**授权扩展；跨域的 `ALL` 或写权限会被拒绝。

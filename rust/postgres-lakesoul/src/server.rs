@@ -188,6 +188,7 @@ fn rewrite_special_statements(sql: &str) -> PgWireResult<String> {
     // `ALTER TABLE ... RESET (...)` is not in sqlparser either; it becomes the
     // `SET (k = NULL)` form `DdlStatementHook` reads as a reset.
     let sql = crate::alter::rewrite_reset_options(sql).unwrap_or_else(|| sql.to_string());
+    let sql = crate::ddl::rewrite_move_to_schema(&sql).unwrap_or(sql);
     // `REINDEX` is not in sqlparser either; it becomes the sentinel SELECT
     // `IndexStatementHook` claims.
     let sql = crate::index_ddl::rewrite(&sql)?.unwrap_or(sql);

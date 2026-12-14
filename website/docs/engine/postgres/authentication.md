@@ -234,8 +234,8 @@ policies, including the one-off `script/migrate_acl.sql` upgrade for existing
 tables, are installed when multi-tenancy is enabled; see
 [Workspace and RBAC](../../operations/workspace-and-rbac.md#enable-multi-tenancy).
 
-The server accepts a table- and column-level subset of PostgreSQL `GRANT` /
-`REVOKE`:
+The server accepts a table-, column-, schema- and database-level subset of
+PostgreSQL `GRANT` / `REVOKE`:
 
 ```sql
 GRANT SELECT ON t TO bob;
@@ -246,7 +246,24 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO bob;
 REVOKE INSERT ON t FROM bob;
 REVOKE GRANT OPTION FOR SELECT ON t FROM bob CASCADE;
 REVOKE ALL ON t FROM bob;
+GRANT USAGE, CREATE ON SCHEMA marts TO bob;
+GRANT CONNECT ON DATABASE default TO bob;
+GRANT CREATE ON DATABASE default TO bob;
 ```
+
+- `GRANT`/`REVOKE ON SCHEMA` accepts `USAGE`, `CREATE` and `ALL` with
+  `WITH GRANT OPTION`, `CASCADE`/`RESTRICT` and the same grantor chain as
+  tables; `public` takes no schema ACL. See
+  [Catalog and schemas](catalog.md#schema-ddl).
+- `GRANT`/`REVOKE ON DATABASE` maps onto the namespace ACL:
+  `CONNECT`/`TEMPORARY` map to `ro`, `CREATE`/`ALL` map to `rw` (the same
+  mapping `has_database_privilege` reports). Only the namespace owner or a
+  domain administrator can grant, grantees must be in the database's own
+  domain, the current connection's database is the only target, and
+  `WITH GRANT OPTION` is refused. Because a same-domain user's implicit
+  namespace privilege is `rw`, granting only `CONNECT` makes the namespace
+  read-only; `REVOKE CONNECT`/`ALL` stores an explicit `none`. Public-domain
+  namespaces are open and take no ACL.
 
 - `SELECT` maps to `ro`; `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` and `ALL`
   map to `rw`. A write grant implies read access.

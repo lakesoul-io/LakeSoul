@@ -262,6 +262,14 @@ impl PgPublicSchema {
         }
     }
 
+    /// Reload this custom schema's locally-created table listing from
+    /// metadata (after another session or a move changed its contents).
+    pub(crate) async fn refresh_pg_schema(&self) -> Result<()> {
+        self.local.refresh_pg_schema().await.map_err(|error| {
+            DataFusionError::Execution(format!("reloading schema tables failed: {error}"))
+        })
+    }
+
     /// Pin a local table to the session's `lakesoul.read.time_travel`.
     ///
     /// Foreign tables are not LakeSoul providers and keep reading their
@@ -651,6 +659,32 @@ impl CatalogProvider for PgLakeSoulCatalog {
         Err(DataFusionError::NotImplemented(
             "cannot drop schemas in a read-only LakeSoul session".to_string(),
         ))
+    }
+}
+
+/// Reload the per-schema table listings of already-registered custom schema
+/// providers after a relation moved between schemas.
+pub(crate) async fn refresh_pg_schema_tables(
+    context: &datafusion::prelude::SessionContext,
+    database: &str,
+    schemas: &[&str],
+) {
+    let Some(catalog) = context.state().catalog_list().catalog(database) else {
+        return;
+    };
+    let Some(catalog) = catalog.as_ref().downcast_ref::<PgLakeSoulCatalog>() else {
+        return;
+    };
+    for schema in schemas {
+        if *schema == PUBLIC_SCHEMA {
+            continue;
+        }
+        let provider = catalog.custom_schemas.read().get(*schema).cloned();
+        if let Some(provider) = provider
+            && let Err(error) = provider.refresh_pg_schema().await
+        {
+            tracing::warn!(%error, schema = %schema, "reloading custom schema tables failed");
+        }
     }
 }
 

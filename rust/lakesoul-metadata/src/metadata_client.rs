@@ -127,7 +127,8 @@ pub(crate) async fn apply_table_definition(
     let locked = transaction
         .query_opt(
             "select domain, table_name, table_namespace, table_schema, \
-             partitions, properties, table_schema_arrow_ipc_json_hash \
+             partitions, properties, table_schema_arrow_ipc_json_hash, \
+             coalesce(nullif(pg_schema, ''), 'public') \
              from table_info where table_id = $1::TEXT for update",
             &[table_id],
         )
@@ -158,6 +159,62 @@ pub(crate) async fn apply_table_definition(
                 &[table_id, properties],
             )
             .await?;
+    }
+    if let Some(new_schema) = &update.pg_schema {
+        let old_schema: String = locked.get(7);
+        if old_schema != *new_schema {
+            if let Err(error) = transaction
+                .execute(
+                    "update table_info set pg_schema = $2::TEXT \
+                     where table_id = $1::TEXT",
+                    &[table_id, new_schema],
+                )
+                .await
+            {
+                if error.code().is_some_and(|code| code.code() == "23505") {
+                    return Err(LakeSoulMetaDataError::AlreadyExists(format!(
+                        "relation \"{new_schema}.{}\" already exists",
+                        expected.table_name
+                    )));
+                }
+                return Err(error.into());
+            }
+            // `table_name_id` only lists public-schema relations for the
+            // other engines; a move in or out of `public` updates it.
+            let was_public = old_schema == "public";
+            let now_public = new_schema == "public";
+            if was_public && !now_public {
+                transaction
+                    .execute(
+                        "delete from table_name_id where table_id = $1::TEXT",
+                        &[table_id],
+                    )
+                    .await?;
+            } else if !was_public && now_public {
+                if let Err(error) = transaction
+                    .execute(
+                        "insert into table_name_id \
+                           (table_id, table_name, table_namespace, domain) \
+                         values ($1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT)",
+                        &[
+                            table_id,
+                            &expected.table_name,
+                            &expected.table_namespace,
+                            &expected.domain,
+                        ],
+                    )
+                    .await
+                {
+                    if error.code().is_some_and(|code| code.code() == "23505") {
+                        return Err(LakeSoulMetaDataError::AlreadyExists(format!(
+                            "relation \"{new_schema}.{}\" already exists",
+                            expected.table_name
+                        )));
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -674,6 +731,8 @@ pub enum PgViewChange {
     Rename { view_id: String, new_name: String },
     /// Transfer view ownership without touching its definition.
     SetOwner { view_id: String, creator: String },
+    /// Move a view to another PostgreSQL schema (`ALTER TABLE ... SET SCHEMA`).
+    SetSchema { view_id: String, new_schema: String },
     /// Drop a view by id.
     Drop { view_id: String },
 }
@@ -804,12 +863,14 @@ pub struct TableDefinitionUpdate {
     pub schema: Option<(String, Vec<u8>, String)>,
     /// The new `properties` JSON object.
     pub properties: Option<serde_json::Value>,
+    /// The new PostgreSQL schema (`ALTER TABLE ... SET SCHEMA`).
+    pub pg_schema: Option<String>,
 }
 
 impl TableDefinitionUpdate {
     /// Whether the update changes nothing.
     pub fn is_empty(&self) -> bool {
-        self.schema.is_none() && self.properties.is_none()
+        self.schema.is_none() && self.properties.is_none() && self.pg_schema.is_none()
     }
 }
 
@@ -3154,7 +3215,7 @@ impl MetaDataClient {
             delete_table_by_table_id_cascade_in_transaction(transaction, table).await?;
         }
         Self::apply_pg_view_drops(transaction, &views).await?;
-        Self::apply_pg_schema_drops(transaction, &schemas).await?;
+        Self::apply_pg_schema_drops(transaction, &schemas, &alters, &views).await?;
 
         // A rename is visible to every table and view change below, so it runs
         // after drops freed a target name and before creates use the new name.
@@ -3388,7 +3449,38 @@ impl MetaDataClient {
     async fn apply_pg_schema_drops(
         transaction: &(impl tokio_postgres::GenericClient + Sync),
         schemas: &[PgSchemaChange],
+        alters: &[TableAlteration],
+        views: &[PgViewChange],
     ) -> Result<()> {
+        // Tables and views moved out of the schema earlier in the same
+        // block apply after the schema drop; they must not count as
+        // remaining objects, or `ALTER ... SET SCHEMA; DROP SCHEMA` would
+        // fail with a spurious dependency error. The last move for an
+        // object decides where it ends up.
+        let final_table_schema = |table_id: &str| -> Option<&str> {
+            alters
+                .iter()
+                .filter(|alter| alter.expected.table_id == table_id)
+                .filter_map(|alter| alter.update.pg_schema.as_deref())
+                .next_back()
+        };
+        let final_view_schema = |view_id: &str| -> Option<&str> {
+            views
+                .iter()
+                .filter_map(|change| match change {
+                    PgViewChange::SetSchema {
+                        view_id: target,
+                        new_schema,
+                    } if target == view_id => Some(new_schema.as_str()),
+                    PgViewChange::Create(info) | PgViewChange::Replace(info)
+                        if info.view_id == view_id =>
+                    {
+                        Some(info.view_schema.as_str())
+                    }
+                    _ => None,
+                })
+                .next_back()
+        };
         for change in schemas {
             let PgSchemaChange::Drop {
                 namespace,
@@ -3398,23 +3490,29 @@ impl MetaDataClient {
             else {
                 continue;
             };
-            let has_table = transaction
-                .query_opt(
-                    "select 1 from table_info \
+            let table_rows = transaction
+                .query(
+                    "select table_id from table_info \
                      where table_namespace = $1::TEXT and pg_schema = $2::TEXT \
-                       and table_name <> '' limit 1",
+                       and table_name <> ''",
                     &[namespace, schema],
                 )
-                .await?
-                .is_some();
-            let has_view = transaction
-                .query_opt(
-                    "select 1 from pg.views \
-                     where view_namespace = $1::TEXT and view_schema = $2::TEXT limit 1",
+                .await?;
+            let has_table = table_rows.iter().any(|row| {
+                let table_id: String = row.get(0);
+                final_table_schema(&table_id).is_none_or(|target| target == schema)
+            });
+            let view_rows = transaction
+                .query(
+                    "select view_id from pg.views \
+                     where view_namespace = $1::TEXT and view_schema = $2::TEXT",
                     &[namespace, schema],
                 )
-                .await?
-                .is_some();
+                .await?;
+            let has_view = view_rows.iter().any(|row| {
+                let view_id: String = row.get(0);
+                final_view_schema(&view_id).is_none_or(|target| target == schema)
+            });
             if has_table || has_view {
                 return Err(LakeSoulMetaDataError::DependentObjects(format!(
                     "cannot drop schema \"{schema}\" because other objects depend on it"
@@ -3526,6 +3624,23 @@ impl MetaDataClient {
                             "update pg.views set creator = $2::TEXT, \
                              updated_at = now() where view_id = $1::TEXT",
                             &[view_id, creator],
+                        )
+                        .await?;
+                    if updated == 0 {
+                        return Err(LakeSoulMetaDataError::NotFound(format!(
+                            "view {view_id} no longer exists"
+                        )));
+                    }
+                }
+                PgViewChange::SetSchema {
+                    view_id,
+                    new_schema,
+                } => {
+                    let updated = transaction
+                        .execute(
+                            "update pg.views set view_schema = $2::TEXT, \
+                             updated_at = now() where view_id = $1::TEXT",
+                            &[view_id, new_schema],
                         )
                         .await?;
                     if updated == 0 {
