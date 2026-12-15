@@ -24,9 +24,10 @@ use crate::cli::CoreArgs;
 /// minimum index size so the mmapped index is actually built.
 const LARGE_ROWS: i64 = 60_000;
 
-/// The pk index shares the process-wide disk cache, which is switched on with
-/// `LAKESOUL_CACHE`.  Set it once before the first lookup so these tests
-/// exercise the mmapped index instead of a full scan.
+/// The pk index lives in the shared index disk cache (`LAKESOUL_CACHE_PATH` /
+/// `LAKESOUL_INDEX_SSD_BYTES`); `LAKESOUL_CACHE` switches on the data-page and
+/// decoded-block cache.  Set it once before the first lookup so these tests
+/// exercise the mmapped index and cached reads.
 fn enable_index_cache() {
     static ENABLE: Once = Once::new();
     ENABLE.call_once(|| {

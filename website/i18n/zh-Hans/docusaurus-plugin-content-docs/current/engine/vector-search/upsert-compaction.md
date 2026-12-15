@@ -513,9 +513,9 @@ session.explain(table.to_sql(query, top_k=10))    # 计划里是否出现 LakeSo
 | `--once` | 关 | 执行一轮有界 pass 后退出 | 定时任务/运维 |
 | `--stats` | 关 | 打印只读水位 | 诊断 |
 | `--object-store-options` | 未设置 | 原生对象存储选项 JSON 文件 | S3/MinIO 部署 |
-| `LAKESOUL_VECTOR_MEMORY_BYTES` | 依部署 | 向量进程内存预算（L1） | 大索引/高并发查询 |
-| `LAKESOUL_VECTOR_CACHE` | 关闭 | 段缓存总开关（读路径加速） | 长跑建议开启 |
-| `LAKESOUL_CACHE_SIZE` / `LAKESOUL_CACHE_PATH` | 0 / 未设置 | L2 段缓存大小与路径 | 配合上一条 |
+| `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` | 内部自适应预算 | 查询侧向量内存准入上限（构建内存属于 DataFusion session/worker 配置） | 大索引/高并发查询 |
+| `LAKESOUL_CACHE` | 未设置 | 磁盘缓存开关；`0` 关闭所有磁盘层，真值同时开启数据页缓存 | 除需要数据页缓存外保持未设置 |
+| `LAKESOUL_INDEX_SSD_BYTES` / `LAKESOUL_CACHE_PATH` | 1GiB / `lakesoul_cache_dir` | 共享索引磁盘缓存大小（向量 segment + PK 索引）与统一缓存根目录 | 按热索引集大小配置 |
 
 调优三条经验：
 

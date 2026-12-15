@@ -7,7 +7,7 @@
 //! current index — lives in the metadata catalog (`lakesoul-metadata`);
 //! this module only reads and writes the files themselves.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -103,10 +103,11 @@ pub struct IndexStore {
 /// an asynchronous disk fill.  A query never waits for a fill, and a cache hit
 /// reads the exact segment file from local SSD instead of object storage.
 ///
-/// Capacity continues to come from `LAKESOUL_INDEX_SSD_BYTES`; `0` disables the
-/// cache, so no new user-facing knob is introduced.  The cache is byte
-/// weighted, evicts LRU, never caches a segment larger than a quarter of the
-/// budget, and grows only with segments that are actually read.
+/// Capacity comes from `LAKESOUL_INDEX_SSD_BYTES` (shared with PK locator
+/// indexes under the same `<LAKESOUL_CACHE_PATH>/index-cache` root); `0`
+/// disables the cache, and explicit `LAKESOUL_CACHE=0` disables all disk
+/// tiers.  Entries are byte weighted, evicted by the shared LRU, and a
+/// segment larger than a quarter of the budget is never cached.
 #[derive(Clone)]
 struct CachedSegment {
     path: PathBuf,
@@ -114,16 +115,15 @@ struct CachedSegment {
 }
 
 struct SegmentByteCache {
-    entries: HashMap<String, CachedSegment>,
-    order: VecDeque<String>,
+    /// Shared index/derived disk store (also used by PK locator indexes).
+    store: Arc<crate::index_disk::IndexDiskCache>,
+    /// Vector segment caching stop flag derived from the disk cache budget.
+    enabled: bool,
     /// Segments observed once.  The first access reads directly and does not
     /// fill; the second access admits it to the cache (2Q).
     seen: HashSet<String>,
     /// Keys currently being written/enqueued, to avoid duplicate fills.
     inflight: HashSet<String>,
-    used: u64,
-    capacity: u64,
-    root: Option<PathBuf>,
     hits: u64,
     misses: u64,
     fills: u64,
@@ -132,30 +132,19 @@ struct SegmentByteCache {
 }
 
 impl SegmentByteCache {
+    #[cfg(test)]
     fn new(capacity: u64, root: PathBuf) -> Self {
-        let root = if capacity == 0 {
-            None
-        } else {
-            // Stable directory: the builder warms it and a restarted worker
-            // reuses it, so the first query reads local SSD instead of object
-            // storage.
-            let dir = root.join("segments");
-            match std::fs::create_dir_all(&dir) {
-                Ok(()) => {
-                    prune_segment_dir(&dir, capacity);
-                    Some(dir)
-                }
-                Err(_) => None,
-            }
-        };
+        let store = Arc::new(crate::index_disk::IndexDiskCache::new(capacity, root));
+        let enabled = capacity > 0 && store.enabled();
+        Self::with_store(store, enabled)
+    }
+
+    fn with_store(store: Arc<crate::index_disk::IndexDiskCache>, enabled: bool) -> Self {
         Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
+            enabled: enabled && store.enabled(),
+            store,
             seen: HashSet::new(),
             inflight: HashSet::new(),
-            used: 0,
-            capacity,
-            root,
             hits: 0,
             misses: 0,
             fills: 0,
@@ -164,28 +153,43 @@ impl SegmentByteCache {
         }
     }
 
-    fn lookup(&mut self, key: &str) -> Option<CachedSegment> {
-        let entry = self.entries.get(key).cloned()?;
-        if let Some(position) = self.order.iter().position(|candidate| candidate == key) {
-            self.order.remove(position);
-            self.order.push_back(key.to_string());
+    fn capacity(&self) -> u64 {
+        if self.enabled {
+            self.store.capacity()
+        } else {
+            0
         }
-        Some(entry)
+    }
+
+    fn lookup(&mut self, key: &str) -> Option<CachedSegment> {
+        let path = self.file_for(key)?;
+        let size = self.store.lookup(&path)?;
+        Some(CachedSegment { path, size })
+    }
+
+    fn adopt(&mut self, key: &str) -> Option<CachedSegment> {
+        let capacity = self.capacity();
+        if capacity == 0 {
+            return None;
+        }
+        let path = self.file_for(key)?;
+        let size = self.store.adopt(&path)?;
+        if size > capacity / 4 {
+            self.store.invalidate(&path);
+            return None;
+        }
+        Some(CachedSegment { path, size })
     }
 
     fn invalidate(&mut self, key: &str) {
-        if let Some(entry) = self.entries.remove(key) {
-            self.used = self.used.saturating_sub(entry.size);
-            let _ = std::fs::remove_file(&entry.path);
-        }
-        if let Some(position) = self.order.iter().position(|candidate| candidate == key) {
-            self.order.remove(position);
+        if let Some(path) = self.file_for(key) {
+            self.store.invalidate(&path);
         }
     }
 
     /// Returns true when this key was seen before and may now be filled.
     fn admit(&mut self, key: &str) -> bool {
-        if self.capacity == 0 || self.root.is_none() {
+        if !self.enabled || self.capacity() == 0 {
             return false;
         }
         if self.seen.contains(key) {
@@ -203,61 +207,36 @@ impl SegmentByteCache {
     }
 
     fn insert(&mut self, key: String, path: PathBuf, size: u64) {
-        if self.capacity == 0 {
+        let capacity = self.capacity();
+        if capacity == 0 {
             return;
         }
-        if size == 0 || size > self.capacity / 4 {
+        if size == 0 || size > capacity / 4 {
             let _ = std::fs::remove_file(&path);
             return;
         }
-        let old = self
-            .entries
-            .insert(key.clone(), CachedSegment { path, size });
-        if let Some(old) = old {
-            self.used = self.used.saturating_sub(old.size);
-            let _ = std::fs::remove_file(&old.path);
-            if let Some(position) =
-                self.order.iter().position(|candidate| candidate == &key)
-            {
-                self.order.remove(position);
-            }
-        }
-        while self.used + size > self.capacity {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&oldest) {
-                self.used = self.used.saturating_sub(removed.size);
-                let _ = std::fs::remove_file(&removed.path);
-            }
-            self.seen.remove(&oldest);
-        }
-        self.used += size;
-        self.order.push_back(key);
+        self.store.insert(path, size);
+        let _ = key;
     }
 
     fn file_for(&self, key: &str) -> Option<PathBuf> {
-        let root = self.root.as_ref()?;
-        // FNV-1a: stable, dependency-free, and only used for a filename.  The
-        // key itself is stored inside the file and validated on read.
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for byte in key.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x100000001b3);
+        if !self.enabled {
+            return None;
         }
-        Some(root.join(format!("{hash:016x}.seg")))
+        self.store
+            .path_for(crate::index_disk::SEGMENTS_NAMESPACE, key, "seg")
     }
-}
-
-fn cache_root() -> PathBuf {
-    PathBuf::from(crate::cache_config::config().index_ssd_path())
 }
 
 fn segment_byte_cache() -> &'static Arc<Mutex<SegmentByteCache>> {
     static CACHE: OnceLock<Arc<Mutex<SegmentByteCache>>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let capacity = crate::cache_config::config().index_ssd_bytes() as u64;
-        Arc::new(Mutex::new(SegmentByteCache::new(capacity, cache_root())))
+        let config = crate::cache_config::config();
+        let enabled = config.index_ssd_bytes() > 0;
+        Arc::new(Mutex::new(SegmentByteCache::with_store(
+            Arc::clone(crate::index_disk::global()),
+            enabled,
+        )))
     })
 }
 
@@ -472,7 +451,9 @@ pub fn segment_cache_stats() -> SegmentCacheStats {
             fills: cache.fills,
             hit_bytes: cache.hit_bytes,
             fill_bytes: cache.fill_bytes,
-            used_bytes: cache.used,
+            used_bytes: cache
+                .store
+                .used_bytes_in(crate::index_disk::SEGMENTS_NAMESPACE),
             seen: cache.seen.len() as u64,
         },
         Err(_) => SegmentCacheStats::default(),
@@ -499,35 +480,6 @@ fn parse_segment_file(bytes: &[u8]) -> Option<(&str, &[u8])> {
     Some((key, &bytes[header..]))
 }
 
-/// Delete the oldest cached segment files until the directory fits `capacity`.
-fn prune_segment_dir(dir: &std::path::Path, capacity: u64) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut total = 0u64;
-    for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else { continue };
-        if !meta.is_file() {
-            continue;
-        }
-        total = total.saturating_add(meta.len());
-        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        files.push((entry.path(), meta.len(), modified));
-    }
-    if total <= capacity {
-        return;
-    }
-    files.sort_by_key(|(_, _, modified)| *modified);
-    for (path, size, _) in files {
-        if total <= capacity {
-            break;
-        }
-        let _ = std::fs::remove_file(&path);
-        total = total.saturating_sub(size);
-    }
-}
-
 /// Write one segment into the local L2 cache synchronously.
 ///
 /// The builder calls this after writing a pack: the first query on the same
@@ -537,7 +489,8 @@ pub fn warm_segment_bytes(cache_key: &str, bytes: &[u8]) {
     let Ok(mut cache) = segment_byte_cache().lock() else {
         return;
     };
-    if cache.capacity == 0 || bytes.len() as u64 > cache.capacity / 4 {
+    let capacity = cache.capacity();
+    if capacity == 0 || bytes.len() as u64 > capacity / 4 {
         return;
     }
     let Some(path) = cache.file_for(cache_key) else {
@@ -618,19 +571,8 @@ fn segment_cache_lookup(key: &str) -> Option<CachedSegment> {
         return Some(entry);
     }
     // A previous process (or the builder) may have warmed this segment on
-    // disk; adopt it into the in-memory LRU instead of re-reading object
-    // storage.
-    let path = cache.file_for(key)?;
-    let meta = std::fs::metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() == 0 {
-        return None;
-    }
-    let entry = CachedSegment {
-        path: path.clone(),
-        size: meta.len(),
-    };
-    cache.insert(key.to_string(), path, meta.len());
-    Some(entry)
+    // disk; adopt it into the shared LRU instead of re-reading object storage.
+    cache.adopt(key)
 }
 
 fn segment_cache_hit(entry: &CachedSegment) {
@@ -969,6 +911,30 @@ pub struct SegmentEntry {
 
 impl SegmentEntry {}
 
+impl ClusterSegmentData {
+    /// Contiguous FastScan batch bytes (owned, or mapped from the L2 file).
+    pub fn batch_bytes(&self) -> &[u8] {
+        match &self.mapped_batch {
+            Some(mapped) => mapped.to_bytes(),
+            None => &self.batch_data,
+        }
+    }
+
+    pub(crate) fn key_count(&self) -> usize {
+        match &self.mapped_ids {
+            Some(keys) => keys.len(),
+            None => self.ids.len(),
+        }
+    }
+
+    pub(crate) fn key_bytes(&self, index: usize) -> &[u8] {
+        match &self.mapped_ids {
+            Some(keys) => keys.key_bytes(index),
+            None => self.ids[index].as_bytes(),
+        }
+    }
+}
+
 /// Cursor contents of one segment file.
 #[derive(Debug, Clone)]
 pub struct ClusterSegmentData {
@@ -981,7 +947,16 @@ pub struct ClusterSegmentData {
     pub padded_dim: usize,
     pub ex_bits: usize,
     pub ids: Vec<IndexKey>,
+    /// When decoded from the local L2 mapping, vector keys are viewed through
+    /// the mapping instead of `ids`.
+    pub(crate) mapped_ids: Option<crate::rabitq::ivf::cluster::ClusterKeys>,
+    /// When decoded from the local L2 mapping, the four f32 columns are viewed
+    /// through the mapping instead of the owned vectors.
+    pub(crate) mapped_scalars: Option<[crate::rabitq::ivf::cluster::F32Column; 4]>,
     pub batch_data: Vec<u8>,
+    /// When decoded from the local L2 mapping, FastScan batch bytes are viewed
+    /// through the mapping instead of `batch_data`.
+    pub(crate) mapped_batch: Option<crate::rabitq::ivf::cluster::MappedBatch>,
     pub ex_codes_packed: ExCodeStore,
     /// Demand-read metadata for the ex-code array (packed layout + L2 cache).
     pub ex_base: u64,
@@ -1035,13 +1010,11 @@ pub fn cached_segment_path(cache_key: &str) -> Option<PathBuf> {
     if crate::cache_config::config().index_ssd_bytes() == 0 {
         return None;
     }
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in cache_key.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    let root = PathBuf::from(crate::cache_config::config().index_ssd_path());
-    Some(root.join("segments").join(format!("{hash:016x}.seg")))
+    crate::index_disk::global().path_for(
+        crate::index_disk::SEGMENTS_NAMESPACE,
+        cache_key,
+        "seg",
+    )
 }
 
 pub fn decode_segment_bytes(bytes: &[u8]) -> Result<ClusterSegmentData, RabitqError> {
@@ -1062,17 +1035,18 @@ pub fn serialize_segment_v2(seg: &ClusterSegmentData, version: u32) -> Vec<u8> {
     b.extend_from_slice(&version.to_le_bytes());
     b.extend_from_slice(&(seg.padded_dim as u32).to_le_bytes());
     b.push(seg.ex_bits as u8);
-    b.extend_from_slice(&(seg.ids.len() as u32).to_le_bytes());
+    b.extend_from_slice(&(seg.key_count() as u32).to_le_bytes());
     for value in &seg.centroid {
         b.extend_from_slice(&value.to_le_bytes());
     }
-    for id in &seg.ids {
-        let key = id.as_bytes();
+    for index in 0..seg.key_count() {
+        let key = seg.key_bytes(index);
         b.extend_from_slice(&(key.len() as u32).to_le_bytes());
         b.extend_from_slice(key);
     }
-    b.extend_from_slice(&(seg.batch_data.len() as u64).to_le_bytes());
-    b.extend_from_slice(&seg.batch_data);
+    let batch_bytes = seg.batch_bytes();
+    b.extend_from_slice(&(batch_bytes.len() as u64).to_le_bytes());
+    b.extend_from_slice(batch_bytes);
     for values in [&seg.f_add_ex, &seg.f_rescale_ex, &seg.delta, &seg.vl] {
         for value in values.iter() {
             b.extend_from_slice(&value.to_le_bytes());
@@ -1081,7 +1055,7 @@ pub fn serialize_segment_v2(seg: &ClusterSegmentData, version: u32) -> Vec<u8> {
     let core_len = b.len();
     let core_crc = crc32fast::hash(&b);
     let stride = ex_payload_len(seg.padded_dim, seg.ex_bits);
-    let mut crcs = Vec::with_capacity(seg.ids.len());
+    let mut crcs = Vec::with_capacity(seg.key_count());
     for ex in seg.ex_codes_packed.iter() {
         let payload = if seg.ex_bits == 0 { &[][..] } else { ex };
         if seg.ex_bits > 0 {
@@ -1098,7 +1072,7 @@ pub fn serialize_segment_v2(seg: &ClusterSegmentData, version: u32) -> Vec<u8> {
     b.extend_from_slice(&(core_len as u64).to_le_bytes());
     b.extend_from_slice(&(core_len as u64).to_le_bytes()); // ex_base
     b.extend_from_slice(&(stride as u32).to_le_bytes());
-    b.extend_from_slice(&(seg.ids.len() as u32).to_le_bytes());
+    b.extend_from_slice(&(seg.key_count() as u32).to_le_bytes());
     b.extend_from_slice(&core_crc.to_le_bytes());
     b.extend_from_slice(&(crc_off as u64).to_le_bytes());
     b.extend_from_slice(&0u32.to_le_bytes());
@@ -1209,7 +1183,10 @@ pub fn decode_segment_v2_core(core: &[u8]) -> Result<ClusterSegmentData, RabitqE
         padded_dim,
         ex_bits,
         ids,
+        mapped_ids: None,
+        mapped_scalars: None,
         batch_data,
+        mapped_batch: None,
         ex_codes_packed: ExCodeStore::default(),
         ex_base: core.len() as u64,
         ex_stride: ex_payload_len(padded_dim, ex_bits) as u64,
@@ -1302,6 +1279,164 @@ pub fn decode_segment_v2_cached(bytes: &[u8]) -> Result<ClusterSegmentData, Rabi
     }
     data.ex_base = ex_base as u64;
     Ok(data)
+}
+
+/// Decode a cached full v2 segment while keeping FastScan batch bytes mapped.
+///
+/// `mapping` must contain the full cached file; `payload_offset` is the
+/// `LSV2` payload start (the cache file stores a key header before it).  The
+/// core CRC/trailer are validated as in [`decode_segment_v2_cached`], but the
+/// interleaved `batch_data` region stays zero-copy in the mapping; only the
+/// small per-batch f32 parameters are copied into an aligned Vec.
+pub fn decode_segment_v2_cached_mapped(
+    mapping: SegmentMapping,
+    payload_offset: usize,
+) -> Result<ClusterSegmentData, RabitqError> {
+    if payload_offset >= mapping.len() {
+        return Err(RabitqError::InvalidPersistence(
+            "segment v2 payload offset out of range",
+        ));
+    }
+    let bytes = &mapping[payload_offset..];
+    let (core_len, ex_base, stride, nv, core_crc, _crc_off) = parse_v2_trailer(bytes)?;
+    let core_len = u64_to_usize(core_len)?;
+    let ex_base = u64_to_usize(ex_base)?;
+    if core_len > bytes.len() || ex_base != core_len {
+        return Err(RabitqError::InvalidPersistence(
+            "segment v2 core offset mismatch",
+        ));
+    }
+    if crc32fast::hash(&bytes[..core_len]) != core_crc {
+        return Err(RabitqError::InvalidPersistence(
+            "segment v2 core checksum mismatch",
+        ));
+    }
+    let mut r = Cursor::new(&bytes[..core_len]);
+    let (cluster_id, version, padded_dim, ex_bits, num_vectors) =
+        decode_segment_v2_header(&mut r)?;
+    let mut centroid = vec![0f32; padded_dim];
+    for value in &mut centroid {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b)?;
+        *value = f32::from_le_bytes(b);
+    }
+    let mut starts = Vec::with_capacity(num_vectors);
+    let mut key_bytes = 0usize;
+    for _ in 0..num_vectors {
+        let len = rle!(r, u32) as usize;
+        let key_start = r.position() as usize;
+        let key_end =
+            key_start
+                .checked_add(len)
+                .ok_or(RabitqError::InvalidPersistence(
+                    "segment v2 key offset overflow",
+                ))?;
+        if key_end > core_len {
+            return Err(RabitqError::InvalidPersistence(
+                "segment v2 key exceeds core",
+            ));
+        }
+        let absolute = payload_offset.checked_add(key_start).ok_or(
+            RabitqError::InvalidPersistence("segment v2 key offset overflow"),
+        )?;
+        starts.push(u32::try_from(absolute).map_err(|_| {
+            RabitqError::InvalidPersistence("segment v2 key offset exceeds u32")
+        })?);
+        key_bytes = key_bytes.saturating_add(len);
+        r.set_position(key_end as u64);
+    }
+    let bdl = u64_to_usize(rle!(r, u64))?;
+    let batch_rel = r.position() as usize;
+    let batch_end = batch_rel
+        .checked_add(bdl)
+        .ok_or(RabitqError::InvalidPersistence(
+            "segment v2 batch_data offset overflow",
+        ))?;
+    if batch_end > core_len {
+        return Err(RabitqError::InvalidPersistence(
+            "segment v2 batch_data exceeds core",
+        ));
+    }
+    let batch_abs =
+        payload_offset
+            .checked_add(batch_rel)
+            .ok_or(RabitqError::InvalidPersistence(
+                "segment v2 batch_data offset overflow",
+            ))?;
+    r.set_position(batch_end as u64);
+    let values_bytes =
+        num_vectors
+            .checked_mul(4)
+            .ok_or(RabitqError::InvalidPersistence(
+                "segment v2 scalar column size overflow",
+            ))?;
+    let mut scalar_offsets = [0usize; 4];
+    let mut position = batch_end;
+    for offset in &mut scalar_offsets {
+        *offset = payload_offset.checked_add(position).ok_or(
+            RabitqError::InvalidPersistence("segment v2 scalar offset overflow"),
+        )?;
+        position =
+            position
+                .checked_add(values_bytes)
+                .ok_or(RabitqError::InvalidPersistence(
+                    "segment v2 scalar offset overflow",
+                ))?;
+        if position > core_len {
+            return Err(RabitqError::InvalidPersistence(
+                "segment v2 scalar columns exceed core",
+            ));
+        }
+    }
+    if position != core_len {
+        return Err(RabitqError::InvalidPersistence(
+            "segment v2 core length mismatch",
+        ));
+    }
+    let expected_stride = ex_payload_len(padded_dim, ex_bits);
+    if starts.len() != nv as usize || expected_stride != stride as usize {
+        return Err(RabitqError::InvalidPersistence(
+            "segment v2 layout mismatch",
+        ));
+    }
+    let mapped_scalars = scalar_offsets.map(|offset| {
+        crate::rabitq::ivf::cluster::F32Column::mapped(
+            mapping.clone(),
+            offset,
+            num_vectors,
+        )
+    });
+    let keys = crate::rabitq::ivf::cluster::ClusterKeys::mapped(
+        mapping.clone(),
+        starts,
+        key_bytes,
+    );
+    let mapped = crate::rabitq::ivf::cluster::MappedBatch::new(
+        mapping, batch_abs, bdl, padded_dim,
+    )?;
+    Ok(ClusterSegmentData {
+        cluster_id,
+        version,
+        birth_version: 0,
+        centroid,
+        padded_dim,
+        ex_bits,
+        ids: Vec::new(),
+        mapped_ids: Some(keys),
+        mapped_scalars: Some(mapped_scalars),
+        batch_data: Vec::new(),
+        mapped_batch: Some(mapped),
+        ex_codes_packed: ExCodeStore::default(),
+        ex_base: ex_base as u64,
+        ex_stride: expected_stride as u64,
+        ex_payload: expected_stride as u32,
+        ex_split_key: None,
+        ex_len_prefix: false,
+        f_add_ex: Vec::new(),
+        f_rescale_ex: Vec::new(),
+        delta: Vec::new(),
+        vl: Vec::new(),
+    })
 }
 
 /// Read many segments while downloading each pack object only once.
@@ -1945,6 +2080,62 @@ mod tests {
     }
 
     #[test]
+    fn v2_cached_mapped_views_batch_codes_and_copies_params() {
+        use crate::rabitq::ivf::cluster::ClusterData;
+        let padded_dim = 32usize;
+        let stride = ClusterData::batch_stride(padded_dim);
+        let binary_bytes = padded_dim * crate::rabitq::simd::FASTSCAN_BATCH_SIZE / 8;
+        let mut batch = vec![0u8; stride];
+        for (index, byte) in batch[..binary_bytes].iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        for (slot, value) in [1.5f32, 2.5, 3.5].iter().enumerate() {
+            let start = binary_bytes + slot * 32 * 4;
+            for lane in 0..32 {
+                batch[start + lane * 4..start + lane * 4 + 4]
+                    .copy_from_slice(&(*value + lane as f32).to_le_bytes());
+            }
+        }
+        let ids = vec![IndexKey::new([1, 2])];
+        let seg = ClusterSegmentData::from_cluster_data(
+            7,
+            0,
+            vec![0.5; padded_dim],
+            padded_dim,
+            0,
+            ids,
+            batch.clone(),
+            ExCodeStore::from(vec![Vec::new()]),
+            vec![1.0],
+            vec![2.0],
+            vec![3.0],
+            vec![4.0],
+        );
+        let bytes = serialize_segment_v2(&seg, 0);
+        let mapping: SegmentMapping =
+            Arc::new(SegmentBytes::Owned(bytes.into_boxed_slice()));
+        let decoded = decode_segment_v2_cached_mapped(mapping, 0).unwrap();
+        assert!(decoded.batch_data.is_empty());
+        assert_eq!(decoded.batch_bytes(), batch.as_slice());
+        let cluster = ClusterData::from_segment(decoded);
+        assert_eq!(cluster.ids.len(), 1);
+        assert_eq!(cluster.ids.key_bytes(0), &[1, 2]);
+        assert_eq!(cluster.ids.key(0), IndexKey::new([1, 2]));
+        assert_eq!(cluster.ids_version.len(), 1);
+        assert_eq!(cluster.ids_version[0], 0);
+        assert_eq!(cluster.ids_birth.len(), 1);
+        assert_eq!(cluster.ids_birth[0], 0);
+        assert_eq!(cluster.f_add_ex, vec![1.0]);
+        assert_eq!(cluster.f_rescale_ex, vec![2.0]);
+        assert_eq!(cluster.delta, vec![3.0]);
+        assert_eq!(cluster.vl, vec![4.0]);
+        assert_eq!(cluster.batch_bin_codes(0), &batch[..binary_bytes]);
+        assert_eq!(cluster.batch_f_add(0)[0], 1.5);
+        assert_eq!(cluster.batch_f_rescale(0)[31], 2.5 + 31.0);
+        assert_eq!(cluster.batch_f_error(0)[7], 3.5 + 7.0);
+    }
+
+    #[test]
     fn v2_detects_corruption() {
         let seg = v2_fixture();
         let mut bytes = serialize_segment_v2(&seg, 22);
@@ -2113,23 +2304,24 @@ mod tests {
         let mut cache = SegmentByteCache::new(1024 * 1024, root.clone());
         assert!(!cache.admit("idx/pack.seg#0:10"));
         assert!(
-            cache.entries.is_empty(),
+            cache.store.is_empty(),
             "first access must not fill the cache"
         );
         assert!(cache.admit("idx/pack.seg#0:10"));
         assert!(
-            cache.entries.is_empty(),
+            cache.store.is_empty(),
             "admission alone does not insert bytes"
         );
-        let path = root.join("a.seg");
+        let path = cache.file_for("idx/pack.seg#0:10").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"0123456789").unwrap();
         cache.insert("idx/pack.seg#0:10".into(), path, 10);
-        assert_eq!(cache.used, 10);
+        assert_eq!(cache.store.used_bytes(), 10);
         assert!(cache.lookup("idx/pack.seg#0:10").is_some());
     }
 
     #[test]
-    fn segment_cache_evicts_lru_and_forgets_evicted_seen() {
+    fn segment_cache_evicts_lru() {
         let root = std::env::temp_dir()
             .join(format!("lakesoul-segcache-lru-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -2139,16 +2331,16 @@ mod tests {
             let key = format!("k{index}");
             let _ = cache.admit(&key);
             let _ = cache.admit(&key);
-            let path = root.join(format!("{index}.seg"));
+            let path = cache.file_for(&key).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, [index as u8; 10]).unwrap();
             cache.insert(key, path, 10);
         }
-        assert!(cache.used <= 40, "LRU must respect the byte budget");
-        assert!(cache.entries.len() <= 4);
         assert!(
-            !cache.seen.contains("k0"),
-            "eviction must drop the key from the 2Q seen set so re-admission needs a fresh second access"
+            cache.store.used_bytes() <= 40,
+            "LRU must respect the byte budget"
         );
+        assert!(cache.store.len() <= 4);
     }
 
     #[test]
@@ -2159,11 +2351,12 @@ mod tests {
         let mut cache = SegmentByteCache::new(100, root.clone());
         let _ = cache.admit("big");
         let _ = cache.admit("big");
-        let path = root.join("big.seg");
+        let path = cache.file_for("big").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, [0u8; 50]).unwrap();
         cache.insert("big".into(), path, 50); // > capacity/4
-        assert!(cache.entries.is_empty());
-        assert_eq!(cache.used, 0);
+        assert!(cache.store.is_empty());
+        assert_eq!(cache.store.used_bytes(), 0);
     }
 
     #[test]

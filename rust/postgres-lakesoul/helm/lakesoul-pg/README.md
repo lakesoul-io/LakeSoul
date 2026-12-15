@@ -137,10 +137,11 @@ provisioned PVC (`cache.size`, `cache.storageClassName` — empty uses the
 cluster default StorageClass — or point `cache.existingClaim` at a prepared
 claim) and mounts it at `cache.path`. The process runs with
 `LAKESOUL_CACHE=1` and `LAKESOUL_CACHE_PATH` set to that mount, so the IVM
-discovery refreshes use the pk-locator disk cache (indexes and
-read-through pages) and it survives pod restarts. Set `cache.enabled=false`
-to run without the cache; keyed lookups then fall back to per-bucket scans
-and refreshes get slower as tables grow.
+discovery refreshes use the data-page cache (plus the default index cache
+under `<root>/index-cache` and decoded-block cache under `<root>/blocks`) and
+cached files survive pod restarts. Set `cache.enabled=false` to run without
+the data-page cache; keyed lookups still use the index disk cache unless
+`LAKESOUL_INDEX_SSD_BYTES=0`, and refreshes get slower as tables grow.
 
 ## Values worth checking
 

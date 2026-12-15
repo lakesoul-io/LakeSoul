@@ -805,18 +805,23 @@ Reference: [Official pgvector query syntax and operators](https://github.com/pgv
 # 9. Cache and Performance (Whole-File Payloads Removed)
 
 Whole-file payloads have been removed entirely. The `<->` exact re-rank in `postgres-lakesoul` now
-relies on the on-demand decoded-block cache provided by `LAKESOUL_CACHE`:
+relies on the on-demand disk-backed decoded-block cache under `<LAKESOUL_CACHE_PATH>/blocks`:
 
 ```bash
-export LAKESOUL_CACHE=1
 export LAKESOUL_CACHE_PATH=/data/lakesoul/cache
-export LAKESOUL_CACHE_SIZE=8GiB
 export LAKESOUL_VECTOR_BLOCK_ROWS=256
 export LAKESOUL_VECTOR_BLOCK_CACHE_BYTES=268435456
+# Optional data-page cache (vector decoded-block/index caches are on by default):
+export LAKESOUL_CACHE=1
+export LAKESOUL_CACHE_SIZE=8GiB
 ```
 
-If `LAKESOUL_CACHE` is not set at service startup, a WARN is logged: exact queries remain correct
-but fall back to the reader path (noticeably slower). See
+Decoded blocks are mmap'd through the kernel page cache and do not depend on `LAKESOUL_CACHE`
+(which only controls the data-page cache). If the vector block budget is disabled, a WARN is logged:
+exact queries remain correct but fall back to the reader path (noticeably slower). The MMAP PK
+locator index is cached separately under `LAKESOUL_INDEX_SSD_BYTES` (default 1 GiB, root
+`<LAKESOUL_CACHE_PATH>/index-cache`).
+See
 [Configuration](../../website/docs/engine/vector-search/configuration.md) and
 [Benchmark](../../website/docs/engine/vector-search/benchmarks.md) for the single-query and batch
 measurements of exact search.

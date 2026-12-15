@@ -806,6 +806,11 @@ impl LoadedShard {
         }
     }
 
+    /// Whether this handle owns a fully materialized eager shard.
+    pub fn is_eager(&self) -> bool {
+        matches!(self.kind.as_ref(), LoadedShardKind::Eager(_))
+    }
+
     /// Vector dimension the shard was built for.
     pub fn dim(&self) -> usize {
         match self.kind.as_ref() {

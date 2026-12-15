@@ -694,13 +694,14 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
     // (`ORDER BY vec <-> '[...]' LIMIT k`), and it needs the on-demand
     // decoded-block cache backed by the unified L2 cache: without it every
     // candidate row is read through the vectorized reader.
-    let block_cache_enabled = lakesoul_vector::cache_config::config().disk_enabled();
+    let block_cache_enabled = lakesoul_vector::cache_config::config().block_bytes() > 0;
     if !block_cache_enabled {
         warn!(
             "vector re-rank decoded-block cache is disabled; explicit exact \
              rerank queries (rerank='exact') fall back to the slow reader \
-             path.  Set LAKESOUL_VECTOR_CACHE=1 and LAKESOUL_CACHE_SIZE > 0 \
-             to enable the shared S3-SSD block cache"
+             path.  Unset LAKESOUL_CACHE=0 or set a positive \
+             LAKESOUL_VECTOR_BLOCK_CACHE_BYTES to enable the disk-backed \
+             decoded-block cache"
         );
     }
     if let Some(endpoint) = tracing.otlp_endpoint() {

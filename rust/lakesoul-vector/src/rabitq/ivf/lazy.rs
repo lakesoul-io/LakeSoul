@@ -427,9 +427,9 @@ impl LazyIvfIndex {
                     crate::rabitq::segment::map_cached_segment(&cache_key)
             {
                 let header = 4 + cache_key.len();
-                let segment_bytes = &mapping[header..];
-                let mut data =
-                    crate::rabitq::segment::decode_segment_v2_cached(segment_bytes)?;
+                let mut data = crate::rabitq::segment::decode_segment_v2_cached_mapped(
+                    mapping, header,
+                )?;
                 data.ex_split_key = Some(cache_key.clone());
                 data
             } else {
@@ -482,7 +482,7 @@ impl LazyIvfIndex {
             .map(|position| {
                 self.mutation.as_ref().is_none_or(|mutation| {
                     mutation.is_valid(
-                        &data.ids[position],
+                        &data.ids.key(position),
                         data.ids_birth.get(position).copied().unwrap_or(0),
                     )
                 })

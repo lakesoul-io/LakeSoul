@@ -19,12 +19,13 @@
 //! positions and a lookup returns a contiguous range.
 //!
 //! The index is built lazily from the file's key columns and stored in the
-//! process-wide object-store disk cache (see `crate::cache`): it shares the
-//! cache directory, capacity and eviction policy, so there is no separate
-//! switch or budget.  The cache is enabled with `LAKESOUL_CACHE`; its size is
-//! `LAKESOUL_CACHE_SIZE`.  Data files are immutable, so an entry never goes
-//! stale (a rewritten or compacted file gets a new location and therefore a
-//! new entry).
+//! process-wide index disk cache (`lakesoul_vector::index_disk`): it shares
+//! `<LAKESOUL_CACHE_PATH>/index-cache` and the `LAKESOUL_INDEX_SSD_BYTES`
+//! budget with vector index segments, and its LRU is independent of the
+//! data-page cache (`LAKESOUL_CACHE` / `LAKESOUL_CACHE_SIZE`).  Data files are
+//! immutable, so an entry never goes stale (a rewritten or compacted file gets
+//! a new location and therefore a new entry); files left on disk by an earlier
+//! process are adopted after header validation.
 //!
 //! Vortex and parquet data files are supported; anything else (or unsupported
 //! column types) falls back to the regular scan path.  Both formats are read
@@ -85,6 +86,7 @@ use datafusion_expr::{Expr, Operator};
 use futures::StreamExt;
 use lakesoul_vector::IndexKey;
 use lakesoul_vector::cache_config::config as vector_cache_config;
+use lakesoul_vector::index_disk;
 use memmap2::Mmap;
 use moka::future::Cache;
 use object_store::ObjectStore;
@@ -109,8 +111,7 @@ use vortex::io::session::RuntimeSessionExt;
 use vortex::scan::strict_sorted_buffer::StrictSortedBuffer;
 use vortex::session::VortexSession;
 
-use crate::cache::get_lakesoul_cache;
-use crate::cache::paging::PageCache;
+use crate::cache::decoded_block::{DecodedBlock, DecodedBlockCache};
 use crate::cache::store_namespace::{StoreCacheNamespace, store_cache_namespace};
 use crate::config::LakeSoulIOConfig;
 use crate::file_format::{
@@ -118,7 +119,6 @@ use crate::file_format::{
 };
 use crate::helpers::transform::make_default_array;
 use crate::session::GLOBAL_RUNTIME;
-use bytes::Bytes;
 
 /// Format-free helpers for the exact re-rank decoded-block cache.  Candidate
 /// rows are served from on-demand blocks; no whole-column payload file exists.
@@ -186,11 +186,6 @@ const CANDIDATE_ROW_BYTES: usize = std::mem::size_of::<u64>();
 /// unaccounted.
 const ROW_ID_RESERVE_CHUNK: usize = 4_096;
 
-/// Environment variable that switches on the shared local disk cache.  The pk
-/// index has no switch of its own: it shares the cache instance, directory and
-/// capacity of the object-store page cache (`LAKESOUL_CACHE_SIZE`).
-const ENV_CACHE_ENABLED: &str = "LAKESOUL_CACHE";
-
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
@@ -234,13 +229,48 @@ static REJECTED: LazyLock<Cache<String, ()>> = LazyLock::new(|| {
         .build()
 });
 
-/// The shared local disk cache, when enabled by `LAKESOUL_CACHE`.
-fn index_disk_cache() -> Option<Arc<crate::cache::disk_cache::DiskCache>> {
-    if std::env::var(ENV_CACHE_ENABLED).is_err() {
+/// Whether the shared index/derived disk cache (PK mmap indexes) is enabled.
+fn pk_index_cache_enabled() -> bool {
+    index_disk::enabled()
+}
+
+fn pk_index_key(disk_location: &StorePath, kind: &str) -> String {
+    format!("{}#{kind}", disk_location.as_ref())
+}
+
+fn open_pk_index(
+    path: &std::path::Path,
+    kind_hash: u64,
+    source_hash: u64,
+) -> Option<(Arc<std::fs::File>, u64, MmapIndex)> {
+    let file = Arc::new(std::fs::File::open(path).ok()?);
+    let size = file.metadata().ok()?.len();
+    if size == 0 {
         return None;
     }
-    let cache = get_lakesoul_cache();
-    cache.is_enabled().then_some(cache)
+    let index = MmapIndex::open(Arc::clone(&file), size, kind_hash, source_hash)?;
+    Some((file, size, index))
+}
+
+/// Look up a cached PK index file, adopting one left on disk by an earlier
+/// process into the shared LRU.  Invalid or unreadable files are invalidated
+/// so the caller can rebuild.
+fn lookup_pk_index(
+    path: &std::path::Path,
+    kind_hash: u64,
+    source_hash: u64,
+) -> Option<(Arc<std::fs::File>, u64, MmapIndex)> {
+    let store = index_disk::global();
+    if store.lookup(path).is_none() && store.adopt(path).is_none() {
+        return None;
+    }
+    match open_pk_index(path, kind_hash, source_hash) {
+        Some(opened) => Some(opened),
+        None => {
+            store.invalidate(path);
+            None
+        }
+    }
 }
 
 /// A scalar value of a per-file key.
@@ -819,7 +849,7 @@ impl LookupSource {
         defaults: &HashMap<String, String>,
     ) -> crate::Result<Option<Self>> {
         let memory_pool = state.runtime_env().memory_pool.clone();
-        if index_disk_cache().is_none() {
+        if !pk_index_cache_enabled() {
             return Ok(None);
         }
         if configs.is_empty() {
@@ -1745,9 +1775,10 @@ async fn get_or_load_file(
     defaults: &HashMap<String, String>,
     session: &mut Option<VortexSession>,
 ) -> crate::Result<Option<Arc<CachedFile>>> {
-    let Some(cache) = index_disk_cache() else {
+    let index_cache = index_disk::global();
+    if !index_cache.enabled() {
         return Ok(None);
-    };
+    }
     let io_store = io_store.unwrap_or_else(|| Arc::clone(&store));
     let namespace = store_cache_namespace(&store);
     // The handle the take path needs.  Vortex has to open the file; parquet
@@ -1793,20 +1824,25 @@ async fn get_or_load_file(
         return Ok(None);
     }
 
-    if let Some((entry, size)) = cache.get_file_entry(&disk_location, &kind).await {
-        if let Some(index) = MmapIndex::open(entry, size, kind_hash, source_hash) {
-            HITS.fetch_add(1, AtomicOrdering::Relaxed);
-            return Ok(Some(Arc::new(CachedFile {
-                index: Arc::new(index),
-                source,
-                namespace: Arc::clone(&namespace),
-            })));
-        }
-        warn!("corrupt pk index for {location}; rebuilding");
+    let index_key = pk_index_key(&disk_location, &kind);
+    let Some(index_path) =
+        index_cache.path_for(index_disk::PK_NAMESPACE, &index_key, "idx")
+    else {
+        return Ok(None);
+    };
+    if let Some((_, _, index)) = lookup_pk_index(&index_path, kind_hash, source_hash) {
+        HITS.fetch_add(1, AtomicOrdering::Relaxed);
+        return Ok(Some(Arc::new(CachedFile {
+            index: Arc::new(index),
+            source,
+            namespace: Arc::clone(&namespace),
+        })));
     }
 
-    let max_bytes = (cache.capacity_bytes() / MAX_INDEX_CACHE_RATIO).max(1);
-    let temp = cache.temporary_path();
+    let max_bytes = (index_cache.capacity() / MAX_INDEX_CACHE_RATIO).max(1);
+    let Some(temp) = index_cache.temporary_path(index_disk::PK_NAMESPACE) else {
+        return Ok(None);
+    };
     let built = match &source {
         FileSource::Vortex { file, session } => {
             build_index_file(
@@ -1842,7 +1878,7 @@ async fn get_or_load_file(
             .await
         }
     };
-    let size = match built {
+    let _built_size = match built {
         Ok(size) => size,
         Err(BuildError::NotApplicable(error)) => {
             let _ = std::fs::remove_file(&temp);
@@ -1855,30 +1891,37 @@ async fn get_or_load_file(
             return Err(error);
         }
     };
-    let (entry, size, built) = match cache
-        .insert_file_entry(&disk_location, &kind, temp.clone(), size)
-        .await
+    // Another caller may have populated the deterministic path while this
+    // one was building; prefer the completed file and drop the duplicate.
+    if let Some((_, _, index)) = lookup_pk_index(&index_path, kind_hash, source_hash) {
+        let _ = std::fs::remove_file(&temp);
+        HITS.fetch_add(1, AtomicOrdering::Relaxed);
+        return Ok(Some(Arc::new(CachedFile {
+            index: Arc::new(index),
+            source,
+            namespace,
+        })));
+    }
+    if let Err(error) = std::fs::rename(&temp, &index_path) {
+        let _ = std::fs::remove_file(&temp);
+        warn!("failed to store pk index for {location}: {error}");
+        return Ok(None);
+    }
+    let (_, actual_size, index) = match open_pk_index(&index_path, kind_hash, source_hash)
     {
-        Ok(entry) => entry,
-        Err(error) => {
-            let _ = std::fs::remove_file(&temp);
-            warn!("failed to store pk index for {location}: {error}");
-            return Ok(None);
-        }
-    };
-    let index = match MmapIndex::open(entry, size, kind_hash, source_hash) {
-        Some(index) => index,
+        Some(opened) => opened,
         None => {
+            index_cache.invalidate(&index_path);
             warn!("stored pk index for {location} is unreadable");
             REJECTED.insert(rejected_key, ()).await;
             return Ok(None);
         }
     };
-    if built {
-        MISSES.fetch_add(1, AtomicOrdering::Relaxed);
-    } else {
-        HITS.fetch_add(1, AtomicOrdering::Relaxed);
+    if !index_cache.insert(index_path, actual_size) {
+        warn!("pk index for {location} exceeds the index cache budget");
+        return Ok(None);
     }
+    MISSES.fetch_add(1, AtomicOrdering::Relaxed);
     Ok(Some(Arc::new(CachedFile {
         index: Arc::new(index),
         source,
@@ -2452,9 +2495,9 @@ pub async fn try_build_key_inputs(
     constraint: &KeyConstraint,
     min_index_rows: u64,
 ) -> DFResult<Option<Vec<Arc<dyn ExecutionPlan>>>> {
-    let Some(_cache) = index_disk_cache() else {
+    if !pk_index_cache_enabled() {
         return Ok(None);
-    };
+    }
     if constraint.values.is_empty()
         || constraint.values.len() > io_config.max_pk_candidates()
     {
@@ -2537,7 +2580,7 @@ pub async fn try_build_key_inputs_encoded(
     expected_kind: u64,
     keys: &[IndexKey],
 ) -> DFResult<Option<Vec<Arc<dyn ExecutionPlan>>>> {
-    if index_disk_cache().is_none()
+    if !pk_index_cache_enabled()
         || keys.is_empty()
         || keys.len() > io_config.max_pk_candidates()
         || configs.is_empty()
@@ -3282,13 +3325,13 @@ async fn take_rows(
     Ok(batches)
 }
 
-/// Load a data file's key index without the shared L2 cache.
+/// Load a data file's key index without the shared index cache.
 ///
-/// The exact re-rank block source must also work when no L2 cache is
-/// configured (`LAKESOUL_CACHE` unset): the index only has to map candidate
-/// keys to rows, and the decoded blocks are then read straight from the data
-/// file.  The index is built into a one-shot temporary file and removed once
-/// the mmap is established.
+/// The exact re-rank block source must also work when the index disk cache is
+/// disabled (`LAKESOUL_INDEX_SSD_BYTES=0`): the index only has to map
+/// candidate keys to rows, and the decoded blocks are then read straight from
+/// the data file.  The index is built into a one-shot temporary file and
+/// removed once the mmap is established.
 ///
 /// `store` defines the cache identity (namespace and the store-scoped index
 /// fingerprints); `io_store` is the handle that actually reads the data file.
@@ -3546,31 +3589,25 @@ pub fn vector_exact_block_cache_enabled() -> bool {
 /// fall back to the reader path on `None`.
 /// On-demand decoded vector blocks for exact re-ranking.
 ///
-/// This path builds only the row blocks an exact query actually touches:
-/// each block is decoded from the source data file once, cached in the shared
-/// `DiskCache` (the same S3->SSD cache used by `LAKESOUL_CACHE`) and in a small
-/// in-memory LRU, then reused by later candidate reads.  It never materializes
+/// This path builds only the row blocks an exact query actually touches and
+/// stores them in the generic disk-backed decoded-block cache under
+/// `<LAKESOUL_CACHE_PATH>/blocks`; a hit mmaps the block through the kernel
+/// page cache, so there is no anonymous per-block LRU.  It never materializes
 /// a full vector column.
-type BlockMemoryCache = moka::sync::Cache<(u64, u64, u32), Arc<[u8]>>;
+const DECODED_BLOCK_NAMESPACE: &str = "vector";
+/// Bump when the encoded block payload layout or key derivation changes.
+const DECODED_BLOCK_LAYOUT_VERSION: u32 = 1;
 
-static BLOCK_MEMORY: LazyLock<Option<BlockMemoryCache>> = LazyLock::new(|| {
-    let config = vector_cache_config();
-    if !config.enabled() {
-        return None;
-    }
-    let capacity = config.block_bytes() as u64;
-    if capacity == 0 {
-        return None;
-    }
-    Some(
-        moka::sync::Cache::builder()
-            .max_capacity(capacity.div_ceil(1024))
-            .weigher(|_key: &(u64, u64, u32), value: &Arc<[u8]>| {
-                (value.len().div_ceil(1024)).min(u32::MAX as usize) as u32
-            })
-            .build(),
-    )
-});
+fn decoded_block_cache() -> &'static DecodedBlockCache {
+    static CACHE: LazyLock<DecodedBlockCache> = LazyLock::new(|| {
+        let config = vector_cache_config();
+        DecodedBlockCache::new(
+            config.block_bytes() as u64,
+            std::path::PathBuf::from(config.blocks_path()),
+        )
+    });
+    &CACHE
+}
 
 fn block_rows_for(row_bytes: usize) -> usize {
     vector_cache_config().block_rows(row_bytes)
@@ -3649,9 +3686,8 @@ struct BlockSource {
     row_bytes: usize,
     rows: usize,
     block_rows: usize,
-    source_hash: u64,
-    field_hash: u64,
-    block_location: StorePath,
+    /// Identity of this file/column/layout in the generic decoded-block cache.
+    cache_key_prefix: String,
 }
 
 impl BlockSource {
@@ -3673,25 +3709,25 @@ impl BlockSource {
             field.data_type().hash(&mut hasher);
             hasher.finish()
         };
-        // The disk block cache is keyed by location only, so its location has
-        // to carry the store namespace as well: the same relative data path in
-        // two stores must not serve the same decoded vector block bytes.
-        let block_location = entry.namespace.path(&StorePath::from(format!(
-            "vector-blocks/{source_hash:016x}/{field_hash:016x}"
-        )));
+        // Include the store namespace in `source_hash`, and include the
+        // block layout in the key: changing `block_rows` changes block
+        // boundaries, so blocks built under another layout must not be reused.
         let rows = entry.index.rows;
+        let row_bytes = dim * elem.size();
+        let block_rows = block_rows_for(row_bytes);
+        let cache_key_prefix = format!(
+            "{source_hash:016x}/{field_hash:016x}/v{DECODED_BLOCK_LAYOUT_VERSION}/b{block_rows}/r{row_bytes}/n{rows}"
+        );
         Some(Self {
             entry,
             location,
             field: Arc::clone(field),
             elem,
             dim,
-            row_bytes: dim * elem.size(),
+            row_bytes,
             rows,
-            block_rows: block_rows_for(dim * elem.size()),
-            source_hash,
-            field_hash,
-            block_location,
+            block_rows,
+            cache_key_prefix,
         })
     }
 
@@ -3700,64 +3736,35 @@ impl BlockSource {
         (id <= u32::MAX as u64).then_some(id as u32)
     }
 
-    fn memory_get(&self, block: u32) -> Option<Arc<[u8]>> {
-        BLOCK_MEMORY
-            .as_ref()?
-            .get(&(self.source_hash, self.field_hash, block))
+    fn cache_key(&self, block: u32) -> String {
+        format!("{}/{block}", self.cache_key_prefix)
     }
 
-    fn memory_put(&self, block: u32, value: Arc<[u8]>) {
-        if let Some(cache) = BLOCK_MEMORY.as_ref() {
-            cache.insert((self.source_hash, self.field_hash, block), value);
-        }
-    }
-
-    fn get_block(&self, block: u32) -> Option<Arc<[u8]>> {
-        if let Some(value) = self.memory_get(block) {
-            return Some(value);
-        }
-        if let Some(cache) = index_disk_cache()
-            && let Ok(Some(bytes)) =
-                GLOBAL_RUNTIME.block_on(cache.get(&self.block_location, block))
-        {
-            let value: Arc<[u8]> = Arc::from(bytes.as_ref());
-            self.memory_put(block, Arc::clone(&value));
-            return Some(value);
-        }
+    fn get_block(&self, block: u32) -> Option<DecodedBlock> {
         let start = block as usize * self.block_rows;
         if start >= self.rows {
             return None;
         }
         let end = (start + self.block_rows).min(self.rows);
-        let indices: Vec<u64> = (start..end).map(|row| row as u64).collect();
-        let bytes = GLOBAL_RUNTIME.block_on(read_vector_block(
-            &self.entry,
-            &self.location,
-            &self.field,
-            self.dim,
-            self.elem,
-            &indices,
-        ))?;
-        let value: Arc<[u8]> = Arc::from(bytes);
-        if let Some(cache) = index_disk_cache() {
-            let _ = GLOBAL_RUNTIME.block_on(cache.put(
-                &self.block_location,
-                block,
-                Bytes::from(value.to_vec()),
-            ));
-        }
-        self.memory_put(block, Arc::clone(&value));
-        Some(value)
-    }
-
-    #[allow(dead_code)] // kept for diagnostics and future block-precise reads
-    fn row_bytes(&self, row: u64) -> Option<Arc<[u8]>> {
-        let block = self.block_id(row)?;
-        let block_bytes = self.get_block(block)?;
-        let offset = (row % self.block_rows as u64) as usize * self.row_bytes;
-        let end = offset.checked_add(self.row_bytes)?;
-        let row = block_bytes.get(offset..end)?;
-        Some(Arc::from(row))
+        let expected_len = (end - start) * self.row_bytes;
+        let key = self.cache_key(block);
+        let block_bytes = decoded_block_cache().get_or_insert_with(
+            DECODED_BLOCK_NAMESPACE,
+            &key,
+            || {
+                let indices: Vec<u64> = (start..end).map(|row| row as u64).collect();
+                let bytes = GLOBAL_RUNTIME.block_on(read_vector_block(
+                    &self.entry,
+                    &self.location,
+                    &self.field,
+                    self.dim,
+                    self.elem,
+                    &indices,
+                ))?;
+                (bytes.len() == expected_len).then_some(bytes)
+            },
+        )?;
+        (block_bytes.len() == expected_len).then_some(block_bytes)
     }
 
     /// Read many scattered rows with one `take` per row window.
@@ -4107,7 +4114,7 @@ impl VectorBlockSource {
         order.sort_unstable_by_key(|&i| requests[i].2);
         let mut scores = vec![0.0f32; requests.len()];
         let mut active_block = None;
-        let mut bytes: Arc<[u8]> = Arc::from([]);
+        let mut current: Option<DecodedBlock> = None;
         let mut blocks = 0;
         let mut position = 0;
         let mut stored = Vec::with_capacity(self.blocks.dim);
@@ -4121,10 +4128,11 @@ impl VectorBlockSource {
             }
             let block_id = self.blocks.block_id(row)?;
             if active_block != Some(block_id) {
-                bytes = self.blocks.get_block(block_id)?;
+                current = Some(self.blocks.get_block(block_id)?);
                 active_block = Some(block_id);
                 blocks += 1;
             }
+            let bytes = current.as_deref()?;
             let offset =
                 (row % self.blocks.block_rows as u64) as usize * self.blocks.row_bytes;
             let row_bytes =
@@ -5086,9 +5094,9 @@ mod tests {
     // with a real parquet file, cache and session.
     // ------------------------------------------------------------------
 
-    /// The pk index shares the process-wide disk cache, switched on with
-    /// `LAKESOUL_CACHE`.  Set it once before any locator lookup; the cache
-    /// directory is private to this test process.
+    /// The pk index lives in the shared index disk cache; the data-page cache
+    /// is switched on with `LAKESOUL_CACHE`.  Set both once before any locator
+    /// lookup; the cache directory is private to this test process.
     fn enable_locator_cache() {
         static ENABLE: std::sync::Once = std::sync::Once::new();
         ENABLE.call_once(|| {

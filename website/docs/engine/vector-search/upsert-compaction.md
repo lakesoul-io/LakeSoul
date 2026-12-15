@@ -529,9 +529,9 @@ Readers have one more layer of protection: a query holds an `index_read_lease`, 
 | `--once` | off | Run one bounded pass and exit | Cron/operations |
 | `--stats` | off | Print read-only watermarks | Diagnostics |
 | `--object-store-options` | unset | JSON file of native object-store options | S3/MinIO deployments |
-| `LAKESOUL_VECTOR_MEMORY_BYTES` | deployment | Vector process memory budget (L1) | Large indexes / high query concurrency |
-| `LAKESOUL_VECTOR_CACHE` | off | Master switch for the segment cache (read path) | Turn on for long runs |
-| `LAKESOUL_CACHE_SIZE` / `LAKESOUL_CACHE_PATH` | 0 / unset | L2 segment cache size and path | Use together with the switch above |
+| `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` | internal adaptive budget | Query-side vector memory admission limit (build memory belongs to the DataFusion session/worker config) | Large indexes / high query concurrency |
+| `LAKESOUL_CACHE` | unset | Disk cache switch; `0` disables all disk tiers, truthy also enables data pages | Leave unset unless data-page caching is wanted |
+| `LAKESOUL_INDEX_SSD_BYTES` / `LAKESOUL_CACHE_PATH` | 1GiB / `lakesoul_cache_dir` | Shared index disk cache size (vector segments + PK indexes) and unified cache root | Size to the hot index set |
 
 Three rules of thumb:
 

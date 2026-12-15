@@ -7,36 +7,60 @@
 //! derives all internal sub-budgets:
 //!
 //! ```text
-//! LAKESOUL_VECTOR_CACHE              master switch
-//! LAKESOUL_VECTOR_MEMORY_BYTES       L1 total bytes
-//! LAKESOUL_CACHE_PATH                L2 root
-//! LAKESOUL_CACHE_SIZE                L2 total bytes (0 disables L2)
+//! LAKESOUL_CACHE                     disk cache switch (0 disables all disk tiers)
+//! LAKESOUL_CACHE_PATH                unified disk cache root
+//! LAKESOUL_CACHE_SIZE                data-page disk cache bytes (0 disables)
+//! LAKESOUL_INDEX_SSD_BYTES           index/derived disk cache bytes (0 disables)
 //! LAKESOUL_VECTOR_LAZY_INDEX         auto / 1 / 0
 //! ```
 //!
-//! Everything else (`block_rows`, per-cache byte budgets, snapshot budgets,
-//! index-SSD paths, ...) is derived here or accepted as a deprecated expert
-//! override.  The old names keep working for one release; they are not part of
-//! the documented public surface.
+//! `LAKESOUL_CACHE_PATH` is the only cache directory: data pages live under
+//! `<root>/pages`, immutable index/derived files (vector segments, PK locator
+//! indexes, ...) share `<root>/index-cache` and the
+//! `LAKESOUL_INDEX_SSD_BYTES` budget, and decoded column blocks live under
+//! `<root>/blocks`.  The former `LAKESOUL_INDEX_SSD_DIR` is ignored.
+//!
+//! Vector in-memory metadata caches and the default query admission budget use
+//! an internal adaptive budget: 40% of the machine/cgroup memory limit clamped
+//! to 1 GiB..32 GiB.  `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` overrides query
+//! admission alone.  The former `LAKESOUL_VECTOR_CACHE` and
+//! `LAKESOUL_VECTOR_MEMORY_BYTES` variables are ignored; explicit
+//! `LAKESOUL_CACHE=0` disables all disk tiers while unset keeps per-tier
+//! defaults (data pages off, index and decoded-block caches on).
 
 use std::sync::LazyLock;
 
 use tracing::debug;
 
-/// Public: enable/disable vector caching.
-pub const ENV_CACHE: &str = "LAKESOUL_VECTOR_CACHE";
-/// Public: L1 memory budget for directory, clusters, blocks and query buffers.
-pub const ENV_MEMORY_BYTES: &str = "LAKESOUL_VECTOR_MEMORY_BYTES";
-/// Public: L2 root directory.
+/// Public: disk cache root directory.
 pub const ENV_DISK_PATH: &str = "LAKESOUL_CACHE_PATH";
-/// Public: L2 total byte capacity; `0` disables L2.
+/// Public: disk cache switch; `0`/`false`/`off` disables every disk tier.
+pub const ENV_PAGE_CACHE: &str = "LAKESOUL_CACHE";
+/// Public: data-page disk cache capacity; `0` disables the page cache.
 pub const ENV_DISK_BYTES: &str = "LAKESOUL_CACHE_SIZE";
+/// Public: index/derived disk cache capacity; `0` disables the index cache.
+pub const ENV_INDEX_DISK_BYTES: &str = "LAKESOUL_INDEX_SSD_BYTES";
 /// Public: lazy-cluster mode (`auto`, `1`, `0`).
 pub const ENV_LAZY_INDEX: &str = "LAKESOUL_VECTOR_LAZY_INDEX";
 
-/// Legacy fixed L1 budget, kept for deployments that opt into the old
-/// per-cache defaults through an explicit legacy variable.
-const DEFAULT_MEMORY_BYTES: usize = 512 * 1024 * 1024;
+/// Removed vector-specific switches.  They are ignored; keeping the names here
+/// lets tests clear them and lets the parser note them at debug level.
+const IGNORED_ENV: &[&str] = &[
+    "LAKESOUL_VECTOR_CACHE",
+    "LAKESOUL_VECTOR_MEMORY_BYTES",
+    "LAKESOUL_INDEX_MEMORY_BYTES",
+    "LAKESOUL_INDEX_CACHE_BYTES",
+    "LAKESOUL_VECTOR_INDEX_CACHE_BYTES",
+    "LAKESOUL_INDEX_SSD_KIND",
+];
+
+/// Subdirectory of the unified cache root holding data-file pages.
+const PAGES_SUBDIR: &str = "pages";
+/// Subdirectory of the unified cache root holding immutable index/derived files.
+const INDEX_SUBDIR: &str = "index-cache";
+/// Subdirectory of the unified cache root holding decoded column blocks.
+const BLOCKS_SUBDIR: &str = "blocks";
+
 const DEFAULT_DISK_BYTES: usize = 1024 * 1024 * 1024;
 /// Adaptive budget: a fraction of the machine/cgroup memory limit.
 const ADAPTIVE_MEMORY_FRACTION: f64 = 0.40;
@@ -53,10 +77,11 @@ const SNAPSHOT_FRACTION: usize = 90;
 const BLOCK_FRACTION: usize = 10;
 const DEFAULT_BLOCK_TARGET_BYTES: usize = 256 * 1024;
 
-/// The effective vector-cache configuration for this process.
+/// The effective cache configuration for this process.
 #[derive(Debug, Clone)]
 pub struct VectorCacheConfig {
-    enabled: bool,
+    /// Internal adaptive budget used for in-memory cache metadata and the
+    /// default vector query admission limit (no longer configurable by env).
     memory_bytes: usize,
     disk_bytes: usize,
     disk_path: String,
@@ -65,14 +90,15 @@ pub struct VectorCacheConfig {
     snapshot_bytes: usize,
     block_bytes: usize,
     block_target_bytes: usize,
+    block_target_overridden: bool,
     block_rows_override: Option<usize>,
     block_source_cache: bool,
+    /// Vector segment cache capacity (shares `index_disk_bytes`).
     index_ssd_bytes: usize,
+    /// Shared index/derived disk cache budget (`LAKESOUL_INDEX_SSD_BYTES`)
+    /// used by vector segments and PK locator indexes.
+    index_disk_bytes: usize,
     index_ssd_path: String,
-    /// True when the unified `LAKESOUL_VECTOR_*` surface (master switch or
-    /// memory budget) is in use.  Legacy deployments keep the old per-cache
-    /// defaults and the old L2 capacity split.
-    unified: bool,
 }
 
 /// Lazy-cluster mode.
@@ -98,59 +124,36 @@ impl VectorCacheConfig {
     /// Parse the environment once; later changes are intentionally ignored,
     /// matching the process-wide `LazyLock` caches these values configure.
     ///
-    /// When `LAKESOUL_VECTOR_MEMORY_BYTES` (or a legacy memory variable) is
-    /// absent the budget is derived from the machine/cgroup memory limit
-    /// ([`detect_memory_total`]): 40% clamped to 1 GiB..32 GiB.  This keeps
-    /// large tables usable out of the box without operators sizing caches by
-    /// hand; explicit variables keep overriding it.
+    /// In-memory cache metadata and the default query admission budget use an
+    /// internal adaptive budget derived from the machine/cgroup memory limit
+    /// ([`detect_memory_total`]): 40% clamped to 1 GiB..32 GiB.
     pub fn from_env() -> Self {
         Self::from_env_with_total(detect_memory_total())
     }
 
     fn from_env_with_total(total_memory: Option<usize>) -> Self {
-        let explicit_memory = env_bytes(ENV_MEMORY_BYTES)
-            .or_else(|| env_bytes("LAKESOUL_INDEX_MEMORY_BYTES"))
-            .or_else(|| env_bytes("LAKESOUL_INDEX_CACHE_BYTES"))
-            .or_else(|| env_bytes("LAKESOUL_VECTOR_INDEX_CACHE_BYTES"));
-        let adaptive = explicit_memory.is_none();
-        let memory =
-            explicit_memory.unwrap_or_else(|| adaptive_memory_bytes(total_memory));
-        let legacy_enabled = std::env::var("LAKESOUL_CACHE").ok();
-        let unified =
-            std::env::var(ENV_CACHE).is_ok() || std::env::var(ENV_MEMORY_BYTES).is_ok();
-        let enabled = match std::env::var(ENV_CACHE).ok().as_deref() {
-            Some("0") | Some("false") | Some("off") => false,
-            Some("1") | Some("true") | Some("on") => true,
-            // The old L1 index cache had no master switch and was on by
-            // default; `LAKESOUL_CACHE=0` only disabled the generic L2 cache.
-            _ => true,
-        };
-        let explicit_disk =
-            env_bytes(ENV_DISK_BYTES).or_else(|| env_bytes("LAKESOUL_INDEX_SSD_BYTES"));
-        // Old deployments only enabled the generic L2 cache when the
-        // LAKESOUL_CACHE switch was set; size/path alone were inert.  The
-        // unified surface deliberately makes size/path sufficient.
-        let legacy_switch_on =
-            matches!(legacy_enabled.as_deref(), Some("1") | Some("true"));
-        let disk_configured = if unified {
-            explicit_disk.is_some()
-                || std::env::var(ENV_DISK_PATH).is_ok()
-                || std::env::var("LAKESOUL_INDEX_SSD_DIR").is_ok()
+        let memory_bytes = adaptive_memory_bytes(total_memory);
+        let cache_value = std::env::var(ENV_PAGE_CACHE).ok();
+        let normalized = cache_value
+            .as_deref()
+            .map(|value| value.trim().to_ascii_lowercase());
+        let global_disk_off = matches!(
+            normalized.as_deref(),
+            Some("0") | Some("false") | Some("off")
+        );
+        let page_cache_on = !global_disk_off
+            && cache_value
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty());
+        let page_cache_size = env_bytes(ENV_DISK_BYTES).unwrap_or(DEFAULT_DISK_BYTES);
+        let disk_bytes = if page_cache_on && page_cache_size > 0 {
+            page_cache_size
         } else {
-            legacy_switch_on
-        };
-        let disk_bytes = if !enabled
-            || !disk_configured
-            || matches!(legacy_enabled.as_deref(), Some("0") | Some("false"))
-        {
             0
-        } else {
-            explicit_disk.unwrap_or(DEFAULT_DISK_BYTES)
         };
         let disk_path = std::env::var(ENV_DISK_PATH)
             .ok()
             .filter(|value| !value.trim().is_empty())
-            .or_else(|| std::env::var("LAKESOUL_INDEX_SSD_DIR").ok())
             .unwrap_or_else(|| "lakesoul_cache_dir".to_string());
         let lazy_mode = match std::env::var(ENV_LAZY_INDEX).ok().as_deref() {
             // Eager loading is gone: a decoded shard can exceed the L1 budget,
@@ -169,7 +172,6 @@ impl VectorCacheConfig {
             Some("1") | Some("true") | Some("on") => LazyMode::Always,
             _ => LazyMode::Auto,
         };
-        let memory_bytes = if enabled { memory } else { 0 };
         let env_percent = |name: &str| -> Option<usize> {
             std::env::var(name)
                 .ok()
@@ -182,88 +184,59 @@ impl VectorCacheConfig {
             env_percent("LAKESOUL_VECTOR_CLUSTER_FRACTION").unwrap_or(CLUSTER_FRACTION);
         let block_fraction =
             env_percent("LAKESOUL_VECTOR_BLOCK_FRACTION").unwrap_or(BLOCK_FRACTION);
-        let legacy_index_memory = env_bytes("LAKESOUL_INDEX_MEMORY_BYTES")
-            .or_else(|| env_bytes("LAKESOUL_INDEX_CACHE_BYTES"))
-            .or_else(|| env_bytes("LAKESOUL_VECTOR_INDEX_CACHE_BYTES"));
-        // Adaptive (no explicit memory variable) and unified (opted-in)
-        // deployments use the proportional split below.  The snapshot budget
-        // intentionally equals the cluster budget: snapshot entries hold the
-        // same shard allocations through `Arc`, so the resident footprint is
-        // max(cluster, snapshot) + block rather than the sum of budgets.  The
-        // old 512 MiB snapshot cap is gone: it made whole-table snapshots
-        // impossible to cache for any table larger than 512 MiB, forcing every
-        // query to reload the entire index.
-        let split = unified || adaptive;
-        let cluster_bytes = if !enabled {
+        let cluster_bytes = if global_disk_off {
             0
         } else {
             expert_bytes("LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES")
-                .or(legacy_index_memory)
-                .unwrap_or_else(|| {
-                    if split {
-                        memory_bytes.saturating_mul(cluster_fraction) / 100
-                    } else {
-                        DEFAULT_MEMORY_BYTES
-                    }
+                .unwrap_or_else(|| memory_bytes.saturating_mul(cluster_fraction) / 100)
+        };
+        let snapshot_bytes = if global_disk_off {
+            0
+        } else {
+            expert_bytes("LAKESOUL_VECTOR_SNAPSHOT_CACHE_BYTES")
+                .unwrap_or_else(|| memory_bytes.saturating_mul(SNAPSHOT_FRACTION) / 100)
+        };
+        let block_bytes = if global_disk_off {
+            0
+        } else {
+            expert_bytes("LAKESOUL_VECTOR_BLOCK_CACHE_BYTES")
+                .or_else(|| {
+                    memory_bytes
+                        .checked_mul(block_fraction)
+                        .map(|value| value / 100)
                 })
+                .unwrap_or(0)
         };
-        let snapshot_bytes = if memory_bytes == 0 || !enabled {
-            0
-        } else {
-            expert_bytes("LAKESOUL_VECTOR_SNAPSHOT_CACHE_BYTES").unwrap_or_else(|| {
-                if split {
-                    memory_bytes.saturating_mul(SNAPSHOT_FRACTION) / 100
-                } else {
-                    DEFAULT_MEMORY_BYTES
-                }
-            })
-        };
-        let block_bytes = if !enabled {
-            0
-        } else {
-            expert_bytes("LAKESOUL_VECTOR_BLOCK_CACHE_BYTES").unwrap_or_else(|| {
-                if split {
-                    memory_bytes.saturating_mul(block_fraction) / 100
-                } else {
-                    256 * 1024 * 1024
-                }
-            })
-        };
-        let block_target_bytes = expert_bytes("LAKESOUL_VECTOR_BLOCK_BYTES")
-            .unwrap_or(DEFAULT_BLOCK_TARGET_BYTES);
+        let block_target = expert_bytes("LAKESOUL_VECTOR_BLOCK_BYTES");
+        let block_target_overridden = block_target.is_some();
+        let block_target_bytes = block_target.unwrap_or(DEFAULT_BLOCK_TARGET_BYTES);
         let block_rows_override = expert_bytes("LAKESOUL_VECTOR_BLOCK_ROWS");
         let block_source_cache = !std::env::var("LAKESOUL_VECTOR_BLOCK_SOURCE_CACHE")
             .is_ok_and(|value| value == "0");
-        // The vector index segment cache is a separate, explicitly sized
-        // layer.  It must not carve capacity out of the generic DiskCache:
-        // `LAKESOUL_INDEX_SSD_BYTES` stays the opt-in switch (old default 0).
-        let index_ssd_bytes = if !enabled {
+        let index_disk_bytes = if global_disk_off {
             0
         } else {
-            // Vector L2: cache packed segments on local SSD. Default 1 GiB so
-            // a small L1 does not fall straight through to object storage.
-            expert_bytes("LAKESOUL_INDEX_SSD_BYTES").unwrap_or(1024 * 1024 * 1024)
+            env_bytes(ENV_INDEX_DISK_BYTES).unwrap_or(DEFAULT_DISK_BYTES)
         };
-        // Legacy `LAKESOUL_INDEX_SSD_DIR` was used verbatim; the unified
-        // surface puts the index cache under `<LAKESOUL_CACHE_PATH>/index-cache`.
-        let index_ssd_path = std::env::var("LAKESOUL_INDEX_SSD_DIR")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| {
-                if unified {
-                    format!("{}/index-cache", disk_path.trim_end_matches('/'))
-                } else if std::env::var("LAKESOUL_CACHE_PATH").is_ok() {
-                    format!("{}/index-cache", disk_path.trim_end_matches('/'))
-                } else {
-                    std::env::temp_dir()
-                        .join("lakesoul-index-cache")
-                        .to_string_lossy()
-                        .into_owned()
-                }
-            });
+        let index_ssd_bytes = index_disk_bytes;
+        let index_ssd_path =
+            format!("{}/{}", disk_path.trim_end_matches('/'), INDEX_SUBDIR);
+        if std::env::var("LAKESOUL_INDEX_SSD_DIR").is_ok() {
+            static WARNED_DIR: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED_DIR.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    "LAKESOUL_INDEX_SSD_DIR is ignored; index caches now live under {index_ssd_path} (configure LAKESOUL_CACHE_PATH)"
+                );
+            }
+        }
+        for name in IGNORED_ENV {
+            if std::env::var_os(name).is_some() {
+                debug!(variable = name, "removed cache variable is ignored");
+            }
+        }
         warn_deprecated();
         let config = Self {
-            enabled,
             memory_bytes,
             disk_bytes,
             disk_path,
@@ -272,51 +245,72 @@ impl VectorCacheConfig {
             snapshot_bytes,
             block_bytes,
             block_target_bytes,
+            block_target_overridden,
             block_rows_override,
             block_source_cache,
             index_ssd_bytes,
+            index_disk_bytes,
             index_ssd_path,
-            unified,
         };
-        debug!(?config, "vector cache configuration");
+        debug!(?config, "cache configuration");
         config
-    }
-
-    pub fn enabled(&self) -> bool {
-        self.enabled
     }
 
     pub fn memory_bytes(&self) -> usize {
         self.memory_bytes
     }
 
+    /// Whether the data-page disk cache is enabled (`LAKESOUL_CACHE` is
+    /// truthy and the parsed capacity is positive).
     pub fn disk_enabled(&self) -> bool {
         self.disk_bytes > 0
+    }
+
+    /// Alias with a clearer name for the data-page cache.
+    pub fn page_cache_enabled(&self) -> bool {
+        self.disk_enabled()
     }
 
     pub fn disk_bytes(&self) -> usize {
         self.disk_bytes
     }
 
-    /// Capacity of the generic LakeSoul `DiskCache` (parquet pages, PK index,
-    /// decoded blocks).  This deliberately receives the *whole*
-    /// `LAKESOUL_CACHE_SIZE` in every mode: a table shared by vector and
-    /// non-vector queries must not lose the cache capacity the rest of
-    /// LakeSoul was designed for.
+    /// Capacity of the data-page disk cache, parsed from
+    /// `LAKESOUL_CACHE_SIZE` and gated by `LAKESOUL_CACHE`.
     pub fn block_disk_bytes(&self) -> usize {
         self.disk_bytes
     }
 
+    /// Vector index segment cache capacity; shares the shared index disk
+    /// budget (`LAKESOUL_INDEX_SSD_BYTES`) with PK locator indexes.
     pub fn index_ssd_bytes(&self) -> usize {
         self.index_ssd_bytes
     }
 
+    /// Shared index/derived disk cache capacity (`LAKESOUL_INDEX_SSD_BYTES`).
+    pub fn index_disk_bytes(&self) -> usize {
+        self.index_disk_bytes
+    }
+
+    /// Directory shared by all immutable index/derived disk cache files.
     pub fn index_ssd_path(&self) -> &str {
         &self.index_ssd_path
     }
 
+    /// Root directory passed via `LAKESOUL_CACHE_PATH` (or the legacy
+    /// working-directory default).
     pub fn disk_path(&self) -> &str {
         &self.disk_path
+    }
+
+    /// Directory for data-file pages under the unified root.
+    pub fn pages_path(&self) -> String {
+        format!("{}/{}", self.disk_path.trim_end_matches('/'), PAGES_SUBDIR)
+    }
+
+    /// Directory for decoded column blocks under the unified root.
+    pub fn blocks_path(&self) -> String {
+        format!("{}/{}", self.disk_path.trim_end_matches('/'), BLOCKS_SUBDIR)
     }
 
     pub fn lazy_mode(&self) -> LazyMode {
@@ -353,14 +347,14 @@ impl VectorCacheConfig {
         self.block_source_cache
     }
 
-    /// Block rows for one vector column.  An explicit expert override wins;
-    /// otherwise the block size is capped around `block_target_bytes`.
+    /// Block rows for one vector column.  An explicit `...BLOCK_ROWS`
+    /// override wins; otherwise the historical fixed 256 rows are used unless
+    /// `LAKESOUL_VECTOR_BLOCK_BYTES` explicitly asks for a target size.
     pub fn block_rows(&self, row_bytes: usize) -> usize {
         if let Some(rows) = self.block_rows_override {
             return rows.max(1);
         }
-        if !self.unified {
-            // Historical default: fixed 256 rows per decoded block.
+        if !self.block_target_overridden {
             return 256;
         }
         (self.block_target_bytes / row_bytes.max(1)).clamp(32, 1024)
@@ -459,27 +453,21 @@ fn parse_bytes(value: &str) -> Option<usize> {
 
 fn warn_deprecated() {
     const LEGACY: &[&str] = &[
-        "LAKESOUL_INDEX_MEMORY_BYTES",
-        "LAKESOUL_INDEX_CACHE_BYTES",
-        "LAKESOUL_VECTOR_INDEX_CACHE_BYTES",
         "LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES",
         "LAKESOUL_VECTOR_SNAPSHOT_CACHE_BYTES",
         "LAKESOUL_VECTOR_BLOCK_CACHE_BYTES",
         "LAKESOUL_VECTOR_BLOCK_BYTES",
         "LAKESOUL_VECTOR_BLOCK_ROWS",
         "LAKESOUL_VECTOR_BLOCK_SOURCE_CACHE",
-        "LAKESOUL_INDEX_SSD_BYTES",
         "LAKESOUL_INDEX_SSD_DIR",
-        "LAKESOUL_INDEX_SSD_KIND",
     ];
     for name in LEGACY {
         if std::env::var(name).is_ok() {
             debug!(
                 variable = name,
-                "deprecated vector-cache variable accepted; prefer \
-                 LAKESOUL_VECTOR_CACHE / LAKESOUL_VECTOR_MEMORY_BYTES / \
-                 LAKESOUL_CACHE_PATH / LAKESOUL_CACHE_SIZE / \
-                 LAKESOUL_VECTOR_LAZY_INDEX"
+                "expert vector-cache variable accepted; public knobs are \
+                 LAKESOUL_CACHE / LAKESOUL_CACHE_PATH / LAKESOUL_CACHE_SIZE / \
+                 LAKESOUL_INDEX_SSD_BYTES"
             );
         }
     }
@@ -493,12 +481,12 @@ mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     const ALL: &[&str] = &[
-        ENV_CACHE,
-        ENV_MEMORY_BYTES,
         ENV_DISK_PATH,
         ENV_DISK_BYTES,
         ENV_LAZY_INDEX,
-        "LAKESOUL_CACHE",
+        ENV_PAGE_CACHE,
+        "LAKESOUL_VECTOR_CACHE",
+        "LAKESOUL_VECTOR_MEMORY_BYTES",
         "LAKESOUL_INDEX_MEMORY_BYTES",
         "LAKESOUL_INDEX_CACHE_BYTES",
         "LAKESOUL_VECTOR_INDEX_CACHE_BYTES",
@@ -511,20 +499,47 @@ mod tests {
         "LAKESOUL_INDEX_SSD_DIR",
     ];
 
-    fn clear() {
-        for name in ALL {
-            // SAFETY: the tests in this module serialize environment access
-            // through ENV_LOCK and do not run concurrently with each other.
-            unsafe { std::env::remove_var(name) };
+    /// Clears the cache environment for one test and restores it on drop.
+    /// Other modules initialize the process-wide `CONFIG` lazily, so leaving
+    /// test variables (e.g. `LAKESOUL_CACHE=0`) behind can break tests
+    /// running in parallel.
+    struct CleanEnv {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl CleanEnv {
+        fn new() -> Self {
+            let saved = ALL
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect();
+            for name in ALL {
+                // SAFETY: the tests in this module serialize environment access
+                // through ENV_LOCK and do not run concurrently with each other.
+                unsafe { std::env::remove_var(name) };
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for CleanEnv {
+        fn drop(&mut self) {
+            for (name, value) in &self.saved {
+                // SAFETY: same serialization as `CleanEnv::new`.
+                match value {
+                    Some(value) => unsafe { std::env::set_var(name, value) },
+                    None => unsafe { std::env::remove_var(name) },
+                }
+            }
         }
     }
 
     #[test]
-    fn adaptive_defaults_split_the_machine_budget() {
+    fn adaptive_defaults_split_the_internal_budget() {
         let _guard = ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        clear();
+        let _env = CleanEnv::new();
         let total = 8usize * 1024 * 1024 * 1024;
         let config = VectorCacheConfig::from_env_with_total(Some(total));
         let budget = adaptive_memory_bytes(Some(total));
@@ -543,7 +558,7 @@ mod tests {
         let _guard = ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        clear();
+        let _env = CleanEnv::new();
         // 1 GiB machine -> 40% would be 410 MiB, clamped up to 1 GiB.
         let small = VectorCacheConfig::from_env_with_total(Some(1024 * 1024 * 1024));
         assert_eq!(small.memory_bytes(), 1024 * 1024 * 1024);
@@ -559,90 +574,99 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_budget_is_not_capped_at_512_mib_for_large_tables() {
+    fn removed_vector_switches_are_ignored() {
         let _guard = ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        clear();
+        let _env = CleanEnv::new();
         unsafe {
-            std::env::set_var(ENV_MEMORY_BYTES, "16GiB");
+            std::env::set_var("LAKESOUL_VECTOR_CACHE", "0");
+            std::env::set_var("LAKESOUL_VECTOR_MEMORY_BYTES", "64MiB");
+            std::env::set_var("LAKESOUL_INDEX_MEMORY_BYTES", "32MiB");
         }
-        let config = VectorCacheConfig::from_env();
-        // The eager admission rule caps a loaded index at 0.9 * cluster
-        // budget; the snapshot budget must be at least that large, otherwise
-        // every table allowed to load eagerly would still be rejected by the
-        // snapshot cache and reload on every query.
-        assert!(
-            config.snapshot_bytes() >= config.cluster_bytes() * 9 / 10,
-            "snapshot budget {} too small for cluster budget {}",
-            config.snapshot_bytes(),
-            config.cluster_bytes()
-        );
+        let config = VectorCacheConfig::from_env_with_total(Some(8 * 1024 * 1024 * 1024));
+        let total = 8usize * 1024 * 1024 * 1024;
+        assert_eq!(config.memory_bytes(), adaptive_memory_bytes(Some(total)));
+        assert_eq!(config.index_ssd_bytes(), 1024 * 1024 * 1024);
+        assert_eq!(config.block_bytes(), config.memory_bytes() * 10 / 100);
     }
 
     #[test]
-    fn legacy_index_memory_and_ssd_dir_stay_exact() {
+    fn expert_overrides_paths_and_ssd_dir_are_ignored() {
         let _guard = ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        clear();
+        let _env = CleanEnv::new();
         unsafe {
-            std::env::set_var("LAKESOUL_INDEX_MEMORY_BYTES", "64MiB");
+            std::env::set_var("LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES", "64MiB");
             std::env::set_var("LAKESOUL_CACHE", "1");
             std::env::set_var("LAKESOUL_CACHE_SIZE", "4GiB");
             std::env::set_var("LAKESOUL_INDEX_SSD_BYTES", "1MiB");
             std::env::set_var("LAKESOUL_INDEX_SSD_DIR", "/tmp/legacy-index");
+            std::env::set_var("LAKESOUL_VECTOR_BLOCK_BYTES", "256KiB");
         }
         let config = VectorCacheConfig::from_env();
         assert_eq!(config.cluster_bytes(), 64 * 1024 * 1024);
         assert_eq!(config.block_disk_bytes(), 4 * 1024 * 1024 * 1024);
         assert_eq!(config.index_ssd_bytes(), 1024 * 1024);
-        assert_eq!(config.index_ssd_path(), "/tmp/legacy-index");
-        assert_eq!(config.block_rows(128), 256);
+        assert_eq!(config.index_disk_bytes(), 1024 * 1024);
+        assert_eq!(config.index_ssd_path(), "lakesoul_cache_dir/index-cache");
+        assert_eq!(config.pages_path(), "lakesoul_cache_dir/pages");
+        assert_eq!(config.blocks_path(), "lakesoul_cache_dir/blocks");
+        // Explicit target derives rows from the row width.
+        assert!(config.block_rows(960) > 256);
     }
 
     #[test]
-    fn legacy_disk_size_without_switch_is_inert() {
+    fn cache_switch_tri_state_controls_disk_tiers() {
         let _guard = ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        clear();
+        let _env = CleanEnv::new();
         unsafe {
             std::env::set_var("LAKESOUL_CACHE_SIZE", "4GiB");
-            std::env::set_var("LAKESOUL_CACHE_PATH", "/tmp/legacy-path");
+            std::env::set_var("LAKESOUL_CACHE_PATH", "/tmp/cache-root");
+            std::env::set_var("LAKESOUL_INDEX_SSD_BYTES", "256MiB");
+        }
+        // Unset: data pages stay off, vector index/block caches use budgets.
+        let config = VectorCacheConfig::from_env();
+        assert!(!config.disk_enabled());
+        assert_eq!(config.block_disk_bytes(), 0);
+        assert_eq!(config.index_ssd_bytes(), 256 * 1024 * 1024);
+        assert!(config.block_bytes() > 0);
+
+        // Explicit off disables every disk tier.
+        unsafe {
+            std::env::set_var("LAKESOUL_CACHE", "0");
         }
         let config = VectorCacheConfig::from_env();
         assert!(!config.disk_enabled());
-        assert_eq!(config.index_ssd_bytes(), 1024 * 1024 * 1024);
+        assert_eq!(config.index_ssd_bytes(), 0);
+        assert_eq!(config.index_disk_bytes(), 0);
+        assert_eq!(config.block_bytes(), 0);
+        assert_eq!(config.cluster_bytes(), 0);
+        assert_eq!(config.snapshot_bytes(), 0);
+
+        // Explicit on enables data pages too.
         unsafe {
             std::env::set_var("LAKESOUL_CACHE", "1");
         }
         let config = VectorCacheConfig::from_env();
         assert!(config.disk_enabled());
         assert_eq!(config.block_disk_bytes(), 4 * 1024 * 1024 * 1024);
-    }
+        assert_eq!(config.index_ssd_bytes(), 256 * 1024 * 1024);
+        assert_eq!(config.index_ssd_path(), "/tmp/cache-root/index-cache");
+        assert_eq!(config.pages_path(), "/tmp/cache-root/pages");
+        assert_eq!(config.blocks_path(), "/tmp/cache-root/blocks");
 
-    #[test]
-    fn unified_budget_is_split_only_when_opted_in() {
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        clear();
+        // A zero page-cache size disables only the page tier.
         unsafe {
-            std::env::set_var(ENV_CACHE, "1");
-            std::env::set_var(ENV_MEMORY_BYTES, "1GiB");
-            std::env::set_var(ENV_DISK_PATH, "/tmp/unified-cache");
-            std::env::set_var(ENV_DISK_BYTES, "8GiB");
+            std::env::set_var("LAKESOUL_CACHE_SIZE", "0");
         }
         let config = VectorCacheConfig::from_env();
-        let budget = 1_073_741_824usize;
-        assert!(config.disk_enabled());
-        assert_eq!(config.cluster_bytes(), budget * 90 / 100);
-        assert_eq!(config.snapshot_bytes(), budget * 90 / 100);
-        assert_eq!(config.block_bytes(), budget * 10 / 100);
-        assert_eq!(config.block_disk_bytes(), 8 * 1024 * 1024 * 1024);
-        assert_eq!(config.index_ssd_bytes(), 1024 * 1024 * 1024);
-        assert_eq!(config.index_ssd_path(), "/tmp/unified-cache/index-cache");
-        assert!(config.block_rows(960) > 256);
+        assert!(!config.disk_enabled());
+        assert_eq!(config.block_disk_bytes(), 0);
+        assert_eq!(config.index_ssd_bytes(), 256 * 1024 * 1024);
+        assert!(config.block_bytes() > 0);
     }
 }

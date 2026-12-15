@@ -35,7 +35,7 @@ A `search` / `search_batch` call roughly performs the following:
 1. **Resolve the snapshot**: read the current table/index head and validate the source proof, epoch, covered files and read lease; reuse the resolved result on a snapshot-cache hit.
 2. **Load candidate clusters**: check the process-memory L1 cluster cache first; on a hit, run IVF probing directly.
 3. **Read segments**: on an L1 miss, check the local-SSD L2 immutable segment cache; on an L2 hit, decode only the necessary core into L1 and read the v2 segment's ex region as an offset slice.
-4. **Object-store fallback**: on an L2 miss, read the segment/sidecar from L3, verify it, fill L2 through a temporary file, `fsync` and atomic rename, then build the L1 resident data.
+4. **Object-store fallback**: on an L2 miss, read the segment/sidecar from L3, verify it, fill L2 through a temporary file and atomic rename, then build the L1 resident data.
 5. **Process results**: ANN produces candidate primary keys; with `rerank=exact`, read the raw vector column and exactly re-rank through the decoded-block cache; when coverage is incomplete, score the uncovered files exactly.
 
 ```text
@@ -123,37 +123,40 @@ WHERE s.kind = 'vector' AND s.index_prefix = '<prefix>';
 
 ### 2.1 Cluster cache
 
-- Caches the per-cluster core data a query needs (centroid, ids, binary codes, batch parameters); ex bytes are not resident;
+- Caches the per-cluster query metadata (centroid); for a cached v2 segment, FastScan binary codes, key bytes and the four f32 scalar columns (`f_add_ex`/`f_rescale_ex`/`delta`/`vl`) are viewed zero-copy from the segment mmap (key locations use a 4-byte offset table per vector; scalar columns read little-endian values at arbitrary alignment), and only the small per-batch FastScan f32 parameters are copied into an aligned buffer; ex bytes are not resident; a single-segment cluster stores version/birth as uniform scalars instead of per-vector arrays;
 - Multi-segment clusters (base + delta/local-rewrite segments) are merged during the query; the merged resident layout is cached, but correctness never depends on the cache;
-- Capacity is bounded by `LAKESOUL_VECTOR_MEMORY_BYTES` (per process); searches also respect a separate query memory budget and fail with an actionable error instead of silently paging/swapping;
+- Capacity is bounded by the internal adaptive metadata budget (40% of machine/cgroup memory, clamped to 1–32 GiB, no public env knob); searches separately respect the query admission budget (`LAKESOUL_VECTOR_QUERY_BUDGET_BYTES`, defaulting to that adaptive budget) and fail with an actionable error instead of silently paging/swapping;
 - Eviction is byte/access-ordered and only affects future hit rates.
 
 ### 2.2 Query snapshot cache
 
 - Caches the resolved shards plus availability/source-proof validation for one data/index version;
 - Keyed by table + head token; a head change (new data commit or new index commit) invalidates it automatically;
-- Consecutive/batch queries at the same version prepare the snapshot once, cutting metadata resolution and lease acquisition;
+- Consecutive/batch queries at the same version prepare the snapshot once, cutting metadata resolution and lease acquisition; snapshots holding a fully materialized eager-fallback shard are not retained, so the snapshot cache can never pin a full decoded index past the eager cache budget;
 - `search_batch` reuses the snapshot inside one window; snapshots never mix across tables or versions.
 
-### 2.3 Decoded blocks
+### 2.3 Decoded blocks (disk-backed generic cache)
 
-- Exact rerank / exact re-read reads vector columns on demand, decodes block-wise and caches the blocks;
-- The cache key includes the data-file allocation identity and block position, so objects with the same path in different buckets/endpoints cannot pollute each other;
-- A miss reads the object store; a hit avoids repeated random reads.
+- Exact rerank / exact re-read reads vector columns on demand, decodes block-wise and caches the decoded bytes under `<LAKESOUL_CACHE_PATH>/blocks` in the generic decoded-block cache (`lakesoul-io::cache::decoded_block`);
+- Files are written via temporary file + atomic rename and read back with a read-only `mmap`; the mapping lives only for the query handle, so there is no anonymous per-block heap LRU and live mappings are bounded by the query working set;
+- The key includes the store namespace, file identity, field identity, block position and block layout (block rows/row bytes/row count/layout version), so stores, fields and layout changes cannot pollute each other;
+- The cache budget defaults to 10% of the internal adaptive budget and can be overridden with `LAKESOUL_VECTOR_BLOCK_CACHE_BYTES`; it is independent of `LAKESOUL_CACHE_SIZE` (data pages), while explicit `LAKESOUL_CACHE=0` disables every disk tier including this one;
+- A miss decodes from the data file and fills the cache; a hit faults the block through the kernel page cache and avoids repeated random reads.
 
 ## 3. L2: index segment cache (local SSD)
 
 ### 3.1 What is cached
 
 - **Whole-file granularity**: each immutable segment / mutation sidecar is one cache file; there is no 4 MiB data-page cache;
-- The cache directory defaults to `<LAKESOUL_CACHE_PATH>/index-cache` and can be set with `LAKESOUL_INDEX_SSD_DIR`;
+- The cache directory is `<LAKESOUL_CACHE_PATH>/index-cache` (the unified root is the only directory setting; `LAKESOUL_INDEX_SSD_DIR` is ignored);
+- The same directory and byte budget are shared with the PK locator's mmapped key indexes under `<root>/index-cache/pk`; the unified LRU keeps the total within `LAKESOUL_INDEX_SSD_BYTES`;
 - Builders write new segments into this cache and warm it; a query hit uses the local file directly, a miss reads the object store and fills the cache.
 
 ### 3.2 Capacity and eviction
 
-- Byte budget `LAKESOUL_INDEX_SSD_BYTES`: default **1 GiB** when the vector cache is enabled; `0` disables L2;
-- 2Q/LRU eviction (first touch only reads, second touch admits) limits one-off scan pollution;
-- Writes use a temporary file + `fsync` + atomic `rename`, so readers never see a partial file; eviction only unlinks files;
+- Byte budget `LAKESOUL_INDEX_SSD_BYTES`: default **1 GiB**; `0` disables the index disk cache (vector segments and PK locator indexes). Explicit `LAKESOUL_CACHE=0` also disables every disk tier globally, while leaving it unset keeps these cache budgets active;
+- Segment fills use 2Q admission (first touch only reads, second touch admits) on top of the shared byte-LRU that also covers PK locator indexes;
+- Writes use a temporary file + atomic `rename`, so readers never see a partial file; eviction only unlinks files;
 - After a restart the directory is adopted lazily and old files over budget are trimmed by modification time; **capacity is not shared across processes** — each process computes its own;
 - Size the budget to cover the hot index set (e.g. GIST ~883 MB and Deep ~1.5 GB datasets need a matching budget; an undersized budget falls back to resident decoding and lowers QPS).
 
@@ -161,7 +164,7 @@ WHERE s.kind = 'vector' AND s.index_prefix = '<prefix>';
 
 A v2 segment splits core and ex:
 
-- On a cache hit only **core** is decoded into L1; ex bytes are read as a zero-copy slice at the segment offset for candidates;
+- On a cache hit, FastScan binary codes, key bytes, the four f32 scalar columns and candidate ex payloads stay zero-copy in the segment mapping (keys use a compact 4-byte offset table; scalar columns read unaligned little-endian f32; only the small per-batch FastScan parameters are copied to an aligned buffer); version/birth use uniform scalars;
 - Multi-segment clusters or cache misses fall back to resident decoding, preserving correctness;
 - If the ex span is stale (for example the cache file was replaced), the reader re-reads and falls back, avoiding wrong recalls.
 
@@ -196,6 +199,10 @@ Measured: before the fix the same phase reached 26k–63k maps; after it, a 1000
 | decoded blocks | data-file allocation identity + file version + block position | exact rerank reads the same data-file block repeatedly | data-file version change, cache eviction, block checksum failure |
 | mmap mapping | L2 file identity + mapping range | a large segment's ex/core needs zero-copy access | mapping LRU eviction; an `Arc` still held by a query is never forcibly invalidated |
 
+- Data files and `_vector_index/` are the only source of truth;
+- Reading from the object store is the normal cold-start/miss path; object-store jitter amplifies p99;
+- The vector side does not reuse the shared data-page DiskCache semantics: L2 is the dedicated index/derived disk cache shared by vector segments and PK locator indexes; exact candidate vectors are decoded block-wise into the separate disk-backed decoded-block cache (`<root>/blocks`, mmap via page cache).
+
 **Do not key only by path.** Two buckets, endpoints or object-store allocations can share the same relative path; the key must include allocation identity, otherwise segment data from table A could be served to table B.
 
 **Do not put mutable metadata in L2.** `vector_index_available`, source proof, epoch, coverage and leases belong to the snapshot/metadata layer; L2 only stores immutable segment bytes. When a new head arrives, only the snapshot needs invalidation; local segment files do not need to be scanned and modified.
@@ -214,7 +221,7 @@ A single query can combine several states: snapshot hit, some clusters hitting L
 
 ### 4.2 Atomic fill and concurrent reads
 
-L2 writes use a temporary file, `fsync` and atomic `rename`. Therefore:
+L2 writes use a temporary file and atomic `rename`. Therefore:
 
 - a query never sees a half-written segment;
 - two threads missing at the same time may cause duplicate fetches or a fill race, but never a corrupted segment;
@@ -246,7 +253,7 @@ L3 is the only source of truth, containing:
 
 Object-store reads are the normal path for cold starts and L2 misses. Object-store latency directly amplifies the first query and p99, but never changes results; even if the local SSD is wiped, queries can rebuild L2/L1 from L3.
 
-L2 does not reuse the general data-page DiskCache semantics: L2 is a dedicated whole-file cache for vector index segments; exact candidate vectors are decoded block-wise into the L1 decoded-block cache.
+L2 does not reuse the general data-page DiskCache semantics: L2 is a dedicated whole-file cache for vector index segments; exact candidate vectors are decoded block-wise into the disk-backed decoded-block cache under `<LAKESOUL_CACHE_PATH>/blocks` (mmap via page cache).
 
 ## 6. Process boundaries, concurrency, and version protection
 
@@ -258,23 +265,25 @@ L2 does not reuse the general data-page DiskCache semantics: L2 is a dedicated w
 
 ## 7. Capacity planning
 
-| Scenario | L1 | L2 | Notes |
+| Scenario | process/query memory (historical sizing) | L2 | Notes |
 |---|---|---|---|
 | 100k SIFT (~30 MB encoded) | 512 MiB–2 GiB | 1 GiB | defaults are enough; high hit rate |
 | 1M SIFT (~300 MB) | 2–4 GiB | ≥ 1 GiB or index size | depends on concurrency and hot set |
 | GIST/Deep high dimension | 4 GiB+ | ≥ hot index set (hundreds of MB–1.5 GB) | undersized L2 visibly lowers QPS |
 | Multi-process co-location | per-process caps | per-process/shared dirs | keep the total below physical memory/SSD |
 
-Rule of thumb: **L2 should at least cover the index files of the hot shards**; L1 must leave room for the query budget and build/maintenance workers. Under memory pressure, protect L2 first: resident core + zero-copy ex gives the largest gain.
+The L1 column is historical process-memory sizing from before the mmap-view reductions; current metadata caches use the internal adaptive default and the data itself lives in mmap/page cache, so size `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` for concurrent query work. Rule of thumb: **L2 should at least cover the index files of the hot shards**; leave room for the query budget and build/maintenance workers. Under memory pressure, protect L2 first: mmap views of binary codes/keys/scalars/ex give the largest gain.
 
 ## 8. Diagnostics and environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `LAKESOUL_VECTOR_CACHE` | on | master switch for vector caches (deployment-dependent) |
-| `LAKESOUL_VECTOR_MEMORY_BYTES` | deployment | L1 process memory budget |
-| `LAKESOUL_INDEX_SSD_BYTES` | 1 GiB | L2 byte budget; 0 disables |
-| `LAKESOUL_INDEX_SSD_DIR` | `<LAKESOUL_CACHE_PATH>/index-cache` | L2 directory |
+| `LAKESOUL_CACHE` | unset | Disk cache switch; unset keeps per-tier defaults (pages off, index/blocks on), truthy enables pages too, `0`/`false`/`off` disables all disk tiers |
+| `LAKESOUL_CACHE_PATH` | `lakesoul_cache_dir` | Unified cache root (`pages/`, `index-cache/`, `blocks/`) |
+| `LAKESOUL_CACHE_SIZE` | 1 GiB | Data-page cache capacity (when enabled); 0 disables pages |
+| `LAKESOUL_INDEX_SSD_BYTES` | 1 GiB | Shared index/derived disk cache byte budget (vector segments + PK locator indexes); 0 disables |
+| `LAKESOUL_VECTOR_BLOCK_CACHE_BYTES` | 10% of internal adaptive budget | Decoded-block disk cache capacity under `<root>/blocks` |
+| `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` | internal adaptive budget | Vector query memory admission limit |
 | `LAKESOUL_SEGMENT_MAPPING_LIMIT` | 4096 | max retained segment mmaps (64–16384) |
 | `LAKESOUL_SEGMENT_HEAP_READ_MAX_BYTES` | 1 MiB | small-segment heap-read threshold; 0 disables |
 | `LAKESOUL_VECTOR_*_TIMING`, `VECTOR_READ_PHASE` | off | query/read phase timing |

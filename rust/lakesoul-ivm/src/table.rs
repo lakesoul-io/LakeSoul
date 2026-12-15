@@ -244,8 +244,10 @@ pub(crate) const MAX_STATE_KEY_CANDIDATES: usize = 1_000_000;
 /// 0.1%–1% almost every page contains a key and the index cannot skip data —
 /// measured slower than the plain scan (639–674 ms vs 367–422 ms at 10M/0.01%).
 /// `StateIndexMode::Force` enables it for any format (clustered key sets and
-/// point lookups can still benefit on Parquet).  The index needs the local
-/// disk cache (`LAKESOUL_CACHE`); without it the read falls back to a scan.
+/// point lookups can still benefit on Parquet).  The index uses the shared
+/// index disk cache (`LAKESOUL_INDEX_SSD_BYTES`, `LAKESOUL_CACHE_PATH`); when
+/// that cache is disabled (`LAKESOUL_INDEX_SSD_BYTES=0`) the read falls back
+/// to a scan.
 fn with_state_key_lookup(
     builder: lakesoul_io::config::LakeSoulIOConfigBuilder,
     file_format: PhysicalFormat,

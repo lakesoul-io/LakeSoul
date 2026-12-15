@@ -16,18 +16,18 @@
   <rect width="100%" height="100%" fill="#0a101c"/>
   <rect width="100%" height="100%" fill="url(#grid)"/>
   <text class="title" x="36" y="40">向量缓存：L1 内存 / L2 本地 SSD / L3 对象存储</text>
-  <text class="s" x="36" y="62">容量、路径都是运行时环境变量，不是常量；图中默认值只是起步建议，可随时调整。</text>
+  <text class="s" x="36" y="62">容量与路径通过环境变量配置；L1 内部预算自动按机器内存派生，图中默认值只是起步建议。</text>
 
   <rect x="36" y="88" width="300" height="170" rx="16" fill="#0d2237" stroke="#38bdf8" stroke-width="1.5"/>
   <text class="h" x="58" y="120" font-size="17">L1 · 进程内存</text>
   <text class="s" x="58" y="144">热查询零 IO；按字节 LRU 淘汰</text>
-  <text class="mono" x="58" y="176" font-size="13">LAKESOUL_VECTOR_MEMORY_BYTES</text>
-  <text class="t" x="58" y="200">= &lt;可配置字节数&gt;</text>
-  <text class="s" x="58" y="226">默认 512MiB · 可设 8GiB / 64GiB …</text>
+  <text class="mono" x="58" y="176" font-size="13">internal adaptive budget</text>
+  <text class="t" x="58" y="200">= 40% cgroup/meminfo · clamp 1–32GiB</text>
+  <text class="s" x="58" y="226">仅剩元数据与本批 f32 参数；数据走 mmap</text>
 
   <rect x="392" y="88" width="320" height="170" rx="16" fill="#0b2a22" stroke="#34d399" stroke-width="1.5"/>
   <text class="h" x="414" y="120" font-size="17">L2 · 本地 SSD 索引段缓存</text>
-  <text class="s" x="414" y="144">整文件 mmap；core 常驻 + ex 零拷贝</text>
+  <text class="s" x="414" y="144">segment mmap 视图：codes/keys/标量列/ex 零拷贝</text>
   <text class="mono" x="414" y="176" font-size="13">LAKESOUL_INDEX_SSD_BYTES</text>
   <text class="t" x="414" y="200">= &lt;可配置字节数&gt;</text>
   <text class="s" x="414" y="226">默认 1GiB · 设 0 可关闭</text>
@@ -67,8 +67,8 @@
 
   <rect x="36" y="432" width="1108" height="160" rx="14" fill="#1a1330" stroke="#a78bfa"/>
   <text class="band" x="54" y="456">容量与路径都是配置</text>
-  <text class="t" x="54" y="480">L1：LAKESOUL_VECTOR_MEMORY_BYTES 决定总预算，内部按 cluster / decoded block / snapshot 拆分；</text>
-  <text class="t" x="54" y="502">L2：LAKESOUL_INDEX_SSD_BYTES 决定本地 SSD 容量，LAKESOUL_INDEX_SSD_DIR 决定目录；设 0 关闭。</text>
+  <text class="t" x="54" y="480">L1：内部自适应预算限制元数据缓存与默认查询准入；查询可用 LAKESOUL_VECTOR_QUERY_BUDGET_BYTES 覆盖；</text>
+  <text class="t" x="54" y="502">L2：LAKESOUL_INDEX_SSD_BYTES 决定共享索引磁盘缓存容量，目录为 &lt;LAKESOUL_CACHE_PATH&gt;/index-cache；设 0 关闭。</text>
   <text class="t" x="54" y="524">L3：对象存储容量由桶决定；数据文件与索引对象的读写路径不使用额外的本地容量配置。</text>
   <text class="s" x="54" y="552">默认值只是起步建议：小数据集可以调小，大数据集按索引字节数 / 热 shard 数调大；改配置后重启进程生效。</text>
   <text class="s" x="54" y="574">缓存只影响速度：任何一层缺失/损坏都会逐层回退，最终从对象存储重建，查询结果不变。</text>

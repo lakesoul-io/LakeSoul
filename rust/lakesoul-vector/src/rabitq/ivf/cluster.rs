@@ -260,6 +260,552 @@ pub(crate) static EX_DOT_HITS: std::sync::atomic::AtomicU64 =
 pub(crate) static EX_DOT_MISSES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// One per-vector f32 scalar column (ex refinement / reconstruction params).
+///
+/// A cached v2 segment view reads little-endian f32 values directly from its
+/// mapping at arbitrary byte alignment, so no aligned heap copy is needed.
+/// Owned columns are used by builders and full decodes.
+#[derive(Debug, Clone)]
+pub(crate) enum F32Column {
+    Owned(Vec<f32>),
+    Mapped {
+        mapping: crate::rabitq::segment::SegmentMapping,
+        offset: usize,
+        len: usize,
+    },
+}
+
+impl Default for F32Column {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl PartialEq for F32Column {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && (0..self.len()).all(|index| self.at(index) == other.at(index))
+    }
+}
+
+impl PartialEq<Vec<f32>> for F32Column {
+    fn eq(&self, other: &Vec<f32>) -> bool {
+        self.len() == other.len()
+            && (0..self.len()).all(|index| self.at(index) == other[index])
+    }
+}
+
+impl F32Column {
+    pub(crate) fn owned(values: Vec<f32>) -> Self {
+        Self::Owned(values)
+    }
+
+    pub(crate) fn mapped(
+        mapping: crate::rabitq::segment::SegmentMapping,
+        offset: usize,
+        len: usize,
+    ) -> Self {
+        Self::Mapped {
+            mapping,
+            offset,
+            len,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Owned(values) => values.len(),
+            Self::Mapped { len, .. } => *len,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn at(&self, index: usize) -> f32 {
+        match self {
+            Self::Owned(values) => values[index],
+            Self::Mapped {
+                mapping,
+                offset,
+                len,
+            } => {
+                assert!(index < *len, "F32Column index out of range");
+                let start = *offset + index * 4;
+                let bytes: [u8; 4] = mapping[start..start + 4]
+                    .try_into()
+                    .expect("mapped f32 bytes");
+                f32::from_le_bytes(bytes)
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<f32> {
+        (index < self.len()).then(|| self.at(index))
+    }
+
+    pub(crate) fn iter(&self) -> F32ColumnIter<'_> {
+        F32ColumnIter {
+            column: self,
+            next: 0,
+        }
+    }
+
+    pub(crate) fn ensure_owned(&mut self) -> &mut Vec<f32> {
+        let mapped = match self {
+            Self::Mapped {
+                mapping,
+                offset,
+                len,
+            } => Some((Arc::clone(mapping), *offset, *len)),
+            Self::Owned(_) => None,
+        };
+        if let Some((mapping, offset, len)) = mapped {
+            let mut values = Vec::with_capacity(len);
+            for index in 0..len {
+                let start = offset + index * 4;
+                let bytes: [u8; 4] = mapping[start..start + 4]
+                    .try_into()
+                    .expect("mapped f32 bytes");
+                values.push(f32::from_le_bytes(bytes));
+            }
+            *self = Self::Owned(values);
+        }
+        match self {
+            Self::Owned(values) => values,
+            Self::Mapped { .. } => unreachable!(),
+        }
+    }
+
+    pub(crate) fn into_owned(mut self) -> Vec<f32> {
+        self.ensure_owned();
+        match self {
+            Self::Owned(values) => values,
+            Self::Mapped { .. } => unreachable!(),
+        }
+    }
+
+    pub(crate) fn to_vec(&self) -> Vec<f32> {
+        self.iter().collect()
+    }
+
+    pub(crate) fn push(&mut self, value: f32) {
+        self.ensure_owned().push(value);
+    }
+
+    pub(crate) fn extend(&mut self, values: impl IntoIterator<Item = f32>) {
+        self.ensure_owned().extend(values);
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        if let Self::Owned(values) = self {
+            values.shrink_to_fit();
+        }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Owned(values) => values.capacity() * std::mem::size_of::<f32>(),
+            Self::Mapped { len, .. } => *len * std::mem::size_of::<f32>(),
+        }
+    }
+}
+
+pub(crate) struct F32ColumnIter<'a> {
+    column: &'a F32Column,
+    next: usize,
+}
+
+impl Iterator for F32ColumnIter<'_> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let value = self.column.get(self.next)?;
+        self.next += 1;
+        Some(value)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.column.len().saturating_sub(self.next);
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for F32ColumnIter<'_> {}
+
+/// Vector keys for one cluster.
+///
+/// Builders and full decodes keep owned [`IndexKey`] values.  A cached v2
+/// segment keeps only absolute key offsets (`starts`, 4 bytes per vector);
+/// key bytes are sliced directly from the segment mapping using the length
+/// prefix that precedes each key in the v2 layout.
+#[derive(Debug, Clone)]
+pub(crate) enum ClusterKeys {
+    Owned(Vec<IndexKey>),
+    Mapped {
+        mapping: crate::rabitq::segment::SegmentMapping,
+        starts: Vec<u32>,
+        /// Total key payload bytes, used for cache budget accounting.
+        bytes: usize,
+    },
+}
+
+impl Default for ClusterKeys {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl PartialEq for ClusterKeys {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && (0..self.len())
+                .all(|index| self.key_bytes(index) == other.key_bytes(index))
+    }
+}
+
+impl ClusterKeys {
+    pub(crate) fn owned(keys: Vec<IndexKey>) -> Self {
+        Self::Owned(keys)
+    }
+
+    pub(crate) fn mapped(
+        mapping: crate::rabitq::segment::SegmentMapping,
+        starts: Vec<u32>,
+        bytes: usize,
+    ) -> Self {
+        Self::Mapped {
+            mapping,
+            starts,
+            bytes,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Owned(keys) => keys.len(),
+            Self::Mapped { starts, .. } => starts.len(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn key_bytes(&self, index: usize) -> &[u8] {
+        match self {
+            Self::Owned(keys) => keys[index].as_bytes(),
+            Self::Mapped {
+                mapping, starts, ..
+            } => {
+                let start = starts[index] as usize;
+                let len = u32::from_le_bytes(
+                    mapping[start - 4..start]
+                        .try_into()
+                        .expect("key length prefix"),
+                ) as usize;
+                &mapping[start..start + len]
+            }
+        }
+    }
+
+    pub(crate) fn get_key_bytes(&self, index: usize) -> Option<&[u8]> {
+        (index < self.len()).then(|| self.key_bytes(index))
+    }
+
+    pub(crate) fn key(&self, index: usize) -> IndexKey {
+        IndexKey::new(self.key_bytes(index))
+    }
+
+    pub(crate) fn to_index_keys(&self) -> Vec<IndexKey> {
+        (0..self.len()).map(|index| self.key(index)).collect()
+    }
+
+    /// Iterate over borrowed key byte slices.
+    pub(crate) fn iter_bytes(&self) -> ClusterKeyBytesIter<'_> {
+        ClusterKeyBytesIter {
+            keys: self,
+            next: 0,
+        }
+    }
+
+    /// Materialize owned keys before a mutating builder path.
+    pub(crate) fn ensure_owned(&mut self) -> &mut Vec<IndexKey> {
+        if let Self::Mapped {
+            mapping,
+            starts,
+            bytes,
+        } = self
+        {
+            let mut keys = Vec::with_capacity(starts.len());
+            for index in 0..starts.len() {
+                let start = starts[index] as usize;
+                let len = u32::from_le_bytes(
+                    mapping[start - 4..start]
+                        .try_into()
+                        .expect("key length prefix"),
+                ) as usize;
+                keys.push(IndexKey::from(&mapping[start..start + len]));
+            }
+            let _ = bytes;
+            *self = Self::Owned(keys);
+        }
+        match self {
+            Self::Owned(keys) => keys,
+            Self::Mapped { .. } => unreachable!(),
+        }
+    }
+
+    pub(crate) fn into_owned(mut self) -> Vec<IndexKey> {
+        self.ensure_owned();
+        match self {
+            Self::Owned(keys) => keys,
+            Self::Mapped { .. } => unreachable!(),
+        }
+    }
+
+    pub(crate) fn extend_from_slice(&mut self, keys: &[IndexKey]) {
+        self.ensure_owned().extend_from_slice(keys);
+    }
+
+    pub(crate) fn extend(&mut self, keys: impl IntoIterator<Item = IndexKey>) {
+        self.ensure_owned().extend(keys);
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        if let Self::Owned(keys) = self {
+            keys.shrink_to_fit();
+        }
+    }
+
+    pub(crate) fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Owned(keys) => {
+                let heap = keys.iter().map(IndexKey::heap_bytes).sum::<usize>();
+                keys.capacity() * std::mem::size_of::<IndexKey>() + heap
+            }
+            Self::Mapped { starts, bytes, .. } => {
+                starts.capacity() * std::mem::size_of::<u32>() + bytes
+            }
+        }
+    }
+}
+
+pub(crate) struct ClusterKeyBytesIter<'a> {
+    keys: &'a ClusterKeys,
+    next: usize,
+}
+
+impl<'a> Iterator for ClusterKeyBytesIter<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.keys.get_key_bytes(self.next)?;
+        self.next += 1;
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.keys.len().saturating_sub(self.next);
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for ClusterKeyBytesIter<'_> {}
+
+/// Per-vector numeric column with a uniform short form.
+///
+/// Cached single-segment clusters have one version/birth timestamp for every
+/// row, so they store only the scalar plus count instead of two full vectors.
+#[derive(Debug, Clone)]
+pub(crate) enum IndexColumn<T> {
+    Uniform { value: T, len: usize },
+    PerItem(Vec<T>),
+}
+
+impl<T: Copy> Default for IndexColumn<T> {
+    fn default() -> Self {
+        Self::PerItem(Vec::new())
+    }
+}
+
+impl<T: Copy + PartialEq> PartialEq for IndexColumn<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && (0..self.len()).all(|index| self[index] == other[index])
+    }
+}
+
+impl<T: Copy + PartialEq> Eq for IndexColumn<T> {}
+
+impl<T: Copy> IndexColumn<T> {
+    pub(crate) fn uniform(value: T, len: usize) -> Self {
+        Self::Uniform { value, len }
+    }
+
+    pub(crate) fn per_item(values: Vec<T>) -> Self {
+        Self::PerItem(values)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Uniform { len, .. } => *len,
+            Self::PerItem(values) => values.len(),
+        }
+    }
+
+    pub(crate) fn to_vec(&self) -> Vec<T> {
+        (0..self.len()).map(|index| self[index]).collect()
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<&T> {
+        match self {
+            Self::Uniform { value, len } => (index < *len).then_some(value),
+            Self::PerItem(values) => values.get(index),
+        }
+    }
+
+    fn ensure_vec(&mut self) -> &mut Vec<T> {
+        if let Self::Uniform { value, len } = *self {
+            *self = Self::PerItem(vec![value; len]);
+        }
+        match self {
+            Self::PerItem(values) => values,
+            Self::Uniform { .. } => unreachable!(),
+        }
+    }
+
+    pub(crate) fn extend(&mut self, values: impl IntoIterator<Item = T>) {
+        self.ensure_vec().extend(values);
+    }
+
+    pub(crate) fn resize(&mut self, new_len: usize, value: T) {
+        self.ensure_vec().resize(new_len, value);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::PerItem(Vec::new());
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        if let Self::PerItem(values) = self {
+            values.shrink_to_fit();
+        }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Uniform { .. } => 0,
+            Self::PerItem(values) => values.capacity() * std::mem::size_of::<T>(),
+        }
+    }
+}
+
+impl<T: Copy> std::ops::Index<usize> for IndexColumn<T> {
+    type Output = T;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        match self {
+            Self::Uniform { value, len } => {
+                assert!(
+                    index < *len,
+                    "index {index} out of range for uniform column"
+                );
+                value
+            }
+            Self::PerItem(values) => &values[index],
+        }
+    }
+}
+
+/// FastScan batch payload backed by a cached segment mapping.
+///
+/// Binary codes stay zero-copy in the mmap; only the three small f32 parameter
+/// arrays per 32-vector batch are copied into an aligned Vec so the existing
+/// `&[f32]` FastScan accessors remain sound even when the segment bytes are
+/// not 4-byte aligned.
+#[derive(Debug, Clone)]
+pub(crate) struct MappedBatch {
+    mapping: crate::rabitq::segment::SegmentMapping,
+    offset: usize,
+    len: usize,
+    stride: usize,
+    binary_bytes: usize,
+    /// Per batch `[f_add(32) | f_rescale(32) | f_error(32)]`.
+    params: Vec<f32>,
+}
+
+impl MappedBatch {
+    pub(crate) fn new(
+        mapping: crate::rabitq::segment::SegmentMapping,
+        offset: usize,
+        len: usize,
+        padded_dim: usize,
+    ) -> Result<Self, RabitqError> {
+        let stride = ClusterData::batch_stride(padded_dim);
+        let binary_bytes = padded_dim * simd::FASTSCAN_BATCH_SIZE / 8;
+        if stride == 0 || len % stride != 0 {
+            return Err(RabitqError::InvalidPersistence(
+                "segment v2 batch_data length mismatch",
+            ));
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or(RabitqError::InvalidPersistence(
+                "segment v2 batch_data offset overflow",
+            ))?;
+        if end > mapping.len() {
+            return Err(RabitqError::InvalidPersistence(
+                "segment v2 batch_data exceeds segment",
+            ));
+        }
+        let batch_count = len / stride;
+        let mut params = Vec::with_capacity(batch_count * 3 * simd::FASTSCAN_BATCH_SIZE);
+        for batch in 0..batch_count {
+            let base = offset + batch * stride;
+            let bytes = &mapping[base..base + stride];
+            let f_bytes = std::mem::size_of::<f32>() * simd::FASTSCAN_BATCH_SIZE;
+            for which in 0..3 {
+                let start = binary_bytes + which * f_bytes;
+                for chunk in bytes[start..start + f_bytes].chunks_exact(4) {
+                    params.push(f32::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3],
+                    ]));
+                }
+            }
+        }
+        Ok(Self {
+            mapping,
+            offset,
+            len,
+            stride,
+            binary_bytes,
+            params,
+        })
+    }
+
+    fn binary_codes(&self, batch_idx: usize) -> &[u8] {
+        let start = self.offset + batch_idx * self.stride;
+        &self.mapping[start..start + self.binary_bytes]
+    }
+
+    fn f_slice(&self, batch_idx: usize, which: usize) -> &[f32] {
+        let base = (batch_idx * 3 + which) * simd::FASTSCAN_BATCH_SIZE;
+        &self.params[base..base + simd::FASTSCAN_BATCH_SIZE]
+    }
+
+    pub(crate) fn to_bytes(&self) -> &[u8] {
+        &self.mapping[self.offset..self.offset + self.len]
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.len
+            .saturating_add(self.params.capacity() * std::mem::size_of::<f32>())
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.params.shrink_to_fit();
+    }
+}
+
 /// Where one cluster's packed ex codes live when they are not resident in L1.
 #[derive(Debug, Clone)]
 pub(crate) struct ExSpan {
@@ -280,13 +826,13 @@ pub struct ClusterData {
     /// Cluster centroid
     pub(crate) centroid: Vec<f32>,
     /// Vector IDs (all vectors in cluster)
-    pub(crate) ids: Vec<IndexKey>,
+    pub(crate) ids: ClusterKeys,
     /// Segment version of each entry in `ids` (parallel array), used to
     /// prefer the newest version of a key when several segments contain it.
-    pub(crate) ids_version: Vec<u32>,
+    pub(crate) ids_version: IndexColumn<u32>,
     /// Catalog revision each physical record was born at. Mutation validity
     /// compares this against the key's latest mutation revision.
-    pub(crate) ids_birth: Vec<u64>,
+    pub(crate) ids_birth: IndexColumn<u64>,
     /// Single contiguous memory block for all batches
     /// Layout: [Batch 0][Batch 1]...[Batch N]
     /// Each batch layout:
@@ -295,6 +841,9 @@ pub struct ClusterData {
     ///   - f_rescale: 32 * 4 bytes (f32)
     ///   - f_error: 32 * 4 bytes (f32)
     pub(crate) batch_data: Vec<u8>,
+    /// Set instead of `batch_data` when loaded from a cached v2 segment: the
+    /// binary codes and batch parameters are viewed through the segment mmap.
+    pub(crate) mapped_batch: Option<MappedBatch>,
     /// Packed extended codes (per-vector, C++-style on-demand unpacking)
     /// Each vector: Vec<u8> containing bit-packed ex_code
     /// Memory-efficient: ~(padded_dim * ex_bits / 8) bytes per vector
@@ -304,11 +853,11 @@ pub struct ClusterData {
     /// Non-resident ex-code locations (demand read from the L2 segment file).
     pub(crate) ex_spans: Vec<ExSpan>,
     /// Per-vector ex parameters
-    pub(crate) f_add_ex: Vec<f32>,
-    pub(crate) f_rescale_ex: Vec<f32>,
+    pub(crate) f_add_ex: F32Column,
+    pub(crate) f_rescale_ex: F32Column,
     /// Per-vector reconstruction parameters (for fetch_embedding)
-    pub(crate) delta: Vec<f32>,
-    pub(crate) vl: Vec<f32>,
+    pub(crate) delta: F32Column,
+    pub(crate) vl: F32Column,
     /// Metadata
     pub(crate) num_vectors: usize, // vectors packed into batch_data
     pub(crate) padded_dim: usize,
@@ -333,7 +882,11 @@ impl ClusterData {
         self.ids.shrink_to_fit();
         self.ids_version.shrink_to_fit();
         self.ids_birth.shrink_to_fit();
-        self.batch_data.shrink_to_fit();
+        if let Some(mapped) = &mut self.mapped_batch {
+            mapped.shrink_to_fit();
+        } else {
+            self.batch_data.shrink_to_fit();
+        }
         self.ex_codes_packed.shrink_to_fit();
         self.ex_spans.shrink_to_fit();
         self.f_add_ex.shrink_to_fit();
@@ -386,16 +939,18 @@ impl ClusterData {
         let f32_size = std::mem::size_of::<f32>();
         let mut bytes = std::mem::size_of::<Self>();
         bytes += self.centroid.capacity() * f32_size;
-        bytes += self.ids.capacity() * std::mem::size_of::<IndexKey>();
-        bytes += self.ids.iter().map(|key| key.heap_bytes()).sum::<usize>();
-        bytes += self.ids_version.capacity() * 4;
-        bytes += self.ids_birth.capacity() * 8;
+        bytes += self.ids.memory_bytes();
+        bytes += self.ids_version.heap_bytes();
+        bytes += self.ids_birth.heap_bytes();
         bytes += self.batch_data.capacity();
+        if let Some(mapped) = &self.mapped_batch {
+            bytes += mapped.memory_bytes();
+        }
         bytes += self.ex_codes_packed.data_capacity();
-        bytes += self.f_add_ex.capacity() * f32_size;
-        bytes += self.f_rescale_ex.capacity() * f32_size;
-        bytes += self.delta.capacity() * f32_size;
-        bytes += self.vl.capacity() * f32_size;
+        bytes += self.f_add_ex.heap_bytes();
+        bytes += self.f_rescale_ex.heap_bytes();
+        bytes += self.delta.heap_bytes();
+        bytes += self.vl.heap_bytes();
         bytes += self.pending_ids.capacity() * std::mem::size_of::<IndexKey>();
         bytes += self
             .pending_ids
@@ -446,9 +1001,29 @@ impl ClusterData {
         self.num_vectors % simd::FASTSCAN_BATCH_SIZE
     }
 
+    /// Raw contiguous batch bytes (owned, or the mapped segment region).
+    pub(crate) fn batch_bytes(&self) -> &[u8] {
+        match &self.mapped_batch {
+            Some(mapped) => mapped.to_bytes(),
+            None => &self.batch_data,
+        }
+    }
+
+    /// Materialize `batch_data` before a mutating builder path.  Cached query
+    /// clusters are immutable, so this only runs when a loaded cluster is
+    /// actually appended to.
+    pub(crate) fn ensure_owned_batch(&mut self) {
+        if let Some(mapped) = self.mapped_batch.take() {
+            self.batch_data = mapped.to_bytes().to_vec();
+        }
+    }
+
     /// Zero-copy access to packed binary codes for a batch
     #[inline(always)]
     pub(crate) fn batch_bin_codes(&self, batch_idx: usize) -> &[u8] {
+        if let Some(mapped) = &self.mapped_batch {
+            return mapped.binary_codes(batch_idx);
+        }
         let stride = Self::batch_stride(self.padded_dim);
         let offset = batch_idx * stride;
         let len = self.padded_dim * simd::FASTSCAN_BATCH_SIZE / 8;
@@ -458,6 +1033,9 @@ impl ClusterData {
     /// Zero-copy access to f_add parameters for a batch
     #[inline(always)]
     pub(crate) fn batch_f_add(&self, batch_idx: usize) -> &[f32] {
+        if let Some(mapped) = &self.mapped_batch {
+            return mapped.f_slice(batch_idx, 0);
+        }
         let stride = Self::batch_stride(self.padded_dim);
         let offset =
             batch_idx * stride + (self.padded_dim * simd::FASTSCAN_BATCH_SIZE / 8);
@@ -472,6 +1050,9 @@ impl ClusterData {
     /// Zero-copy access to f_rescale parameters for a batch
     #[inline(always)]
     pub(crate) fn batch_f_rescale(&self, batch_idx: usize) -> &[f32] {
+        if let Some(mapped) = &self.mapped_batch {
+            return mapped.f_slice(batch_idx, 1);
+        }
         let stride = Self::batch_stride(self.padded_dim);
         let binary_bytes = self.padded_dim * simd::FASTSCAN_BATCH_SIZE / 8;
         let f_add_bytes = std::mem::size_of::<f32>() * simd::FASTSCAN_BATCH_SIZE;
@@ -487,6 +1068,9 @@ impl ClusterData {
     /// Zero-copy access to f_error parameters for a batch
     #[inline(always)]
     pub(crate) fn batch_f_error(&self, batch_idx: usize) -> &[f32] {
+        if let Some(mapped) = &self.mapped_batch {
+            return mapped.f_slice(batch_idx, 2);
+        }
         let stride = Self::batch_stride(self.padded_dim);
         let binary_bytes = self.padded_dim * simd::FASTSCAN_BATCH_SIZE / 8;
         let f_add_bytes = std::mem::size_of::<f32>() * simd::FASTSCAN_BATCH_SIZE;
@@ -519,6 +1103,7 @@ impl ClusterData {
     /// Mutable access to batch binary codes
     #[allow(dead_code)]
     pub(crate) fn batch_bin_codes_mut(&mut self, batch_idx: usize) -> &mut [u8] {
+        self.ensure_owned_batch();
         let stride = Self::batch_stride(self.padded_dim);
         let offset = batch_idx * stride;
         let len = self.padded_dim * simd::FASTSCAN_BATCH_SIZE / 8;
@@ -528,6 +1113,7 @@ impl ClusterData {
     /// Mutable access to f_add parameters
     #[allow(dead_code)]
     pub(crate) fn batch_f_add_mut(&mut self, batch_idx: usize) -> &mut [f32] {
+        self.ensure_owned_batch();
         let stride = Self::batch_stride(self.padded_dim);
         let offset =
             batch_idx * stride + (self.padded_dim * simd::FASTSCAN_BATCH_SIZE / 8);
@@ -542,6 +1128,7 @@ impl ClusterData {
     /// Mutable access to f_rescale parameters
     #[allow(dead_code)]
     pub(crate) fn batch_f_rescale_mut(&mut self, batch_idx: usize) -> &mut [f32] {
+        self.ensure_owned_batch();
         let stride = Self::batch_stride(self.padded_dim);
         let binary_bytes = self.padded_dim * simd::FASTSCAN_BATCH_SIZE / 8;
         let f_add_bytes = std::mem::size_of::<f32>() * simd::FASTSCAN_BATCH_SIZE;
@@ -557,6 +1144,7 @@ impl ClusterData {
     /// Mutable access to f_error parameters
     #[allow(dead_code)]
     pub(crate) fn batch_f_error_mut(&mut self, batch_idx: usize) -> &mut [f32] {
+        self.ensure_owned_batch();
         let stride = Self::batch_stride(self.padded_dim);
         let binary_bytes = self.padded_dim * simd::FASTSCAN_BATCH_SIZE / 8;
         let f_add_bytes = std::mem::size_of::<f32>() * simd::FASTSCAN_BATCH_SIZE;
@@ -572,8 +1160,10 @@ impl ClusterData {
 
     /// Reconstruct a ClusterData from deserialised segment data (used during
     /// incremental flush to merge old on-disk data with new pending vectors).
-    pub(crate) fn from_segment(seg: crate::rabitq::segment::ClusterSegmentData) -> Self {
-        let nv = seg.ids.len();
+    pub(crate) fn from_segment(
+        mut seg: crate::rabitq::segment::ClusterSegmentData,
+    ) -> Self {
+        let nv = seg.key_count();
         let version = seg.version;
         let birth = seg.birth_version;
         let mut ex_spans = Vec::new();
@@ -608,18 +1198,32 @@ impl ClusterData {
         } else if !seg.ex_codes_packed.is_empty() {
             EX_STORE_CLUSTERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        let ids = match seg.mapped_ids.take() {
+            Some(keys) => keys,
+            None => ClusterKeys::owned(seg.ids),
+        };
+        let [f_add_ex, f_rescale_ex, delta, vl] = match seg.mapped_scalars.take() {
+            Some(columns) => columns,
+            None => [
+                F32Column::owned(seg.f_add_ex),
+                F32Column::owned(seg.f_rescale_ex),
+                F32Column::owned(seg.delta),
+                F32Column::owned(seg.vl),
+            ],
+        };
         let mut cluster = Self {
             centroid: seg.centroid,
-            ids: seg.ids,
-            ids_version: vec![version; nv],
-            ids_birth: vec![birth; nv],
+            ids,
+            ids_version: IndexColumn::uniform(version, nv),
+            ids_birth: IndexColumn::uniform(birth, nv),
             batch_data: seg.batch_data,
+            mapped_batch: seg.mapped_batch,
             ex_codes_packed: seg.ex_codes_packed,
             ex_spans,
-            f_add_ex: seg.f_add_ex,
-            f_rescale_ex: seg.f_rescale_ex,
-            delta: seg.delta,
-            vl: seg.vl,
+            f_add_ex,
+            f_rescale_ex,
+            delta,
+            vl,
             num_vectors: nv,
             padded_dim: seg.padded_dim,
             ex_bits: seg.ex_bits,
@@ -790,9 +1394,9 @@ impl ClusterData {
                 ));
             }
             let mut cd = ClusterData::from_segment(seg);
-            ids.extend_from_slice(&cd.ids);
-            ids_version.extend_from_slice(&cd.ids_version);
-            ids_birth.extend_from_slice(&cd.ids_birth);
+            ids.extend(std::mem::take(&mut cd.ids).into_owned());
+            ids_version.extend(cd.ids_version.to_vec());
+            ids_birth.extend(cd.ids_birth.to_vec());
             for span in &cd.ex_spans {
                 ex_spans.push(ExSpan {
                     mapping: Arc::clone(&span.mapping),
@@ -806,10 +1410,10 @@ impl ClusterData {
                 });
             }
             ex_codes_packed.extend_from(&cd.ex_codes_packed);
-            f_add_ex.append(&mut cd.f_add_ex);
-            f_rescale_ex.append(&mut cd.f_rescale_ex);
-            delta.append(&mut cd.delta);
-            vl.append(&mut cd.vl);
+            f_add_ex.extend(cd.f_add_ex.iter());
+            f_rescale_ex.extend(cd.f_rescale_ex.iter());
+            delta.extend(cd.delta.iter());
+            vl.extend(cd.vl.iter());
             if cd.num_vectors > 0 {
                 // Keep source payloads aligned with their non-empty row ranges.
                 // Empty centroid anchors must not shift the offset lookup.
@@ -907,16 +1511,17 @@ impl ClusterData {
 
         Ok(ClusterData {
             centroid,
-            ids_version,
-            ids_birth,
-            ids,
+            ids_version: IndexColumn::per_item(ids_version),
+            ids_birth: IndexColumn::per_item(ids_birth),
+            ids: ClusterKeys::owned(ids),
             batch_data,
+            mapped_batch: None,
             ex_codes_packed,
             ex_spans,
-            f_add_ex,
-            f_rescale_ex,
-            delta,
-            vl,
+            f_add_ex: F32Column::owned(f_add_ex),
+            f_rescale_ex: F32Column::owned(f_rescale_ex),
+            delta: F32Column::owned(delta),
+            vl: F32Column::owned(vl),
             num_vectors: n_total,
             padded_dim,
             ex_bits,
@@ -932,16 +1537,17 @@ impl ClusterData {
     pub(crate) fn new(centroid: Vec<f32>, padded_dim: usize, ex_bits: usize) -> Self {
         Self {
             centroid,
-            ids: Vec::new(),
-            ids_version: Vec::new(),
-            ids_birth: Vec::new(),
+            ids: ClusterKeys::default(),
+            ids_version: IndexColumn::default(),
+            ids_birth: IndexColumn::default(),
             batch_data: Vec::new(),
+            mapped_batch: None,
             ex_codes_packed: ExCodeStore::default(),
             ex_spans: Vec::new(),
-            f_add_ex: Vec::new(),
-            f_rescale_ex: Vec::new(),
-            delta: Vec::new(),
-            vl: Vec::new(),
+            f_add_ex: F32Column::default(),
+            f_rescale_ex: F32Column::default(),
+            delta: F32Column::default(),
+            vl: F32Column::default(),
             num_vectors: 0,
             padded_dim,
             ex_bits,
@@ -956,16 +1562,15 @@ impl ClusterData {
     pub(crate) fn memory_usage(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.centroid.len() * 4
-            + self.ids.capacity() * std::mem::size_of::<IndexKey>()
-            + self.ids.iter().map(|key| key.heap_bytes()).sum::<usize>()
-            + self.ids_version.capacity() * 4
-            + self.ids_birth.capacity() * 8
+            + self.ids.memory_bytes()
+            + self.ids_version.heap_bytes()
+            + self.ids_birth.heap_bytes()
             + self.batch_data.capacity()
             + self.ex_codes_packed.data_capacity()
-            + self.f_add_ex.capacity() * 4
-            + self.f_rescale_ex.capacity() * 4
-            + self.delta.capacity() * 4
-            + self.vl.capacity() * 4
+            + self.f_add_ex.heap_bytes()
+            + self.f_rescale_ex.heap_bytes()
+            + self.delta.heap_bytes()
+            + self.vl.heap_bytes()
             + self.build_pending.ids.capacity() * std::mem::size_of::<IndexKey>()
             + self.build_pending.binary_codes.capacity()
             + self.build_pending.ex_codes.capacity()
@@ -1065,18 +1670,20 @@ impl ClusterData {
                 &mut vl,
             );
         }
+        let num_ids = ids.len();
         Self {
             centroid,
-            ids_version: vec![0; ids.len()],
-            ids_birth: vec![0; ids.len()],
-            ids,
+            ids_version: IndexColumn::uniform(0, num_ids),
+            ids_birth: IndexColumn::uniform(0, num_ids),
+            ids: ClusterKeys::owned(ids),
             batch_data,
+            mapped_batch: None,
             ex_codes_packed,
             ex_spans: Vec::new(),
-            f_add_ex,
-            f_rescale_ex,
-            delta,
-            vl,
+            f_add_ex: F32Column::owned(f_add_ex),
+            f_rescale_ex: F32Column::owned(f_rescale_ex),
+            delta: F32Column::owned(delta),
+            vl: F32Column::owned(vl),
             num_vectors,
             padded_dim,
             ex_bits,

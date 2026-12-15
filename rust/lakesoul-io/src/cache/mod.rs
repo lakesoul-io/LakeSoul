@@ -7,6 +7,7 @@ use crate::cache::paging::PageCache;
 use crate::cache::stats::{AtomicIntCacheStats, CacheStats};
 use std::sync::{Arc, OnceLock};
 
+pub mod decoded_block;
 pub mod disk_cache;
 pub mod paging;
 pub mod read_through;
@@ -77,34 +78,9 @@ pub fn lakesoul_cache_stats() -> Option<LakesoulCacheStatsSnapshot> {
 pub(crate) fn get_lakesoul_cache() -> Arc<DiskCache> {
     LAKESOUL_CACHE
         .get_or_init(|| -> Arc<DiskCache> {
-            let cache_size = {
-                match std::env::var("LAKESOUL_CACHE_SIZE") {
-                    Ok(mut s) => {
-                        info!("LAKESOUL_CACHE_SIZE: {}", s);
-                        match s.split_off(s.len() - 3).as_str() {
-                            "KiB" => s.parse::<usize>().unwrap_or(1) * 1024,
-                            "MiB" => s.parse::<usize>().unwrap_or(1) * 1024 * 1024,
-                            "GiB" => {
-                                info!("LAKESOUL_CACHE_SIZE: {}", s);
-                                s.parse::<usize>().unwrap_or(1) * 1024 * 1024 * 1024
-                            }
-                            "TiB" => {
-                                s.parse::<usize>().unwrap_or(1)
-                                    * 1024
-                                    * 1024
-                                    * 1024
-                                    * 1024
-                            }
-                            _ => {
-                                info!("LAKESOUL_CACHE_SIZE: {}", s);
-                                1024 * 1024 * 1024
-                            }
-                        }
-                    }
-                    Err(_) => 1024 * 1024 * 1024,
-                }
-            };
-            info!("LAKESOUL_CACHE_SIZE: {}", cache_size);
+            let config = lakesoul_vector::cache_config::config();
+            let cache_size = config.block_disk_bytes();
+            info!(cache_size, "initializing data-page disk cache");
             Arc::new(DiskCache::new(cache_size, LAKESOUL_CACHE_PAGE_BYTES))
         })
         .clone()

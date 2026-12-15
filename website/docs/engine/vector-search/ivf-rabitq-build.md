@@ -76,8 +76,8 @@ write the object store → commit index_commit (segments, mutation chain, header
 
 - **Shard parallelism**: shards are independent, so the builder can process them in parallel (the Python worker/daemon decides the degree; `build_vector_index` expands by partition and bucket by default);
 - **Streaming inside a shard**: sampling, rotate, GEMM and quantise are block-wise, so memory is largely independent of shard size;
-- **Memory budget**: process-level vector memory is bounded by `LAKESOUL_VECTOR_MEMORY_BYTES` (deployment-dependent); queries have a separate query budget and L1/L2 caps. When build and query share a process, leave headroom for the builder;
-- **v2 layout** reduces resident memory: each cluster keeps only core resident and reads ex on demand; this matters most for high-dimension datasets such as GIST/Deep.
+- **Memory budget**: query admission uses an internal adaptive default (40% of machine/cgroup memory, 1–32 GiB) overridden by `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES`; there is no public vector-memory env. Build memory belongs to the caller's DataFusion session/worker configuration; when build and query share a process, leave headroom for the builder;
+- **v2 layout** reduces resident memory: cached single-segment clusters mmap binary codes, keys, scalar columns and ex payload, copying only small per-batch f32 params; multi-segment or cold clusters decode resident. This matters most for high-dimension datasets such as GIST/Deep.
 
 ## 4. Build entry points and triggers
 
@@ -93,7 +93,7 @@ write the object store → commit index_commit (segments, mutation chain, header
 ## 5. Build optimization checklist (ordered by gain)
 
 1. **Streaming + blocked GEMM**: avoid the `n × nlist` distance matrix; memory decouples from shard size;
-2. **v2 core/ex split**: only core stays resident; ex is read on demand, lowering L1 pressure;
+2. **v2 core/ex split**: cached single-segment clusters mmap binary codes, keys, scalar columns and ex; only small metadata/params stay in heap, lowering L1 pressure;
 3. **Deterministic sampling with a fixed seed**: builds are reproducible and comparable across rebuilds/rollbacks;
 4. **Shard parallelism**: four hash buckets give four-way parallelism, cutting build time roughly linearly;
 5. **Incremental delta builds**: catch-up indexes only new files and does not rewrite history;
@@ -126,7 +126,7 @@ These numbers include object-store I/O and metadata commits; absolute times vary
 | `total_bits` | 7 | 7 is the general compromise; 8–9 improve recall with a larger index; 1–5 for memory-constrained/high-compression cases (measure recall) |
 | `rotator_type` | `FhtKac` | Usually no change needed; random rotation is slower |
 | `hash_bucket_num` | 4 | Affects shard parallelism and rows/shard; too small increases single-shard build time |
-| `LAKESOUL_VECTOR_MEMORY_BYTES` | deployment | When build and query share a process, leave enough memory and watch RSS |
+| `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` | internal adaptive budget | Query-side admission cap; tune DataFusion/worker memory separately for builds |
 
 ## 8. Validation and diagnostics
 
