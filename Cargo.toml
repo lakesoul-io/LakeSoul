@@ -214,7 +214,7 @@ tikv-jemalloc-ctl = { version = "0.6.1", features = ["stats"] }
 [workspace.lints.rust]
 deprecated = "allow"
 
-# The fork's feature/lakesoul-56 branch carries 56.0.0 plus three patches.
+# The fork's feature/lakesoul-56 branch carries 56.0.0 plus four patches.
 # The RepartitionExec spill-pool deadlock (apache/datafusion#24891) is already
 # in 56, so only the remaining fixes are kept:
 #
@@ -228,14 +228,18 @@ deprecated = "allow"
 #   apache/datafusion#25767.
 # - datafusion-sql / common / expr make USING / NATURAL joins output one
 #   merged column per key as PostgreSQL does (apache/datafusion#22881).
+# - datafusion-functions-aggregate implements retract_batch for bool_and /
+#   bool_or so bounded sliding window frames evaluate (PostgreSQL window.sql
+#   ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING).
 #
-# All four crates come from one revision so the patches share one DataFusion
+# All five crates come from one revision so the patches share one DataFusion
 # type graph. Drop each patch once a release implements the same behavior.
 [patch.crates-io]
-datafusion-common = { git = "https://github.com/meta-soul/datafusion.git", rev = "5e4d271c1d648699dd5c3989a4842c14e69e9ced" }
-datafusion-expr = { git = "https://github.com/meta-soul/datafusion.git", rev = "5e4d271c1d648699dd5c3989a4842c14e69e9ced" }
-datafusion-physical-plan = { git = "https://github.com/meta-soul/datafusion.git", rev = "5e4d271c1d648699dd5c3989a4842c14e69e9ced" }
-datafusion-sql = { git = "https://github.com/meta-soul/datafusion.git", rev = "5e4d271c1d648699dd5c3989a4842c14e69e9ced" }
+datafusion-common = { git = "https://github.com/meta-soul/datafusion.git", rev = "bcede10682ae87cc5b58da7c4ca10d21531c4e4a" }
+datafusion-expr = { git = "https://github.com/meta-soul/datafusion.git", rev = "bcede10682ae87cc5b58da7c4ca10d21531c4e4a" }
+datafusion-functions-aggregate = { git = "https://github.com/meta-soul/datafusion.git", rev = "bcede10682ae87cc5b58da7c4ca10d21531c4e4a" }
+datafusion-physical-plan = { git = "https://github.com/meta-soul/datafusion.git", rev = "bcede10682ae87cc5b58da7c4ca10d21531c4e4a" }
+datafusion-sql = { git = "https://github.com/meta-soul/datafusion.git", rev = "bcede10682ae87cc5b58da7c4ca10d21531c4e4a" }
 
 # object_store's aws feature depends on md-5 with default-features = false,
 # while sqllogictest (a lakesoul-ivm dev-dependency) enables its default
