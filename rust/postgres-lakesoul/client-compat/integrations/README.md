@@ -41,7 +41,9 @@ Flink resolves its connector dependencies through Maven.
 Set `POSTGRES_LAKESOUL_BIN` when the binary lives elsewhere. Downloadable tool
 archives are cached in `$CLIENT_COMPAT_CACHE` (default
 `$HOME/.cache/lakesoul-client-compat`); Python dependencies for `dlt` are
-resolved by `uv` if it is on `PATH`.
+resolved by `uv` if it is on `PATH`. Direct downloads retry transient HTTP
+429/5xx responses, fall back across Apache mirrors for SeaTunnel, and move an
+archive into the cache only after a complete transfer.
 
 Versions are pinned in [`versions.env`](versions.env). Change a version only
 together with its documentation page and the recorded baseline.

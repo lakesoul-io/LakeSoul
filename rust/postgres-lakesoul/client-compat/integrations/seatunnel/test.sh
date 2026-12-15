@@ -11,11 +11,20 @@ set -euo pipefail
 
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$DIR/../versions.env"
+source "$DIR/../download.sh"
 
 CACHE=${CLIENT_COMPAT_CACHE:-"$HOME/.cache/lakesoul-client-compat"}
 SEATUNNEL_HOME=${SEATUNNEL_HOME:-"$CACHE/apache-seatunnel-$SEATUNNEL_VERSION"}
 ARCHIVE="$CACHE/apache-seatunnel-$SEATUNNEL_VERSION-bin.tar.gz"
-URL="https://dlcdn.apache.org/seatunnel/$SEATUNNEL_VERSION/apache-seatunnel-$SEATUNNEL_VERSION-bin.tar.gz"
+SEATUNNEL_ARCHIVE="apache-seatunnel-$SEATUNNEL_VERSION-bin.tar.gz"
+# dlcdn.apache.org is the fast primary, but shared CI egress IPs often get 429
+# from it. archive.apache.org is a separate, slower mirror; try it before the
+# other Apache CDN hostname.
+SEATUNNEL_URLS=(
+  "https://dlcdn.apache.org/seatunnel/$SEATUNNEL_VERSION/$SEATUNNEL_ARCHIVE"
+  "https://archive.apache.org/dist/seatunnel/$SEATUNNEL_VERSION/$SEATUNNEL_ARCHIVE"
+  "https://downloads.apache.org/seatunnel/$SEATUNNEL_VERSION/$SEATUNNEL_ARCHIVE"
+)
 UPSERT_TABLE=seatunnel_upsert
 APPEND_TABLE=seatunnel_append
 WORK=$(mktemp -d "${CLIENT_COMPAT_WAREHOUSE:-${TMPDIR:-/tmp}}/seatunnel.XXXXXX")
@@ -29,16 +38,18 @@ trap cleanup EXIT
 install_connector() {
   local artifact=$1
   local dest=$2
+  local path="org/apache/seatunnel/$artifact/$SEATUNNEL_VERSION/$artifact-$SEATUNNEL_VERSION.jar"
   if [[ ! -f "$dest" ]]; then
-    curl -fsSL "https://repo1.maven.org/maven2/org/apache/seatunnel/$artifact/$SEATUNNEL_VERSION/$artifact-$SEATUNNEL_VERSION.jar" \
-      -o "$dest"
+    fetch_url "$dest" \
+      "https://repo1.maven.org/maven2/$path" \
+      "https://repo.maven.apache.org/maven2/$path"
   fi
 }
 
 if [[ ! -x "$SEATUNNEL_HOME/bin/seatunnel.sh" ]]; then
   mkdir -p "$CACHE"
   echo "downloading SeaTunnel $SEATUNNEL_VERSION" >&2
-  curl -fsSL "$URL" -o "$ARCHIVE"
+  fetch_url "$ARCHIVE" "${SEATUNNEL_URLS[@]}"
   rm -rf "$SEATUNNEL_HOME"
   mkdir -p "$SEATUNNEL_HOME"
   tar -xzf "$ARCHIVE" -C "$SEATUNNEL_HOME" --strip-components=1
@@ -48,8 +59,9 @@ mkdir -p "$SEATUNNEL_HOME/connectors" "$SEATUNNEL_HOME/lib"
 install_connector connector-jdbc "$SEATUNNEL_HOME/connectors/connector-jdbc-$SEATUNNEL_VERSION.jar"
 install_connector connector-fake "$SEATUNNEL_HOME/connectors/connector-fake-$SEATUNNEL_VERSION.jar"
 if [[ ! -f "$SEATUNNEL_HOME/lib/postgresql-42.7.8.jar" ]]; then
-  curl -fsSL "https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.8/postgresql-42.7.8.jar" \
-    -o "$SEATUNNEL_HOME/lib/postgresql-42.7.8.jar"
+  fetch_url "$SEATUNNEL_HOME/lib/postgresql-42.7.8.jar" \
+    "https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.8/postgresql-42.7.8.jar" \
+    "https://repo.maven.apache.org/maven2/org/postgresql/postgresql/42.7.8/postgresql-42.7.8.jar"
 fi
 
 PG_URL="jdbc:postgresql://$PGHOST:$PGPORT/$PGDATABASE?sslmode=require"
