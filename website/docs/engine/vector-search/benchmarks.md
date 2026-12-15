@@ -158,7 +158,9 @@ Build time grows mainly with dimension; the 12 objects are the measured total of
 
 ## 4. Four-dataset query results
 
-### 4.1 deep-image-96 (9.99M rows, IP)
+The `nlist` for each dataset in this section: deep-image-96 **1024**, glove-200 **1024**, sift-128 **256**, gist-960 **256** (same as §2.2; each dataset subsection heading also states it). The `nprobe` values below probe within that `nlist`.
+
+### 4.1 deep-image-96 (9.99M rows, IP, nlist=1024)
 
 | API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -175,7 +177,7 @@ Build time grows mainly with dimension; the 12 objects are the measured total of
 | pgwire | exact | 32 | 67.58 | 79.88 | 882.83 | 8.53 | 0.9850 | 40.40 | 57.55 | 58.26 | 59.14 | 0.9707 |
 | pgwire | exact | 64 | 67.56 | 87.59 | 887.00 | 8.43 | 0.9975 | 40.32 | 57.78 | 58.51 | 59.03 | 0.9902 |
 
-### 4.2 sift-128 (1M rows, L2)
+### 4.2 sift-128 (1M rows, L2, nlist=256)
 
 | API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -186,7 +188,7 @@ Build time grows mainly with dimension; the 12 objects are the measured total of
 | pgwire | index | 64 | 5.24 | 7.28 | 44.91 | 125.38 | 0.9700 | 2389.03 | 0.49 | 0.53 | 0.64 | 0.9747 |
 | pgwire | exact | 64 | 23.59 | 27.79 | 134.99 | 33.05 | 1.0000 | 316.50 | 6.94 | 7.11 | 7.20 | 0.9997 |
 
-### 4.3 glove-200 (1.18M rows, IP)
+### 4.3 glove-200 (1.18M rows, IP, nlist=1024)
 
 nprobe=64/128 (recommended, index) comparison:
 
@@ -211,7 +213,7 @@ nprobe=512 (reference, index + exact):
 | pgwire | index | 512 | 10.07 | 20.45 | 94.05 | 60.98 | 0.9730 | 701.54 | 1.79 | 1.86 | 1.94 | 0.9719 |
 | pgwire | exact | 512 | 47.64 | 58.37 | 288.19 | 15.80 | 0.9945 | 133.42 | 16.55 | 16.73 | 17.17 | 0.9919 |
 
-### 4.4 gist-960 (1M rows, L2)
+### 4.4 gist-960 (1M rows, L2, nlist=256)
 
 | API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -224,7 +226,7 @@ nprobe=512 (reference, index + exact):
 
 A separate `top_k=10` run is in §4.5.
 
-### 4.5 gist-960 top_k=10 (MinIO supplementary run)
+### 4.5 gist-960 top_k=10 (MinIO supplementary run; nlist=256)
 
 This supplement measures the common `top_k=10` setting on the full GIST-960
 dataset with **all table data and index objects on MinIO**
@@ -265,6 +267,8 @@ samples for batch percentiles after the full-batch timing.
 
 
 ### 4.7 Cold-start data
+
+The `nlist` values are those in the §4 introduction: 1024 for deep-image-96/glove-200 and 256 for sift-128/gist-960.
 
 The first `single` call includes snapshot resolution, selector/segment loading and initial cluster decoding with a fresh process/cache; `first_ms` is exactly that first call (no hidden warmup). The first batch call covers all queries, so it is not a cold-start latency.
 

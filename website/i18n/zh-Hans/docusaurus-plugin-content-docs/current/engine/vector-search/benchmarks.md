@@ -158,7 +158,9 @@ PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
 
 ## 4. 四数据集查询结果（最新）
 
-### 4.1 deep-image-96（9.99M 行，IP）
+本节各数据集的 `nlist`：deep-image-96 **1024**、glove-200 **1024**、sift-128 **256**、gist-960 **256**（与 §2.2 一致，各数据集小节标题也会标出）；表中的 `nprobe` 是在对应 `nlist` 下的探测数。
+
+### 4.1 deep-image-96（9.99M 行，IP，nlist=1024）
 
 | API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -175,7 +177,7 @@ PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
 | pgwire | exact | 32 | 67.58 | 79.88 | 882.83 | 8.53 | 0.9850 | 40.40 | 57.55 | 58.26 | 59.14 | 0.9707 |
 | pgwire | exact | 64 | 67.56 | 87.59 | 887.00 | 8.43 | 0.9975 | 40.32 | 57.78 | 58.51 | 59.03 | 0.9902 |
 
-### 4.2 sift-128（1M 行，L2）
+### 4.2 sift-128（1M 行，L2，nlist=256）
 
 | API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -186,7 +188,7 @@ PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
 | pgwire | index | 64 | 5.24 | 7.28 | 44.91 | 125.38 | 0.9700 | 2389.03 | 0.49 | 0.53 | 0.64 | 0.9747 |
 | pgwire | exact | 64 | 23.59 | 27.79 | 134.99 | 33.05 | 1.0000 | 316.50 | 6.94 | 7.11 | 7.20 | 0.9997 |
 
-### 4.3 glove-200（1.18M 行，IP）
+### 4.3 glove-200（1.18M 行，IP，nlist=1024）
 
 nprobe=64/128（推荐，index）对照：
 
@@ -211,7 +213,7 @@ nprobe=512（历史参考，index + exact）：
 | pgwire | index | 512 | 10.07 | 20.45 | 94.05 | 60.98 | 0.9730 | 701.54 | 1.79 | 1.86 | 1.94 | 0.9719 |
 | pgwire | exact | 512 | 47.64 | 58.37 | 288.19 | 15.80 | 0.9945 | 133.42 | 16.55 | 16.73 | 17.17 | 0.9919 |
 
-### 4.4 gist-960（1M 行，L2）
+### 4.4 gist-960（1M 行，L2，nlist=256）
 
 | API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -224,7 +226,7 @@ nprobe=512（历史参考，index + exact）：
 
 单独的 `top_k=10` 运行见 §4.5。
 
-### 4.5 gist-960 top_k=10（MinIO 运行，补充测量）
+### 4.5 gist-960 top_k=10（MinIO 运行，补充测量；nlist=256）
 
 本补充在完整 GIST-960 上测量常用的 `top_k=10` 设置，**表数据和索引对象全部存放在 MinIO**（`s3://lakesoul-bench2/...`），使用 Python API，数据集与索引配置同 §4.4：1,000,000 行、dim 960、L2、nlist=256、bits=7、nprobe=64、4 个 hash bucket、Vortex、L1=512MiB、L2=1GiB、`exact_overfetch=1`。运行日期 2026-12-15，16 vCPU / 60 GiB 共享宿主机，Python 扩展以 `test-fast` 构建，PostgreSQL 14 schema 位于 55438 端口。1M 行按 20 × 50k 提交（合计 63.6 s）；写入阶段只提交数据（deferred 维护下 `write_arrow` 不会内联构建向量索引）。随后 `rebuild_vector_index()` 耗时 16.6 s，构建查询所用的单一 proof-backed generation；索引 857 MiB（表 2.58 GiB）。测量口径与 native-batch harness 一致：20 次顺序单查（包含首次调用）、一次 1000-query 的 native batch，以及整批计时之后单独做 100-query chunk 采样得到 batch 分位数。
 
@@ -246,6 +248,8 @@ nprobe=512（历史参考，index + exact）：
 
 
 ### 4.7 冷启动数据
+
+本节的 `nlist` 同 §4 开头：deep-image-96/glove-200 为 1024，sift-128/gist-960 为 256。
 
 `single` 的第 1 条调用包含：新进程/新 cache 下的 snapshot 解析、selector/segment 加载、首批 cluster 解码；`first_ms` 就是这第一条的延迟（没有隐藏 warmup）。batch 的第一次调用包含全部 query，不能直接作为“冷启动延迟”。
 
