@@ -15,7 +15,7 @@ This page contains the current LakeSoul vector-index measurements (updated 2026-
 
 See [Configuration](configuration.md), [API reference](api.md), [Architecture and cache](architecture.md), [Cache design](cache-design.md), [Upsert and Compaction](upsert-compaction.md) and [IVF-RaBitQ build optimization](ivf-rabitq-build.md).
 
-> **Measurement scope (important)**: §2–§8 data is from deferred-only tables with explicit proof rebuild. Single-query runs use **20 queries** (not 200); batch is one native call (nq shown per table). Single latency is the p50/p90/p99 of real per-query API calls; batch p50/p90/p99 come from the harness chunk-normalized sampling, not from the total wall time of one call. **The native pgvector baseline in §9 uses a separate scope** (native PostgreSQL, 200 sequential single-connection queries, backend `VmHWM`); see that section — it must not be compared directly with the LakeSoul data in §2–§8.
+> **Measurement scope (important)**: §2–§8 data is from deferred-only tables with explicit proof rebuild. Single-query runs use **20 queries** by default (not 200; the **§4.2 SIFT re-test uses 200**); batch is one native call (nq shown per table). Single latency is the p50/p90/p99 of real per-query API calls; batch p50/p90/p99 come from the harness chunk-normalized sampling, not from the total wall time of one call. **The native pgvector baseline in §9 uses a separate scope** (native PostgreSQL, 200 sequential single-connection queries, backend `VmHWM`); see that section — it must not be compared directly with the LakeSoul data in §2–§8.
 
 ## 1. Latest summary
 
@@ -25,8 +25,8 @@ See [Configuration](configuration.md), [API reference](api.md), [Architecture an
 | deep | index | 64 | 27.90 | 50.92 | 131.66 | 28.4 | 0.9730 | 1053 | 1.46 | 0.9695 |
 | deep | exact | 32 | 65.05 | 77.78 | 824.94 | 8.9 | 0.9850 | 39 | 60.23 | 0.9707 |
 | deep | exact | 64 | 68.34 | 96.38 | 819.74 | 8.6 | 0.9975 | 39 | 60.62 | 0.9902 |
-| sift | index | 64 | 5.49 | 8.26 | 583.45 | 23.8 | 0.9700 | 2762 | 0.41 | 0.9747 |
-| sift | exact | 64 | 21.76 | 25.21 | 169.99 | 32.4 | 1.0000 | 318 | 6.88 | 0.9997 |
+| sift | index | 64 | 2.86 | 3.12 | 3.79 | 306.3 | 0.9764 | 2266 | 0.50 | 0.9748 |
+| sift | exact | 64 | 10.85 | 23.00 | 165.09 | 52.4 | 0.9999 | 957 | 1.36 | 0.9997 |
 | gist | index | 64 | 5.16 | 15.60 | 63.67 | 94.8 | 0.9805 | 1566 | 0.73 | 0.9789 |
 | gist | exact | 64 | 158.54 | 170.06 | 294.54 | 5.9 | 0.9995 | 43 | 51.75 | 0.9979 |
 | glove | index | 64 | 5.92 | 9.69 | 57.11 | 105.2 | 0.8745 | 1815 | 0.59 | 0.8664 |
@@ -35,9 +35,9 @@ See [Configuration](configuration.md), [API reference](api.md), [Architecture an
 
 Highlights:
 
-- **Index queries are now millisecond-level**: SIFT single p50 5.2–5.5 ms, gist 5.2–9.4 ms, deep (9.99M×96) 22.8–29.9 ms; glove single p50 5.9–8.9 ms at nprobe 64/128 (7–11 ms at 512). Batch QPS: sift 2389–2850, gist 1560–1690, deep 990–1145; glove depends strongly on nprobe: 64 → 1679–1880, 128 → 1298–1443, 512 → 701–754.
+- **Index queries are now millisecond-level**: SIFT single p50 2.9–7.3 ms, gist 5.2–9.4 ms, deep (9.99M×96) 22.8–29.9 ms; glove single p50 5.9–8.9 ms at nprobe 64/128 (7–11 ms at 512). Batch QPS: sift 1953–2327, gist 1560–1690, deep 990–1145; glove depends strongly on nprobe: 64 → 1679–1880, 128 → 1298–1443, 512 → 701–754.
 - **Glove needs a nprobe trade-off**: recall is 0.8664 at nprobe=64, 0.9148 at 128, 0.9516 at 256 and 0.9719 at 512. At 512 each query probes about 591k rows, 4x more than 128 and 8x more than 64. Recommendation: lower the default from 512 to **128** (recall 0.9148 with 1298–1443 batch QPS); use **256** (recall 0.9516, ~1015 batch QPS) or 512 when higher recall is required.
-- **Exact rerank is dominated by candidate reads**: single p50 21–162 ms (SIFT 21–24 ms; deep 64–72 ms; glove/gist higher because of the payload reads, about 48–162 ms), batch QPS 38–318; exact recall approaches 1.0.
+- **Exact rerank is dominated by candidate reads**: single p50 11–162 ms (SIFT 10.9–25.5 ms; deep 64–72 ms; glove/gist higher because of the payload reads, about 48–162 ms); batch QPS 38–957 (SIFT re-test 731–957, deep still only about 38–40); exact recall approaches 1.0.
 - **python/datafusion/pgwire are within the same order of magnitude**; differences come from encoding and cold start, not from the index.
 - **GIST-960 `top_k=10` (MinIO run, §4.5)**: index recall@10 0.9650 single / 0.9680 batch; exact recall@10 1.0000 / 0.9980.
 - **1000-round deferred upsert/compaction**: recall 0.9823–0.9909, p50 median 2.89 ms, segK always 1, 46 retrains; the periodic GC of that historical run (then a direct sweep) reclaimed 26,334 objects / 30.7 GB and kept the bucket at 240–880 MB.
@@ -90,7 +90,7 @@ Lowering glove's nprobe to 64/128 brings batch QPS back to 1679–1880/1298–14
 | nprobe | deep 32/64; sift 64; gist 64; glove 64/128/256/512 | one fixed nprobe per label |
 | top_k | 100 | all queries |
 | exact_overfetch | 1 | exact-rerank candidate multiplier |
-| single queries | 20 (`BENCH_SINGLE_NQ=20`) | includes the cold first call, no hidden warmup |
+| single queries | 20 (§4.2 SIFT re-test: 200, `BENCH_SINGLE_NQ=200`) | includes the cold first call, no hidden warmup |
 | batch_nq | deep/sift/glove 10000; gist 1000 | one native call |
 | batch percentiles | 100-query chunks (`CHUNK_NQ=100`) after the full timing call | not per-query latency inside one batch |
 
@@ -124,7 +124,7 @@ Lowering glove's nprobe to 64/128 brings batch QPS back to 1679–1880/1298–14
 ### 2.4 Measurement
 
 - `top_k=100`; recall@100 against the HDF5 ground truth;
-- **single**: 20 real queries through the per-query API; reports p50/p90/p99 and QPS (including the cold first query);
+- **single**: 20 real queries through the per-query API (§4.2 SIFT re-test: 200); reports p50/p90/p99 and QPS (including the cold first query); percentiles use linear interpolation — with 20 samples p99 is close to the maximum and sensitive to the first cold call, while with 200 samples it is roughly the third-largest value, so the §4.2 re-test p99 is not directly comparable with the old table;
 - **batch**: one native call for the whole query set; QPS = nq / wall; p50/p90/p99 are chunk-normalized harness samples;
 - every run uses its own process/scratch/ports; queries start right after the build; tables and objects are cleaned afterwards;
 - all three APIs run index/exact; deep uses nprobe=32/64, glove additionally compares nprobe 64/128/256 (index), gist uses 64.
@@ -141,7 +141,7 @@ PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
   --port 16644 --metrics-port 29192
 ```
 
-Run one dataset at a time; full deep uses 9.99M rows, so reserve ≥20 GiB free disk and 30 GiB of memory headroom.
+Run one dataset at a time; full deep uses 9.99M rows, so reserve ≥20 GiB free disk and 30 GiB of memory headroom. The §4.2 SIFT re-test uses `BENCH_SINGLE_NQ=200` (`--datasets sift --rerank index exact`) and a metadata environment initialized with the current RBAC script (55438/lakesoul_verify at the time); all other settings match the command above.
 
 ## 3. Build (latest code)
 
@@ -179,14 +179,16 @@ The `nlist` for each dataset in this section: deep-image-96 **1024**, glove-200 
 
 ### 4.2 sift-128 (1M rows, L2, nlist=256)
 
+> **2026-12-15 re-test**: this table is a re-run on the current branch `df9a0a161`; `single` uses 200 queries (`BENCH_SINGLE_NQ=200`), and all other settings match §2.3 (nlist=256, bits=7, nprobe=64, batch_nq=10000, L1=512MiB, L2=1GiB, `exact_overfetch=1`, 4 hash buckets). In the old 20-query sample, python index had a 714.4 ms first query, making single QPS 23.85 < exact 32.45; the re-test's first query is 54.2 ms, and index single QPS is 306.33 > exact 52.39. Compared with the pre-merge `a8dda4687` table, batch index QPS is about 15–20% lower while exact batch is higher; the configuration is unchanged and the difference comes from the current branch build and shared host. The re-test used the current RBAC metadata environment `55438/lakesoul_verify` (5432/lakesoul_bench lacks the vector ledger privilege and the build failed), with a `test-fast` pgwire build; index and query data remained on MinIO `lakesoul-bench2`. Percentiles use linear interpolation: in the old 20-query table p99 is close to the maximum and python index's 714.4 ms first call dominated the old p99 of 583.45 ms; with the 200-query re-test python index has only 2/200 queries >10 ms, so p99 is 3.79 ms; using only the first 20 re-test queries, index p99 would still be 49.32/62.24/45.77 ms. Exact still has 10/200 python queries >50 ms, with python exact p99 at 165.09 ms.
+
 | API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| python | index | 64 | 5.49 | 8.26 | 583.45 | 23.85 | 0.9700 | 2761.93 | 0.41 | 0.45 | 0.50 | 0.9747 |
-| python | exact | 64 | 21.76 | 25.21 | 169.99 | 32.45 | 1.0000 | 317.73 | 6.88 | 7.06 | 7.22 | 0.9997 |
-| datafusion | index | 64 | 5.23 | 7.39 | 56.77 | 109.62 | 0.9700 | 2849.88 | 0.42 | 0.45 | 0.47 | 0.9747 |
-| datafusion | exact | 64 | 21.20 | 25.54 | 149.42 | 34.49 | 0.9995 | 316.89 | 6.92 | 7.06 | 7.18 | 0.9997 |
-| pgwire | index | 64 | 5.24 | 7.28 | 44.91 | 125.38 | 0.9700 | 2389.03 | 0.49 | 0.53 | 0.64 | 0.9747 |
-| pgwire | exact | 64 | 23.59 | 27.79 | 134.99 | 33.05 | 1.0000 | 316.50 | 6.94 | 7.11 | 7.20 | 0.9997 |
+| python | index | 64 | 2.86 | 3.12 | 3.79 | 306.33 | 0.9764 | 2266.03 | 0.50 | 0.52 | 0.55 | 0.9748 |
+| python | exact | 64 | 10.85 | 23.00 | 165.09 | 52.39 | 0.9999 | 957.14 | 1.36 | 1.41 | 1.47 | 0.9997 |
+| datafusion | index | 64 | 6.57 | 7.35 | 11.26 | 138.46 | 0.9764 | 2327.45 | 0.51 | 0.54 | 0.66 | 0.9748 |
+| datafusion | exact | 64 | 19.92 | 23.11 | 28.21 | 47.10 | 0.9998 | 892.85 | 1.37 | 1.43 | 2.01 | 0.9997 |
+| pgwire | index | 64 | 7.32 | 7.82 | 10.17 | 130.75 | 0.9764 | 1952.91 | 0.64 | 0.67 | 0.81 | 0.9748 |
+| pgwire | exact | 64 | 25.51 | 29.21 | 40.77 | 37.26 | 0.9998 | 730.89 | 1.90 | 2.01 | 2.42 | 0.9997 |
 
 ### 4.3 glove-200 (1.18M rows, IP, nlist=1024)
 
@@ -261,9 +263,10 @@ samples for batch percentiles after the full-batch timing.
 
 - **API entries**: for the same dataset/parameters, python/datafusion/pgwire index single QPS and latency are in the same order of magnitude; at glove nprobe=128 the batch QPS is 1443/1405/1298 respectively, smaller than the nprobe effect.
 - **Glove nprobe choice**: 64 for throughput (batch 1679–1880 QPS, recall 0.8664); 128 as the balance (1298–1443 QPS, recall 0.9148); 256 for higher recall (~1015 QPS, recall 0.9516); 512 for the highest recall (701–754 QPS, recall 0.9719). A default of 128 is recommended, adjusted to the application's recall target.
-- **Exact rerank cost**: deep exact batch is only ~38–40 QPS (each candidate reads the 10M-row payload); sift exact batch ~317, gist ~43, glove ~132–133.
+- **Exact rerank cost**: deep exact batch is only ~38–40 QPS (each candidate reads the 10M-row payload); sift exact batch ~731–957 (re-test), gist ~43, glove ~132–133.
 - **p99 spikes**: the occasional 500–900 ms single p99 values are first-call cold starts (snapshot/segment loading), not steady state.
-- **Single vs batch recall**: consistent for the same settings (20 vs 10000 query samples differ slightly; the returned IDs for the same query were verified to match).
+- **Exact p99 by entry point (SIFT re-test)**: python exact has p50 10.85 ms, lower than datafusion's 19.92 ms, but p99 165.09 ms, well above datafusion's 28.21 ms (pgwire 40.77 ms). This is not an index difference: python's id-only single query uses the native batch fast path (`_native_id_only_search` → `batch_search(nq=1, parallelism=1)`), with the first ~20 queries visibly higher (up to 508.2/191.0/164.8 ms, consistent with payload decoded-block cache warm-up), then a faster steady state but a heavier tail; datafusion/pgwire take the SQL/vector-exec path with a steady ~20–28 ms and a flatter tail (first call 195.7/178.9 ms). All three use the same index and candidate set with consistent recall (0.9998–0.9999); the p99 difference comes from the entry execution path and cold-start tail, not from different index implementations.
+- **Single vs batch recall**: consistent for the same settings (20/200 vs 10000 query samples differ slightly; the returned IDs for the same query were verified to match).
 
 
 ### 4.7 Cold-start data
@@ -276,8 +279,8 @@ The first `single` call includes snapshot resolution, selector/segment loading a
 |---|---|---:|---:|---:|
 | deep-image-96 (np=32) | index | 105.7 / 84.2 / 82.7 ms | 23.7 ms | 4.5x |
 | deep-image-96 (np=32) | exact | 999.2 / 1026.3 / 1069.2 ms | 65.1 ms | 15.4x |
-| sift-128 (np=64) | index | 714.4 / 64.3 / 53.0 ms | 5.5 ms | 130x |
-| sift-128 (np=64) | exact | 203.8 / 178.3 / 160.1 ms | 21.8 ms | 9.4x |
+| sift-128 (np=64) | index | 54.2 / 69.3 / 52.9 ms | 2.86 ms | 18.9x |
+| sift-128 (np=64) | exact | 508.2 / 195.7 / 178.9 ms | 10.85 ms | 46.8x |
 | glove-200 (np=512) | index | 125.8 / 122.8 / 110.5 ms | 7.1 ms | 17.7x |
 | glove-200 (np=512) | exact | 394.9 / 310.5 / 339.7 ms | 162.4 ms | 2.4x |
 | gist-960 (np=64) | index | 73.1 / 68.9 / 66.9 ms | 5.2 ms | 14.1x |
@@ -287,8 +290,8 @@ Glove cold start by nprobe (python index): 64 → 67.9 ms, 128 → 75.6 ms, 256 
 
 Takeaways:
 
-- index-only cold start is typically **50–150 ms**; the python sift first call (714 ms) is an outlier from process/cache initialization in this run — datafusion/pgwire are 53–64 ms under the same conditions;
-- exact cold start is much higher (**160–1069 ms**) because candidates are re-read from payload files; deep with 10M rows is the worst;
+- index-only cold start is typically **50–150 ms**; in the SIFT re-test the first call is 52.9–69.3 ms across the three entries (python 54.2 ms), and the 714 ms first call from the 20-query run did not recur in the 200-query re-test;
+- exact cold start is much higher (**160–1069 ms**; SIFT re-test 178.9–508.2 ms) because candidates are re-read from payload files; deep with 10M rows is the worst;
 - use `table.warmup_vector_index(nprobe=...)` or reuse a session/process that has already served queries when first-query latency matters;
 - cold-start numbers are sensitive to OS page cache, host load and object-store jitter; treat them as orders of magnitude, not strict cross-system comparisons.
 
