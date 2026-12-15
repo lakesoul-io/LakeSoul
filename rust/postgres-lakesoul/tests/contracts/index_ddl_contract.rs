@@ -594,3 +594,107 @@ async fn schema_index_declaration_is_table_scoped() -> Result<()> {
     })
     .await
 }
+
+/// Dropping a table at a path must not leave drop tombstones that block a
+/// recreated table's inline index build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_tombstone_does_not_block_table_recreate() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(async move {
+            let table = "index_tombstone_docs";
+            let create = format!(
+                "CREATE TABLE {table} (\
+                   id BIGINT NOT NULL PRIMARY KEY,\
+                   body TEXT,\
+                   embedding vector(4))\
+                 WITH (vector_index_columns = '[{{\"column\":\"embedding\",\"dim\":4}}]',\
+                       text_index_columns = '[{{\"column\":\"body\"}}]')"
+            );
+            h.lake.batch_execute(&create).await?;
+            h.lake
+                .batch_execute(&format!(
+                    "INSERT INTO {table} VALUES \
+                       (1, 'apple apple banana', '[1,0,0,0]'),\
+                       (2, 'banana cherry', '[0,1,0,0]')"
+                ))
+                .await?;
+            // Vector index maintenance is deferred-only after the upstream
+            // change; run the same verified maintenance pass a worker would.
+            h.catch_up_vector_index(table).await?;
+            let identity = h.table_identity(table).await?;
+            let path = identity
+                .table_path
+                .strip_prefix("file://")
+                .unwrap_or(&identity.table_path)
+                .trim_end_matches('/');
+            let pattern = format!("{path}/");
+            let shards: i64 = h
+                .reference
+                .query_one(
+                    "SELECT count(*) FROM public.index_shard \
+                     WHERE left(index_prefix, length($1)) = $1",
+                    &[&pattern],
+                )
+                .await?
+                .get(0);
+            ensure!(shards >= 2, "expected vector and text shards, got {shards}");
+
+            h.lake
+                .batch_execute(&format!("DROP INDEX {table}_embedding_idx"))
+                .await?;
+            h.lake
+                .batch_execute(&format!("DROP INDEX {table}_body_idx"))
+                .await?;
+            h.lake
+                .batch_execute(&format!("DROP TABLE {table}"))
+                .await?;
+
+            let tombstones: i64 = h
+                .reference
+                .query_one(
+                    "SELECT count(*) FROM public.index_drop \
+                     WHERE left(index_prefix, length($1)) = $1",
+                    &[&pattern],
+                )
+                .await?
+                .get(0);
+            ensure!(
+                tombstones == 0,
+                "DROP TABLE left {tombstones} index tombstones under {pattern}"
+            );
+            h.lake.batch_execute(&create).await?;
+            h.lake
+                .batch_execute(&format!(
+                    "INSERT INTO {table} VALUES \
+                       (1, 'apple apple banana', '[1,0,0,0]'),\
+                       (2, 'banana cherry', '[0,1,0,0]')"
+                ))
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "recreated table insert failed with {tombstones} stale tombstones: {error}"
+                    )
+                })?;
+            h.catch_up_vector_index(table).await?;
+            let rebuilt: Vec<(String, i64)> = h
+                .reference
+                .query(
+                    "SELECT kind, count(*) FROM public.index_shard \
+                     WHERE left(index_prefix, length($1)) = $1 \
+                     GROUP BY kind ORDER BY kind",
+                    &[&pattern],
+                )
+                .await?
+                .into_iter()
+                .map(|row| (row.get(0), row.get(1)))
+                .collect();
+            ensure!(
+                rebuilt.iter().any(|(kind, count)| kind == "vector" && *count > 0)
+                    && rebuilt.iter().any(|(kind, count)| kind == "text" && *count > 0),
+                "recreated table did not rebuild both indexes: {rebuilt:?}"
+            );
+            Ok(())
+        })
+    })
+    .await
+}
