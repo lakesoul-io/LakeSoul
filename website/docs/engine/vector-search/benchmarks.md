@@ -11,11 +11,11 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-This page contains the current LakeSoul vector-index measurements (updated 2026-12): four-dataset query benchmarks (python/datafusion/pgwire × index/exact, single/batch, p50/p90/p99/recall/QPS), latest build costs, the 1000-round deferred upsert/compaction run, and the cache/mmap fixes.
+This page contains the current LakeSoul vector-index measurements (updated 2026-12): four-dataset query benchmarks (python/datafusion/pgwire × index/exact, single/batch, p50/p90/p99/recall/QPS), latest build costs, the 1000-round deferred upsert/compaction run, the cache/mmap fixes, and a native pgvector baseline (§9).
 
 See [Configuration](configuration.md), [API reference](api.md), [Architecture and cache](architecture.md), [Cache design](cache-design.md), [Upsert and Compaction](upsert-compaction.md) and [IVF-RaBitQ build optimization](ivf-rabitq-build.md).
 
-> **Measurement scope (important)**: all data here is from deferred-only tables with explicit proof rebuild. Single-query runs use **20 queries** (not 200); batch is one native call (nq shown per table). Single latency is the p50/p90/p99 of real per-query API calls; batch p50/p90/p99 come from the harness chunk-normalized sampling, not from the total wall time of one call.
+> **Measurement scope (important)**: §2–§8 data is from deferred-only tables with explicit proof rebuild. Single-query runs use **20 queries** (not 200); batch is one native call (nq shown per table). Single latency is the p50/p90/p99 of real per-query API calls; batch p50/p90/p99 come from the harness chunk-normalized sampling, not from the total wall time of one call. **The native pgvector baseline in §9 uses a separate scope** (native PostgreSQL, 200 sequential single-connection queries, backend `VmHWM`); see that section — it must not be compared directly with the LakeSoul data in §2–§8.
 
 ## 1. Latest summary
 
@@ -41,6 +41,7 @@ Highlights:
 - **python/datafusion/pgwire are within the same order of magnitude**; differences come from encoding and cold start, not from the index.
 - **GIST-960 `top_k=10` (MinIO run, §4.5)**: index recall@10 0.9650 single / 0.9680 batch; exact recall@10 1.0000 / 0.9980.
 - **1000-round deferred upsert/compaction**: recall 0.9823–0.9909, p50 median 2.89 ms, segK always 1, 46 retrains; the periodic GC of that historical run (then a direct sweep) reclaimed 26,334 objects / 30.7 GB and kept the bucket at 240–880 MB.
+- **Native pgvector baseline (§9)**: on PostgreSQL 14.5 + pgvector 0.8.0 IVFFlat, sequential single-query p50 (recall@100) is: SIFT 27.3–458.2 ms (0.9761–0.9999), GIST 209.8–722.1 ms (0.9352–0.9993), GloVe 51.5–210.0 ms (0.8629–0.9629), Deep 136.8–568.7 ms (0.9746–0.9932); build 35.1–734.7 s and build RSS 2193–8308 MiB. This is the real PostgreSQL pgvector extension baseline (not LakeSoul's compatibility interface), measured under different algorithm/interface scopes than §4; see §9.
 
 ### Why is GloVe's batch QPS lower than GIST's?
 
@@ -326,3 +327,90 @@ Full percentiles, GC logs and the raw JSON were captured by the benchmark run; t
 - The four-dataset and 1000-round results on this page were produced with the tracked bench sources in `rust/lakesoul-datafusion/benches/` (`vector_upsert_bench.rs`, `vector_rebuild_bench.rs`, `text_index_bench.rs`); rerun those binaries to regenerate the raw files.
 - The §4.5 `top_k=10` run stores data and index objects on MinIO and uses the Python API; its raw JSON is archived with the run as well.
 - Each run cleans its PG tables, MinIO prefixes and local caches before finishing.
+
+## 9. Native pgvector baseline (PostgreSQL extension)
+
+To provide an external reference for LakeSoul vector search, this section measures the same four HDF5 datasets as §2.2 on **native PostgreSQL with the pgvector extension**. Index builds and searches are executed entirely by PostgreSQL's `ivfflat` access method: this is **not** LakeSoul's pgvector-compatible protocol mode (`pgwire`), and it does not use LakeSoul's IVF+RaBitQ index, L1/L2 caches or native batch path. This section covers pgvector **IVFFlat** only (`lists`/`probes` correspond to the `nlist`/`nprobe` scope in §2.2); HNSW was not tested.
+
+### 9.1 Environment and method
+
+| Item | Value |
+|---|---|
+| PostgreSQL | 14.5 (Docker container, official PostgreSQL 14.5 image) |
+| pgvector | 0.8.0 (built from source and installed; `CREATE EXTENSION vector`) |
+| Machine | Same 16-vCPU / ~60 GiB shared host as §2.1; Python client on the host, PostgreSQL in the container |
+| Server settings | `shared_buffers=4GB`, `effective_cache_size=32GB`, `maintenance_work_mem=4GB`, `max_parallel_maintenance_workers=0`, `work_mem=64MB`, `random_page_cost=1.1` |
+| Table | `(id bigint PRIMARY KEY, embedding vector(dim))`; one table per dataset, loaded with binary COPY, `ANALYZE` before the index build |
+| Index | `USING ivfflat (embedding vector_l2_ops / vector_ip_ops) WITH (lists=N)`; `lists` corresponds to LakeSoul's `nlist`, `probes` to `nprobe` |
+| Distance | sift/gist: L2 (`<->`); glove/deep: L2-normalized train/query vectors with IP (`<#>`) |
+| Queries | One connection, sequential execution; each `lists × probes` group uses the first **200** HDF5 test queries; `top_k=100`; no warmup, first query included |
+| Session settings | `SET enable_seqscan=off; SET max_parallel_workers_per_gather=0; SET ivfflat.iterative_scan=off; SET ivfflat.probes=N`; `EXPLAIN` confirmed IVFFlat index usage for every group |
+| Latency / QPS | Per-query wall-clock latency from the Python `psycopg` client; p50/p90/p99 reported; QPS = 200 / total wall time of the 200 queries |
+| Recall | recall@100 against HDF5 `neighbors[:200, :100]`, averaged over queries |
+| Build RSS | Peak `VmHWM` from `/proc/<pid>/status` of the PostgreSQL backend running `CREATE INDEX`, read inside the container; includes shared-buffer pages mapped and resident in that backend, excludes other backends, the postmaster and OS page cache |
+| Query RSS | Each query group uses a new backend; `VmHWM` after its 200 queries, with the same scope as build RSS |
+| Build time | Wall time of the `CREATE INDEX` statement; excludes load, `ANALYZE` and `DROP INDEX` |
+| Index size | `pg_relation_size(index)` |
+
+- pgvector has no native batch interface, so these QPS values are **sequential single queries on one connection** and are not directly comparable with the native-batch QPS in §4. pgvector IVFFlat stores full-precision float32 vectors, unlike LakeSoul's IVF+RaBitQ index.
+- GIST-960 is high-dimensional and slow per query; to bound the total run, GIST only completed `lists=256` with `probes=16/64` (`lists=1024` and `probes=256` were not run). The other three datasets cover multiple `lists` and `probes` combinations.
+- Load time (table creation + binary COPY): sift-128 9.0 s, gist-960 125.4 s, glove-200 25.0 s, deep-image-96 110.8 s; load time is excluded from build time.
+
+### 9.2 Build results
+
+| Dataset | Rows | dim | lists | Build s | Build RSS MiB | Index MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| sift-128 | 1,000,000 | 128 | 256 | 35.1 | 2193 | 521.9 |
+| sift-128 | 1,000,000 | 128 | 1024 | 135.7 | 2726 | 525.2 |
+| gist-960 | 1,000,000 | 960 | 256 | 396.1 | 8157 | 3907.8 |
+| glove-200 | 1,183,514 | 200 | 256 | 69.4 | 2458 | 1028.5 |
+| glove-200 | 1,183,514 | 200 | 1024 | 238.4 | 3939 | 1031.8 |
+| deep-image-96 | 9,990,000 | 96 | 256 | 262.9 | 6096 | 3903.4 |
+| deep-image-96 | 9,990,000 | 96 | 1024 | 734.7 | 8308 | 3906.5 |
+
+Different `lists` values for one dataset are separate `CREATE INDEX` statements (the previous index is dropped first); each table is loaded once. `Build RSS` includes resident PostgreSQL `shared_buffers` pages, so its absolute values are higher than the LakeSoul process-RSS scope in §3; the two should not be subtracted as the same metric.
+
+### 9.3 Search results
+
+| Dataset | lists | probes | QPS | p50 ms | p90 ms | p99 ms | recall@100 | Query RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| sift-128 | 256 | 16 | 35.25 | 27.34 | 38.30 | 42.49 | 0.9761 | 1059 |
+| sift-128 | 256 | 64 | 8.52 | 118.33 | 149.72 | 173.62 | 0.9999 | 1085 |
+| sift-128 | 256 | 256 | 2.15 | 458.23 | 473.12 | 612.95 | 0.9999 | 1130 |
+| sift-128 | 1024 | 64 | 23.57 | 40.30 | 58.91 | 67.52 | 0.9916 | 1064 |
+| gist-960 | 256 | 16 | 4.58 | 209.78 | 279.06 | 390.51 | 0.9352 | 4038 |
+| gist-960 | 256 | 64 | 1.43 | 722.15 | 795.32 | 854.55 | 0.9993 | 4179 |
+| glove-200 | 256 | 64 | 4.83 | 210.00 | 236.37 | 258.19 | 0.9456 | 1330 |
+| glove-200 | 1024 | 64 | 19.26 | 51.46 | 64.42 | 77.41 | 0.8629 | 1365 |
+| glove-200 | 1024 | 256 | 5.06 | 197.73 | 223.95 | 240.30 | 0.9629 | 1361 |
+| deep-image-96 | 256 | 32 | 1.73 | 568.72 | 676.74 | 1006.24 | 0.9932 | 4036 |
+| deep-image-96 | 1024 | 32 | 6.84 | 136.84 | 185.88 | 354.56 | 0.9746 | 4141 |
+| deep-image-96 | 1024 | 64 | 3.68 | 266.53 | 337.87 | 428.99 | 0.9931 | 4224 |
+
+Each combination runs 200 queries including the first one; GIST only has the two `lists=256`, `probes=16/64` groups. `Query RSS` is the query backend's `VmHWM`, again including resident `shared_buffers` pages.
+
+### 9.4 Observations and limitations
+
+- **Parameter trade-offs match the existing benchmark**: larger `probes` raises recall and cost; larger `lists` lowers the scanned candidate fraction (`probes/lists`) for the same `probes`, reducing latency and recall. On SIFT, `lists=1024, probes=64` (6.25% scanned) gives p50 40.30 ms and recall 0.9916, while `lists=256, probes=64` (25%) gives 118.33 ms and 0.9999; on GloVe, `lists=1024, probes=64` gives 51.46 ms / 0.8629, `lists=256, probes=64` gives 210.01 ms / 0.9456, and `lists=1024, probes=256` (25%) gives 197.73 ms / 0.9629.
+- **Build cost grows with dimension, lists and training size**: on SIFT, `lists=256 → 1024` raises build time from 35.1 s to 135.7 s and build RSS from 2193 MiB to 2726 MiB, while the index itself is nearly the same (521.9 → 525.2 MiB); GIST-960 (1M rows, 960-d) takes 396.1 s, 8157 MiB build RSS and 3907.8 MiB index at `lists=256`; GloVe `lists=256 → 1024` takes 69.4 s → 238.4 s and 2458 → 3939 MiB; Deep (9.99M×96) at `lists=256` takes 262.9 s, 6096 MiB build RSS and a 3903.4 MiB index; `lists=1024` takes 734.7 s, 8308 MiB build RSS and a 3906.5 MiB index.
+- **Query latency is driven by scan volume and vector dimension**: at the same 25% candidate fraction, GIST-960 (`lists=256, probes=64`, 1M×960) has p50 722.1 ms while GloVe-200 (`lists=256, probes=64`, 1.18M×200) has 210.0 ms; GIST at only 6.25% (`probes=16`) already measures 209.8 ms, close to GloVe at 25%. The full-precision float32 scan cost of 960-d vectors is very visible. pgvector IVFFlat reads full-precision float32 vectors, so dimension and candidate volume translate directly into memory-bandwidth/CPU cost.
+- **Both RSS metrics include shared buffers**: query-backend peaks are about 1.0–1.4 GiB for SIFT/GloVe and 3.9–4.1 GiB for Deep and GIST (more 9.99M-row or 960-d table/index pages resident); build RSS is higher, up to 8308 MiB for Deep and 8157 MiB for GIST. This is not "index-only memory", and it is not directly comparable with LakeSoul settings such as `LAKESOUL_VECTOR_MEMORY_BYTES`.
+- **Deep (9.99M×96)**: `lists=256, probes=32` gives p50 568.72 ms and recall 0.9932; `lists=1024, probes=32` gives 136.84 ms / 0.9746; `lists=1024, probes=64` gives 266.53 ms / 0.9931; query RSS is about 3.9–4.1 GiB. Although it has 9.99M rows, the 96-d vectors are short enough that its latency is below GIST-960's 722 ms group.
+- **Relationship to LakeSoul §4**: under this sequential-single-query scope, native pgvector IVFFlat p50 is tens to hundreds of milliseconds; LakeSoul's index path for the same datasets in §4 is millisecond-level and supports native batch (materially higher batch QPS). This comes mainly from algorithm and interface differences (full-precision scan vs IVF+RaBitQ compressed codes, L1/L2 caches, native batch, different memory/RSS scopes) and should not be read as a same-algorithm speed ratio; the pgvector numbers provide an external baseline.
+- **Limitations**: IVFFlat only, no HNSW; GIST has only a subset of groups; 200 query samples are suitable for trend-level quantiles; the shared host adds roughly ±10% QPS variation. Raw JSON and the runner are archived outside the repository with the run.
+
+### 9.5 Reproduce
+
+```sql
+CREATE EXTENSION vector;
+CREATE TABLE sift (id bigint PRIMARY KEY, embedding vector(128));
+-- load the HDF5 train set with COPY ... FROM STDIN WITH (FORMAT BINARY)
+CREATE INDEX sift_lists256 ON sift USING ivfflat (embedding vector_l2_ops) WITH (lists = 256);
+SET enable_seqscan = off;
+SET max_parallel_workers_per_gather = 0;
+SET ivfflat.iterative_scan = off;
+SET ivfflat.probes = 64;
+SELECT id FROM sift ORDER BY embedding <-> $1 LIMIT 100;
+```
+
+Start the server with the settings in §9.1; the build, query and RSS measurement scopes are described in §9.1. The pgvector 0.8.0 extension `.so` and SQL files were compiled from source and installed into the PostgreSQL 14 container.

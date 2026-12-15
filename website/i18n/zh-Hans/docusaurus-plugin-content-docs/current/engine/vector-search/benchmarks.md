@@ -11,11 +11,11 @@ SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 SPDX-License-Identifier: Apache-2.0
 -->
 
-本页是 LakeSoul 向量索引**当前代码**的实测结果，更新到 2026-12：包含四数据集查询基准（python/datafusion/pgwire × index/exact、single/batch、p50/p90/p99/recall/QPS）、最新构建耗时、1000 轮 deferred upsert/compaction 长稳，以及缓存/mmap 修复。
+本页是 LakeSoul 向量索引**当前代码**的实测结果，更新到 2026-12：包含四数据集查询基准（python/datafusion/pgwire × index/exact、single/batch、p50/p90/p99/recall/QPS）、最新构建耗时、1000 轮 deferred upsert/compaction 长稳、缓存/mmap 修复，以及原生 pgvector 扩展基线（§9）。
 
 配置方法见[配置](configuration.md)，接口见 [API 参考](api.md)，架构见[架构与缓存](architecture.md)、[缓存设计](cache-design.md)，维护语义见 [Upsert 与 Compaction](upsert-compaction.md)，索引构建见 [IVF-RaBitQ 构建优化](ivf-rabitq-build.md)。
 
-> **口径说明（重要）**：本页数据来自 deferred-only 表 + 显式 proof rebuild；single 只跑 **20 条**（原 200 条），batch 为单次 native 调用（nq 见各表）；single 延迟是逐条真实 API 调用的 p50/p90/p99，batch 的 p50/p90/p99 是 harness 的 chunk-normalized 采样，不是单次调用总耗时。
+> **口径说明（重要）**：本页 §2–§8 数据来自 deferred-only 表 + 显式 proof rebuild；single 只跑 **20 条**（原 200 条），batch 为单次 native 调用（nq 见各表）；single 延迟是逐条真实 API 调用的 p50/p90/p99，batch 的 p50/p90/p99 是 harness 的 chunk-normalized 采样，不是单次调用总耗时。**§9 的原生 pgvector 基线使用独立口径**（原生 PostgreSQL、200 条单连接顺序查询、backend `VmHWM`），见该节，不应与 §2–§8 的 LakeSoul 数据直接对比。
 
 ## 1. 最新结论摘要
 
@@ -41,6 +41,7 @@ SPDX-License-Identifier: Apache-2.0
 - **python/datafusion/pgwire 三个入口数量级一致**；差异主要来自入口编码与冷启动，不是索引差异。
 - **GIST-960 `top_k=10`（MinIO 运行，§4.5）**：index recall@10 单条 0.9650 / batch 0.9680；exact recall@10 1.0000 / 0.9980。
 - **1000 轮 deferred upsert/compaction**：recall 0.9823–0.9909、p50 中位 2.89 ms、segK 恒为 1、46 次重训；该历史长跑的周期 GC（当时为直接回收）回收 26,334 objects / 30.7 GB，桶 240–880 MB。
+- **原生 pgvector 基线（§9）**：PostgreSQL 14.5 + pgvector 0.8.0 的 IVFFlat 上，单连接顺序查询 p50（recall@100）为：SIFT 27.3–458.2 ms（0.9761–0.9999）、GIST 209.8–722.1 ms（0.9352–0.9993）、GloVe 51.5–210.0 ms（0.8629–0.9629）、Deep 136.8–568.7 ms（0.9746–0.9932）；构建 35.1–734.7 s、构建 RSS 2193–8308 MiB。该组是真实 PostgreSQL pgvector 扩展基线（非 LakeSoul 兼容接口），与 §4 的算法/接口口径不同，详见 §9。
 
 ### 为什么 glove 的 batch QPS 不如 gist？
 
@@ -307,3 +308,90 @@ SIFT 100k → 600k，1000 轮 ×（1500 upsert：1000 override + 500 append）�
 - 本页的四数据集与 1000 轮长稳结果由仓库内保留的 bench 源码（`rust/lakesoul-datafusion/benches/` 下的 `vector_upsert_bench.rs`、`vector_rebuild_bench.rs`、`text_index_bench.rs`）产生；需要原始文件时重跑这些 bench 即可；
 - §4.5 的 `top_k=10` 运行的数据和索引对象都在 MinIO，使用 Python API；其原始 JSON 同样随运行归档。
 - 每组运行结束后都会清理 PG 表、MinIO prefix 与本地 cache。
+
+## 9. 原生 pgvector 基线（PostgreSQL 扩展）
+
+为给 LakeSoul 向量检索提供一个外部参照，本节在**原生 PostgreSQL + pgvector 扩展**上，对与 §2.2 相同的四个 HDF5 数据集做了单独测量。索引构建与检索全部由 PostgreSQL 的 `ivfflat` 访问方法执行：**不是** LakeSoul 的 pgvector 兼容协议模式（`pgwire`），也不经过 LakeSoul 的 IVF+RaBitQ 索引、L1/L2 缓存或 native batch 路径。本节只覆盖 pgvector 的 **IVFFlat**（`lists`/`probes` 与 §2.2 的 `nlist`/`nprobe` 口径对应），未测试 HNSW。
+
+### 9.1 环境与测量口径
+
+| 项目 | 取值 |
+|---|---|
+| PostgreSQL | 14.5（Docker 容器，PostgreSQL 官方 14.5 镜像） |
+| pgvector | 0.8.0（源码编译安装，`CREATE EXTENSION vector`） |
+| 机器 | 与 §2.1 同一 16 vCPU / ~60 GiB 共享宿主机；Python 客户端在宿主机，PostgreSQL 在容器内 |
+| 服务端参数 | `shared_buffers=4GB`、`effective_cache_size=32GB`、`maintenance_work_mem=4GB`、`max_parallel_maintenance_workers=0`、`work_mem=64MB`、`random_page_cost=1.1` |
+| 表结构 | `(id bigint PRIMARY KEY, embedding vector(dim))`；每个数据集单独一张表，binary COPY 装载，`ANALYZE` 后建索引 |
+| 索引 | `USING ivfflat (embedding vector_l2_ops / vector_ip_ops) WITH (lists=N)`；`lists` 对应 LakeSoul 的 `nlist`，`probes` 对应 `nprobe` |
+| 距离 | sift/gist：L2（`<->`）；glove/deep：训练与查询向量做 L2 归一化后 IP（`<#>`） |
+| 查询 | 单连接、逐条顺序执行；每个 `lists × probes` 组取 HDF5 测试集前 **200** 条查询；`top_k=100`；无 warmup，第一条计入统计 |
+| 会话设置 | `SET enable_seqscan=off; SET max_parallel_workers_per_gather=0; SET ivfflat.iterative_scan=off; SET ivfflat.probes=N`；`EXPLAIN` 确认所有组均使用 IVFFlat 索引 |
+| 延迟 / QPS | 每条查询的 Python `psycopg` 客户端墙钟延迟，报告 p50/p90/p99；QPS = 200 / 200 条查询总墙钟 |
+| Recall | recall@100，对 HDF5 `neighbors[:200, :100]` 计算平均交集比例 |
+| 构建 RSS | `CREATE INDEX` 所在 PostgreSQL backend 的 `/proc/<pid>/status` 峰值 `VmHWM`，在容器内读取；包含该 backend 映射并驻留的 shared buffers 页，不含其他 backend、postmaster 与 OS page cache |
+| 检索 RSS | 每个查询组新建 backend，执行 200 条查询后的 `VmHWM`；口径同上 |
+| 构建时间 | `CREATE INDEX` 语句墙钟时间；不含装载、`ANALYZE` 和 `DROP INDEX` |
+| 索引大小 | `pg_relation_size(index)` |
+
+- pgvector 没有 native batch 接口，因此本节 QPS 是**单连接顺序单查**，与 §4 的 native batch QPS 不可直接比较；pgvector IVFFlat 保存全精度 float32 向量，也与 LakeSoul 的 IVF+RaBitQ 不是同一种索引结构。
+- GIST-960 维度高、单条查询慢；为控制总运行时间，GIST 只完成了 `lists=256` 的 `probes=16/64` 两组（`lists=1024` 与 `probes=256` 未运行）。其余三个数据集均覆盖多个 `lists` 与 `probes` 组合。
+- 装载（含建表，binary COPY）耗时：sift-128 9.0 s、gist-960 125.4 s、glove-200 25.0 s、deep-image-96 110.8 s；装载时间不计入构建耗时。
+
+### 9.2 构建结果
+
+| 数据集 | 行数 | dim | lists | 构建 s | 构建 RSS MiB | 索引 MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| sift-128 | 1,000,000 | 128 | 256 | 35.1 | 2193 | 521.9 |
+| sift-128 | 1,000,000 | 128 | 1024 | 135.7 | 2726 | 525.2 |
+| gist-960 | 1,000,000 | 960 | 256 | 396.1 | 8157 | 3907.8 |
+| glove-200 | 1,183,514 | 200 | 256 | 69.4 | 2458 | 1028.5 |
+| glove-200 | 1,183,514 | 200 | 1024 | 238.4 | 3939 | 1031.8 |
+| deep-image-96 | 9,990,000 | 96 | 256 | 262.9 | 6096 | 3903.4 |
+| deep-image-96 | 9,990,000 | 96 | 1024 | 734.7 | 8308 | 3906.5 |
+
+同一数据集的不同 `lists` 是两次独立的 `CREATE INDEX`（每次先 `DROP` 旧索引）；表只装载一次。`构建 RSS` 包含 PostgreSQL `shared_buffers` 驻留页，因此绝对值高于 LakeSoul 进程 RSS 口径（§3），两者不应当作同一指标直接相减。
+
+### 9.3 检索结果
+
+| 数据集 | lists | probes | QPS | p50 ms | p90 ms | p99 ms | recall@100 | 查询 RSS MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| sift-128 | 256 | 16 | 35.25 | 27.34 | 38.30 | 42.49 | 0.9761 | 1059 |
+| sift-128 | 256 | 64 | 8.52 | 118.33 | 149.72 | 173.62 | 0.9999 | 1085 |
+| sift-128 | 256 | 256 | 2.15 | 458.23 | 473.12 | 612.95 | 0.9999 | 1130 |
+| sift-128 | 1024 | 64 | 23.57 | 40.30 | 58.91 | 67.52 | 0.9916 | 1064 |
+| gist-960 | 256 | 16 | 4.58 | 209.78 | 279.06 | 390.51 | 0.9352 | 4038 |
+| gist-960 | 256 | 64 | 1.43 | 722.15 | 795.32 | 854.55 | 0.9993 | 4179 |
+| glove-200 | 256 | 64 | 4.83 | 210.00 | 236.37 | 258.19 | 0.9456 | 1330 |
+| glove-200 | 1024 | 64 | 19.26 | 51.46 | 64.42 | 77.41 | 0.8629 | 1365 |
+| glove-200 | 1024 | 256 | 5.06 | 197.73 | 223.95 | 240.30 | 0.9629 | 1361 |
+| deep-image-96 | 256 | 32 | 1.73 | 568.72 | 676.74 | 1006.24 | 0.9932 | 4036 |
+| deep-image-96 | 1024 | 32 | 6.84 | 136.84 | 185.88 | 354.56 | 0.9746 | 4141 |
+| deep-image-96 | 1024 | 64 | 3.68 | 266.53 | 337.87 | 428.99 | 0.9931 | 4224 |
+
+每个组合 200 条查询，第一条计入统计；GIST 只有 `lists=256` 的 `probes=16/64` 两组；`查询 RSS` 为查询 backend 的 `VmHWM`，同样包含 `shared_buffers` 驻留页。
+
+### 9.4 观察与限制
+
+- **参数权衡与既有基准一致**：`probes` 增大，召回上升、延迟和 QPS 代价同步上升；`lists` 增大后，同一 `probes` 下实际扫描的候选比例（`probes/lists`）下降，延迟下降、召回也下降。SIFT 上 `lists=1024, probes=64`（扫描 6.25%）的 p50 为 40.30 ms、recall 0.9916，而 `lists=256, probes=64`（扫描 25%）为 118.33 ms、recall 0.9999；GloVe 上 `lists=1024, probes=64` 为 51.46 ms / 0.8629，`lists=256, probes=64` 为 210.01 ms / 0.9456，`lists=1024, probes=256`（25%）为 197.73 ms / 0.9629。
+- **构建成本随维度、lists 与训练规模增长**：SIFT `lists=256 → 1024` 的构建时间从 35.1 s 增至 135.7 s，构建 RSS 从 2193 MiB 增至 2726 MiB，索引本身几乎相同（521.9 → 525.2 MiB）；GIST-960（1M 行、960 维）单次 `lists=256` 构建 396.1 s、构建 RSS 8157 MiB、索引 3907.8 MiB；GloVe `lists=256 → 1024` 构建 69.4 s → 238.4 s、RSS 2458 → 3939 MiB；Deep（9.99M×96）`lists=256` 构建 262.9 s、构建 RSS 6096 MiB、索引 3903.4 MiB，`lists=1024` 构建 734.7 s、构建 RSS 8308 MiB、索引 3906.5 MiB。
+- **检索延迟主要由扫描量和向量维度决定**：在同一 25% 候选比例下，GIST-960（`lists=256, probes=64`，1M×960）p50 为 722.1 ms，GloVe-200（`lists=256, probes=64`，1.18M×200）为 210.0 ms；GIST 仅 6.25% 候选比例（`probes=16`）的 p50 209.8 ms 已接近 GloVe 25% 候选比例的 210.0 ms，960 维全精度向量扫描的成本非常明显。pgvector IVFFlat 的查询需要读取全精度 float32 向量，维度和候选量会直接转化为内存带宽/CPU 成本。
+- **查询 RSS 与构建 RSS 都包含 shared buffers**：SIFT/GloVe 查询 backend 峰值约 1.0–1.4 GiB，Deep 与 GIST 约 3.9–4.1 GiB（9.99M 行或 960 维表与索引页驻留更多）；构建 RSS 更高，Deep 最高 8308 MiB、GIST 8157 MiB。该数字不是“索引本身占用”，也不能与 LakeSoul 的 `LAKESOUL_VECTOR_MEMORY_BYTES` 等配置直接对比。
+- **Deep（9.99M×96）**：`lists=256, probes=32` 的 p50 为 568.72 ms、recall 0.9932；`lists=1024, probes=32` 为 136.84 ms / 0.9746；`lists=1024, probes=64` 为 266.53 ms / 0.9931；查询 RSS 约 3.9–4.1 GiB。行数虽为 9.99M，但 96 维向量较短，单查询延迟低于 GIST-960 的 722 ms 档。
+- **与 LakeSoul §4 的关系**：在本节的单连接顺序单查口径下，原生 pgvector IVFFlat 的 p50 为几十到数百 ms；LakeSoul 在 §4 中同数据集的 index 路径是 ms 级，且支持 native batch（batch QPS 显著更高）。这主要来自算法与接口差异（全精度扫描 vs IVF+RaBitQ 压缩码、L1/L2 缓存、native batch、不同的内存/RSS 口径），不应解读为同一索引算法在相同条件下的速度比；pgvector 数据用于给出外部基线。
+- **限制**：仅测 IVFFlat、未测 HNSW；GIST 为部分参数组；查询样本 200 条，分位数适合看趋势；运行在共享宿主机上，QPS 会受其他负载影响（±10% 量级）。原始 JSON 与运行脚本随本次运行归档在仓库外。
+
+### 9.5 复现要点
+
+```sql
+CREATE EXTENSION vector;
+CREATE TABLE sift (id bigint PRIMARY KEY, embedding vector(128));
+-- 通过 COPY ... FROM STDIN WITH (FORMAT BINARY) 装载 HDF5 训练集
+CREATE INDEX sift_lists256 ON sift USING ivfflat (embedding vector_l2_ops) WITH (lists = 256);
+SET enable_seqscan = off;
+SET max_parallel_workers_per_gather = 0;
+SET ivfflat.iterative_scan = off;
+SET ivfflat.probes = 64;
+SELECT id FROM sift ORDER BY embedding <-> $1 LIMIT 100;
+```
+
+服务端使用 §9.1 的参数启动；构建、查询和 RSS 采样口径见 §9.1。pgvector 0.8.0 的扩展 `.so` 与 SQL 由源码编译后安装到 PostgreSQL 14 容器中。
