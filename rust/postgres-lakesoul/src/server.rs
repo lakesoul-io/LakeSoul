@@ -588,6 +588,14 @@ impl LakeSoulQueryRouter {
                 // sent cannot write the stale pre-hook one back.
                 transaction_status = client.transaction_status();
                 for response in responses {
+                    let response = match crate::pg_float::rewrite_float_text(response) {
+                        Ok(response) => response,
+                        Err(error) => {
+                            execution.end_after_send(StatementOutcome::Failed);
+                            state.cancellation.finish_execution(&execution);
+                            return Err(error);
+                        }
+                    };
                     let response = guard_response(response, &execution);
                     let is_copy_in = matches!(response, Response::CopyIn(_));
                     // The socket write is bounded as well: a client that stops
@@ -1718,10 +1726,13 @@ impl SimpleQueryHandler for LakeSoulQueryRouter {
                 return Err(error);
             }
         };
-        Ok(responses
+        responses
             .into_iter()
-            .map(|response| guard_response(response, &execution))
-            .collect())
+            .map(|response| {
+                let response = crate::pg_float::rewrite_float_text(response)?;
+                Ok(guard_response(response, &execution))
+            })
+            .collect()
     }
 }
 
@@ -2151,6 +2162,13 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
                 }
             }
             None => response,
+        };
+        let response = match crate::pg_float::rewrite_float_text(response) {
+            Ok(response) => response,
+            Err(error) => {
+                execution.end(StatementOutcome::Failed);
+                return Err(error);
+            }
         };
         Ok(guard_response(response, &execution))
     }
