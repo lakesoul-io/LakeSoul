@@ -380,9 +380,9 @@ impl GatewayState {
         .map_err(|error| anyhow::anyhow!("table '{}': {error}", runtime.table))
     }
 
-    /// Write a record batch through the LakeSoul upsert path; the write
-    /// commit synchronously builds the declared indexes, so the rows become
-    /// searchable before the request returns.
+    /// Publish data through the LakeSoul upsert path. Text indexes follow
+    /// the configured maintenance mode. Vector queries can scan the data
+    /// before deferred maintenance publishes the vector index.
     pub async fn upsert(
         &self,
         runtime: &IndexRuntime,

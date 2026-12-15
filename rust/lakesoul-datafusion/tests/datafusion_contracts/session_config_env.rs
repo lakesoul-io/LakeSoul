@@ -4,9 +4,7 @@
 
 //! Where a LakeSoul session's batch size and target partitions come from.
 //!
-//! The process environment is global, so this lives in its own test binary
-//! with a single test: nothing else here reads the environment while the test
-//! changes it.
+//! Each environment configuration runs in a fresh test subprocess.
 
 use std::sync::Arc;
 
@@ -18,16 +16,7 @@ use lakesoul_datafusion::{TARGET_PARTITIONS_ENV, create_lakesoul_session_config}
 const BATCH_SIZE: &str = "DATAFUSION_EXECUTION_BATCH_SIZE";
 const PREFER_HASH_JOIN: &str = "DATAFUSION_OPTIMIZER_PREFER_HASH_JOIN";
 
-fn set_env(key: &str, value: Option<&str>) {
-    // SAFETY: the only test in this binary, and no runtime is alive while the
-    // environment changes, so no other thread reads it concurrently.
-    unsafe {
-        match value {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
-        }
-    }
-}
+const CHILD: &str = "LAKESOUL_TEST_SESSION_CONFIG_ENV_CHILD";
 
 /// `(batch_size, target_partitions)` of the session template, and of a
 /// single-node session from the factory the console and the PG coordinator
@@ -58,44 +47,63 @@ fn settings(statement: Option<&str>) -> ((usize, usize), (usize, usize)) {
 
 #[test]
 fn session_settings_follow_defaults_environment_and_set() {
-    set_env(BATCH_SIZE, None);
-    set_env(PREFER_HASH_JOIN, None);
-    set_env(TARGET_PARTITIONS_ENV, None);
-    assert_eq!(
-        settings(None),
-        ((8192, 1), (8192, 1)),
-        "DataFusion's batch size, LakeSoul's single partition"
-    );
+    let Some(case) = std::env::var_os(CHILD) else {
+        for case in ["defaults", "environment", "planner"] {
+            super::run_isolated_test(
+                "session_config_env::session_settings_follow_defaults_environment_and_set",
+                |command| {
+                    command.env(CHILD, case).env_remove(PREFER_HASH_JOIN);
+                    if case == "defaults" {
+                        command
+                            .env_remove(BATCH_SIZE)
+                            .env_remove(TARGET_PARTITIONS_ENV);
+                    } else {
+                        command
+                            .env(BATCH_SIZE, "2048")
+                            .env(TARGET_PARTITIONS_ENV, "4");
+                    }
+                    if case == "planner" {
+                        command.env(PREFER_HASH_JOIN, "true");
+                    }
+                },
+            );
+        }
+        return;
+    };
 
-    set_env(BATCH_SIZE, Some("2048"));
-    set_env(TARGET_PARTITIONS_ENV, Some("4"));
-    assert_eq!(
-        settings(None),
-        ((2048, 4), (2048, 4)),
-        "environment override"
-    );
-    assert_eq!(
-        settings(Some("SET datafusion.execution.batch_size = 1024"))
-            .1
-            .0,
-        1024,
-        "a session SET wins over the environment"
-    );
-    assert_eq!(
-        settings(Some("SET datafusion.execution.target_partitions = 2"))
-            .1
-            .1,
-        2,
-        "a session SET wins over the environment"
-    );
-
-    // The environment does not override the options LakeSoul sets itself.
-    set_env(PREFER_HASH_JOIN, Some("true"));
-    let config = create_lakesoul_session_config().unwrap();
-    assert!(!config.options().optimizer.prefer_hash_join);
-    assert_eq!(config.batch_size(), 2048);
-
-    set_env(BATCH_SIZE, None);
-    set_env(PREFER_HASH_JOIN, None);
-    set_env(TARGET_PARTITIONS_ENV, None);
+    match case.to_str().expect("session settings test case") {
+        "defaults" => assert_eq!(
+            settings(None),
+            ((8192, 1), (8192, 1)),
+            "DataFusion's batch size, LakeSoul's single partition"
+        ),
+        "environment" => {
+            assert_eq!(
+                settings(None),
+                ((2048, 4), (2048, 4)),
+                "environment override"
+            );
+            assert_eq!(
+                settings(Some("SET datafusion.execution.batch_size = 1024"))
+                    .1
+                    .0,
+                1024,
+                "a session SET wins over the environment"
+            );
+            assert_eq!(
+                settings(Some("SET datafusion.execution.target_partitions = 2"))
+                    .1
+                    .1,
+                2,
+                "a session SET wins over the environment"
+            );
+        }
+        "planner" => {
+            // The environment does not override the options LakeSoul sets itself.
+            let config = create_lakesoul_session_config().unwrap();
+            assert!(!config.options().optimizer.prefer_hash_join);
+            assert_eq!(config.batch_size(), 2048);
+        }
+        _ => panic!("unknown session settings test case: {case:?}"),
+    }
 }

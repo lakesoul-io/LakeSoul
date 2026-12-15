@@ -48,3 +48,27 @@ mod update_commit;
 
 #[path = "metadata_contracts/vector_index_catalog.rs"]
 mod vector_index_catalog;
+
+#[path = "metadata_contracts/claimed_source.rs"]
+mod claimed_source;
+
+#[path = "metadata_contracts/index_source.rs"]
+mod index_source;
+
+#[path = "metadata_contracts/maintenance_queue.rs"]
+mod maintenance_queue;
+
+#[path = "metadata_contracts/vector_action_completion.rs"]
+mod vector_action_completion;
+
+#[path = "metadata_contracts/vector_gc_exact_pins.rs"]
+mod vector_gc_exact_pins;
+
+#[path = "metadata_contracts/vector_metadata_security.rs"]
+mod vector_metadata_security;
+
+#[path = "metadata_contracts/vector_microbatch.rs"]
+mod vector_microbatch;
+
+#[path = "metadata_contracts/vector_run_replacement.rs"]
+mod vector_run_replacement;

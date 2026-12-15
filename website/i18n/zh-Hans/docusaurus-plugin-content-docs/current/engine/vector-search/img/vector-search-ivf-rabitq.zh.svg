@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="620" viewBox="0 0 1180 620" role="img" aria-label="IVF 与 RaBitQ 索引结构">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#8aa4bd"/></marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#4f7fc4"/></marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#3f8f63"/></marker>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M 28 0 L 0 0 0 28" fill="none" stroke="#14243a" stroke-width="1"/></pattern>
+    <style>
+      .title { font: 600 18px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .h { font: 600 14.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .t { font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #bfd3e6; }
+      .s { font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #8aa4bd; }
+      .mono { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #8aa4bd; }
+      .band { font: 600 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #67e8f9; letter-spacing: .08em; }
+    </style>
+  </defs>
+  <rect width="100%" height="100%" fill="#0a101c"/>
+  <rect width="100%" height="100%" fill="url(#grid)"/>
+  <text class="title" x="36" y="40">IVF + RaBitQ 索引结构：cluster 布局与构建/量化流水线</text>
+  <text class="s" x="36" y="62">每个 shard 独立训练 nlist 个质心；向量经 rotate → 最近质心分配 → 1-bit + ex-code 量化后写入 cluster segment。</text>
+
+  <text class="band" x="54" y="94">IVF 结构（一个 shard）</text>
+  <rect x="54" y="106" width="230" height="52" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="70" y="128">shard = (partition, bucket)</text>
+  <text class="s" x="70" y="148">独立 nlist / centroid / commit</text>
+  <path d="M 284 132 L 320 132" stroke="#4f7fc4" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+
+  <rect x="326" y="106" width="256" height="52" rx="10" fill="#1a1330" stroke="#a78bfa"/>
+  <text class="h" x="342" y="128">nlist 个 cluster</text>
+  <text class="s" x="342" y="148">默认 256，clamp 到 min(nlist, N)</text>
+  <g fill="#141327" stroke="#a78bfa">
+    <circle cx="640" cy="118" r="13"/><circle cx="676" cy="118" r="13"/><circle cx="712" cy="118" r="13"/>
+    <circle cx="748" cy="118" r="13"/><circle cx="784" cy="118" r="13"/><circle cx="820" cy="118" r="13"/>
+  </g>
+  <text class="s" x="654" y="150">…</text>
+  <path d="M 584 132 L 620 132" stroke="#a78bfa" stroke-width="1.6" marker-end="url(#arrowBlue)"/>
+  <text class="h" x="858" y="114">查询只探测最近 nprobe 个</text>
+  <text class="s" x="858" y="136">默认 64；nprobe 是 recall/延迟主旋钮</text>
+  <text class="s" x="858" y="156">质心常驻 L1，cluster 数据按需加载</text>
+
+  <rect x="54" y="184" width="528" height="132" rx="12" fill="#2a2110" stroke="#fbbf24"/>
+  <text class="h" x="70" y="208">cluster 内部</text>
+  <text class="t" x="70" y="232">centroid（padded_dim，selector 中为 rotated 形式）</text>
+  <text class="t" x="70" y="254">base segment：segment_version=0（初始向量）</text>
+  <text class="t" x="70" y="276">delta segment：segment_version&gt;0（新增/更新向量）</text>
+  <text class="t" x="70" y="298">查询时 base + delta 合并，mutation 掩码过滤旧副本</text>
+
+  <rect x="54" y="338" width="1108" height="164" rx="14" fill="#0b2a22" stroke="#34d399"/>
+  <text class="band" x="72" y="362">构建与量化流水线</text>
+  <rect x="72" y="376" width="170" height="70" rx="10" fill="#0f1b2d" stroke="#34d399"/>
+  <text class="h" x="88" y="400">原始向量</text><text class="s" x="88" y="422">float32 × dim</text>
+  <path d="M 242 411 L 276 411" stroke="#3f8f63" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+  <rect x="282" y="376" width="170" height="70" rx="10" fill="#0f1b2d" stroke="#34d399"/>
+  <text class="h" x="298" y="400">rotate</text><text class="s" x="298" y="422">FhtKac / Matrix + seed</text>
+  <path d="M 452 411 L 486 411" stroke="#3f8f63" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+  <rect x="492" y="376" width="190" height="70" rx="10" fill="#0f1b2d" stroke="#34d399"/>
+  <text class="h" x="508" y="400">最近质心分配</text><text class="s" x="508" y="422">centroid assignment</text>
+  <path d="M 682 411 L 716 411" stroke="#3f8f63" stroke-width="1.8" marker-end="url(#arrowGreen)"/>
+  <rect x="722" y="376" width="420" height="70" rx="10" fill="#0f1b2d" stroke="#34d399"/>
+  <text class="h" x="738" y="400">RaBitQ 量化</text>
+  <text class="s" x="738" y="422">1-bit binary code · ex-code (total_bits−1)/dim · f_add/f_rescale/f_error 因子</text>
+
+  <rect x="54" y="530" width="1108" height="72" rx="12" fill="#0d1727" stroke="#1e3a52"/>
+  <text class="t" x="72" y="556">落盘：按 cluster 写 base/delta segment；FastScan 批布局把每 32 个向量打一组（binary codes + 因子数组），ex-code 单独按向量存放。</text>
+  <text class="s" x="72" y="580">查询时 ex-code 只对通过下界剪枝的候选读取，因此同一份索引既能快速粗估，也能对少量候选精化。</text>
+</svg>

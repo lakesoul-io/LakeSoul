@@ -31,12 +31,55 @@ pub mod ssd_cache;
 /// metadata layer.
 pub struct IndexLease {
     _guard: Box<dyn std::any::Any + Send + Sync>,
+    checked: Option<CheckedIndexLease>,
+}
+
+struct CheckedIndexLease {
+    validate: Box<dyn Fn() -> crate::Result<()> + Send + Sync>,
+    cancelled: Box<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>,
 }
 
 impl IndexLease {
     pub fn new<T: std::any::Any + Send + Sync>(guard: T) -> Self {
         Self {
             _guard: Box::new(guard),
+            checked: None,
+        }
+    }
+
+    /// Carry a renewable exact vector pin without depending on its metadata
+    /// implementation. Legacy/Text leases created with `new` stay unchecked.
+    pub fn new_checked<T, V, C, F>(guard: T, validate: V, cancelled: C) -> Self
+    where
+        T: std::any::Any + Send + Sync,
+        V: Fn() -> crate::Result<()> + Send + Sync + 'static,
+        C: Fn() -> F + Send + Sync + 'static,
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        Self {
+            _guard: Box::new(guard),
+            checked: Some(CheckedIndexLease {
+                validate: Box::new(validate),
+                cancelled: Box::new(move || Box::pin(cancelled())),
+            }),
+        }
+    }
+
+    pub fn is_checked(&self) -> bool {
+        self.checked.is_some()
+    }
+
+    pub fn ensure_valid(&self) -> crate::Result<()> {
+        match &self.checked {
+            Some(checked) => (checked.validate)(),
+            None => Ok(()),
+        }
+    }
+
+    pub async fn cancelled(&self) {
+        match &self.checked {
+            Some(checked) => (checked.cancelled)().await,
+            None => std::future::pending::<()>().await,
         }
     }
 }

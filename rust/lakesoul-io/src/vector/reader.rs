@@ -16,15 +16,21 @@ use rootcause::{bail, report};
 /// Casts the values of a Float16/Float32/Float64 array into `f32` (SQL
 /// `DOUBLE[]` tables store Float64 and are converted on the way into the
 /// index; `Float16` tables store half precision and are widened to `f32`).
-fn float32_values(value_array: &dyn Array) -> Result<Vec<f32>> {
+fn append_float32_values(value_array: &dyn Array, values: &mut Vec<f32>) -> Result<()> {
+    if value_array.null_count() != 0 {
+        bail!("vector components must not be null");
+    }
     if let Some(arr) = value_array.as_any().downcast_ref::<Float32Array>() {
-        return Ok(arr.values().to_vec());
+        values.extend_from_slice(arr.values());
+        return Ok(());
     }
     if let Some(arr) = value_array.as_any().downcast_ref::<Float64Array>() {
-        return Ok(arr.values().iter().map(|&v| v as f32).collect());
+        values.extend(arr.values().iter().map(|&v| v as f32));
+        return Ok(());
     }
     if let Some(arr) = value_array.as_any().downcast_ref::<Float16Array>() {
-        return Ok(arr.values().iter().map(|v| v.to_f32()).collect());
+        values.extend(arr.values().iter().map(|v| v.to_f32()));
+        return Ok(());
     }
     bail!(
         "vector column values must be Float16, Float32 or Float64, got {:?}",
@@ -92,9 +98,11 @@ pub fn extract_vector_batch(
                 })?;
 
             for i in 0..fla.len() {
+                if fla.is_null(i) {
+                    continue;
+                }
                 let value_array = fla.value(i);
-                let floats = float32_values(value_array.as_ref())?;
-                vectors.extend_from_slice(&floats);
+                append_float32_values(value_array.as_ref(), &mut vectors)?;
             }
         }
         DataType::List(_field) | DataType::LargeList(_field) => {
@@ -107,10 +115,12 @@ pub fn extract_vector_batch(
             fn extract_from_list<O: OffsetSizeTrait>(
                 list_array: &GenericListArray<O>,
                 dim: usize,
-            ) -> Result<Vec<f32>> {
-                let n = list_array.len();
-                let mut vectors = Vec::<f32>::with_capacity(n * dim);
+                vectors: &mut Vec<f32>,
+            ) -> Result<()> {
                 for i in 0..list_array.len() {
+                    if list_array.is_null(i) {
+                        continue;
+                    }
                     let value_array = list_array.value(i);
                     if value_array.len() != dim {
                         bail!(
@@ -120,26 +130,25 @@ pub fn extract_vector_batch(
                             value_array.len()
                         );
                     }
-                    let floats = float32_values(value_array.as_ref())?;
-                    vectors.extend_from_slice(&floats);
+                    append_float32_values(value_array.as_ref(), vectors)?;
                 }
-                Ok(vectors)
+                Ok(())
             }
 
-            vectors = match vec_array.data_type() {
+            match vec_array.data_type() {
                 DataType::List(_) => {
                     let la = vec_array
                         .as_any()
                         .downcast_ref::<ListArray>()
                         .ok_or_else(|| report!("failed to downcast to ListArray"))?;
-                    extract_from_list::<i32>(la, dim)?
+                    extract_from_list::<i32>(la, dim, &mut vectors)?;
                 }
                 DataType::LargeList(_) => {
                     let la = vec_array
                         .as_any()
                         .downcast_ref::<LargeListArray>()
                         .ok_or_else(|| report!("failed to downcast to LargeListArray"))?;
-                    extract_from_list::<i64>(la, dim)?
+                    extract_from_list::<i64>(la, dim, &mut vectors)?;
                 }
                 _ => unreachable!(),
             };
@@ -153,6 +162,12 @@ pub fn extract_vector_batch(
         }
     }
 
+    let ids: Vec<_> = ids
+        .into_iter()
+        .enumerate()
+        .filter_map(|(row, key)| vec_array.is_valid(row).then_some(key))
+        .collect();
+    let n = ids.len();
     if vectors.len() != n * dim {
         bail!(
             "vector batch size mismatch: {} rows × {} dim = {} floats expected, got {}",
@@ -402,6 +417,41 @@ mod tests {
         assert_eq!(decode_u64(&codec, &result.ids), vec![1, 2]);
         // 1.5 / -2.5 / 0.25 / 2.0 are exactly representable in f16.
         assert_eq!(result.vectors, vec![1.5f32, -2.5, 0.25, 2.0]);
+    }
+
+    #[test]
+    fn test_extract_sliced_vector_arrays() {
+        let batches = vec![
+            make_fixed_size_list_batch(
+                vec![1, 2, 3],
+                vec![vec![9.0, 8.0], vec![1.5, -2.5], vec![7.0, 6.0]],
+                2,
+            ),
+            make_fixed_size_list_f64_batch(
+                vec![1, 2, 3],
+                vec![vec![9.0, 8.0], vec![1.5, -2.5], vec![7.0, 6.0]],
+                2,
+            ),
+            make_list_f64_batch(
+                vec![1, 2, 3],
+                vec![vec![9.0, 8.0], vec![1.5, -2.5], vec![7.0, 6.0]],
+            ),
+            make_fixed_size_list_f16_batch(
+                vec![1, 2, 3],
+                [vec![9.0, 8.0], vec![1.5, -2.5], vec![7.0, 6.0]]
+                    .into_iter()
+                    .map(|v| v.into_iter().map(half::f16::from_f32).collect())
+                    .collect(),
+                2,
+            ),
+        ];
+        let codec = u64_codec();
+        for batch in batches {
+            let result =
+                extract_vector_batch(&batch.slice(1, 1), &codec, "vec", 2).unwrap();
+            assert_eq!(decode_u64(&codec, &result.ids), vec![2]);
+            assert_eq!(result.vectors, vec![1.5, -2.5]);
+        }
     }
 
     #[test]

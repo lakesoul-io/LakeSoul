@@ -188,7 +188,12 @@ def test_pgvector_create_table_with_index_declaration(driver, connector):
                 assert one(cursor, f"SELECT embedding FROM {table} WHERE id = 1") == (
                     Vector([1, 2, 3]),
                 )
-                # The declaration already built the single supported index.
+                # Deferred declarations do not build inline.  The first
+                # CREATE INDEX is the explicit build; once the index is
+                # available a second declaration is a duplicate.
+                cursor.execute(
+                    f"CREATE INDEX {table}_built ON {table} USING hnsw (embedding)"
+                )
                 try:
                     cursor.execute(
                         f"CREATE INDEX {table}_again ON {table} USING hnsw (embedding)"

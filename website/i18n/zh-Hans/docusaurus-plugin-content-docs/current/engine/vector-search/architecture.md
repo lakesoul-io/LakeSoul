@@ -17,18 +17,9 @@ SPDX-License-Identifier: Apache-2.0
 
 向量检索不是独立服务，而是 LakeSoul 表上的**旁路二级索引**：数据文件（Parquet / Vortex）和索引对象（`_vector_index/`）都放在表的对象存储上，元数据放在 PostgreSQL。索引只负责召回候选主键，最终行内容仍由表的 merge-on-read、CDC 删除墓碑和快照语义决定。
 
-```mermaid
-flowchart TB
-    In["Python / SQL / pgwire / native batch"] --> DF["DataFusion 引擎<br/>top-k 下推与计划"]
-    DF --> IO["lakesoul-io<br/>shard 构建 / 搜索编排 / 缓存 / 行读取"]
-    IO --> VEC["lakesoul-vector<br/>IVF + RaBitQ 检索引擎"]
-    DF --> META["lakesoul-metadata（PostgreSQL）<br/>index_shard / index_commit / lease"]
-    IO --> META
-    VEC --> OBJ["对象存储<br/>_vector_index 段 + 数据文件"]
-    IO --> OBJ
-    IO --> ROW["行读取<br/>pk locator / merge-on-read"]
-    ROW --> OBJ
-```
+![LakeSoul 向量检索分层架构：接入层 → DataFusion 编排 → lakesoul-io 索引访问/缓存 → lakesoul-vector 检索引擎 → PostgreSQL/对象存储](./img/vector-search-architecture.zh.svg)
+
+上图是完整的数据流：所有入口（Python、SQL、pgwire、native batch）在编排层汇合到同一条 `LakeSoulReader` 路径；只有 `lakesoul-io` 同时接触 catalog（lease/pin）和对象存储，`lakesoul-vector` 是纯计算引擎，不感知湖仓事务。
 
 | 层 | 组件 | 职责 |
 |---|---|---|
@@ -61,6 +52,8 @@ table
 这样分片与 LakeSoul 的写入分片一致：写入按 bucket 产生文件，索引构建按 `(partition, bucket)` 并行；查询时一个 reader 只负责一个 bucket，索引加载局部化。
 
 ### 2.2 对象存储布局
+
+![索引数据模型：表 → (partition, bucket) → shard → cluster/segment，以及对应的对象目录与 index_commit 指针](./img/vector-search-storage-model.zh.svg)
 
 ```text
 {table_path}/
@@ -111,7 +104,10 @@ IndexKey = arrow_row_encode(pk_col_1, pk_col_2, ...)
 
 ### 2.5 Segment 格式与提交协议
 
-segment 为 `SEG2` 格式（不可变），包含 cluster id/version、`padded_dim`、质心、每向量 1-bit code、ex-code、量化因子与 CRC；`birth_version` 不在 segment 内，而是记录在 catalog 的 segment JSON 中。索引 header 单独序列化（magic `RBQH`，含 `dim`、`metric`、`rotator`、`total_bits`、`key_kind`）。
+segment 只有一种生产格式 **v2**（不可变，magic `LSV2`）：core 区（cluster id/version、`padded_dim`、质心、ids、每向量 1-bit code、标量与量化因子）在前，ex payload 按固定 stride 存放，末尾是每向量 CRC 表、core CRC 与固定 trailer；`birth_version` 不在 segment 内，而是记录在 catalog 的 segment JSON 中。索引 header 单独序列化（magic `RBQH`，含 `dim`、`metric`、`rotator`、`total_bits`、`key_kind`）。
+
+读取时自动选择布局：单 segment 簇且文件在本机 L2 中时，L1 只常驻 core，候选 ex 从 mmap 零拷贝切片；多 segment（base + delta）簇或文件不在 L2 时整段 resident 解码。正确性不依赖缓存。 全 shard 的 centroid 目录（selector）写入 content-addressed `_selectors/<sha256>.bin`，由索引 header（v3）引用；旧索引 header 没有该引用时回退固定 `selector_v1.bin`。
+
 
 提交协议：
 
@@ -141,23 +137,33 @@ segment 为 `SEG2` 格式（不可变），包含 cluster id/version、`padded_d
 
 因此索引距离是量化的：exact 模式会对候选重算精确距离，index-only 模式直接使用量化距离。
 
+![IVF + RaBitQ 索引结构：shard 内的 nlist 个 cluster、base/delta segment，以及 rotate → 最近质心分配 → 1-bit/ex-code 量化流水线](./img/vector-search-ivf-rabitq.zh.svg)
+
 ### 3.2 FastScan 批布局
 
 为 SIMD 友好，每个 cluster 的向量按 **32 个一批**打包：每批包含 binary codes 以及 `f_add`/`f_rescale`/`f_error` 因子的数组，ex-code 单独按向量存放（只对通过下界剪枝的候选读取）。
 
+![FastScan 与 RaBitQ 查询链路：32 向量一批的快速估计、下界剪枝、ex-code 精化，以及 cluster 内 binary core 与 ex-code 的布局](./img/vector-search-fastscan.zh.svg)
+
 ### 3.3 base / delta segment、fresh / incremental / rebuild
+
+这些构建动作都发生在**索引补建或显式构建**里（数据写入路径只提交数据，不构建索引）：
 
 - **base segment**（`segment_version = 0`）：每个 cluster 一个，含质心与初始向量；rebuild 时重写一套 base；
 - **delta segment**（`segment_version = max + 1`）：只包含新增向量，查询时与 base 合并；
-- **fresh build**：无 base 时重新读 shard 全部活跃文件、K-Means 训练质心、流式量化并写 base；
-- **incremental build**：只读 base 质心，新向量 rotate → 找最近质心 → 量化 → flush 为 delta；
+- **fresh build**：无 base 时重读 shard 全部活跃文件、K-Means 训练质心、流式量化并写 base；
+- **incremental build（catch-up）**：只读已有 base 质心，新向量 rotate → 最近质心 → 量化 → flush 为 delta；
 - **rebuild**：重读 shard 全部活跃文件、重新训练质心、写全新 base、进入新 generation、清空 mutation 链，旧 generation 由 GC 回收。
 
-### 3.4 自动 rebuild 与 lazy cluster
+### 3.4 自动 rebuild 与 cluster 按需加载
 
-`rebuild_mode = "auto"`（默认）时，每次写入前检查**任一 cluster** 的 `delta_vectors / base_vectors` 是否超过 `max_delta_ratio`（默认 1.0）；超过则对该 shard 全量 rebuild，重新训练质心并压缩 mutation。`rebuild_mode = "none"` 只追加 delta。
+`rebuild_mode = "auto"`（默认）时，维护进程在 **catch-up / 补建阶段**评估漂移并决定是否 rebuild，而不是在每次数据写入时：
 
-**cluster-lazy**：`LAKESOUL_VECTOR_LAZY_INDEX=auto`（默认）时，cluster 数 ≥64 的 shard 只加载查询实际 probe 到的 cluster（质心常驻、cluster 数据按需读取），避免为每个查询加载完整索引；小 shard 仍 eager 加载。
+- **balanced 表**（新表默认 `vector_maintenance_mode=balanced`）用 **mutation 链比例**：自上次重训以来的变更主键数 / 存活主键数 > `shard_max_delta_ratio`（默认 0.1）时整 shard 重训。同代合并不会清空 mutation 链，所以漂移信号不会丢；
+- **非 balanced 表**沿用 per-cluster 的 `delta_vectors / base_vectors > max_delta_ratio`（默认 1.0）；
+- `rebuild_mode = "none"` 只追加 delta，不重训。
+
+**cluster 按需加载**：查询只加载实际 probe 到的 cluster（质心常驻、cluster 数据按需读取），避免为每个查询加载完整索引。该行为没有 eager/lazy 开关，旧 `LAKESOUL_VECTOR_LAZY_INDEX` 已移除。单 segment 簇的文件若已在本机索引缓存（IndexSsdCache）中，cluster 只常驻 core（binary/ids/标量），候选 ex 从 mmap 零拷贝读取；多 segment（base + delta）簇或未命中缓存的簇整段 resident 解码。
 
 ## 4. 查询执行
 
@@ -168,7 +174,7 @@ SQL / Python / pgwire / batch
   → 规划器识别 ORDER BY 距离 LIMIT k（或 batch 入口）
   → resolve shard 得到 ResolvedIndex（commit_id / header / segments / mutation）
   → 取读租约（索引不在进程缓存时）
-  → 加载索引（L1/L2/IndexSsdCache，miss 时读对象存储）
+  → 加载索引（L1/L2，L2 含索引段缓存；miss 时读对象存储）
   → ANN 探测 nprobe 个 cluster → 候选 IndexKey + 索引距离
   → 未覆盖文件精确补算
   → 按 (key, birth_version) 去重，过滤 mutation 掩码
@@ -228,94 +234,105 @@ if pending 非空:
 
 | 层 | 内容 | 介质 | 作用 |
 |---|---|---|---|
-| L1 | 已解析索引、lazy cluster、查询快照、decoded block、block source / 文件句柄 | 进程内存 | 热查询零解析/零 IO |
-| L2 | 通用 DiskCache（数据页 / PK key index / decoded block）+ 可选 IndexSsdCache（索引整文件） | 本地 SSD | 冷进程避免重复下载 |
+| L1 | cluster 缓存（按需加载的簇）、查询快照、decoded block、block source / 文件句柄 | 进程内存 | 热查询零解析/零 IO |
+| L2 | **索引段缓存 IndexSsdCache**（不可变 v2 segment 字节，启用 core/ex 拆分） | 本地 SSD（默认 `<LAKESOUL_CACHE_PATH>/index-cache`） | 向量 L2：索引段命中后 mmap，core 常驻 + ex 零拷贝 |
 | L3 | 数据文件与 `_vector_index/` 对象 | 对象存储 | source of truth |
+
+![缓存机制总览：L1 进程内存、L2 本地 SSD 索引段缓存、L3 对象存储；容量均通过环境变量配置，图中为默认值；下方为一次 cluster 加载的查找/回退路径](./img/vector-search-cache-design.zh.svg)
 
 L1 / L2 只影响速度，对象存储是唯一事实来源；所有缓存条目都可以在任意时刻丢弃并从 L3 重新构建。
 
-### 5.1 L1：eager parsed index cache
+> 术语：**向量检索的两级缓存 = L1（进程内存）+ L2（索引段缓存，`LAKESOUL_INDEX_SSD_BYTES`）**。数据湖自身的缓存（`LAKESOUL_CACHE_*`）不在本页范围内，见[配置](configuration.md)。
 
-- 进程级 `moka` 加权 LRU（按条目 `memory_bytes` 计权），容量来自 L1 cluster 预算；
-- key 为 `(kind, store 身份, index prefix)`。store 身份有两种来源：通用索引路径按 store 配置推导（同一 store 的不同 handle 得到同一身份，不同 endpoint/bucket/本地 root 不会互相复用）；向量路径使用进程内 store namespace token（同一 `ObjectStore` 分配期间稳定，不同 store 不复用）；
+### 缓存设计原则：带宽受限与缓存局部性
+
+向量检索的每次距离计算只使用每个元素一次，**算术强度低**，因此吞吐通常由内存带宽而不是算力决定。缓存按 DRAM / SSD / 对象存储的带宽-容量比逐层组织，并用聚类提供空间局部性与时间局部性。LakeSoul 的缓存设计遵循这一原则：
+
+- **时间局部性**：centroid selector 与 cluster 元数据被所有查询访问，常驻 L1；
+- **空间局部性**：IVF 簇内向量连续存放，选中簇的 binary core 只占原始向量的 1/4–1/8，常驻 L1；
+- **带宽压缩**：ex 载荷留在 L2（不可变 v2 segment 文件，`mmap` 零拷贝），只有候选向量才读取；full-precision 行只在 exact rerank 时按 block 读取；
+- **逐层回退**：L1 未命中先查 L2 本地文件（`mmap`），再回源对象存储；任何一层缺失都不影响正确性。
+
+![向量检索两级缓存：L1 进程内存、L2 索引段缓存（本地 SSD）、L3 对象存储](./img/vector-cache-tiers.zh.svg)
+
+单次查询的簇加载路径：
+
+![单次查询的簇加载路径：L2（索引段缓存）命中走 mmap 零拷贝，未命中回退 resident](./img/vector-cache-load-path.zh.svg)
+
+### 5.1 L1：进程内存缓存
+
+L1 由多个子缓存组成，全部位于进程内，共享 `LAKESOUL_VECTOR_MEMORY_BYTES` 预算（未显式设置时按机器内存自适应：约 40%，clamp 到 1–32 GiB），按字节加权 LRU 淘汰：
+
+**cluster cache**
+
+- 每个 shard 一个 `moka` 加权 LRU（按条目 `memory_bytes` 计权），只缓存查询实际 probe 到的 cluster 的已解码数据；容量来自 L1 cluster 预算；
+- key 为 `(kind, store 身份, index prefix, cluster id)`。store 身份按 store 配置推导（同一 store 的不同 handle 得到同一身份，不同 endpoint/bucket/本地 root 不会互相复用）；向量路径使用进程内 store namespace token（同一 `ObjectStore` 分配期间稳定，不同 store 不复用）；
 - 复用前校验 `commit_id`：commit 前进（增量提交、rebuild、drop 后重建）时旧条目不再命中，按新 commit 重新加载并替换；
 - 并发 miss 使用 singleflight（`try_get_with`），同一 key 的并发查询只加载一次；
 - 条目超过预算时不会被保留（moka 立即淘汰），之后每次查询重新加载并告警；eviction 计入 `lakesoul_index_cache_evictions_total`；
 - 命中时不需要读对象存储，也不需要 reader lease。
 
-### 5.2 L1：lazy cluster、snapshot、block 与句柄缓存
+**snapshot、decoded block 与句柄**
 
-- **lazy cluster**：单独的进程级映射（key 含 prefix、store 身份、commit、key_kind），只保存质心选择器和共享 cluster cache 的引用；条目数有上限，超限整体清空后重建；
 - **查询快照 / provider**：DataFusion 侧的 snapshot shard 缓存（最多 2 份）复用同一查询计划内的解析结果；表元数据另有 `LAKESOUL_METADATA_TTL_MS` 控制的新鲜度窗口（默认关闭）；`LAKESOUL_VECTOR_SNAPSHOT_CACHE=0` 可关闭快照缓存；
 - **decoded block L1**：exact 候选块，key 为 `(source_hash, field_hash, block_id)`，其中 `source_hash` 含 store 身份，容量为 L1 block 预算；
 - **block source / 文件句柄**：`VectorBlockSource` 打开结果按数据文件+列布局缓存（最多 16 个，`LAKESOUL_VECTOR_BLOCK_SOURCE_CACHE=0` 关闭）；Vortex 文件句柄与主键行索引按 `(store 身份, 文件路径)` 缓存，数据文件不可变，因此不需要失效。
 
-### 5.3 L1 预算
+**L1 预算**
 
-使用统一的 `LAKESOUL_VECTOR_CACHE` / `LAKESOUL_VECTOR_MEMORY_BYTES` 配置面时（默认 `512MiB`）：
+使用统一的 `LAKESOUL_VECTOR_CACHE` / `LAKESOUL_VECTOR_MEMORY_BYTES` 配置面时（未显式设置内存预算则自适应）：
 
 ```text
 LAKESOUL_VECTOR_MEMORY_BYTES
-  ├─ cluster cache（eager parsed index）  ≈60%   （LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES 可覆盖）
+  ├─ cluster cache（按需加载的簇）       ≈60%   （LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES 可覆盖）
   ├─ decoded block cache                ≈30%   （LAKESOUL_VECTOR_BLOCK_CACHE_BYTES 可覆盖）
   ├─ snapshot                           ≈10%，clamp 到 64MiB–512MiB
   └─ query / Arrow 缓冲                  剩余
 ```
 
-旧配置面（只设置旧变量、未启用统一配置面）保持历史默认：512 MiB 已解析索引、512 MiB snapshot、256 MiB block cache。L1 总量由进程内各缓存实例共享，`LAKESOUL_VECTOR_CACHE=0` 会关闭 L1 向量缓存（index-only 变慢，exact 回退普通 reader 路径）。
+旧配置面（只设置旧变量、未启用统一配置面）保持历史默认：512 MiB cluster 缓存、512 MiB snapshot、256 MiB block cache。L1 总量由进程内各缓存实例共享，`LAKESOUL_VECTOR_CACHE=0` 会关闭 L1 向量缓存（index-only 变慢，exact 回退普通 reader 路径）。
 
-### 5.4 L2：共享 DiskCache
+### 5.2 L2：索引段缓存（生产建议启用）
 
-通用本地盘缓存（read-through page cache + decoded block + PK key index 共用）：
+索引段是不可变整文件；缓存在本地 SSD 后，按需加载的 cluster 可以直接 mmap，而不必每次从对象存储整段下载。这是“core 常驻 + ex 零拷贝”的前提，也是向量检索的 L2。
 
-| 项 | 说明 |
-|---|---|
-| 启用 | `LAKESOUL_CACHE` 设置后启用（容量 0 关闭） |
-| 目录 | `LAKESOUL_CACHE_PATH`，默认 `lakesoul_cache_dir` |
-| 容量 | `LAKESOUL_CACHE_SIZE`，默认 1 GiB；按字节加权 LRU 淘汰 |
-| 页大小 | 4 MiB 数据页 |
-| 共享内容 | Parquet/Vortex 数据页、PK key index、exact decoded block |
-| key | 对象路径带 **store 身份 token**（`_lakesoul_store_cache/{token}/...`）；不同 bucket/endpoint 的同名路径不会互相复用，cache entry 保留 store 引用防止指针复用 |
+- 缓存粒度是**整个索引文件**（segment / mutation），不是 4 MiB 数据页；
+- L2 容量由 `LAKESOUL_INDEX_SSD_BYTES` 控制：向量缓存开启时默认 **1GiB**（未显式设置时），设 `0` 关闭；目录优先取 `LAKESOUL_INDEX_SSD_DIR`，未设置时统一配置面下为 `<LAKESOUL_CACHE_PATH>/index-cache`；注意它与通用 DiskCache（`LAKESOUL_CACHE_SIZE`）是两份独立预算；
+- 保留的 `mmap` 数量默认有界（LRU 上限 4096，可用 `LAKESOUL_SEGMENT_MAPPING_LIMIT` 覆盖 64..16384）。只看字节预算不安全：1GiB 缓存装大量小（~15KB）IVF 段会保留数万个映射，可能耗尽 `vm.max_map_count`（常见 65530），之后任何需要新映射的分配都会失败；被淘汰的映射会在下次按需重新建立；
+- build 阶段会把 segment 同步写入该缓存；读取时优先 mmap 本地文件，命中失败再回源对象存储；
+- 单 segment 簇且文件命中：L1 只保留 core（binary/ids/标量），候选 ex 按偏移从 mmap 零拷贝切片；多 segment（base + delta）簇或文件未命中：整段 resident 解码；
+- 写入流程：临时文件 → `fsync` → 原子 `rename`；eviction 删除本地文件；启动时惰性 adopt，按预算裁剪；
+- 容量建议 ≥ 索引字节数（GIST 883MB、Deep 1.50GB）。不足时超出部分走 resident，QPS 会下降。
 
-同一进程内重建缓存实例仍能命中已有 L2 文件，因为同一 `ObjectStore` 分配期间 token 稳定。
+缓存只影响读取路径，不影响正确性：文件缺失、损坏或校验失败都会回退 resident 解码。
 
-### 5.5 可选：IndexSsdCache（索引整文件缓存）
+### 5.3 L3：对象存储与 page cache 旁路
 
-索引段是**不可变整文件**，与通用数据页缓存的需求不同，因此提供可选的独立缓存：
+对象存储是唯一事实来源。索引读取绕过数据湖的通用 page cache：
 
-- 缓存粒度是**整个索引文件**（segment / mutation），不是 16 KiB 或 4 MiB 页；
-- `LAKESOUL_INDEX_SSD_BYTES` 设置容量后启用（默认 0 = 关闭；属于专家级 override，预算独立于通用 L2）；
-- 目录 `LAKESOUL_INDEX_SSD_DIR`，默认 `<LAKESOUL_CACHE_PATH>/index-cache`；
-- 写入流程：临时文件 → `fsync` → 原子 `rename`，不会读到半写文件；eviction 时删除本地文件；
-- 启动时**惰性 adopt**：首次访问扫描目录里格式正确的 16 位十六进制 `.bin` 条目，按 mtime 和当前预算采用/淘汰，未知文件、符号链接、活动临时文件不删除；进程内用 moka 维持精确 LRU；
-- 通过 `IndexCachedStore` 包装 object store，**只对索引加载生效**；HEAD / 条件 GET 直接委托 inner store，避免为元数据下载整文件。
-
-### 5.6 L3：对象存储与 page cache 旁路
-
-对象存储是唯一事实来源。为了不污染共享 L2：
-
-- `_vector_index/` 下的索引段读取**绕过 read-through page cache**（按路径段匹配），直接走 inner store：这些对象每个冷 shard 只读一次，缓存它们只会增加一次 HEAD + 一次本地页写；需要本地持久缓存时用上节的 `IndexSsdCache`；
-- exact 候选行读取走 **raw store alias**：候选是大量一次性小 range 读，直接读对象存储、不做页缓存记账；解码后的候选 block 进入 L1 decoded-block 缓存和共享 L2（`vector-blocks/...` 独立 key 空间，设置 `LAKESOUL_CACHE` 后启用）；
+- `_vector_index/` 下的索引段读取**绕过 read-through page cache**（按路径段匹配），直接走 inner store：这些对象每个冷 shard 只读一次，缓存它们只会增加一次 HEAD + 一次本地页写；需要本地持久缓存时用上节的 L2 索引段缓存（`IndexSsdCache`）；
+- exact 候选行读取走 **raw store alias**：候选是大量一次性小 range 读，直接读对象存储、不做页缓存记账；解码后的候选 block 进入 L1 decoded-block 缓存；数据湖缓存的配置见[配置](configuration.md)。
 - 普通（非向量）数据文件的读取仍走通用 page cache，向量索引的旁路不会影响湖仓其他查询的缓存预算。
 
-### 5.7 生命周期与失效
+### 5.4 生命周期与失效
 
 | 事件 | L1 | L2 |
 |---|---|---|
 | 命中 | 直接返回，不访问 L2/L3 | 读本地文件/页并回填 L1 |
 | commit 前进（增量/rebuild） | 新 commit 不命中旧条目，下次查询重新加载 | 旧文件由 LRU 淘汰；新 commit 是新文件 |
 | drop index | 按 prefix 清理 L1 index、lazy shard、snapshot 缓存 | 旧对象由 GC / LRU 回收 |
-| 进程重启 | 全部丢失 | **全部重建**：disk key 含 process nonce，两个 L2（含 IndexSsdCache）都不跨进程复用；旧目录内容只在首次访问时被惰性扫描、按 mtime 与预算采用/淘汰 |
+| 进程重启 | 全部丢失 | **全部重建**：索引段缓存（L2）不跨进程复用；旧目录内容只在首次访问时被惰性扫描、按 mtime 与预算采用/淘汰 |
 | 内存/磁盘超预算 | 按字节 LRU 淘汰 | 按字节 LRU 淘汰并删除本地文件 |
 
 进程内缓存命中统计（hits/misses/evictions）通过 metrics 暴露；L2 的读写/命中统计在缓存实例内累计。
+
 
 ## 6. 并发、一致性与 GC
 
 - **提交并发**：`index_commit` 有 `unique(shard_id, generation, version)`；提交校验 `expected`，冲突时调用方重写 sidecar 并重试；segment 随机后缀避免覆盖。
 - **读一致性**：查询先 `resolve` 到某个 `commit_id`，加载该 commit 的 segment 列表；加载期间持有 lease（单查默认 300 秒，可用 `LAKESOUL_VECTOR_INDEX_LEASE_TTL_SECS` 覆盖），加载完成进入缓存后即可释放；原生 batch / 固定快照读使用 `index_read_lease`（120 秒 TTL、30 秒续租），续租失败取消批查询。
-- **drop tombstone**：`drop_vector_index` 只删派生索引。默认移除声明；保留声明时 `vector_index_available=false`，planner 自动回退普通扫描。drop 写入 tombstone 阻止旧 writer 重建，递增 `vector_index_epoch` 使 metadata/snapshot/L1/lazy 缓存失效；物理清理等待 grace 与活跃读租约释放，失败/延迟的清理可由 GC 幂等重试。
-- **GC**：`gc_vector_index` 每个 shard 保留 `keep_generations`（默认 1）个 generation，删除 `superseded_at` 超过 grace（默认 3600 秒）的 commit 行和不再被引用的 segment / 旧 generation 的 `_mutations/`；写入路径按 `LAKESOUL_INDEX_GC_EVERY`（默认每 16 次写）摊销执行。
+- **drop tombstone**：`drop_vector_index` 只删派生索引。默认移除声明；保留声明时 `vector_index_available=false`，planner 自动回退普通扫描。drop 写入 tombstone 阻止旧 writer 重建，递增 `vector_index_epoch` 使 metadata/snapshot/L1/lazy 缓存失效；物理清理等待 grace 与活跃读租约释放，删除前把每个被删对象登记为 registry retired 墓碑、删除后再确认（`gc_dropped_vector_index_objects` 重试时重复这两阶段）。发布触发器拒绝进入已 drop 前缀的向量提交，并在前缀 tombstone 释放后继续拒绝引用已 retired 段/pack 对象名的发布（packed 字节范围引用归一化为对象名）；数据文件与湖仓写/提交路径不受影响。
+- **GC**：对象回收走 registry。每次向量发布在 `vector_gc_object_registry` 登记段/pack 对象名；GC pass（`lakesoul vector_maintenance --gc-vector-index-pages --apply-vector-gc`，或启用时的自动 worker）退役旧 generation 对象、等待 pin/租约与 grace 后删除并确认墓碑；`DROP VECTOR INDEX` 清理会登记自己的删除（见 drop tombstone 条目）。同代替换对象要等 generation 切换后才能回收，长跑还可能超出历史预算，需按[维护页](upsert-compaction.md)安排显式分页 GC。内容寻址 selector GC 与未发布构建产物回滚会把删除的每个对象登记为 retired+deleted 墓碑（registry 未初始化时推迟删除）；`DROP TABLE` / `DROP PARTITION` 在同一元数据事务里通过 `table_info` / `partition_info` 上 owner 持有的 `SECURITY DEFINER` 删除触发器，把被删路径下的 registry 行全部退休并确认（租户 DDL 无需 registry 权限，registry 仍保持 owner-only），对象文件仍由原生目录清理负责。旧的直接向量 GC（`gc_vector_index`、`table.gc_vector_index_objects`）已禁用；`LAKESOUL_INDEX_GC_EVERY` 只用于文本索引的写路径 GC。
 - **构建失败**：索引构建失败会报错/记录，但不回滚已提交的数据；构建成功但提交失败产生的 segment 成为孤儿，由后续 GC 回收。
 
 ## 7. 设计取舍
@@ -328,7 +345,224 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 | 全局 revision + birth_version + mutation | 跨 cluster 的 upsert/delete 可见性正确，删除无需重写 segment | 查询加载时多一步掩码；链损坏需回退精确扫描 |
 | 默认 index-only（`rerank='index'`），exact 可选 | 默认查询不读向量列，延迟低、吞吐高 | 距离是量化值；高召回场景需切到 exact |
 | IndexKey 用 arrow-Row 编码 | 顺序保持、支持复合主键、与 LakeSoul 文件布局一致 | 主键 schema 变化导致 `key_kind` 不匹配，需要 rebuild |
-| 三级缓存 + `_vector_index`/候选块 IO 旁路 page cache | 无重复缓存、不挤占共享 L2 预算，冷启动与热查询行为可预期 | 缓存是进程内的，多节点/多进程不共享；重启后需要重新预热 |
+| v2 段 + core/ex 按需加载 | L1 只常驻 core，候选 ex 从本地 L2 mmap 零拷贝；热查询吞吐约 2× | 需要本机索引缓存覆盖索引；多 segment 簇仍 resident |
+| 两级向量缓存 + `_vector_index`/候选块 IO 旁路 page cache | 无重复缓存、不挤占数据湖缓存预算，冷启动与热查询行为可预期 | 缓存是进程内的，多节点/多进程不共享；重启后需要重新预热 |
+
+## 8. 部署与调优建议
+
+### 8.1 缓存容量
+
+| 缓存 | 建议 | 理由 |
+|---|---|---|
+| 索引段缓存（`LAKESOUL_INDEX_SSD_BYTES`，独立预算） | ≥ 索引字节数（GIST 883MB、Deep 1.50GB），至少覆盖热 shard | 只有文件命中才走 core 常驻 + ex 零拷贝；不配时全部 resident，GIST 从 154 降到 44 QPS |
+| L1（`LAKESOUL_VECTOR_MEMORY_BYTES`） | 默认 512MiB 够用；Deep 建议 ≥1GiB | GIST 的 core 很小，256MiB 已约 151 QPS；Deep 256MiB 87.6 → 1GiB 128.0 → 2GiB 145.8 QPS |
+| 冷启动 | 预热代表查询或提前填充索引缓存 | 首次查询按 resident 读取，冷启动延迟显著更高 |
+
+### 8.2 索引参数
+
+- `total_bits`：1 bit 最快但 recall 低；3 是空间/召回拐点；7 为生产默认；8/9 收益递减、索引更大（Deep 9 bit 1.8GB 超过 L2）。
+- `nprobe`：recall 主旋钮。GloVe 512、SIFT 64、GIST 64、Deep 32 可作为起点；batch 场景可用更小 nprobe 换吞吐。
+- `exact`：需要更高 recall 时开启；回表使单查约 48–57ms，是 index-only 的 3–10 倍。
+
+### 8.3 查询形态
+
+- batch 一次提交整批 query，摊薄 shard 解析和调度；单查复用 session 可让 snapshot 与缓存保持温热。
+- index-only 默认不读向量列；exact 的 `exact_overfetch` 越大 recall 越高、候选行读取越多。
+
+
+## 9. 写入、upsert 与 compaction 架构
+
+向量索引是**事后补建的旁路索引**：写路径只提交数据，后台维护进程（或显式构建）补建并发布源覆盖证明。完整生命周期见 [Upsert 与 Compaction](upsert-compaction.md)，下图是对应的数据流与状态：
+
+![先提交、后建索引的生命周期：写入路径只提交数据文件与元数据；worker 对账后入队、认领，catch-up 建 delta 段并发布源覆盖证明；随后做同代局部合并、按比例重训；查询在索引缺失或落后时仍返回精确 top-k](./img/vector-upsert-lifecycle.zh.svg)
+
+### 9.1 写入与补建：两个阶段、五个状态
+
+| 阶段 | 谁执行 | 做什么 | 发布物 | 失败/重试语义 |
+|---|---|---|---|---|
+| ① 数据提交（同步） | 写入端（SQL/Python/pgwire/DataFusion writer） | 写不可变数据文件 + 提交 data commit | 数据文件 + data commit | 数据先生效；**写路径不做任何索引构建**，索引失败不回滚数据 |
+| ② 对账入队（异步） | 维护 worker | 比较 `desired_source_version` / `completed_source_version`、index epoch 与数据水位，落后则 `enqueue_maintenance` | 维护队列行 | 幂等；重复入队会被合并 |
+| ③ 补建 catch-up | worker / `index_runner` / 显式构建 | 读未覆盖文件 → rotate → 最近质心 → 量化 → staging delta 段 | `_builds/<lease>/` staging | 构建失败只影响索引，可重试；staging 孤儿由 GC 回收 |
+| ④ 发布（CAS） | 同上 | 同一事务写 `index_commit` + `index_source_snapshot`（源覆盖证明） | 新 commit 行 | 冲突则 re-resolve 重试；绝不覆盖旧 commit |
+| ⑤ 查询可见 | 查询 | 下一次 `resolve` 看到新 commit；未被该 commit 覆盖的活动文件由 reader 精确补分 | commit_id | 旧 commit 在 lease/grace 内仍可读，支持回滚 |
+
+关键点：**数据文件不可变、索引对象不可变、catalog commit 是唯一可见性开关**。因此 upsert 在索引侧不是原地修改，而是“追加 delta + 更新 mutation 掩码 + 发布新 commit”，而且**数据提交与索引就绪互不依赖**。
+
+> 显式构建要区分两个入口：Python 的 `table.build_vector_index()` 走 per-shard builder，只写 **coverage-only** 提交、不写 `index_source_snapshot`，因此 deferred/balanced 表用它构建后仍无法走“验证过的单条 index-only”快路径；`table.rebuild_vector_index()`、`REINDEX TABLE` 与维护 worker 走同一条发布路径，会写源覆盖证明并推进 epoch。
+
+> 显式构建要区分两个入口：Python 的 `table.build_vector_index()` 走 per-shard builder，只写 **coverage-only** 提交、不写 `index_source_snapshot`，因此 deferred/balanced 表用它构建后仍无法走“验证过的单条 index-only”快路径；`table.rebuild_vector_index()`、`REINDEX TABLE` 与维护 worker 走同一条发布路径，会写源覆盖证明并推进 epoch。
+
+### 9.2 base / delta / mutation 的协作
+
+- **base segment**（`segment_version=0`）：每个 cluster 一个，包含质心与初始向量；
+- **delta segment**（`segment_version>0`）：只包含新写入/更新的向量，追加到对应 cluster；
+- **mutation 链**：记录被 upsert/delete 的 key 及其 revision。它有两个用途：查询构建可见性掩码，以及作为整 shard 重训的漂移信号：
+
+```text
+可见(key) = mutation 中没有该 key
+          或 seg.birth_version >= mutation.latest_revision(key)
+```
+
+- 同一个 key 的多个物理副本按 `(key, birth_version)` 去重，保留 `birth_version` 更大的副本；
+- mutation 链损坏或不可读时，查询回退精确扫描，绝不返回含已删除 key 的结果；
+- 同代合并**不会**清空 mutation 链，只有重训才会——这是重训节奏能反映真实漂移的前提。
+
+### 9.3 局部合并（compaction）：同一代内折叠 cluster
+
+![一次局部合并：cluster C7 的 base 段与两个 delta 段（segK=3）在同代内折叠成一个 v0 段（segK=1）；读 base 与 delta、应用 mutation 链、按 source rank 取最新向量、重新编码；发布只替换 C7 的段列表，其他 cluster 仍指向原段，本轮被合并的 cluster 打进一个 pack](./img/vector-compaction-fold.zh.svg)
+
+balanced 表由维护 worker 做局部合并：把同一 cluster 的 base 与多个 delta 段重写成一个新的 v0 段，**不重训质心、不换 generation**。
+
+1. 读该 cluster 的 base + 全部 delta（受 `max_segments` 预算约束）；
+2. 应用 durable mutation 链，保证每个主键解析到最新版本；
+3. 按段顺序（source rank）取每个主键的最新向量；
+4. 用同一 codebook 重新编码成一个 v0 base 段；
+5. 一个发布里把所有被合并的 cluster 打进**一个 pack 对象**；
+6. 以**原子布局替换**发布：只替换被触达 cluster 的段列表，**未触达的 cluster 仍指向原段**；
+7. 旧段不立即删除，等代切换 + 读租约 + grace 之后由 GC 回收。
+
+合并是 **claim 驱动**的：维护窗口的 worker 认领到带 `CONSOLIDATE` 的 claim 后执行。`maintenance` profile 把 claim 花在**有界 encoded-run 替换**上：每 claim 最多 8 个 shard、4 个 run、20 s 截止，每个 run 受 32 MiB / 32k 行 / 4 MiB key 预算约束。同一 cut 准入的所有 run 通过**一次原子替换提交**（一个 CID）发布，受精确 cut pin 与 claim staging 保护；坏 run、预算超限、替换数量不匹配或 pin 失效都会推迟整批，不会发布部分 CID。claim receipt 保存持久化游标（`resume_after`、`pass_has_debt`）供下一个 claim 续跑；已发布物理工作的 claim 只完成 `CONSOLIDATE`，把 `INDEX_CATCHUP` 让给下一次对账 pass。没有 profile 的旧 worker 路径在本地折叠 `delta_vectors > 0` 的 cluster。`--trigger-consolidation` 可按当前版本人工排队一轮。没有 delta 的 cluster 与数据文件都不动。
+
+> cluster 的 split / merge / 边界 reassign 以及自动 generation repack **不属于已发布的维护路径**。需要改变质心分布本身时，走 9.4 的重训（或 `REINDEX TABLE`）。
+
+### 9.4 何时需要整 shard 重训（新 generation）
+
+| 触发 | 条件 | 动作 | 影响 |
+|---|---|---|---|
+| balanced 表比例重训 | 自上次重训以来变更主键数 / 存活主键数 > `shard_max_delta_ratio`（默认 0.1，0 关闭） | 全 shard 重训：重读 active 文件、重新 k-means、新 generation、清空 mutation 链 | 修正全局漂移；局部合并不清空链，信号不会丢 |
+| 非 balanced 表 per-cluster | 任一 cluster `delta/base > max_delta_ratio`（默认 1.0） | 全 shard rebuild | 只在补建/显式构建路径上评估 |
+| 运维显式 | `REINDEX TABLE` / `rebuild_vector_index()` | 重训并立即发布 | 不等 worker，适合线上即时修复 |
+
+### 9.5 三种“重写”的区别
+
+| 类型 | 是否重新训练 | generation | 代价 | 用途 |
+|---|---|---|---|---|
+| 局部折叠（LIRE，旧路径） | 否，同 codebook | 不变 | 低（只重写被触达 cluster） | 合并段、应用 mutation、把 segK 压回常数级；无 bounded 配置时使用 |
+| 有界 encoded-run 替换（`maintenance` profile） | 否，同 codebook | 不变 | 低–中（一个 cluster 的 delta run 替换成 1 个段；每批一次同 cut 原子发布） | `--profile maintenance` 下的同代债；见[维护页](upsert-compaction.md) 4.5 |
+| 重训（rebuild） | 是，重新 k-means + 重新量化 | +1 | 高（读全 shard 数据） | 漂移修复、质量下降、配置变更、mutation 链过长 |
+
+1000 轮 SIFT 长跑（10 万 → 60 万行）实测：重训 46 次（约每 21 轮一次），周期显式 GC 把索引桶压到 240–880 MB 平台；数字与复现方法见[性能基准](benchmarks.md)。
+
+## 10. 查询执行设计：一次查询到底做了什么
+
+![查询执行路径：规划 → shard 解析/lease → native batch 判定 → cluster 加载与 FastScan → 去重/回表 → top-k](./img/vector-search-query-path.zh.svg)
+
+### 10.1 查询入口与参数
+
+```sql
+-- SQL：距离排序 + limit 触发 ANN
+SELECT id, vec <-> ARRAY[...]::float4[] AS d
+FROM lakesoul.default.items
+ORDER BY d
+LIMIT 100;
+```
+
+```python
+# Python：单查 / 批量
+table.search_batch(
+    queries=[q.tolist() for q in queries],
+    column="vec",
+    top_k=100,
+    nprobe=64,
+    rerank="index",     # 或 "exact"
+    parallelism=8,
+)
+```
+
+`nprobe` 决定扫描的 cluster 数，是 recall/延迟的主旋钮；`rerank='index'` 只用量化距离排序，`exact` 对候选回表读取原始向量重排。
+
+### 10.2 七个步骤
+
+1. **规划**：DataFusion 识别 ANN 形态（ORDER BY 距离 LIMIT k）或直接走 batch 入口；
+2. **shard 解析**：按 `(partition, bucket)` 解析出 shard 的 `commit_id / header / segments / mutation`；
+3. **一致性**：取 lease/pin；加载期间 lease 有效，进入缓存后可释放；
+4. **覆盖判定**：取 `vector_index_available` 与 commit 的 `covered_files`；未被该 commit 覆盖的活动文件交给 reader 精确补分，覆盖完整时才启用“候选免校验”；索引不可用时整体回退 exact scan；
+5. **探测**：selector 选 `nprobe` 个最近 cluster；cluster 数据按需加载（L1 命中 → L2 mmap → L3 对象存储）；
+6. **FastScan**：32 向量一批做 1-bit 粗估，下界剪枝后候选读 ex-code 精化；
+7. **合并与回表**：跨 shard 按 `IndexKey` 去重（保留较大 `birth_version`）→ mutation 掩码 → pk locator 定位行 → merge-on-read → index-only 排序或 exact 重排 → 全局 top-k。
+
+### 10.3 native batch 与 fallback 的边界
+
+- 查询先 `resolve` 到一个索引 commit，**索引只覆盖该提交时的文件**；本次查询活动文件中未被覆盖的部分由 reader 对每个请求精确补分（`birth_version=u64::MAX`），因此索引落后不会漏读新行；
+- “候选免校验”优化（`can_skip_candidate_verification` / `can_skip_verification`）只在**覆盖完整**、无 CDC 列、mutation 链为空等条件同时成立时才生效；存在 pending 文件时保留校验，把漏掉的候选补回来；
+- 索引不可用（drop/从未发布）、epoch/guard 不一致、mutation 链损坏、主键 schema（`key_kind`）变化时，规划器/reader 回退 exact scan，正确性优先；
+- `LAKESOUL_VECTOR_QUERY_TRACE=1` 会打印每 query 的 `clusters / query_clusters / block_reads / lazy_loads / candidates` 以及 fallback 原因。
+
+### 10.4 批量查询的 window 设计
+
+- 一次调用最多 `query_window`（默认 256）个 query；超过则切成多个 window 顺序执行；
+- window 内按 bucket/文件分组并行探测，复用同一份 snapshot、索引和 FastScan block；
+- `io_concurrency`（默认 8）限制并发对象/block 读，`memory_bytes`（默认 128 MiB）限制瞬时内存；
+- 这样 batch 摊薄了 shard 解析与调度成本，同时保持内存有界。
+
+## 11. IVF + RaBitQ 实现细节与优化方法
+
+### 11.1 构建阶段
+
+```text
+读取 shard 数据 → 采样/流式 k-means（nlist 个质心）
+  → 每个向量 rotate（FhtKac / Matrix）
+  → 最近质心分配
+  → 量化：
+       1-bit binary code（FastScan 粗估）
+       ex-code：total_bits-1 位/维（候选精化）
+       per-vector factors：f_add / f_rescale / f_error / f_add_ex / f_rescale_ex
+  → 按 cluster 写 base segment；增量写 delta segment
+```
+
+- `total_bits` 是空间/召回旋钮：1 bit 最快但 recall 低，3 是拐点，7 为生产默认，8/9 收益递减；
+- rotator 使用 FhtKac（快速 Hadamard 变换）或 Matrix；查询与构建必须使用同一 rotator/seed；
+- `padded_dim` 保证 SIMD 对齐；selector 中保存的是 **rotated + padded** 质心，局部维护需要 raw 空间均值时需反变换/重算。
+
+### 11.2 FastScan 与精化
+
+- 每个 cluster 内向量按 **32 个一批**打包，binary code 与因子数组连续存放，便于 AVX-512 批量累加；
+- stage-1 用 1-bit code 估计距离，低于当前 top-k 下界的候选直接剪枝；
+- 通过剪枝的候选再读 ex-code 做更精确估计；`exact` 模式再回表读原始向量重排；
+- diagnostics（`clusters_probed / vectors_scanned / estimated / skipped_by_lower_bound / extended_evaluations`）可量化每一阶段的收益。
+
+### 11.3 查询侧优化
+
+| 优化 | 方法 | 效果/边界 |
+|---|---|---|
+| cluster 按需加载 | 只加载 probe 到的 cluster，质心常驻 | 避免加载完整索引；多 segment 簇需合并 |
+| 两级缓存 | L1 core 常驻 + L2 不可变 segment mmap 零拷贝 | 热查询 2× 吞吐；需本地 SSD 缓存覆盖索引 |
+| 32 批 FastScan | SIMD 批量粗估 | 主要计算优化，受内存带宽限制 |
+| 下界剪枝 | stage-1 低于堆下界即跳过 | 减少 ex-code 读取与精化 |
+| 批量 window | 复用 snapshot/索引/block，摊薄调度 | 吞吐提升，单查延迟不变 |
+| 候选并集/去重 | 按 key 去重 + birth_version | 多 cluster/多 shard 结果正确 |
+| 未覆盖补算 | pending 文件精确计算 | 索引异步构建期间保证新鲜度 |
+| exact rerank | 候选回表读向量重排 | 高召回，但单查约 3–10× 延迟 |
+
+### 11.4 缓存设计要点（详见第 5 节）
+
+- **L1**：cluster cache（按 commit_id 失效、singleflight、按字节 LRU）、snapshot、decoded block、block source/句柄；
+- **L2**：`LAKESOUL_INDEX_SSD_BYTES` 控制的索引段缓存（与通用 DiskCache 的 `LAKESOUL_CACHE_SIZE` 相互独立），按整文件缓存、mmap 读取、原子 rename 写入、LRU 淘汰；
+- **L3**：对象存储；`_vector_index/` 读取绕过数据湖 page cache，避免一次性冷 shard 污染缓存预算；
+- 缓存只影响速度：任何一层缺失/损坏都会回退到下一层，对象存储永远是唯一事实来源。
+
+### 11.5 upsert/compaction 侧优化
+
+- **写路径零索引成本**：数据提交只写文件与元数据，索引由维护 worker 事后补建；
+- 补建只读未覆盖文件，不重写历史；源覆盖证明让它可以重复执行、并发执行、崩溃后重试；
+- 同代合并只替换被触达 cluster 的段（局部折叠，或有界 encoded-run 替换——每批一次同 cut 原子发布），降低对象数与写放大；
+- 用 mutation 链比例触发重训，避免同代合并把漂移信号吃掉；重训代价随变更比例而非数据量增长；
+- 有界合并：`maintenance` profile 每 claim 最多跨 8 个 shard 替换 4 个 encoded run，每个 run 受 32 MiB / 32k 行预算约束；旧的折叠路径只重写收到 delta 的 cluster，保证单个 claim 在租约内完成；
+- GC 只回收 keep+grace 之前的旧代对象，selector 无 commit 引用时才回收；自动回收受历史预算限制，长跑需显式 GC 兜底。
+
+## 12. 实测与调优速查
+
+| 场景 | 建议 |
+|---|---|
+| 追求低延迟/高吞吐 | `rerank='index'`，`nprobe` 从 32–64 起调；L2 缓存 ≥ 索引字节数 |
+| 追求高 recall | 提高 `nprobe`、`total_bits`，或 `rerank='exact'` + `exact_overfetch` |
+| 写多/更新多 | 让 `lakesoul vector_maintenance` 常驻（balanced 表）；必要时调小 `shard_max_delta_ratio` |
+| 漂移均匀 | 依赖 shard 级 `shard_max_delta_ratio`（默认 0.1，可降到 0.02–0.05） |
+| 对象数/桶体积增长 | 排显式分页 GC（`lakesoul vector_maintenance --gc-vector-index-pages --apply-vector-gc`）；自动回收在长跑中会 defer |
+| 索引一直不生效 | 查 `--stats` 的 `lease_owner` / `pending_*`，并确认 worker 角色有发布权限；新表向量索引不由 `index_runner` 接管 |
+| 验证查询路径 | `LAKESOUL_VECTOR_QUERY_TRACE=1` 看 fallback；写后重开 session 或 `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0` |
+
+查询接口与 SQL 语法见 [API 参考](api.md)，缓存/索引参数见[配置](configuration.md)，实测数字见[性能基准](benchmarks.md)，维护与 GC 运维见 [Upsert 与 Compaction](upsert-compaction.md)。
 
 ## 相关文档
 

@@ -12,8 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lakesoul_common::IndexKind;
+use lakesoul_io::config::LakeSoulIOConfigBuilder;
 use lakesoul_io::index::IndexLease;
 use lakesoul_io::index::commit::ResolvedIndex;
+use lakesoul_io::index::options::requests_for_kind;
 use lakesoul_metadata::index_catalog::{CatalogSegment, IndexCatalog, IndexCommitView};
 
 /// Find an option by key in the reader option list.
@@ -82,12 +84,143 @@ pub(crate) fn derive_prefix_from_url(url: &str) -> String {
     url.to_string()
 }
 
-/// Resolve and lease the index commits of the shards behind `file_urls`.
-///
-/// A request is selected only when both `{kind}_search_column` and
-/// `{kind}_search_query` are present.  `to_segments` converts the kind's
-/// catalog segments into the io transport payload (JSON); a `None` result
-/// skips the shard with a warning instead of failing the read.
+/// Select the same vector requests that the native reader will execute.
+pub(crate) fn vector_search_columns(options: &Option<Vec<(String, String)>>) -> Vec<String> {
+    let config = options
+        .iter()
+        .flatten()
+        .filter(|(key, _)| key.starts_with("vector_search_"))
+        .fold(LakeSoulIOConfigBuilder::new(), |builder, (key, value)| {
+            builder.with_option(key, value)
+        })
+        .build();
+    requests_for_kind(&config, IndexKind::Vector)
+        .into_iter()
+        .map(|request| request.column)
+        .collect()
+}
+
+fn vector_search_prefixes(file_urls: &[String], columns: &[String]) -> Vec<String> {
+    if columns.is_empty() {
+        return Vec::new();
+    }
+    let Some(first) = file_urls.first() else {
+        return Vec::new();
+    };
+    let table_prefix = derive_prefix_from_url(first);
+    let mut prefixes = columns
+        .iter()
+        .flat_map(|column| {
+            lakesoul_io::index::prefix::derive_index_prefixes(
+                file_urls,
+                &table_prefix,
+                IndexKind::Vector,
+                column,
+            )
+            .into_iter()
+            .map(|(prefix, _)| prefix)
+        })
+        .collect::<Vec<_>>();
+    prefixes.sort();
+    prefixes.dedup();
+    prefixes
+}
+
+/// Strict vector-only resolution. A lease failure never leaves an injectable
+/// resolved view behind. Retry rebuilds the full view set without metadata caches.
+pub(crate) async fn resolve_pinned_vector_shards<C>(
+    catalog: &IndexCatalog<lakesoul_metadata::index_catalog::VectorSegmentEntry>,
+    file_urls: &[String],
+    columns: &[String],
+    to_segments: C,
+) -> crate::Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)>
+where
+    C: Fn(
+        &IndexCommitView<lakesoul_metadata::index_catalog::VectorSegmentEntry>,
+    ) -> Option<serde_json::Value>,
+{
+    let prefixes = vector_search_prefixes(file_urls, columns);
+    if prefixes.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    for attempt in 0..2 {
+        let views = if attempt == 0 {
+            catalog
+                .resolve_cached_many(&prefixes)
+                .await
+                .map_err(|error| rootcause::report!(error))?
+        } else {
+            let mut fresh = std::collections::HashMap::new();
+            for prefix in &prefixes {
+                let view = catalog
+                    .resolve_vector_primary(prefix)
+                    .await
+                    .map_err(|error| rootcause::report!(error))?;
+                fresh.insert(prefix.clone(), view.map(Arc::new));
+            }
+            fresh
+        };
+        let pins = views
+            .iter()
+            .filter_map(|(prefix, view)| view.as_ref().map(|view| (prefix.clone(), view.commit_id)))
+            .collect::<Vec<_>>();
+        let guard = match catalog
+            .acquire_pinned_read_views(&pins, &lease_owner())
+            .await
+        {
+            Ok(guard) => Arc::new(guard),
+            Err(lakesoul_metadata::LakeSoulMetaDataError::CommitConflict(_)) if attempt == 0 => {
+                continue;
+            }
+            Err(error) => return Err(rootcause::report!(error).into()),
+        };
+        guard
+            .ensure_valid()
+            .map_err(|error| rootcause::report!(error))?;
+        let mut shards = Vec::new();
+        for prefix in &prefixes {
+            let Some(view) = views.get(prefix).and_then(Option::as_ref) else {
+                continue;
+            };
+            let segments = to_segments(view).ok_or_else(|| {
+                rootcause::report!("failed to serialize pinned vector index at '{prefix}'")
+            })?;
+            shards.push(ResolvedIndex {
+                kind: IndexKind::Vector,
+                index_prefix: prefix.clone(),
+                commit_id: view.commit_id,
+                generation: view.generation,
+                version: view.version,
+                header: view.header.clone(),
+                segments,
+                mutation_head: view.mutation_head.clone(),
+                mutation_records: view.mutation_records,
+            });
+        }
+        if shards.is_empty() {
+            return Ok((shards, Vec::new()));
+        }
+        let validate = Arc::clone(&guard);
+        let cancellation = Arc::clone(&guard);
+        let lease = IndexLease::new_checked(
+            guard,
+            move || {
+                validate
+                    .ensure_valid()
+                    .map_err(|error| rootcause::report!(error).into())
+            },
+            move || {
+                let guard = Arc::clone(&cancellation);
+                async move { guard.cancelled().await }
+            },
+        );
+        return Ok((shards, vec![Arc::new(lease)]));
+    }
+    unreachable!("bounded vector pin attempts return on their final iteration")
+}
+
+/// Legacy generic resolver, retained unchanged for Text. Vector readers use
+/// `resolve_pinned_vector_shards` so lease failure cannot inject stale views.
 pub(crate) async fn resolve_index_shards<S, C>(
     kind: IndexKind,
     catalog: &IndexCatalog<S>,
@@ -187,4 +320,66 @@ where
         });
     }
     (shards, leases)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_pin_columns_follow_native_request_precedence() {
+        const LIST: &str = "vector_search_requests";
+        const COLUMN: &str = "vector_search_column";
+        const QUERY: &str = "vector_search_query";
+        let cases: &[(&[(&str, &str)], &[&str])] = &[
+            (&[], &[]),
+            (&[(COLUMN, "vec")], &[]),
+            (&[(LIST, "invalid json")], &[]),
+            (&[(LIST, r#"[{"column":"vec"}]"#)], &[]),
+            (&[(LIST, "[]")], &[]),
+            (&[(COLUMN, "vec"), (QUERY, "1,2")], &["vec"]),
+            (
+                &[
+                    (LIST, r#"[{"column":"unused"}]"#),
+                    (COLUMN, "vec"),
+                    (QUERY, "1,2"),
+                ],
+                &["vec"],
+            ),
+            (&[(LIST, "[]"), (COLUMN, "vec"), (QUERY, "1,2")], &["vec"]),
+            (
+                &[
+                    (LIST, r#"[{"column":"vec","query":"1,2"}]"#),
+                    (COLUMN, "unused"),
+                    (QUERY, "0,0"),
+                ],
+                &["vec"],
+            ),
+        ];
+        for (vector_options, expected) in cases {
+            let options = Some(
+                vector_options
+                    .iter()
+                    .copied()
+                    .chain([("text_search_column", "body"), ("text_search_query", "fox")])
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect(),
+            );
+            let columns = vector_search_columns(&options);
+            assert_eq!(
+                columns.iter().map(String::as_str).collect::<Vec<_>>(),
+                *expected,
+                "{options:?}"
+            );
+            let prefixes = vector_search_prefixes(
+                &["file:///tmp/table/part-a_0.parquet".to_owned()],
+                &columns,
+            );
+            if expected.is_empty() {
+                assert!(prefixes.is_empty());
+            } else {
+                assert_eq!(prefixes, ["/tmp/table/_vector_index/vec/-5/0"]);
+            }
+        }
+    }
 }

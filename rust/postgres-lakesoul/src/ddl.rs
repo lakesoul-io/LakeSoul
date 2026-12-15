@@ -925,6 +925,19 @@ impl DdlStatementHook {
             &primary_keys,
         )?;
         check_create_options(table.bare(), &options)?;
+        // A declared vector index starts unavailable. The vector maintenance
+        // worker defaults to the balanced policy for new declarations.
+        if options.contains_key("vector_index_columns") {
+            options
+                .entry("vector_index_maintenance".to_string())
+                .or_insert_with(|| "deferred".to_string());
+            options
+                .entry("vector_maintenance_mode".to_string())
+                .or_insert_with(|| "balanced".to_string());
+            options
+                .entry("vector_index_available".to_string())
+                .or_insert_with(|| "false".to_string());
+        }
 
         let mut location_options = options;
         location_options
@@ -5774,6 +5787,13 @@ fn check_create_options(
                 "table option \"{name}\" is set from the connection identity, not SQL"
             )));
         }
+        if name == "vector_index_maintenance"
+            && !options.contains_key("vector_index_columns")
+        {
+            return Err(feature_not_supported(format!(
+                "table \"{table}\" requires vector_index_columns to enable vector maintenance"
+            )));
+        }
         if name == "primary_key" {
             return Err(feature_not_supported(
                 "table option \"primary_key\" is only supported by \
@@ -5956,6 +5976,18 @@ pub(crate) fn table_option(entry: &SqlOption) -> PgWireResult<(String, String)> 
             }
             normalized
         }
+        "vector_index_maintenance" => {
+            if !value.eq_ignore_ascii_case("deferred") {
+                return Err(user_error(
+                    INVALID_PARAMETER_VALUE,
+                    format!(
+                        "value \"{value}\" for option \"vector_index_maintenance\" is \
+                         not valid (expects deferred)"
+                    ),
+                ));
+            }
+            "deferred".to_string()
+        }
         "vector_index_columns" | "text_index_columns" => {
             normalize_index_property(&name, &value)?
         }
@@ -6005,7 +6037,7 @@ pub(crate) fn table_option(entry: &SqlOption) -> PgWireResult<(String, String)> 
                 "table option \"{other}\" is not supported (expects \
                      hash_bucket_num, file_format, append_only, use_cdc, \
                      lakesoul_cdc_change_column, primary_key, \
-                     index_maintenance, vector_index_columns, \
+                     index_maintenance, vector_index_maintenance, vector_index_columns, \
                      text_index_columns, vortex_row_block_size, \
                      vortex_data_block_target_bytes)"
             )));

@@ -15,7 +15,7 @@ use lakesoul_metadata::MetaDataClientRef;
 use lakesoul_metadata_proto::entity::Namespace;
 use rootcause::report;
 
-use crate::catalog::LakeSoulNamespace;
+use crate::catalog::lakesoul_namespace::{LakeSoulNamespace, TableProviderCache};
 use crate::catalog::snapshot::{
     CatalogSnapshot, DEFAULT_CATALOG_REFRESH_INTERVAL, wait_on_runtime,
 };
@@ -91,6 +91,10 @@ pub struct LakeSoulCatalog {
     provider_options: LakeSoulProviderOptions,
     /// Namespace/table view backing the synchronous catalog listing methods.
     snapshot: Arc<CatalogSnapshot>,
+    /// Share providers across schema lookups within this catalog. Each provider
+    /// owns a metadata client, so keeping entries here ties their connection
+    /// pools to the lifetime of the catalog and its namespace handles.
+    table_provider_cache: Arc<TableProviderCache>,
 }
 
 impl Debug for LakeSoulCatalog {
@@ -138,6 +142,7 @@ impl LakeSoulCatalog {
             metadata_client: meta_data_client_ref,
             provider_options,
             snapshot,
+            table_provider_cache: Arc::new(TableProviderCache::default()),
         }
     }
 
@@ -154,6 +159,16 @@ impl LakeSoulCatalog {
     /// [`CatalogSnapshot::refresh`] to refresh it on demand.
     pub fn snapshot(&self) -> &Arc<CatalogSnapshot> {
         &self.snapshot
+    }
+
+    fn namespace_provider(&self, name: &str) -> Arc<dyn SchemaProvider> {
+        Arc::new(LakeSoulNamespace::with_snapshot_and_provider_cache(
+            self.metadata_client.clone(),
+            self.provider_options.clone(),
+            name,
+            Arc::clone(&self.snapshot),
+            Arc::clone(&self.table_provider_cache),
+        ))
     }
 }
 
@@ -181,12 +196,7 @@ impl CatalogProvider for LakeSoulCatalog {
             self.snapshot.spawn_refresh_if_stale();
             return None;
         }
-        Some(Arc::new(LakeSoulNamespace::with_snapshot(
-            self.metadata_client.clone(),
-            self.provider_options.clone(),
-            name,
-            Arc::clone(&self.snapshot),
-        )) as Arc<dyn SchemaProvider>)
+        Some(self.namespace_provider(name))
     }
 
     /// Adds a new schema to this catalog.
@@ -237,14 +247,7 @@ impl CatalogProvider for LakeSoulCatalog {
         // while a listing failure must never turn an already committed write
         // into an error for the caller.
         self.snapshot.refresh_after_write();
-        Ok(existed.then(|| {
-            Arc::new(LakeSoulNamespace::with_snapshot(
-                self.metadata_client.clone(),
-                self.provider_options.clone(),
-                name,
-                Arc::clone(&self.snapshot),
-            )) as Arc<dyn SchemaProvider>
-        }))
+        Ok(existed.then(|| self.namespace_provider(name)))
     }
 
     /// Removes a schema from this catalog. Implementations of this method should return

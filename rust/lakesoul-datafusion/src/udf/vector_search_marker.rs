@@ -81,7 +81,15 @@ impl VectorSearchRequest {
     /// for the exact re-rank, which reads the stored vectors of every
     /// candidate.
     pub fn candidates_per_bucket(&self) -> usize {
-        self.top_k.saturating_mul(self.overfetch.max(1)).max(1)
+        // Fusion needs a wide per-column candidate set: the rows with the best
+        // weighted distance are usually ranked a bit lower in each column's
+        // own list, and the union of the per-column lists has to contain them.
+        let overfetch = if self.columns.len() > 1 {
+            self.overfetch.max(10)
+        } else {
+            self.overfetch.max(1)
+        };
+        self.top_k.saturating_mul(overfetch).max(1)
     }
 
     /// True when the request searches a single column.
@@ -485,9 +493,12 @@ datafusion::common::extensions_options! {
         /// on a cold (not column-cached) table that read dominates: each
         /// candidate row is a random access into the vector column, so the
         /// candidates are effectively spread over every compression chunk.
-        /// A smaller factor is proportionally faster with lower recall;
-        /// `LAKESOUL_VECTOR_EXACT_OVERFETCH` overrides it per process.
-        pub exact_overfetch: usize, default = 10
+        /// Measured on 10M/nlist=128/bits=1: nprobe=32 already reaches
+        /// recall@10 = 1.0 with 2 candidates per top-k slot, while the former
+        /// default 10 multiplied the random block reads (and exact latency) by
+        /// five.  Lower it further for cheaper/worse, raise it for a wider
+        /// safety net; `LAKESOUL_VECTOR_EXACT_OVERFETCH` overrides per process.
+        pub exact_overfetch: usize, default = 2
     }
 }
 

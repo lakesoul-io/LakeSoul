@@ -28,6 +28,10 @@ harness = false
 name = "partial_merge"
 harness = false
 
+[[bench]]
+name = "vector_incremental_stream_bench"
+harness = false
+
 [dependencies]
 # lakesoul
 lakesoul-metadata-proto = { path = "../lakesoul-metadata-proto" }

@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use crate::Result;
 use crate::constant::{
-    ARROW_CAST_OPTIONS, FLINK_TIMESTAMP_FORMAT, LAKESOUL_EMPTY_STRING,
-    LAKESOUL_NULL_STRING, TIMESTAMP_MICROSECOND_FORMAT, TIMESTAMP_MILLSECOND_FORMAT,
-    TIMESTAMP_NANOSECOND_FORMAT, TIMESTAMP_SECOND_FORMAT,
+    ARROW_CAST_OPTIONS, FLINK_TIMESTAMP_FORMAT, LAKESOUL_COMMA, LAKESOUL_EMPTY_STRING,
+    LAKESOUL_EQ, LAKESOUL_NULL_STRING, TIMESTAMP_MICROSECOND_FORMAT,
+    TIMESTAMP_MILLSECOND_FORMAT, TIMESTAMP_NANOSECOND_FORMAT, TIMESTAMP_SECOND_FORMAT,
 };
 use crate::helpers::{
     column_with_name_and_name2index, date_str_to_epoch_days, into_scalar_value,
@@ -512,7 +512,11 @@ pub fn make_default_array(
             if value == LAKESOUL_EMPTY_STRING {
                 Arc::new(StringArray::from(vec![""; num_rows]))
             } else {
-                Arc::new(StringArray::from(vec![value.as_str(); num_rows]))
+                // Partition values encode `=` and `,` as sentinels in the
+                // descriptor; the emitted array must hold the original value.
+                let decoded =
+                    value.replace(LAKESOUL_EQ, "=").replace(LAKESOUL_COMMA, ",");
+                Arc::new(StringArray::from(vec![decoded.as_str(); num_rows]))
             }
         }
         DataType::Int32 => Arc::new(PrimitiveArray::<Int32Type>::from(vec![
@@ -805,6 +809,20 @@ mod tests {
         );
         assert!(list_values.is_null(1));
         assert_eq!(list_values.value(0).data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn make_default_array_decodes_partition_value_escapes() {
+        for value in ["a,b", "c=d", "a=b,c", "plain"] {
+            let encoded = crate::helpers::format_scalar_value(
+                &datafusion::scalar::ScalarValue::Utf8(Some(value.into())),
+            );
+            let array = make_default_array(&DataType::Utf8, &encoded, 3).unwrap();
+            let strings = array.as_any().downcast_ref::<StringArray>().unwrap();
+            for row in 0..3 {
+                assert_eq!(strings.value(row), value, "encoded as {encoded:?}");
+            }
+        }
     }
 
     #[test]

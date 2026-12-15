@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="620" viewBox="0 0 1180 620" role="img" aria-label="FastScan 与 RaBitQ 查询链路">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#8aa4bd"/></marker>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#4f7fc4"/></marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#3f8f63"/></marker>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M 28 0 L 0 0 0 28" fill="none" stroke="#14243a" stroke-width="1"/></pattern>
+    <style>
+      .title { font: 600 18px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .h { font: 600 14.5px/1.2 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #e6f2ff; }
+      .t { font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #bfd3e6; }
+      .s { font: 12px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; fill: #8aa4bd; }
+      .mono { font: 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #8aa4bd; }
+      .band { font: 600 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #67e8f9; letter-spacing: .08em; }
+    </style>
+  </defs>
+  <rect width="100%" height="100%" fill="#0a101c"/>
+  <rect width="100%" height="100%" fill="url(#grid)"/>
+  <text class="title" x="36" y="40">FastScan 与 RaBitQ 查询链路：32 向量一批、剪枝、精化</text>
+  <text class="s" x="36" y="62">先用量化码快速估计距离并剪枝，再对少量候选读 ex-code 精化；exact 模式最后回表重排。</text>
+
+  <text class="band" x="54" y="94">查询链路</text>
+  <rect x="54" y="106" width="150" height="58" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="70" y="128">query</text><text class="s" x="70" y="148">rotate</text>
+  <path d="M 204 135 L 236 135" stroke="#4f7fc4" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+  <rect x="242" y="106" width="184" height="58" rx="10" fill="#0d2237" stroke="#38bdf8"/>
+  <text class="h" x="258" y="128">selector</text><text class="s" x="258" y="148">选最近 nprobe 个 cluster</text>
+  <path d="M 426 135 L 458 135" stroke="#4f7fc4" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+  <rect x="464" y="106" width="214" height="58" rx="10" fill="#2a2110" stroke="#fbbf24"/>
+  <text class="h" x="480" y="128">FastScan（32 向量/批）</text><text class="s" x="480" y="148">1-bit code 粗估距离</text>
+  <path d="M 678 135 L 710 135" stroke="#4f7fc4" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+  <rect x="716" y="106" width="204" height="58" rx="10" fill="#2a2110" stroke="#fbbf24"/>
+  <text class="h" x="732" y="128">下界剪枝</text><text class="s" x="732" y="148">低于当前 top-k 下界即跳过</text>
+  <path d="M 920 135 L 952 135" stroke="#4f7fc4" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+  <rect x="958" y="106" width="204" height="58" rx="10" fill="#1a1330" stroke="#a78bfa"/>
+  <text class="h" x="974" y="128">ex-code 精化</text><text class="s" x="974" y="148">只读通过剪枝的候选</text>
+
+  <rect x="54" y="184" width="1108" height="120" rx="12" fill="#0d1727" stroke="#1e3a52"/>
+  <text class="band" x="72" y="206">快速剪枝的意义</text>
+  <text class="t" x="72" y="230">1-bit 码的估计只需 binary 内积，SIMD 一次处理 32 个向量，成本远低于逐维 float 距离；大部分候选在 stage-1 就被丢弃。</text>
+  <text class="t" x="72" y="252">通过下界的候选才读 ex-code（total_bits−1 位/维）做更精确估计；若仍不够，再用原始向量 exact rerank。</text>
+  <text class="s" x="72" y="274">diagnostics 可观测：clusters_probed / vectors_scanned / estimated / skipped_by_lower_bound / extended_evaluations / fastscan_ns / scalar_ns。</text>
+
+  <text class="band" x="54" y="332">cluster 内的 FastScan 批布局</text>
+  <rect x="54" y="344" width="1108" height="148" rx="12" fill="#0b2a22" stroke="#34d399"/>
+  <rect x="72" y="362" width="500" height="104" rx="10" fill="#0f1b2d" stroke="#34d399"/>
+  <text class="h" x="88" y="386">batch 0（32 个向量）</text>
+  <text class="mono" x="88" y="410">binary codes（32 × bits）· f_add / f_rescale / f_error 数组</text>
+  <text class="s" x="88" y="432">连续存放，AVX-512 一次累加 32 个估计距离</text>
+  <text class="s" x="88" y="452">batch 1、batch 2 … 同布局</text>
+  <rect x="596" y="362" width="546" height="104" rx="10" fill="#0f1b2d" stroke="#34d399"/>
+  <text class="h" x="612" y="386">ex-code（按向量单独存放）</text>
+  <text class="mono" x="612" y="410">(total_bits−1) bits/dim · 只在候选时读取</text>
+  <text class="s" x="612" y="432">这样可以保证 L1 只常驻 binary core，ex 留在 L2 mmap</text>
+  <text class="s" x="612" y="452">候选 ex 从本地文件按偏移零拷贝切片，避免整段解码</text>
+
+  <rect x="54" y="514" width="1108" height="76" rx="12" fill="#2a2110" stroke="#fbbf24"/>
+  <text class="t" x="72" y="540">最终结果：各 cluster 的候选按 IndexKey 去重（保留更大 birth_version），mutation 掩码过滤删除/更新旧副本；index-only 直接排序，exact 再回表读原始向量重排。</text>
+  <text class="s" x="72" y="564">total_bits 越大：1-bit 估计更准/索引更大；ex-code 也需要更多带宽，因此 7 位是常见的生产默认。</text>
+</svg>

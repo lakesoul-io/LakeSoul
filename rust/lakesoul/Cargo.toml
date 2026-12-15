@@ -19,10 +19,16 @@ path = "src/main.rs"
 [dependencies]
 lakesoul-build-info = { path = "../lakesoul-build-info" }
 lakesoul-datafusion = { path = "../lakesoul-datafusion", features = ["ivm"] }
+lakesoul-io = { path = "../lakesoul-io" }
+lakesoul-metadata = { path = "../lakesoul-metadata" }
 lakesoul-observability = { path = "../lakesoul-observability" }
 lakesoul-worker = { path = "../lakesoul-worker" }
 postgres-lakesoul = { path = "../postgres-lakesoul", default-features = false }
 clap.workspace = true
+rootcause.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
 
 [features]
 default = ["jemalloc"]

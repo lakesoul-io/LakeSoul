@@ -33,6 +33,7 @@ but start independently.
 | `lakesoul worker` | Distributed worker executing scan, shuffle and merge stages |
 | `lakesoul subscribe` | One logical-replication subscriber process |
 | `lakesoul index_runner` | Builds pending indexes for `index_maintenance = deferred` tables |
+| `lakesoul vector_maintenance` | Maintains vector indexes with catch-up, compaction, retraining and GC |
 | `lakesoul subscription_runner` | Supervises subscriber processes for the external subscription executor |
 
 Build it from the repository root:
@@ -58,12 +59,14 @@ lakesoul pg_endpoint --help
 lakesoul worker --help
 lakesoul subscribe --help
 lakesoul index_runner --help
+lakesoul vector_maintenance --help
 lakesoul subscription_runner --help
 ```
 
-The runner subcommands reuse the endpoint parser, so their `--help` lists the
-shared metadata, object-store and memory flags as well as the runner-specific
-ones.
+The `index_runner` and `subscription_runner` subcommands reuse the endpoint
+parser. Their `--help` lists shared metadata, object-store and memory flags
+alongside runner-specific options. `vector_maintenance` has its own maintenance
+parser and reads metadata credentials from `LAKESOUL_PG_*`.
 
 ### Role commands
 
@@ -82,6 +85,10 @@ ones.
   supervises that subcommand itself; `external` leaves it to a separate
   Deployment. Run one or more instances: a lease in `maintenance.lease` keeps
   the work single-owner.
+- `lakesoul vector_maintenance --profile maintenance` runs background vector
+  index maintenance. It supports resident operation, one-shot catch-up with
+  `--once`, read-only `--stats` and explicit paginated GC. Deployment and flag
+  examples are in [Upsert and compaction](../vector-search/upsert-compaction.md).
 - `lakesoul subscription_runner` runs the subscription supervisor for
   `--subscription-executor external`. It owns `lakesoul subscribe` children and
   their leases; run one replica.

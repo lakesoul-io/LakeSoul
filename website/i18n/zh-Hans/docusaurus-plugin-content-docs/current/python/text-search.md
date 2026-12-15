@@ -111,6 +111,8 @@ text_index=[
 
 当表带有文本索引属性时，`write_arrow` 与 `write_daft` 会在文件提交后自动构建或更新索引，并压缩发生漂移的 shard。每次写入只为新文件追加一个 **delta split**，因此重复写入是增量的。
 
+文本索引维护在调用者的租户 session 中完成：RBAC 账本策略允许租户写自己表的 text 类 `index_shard` / `index_commit` 行，而向量索引发布属于服务端。见[工作空间与 RBAC](../operations/workspace-and-rbac.md#索引元数据与向量维护)。
+
 ```python
 table.write_arrow(batch1)  # 首次写入：构建基础索引
 table.write_arrow(batch2)  # 第二次写入：追加增量 split

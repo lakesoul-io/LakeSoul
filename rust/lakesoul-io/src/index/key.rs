@@ -67,6 +67,40 @@ impl KeyLayout {
         &self.types
     }
 
+    /// Approximate fixed width, in bytes, of one arrow-row encoded key.
+    ///
+    /// Used by the vector-index size estimator before an index exists.  Arrow
+    /// row encoding pads each value to its own alignment, so summing the field
+    /// widths is a lower bound for mixed-width composite keys; variable-width
+    /// types (strings, binary, lists, ...) return `None` and callers fall back
+    /// to a size heuristic.
+    pub fn fixed_row_width(&self) -> Option<usize> {
+        self.types
+            .iter()
+            .map(|data_type| {
+                let width = match data_type {
+                    DataType::Boolean | DataType::Int8 | DataType::UInt8 => 1,
+                    DataType::Int16 | DataType::UInt16 => 2,
+                    DataType::Int32
+                    | DataType::UInt32
+                    | DataType::Float32
+                    | DataType::Date32
+                    | DataType::Time32(_) => 4,
+                    DataType::Int64
+                    | DataType::UInt64
+                    | DataType::Float64
+                    | DataType::Date64
+                    | DataType::Timestamp(_, _)
+                    | DataType::Time64(_)
+                    | DataType::Duration(_) => 8,
+                    DataType::Decimal128(_, _) => 16,
+                    _ => return None,
+                };
+                Some(width)
+            })
+            .sum()
+    }
+
     /// Fingerprint string of this layout (the locator's mmapped index `kind`).
     pub fn kind(&self) -> String {
         key_layout_kind(&self.columns, &self.types)

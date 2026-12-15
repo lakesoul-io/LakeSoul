@@ -94,6 +94,12 @@ fn mutation_generation(path: &str) -> Option<u64> {
 /// List the objects of a shard that may be removed: files of this index kind
 /// that are unreferenced and last modified before the grace cutoff, plus
 /// mutation sidecars of generations this pass dropped.
+/// Retained catalog entries may carry a byte range (`pack_x.seg#0:13724`);
+/// object listings only expose the file name. Compare on the file name.
+fn retained_base(name: &str) -> &str {
+    name.split('#').next().unwrap_or(name)
+}
+
 async fn sweep_shard_objects<F: Fn(&str) -> bool>(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
@@ -122,7 +128,7 @@ async fn sweep_shard_objects<F: Fn(&str) -> bool>(
         } else if !keep_file(&name) {
             continue;
         }
-        if retained.contains(&name) {
+        if retained.contains(retained_base(&name)) {
             continue;
         }
         if meta.last_modified > cutoff {
@@ -155,6 +161,11 @@ pub async fn gc_shard_now<S: CatalogSegment, F: Fn(&str) -> bool>(
     keep_generations: usize,
     keep_file: &F,
 ) -> Result<IndexGcReport> {
+    if catalog.kind() == lakesoul_common::IndexKind::Vector {
+        return Err(rootcause::report!(
+            "direct vector GC is disabled; use registry-backed vector GC"
+        ));
+    }
     Ok(catalog
         .with_gc_cleanup(prefix, grace, keep_generations, |plan| async move {
             let mut report = IndexGcReport {
@@ -167,7 +178,11 @@ pub async fn gc_shard_now<S: CatalogSegment, F: Fn(&str) -> bool>(
             {
                 return Ok(report);
             }
-            let retained: HashSet<String> = plan.retained_filenames.into_iter().collect();
+            let retained: HashSet<String> = plan
+                .retained_filenames
+                .into_iter()
+                .map(|name| retained_base(&name).to_string())
+                .collect();
             let removed_generations: HashSet<u64> =
                 plan.removed_generations.into_iter().collect();
             let (objects, bytes) = sweep_shard_objects(
@@ -233,15 +248,62 @@ pub async fn gc_index_shards<S: CatalogSegment, F: Fn(&str) -> bool>(
     Ok(report)
 }
 
-/// Delete every object stored under one shard prefix.
+/// One object found under a shard prefix: its prefix-relative name (the
+/// identity used by the vector GC registry) and its stored size in bytes.
+pub type PrefixObject = (String, u64);
+
+fn prefix_object_key<'a>(
+    exact: &str,
+    child_prefix: &str,
+    location: &'a str,
+) -> Option<&'a str> {
+    if location == exact {
+        None
+    } else {
+        location.strip_prefix(child_prefix)
+    }
+}
+
+/// List every object stored under one shard prefix as prefix-relative names.
+///
+/// Object-store list is a raw string prefix match, so the exact prefix and its
+/// children are checked explicitly: a shard `_vector_index/vec` must not list
+/// a sibling `_vector_index/vec_v2`.
+pub async fn list_prefix_objects(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+) -> Result<Vec<PrefixObject>> {
+    use futures::StreamExt;
+    let path = object_store::path::Path::from(prefix.trim_end_matches('/'));
+    let exact = path.as_ref().trim_end_matches('/').to_string();
+    let child_prefix = format!("{exact}/");
+    let mut stream = store.list(Some(&path));
+    let mut objects = Vec::new();
+    while let Some(meta) = stream.next().await {
+        let meta = meta?;
+        let location = meta.location.as_ref();
+        if location != exact && !location.starts_with(&child_prefix) {
+            continue;
+        }
+        if let Some(key) = prefix_object_key(&exact, &child_prefix, location) {
+            objects.push((key.to_owned(), meta.size));
+        }
+    }
+    Ok(objects)
+}
+
+/// Delete every object stored under one shard prefix, returning the deleted
+/// object count, total bytes, and every descendant's prefix-relative name and
+/// size. The tracked names let the vector drop path register and acknowledge
+/// exactly what it removed.
 ///
 /// Object-store list is a raw string prefix match, so the exact prefix and
 /// its children are checked explicitly: a shard `_vector_index/vec` must not
 /// delete a sibling `_vector_index/vec_v2`.
-pub async fn delete_prefix_objects(
+pub async fn delete_prefix_objects_tracked(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
-) -> Result<(u64, u64)> {
+) -> Result<(u64, u64, Vec<PrefixObject>)> {
     use futures::StreamExt;
     let path = object_store::path::Path::from(prefix.trim_end_matches('/'));
     let exact = path.as_ref().trim_end_matches('/').to_string();
@@ -249,6 +311,7 @@ pub async fn delete_prefix_objects(
     let mut stream = store.list(Some(&path));
     let mut objects = 0u64;
     let mut bytes = 0u64;
+    let mut deleted = Vec::new();
     while let Some(meta) = stream.next().await {
         let meta = meta?;
         let location = meta.location.as_ref();
@@ -277,9 +340,49 @@ pub async fn delete_prefix_objects(
         if let Some(error) = last_error {
             return Err(error.into());
         }
+        if let Some(key) = prefix_object_key(&exact, &child_prefix, location) {
+            deleted.push((key.to_owned(), meta.size));
+        }
         objects += 1;
     }
+    Ok((objects, bytes, deleted))
+}
+
+/// Delete every object stored under one shard prefix.
+///
+/// Object-store list is a raw string prefix match, so the exact prefix and
+/// its children are checked explicitly: a shard `_vector_index/vec` must not
+/// delete a sibling `_vector_index/vec_v2`.
+pub async fn delete_prefix_objects(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+) -> Result<(u64, u64)> {
+    let (objects, bytes, _) = delete_prefix_objects_tracked(store, prefix).await?;
     Ok((objects, bytes))
+}
+
+/// Delete the objects of a prefix that already carries a drop tombstone,
+/// returning the tracked descendant names for registry registration/ACK.
+///
+/// The tombstone blocks new readers; the prefix lock is held across the
+/// sweep, so a rebuild cannot clear it and publish new files between the
+/// lease check and object deletion. Shared by every index kind.
+pub async fn delete_dropped_prefix_objects_tracked<S: CatalogSegment>(
+    store: &Arc<dyn ObjectStore>,
+    catalog: &IndexCatalog<S>,
+    prefix: &str,
+) -> Result<(u64, u64, Vec<PrefixObject>)> {
+    Ok(catalog
+        .with_drop_cleanup(prefix, || async {
+            delete_prefix_objects_tracked(store, prefix)
+                .await
+                .map_err(|error| {
+                    lakesoul_metadata::LakeSoulMetaDataError::Internal(format!(
+                        "physical index cleanup failed: {error}"
+                    ))
+                })
+        })
+        .await?)
 }
 
 /// Delete the objects of a prefix that already carries a drop tombstone.
@@ -292,85 +395,7 @@ pub async fn delete_dropped_prefix_objects<S: CatalogSegment>(
     catalog: &IndexCatalog<S>,
     prefix: &str,
 ) -> Result<(u64, u64)> {
-    Ok(catalog
-        .with_drop_cleanup(prefix, || async {
-            delete_prefix_objects(store, prefix).await.map_err(|error| {
-                lakesoul_metadata::LakeSoulMetaDataError::Internal(format!(
-                    "physical index cleanup failed: {error}"
-                ))
-            })
-        })
-        .await?)
-}
-
-#[cfg(test)]
-mod read_lease_tests {
-    use super::*;
-    use lakesoul_metadata::index_catalog::{CommitMode, VectorSegmentEntry};
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn read_lease_gc_keeps_pinned_objects_until_release() {
-        let client = lakesoul_metadata::MetaDataClient::from_env().await.unwrap();
-        let catalog = client.vector_index_catalog();
-        let prefix = format!("read-lease-gc-{}", uuid::Uuid::new_v4());
-        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-        let old = object_store::path::Path::from(format!("{prefix}/old.seg"));
-        let new = object_store::path::Path::from(format!("{prefix}/new.seg"));
-        store
-            .put(&old, bytes::Bytes::from_static(b"old").into())
-            .await
-            .unwrap();
-        store
-            .put(&new, bytes::Bytes::from_static(b"new").into())
-            .await
-            .unwrap();
-        let segment = |filename: &str| VectorSegmentEntry {
-            cluster_id: 0,
-            segment_version: 0,
-            filename: filename.into(),
-            num_vectors: 1,
-            file_size: 3,
-            data_files: Vec::new(),
-            birth_version: 0,
-        };
-        let first = catalog
-            .commit(
-                &prefix,
-                b"header",
-                &[segment("old.seg")],
-                CommitMode::Rebuild,
-            )
-            .await
-            .unwrap();
-        let lease = catalog
-            .acquire_pinned_read_views(
-                &[(prefix.clone(), first.commit_id)],
-                "gc-object-test",
-            )
-            .await
-            .unwrap();
-        catalog
-            .commit(
-                &prefix,
-                b"header2",
-                &[segment("new.seg")],
-                CommitMode::Rebuild,
-            )
-            .await
-            .unwrap();
-        let keep_file = |name: &str| name.ends_with(".seg");
-        let plan = gc_shard_now(&store, &catalog, &prefix, Duration::ZERO, 1, &keep_file)
-            .await
-            .unwrap();
-        assert_eq!(plan.objects_deleted, 0);
-        assert!(store.get(&old).await.is_ok());
-        lease.release().await.unwrap();
-        let plan = gc_shard_now(&store, &catalog, &prefix, Duration::ZERO, 1, &keep_file)
-            .await
-            .unwrap();
-        assert_eq!(plan.objects_deleted, 1);
-        assert!(store.get(&old).await.is_err());
-        assert!(store.get(&new).await.is_ok());
-        catalog.delete_shard(&prefix).await.unwrap();
-    }
+    let (objects, bytes, _) =
+        delete_dropped_prefix_objects_tracked(store, catalog, prefix).await?;
+    Ok((objects, bytes))
 }

@@ -5,11 +5,9 @@
 //! Read-your-writes and index maintenance for writes published by a
 //! transaction block.
 //!
-//! A statement inside a block stages its files and skips the write path's
-//! inline build; `COMMIT` builds the index once over everything it published,
-//! and `ROLLBACK` builds nothing. The fixture's tables already carry committed
-//! indexes, so the assertions are on their index directories, on index-backed
-//! queries, and on `text_match`/`text_score` results.
+//! A transaction stages files, then `COMMIT` publishes the data for deferred
+//! vector maintenance. An explicit maintenance pass publishes the new vector
+//! index. Text indexes continue to build on `COMMIT`.
 
 use std::path::{Path, PathBuf};
 
@@ -19,16 +17,15 @@ use crate::support::Harness;
 use crate::support::vector::{ANN_TABLE, TEXT_TABLE, corpus_vector};
 
 pub async fn run(h: &Harness) -> Result<()> {
-    run_index_after_commit(h).await?;
+    run_deferred_index_after_commit(h).await?;
     run_two_statement_text_index(h).await?;
     run_indexed_read_sees_staged(h).await?;
     run_index_only_mode_keeps_ordering(h).await?;
     run_text_score_in_block(h).await
 }
 
-/// A staged write has no index; `COMMIT` builds it over the published files and
-/// `ROLLBACK` builds nothing.
-async fn run_index_after_commit(h: &Harness) -> Result<()> {
+/// Verify data publication, deferred vector maintenance, and rollback.
+async fn run_deferred_index_after_commit(h: &Harness) -> Result<()> {
     let table = ANN_TABLE;
     let index_dir = h
         .warehouse_dir
@@ -40,7 +37,7 @@ async fn run_index_after_commit(h: &Harness) -> Result<()> {
     let before = index_files(&index_dir)?;
     assert!(
         !before.is_empty(),
-        "{table}: the fixture's inline insert must have committed an index"
+        "{table}: fixture maintenance must have published an index"
     );
 
     // One statement: a single partition, and the block may write it once (the
@@ -55,11 +52,29 @@ async fn run_index_after_commit(h: &Harness) -> Result<()> {
         "{table}: a staged write builds no index before COMMIT"
     );
     lake.batch_execute("COMMIT").await.context("COMMIT")?;
-    let after_commit = index_files(&index_dir)?;
-    assert_ne!(
-        after_commit, before,
-        "{table}: COMMIT must build the index of the files it published"
+    assert_eq!(
+        index_files(&index_dir)?,
+        before,
+        "{table}: COMMIT leaves vector publication to deferred maintenance"
     );
+    let published: i64 = h
+        .lake
+        .query_one(
+            &format!("SELECT count(*) FROM public.{table} WHERE id = 900"),
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(published, 1, "{table}: COMMIT publishes the data row");
+    assert_eq!(knn_nearest(&lake, table, 900).await?, 900);
+
+    assert_eq!(h.catch_up_vector_index(table).await?, 1);
+    let after_maintenance = index_files(&index_dir)?;
+    assert_ne!(
+        after_maintenance, before,
+        "{table}: maintenance must index the files COMMIT published"
+    );
+    assert_eq!(knn_nearest(&lake, table, 900).await?, 900);
 
     lake.batch_execute("BEGIN").await.context("BEGIN")?;
     lake.execute(&insert_sql(table, 901), &[])
@@ -68,14 +83,26 @@ async fn run_index_after_commit(h: &Harness) -> Result<()> {
     lake.batch_execute("ROLLBACK").await.context("ROLLBACK")?;
     assert_eq!(
         index_files(&index_dir)?,
-        after_commit,
-        "{table}: ROLLBACK leaves the index exactly as the last COMMIT built it"
+        after_maintenance,
+        "{table}: ROLLBACK leaves the index unchanged"
+    );
+    let rolled_back: i64 = h
+        .lake
+        .query_one(
+            &format!("SELECT count(*) FROM public.{table} WHERE id = 901"),
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(
+        rolled_back, 0,
+        "{table}: ROLLBACK leaves the row unpublished"
     );
     eprintln!(
-        "sql-compat case=index-after-commit table={table} \
-         shards_before={} shards_after={} outcome=built-on-commit-only",
+        "sql-compat case=deferred-index-after-commit table={table} \
+         files_before={} files_after={} outcome=maintained-post-commit",
         before.len(),
-        after_commit.len()
+        after_maintenance.len()
     );
     Ok(())
 }

@@ -637,6 +637,26 @@ impl LakeSoulDeferredCommit {
 ///
 /// Logical rewrites that replay the published snapshot (the vector/text index
 /// pushdowns drop the ordering or the score expression) must not run then.
+/// True when the table source behind a scan reads a pinned snapshot.
+///
+/// Vector/text indexes describe the latest published files, so a pinned plan
+/// must keep its exact distance sort instead of being rewritten to an index
+/// ordering that cannot see the old files.
+pub fn table_source_is_pinned_read(
+    source: &std::sync::Arc<dyn datafusion::logical_expr::TableSource>,
+) -> bool {
+    source
+        .downcast_ref::<datafusion::datasource::default_table_source::DefaultTableSource>(
+        )
+        .and_then(|source| {
+            source
+                .table_provider
+                .downcast_ref::<crate::datasource::table_provider::LakeSoulTableProvider>(
+                )
+        })
+        .is_some_and(|provider| provider.is_pinned_read())
+}
+
 pub fn table_source_has_staged_writes(
     source: &std::sync::Arc<dyn datafusion::logical_expr::TableSource>,
 ) -> bool {

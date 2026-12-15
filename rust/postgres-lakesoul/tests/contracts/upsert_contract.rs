@@ -2848,6 +2848,21 @@ async fn indexed_vector_upsert(h: &Harness) -> Result<()> {
         CORPUS_ROWS as i64,
     )?;
 
+    ensure_eq(
+        "upsert leaves vector index artifacts unchanged until maintenance",
+        select_files(
+            &h.table_file_bytes(ANN_TABLE).await?,
+            IndexKind::Vector.directory(),
+            true,
+        ),
+        index_before.clone(),
+    )?;
+    ensure_eq(
+        "vector shards caught up after upsert",
+        h.catch_up_vector_index(ANN_TABLE).await?,
+        1,
+    )?;
+
     let new_k1 = ann_query(NEW_VECTOR_TEXT, 1);
     ensure_vector_index_route(h, &new_k1, "indexed-upsert-new-exact").await?;
     ensure_eq(
@@ -2891,7 +2906,7 @@ async fn indexed_vector_upsert(h: &Harness) -> Result<()> {
     )?;
     ensure!(
         select_files(&files_after, IndexKind::Vector.directory(), true) != index_before,
-        "the upsert must publish changed vector index artifacts"
+        "deferred maintenance must publish changed vector index artifacts"
     );
     eprintln!(
         "PASS case=indexed-vector-upsert id={INDEX_UPDATED_ID} \
@@ -2933,12 +2948,14 @@ async fn index_maintenance_failure_keeps_committed_upsert(h: &Harness) -> Result
             &[],
         )
         .await;
+    let maintenance = h.catch_up_vector_index(ANN_TABLE).await;
     std::fs::remove_file(&directory)?;
     std::fs::rename(&saved, &directory)?;
-    let error = upsert.expect_err("index storage failure must reach the client");
-    error
-        .as_db_error()
-        .context("index failure must be a server error, not a lost connection")?;
+    ensure_eq("upsert rows while index storage is blocked", upsert?, 1)?;
+    ensure!(
+        maintenance.is_err(),
+        "deferred maintenance must fail while index storage is blocked: {maintenance:?}"
+    );
 
     ensure_eq(
         "index failure occurs after data publication",
@@ -2977,7 +2994,7 @@ async fn index_maintenance_failure_keeps_committed_upsert(h: &Harness) -> Result
         "post-publication index error",
     )?;
     eprintln!(
-        "PASS case=upsert-index-maintenance-failure server-error=true \
+        "PASS case=upsert-index-maintenance-failure upsert=committed maintenance=failed \
          data-commits=+1 new-vector=visible committed-files=retained"
     );
     Ok(())

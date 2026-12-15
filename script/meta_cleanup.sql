@@ -32,3 +32,15 @@ delete from ivm.epochs;
 delete from ivm.cursors;
 delete from ivm.views;
 delete from maintenance.lease;
+
+-- The vector GC registry is protected by a row-level lifecycle trigger that
+-- intentionally rejects DELETE so tombstones cannot be removed by normal
+-- maintenance. Test/local reset is an owner-only operation; TRUNCATE bypasses
+-- row triggers and resets the registry together with the rest of this schema.
+DO $$
+BEGIN
+    IF pg_catalog.to_regclass('public.vector_gc_object_registry') IS NOT NULL THEN
+        TRUNCATE TABLE public.vector_gc_object_registry;
+    END IF;
+END
+$$;

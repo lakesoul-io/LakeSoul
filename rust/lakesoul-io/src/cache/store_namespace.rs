@@ -31,7 +31,7 @@ static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 ///
 /// The store is only weakly held, so a session's stores are never pinned.  The
 /// id is kept even after every `StoreCacheNamespace` for the allocation has
-/// been dropped: recreating a cache (e.g. a new `IndexSsdCache` instance) must
+/// been dropped: recreating a cache (e.g. a new segment-cache instance) must
 /// land on the same disk keys, otherwise persisted entries become invisible
 /// when the namespace is resolved again.  Pointer reuse is safe because the
 /// entry is only honoured while the old store is still alive; a new store at

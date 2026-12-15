@@ -1,8 +1,8 @@
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashSet};
 use std::convert::TryFrom;
-use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::rabitq::segment::{IndexHeader, IndexStore, SegmentEntry};
 use crc32fast::Hasher;
@@ -15,7 +15,8 @@ use crate::rabitq::kmeans::{KMeansResult, run_kmeans};
 use crate::rabitq::math::{dot, l2_distance_sqr};
 use crate::rabitq::mutation::MutationState;
 use crate::rabitq::quantizer::{
-    QuantizedParams, QuantizedVector, RabitqConfig, quantize_with_centroid,
+    QuantizeScratch, QuantizedParams, QuantizedVector, RabitqConfig,
+    quantize_with_centroid, quantize_with_centroid_parts_into,
 };
 use crate::rabitq::rotation::{DynamicRotator, RotatorType};
 use crate::rabitq::simd;
@@ -244,6 +245,370 @@ impl ClusterScore {
 // Unified Memory Layout Data Structures (Phase 1 Optimization)
 // ============================================================================
 
+/// Request filter lookup mode. Prepared handles are source-bound and opaque.
+#[derive(Clone, Copy)]
+enum KeyFilter<'a> {
+    Allow(&'a HashSet<IndexKey>),
+    Exclude(&'a HashSet<IndexKey>),
+    Prepared(&'a PreparedIvfExclusions),
+    PreparedControlled(&'a PreparedIvfExclusions, &'a std::sync::atomic::AtomicBool),
+    ExcludeControlled(&'a HashSet<IndexKey>, &'a std::sync::atomic::AtomicBool),
+}
+
+impl<'a> KeyFilter<'a> {
+    fn prepared(self) -> Option<&'a PreparedIvfExclusions> {
+        match self {
+            Self::Prepared(plan) | Self::PreparedControlled(plan, _) => Some(plan),
+            _ => None,
+        }
+    }
+
+    fn cancellation(self) -> Option<&'a std::sync::atomic::AtomicBool> {
+        match self {
+            Self::PreparedControlled(_, flag) | Self::ExcludeControlled(_, flag) => {
+                Some(flag)
+            }
+            _ => None,
+        }
+    }
+
+    fn permits(self, key: &IndexKey) -> bool {
+        match self {
+            Self::Allow(keys) => keys.contains(key),
+            Self::Exclude(keys) | Self::ExcludeControlled(keys, _) => !keys.contains(key),
+            Self::Prepared(plan) | Self::PreparedControlled(plan, _) => {
+                !plan.keys.contains(key)
+            }
+        }
+    }
+
+    fn lane_mask(self, ids: &[IndexKey]) -> u32 {
+        ids.iter().enumerate().fold(0, |mask, (lane, key)| {
+            mask | (u32::from(self.permits(key)) << lane)
+        })
+    }
+}
+
+const PREPARED_EXCLUSION_CAP: usize = 32 * 1024 * 1024;
+static PREPARED_EXCLUSION_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+struct ExclusionReservation(usize, &'static AtomicUsize);
+
+impl ExclusionReservation {
+    fn new(bytes: usize, max_bytes: usize) -> Option<Self> {
+        Self::against(&PREPARED_EXCLUSION_BYTES, bytes, max_bytes)
+    }
+
+    fn against(
+        counter: &'static AtomicUsize,
+        bytes: usize,
+        max_bytes: usize,
+    ) -> Option<Self> {
+        if bytes > max_bytes || bytes > PREPARED_EXCLUSION_CAP {
+            return None;
+        }
+        counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(bytes)
+                    .filter(|total| *total <= PREPARED_EXCLUSION_CAP)
+            })
+            .ok()?;
+        Some(Self(bytes, counter))
+    }
+}
+
+impl Drop for ExclusionReservation {
+    fn drop(&mut self) {
+        self.1.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreparedIvfExclusionStats {
+    /// Whole cluster masks prepared; incremented once per preparation.
+    pub preparations: usize,
+    /// Keyed cluster fallbacks (including lazy payload replacement/contention).
+    pub keyed_fallbacks: usize,
+    /// Selected cluster accesses served from a completed mask.
+    pub mask_hits: usize,
+}
+
+struct PreparedClusterMask {
+    deny: Box<[u32]>,
+    packed: usize,
+    pending: usize,
+    lazy_payload: Option<Weak<lazy::LoadedCluster>>,
+}
+
+impl PreparedClusterMask {
+    fn build_deny(
+        cluster: &ClusterData,
+        keys: &HashSet<IndexKey>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Option<Box<[u32]>> {
+        let rows = cluster.ids.len().checked_add(cluster.pending_ids.len())?;
+        let mut deny = Vec::new();
+        deny.try_reserve_exact(rows.div_ceil(32)).ok()?;
+        deny.resize(rows.div_ceil(32), 0u32);
+        for (row, id) in cluster.ids.iter().chain(&cluster.pending_ids).enumerate() {
+            if row.is_multiple_of(32) && cancelled() {
+                return None;
+            }
+            if keys.contains(id) {
+                deny[row / 32] |= 1 << (row % 32);
+            }
+        }
+        (!cancelled()).then(|| deny.into_boxed_slice())
+    }
+
+    fn permits(&self, position: usize) -> bool {
+        self.deny
+            .get(position / 32)
+            .is_some_and(|word| word & (1 << (position % 32)) == 0)
+    }
+}
+
+struct PreparedMaskSlot {
+    mask: OnceLock<Arc<PreparedClusterMask>>,
+    /// Only cold construction can be busy; completed masks never take this lock.
+    preparing: Mutex<()>,
+    max_rows: usize,
+}
+
+enum PreparedIvfSource {
+    Eager(Arc<IvfRabitqIndex>),
+    Lazy(Arc<lazy::LazyIvfIndex>),
+}
+
+impl PreparedIvfSource {
+    fn cluster_count(&self) -> usize {
+        match self {
+            Self::Eager(index) => index.clusters.len(),
+            Self::Lazy(index) => index.cluster_count(),
+        }
+    }
+
+    fn row_limit(&self, position: usize) -> Option<usize> {
+        match self {
+            Self::Eager(index) => {
+                let cluster = index.clusters.get(position)?;
+                cluster.ids.len().checked_add(cluster.pending_ids.len())
+            }
+            Self::Lazy(index) => index.exclusion_row_limit(position),
+        }
+    }
+}
+
+/// Snapshot-local exclusion overlay bound to one exact immutable source and
+/// frozen keyset. Construction reserves every slot and worst-case deny word;
+/// masks are populated only for selected clusters and never retain lazy payloads.
+pub struct PreparedIvfExclusions {
+    source: PreparedIvfSource,
+    keys: Arc<HashSet<IndexKey>>,
+    slots: Box<[PreparedMaskSlot]>,
+    reservation: ExclusionReservation,
+    preparations: AtomicUsize,
+    keyed_fallbacks: AtomicUsize,
+    mask_hits: AtomicUsize,
+}
+
+impl PreparedIvfExclusions {
+    pub fn for_eager(
+        index: Arc<IvfRabitqIndex>,
+        keys: Arc<HashSet<IndexKey>>,
+        max_bytes: usize,
+    ) -> Option<Self> {
+        Self::new(PreparedIvfSource::Eager(index), keys, max_bytes)
+    }
+
+    pub fn for_lazy(
+        index: Arc<lazy::LazyIvfIndex>,
+        keys: Arc<HashSet<IndexKey>>,
+        max_bytes: usize,
+    ) -> Option<Self> {
+        Self::new(PreparedIvfSource::Lazy(index), keys, max_bytes)
+    }
+
+    fn new(
+        source: PreparedIvfSource,
+        keys: Arc<HashSet<IndexKey>>,
+        max_bytes: usize,
+    ) -> Option<Self> {
+        if keys.is_empty() {
+            return None;
+        }
+        let count = source.cluster_count();
+        let mut bytes = std::mem::size_of::<Self>();
+        for position in 0..count {
+            let rows = source.row_limit(position)?;
+            let words = rows.checked_add(31)?.checked_div(32)?;
+            bytes = bytes
+                .checked_add(std::mem::size_of::<PreparedMaskSlot>())?
+                .checked_add(
+                    std::mem::size_of::<PreparedClusterMask>()
+                        + std::mem::size_of::<lazy::LoadedCluster>()
+                        + std::mem::align_of::<lazy::LoadedCluster>()
+                        + 4 * std::mem::size_of::<usize>(),
+                )?
+                .checked_add(words.checked_mul(std::mem::size_of::<u32>())?)?;
+        }
+        let reservation = ExclusionReservation::new(bytes, max_bytes)?;
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(count).ok()?;
+        for position in 0..count {
+            slots.push(PreparedMaskSlot {
+                mask: OnceLock::new(),
+                preparing: Mutex::new(()),
+                max_rows: source.row_limit(position)?,
+            });
+        }
+        Some(Self {
+            source,
+            keys,
+            slots: slots.into_boxed_slice(),
+            reservation,
+            preparations: AtomicUsize::new(0),
+            keyed_fallbacks: AtomicUsize::new(0),
+            mask_hits: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn reserved_bytes(&self) -> usize {
+        self.reservation.0
+    }
+
+    pub fn stats(&self) -> PreparedIvfExclusionStats {
+        PreparedIvfExclusionStats {
+            preparations: self.preparations.load(Ordering::Relaxed),
+            keyed_fallbacks: self.keyed_fallbacks.load(Ordering::Relaxed),
+            mask_hits: self.mask_hits.load(Ordering::Relaxed),
+        }
+    }
+
+    fn cluster_mask(
+        &self,
+        position: usize,
+        cluster: &ClusterData,
+        payload: Option<&Arc<lazy::LoadedCluster>>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<Arc<PreparedClusterMask>> {
+        let fallback = || {
+            self.keyed_fallbacks.fetch_add(1, Ordering::Relaxed);
+            None
+        };
+        let Some(slot) = self.slots.get(position) else {
+            return fallback();
+        };
+        let read_completed = |mask: &Arc<PreparedClusterMask>| {
+            let same = match (&mask.lazy_payload, payload) {
+                (None, None) => true,
+                (Some(weak), Some(current)) => weak.ptr_eq(&Arc::downgrade(current)),
+                _ => false,
+            };
+            if same
+                && mask.packed == cluster.ids.len()
+                && mask.pending == cluster.pending_ids.len()
+            {
+                self.mask_hits.fetch_add(1, Ordering::Relaxed);
+                Some(Arc::clone(mask))
+            } else {
+                fallback() // One non-replacing slot: a reload stays keyed.
+            }
+        };
+        if let Some(mask) = slot.mask.get() {
+            return read_completed(mask);
+        }
+        let Ok(_preparing) = slot.preparing.try_lock() else {
+            return fallback();
+        };
+        if let Some(mask) = slot.mask.get() {
+            return read_completed(mask);
+        }
+        let Some(rows) = cluster.ids.len().checked_add(cluster.pending_ids.len()) else {
+            return fallback();
+        };
+        if rows > slot.max_rows
+            || cluster.ids.len() != cluster.num_vectors
+            || cluster.pending_ids.len() != cluster.pending_vectors.len()
+        {
+            return fallback();
+        }
+        let Some(deny) = PreparedClusterMask::build_deny(cluster, &self.keys, || {
+            batch::is_cancelled(cancel)
+        }) else {
+            return if batch::is_cancelled(cancel) {
+                None
+            } else {
+                fallback()
+            };
+        };
+        let mask = Arc::new(PreparedClusterMask {
+            deny,
+            packed: cluster.ids.len(),
+            pending: cluster.pending_ids.len(),
+            lazy_payload: payload.map(Arc::downgrade),
+        });
+        self.preparations.fetch_add(1, Ordering::Relaxed);
+        let _ = slot.mask.set(Arc::clone(&mask));
+        Some(mask)
+    }
+
+    pub fn search_controlled(
+        &self,
+        query: &[f32],
+        params: SearchParams,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<SearchResult>, RabitqError> {
+        match &self.source {
+            PreparedIvfSource::Eager(index) => index.search_fastscan(
+                query,
+                params,
+                None,
+                Some(KeyFilter::PreparedControlled(self, &cancel)),
+            ),
+            PreparedIvfSource::Lazy(_) => self
+                .search_batch_controlled(&[query], params, cancel)
+                .pop()
+                .unwrap(),
+        }
+    }
+
+    pub fn search_batch_controlled(
+        &self,
+        queries: &[&[f32]],
+        params: SearchParams,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Vec<Result<Vec<SearchResult>, RabitqError>> {
+        let options = BatchSearchOptions {
+            parallelism: params.parallelism,
+            cancellation: Some(cancel),
+            ..Default::default()
+        };
+        match &self.source {
+            PreparedIvfSource::Eager(index) => {
+                batch::search_source_batch_filtered(
+                    index.as_ref(),
+                    queries,
+                    params,
+                    &options,
+                    Some(KeyFilter::Prepared(self)),
+                )
+                .results
+            }
+            PreparedIvfSource::Lazy(index) => {
+                batch::search_source_batch_filtered(
+                    index.as_ref(),
+                    queries,
+                    params,
+                    &options,
+                    Some(KeyFilter::Prepared(self)),
+                )
+                .results
+            }
+        }
+    }
+}
+
 /// Generic 64-byte cache line aligned wrapper
 /// Ensures data is aligned to cache line boundaries for optimal performance
 /// Lookup table for batch FastScan search
@@ -444,245 +809,6 @@ impl IvfRabitqIndex {
     // Streaming batch-oriented training (memory-efficient)
     // ========================================================================
 
-    /// Build an IVF+RaBitQ index from flat batches (memory-efficient).
-    ///
-    /// Each element of `batches` is a flat `Vec<f32>` holding `[n_i * dim]`
-    /// row-major vectors.  Batches are iterated twice (k-means sampling,
-    /// then rotation+quantisation).  Peak memory is bounded by the largest
-    /// batch + k-means reservoir (~nlist*64 vectors) + centroids.
-    pub fn train_from_batches(
-        batches: &[Vec<f32>],
-        dim: usize,
-        total_vectors: usize,
-        nlist: usize,
-        total_bits: usize,
-        metric: Metric,
-        rotator_type: RotatorType,
-        seed: u64,
-        use_faster_config: bool,
-    ) -> Result<Self, RabitqError> {
-        use crate::rabitq::kmeans::{KMeansConfig, run_kmeans_on_flat};
-        use rayon::prelude::*;
-
-        if dim == 0 {
-            return Err(RabitqError::InvalidConfig("dimension must be positive"));
-        }
-        if nlist == 0 {
-            return Err(RabitqError::InvalidConfig("nlist must be positive"));
-        }
-        if total_vectors < nlist {
-            return Err(RabitqError::InvalidConfig(
-                "nlist cannot exceed number of vectors",
-            ));
-        }
-
-        let ex_bits = total_bits.saturating_sub(1);
-        let rotator = DynamicRotator::new(dim, rotator_type, seed);
-        let padded_dim = rotator.padded_dim();
-        crate::rabitq::memory::log_huge_page_status();
-
-        // --- Pass 1: Reservoir sample for k-means ---
-        println!(
-            "K-means: {} clusters, reservoir sampling {} batches...",
-            nlist,
-            batches.len()
-        );
-        let max_points_per_centroid: usize = 64;
-        let reservoir_size = nlist * max_points_per_centroid;
-        let mut rng = StdRng::seed_from_u64(seed ^ 0x5a5a_5a5a5a5a5a5a);
-
-        // Reservoir sample by iterating all batches
-        let mut reservoir: Vec<f32> = Vec::new();
-        let mut reservoir_count: usize = 0;
-        let mut seen: usize = 0;
-        for batch in batches {
-            let n = batch.len() / dim;
-            for i in 0..n {
-                let vec_slice = &batch[i * dim..(i + 1) * dim];
-                if reservoir_count < reservoir_size {
-                    reservoir.extend_from_slice(vec_slice);
-                    reservoir_count += 1;
-                } else {
-                    let j = rng.gen_range(0..seen + 1);
-                    if j < reservoir_size {
-                        let dst = j * dim;
-                        reservoir[dst..dst + dim].copy_from_slice(vec_slice);
-                    }
-                }
-                seen += 1;
-            }
-        }
-        println!(
-            "  Reservoir sampled {} / {} vectors ({:.1} MB)",
-            reservoir_count,
-            seen,
-            reservoir_count * dim * 4 / (1024 * 1024)
-        );
-
-        let sample_points = reservoir_count;
-        if sample_points == 0 {
-            return Err(RabitqError::InvalidConfig("no training data sampled"));
-        }
-
-        // Rotate sample
-        let mut rotated_sample = vec![0.0f32; sample_points * padded_dim];
-        rotated_sample
-            .par_chunks_mut(padded_dim)
-            .enumerate()
-            .for_each(|(i, chunk)| {
-                let v = &reservoir[i * dim..(i + 1) * dim];
-                chunk.copy_from_slice(&rotator.rotate(v));
-            });
-        drop(reservoir);
-
-        let kmeans_config = KMeansConfig {
-            niter: 15,
-            nredo: 1,
-            seed: rng.next_u64(),
-            spherical: false,
-            max_points_per_centroid,
-            decode_block_size: 32768,
-        };
-        let KMeansResult {
-            centroids: rotated_centroids,
-            ..
-        } = run_kmeans_on_flat(
-            &rotated_sample,
-            sample_points,
-            padded_dim,
-            nlist,
-            kmeans_config,
-        );
-        drop(rotated_sample);
-        println!("K-means complete ({} clusters)", rotated_centroids.len());
-
-        // --- Init empty clusters ---
-        let config = if use_faster_config {
-            RabitqConfig::faster(padded_dim, total_bits, seed)
-        } else {
-            RabitqConfig::new(total_bits)
-        };
-        let mut clusters: Vec<ClusterData> = rotated_centroids
-            .iter()
-            .map(|c| ClusterData {
-                centroid: c.clone(),
-                ids: Vec::new(),
-                ids_version: Vec::new(),
-                ids_birth: Vec::new(),
-                batch_data: Vec::new(),
-                ex_codes_packed: Vec::new(),
-                f_add_ex: Vec::new(),
-                f_rescale_ex: Vec::new(),
-                delta: Vec::new(),
-                vl: Vec::new(),
-                num_vectors: 0,
-                padded_dim,
-                ex_bits,
-                pending_ids: Vec::new(),
-                pending_ids_version: Vec::new(),
-                pending_vectors: Vec::new(),
-                build_pending: BuildPending::default(),
-            })
-            .collect();
-
-        // --- Pass 2: Rotate → assign → quantise ---
-        println!("Rotating + quantising {} batches...", batches.len());
-        let mut global_id: usize = 0;
-        let centroid_col: Vec<f32> = {
-            let mut col = vec![0.0f32; padded_dim * nlist];
-            for (cid, c) in rotated_centroids.iter().enumerate() {
-                for d in 0..padded_dim {
-                    col[d * nlist + cid] = c[d];
-                }
-            }
-            col
-        };
-        let centroid_norms: Vec<f32> = rotated_centroids
-            .iter()
-            .map(|c| c.iter().map(|x| x * x).sum())
-            .collect();
-
-        for (bi, batch) in batches.iter().enumerate() {
-            let batch_n = batch.len() / dim;
-            const SUB_CHUNK: usize = 20_000;
-            for sub_start in (0..batch_n).step_by(SUB_CHUNK) {
-                let sub_end = (sub_start + SUB_CHUNK).min(batch_n);
-                let sub_n = sub_end - sub_start;
-
-                let mut rotated_chunk = vec![0.0f32; sub_n * padded_dim];
-                rotated_chunk
-                    .par_chunks_mut(padded_dim)
-                    .enumerate()
-                    .for_each(|(k, chunk)| {
-                        let i = sub_start + k;
-                        let v = &batch[i * dim..(i + 1) * dim];
-                        chunk.copy_from_slice(&rotator.rotate(v));
-                    });
-                let chunk_ids = assign_batch_to_centroids(
-                    &rotated_chunk,
-                    sub_n,
-                    nlist,
-                    padded_dim,
-                    &centroid_col,
-                    &centroid_norms,
-                );
-                let insertions: Vec<(usize, QuantizedVector)> = (0..sub_n)
-                    .into_par_iter()
-                    .map(|i| {
-                        let rv = &rotated_chunk[i * padded_dim..(i + 1) * padded_dim];
-                        let cid = chunk_ids[i];
-                        let q = crate::rabitq::quantizer::quantize_with_centroid(
-                            rv,
-                            &clusters[cid].centroid,
-                            &config,
-                            metric,
-                        );
-                        (cid, q)
-                    })
-                    .collect();
-                for (i, (cid, q)) in insertions.into_iter().enumerate() {
-                    clusters[cid].append_vector(
-                        IndexKey::new((global_id + sub_start + i).to_le_bytes()),
-                        q,
-                    );
-                }
-                drop(rotated_chunk);
-            }
-            global_id += batch_n;
-            if (bi + 1).is_multiple_of(5) || global_id >= total_vectors {
-                println!(
-                    "  Processed {} / {} vectors ({:.1}%)",
-                    global_id,
-                    total_vectors,
-                    100.0 * global_id as f64 / total_vectors as f64
-                );
-            }
-        }
-        for c in &mut clusters {
-            c.flush_pending();
-        }
-        println!("Quantisation complete ({} vectors)", global_id);
-
-        let ip_func = crate::rabitq::simd::select_excode_ipfunc(ex_bits);
-        let live_vectors = clusters
-            .iter()
-            .map(|cluster| cluster.num_vectors + cluster.pending_ids.len())
-            .sum();
-        let invalid_masks = vec![InvalidMask::None; clusters.len()];
-        Ok(Self {
-            dim,
-            padded_dim,
-            metric,
-            rotator,
-            invalid_masks,
-            live_vectors,
-            clusters,
-            ex_bits,
-            ip_func,
-            key_kind: 0,
-        })
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn build_from_rotated(
         dim: usize,
@@ -824,13 +950,11 @@ impl IvfRabitqIndex {
         self.live_vectors
     }
 
-    /// Apply last-wins upserts across the unflushed pending vectors.
-    ///
-    /// Only data inserted since this builder was loaded is repacked; already
-    /// persisted copies are invalidated later by the mutation delta.
-    pub(crate) fn dedupe_pending_last_wins(&mut self) {
+    /// Remove older copies of incoming keys from this builder's new-only
+    /// clusters. Persisted copies are invalidated by the mutation delta.
+    pub(crate) fn remove_pending_keys(&mut self, keys: &HashSet<&IndexKey>) {
         for cluster in &mut self.clusters {
-            cluster.dedupe_last_by_id();
+            cluster.remove_keys_for_build(keys);
         }
         self.live_vectors = self.len();
         self.invalid_masks = vec![InvalidMask::None; self.clusters.len()];
@@ -912,11 +1036,6 @@ impl IvfRabitqIndex {
         std::mem::size_of::<Self>() + clusters_mem + pending_mem + mask_mem
     }
 
-    /// Estimate total memory usage in MB
-    pub fn estimate_memory_mb(&self) -> f32 {
-        self.memory_usage() as f32 / (1024.0 * 1024.0)
-    }
-
     /// Fetch the original embedding for a given vector ID.
     ///
     /// This function reconstructs the approximate original vector from its quantized representation.
@@ -935,14 +1054,16 @@ impl IvfRabitqIndex {
     pub fn fetch_embedding(&self, vector_id: &IndexKey) -> Option<Vec<f32>> {
         // Find which cluster contains this vector ID
         for (cid, cluster) in self.clusters.iter().enumerate() {
-            if let Some(local_idx) = cluster.ids.iter().position(|id| id == vector_id) {
-                if !self
-                    .invalid_masks
-                    .get(cid)
-                    .is_none_or(|mask| mask.position_is_valid(local_idx))
-                {
-                    continue;
-                }
+            if let Some(local_idx) =
+                cluster.ids.iter().enumerate().find_map(|(index, id)| {
+                    (id == vector_id
+                        && self
+                            .invalid_masks
+                            .get(cid)
+                            .is_none_or(|mask| mask.position_is_valid(index)))
+                    .then_some(index)
+                })
+            {
                 // Found the vector, now reconstruct it
 
                 // Step 1: Extract quantized codes
@@ -966,11 +1087,10 @@ impl IvfRabitqIndex {
                 );
 
                 // Extract ex_code (already stored per-vector)
-                let ex_code_packed = &cluster.ex_codes_packed[local_idx];
                 let mut ex_code_unpacked = vec![0u16; self.padded_dim];
-                if ex_bits > 0 {
+                if ex_bits > 0 && cluster.has_ex_codes() {
                     simd::unpack_ex_code(
-                        ex_code_packed,
+                        cluster.ex_codes_packed.get(local_idx),
                         &mut ex_code_unpacked,
                         self.padded_dim,
                         ex_bits as u8,
@@ -1001,13 +1121,6 @@ impl IvfRabitqIndex {
         }
 
         None
-    }
-
-    /// Persist the index to the provided filesystem path.
-    pub fn save_to_path<P: AsRef<Path>>(&self, path: P) -> Result<(), RabitqError> {
-        let file = File::create(path)?;
-        let writer = BufWriter::new(file);
-        self.save_to_writer(writer)
     }
 
     /// Persist the index using the supplied writer.
@@ -1177,13 +1290,6 @@ impl IvfRabitqIndex {
         Ok(())
     }
 
-    /// Load an index from the provided filesystem path.
-    pub fn load_from_path<P: AsRef<Path>>(path: P) -> Result<Self, RabitqError> {
-        let file = File::open(path)?;
-        let reader = BufReader::new(file);
-        Self::load_from_reader(reader)
-    }
-
     /// Load an index from a persisted byte stream.
     pub fn load_from_reader<R: Read>(reader: R) -> Result<Self, RabitqError> {
         let mut reader = BufReader::new(reader);
@@ -1319,7 +1425,9 @@ impl IvfRabitqIndex {
                 "DEBUG LOAD: Cluster {}: Loading {} ex_codes_packed",
                 i, num_vectors
             );
-            let mut ex_codes_packed = Vec::with_capacity(num_vectors);
+            let keep_ex_codes =
+                std::env::var("LAKESOUL_VECTOR_EX_CODES").ok().as_deref() != Some("0");
+            let mut ex_codes_packed = ExCodeStore::with_capacity(num_vectors);
             for j in 0..num_vectors {
                 let ex_code_len =
                     usize_from_u64(read_u64(&mut reader, Some(&mut hasher))?)?;
@@ -1347,7 +1455,9 @@ impl IvfRabitqIndex {
                 let mut ex_code_packed = vec![0u8; ex_code_len];
                 reader.read_exact(&mut ex_code_packed)?;
                 hasher.update(&ex_code_packed);
-                ex_codes_packed.push(ex_code_packed);
+                if keep_ex_codes {
+                    ex_codes_packed.push(&ex_code_packed);
+                }
             }
 
             // Load ex parameters
@@ -1373,7 +1483,8 @@ impl IvfRabitqIndex {
                 vl.push(read_f32(&mut reader, Some(&mut hasher))?);
             }
 
-            clusters.push(ClusterData {
+            let mut cluster = ClusterData {
+                ex_spans: Vec::new(),
                 centroid,
                 ids_version: vec![0; ids.len()],
                 ids_birth: vec![0; ids.len()],
@@ -1391,7 +1502,9 @@ impl IvfRabitqIndex {
                 pending_ids_version: Vec::new(),
                 pending_vectors: Vec::new(),
                 build_pending: BuildPending::default(),
-            });
+            };
+            cluster.shrink_to_fit();
+            clusters.push(cluster);
         }
 
         let actual_vectors: usize = clusters.iter().map(|c| c.num_vectors).sum();
@@ -1455,7 +1568,36 @@ impl IvfRabitqIndex {
         params: SearchParams,
         filter: &HashSet<IndexKey>,
     ) -> Result<Vec<SearchResult>, RabitqError> {
-        self.search_fastscan(query, params, None, Some(filter))
+        self.search_fastscan(query, params, None, Some(KeyFilter::Allow(filter)))
+    }
+
+    /// Search without request-local keys, retaining all durable mutation masks.
+    /// Excluded keys never enter the heap or tighten its pruning threshold.
+    pub fn search_excluding(
+        &self,
+        query: &[f32],
+        params: SearchParams,
+        excluded: &HashSet<IndexKey>,
+    ) -> Result<Vec<SearchResult>, RabitqError> {
+        if excluded.is_empty() {
+            return self.search(query, params);
+        }
+        self.search_fastscan(query, params, None, Some(KeyFilter::Exclude(excluded)))
+    }
+
+    pub fn search_excluding_controlled(
+        &self,
+        query: &[f32],
+        params: SearchParams,
+        excluded: &HashSet<IndexKey>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<SearchResult>, RabitqError> {
+        self.search_fastscan(
+            query,
+            params,
+            None,
+            Some(KeyFilter::ExcludeControlled(excluded, &cancel)),
+        )
     }
 
     /// Search and return the per-stage counters alongside the results.
@@ -1471,19 +1613,6 @@ impl IvfRabitqIndex {
         let results =
             self.search_fastscan(query, params, Some(&mut diagnostics), None)?;
         Ok((results, diagnostics))
-    }
-
-    /// Build an index from already-loaded cluster payloads.
-    ///
-    /// The lazy shard path loads only the clusters selected by a query and
-    /// assembles a small index over them; the resulting index probes every
-    /// supplied cluster when `nprobe == clusters.len()`.
-    pub fn from_loaded_clusters(
-        header: &IndexHeader,
-        clusters: Vec<ClusterData>,
-        mutation: Option<&MutationState>,
-    ) -> Result<Self, RabitqError> {
-        Self::assemble(header, clusters, mutation)
     }
 
     /// Build a centroid-only index used to select which clusters a lazy
@@ -1571,8 +1700,11 @@ impl IvfRabitqIndex {
         query: &[f32],
         params: SearchParams,
         mut diagnostics: Option<&mut SearchDiagnostics>,
-        filter: Option<&HashSet<IndexKey>>,
+        filter: Option<KeyFilter<'_>>,
     ) -> Result<Vec<SearchResult>, RabitqError> {
+        if batch::is_cancelled(filter.and_then(KeyFilter::cancellation)) {
+            return Err(batch::cancelled_error());
+        }
         if self.is_empty() {
             return Err(RabitqError::EmptyIndex);
         }
@@ -1679,6 +1811,9 @@ impl IvfRabitqIndex {
                 .collect()
         };
 
+        if batch::is_cancelled(filter.and_then(KeyFilter::cancellation)) {
+            return Err(batch::cancelled_error());
+        }
         match self.metric {
             Metric::L2 => candidates.sort_by(|a, b| a.distance.total_cmp(&b.distance)),
             Metric::InnerProduct => {
@@ -1705,7 +1840,7 @@ impl IvfRabitqIndex {
         &self,
         cluster_id: usize,
         query_precomp: &QueryPrecomputed,
-        filter: Option<&HashSet<IndexKey>>,
+        filter: Option<KeyFilter<'_>>,
         heap: &mut BinaryHeap<HeapEntry>,
         top_k: usize,
         diagnostics: &mut Option<&mut SearchDiagnostics>,
@@ -1747,7 +1882,7 @@ impl IvfRabitqIndex {
         &self,
         cluster_scores: &[ClusterScore],
         query_precomp: &QueryPrecomputed,
-        filter: Option<&HashSet<IndexKey>>,
+        filter: Option<KeyFilter<'_>>,
         params: &SearchParams,
         diagnostics: &mut Option<&mut SearchDiagnostics>,
     ) -> Vec<HeapCandidate> {
@@ -1816,12 +1951,22 @@ impl IvfRabitqIndex {
         g_add: f32,
         g_error: f32,
         dot_query_centroid: f32,
-        filter: Option<&HashSet<IndexKey>>,
+        filter: Option<KeyFilter<'_>>,
         heap: &mut BinaryHeap<HeapEntry>,
         top_k: usize,
         diagnostics: &mut Option<&mut SearchDiagnostics>,
     ) {
         // Use the LUT variant selected when the query was prepared.
+        let cancel = filter.and_then(KeyFilter::cancellation);
+        if batch::is_cancelled(cancel) {
+            return;
+        }
+        let prepared_mask = filter
+            .and_then(KeyFilter::prepared)
+            .and_then(|plan| plan.cluster_mask(cluster_id, cluster, None, cancel));
+        if batch::is_cancelled(cancel) {
+            return;
+        }
         let use_highacc = query_precomp.lut_highacc.is_some();
 
         let lut_view = if use_highacc {
@@ -1857,6 +2002,9 @@ impl IvfRabitqIndex {
         };
 
         for batch_idx in 0..total_batches {
+            if batch::is_cancelled(cancel) {
+                return;
+            }
             let batch_start = batch_idx * simd::FASTSCAN_BATCH_SIZE;
             let batch_end =
                 (batch_start + simd::FASTSCAN_BATCH_SIZE).min(cluster.num_vectors);
@@ -1871,7 +2019,16 @@ impl IvfRabitqIndex {
             } else {
                 (1u32 << actual_batch_size) - 1
             };
-            if invalid_lane_mask & live_lane_mask == live_lane_mask {
+            let request_lane_mask = prepared_mask.as_ref().map_or_else(
+                || {
+                    filter.map_or(u32::MAX, |filter| {
+                        filter.lane_mask(&cluster.ids[batch_start..batch_end])
+                    })
+                },
+                |mask| !mask.deny[batch_idx],
+            );
+            let valid_lane_mask = live_lane_mask & !invalid_lane_mask & request_lane_mask;
+            if valid_lane_mask == 0 {
                 continue;
             }
 
@@ -1938,10 +2095,7 @@ impl IvfRabitqIndex {
                 fallback,
                 self.padded_dim,
             );
-            mask &= !invalid_lane_mask;
-            if actual_batch_size < simd::FASTSCAN_BATCH_SIZE {
-                mask &= (1u32 << actual_batch_size) - 1;
-            }
+            mask &= valid_lane_mask;
             if let Some(diag) = diagnostics.as_deref_mut() {
                 diag.skipped_by_lower_bound +=
                     actual_batch_size - mask.count_ones() as usize;
@@ -1951,13 +2105,6 @@ impl IvfRabitqIndex {
                 let i = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let global_idx = batch_start + i;
-
-                // Apply filter if provided
-                if let Some(filter_keys) = filter
-                    && !filter_keys.contains(&cluster.ids[global_idx])
-                {
-                    continue;
-                }
 
                 // Materialize the key only for candidates that survive the
                 // batch mask (the pruned majority never gets copied).
@@ -1969,14 +2116,14 @@ impl IvfRabitqIndex {
 
                 // Step 3: Compute final distance with ex-codes if available
                 let mut distance = est_distance;
-                if self.ex_bits > 0 {
+                if self.ex_bits > 0 && cluster.has_ex_codes() {
                     if let Some(diag) = diagnostics.as_deref_mut() {
                         diag.extended_evaluations += 1;
                     }
 
                     distance = crate::rabitq::fastscan_kernel::refine_distance_with_ex(
                         &query_precomp.rotated_query,
-                        &cluster.ex_codes_packed[global_idx],
+                        cluster.ex_codes_packed.get(global_idx),
                         self.padded_dim,
                         self.ex_bits,
                         ip_x0_qr,
@@ -2035,6 +2182,7 @@ impl IvfRabitqIndex {
             g_add,
             dot_query_centroid,
             filter,
+            prepared_mask.as_deref(),
             heap,
             top_k,
             diagnostics.as_deref_mut(),
@@ -2049,7 +2197,8 @@ impl IvfRabitqIndex {
         query_precomp: &QueryPrecomputed,
         g_add: f32,
         _dot_query_centroid: f32,
-        filter: Option<&HashSet<IndexKey>>,
+        filter: Option<KeyFilter<'_>>,
+        prepared_mask: Option<&PreparedClusterMask>,
         heap: &mut BinaryHeap<HeapEntry>,
         top_k: usize,
         mut diagnostics: Option<&mut SearchDiagnostics>,
@@ -2062,14 +2211,20 @@ impl IvfRabitqIndex {
             diag.vectors_scanned += cluster.pending_vectors.len();
         }
 
-        for (vec_id, qvec) in cluster
+        for (row, (vec_id, qvec)) in cluster
             .pending_ids
             .iter()
             .zip(cluster.pending_vectors.iter())
+            .enumerate()
         {
-            if let Some(filter_keys) = filter
-                && !filter_keys.contains(vec_id)
-            {
+            if batch::is_cancelled(filter.and_then(KeyFilter::cancellation)) {
+                return;
+            }
+            let permitted = prepared_mask.map_or_else(
+                || filter.is_none_or(|filter| filter.permits(vec_id)),
+                |mask| mask.permits(cluster.num_vectors + row),
+            );
+            if !permitted {
                 continue;
             }
 
@@ -2093,6 +2248,7 @@ impl IvfRabitqIndex {
                     &query_precomp.rotated_query,
                     &qvec.ex_code_packed,
                     self.padded_dim,
+                    self.ex_bits,
                 );
                 let total_term = query_precomp.binary_scale * binary_dot
                     + ex_dot
@@ -2130,121 +2286,6 @@ impl IvfRabitqIndex {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn _search_naive(
-        &self,
-        query: &[f32],
-        params: SearchParams,
-    ) -> Result<Vec<SearchResult>, RabitqError> {
-        if self.is_empty() {
-            return Err(RabitqError::EmptyIndex);
-        }
-        if query.len() != self.dim {
-            return Err(RabitqError::DimensionMismatch {
-                expected: self.dim,
-                got: query.len(),
-            });
-        }
-
-        let rotated_query = self.rotator.rotate(query);
-        let mut cluster_scores: Vec<ClusterScore> =
-            Vec::with_capacity(self.clusters.len());
-        for (cid, cluster) in self.clusters.iter().enumerate() {
-            let score = match self.metric {
-                Metric::L2 => l2_distance_sqr(&rotated_query, &cluster.centroid),
-                Metric::InnerProduct => dot(&rotated_query, &cluster.centroid),
-            };
-            cluster_scores.push(ClusterScore { id: cid, score });
-        }
-
-        match self.metric {
-            Metric::L2 => cluster_scores.sort_by(ClusterScore::l2_order),
-            Metric::InnerProduct => cluster_scores.sort_by(ClusterScore::ip_order),
-        }
-
-        let nprobe = params.nprobe.max(1).min(self.clusters.len());
-        let mut candidates = Vec::new();
-        let sum_query: f32 = rotated_query.iter().sum();
-        let c1 = -0.5f32;
-        let binary_scale = (1 << self.ex_bits) as f32;
-        let cb = -((1 << self.ex_bits) as f32 - 0.5);
-        for score in cluster_scores.iter().take(nprobe) {
-            let cid = score.id();
-            let cluster = &self.clusters[cid];
-            let centroid_dist = l2_distance_sqr(&rotated_query, &cluster.centroid);
-            let dot_query_centroid = dot(&rotated_query, &cluster.centroid);
-            let g_add = match self.metric {
-                Metric::L2 => centroid_dist,
-                Metric::InnerProduct => -dot_query_centroid,
-            };
-            for vec_idx in 0..cluster.num_vectors {
-                if !self.invalid_masks[cid].position_is_valid(vec_idx) {
-                    continue;
-                }
-                // Extract data for this vector using ClusterData API
-                let f_add = cluster.get_vector_f_add(vec_idx);
-                let f_rescale = cluster.get_vector_f_rescale(vec_idx);
-
-                // Unpack binary code on-demand from FastScan batch layout
-                // Note: This is only used in naive search (test code)
-                let batch_idx = vec_idx / simd::FASTSCAN_BATCH_SIZE;
-                let in_batch_idx = vec_idx % simd::FASTSCAN_BATCH_SIZE;
-                let packed_codes = cluster.batch_bin_codes(batch_idx);
-
-                // Unpack binary code for this vector
-                let dim_bytes = self.padded_dim / 8;
-                let mut binary_code = vec![0u8; self.padded_dim];
-                simd::unpack_single_vector(
-                    packed_codes,
-                    in_batch_idx,
-                    dim_bytes,
-                    &mut binary_code,
-                );
-
-                let mut binary_dot = 0.0f32;
-                for (&bit, &q_val) in binary_code.iter().zip(rotated_query.iter()) {
-                    binary_dot += (bit as f32) * q_val;
-                }
-                let binary_term = binary_dot + c1 * sum_query;
-                let mut distance = f_add + g_add + f_rescale * binary_term;
-
-                if self.ex_bits > 0 {
-                    // Direct SIMD dot product on packed data (C++-style, Phase 3)
-                    let ex_code_packed = &cluster.ex_codes_packed[vec_idx];
-                    let ex_dot =
-                        (self.ip_func)(&rotated_query, ex_code_packed, self.padded_dim);
-                    let total_term = binary_scale * binary_dot + ex_dot + cb * sum_query;
-                    distance = cluster.f_add_ex[vec_idx]
-                        + g_add
-                        + cluster.f_rescale_ex[vec_idx] * total_term;
-                }
-                if !distance.is_finite() {
-                    continue;
-                }
-                let score = match self.metric {
-                    Metric::L2 => distance,
-                    Metric::InnerProduct => -distance,
-                };
-                candidates.push(SearchResult {
-                    id: cluster.ids[vec_idx].clone(),
-                    version: cluster.ids_version[vec_idx],
-                    birth_version: cluster.ids_birth[vec_idx],
-                    score,
-                });
-            }
-        }
-
-        match self.metric {
-            Metric::L2 => candidates.sort_by(|a, b| a.score.total_cmp(&b.score)),
-            Metric::InnerProduct => {
-                candidates.sort_by(|a, b| b.score.total_cmp(&a.score))
-            }
-        }
-
-        candidates.truncate(params.top_k.min(candidates.len()));
-        Ok(candidates)
-    }
-
     // ========================================================================
     // V4 Persistence (Manifest + Segment files, S3-compatible)
     // ========================================================================
@@ -2267,6 +2308,7 @@ impl IvfRabitqIndex {
             ex_bits: self.ex_bits,
             total_bits: self.ex_bits + 1,
             key_kind: self.key_kind,
+            selector_path: None,
         }
     }
 
@@ -2313,43 +2355,42 @@ impl IvfRabitqIndex {
                 birth_version: 0,
             });
         }
+        self.write_selector(istore).await?;
         Ok((header, entries))
     }
 
-    /// Load only the requested clusters from the index segments.
+    /// Write the optional one-object selector (all cluster centroids).
     ///
-    /// This is the data-plane half of the lazy-cluster shard: cluster
-    /// payloads are immutable and self-contained, so a query can read just
-    /// the `nprobe` clusters it selected instead of every cluster in the
-    /// shard.
-    pub async fn load_selected_clusters(
+    /// Lazy shard opening uses this to avoid reading one tiny centroid range
+    /// per cluster from the pack on a cold query.
+    pub async fn write_selector(&self, istore: &IndexStore) -> Result<(), RabitqError> {
+        let entries: Vec<(u32, Vec<f32>)> = self
+            .clusters
+            .iter()
+            .enumerate()
+            .map(|(cluster_id, cluster)| (cluster_id as u32, cluster.centroid.clone()))
+            .collect();
+        crate::rabitq::segment::write_selector(istore, &entries, self.padded_dim).await
+    }
+
+    /// Write the selector to a content-addressed path and return it. Callers
+    /// set [`IndexHeader::selector_path`] before publishing the commit.
+    pub async fn write_selector_versioned(
+        &self,
         istore: &IndexStore,
-        _header: &IndexHeader,
-        segments: &[SegmentEntry],
-        selected: &[u32],
-    ) -> Result<Vec<ClusterData>, RabitqError> {
-        let cluster_map = crate::rabitq::segment::group_by_cluster(segments);
-        let mut out = Vec::with_capacity(selected.len());
-        for cid in selected {
-            let Some(entries) = cluster_map.get(cid) else {
-                continue;
-            };
-            let mut datas = Vec::with_capacity(entries.len());
-            for entry in entries {
-                let mut data = crate::rabitq::segment::read_segment_full(
-                    istore,
-                    &entry.segment_filename,
-                )
-                .await?;
-                data.birth_version = entry.birth_version;
-                datas.push(data);
-            }
-            if datas.is_empty() {
-                continue;
-            }
-            out.push(ClusterData::merge_segments(datas)?);
-        }
-        Ok(out)
+    ) -> Result<String, RabitqError> {
+        let entries: Vec<(u32, Vec<f32>)> = self
+            .clusters
+            .iter()
+            .enumerate()
+            .map(|(cluster_id, cluster)| (cluster_id as u32, cluster.centroid.clone()))
+            .collect();
+        crate::rabitq::segment::write_selector_versioned(
+            istore,
+            &entries,
+            self.padded_dim,
+        )
+        .await
     }
 
     /// Load the index for an explicit segment list.
@@ -2385,33 +2426,38 @@ impl IvfRabitqIndex {
     ) -> Result<(Vec<ClusterData>, usize), RabitqError> {
         let num_segments: usize =
             cluster_map.values().map(|segments| segments.len()).sum();
-        use futures::{StreamExt, TryStreamExt};
-        let clusters: Vec<ClusterData> = futures::stream::iter(cluster_map.values())
-            .map(|segments| async move {
-                let mut datas = Vec::with_capacity(segments.len());
-                for entry in segments {
-                    let mut data = crate::rabitq::segment::read_segment_full(
-                        istore,
-                        &entry.segment_filename,
-                    )
-                    .await?;
-                    data.birth_version = entry.birth_version;
-                    datas.push(data);
-                }
-                let cd = if datas.is_empty() {
-                    ClusterData::new(
-                        vec![0.0f32; header.padded_dim],
-                        header.padded_dim,
-                        header.ex_bits,
-                    )
-                } else {
-                    ClusterData::merge_segments(datas)?
-                };
-                Ok::<ClusterData, RabitqError>(cd)
-            })
-            .buffered(16)
-            .try_collect()
-            .await?;
+        // Pack layouts: read every pack object once and decode the requested
+        // segment slices locally, instead of one ranged GET per cluster.
+        let ordered: Vec<&crate::rabitq::segment::SegmentEntry> =
+            cluster_map.values().flatten().collect();
+        let filenames: Vec<String> = ordered
+            .iter()
+            .map(|entry| entry.segment_filename.clone())
+            .collect();
+        let mut decoded = crate::rabitq::segment::read_segments_bulk(istore, &filenames)
+            .await?
+            .into_iter();
+        let mut clusters = Vec::with_capacity(cluster_map.len());
+        for segments in cluster_map.values() {
+            let mut datas = Vec::with_capacity(segments.len());
+            for entry in segments {
+                let mut data = decoded.next().ok_or(RabitqError::InvalidPersistence(
+                    "bulk segment count mismatch",
+                ))?;
+                data.birth_version = entry.birth_version;
+                datas.push(data);
+            }
+            let cd = if datas.is_empty() {
+                ClusterData::new(
+                    vec![0.0f32; header.padded_dim],
+                    header.padded_dim,
+                    header.ex_bits,
+                )
+            } else {
+                ClusterData::merge_segments(datas)?
+            };
+            clusters.push(cd);
+        }
         Ok((clusters, num_segments))
     }
 
@@ -2636,7 +2682,7 @@ impl crate::rabitq::segment::ClusterSegmentData {
         ex_bits: usize,
         ids: Vec<IndexKey>,
         batch_data: Vec<u8>,
-        ex_codes_packed: Vec<Vec<u8>>,
+        ex_codes_packed: ExCodeStore,
         f_add_ex: Vec<f32>,
         f_rescale_ex: Vec<f32>,
         delta: Vec<f32>,
@@ -2652,6 +2698,11 @@ impl crate::rabitq::segment::ClusterSegmentData {
             ids,
             batch_data,
             ex_codes_packed,
+            ex_base: 0,
+            ex_stride: 0,
+            ex_payload: 0,
+            ex_split_key: None,
+            ex_len_prefix: true,
             f_add_ex,
             f_rescale_ex,
             delta,
@@ -2672,7 +2723,7 @@ impl ClusterData {
     /// Total number of vectors (batched + pending).
     #[inline]
     fn total_vectors(&self) -> usize {
-        self.num_vectors + self.pending_ids.len()
+        self.num_vectors + self.pending_ids.len() + self.build_pending.ids.len()
     }
 
     /// Append one quantised vector to the pending buffer.
@@ -2699,33 +2750,41 @@ impl ClusterData {
         }
     }
 
-    /// Keep only the last physical occurrence of each key, then repack the
-    /// cluster. Used for same-builder upserts before anything is persisted.
-    fn dedupe_last_by_id(&mut self) {
+    /// Retire incoming keys from new-only builder buffers. Kept rows are
+    /// repacked through the same staging path, leaving a partial tail open.
+    fn remove_keys_for_build(&mut self, keys: &HashSet<&IndexKey>) {
+        if !self
+            .ids
+            .iter()
+            .chain(&self.pending_ids)
+            .chain(&self.build_pending.ids)
+            .any(|id| keys.contains(id))
+        {
+            return;
+        }
         self.flush_pending();
-        if self.ids.is_empty() {
-            return;
-        }
-        let mut last = HashMap::with_capacity(self.ids.len());
+        let mut kept = Self::new(self.centroid.clone(), self.padded_dim, self.ex_bits);
         for (index, id) in self.ids.iter().enumerate() {
-            last.insert(id.clone(), index);
-        }
-        if last.len() == self.ids.len() {
-            return;
-        }
-        let vectors = self._collect_quantized_vectors(self.padded_dim);
-        let mut ids = Vec::with_capacity(last.len());
-        let mut kept = Vec::with_capacity(last.len());
-        for (index, (id, vector)) in self.ids.iter().zip(vectors).enumerate() {
-            if last.get(id) == Some(&index) {
-                ids.push(id.clone());
-                kept.push(vector);
+            if keys.contains(id) {
+                continue;
             }
+            let q = self.reconstruct_packed_vector(index);
+            kept.append_packed_for_build(
+                id.clone(),
+                &q.binary_code_packed,
+                &q.ex_code_packed,
+                QuantizedParams {
+                    f_add: q.f_add,
+                    f_rescale: q.f_rescale,
+                    f_error: q.f_error,
+                    delta: q.delta,
+                    vl: q.vl,
+                    f_add_ex: q.f_add_ex,
+                    f_rescale_ex: q.f_rescale_ex,
+                },
+            );
         }
-        let centroid = self.centroid.clone();
-        let padded_dim = self.padded_dim;
-        let ex_bits = self.ex_bits;
-        *self = Self::from_quantized_vectors(centroid, ids, kept, padded_dim, ex_bits);
+        *self = kept;
     }
 
     /// Append one already-quantised row to the streaming-build staging buffer.
@@ -2752,7 +2811,7 @@ impl ClusterData {
     }
 
     /// Flush staged build rows into one padded FastScan batch.
-    fn flush_build_pending(&mut self) {
+    pub(crate) fn flush_build_pending(&mut self) {
         let count = self.build_pending.ids.len();
         if count == 0 {
             return;
@@ -2806,11 +2865,11 @@ impl ClusterData {
         if ex_stride > 0 {
             debug_assert_eq!(self.build_pending.ex_codes.len(), count * ex_stride);
             for chunk in self.build_pending.ex_codes.chunks_exact(ex_stride) {
-                self.ex_codes_packed.push(chunk.to_vec());
+                self.ex_codes_packed.push(chunk);
             }
         } else {
             for _ in 0..count {
-                self.ex_codes_packed.push(Vec::new());
+                self.ex_codes_packed.push(&[]);
             }
         }
         for params in &self.build_pending.params {
@@ -2835,7 +2894,7 @@ impl ClusterData {
 
     /// Rebuild one packed vector from `batch_data` (used when a partial tail
     /// batch must be merged with new pending vectors).
-    fn reconstruct_packed_vector(&self, vec_idx: usize) -> QuantizedVector {
+    pub(crate) fn reconstruct_packed_vector(&self, vec_idx: usize) -> QuantizedVector {
         let padded_dim = self.padded_dim;
         let dim_bytes = padded_dim / 8;
         let batch_idx = vec_idx / simd::FASTSCAN_BATCH_SIZE;
@@ -2854,7 +2913,7 @@ impl ClusterData {
         QuantizedVector {
             binary_code_packed,
             ex_code_packed: if self.ex_bits > 0 {
-                self.ex_codes_packed[vec_idx].clone()
+                self.ex_codes_packed.get(vec_idx).to_vec()
             } else {
                 Vec::new()
             },
@@ -2967,7 +3026,7 @@ impl ClusterData {
         // The tail vectors already own their per-vector entries; only the new
         // pending vectors append metadata.
         for q in combined.iter().skip(tail) {
-            self.ex_codes_packed.push(q.ex_code_packed.clone());
+            self.ex_codes_packed.push(&q.ex_code_packed);
             self.f_add_ex.push(q.f_add_ex);
             self.f_rescale_ex.push(q.f_rescale_ex);
             self.delta.push(q.delta);
@@ -3072,11 +3131,11 @@ impl ClusterData {
             // Append ex_codes and parameters
             for q in &batch_qvecs {
                 if ex_bits > 0 {
-                    self.ex_codes_packed.push(q.ex_code_packed.clone());
+                    self.ex_codes_packed.push(&q.ex_code_packed);
                     self.f_add_ex.push(q.f_add_ex);
                     self.f_rescale_ex.push(q.f_rescale_ex);
                 } else {
-                    self.ex_codes_packed.push(Vec::new());
+                    self.ex_codes_packed.push(&[]);
                     self.f_add_ex.push(0.0);
                     self.f_rescale_ex.push(0.0);
                 }
@@ -3175,11 +3234,11 @@ impl ClusterData {
             // Append ex_codes and parameters ONLY for actual vectors (not pads).
             for q in batch_qvecs.iter().take(actual_count) {
                 if ex_bits > 0 {
-                    self.ex_codes_packed.push(q.ex_code_packed.clone());
+                    self.ex_codes_packed.push(&q.ex_code_packed);
                     self.f_add_ex.push(q.f_add_ex);
                     self.f_rescale_ex.push(q.f_rescale_ex);
                 } else {
-                    self.ex_codes_packed.push(Vec::new());
+                    self.ex_codes_packed.push(&[]);
                     self.f_add_ex.push(0.0);
                     self.f_rescale_ex.push(0.0);
                 }
@@ -3189,67 +3248,6 @@ impl ClusterData {
 
             self.num_vectors += actual_count;
         }
-    }
-
-    /// Reconstruct all `QuantizedVector` values (batched + pending).
-    fn _collect_quantized_vectors(&self, padded_dim: usize) -> Vec<QuantizedVector> {
-        let ex_bits = self.ex_bits;
-        let dim_bytes = padded_dim / 8;
-        let mut result = Vec::with_capacity(self.total_vectors());
-
-        // Batched vectors
-        for vec_idx in 0..self.num_vectors {
-            let batch_idx = vec_idx / simd::FASTSCAN_BATCH_SIZE;
-            let in_batch_idx = vec_idx % simd::FASTSCAN_BATCH_SIZE;
-
-            let packed_codes = self.batch_bin_codes(batch_idx);
-            let mut binary_code_unpacked = vec![0u8; padded_dim];
-            simd::unpack_single_vector(
-                packed_codes,
-                in_batch_idx,
-                dim_bytes,
-                &mut binary_code_unpacked,
-            );
-            let binary_packed_size = padded_dim.div_ceil(8);
-            let mut binary_code_packed = vec![0u8; binary_packed_size];
-            simd::pack_binary_code(
-                &binary_code_unpacked,
-                &mut binary_code_packed,
-                padded_dim,
-            );
-
-            let f_add = self.batch_f_add(batch_idx)[in_batch_idx];
-            let f_rescale = self.batch_f_rescale(batch_idx)[in_batch_idx];
-            let f_error = self.batch_f_error(batch_idx)[in_batch_idx];
-            let ex_code_packed = self
-                .ex_codes_packed
-                .get(vec_idx)
-                .cloned()
-                .unwrap_or_default();
-            let f_add_ex = self.f_add_ex.get(vec_idx).copied().unwrap_or(0.0);
-            let f_rescale_ex = self.f_rescale_ex.get(vec_idx).copied().unwrap_or(0.0);
-            let delta = self.delta.get(vec_idx).copied().unwrap_or(0.0);
-            let vl = self.vl.get(vec_idx).copied().unwrap_or(0.0);
-
-            result.push(QuantizedVector {
-                binary_code_packed,
-                ex_code_packed,
-                ex_bits: ex_bits as u8,
-                dim: padded_dim,
-                delta,
-                vl,
-                f_add,
-                f_rescale,
-                f_error,
-                residual_norm: 0.0,
-                f_add_ex,
-                f_rescale_ex,
-            });
-        }
-
-        // Pending vectors
-        result.extend(self.pending_vectors.iter().cloned());
-        result
     }
 }
 
@@ -3724,29 +3722,167 @@ impl IdAndVecBatch {
     }
 }
 
-/// Batch-assign vectors to nearest centroids using GEMM + row-wise argmin.
-fn assign_batch_to_centroids(
-    rotated_batch: &[f32],
-    batch_n: usize,
-    nlist: usize,
-    padded_dim: usize,
-    centroid_col: &[f32],
-    centroid_norms: &[f32],
-) -> Vec<usize> {
-    let mut assignments = Vec::new();
-    assign_batch_to_centroids_into(
-        rotated_batch,
-        batch_n,
-        nlist,
-        padded_dim,
-        centroid_col,
-        centroid_norms,
-        Metric::L2,
-        &mut assignments,
-        &mut Vec::new(),
-        &mut Vec::new(),
-    );
-    assignments
+/// Maximum rows assigned and routed at once by loaded batch insertion.
+const INSERT_SUB_CHUNK: usize = 32_000;
+
+/// Assignment and quantization buffers owned by one loaded builder. Centroids
+/// stay fixed for its lifetime; each worker retains its precise quantizer scratch.
+struct PreparedInsert {
+    centroid_col: Vec<f32>,
+    centroid_norms: Vec<f32>,
+    rotated: Vec<f32>,
+    assignments: Vec<usize>,
+    dot_products: Vec<f32>,
+    norms: Vec<f32>,
+    groups: Vec<Vec<(usize, IndexKey)>>,
+    quantize: Vec<QuantizeScratch>,
+    group_width: usize,
+}
+
+impl PreparedInsert {
+    const ROUTING_CAPACITY_BUDGET: usize = 2 * INSERT_SUB_CHUNK;
+
+    fn retained_routing_slots(&self) -> usize {
+        self.groups.iter().map(Vec::capacity).sum()
+    }
+
+    fn release_excess_routing_capacity(&mut self) {
+        if self.retained_routing_slots() > Self::ROUTING_CAPACITY_BUDGET {
+            for group in &mut self.groups {
+                if group.is_empty() {
+                    *group = Vec::new();
+                }
+            }
+        }
+    }
+
+    fn new(index: &IvfRabitqIndex) -> Self {
+        let nlist = index.clusters.len();
+        let mut centroid_col = vec![0.0; index.padded_dim * nlist];
+        for (cid, cluster) in index.clusters.iter().enumerate() {
+            for (d, &value) in cluster.centroid.iter().enumerate() {
+                centroid_col[d * nlist + cid] = value;
+            }
+        }
+        let group_width = nlist.div_ceil(rayon::current_num_threads().max(1)).max(1);
+        Self {
+            centroid_col,
+            centroid_norms: index
+                .clusters
+                .iter()
+                .map(|c| c.centroid.iter().map(|x| x * x).sum())
+                .collect(),
+            rotated: Vec::new(),
+            assignments: Vec::new(),
+            dot_products: Vec::new(),
+            norms: Vec::new(),
+            groups: (0..nlist).map(|_| Vec::new()).collect(),
+            quantize: (0..nlist.div_ceil(group_width))
+                .map(|_| QuantizeScratch::new(index.padded_dim))
+                .collect(),
+            group_width,
+        }
+    }
+
+    fn insert(&mut self, index: &mut IvfRabitqIndex, batch: IdAndVecBatch) {
+        let n = batch.ids.len();
+        let dim = index.dim;
+        let padded_dim = index.padded_dim;
+        assert_eq!(batch.vectors.len(), n * dim);
+        // Match the existing loaded insert: precise quantization and L2
+        // centroid routing for both metrics (IP changes only the factors).
+        let config = RabitqConfig::new(index.ex_bits + 1);
+        let metric = index.metric;
+        let mut ids = batch.ids.into_iter();
+        // Env-gated phase timing for per-insert attribution; the marks wrap the
+        // existing statements unchanged and never alter behaviour.
+        let timing = std::env::var_os("LAKESOUL_VECTOR_INSERT_TIMING").is_some();
+        let mut rotate_us = 0u128;
+        let mut assign_us = 0u128;
+        let mut group_us = 0u128;
+        let mut quantize_us = 0u128;
+        for start in (0..n).step_by(INSERT_SUB_CHUNK) {
+            let count = (n - start).min(INSERT_SUB_CHUNK);
+            self.rotated.resize(count * padded_dim, 0.0);
+            let t_rotate = std::time::Instant::now();
+            self.rotated
+                .par_chunks_mut(padded_dim)
+                .enumerate()
+                .for_each(|(i, output)| {
+                    let offset = (start + i) * dim;
+                    index
+                        .rotator
+                        .rotate_into(&batch.vectors[offset..offset + dim], output);
+                });
+            rotate_us += t_rotate.elapsed().as_micros();
+            let t_assign = std::time::Instant::now();
+            assign_batch_to_centroids_into(
+                &self.rotated,
+                count,
+                index.clusters.len(),
+                padded_dim,
+                &self.centroid_col,
+                &self.centroid_norms,
+                Metric::L2,
+                &mut self.assignments,
+                &mut self.dot_products,
+                &mut self.norms,
+            );
+            assign_us += t_assign.elapsed().as_micros();
+            let t_group = std::time::Instant::now();
+            for (i, id) in ids.by_ref().take(count).enumerate() {
+                self.groups[self.assignments[i]].push((i, id));
+            }
+            group_us += t_group.elapsed().as_micros();
+            let t_quantize = std::time::Instant::now();
+            let rotated = &self.rotated;
+            index
+                .clusters
+                .par_chunks_mut(self.group_width)
+                .zip(self.groups.par_chunks_mut(self.group_width))
+                .zip(self.quantize.par_iter_mut())
+                .for_each(|((clusters, groups), scratch)| {
+                    for (cluster, rows) in clusters.iter_mut().zip(groups) {
+                        // Only new-only loaded buffers use this path. Their
+                        // partial tail stays in build_pending until final flush.
+                        debug_assert_eq!(
+                            cluster.num_vectors % simd::FASTSCAN_BATCH_SIZE,
+                            0
+                        );
+                        for (i, id) in rows.drain(..) {
+                            let params = quantize_with_centroid_parts_into(
+                                &rotated[i * padded_dim..(i + 1) * padded_dim],
+                                &cluster.centroid,
+                                &config,
+                                metric,
+                                scratch,
+                            );
+                            cluster.append_packed_for_build(
+                                id,
+                                &scratch.packed_binary,
+                                &scratch.packed_ex,
+                                params,
+                            );
+                        }
+                    }
+                });
+            quantize_us += t_quantize.elapsed().as_micros();
+            self.release_excess_routing_capacity();
+        }
+        index.live_vectors += n;
+        if timing {
+            println!(
+                "VECTOR_INSERT_PHASE n={} padded_dim={} rotate_us={} assign_us={} group_us={} quantize_us={} total_us={}",
+                n,
+                padded_dim,
+                rotate_us,
+                assign_us,
+                group_us,
+                quantize_us,
+                rotate_us + assign_us + group_us + quantize_us
+            );
+        }
+    }
 }
 
 pub(crate) fn assign_batch_to_centroids_into(
@@ -3985,6 +4121,150 @@ mod build_pending_tests {
     }
 
     #[test]
+    fn routing_capacity_stays_bounded_across_many_cluster_keysets() {
+        let dim = 32;
+        let nlist = 64;
+        let rotator = DynamicRotator::new(dim, RotatorType::FhtKacRotator, 42);
+        let padded_dim = rotator.padded_dim();
+        let raw_centroids: Vec<Vec<f32>> =
+            (0..nlist).map(|cid| vec![cid as f32 * 4.0; dim]).collect();
+        let mut index = IvfRabitqIndex {
+            dim,
+            padded_dim,
+            metric: Metric::L2,
+            clusters: raw_centroids
+                .iter()
+                .map(|c| ClusterData::new(rotator.rotate(c), padded_dim, 0))
+                .collect(),
+            rotator,
+            invalid_masks: vec![InvalidMask::None; nlist],
+            live_vectors: 0,
+            ex_bits: 0,
+            ip_func: crate::rabitq::simd::select_excode_ipfunc(0),
+            key_kind: 0,
+        };
+        let mut prepared = PreparedInsert::new(&index);
+        let rows = 1025usize;
+        for (cid, centroid) in raw_centroids.iter().enumerate() {
+            let ids: Vec<IndexKey> = (0..rows).map(key).collect();
+            let duplicate_keys: HashSet<&IndexKey> = ids.iter().collect();
+            index.remove_pending_keys(&duplicate_keys);
+            drop(duplicate_keys);
+            prepared.insert(
+                &mut index,
+                IdAndVecBatch {
+                    ids,
+                    vectors: centroid.repeat(rows),
+                },
+            );
+            // The bounded keyset visits a different destination each time.
+            assert_eq!(index.clusters[cid].total_vectors(), rows);
+            assert!(index.clusters.iter().enumerate().all(|(current, cluster)| {
+                cluster.total_vectors() == if current == cid { rows } else { 0 }
+            }));
+            assert_eq!(index.len(), rows);
+            assert_eq!(index.live_len(), rows);
+            assert!(prepared.groups.iter().all(Vec::is_empty));
+            assert!(
+                prepared.retained_routing_slots()
+                    <= PreparedInsert::ROUTING_CAPACITY_BUDGET
+            );
+        }
+    }
+
+    #[test]
+    fn prepared_insert_matches_reference_bits_metrics_and_partial_batches() {
+        let dim = 33;
+        let raw_centroids: Vec<Vec<f32>> = (0..17)
+            .map(|cid| {
+                (0..dim)
+                    .map(|d| {
+                        if cid < 2 {
+                            0.0 // Equal centroids exercise first-cluster tie breaking.
+                        } else {
+                            (cid as f32 - 8.0) * (d as f32 * 0.17).cos()
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut vectors = random_vectors(73, dim, 718);
+        vectors[0].fill(0.0);
+        vectors[1] = raw_centroids[2].clone(); // Zero residual after rotation.
+        for total_bits in [1usize, 3, 7] {
+            for metric in [Metric::L2, Metric::InnerProduct] {
+                let make_index = || {
+                    let rotator =
+                        DynamicRotator::new(dim, RotatorType::FhtKacRotator, 42);
+                    let padded_dim = rotator.padded_dim();
+                    IvfRabitqIndex {
+                        dim,
+                        padded_dim,
+                        metric,
+                        clusters: raw_centroids
+                            .iter()
+                            .map(|c| {
+                                ClusterData::new(
+                                    rotator.rotate(c),
+                                    padded_dim,
+                                    total_bits - 1,
+                                )
+                            })
+                            .collect(),
+                        rotator,
+                        invalid_masks: vec![InvalidMask::None; raw_centroids.len()],
+                        live_vectors: 0,
+                        ex_bits: total_bits - 1,
+                        ip_func: crate::rabitq::simd::select_excode_ipfunc(
+                            total_bits - 1,
+                        ),
+                        key_kind: 0,
+                    }
+                };
+                let mut expected = make_index();
+                let mut actual = make_index();
+                let mut prepared = PreparedInsert::new(&actual);
+                let mut start = 0;
+                for count in [5, 33, 1, 34] {
+                    let batch = IdAndVecBatch {
+                        ids: (start..start + count).map(key).collect(),
+                        vectors: vectors[start..start + count]
+                            .iter()
+                            .flatten()
+                            .copied()
+                            .collect(),
+                    };
+                    expected.insert_batch(batch.clone()).unwrap();
+                    prepared.insert(&mut actual, batch);
+                    assert_eq!(actual.len(), expected.len());
+                    assert_eq!(actual.live_len(), expected.live_len());
+                    start += count;
+                }
+                actual.flush_all_pending();
+                expected.flush_all_pending();
+                for (got, want) in actual.clusters.iter().zip(&expected.clusters) {
+                    let context = format!("bits={total_bits} metric={metric:?}");
+                    assert_eq!(got.ids, want.ids, "{context}");
+                    assert_eq!(got.ids_version, want.ids_version, "{context}");
+                    assert_eq!(got.ids_birth, want.ids_birth, "{context}");
+                    assert_eq!(got.batch_data, want.batch_data, "{context}");
+                    assert_eq!(got.ex_codes_packed, want.ex_codes_packed, "{context}");
+                    let bits =
+                        |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(bits(&got.f_add_ex), bits(&want.f_add_ex), "{context}");
+                    assert_eq!(
+                        bits(&got.f_rescale_ex),
+                        bits(&want.f_rescale_ex),
+                        "{context}"
+                    );
+                    assert_eq!(bits(&got.delta), bits(&want.delta), "{context}");
+                    assert_eq!(bits(&got.vl), bits(&want.vl), "{context}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn partial_flush_then_full_batch_keeps_positions_aligned() {
         let dim = 64;
         let centroid: Vec<f32> = (0..dim).map(|i| i as f32 * 0.02 - 0.5).collect();
@@ -4038,4 +4318,9 @@ mod build_pending_tests {
             );
         }
     }
+}
+
+/// Lazy-cluster cache counters (hits, misses, loads, resident bytes, budget).
+pub fn cluster_cache_stats() -> (u64, u64, u64, usize, usize) {
+    lazy::cluster_cache_stats()
 }

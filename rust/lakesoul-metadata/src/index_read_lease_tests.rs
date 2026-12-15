@@ -449,7 +449,7 @@ async fn read_lease_snapshot_anchor_and_retirement_fences() {
             Duration::from_millis(400),
             Duration::from_millis(50),
             None,
-            Some(&first),
+            Some((&first, SnapshotFrontier::Exact)),
         )
         .await
         .unwrap();
@@ -670,4 +670,46 @@ async fn read_lease_vector_batch_metadata_is_one_coherent_primary_snapshot() {
             .unwrap()
             .is_none()
     );
+}
+
+/// The frontier guard has exactly two accepted shapes: the original exact
+/// snapshot rule, and the catch-up rule that tolerates newer DATA versions.
+/// Everything that could indicate a reset or a forked snapshot is refused by
+/// both.
+#[test]
+fn frontier_matches_exact_and_advance_rules() {
+    let expected = vec![("-5".to_owned(), 7), ("p=1".to_owned(), 3)];
+    let same = expected.clone();
+    let advanced = vec![("-5".to_owned(), 9), ("p=1".to_owned(), 3)];
+    let rewound = vec![("-5".to_owned(), 6), ("p=1".to_owned(), 3)];
+    let reordered = vec![("p=1".to_owned(), 3), ("-5".to_owned(), 9)];
+    let missing = vec![("-5".to_owned(), 9)];
+    let extra = vec![
+        ("-5".to_owned(), 9),
+        ("p=1".to_owned(), 3),
+        ("p=2".to_owned(), 1),
+    ];
+
+    assert!(frontier_matches(&same, &expected, SnapshotFrontier::Exact));
+    assert!(frontier_matches(
+        &same,
+        &expected,
+        SnapshotFrontier::AllowAdvance
+    ));
+
+    assert!(
+        !frontier_matches(&advanced, &expected, SnapshotFrontier::Exact),
+        "the verified path must keep refusing a moved DATA frontier"
+    );
+    assert!(
+        frontier_matches(&advanced, &expected, SnapshotFrontier::AllowAdvance),
+        "an incremental catch-up may pin a snapshot that lags the DATA frontier"
+    );
+
+    for rejected in [&rewound, &reordered, &missing, &extra] {
+        assert!(
+            !frontier_matches(rejected, &expected, SnapshotFrontier::AllowAdvance),
+            "a reset, reordered or resized frontier is never acceptable: {rejected:?}"
+        );
+    }
 }

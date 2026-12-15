@@ -2,13 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Regression: Daft vector-index build is distributed across executors.
+"""Regression: Daft text-index write maintenance is distributed across executors.
 
-Before the fix, ``build_vector_index_daft`` materialised the shard rows into a
-single-partition Daft dataframe and never repartitioned, so every shard was
-built on one executor regardless of the shard count.  This test verifies that
-the shard dataframe is repartitioned by shard count and, under the Ray runner,
-the ``@daft.cls`` actor-pool UDF actually runs on multiple executors.
+The post-commit text-index updater materializes one row per
+``(partition_desc, bucket, column)`` shard and repartitions before running its
+``@daft.cls`` actor-pool UDF. This verifies that the shard dataframe is
+repartitioned by shard count and, under the Ray runner, the UDF actually runs on
+multiple executors. Vector-index builds are explicit/worker-owned and are not
+part of this write-path test.
 
 This requires a local Ray instance and is therefore gated:
 
@@ -51,7 +52,7 @@ def _shard_file_infos(partitions: int, buckets: int) -> list:
     return infos
 
 
-def test_daft_vector_build_repartition_distribution(tmp_path) -> None:
+def test_daft_text_build_repartition_distribution(tmp_path) -> None:
     if not _is_ray_test_enabled():
         pytest.skip(
             "set LAKESOUL_DAFT_RAY_TEST=1 to enable the multi-executor Daft test"
@@ -83,11 +84,10 @@ def test_daft_vector_build_repartition_distribution(tmp_path) -> None:
         from lakesoul.index import shard_build_rows
 
         file_infos = _shard_file_infos(partitions=2, buckets=6)
-        configs = [
-            {"column": "vec", "dim": 8, "nlist": 2, "total_bits": 7, "metric": "L2"}
-        ]
-        rows, n_shards = shard_build_rows("vector", configs, file_infos, "{}", ["id"])
+        configs = [{"column": "body"}]
+        rows, n_shards = shard_build_rows("text", configs, file_infos, "{}", ["id"])
 
+        assert set(rows["kind"]) == {"text"}
         # One row per (partition, bucket, column) = partition x bucket shards.
         assert n_shards == 2 * 6 * len(configs) == 12
         assert len(rows["file_paths"]) == n_shards

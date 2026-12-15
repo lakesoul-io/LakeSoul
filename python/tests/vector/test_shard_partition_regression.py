@@ -2,15 +2,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Regression: auto-build keeps (partition_desc, hash_bucket_id) as the shard key.
+"""Regression: explicit builds keep (partition_desc, hash_bucket_id) as the shard key.
 
-A single write that produces files for multiple range partitions with the same
-hash bucket id must build a *separate* vector index shard for each
-``(partition_desc, bucket_id)`` combination.  Before the fix, the Arrow and
-Daft auto-build paths grouped only by bucket id, so files from different range
-partitions merged into one shard and the Rust builder wrote everything into the
-first partition's index (leaving the other partition's index missing / empty on
-scan).
+A write that produces files for multiple range partitions with the same hash
+bucket id must build a separate vector index shard for every
+``(partition_desc, bucket_id)`` combination. The Arrow and Daft build inputs
+must not merge files from different range partitions into one shard, or the
+builder writes everything into one partition's index and leaves the others
+missing or empty on scan. The writes below are deferred; the test invokes the
+explicit build API after commit.
 
 Requires a live PostgreSQL metadata store.
 """
@@ -106,6 +106,8 @@ def _assert_per_partition_indexes(table_path: str, result) -> int:
 def _run_case(table, vectors: np.ndarray, write_call) -> int:
     tbl = _make_table(vectors)
     result = write_call(tbl)
+    # Deferred-only maintenance: explicitly publish after the data commit.
+    table.build_vector_index(column="vec")
     return _assert_per_partition_indexes(table.path, result)
 
 

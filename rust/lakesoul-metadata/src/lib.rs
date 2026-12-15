@@ -28,8 +28,9 @@ pub use metadata_client::{
     CommitOutcome, IncrementalWindow, MetaDataClient, MetaDataClientRef,
     MetadataChangeSet, NamespaceCommentChange, PartitionChangelog, PgSchemaChange,
     PgSchemaInfo, PgViewChange, PgViewInfo, TableAlteration, TableDefinitionUpdate,
-    TransactionTableCommit, TruncateTarget, VectorBatchMetadata,
-    client_secret_from_config, client_secret_from_env, pg_config_from_env,
+    TransactionTableCommit, TruncateTarget, VectorBatchHeads, VectorBatchMetadata,
+    VectorBatchShardHead, client_secret_from_config, client_secret_from_env,
+    pg_config_from_env,
 };
 
 pub mod transfusion;
@@ -45,6 +46,8 @@ pub use jwt::{Claims, JwtServer};
 
 pub mod acl;
 pub mod index_catalog;
+pub mod index_source;
+pub mod maintenance;
 mod metadata_client;
 mod metrics;
 mod pooled_client;

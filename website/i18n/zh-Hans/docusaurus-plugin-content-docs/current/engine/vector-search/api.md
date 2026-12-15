@@ -63,7 +63,7 @@ table = catalog.create_table(
 - 表必须有主键，类型为 `Int64` 或 `UInt64`；
 - 每个向量列必须存在，Python SDK 要求类型为 `FixedSizeList<Float32>`；
 - 声明的 `dim` 必须与 `FixedSizeList` 长度一致；
-- `total_bits` 只支持 `1` / `3` / `7`，`metric` 支持 `L2` / `IP`。
+- `total_bits` 支持 `1`–`9`，`metric` 支持 `L2` / `IP`。
 
 ```python
 schema = pa.schema([
@@ -88,7 +88,7 @@ table = catalog.create_table(
 )
 ```
 
-`vector_index=` 只是 `index_configs={"vector": ...}` 的简写；声明会序列化为表属性 `vector_index_columns`（JSON 数组），之后写入自动维护索引。也可以直接写属性：
+`vector_index=` 只是 `index_configs={"vector": ...}` 的简写；声明会序列化为表属性 `vector_index_columns`（JSON 数组），之后由维护 worker 维护索引（deferred 单一模式，写入只提交数据）。也可以直接写属性：
 
 ```python
 import json
@@ -119,15 +119,15 @@ table.vector_index_columns# 已声明向量列
 ### 1.2 写入
 
 ```python
-table.write_arrow(batch)                                    # 提交数据 + 增量维护索引
-table.write_arrow(batch, auto_build_vector_index=False)     # 只写数据
-table.write_daft(daft_df, vector_index_cpus=1)              # Daft 分布式写入与建索引
+table.write_arrow(batch)        # 提交数据（向量索引由 worker/显式 build 发布）
+table.write_daft(daft_df)       # Daft 写入：文本索引仍自动维护，向量为 deferred
 ```
 
 - 数据文件和索引文件都不可变；更新通过追加 + merge-on-read 完成；
-- 默认在数据提交后自动增量更新索引（只索引本次新文件，不重写历史 segment）；
-- 若表属性 `index_maintenance = 'deferred'`，写入只提交数据，索引由后台任务构建；
-- SQL `INSERT` / Spark / Flink 写入同一张表时，由引擎在提交后执行同样的自动维护。
+- 向量索引写入始终只提交数据（deferred 单一模式）：索引由维护 worker 做 catch-up + 同代合并（局部折叠或有界 encoded-run 替换）+ 比例重训后发布；发布前查询回退 exact scan，结果仍正确；
+- `rebuild_mode=auto` / `max_delta_ratio` / `shard_max_delta_ratio` 是维护策略阈值：worker 用 durable mutation 链比例决定整 shard 重训，显式增量构建仍按 per-cluster `max_delta_ratio` 判断；
+- 文本索引仍由 writer 自动维护（除非 `index_maintenance = 'deferred'`）；
+- 写入/rebuild 后复用旧查询 session 可能读到旧快照；做一致性验证时请重开 session 或设置 `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`。
 
 ### 1.3 构建、重建与声明
 
@@ -157,6 +157,10 @@ table.rebuild_vector_index(
 - 调整 `nlist` / `total_bits` / `metric` 后重新训练。
 
 重建期间查询服务不受影响：新 generation 原子发布，reader 在解析到新 commit 时切换；旧 generation 由 GC 回收。
+
+`rebuild_vector_index` 会捕获 `IndexSourceSnapshot` source proof，并记录 canonical `covered_files`：因此 rebuild 之后的 registry GC 与 derived layout 维护都能继续工作；它使用 `get_data_files_by_table_id()` 的 active 文件集（不是仅新文件或旧 coverage），与 worker 自动 rebuild 的数据源一致。
+
+RBAC 部署中，该显式重建会发布 verified 向量元数据，因此必须以元数据表 owner 或 `BYPASSRLS` 服务角色执行；租户 session 会收到明确的 "metadata owner or a BYPASSRLS service role" 错误。见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
 
 模块级构建 API（适合后台任务/调度器）：
 
@@ -391,6 +395,56 @@ rows = df.collect().to_arrow()
 ```
 
 参数：`top_k`、`nprobe`、`column`（单列可省略）、`metric`（默认取表属性）、`extra_columns`、`rerank`、`parallelism`、`with_distance`。
+
+### 1.6 维护 worker、自动 compaction 与查询诊断
+
+**balanced 表自动维护**：表属性 `vector_maintenance_mode=balanced` 时，worker 自动执行：
+
+- 同代合并：在当前 generation 内折叠/替换 delta 段，查询不会读到无限增长的 delta 栈（`maintenance` profile 用有界 encoded-run 替换：每 claim 预算、每批一次同 cut 原子发布、持久化恢复游标，详见[维护页](upsert-compaction.md) 4.5；旧的 worker 路径在本地折叠被触达的 cluster）；
+- 漂移重训：自上次重训以来变更的 key 超过 `shard_max_delta_ratio`（默认 0.1）时，整 shard 重训并原子切换到新 generation；
+- GC：通过 registry 回收已被证明发布退役的对象（见下方分页 GC 命令）。
+
+cluster 的 split / merge / 边界 reassign 以及自动 generation repack **不属于已发布的维护路径**；需要改变质心分布时走上面的重训（或 `REINDEX TABLE`）。
+
+**worker CLI**（`lakesoul vector_maintenance`）：
+
+```bash
+# 在线追平
+lakesoul vector_maintenance --table-id <id> --once --profile=online \
+  --object-store-options options.json
+
+# balanced 表维护
+lakesoul vector_maintenance --table-id <id> --trigger-consolidation
+lakesoul vector_maintenance --table-id <id> --once --profile=maintenance \
+  --object-store-options options.json
+
+# 分页 GC
+lakesoul vector_maintenance --table-id <id> --gc-vector-index-pages \
+  --apply-vector-gc --gc-pages 20 --gc-page-objects 4096 \
+  --gc-cursor-file /tmp/vector-gc.json --object-store-options options.json
+```
+
+**维护诊断**（env）：
+
+| 变量 | 作用 |
+|---|---|
+| `LAKESOUL_VECTOR_WORKER_TRACE=1` | 打印维护决策/提交轨迹 |
+
+**查询诊断**：
+
+```bash
+# 每次 query 打印 clusters / block_reads / candidates / lazy_loads 与 fallback 原因
+export LAKESOUL_VECTOR_QUERY_TRACE=1
+```
+
+典型输出：
+
+```text
+VECTOR_QUERY_TRACE clusters=256 query_clusters=256 block_reads=368 lazy_loads=0 candidates=1818
+VECTOR_QUERY_FALLBACK error=Execution error: target vector index is unavailable
+```
+
+fallback 常见原因：`vector_index_available=false`、`covered_files` 与 snapshot 文件集不一致、索引尚未覆盖新写入的 delta 文件。参数与更多 env 见[配置](configuration.md#维护与压缩)。
 
 ## 2. SQL（DataFusion）
 
@@ -697,7 +751,7 @@ Python 多列检索通过 Daft 的 `multi_vector_search` 或低层 `vector_searc
 | 向量列 | Python SDK 要求 `FixedSizeList<Float32>`；Rust/DataFusion 读取路径还接受 `List` / `LargeList` 浮点数组以及 `Float16` / `Float64` 的部分路径；exact 的 block 解码只支持固定长度向量列，变长/复杂类型回退 reader |
 | `dim` | 必须与 `FixedSizeList` 长度一致 |
 | `metric` | `L2`、`IP`（`INNERPRODUCT`）；cosine 不走索引 |
-| `total_bits` | `1` / `3` / `7` |
+| `total_bits` | `1`–`9` |
 | 索引模式 | exact（候选精确重排）与 index-only（量化距离，仅 L2） |
 
 ### 7.2 限制
@@ -717,7 +771,7 @@ Python 多列检索通过 Daft 的 `multi_vector_search` 或低层 `vector_searc
 | `a vector index requires an id column` | 没有主键 | 建表时指定 `primary_keys` / `PRIMARY KEY` |
 | `vector index column '...' not found` | 列名拼错 | 检查 schema |
 | `dim ... does not match schema FixedSizeList size` | `dim` 与列长度不一致 | 修正 `dim` |
-| `total_bits must be 1, 3 or 7` | 传了其他位宽 | 改为 1/3/7 |
+| `total_bits must be between 1 and 9` | 传了其他位宽 | 改为 1–9 |
 | `vector column ... must hold Float32` | Python SDK 类型限制 | 用 `Float32` 或改 Rust 路径 |
 | `query vector dimension mismatch` | 查询向量长度不对 | 检查 query 长度 |
 | `vector index at '...' was not resolved by the caller` | 索引未建/未解析 | 先构建索引，或检查 shard 前缀 |
@@ -741,21 +795,23 @@ Python 多列检索通过 Daft 的 `multi_vector_search` 或低层 `vector_searc
 - 默认从 `vector_index_columns` 移除声明；`keep_declaration=True` 时保留声明但把 `vector_index_available` 置为 `false`，planner 自动回退普通扫描，`rebuild` / `declare` 会重新置为 `true`；
 - 每次 drop / re-declare 递增表属性 `vector_index_epoch`；本进程的 metadata cache、snapshot cache（key 含 epoch）、L1 index cache、lazy shard cache 都会失效；其他节点在下次刷新 table_info 后看到新 epoch；
 - `index_drop` tombstone 阻止旧 writer 把索引重建回来：`ensure_shard` 看到 tombstone 返回 `IndexDropped`，`commit_vector_build` 直接 no-op；数据写入不会因为索引 drop 失败；
+- `purge_files=True` 时，清理会在删除前把被 drop 前缀下的每个对象（段、pack、`_builds` staging、mutation/selector 旁路文件）登记进 `vector_gc_object_registry` 为 retired 墓碑，删除后再确认（`deleted_at`）；被删除 commit 遗留的 live 行会在同一事务里退休，因此 drop 后不会留下 live 行。`gc_dropped_vector_index_objects()` 的重试路径执行同样的登记+确认两阶段；
+- 数据库层栅栏：`index_drop` tombstone 存在期间，`index_commit` 触发器拒绝任何进入该前缀的向量发布（即使 registry 从未见过该对象名）；保留声明的 drop 或 re-declare 清掉前缀 tombstone 后，引用已 retired 段/pack 对象名的发布仍被拒绝（packed 字节范围引用会先归一化成对象名），新对象名可正常发布。drop 清理要求 registry 已初始化（4.1 迁移 / `meta_init.sql`）；缺失时清理 fail closed，不会删除未登记对象；
 - `purge_files=True` 时物理清理等待 `grace_seconds` 与活跃读租约释放；`wait_for_cleanup=False` 时控制面立即删除、返回 `cleanup="deferred"` 和 `drop_id`，后台任务继续清理对象；进程退出后状态保留，可再次调用 GC；
 - 显式重建与物理清理通过同一 prefix 锁协调，清理发现原 drop 已被重建取代时拒绝删除新对象；
 - 状态机：`tombstoned → control_plane_deleted → objects_pending → tombstone_retained / completed`（失败为 `objects_failed`，可由 GC 重试）；
-- `gc_dropped_vector_index_objects()` 只删除对象、保留 tombstone，可重复执行，幂等；
-- `drop_table` 级联清理索引控制面（`index_shard / index_commit / index_lease / index_drop`），但不删除对象文件。
+- `gc_dropped_vector_index_objects()` 会登记并确认它扫掉的每个对象、保留 tombstone，可重复执行，幂等；
+- `drop_table` 级联清理索引控制面（`index_shard / index_commit / index_lease / index_drop`），并在同一元数据事务里通过 `table_info` / `partition_info` 上由元数据 owner 持有的 `SECURITY DEFINER` 删除触发器，把该表路径下所有被 GC registry 跟踪的向量对象置为 retired+deleted（无 live 行残留），租户执行 DDL 不需要 registry 权限；对象文件本身仍由表目录清理负责（与数据文件同一生命周期），因此 DROP TABLE 不做对象存储 I/O；
 
 **索引文件 GC**
 
-写入提交后，被取代且超过宽限期（`gc_grace_seconds`，默认 1 小时）且没有活跃租约的 generation 会被清理；写入路径按 `LAKESOUL_INDEX_GC_EVERY`（默认 16 次写）摊销执行 GC；也可以显式调用 Rust `gc_vector_index` API 按需清理。
+向量对象回收只走 registry：发布触发器登记每个被引用对象名，分页 GC（`lakesoul vector_maintenance --gc-vector-index-pages`）退役旧 generation 对象、等待 pin/租约与 grace 后删除并确认墓碑；显式 `DROP VECTOR INDEX` 清理按上文登记自己的删除。内容寻址 selector GC（`_selectors/*.bin`）和未发布 `_builds/...` 产物回滚也会把删除的每个对象登记为 retired+deleted 墓碑，registry 未初始化时则推迟删除。表/分区 drop 在同一元数据事务里通过 `table_info` / `partition_info` 上 owner 持有的 `SECURITY DEFINER` 删除触发器，把被删路径下的 registry 行全部退休并确认；租户 DDL 可用且 registry 仍保持 owner-only。旧的/direct 向量 GC 入口已禁用并返回明确错误——生命周期与运维配方见[维护页](upsert-compaction.md) 7。
 
 ## 9. Rust API（简要）
 
 ```rust
 use lakesoul_datafusion::vector_index::{
-    DropVectorIndexOptions, gc_vector_index, drop_vector_index,
+    DropVectorIndexOptions, drop_vector_index,
 };
 
 let report = drop_vector_index(
@@ -771,7 +827,7 @@ let report = drop_vector_index(
 ).await?;
 ```
 
-表级封装：`lakesoul_datafusion::lakesoul_table::LakeSoulTable` 提供 `rebuild_vector_index()` / `drop_vector_index(options)` / `gc_vector_index(options)` 等。
+表级封装：`lakesoul_datafusion::lakesoul_table::LakeSoulTable` 提供 `rebuild_vector_index()` / `drop_vector_index(options)` / `gc_dropped_vector_index_objects()`。周期对象回收通过 `lakesoul vector_maintenance --gc-vector-index-pages` 执行（旧的 `gc_vector_index` API 与 `table.gc_vector_index_objects()` 已禁用并返回明确错误）。
 
 底层 crate 分工：
 

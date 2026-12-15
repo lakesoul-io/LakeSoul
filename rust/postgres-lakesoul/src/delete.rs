@@ -585,11 +585,9 @@ async fn publish_rewrite(
         .await
     {
         Ok(_) => {
-            // The rewrite wrote the whole affected partitions, so their new
-            // files are not covered by the old index shards. Rebuild them when
-            // the table declares vector/text indexes; a failure only leaves
-            // the search path on its exact fallback, never the data.
-            rebuild_indexes_after_delete(meta_client, &planned.table_info).await;
+            // Rebuild text shards over the rewritten partitions. The vector
+            // worker discovers the new files from the published data snapshot.
+            rebuild_text_indexes_after_delete(meta_client, &planned.table_info).await;
             Ok(())
         }
         Err(error) => {
@@ -601,13 +599,11 @@ async fn publish_rewrite(
     }
 }
 
-/// Rebuild the table's pending vector/text index shards after a rewrite.
+/// Rebuild the table's pending text index shards after a rewrite.
 ///
-/// The native builder's future is not `Send`, so it is driven on a blocking
-/// thread with its own current-thread runtime, mirroring the writer's inline
-/// index maintenance. A failure is logged: the data is already published and
-/// the search path falls back to the exact scan.
-async fn rebuild_indexes_after_delete(
+/// The builder's future is not `Send`, so it runs on a blocking thread with
+/// its own current-thread runtime. A failure is logged after data publication.
+async fn rebuild_text_indexes_after_delete(
     meta_client: &MetaDataClientRef,
     table_info: &lakesoul_metadata_proto::entity::TableInfo,
 ) {
@@ -621,7 +617,7 @@ async fn rebuild_indexes_after_delete(
                 datafusion::error::DataFusionError::Execution(error.to_string())
             })?;
         runtime.block_on(
-            lakesoul_datafusion::index_maintenance::build_pending_indices_for_table(
+            lakesoul_datafusion::index_maintenance::build_pending_text_indices_for_table(
                 client, table,
             ),
         )
@@ -632,12 +628,12 @@ async fn rebuild_indexes_after_delete(
         Ok(Err(error)) => tracing::warn!(
             table = %table_info.table_name,
             %error,
-            "building indexes after DELETE failed; search will use the exact path"
+            "building text indexes after DELETE failed; search will use the exact path"
         ),
         Err(error) => tracing::warn!(
             table = %table_info.table_name,
             %error,
-            "index task after DELETE failed; search will use the exact path"
+            "text index task after DELETE failed; search will use the exact path"
         ),
     }
 }

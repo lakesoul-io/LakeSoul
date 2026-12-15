@@ -2294,6 +2294,21 @@ async fn indexed_vector_update(h: &Harness) -> Result<()> {
         CORPUS_ROWS as i64,
     )?;
 
+    ensure_eq(
+        "UPDATE leaves vector index artifacts unchanged until maintenance",
+        select_files(
+            &h.table_file_bytes(ANN_TABLE).await?,
+            IndexKind::Vector.directory(),
+            true,
+        ),
+        index_before.clone(),
+    )?;
+    ensure_eq(
+        "vector shards caught up after UPDATE",
+        h.catch_up_vector_index(ANN_TABLE).await?,
+        1,
+    )?;
+
     // Exact re-rank (the default): the candidate set is ranked on the live
     // vector column, so no stale candidate may be returned as a hit.
     let new_k1 = ann_query(NEW_VECTOR_TEXT, 1);
@@ -2335,7 +2350,7 @@ async fn indexed_vector_update(h: &Harness) -> Result<()> {
     );
 
     // Index-only ordering asks the index itself. The new vector can only rank
-    // first if the UPDATE's commit indexed it: a stale index still ranks id 48
+    // first if maintenance indexed it. A stale index still ranks id 48
     // (the nearest old corpus vector) first and never sees id 0. The default
     // exact re-rank above is what prevents a superseded *result*; dropping the
     // old entry itself is the index builder's append/rebuild policy, not part
@@ -2363,7 +2378,7 @@ async fn indexed_vector_update(h: &Harness) -> Result<()> {
     )?;
     ensure!(
         select_files(&files_after, IndexKind::Vector.directory(), true) != index_before,
-        "the UPDATE must publish changed vector index artifacts; the index \
+        "deferred maintenance must publish changed vector index artifacts; the index \
          subtree is byte-identical"
     );
 
@@ -2409,14 +2424,16 @@ async fn index_maintenance_failure_keeps_committed_update(h: &Harness) -> Result
             &[],
         )
         .await;
-    // Restore before inspecting the outcome; the harness owns both paths and
-    // removes the entire warehouse if the suite is cancelled at the await.
+    let maintenance = h.catch_up_vector_index(ANN_TABLE).await;
+    // Restore before inspecting the outcome. The harness removes the entire
+    // warehouse if the suite is cancelled while the fault is installed.
     std::fs::remove_file(&directory)?;
     std::fs::rename(&saved, &directory)?;
-    let error = update.expect_err("index storage failure must reach the client");
-    error
-        .as_db_error()
-        .context("index failure must be a server error, not a lost connection")?;
+    ensure_eq("UPDATE rows while index storage is blocked", update?, 1)?;
+    ensure!(
+        maintenance.is_err(),
+        "deferred maintenance must fail while index storage is blocked: {maintenance:?}"
+    );
 
     ensure_eq(
         "index failure occurs after data publication",
@@ -2459,7 +2476,7 @@ async fn index_maintenance_failure_keeps_committed_update(h: &Harness) -> Result
         "post-publication index error",
     )?;
     eprintln!(
-        "PASS case=update-index-maintenance-failure server-error=true \
+        "PASS case=update-index-maintenance-failure update=committed maintenance=failed \
          data-commits=+1 new-vector=visible rows=retained committed-files=retained"
     );
     Ok(())
