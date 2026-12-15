@@ -2915,6 +2915,26 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         }
     }
 
+    // The write path is deferred-only: committing data files does not build
+    // the vector index. Build it explicitly through the production rebuild
+    // path before either the build-only summary or the query phase.
+    let table_info = client
+        .get_table_info_by_table_name(&table_name, "default")
+        .await
+        .map_err(|e| format!("table info: {e}"))?
+        .ok_or_else(|| format!("table {table_name} not found after write"))?;
+    let t = Instant::now();
+    let rebuilt = lakesoul_datafusion::vector_index::rebuild_vector_index_for_table(
+        client.as_ref(),
+        &table_info,
+        &[PK_COLUMN.to_string()],
+        SecretMap::new(),
+    )
+    .await
+    .map_err(|e| format!("vector index rebuild: {e}"))?;
+    let index_build_ms = t.elapsed().as_secs_f64() * 1000.0;
+    println!("vector index build: {rebuilt} shard(s) in {index_build_ms:.0}ms");
+
     if args.build_only {
         let index_state = collect_all_shard_stats(&find_data_files(&work_dir))
             .await
@@ -2930,6 +2950,7 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
             "n_rounds": args.rounds,
             "base_insert_ms": base_insert_ms,
             "round_insert_ms": round_insert_ms,
+            "index_build_ms": index_build_ms,
             "data_size_bytes": data_bytes,
             "index_size_bytes": index_bytes,
             "index_state": index_state,
