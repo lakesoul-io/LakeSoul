@@ -282,9 +282,11 @@ async fn supported_copy_out_is_not_a_read_only_refusal(h: &Harness) -> Result<()
 
 /// A streamed batch proves the leading read ran before refusal. A trailing
 /// supported timeout mutation is a visible sentinel: it must not run after error.
+/// The refused write is an UPDATE without a primary key (INSERT/UPDATE on
+/// supported tables now run in the batch's implicit transaction).
 async fn refused_write_in_simple_batch(h: &Harness) -> Result<()> {
     const SQL: &str = "SELECT COUNT(*) AS n FROM items; \
-                       INSERT INTO items (id, val, label) VALUES (98, 98, 'batch'); \
+                       UPDATE items SET val = -1 WHERE id = 1; \
                        SET statement_timeout = '1ms'";
     let before = common::snapshot(h, "case=read-only-batch").await?;
     let budget_before = compare::simple(&h.lake, "SHOW statement_timeout").await?;

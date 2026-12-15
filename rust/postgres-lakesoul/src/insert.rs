@@ -28,8 +28,9 @@
 //!
 //! A write inside a transaction block is staged: its files are recorded in the
 //! block and published by `COMMIT`, so `ROLLBACK` can still undo it. A
-//! multi-statement simple-query message is still refused, because its statements
-//! are not run in one transaction here yet.
+//! multi-statement simple-query message outside an explicit block runs in an
+//! implicit transaction whose writes are staged and published (or discarded)
+//! when the whole message ends.
 //!
 //! Two outcomes need care. A statement that loses a race with a concurrent
 //! writer is reported as `40001` (serialization failure, retryable), because
