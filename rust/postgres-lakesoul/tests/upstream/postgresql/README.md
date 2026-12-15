@@ -11,13 +11,13 @@ Tests use the checked-in SLT files and never fetch PostgreSQL at runtime.
 | Source | Selection | Normal gate | Strict known defects |
 | --- | --- | --- | --- |
 | `subselect.sql` | Parentheses, scalar/array subqueries, IN/NOT IN, nested and correlated IN | 15 queries + 9 setup statements | 4 queries + a copy of the 9 setup statements |
-| `join.sql` | Table/column aliases, cross/inner/outer/natural joins, USING/ON, three-table and derived-table joins | 33 queries + 32 setup statements | 8 queries + a copy of the 32 setup statements |
+| `join.sql` | Table/column aliases, cross/inner/outer/natural joins, USING/ON, three-table and derived-table joins | 41 queries + 32 setup statements | none |
 | `aggregates.sql` | Ordered and DISTINCT array aggregates, aggregate FILTER and outer references | 9 queries | 2 queries |
-| `window.sql` | ROWS boundaries and all-NULL frames, RANGE offsets, lag/lead, sliding boolean aggregates | 3 queries | 8 queries |
+| `window.sql` | ROWS boundaries and all-NULL frames, RANGE offsets, lag/lead, sliding boolean aggregates | 10 queries | 1 query |
 
 Both selections were made before running LakeSoul. Of their **82 queries and
-41 setup statements**, 60 queries enter `tests/slt/pg/upstream/`; the remaining
-22 keep PostgreSQL's correct answers in `tests/known_defects/upstream/`. No
+41 setup statements**, 75 queries enter `tests/slt/pg/upstream/`; the remaining
+7 keep PostgreSQL's correct answers in `tests/known_defects/upstream/`. No
 selected query is discarded or rewritten to avoid a failure. Fixture statements
 are copied into the defect files so they can run independently.
 
@@ -64,17 +64,13 @@ wrong answers:
 | --- | --- |
 | `subselect.sql:45`, `70-73` | Simple-protocol FLOAT text uses `1.0` where PostgreSQL prints `1`; binary decoded values agree. This is an exact text-format difference, not a wrong numeric value. |
 | `subselect.sql:21-22` | Parenthesized UNION as a scalar subquery is rejected by the parser. |
-| `join.sql:125-127` | SELECT * with USING on a non-leading column returns the wrong column order. |
-| `join.sql:210-211` | An unqualified merged USING column in WHERE is incorrectly ambiguous. |
-| `join.sql:243`, `262-266`, `280-283`, `292-297`, `299-306`, `308-315` | FULL JOIN USING / NATURAL FULL JOIN fails to coalesce the unmatched right key; chained joins can also split rows that should match. |
 | `aggregates.sql:970–972`, `973–975` | A scalar subquery with an outer reference in the aggregate FILTER reaches physical planning as an unsupported scalar expression. |
-| `window.sql:157–158`, `572–588` | `FROM generate_series(...) x` exposes `x.value` rather than accepting bare `x` as the scalar result; planning fails before the window behavior can be evaluated. |
-| `window.sql:2041–2043` | A bounded sliding frame with boolean aggregates is rejected: `bool_and` has no `retract_batch` implementation. |
+| `window.sql:157–158` | `lag`/`lead` over an unconstrained `::numeric` prints `1.0000000000` where PostgreSQL prints `1` (`Decimal(38,10)` vs PostgreSQL's per-value scale). |
 
-The named ignored Rust test validates **all 22** answers on reference PostgreSQL
+The named ignored Rust test validates **all 7** answers on reference PostgreSQL
 and reports LakeSoul query failures for each of the four protocol/execution
-pairs, with normal resource cleanup and worker proof. There are 22 failed
-queries in each simple run and 20 in each extended run (the two FLOAT cases
+pairs, with normal resource cleanup and worker proof. There are 7 failed
+queries in each simple run and 5 in each extended run (the two FLOAT cases
 pass extended):
 
 ```sh
