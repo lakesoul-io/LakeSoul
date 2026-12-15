@@ -13,11 +13,11 @@ Tests use the checked-in SLT files and never fetch PostgreSQL at runtime.
 | `subselect.sql` | Parentheses, scalar/array subqueries, IN/NOT IN, nested and correlated IN | 17 queries + 9 setup statements | 2 queries |
 | `join.sql` | Table/column aliases, cross/inner/outer/natural joins, USING/ON, three-table and derived-table joins | 41 queries + 32 setup statements | none |
 | `aggregates.sql` | Ordered and DISTINCT array aggregates, aggregate FILTER and outer references | 9 queries | 2 queries |
-| `window.sql` | ROWS boundaries and all-NULL frames, RANGE offsets, lag/lead, sliding boolean aggregates | 10 queries | 1 query |
+| `window.sql` | ROWS boundaries and all-NULL frames, RANGE offsets, lag/lead, sliding boolean aggregates | 11 queries | none |
 
 Both selections were made before running LakeSoul. Of their **82 queries and
-41 setup statements**, 77 queries enter `tests/slt/pg/upstream/`; the remaining
-5 keep PostgreSQL's correct answers in `tests/known_defects/upstream/`. No
+41 setup statements**, 78 queries enter `tests/slt/pg/upstream/`; the remaining
+4 keep PostgreSQL's correct answers in `tests/known_defects/upstream/`. No
 selected query is discarded or rewritten to avoid a failure. Fixture statements
 are copied into the defect files so they can run independently.
 
@@ -64,12 +64,11 @@ wrong answers:
 | --- | --- |
 | `subselect.sql:21-22` | Parenthesized UNION as a scalar subquery is rejected by the parser. |
 | `aggregates.sql:970–972`, `973–975` | A scalar subquery with an outer reference in the aggregate FILTER reaches physical planning as an unsupported scalar expression. |
-| `window.sql:157–158` | `lag`/`lead` over an unconstrained `::numeric` prints `1.0000000000` where PostgreSQL prints `1` (`Decimal(38,10)` vs PostgreSQL's per-value scale). |
 
-The named ignored Rust test validates **all 5** answers on reference PostgreSQL
+The named ignored Rust test validates **all 4** answers on reference PostgreSQL
 and reports LakeSoul query failures for each of the four protocol/execution
-pairs, with normal resource cleanup and worker proof. There are 5 failed
-queries in each simple run and 5 in each extended run:
+pairs, with normal resource cleanup and worker proof. There are 4 failed
+queries in each simple run and 4 in each extended run:
 
 ```sh
 cargo -q test --profile test-fast -p postgres-lakesoul --test sqllogic upstream_postgresql_known_defects -- --exact --ignored --nocapture

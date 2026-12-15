@@ -15,7 +15,6 @@ use std::sync::Arc;
 
 use crate::auth::DomainAccess;
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, SchemaError};
 use datafusion::error::DataFusionError;
@@ -590,6 +589,15 @@ impl LakeSoulQueryRouter {
                 transaction_status = client.transaction_status();
                 for response in responses {
                     let response = match crate::pg_float::rewrite_float_text(response) {
+                        Ok(response) => response,
+                        Err(error) => {
+                            execution.end_after_send(StatementOutcome::Failed);
+                            state.cancellation.finish_execution(&execution);
+                            return Err(error);
+                        }
+                    };
+                    let response = match crate::pg_numeric::rewrite_numeric_text(response)
+                    {
                         Ok(response) => response,
                         Err(error) => {
                             execution.end_after_send(StatementOutcome::Failed);
@@ -1731,6 +1739,7 @@ impl SimpleQueryHandler for LakeSoulQueryRouter {
             .into_iter()
             .map(|response| {
                 let response = crate::pg_float::rewrite_float_text(response)?;
+                let response = crate::pg_numeric::rewrite_numeric_text(response)?;
                 Ok(guard_response(response, &execution))
             })
             .collect()
@@ -1743,13 +1752,13 @@ impl SimpleQueryHandler for LakeSoulQueryRouter {
 /// query); the response is then left untouched.
 fn plan_column_types(
     portal: &Portal<<DfSessionService as ExtendedQueryHandler>::Statement>,
-) -> Option<Vec<DataType>> {
+) -> Option<Vec<datafusion::arrow::datatypes::Field>> {
     let (_, plan) = portal.statement.statement.1.as_ref()?;
     Some(
         plan.schema()
             .fields()
             .iter()
-            .map(|field| field.data_type().clone())
+            .map(|field| field.as_ref().clone())
             .collect(),
     )
 }
@@ -2166,6 +2175,13 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             None => response,
         };
         let response = match crate::pg_float::rewrite_float_text(response) {
+            Ok(response) => response,
+            Err(error) => {
+                execution.end(StatementOutcome::Failed);
+                return Err(error);
+            }
+        };
+        let response = match crate::pg_numeric::rewrite_numeric_text(response) {
             Ok(response) => response,
             Err(error) => {
                 execution.end(StatementOutcome::Failed);

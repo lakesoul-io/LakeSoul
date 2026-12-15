@@ -132,17 +132,17 @@ unchanged and answers come from PostgreSQL's checked-in outputs. Of these,
 ordinary four protocol/execution runners, including eight `join.sql` queries
 enabled by the `USING` join fix and two `subselect.sql` queries enabled by the
 PostgreSQL-compatible FLOAT text formatter. The second selection adds 22
-self-contained queries from `aggregates.sql` and `window.sql`: 19 run in the
+self-contained queries from `aggregates.sql` and `window.sql`: 20 run in the
 normal gate, including six `RANGE` frame queries near the
-`smallint`/`int`/`bigint` limits enabled by the `generate_series` alias fix and
-the bounded sliding-frame `bool_and`/`bool_or` query enabled by the
-`retract_batch` fix. CI needs no source downloads.
+`smallint`/`int`/`bigint` limits enabled by the `generate_series` alias fix, the
+bounded sliding-frame `bool_and`/`bool_or` query enabled by the `retract_batch`
+fix, and the `lag`/`lead` query over an unconstrained `::numeric` enabled by
+the minimal-scale numeric formatter. CI needs no source downloads.
 
-The five incompatible queries across both batches keep strict PostgreSQL
-answers in `tests/known_defects/upstream/`. They cover scalar UNION parsing,
-the scale of an unconstrained `::numeric` cast and outer references in
-aggregate FILTER. They are not counted as passing coverage. One named ignored
-test first validates the
+The four incompatible queries across both batches keep strict PostgreSQL
+answers in `tests/known_defects/upstream/`. They cover scalar UNION parsing
+and outer references in aggregate FILTER. They are not counted as passing
+coverage. A named ignored test first validates the
 reference PostgreSQL answers, then checks
 every LakeSoul query in all four protocol/execution combinations and reports all
 failures; a fixture failure still stops that suite. Run it explicitly:
