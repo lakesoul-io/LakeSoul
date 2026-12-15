@@ -929,6 +929,8 @@ fn vector_configs() -> Vec<crate::vector_index::VectorIndexTableConfig> {
         params: crate::vector_index::VectorIndexParams {
             dim: DIM,
             nlist: 4,
+            sample_per_centroid: 64,
+
             total_bits: 7,
             metric: "L2".to_string(),
             rotator_type: "FhtKac".to_string(),

@@ -365,6 +365,9 @@ fn vector_config(dim: usize, nlist: usize) -> VectorIndexConfig {
         column_name: VECTOR_COLUMN.to_string(),
         dim,
         nlist,
+        sample_per_centroid: 64,
+        sample_per_centroid: 64,
+
         seed: SEED,
         ..Default::default()
     }

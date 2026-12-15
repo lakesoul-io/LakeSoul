@@ -63,7 +63,7 @@ table = catalog.create_table(
 - 表必须有主键，类型为 `Int64` 或 `UInt64`；
 - 每个向量列必须存在，Python SDK 要求类型为 `FixedSizeList<Float32>`；
 - 声明的 `dim` 必须与 `FixedSizeList` 长度一致；
-- `total_bits` 支持 `1`–`9`，`metric` 支持 `L2` / `IP`。
+- `total_bits` 支持 `1`–`9`，`sample_per_centroid` 支持 `1`–`4096`（默认 `64`），`metric` 支持 `L2` / `IP`。
 
 ```python
 schema = pa.schema([
@@ -135,7 +135,7 @@ table.write_daft(daft_df)       # Daft 写入：文本索引仍自动维护，�
 # 补建/增量构建：参数默认取表属性，显式参数覆盖
 table.build_vector_index(
     column=None,             # 向量列；None = 所有声明列
-    dim=None, nlist=None, total_bits=None,
+    dim=None, nlist=None, sample_per_centroid=None, total_bits=None,
     metric=None, rotator_type=None, seed=None, use_faster_config=None,
     partition_desc=None,     # "range=2024-01-01"，只构建单个分区
     partitions=None,         # 分区映射简写
@@ -154,7 +154,7 @@ table.rebuild_vector_index(
 - 数据分布明显漂移、召回下降；
 - 增量 delta 很多，索引打开/合并变慢；
 - 大量 upsert/delete 后 mutation 链变大；
-- 调整 `nlist` / `total_bits` / `metric` 后重新训练。
+- 调整 `nlist` / `sample_per_centroid` / `total_bits` / `metric` 后重新训练。
 
 重建期间查询服务不受影响：新 generation 原子发布，reader 在解析到新 commit 时切换；旧 generation 由 GC 回收。
 
@@ -748,6 +748,7 @@ Python 多列检索通过 Daft 的 `multi_vector_search` 或低层 `vector_searc
 | 向量列 | Python SDK 要求 `FixedSizeList<Float32>`；Rust/DataFusion 读取路径还接受 `List` / `LargeList` 浮点数组以及 `Float16` / `Float64` 的部分路径；exact 的 block 解码只支持固定长度向量列，变长/复杂类型回退 reader |
 | `dim` | 必须与 `FixedSizeList` 长度一致 |
 | `metric` | `L2`、`IP`（`INNERPRODUCT`）；cosine 不走索引 |
+| `sample_per_centroid` | `1`–`4096`，默认 `64`；k-means 每个 IVF centroid 的训练向量数；有效样本 `min(shard_rows, nlist × sample_per_centroid)`；shard 内全部向量仍会被索引 |
 | `total_bits` | `1`–`9` |
 | 索引模式 | exact（候选精确重排）与 index-only（量化距离，仅 L2） |
 

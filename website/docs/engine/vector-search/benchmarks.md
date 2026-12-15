@@ -85,7 +85,7 @@ Lowering glove's nprobe to 64/128 brings batch QPS back to 1679–1880/1298–14
 | Host | 16 vCPU / ~60 GiB / no swap | shared host |
 | Table format | Vortex, `hash_bucket_num=4`, primary key `id` | four parallel shards |
 | Index maintenance | automatic (`vector_index_columns` declared; no legacy policy property) | explicit `build_table_index(rebuild=True)` / full-table `rebuild_vector_index()` (publishes proof) before queries |
-| nlist / bits | see 2.2 (deep/glove nlist=1024, sift/gist nlist=256; bits=7) | build parameters |
+| nlist / bits / sample_per_centroid | see 2.2 (deep/glove nlist=1024, sift/gist nlist=256; bits=7; default sample_per_centroid=64) | build parameters |
 | nprobe | deep 32/64; sift 64; gist 64; glove 64/128/256/512 | one fixed nprobe per label |
 | top_k | 100 | all queries |
 | exact_overfetch | 1 | exact-rerank candidate multiplier |

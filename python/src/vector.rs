@@ -56,9 +56,9 @@ use uuid::Uuid;
 ///
 /// The Rust side is the single source of truth for parsing
 /// (``VectorIndexConfig::parse_json``). Each returned dict has keys:
-/// ``column``, ``dim``, ``nlist``, ``total_bits``, ``metric``,
-/// ``rotator_type``, ``seed``, ``use_faster_config``, ``rebuild_mode``,
-/// ``max_delta_ratio``.
+/// ``column``, ``dim``, ``nlist``, ``sample_per_centroid``, ``total_bits``,
+/// ``metric``, ``rotator_type``, ``seed``, ``use_faster_config``,
+/// ``rebuild_mode``, ``max_delta_ratio``.
 ///
 /// Args:
 ///     value: JSON (single object or array) from the ``vector_index_columns``
@@ -83,6 +83,7 @@ fn parse_vector_index_configs(py: Python<'_>, value: String) -> PyResult<Vec<Py<
         d.set_item("column", c.column_name)?;
         d.set_item("dim", c.dim)?;
         d.set_item("nlist", c.nlist)?;
+        d.set_item("sample_per_centroid", c.sample_per_centroid)?;
         d.set_item("total_bits", c.total_bits)?;
         d.set_item("metric", metric_str(c.metric))?;
         d.set_item("rotator_type", rotator_type_str(c.rotator_type))?;
@@ -133,6 +134,8 @@ fn rotator_type_str(rotator: RotatorType) -> &'static str {
 ///     vector_column: name of the vector column (FixedSizeList<Float32>)
 ///     dim: vector dimension
 ///     nlist: number of IVF clusters (default 256)
+///     sample_per_centroid: k-means training vectors per centroid (default 64);
+///         the reservoir keeps at most nlist * sample_per_centroid vectors
 ///     total_bits: RaBitQ total bits (default 7)
 ///     metric: distance metric, "L2" or "IP" (InnerProduct)
 ///     rotator_type: rotation type, "FhtKac" or "Matrix" (default "FhtKac")
@@ -154,6 +157,7 @@ fn rotator_type_str(rotator: RotatorType) -> &'static str {
     rotator_type = String::from("FhtKac"),
     seed = 42,
     use_faster_config = true,
+    sample_per_centroid = 64,
     rebuild_mode = String::from("auto"),
     max_delta_ratio = 1.0,
     shard_max_delta_ratio = 0.1,
@@ -172,6 +176,7 @@ fn build_shard_vector_index(
     rotator_type: String,
     seed: u64,
     use_faster_config: bool,
+    sample_per_centroid: usize,
     rebuild_mode: String,
     max_delta_ratio: f64,
     shard_max_delta_ratio: f64,
@@ -189,6 +194,7 @@ fn build_shard_vector_index(
         rotator_type,
         seed,
         use_faster_config,
+        sample_per_centroid,
         false,
         rebuild_mode,
         max_delta_ratio,
@@ -221,6 +227,7 @@ fn build_shard_vector_index(
     rotator_type = String::from("FhtKac"),
     seed = 42,
     use_faster_config = true,
+    sample_per_centroid = 64,
     rebuild_mode = String::from("auto"),
     max_delta_ratio = 1.0,
     shard_max_delta_ratio = 0.1,
@@ -239,6 +246,7 @@ fn rebuild_shard_vector_index(
     rotator_type: String,
     seed: u64,
     use_faster_config: bool,
+    sample_per_centroid: usize,
     rebuild_mode: String,
     max_delta_ratio: f64,
     shard_max_delta_ratio: f64,
@@ -256,6 +264,7 @@ fn rebuild_shard_vector_index(
         rotator_type,
         seed,
         use_faster_config,
+        sample_per_centroid,
         true,
         rebuild_mode,
         max_delta_ratio,
@@ -529,6 +538,7 @@ fn run_shard_vector_index(
     rotator_type: String,
     seed: u64,
     use_faster_config: bool,
+    sample_per_centroid: usize,
     force_rebuild: bool,
     rebuild_mode: String,
     max_delta_ratio: f64,
@@ -558,10 +568,18 @@ fn run_shard_vector_index(
         }
     };
 
+    if !(1..=lakesoul_vector::config::MAX_SAMPLE_PER_CENTROID).contains(&sample_per_centroid) {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+            "sample_per_centroid must be in 1..={} (got {sample_per_centroid})",
+            lakesoul_vector::config::MAX_SAMPLE_PER_CENTROID
+        )));
+    }
+
     let config = VectorIndexConfig {
         column_name: vector_column,
         dim,
         nlist,
+        sample_per_centroid,
         total_bits,
         metric,
         rotator_type,

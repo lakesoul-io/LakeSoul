@@ -543,6 +543,7 @@ def test_recreate_vector_index_preserves_configuration(tmp_path) -> None:
                     "rotator_type": "Matrix",
                     "seed": 7,
                     "use_faster_config": False,
+                    "sample_per_centroid": 128,
                 }
             ],
         )
@@ -573,13 +574,20 @@ def test_recreate_vector_index_preserves_configuration(tmp_path) -> None:
         assert preserved["seed"] == 7, preserved
         assert preserved["use_faster_config"] is False, preserved
         assert preserved["nlist"] == before["nlist"], preserved
+        assert preserved["sample_per_centroid"] == 128, preserved
 
         table.recreate_vector_index(
-            column="vec", dim=dim, nlist=8, metric="L2", total_bits=7
+            column="vec",
+            dim=dim,
+            nlist=8,
+            metric="L2",
+            total_bits=7,
+            sample_per_centroid=256,
         )
         overridden = table._vector_configs()[0]
         assert overridden["metric"] == "L2", overridden
         assert overridden["total_bits"] == 7, overridden
+        assert overridden["sample_per_centroid"] == 256, overridden
     finally:
         cat.drop_table(name, if_exists=True)
         shutil.rmtree(path, ignore_errors=True)
@@ -634,6 +642,96 @@ def test_create_table_rejects_matrix_rotator_with_unaligned_dim(tmp_path) -> Non
                 ],
             )
         _assert_not_created(cat, name)
+    finally:
+        cat.drop_table(name, if_exists=True)
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_create_table_sample_per_centroid_default_and_custom(tmp_path) -> None:
+    """sample_per_centroid defaults to 64 and is accepted in declarations."""
+    cat = _catalog()
+    default_name = "vec_val_sample_default_" + uuid4().hex[:8]
+    custom_name = "vec_val_sample_custom_" + uuid4().hex[:8]
+    default_path = str(tmp_path / default_name)
+    custom_path = str(tmp_path / custom_name)
+    try:
+        default_table = cat.create_table(
+            default_name,
+            path=default_path,
+            schema=_table_schema(),
+            primary_keys=["id"],
+            vector_index=[{"column": "vec", "dim": DIM, "nlist": 2}],
+        )
+        assert default_table._vector_configs()[0]["sample_per_centroid"] == 64
+
+        custom_table = cat.create_table(
+            custom_name,
+            path=custom_path,
+            schema=_table_schema(),
+            primary_keys=["id"],
+            vector_index=[
+                {
+                    "column": "vec",
+                    "dim": DIM,
+                    "nlist": 2,
+                    "sample_per_centroid": 128,
+                }
+            ],
+        )
+        assert custom_table._vector_configs()[0]["sample_per_centroid"] == 128
+    finally:
+        cat.drop_table(default_name, if_exists=True)
+        cat.drop_table(custom_name, if_exists=True)
+        shutil.rmtree(default_path, ignore_errors=True)
+        shutil.rmtree(custom_path, ignore_errors=True)
+
+
+@pytest.mark.parametrize("value", [0, 4097])
+def test_create_table_rejects_bad_sample_per_centroid(tmp_path, value: int) -> None:
+    """sample_per_centroid must be in 1..=4096."""
+    cat = _catalog()
+    name = "vec_val_bad_sample_" + uuid4().hex[:8]
+    path = str(tmp_path / name)
+    try:
+        with pytest.raises(ValueError, match="sample_per_centroid"):
+            cat.create_table(
+                name,
+                path=path,
+                schema=_table_schema(),
+                primary_keys=["id"],
+                vector_index=[
+                    {
+                        "column": "vec",
+                        "dim": DIM,
+                        "nlist": 2,
+                        "sample_per_centroid": value,
+                    }
+                ],
+            )
+        _assert_not_created(cat, name)
+    finally:
+        cat.drop_table(name, if_exists=True)
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def test_build_vector_index_accepts_sample_per_centroid_override(tmp_path) -> None:
+    """The explicit build override reaches the native shard builder."""
+    cat = _catalog()
+    name = "vec_val_build_sample_" + uuid4().hex[:8]
+    path = str(tmp_path / name)
+    try:
+        table = cat.create_table(
+            name,
+            path=path,
+            schema=_table_schema(),
+            primary_keys=["id"],
+            vector_index=[{"column": "vec", "dim": DIM, "nlist": 2}],
+        )
+        table.write_arrow(_random_vectors_table(32), format="parquet")
+        result = table.build_vector_index(column="vec", sample_per_centroid=128)
+        assert result["status"] == "ok", result
+        # The override is one-shot; the table declaration keeps its default.
+        assert table._vector_configs()[0]["sample_per_centroid"] == 64
     finally:
         cat.drop_table(name, if_exists=True)
         shutil.rmtree(path, ignore_errors=True)

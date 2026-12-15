@@ -361,7 +361,7 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
 ```
 
 - mutation 链由写入侧记录，**局部合并不会清空它**，只有重训会清空；
-- 触发后：重跑 k-means → 新 generation → 原子切换 → 应用 mutation → 清空链 → 重布局对象；
+- 触发后：重跑 k-means → 新 generation → 原子切换 → 应用 mutation → 清空链 → 重布局对象；k-means 训练样本量由索引的 `sample_per_centroid` 决定（默认 64，见 [IVF 构建](ivf-rabitq-build.md)）；
 - 节奏随**变更比例**而非绝对行数：10 万行每轮变更 2%，约 4~5 轮触发一次；
 - 1000 轮 SIFT 长跑（10 万 → 60 万行）实测共 **46 次重训**，约每 21 轮一次。
 

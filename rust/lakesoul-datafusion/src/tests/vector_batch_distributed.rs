@@ -514,6 +514,8 @@ async fn seed(
         params: crate::vector_index::VectorIndexParams {
             dim: 8,
             nlist: 4,
+            sample_per_centroid: 64,
+
             total_bits: 7,
             metric: metric.into(),
             rotator_type: "FhtKac".into(),

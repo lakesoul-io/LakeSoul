@@ -286,6 +286,8 @@ fn index_failure_is_not_reported_as_a_commit_failure() {
         params: VectorIndexParams {
             dim: 4,
             nlist: 4,
+            sample_per_centroid: 64,
+
             total_bits: 7,
             metric: "not-a-metric".to_string(),
             rotator_type: "FhtKac".to_string(),

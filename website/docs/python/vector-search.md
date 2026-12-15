@@ -32,7 +32,12 @@ table = catalog.create_table(
     path="s3://bucket/path/doc_embeddings",
     schema=schema,
     primary_keys=["id"],
-    vector_index=[{"column": "vec", "dim": 768, "metric": "L2"}],
+    vector_index=[{
+        "column": "vec",
+        "dim": 768,
+        "metric": "L2",
+        "sample_per_centroid": 64,  # optional; default 64, 128/256 for high-dim or recall
+    }],
 )
 
 table.write_arrow(rows)          # commits data; the worker or an explicit build publishes the vector index
@@ -42,7 +47,10 @@ print(hits.to_pydict())
 ```
 
 - `create_table(..., vector_index=[...])` stores the configuration in the
-  `vector_index_columns` property. Background maintenance is automatic: the
+  `vector_index_columns` property and accepts the build parameters in
+  [configuration](../engine/vector-search/configuration.md), including
+  `sample_per_centroid` (default 64 training vectors per IVF centroid; raise to
+  128/256 for high-dimensional or recall-sensitive shards). Background maintenance is automatic: the
   write path commits only native LakeSoul data and a `lakesoul index_maintenance`
   worker publishes the index asynchronously (queries fall back to an exact scan
   until the source proof is ready). In RBAC deployments the worker and explicit

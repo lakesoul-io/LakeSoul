@@ -22,6 +22,7 @@ Every entry of `vector_index=` / `vector_index_columns` supports the following f
 | `column` | required | Vector column name |
 | `dim` | required | Vector dimension; must match the `FixedSizeList` length |
 | `nlist` | `256` | Number of IVF clusters; clamped to `min(nlist, N)` in practice |
+| `sample_per_centroid` | `64` | k-means training vectors per IVF centroid (`1`–`4096`); effective sample is `min(shard_rows, nlist × sample_per_centroid)` |
 | `total_bits` | `7` | Total bits for RaBitQ, supports `1`–`9` |
 | `metric` | `L2` | Distance metric: `L2` or `IP` (inner product) |
 | `rotator_type` | `FhtKac` | Rotation method: `FhtKac` or `Matrix` |
@@ -37,6 +38,7 @@ Every entry of `vector_index=` / `vector_index_columns` supports the following f
 Tuning rules of thumb:
 
 - `nlist`: about `sqrt(rows)` per bucket; ~256–512 for 100k rows and ~1024–4096 for 1M rows. Larger values make clusters finer and builds slower, and require a larger `nprobe` to cover.
+- `sample_per_centroid`: training vectors per centroid (default `64`). Only the reservoir used to train centroids is sampled; every shard row is still quantized and indexed. Small shards automatically use all rows, so this does not need per-shard sizing. Raise to `128`/`256` when high-dimensional data or recall is under target (build memory and k-means time grow with `nlist × sample_per_centroid × dim`).
 - `total_bits`: `7` (default) gives the best recall and the largest index; `3` / `1` save space/bandwidth at the cost of recall.
 - `metric`: must match the query; cosine requires normalizing values at write time and then using IP.
 - `hash_bucket_num` (table creation option): 4–16 for parallel builds on large tables, 1–2 for small tables; it is not a field of the index JSON.
@@ -80,6 +82,7 @@ catalog.create_table(
         "column": "embedding",
         "dim": 768,
         "nlist": 1024,
+        "sample_per_centroid": 64,       # optional; default 64, 128/256 for high-dim or recall
         "max_delta_ratio": 1.0,          # cluster-level drift (fallback only)
         "shard_max_delta_ratio": 0.1,    # shard-level uniform drift (0 disables)
     }],

@@ -57,6 +57,7 @@ table = catalog.create_table(
         "column": "embedding",
         "dim": 8,
         "nlist": 2,             # 示例很小；生产按 rows 调大（如 256/1024）
+        "sample_per_centroid": 64,  # 可选；默认 64，高维/召回优先可调 128/256
         "total_bits": 7,
         "metric": "L2",         # L2 或 IP
         "shard_max_delta_ratio": 0.1,  # shard 级比例重训阈值
@@ -294,7 +295,7 @@ catalog = LakeSoulCatalog.from_env(namespace="default", object_store_options=OPT
 ## 10. 下一步
 
 - [API 参考](api.md)：Python/SQL/pgwire/Rust 完整接口、删除/GC/读租约语义；
-- [配置](configuration.md)：nlist/bits、L1/L2 缓存、worker 参数；
+- [配置](configuration.md)：nlist/bits/sample_per_centroid、L1/L2 缓存、worker 参数；
 - [架构与缓存](architecture.md)、[缓存设计](cache-design.md)：索引如何工作、两级缓存如何调优；
 - [Upsert 与 Compaction](upsert-compaction.md)：同代合并（局部折叠 / 有界 encoded-run 替换）、generation 重训、GC 细节；
 - [性能基准](benchmarks.md)：四数据集 p50/p90/p99/QPS 与 nprobe 取舍。

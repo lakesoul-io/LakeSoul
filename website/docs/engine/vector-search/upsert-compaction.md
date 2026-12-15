@@ -367,7 +367,7 @@ keys changed since the last retrain / live keys > shard_max_delta_ratio   (defau
 ```
 
 - The mutation chain is recorded by the write path, **local folding does not clear it** — only a retrain does;
-- When triggered: re-run k-means → new generation → atomic switch → apply mutations → clear the chain → reset the object layout;
+- When triggered: re-run k-means → new generation → atomic switch → apply mutations → clear the chain → reset the object layout; the k-means reservoir is sized by the index's `sample_per_centroid` (default 64; see [IVF build](ivf-rabitq-build.md));
 - The cadence scales with the **change ratio**, not absolute rows: 100k rows with 2% changed per round retrain about every 4–5 rounds;
 - In the 1000-round SIFT run (100k → 600k rows) this fired **46 times**, roughly every 21 rounds.
 

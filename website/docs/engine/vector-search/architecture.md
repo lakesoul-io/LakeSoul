@@ -350,6 +350,7 @@ In-process cache hit statistics (hits/misses/evictions) are exposed via metrics;
 
 ### 8.2 Index parameters
 
+- `sample_per_centroid`: training vectors per IVF centroid (default 64); the effective reservoir is `min(shard_rows, nlist × sample_per_centroid)`. Raise to 128/256 for high-dimensional or recall-sensitive shards; unlike a fixed per-shard sample size, this scales with nlist and still works when shard row counts are unknown.
 - `total_bits`: 1 bit is fastest but has low recall; 3 is the space/recall knee; 7 is the production default; 8/9 have diminishing returns and a larger index (Deep 9 bit 1.8GB exceeds L2).
 - `nprobe`: the main recall knob. GloVe 512, SIFT 64, GIST 64, Deep 32 can serve as starting points; batch scenarios can trade a smaller nprobe for throughput.
 - `exact`: enable when higher recall is needed; the row lookup makes a single query about 48–57ms, 3–10× that of index-only.

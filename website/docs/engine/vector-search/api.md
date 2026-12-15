@@ -67,7 +67,7 @@ Validation at table creation:
 - The table must have a primary key, of type `Int64` or `UInt64`;
 - Every vector column must exist, and the Python SDK requires type `FixedSizeList<Float32>`;
 - The declared `dim` must match the `FixedSizeList` length;
-- `total_bits` supports `1`–`9`, and `metric` supports `L2` / `IP`.
+- `total_bits` supports `1`–`9`, `sample_per_centroid` supports `1`–`4096` (default `64`), and `metric` supports `L2` / `IP`.
 
 ```python
 schema = pa.schema([
@@ -139,7 +139,7 @@ table.write_daft(daft_df)       # Daft write: text indexes are still maintained 
 # Backfill/incremental build: parameters default to table properties, explicit arguments override
 table.build_vector_index(
     column=None,             # vector column; None = all declared columns
-    dim=None, nlist=None, total_bits=None,
+    dim=None, nlist=None, sample_per_centroid=None, total_bits=None,
     metric=None, rotator_type=None, seed=None, use_faster_config=None,
     partition_desc=None,     # "range=2024-01-01", build a single partition only
     partitions=None,         # partition map shorthand
@@ -158,7 +158,7 @@ table.rebuild_vector_index(
 - obvious data-distribution drift with dropping recall;
 - many incremental deltas making index open/merge slow;
 - a mutation chain that grew large after many upserts/deletes;
-- retraining after changing `nlist` / `total_bits` / `metric`.
+- retraining after changing `nlist` / `sample_per_centroid` / `total_bits` / `metric`.
 
 Queries are unaffected during a rebuild: the new generation is published atomically and readers switch when they resolve the new commit; the old generation is reclaimed by GC.
 
@@ -752,6 +752,7 @@ Index directory:
 | Vector column | The Python SDK requires `FixedSizeList<Float32>`; the Rust/DataFusion read path also accepts `List` / `LargeList` floating-point arrays and some paths for `Float16` / `Float64`; exact block decoding supports fixed-size vector columns only, variable-length/complex types fall back to the reader |
 | `dim` | Must match the `FixedSizeList` length |
 | `metric` | `L2`, `IP` (`INNERPRODUCT`); cosine does not use the index |
+| `sample_per_centroid` | `1`–`4096`, default `64`; k-means training vectors per IVF centroid; effective sample `min(shard_rows, nlist × sample_per_centroid)`; every shard row is still indexed |
 | `total_bits` | `1`–`9` |
 | Index mode | exact (exact rerank of candidates) and index-only (quantized distance, L2 only) |
 

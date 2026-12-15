@@ -124,6 +124,8 @@ async fn test_glove_e2e_build_and_search() {
         column_name: "vec".to_string(),
         dim: DIM,
         nlist: 32,
+        sample_per_centroid: 64,
+
         total_bits: 7,
         metric: Metric::L2,
         rotator_type: lakesoul_vector::RotatorType::FhtKacRotator,
@@ -241,6 +243,8 @@ async fn test_build_and_list_files() {
         column_name: "vec".to_string(),
         dim: DIM,
         nlist: 4,
+        sample_per_centroid: 64,
+
         total_bits: 7,
         metric: Metric::L2,
         rotator_type: lakesoul_vector::RotatorType::FhtKacRotator,
@@ -357,6 +361,8 @@ async fn test_reader_with_vector_search() {
         column_name: vec_col.to_string(),
         dim,
         nlist: 8,
+        sample_per_centroid: 64,
+
         total_bits: 7,
         metric: Metric::L2,
         rotator_type: lakesoul_vector::RotatorType::FhtKacRotator,
@@ -518,6 +524,8 @@ async fn test_reader_exposes_index_distance_column() {
         column_name: vec_col.to_string(),
         dim,
         nlist: 8,
+        sample_per_centroid: 64,
+
         total_bits: 7,
         metric: Metric::L2,
         rotator_type: lakesoul_vector::RotatorType::FhtKacRotator,
@@ -721,6 +729,8 @@ async fn test_reader_fuses_multiple_vector_columns() {
             column_name: column.to_string(),
             dim,
             nlist: 4,
+            sample_per_centroid: 64,
+
             total_bits: 7,
             metric: Metric::L2,
             rotator_type: lakesoul_vector::RotatorType::FhtKacRotator,
@@ -932,6 +942,8 @@ async fn test_reader_searches_files_the_index_does_not_cover() {
         column_name: vec_col.to_string(),
         dim,
         nlist: 4,
+        sample_per_centroid: 64,
+
         total_bits: 7,
         metric: Metric::L2,
         rotator_type: lakesoul_vector::RotatorType::FhtKacRotator,
@@ -1094,6 +1106,8 @@ async fn test_tail_skips_uncovered_files_without_the_vector_column() {
         column_name: vec_col.to_string(),
         dim,
         nlist: 2,
+        sample_per_centroid: 64,
+
         total_bits: 7,
         metric: Metric::L2,
         rotator_type: lakesoul_vector::RotatorType::FhtKacRotator,
@@ -1304,6 +1318,8 @@ async fn test_reader_applies_delete_and_upsert_mutations() {
         column_name: vec_col.to_string(),
         dim,
         nlist: 4,
+        sample_per_centroid: 64,
+
         total_bits: 7,
         metric: Metric::L2,
         rotator_type: lakesoul_vector::RotatorType::FhtKacRotator,

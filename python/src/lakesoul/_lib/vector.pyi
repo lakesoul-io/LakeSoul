@@ -9,6 +9,7 @@ class VectorIndexConfig(TypedDict):
     column: str
     dim: int
     nlist: int
+    sample_per_centroid: int
     total_bits: int
     metric: str
     rotator_type: str
@@ -30,6 +31,7 @@ def build_shard_vector_index(
     rotator_type: str = "FhtKac",
     seed: int = 42,
     use_faster_config: bool = True,
+    sample_per_centroid: int = 64,
     rebuild_mode: str = "auto",
     max_delta_ratio: float = 1.0,
     shard_max_delta_ratio: float = 0.1,
@@ -47,6 +49,7 @@ def rebuild_shard_vector_index(
     rotator_type: str = "FhtKac",
     seed: int = 42,
     use_faster_config: bool = True,
+    sample_per_centroid: int = 64,
     rebuild_mode: str = "auto",
     max_delta_ratio: float = 1.0,
     shard_max_delta_ratio: float = 0.1,

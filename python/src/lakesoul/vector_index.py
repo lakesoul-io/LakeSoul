@@ -76,6 +76,7 @@ def _build_shard(
         vector_column=config["column"],
         dim=config["dim"],
         nlist=config.get("nlist", 256),
+        sample_per_centroid=int(config.get("sample_per_centroid", 64)),
         total_bits=config.get("total_bits", 7),
         metric=config.get("metric", "L2"),
         rotator_type=config.get("rotator_type", "FhtKac"),
@@ -140,11 +141,13 @@ def _vector_config(
     rotator_type: str,
     seed: int,
     use_faster_config: bool,
+    sample_per_centroid: int = 64,
 ) -> dict[str, Any]:
     return {
         "column": vector_column,
         "dim": dim,
         "nlist": nlist,
+        "sample_per_centroid": sample_per_centroid,
         "total_bits": total_bits,
         "metric": metric,
         "rotator_type": rotator_type,
@@ -172,6 +175,7 @@ def build_partition_vector_index(
     use_faster_config: bool = True,
     store_config: dict[str, Any] | None = None,
     rebuild: bool = False,
+    sample_per_centroid: int = 64,
 ) -> dict[str, Any]:
     """Build (or update, or rebuild) the vector index for a single partition
     of a table.
@@ -190,6 +194,8 @@ def build_partition_vector_index(
         vector_column: Name of the vector column in the Arrow schema.
         dim: Vector dimension.
         nlist: Number of IVF clusters (default 256).
+        sample_per_centroid: k-means training vectors per centroid (default 64);
+            the reservoir keeps at most ``nlist * sample_per_centroid`` vectors.
         total_bits: RaBitQ total bits (default 7).
         metric: Distance metric, ``"L2"`` or ``"IP"`` (InnerProduct).
         rotator_type: Rotation type, ``"FhtKac"`` or ``"Matrix"``.
@@ -234,6 +240,7 @@ def build_partition_vector_index(
             rotator_type,
             seed,
             use_faster_config,
+            sample_per_centroid=sample_per_centroid,
         ),
         store_config=store_config,
         rebuild=rebuild,
@@ -254,6 +261,7 @@ def build_table_vector_index(
     use_faster_config: bool = True,
     store_config: dict[str, Any] | None = None,
     rebuild: bool = False,
+    sample_per_centroid: int = 64,
 ) -> dict[str, Any]:
     """Build (or rebuild) vector index for ALL partitions of a table.
 
@@ -278,6 +286,7 @@ def build_table_vector_index(
                 rotator_type,
                 seed,
                 use_faster_config,
+                sample_per_centroid=sample_per_centroid,
             )
         ],
         store_config=store_config,

@@ -57,6 +57,7 @@ table = catalog.create_table(
         "column": "embedding",
         "dim": 8,
         "nlist": 2,             # tiny for the example; production uses e.g. 256/1024
+        "sample_per_centroid": 64,  # optional; default 64; 128/256 for high-dim or recall
         "total_bits": 7,
         "metric": "L2",         # L2 or IP
         "shard_max_delta_ratio": 0.1,  # shard-level retrain threshold
@@ -301,7 +302,7 @@ The index and data use the same bucket and credentials; readers and builders mus
 ## 10. Next steps
 
 - [API reference](api.md): Python/SQL/pgwire/Rust interfaces, drop/GC/read-lease semantics;
-- [Configuration](configuration.md): nlist/bits, L1/L2 caches, worker settings;
+- [Configuration](configuration.md): nlist/bits/sample_per_centroid, L1/L2 caches, worker settings;
 - [Architecture and cache](architecture.md), [Cache design](cache-design.md): how the index works and how to tune the caches;
 - [Upsert and Compaction](upsert-compaction.md): same-generation consolidation (bounded encoded-run replacement, local-fold fallback), generation retraining, GC details;
 - [Benchmarks](benchmarks.md): four-dataset p50/p90/p99/QPS and nprobe trade-offs.

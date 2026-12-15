@@ -360,6 +360,7 @@ LAKESOUL_VECTOR_MEMORY_BYTES
 
 ### 8.2 索引参数
 
+- `sample_per_centroid`：每个 IVF centroid 的训练向量数（默认 64）；有效 reservoir 为 `min(shard_rows, nlist × sample_per_centroid)`。高维或召回敏感 shard 可调到 128/256；它随 nlist 缩放、不是按 shard 固定的采样行数，因此不知道 shard 行数时也能用。
 - `total_bits`：1 bit 最快但 recall 低；3 是空间/召回拐点；7 为生产默认；8/9 收益递减、索引更大（Deep 9 bit 1.8GB 超过 L2）。
 - `nprobe`：recall 主旋钮。GloVe 512、SIFT 64、GIST 64、Deep 32 可作为起点；batch 场景可用更小 nprobe 换吞吐。
 - `exact`：需要更高 recall 时开启；回表使单查约 48–57ms，是 index-only 的 3–10 倍。

@@ -131,6 +131,8 @@ fn config() -> VectorIndexConfig {
         column_name: "vec".into(),
         dim: DIM,
         nlist: 1,
+        sample_per_centroid: 64,
+
         total_bits: 7,
         metric: Metric::L2,
         rotator_type: RotatorType::FhtKacRotator,

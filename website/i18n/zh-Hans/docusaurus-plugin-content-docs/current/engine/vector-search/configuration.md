@@ -22,6 +22,7 @@ SPDX-License-Identifier: Apache-2.0
 | `column` | 必填 | 向量列名 |
 | `dim` | 必填 | 向量维度，必须与 `FixedSizeList` 长度一致 |
 | `nlist` | `256` | IVF cluster 数；实际会被 clamp 到 `min(nlist, N)` |
+| `sample_per_centroid` | `64` | k-means 每个 centroid 的训练向量数（`1`–`4096`）；有效样本 `min(shard_rows, nlist × sample_per_centroid)` |
 | `total_bits` | `7` | RaBitQ 总位数，支持 `1`–`9` |
 | `metric` | `L2` | 距离度量：`L2` 或 `IP`（内积） |
 | `rotator_type` | `FhtKac` | 旋转方式：`FhtKac` 或 `Matrix` |
@@ -37,6 +38,7 @@ SPDX-License-Identifier: Apache-2.0
 参数调优经验：
 
 - `nlist`：每 bucket 约 `sqrt(rows)`；10 万行约 256–512，100 万行约 1024–4096。越大 cluster 越细、构建越慢，需要更大的 `nprobe` 才能覆盖。
+- `sample_per_centroid`：每个 centroid 的训练向量数（默认 `64`）。只采样训练 centroid 的 reservoir，shard 内所有向量仍会全部量化并写入索引；小 shard 自动全量训练，不需要按 shard 行数配置。高维或召回不足时可调到 `128`/`256`（构建内存和 k-means 时间随 `nlist × sample_per_centroid × dim` 增长）。
 - `total_bits`：`7`（默认）召回最好、索引最大；`3` / `1` 更省空间/带宽，召回下降。
 - `metric`：必须与查询一致；cosine 需要写入时归一化后使用 IP。
 - `hash_bucket_num`（建表选项）：大表 4–16 并行构建，小表 1–2；不是索引 JSON 的字段。
@@ -65,6 +67,7 @@ catalog.create_table(
         "column": "embedding",
         "dim": 768,
         "nlist": 1024,
+        "sample_per_centroid": 64,       # 可选；默认 64，高维/召回优先可调 128/256
         "max_delta_ratio": 1.0,          # cluster 级漂移（仅回退路径）
         "shard_max_delta_ratio": 0.1,    # shard 级均匀漂移（0 关闭）
     }],

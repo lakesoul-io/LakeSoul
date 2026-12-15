@@ -2018,6 +2018,7 @@ class LakeSoulTable:
         rotator_type: str | None = None,
         seed: int | None = None,
         use_faster_config: bool | None = None,
+        sample_per_centroid: int | None = None,
         partition_desc: str | None = None,
         partitions: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
@@ -2035,6 +2036,10 @@ class LakeSoulTable:
             rotator_type: Rotation type, ``"FhtKac"`` or ``"Matrix"``.
             seed: Random seed.
             use_faster_config: Enable fast quantization.
+            sample_per_centroid: k-means training vectors per IVF centroid
+                (default 64). The reservoir keeps at most
+                ``nlist * sample_per_centroid`` vectors; every shard row is
+                still quantized and indexed.
             partition_desc: Build index for a single partition, e.g.
                 ``"range=2024-01-01"``.  When omitted, builds for all
                 partitions.
@@ -2060,6 +2065,7 @@ class LakeSoulTable:
                 "rotator_type": rotator_type,
                 "seed": seed,
                 "use_faster_config": use_faster_config,
+                "sample_per_centroid": sample_per_centroid,
             },
         )
         self._require_vector_dim(config)
@@ -2219,6 +2225,7 @@ class LakeSoulTable:
         rotator_type: str | None = None,
         seed: int | None = None,
         use_faster_config: bool | None = None,
+        sample_per_centroid: int | None = None,
         partition_desc: str | None = None,
         partitions: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
@@ -2245,6 +2252,9 @@ class LakeSoulTable:
             "seed": int(keep(seed, "seed", 42)),
             "use_faster_config": bool(
                 keep(use_faster_config, "use_faster_config", True)
+            ),
+            "sample_per_centroid": int(
+                keep(sample_per_centroid, "sample_per_centroid", 64)
             ),
         }
         if "rebuild_mode" in existing:
@@ -3281,6 +3291,16 @@ def _validate_vector_index_configs(
             raise ValueError(
                 f"vector index column '{column}': total_bits must be in 1..=9 "
                 f"(got {cfg.get('total_bits')})"
+            )
+        sample_per_centroid = cfg.get("sample_per_centroid", 64)
+        if (
+            isinstance(sample_per_centroid, bool)
+            or not isinstance(sample_per_centroid, int)
+            or not 1 <= sample_per_centroid <= 4096
+        ):
+            raise ValueError(
+                f"vector index column '{column}': sample_per_centroid must be "
+                f"in 1..=4096 (got {cfg.get('sample_per_centroid')!r})"
             )
         rotator = str(cfg.get("rotator_type", "FhtKac")).upper()
         if rotator not in ("FHTKAC", "FHT", "MATRIX"):

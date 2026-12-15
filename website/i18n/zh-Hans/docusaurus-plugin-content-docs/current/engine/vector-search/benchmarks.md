@@ -85,7 +85,7 @@ SPDX-License-Identifier: Apache-2.0
 | 机器 | 16 vCPU / ~60 GiB / 无 swap | 非独占宿主机 |
 | 表格式 | Vortex，`hash_bucket_num=4`，主键 `id` | 4 个 shard 并行单元 |
 | 索引维护 | 自动（声明 `vector_index_columns` 即可，无旧策略属性） | 查询前显式 `build_table_index(rebuild=True)` / 全表 `rebuild_vector_index()`（发布 proof） |
-| nlist / bits | 见 2.2（deep/glove nlist=1024，sift/gist nlist=256；bits=7） | 构建参数 |
+| nlist / bits / sample_per_centroid | 见 2.2（deep/glove nlist=1024，sift/gist nlist=256；bits=7；sample_per_centroid 默认 64） | 构建参数 |
 | nprobe | deep 32/64；sift 64；gist 64；glove 64/128/256/512 | 每个 label 固定一个 nprobe |
 | top_k | 100 | 所有查询 |
 | exact_overfetch | 1 | exact rerank 的候选倍数 |

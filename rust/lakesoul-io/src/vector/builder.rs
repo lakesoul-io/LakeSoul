@@ -610,16 +610,19 @@ impl VectorShardIndexBuilder {
                         .map_err(|e| RabitqError::Io(format!("key layout: {e}")))?;
                 let key_codec = KeyCodec::new(layout)
                     .map_err(|e| RabitqError::Io(format!("key codec: {e}")))?;
-                builder = Some(IvfRabitqBuilder::new(
-                    dim,
-                    nlist,
-                    self.config.total_bits,
-                    self.config.metric,
-                    self.config.rotator_type,
-                    self.config.seed,
-                    self.config.use_faster_config,
-                    key_codec.kind_hash(),
-                ));
+                builder = Some(
+                    IvfRabitqBuilder::new(
+                        dim,
+                        nlist,
+                        self.config.total_bits,
+                        self.config.metric,
+                        self.config.rotator_type,
+                        self.config.seed,
+                        self.config.use_faster_config,
+                        key_codec.kind_hash(),
+                    )
+                    .with_sample_per_centroid(self.config.sample_per_centroid),
+                );
                 codec = Some(key_codec);
             }
             let extracted = self
@@ -797,7 +800,8 @@ impl VectorShardIndexBuilder {
             self.config.seed,
             self.config.use_faster_config,
             key_kind,
-        );
+        )
+        .with_sample_per_centroid(self.config.sample_per_centroid);
         for batch in &all_batches {
             builder.insert_batch(batch.clone())?;
         }
@@ -1201,6 +1205,8 @@ mod tests {
                 column_name: "vec".into(),
                 dim: 2,
                 nlist: 1,
+                sample_per_centroid: 64,
+
                 ..Default::default()
             },
             vec!["/table/compactdir2/p=1/part-new_0.vortex".into()],
@@ -1271,6 +1277,8 @@ mod tests {
                 column_name: "vec".into(),
                 dim: 2,
                 nlist: 1,
+                sample_per_centroid: 64,
+
                 ..Default::default()
             },
             outputs.into_iter().map(|out| out.file_path).collect(),
@@ -1338,6 +1346,8 @@ mod tests {
                 column_name: "vec".to_string(),
                 dim: dim as usize,
                 nlist: 2,
+                sample_per_centroid: 64,
+
                 total_bits: 7,
                 metric: Metric::L2,
                 rotator_type: RotatorType::FhtKacRotator,

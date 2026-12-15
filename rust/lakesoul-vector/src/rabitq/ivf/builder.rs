@@ -255,7 +255,8 @@ impl IvfRabitqBuilder {
         key_kind: u64,
     ) -> Self {
         let rotator = DynamicRotator::new(dim, rotator_type, seed);
-        let reservoir_capacity = nlist * 64;
+        let reservoir_capacity =
+            nlist.saturating_mul(crate::config::DEFAULT_SAMPLE_PER_CENTROID);
         Self {
             chunk_flush: None,
             state: BuilderState::Fresh {
@@ -275,6 +276,33 @@ impl IvfRabitqBuilder {
                 reservoir_seen: 0,
             },
         }
+    }
+
+    /// Override how many training vectors each centroid receives.
+    ///
+    /// In fresh mode the reservoir keeps at most
+    /// `nlist * sample_per_centroid` vectors for k-means; every source vector
+    /// is still streamed and quantised in pass 2. Call this before inserting
+    /// any vectors (the configured value is already validated by
+    /// `VectorIndexConfig`).
+    pub fn with_sample_per_centroid(mut self, sample_per_centroid: usize) -> Self {
+        let sample = sample_per_centroid.max(1);
+        if let BuilderState::Fresh {
+            dim,
+            nlist,
+            reservoir,
+            reservoir_capacity,
+            reservoir_count,
+            ..
+        } = &mut self.state
+        {
+            let capacity = nlist.saturating_mul(sample);
+            if *reservoir_count == 0 {
+                *reservoir = Vec::with_capacity(capacity.saturating_mul(*dim));
+            }
+            *reservoir_capacity = capacity;
+        }
+        self
     }
 
     /// Load an existing index from its resolved header and segment list.
@@ -1150,6 +1178,86 @@ mod upload_scheduler_tests {
         });
         let error = collect_segment_writes(writes).await.unwrap_err();
         assert_eq!(error.to_string(), "I/O error: cluster 0 failed");
+    }
+}
+
+#[cfg(test)]
+mod sample_per_centroid_tests {
+    use super::*;
+    use crate::rabitq::key::IndexKey;
+
+    fn builder(nlist: usize, sample_per_centroid: usize) -> IvfRabitqBuilder {
+        IvfRabitqBuilder::new(
+            4,
+            nlist,
+            7,
+            Metric::L2,
+            RotatorType::FhtKacRotator,
+            42,
+            true,
+            0,
+        )
+        .with_sample_per_centroid(sample_per_centroid)
+    }
+
+    fn reservoir_stats(builder: &IvfRabitqBuilder) -> (usize, usize, usize) {
+        match &builder.state {
+            BuilderState::Fresh {
+                reservoir_capacity,
+                reservoir_count,
+                reservoir_seen,
+                ..
+            } => (*reservoir_capacity, *reservoir_count, *reservoir_seen),
+            _ => panic!("expected a fresh builder"),
+        }
+    }
+
+    #[test]
+    fn default_capacity_is_nlist_times_64() {
+        let builder = IvfRabitqBuilder::new(
+            4,
+            8,
+            7,
+            Metric::L2,
+            RotatorType::FhtKacRotator,
+            42,
+            true,
+            0,
+        );
+        assert_eq!(reservoir_stats(&builder).0, 8 * 64);
+    }
+
+    #[test]
+    fn configured_sample_per_centroid_scales_reservoir() {
+        let mut builder = builder(8, 128);
+        assert_eq!(reservoir_stats(&builder).0, 1024);
+        let vectors = vec![0.0f32; 2000 * 4];
+        let batch = IdAndVecBatch {
+            ids: (0..2000i32)
+                .map(|i| IndexKey::new(i.to_le_bytes()))
+                .collect(),
+            vectors,
+        };
+        builder.insert_batch(batch).unwrap();
+        let (capacity, count, seen) = reservoir_stats(&builder);
+        assert_eq!(capacity, 1024);
+        assert_eq!(count, 1024);
+        assert_eq!(seen, 2000);
+    }
+
+    #[test]
+    fn small_shard_keeps_every_row() {
+        let mut builder = builder(8, 128);
+        let batch = IdAndVecBatch {
+            ids: (0..100i32)
+                .map(|i| IndexKey::new(i.to_le_bytes()))
+                .collect(),
+            vectors: vec![0.0f32; 100 * 4],
+        };
+        builder.insert_batch(batch).unwrap();
+        let (_, count, seen) = reservoir_stats(&builder);
+        assert_eq!(count, 100);
+        assert_eq!(seen, 100);
     }
 }
 
