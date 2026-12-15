@@ -2298,8 +2298,8 @@ async fn alter_owned_tables_are_refused(h: &Harness) -> Result<()> {
     Ok(())
 }
 
-/// A multi-statement simple query is still refused because Phase 3 (implicit
-/// batch transactions) is not implemented yet.
+/// DDL mixed into a multi-statement simple query stays refused even though
+/// ordinary implicit batch transactions (INSERT/UPDATE/DELETE) are supported.
 async fn alter_is_refused_in_a_simple_query_batch(h: &Harness) -> Result<()> {
     const CONTRACT: &str = "alter-refused-in-batch";
     command(h, "CREATE TABLE ddl_alter_tx (id BIGINT)").await?;

@@ -389,6 +389,52 @@ pub(crate) fn shared() -> SharedTransaction {
     Arc::new(parking_lot::Mutex::new(None))
 }
 
+/// Opens the implicit transaction block of one multi-statement simple-query
+/// message. The block is real (staged writes, settings snapshot, sink) while
+/// the client sees an ordinary simple-query execution; the caller commits or
+/// rolls it back before `ReadyForQuery`.
+pub(crate) fn begin_implicit_block(
+    session: &ConnectionSession,
+    client: &mut dyn HookClient,
+) -> PgWireResult<()> {
+    let settings = BlockSettings::begin(ConnectionSettingsState::capture(
+        &session.session,
+        client.metadata(),
+    ));
+    let state = TransactionState::new(LakeSoulTransactionHook::ISOLATION, settings);
+    *session.transaction.lock() = Some(state);
+    install_sink(session);
+    client.set_transaction_status(TransactionStatus::Transaction);
+    Ok(())
+}
+
+/// Publishes an implicit batch transaction without sending a COMMIT tag.
+pub(crate) async fn commit_implicit_block(
+    client: &mut dyn HookClient,
+) -> PgWireResult<()> {
+    let commit = Statement::Commit {
+        chain: false,
+        end: false,
+        modifier: None,
+    };
+    let result = LakeSoulTransactionHook::respond(&commit, client).await;
+    client.set_transaction_status(TransactionStatus::Idle);
+    result.map(|_| ())
+}
+
+/// Rolls back an implicit batch transaction without sending a ROLLBACK tag.
+pub(crate) async fn rollback_implicit_block(
+    client: &mut dyn HookClient,
+) -> PgWireResult<()> {
+    let rollback = Statement::Rollback {
+        chain: false,
+        savepoint: None,
+    };
+    let result = LakeSoulTransactionHook::respond(&rollback, client).await;
+    client.set_transaction_status(TransactionStatus::Idle);
+    result.map(|_| ())
+}
+
 /// Whether the connection is really inside a block.
 ///
 /// The block state and the client's transaction status are written at
@@ -1188,7 +1234,7 @@ impl LakeSoulTransactionHook {
 
     /// The response for a transaction-family statement, `None` for anything
     /// this hook does not answer.
-    async fn respond(
+    pub(crate) async fn respond(
         statement: &Statement,
         client: &mut dyn HookClient,
     ) -> PgWireResult<Option<Response>> {
