@@ -127,7 +127,9 @@ class LakeSoulDataSource(DataSource):
                 # canonical proof-published index layout, not only the legacy
                 # file-parent layout.
                 partition_desc = (
-                    ",".join(f"{key}={value}" for key, value in scan_partition.partition_info)
+                    ",".join(
+                        f"{key}={value}" for key, value in scan_partition.partition_info
+                    )
                     or "-5"
                 )
                 reader_options["vector_search_shard_identity"] = json.dumps(

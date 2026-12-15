@@ -66,9 +66,7 @@ def _pg_url() -> str:
     )
 
 
-def _published_proof_count(
-    name: str, partition_desc: str | None = None
-) -> int | None:
+def _published_proof_count(name: str, partition_desc: str | None = None) -> int | None:
     """Count source proofs through psql; skip only when psql is unavailable.
 
     The Python CI image installs postgresql-client, so this assertion always
@@ -107,7 +105,9 @@ def _published_proof_count(
     return int(result.stdout.strip())
 
 
-def _verified_index_only_plan(catalog: LakeSoulCatalog, table: Any, query: list[float]) -> str:
+def _verified_index_only_plan(
+    catalog: LakeSoulCatalog, table: Any, query: list[float]
+) -> str:
     """Return an EXPLAIN ANALYZE plan string for a single-query index search."""
     session = catalog.session(reuse=False)
     session.set_vector_search(rerank="index", nprobe=4, exact_overfetch=1)
@@ -128,7 +128,9 @@ def _verified_index_only_plan(catalog: LakeSoulCatalog, table: Any, query: list[
             os.environ["LAKESOUL_VECTOR_DIAGNOSTICS"] = previous
 
 
-def _assert_verified_index_only(catalog: LakeSoulCatalog, table: Any, query: list[float]) -> None:
+def _assert_verified_index_only(
+    catalog: LakeSoulCatalog, table: Any, query: list[float]
+) -> None:
     plan = _verified_index_only_plan(catalog, table, query)
     assert "verified_source_index_only=1" in plan, plan[-2000:]
     assert "verified_source_mor_fallback" not in plan, plan[-2000:]
@@ -270,7 +272,9 @@ def _vector_table(ids: np.ndarray, vectors: np.ndarray) -> pa.Table:
     )
 
 
-def test_incremental_build_publishes_source_proof_and_single_search_uses_index() -> None:
+def test_incremental_build_publishes_source_proof_and_single_search_uses_index() -> (
+    None
+):
     catalog = _catalog()
     name = "py_incremental_build_published_proof"
     path = f"/tmp/lakesoul_test/{name}"
@@ -309,9 +313,7 @@ def test_incremental_build_publishes_source_proof_and_single_search_uses_index()
         # stale, otherwise the whole-table verified index-only path falls back.
         updated = np.array([int(rng.integers(0, count))])
         updated_vectors = rng.normal(size=(1, DIM)).astype(np.float32)
-        table.write_arrow(
-            _vector_table(updated, updated_vectors), format="parquet"
-        )
+        table.write_arrow(_vector_table(updated, updated_vectors), format="parquet")
         table.build_vector_index(column="vec")
         second_proofs = _published_proof_count(name)
         assert second_proofs > first_proofs, (
@@ -503,17 +505,15 @@ def test_incremental_cdc_build_publishes_cdc_complete_proof() -> None:
         _assert_verified_index_only(catalog, table, [0.0] * DIM)
 
         session = catalog.session(reuse=False)
-        nearest = table.search(
-            [0.0] * DIM, top_k=5, rerank="index", session=session
-        )
+        nearest = table.search([0.0] * DIM, top_k=5, rerank="index", session=session)
         assert nearest.column("id").to_pylist()[0] == 63
         # The exact-rerank path must apply the same CDC visibility rules.
-        exact = table.search(
-            [0.0] * DIM, top_k=5, rerank="exact", session=session
-        )
+        exact = table.search([0.0] * DIM, top_k=5, rerank="exact", session=session)
         exact_ids = exact.column("id").to_pylist()
         assert exact_ids[0] == 63
-        assert 0 not in exact_ids, "deleted CDC row must not be returned by exact search"
+        assert 0 not in exact_ids, (
+            "deleted CDC row must not be returned by exact search"
+        )
         live_count = session.sql(
             f'SELECT count(*) AS cnt FROM "lakesoul".default.{name}'
         ).to_pylist()
