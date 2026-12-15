@@ -62,6 +62,7 @@ mod limits;
 mod pg_binary;
 mod pg_compat;
 mod pg_error;
+mod pg_float;
 mod pg_index;
 mod pg_numeric;
 mod pg_settings;
