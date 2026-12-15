@@ -8,78 +8,94 @@
 //! ordinary `SET` survives `COMMIT` and is undone by `ROLLBACK`; a `SET LOCAL`
 //! override lasts until the block ends, however it ends; `ROLLBACK TO
 //! SAVEPOINT` restores the values current when the savepoint was taken. This
-//! module keeps that bookkeeping for the settings this server makes
-//! transactional. [`crate::transaction`] snapshots them at `BEGIN` and at every
+//! module keeps that bookkeeping for the connection settings this server
+//! exposes. [`crate::transaction`] snapshots them at `BEGIN` and at every
 //! `SAVEPOINT` and restores them when a block or savepoint ends;
-//! [`crate::session_settings`] records each assignment the block makes.
+//! [`crate::session_settings`], the pgvector hook, the IVM hook and
+//! `set_config` record each assignment the block makes.
 //!
-//! # Which settings participate
+//! The snapshot covers every place a setting lives:
 //!
-//! Only `TimeZone`. That means every PostgreSQL spelling the settings hook
-//! answers: `SET [SESSION | LOCAL] TIME ZONE`, `SET [SESSION | LOCAL] timezone
-//! = | TO`, `... DEFAULT`, `RESET timezone`, `RESET TIME ZONE` and the time
-//! zone part of `RESET ALL`. A restoration covers every place the connection
-//! keeps the zone: the execution time zone that plans and `now()` read, the
-//! client metadata, and the `pg_settings` override. When the zone that
-//! `SHOW TimeZone` reports changes, the connection's prepared statements are
-//! replanned and the client gets a `TimeZone` `ParameterStatus`, as PostgreSQL
-//! reports a `GUC_REPORT` parameter whose value changed.
+//! * the DataFusion [`SessionConfig`] (`datafusion.*`, `ivfflat.probes`,
+//!   `lakesoul.ivm.enabled` and any other configuration extension);
+//! * [`crate::session::SessionSettings`] (`search_path`, `statement_timeout`);
+//! * the tracked client metadata (`TimeZone`, `statement_timeout_ms`,
+//!   `search_path`, date/interval/bytea styles, `extra_float_digits`,
+//!   `application_name`);
+//! * [`crate::pg_settings::PgParameters`] overrides (`set_config`,
+//!   `lakesoul.read.time_travel`, `idle_in_transaction_session_timeout`,
+//!   `row_security`, ...);
+//! * the row-security switch in [`crate::policy_rules::PolicySession`].
 //!
 //! LakeSoul-specific boundaries:
 //!
-//! * Other settings (`statement_timeout`, `search_path`, the date/interval
-//!   styles, `datafusion.*`, `ivfflat.probes`, `lakesoul.*`, `set_config`
-//!   values) are still applied immediately and are **not** restored by
-//!   `ROLLBACK`, and `RESET ALL` inside a block restores only the time zone on
-//!   `ROLLBACK`. `SET LOCAL` of `lakesoul.read.time_travel` and of
-//!   `lakesoul.ivm.enabled` stays refused with `0A000`.
-//! * Outside an explicit block, `SET LOCAL TIME ZONE` behaves as it does in
-//!   PostgreSQL for a single statement: it validates the value and returns a
-//!   `25P01` warning, and the zone does not change. PostgreSQL would also apply
-//!   it to the rest of a multi-statement simple-query message, which runs as an
-//!   implicit block; LakeSoul has no implicit blocks, so such a message is
-//!   refused with `0A000` instead (see [`set_local_time_zone_positions`]).
-//! * When a `COMMIT` fails, settings go back to their values at `BEGIN`,
-//!   because PostgreSQL aborts a transaction whose commit fails. A `COMMIT`
-//!   cancelled while it publishes leaves the committed session values in
-//!   effect.
+//! * Outside an explicit block, `SET LOCAL` behaves as it does in PostgreSQL
+//!   for a single statement: it validates the value and returns a `25P01`
+//!   warning without changing the setting. PostgreSQL would also apply it to
+//!   the rest of a multi-statement simple-query message, which runs as an
+//!   implicit block; LakeSoul has no implicit blocks, so `SET LOCAL TIME ZONE`
+//!   in such a message is refused with `0A000` instead (see
+//!   [`set_local_time_zone_positions`]).
+//! * `set_config(..., true)` follows an explicit block. Outside one the server
+//!   has no statement-end callback to drop the local value, so the value is
+//!   applied immediately like the previous implementation; that boundary is
+//!   recorded with the other `set_config` limits.
 //! * A `COMMIT` answered `40003` follows the failed-`COMMIT` rule too, even
 //!   though its block may be published. The server cannot tell the two
 //!   outcomes apart, so no choice matches the data in both; restoring the
 //!   `BEGIN` values keeps one rule for every `COMMIT` that returns an error,
 //!   and the restored `TimeZone` is reported before the error.
-//! * The `SET datafusion.execution.time_zone` alias goes through the upstream
-//!   `SET` hook. `ROLLBACK` still restores the zone it wrote, and a block that
-//!   uses it counts as making an ordinary (session) assignment.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
-use datafusion::common::config::ConfigTimeZone;
+use datafusion::common::config::{ConfigField, ConfigTimeZone};
+use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::sqlparser::ast::{ContextModifier, Set, Statement};
 use datafusion_postgres::datafusion_pg_catalog::sql::PostgresCompatibilityParser;
 use datafusion_postgres::hooks::HookClient;
 use datafusion_postgres::pgwire;
+use parking_lot::RwLock;
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
+use pgwire::messages::PgWireBackendMessage;
+use pgwire::messages::response::NoticeResponse;
 
+use crate::cancel::STATEMENT_TIMEOUT_KEY;
+use crate::pg_settings::{PgParameters, TIME_TRAVEL_PARAMETER};
+use crate::policy_rules::PolicySession;
 use crate::server::ConnectionSession;
-use crate::session::PgSession;
+use crate::session::{PgSession, SessionSettings};
 use crate::session_settings::{
-    TIMEZONE_METADATA_KEY, send_time_zone_status, write_config,
+    SEARCH_PATH_METADATA_KEY, TIMEZONE_METADATA_KEY, TRACKED_METADATA,
+    restore_metadata_key, send_time_zone_status, write_config,
 };
+use crate::transaction::SharedTransaction;
 
 /// The name `PgParameters` and `ParameterStatus` use for the time zone.
 const TIME_ZONE_PARAMETER: &str = "TimeZone";
 /// What `SHOW TimeZone` reports for an unset execution time zone.
 const DEFAULT_TIME_ZONE: &str = "UTC";
+/// SQLSTATE of PostgreSQL's warning for `SET LOCAL` outside a block.
+const NO_ACTIVE_SQL_TRANSACTION: &str = "25P01";
+/// Canonical DataFusion config key of pgvector's `ivfflat.probes`.
+pub(crate) const PROBES_CONFIG_KEY: &str = "lakesoul_vector_search.nprobe";
+/// Canonical DataFusion config key of `lakesoul.ivm.enabled`.
+pub(crate) const IVM_ENABLED_CONFIG_KEY: &str = "lakesoul_ivm.enabled";
+/// `idle_in_transaction_session_timeout` parameter name.
+pub(crate) const IDLE_TIMEOUT_PARAMETER: &str = "idle_in_transaction_session_timeout";
 
 /// Every place one connection keeps its time zone, captured together so a
 /// restoration cannot leave them disagreeing.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// `metadata` is an `Option<Option<String>>` so a partial capture made by
+/// `set_config` (which does not touch client metadata) can leave the metadata
+/// key unchanged on restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TimeZoneState {
     /// `datafusion.execution.time_zone`: what plans, casts and `now()` use.
     zone: Option<ConfigTimeZone>,
     /// The client metadata the upstream `SET`/`SHOW` paths read.
-    metadata: Option<String>,
+    metadata: Option<Option<String>>,
     /// The `pg_settings`/`current_setting` override.
     parameter: Option<String>,
 }
@@ -99,8 +115,29 @@ impl TimeZoneState {
                 .execution
                 .time_zone
                 .clone(),
-            metadata: metadata.get(TIMEZONE_METADATA_KEY).cloned(),
+            metadata: Some(metadata.get(TIMEZONE_METADATA_KEY).cloned()),
             parameter: session.parameters.override_value(TIME_ZONE_PARAMETER),
+        }
+    }
+
+    /// A partial time-zone capture for `set_config`, which has no client
+    /// metadata handle.
+    fn capture_partial(
+        context: Option<&SessionContext>,
+        parameters: &PgParameters,
+    ) -> Self {
+        Self {
+            zone: context.and_then(|context| {
+                context
+                    .state()
+                    .config()
+                    .options()
+                    .execution
+                    .time_zone
+                    .clone()
+            }),
+            metadata: None,
+            parameter: parameters.override_value(TIME_ZONE_PARAMETER),
         }
     }
 
@@ -123,154 +160,551 @@ impl TimeZoneState {
             config.options_mut().execution.time_zone = zone;
             Ok(())
         })?;
-        match &self.metadata {
-            Some(value) => {
-                metadata.insert(TIMEZONE_METADATA_KEY.to_string(), value.clone());
-            }
-            None => {
-                metadata.remove(TIMEZONE_METADATA_KEY);
-            }
+        if let Some(value) = &self.metadata {
+            restore_metadata_key(metadata, TIMEZONE_METADATA_KEY, value.as_deref());
         }
-        match &self.parameter {
-            Some(value) => {
-                session.parameters.set(TIME_ZONE_PARAMETER, value);
-            }
-            None => {
-                session.parameters.reset(TIME_ZONE_PARAMETER);
-            }
+        restore_parameter(
+            &session.parameters,
+            TIME_ZONE_PARAMETER,
+            self.parameter.as_deref(),
+        );
+        Ok(())
+    }
+}
+
+/// A snapshot of every connection setting store the server mutates.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ConnectionSettingsState {
+    config: SessionConfig,
+    config_entries: Vec<(String, Option<String>)>,
+    settings: SessionSettings,
+    metadata: Vec<(&'static str, Option<String>)>,
+    parameter_overrides: BTreeMap<&'static str, String>,
+    row_security: Option<bool>,
+}
+
+impl ConnectionSettingsState {
+    /// Snapshot the connection's current settings.
+    pub(crate) fn capture(
+        session: &PgSession,
+        metadata: &HashMap<String, String>,
+    ) -> Self {
+        let config = session.context.state().config().clone();
+        let config_entries = config
+            .options()
+            .entries()
+            .into_iter()
+            .map(|entry| (entry.key, entry.value))
+            .collect();
+        Self {
+            config,
+            config_entries,
+            settings: session.settings.read().clone(),
+            metadata: TRACKED_METADATA
+                .iter()
+                .map(|key| (*key, metadata.get(*key).cloned()))
+                .collect(),
+            parameter_overrides: session.parameters.overrides_snapshot(),
+            row_security: session.policy().map(|policy| policy.row_security()),
+        }
+    }
+
+    /// True when the two snapshots hold the same effective settings.
+    fn same_settings(&self, other: &Self) -> bool {
+        self.config_entries == other.config_entries
+            && self.settings.search_path == other.settings.search_path
+            && self.settings.statement_timeout == other.settings.statement_timeout
+            && self.metadata == other.metadata
+            && self.parameter_overrides == other.parameter_overrides
+            && self.row_security == other.row_security
+    }
+
+    /// Make this snapshot the connection's settings.
+    fn apply(
+        &self,
+        session: &PgSession,
+        metadata: &mut HashMap<String, String>,
+    ) -> PgWireResult<()> {
+        let config = self.config.clone();
+        write_config(&session.context, move |current| {
+            *current = config;
+            Ok(())
+        })?;
+        *session.settings.write() = self.settings.clone();
+        for (key, value) in &self.metadata {
+            restore_metadata_key(metadata, key, value.as_deref());
+        }
+        session
+            .parameters
+            .restore_overrides(self.parameter_overrides.clone());
+        if let (Some(policy), Some(enabled)) = (session.policy(), self.row_security) {
+            policy.set_row_security(enabled);
         }
         Ok(())
     }
 }
 
+/// The setting a `SET`/`RESET`/`set_config` changes, at per-setting
+/// granularity so `SET LOCAL` on one setting never hides an ordinary `SET` on
+/// another.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum SettingKey {
+    TimeZone,
+    SearchPath,
+    StatementTimeout,
+    RowSecurity,
+    Config(String),
+    Metadata(String),
+    Parameter(String),
+}
+
+/// Map a SQL/parameter spelling to the setting it changes.
+pub(crate) fn setting_key_for_name(name: &str) -> Option<SettingKey> {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
+        "timezone" | "time.zone" | "datafusion.execution.time_zone" => {
+            Some(SettingKey::TimeZone)
+        }
+        "search_path" | "schema" => Some(SettingKey::SearchPath),
+        "statement_timeout" => Some(SettingKey::StatementTimeout),
+        "row_security" => Some(SettingKey::RowSecurity),
+        "datestyle" | "intervalstyle" | "bytea_output" | "extra_float_digits"
+        | "application_name" => Some(SettingKey::Metadata(lower)),
+        "ivfflat.probes" => Some(SettingKey::Config(PROBES_CONFIG_KEY.to_string())),
+        "lakesoul.ivm.enabled" => {
+            Some(SettingKey::Config(IVM_ENABLED_CONFIG_KEY.to_string()))
+        }
+        TIME_TRAVEL_PARAMETER | IDLE_TIMEOUT_PARAMETER => {
+            Some(SettingKey::Parameter(lower))
+        }
+        _ if lower.starts_with("datafusion.")
+            || lower.starts_with("lakesoul_vector_search.")
+            || lower.starts_with("lakesoul_ivm.") =>
+        {
+            Some(SettingKey::Config(lower))
+        }
+        _ if PgParameters::canonical(&lower).is_some() => {
+            Some(SettingKey::Parameter(lower))
+        }
+        _ => None,
+    }
+}
+
+/// One setting's value, captured before a `SET LOCAL` override hides it.
+#[derive(Debug, Clone)]
+enum SettingValue {
+    TimeZone(TimeZoneState),
+    SearchPath {
+        path: Vec<String>,
+        metadata: Option<Option<String>>,
+        parameter: Option<String>,
+    },
+    StatementTimeout {
+        metadata: Option<Option<String>>,
+        settings_timeout: Option<std::time::Duration>,
+        parameter: Option<String>,
+    },
+    RowSecurity {
+        parameter: Option<String>,
+        enabled: Option<bool>,
+    },
+    Config {
+        key: String,
+        value: Option<String>,
+    },
+    Metadata {
+        name: String,
+        metadata: Option<Option<String>>,
+        parameter: Option<String>,
+    },
+    Parameter {
+        name: String,
+        value: Option<String>,
+    },
+}
+
+fn config_entry_value(context: &SessionContext, key: &str) -> Option<Option<String>> {
+    let field = key.rsplit_once('.').map_or(key, |(_, field)| field);
+    context
+        .state()
+        .config()
+        .options()
+        .entries()
+        .into_iter()
+        .find(|entry| {
+            entry.key.eq_ignore_ascii_case(key) || entry.key.eq_ignore_ascii_case(field)
+        })
+        .map(|entry| entry.value)
+}
+
+impl SettingValue {
+    /// Capture the current value of `key`.
+    fn capture(
+        key: &SettingKey,
+        session: &PgSession,
+        metadata: &HashMap<String, String>,
+    ) -> Self {
+        match key {
+            SettingKey::TimeZone => {
+                SettingValue::TimeZone(TimeZoneState::capture(session, metadata))
+            }
+            SettingKey::SearchPath => SettingValue::SearchPath {
+                path: session.settings.read().search_path.clone(),
+                metadata: Some(metadata.get(SEARCH_PATH_METADATA_KEY).cloned()),
+                parameter: session.parameters.override_value("search_path"),
+            },
+            SettingKey::StatementTimeout => SettingValue::StatementTimeout {
+                metadata: Some(metadata.get(STATEMENT_TIMEOUT_KEY).cloned()),
+                settings_timeout: session.settings.read().statement_timeout,
+                parameter: session.parameters.override_value("statement_timeout"),
+            },
+            SettingKey::RowSecurity => SettingValue::RowSecurity {
+                parameter: session.parameters.override_value("row_security"),
+                enabled: session.policy().map(|policy| policy.row_security()),
+            },
+            SettingKey::Config(key) => SettingValue::Config {
+                key: key.clone(),
+                value: config_entry_value(&session.context, key).unwrap_or(None),
+            },
+            SettingKey::Metadata(name) => SettingValue::Metadata {
+                name: name.clone(),
+                metadata: Some(metadata.get(name.as_str()).cloned()),
+                parameter: session.parameters.override_value(name),
+            },
+            SettingKey::Parameter(name) => SettingValue::Parameter {
+                name: name.clone(),
+                value: session.parameters.override_value(name),
+            },
+        }
+    }
+
+    /// A capture from the pieces available inside `set_config` (no client
+    /// metadata handle).
+    fn capture_partial(
+        key: &SettingKey,
+        parameters: &PgParameters,
+        settings: &Arc<RwLock<SessionSettings>>,
+        policy: Option<&Arc<PolicySession>>,
+        context: Option<&SessionContext>,
+    ) -> Self {
+        match key {
+            SettingKey::TimeZone => SettingValue::TimeZone(
+                TimeZoneState::capture_partial(context, parameters),
+            ),
+            SettingKey::SearchPath => SettingValue::SearchPath {
+                path: settings.read().search_path.clone(),
+                metadata: None,
+                parameter: parameters.override_value("search_path"),
+            },
+            SettingKey::StatementTimeout => SettingValue::StatementTimeout {
+                metadata: None,
+                settings_timeout: settings.read().statement_timeout,
+                parameter: parameters.override_value("statement_timeout"),
+            },
+            SettingKey::RowSecurity => SettingValue::RowSecurity {
+                parameter: parameters.override_value("row_security"),
+                enabled: policy.map(|policy| policy.row_security()),
+            },
+            SettingKey::Config(key) => SettingValue::Config {
+                key: key.clone(),
+                value: context
+                    .and_then(|context| config_entry_value(context, key))
+                    .unwrap_or(None),
+            },
+            SettingKey::Metadata(name) => SettingValue::Metadata {
+                name: name.clone(),
+                metadata: None,
+                parameter: parameters.override_value(name),
+            },
+            SettingKey::Parameter(name) => SettingValue::Parameter {
+                name: name.clone(),
+                value: parameters.override_value(name),
+            },
+        }
+    }
+
+    fn apply(
+        &self,
+        session: &PgSession,
+        metadata: &mut HashMap<String, String>,
+    ) -> PgWireResult<()> {
+        match self {
+            SettingValue::TimeZone(state) => state.apply(session, metadata),
+            SettingValue::SearchPath {
+                path,
+                metadata: value,
+                parameter,
+            } => {
+                session.settings.write().search_path = path.clone();
+                if let Some(value) = value {
+                    restore_metadata_key(
+                        metadata,
+                        SEARCH_PATH_METADATA_KEY,
+                        value.as_deref(),
+                    );
+                }
+                restore_parameter(
+                    &session.parameters,
+                    "search_path",
+                    parameter.as_deref(),
+                );
+                Ok(())
+            }
+            SettingValue::StatementTimeout {
+                metadata: value,
+                settings_timeout,
+                parameter,
+            } => {
+                if let Some(value) = value {
+                    restore_metadata_key(
+                        metadata,
+                        STATEMENT_TIMEOUT_KEY,
+                        value.as_deref(),
+                    );
+                }
+                session.settings.write().statement_timeout = *settings_timeout;
+                restore_parameter(
+                    &session.parameters,
+                    "statement_timeout",
+                    parameter.as_deref(),
+                );
+                Ok(())
+            }
+            SettingValue::RowSecurity { parameter, enabled } => {
+                restore_parameter(
+                    &session.parameters,
+                    "row_security",
+                    parameter.as_deref(),
+                );
+                if let (Some(policy), Some(enabled)) = (session.policy(), enabled) {
+                    policy.set_row_security(*enabled);
+                }
+                Ok(())
+            }
+            SettingValue::Config { key, value } => {
+                let key = key.clone();
+                match value {
+                    Some(value) => {
+                        let value = value.clone();
+                        write_config(&session.context, move |config| {
+                            config.options_mut().set(&key, &value)
+                        })
+                    }
+                    None => write_config(&session.context, move |config| {
+                        config.options_mut().reset(&key)
+                    }),
+                }
+            }
+            SettingValue::Metadata {
+                name,
+                metadata: value,
+                parameter,
+            } => {
+                if let Some(value) = value {
+                    restore_metadata_key(metadata, name, value.as_deref());
+                }
+                restore_parameter(&session.parameters, name, parameter.as_deref());
+                Ok(())
+            }
+            SettingValue::Parameter { name, value } => {
+                restore_parameter(&session.parameters, name, value.as_deref());
+                Ok(())
+            }
+        }
+    }
+}
+
+fn restore_parameter(parameters: &PgParameters, name: &str, value: Option<&str>) {
+    match value {
+        Some(value) => {
+            parameters.set(name, value);
+        }
+        None => {
+            parameters.reset(name);
+        }
+    }
+}
+
 /// The settings side of one open transaction block.
-///
-/// For one setting, PostgreSQL's per-level GUC stack comes down to two values:
-/// the value as the block began, which `ROLLBACK` restores, and the
-/// value `COMMIT` keeps. While no `SET LOCAL` override is in effect, `COMMIT`
-/// keeps the current value. An override saves the session value it hides; a
-/// later ordinary `SET` replaces both, so that value is the one `COMMIT`
-/// keeps.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BlockSettings {
     /// The connection's settings at `BEGIN`.
-    begin: TimeZoneState,
-    /// The session value a `SET LOCAL` override hides, `None` when the
-    /// current value is the session value.
-    session: Option<TimeZoneState>,
+    begin: ConnectionSettingsState,
+    /// Session values hidden by a `SET LOCAL` override, per setting.
+    local: BTreeMap<SettingKey, SettingValue>,
 }
 
 /// The settings a `SAVEPOINT` captured; `ROLLBACK TO` restores them.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct SettingsMark {
-    current: TimeZoneState,
-    session: Option<TimeZoneState>,
+    state: ConnectionSettingsState,
+    local: BTreeMap<SettingKey, SettingValue>,
 }
 
 impl BlockSettings {
     /// A block that begins with the connection's `current` settings.
-    pub(crate) fn begin(current: TimeZoneState) -> Self {
+    pub(crate) fn begin(current: ConnectionSettingsState) -> Self {
         Self {
             begin: current,
-            session: None,
+            local: BTreeMap::new(),
         }
     }
 
     /// The savepoint record for the block's `current` settings.
-    pub(crate) fn mark(&self, current: TimeZoneState) -> SettingsMark {
+    pub(crate) fn mark(&self, current: ConnectionSettingsState) -> SettingsMark {
         SettingsMark {
-            current,
-            session: self.session.clone(),
+            state: current,
+            local: self.local.clone(),
         }
     }
 
-    /// Return to `mark`; the result is the time zone to restore.
-    pub(crate) fn rollback_to(&mut self, mark: &SettingsMark) -> TimeZoneState {
-        self.session = mark.session.clone();
-        mark.current.clone()
+    /// Return to `mark`; the result is the settings to restore.
+    pub(crate) fn rollback_to(&mut self, mark: &SettingsMark) -> ConnectionSettingsState {
+        self.local = mark.local.clone();
+        mark.state.clone()
     }
 
     /// The settings `ROLLBACK` (and a failed block's `COMMIT`) restores.
-    pub(crate) fn at_begin(&self) -> &TimeZoneState {
+    pub(crate) fn at_begin(&self) -> &ConnectionSettingsState {
         &self.begin
     }
 
-    /// The settings a successful `COMMIT` restores: the session value a
-    /// `SET LOCAL` override hides, `None` when the current value stays.
-    pub(crate) fn at_commit(&self) -> Option<&TimeZoneState> {
-        self.session.as_ref()
+    /// An ordinary `SET`/`RESET` of `key`: the new value is the session value.
+    fn session_assignment(&mut self, key: &SettingKey) {
+        self.local.remove(key);
     }
 
-    /// An ordinary `SET`/`RESET`: the new value is the session value.
-    fn session_assignment(&mut self) {
-        self.session = None;
+    /// `RESET ALL`: every setting becomes an ordinary session assignment.
+    fn session_assignment_all(&mut self) {
+        self.local.clear();
     }
 
-    /// A `SET LOCAL`: remember the session value it hides, unless an earlier
-    /// override already did (that one is still the session value).
-    fn local_assignment(&mut self, current: TimeZoneState) {
-        if self.session.is_none() {
-            self.session = Some(current);
-        }
+    /// A `SET LOCAL` of `key`: remember the session value it hides, unless an
+    /// earlier override for the same setting already did.
+    fn local_assignment(
+        &mut self,
+        key: SettingKey,
+        hidden: impl FnOnce() -> SettingValue,
+    ) {
+        self.local.entry(key).or_insert_with(hidden);
+    }
+
+    fn is_empty_local(&self) -> bool {
+        self.local.is_empty()
     }
 }
 
 /// The connection's open block, or `None` outside one.
-///
-/// Uses [`crate::transaction::is_open`]: a block whose `BEGIN` never reached
-/// the client is not a block for settings either.
-fn open_block_session(
-    client: &dyn HookClient,
-) -> Option<std::sync::Arc<ConnectionSession>> {
+fn open_block_session(client: &dyn HookClient) -> Option<Arc<ConnectionSession>> {
     let session = client.session_extensions().get::<ConnectionSession>()?;
     crate::transaction::is_open(&session, client.transaction_status()).then_some(session)
 }
 
-/// Record an ordinary (session-level) time zone assignment: `SET`, `RESET`,
-/// `SET ... DEFAULT`, `RESET ALL`. Outside a block there is nothing to record.
-pub(crate) fn note_session_time_zone(client: &dyn HookClient) {
+/// Record an ordinary (session-level) setting assignment. Outside a block
+/// there is nothing to record.
+pub(crate) fn note_session_assignment(client: &dyn HookClient, key: SettingKey) {
     let Some(session) = open_block_session(client) else {
         return;
     };
     if let Some(state) = session.transaction.lock().as_mut() {
-        state.settings.session_assignment();
+        state.settings.session_assignment(&key);
     }
 }
 
-/// Record a `SET LOCAL TIME ZONE` before it is applied. Returns `false`
-/// outside a block, where PostgreSQL warns and changes nothing.
-pub(crate) fn note_local_time_zone(client: &dyn HookClient) -> bool {
+/// Record an ordinary `RESET ALL`.
+pub(crate) fn note_session_assignment_all(client: &dyn HookClient) {
+    let Some(session) = open_block_session(client) else {
+        return;
+    };
+    if let Some(state) = session.transaction.lock().as_mut() {
+        state.settings.session_assignment_all();
+    }
+}
+
+/// Record a `SET LOCAL` before it is applied. Returns `false` outside a block,
+/// where PostgreSQL warns and changes nothing.
+pub(crate) fn note_local_assignment(client: &dyn HookClient, key: SettingKey) -> bool {
     let Some(session) = open_block_session(client) else {
         return false;
     };
-    let current = TimeZoneState::capture(&session.session, client.metadata());
     let mut block = session.transaction.lock();
     let Some(state) = block.as_mut() else {
         return false;
     };
-    state.settings.local_assignment(current);
+    let session_ref = Arc::clone(&session);
+    state.settings.local_assignment(key.clone(), || {
+        SettingValue::capture(&key, &session_ref.session, client.metadata())
+    });
     true
 }
 
-/// Make `target` the connection's time zone.
+/// Record a `set_config` assignment from inside query execution.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn note_set_config_assignment(
+    transaction: &SharedTransaction,
+    key: &SettingKey,
+    is_local: bool,
+    parameters: &Arc<PgParameters>,
+    settings: &Arc<RwLock<SessionSettings>>,
+    policy: Option<&Arc<PolicySession>>,
+    context: Option<&SessionContext>,
+) {
+    let mut guard = transaction.lock();
+    let Some(state) = guard.as_mut() else {
+        return;
+    };
+    if is_local {
+        state.settings.local_assignment(key.clone(), || {
+            SettingValue::capture_partial(key, parameters, settings, policy, context)
+        });
+    } else {
+        state.settings.session_assignment(key);
+    }
+}
+
+/// Make `target` the connection's settings.
 ///
 /// Returns the zone to report in a `ParameterStatus` when the reported value
-/// changed; nothing is reported (and no plan goes stale) when the block left
-/// the zone as it found it.
+/// changed; nothing is reported when the block left the zone as it found it.
 pub(crate) fn restore(
     connection: &ConnectionSession,
     metadata: &mut HashMap<String, String>,
-    target: &TimeZoneState,
+    target: &ConnectionSettingsState,
 ) -> PgWireResult<Option<String>> {
-    let current = TimeZoneState::capture(&connection.session, metadata);
-    if current == *target {
+    let current = ConnectionSettingsState::capture(&connection.session, metadata);
+    if current.same_settings(target) {
         return Ok(None);
     }
+    let before = TimeZoneState::capture(&connection.session, metadata)
+        .reported()
+        .to_string();
     target.apply(&connection.session, metadata)?;
-    // A logical plan embeds the time zone it was planned under, so a
-    // statement prepared before the restoration must be planned again.
+    let after = TimeZoneState::capture(&connection.session, metadata);
+    // A logical plan embeds settings it was planned under, so a statement
+    // prepared before the restoration must be planned again.
     connection.settings.bump();
-    Ok((current.reported() != target.reported()).then(|| target.reported().to_string()))
+    Ok((before != after.reported()).then(|| after.reported().to_string()))
+}
+
+/// Restore the session values hidden by `SET LOCAL` overrides when a block
+/// commits, keeping ordinary assignments made in the same block.
+pub(crate) fn restore_local(
+    connection: &ConnectionSession,
+    metadata: &mut HashMap<String, String>,
+    block: &BlockSettings,
+) -> PgWireResult<Option<String>> {
+    if block.is_empty_local() {
+        return Ok(None);
+    }
+    let before = TimeZoneState::capture(&connection.session, metadata)
+        .reported()
+        .to_string();
+    for value in block.local.values() {
+        value.apply(&connection.session, metadata)?;
+    }
+    let after = TimeZoneState::capture(&connection.session, metadata);
+    connection.settings.bump();
+    Ok((before != after.reported()).then(|| after.reported().to_string()))
 }
 
 /// Send the `ParameterStatus` a [`restore`] asked for.
@@ -282,6 +716,21 @@ pub(crate) async fn report(
         Some(zone) => send_time_zone_status(client, zone).await,
         None => Ok(()),
     }
+}
+
+/// PostgreSQL's `25P01` warning for `SET LOCAL` outside a transaction block.
+pub(crate) async fn warn_set_local_outside_block(
+    client: &mut dyn HookClient,
+) -> PgWireResult<()> {
+    client
+        .send_message(PgWireBackendMessage::NoticeResponse(NoticeResponse::from(
+            ErrorInfo::new(
+                "WARNING".to_string(),
+                NO_ACTIVE_SQL_TRANSACTION.to_string(),
+                "SET LOCAL can only be used in transaction blocks".to_string(),
+            ),
+        )))
+        .await
 }
 
 /// True for `SET LOCAL` of the time zone, in either spelling.
@@ -347,58 +796,43 @@ mod tests {
     fn zone(name: &str) -> TimeZoneState {
         TimeZoneState {
             zone: Some(name.parse().expect("valid time zone")),
-            metadata: Some(name.to_string()),
+            metadata: Some(Some(name.to_string())),
             parameter: Some(name.to_string()),
         }
     }
 
     #[test]
     fn rollback_restores_begin_and_commit_keeps_the_session_value() {
-        let mut block = BlockSettings::begin(zone("UTC"));
-        assert_eq!(
-            block.at_commit(),
-            None,
-            "nothing set: COMMIT keeps the current zone"
-        );
-
-        block.session_assignment();
-        assert_eq!(block.at_commit(), None, "an ordinary SET survives COMMIT");
-        assert_eq!(block.at_begin(), &zone("UTC"));
-
-        // SET 'America/New_York'; SET LOCAL 'Asia/Tokyo'; SET LOCAL 'Europe/Paris'
-        block.local_assignment(zone("America/New_York"));
-        block.local_assignment(zone("Asia/Tokyo"));
-        assert_eq!(
-            block.at_commit(),
-            Some(&zone("America/New_York")),
-            "COMMIT drops the overrides and keeps the session value under them"
-        );
-        assert_eq!(
-            block.at_begin(),
-            &zone("UTC"),
-            "ROLLBACK still restores BEGIN"
-        );
-
-        // An ordinary SET after SET LOCAL becomes the session value.
-        block.session_assignment();
-        assert_eq!(block.at_commit(), None);
+        let mut block = BlockSettings::begin(ConnectionSettingsState::default());
+        block.session_assignment(&SettingKey::TimeZone);
+        assert_eq!(block.local.len(), 0);
+        block.local_assignment(SettingKey::TimeZone, || {
+            SettingValue::TimeZone(zone("America/New_York"))
+        });
+        assert_eq!(block.local.len(), 1);
+        block.session_assignment(&SettingKey::TimeZone);
+        assert!(block.local.is_empty());
+        block.local_assignment(SettingKey::TimeZone, || {
+            SettingValue::TimeZone(zone("UTC"))
+        });
+        block.local_assignment(SettingKey::TimeZone, || {
+            SettingValue::TimeZone(zone("Asia/Tokyo"))
+        });
+        assert_eq!(block.local.len(), 1);
     }
 
     #[test]
-    fn rollback_to_savepoint_restores_the_marked_values() {
-        let mut block = BlockSettings::begin(zone("UTC"));
-        block.local_assignment(zone("UTC"));
-        // SAVEPOINT a while the local override 'America/New_York' is current.
-        let mark = block.mark(zone("America/New_York"));
-        block.session_assignment();
-
-        let restored = block.rollback_to(&mark);
-        assert_eq!(restored, zone("America/New_York"));
-        assert_eq!(
-            block.at_commit(),
-            Some(&zone("UTC")),
-            "the override in effect at the savepoint is local again"
-        );
+    fn set_local_is_per_setting() {
+        let mut block = BlockSettings::begin(ConnectionSettingsState::default());
+        block.local_assignment(SettingKey::SearchPath, || SettingValue::SearchPath {
+            path: vec!["public".into()],
+            metadata: None,
+            parameter: None,
+        });
+        block.session_assignment(&SettingKey::TimeZone);
+        assert_eq!(block.local.len(), 1);
+        block.session_assignment(&SettingKey::SearchPath);
+        assert!(block.local.is_empty());
     }
 
     #[test]
@@ -414,6 +848,45 @@ mod tests {
             set_local_time_zone_positions(&["SET LOCAL TIME ZONE 'UTC'".to_string()])
                 .is_empty(),
             "a single statement is not a batch"
+        );
+    }
+
+    #[test]
+    fn setting_keys_cover_supported_settings() {
+        assert_eq!(setting_key_for_name("TimeZone"), Some(SettingKey::TimeZone));
+        assert_eq!(
+            setting_key_for_name("datafusion.execution.time_zone"),
+            Some(SettingKey::TimeZone)
+        );
+        assert_eq!(
+            setting_key_for_name("search_path"),
+            Some(SettingKey::SearchPath)
+        );
+        assert_eq!(
+            setting_key_for_name("statement_timeout"),
+            Some(SettingKey::StatementTimeout)
+        );
+        assert_eq!(
+            setting_key_for_name("ivfflat.probes"),
+            Some(SettingKey::Config(PROBES_CONFIG_KEY.to_string()))
+        );
+        assert_eq!(
+            setting_key_for_name("lakesoul.ivm.enabled"),
+            Some(SettingKey::Config(IVM_ENABLED_CONFIG_KEY.to_string()))
+        );
+        assert_eq!(
+            setting_key_for_name("lakesoul.read.time_travel"),
+            Some(SettingKey::Parameter(TIME_TRAVEL_PARAMETER.to_string()))
+        );
+        assert_eq!(
+            setting_key_for_name("datestyle"),
+            Some(SettingKey::Metadata("datestyle".to_string()))
+        );
+        assert_eq!(
+            setting_key_for_name("datafusion.execution.batch_size"),
+            Some(SettingKey::Config(
+                "datafusion.execution.batch_size".to_string()
+            ))
         );
     }
 }

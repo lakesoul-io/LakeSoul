@@ -95,6 +95,7 @@ pub fn compatibility_version() -> &'static str {
 /// `parameters` is the connection's session-parameter map; the
 /// `current_setting`/`set_config` functions share it with `SHOW` and
 /// `pg_settings`, so every reader sees the same value.
+#[allow(clippy::too_many_arguments)]
 pub fn register_pg_catalog_shims(
     context: &SessionContext,
     parameters: &Arc<PgParameters>,
@@ -106,6 +107,8 @@ pub fn register_pg_catalog_shims(
     indexes: Arc<crate::pg_index::PgIndexCatalog>,
     schemas: Arc<crate::schema_catalog::SchemaCatalog>,
     search_path: crate::search_path::SearchPathHandle,
+    transaction: crate::transaction::SharedTransaction,
+    context_weak: std::sync::Weak<SessionContext>,
 ) {
     context.register_udf(ScalarUDF::from(PgRelationIsPublishable));
     context.register_udf(ScalarUDF::from(PgVersion));
@@ -149,6 +152,8 @@ pub fn register_pg_catalog_shims(
         Arc::clone(parameters),
         policy.clone(),
         search_path,
+        transaction,
+        context_weak,
     )));
     crate::catalog_compat::register_udfs(
         context, policy, comments, views, indexes, schemas,
@@ -458,6 +463,8 @@ struct PgSetConfig {
     parameters: Arc<PgParameters>,
     policy: Option<Arc<crate::policy_rules::PolicySession>>,
     search_path: crate::search_path::SearchPathHandle,
+    transaction: crate::transaction::SharedTransaction,
+    context: std::sync::Weak<SessionContext>,
 }
 
 impl PgSetConfig {
@@ -465,11 +472,15 @@ impl PgSetConfig {
         parameters: Arc<PgParameters>,
         policy: Option<Arc<crate::policy_rules::PolicySession>>,
         search_path: crate::search_path::SearchPathHandle,
+        transaction: crate::transaction::SharedTransaction,
+        context: std::sync::Weak<SessionContext>,
     ) -> Self {
         Self {
             parameters,
             policy,
             search_path,
+            transaction,
+            context,
         }
     }
 }
@@ -538,6 +549,15 @@ impl ScalarUDFImpl for PgSetConfig {
             .ok_or_else(|| {
                 DataFusionError::Plan("set_config requires a text value".to_string())
             })?;
+        let is_local = args.args[2].clone().into_array(args.number_rows)?;
+        let is_local = is_local
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .ok_or_else(|| {
+                DataFusionError::Plan(
+                    "set_config requires a boolean is_local".to_string(),
+                )
+            })?;
         let mut result = StringBuilder::new();
         for index in 0..args.number_rows {
             if names.is_null(index) || values.is_null(index) {
@@ -546,6 +566,7 @@ impl ScalarUDFImpl for PgSetConfig {
             }
             let name = names.value(index);
             let value = values.value(index);
+            let local = !is_local.is_null(index) && is_local.value(index);
             // `set_config` is a second entry point for the time-travel GUC;
             // validate it here so a bad value fails at the call, not at the
             // next scan.
@@ -567,6 +588,20 @@ impl ScalarUDFImpl for PgSetConfig {
             } else {
                 value
             };
+            if PgParameters::canonical(name).is_some()
+                && let Some(key) = crate::transaction_settings::setting_key_for_name(name)
+            {
+                let context = self.context.upgrade();
+                crate::transaction_settings::note_set_config_assignment(
+                    &self.transaction,
+                    &key,
+                    local,
+                    &self.parameters,
+                    &self.search_path.settings,
+                    self.policy.as_ref(),
+                    context.as_deref(),
+                );
+            }
             if name.eq_ignore_ascii_case("row_security")
                 && let Some(policy) = &self.policy
                 && let Some(enabled) = crate::session_settings::parse_row_security(value)

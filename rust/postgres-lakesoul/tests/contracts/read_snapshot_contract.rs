@@ -233,16 +233,26 @@ async fn scenarios(h: &Harness) -> Result<()> {
             .is_some_and(|db| db.code().code() == "22023"),
         "unexpected error: {error}"
     );
-    let error = h
+    // Outside a block, SET LOCAL warns 25P01 and leaves the value unchanged.
+    let before_local: String = h
         .lake
+        .query_one("SHOW lakesoul.read.time_travel", &[])
+        .await
+        .context("SHOW before SET LOCAL")?
+        .get(0);
+    h.lake
         .batch_execute("SET LOCAL lakesoul.read.time_travel = '2026-11-20T10:00:00Z'")
         .await
-        .expect_err("SET LOCAL must be refused");
+        .context("SET LOCAL outside a block warns")?;
+    let after_local: String = h
+        .lake
+        .query_one("SHOW lakesoul.read.time_travel", &[])
+        .await
+        .context("SHOW after SET LOCAL")?
+        .get(0);
     ensure!(
-        error
-            .as_db_error()
-            .is_some_and(|db| db.code().code() == "0A000"),
-        "unexpected SET LOCAL error: {error}"
+        before_local == after_local,
+        "SET LOCAL outside a block must not change the value"
     );
 
     eprintln!(

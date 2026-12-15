@@ -95,3 +95,24 @@ async fn time_zone_follows_transaction_blocks() -> Result<()> {
     })
     .await
 }
+
+/// Normal gate: every non-time-zone setting follows transaction blocks like
+/// PostgreSQL (`SET`/`SET LOCAL`/`RESET`/`RESET ALL`/savepoints/failure).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_follow_transaction_blocks() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(transaction_settings::settings_follow_transaction_blocks(h))
+    })
+    .await
+}
+
+/// Normal gate: LakeSoul-only settings (`datafusion.*`, `ivfflat.probes`,
+/// `lakesoul.*`, `statement_timeout`, `row_security`, `set_config`) follow
+/// transaction blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lakesoul_settings_follow_transaction_blocks() -> Result<()> {
+    support::run_suite(|h| {
+        Box::pin(transaction_settings::lakesoul_settings_follow_transaction_blocks(h))
+    })
+    .await
+}

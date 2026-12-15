@@ -360,6 +360,16 @@ impl PgParameters {
         self.overrides.lock().clear();
     }
 
+    /// A snapshot of the connection-local overrides for transaction rollback.
+    pub(crate) fn overrides_snapshot(&self) -> BTreeMap<&'static str, String> {
+        self.overrides.lock().clone()
+    }
+
+    /// Replace the connection-local overrides with a previous snapshot.
+    pub(crate) fn restore_overrides(&self, overrides: BTreeMap<&'static str, String>) {
+        *self.overrides.lock() = overrides;
+    }
+
     /// Every parameter with its current value, sorted by name.
     pub(crate) fn entries(&self) -> Vec<(&'static str, String)> {
         let overrides = self.overrides.lock();
