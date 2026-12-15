@@ -49,7 +49,9 @@ CREATE TABLE slt_ctas AS SELECT * FROM slt_parts
 statement ok
 DROP TABLE slt_ctas
 
-statement error (0A000)
+# Outside a block SET LOCAL warns 25P01 and changes nothing (it is no longer a
+# refusal).
+statement ok
 SET LOCAL lakesoul.read.time_travel = '2026-01-01T00:00:00Z'
 
 query I

@@ -494,3 +494,584 @@ async fn set_local_in_an_implicit_block_is_refused(h: &Harness) -> Result<()> {
     );
     Ok(())
 }
+
+const SETTING_FIELDS: [&str; 6] = [
+    "search_path",
+    "application_name",
+    "DateStyle",
+    "IntervalStyle",
+    "bytea_output",
+    "extra_float_digits",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Want {
+    Baseline,
+    Value(&'static str),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SettingStep {
+    Run(&'static str),
+    Fail(&'static str),
+    Check(&'static str, Want),
+}
+
+use SettingStep::{Check, Fail as FailSetting, Run as RunSetting};
+
+fn setting_scenarios(protocol: Protocol) -> Vec<(&'static str, Vec<SettingStep>)> {
+    let mut scenarios = vec![
+        (
+            "rollback-restores-set",
+            vec![
+                RunSetting("BEGIN"),
+                RunSetting("SET search_path = public"),
+                RunSetting("SET application_name = 'a3-settings'"),
+                RunSetting("SET DateStyle = 'ISO, DMY'"),
+                RunSetting("SET IntervalStyle = 'iso_8601'"),
+                RunSetting("SET bytea_output = 'escape'"),
+                RunSetting("SET extra_float_digits = '0'"),
+                Check("search_path", Want::Value("public")),
+                Check("application_name", Want::Value("a3-settings")),
+                Check("DateStyle", Want::Value("ISO, DMY")),
+                Check("IntervalStyle", Want::Value("iso_8601")),
+                Check("bytea_output", Want::Value("escape")),
+                Check("extra_float_digits", Want::Value("0")),
+                RunSetting("ROLLBACK"),
+                Check("search_path", Want::Baseline),
+                Check("application_name", Want::Baseline),
+                Check("DateStyle", Want::Baseline),
+                Check("IntervalStyle", Want::Baseline),
+                Check("bytea_output", Want::Baseline),
+                Check("extra_float_digits", Want::Baseline),
+            ],
+        ),
+        (
+            "commit-keeps-set",
+            vec![
+                RunSetting("BEGIN"),
+                RunSetting("SET search_path = public"),
+                RunSetting("SET DateStyle = 'ISO, DMY'"),
+                RunSetting("COMMIT"),
+                Check("search_path", Want::Value("public")),
+                Check("DateStyle", Want::Value("ISO, DMY")),
+                RunSetting("SET search_path = pg_catalog"),
+                RunSetting("SET DateStyle = 'ISO, MDY'"),
+                Check("search_path", Want::Baseline),
+                Check("DateStyle", Want::Baseline),
+            ],
+        ),
+        (
+            "set-local-expires-at-commit",
+            vec![
+                RunSetting("BEGIN"),
+                RunSetting("SET LOCAL search_path = public"),
+                RunSetting("SET LOCAL application_name = 'a3-local'"),
+                RunSetting("SET LOCAL DateStyle = 'ISO, DMY'"),
+                Check("search_path", Want::Value("public")),
+                Check("application_name", Want::Value("a3-local")),
+                Check("DateStyle", Want::Value("ISO, DMY")),
+                RunSetting("COMMIT"),
+                Check("search_path", Want::Baseline),
+                Check("application_name", Want::Baseline),
+                Check("DateStyle", Want::Baseline),
+            ],
+        ),
+        (
+            "set-local-expires-at-rollback",
+            vec![
+                RunSetting("BEGIN"),
+                RunSetting("SET LOCAL search_path = public"),
+                RunSetting("SET LOCAL bytea_output = 'escape'"),
+                Check("search_path", Want::Value("public")),
+                Check("bytea_output", Want::Value("escape")),
+                RunSetting("ROLLBACK"),
+                Check("search_path", Want::Baseline),
+                Check("bytea_output", Want::Baseline),
+            ],
+        ),
+        (
+            "commit-keeps-session-under-local",
+            vec![
+                RunSetting("BEGIN"),
+                RunSetting("SET search_path = public"),
+                RunSetting("SET LOCAL search_path = pg_catalog"),
+                Check("search_path", Want::Value("pg_catalog")),
+                RunSetting("COMMIT"),
+                Check("search_path", Want::Value("public")),
+                RunSetting("SET search_path = pg_catalog"),
+                Check("search_path", Want::Baseline),
+            ],
+        ),
+        (
+            "ordinary-set-survives-local-of-another-setting",
+            vec![
+                RunSetting("BEGIN"),
+                RunSetting("SET LOCAL search_path = public"),
+                RunSetting("SET DateStyle = 'ISO, DMY'"),
+                Check("search_path", Want::Value("public")),
+                Check("DateStyle", Want::Value("ISO, DMY")),
+                RunSetting("COMMIT"),
+                Check("search_path", Want::Baseline),
+                Check("DateStyle", Want::Value("ISO, DMY")),
+                RunSetting("SET DateStyle = 'ISO, MDY'"),
+                Check("DateStyle", Want::Baseline),
+            ],
+        ),
+        (
+            "reset-all-is-rolled-back",
+            vec![
+                RunSetting("SET search_path = public"),
+                RunSetting("SET DateStyle = 'ISO, DMY'"),
+                RunSetting("BEGIN"),
+                RunSetting("RESET ALL"),
+                RunSetting("ROLLBACK"),
+                Check("search_path", Want::Value("public")),
+                Check("DateStyle", Want::Value("ISO, DMY")),
+                RunSetting("SET search_path = pg_catalog"),
+                RunSetting("SET DateStyle = 'ISO, MDY'"),
+                Check("search_path", Want::Baseline),
+                Check("DateStyle", Want::Baseline),
+            ],
+        ),
+        (
+            "savepoint-restores-settings",
+            vec![
+                RunSetting("BEGIN"),
+                RunSetting("SET search_path = public"),
+                RunSetting("SAVEPOINT a"),
+                RunSetting("SET LOCAL search_path = pg_catalog"),
+                Check("search_path", Want::Value("pg_catalog")),
+                RunSetting("ROLLBACK TO SAVEPOINT a"),
+                Check("search_path", Want::Value("public")),
+                RunSetting("SET DateStyle = 'ISO, DMY'"),
+                RunSetting("RELEASE SAVEPOINT a"),
+                Check("DateStyle", Want::Value("ISO, DMY")),
+                RunSetting("COMMIT"),
+                Check("search_path", Want::Value("public")),
+                Check("DateStyle", Want::Value("ISO, DMY")),
+                RunSetting("SET search_path = pg_catalog"),
+                RunSetting("SET DateStyle = 'ISO, MDY'"),
+                Check("search_path", Want::Baseline),
+                Check("DateStyle", Want::Baseline),
+            ],
+        ),
+        (
+            "failed-block-rollback",
+            vec![
+                RunSetting("BEGIN"),
+                RunSetting("SET search_path = public"),
+                FailSetting(FAILING),
+                RunSetting("ROLLBACK"),
+                Check("search_path", Want::Baseline),
+            ],
+        ),
+        (
+            "failed-block-commit",
+            vec![
+                RunSetting("BEGIN"),
+                RunSetting("SET search_path = public"),
+                RunSetting("SET LOCAL DateStyle = 'ISO, DMY'"),
+                FailSetting(FAILING),
+                RunSetting("COMMIT"),
+                Check("search_path", Want::Baseline),
+                Check("DateStyle", Want::Baseline),
+            ],
+        ),
+        (
+            "set-config-is-rolled-back",
+            vec![
+                RunSetting("BEGIN"),
+                RunSetting("SELECT set_config('search_path', 'public', false)"),
+                Check("search_path", Want::Value("public")),
+                RunSetting("ROLLBACK"),
+                Check("search_path", Want::Baseline),
+            ],
+        ),
+        (
+            "set-config-local-expires-at-commit",
+            vec![
+                RunSetting("BEGIN"),
+                RunSetting("SELECT set_config('search_path', 'public', true)"),
+                Check("search_path", Want::Value("public")),
+                RunSetting("COMMIT"),
+                Check("search_path", Want::Baseline),
+            ],
+        ),
+        (
+            "set-config-local-expires-at-rollback",
+            vec![
+                RunSetting("BEGIN"),
+                RunSetting("SELECT set_config('search_path', 'public', true)"),
+                Check("search_path", Want::Value("public")),
+                RunSetting("ROLLBACK"),
+                Check("search_path", Want::Baseline),
+            ],
+        ),
+    ];
+    if protocol == Protocol::Simple {
+        scenarios.push((
+            "block-in-one-message",
+            vec![
+                RunSetting("BEGIN; SET LOCAL search_path = public; COMMIT"),
+                Check("search_path", Want::Baseline),
+                RunSetting("BEGIN; SET search_path = public; ROLLBACK"),
+                Check("search_path", Want::Baseline),
+                RunSetting("BEGIN; SET search_path = public; COMMIT"),
+                Check("search_path", Want::Value("public")),
+                RunSetting("SET search_path = pg_catalog"),
+                Check("search_path", Want::Baseline),
+            ],
+        ));
+    }
+    scenarios
+}
+
+async fn prepare_setting_baseline(client: &Client) -> Result<()> {
+    for sql in [
+        "SET search_path = pg_catalog",
+        "SET application_name = 'a3-baseline'",
+        "SET DateStyle = 'ISO, MDY'",
+        "SET IntervalStyle = 'postgres'",
+        "SET bytea_output = 'hex'",
+        "SET extra_float_digits = '1'",
+    ] {
+        client
+            .batch_execute(sql)
+            .await
+            .with_context(|| format!("baseline {sql}"))?;
+    }
+    for (field, expected) in [
+        ("search_path", "pg_catalog"),
+        ("application_name", "a3-baseline"),
+        ("DateStyle", "ISO, MDY"),
+        ("IntervalStyle", "postgres"),
+        ("bytea_output", "hex"),
+        ("extra_float_digits", "1"),
+    ] {
+        let actual = show_setting(client, field).await?;
+        ensure!(
+            actual == expected,
+            "baseline {field}: expected {expected:?}, actual {actual:?}"
+        );
+    }
+    Ok(())
+}
+
+async fn show_setting(client: &Client, field: &str) -> Result<String> {
+    client
+        .query_one(&format!("SHOW {field}"), &[])
+        .await
+        .with_context(|| format!("SHOW {field}"))?
+        .try_get(0)
+        .with_context(|| format!("SHOW {field}: decode"))
+}
+
+async fn baseline_settings(client: &Client) -> Result<Vec<(&'static str, String)>> {
+    let mut baseline = Vec::new();
+    for field in SETTING_FIELDS {
+        baseline.push((field, show_setting(client, field).await?));
+    }
+    Ok(baseline)
+}
+
+async fn run_setting_script(
+    client: &Client,
+    protocol: Protocol,
+    baseline: &[(&'static str, String)],
+) -> Result<Vec<String>> {
+    let mut transcript = Vec::new();
+    for (scenario, steps) in setting_scenarios(protocol) {
+        for (index, step) in steps.iter().enumerate() {
+            let context = format!(
+                "case=settings-transaction scenario={scenario} step={index} protocol={protocol:?}"
+            );
+            match *step {
+                RunSetting(sql) => {
+                    if let Protocol::Simple = protocol {
+                        client
+                            .batch_execute(sql)
+                            .await
+                            .with_context(|| format!("{context}: {sql}"))?;
+                    } else {
+                        client
+                            .execute(sql, &[])
+                            .await
+                            .with_context(|| format!("{context}: {sql}"))?;
+                    }
+                }
+                FailSetting(sql) => match client.batch_execute(sql).await {
+                    Ok(()) => bail!("{context}: expected failure, actual success"),
+                    Err(error) => ensure!(
+                        error.as_db_error().is_some(),
+                        "{context}: expected server error, actual {error}"
+                    ),
+                },
+                Check(field, want) => {
+                    let actual = show_setting(client, field).await?;
+                    let baseline_value = baseline
+                        .iter()
+                        .find(|(name, _)| *name == field)
+                        .map(|(_, value)| value)
+                        .expect("every checked field has a baseline");
+                    match want {
+                        Want::Baseline => ensure!(
+                            actual == *baseline_value,
+                            "{context}: {field}: expected baseline {baseline_value:?}, actual {actual:?}"
+                        ),
+                        Want::Value(expected) => ensure!(
+                            actual == expected,
+                            "{context}: {field}: expected {expected:?}, actual {actual:?}"
+                        ),
+                    }
+                    let symbolic = match want {
+                        Want::Baseline => "baseline".to_string(),
+                        Want::Value(value) => format!("{value:?}"),
+                    };
+                    transcript.push(format!("{scenario}#{index}: {field}={symbolic}"));
+                }
+            }
+        }
+    }
+    Ok(transcript)
+}
+
+/// Differential contract: non-time-zone settings follow transaction blocks
+/// exactly as PostgreSQL does.
+pub async fn settings_follow_transaction_blocks(h: &Harness) -> Result<()> {
+    for protocol in [Protocol::Simple, Protocol::Extended] {
+        let lake = h.connect_lake().await?;
+        let reference = h.connect_reference().await?;
+        prepare_setting_baseline(&lake).await?;
+        prepare_setting_baseline(&reference).await?;
+        let lake_baseline = baseline_settings(&lake).await?;
+        let reference_baseline = baseline_settings(&reference).await?;
+        let lake_transcript = run_setting_script(&lake, protocol, &lake_baseline).await?;
+        let reference_transcript =
+            run_setting_script(&reference, protocol, &reference_baseline).await?;
+        ensure!(
+            lake_transcript == reference_transcript,
+            "case=settings-transaction protocol={protocol:?}: LakeSoul differs from PostgreSQL\nLakeSoul:   {lake_transcript:#?}\nPostgreSQL: {reference_transcript:#?}"
+        );
+        eprintln!(
+            "sql-compat case=settings-transaction protocol={protocol:?} \
+             classification=pg-equivalent checkpoints={}",
+            lake_transcript.len()
+        );
+    }
+    Ok(())
+}
+
+async fn show_lakesoul(client: &Client, sql: &str) -> Result<String> {
+    client
+        .query_one(sql, &[])
+        .await
+        .with_context(|| format!("{sql}"))?
+        .try_get(0)
+        .with_context(|| format!("{sql}: decode"))
+}
+
+async fn batch(client: &Client, sql: &str) -> Result<()> {
+    client
+        .batch_execute(sql)
+        .await
+        .with_context(|| format!("SQL={sql}"))
+}
+
+/// LakeSoul-only transactional settings: DataFusion/extension options,
+/// `statement_timeout`, `lakesoul.read.time_travel`,
+/// `lakesoul.ivm.enabled`, `row_security`, and `set_config`.
+pub async fn lakesoul_settings_follow_transaction_blocks(h: &Harness) -> Result<()> {
+    let client = h.connect_lake().await?;
+    let peer = h.connect_lake().await?;
+    for sql in [
+        "SET ivfflat.probes = 3",
+        "SET lakesoul.read.time_travel = DEFAULT",
+        "SET lakesoul.ivm.enabled = off",
+        "SET statement_timeout = '0'",
+        "SET row_security = on",
+        "SET datafusion.execution.batch_size = 8192",
+        "RESET ALL",
+    ] {
+        batch(&client, sql).await?;
+    }
+    let probes_baseline = show_lakesoul(&client, "SHOW ivfflat.probes").await?;
+    let ivm_baseline = show_lakesoul(&client, "SHOW lakesoul.ivm.enabled").await?;
+    let travel_baseline =
+        show_lakesoul(&client, "SHOW lakesoul.read.time_travel").await?;
+    let timeout_baseline = show_lakesoul(&client, "SHOW statement_timeout").await?;
+    let row_security_baseline = show_lakesoul(&client, "SHOW row_security").await?;
+    let batch_size_baseline: String = query_batch_size(&client).await?;
+    let peer_probes = show_lakesoul(&peer, "SHOW ivfflat.probes").await?;
+
+    // ivfflat.probes: ordinary rollback/commit, local commit, savepoint.
+    batch(&client, "BEGIN").await?;
+    batch(&client, "SET ivfflat.probes = 1").await?;
+    ensure!(show_lakesoul(&client, "SHOW ivfflat.probes").await? == "1");
+    batch(&client, "ROLLBACK").await?;
+    ensure!(show_lakesoul(&client, "SHOW ivfflat.probes").await? == probes_baseline);
+
+    batch(&client, "BEGIN").await?;
+    batch(&client, "SET LOCAL ivfflat.probes = 1").await?;
+    ensure!(show_lakesoul(&client, "SHOW ivfflat.probes").await? == "1");
+    batch(&client, "COMMIT").await?;
+    ensure!(show_lakesoul(&client, "SHOW ivfflat.probes").await? == probes_baseline);
+
+    batch(&client, "BEGIN").await?;
+    batch(&client, "SET ivfflat.probes = 1").await?;
+    batch(&client, "SAVEPOINT a").await?;
+    batch(&client, "SET LOCAL ivfflat.probes = 2").await?;
+    ensure!(show_lakesoul(&client, "SHOW ivfflat.probes").await? == "2");
+    batch(&client, "ROLLBACK TO SAVEPOINT a").await?;
+    ensure!(show_lakesoul(&client, "SHOW ivfflat.probes").await? == "1");
+    batch(&client, "ROLLBACK").await?;
+    ensure!(show_lakesoul(&client, "SHOW ivfflat.probes").await? == probes_baseline);
+
+    // DataFusion config options.
+    batch(&client, "BEGIN").await?;
+    batch(&client, "SET datafusion.execution.batch_size = 17").await?;
+    ensure!(query_batch_size(&client).await? == "17");
+    batch(&client, "ROLLBACK").await?;
+    ensure!(query_batch_size(&client).await? == batch_size_baseline);
+    batch(&client, "BEGIN").await?;
+    batch(&client, "SET LOCAL datafusion.execution.batch_size = 17").await?;
+    ensure!(query_batch_size(&client).await? == "17");
+    batch(&client, "COMMIT").await?;
+    ensure!(query_batch_size(&client).await? == batch_size_baseline);
+
+    // lakesoul.read.time_travel (including the new SET LOCAL support).
+    batch(&client, "BEGIN").await?;
+    batch(
+        &client,
+        "SET lakesoul.read.time_travel = '2026-11-20T10:00:00+08:00'",
+    )
+    .await?;
+    ensure!(
+        show_lakesoul(&client, "SHOW lakesoul.read.time_travel").await?
+            == "2026-11-20T02:00:00.000Z"
+    );
+    batch(&client, "ROLLBACK").await?;
+    ensure!(
+        show_lakesoul(&client, "SHOW lakesoul.read.time_travel").await?
+            == travel_baseline
+    );
+    batch(&client, "BEGIN").await?;
+    batch(
+        &client,
+        "SET LOCAL lakesoul.read.time_travel = '2026-11-20T10:00:00+08:00'",
+    )
+    .await?;
+    ensure!(
+        show_lakesoul(&client, "SHOW lakesoul.read.time_travel").await?
+            == "2026-11-20T02:00:00.000Z"
+    );
+    batch(&client, "COMMIT").await?;
+    ensure!(
+        show_lakesoul(&client, "SHOW lakesoul.read.time_travel").await?
+            == travel_baseline
+    );
+    // Outside a block SET LOCAL warns 25P01 and changes nothing; the value is
+    // validated before the warning.
+    batch(
+        &client,
+        "SET LOCAL lakesoul.read.time_travel = '2026-11-20T10:00:00Z'",
+    )
+    .await?;
+    ensure!(
+        show_lakesoul(&client, "SHOW lakesoul.read.time_travel").await?
+            == travel_baseline
+    );
+
+    // lakesoul.ivm.enabled.
+    let toggled_ivm = if ivm_baseline == "on" { "off" } else { "on" };
+    batch(&client, "BEGIN").await?;
+    batch(
+        &client,
+        &format!("SET lakesoul.ivm.enabled = {toggled_ivm}"),
+    )
+    .await?;
+    ensure!(show_lakesoul(&client, "SHOW lakesoul.ivm.enabled").await? == toggled_ivm);
+    batch(&client, "ROLLBACK").await?;
+    ensure!(show_lakesoul(&client, "SHOW lakesoul.ivm.enabled").await? == ivm_baseline);
+    batch(&client, "BEGIN").await?;
+    batch(
+        &client,
+        &format!("SET LOCAL lakesoul.ivm.enabled = {toggled_ivm}"),
+    )
+    .await?;
+    ensure!(show_lakesoul(&client, "SHOW lakesoul.ivm.enabled").await? == toggled_ivm);
+    batch(&client, "COMMIT").await?;
+    ensure!(show_lakesoul(&client, "SHOW lakesoul.ivm.enabled").await? == ivm_baseline);
+
+    // statement_timeout.
+    batch(&client, "BEGIN").await?;
+    batch(&client, "SET statement_timeout = '5s'").await?;
+    ensure!(show_lakesoul(&client, "SHOW statement_timeout").await? != timeout_baseline);
+    batch(&client, "ROLLBACK").await?;
+    ensure!(show_lakesoul(&client, "SHOW statement_timeout").await? == timeout_baseline);
+    batch(&client, "BEGIN").await?;
+    batch(&client, "SET LOCAL statement_timeout = '7s'").await?;
+    ensure!(show_lakesoul(&client, "SHOW statement_timeout").await? != timeout_baseline);
+    batch(&client, "COMMIT").await?;
+    ensure!(show_lakesoul(&client, "SHOW statement_timeout").await? == timeout_baseline);
+    batch(&client, "RESET statement_timeout").await?;
+
+    // row_security.
+    batch(&client, "BEGIN").await?;
+    batch(&client, "SET row_security = off").await?;
+    ensure!(show_lakesoul(&client, "SHOW row_security").await? == "off");
+    batch(&client, "ROLLBACK").await?;
+    ensure!(show_lakesoul(&client, "SHOW row_security").await? == row_security_baseline);
+    batch(&client, "BEGIN").await?;
+    batch(&client, "SET LOCAL row_security = off").await?;
+    ensure!(show_lakesoul(&client, "SHOW row_security").await? == "off");
+    batch(&client, "COMMIT").await?;
+    ensure!(show_lakesoul(&client, "SHOW row_security").await? == row_security_baseline);
+
+    // set_config(..., false/true) follows the explicit block.
+    batch(&client, "BEGIN").await?;
+    batch(&client, "SELECT set_config('lakesoul.read.time_travel', '2026-11-20T10:00:00+08:00', false)").await?;
+    ensure!(
+        show_lakesoul(&client, "SHOW lakesoul.read.time_travel").await?
+            == "2026-11-20T02:00:00.000Z"
+    );
+    batch(&client, "ROLLBACK").await?;
+    ensure!(
+        show_lakesoul(&client, "SHOW lakesoul.read.time_travel").await?
+            == travel_baseline
+    );
+    batch(&client, "BEGIN").await?;
+    batch(&client, "SELECT set_config('lakesoul.read.time_travel', '2026-11-20T10:00:00+08:00', true)").await?;
+    ensure!(
+        show_lakesoul(&client, "SHOW lakesoul.read.time_travel").await?
+            == "2026-11-20T02:00:00.000Z"
+    );
+    batch(&client, "COMMIT").await?;
+    ensure!(
+        show_lakesoul(&client, "SHOW lakesoul.read.time_travel").await?
+            == travel_baseline
+    );
+
+    // Peer connection isolation.
+    ensure!(
+        show_lakesoul(&peer, "SHOW ivfflat.probes").await? == peer_probes,
+        "a peer connection must keep its own settings"
+    );
+    eprintln!(
+        "sql-compat case=lakesoul-settings-transaction classification=lakesoul-only state=ok"
+    );
+    Ok(())
+}
+
+async fn query_batch_size(client: &Client) -> Result<String> {
+    client
+        .query_one(
+            "SELECT value FROM information_schema.df_settings \
+             WHERE name = 'datafusion.execution.batch_size'",
+            &[],
+        )
+        .await
+        .context("read datafusion.execution.batch_size")?
+        .try_get(0)
+        .context("decode datafusion.execution.batch_size")
+}
