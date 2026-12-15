@@ -56,6 +56,7 @@ async fn transaction_block_contract() -> Result<()> {
             let peer = h.connect_peer_coordinator().await?;
             a_lost_commit_race_is_a_serialization_failure(h, &peer, [7107, 7108]).await?;
             a_peer_commit_between_statements_is_a_serialization_failure(h).await?;
+            implicit_batch_is_one_transaction(h).await?;
             Ok(())
         })
     })
@@ -1321,3 +1322,94 @@ mod keyed_delete_contract;
 
 #[path = "keyed_delete_subqueries.rs"]
 mod keyed_delete_subqueries;
+
+/// A multi-statement simple-query message outside an explicit block is one
+/// implicit transaction: successful writes commit together, and a later
+/// failure discards an earlier successful statement (including its files and
+/// settings changes) and leaves the connection idle.
+async fn implicit_batch_is_one_transaction(h: &Harness) -> Result<()> {
+    let lake = h.connect_lake().await?;
+
+    lake.simple_query(
+        "INSERT INTO pk_items (id, val, label) VALUES (7501, 1, 'batch-1'); \
+         INSERT INTO pk_items (id, val, label) VALUES (7502, 2, 'batch-2')",
+    )
+    .await
+    .context("two INSERT statements in one simple-query message")?;
+    let peer = h.connect_lake().await?;
+    let committed: i64 = peer
+        .query_one(
+            "SELECT count(*) FROM pk_items WHERE id IN (7501, 7502)",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(committed, 2, "the whole implicit batch commits together");
+
+    let before_failure = h.authoritative_snapshot().await?;
+    let error = lake
+        .simple_query(
+            "INSERT INTO pk_items (id, val, label) VALUES (7503, 3, 'rolled-back'); \
+             SELECT 1 / 0",
+        )
+        .await
+        .expect_err("the second statement fails the implicit batch");
+    assert!(
+        error.as_db_error().is_some(),
+        "expected a server error from the failing batch, actual {error}"
+    );
+    let after_failure = h.authoritative_snapshot().await?;
+    assert_eq!(
+        before_failure, after_failure,
+        "a failing implicit batch must discard the earlier statement's staged files"
+    );
+    let rolled_back: i64 = peer
+        .query_one("SELECT count(*) FROM pk_items WHERE id = 7503", &[])
+        .await?
+        .get(0);
+    assert_eq!(
+        rolled_back, 0,
+        "an earlier successful statement of the failing batch must not be visible"
+    );
+    lake.simple_query("SELECT 1")
+        .await
+        .context("the connection is idle after a rolled-back implicit batch")?;
+
+    // Settings changed in an implicit batch roll back with the data.
+    let timeout_before: String = lake
+        .query_one("SHOW statement_timeout", &[])
+        .await?
+        .try_get(0)?;
+    let _ = lake
+        .simple_query("SET statement_timeout = '5s'; SELECT 1 / 0")
+        .await
+        .expect_err("the failing statement aborts the implicit batch");
+    let timeout_after: String = lake
+        .query_one("SHOW statement_timeout", &[])
+        .await?
+        .try_get(0)?;
+    assert_eq!(
+        timeout_before, timeout_after,
+        "an ordinary SET in a failing implicit batch must be rolled back"
+    );
+
+    // UPDATE and INSERT in one implicit batch commit together.
+    lake.simple_query(
+        "UPDATE pk_items SET label = 'batch-updated' WHERE id = 7501; \
+         INSERT INTO pk_items (id, val, label) VALUES (7504, 4, 'batch-4')",
+    )
+    .await
+    .context("UPDATE + INSERT in one simple-query message")?;
+    let label: String = peer
+        .query_one("SELECT label FROM pk_items WHERE id = 7501", &[])
+        .await?
+        .try_get(0)?;
+    assert_eq!(label, "batch-updated");
+    let inserted: i64 = peer
+        .query_one("SELECT count(*) FROM pk_items WHERE id = 7504", &[])
+        .await?
+        .get(0);
+    assert_eq!(inserted, 1);
+    eprintln!("sql-compat case=implicit-batch outcome=atomic-commit-and-rollback");
+    Ok(())
+}

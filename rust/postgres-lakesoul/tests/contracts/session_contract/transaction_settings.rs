@@ -24,7 +24,6 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use tokio_postgres::{Client, Statement};
 
-use super::common;
 use crate::support::{Harness, ParameterProbe, compare};
 
 const INSTANT_SQL: &str =
@@ -463,34 +462,47 @@ pub async fn time_zone_follows_transaction_blocks(h: &Harness) -> Result<()> {
             lake_transcript.len()
         );
     }
-    set_local_in_an_implicit_block_is_refused(h).await
+    set_local_in_an_implicit_block_expires(h).await
 }
 
-/// LakeSoul boundary: a multi-statement message outside an explicit block is
-/// PostgreSQL's implicit block, where `SET LOCAL` would apply to the rest of
-/// the message. LakeSoul has no implicit blocks, so it refuses the statement
-/// (`0A000`) instead of silently doing nothing, and the zone stays unchanged.
-async fn set_local_in_an_implicit_block_is_refused(h: &Harness) -> Result<()> {
+/// A multi-statement simple-query message outside an explicit block runs in
+/// one implicit transaction: `SET LOCAL` applies to the following statements
+/// in the same message and expires when the message commits.
+async fn set_local_in_an_implicit_block_expires(h: &Harness) -> Result<()> {
     let client = h.connect_lake().await?;
-    for sql in [
-        "SET LOCAL TIME ZONE 'America/New_York'; SELECT 1",
-        "SELECT 1; SET LOCAL timezone = 'America/New_York'",
+    for (sql, expected) in [
+        (
+            "SET LOCAL TIME ZONE 'America/New_York'; SHOW TimeZone",
+            NEW_YORK,
+        ),
+        (
+            "SELECT 1; SET LOCAL timezone = 'America/New_York'; SHOW TimeZone",
+            NEW_YORK,
+        ),
     ] {
         let context = format!("case=time-zone-set-local-batch SQL={sql}");
-        let error = match client.batch_execute(sql).await {
-            Ok(()) => bail!("{context}: expected 0A000, actual success"),
-            Err(error) => error,
-        };
-        common::ensure_sqlstate(&error, "0A000", &context)?;
+        let messages = client
+            .simple_query(sql)
+            .await
+            .with_context(|| format!("{context}: batch must run in an implicit block"))?;
+        let mut last = None;
+        for message in messages {
+            if let tokio_postgres::SimpleQueryMessage::Row(row) = message {
+                last = row.get(0).map(str::to_owned);
+            }
+        }
+        ensure!(
+            last.as_deref() == Some(expected),
+            "{context}: expected SET LOCAL to apply within the batch as {expected:?}, actual {last:?}"
+        );
         let zone: String = client.query_one("SHOW TimeZone", &[]).await?.try_get(0)?;
         ensure!(
             zone == UTC,
-            "{context}: the zone must not change, actual {zone:?}"
+            "{context}: SET LOCAL must expire at implicit commit, actual {zone:?}"
         );
     }
     eprintln!(
-        "sql-compat case=time-zone-set-local-batch classification=lakesoul-explicit-refusal \
-         sqlstate=0A000 state=unchanged"
+        "sql-compat case=time-zone-set-local-batch classification=pg-equivalent state=expired"
     );
     Ok(())
 }
