@@ -2733,7 +2733,26 @@ async fn delete_kind_under_pattern<C: tokio_postgres::GenericClient + Sync>(
     Ok(())
 }
 
+async fn delete_dropped_kind_under_pattern<C: tokio_postgres::GenericClient + Sync>(
+    client: &C,
+    kind: IndexKind,
+    pattern: &str,
+) -> Result<()> {
+    client
+        .execute(
+            "delete from index_drop \
+             where kind = $1 and left(index_prefix, length($2)) = $2",
+            &[&kind.as_str(), &pattern],
+        )
+        .await?;
+    Ok(())
+}
+
 /// Best-effort cleanup for a table path when `table_info` is already gone.
+///
+/// Removing a table identity also removes its drop tombstones: they protect
+/// an existing table from stale writers, but a replacement table at the same
+/// path must be able to build indexes again.
 pub(crate) async fn clean_for_table_path<C: tokio_postgres::GenericClient + Sync>(
     client: &C,
     table_path: &str,
@@ -2746,6 +2765,7 @@ pub(crate) async fn clean_for_table_path<C: tokio_postgres::GenericClient + Sync
     let pattern = format!("{normalized}/");
     for kind in IndexKind::ALL {
         delete_kind_under_pattern(client, kind, &pattern).await?;
+        delete_dropped_kind_under_pattern(client, kind, &pattern).await?;
     }
     Ok(())
 }
