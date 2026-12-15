@@ -689,6 +689,7 @@ impl IndexStatementHook {
         let client_ref = Arc::clone(&self.client);
         let build_info = table_info.clone();
         let build_kind = spec.kind;
+        let build_column = spec.column.clone();
         let build_pks = primary_keys.clone();
         let built = match run_index_build(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -697,20 +698,25 @@ impl IndexStatementHook {
                 .map_err(|error| rootcause::report!("create runtime: {error}"))?;
             runtime.block_on(async move {
                 if build_kind == IndexKind::Vector {
-                    // Vector CREATE INDEX is an explicit verified build: it
-                    // must publish a source proof (and CDC visibility for CDC
-                    // tables), not a coverage-only legacy index.
-                    let options = object_store_options.into_inner();
-                    let report =
-                        lakesoul_datafusion::vector_maintenance::maintain_verified_vector_indexes(
+                    // Vector CREATE INDEX is an explicit synchronous rebuild:
+                    // it must publish a source proof (and CDC visibility for
+                    // CDC tables) before returning.  Do not route it through
+                    // the worker catch-up claim path: the resident maintenance
+                    // worker can claim the freshly enqueued row first, leaving
+                    // the catch-up with zero work and the index unavailable
+                    // while CREATE INDEX already returned success.
+                    let options = object_store_options.into_inner().into();
+                    let built =
+                        lakesoul_datafusion::vector_index::rebuild_vector_index_columns_for_table(
                             client_ref.as_ref(),
-                            &build_info.table_id,
+                            &build_info,
                             &build_pks,
-                            &options,
+                            Some(vec![build_column]),
+                            options,
                         )
                         .await
                         .map_err(|error| rootcause::report!("{error}"))?;
-                    Ok(report.published + report.rebuilt + report.delta)
+                    Ok(built)
                 } else {
                     build_pending_text_indices_for_table_with_options(
                         client_ref,
