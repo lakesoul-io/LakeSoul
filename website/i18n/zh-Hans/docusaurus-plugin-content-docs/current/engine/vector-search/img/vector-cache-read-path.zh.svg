@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="650" viewBox="0 0 1200 650" role="img" aria-labelledby="title desc">
+  <title id="title">向量检索的 L1、L2、L3 读路径</title>
+  <desc id="desc">查询先解析快照（snapshot cache 未命中时回 PostgreSQL 校验 proof、epoch 与读租约），再访问进程内存 L1 cluster cache；L1 未命中读本地 SSD L2，L2 未命中从对象存储 L3 回源并校验后原子填充 L2，再将 core 解码进 L1。ANN 产生候选后进入 MOR/CDC/snapshot 校验；rerank=exact 时经过精确重排，rerank=index 时直接输出结果。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#91a8bf"/></marker>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M28 0H0V28" fill="none" stroke="#14243a" stroke-width="1"/></pattern>
+    <style>
+      .title{font:700 22px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#eef7ff}.h{font:650 16px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#e6f2ff}.t{font:13px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#bfd3e6}.s{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#9fb3c8}.mono{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;fill:#9fb3c8}.edge{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#d6e6f2}
+    </style>
+  </defs>
+  <rect width="1200" height="650" fill="#0a101c"/><rect width="1200" height="650" fill="url(#grid)"/>
+  <text class="title" x="36" y="42">一次向量查询：缓存命中、回源与正确性边界</text>
+  <text class="s" x="36" y="66">L1/L2 只改变延迟；L3 对象存储和 PostgreSQL 版本校验决定事实与可见性</text>
+
+  <!-- Query and snapshot -->
+
+  <rect x="38" y="105" width="200" height="80" rx="12" fill="#0d2237" stroke="#38bdf8" stroke-width="1.5"/>
+  <text class="h" x="58" y="135">查询入口</text><text class="t" x="58" y="158">query / search_batch</text><text class="s" x="58" y="176">query + top_k + nprobe</text>
+  <line x1="238" y1="145" x2="276" y2="145" stroke="#91a8bf" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="278" y="105" width="280" height="80" rx="12" fill="#0d2237" stroke="#8b5cf6" stroke-width="1.5"/>
+  <text class="h" x="298" y="135">快照解析（snapshot cache）</text><text class="t" x="298" y="158">table + head token + source proof</text><text class="s" x="298" y="176">命中复用；miss → proof / lease 校验</text>
+  <line x1="558" y1="145" x2="598" y2="145" stroke="#91a8bf" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Snapshot cache miss: PostgreSQL / proof validation -->
+
+  <rect x="278" y="250" width="280" height="105" rx="12" fill="#1b1b36" stroke="#818cf8" stroke-width="1.5"/>
+  <text class="h" x="298" y="280">PostgreSQL / proof 校验</text><text class="t" x="298" y="303">table_info / index_commit</text><text class="t" x="298" y="324">index_source_snapshot / epoch</text><text class="s" x="298" y="343">read lease + active files</text>
+  <path d="M390 185V248" fill="none" stroke="#91a8bf" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <path d="M470 248V187" fill="none" stroke="#91a8bf" stroke-width="1.6" stroke-dasharray="6 5" marker-end="url(#arrow)"/>
+  <text class="edge" x="400" y="226">miss</text>
+  <text class="edge" x="480" y="226">校验后填充</text>
+
+  <!-- L1 / L2 / L3 -->
+
+  <rect x="600" y="92" width="260" height="105" rx="12" fill="#102b2a" stroke="#34d399" stroke-width="1.5"/>
+  <text class="h" x="620" y="122">L1 cluster cache</text><text class="t" x="620" y="145">centroid / ids / codes</text><text class="t" x="620" y="166">多 segment 合并 resident</text><text class="s" x="620" y="184">命中 → 直接 probe</text>
+
+  <rect x="600" y="250" width="260" height="105" rx="12" fill="#2d2340" stroke="#a78bfa" stroke-width="1.5"/>
+  <text class="h" x="620" y="280">L2 本地 SSD</text><text class="t" x="620" y="303">immutable segment 整文件</text><text class="t" x="620" y="324">core + ex；有界 mmap LRU</text><text class="s" x="620" y="342">hit → 解码进 L1；miss → 回源填充</text>
+
+  <rect x="600" y="408" width="260" height="105" rx="12" fill="#3a2522" stroke="#fb923c" stroke-width="1.5"/>
+  <text class="h" x="620" y="438">L3 对象存储</text><text class="t" x="620" y="461">_vector_index/ segment</text><text class="t" x="620" y="482">数据文件 + manifest 权威源</text><text class="s" x="620" y="501">校验后回填 L2；冷启动 / L2 miss</text>
+
+  <!-- L1 miss / L2 hit -->
+
+  <path d="M650 197V248" fill="none" stroke="#91a8bf" stroke-width="2" marker-end="url(#arrow)"/>
+  <text class="edge" x="662" y="226">L1 miss</text>
+  <path d="M740 250V199" fill="none" stroke="#91a8bf" stroke-width="1.6" stroke-dasharray="6 5" marker-end="url(#arrow)"/>
+  <text class="edge" x="752" y="226">L2 hit：解码进 L1</text>
+
+  <!-- L2 miss / L3 fill-back -->
+
+  <path d="M650 355V406" fill="none" stroke="#91a8bf" stroke-width="2" marker-end="url(#arrow)"/>
+  <text class="edge" x="662" y="386">L2 miss</text>
+  <path d="M740 408V357" fill="none" stroke="#91a8bf" stroke-width="1.6" stroke-dasharray="6 5" marker-end="url(#arrow)"/>
+  <text class="edge" x="752" y="386">校验后回填 L2</text>
+
+  <!-- ANN / exact / result -->
+
+  <rect x="900" y="92" width="220" height="95" rx="12" fill="#102b2a" stroke="#34d399" stroke-width="1.5"/>
+  <text class="h" x="920" y="122">ANN probe</text><text class="t" x="920" y="145">nprobe clusters</text><text class="s" x="920" y="164">候选 primary keys</text>
+  <line x1="860" y1="145" x2="898" y2="145" stroke="#91a8bf" stroke-width="2" marker-end="url(#arrow)"/>
+  <text class="edge" x="863" y="134">L1 hit</text>
+
+  <rect x="900" y="248" width="220" height="108" rx="12" fill="#0d2237" stroke="#38bdf8" stroke-width="1.5"/>
+  <text class="h" x="920" y="278">精确重排（可选）</text><text class="t" x="920" y="301">decoded blocks（L1）</text><text class="t" x="920" y="322">读取原始向量列</text><text class="s" x="920" y="341">rerank=exact</text>
+  <path d="M1010 187V246" fill="none" stroke="#91a8bf" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="900" y="408" width="220" height="108" rx="12" fill="#102b2a" stroke="#34d399" stroke-width="1.5"/>
+  <text class="h" x="920" y="438">结果</text><text class="t" x="920" y="461">MOR / CDC / snapshot 校验</text><text class="t" x="920" y="482">覆盖文件 + 未覆盖文件混合</text><text class="s" x="920" y="501">缓存 miss 不改变正确性</text>
+  <path d="M1010 356V406" fill="none" stroke="#91a8bf" stroke-width="2" marker-end="url(#arrow)"/>
+  <text class="edge" x="1020" y="386">重排后</text>
+
+  <!-- rerank=index bypasses exact rerank -->
+
+  <path d="M1120 140H1148V462H1124" fill="none" stroke="#91a8bf" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <text class="edge" x="1126" y="131">index-only</text>
+
+  <!-- Legend -->
+
+  <rect x="38" y="250" width="220" height="105" rx="12" fill="#0f1a2b" stroke="#475569" stroke-width="1.2"/>
+  <text class="h" x="58" y="280">图例</text>
+  <line x1="58" y1="301" x2="98" y2="301" stroke="#91a8bf" stroke-width="2"/>
+  <text class="t" x="108" y="305">读取 / 控制尝试</text>
+  <line x1="58" y1="323" x2="98" y2="323" stroke="#91a8bf" stroke-width="1.6" stroke-dasharray="6 5"/>
+  <text class="t" x="108" y="327">加载 / 回填数据</text>
+  <text class="s" x="58" y="346">缓存只改变延迟</text>
+
+  <!-- Correctness boundary -->
+
+  <rect x="38" y="390" width="220" height="105" rx="12" fill="#102b2a" stroke="#34d399" stroke-width="1.2"/>
+  <text class="h" x="58" y="420">正确性边界</text><text class="t" x="58" y="443">仍按当前快照做 MOR / CDC</text><text class="t" x="58" y="464">墓碑 / 过滤 / 未覆盖 exact</text><text class="s" x="58" y="485">cache miss 不改变结果</text>
+
+  <!-- Backfill and fill order -->
+
+  <rect x="278" y="390" width="280" height="105" rx="12" fill="#3a2522" stroke="#fb923c" stroke-width="1.2"/>
+  <text class="h" x="298" y="420">回源与填充（L2/L3 miss）</text><text class="t" x="298" y="443">L3 → 校验 → 临时文件 + fsync</text><text class="t" x="298" y="464">原子 rename → L2 → core 进 L1</text><text class="s" x="298" y="485">L2/L3 命中走同一条 probe 路径</text>
+
+  <rect x="38" y="590" width="1124" height="42" rx="10" fill="#102b2a" stroke="#34d399"/>
+  <text class="t" x="58" y="616">一致性：head / source proof / epoch / read lease 校验在 snapshot 层完成；L1/L2 只缓存不可变数据，失效后可从 L3 重建。</text>
+</svg>

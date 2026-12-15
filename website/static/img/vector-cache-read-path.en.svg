@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="650" viewBox="0 0 1200 650" role="img" aria-labelledby="title desc">
+  <title id="title">Vector search read path across L1, L2 and L3</title>
+  <desc id="desc">The query first resolves the snapshot (a snapshot-cache miss validates proof, epoch and read leases in PostgreSQL), then accesses the process-memory L1 cluster cache. An L1 miss reads the local-SSD L2 segment cache; an L2 miss reads the L3 object store, verifies the object, atomically fills L2 and decodes core into L1. ANN produces candidates, then MOR/CDC/snapshot checks apply; rerank=exact passes through exact rerank, while rerank=index returns results directly.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#91a8bf"/></marker>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M28 0H0V28" fill="none" stroke="#14243a" stroke-width="1"/></pattern>
+    <style>
+      .title{font:700 22px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#eef7ff}.h{font:650 16px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#e6f2ff}.t{font:13px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#bfd3e6}.s{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#9fb3c8}.mono{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;fill:#9fb3c8}.edge{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#d6e6f2}
+    </style>
+  </defs>
+  <rect width="1200" height="650" fill="#0a101c"/><rect width="1200" height="650" fill="url(#grid)"/>
+  <text class="title" x="36" y="42">A vector query: cache hits, fallback, and correctness boundaries</text>
+  <text class="s" x="36" y="66">L1/L2 only change latency; L3 object storage and PostgreSQL version validation define truth and visibility</text>
+
+  <!-- Query and snapshot -->
+
+  <rect x="38" y="105" width="200" height="80" rx="12" fill="#0d2237" stroke="#38bdf8" stroke-width="1.5"/>
+  <text class="h" x="58" y="135">Query entry</text><text class="t" x="58" y="158">query / search_batch</text><text class="s" x="58" y="176">query + top_k + nprobe</text>
+  <line x1="238" y1="145" x2="276" y2="145" stroke="#91a8bf" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="278" y="105" width="280" height="80" rx="12" fill="#0d2237" stroke="#8b5cf6" stroke-width="1.5"/>
+  <text class="h" x="298" y="135">Snapshot cache resolution</text><text class="t" x="298" y="158">table + head token + source proof</text><text class="s" x="298" y="176">hit: reuse; miss → validate</text>
+  <line x1="558" y1="145" x2="598" y2="145" stroke="#91a8bf" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Snapshot cache miss: PostgreSQL / proof validation -->
+
+  <rect x="278" y="250" width="280" height="105" rx="12" fill="#1b1b36" stroke="#818cf8" stroke-width="1.5"/>
+  <text class="h" x="298" y="280">PostgreSQL / proof check</text><text class="t" x="298" y="303">table_info / index_commit</text><text class="t" x="298" y="324">index_source_snapshot / epoch</text><text class="s" x="298" y="343">read lease + active files</text>
+  <path d="M390 185V248" fill="none" stroke="#91a8bf" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <path d="M470 248V187" fill="none" stroke="#91a8bf" stroke-width="1.6" stroke-dasharray="6 5" marker-end="url(#arrow)"/>
+  <text class="edge" x="400" y="226">miss</text>
+  <text class="edge" x="480" y="226">fill after check</text>
+
+  <!-- L1 / L2 / L3 -->
+
+  <rect x="600" y="92" width="260" height="105" rx="12" fill="#102b2a" stroke="#34d399" stroke-width="1.5"/>
+  <text class="h" x="620" y="122">L1 cluster cache</text><text class="t" x="620" y="145">centroid / ids / codes</text><text class="t" x="620" y="166">multi-segment merge, resident</text><text class="s" x="620" y="184">hit → probe directly</text>
+
+  <rect x="600" y="250" width="260" height="105" rx="12" fill="#2d2340" stroke="#a78bfa" stroke-width="1.5"/>
+  <text class="h" x="620" y="280">L2 local SSD</text><text class="t" x="620" y="303">immutable segment (whole file)</text><text class="t" x="620" y="324">core + ex; bounded mmap LRU</text><text class="s" x="620" y="342">hit → decode L1; miss → fetch</text>
+
+  <rect x="600" y="408" width="260" height="105" rx="12" fill="#3a2522" stroke="#fb923c" stroke-width="1.5"/>
+  <text class="h" x="620" y="438">L3 object store</text><text class="t" x="620" y="461">_vector_index/ segment</text><text class="t" x="620" y="482">data files + manifest truth</text><text class="s" x="620" y="501">verify → fill L2; cold / miss</text>
+
+  <!-- L1 miss / L2 hit -->
+
+  <path d="M650 197V248" fill="none" stroke="#91a8bf" stroke-width="2" marker-end="url(#arrow)"/>
+  <text class="edge" x="662" y="226">L1 miss</text>
+  <path d="M740 250V199" fill="none" stroke="#91a8bf" stroke-width="1.6" stroke-dasharray="6 5" marker-end="url(#arrow)"/>
+  <text class="edge" x="752" y="226">L2 hit: fill L1</text>
+
+  <!-- L2 miss / L3 fill-back -->
+
+  <path d="M650 355V406" fill="none" stroke="#91a8bf" stroke-width="2" marker-end="url(#arrow)"/>
+  <text class="edge" x="662" y="386">L2 miss</text>
+  <path d="M740 408V357" fill="none" stroke="#91a8bf" stroke-width="1.6" stroke-dasharray="6 5" marker-end="url(#arrow)"/>
+  <text class="edge" x="752" y="386">verify, fill L2</text>
+
+  <!-- ANN / exact / result -->
+
+  <rect x="900" y="92" width="220" height="95" rx="12" fill="#102b2a" stroke="#34d399" stroke-width="1.5"/>
+  <text class="h" x="920" y="122">ANN probe</text><text class="t" x="920" y="145">nprobe clusters</text><text class="s" x="920" y="164">candidate primary keys</text>
+  <line x1="860" y1="145" x2="898" y2="145" stroke="#91a8bf" stroke-width="2" marker-end="url(#arrow)"/>
+  <text class="edge" x="863" y="134">L1 hit</text>
+
+  <rect x="900" y="248" width="220" height="108" rx="12" fill="#0d2237" stroke="#38bdf8" stroke-width="1.5"/>
+  <text class="h" x="920" y="278">Exact rerank (opt.)</text><text class="t" x="920" y="301">decoded blocks (L1)</text><text class="t" x="920" y="322">read raw vector column</text><text class="s" x="920" y="341">rerank=exact</text>
+  <path d="M1010 187V246" fill="none" stroke="#91a8bf" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <rect x="900" y="408" width="220" height="108" rx="12" fill="#102b2a" stroke="#34d399" stroke-width="1.5"/>
+  <text class="h" x="920" y="438">Result</text><text class="t" x="920" y="461">MOR / CDC / snapshot</text><text class="t" x="920" y="482">covered + uncovered files</text><text class="s" x="920" y="501">cache miss changes nothing</text>
+  <path d="M1010 356V406" fill="none" stroke="#91a8bf" stroke-width="2" marker-end="url(#arrow)"/>
+  <text class="edge" x="1020" y="386">after rerank</text>
+
+  <!-- rerank=index bypasses exact rerank -->
+
+  <path d="M1120 140H1148V462H1124" fill="none" stroke="#91a8bf" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <text class="edge" x="1126" y="131">index-only</text>
+
+  <!-- Legend -->
+
+  <rect x="38" y="250" width="220" height="105" rx="12" fill="#0f1a2b" stroke="#475569" stroke-width="1.2"/>
+  <text class="h" x="58" y="280">Legend</text>
+  <line x1="58" y1="301" x2="98" y2="301" stroke="#91a8bf" stroke-width="2"/>
+  <text class="t" x="108" y="305">read / control attempt</text>
+  <line x1="58" y1="323" x2="98" y2="323" stroke="#91a8bf" stroke-width="1.6" stroke-dasharray="6 5"/>
+  <text class="t" x="108" y="327">load / fill data</text>
+  <text class="s" x="58" y="346">caches change latency only</text>
+
+  <!-- Correctness boundary -->
+
+  <rect x="38" y="390" width="220" height="105" rx="12" fill="#102b2a" stroke="#34d399" stroke-width="1.2"/>
+  <text class="h" x="58" y="420">Correctness boundary</text><text class="t" x="58" y="443">MOR / CDC still apply</text><text class="t" x="58" y="464">filters / tombstones</text><text class="s" x="58" y="485">cache miss changes nothing</text>
+
+  <!-- Backfill and fill order -->
+
+  <rect x="278" y="390" width="280" height="105" rx="12" fill="#3a2522" stroke="#fb923c" stroke-width="1.2"/>
+  <text class="h" x="298" y="420">Fetch and fill (L2/L3 miss)</text><text class="t" x="298" y="443">L3 → verify → temp file + fsync</text><text class="t" x="298" y="464">atomic rename → L2 → core to L1</text><text class="s" x="298" y="485">L2/L3 hits use one probe path</text>
+
+  <rect x="38" y="590" width="1124" height="42" rx="10" fill="#102b2a" stroke="#34d399"/>
+  <text class="t" x="58" y="616">Consistency: head / source proof / epoch / read lease are validated at the snapshot layer; L1/L2 cache immutable data and can rebuild from L3.</text>
+</svg>
