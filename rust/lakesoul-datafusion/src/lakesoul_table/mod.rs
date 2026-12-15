@@ -553,13 +553,15 @@ impl LakeSoulTable {
         self.table_schema.clone()
     }
 
+    /// Publish every partition produced by one writer flush in one metadata
+    /// transaction. Either all partitions become visible together, or none
+    /// does.
     #[instrument(skip_all)]
     pub async fn commit_flush_result(&self, result: Vec<FlushOutput>) -> Result<()> {
-        // 创建data commit info列表
-        let mut data_commit_info_list = Vec::new();
-
         let partition_desc_and_files_map =
             partitioned_files_from_writer_flush_result(&result)?;
+        let mut data_commit_info_list =
+            Vec::with_capacity(partition_desc_and_files_map.len());
 
         // 处理分区文件映射
         for (partition_desc, file_list) in partition_desc_and_files_map {
@@ -591,13 +593,15 @@ impl LakeSoulTable {
             data_commit_info_list.push(data_commit_info);
         }
 
+        if data_commit_info_list.is_empty() {
+            return Ok(());
+        }
+
         // 提交所有DataCommitInfo
         debug!("Committing DataCommitInfo={:?}", data_commit_info_list);
-        for commit_info in data_commit_info_list {
-            let commit_id = commit_info.commit_id;
-            self.client.commit_data_commit_info(commit_info).await?;
-            debug!("Commit done for commit_id={:?}", commit_id);
-        }
+        self.client
+            .commit_data_commit_infos(data_commit_info_list)
+            .await?;
 
         Ok(())
     }
