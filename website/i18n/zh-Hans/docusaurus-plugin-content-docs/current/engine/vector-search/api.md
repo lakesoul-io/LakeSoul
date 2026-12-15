@@ -158,7 +158,7 @@ table.rebuild_vector_index(
 
 重建期间查询服务不受影响：新 generation 原子发布，reader 在解析到新 commit 时切换；旧 generation 由 GC 回收。
 
-`rebuild_vector_index` 会捕获 `IndexSourceSnapshot` source proof，并记录 canonical `covered_files`：因此 rebuild 之后的 registry GC 与 derived layout 维护都能继续工作；它使用 `get_data_files_by_table_id()` 的 active 文件集（不是仅新文件或旧 coverage），与 worker 自动 rebuild 的数据源一致。
+`rebuild_vector_index` 会捕获 `IndexSourceSnapshot` source proof，并记录 canonical `covered_files`：因此 rebuild 之后的 registry GC 与 derived layout 维护都能继续工作；它使用 `get_data_files_by_table_id()` 的 active 文件集（不是仅新文件或旧 coverage），与 worker 自动 rebuild 的数据源一致。全表 rebuild 会重训并推进 epoch；增量 `build_vector_index()` 与指定分区 `rebuild_vector_index(partition_desc=...)` 也通过 per-shard builder 发布证明，复用当前 epoch，并在分区快照推进时刷新未变化 shard 的证明。只有不携带元数据 table identity 的底层 shard builder 直接调用仍是 coverage-only。
 
 RBAC 部署中，该显式重建会发布 verified 向量元数据，因此必须以元数据表 owner 或 `BYPASSRLS` 服务角色执行；租户 session 会收到明确的 "metadata owner or a BYPASSRLS service role" 错误。见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
 
@@ -398,30 +398,27 @@ rows = df.collect().to_arrow()
 
 ### 1.6 维护 worker、自动 compaction 与查询诊断
 
-**balanced 表自动维护**：表属性 `vector_maintenance_mode=balanced` 时，worker 自动执行：
+**自动维护**：声明了向量索引的 CDC 与非 CDC 表在 `index_maintenance` 不为 `off` 时由统一 worker 自动维护：
 
-- 同代合并：在当前 generation 内折叠/替换 delta 段，查询不会读到无限增长的 delta 栈（`maintenance` profile 用有界 encoded-run 替换：每 claim 预算、每批一次同 cut 原子发布、持久化恢复游标，详见[维护页](upsert-compaction.md) 4.5；旧的 worker 路径在本地折叠被触达的 cluster）；
+- 同代合并：在当前 generation 内用有界 encoded-run 替换 delta 段，查询不会读到无限增长的 delta 栈（每 claim 预算、每批一次同 cut 原子发布、持久化恢复游标，详见[维护页](upsert-compaction.md) 4.5）；
 - 漂移重训：自上次重训以来变更的 key 超过 `shard_max_delta_ratio`（默认 0.1）时，整 shard 重训并原子切换到新 generation；
-- GC：通过 registry 回收已被证明发布退役的对象（见下方分页 GC 命令）。
+- GC：通过 registry 自动回收已被证明发布退役的对象；
+- 当 `index_maintenance=deferred` 时，同一 worker 也补建延迟文本索引。
 
 cluster 的 split / merge / 边界 reassign 以及自动 generation repack **不属于已发布的维护路径**；需要改变质心分布时走上面的重训（或 `REINDEX TABLE`）。
 
-**worker CLI**（`lakesoul vector_maintenance`）：
+**统一维护 CLI**（`lakesoul index_maintenance`）：
 
 ```bash
-# 在线追平
-lakesoul vector_maintenance --table-id <id> --once --profile=online \
+# 常驻生产进程（所有表）
+lakesoul index_maintenance --object-store-options options.json
+
+# 单表执行一轮有界 pass
+lakesoul index_maintenance --once --table-id <id> \
   --object-store-options options.json
 
-# balanced 表维护
-lakesoul vector_maintenance --table-id <id> --trigger-consolidation
-lakesoul vector_maintenance --table-id <id> --once --profile=maintenance \
-  --object-store-options options.json
-
-# 分页 GC
-lakesoul vector_maintenance --table-id <id> --gc-vector-index-pages \
-  --apply-vector-gc --gc-pages 20 --gc-page-objects 4096 \
-  --gc-cursor-file /tmp/vector-gc.json --object-store-options options.json
+# 只读维护状态
+lakesoul index_maintenance --stats --table-id <id>
 ```
 
 **维护诊断**（env）：
@@ -805,7 +802,7 @@ Python 多列检索通过 Daft 的 `multi_vector_search` 或低层 `vector_searc
 
 **索引文件 GC**
 
-向量对象回收只走 registry：发布触发器登记每个被引用对象名，分页 GC（`lakesoul vector_maintenance --gc-vector-index-pages`）退役旧 generation 对象、等待 pin/租约与 grace 后删除并确认墓碑；显式 `DROP VECTOR INDEX` 清理按上文登记自己的删除。内容寻址 selector GC（`_selectors/*.bin`）和未发布 `_builds/...` 产物回滚也会把删除的每个对象登记为 retired+deleted 墓碑，registry 未初始化时则推迟删除。表/分区 drop 在同一元数据事务里通过 `table_info` / `partition_info` 上 owner 持有的 `SECURITY DEFINER` 删除触发器，把被删路径下的 registry 行全部退休并确认；租户 DDL 可用且 registry 仍保持 owner-only。旧的/direct 向量 GC 入口已禁用并返回明确错误——生命周期与运维配方见[维护页](upsert-compaction.md) 7。
+向量对象回收只走 registry：发布触发器登记每个被引用对象名，统一 worker 的自动 GC 退役旧 generation 对象、等待 pin/租约与 grace 后删除并确认墓碑；显式 `DROP VECTOR INDEX` 清理按上文登记自己的删除。内容寻址 selector GC（`_selectors/*.bin`）和未发布 `_builds/...` 产物回滚也会把删除的每个对象登记为 retired+deleted 墓碑，registry 未初始化时则推迟删除。表/分区 drop 在同一元数据事务里通过 `table_info` / `partition_info` 上 owner 持有的 `SECURITY DEFINER` 删除触发器，把被删路径下的 registry 行全部退休并确认；租户 DDL 可用且 registry 仍保持 owner-only。旧的/direct 向量 GC 入口已禁用并返回明确错误——生命周期与运维配方见[维护页](upsert-compaction.md) 7。
 
 ## 9. Rust API（简要）
 
@@ -827,7 +824,7 @@ let report = drop_vector_index(
 ).await?;
 ```
 
-表级封装：`lakesoul_datafusion::lakesoul_table::LakeSoulTable` 提供 `rebuild_vector_index()` / `drop_vector_index(options)` / `gc_dropped_vector_index_objects()`。周期对象回收通过 `lakesoul vector_maintenance --gc-vector-index-pages` 执行（旧的 `gc_vector_index` API 与 `table.gc_vector_index_objects()` 已禁用并返回明确错误）。
+表级封装：`lakesoul_datafusion::lakesoul_table::LakeSoulTable` 提供 `rebuild_vector_index()` / `drop_vector_index(options)` / `gc_dropped_vector_index_objects()`。周期对象回收由 `lakesoul index_maintenance` 自动执行（旧的 `gc_vector_index` API 与 `table.gc_vector_index_objects()` 已禁用并返回明确错误）。
 
 底层 crate 分工：
 

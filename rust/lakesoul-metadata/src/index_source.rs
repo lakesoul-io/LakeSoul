@@ -347,9 +347,90 @@ pub(crate) async fn vector_gc_metadata_secured_in_transaction(
     Ok(row.try_get(0)?)
 }
 
-/// V2 refuses suffix visibility when an input lacks physical vector/PK columns.
-/// An absent vector column must never be treated as an explicit NULL update.
-pub const INDEX_SOURCE_PROTOCOL_VERSION: i32 = 2;
+/// Released vector-search protocol. Version 3 carries CDC-aware visibility
+/// evidence; the feature is unreleased, so older protocols are not accepted.
+pub const INDEX_SOURCE_PROTOCOL_VERSION: i32 = 3;
+
+/// Whether these table properties configure LakeSoul CDC row visibility.
+/// The vector builder must account for CDC tombstones before publishing a
+/// verified proof for such a table.
+pub fn table_properties_use_cdc(properties: &Value) -> bool {
+    let use_cdc = match properties.get("use_cdc") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(value)) => value.eq_ignore_ascii_case("true"),
+        Some(_) => true,
+    };
+    let change_column = properties
+        .get("lakesoul_cdc_change_column")
+        .and_then(Value::as_str)
+        .is_some_and(|column| !column.trim().is_empty());
+    use_cdc || change_column
+}
+
+/// CDC change column used by the vector builder, matching the native default
+/// when `use_cdc` is enabled without an explicit column property.
+pub fn table_cdc_column(properties: &Value) -> Option<String> {
+    if !table_properties_use_cdc(properties) {
+        return None;
+    }
+    Some(
+        properties
+            .get("lakesoul_cdc_change_column")
+            .and_then(Value::as_str)
+            .filter(|column| !column.trim().is_empty())
+            .unwrap_or("rowKinds")
+            .to_string(),
+    )
+}
+
+/// Reject malformed CDC/visibility table properties before a publisher claims
+/// complete row visibility. Unknown shapes must fail closed rather than make
+/// `table_properties_use_cdc` guess.
+pub fn validate_visibility_properties(properties: &Value) -> Result<()> {
+    if !properties.is_object() {
+        return Err(conflict("table properties must be a JSON object"));
+    }
+    match properties.get("use_cdc") {
+        None | Some(Value::Bool(_)) => {}
+        Some(Value::String(value))
+            if value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("false") => {}
+        Some(_) => {
+            return Err(conflict(
+                "unknown use_cdc value; refusing vector source proof",
+            ));
+        }
+    }
+    match properties.get("lakesoul_cdc_change_column") {
+        None => {}
+        Some(Value::String(_)) => {}
+        Some(_) => {
+            return Err(conflict(
+                "unknown CDC change column; refusing vector source proof",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Read the vector index epoch from table properties. Missing legacy epoch
+/// properties mean zero; malformed epochs never do.
+pub fn table_index_epoch(properties: &Value) -> Result<i64> {
+    index_epoch(properties)
+}
+
+/// Opaque schema identity bound into a proof. Prefer the IPC hash when the
+/// writer persisted it, otherwise canonicalize the schema JSON so equivalent
+/// formatting does not change the identity.
+pub fn table_schema_identity(table: &TableInfo) -> Result<String> {
+    if table.table_schema_arrow_ipc_json_hash.is_empty() {
+        let schema: Value = serde_json::from_str(&table.table_schema)?;
+        Ok(serde_json::to_string(&schema)?)
+    } else {
+        Ok(table.table_schema_arrow_ipc_json_hash.clone())
+    }
+}
 
 // Bound both the request work and the JSON proof payload of a cold lookup.
 const MAX_VECTOR_PROOF_LOOKUP_RAW_IDS: usize = 1024;
@@ -438,6 +519,9 @@ pub struct IndexSourceSnapshot {
     pub schema_identity: String,
     pub codebook_id: String,
     pub visibility_complete: bool,
+    /// True only when row visibility includes CDC delete/tombstone resolution.
+    /// Only meaningful together with `visibility_complete`.
+    pub cdc_visibility_complete: bool,
     pub schema: IndexSourceSchema,
     /// Exact properties guard also binds index configuration changes to capture.
     pub table_properties: Value,
@@ -495,6 +579,10 @@ impl IndexSourceSnapshot {
             schema_identity: claim.schema_identity,
             codebook_id: claim.codebook_id,
             visibility_complete: claim.visibility_complete,
+            cdc_visibility_complete: {
+                let properties: Value = serde_json::from_str(&table.properties)?;
+                claim.visibility_complete && table_properties_use_cdc(&properties)
+            },
             schema: IndexSourceSchema::capture(table),
             table_properties: serde_json::from_str(&table.properties)?,
             metadata_snapshot: partition
@@ -527,6 +615,17 @@ impl IndexSourceSnapshot {
                 "noncanonical table path or inconsistent index epoch",
             ));
         }
+        let cdc_table = table_properties_use_cdc(&self.table_properties);
+        if self.cdc_visibility_complete && (!cdc_table || !self.visibility_complete) {
+            return Err(conflict(
+                "CDC visibility marker requires CDC table and complete visibility",
+            ));
+        }
+        if cdc_table && self.visibility_complete && !self.cdc_visibility_complete {
+            return Err(conflict(
+                "CDC table proof must resolve CDC tombstone visibility",
+            ));
+        }
         self.index_prefix()?;
         self.snapshot_ids()?;
         let paths: Vec<String> =
@@ -537,6 +636,33 @@ impl IndexSourceSnapshot {
             return Err(conflict("invalid source file identities or logical order"));
         }
         Ok(())
+    }
+
+    /// Whether `self` may be published as a delta on top of `old` without
+    /// retraining: same table/shard/config/epoch, same CDC visibility mode,
+    /// and the captured source snapshot only advanced by appending files.
+    pub fn allows_delta_from(&self, old: &Self) -> bool {
+        old.protocol_version == INDEX_SOURCE_PROTOCOL_VERSION
+            && old.visibility_complete
+            && old.cdc_visibility_complete == self.cdc_visibility_complete
+            && old.table_id == self.table_id
+            && old.table_path == self.table_path
+            && old.partition_desc == self.partition_desc
+            && old.column == self.column
+            && old.bucket_id == self.bucket_id
+            && old.index_epoch == self.index_epoch
+            && old.schema_identity == self.schema_identity
+            && old.schema == self.schema
+            // Availability and epoch are derived state; the epoch is compared
+            // explicitly above, while the stable definition must match exactly.
+            && stable_table_properties(&old.table_properties)
+                == stable_table_properties(&self.table_properties)
+            && old.source_partition_version <= self.source_partition_version
+            && self.source_files.starts_with(&old.source_files)
+            && self.metadata_snapshot.starts_with(&old.metadata_snapshot)
+            && (old.source_partition_version < self.source_partition_version
+                || (old.metadata_snapshot == self.metadata_snapshot
+                    && old.source_files == self.source_files))
     }
 
     fn snapshot_ids(&self) -> Result<Vec<Uuid>> {
@@ -941,8 +1067,9 @@ pub(crate) async fn record_source_in_transaction(
     tx.execute(
         "insert into public.index_source_snapshot \
          (commit_id, table_id, partition_desc, column_name, bucket_id, source_partition_version, \
-          index_epoch, schema_identity, codebook_id, protocol_version, visibility_complete, proof, table_guard) \
-         select $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, \
+          index_epoch, schema_identity, codebook_id, protocol_version, visibility_complete, \
+          cdc_visibility_complete, proof, table_guard) \
+         select $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, \
             pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.jsonb_build_object( \
               'path',t.table_path,'schema',t.table_schema,'partitions',t.partitions, \
               'ipc',pg_catalog.encode(coalesce(t.table_schema_arrow_ipc,''::pg_catalog.bytea),'hex'), \
@@ -952,7 +1079,7 @@ pub(crate) async fn record_source_in_transaction(
         &[&commit_id, &proof.table_id, &proof.partition_desc, &proof.column,
           &i64::from(proof.bucket_id), &proof.source_partition_version, &proof.index_epoch,
           &proof.schema_identity, &proof.codebook_id, &proof.protocol_version,
-          &proof.visibility_complete, &json],
+          &proof.visibility_complete, &proof.cdc_visibility_complete, &json],
     ).await?;
     Ok(())
 }
@@ -980,6 +1107,7 @@ pub(crate) async fn record_derived_source_from_current(
           'ipc',pg_catalog.encode(coalesce(t.table_schema_arrow_ipc,''::pg_catalog.bytea),'hex'), \
           'hash',coalesce(t.table_schema_arrow_ipc_json_hash,''), \
           'properties',(t.properties::pg_catalog.jsonb - 'vector_index_epoch' - 'vector_index_available'))::pg_catalog.text,'UTF8')),false),s.kind,s.index_prefix,pg_catalog.octet_length(p.proof::pg_catalog.text)::pg_catalog.int8 \
+         ,p.cdc_visibility_complete \
          from public.index_source_snapshot p join public.index_commit c on c.commit_id=p.commit_id \
          join public.index_shard s on s.shard_id=c.shard_id join public.table_info t on t.table_id=p.table_id \
          where p.commit_id=any($1::pg_catalog.int8[])",
@@ -1003,6 +1131,7 @@ pub(crate) async fn record_derived_source_from_current(
             || row.try_get::<_, String>(7)? != proof.schema_identity
             || row.try_get::<_, String>(8)? != proof.codebook_id
             || !row.try_get::<_, bool>(9)?
+            || row.try_get::<_, bool>(13)? != proof.cdc_visibility_complete
             || row.try_get::<_, String>(10)? != "vector"
             || row.try_get::<_, String>(11)? != index_prefix
             || !proof.visibility_complete
@@ -1053,9 +1182,10 @@ pub(crate) async fn record_derived_source_from_current(
     }
     let inserted=tx.execute(
         "insert into public.index_source_snapshot(commit_id,table_id,partition_desc,column_name,bucket_id, \
-         source_partition_version,index_epoch,schema_identity,codebook_id,protocol_version,visibility_complete,proof,table_guard) \
+         source_partition_version,index_epoch,schema_identity,codebook_id,protocol_version,visibility_complete, \
+         cdc_visibility_complete,proof,table_guard) \
          select $1,table_id,partition_desc,column_name,bucket_id,source_partition_version,index_epoch, \
-          schema_identity,codebook_id,protocol_version,visibility_complete,proof,table_guard \
+          schema_identity,codebook_id,protocol_version,visibility_complete,cdc_visibility_complete,proof,table_guard \
          from public.index_source_snapshot where commit_id=$2",
         &[&new_id,&predecessor_id],
     ).await?;
@@ -1209,7 +1339,8 @@ impl IndexSourceStore {
                          case when budget.over_budget then null::pg_catalog.jsonb else p.proof end as proof,
                          p.table_id, p.partition_desc, p.column_name, p.bucket_id,
                          p.source_partition_version, p.index_epoch, p.schema_identity, p.codebook_id,
-                         p.protocol_version, p.visibility_complete, budget.over_budget
+                         p.protocol_version, p.visibility_complete,
+                         p.cdc_visibility_complete, budget.over_budget
                      from matched p cross join budget"#
                 ),
                 QueryType::RW,
@@ -1238,7 +1369,7 @@ impl IndexSourceStore {
         self.client.query_opt(
             secured_source_query!("select proof, table_id, partition_desc, column_name, bucket_id, \
              source_partition_version, index_epoch, schema_identity, codebook_id, \
-             protocol_version, visibility_complete from index_source_snapshot where commit_id = $1 and protocol_version = $2"),
+             protocol_version, visibility_complete, cdc_visibility_complete from index_source_snapshot where commit_id = $1 and protocol_version = $2"),
             QueryType::RW, &[&commit_id, &INDEX_SOURCE_PROTOCOL_VERSION],
         ).await?.as_ref().map(decode_proof).transpose()
     }
@@ -1257,7 +1388,7 @@ impl IndexSourceStore {
         }
         let row=self.client.query_opt(
             secured_source_query!("select case when pg_catalog.octet_length(proof::pg_catalog.text)::pg_catalog.int8<=$3 then proof else null end as proof,table_id,partition_desc,column_name,bucket_id, \
-             source_partition_version,index_epoch,schema_identity,codebook_id,protocol_version,visibility_complete,pg_catalog.octet_length(proof::pg_catalog.text)::pg_catalog.int8 as proof_bytes \
+             source_partition_version,index_epoch,schema_identity,codebook_id,protocol_version,visibility_complete,cdc_visibility_complete,pg_catalog.octet_length(proof::pg_catalog.text)::pg_catalog.int8 as proof_bytes \
              from index_source_snapshot where commit_id=$1 and protocol_version=$2"),
             QueryType::RW,&[&commit_id,&INDEX_SOURCE_PROTOCOL_VERSION,&max_bytes],
         ).await?;
@@ -1281,7 +1412,8 @@ impl IndexSourceStore {
                     "select c.shard_id, c.commit_id, c.generation, c.version, \
              c.mutation_head, c.mutation_records, p.proof, p.table_id, p.partition_desc, \
              p.column_name, p.bucket_id, p.source_partition_version, p.index_epoch, \
-             p.schema_identity, p.codebook_id, p.protocol_version, p.visibility_complete \
+             p.schema_identity, p.codebook_id, p.protocol_version, p.visibility_complete, \
+             p.cdc_visibility_complete \
              from public.index_shard s join public.index_commit c on c.shard_id = s.shard_id \
              left join index_source_snapshot p on p.commit_id = c.commit_id \
              where s.kind = 'vector' and s.index_prefix = $1 and c.superseded_at is null \
@@ -1341,6 +1473,8 @@ pub(crate) fn decode_proof(row: &Row) -> Result<IndexSourceSnapshot> {
         || row.try_get::<_, String>("codebook_id")? != proof.codebook_id
         || row.try_get::<_, i32>("protocol_version")? != proof.protocol_version
         || row.try_get::<_, bool>("visibility_complete")? != proof.visibility_complete
+        || row.try_get::<_, bool>("cdc_visibility_complete")?
+            != proof.cdc_visibility_complete
     {
         return Err(conflict("source proof columns disagree with JSON proof"));
     }
@@ -1401,7 +1535,7 @@ mod tests {
                  commit_id, table_id, partition_desc, column_name, bucket_id,
                  source_partition_version, index_epoch, schema_identity, codebook_id,
                  protocol_version, visibility_complete, proof, table_guard
-             ) select cid, 'table', '-5', 'vec', 0, 2, 0, 'schema', 'codebook', 2, true, '{}',
+             ) select cid, 'table', '-5', 'vec', 0, 2, 0, 'schema', 'codebook', 3, true, '{}',
                  sha256(convert_to(jsonb_build_object(
                      'path',t.table_path,'schema',t.table_schema,'partitions',t.partitions,
                      'ipc','','hash','','properties',t.properties::jsonb)::text,'UTF8'))

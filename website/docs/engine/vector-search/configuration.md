@@ -30,7 +30,7 @@ Every entry of `vector_index=` / `vector_index_columns` supports the following f
 | `rebuild_mode` | `auto` | Rebuild policy: `auto` fully rebuilds a shard when drift exceeds any threshold; `none` only appends delta segments |
 | `max_delta_ratio` | `1.0` | **Cluster-level** rebuild trigger (`delta_vectors / base_vectors`; a cluster with deltas but no base is treated as fully drifted) |
 | `shard_max_delta_ratio` | `0.1` | **Shard-level** rebuild trigger (`sum(delta)/sum(base)`); for uniform/random drift, `0` disables it |
-| `gc_enabled` | `true` | Whether vector index file GC is enabled for automatic/paged sweeps (the write path never builds or GCs vector objects) |
+| `gc_enabled` | `true` | Whether vector index file GC is enabled for automatic registry sweeps (the write path never builds or GCs vector objects) |
 | `gc_grace_seconds` | `3600` | Reader-protection grace before reclaiming a superseded generation (automatic/paged vector GC) |
 | `gc_keep_generations` | `1` | Number of generations to keep |
 
@@ -42,15 +42,32 @@ Tuning rules of thumb:
 - `hash_bucket_num` (table creation option): 4–16 for parallel builds on large tables, 1–2 for small tables; it is not a field of the index JSON.
 - `rebuild_mode=auto` combined with `max_delta_ratio` suits tables whose data distribution drifts; `none` suits append-only tables with a stable distribution.
 
-> The drift policy is evaluated on the **catch-up/explicit-build path** (the data write path only commits data): with `rebuild_mode=auto`, a rebuild can be triggered by the per-cluster `max_delta_ratio` or by the shard-level `shard_max_delta_ratio` (balanced tables use the latter, signalled by the mutation chain), and a rebuild uses the full active data files of that shard. If you reuse an old query session after a write/rebuild, you may read a stale snapshot; reopen the session when verifying, or set `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`.
+> The drift policy is evaluated on the **catch-up/explicit-build path** (the data write path only commits data): with `rebuild_mode=auto`, a rebuild is triggered by the shard-level `shard_max_delta_ratio` (default worker policy, signalled by the mutation chain); the per-cluster `max_delta_ratio` is only a fallback when `shard_max_delta_ratio=0`. A rebuild uses the full active data files of that shard. If you reuse an old query session after a write/rebuild, you may read a stale snapshot; reopen the session when verifying, or set `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`.
 
 ## Maintenance and compaction
 
-Vector index maintenance has a single **deferred** mode: the write paths (the Rust/DataFusion writer and the Python SDK) only commit data and no longer build/rebuild the vector index; the index is published by a long-running maintenance worker (`lakesoul vector_maintenance`) through the existing claim/lease/staging control plane, same-generation consolidation (local fold or bounded encoded-run replacement) and ratio-based retraining. Without a worker, queries fall back to an exact scan based on availability (or an index+exact hybrid for files already covered); results stay correct but there is no index speedup. `table.build_vector_index()` / `table.rebuild_vector_index()` remain one-shot build entry points for operations/testing only. In RBAC deployments the worker and explicit builds must connect as the metadata table owner or a `BYPASSRLS` service role; see [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
+Vector index maintenance is **automatic by default**. Declaring `vector_index_columns` is enough:
+the write paths (Rust/DataFusion writer and Python SDK) only commit native LakeSoul data, and one
+long-running unified worker (`lakesoul index_maintenance`) publishes the verified index through the
+durable maintenance queue. The worker combines catch-up, bounded same-generation consolidation,
+ratio-based retraining, automatic retired-object GC, and deferred text-index catch-up in one process.
+No table property is required to turn it on.
 
-All thresholds are ratios; they do not change with dataset size.
+Set `index_maintenance=off` on a table to opt it out of automatic maintenance. Text indexes remain
+`inline` by default; `index_maintenance=deferred` defers both text and vector work to the unified
+worker. `table.build_vector_index()` / `table.rebuild_vector_index()` remain one-shot build entry
+points for operations and tests. All public Python vector build entry points publish a verified
+source proof: `build_vector_index()`, a full-table `rebuild_vector_index()`, and a partition-scoped
+`rebuild_vector_index(partition_desc=...)`. A full-table rebuild retrains and advances the epoch;
+incremental and partition-scoped builds reuse the current epoch and proof-refresh untouched shards
+whose partition snapshot advanced. Only direct low-level shard-builder calls without a metadata
+table id remain coverage-only. Without a worker, queries fall back to an exact scan (or an
+index+exact hybrid for covered files); results stay correct but lose the index speedup. In RBAC deployments the worker and explicit builds must connect as the metadata table
+owner or a `BYPASSRLS` service role; see [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
 
-### balanced tables (recommended)
+All drift thresholds are ratios; they do not change with dataset size.
+
+### Automatic maintenance (default)
 
 ```python
 catalog.create_table(
@@ -59,77 +76,82 @@ catalog.create_table(
     schema=schema,
     primary_keys=["id"],
     hash_bucket_num=4,
-    # A new table with vector_index is persisted automatically with
-    #   vector_index_maintenance=deferred
-    #   vector_maintenance_mode=balanced
-    # No manual setup needed; the worker uses this to take over catch-up / same-generation consolidation / retraining.
-    properties={},
     vector_index=[{
         "column": "embedding",
         "dim": 768,
         "nlist": 1024,
-        "max_delta_ratio": 1.0,          # cluster-level drift
+        "max_delta_ratio": 1.0,          # cluster-level drift (fallback only)
         "shard_max_delta_ratio": 0.1,    # shard-level uniform drift (0 disables)
     }],
 )
 ```
 
-Tables with `vector_maintenance_mode=balanced` are handled automatically by the worker:
+Tables with a declared vector index are handled automatically by the worker:
 
-- **No cluster split/merge/reassign switches**: the shipped maintenance path only performs same-generation consolidation (fold / encoded-run replacement) and whole-shard retraining on drift; centroid-level split, merge and boundary reassignment are not part of it, so no environment switch can trigger them;
-- **Same-generation consolidation (the default behavior of CONSOLIDATE)**: tables with `vector_index_maintenance=deferred` get indexes published by the worker along with a source proof. The `maintenance` profile runs **bounded encoded-run consolidation**: a cluster's delta run is replaced by one segment of the same codebook under per-claim budgets, every admitted batch publishes one atomic same-cut commit, the claim receipt keeps the resume cursor, and data catch-up is yielded to the next pass after physical work (caps and steps: [Upsert and compaction](upsert-compaction.md) 4.5). The legacy path (no profile / bounded consolidation off) folds each touched cluster's current postings + new vectors (applying the durable mutation) into **one new v0 base segment**, atomically replacing that cluster's layout within the same generation. In both cases untouched clusters keep their segments, so the maintenance cost is proportional to the **number of changed rows**, not the shard size;
-- **Whole-shard retraining is only for global drift**: for deferred + balanced tables with a positive `shard_max_delta_ratio`, all centroids are retrained only when the shard-level ratio is exceeded (the threshold is a ratio and independent of data volume); local drift is handled by the local rewrite within the same claim. No extra switch is needed — the table properties already express the intent, and the write path builds no index at all. The worker's consolidation scope is decided by which clusters have deltas/runs (see [Upsert and compaction](upsert-compaction.md) 4.6); `--max-segments-per-cluster` (profile presets: online 8 / maintenance 2) is the per-cluster segment threshold above which work is admitted and the segment floor a consolidated cluster reaches (base + one replacement), while the `maintenance` profile additionally gates admission through the occupancy watermark; `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` (default 2, 0 disables) only bounds the **Python incremental build path**, it is not a query-side limit. An explicit rebuild must preserve the data commit order of the active file list (the builder assigns source rank in list order, where a larger rank is newer, so reordering lets old versions override new ones and lowers recall);
-- **Periodic full retraining (to preserve quality under long-running upserts)**: same-generation consolidation makes the drift signal based on delta segments permanently 0, so the worker instead uses the durable mutation chain as the signal — the entries in the chain are exactly "the keys changed since the last retraining", and consolidation does **not** clear the chain. When `changed rows / live rows > shard_max_delta_ratio` (default 0.1), the shard is fully retrained (re-run k-means, atomically switch to a new generation; mutations are applied, the chain is cleared and the object layout is reset). The retraining cadence therefore scales with the **change ratio** rather than the absolute row count: 100k rows with 2% changed per round retrain about every 5 rounds; 1M rows with 0.2% changed per round retrain about every 50 rounds. The switch is atomic, and queries keep reading the old generation until it happens.
-- **GC**: reclaim pack/segment/staging objects of old generations and selectors no longer referenced by any commit.
+- **No cluster split/merge/reassign switches**: the maintenance path only performs same-generation
+  consolidation (fold / encoded-run replacement) and whole-shard retraining on drift; centroid-level
+  split, merge and boundary reassignment are not part of it, so no environment switch can trigger
+  them;
+- **Same-generation consolidation**: the built-in maintenance preset runs **bounded encoded-run
+  consolidation**: a cluster's delta run is replaced by one segment of the same codebook under
+  per-claim budgets, every admitted batch publishes one atomic same-cut commit, the claim receipt
+  keeps the resume cursor, and data catch-up is yielded to the next pass after physical work (caps
+  and steps: [Upsert and compaction](upsert-compaction.md) 4.5). Untouched clusters keep their
+  segments, so the maintenance cost is proportional to the **number of changed rows**, not the shard
+  size. The per-cluster `max_delta_ratio` rebuild is only a fallback when `shard_max_delta_ratio=0`
+  explicitly disables the shard-level policy;
+- **Whole-shard retraining is only for global drift**: with a positive `shard_max_delta_ratio`, all
+  centroids are retrained only when the shard-level change ratio is exceeded (the threshold is a
+  ratio and independent of data volume); local drift is handled by same-generation consolidation
+  within the same claim. The worker accounts changed rows since the last retrain from the durable
+  mutation chain, which consolidation does not clear. When `changed rows / live rows >
+  shard_max_delta_ratio` (default 0.1), the shard is fully retrained (re-run k-means, atomically
+  switch to a new generation; mutations are applied, the chain is cleared and the object layout is
+  reset). The retraining cadence therefore scales with the **change ratio** rather than the absolute
+  row count;
+- **GC**: the unified worker periodically reclaims retired vector segment objects of old generations
+  and staging artifacts that are no longer referenced by any commit. The worker never deletes native
+  LakeSoul data, MOR/CDC files, or mutation sidecars still reachable from a live commit.
 
 ### Enable maintenance on an existing table
 
-For a non-CDC table that already declares `vector_index_columns`, run this SQL through the LakeSoul PostgreSQL endpoint with table DDL permission.
+For an existing table that already declares `vector_index_columns`, nothing needs to be enabled.
+The planner keeps the index unavailable until the worker or an explicit Python build publishes a
+verified source proof; the worker discovers the table on its next reconciliation. To opt a table out instead:
 
 ```sql
-ALTER TABLE docs SET (vector_index_maintenance = 'deferred');
+ALTER TABLE docs SET (index_maintenance = 'off');
 ```
 
-This sets `vector_index_maintenance=deferred` and `vector_maintenance_mode=balanced` atomically. The first change advances `vector_index_epoch` and marks the index unavailable until a fresh source proof is published. Repeating the statement with both settings already in place leaves the epoch and availability intact. The worker discovers the table on its next reconciliation, or you can run `lakesoul vector_maintenance --table-id <table_id> --once --profile=maintenance` to start catch-up.
+The legacy `vector_index_maintenance` / `vector_maintenance_mode` / `vector_maintenance` options
+were removed before vector search shipped; they are rejected rather than translated.
 
 | Property | How it is used |
 |---|---|
-| `vector_index_maintenance` | The value `deferred` declares background vector ownership. |
-| `vector_maintenance_mode` | The value `balanced` opts into the vector worker. The typed form `vector_maintenance: {"mode": "balanced"}` also selects the policy when the scalar property is absent. |
-| `index_maintenance` | Selects tables for the general `index_runner`, which maintains text indexes and can build coverage-only vectors for tables ineligible for the balanced worker. The planner also honors `index_maintenance=deferred` as an availability default when `vector_index_available` is absent. |
+| `vector_index_columns` | Declares vector indexes. This alone enables automatic background maintenance. |
+| `index_maintenance` | `inline` (default for text), `deferred` (text and vector work left to the unified worker), or `off` (no automatic maintenance). |
+| `vector_index_available` | Derived marker: starts `false`, set `true` when the worker or an explicit build publishes a verified proof. |
 
 ### Worker and explicit maintenance
 
-Use `lakesoul vector_maintenance` for source-verified maintenance of balanced vector indexes. The general `lakesoul index_runner` leaves eligible vector indexes to this worker and still services deferred text indexes on the same table.
-
-`--profile` is **two scheduling presets for the same worker** (not two implementations, and not a table property): `online` (50 ms poll, catch-up only, compaction deferred) and `maintenance` (20 ms poll, bounded encoded-run consolidation with watermark admission enabled). Omitting `--profile` applies no preset and falls back to explicit per-flag configuration. Note that online marks `CONSOLIDATE` complete without running merges: **an online-only deployment never compacts**, and segment counts only grow between retrains (see the table in [Upsert and compaction](upsert-compaction.md), including the profile × `rebuild_mode` matrix in 4.7); use a maintenance window or `--trigger-consolidation` to catch up.
-
-```bash
-# Catch up data and build pending shards (after online writes)
-lakesoul vector_maintenance --table-id <table_id> --once --profile=online \
-  --object-store-options /path/to/options.json
-
-# Run one maintenance round (bounded same-generation consolidation + ratio retraining)
-lakesoul vector_maintenance --table-id <table_id> --trigger-consolidation
-lakesoul vector_maintenance --table-id <table_id> --once --profile=maintenance \
-  --object-store-options /path/to/options.json
-
-# Explicit GC (paged scan, safely deletes old-generation objects)
-lakesoul vector_maintenance --table-id <table_id> --gc-vector-index-pages \
-  --apply-vector-gc --gc-pages 20 --gc-page-objects 4096 \
-  --gc-cursor-file /tmp/vector-gc.json \
-  --object-store-options /path/to/options.json
-```
-
-### Long-running daemon (recommended for production)
+`lakesoul index_maintenance` is the single background maintenance command. It has no profile or GC
+flags: the maintenance preset (20 ms poll, bounded encoded-run consolidation, watermark admission and
+automatic retired-object GC) is compiled in. `--once` runs one bounded pass, `--table-id` scopes the
+work, and `--stats` prints read-only watermarks.
 
 ```bash
-# One process can serve all tables (omit --table-id); multiple processes coordinate via claim/lease
-lakesoul vector_maintenance --profile=maintenance --poll-millis 100 \
-  --vector-gc-auto=true --object-store-options /path/to/options.json
+# Long-running production daemon (all tables; multiple processes coordinate via queue claims/leases)
+lakesoul index_maintenance --object-store-options /path/to/options.json
+
+# One bounded reconciliation/claim pass for one table
+lakesoul index_maintenance --once --table-id <table_id>   --object-store-options /path/to/options.json
+
+# Read-only maintenance status
+lakesoul index_maintenance --stats --table-id <table_id>
 ```
 
-`--vector-gc-auto=true` periodically reclaims superseded vector objects; the maintenance profile only bounds local merging, so garbage collection still requires an explicit GC or this switch.
+The old `lakesoul index_runner` and `lakesoul vector_maintenance` commands, their tuning flags, and
+the manual GC invocation were removed; one process and one set of parameters replace them.
 
 ## Cache layers
 

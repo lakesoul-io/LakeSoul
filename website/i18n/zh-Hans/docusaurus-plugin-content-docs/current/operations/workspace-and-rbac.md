@@ -72,12 +72,12 @@ shard/commit 的 `INSERT`/`UPDATE` 会被拒绝；`DELETE` 仍允许，因为删
 因此，向量索引发布必须以元数据表 owner 或 `BYPASSRLS` 服务角色运行，例如持有
 `base_super_admin_role` 的角色：
 
-- `lakesoul vector_maintenance`（daemon 或 `--once`）；
+- `lakesoul index_maintenance`（daemon 或 `--once`）；
 - 显式 `table.rebuild_vector_index()`；
-- 向量对象 GC 及其他 derived layout 维护。
+- 自动向量对象 GC 及其他 derived layout 维护。
 
 租户 session 尝试发布向量元数据时会得到明确错误
-`vector maintenance requires the metadata owner or a BYPASSRLS service role`；
+`vector maintenance requires the metadata owner or a BYPASSRLS service role`；自动 GC 与维护队列工作由服务角色 worker 持有，租户 session 不能认领或回收向量元数据；
 正常写入不受影响——写路径只提交数据，索引由 worker 异步发布。租户 session 的
 显式 GC 不会被准入（直接返回、不回收任何对象），需要用服务角色连接来调度。
 

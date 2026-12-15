@@ -193,6 +193,7 @@ mod tests {
             schema_identity: "schema".into(),
             codebook_id: "book".into(),
             visibility_complete: true,
+            cdc_visibility_complete: false,
             schema: IndexSourceSchema {
                 table_schema: table.table_schema.clone(),
                 partition_spec: table.partitions.clone(),

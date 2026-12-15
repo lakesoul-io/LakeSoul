@@ -11,8 +11,8 @@ One container runs:
 - PostgreSQL 18 for LakeSoul metadata (`127.0.0.1:5432`, database `lakesoul`);
 - one `lakesoul worker` (`127.0.0.1:50051`);
 - the `lakesoul pg_endpoint` endpoint on the host at `127.0.0.1:5433`, with one
-  supervised `lakesoul index_runner` child for `index_maintenance=deferred`
-  tables;
+  supervised `lakesoul index_maintenance` child for automatic vector and
+  deferred text maintenance;
 - one `lakesoul background_maintenance` process that compacts and cleans the
   shared metadata database, including the `lakesoul_meta` mirror tables.
 

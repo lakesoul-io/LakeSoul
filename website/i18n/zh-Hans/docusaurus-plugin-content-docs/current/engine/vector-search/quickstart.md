@@ -32,7 +32,7 @@ export LAKESOUL_PG_PASSWORD='lakesoul_test'
 
 ## 1. 建表并声明向量列
 
-向量列必须是 `Float32` 定长列表，`dim` 与列长度一致。`vector_index=` 会写入表属性 `vector_index_columns`；新表自动持久化 `vector_index_maintenance=deferred` 和 `vector_maintenance_mode=balanced`，写路径只提交数据。
+向量列必须是 `Float32` 定长列表，`dim` 与列长度一致。`vector_index=` 会写入表属性 `vector_index_columns`；声明向量索引后后台维护默认自动开启，写路径只提交湖仓原生数据，并把索引标为不可用直到发布源覆盖证明。`index_maintenance=off` 是唯一的表级关闭开关。
 
 ```python
 import numpy as np
@@ -107,7 +107,7 @@ table.write_arrow(upsert)
 
 ## 3. 建索引
 
-### 3.1 推荐：维护 worker（deferred 的生产路径）
+### 3.1 推荐：统一维护 worker（默认自动路径）
 
 ```bash
 # 对象存储选项文件（本地路径可省略该参数）
@@ -117,22 +117,25 @@ cat > /tmp/lakesoul-object-store.json <<'JSON'
  "fs.s3a.path.style.access":"true"}
 JSON
 
-# 常驻 worker（maintenance 模式：20ms 轮询、有界 consolidation）
-lakesoul vector_maintenance --profile maintenance \
+# 常驻统一 worker（内置 maintenance 预设：补建、有界合并、重训、自动 GC、延迟文本补建）
+lakesoul index_maintenance \
   --object-store-options /tmp/lakesoul-object-store.json
 
-# 或对单表做一次 catch-up 后退出（适合脚本/测试）
-lakesoul vector_maintenance --table-id <table-uuid> --once \
+# 或对单表做一轮有界处理后退出（适合脚本/测试）
+lakesoul index_maintenance --table-id <table-uuid> --once \
   --object-store-options /tmp/lakesoul-object-store.json
 ```
 
-worker 会对新文件做 catch-up、同代合并（局部折叠或有界 encoded-run 替换），并在 `变更行数/存活行数 > shard_max_delta_ratio` 时做整 shard 重训；发布成功后写入 `index_source_snapshot`（source proof），单条查询才能安全走索引快路径。
+worker 会对新文件做 catch-up、有界 encoded-run 同代合并，并在 `变更行数/存活行数 > shard_max_delta_ratio` 时做整 shard 重训，同时自动回收退役向量对象；发布成功后写入 `index_source_snapshot`（source proof），单条查询才能安全走证明门控的 index-only 快路径。CDC 表同样自动维护，证明带 `cdc_visibility_complete`。
 
 > **RBAC 部署**：worker 必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接（例如持有 `base_super_admin_role` 的角色）；租户可以查询索引，但不能发布向量元数据。见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
 
-### 3.2 一次性显式重建（测试/离线）
+### 3.2 一次性显式构建/重建（测试/离线）
 
 ```python
+# 已有数据补建/增量构建；同时刷新未变化 shard 的 proof
+table.build_vector_index()
+
 # 全量重建：重新训练质心、发布新 generation、写 source proof
 table.rebuild_vector_index()
 
@@ -140,7 +143,9 @@ table.rebuild_vector_index()
 table.rebuild_vector_index(column="embedding")
 ```
 
-**注意**：`table.build_vector_index()` 的增量路径是 coverage-only commit，不写 source proof；在 deferred/balanced 表上，如果只用它，单条 `rerank=index` 可能退化成 exact 全表扫描（结果仍正确但慢）。一次性场景优先用 `rebuild_vector_index()`，或 build 后再跑一次 worker `--once`。`build_table_index(..., rebuild=True)` 现在会走 proof-publishing rebuild。
+SQL 用户也可以用 `CREATE INDEX ... USING hnsw (embedding)` 构建、`REINDEX TABLE ...` 重建；详见 [API 参考](api.md)。
+
+**说明**：`table.build_vector_index()`、`table.rebuild_vector_index()` 以及指定分区的 rebuild 都会发布源覆盖证明；增量构建会为分区快照已推进但文件未变的 shard 刷新证明。全表 rebuild 会重训并推进 epoch，增量/分区构建复用当前 epoch。只有不携带元数据的底层 shard builder 直接调用仍是 coverage-only。显式构建用于立即生效或一次性运维，worker 会在后台维护同一批表。
 
 > `rebuild_vector_index()` 遵循同样的权限规则：RBAC 部署中需以元数据表 owner 或 `BYPASSRLS` 服务角色执行，或交给 worker 发布。
 
@@ -232,47 +237,31 @@ rows = conn.execute(
 
 ### 6.1 同代合并
 
-worker 收到 delta 后，在同一 generation 内合并“被触达的 cluster”。旧路径把该 cluster 的 base 与新向量折叠成新的 v0 base segment；`maintenance` profile 执行**有界 encoded-run 合并**：在每 claim 预算内把一个 cluster 的 delta run 替换成同 codebook 的一个段（详见[维护页](upsert-compaction.md) 4.5）——每批一次同 cut 原子发布、每 claim 最多 8 个 shard / 4 个 run / 20 s、恢复游标保存在 claim receipt 中、物理发布后把数据 catch-up 顺延到下一个 pass。未变化的 cluster 仍指向原 segment；成本与变更量相关，而不是整表重写。
+worker 收到 delta 后，在同一 generation 内合并“被触达的 cluster”。内置维护预设执行**有界 encoded-run 合并**：在每 claim 预算内把一个 cluster 的 delta run 替换成同 codebook 的一个段（详见[维护页](upsert-compaction.md) 4.5）——每批一次同 cut 原子发布、每 claim 最多 8 个 shard / 4 个 run / 20 s、恢复游标保存在 claim receipt 中、物理发布后把数据 catch-up 顺延到下一个 pass。把 cluster 的 base 与新向量折叠成新 v0 base segment 的局部折叠只在 `shard_max_delta_ratio=0` 关闭 shard 级策略时作为回退路径。未变化的 cluster 仍指向原 segment；成本与变更量相关，而不是整表重写。
 
-占用水位只在超过目标时准入（`target_segments=8`、`target_bytes=8 MiB`、`target_mutation_records=16`）；`--max-segments-per-cluster`（maintenance profile 为 2）是每个 cluster 的段数阈值与合并后的段数下限。由此把 segK 压回常数级（1000 轮长稳实测恒为 1）；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）只约束 **Python 增量构建路径**的段数，不是查询侧限制。
+占用水位只在超过目标时准入（`target_segments=8`、`target_bytes=8 MiB`、`target_mutation_records=16`）；内置维护预设为每个 cluster 保留 2 段并作为合并后的段数下限。由此把 segK 压回常数级（1000 轮长稳实测恒为 1）；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）只约束 **Python 增量构建路径**的段数，不是查询侧限制。
 
 ### 6.2 generation 重训
 
 局部折叠会清掉 delta 漂移信号，因此 worker 还用 durable mutation 链计算 `变更行数/存活行数`；超过 `shard_max_delta_ratio`（默认 0.1）时做整 shard 重训（新 generation、原子切换、清空 mutation 链）。1000 轮 SIFT 实测约每 21 轮一次、共 46 次。
 
-强制触发一次 consolidation（测试/运维）：
-
-```bash
-lakesoul vector_maintenance --table-id <table-uuid> --trigger-consolidation \
-  --object-store-options /tmp/lakesoul-object-store.json
-```
+合并由对账在新数据版本出现后自动入队，统一 worker 没有单独的“触发合并”命令。
 
 ### 6.3 GC
 
-索引对象是 MVCC 风格不可变对象；旧 generation/旧 pack 需要显式或后台回收。**auto-GC 在长历史下可能一直 deferred**（`retire_vector_objects` 的 16MiB history 预算 + same-generation 对象排除）。1000 轮实测 auto-GC 7,330 次 pass 全部 `objects_deleted=0`；真正有效的是周期执行 registry 分页回收：
+索引对象是 MVCC 风格不可变对象；旧 generation/旧 pack 由统一 worker 的自动 GC 在 registry 宽限期结束且没有 live 读/提交租约保护后回收。GC 只删除 registry 准入的退役向量段对象，不删除湖仓原生数据或 MOR/CDC 文件；drop 清理仍可用 `gc_dropped_vector_index_objects()`。详见[维护页](upsert-compaction.md) 7。
 
-```bash
-# 维护窗口执行；cursor 记录已完成页，便于续跑
-lakesoul vector_maintenance --table-id <table-uuid> \
-  --gc-vector-index-pages --apply-vector-gc \
-  --gc-cursor-file /tmp/lakesoul-gc-cursor.json \
-  --gc-pages 4 --gc-page-shards 2 --gc-page-objects 256 \
-  --object-store-options /tmp/lakesoul-object-store.json
-```
-
-`--apply-vector-gc` 用于确认删除；命令要求 registry 已初始化，并且只回收 registry 登记的旧 generation 对象（见[维护页](upsert-compaction.md) 7）。旧的直接 API（`gc_vector_index`、`table.gc_vector_index_objects`）已禁用并返回明确错误。
-
-上述 1000 轮长跑当时使用的是旧的直接 GC，每 3 分钟一次，回收 26,334 objects / 30.7 GB，桶稳定在 240–880 MB（最终 rebuild + GC 后 568 MB / 135 packs）。生产建议在低峰维护窗口执行分页回收，或接入你自己的调度器。
+上述 1000 轮长跑当时使用的是旧的直接 GC，每 3 分钟一次，回收 26,334 objects / 30.7 GB，桶稳定在 240–880 MB（最终 rebuild + GC 后 568 MB / 135 packs）；现在由统一 worker 自动回收同样的旧 generation 对象。
 
 ## 7. 最小可用清单
 
 1. 表必须有主键（`Int64`/`UInt64`），向量列是 `Float32` 定长列表且 `dim` 一致；
 2. 写入只提交数据；索引由 worker/显式 rebuild 发布；
-3. 一次性建索引优先 `table.rebuild_vector_index()`（发布 source proof）；只用 `build_vector_index()` 的增量路径时，再跑一次 worker `--once`；
+3. Python 显式向量构建会直接发布证明；需要重训时优先全表 `table.rebuild_vector_index()`，只有通过底层 writer-only 路径构建的索引才需要再跑 worker `--once`；
 4. 需要长跑 upsert 时保持 maintenance worker 运行，并设置合适的 `shard_max_delta_ratio`；
-5. 关注 segK、GC 回收与桶体积；auto-GC 不保证回收 same-generation 旧对象，需周期显式 GC；
+5. 关注 segK、GC 回收与桶体积；自动 GC 在换代前无法回收同代替换对象，历史预算也会让长跑 defer，需保持统一 worker 常驻并定期重训/rebuild；
 6. SQL 排序方向匹配 metric：L2 升序、IP 降序；需要更高召回用 `rerank="exact"`；
-7. RBAC 部署中，worker、显式 rebuild 和显式 GC 都要以元数据表 owner 或 `BYPASSRLS` 服务角色运行；租户可查询但不能发布向量元数据。
+7. RBAC 部署中，worker 与显式 build 都要以元数据表 owner 或 `BYPASSRLS` 服务角色运行；租户可查询但不能发布向量元数据。
 
 ## 8. 删除与重建
 

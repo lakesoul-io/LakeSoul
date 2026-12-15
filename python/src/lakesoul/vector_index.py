@@ -484,12 +484,10 @@ def gc_vector_index_objects(
 
     Direct vector-object deletion bypassed the durable GC registry and its
     non-resurrection fence, so the native layer now rejects this call with an
-    explicit error. Sweep retired objects through
-
-    ``lakesoul vector_maintenance --gc-vector-index-pages --apply-vector-gc``
-
-    (paged, registry-backed), or use ``gc_dropped_vector_index_objects()`` to
-    finish a deferred/failed ``drop_vector_index`` cleanup.
+    explicit error. The unified ``lakesoul index_maintenance`` worker reclaims
+    retired objects automatically through the registry, and
+    ``gc_dropped_vector_index_objects()`` finishes a deferred/failed
+    ``drop_vector_index`` cleanup.
     """
     from ._lib.vector import gc_shard_vector_index as _gc_shard
 

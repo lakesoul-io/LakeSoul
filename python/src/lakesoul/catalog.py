@@ -553,43 +553,28 @@ class LakeSoulCatalog:
         elif normalized_primary_keys and "hashBucketNum" not in props:
             props["hashBucketNum"] = "4"
 
-        # Vector indexes are only maintained by the deferred worker.  A new
-        # declaration therefore defaults to `deferred` and starts unavailable;
-        # the worker (or an explicit build) publishes the availability flag and
-        # source proof once the shards are committed.  `inline` auto-build in
-        # the write path is no longer supported.
+        # Vector indexes are maintained automatically by the unified background
+        # worker. No deferred/balanced property is required; declaring the index
+        # is enough unless the table explicitly opts out with
+        # index_maintenance=off. The legacy vector policy properties are gone.
         if "vector_index_columns" in props:
-            maintenance = props.get("vector_index_maintenance")
-            if maintenance is None:
-                props["vector_index_maintenance"] = "deferred"
-            elif not (
-                isinstance(maintenance, str) and maintenance.lower() == "deferred"
+            for legacy in (
+                "vector_index_maintenance",
+                "vector_maintenance_mode",
+                "vector_maintenance",
             ):
-                raise ValueError(
-                    "vector_index_maintenance="
-                    f"{maintenance!r} is no longer supported: vector indexes "
-                    "are maintained by the deferred worker; omit the property "
-                    "to use the deferred default"
-                )
-            # The maintenance worker only reconciles balanced tables; making
-            # this the default is what lets a plain deferred declaration be
-            # picked up without an extra table property.
-            if "vector_maintenance_mode" not in props:
-                props["vector_maintenance_mode"] = "balanced"
+                if legacy in props:
+                    raise ValueError(
+                        f"{legacy} was removed; vector indexes are maintained "
+                        "automatically unless index_maintenance='off'"
+                    )
 
-        # A deferred declaration starts without an index.  Mark it explicitly
-        # unavailable (as the DataFusion `CREATE TABLE` path does) so the
-        # planner cannot push an `ORDER BY <distance> LIMIT k` query into a
-        # vector index that has not been built yet; the explicit build drivers
-        # publish `vector_index_available = true` once the shards are committed.
-        if _index.configured_index_kinds(props):
-            maintenance = props.get("vector_index_maintenance")
-            if (
-                isinstance(maintenance, str)
-                and maintenance.lower() == "deferred"
-                and "vector_index_available" not in props
-            ):
-                props["vector_index_available"] = False
+        # A declaration starts without an index. Mark it explicitly unavailable
+        # so the planner cannot push an ORDER BY/ANN plan into a shard that has
+        # not published its source proof yet; the worker or an explicit build
+        # publishes vector_index_available=true after commit.
+        if "vector_index_columns" in props and "vector_index_available" not in props:
+            props["vector_index_available"] = False
 
         # Fail before creating any metadata: every configured index is
         # validated against the schema and the primary keys.
@@ -2299,8 +2284,8 @@ class LakeSoulTable:
     ) -> dict[str, Any]:
         """Disabled compatibility entry point for the legacy direct vector GC.
 
-        Use ``lakesoul vector_maintenance --gc-vector-index-pages
-        --apply-vector-gc`` for the registry-backed paged sweep, or
+        The unified ``lakesoul index_maintenance`` worker reclaims retired
+        objects automatically through the registry; use
         ``gc_dropped_vector_index_objects()`` for a drop retry. Calling this
         method raises an explicit error from the native layer.
         """
@@ -2373,6 +2358,12 @@ class LakeSoulTable:
         file of each shard, re-trains the IVF centroids on the full dataset,
         and publishes a new index generation.  Use this after the data
         distribution has drifted (or call it proactively as maintenance).
+
+        A full-table rebuild (``partition_desc`` and ``partitions`` both
+        omitted) uses the proof-publishing maintenance path.  A
+        partition-scoped rebuild uses the proof-publishing per-shard builder
+        for that partition, so it also publishes an ``index_source_snapshot``
+        and is immediately usable by proof-gated index-only queries.
 
         Args:
             column: Vector column to rebuild.  When omitted, rebuilds all
@@ -2926,6 +2917,7 @@ class LakeSoulScan:
             partitions=dict(self._partitions),
             filter=self._filter,
             object_store_options=dict(self._object_store_options),
+            table_path=self._table.path,
             batch_size=self._batch_size,
             thread_count=self._thread_count,
             rank=self._rank,

@@ -162,7 +162,7 @@ table.rebuild_vector_index(
 
 Queries are unaffected during a rebuild: the new generation is published atomically and readers switch when they resolve the new commit; the old generation is reclaimed by GC.
 
-`rebuild_vector_index` captures an `IndexSourceSnapshot` source proof and records the canonical `covered_files`: registry-backed GC and derived layout maintenance therefore keep working after a rebuild; it uses the active file set from `get_data_files_by_table_id()` (not just new files or the old coverage), matching the data source of a worker auto-rebuild.
+`rebuild_vector_index` captures an `IndexSourceSnapshot` source proof and records the canonical `covered_files`: registry-backed GC and derived layout maintenance therefore keep working after a rebuild; it uses the active file set from `get_data_files_by_table_id()` (not just new files or the old coverage), matching the data source of a worker auto-rebuild. A full-table rebuild retrains and advances the epoch; incremental `build_vector_index()` and a partition-scoped `rebuild_vector_index(partition_desc=...)` also publish proofs through the per-shard builder, reuse the current epoch and refresh proofs for untouched shards when the partition snapshot advances. Only direct low-level shard-builder calls without metadata table identity remain coverage-only.
 
 In RBAC deployments this explicit rebuild publishes verified vector metadata, so it must run as the metadata table owner or a `BYPASSRLS` service role; a tenant session receives an explicit "metadata owner or a BYPASSRLS service role" error. See [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
 
@@ -402,30 +402,27 @@ Parameters: `top_k`, `nprobe`, `column` (optional for a single column), `metric`
 
 ### 1.6 Maintenance worker, automatic compaction and query diagnostics
 
-**Balanced table automatic maintenance**: with the table property `vector_maintenance_mode=balanced`, the worker automatically performs:
+**Automatic maintenance**: a table with a declared vector index (CDC or non-CDC) is maintained automatically by the unified worker unless `index_maintenance=off`. The worker performs:
 
-- same-generation consolidation: delta segments are folded or replaced inside the current generation so a query never reads an unbounded delta stack (the `maintenance` profile uses bounded encoded-run replacement with per-claim budgets, one atomic same-cut publication per batch and a durable resume cursor — see [Upsert and compaction](upsert-compaction.md) 4.5; the legacy worker path folds the touched clusters locally);
+- same-generation consolidation: delta segments are folded or replaced inside the current generation so a query never reads an unbounded delta stack (built-in maintenance preset: bounded encoded-run replacement with per-claim budgets, one atomic same-cut publication per batch and a durable resume cursor — see [Upsert and compaction](upsert-compaction.md) 4.5);
 - drift retraining: when keys changed since the last retrain exceed `shard_max_delta_ratio` (default 0.1), the shard is retrained and atomically switched to a new generation;
-- GC: registry-backed reclamation of the objects that proven publications retired (see the paged GC command below).
+- GC: registry-backed automatic reclamation of the objects that proven publications retired;
+- deferred text catch-up when `index_maintenance=deferred`.
 
 Cluster split / merge / boundary reassignment and automatic generation repack are not part of the shipped maintenance path; a centroid-distribution change is handled by the retrain above (or `REINDEX TABLE`).
 
-**Worker CLI** (`lakesoul vector_maintenance`):
+**Unified maintenance CLI** (`lakesoul index_maintenance`):
 
 ```bash
-# Online catch-up
-lakesoul vector_maintenance --table-id <id> --once --profile=online \
+# Resident production process (all tables)
+lakesoul index_maintenance --object-store-options options.json
+
+# One bounded pass for one table
+lakesoul index_maintenance --once --table-id <id> \
   --object-store-options options.json
 
-# Balanced table maintenance
-lakesoul vector_maintenance --table-id <id> --trigger-consolidation
-lakesoul vector_maintenance --table-id <id> --once --profile=maintenance \
-  --object-store-options options.json
-
-# Paged GC
-lakesoul vector_maintenance --table-id <id> --gc-vector-index-pages \
-  --apply-vector-gc --gc-pages 20 --gc-page-objects 4096 \
-  --gc-cursor-file /tmp/vector-gc.json --object-store-options options.json
+# Read-only maintenance status
+lakesoul index_maintenance --stats --table-id <id>
 ```
 
 **Maintenance diagnostics** (env):
@@ -809,7 +806,7 @@ The index control plane is a few separate tables in PostgreSQL: `index_shard` (u
 
 **Index file GC**
 
-Vector object reclamation is registry-backed only: the publication trigger records every referenced object name, and the paged GC (`lakesoul vector_maintenance --gc-vector-index-pages`) retires old-generation objects, waits for pins/leases and grace, deletes them and acknowledges the tombstones; explicit `DROP VECTOR INDEX` cleanup registers its own removals as described above. Content-addressed selector GC (`_selectors/*.bin`) and the rollback of unpublished `_builds/...` outputs also register every object they remove as a retired+deleted tombstone, and defer the deletion if the registry is not provisioned. Table/partition drops retire and acknowledge every registry row under the removed path in the same metadata transaction through owner-owned `SECURITY DEFINER` delete triggers on `table_info` / `partition_info`, so tenant DDL works while the registry stays owner-only. Legacy/direct vector GC entry points are disabled and return an explicit error — see [Upsert and compaction](upsert-compaction.md) 7 for the lifecycle and operational recipe.
+Vector object reclamation is registry-backed only: the publication trigger records every referenced object name, and the unified worker's automatic GC retires old-generation objects, waits for pins/leases and grace, deletes them and acknowledges the tombstones; explicit `DROP VECTOR INDEX` cleanup registers its own removals as described above. Content-addressed selector GC (`_selectors/*.bin`) and the rollback of unpublished `_builds/...` outputs also register every object they remove as a retired+deleted tombstone, and defer the deletion if the registry is not provisioned. Table/partition drops retire and acknowledge every registry row under the removed path in the same metadata transaction through owner-owned `SECURITY DEFINER` delete triggers on `table_info` / `partition_info`, so tenant DDL works while the registry stays owner-only. Legacy/direct vector GC entry points are disabled and return an explicit error — see [Upsert and compaction](upsert-compaction.md) 7 for the lifecycle and operational recipe.
 
 ## 9. Rust API (brief)
 
@@ -831,7 +828,7 @@ let report = drop_vector_index(
 ).await?;
 ```
 
-Table-level wrapper: `lakesoul_datafusion::lakesoul_table::LakeSoulTable` provides `rebuild_vector_index()` / `drop_vector_index(options)` / `gc_dropped_vector_index_objects()`. Periodic object reclamation runs through `lakesoul vector_maintenance --gc-vector-index-pages` (the legacy `gc_vector_index` API and `table.gc_vector_index_objects()` are disabled and return an explicit error).
+Table-level wrapper: `lakesoul_datafusion::lakesoul_table::LakeSoulTable` provides `rebuild_vector_index()` / `drop_vector_index(options)` / `gc_dropped_vector_index_objects()`. Periodic object reclamation runs automatically in `lakesoul index_maintenance` (the legacy `gc_vector_index` API and `table.gc_vector_index_objects()` are disabled and return an explicit error).
 
 Crate responsibilities:
 

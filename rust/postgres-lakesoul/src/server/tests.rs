@@ -2647,9 +2647,10 @@ fn perturbed_query() -> [f32; 8] {
     query
 }
 
-/// Table creation persists the deferred vector-maintenance policy.
+/// Table creation leaves vector maintenance automatic and persists no legacy
+/// policy switch; only `index_maintenance=off` opts a table out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn create_table_persists_deferred_vector_maintenance() {
+async fn create_table_defaults_to_automatic_vector_maintenance() {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -2668,23 +2669,18 @@ async fn create_table_persists_deferred_vector_maintenance() {
         .unwrap()
         .expect("created table metadata");
     let properties: serde_json::Value = serde_json::from_str(&info.properties).unwrap();
-    assert_eq!(
-        properties["vector_index_maintenance"], "deferred",
-        "created table properties: {properties}"
-    );
-    let balanced = properties
-        .get("vector_maintenance_mode")
-        .and_then(|mode| mode.as_str())
-        == Some("balanced")
-        || properties
-            .get("vector_maintenance")
-            .and_then(|policy| policy.get("mode"))
-            .and_then(|mode| mode.as_str())
-            == Some("balanced");
-    assert!(
-        balanced,
-        "created table must persist the balanced worker policy: {properties}"
-    );
+    assert!(properties.get("vector_index_columns").is_some());
+    assert!(properties.get("index_maintenance").is_none());
+    for removed in [
+        "vector_index_maintenance",
+        "vector_maintenance_mode",
+        "vector_maintenance",
+    ] {
+        assert!(
+            properties.get(removed).is_none(),
+            "legacy property {removed} must not be persisted: {properties}"
+        );
+    }
     cleanup_vector_table(client.as_ref(), &name).await;
 }
 

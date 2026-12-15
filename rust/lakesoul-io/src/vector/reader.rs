@@ -7,7 +7,8 @@
 use crate::Result;
 use crate::index::key::KeyCodec;
 use arrow_array::{
-    Array, FixedSizeListArray, Float16Array, Float32Array, Float64Array, RecordBatch,
+    Array, BooleanArray, FixedSizeListArray, Float16Array, Float32Array, Float64Array,
+    LargeStringArray, RecordBatch, StringArray, StringViewArray,
 };
 use arrow_schema::DataType;
 use lakesoul_vector::IdAndVecBatch;
@@ -36,6 +37,94 @@ fn append_float32_values(value_array: &dyn Array, values: &mut Vec<f32>) -> Resu
         "vector column values must be Float16, Float32 or Float64, got {:?}",
         value_array.data_type()
     )
+}
+
+/// Build a row-aligned keep mask for CDC change rows.
+///
+/// Every row is kept except rows whose CDC column value is exactly `"delete"`.
+/// A NULL CDC value is not a delete tombstone and is kept.  The CDC column
+/// must be `Utf8`, `LargeUtf8`, or `Utf8View` (`Vortex` infers text columns as
+/// `Utf8View`).
+pub fn cdc_keep_mask(batch: &RecordBatch, cdc_column: &str) -> Result<BooleanArray> {
+    let array = batch
+        .column_by_name(cdc_column)
+        .ok_or_else(|| report!("CDC column '{}' not found in batch", cdc_column))?;
+    match array.data_type() {
+        DataType::Utf8 => {
+            let values =
+                array
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .ok_or_else(|| {
+                        report!(
+                            "failed to downcast CDC column '{}' to StringArray",
+                            cdc_column
+                        )
+                    })?;
+            Ok(BooleanArray::from(
+                (0..values.len())
+                    .map(|row| values.is_null(row) || values.value(row) != "delete")
+                    .collect::<Vec<_>>(),
+            ))
+        }
+        DataType::LargeUtf8 => {
+            let values = array
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .ok_or_else(|| {
+                    report!(
+                        "failed to downcast CDC column '{}' to LargeStringArray",
+                        cdc_column
+                    )
+                })?;
+            Ok(BooleanArray::from(
+                (0..values.len())
+                    .map(|row| values.is_null(row) || values.value(row) != "delete")
+                    .collect::<Vec<_>>(),
+            ))
+        }
+        DataType::Utf8View => {
+            let values = array
+                .as_any()
+                .downcast_ref::<StringViewArray>()
+                .ok_or_else(|| {
+                    report!(
+                        "failed to downcast CDC column '{}' to StringViewArray",
+                        cdc_column
+                    )
+                })?;
+            Ok(BooleanArray::from(
+                (0..values.len())
+                    .map(|row| values.is_null(row) || values.value(row) != "delete")
+                    .collect::<Vec<_>>(),
+            ))
+        }
+        other => bail!(
+            "CDC column '{}' must be Utf8, LargeUtf8 or Utf8View, got {:?}",
+            cdc_column,
+            other
+        ),
+    }
+}
+
+/// Drop CDC `delete` tombstones from a batch before vector extraction.
+///
+/// Non-delete rows keep the batch schema and column order intact; rows with a
+/// NULL vector keep the existing extractor semantics (primary key retained,
+/// no vector inserted).
+pub fn filter_cdc_delete_rows(
+    batch: &RecordBatch,
+    cdc_column: &str,
+) -> Result<RecordBatch> {
+    if batch.num_rows() == 0 {
+        return Ok(batch.clone());
+    }
+    let mask = cdc_keep_mask(batch, cdc_column)?;
+    if mask.true_count() == batch.num_rows() {
+        return Ok(batch.clone());
+    }
+    arrow::compute::filter_record_batch(batch, &mask)
+        .map_err(|error| report!("failed to filter CDC delete rows: {}", error))
 }
 
 /// 从 RecordBatch 中提取主键 key 和向量列，构造 `IdAndVecBatch`。
@@ -452,6 +541,108 @@ mod tests {
             assert_eq!(decode_u64(&codec, &result.ids), vec![2]);
             assert_eq!(result.vectors, vec![1.5, -2.5]);
         }
+    }
+
+    fn cdc_batch(ops: Vec<Option<&str>>, kind: &str) -> RecordBatch {
+        let ids: Vec<u64> = (1..=ops.len() as u64).collect();
+        let flat: Vec<f32> = ids
+            .iter()
+            .flat_map(|id| {
+                let value = *id as f32;
+                [value, value]
+            })
+            .collect();
+        let vectors = FixedSizeListArray::new(
+            Arc::new(arrow_schema::Field::new("item", DataType::Float32, true)),
+            2,
+            Arc::new(Float32Array::from(flat)),
+            None,
+        );
+        let ops: arrow_array::ArrayRef = match kind {
+            "utf8" => Arc::new(StringArray::from(ops)),
+            "large" => Arc::new(LargeStringArray::from(ops)),
+            "view" => Arc::new(StringViewArray::from(ops)),
+            other => panic!("unknown string kind {other}"),
+        };
+        RecordBatch::try_from_iter(vec![
+            (
+                "id",
+                Arc::new(UInt64Array::from(ids)) as arrow_array::ArrayRef,
+            ),
+            ("vec", Arc::new(vectors) as arrow_array::ArrayRef),
+            ("op", ops),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn cdc_keep_mask_filters_exact_delete_values() {
+        for kind in ["utf8", "large", "view"] {
+            let batch = cdc_batch(
+                vec![
+                    Some("insert"),
+                    Some("delete"),
+                    Some("update"),
+                    Some("DELETE"),
+                    None,
+                    Some("deleted"),
+                ],
+                kind,
+            );
+            let mask = cdc_keep_mask(&batch, "op").unwrap();
+            let kept: Vec<bool> = (0..mask.len()).map(|row| mask.value(row)).collect();
+            assert_eq!(kept, vec![true, false, true, true, true, true]);
+
+            // The delete row (id=2) has a non-null vector, which must still be
+            // excluded while its primary key remains in the source batch.
+            let filtered = filter_cdc_delete_rows(&batch, "op").unwrap();
+            let ids = filtered
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap();
+            assert_eq!(ids.values(), &[1, 3, 4, 5, 6]);
+            let vectors = filtered
+                .column_by_name("vec")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<FixedSizeListArray>()
+                .unwrap();
+            assert_eq!(vectors.len(), 5);
+            for (slot, row) in [1u64, 3, 4, 5, 6].into_iter().enumerate() {
+                let list_value = vectors.value(slot);
+                let value = list_value.as_any().downcast_ref::<Float32Array>().unwrap();
+                assert_eq!(value.values(), &[row as f32, row as f32]);
+            }
+        }
+    }
+
+    #[test]
+    fn cdc_keep_mask_rejects_missing_and_unsupported_columns() {
+        let batch = make_fixed_size_list_batch(vec![1], vec![vec![0.1, 0.2]], 2);
+        let missing = cdc_keep_mask(&batch, "op").unwrap_err();
+        assert!(
+            format!("{missing}").contains("CDC column 'op' not found"),
+            "unexpected missing-column error: {missing}"
+        );
+
+        let unsupported = RecordBatch::try_from_iter(vec![
+            (
+                "id",
+                Arc::new(UInt64Array::from(vec![1u64])) as arrow_array::ArrayRef,
+            ),
+            (
+                "op",
+                Arc::new(arrow_array::Int32Array::from(vec![1])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let error = cdc_keep_mask(&unsupported, "op").unwrap_err();
+        assert!(
+            format!("{error}").contains("must be Utf8, LargeUtf8 or Utf8View"),
+            "unexpected unsupported-type error: {error}"
+        );
     }
 
     #[test]

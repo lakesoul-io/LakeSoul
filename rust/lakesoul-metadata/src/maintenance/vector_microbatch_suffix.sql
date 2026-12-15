@@ -50,7 +50,7 @@ raw_heads as materialized (
     select s.index_prefix,s.shard_id,c.commit_id,c.generation,c.version,c.superseded_at,
         p.table_id,p.partition_desc,p.column_name,p.bucket_id,p.source_partition_version,
         p.index_epoch,p.schema_identity,p.codebook_id,p.protocol_version,p.visibility_complete,
-        p.proof,p.table_guard,
+        p.cdc_visibility_complete,p.proof,p.table_guard,
         pg_catalog.octet_length(p.proof::pg_catalog.text)::pg_catalog.int8 as proof_bytes,
         case when pg_catalog.jsonb_typeof(p.proof->'metadata_snapshot')='array'
             then pg_catalog.jsonb_array_length(p.proof->'metadata_snapshot') end as base_slots,
@@ -81,7 +81,18 @@ heads as materialized (
     select h.* from raw_heads h cross join native_schema t cross join current_valid p
     where exists(select 1 from head_bounds)
         and h.table_id=$1 and h.partition_desc=$2 and h.index_epoch=$4
-        and h.protocol_version=$7 and h.protocol_version=2 and h.visibility_complete
+        and h.protocol_version=$7 and h.protocol_version=3 and h.visibility_complete
+        and h.cdc_visibility_complete = (
+            case
+                when t.properties::pg_catalog.jsonb->'use_cdc' is null then false
+                when pg_catalog.jsonb_typeof(t.properties::pg_catalog.jsonb->'use_cdc')='boolean'
+                    then (t.properties::pg_catalog.jsonb->>'use_cdc')='true'
+                when pg_catalog.jsonb_typeof(t.properties::pg_catalog.jsonb->'use_cdc')='string'
+                    then lower(t.properties::pg_catalog.jsonb->>'use_cdc')='true'
+                else true
+            end
+            or btrim(coalesce(t.properties::pg_catalog.jsonb->>'lakesoul_cdc_change_column',''))<>''
+        )
         and h.superseded_at is null and h.generation>0 and h.version>0
         and h.table_guard=t.source_guard and h.source_partition_version between 0 and $3-1
         and h.bucket_id between 0 and 15
@@ -92,6 +103,7 @@ heads as materialized (
         and pg_catalog.jsonb_typeof(h.proof)='object'
         and h.proof->'protocol_version'=pg_catalog.to_jsonb(h.protocol_version)
         and h.proof->'visibility_complete'='true'::pg_catalog.jsonb
+        and h.proof->'cdc_visibility_complete'=pg_catalog.to_jsonb(h.cdc_visibility_complete)
         and h.proof->>'table_id'=h.table_id and h.proof->>'table_path'=$6
         and h.proof->>'partition_desc'=h.partition_desc
         and h.proof->>'column'=h.column_name
@@ -109,7 +121,7 @@ heads as materialized (
                 - 'vector_index_epoch'::pg_catalog.text)
         and h.proof-array['protocol_version','table_id','table_path','partition_desc','column','bucket_id',
             'source_partition_version','index_epoch','schema_identity','codebook_id','visibility_complete',
-            'schema','table_properties','metadata_snapshot','source_files']='{}'::pg_catalog.jsonb
+            'cdc_visibility_complete','schema','table_properties','metadata_snapshot','source_files']='{}'::pg_catalog.jsonb
         and h.base_slots<pg_catalog.cardinality(p.snapshot)
         and h.proof->'metadata_snapshot'=pg_catalog.to_jsonb(p.snapshot[1:h.base_slots])
         and h.index_prefix=$6||'/_vector_index/'||h.column_name||'/'||

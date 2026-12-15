@@ -100,22 +100,22 @@ impl AutomaticVectorGcReport {
 /// intents reach the lock-free object-store deletion engine.
 pub async fn automatic_vector_gc_once(
     client: MetaDataClientRef,
-    table_id: &str,
+    table_id: Option<&str>,
     options: &HashMap<String, String>,
     cursor: &mut VectorGcCursor,
     policy: &AutomaticVectorGcConfig,
 ) -> crate::Result<AutomaticVectorGcReport> {
     policy.validate()?;
-    if table_id.trim().is_empty()
+    if table_id.is_some_and(|id| id.trim().is_empty())
         || cursor
             .table_id
             .as_deref()
-            .is_some_and(|old| old != table_id)
+            .is_some_and(|old| Some(old) != table_id)
     {
         bail!("automatic vector GC requires one consistent table scope");
     }
-    cursor.table_id = Some(table_id.to_owned());
-    let targets = collect_gc_targets(&client, Some(table_id)).await?;
+    cursor.table_id = table_id.map(str::to_owned);
+    let targets = collect_gc_targets(&client, table_id).await?;
     let mut report = AutomaticVectorGcReport {
         passes: 1,
         ..Default::default()
@@ -220,7 +220,7 @@ pub async fn run_automatic_vector_gc(
             return Ok(total);
         }
         let pass = tokio::select! {
-            result = automatic_vector_gc_once(client.clone(), &table_id, &options, &mut cursor, &policy) => result,
+            result = automatic_vector_gc_once(client.clone(), Some(&table_id), &options, &mut cursor, &policy) => result,
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() { return Ok(total); }
                 continue;

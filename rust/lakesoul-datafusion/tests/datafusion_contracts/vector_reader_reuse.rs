@@ -164,7 +164,6 @@ fn updated_table_sql_reuses_locator_namespace() {
                     payload BIGINT NOT NULL\
                  ) STORED AS LAKESOUL LOCATION '{}' \
                  OPTIONS ('vector_index_columns' '{vector_option}', \
-                          'vector_maintenance' '{{\"mode\":\"legacy\"}}', \
                            'hashBucketNum' '1', 'file_format' 'vortex')",
                 location.display(),
             ))
@@ -178,12 +177,6 @@ fn updated_table_sql_reuses_locator_namespace() {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(
-                !lakesoul_datafusion::vector_maintenance::balanced_policy_enabled(
-                    &info.properties
-                ),
-                "the locator reuse test requires the legacy (non-verified) candidate fallback"
-            );
             let table = LakeSoulTable::try_new_with_client_and_table_info(
                 Arc::clone(&client),
                 info.clone(),
@@ -206,7 +199,7 @@ fn updated_table_sql_reuses_locator_namespace() {
             )
             .await
             .unwrap();
-            // A legacy key-only query caches a lazy-capable snapshot. That
+            // A key-only query caches a lazy-capable snapshot. That
             // cache entry must own an exact CID pin even after collect returns;
             // the old executor kept only its parsed shard handle here.
             let catalog = client.vector_index_catalog();
@@ -233,7 +226,7 @@ fn updated_table_sql_reuses_locator_namespace() {
                     lakesoul_metadata::QueryType::RW,
                     &[&initial_prefixes[0], &initial.commit_id],
                 ).await.unwrap().unwrap();
-                assert!(row.get::<_, i64>(0) > 0, "legacy cached snapshot must retain its exact commit pin");
+                assert!(row.get::<_, i64>(0) > 0, "cached snapshot must retain its exact commit pin");
             }
             table
                 .execute_upsert(batch(UPDATED_START, UPDATED_END, true))

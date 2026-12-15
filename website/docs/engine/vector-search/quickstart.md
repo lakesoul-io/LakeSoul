@@ -32,7 +32,7 @@ Locally, `./script/meta_init_for_local_test.sh -j 1` initializes the test databa
 
 ## 1. Create a table and declare the vector column
 
-The vector column must be a fixed-size `Float32` list whose length equals `dim`. `vector_index=` is persisted into the `vector_index_columns` property. New tables automatically persist `vector_index_maintenance=deferred` and `vector_maintenance_mode=balanced`; the write path only commits data.
+The vector column must be a fixed-size `Float32` list whose length equals `dim`. `vector_index=` is persisted into the `vector_index_columns` property. Background maintenance starts automatically for a declared vector index; the write path only commits native LakeSoul data and marks the index unavailable until a verified source proof is published. `index_maintenance=off` is the only table-level opt-out.
 
 ```python
 import numpy as np
@@ -117,16 +117,17 @@ cat > /tmp/lakesoul-object-store.json <<'JSON'
  "fs.s3a.path.style.access":"true"}
 JSON
 
-# Long-running worker (maintenance profile: 20 ms poll, bounded consolidation)
-lakesoul vector_maintenance --profile maintenance \
+# Long-running unified worker (built-in maintenance preset: catch-up,
+# bounded consolidation, retraining, automatic GC, deferred text catch-up)
+lakesoul index_maintenance \
   --object-store-options /tmp/lakesoul-object-store.json
 
-# Or a one-shot catch-up for one table (scripts/tests)
-lakesoul vector_maintenance --table-id <table-uuid> --once \
+# Or a one-shot pass for one table (scripts/tests)
+lakesoul index_maintenance --table-id <table-uuid> --once \
   --object-store-options /tmp/lakesoul-object-store.json
 ```
 
-The worker catches up new files, applies same-generation consolidation (local fold or bounded encoded-run replacement), and retrains a whole shard when `changed rows / live rows > shard_max_delta_ratio`. Successful publications write `index_source_snapshot` (source proof), which is what allows single-query searches to use the index fast path safely.
+The worker catches up new files, applies same-generation bounded encoded-run consolidation, retrains a whole shard when `changed rows / live rows > shard_max_delta_ratio`, and automatically reclaims retired vector objects. Successful publications write `index_source_snapshot` (source proof), which is what allows single-query searches to use the proof-gated index-only fast path safely. CDC tables are maintained the same way; their proofs record `cdc_visibility_complete`.
 
 > **RBAC deployment**: the worker must connect as the metadata table owner or a
 > `BYPASSRLS` service role (for example a role that holds
@@ -134,9 +135,12 @@ The worker catches up new files, applies same-generation consolidation (local fo
 > vector metadata. See
 > [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
 
-### 3.2 One-shot explicit rebuild (tests/offline)
+### 3.2 One-shot explicit build/rebuild (tests/offline)
 
 ```python
+# Backfill/incremental build for existing data; also refreshes untouched shards' proofs
+table.build_vector_index()
+
 # Full rebuild: retrain centroids, publish a new generation and the source proof
 table.rebuild_vector_index()
 
@@ -144,7 +148,9 @@ table.rebuild_vector_index()
 table.rebuild_vector_index(column="embedding")
 ```
 
-**Caveat**: the incremental `table.build_vector_index()` path publishes a coverage-only commit without a source proof. On a deferred/balanced table, single `rerank=index` searches may then fall back to a full exact scan (still correct, but slower). For one-shot builds prefer `rebuild_vector_index()`, or run the worker `--once` afterwards. `build_table_index(..., rebuild=True)` now uses the proof-publishing rebuild.
+SQL users can also build with `CREATE INDEX ... USING hnsw (embedding)` and rebuild with `REINDEX TABLE ...`; see the [API reference](api.md).
+
+**Note**: `table.build_vector_index()`, `table.rebuild_vector_index()`, and partition-scoped rebuilds all publish source proofs; incremental builds refresh proofs for shards whose partition snapshot advanced even when their files did not change. A full-table rebuild retrains and advances the epoch, while incremental/partition builds reuse the current epoch. Only direct low-level shard-builder calls without metadata remain coverage-only. Explicit builds are for immediate availability or one-shot operations; the worker maintains the same tables in the background.
 
 > The same privilege rule applies to `rebuild_vector_index()`: in RBAC
 > deployments run it as the metadata table owner or a `BYPASSRLS` service role,
@@ -238,47 +244,31 @@ Writes still go through Python/SQL/Spark/Flink. See the [API reference](api.md#3
 
 ### 6.1 Same-generation consolidation
 
-When a delta arrives, the worker consolidates the clusters it touches inside the same generation. The legacy path folds a cluster's base vectors and deltas into a new v0 base segment; the `maintenance` profile runs **bounded encoded-run consolidation**, replacing a cluster's delta run with one segment of the same codebook under per-claim budgets (see [Upsert and compaction](upsert-compaction.md) 4.5): one atomic same-cut publication per admitted batch, at most 8 shards / 4 runs / 20 s per claim, a durable cursor in the claim receipt, and data catch-up yielded to the next pass after physical work. Untouched clusters keep their old segments; the cost follows the changed volume, not a full-table rewrite.
+When a delta arrives, the worker consolidates the clusters it touches inside the same generation. The built-in maintenance preset runs **bounded encoded-run consolidation**, replacing a cluster's delta run with one segment of the same codebook under per-claim budgets (see [Upsert and compaction](upsert-compaction.md) 4.5): one atomic same-cut publication per admitted batch, at most 8 shards / 4 runs / 20 s per claim, a durable cursor in the claim receipt, and data catch-up yielded to the next pass after physical work. The local fold that rewrites a cluster's base vectors and deltas into a new v0 segment remains only as the fallback when `shard_max_delta_ratio=0` disables shard-level policy. Untouched clusters keep their old segments; the cost follows the changed volume, not a full-table rewrite.
 
-The occupancy watermark admits work only above its targets (`target_segments=8`, `target_bytes=8 MiB`, `target_mutation_records=16`); `--max-segments-per-cluster` (2 in the maintenance profile) sets the threshold and the segment floor. This keeps segK bounded (always 1 in the 1000-round run); `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` (default 2, 0 disables) only bounds the **Python incremental build path**, not queries.
+The occupancy watermark admits work only above its targets (`target_segments=8`, `target_bytes=8 MiB`, `target_mutation_records=16`); the built-in maintenance preset keeps 2 segments per cluster and sets the segment floor. This keeps segK bounded (always 1 in the 1000-round run); `LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` (default 2, 0 disables) only bounds the **Python incremental build path**, not queries.
 
 ### 6.2 Generation retraining
 
 Local folding erases the drift signal carried by deltas. The worker therefore tracks a durable mutation chain and retrains a whole shard when `changed rows / live rows > shard_max_delta_ratio` (default 0.1): new generation, atomic switch, mutation chain cleared. The 1000-round SIFT run retrained 46 times (about every 21 rounds).
 
-Trigger one consolidation explicitly (testing/operations):
-
-```bash
-lakesoul vector_maintenance --table-id <table-uuid> --trigger-consolidation \
-  --object-store-options /tmp/lakesoul-object-store.json
-```
+Consolidation is enqueued automatically by reconciliation after new data versions; there is no separate trigger command in the unified worker.
 
 ### 6.3 GC
 
-Index objects are immutable MVCC-style objects; old generations and packs need explicit or background reclaim. **Auto-GC can stay deferred for a long history** (the `retire_vector_objects` 16 MiB history budget plus same-generation exclusion). In the 1000-round run auto-GC passed 7,330 times with `objects_deleted=0`; the effective reclaim was a periodic explicit sweep:
+Index objects are immutable MVCC-style objects; old generations and packs are reclaimed by the unified worker's automatic GC passes after the registry grace window and once no read/commit lease protects them. GC only touches registry-admitted retired vector segment objects; native LakeSoul data and MOR/CDC files are never deleted. Dropped-index cleanup remains available through `gc_dropped_vector_index_objects()`. See [Upsert and compaction](upsert-compaction.md) 7 for the registry and history-budget details.
 
-```bash
-# Run in a maintenance window; the cursor resumes completed pages.
-lakesoul vector_maintenance --table-id <table-uuid> \
-  --gc-vector-index-pages --apply-vector-gc \
-  --gc-cursor-file /tmp/lakesoul-gc-cursor.json \
-  --gc-pages 4 --gc-page-shards 2 --gc-page-objects 256 \
-  --object-store-options /tmp/lakesoul-object-store.json
-```
-
-`--apply-vector-gc` confirms deletion; the command requires the provisioned GC registry and sweeps only registry-tracked old-generation objects (see [Upsert and compaction](upsert-compaction.md) 7). The legacy direct APIs (`gc_vector_index`, `table.gc_vector_index_objects`) are disabled and return an explicit error.
-
-The 1000-round run above used that earlier direct sweep every three minutes; it reclaimed 26,334 objects / 30.7 GB and kept the bucket at 240-880 MB (after the final rebuild + GC: 568 MB / 135 packs). Schedule the paged sweep in an off-peak window or from your own scheduler.
+The 1000-round run above used that earlier direct sweep every three minutes; it reclaimed 26,334 objects / 30.7 GB and kept the bucket at 240-880 MB (after the final rebuild + GC: 568 MB / 135 packs). The unified worker now runs that reclamation automatically; no manual paged-GC command or scheduler is needed.
 
 ## 7. Minimal checklist
 
 1. The table has a primary key (`Int64`/`UInt64`); the vector column is a fixed-size `Float32` list with matching `dim`;
 2. Writes commit data only; the worker or an explicit rebuild publishes the index;
-3. For one-shot builds prefer `table.rebuild_vector_index()` (publishes the source proof); when using the incremental `build_vector_index()`, run the worker `--once` afterwards;
+3. Explicit Python vector builds publish proofs directly; prefer a full-table `table.rebuild_vector_index()` when retraining is needed, and run the worker `--once` only for tables whose index was built through a low-level writer-only path;
 4. Keep the maintenance worker running for long-running upserts and tune `shard_max_delta_ratio`;
-5. Watch segK, GC reclaim and bucket size; auto-GC does not guarantee same-generation object reclaim, so schedule periodic explicit GC;
+5. Watch segK, GC reclaim and bucket size; automatic GC cannot reclaim same-generation replacements until a generation switch, and the history budget can defer long runs, so keep the unified worker running and retrain/rebuild regularly;
 6. SQL ordering must match the metric: L2 ascending, IP descending; use `rerank="exact"` when recall matters more than throughput;
-7. In RBAC deployments, run the worker, explicit rebuild and explicit GC as the metadata table owner or a `BYPASSRLS` service role; tenants keep search access but do not publish vector metadata.
+7. In RBAC deployments, run the worker and explicit builds as the metadata table owner or a `BYPASSRLS` service role; tenants keep search access but do not publish vector metadata.
 
 ## 8. Drop and rebuild
 
@@ -313,5 +303,5 @@ The index and data use the same bucket and credentials; readers and builders mus
 - [API reference](api.md): Python/SQL/pgwire/Rust interfaces, drop/GC/read-lease semantics;
 - [Configuration](configuration.md): nlist/bits, L1/L2 caches, worker settings;
 - [Architecture and cache](architecture.md), [Cache design](cache-design.md): how the index works and how to tune the caches;
-- [Upsert and Compaction](upsert-compaction.md): same-generation consolidation (local fold / bounded encoded-run replacement), generation retraining, GC details;
+- [Upsert and Compaction](upsert-compaction.md): same-generation consolidation (bounded encoded-run replacement, local-fold fallback), generation retraining, GC details;
 - [Benchmarks](benchmarks.md): four-dataset p50/p90/p99/QPS and nprobe trade-offs.

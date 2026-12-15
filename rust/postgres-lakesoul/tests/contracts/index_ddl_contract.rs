@@ -202,18 +202,42 @@ async fn index_ddl_creates_and_rebuilds() -> Result<()> {
                 Ok::<serde_json::Value, anyhow::Error>(row.try_get(0)?)
             };
             let before = properties().await?;
-            ensure!(before.get("vector_maintenance_mode").is_none());
-            let enable = "ALTER TABLE index_ddl_alter SET (vector_index_maintenance = 'deferred')";
-            h.lake.execute(enable, &[]).await?;
-            let enabled = properties().await?;
-            ensure!(enabled["vector_index_maintenance"] == "deferred");
-            ensure!(enabled["vector_maintenance_mode"] == "balanced");
-            ensure!(enabled["vector_index_columns"] == before["vector_index_columns"]);
-            ensure!(enabled["vector_index_available"] == false);
-            let epoch_before = before["vector_index_epoch"].as_u64().expect("existing epoch");
-            ensure!(enabled["vector_index_epoch"].as_u64() == Some(epoch_before + 1));
-            h.lake.execute(enable, &[]).await?;
-            ensure!(properties().await? == enabled, "enabling twice is idempotent");
+            for removed in [
+                "vector_index_maintenance",
+                "vector_maintenance_mode",
+                "vector_maintenance",
+            ] {
+                ensure!(
+                    before.get(removed).is_none(),
+                    "legacy vector maintenance property {removed} must not be persisted"
+                );
+            }
+            // The old opt-in option is gone; background maintenance is the
+            // default for a declared vector index.
+            let error = h
+                .lake
+                .execute(
+                    "ALTER TABLE index_ddl_alter SET \
+                     (vector_index_maintenance = 'deferred')",
+                    &[],
+                )
+                .await
+                .expect_err("legacy vector_index_maintenance must be refused");
+            ensure!(
+                format!("{error:?}").contains("0A000"),
+                "unexpected legacy option error: {error:?}"
+            );
+            // `index_maintenance=off` is the only table-level opt-out and does
+            // not disturb the declared index or its epoch.
+            let off_sql = "ALTER TABLE index_ddl_alter SET (index_maintenance = 'off')";
+            h.lake.execute(off_sql, &[]).await?;
+            let off = properties().await?;
+            ensure!(off["index_maintenance"] == "off");
+            ensure!(off["vector_index_columns"] == before["vector_index_columns"]);
+            ensure!(off["vector_index_available"] == before["vector_index_available"]);
+            ensure!(off["vector_index_epoch"] == before["vector_index_epoch"]);
+            h.lake.execute(off_sql, &[]).await?;
+            ensure!(properties().await? == off, "setting the same mode is idempotent");
             let exact = h
                 .lake
                 .query_one(
@@ -223,6 +247,9 @@ async fn index_ddl_creates_and_rebuilds() -> Result<()> {
                 )
                 .await?;
             ensure!(exact.get::<_, i64>(0) == 1, "query before the worker publishes a proof");
+            h.lake
+                .batch_execute("ALTER TABLE index_ddl_alter RESET (index_maintenance)")
+                .await?;
 
             h.lake
                 .batch_execute(

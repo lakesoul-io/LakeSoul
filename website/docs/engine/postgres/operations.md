@@ -39,11 +39,7 @@ The flags below belong to `lakesoul pg_endpoint`. The binary, its `worker`,
 | `--subscription-runner` | off | Run only the subscription supervisor, without the PG wire server (equivalent to `lakesoul subscription_runner`) |
 | `--runner-id` | hostname / pid | Lease owner for the subscription runner |
 | `--runner-poll-ms` | `2000` | Subscription runner reconcile interval |
-| `--index-maintenance-executor` | `local` | `local` supervises one index-maintenance child; `external` leaves it to a Deployment; `off` disables deferred builds (`LAKESOUL_PG_INDEX_MAINTENANCE_EXECUTOR`) |
-| `--index-maintenance-runner` | off | Run only the deferred-index builder, without the PG wire server (equivalent to `lakesoul index_runner`) |
-| `--index-runner-id` | hostname / pid | Lease owner for the index runner (`LAKESOUL_PG_INDEX_RUNNER_ID`) |
-| `--index-maintenance-poll-ms` | `5000` | Deferred-index scan interval |
-| `--index-lease-ttl-ms` | `60000` | Lease lifetime; a heartbeat renews it while a large index builds |
+| `--index-maintenance-executor` | `local` | `local` supervises one unified maintenance child; `external` leaves it to a Deployment; `off` disables the child (`LAKESOUL_PG_INDEX_MAINTENANCE_EXECUTOR`) |
 | `--distributed-workers` | — | Comma-separated worker endpoints |
 | `--distributed-fallback-to-local` | — | Run a query locally when distributed planning fails |
 | `--tls-cert` | — | PEM certificate chain for TLS (`LAKESOUL_PG_TLS_CERT`) |
@@ -64,13 +60,14 @@ control-plane operations in metadata. A separate process must run
 [PostgreSQL subscriptions](subscription.md).
 
 `--index-maintenance-executor local` starts one child
-`lakesoul index_runner` and restarts it with backoff. The child builds pending
-indexes for tables with `index_maintenance = 'deferred'`; `external` leaves that
-process to a separate Deployment (the Helm chart's
-`indexMaintenance.mode: runner`, which runs `lakesoul index_runner`). Runners
-take a lease in `maintenance.lease`, so only one of them works at a time. The
-lease requires the metadata schema from `script/meta_init.sql` or
-`script/metadata_migrate.py`.
+`lakesoul index_maintenance` and restarts it with backoff. The child runs
+automatic vector maintenance (catch-up, bounded consolidation, retraining and
+GC), deferred text catch-up, and survives as the single background maintenance
+owner; `external` leaves that process to a separate Deployment (the Helm chart's
+`indexMaintenance.mode: runner`, which runs `lakesoul index_maintenance`).
+Vector work is coordinated through the durable `maintenance_queue`; deferred
+text catch-up holds a lease in `maintenance.lease`. Both require the metadata
+schema from `script/meta_init.sql` or `script/metadata_migrate.py`.
 
 `--jwt-auth` and `--rbac` are covered in
 [Authentication and Permissions](authentication.md).

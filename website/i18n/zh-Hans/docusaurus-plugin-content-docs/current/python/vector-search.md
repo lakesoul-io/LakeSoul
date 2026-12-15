@@ -71,6 +71,6 @@ table.recreate_vector_index(column="embedding", dim=768)  # 重新声明 + 重�
 table.gc_dropped_vector_index_objects()        # 清理已 drop 索引的对象（幂等）
 ```
 
-deferred 模式下写路径只提交数据；索引由 `lakesoul vector_maintenance` worker 异步发布（source proof 就绪前查询回退 exact scan）。RBAC 部署中，worker 与显式 rebuild 必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接，见[工作空间与 RBAC](../operations/workspace-and-rbac.md#索引元数据与向量维护)。
+后台维护默认自动开启：写路径只提交湖仓原生数据，索引由 `lakesoul index_maintenance` worker 异步发布（source proof 就绪前查询回退 exact scan）。显式 `build_vector_index()` / `rebuild_vector_index()`（含指定分区）同样会发布 source proof，构建完成后即可走已验证的 index-only 路径；全表 rebuild 会重训并推进 epoch。RBAC 部署中，worker 与显式 rebuild 必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接，见[工作空间与 RBAC](../operations/workspace-and-rbac.md#索引元数据与向量维护)。
 
 索引构建参数（`nlist` / `total_bits` / `metric` / `rebuild_mode` / `max_delta_ratio` 等）的默认值、缓存与调优见[配置](../engine/vector-search/configuration.md)；建表、写入、scan 等通用 API 见[核心 API](./core-api.md)。

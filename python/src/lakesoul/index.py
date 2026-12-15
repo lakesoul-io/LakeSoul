@@ -406,6 +406,7 @@ def build_partition_index(
                 pk_columns,
                 config,
                 rebuild=rebuild,
+                table_id=table_info.table_id,
             )
             if result == "ok":
                 succeeded += 1
@@ -462,11 +463,13 @@ def build_table_index(
     partition_infos = client.get_all_partition_info(table_info.table_id)
 
     if kind == "vector" and rebuild:
-        # A rebuild through the per-partition drivers publishes a legacy
-        # coverage-only commit: no `index_source_snapshot`, so a deferred /
-        # balanced table cannot serve the verified index-only query path and
-        # single-query searches fall back to an exact full scan.  Use the
-        # worker's proof-publishing rebuild entry instead.
+        # A full-table vector rebuild uses the proof-publishing rebuild entry:
+        # one maintenance publication per shard with an `index_source_snapshot`
+        # (protocol 3, including CDC visibility), so the result is immediately
+        # usable by proof-gated index-only queries.  Per-partition rebuilds go
+        # through the proof-publishing shard builder below; only direct
+        # low-level builder calls without a metadata table id remain
+        # coverage-only.
         _, pk_columns = client.get_partition_and_pk_cols(table_info)
         if not pk_columns:
             raise ValueError("a vector index requires a table with a primary key")
@@ -660,6 +663,7 @@ def compact_index(
                         pk_columns,
                         config,
                         rebuild=True,
+                        table_id=table_info.table_id,
                     )
                 except Exception as error:  # noqa: BLE001 - best effort
                     print(

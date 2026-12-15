@@ -6,12 +6,9 @@
 //!
 //! `lakesoul pg_endpoint` is the PostgreSQL wire endpoint, `lakesoul worker`
 //! is the distributed worker, `lakesoul subscribe` is a logical-replication
-//! subscriber, `lakesoul index_runner` builds deferred indexes,
-//! `lakesoul subscription_runner` supervises subscriber processes,
-//! `lakesoul vector_maintenance` maintains vector indexes and
-//! `lakesoul background_maintenance` runs compaction and cleanup.
-
-mod vector_maintenance;
+//! subscriber, `lakesoul index_maintenance` maintains text, vector and CDC
+//! indexes, `lakesoul subscription_runner` supervises subscriber processes,
+//! and `lakesoul background_maintenance` runs compaction and cleanup.
 
 use std::ffi::OsString;
 
@@ -43,12 +40,9 @@ enum Command {
     /// Run a logical-replication subscriber.
     #[command(name = "subscribe", disable_help_flag = true)]
     Subscribe(Passthrough),
-    /// Build pending indexes for tables with `index_maintenance = deferred`.
-    #[command(name = "index_runner", disable_help_flag = true)]
-    IndexRunner(Passthrough),
-    /// Maintain vector indexes from the primary metadata queue.
-    #[command(name = "vector_maintenance", disable_help_flag = true)]
-    VectorMaintenance(Passthrough),
+    /// Run automatic background maintenance for text, vector and CDC indexes.
+    #[command(name = "index_maintenance", disable_help_flag = true)]
+    IndexMaintenance(Passthrough),
     /// Run only the subscription supervisor.
     #[command(name = "subscription_runner", disable_help_flag = true)]
     SubscriptionRunner(Passthrough),
@@ -82,7 +76,7 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             passthrough.args,
             ChildCommands {
                 subscribe: vec![OsString::from("subscribe")],
-                index_runner: vec![OsString::from("index_runner")],
+                index_maintenance: vec![OsString::from("index_maintenance")],
             },
         ),
         Command::Worker(passthrough) => {
@@ -91,13 +85,13 @@ fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Command::Subscribe(passthrough) => {
             run_subscriber("lakesoul subscribe", passthrough.args)
         }
-        Command::IndexRunner(passthrough) => {
-            run_index_runner("lakesoul index_runner", passthrough.args)
+        Command::IndexMaintenance(passthrough) => {
+            postgres_lakesoul::run_index_maintenance_with_args(
+                "lakesoul index_maintenance",
+                passthrough.args,
+            )
+            .map_err(|error| error.to_string().into())
         }
-        Command::VectorMaintenance(passthrough) => vector_maintenance::run_with_args(
-            "lakesoul vector_maintenance",
-            passthrough.args,
-        ),
         Command::SubscriptionRunner(passthrough) => run_subscription_runner(
             "lakesoul subscription_runner",
             passthrough.args,
@@ -124,18 +118,6 @@ where
     T: Into<OsString> + Clone,
 {
     postgres_lakesoul::run_subscriber_with_args(bin_name, args)
-        .map_err(|error| error.to_string().into())
-}
-
-fn run_index_runner<I, T>(
-    bin_name: &str,
-    args: I,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
-where
-    I: IntoIterator<Item = T>,
-    T: Into<OsString> + Clone,
-{
-    postgres_lakesoul::run_index_runner_with_args(bin_name, args)
         .map_err(|error| error.to_string().into())
 }
 
@@ -171,27 +153,22 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
-    fn top_level_help_lists_vector_maintenance() {
+    fn top_level_help_lists_unified_maintenance_and_removes_old_commands() {
         let help = Cli::command().render_help().to_string();
-        assert!(help.contains("vector_maintenance"), "{help}");
+        assert!(help.contains("index_maintenance"), "{help}");
+        assert!(!help.contains("vector_maintenance"), "{help}");
+        assert!(!help.contains("index_runner"), "{help}");
     }
 
     #[test]
-    fn vector_maintenance_receives_its_role_arguments() {
-        let args = [
-            "--profile=maintenance",
-            "--once",
-            "--table-id",
-            "table_a",
-            "--object-store-options",
-            "options.json",
-        ];
+    fn index_maintenance_receives_its_role_arguments() {
+        let args = ["--once", "--table-id", "table_a"];
         let cli = Cli::try_parse_from(
-            ["lakesoul", "vector_maintenance"].into_iter().chain(args),
+            ["lakesoul", "index_maintenance"].into_iter().chain(args),
         )
         .unwrap();
-        let Command::VectorMaintenance(passthrough) = cli.command else {
-            panic!("expected vector maintenance role");
+        let Command::IndexMaintenance(passthrough) = cli.command else {
+            panic!("expected index maintenance role");
         };
         assert_eq!(
             passthrough.args,
@@ -200,12 +177,8 @@ mod tests {
     }
 
     #[test]
-    fn vector_maintenance_help_reaches_the_role_parser() {
-        let cli =
-            Cli::try_parse_from(["lakesoul", "vector_maintenance", "--help"]).unwrap();
-        let Command::VectorMaintenance(passthrough) = cli.command else {
-            panic!("expected vector maintenance role");
-        };
-        assert_eq!(passthrough.args, vec![OsString::from("--help")]);
+    fn legacy_maintenance_commands_are_not_accepted() {
+        assert!(Cli::try_parse_from(["lakesoul", "index_runner"]).is_err());
+        assert!(Cli::try_parse_from(["lakesoul", "vector_maintenance"]).is_err());
     }
 }

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import replace
 from decimal import Decimal
@@ -115,6 +116,28 @@ class LakeSoulDataSource(DataSource):
             ):
                 continue
 
+            reader_options = dict(self._scan_config.reader_options)
+            if (
+                self._scan_config.table_path
+                and any(key.startswith("vector_search_") for key in reader_options)
+                and "vector_search_shard_identity" not in reader_options
+            ):
+                # Each task owns one (logical partition, bucket) shard. Supply
+                # its trusted identity so the native reader can resolve the
+                # canonical proof-published index layout, not only the legacy
+                # file-parent layout.
+                partition_desc = (
+                    ",".join(f"{key}={value}" for key, value in scan_partition.partition_info)
+                    or "-5"
+                )
+                reader_options["vector_search_shard_identity"] = json.dumps(
+                    {
+                        "table_root": self._scan_config.table_path,
+                        "partition_desc": partition_desc,
+                        "bucket_id": scan_partition.bucket_id,
+                    },
+                    separators=(",", ":"),
+                )
             partition_config = replace(
                 self._scan_config,
                 scan_partitions=(scan_partition,),
@@ -123,6 +146,7 @@ class LakeSoulDataSource(DataSource):
                 # dataset must not shard it again.
                 rank=None,
                 world_size=None,
+                reader_options=reader_options,
             )
             yield LakeSoulDataSourceTask(
                 partition_config,

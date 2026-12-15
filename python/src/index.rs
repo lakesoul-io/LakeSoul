@@ -132,6 +132,7 @@ pub(crate) async fn resolve_pinned_vector_shards<C>(
     catalog: &IndexCatalog<lakesoul_metadata::index_catalog::VectorSegmentEntry>,
     file_urls: &[String],
     columns: &[String],
+    identity: Option<&lakesoul_io::vector::search::VectorShardIdentity>,
     to_segments: C,
 ) -> crate::Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)>
 where
@@ -139,7 +140,19 @@ where
         &IndexCommitView<lakesoul_metadata::index_catalog::VectorSegmentEntry>,
     ) -> Option<serde_json::Value>,
 {
-    let prefixes = vector_search_prefixes(file_urls, columns);
+    let mut prefixes = vector_search_prefixes(file_urls, columns);
+    // A caller that knows the trusted (table root, logical partition, bucket)
+    // identity can point at the canonical proof-published layout. Keep the
+    // file-derived prefix too so legacy partitioned indexes remain readable.
+    if let Some(identity) = identity {
+        for column in columns {
+            if let Ok(prefix) = identity.prefix_for_column(column) {
+                prefixes.push(prefix);
+            }
+        }
+        prefixes.sort();
+        prefixes.dedup();
+    }
     if prefixes.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }

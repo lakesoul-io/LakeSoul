@@ -82,9 +82,9 @@ flush_pending：生成不可变 segment（SEGV2 格式，v2 段支持 core 常�
 
 | 入口 | 用途 | 说明 |
 |---|---|---|
-| `table.build_vector_index(column=..., rebuild=False)` | 一次性增量构建/补建 | 只处理未覆盖的新文件并追加 delta segment；该路径不写 source proof，需要单条快路径时再跑 worker `--once` |
-| `table.build_vector_index(..., rebuild=True)` / `rebuild_vector_index()` | 全量重训 | 从 active files 重新训练 centroid，新 generation 原子切换并写 source proof |
-| `lakesoul vector_maintenance --once` / daemon | 生产内索引发布 | 通过 claim/lease/staging 做 catch-up、同代合并（局部折叠或有界 encoded-run 替换）、比例重训 |
+| `table.build_vector_index(column=..., rebuild=False)` | 一次性增量构建/补建 | 从完整 active shard 快照出发，只处理未覆盖的新文件并发布 source proof；分区快照推进但文件未变的 shard 会刷新 proof |
+| `table.build_vector_index(..., rebuild=True)` / `rebuild_vector_index()` | 全量重训 | 从 active files 重新训练 centroid，新 generation 原子切换并发布 source proof（全表 rebuild 推进 epoch） |
+| `lakesoul index_maintenance`（`--once` 或 daemon） | 生产内索引发布 | 通过 claim/lease/staging 做 catch-up、同代有界 encoded-run 合并、比例重训与自动 GC |
 | Python `build_table_index("vector", rebuild=True)` | 基准/测试驱动 | 与上面 rebuild 等价，bench 脚本使用该入口 |
 
 **deferred 模式下写路径不会构建索引**：写入只提交数据（通常 ~50 ms），索引由维护 worker 或上述显式入口发布。RBAC 部署中，上述所有发布入口都需要元数据表 owner 或 `BYPASSRLS` 服务角色；租户可以读取索引，但不能发布向量元数据。详见 [Upsert 与 Compaction](upsert-compaction.md) 与[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。

@@ -2056,19 +2056,26 @@ pub async fn maintain_indexes(
         &fresh_info.properties,
     )
     .ok();
-    let deferred = maintenance
+    let maintenance_mode = maintenance
         .as_ref()
-        .and_then(|properties| properties.index_maintenance.as_deref())
-        .is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"));
+        .and_then(|properties| properties.index_maintenance.as_deref());
+    let deferred =
+        maintenance_mode.is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"));
+    let automatic_off =
+        maintenance_mode.is_some_and(|mode| mode.eq_ignore_ascii_case("off"));
     let text_configs =
         crate::text_index::parse_text_index_from_table_properties(&fresh_info.properties)
             .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
 
     // A deferred table commits data only; the embedder builds the pending
     // shards out of band from the recorded data-file coverage (see
-    // lakesoul_common::index::pending_shard_files).
-    if deferred {
-        debug!("index maintenance deferred for {}", &table_name);
+    // lakesoul_common::index::pending_shard_files). `off` opts out of all
+    // automatic index maintenance, including inline text builds.
+    if deferred || automatic_off {
+        debug!(
+            mode = maintenance_mode,
+            "index maintenance disabled or deferred for {}", &table_name
+        );
         return Ok(());
     }
 

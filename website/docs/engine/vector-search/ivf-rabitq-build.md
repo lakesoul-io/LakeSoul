@@ -82,9 +82,9 @@ write the object store → commit index_commit (segments, mutation chain, header
 
 | Entry point | Purpose | Notes |
 |---|---|---|
-| `table.build_vector_index(column=..., rebuild=False)` | one-shot incremental build/catch-up | only processes uncovered files; appends delta segments (coverage-only; no source proof) |
-| `table.build_vector_index(..., rebuild=True)` / `rebuild_vector_index()` | full retrain | retrains centroids from active files and switches to a new generation atomically |
-| `lakesoul vector_maintenance --once` / daemon | production index publication | claim/lease/staging catch-up, same-generation consolidation (fold / bounded encoded-run replacement) and ratio retraining |
+| `table.build_vector_index(column=..., rebuild=False)` | one-shot incremental build/catch-up | resolves the complete active shard snapshot, appends only uncovered files and publishes a source proof; proof-refreshes untouched shards when the partition snapshot advances |
+| `table.build_vector_index(..., rebuild=True)` / `rebuild_vector_index()` | full retrain | retrains centroids from active files, switches to a new generation atomically and publishes source proofs (full-table rebuild bumps the epoch) |
+| `lakesoul index_maintenance` (`--once` or daemon) | production index publication | claim/lease/staging catch-up, same-generation bounded encoded-run consolidation, ratio retraining and automatic GC |
 | Python `build_table_index("vector", rebuild=True)` | benchmarks/tests | equivalent to rebuild; used by the bench harness |
 
 **In deferred mode the write path never builds the index**: writes commit data only (typically ~50 ms) and the worker or the explicit entry points above publish index updates. In RBAC deployments every publication entry point above requires the metadata table owner or a `BYPASSRLS` service role; tenants can read the index but do not publish vector metadata. See [Upsert and Compaction](upsert-compaction.md) and [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).

@@ -30,6 +30,10 @@ def build_shard_vector_index(
     rotator_type: str = "FhtKac",
     seed: int = 42,
     use_faster_config: bool = True,
+    rebuild_mode: str = "auto",
+    max_delta_ratio: float = 1.0,
+    shard_max_delta_ratio: float = 0.1,
+    table_id: str | None = None,
 ) -> str: ...
 def rebuild_shard_vector_index(
     store_config: Mapping[str, str],
@@ -43,6 +47,10 @@ def rebuild_shard_vector_index(
     rotator_type: str = "FhtKac",
     seed: int = 42,
     use_faster_config: bool = True,
+    rebuild_mode: str = "auto",
+    max_delta_ratio: float = 1.0,
+    shard_max_delta_ratio: float = 0.1,
+    table_id: str | None = None,
 ) -> str: ...
 
 def mark_vector_index_available(

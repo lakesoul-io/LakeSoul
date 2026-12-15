@@ -141,7 +141,7 @@ impl IndexCatalog<VectorSegmentEntry> {
             .query(
                 "select p.proof,p.table_id,p.partition_desc,p.column_name,p.bucket_id, \
                     p.source_partition_version,p.index_epoch,p.schema_identity,p.codebook_id, \
-                    p.protocol_version,p.visibility_complete,t.table_id as current_table_id, \
+                    p.protocol_version,p.visibility_complete,p.cdc_visibility_complete,t.table_id as current_table_id, \
                     t.table_path as current_table_path,t.properties::jsonb as current_properties \
                  from public.table_info t \
                  join index_shard s on s.kind='vector' and s.index_prefix=$1 \

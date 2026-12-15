@@ -72,6 +72,53 @@ fn batch(rows: &[(&str, u64, Option<[f32; DIM]>)]) -> RecordBatch {
         .expect("valid vector batch")
 }
 
+fn cdc_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("tenant", DataType::Utf8, false),
+        Field::new("id", DataType::UInt64, false),
+        Field::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                DIM as i32,
+            ),
+            true,
+        ),
+        Field::new("op", DataType::Utf8, true),
+    ]))
+}
+
+/// Build a CDC batch: `(tenant, id, vector, cdc op)` rows.
+fn cdc_batch(rows: &[(&str, u64, Option<[f32; DIM]>, Option<&str>)]) -> RecordBatch {
+    let tenants = Arc::new(StringArray::from(
+        rows.iter()
+            .map(|(tenant, _, _, _)| *tenant)
+            .collect::<Vec<_>>(),
+    ));
+    let ids = Arc::new(UInt64Array::from(
+        rows.iter().map(|(_, id, _, _)| *id).collect::<Vec<_>>(),
+    ));
+    let valid = rows
+        .iter()
+        .map(|(_, _, value, _)| value.is_some())
+        .collect::<Vec<_>>();
+    let flat = rows
+        .iter()
+        .flat_map(|(_, _, value, _)| value.unwrap_or([0.0, 0.0]))
+        .collect::<Vec<_>>();
+    let vectors = Arc::new(FixedSizeListArray::new(
+        Arc::new(Field::new("item", DataType::Float32, true)),
+        DIM as i32,
+        Arc::new(Float32Array::from(flat)),
+        Some(NullBuffer::from(valid)),
+    ));
+    let ops = Arc::new(StringArray::from(
+        rows.iter().map(|(_, _, _, op)| *op).collect::<Vec<_>>(),
+    ));
+    RecordBatch::try_new(cdc_schema(), vec![tenants, ids, vectors, ops])
+        .expect("valid CDC vector batch")
+}
+
 fn codec() -> KeyCodec {
     KeyCodec::new(
         KeyLayout::from_schema(&schema(), &PK_COLUMNS.map(str::to_owned)).unwrap(),
@@ -213,6 +260,19 @@ async fn object_count(store: &Arc<dyn ObjectStore>) -> usize {
         .await
         .expect("list test object store")
         .len()
+}
+
+fn key_set(keys: &[lakesoul_vector::IndexKey]) -> HashSet<lakesoul_vector::IndexKey> {
+    keys.iter().cloned().collect()
+}
+
+fn encoded_key_set(
+    segments: &[ClusterSegmentData],
+) -> HashSet<lakesoul_vector::IndexKey> {
+    segments
+        .iter()
+        .flat_map(|segment| segment.ids.iter().cloned())
+        .collect()
 }
 
 async fn write_vortex_file(path: &str, batch: RecordBatch) {
@@ -515,5 +575,382 @@ async fn key_kind_mismatch_fails_before_writing_any_delta() {
         object_count(&store).await,
         before,
         "layout mismatch must not persist a delta"
+    );
+}
+
+#[tokio::test]
+async fn cdc_delete_rows_keep_mutations_but_not_vectors_incremental_builds() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp
+        .path()
+        .join("cdc-suffix.vortex")
+        .to_string_lossy()
+        .into_owned();
+    let delta_rows = cdc_batch(&[
+        ("alpha", 1, Some([1.0, 0.0]), Some("delete")),
+        ("beta", 2, Some([0.0, 1.0]), Some("insert")),
+        ("gamma", 3, None, Some("update")),
+        ("delta", 4, Some([2.0, 2.0]), Some("delete")),
+    ]);
+    write_vortex_file(&file, delta_rows.clone()).await;
+
+    let prefix = "index";
+    let mat_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let stream_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mat_base = make_base(Arc::clone(&mat_store), prefix).await;
+    let stream_base = make_base(Arc::clone(&stream_store), prefix).await;
+
+    let materialized = new_builder(
+        Arc::clone(&mat_store),
+        prefix,
+        "_builds/materialized",
+        vec![file.clone()],
+    )
+    .with_cdc_column("op", false)
+    .with_base(mat_base)
+    .with_streaming_incremental(false);
+    let streamed = new_builder(
+        Arc::clone(&stream_store),
+        prefix,
+        "_builds/streamed",
+        vec![file],
+    )
+    .with_cdc_column("op", false)
+    .with_base(stream_base)
+    .with_streaming_incremental(true);
+    let materialized_outcome =
+        materialized.build().await.expect("materialized CDC delta");
+    let streamed_outcome = streamed.build().await.expect("streaming CDC delta");
+    assert_same_outcomes(&materialized_outcome, &streamed_outcome);
+
+    let expected_keys = codec().encode_batch(&delta_rows).unwrap();
+    assert_eq!(
+        key_set(&materialized_outcome.upserted_keys),
+        key_set(&expected_keys),
+        "every source key, including delete rows and null vectors, is a mutation"
+    );
+    assert_eq!(
+        key_set(&streamed_outcome.upserted_keys),
+        key_set(&expected_keys)
+    );
+
+    let materialized_segments =
+        signatures(&mat_store, prefix, &materialized_outcome.new_segments).await;
+    let streamed_segments =
+        signatures(&stream_store, prefix, &streamed_outcome.new_segments).await;
+    assert_same_segments(&materialized_segments, &streamed_segments);
+    // Rows 0 and 3 are delete tombstones that still carry non-null vectors,
+    // row 2 is a non-delete row with a NULL vector: only row 1 is encoded.
+    assert_eq!(
+        encoded_key_set(&materialized_segments),
+        HashSet::from([expected_keys[1].clone()]),
+        "CDC delete rows and null vectors must not contribute encoded vectors"
+    );
+}
+
+#[tokio::test]
+async fn cdc_delete_only_delta_returns_mutation_only_outcome() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp
+        .path()
+        .join("cdc-delete-only.vortex")
+        .to_string_lossy()
+        .into_owned();
+    let delete_rows = cdc_batch(&[
+        ("base", 1, Some([9.0, 9.0]), Some("delete")),
+        ("base", 2, Some([8.0, 8.0]), Some("delete")),
+    ]);
+    write_vortex_file(&file, delete_rows.clone()).await;
+
+    let prefix = "index";
+    let expected_keys = codec().encode_batch(&delete_rows).unwrap();
+
+    for (streaming, subprefix) in [
+        (false, "_builds/delete-only-materialized"),
+        (true, "_builds/delete-only-streamed"),
+    ] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut base = make_base(Arc::clone(&store), prefix).await;
+        // Production base headers carry a selector path; the delta outcome must
+        // preserve it byte-for-byte, including mutation-only deltas.
+        let mut header = IndexHeader::deserialize(&base.header).unwrap();
+        header.selector_path = Some("selector-missing.bin".to_owned());
+        base.header = header.serialize();
+        let base_header = base.header.clone();
+        let before = object_count(&store).await;
+        let outcome =
+            new_builder(Arc::clone(&store), prefix, subprefix, vec![file.clone()])
+                .with_cdc_column("op", false)
+                .with_base(base)
+                .with_streaming_incremental(streaming)
+                .build()
+                .await
+                .expect("delete-only CDC delta");
+        assert_eq!(
+            outcome.header, base_header,
+            "a mutation-only delta preserves the base header"
+        );
+        assert!(
+            outcome.new_segments.is_empty(),
+            "a mutation-only delta writes no segment"
+        );
+        assert_eq!(
+            key_set(&outcome.upserted_keys),
+            key_set(&expected_keys),
+            "delete keys must still mask older indexed copies"
+        );
+        assert_eq!(outcome.upserted_keys.len(), 2);
+        assert_eq!(
+            object_count(&store).await,
+            before,
+            "a mutation-only delta writes no index object"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cdc_fresh_and_rebuild_exclude_delete_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp
+        .path()
+        .join("cdc-fresh.vortex")
+        .to_string_lossy()
+        .into_owned();
+    let rows = cdc_batch(&[
+        ("alpha", 1, Some([1.0, 0.0]), Some("insert")),
+        ("beta", 2, Some([0.0, 1.0]), Some("delete")),
+        ("gamma", 3, Some([2.0, 2.0]), Some("insert")),
+    ]);
+    write_vortex_file(&file, rows.clone()).await;
+    let all_keys = codec().encode_batch(&rows).unwrap();
+    let visible_keys: HashSet<_> = [all_keys[0].clone(), all_keys[2].clone()]
+        .into_iter()
+        .collect();
+
+    // `true`: the native reader drops `delete` tombstones after the merge.
+    // `false`: the builder's keep-mask drops them in both fresh streaming
+    // passes while reading without the native CDC filter.
+    for (prefix, filter_deletes) in [("index-native", true), ("index-helper", false)] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let outcome = new_builder(
+            Arc::clone(&store),
+            prefix,
+            "_builds/fresh",
+            vec![file.clone()],
+        )
+        .with_cdc_column("op", filter_deletes)
+        .rebuild()
+        .await
+        .expect("fresh CDC rebuild");
+        let segments = signatures(&store, prefix, &outcome.new_segments).await;
+        assert_eq!(
+            encoded_key_set(&segments),
+            visible_keys,
+            "delete row must not become a vector anchor (filter_deletes={filter_deletes})"
+        );
+        assert!(outcome.upserted_keys.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn cdc_reader_projection_appends_change_column_last_and_dedups() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp
+        .path()
+        .join("cdc-projection.vortex")
+        .to_string_lossy()
+        .into_owned();
+    let rows = cdc_batch(&[
+        ("alpha", 1, Some([1.0, 0.0]), Some("insert")),
+        ("beta", 2, Some([0.0, 1.0]), Some("delete")),
+        ("gamma", 3, Some([2.0, 2.0]), Some("insert")),
+    ]);
+    write_vortex_file(&file, rows).await;
+    let files = vec![file];
+    let pks = PK_COLUMNS.map(str::to_owned).to_vec();
+    let options = std::collections::HashMap::new();
+
+    let batches = crate::index::reader::read_shard_batches_with_cdc(
+        &files,
+        &pks,
+        &["vec".to_string()],
+        &options,
+        None,
+        Some("op".to_string()),
+        false,
+    )
+    .await
+    .expect("CDC reader includes the change column");
+    let schema = batches[0].schema();
+    let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(names, vec!["tenant", "id", "vec", "op"]);
+    assert_eq!(
+        batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        3,
+        "delta reads keep delete tombstones visible"
+    );
+
+    let native = crate::index::reader::read_shard_batches_with_cdc(
+        &files,
+        &pks,
+        &["vec".to_string()],
+        &options,
+        None,
+        Some("op".to_string()),
+        true,
+    )
+    .await
+    .expect("native CDC filter");
+    let schema = native[0].schema();
+    assert_eq!(
+        schema.field_with_name("op").unwrap().data_type(),
+        &DataType::Utf8
+    );
+    assert_eq!(
+        native.iter().map(|b| b.num_rows()).sum::<usize>(),
+        2,
+        "native CDC filtering drops the delete tombstone"
+    );
+
+    let already_projected = crate::index::reader::read_shard_batches_with_cdc(
+        &files,
+        &pks,
+        &["vec".to_string(), "op".to_string()],
+        &options,
+        None,
+        Some("op".to_string()),
+        false,
+    )
+    .await
+    .expect("an explicitly projected CDC column is not duplicated");
+    let names: Vec<String> = already_projected[0]
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
+    assert_eq!(names, vec!["tenant", "id", "vec", "op"]);
+
+    let cdc_is_pk = crate::index::reader::read_shard_batches_with_cdc(
+        &files,
+        &pks,
+        &["vec".to_string()],
+        &options,
+        None,
+        Some("tenant".to_string()),
+        false,
+    )
+    .await
+    .expect("a CDC column that is already a PK is not duplicated");
+    let names: Vec<String> = cdc_is_pk[0]
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
+    assert_eq!(names, vec!["tenant", "id", "vec"]);
+}
+
+#[tokio::test]
+async fn cdc_errors_are_reported_for_missing_and_unsupported_columns() {
+    let prefix = "index";
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let base = make_base(Arc::clone(&store), prefix).await;
+
+    let missing = batch(&[("alpha", 1, Some([1.0, 0.0]))]);
+    let builder = new_builder(
+        Arc::clone(&store),
+        prefix,
+        "_builds/missing-cdc",
+        Vec::new(),
+    )
+    .with_cdc_column("op", false)
+    .with_base(base.clone());
+    let error = builder
+        .build_incremental_from_stream(
+            base.clone(),
+            prefix.to_owned(),
+            futures::stream::iter(vec![Ok(missing)]),
+        )
+        .await
+        .expect_err("missing CDC column must fail");
+    assert!(
+        format!("{error}").contains("CDC column 'op' not found"),
+        "unexpected missing-column error: {error}"
+    );
+
+    let unsupported_schema = Arc::new(Schema::new(vec![
+        Field::new("tenant", DataType::Utf8, false),
+        Field::new("id", DataType::UInt64, false),
+        Field::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                DIM as i32,
+            ),
+            true,
+        ),
+        Field::new("op", DataType::Int32, true),
+    ]));
+    let unsupported = RecordBatch::try_new(
+        unsupported_schema,
+        vec![
+            Arc::new(StringArray::from(vec!["alpha"])) as arrow_array::ArrayRef,
+            Arc::new(UInt64Array::from(vec![1u64])) as arrow_array::ArrayRef,
+            Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                DIM as i32,
+                Arc::new(Float32Array::from(vec![1.0, 0.0])),
+                None,
+            )) as arrow_array::ArrayRef,
+            Arc::new(arrow_array::Int32Array::from(vec![1])) as arrow_array::ArrayRef,
+        ],
+    )
+    .unwrap();
+    let builder = new_builder(
+        Arc::clone(&store),
+        prefix,
+        "_builds/unsupported-cdc",
+        Vec::new(),
+    )
+    .with_cdc_column("op", false)
+    .with_base(base.clone());
+    let error = builder
+        .build_incremental_from_stream(
+            base.clone(),
+            prefix.to_owned(),
+            futures::stream::iter(vec![Ok(unsupported)]),
+        )
+        .await
+        .expect_err("unsupported CDC column type must fail");
+    assert!(
+        format!("{error}").contains("must be Utf8, LargeUtf8 or Utf8View"),
+        "unexpected unsupported-type error: {error}"
+    );
+
+    // The real data-file reader validates the column before starting the scan.
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp
+        .path()
+        .join("no-cdc.vortex")
+        .to_string_lossy()
+        .into_owned();
+    write_vortex_file(&file, batch(&[("alpha", 1, Some([1.0, 0.0]))])).await;
+    let file_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let file_base = make_base(Arc::clone(&file_store), prefix).await;
+    let error = new_builder(
+        Arc::clone(&file_store),
+        prefix,
+        "_builds/missing-file-cdc",
+        vec![file],
+    )
+    .with_cdc_column("op", false)
+    .with_base(file_base)
+    .build()
+    .await
+    .expect_err("data files without the CDC column must fail");
+    assert!(
+        format!("{error}").contains("CDC column 'op' not found"),
+        "unexpected data-file error: {error}"
     );
 }

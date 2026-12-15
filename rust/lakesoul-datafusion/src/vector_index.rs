@@ -95,11 +95,13 @@ pub fn vector_index_available(properties: &str) -> bool {
     {
         return flag;
     }
-    let deferred = ["vector_index_maintenance", "index_maintenance"]
+    let deferred_or_off = ["vector_index_maintenance", "index_maintenance"]
         .iter()
         .filter_map(|key| value.get(*key).and_then(|value| value.as_str()))
-        .any(|mode| mode.eq_ignore_ascii_case("deferred"));
-    !deferred
+        .any(|mode| {
+            mode.eq_ignore_ascii_case("deferred") || mode.eq_ignore_ascii_case("off")
+        });
+    !deferred_or_off
 }
 
 /// Process-local view of whether a table's declared vector index is usable.
@@ -1612,9 +1614,10 @@ async fn auto_build_vector_index_impl(
             }
             built += 1;
             let gc_ms = 0.0;
-            // Vector object deletion must go through the registry-backed paged
+            // Vector object deletion must go through the registry-backed
             // retirement protocol. The write path never performs physical vector
-            // GC; operators use lakesoul vector_maintenance --gc-vector-index-pages.
+            // GC; the unified `lakesoul index_maintenance` worker reclaims
+            // retired objects automatically.
             let _ = management.gc_enabled;
             debug!(
                 prefix = %prefix,
@@ -1806,7 +1809,8 @@ async fn rebuild_vector_index_for_table_impl(
             // rows. A newer delta must make this whole replacement retry.
             let build_base = catalog.resolve(&prefix).await?;
             let covered_files = files.clone();
-            let result = VectorShardIndexBuilder::new(
+            let cdc_column = crate::vector_maintenance::table_cdc_column(&properties);
+            let mut builder = VectorShardIndexBuilder::new(
                 store.clone(),
                 vector_config.clone(),
                 files,
@@ -1814,9 +1818,13 @@ async fn rebuild_vector_index_for_table_impl(
                 object_store_options.clone(),
                 None,
             )
-            .with_index_prefix(prefix.clone())
-            .rebuild()
-            .await;
+            .with_index_prefix(prefix.clone());
+            if let Some(cdc_column) = &cdc_column {
+                // Explicit rebuilds use the complete MOR/CDC-visible snapshot,
+                // matching the verified worker retrain path.
+                builder = builder.with_cdc_column(cdc_column.clone(), true);
+            }
+            let result = builder.rebuild().await;
             match result {
                 Ok(outcome) => {
                     let commit_segments =
@@ -2062,6 +2070,7 @@ mod tests {
         assert!(!vector_index_available(
             r#"{"index_maintenance":"deferred"}"#
         ));
+        assert!(!vector_index_available(r#"{"index_maintenance":"off"}"#));
         // The explicit flag wins over the maintenance mode.
         assert!(vector_index_available(
             r#"{"vector_index_available":true,"vector_index_maintenance":"deferred"}"#

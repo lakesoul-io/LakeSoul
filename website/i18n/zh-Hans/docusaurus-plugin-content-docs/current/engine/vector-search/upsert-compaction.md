@@ -68,9 +68,7 @@ table = catalog.create_table(
     vector_index=[{"column": "vec", "dim": 8, "nlist": 64}],
 )
 
-print(table.properties["vector_index_maintenance"])  # deferred
-print(table.properties["vector_maintenance_mode"])   # balanced
-print(table.properties["vector_index_available"])    # False
+print(table.properties["vector_index_available"])    # False（后台维护默认自动开启）
 ```
 
 psql 等价写法：
@@ -85,13 +83,14 @@ CREATE TABLE demo_vec (
 );
 ```
 
-建表时系统自动写入三个属性，不需要手工设置：
+建表只会把索引标为不可用；声明 `vector_index_columns` 后后台维护默认自动开启：
 
 | 属性 | 自动值 | 作用 |
 |---|---|---|
-| `vector_index_maintenance` | `deferred` | 声明索引由后台补建；这是唯一支持的值，写路径不做任何构建 |
-| `vector_maintenance_mode` | `balanced` | 让维护 worker 接管这张表（否则只有一次性构建） |
-| `vector_index_available` | `false` | 告诉查询规划器：索引还没发布，先别走索引路径 |
+| `vector_index_available` | `false` | 告诉查询规划器：索引还没发布源覆盖证明，先别走 index-only 路径 |
+| `index_maintenance` | 缺省（文本默认 `inline`） | 设为 `off` 关闭该表自动维护；设为 `deferred` 则把文本补建也交给统一 worker |
+
+旧的 `vector_index_maintenance`、`vector_maintenance_mode`、`vector_maintenance` 属性已移除，传入会被拒绝。
 
 ### 2.2 写入数据
 
@@ -121,24 +120,21 @@ sql = table.to_sql([0.0] * 8, top_k=3)        # 实际要执行的 SQL
 print(session.explain(sql))                   # 计划里没有 LakeSoulVectorSearchExec
 ```
 
-### 2.4 补建索引（三种入口，按场景选）
+### 2.4 补建索引（一个后台命令，显式构建用于测试/运维）
 
 ```bash
-# 入口 A：常驻维护进程（生产推荐），见第 3 节
-lakesoul vector_maintenance --profile maintenance
+# 入口 A：常驻统一维护进程（生产推荐），见第 3 节
+lakesoul index_maintenance
 
 # 入口 B：只处理一轮就退出（运维/测试/一次性补数据）
-lakesoul vector_maintenance --once --table-id <table_id>
-
-# 入口 C：只做补建、不做后续合并（pg 端点内置的就是它；这里常驻）
-lakesoul index_runner --index-maintenance-poll-ms 5000
+lakesoul index_maintenance --once --table-id <table_id>
 ```
 
-若希望“写完立刻可检索”，用显式构建（一次性、同步，不属于后台维护）。注意两个入口语义不同：
+若希望“写完后立刻可用证明门控的 index-only 路径”，用显式构建（一次性、同步，不属于后台维护）：
 
 ```python
-table.build_vector_index()      # coverage-only 提交：不写 source proof，deferred/balanced 表仍不走验证过的单条快路径
-table.rebuild_vector_index()    # 与 worker/REINDEX 同路径：发布源覆盖证明并推进 epoch（推荐）
+table.build_vector_index()      # 增量构建/补建：发布源覆盖证明，并刷新未变化 shard 的证明
+table.rebuild_vector_index()    # 全表 rebuild，与 worker/REINDEX 同路径：发布源覆盖证明并推进 epoch（推荐）
 ```
 
 psql 也可以：首次 `CREATE INDEX` 就是显式构建，`REINDEX TABLE` 是重建。
@@ -158,7 +154,7 @@ print(session.explain(sql))                          # 计划中出现 LakeSoulV
 也可以直接看维护队列水位（只读诊断，不会认领或修改任何数据）：
 
 ```bash
-lakesoul vector_maintenance --stats --table-id <table_id>
+lakesoul index_maintenance --stats --table-id <table_id>
 ```
 
 ```json
@@ -182,25 +178,25 @@ lakesoul vector_maintenance --stats --table-id <table_id>
 
 判读方式很直接：`pending_versions` / `pending_epochs` 归零、`state` 回到 `idle`，说明已经追上；`last_error` 非空说明重试中，需要看 worker 日志。
 
-## 3. 谁在建索引：两个角色、三种部署
+## 3. 谁在建索引：一个统一维护进程
 
-后台有**两个不同职责**的进程，容易混淆，先分清：
+所有自动索引维护都由一个命令负责：
 
-| | 索引 runner（`lakesoul index_runner`） | 向量维护进程（`lakesoul vector_maintenance`） |
-|---|---|---|
-| 职责 | 补建文本索引，以及向量 worker 无法接管的向量索引，记录文件覆盖范围 | 为 balanced 向量索引补建并合并段，达到阈值时重训 |
-| 触发 | 扫描 `index_maintenance=deferred` 的表 | 对符合条件的表对账，认领 `INDEX_CATCHUP` 与 `CONSOLIDATE` 任务 |
-| 部署 | 可以作为 PostgreSQL 端点的子进程运行 | 独立进程，负责持续的向量维护 |
-| 进度控制 | 跳过索引已覆盖的文件 | 用租约约束每个分区的任务认领者 |
-| 覆盖的表 | 配置 `index_maintenance=deferred` 的表 | 有向量索引声明、启用了 balanced 策略且未开启 CDC 的表 |
+| | `lakesoul index_maintenance` |
+|---|---|
+| 职责 | 对账向量表，认领 `INDEX_CATCHUP` / `CONSOLIDATE` / `RETRAIN`，补建延迟文本索引，并自动回收已退役的向量对象 |
+| 触发 | 常驻循环，或一轮有界 `--once` |
+| 部署 | 作为 PostgreSQL 端点的子进程（`--index-maintenance-executor local`，默认），或独立 Deployment（`external`） |
+| 进度控制 | 持久化向量维护队列与 claim/lease；延迟文本补建使用 `maintenance.lease`；自动 GC 只回收 registry 准入的退役对象 |
+| 覆盖的表 | 所有声明了向量索引的 CDC 与非 CDC 表（除非 `index_maintenance=off`），以及设置 `index_maintenance=deferred` 且声明文本索引的表 |
 
-同一张表可以同时启用两类维护。通用 runner 维护文本索引，向量 worker 发布向量索引的源覆盖证明。已有表的启用方法见[向量检索配置](configuration.md#为已有表启用向量维护)。
+旧的 `index_runner` 与 `vector_maintenance` 两个角色及其 profile/参数已移除；maintenance 预设（20 ms 轮询、有界合并、占用水位准入、自动 GC）内置。
 
 ### 3.1 部署方式
 
 **方式一：pg 端点内置（默认）**
 
-pg 端点默认 `--index-maintenance-executor local`，会拉起一个 `index_runner` 子进程，无需额外部署：
+pg 端点默认 `--index-maintenance-executor local`，会拉起一个 `lakesoul index_maintenance` 子进程，无需额外部署：
 
 ```bash
 lakesoul pg_endpoint --warehouse-prefix s3://bucket/lakesoul ...
@@ -211,13 +207,12 @@ lakesoul pg_endpoint --warehouse-prefix s3://bucket/lakesoul ...
 ```bash
 lakesoul pg_endpoint --index-maintenance-executor external ...
 # 然后在别处常驻
-lakesoul index_runner --index-runner-id index-runner-0 \
-  --index-maintenance-poll-ms 5000 --index-lease-ttl-ms 60000
+lakesoul index_maintenance
 ```
 
-`external` 模式下端点自己不做补建，只提示需要外部 runner；`off` 模式完全关闭（查询会一直回退精确扫描）。
+`external` 模式下端点自己不启动维护子进程；`off` 完全关闭（查询会回退精确扫描）。
 
-**方式三：向量维护进程（balanced 表的推荐形态）**
+**方式三：独立统一维护进程（生产推荐）**
 
 ```bash
 # 先准备元数据与服务凭据（见 3.2）
@@ -233,30 +228,26 @@ export AWS_ACCESS_KEY_ID=...
 export AWS_SECRET_ACCESS_KEY=...
 
 # 生产常驻：一个进程可服务所有表（省略 --table-id）
-lakesoul vector_maintenance --profile maintenance
+lakesoul index_maintenance
 
 # 只跑一张表
-lakesoul vector_maintenance --profile maintenance --table-id <uuid>
+lakesoul index_maintenance --table-id <uuid>
 
-# 一次性把债还完再退出
-lakesoul vector_maintenance --once
-
-# 显式排队一次 CONSOLIDATE（不写数据，只触发向量侧合并）
-lakesoul vector_maintenance --table-id <uuid> --trigger-consolidation
+# 一次性处理一轮再退出
+lakesoul index_maintenance --once
 ```
 
 对象存储选项也可以放文件，避免命令行泄露密钥：
 
 ```bash
-lakesoul vector_maintenance --profile maintenance \
-  --object-store-options /etc/lakesoul/object-store.json
+lakesoul index_maintenance --object-store-options /etc/lakesoul/object-store.json
 ```
 
 ### 3.2 权限要求
 
 worker 必须以**能发布向量元数据**的角色连接：元数据表 owner，或 `BYPASSRLS` 服务角色。
 
-- RBAC 部署中，租户 session 调用 `--once`、`--trigger-consolidation` 或显式 GC 会被拒绝（或准入后不回收任何对象）；
+- RBAC 部署中，租户 session 不能认领/完成维护队列任务，使用 owner/服务角色以外的身份运行 `--once` 会被拒绝或无法回收对象；
 - 租户可以写数据、写文本索引行、读向量元数据，但**不能**发布/回收向量元数据。
 
 具体角色见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
@@ -297,7 +288,7 @@ catch-up 每轮只追加“新文件对应的 delta 段”，并不重写旧段�
 
 compaction 就是**把同一代内、同一 cluster 的多个段合并成一个更大的 v0 段**，把 segK 压回常数级。它**不改 generation，不重训 centroid**——那是第 4.4 节的重训。
 
-已发布的维护路径有两套同代实现，都不重训质心、都不读原始向量：旧 worker 路径的**局部折叠**（4.3 节）把 cluster 的 base 与 delta 折叠成一个新的 v0 段；`maintenance` profile 的**有界 encoded-run 合并**（4.5 节）则在显式批量预算下，把 cluster 的 delta run（两个及以上 delta 段）替换成同 codebook 的一个新段。
+已发布的维护路径执行不重训质心、不读原始向量的同代合并：**有界 encoded-run 合并**（4.5 节）在显式批量预算下，把 cluster 的 delta run（两个及以上 delta 段）替换成同 codebook 的一个新段；只有显式设置 `shard_max_delta_ratio=0` 关闭 shard 级策略时，才回退到局部折叠。
 
 这套问题在文献里有成熟的名字与解法。SPFresh（SOSP'23）把这类维护称为 **LIRE：Lightweight Incremental RE-balancing**，并明确把它视为"高维空间中的一种 compaction"（论文原话：*Essentially, LIRE can be considered as an efficient compaction technique in the high-dimensional space*）。论文针对的正是上面的现象：
 
@@ -345,7 +336,7 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
 | `Insert`：追加到最近 posting | 写路径追加数据文件；catch-up 为未覆盖文件写 delta 段（写路径本身不建索引） | 是 |
 | `Delete`：version map / 墓碑 | durable mutation 链 + 查询期可见性掩码；物理丢弃发生在折叠或重训时 | 是 |
 | `Split` / `Merge` / `Reassign` | **不属于已发布的维护路径**：cluster 级 split/merge/reassign 原型已移除，质心归属只能通过整 shard 重训（4.4 节）或 `REINDEX TABLE` 改变 | 否 |
-| 局部重编码（local rebuilding） | **不改质心**的同代合并：旧路径把 cluster 的 base + delta 折叠成新 v0 段；`maintenance` profile 在批量预算内把 cluster 的 delta run 替换成 1 个段（4.5 节） | 是（balanced 默认） |
+| 局部重编码（local rebuilding） | **不改质心**的同代合并：内置 maintenance 预设在批量预算内把 cluster 的 delta run 替换成 1 个段（4.5 节）；仅在 `shard_max_delta_ratio=0` 时回退到旧路径折叠 | 是（自动默认） |
 | version map / block controller | 不可变段对象 + `index_commit(generation, version)` 的 CAS + `index_read_lease` + 原子布局替换 | 是 |
 | 全局重建兜底 | 按 mutation 链比例触发整 shard 重训（新 generation） | 是 |
 
@@ -374,102 +365,92 @@ LIRE 用五个操作替代全局重建，核心是维持 **NPA（nearest posting
 - 节奏随**变更比例**而非绝对行数：10 万行每轮变更 2%，约 4~5 轮触发一次；
 - 1000 轮 SIFT 长跑（10 万 → 60 万行）实测共 **46 次重训**，约每 21 轮一次。
 
-未开启 balanced 维护的表仍按 per-cluster 的 `max_delta_ratio`（默认 1.0）判断，含义是“某个 cluster 的 delta 占比超过阈值就重建”。
+per-cluster `max_delta_ratio`（默认 1.0）仅在显式设置 `shard_max_delta_ratio=0` 关闭 shard 级策略时作为回退；默认 worker 表按全局漂移重训，局部漂移交给同代合并。
 
-![重训与回收：同一 generation 内 delta 不断追加、局部合并只折叠段而不清空 mutation 链；当 stale/live 超过 shard_max_delta_ratio 时整 shard 重训并原子切到新 generation、清空链；旧代对象要等读租约与 grace 过期后才能被自动或显式回收——自动回收在长跑中常因历史预算与同代排除而 defer，需要显式 GC 兜底](./img/vector-compaction-retrain-gc.zh.svg)
+![重训与回收：同一 generation 内 delta 不断追加、局部合并只折叠段而不清空 mutation 链；当 stale/live 超过 shard_max_delta_ratio 时整 shard 重训并原子切到新 generation、清空链；旧代对象要等读租约与 grace 过期后才由统一 worker 自动回收](./img/vector-compaction-retrain-gc.zh.svg)
 
 ### 4.5 有界合并（bounded consolidation）：有预算上限的合并发布
 
-`maintenance` profile 以**有界 encoded-run 合并**（`consolidate_claimed_vector_runs`）执行 `CONSOLIDATE`：只处理不可变的已编码段，不读原始向量，不改质心。一个 **run** 是某个 cluster 的 delta 栈（两个及以上 delta 段）；准入一个 run 就把它替换成**一个同 codebook 的新段**，base 段与所有未触达的 cluster 保持不变。每个 claim 只准入有限的一批，每批通过**一次同 cut 原子替换提交**发布。
+统一 worker 始终使用内置 maintenance 预设，把 `CONSOLIDATE` 执行为**有界 encoded-run 合并**
+（`consolidate_claimed_vector_runs`）：只读取不可变 encoded 段，不读原始向量、不改质心。一个
+**run** 是一个 cluster 的 delta 栈（两个及以上 delta 段）；准入一个 run 会用同 codebook 的**单个
+段**替换它，保留 base 段与未触达 cluster。每次 claim 准入有界批次，每批通过**一次同 cut 原子替换
+提交**发布。
 
 | 预算 | 默认 | 含义 |
 |---|---:|---|
 | 每 claim 访问的 shard 数 | 8 | 一次 claim 最多准备 8 个 shard 前缀 |
-| 每 claim 准入的 encoded run 数 | 4 | 硬性准入预算（`max_runs`）；每个 run 是一个 cluster 的 delta 栈 |
-| 每次同 cut 发布的 run 数 | worker 默认 4（`CONSOLIDATION_RUNS_PER_PUBLICATION`，1..=4） | 同一 cut 准入的所有 run 合成一个 commit 发布；更大的批次仍只产生一个 CID |
-| 每个 run 的预算 | 32 MiB 输入、32 MiB 输出、32k 行、4 MiB key | 放不下的 run 顺延到下一个 claim，不做部分合并 |
-| cut 元数据 / source proof | 4 MiB / 2 MiB | 一个 cut 的描述符与证明大小上限 |
+| 每 claim 准入的 encoded run 数 | 4 | 硬性准入预算（`max_runs`） |
+| 每次同 cut 发布的 run 数 | 4（`CONSOLIDATION_RUNS_PER_PUBLICATION`，1..=4） | 同一 cut 的 run 合成一个 commit |
+| 每个 run 的预算 | 32 MiB 输入/输出、32k 行、4 MiB key | 放不下的 run 顺延，不做部分合并 |
+| cut 元数据 / source proof | 4 MiB / 2 MiB | 描述符与证明大小上限 |
 | mutation 链 | 64 条记录、4 MiB 对象 | 更长的链留给重训（4.4 节） |
 | 每 shard 可重试 cut 冲突 | 2 次 | cut/head 前进了就基于新视图重试 |
 | claim 截止时间 | 20 s | 到截止时间停止准入；已准入的上传/发布继续完成 |
 
-这些是预算常量而不是 CLI 开关：运维只选 `--profile`（或 `--bounded-consolidation` / `--max-segments-per-cluster` 做显式覆盖），worker 按 profile 与 claim receipt 推导预算。
+这些是编译进 worker 的预算常量，统一命令不暴露合并参数；预算由 maintenance 预设与 claim
+receipt 推导。
 
 **一批 = 一次原子发布**
 
-- 同一 cut 准入的所有 run 都写到该 claim 的 `_builds/...` 命名空间、注册到 claim，并由一次 `commit_vector_run_replacement` 发布；
-- 提交对精确 cut（`cut_id`、generation/version/header/mutation 链）做 CAS 并要求 live 的 exact-cut 读 pin，因此并发的 catch-up 或 tail 发布会触发整批重试，不会叠在旧 cut 上；
-- 只替换被选中 run 的描述符：未替换的段以及更新的并发 tail 保持精确身份，`data_files` 与 mutation 链不变；
-- 坏 run（校验和不匹配）、预算超限、替换数量不匹配或 pin 失效都会**推迟整批**：不会发布部分 CID，且该 shard 在本 claim 停止合并。
+- 同一 cut 准入的 run 写到 claim 的 `_builds/...` 命名空间、注册到 claim，并由一次
+  `commit_vector_run_replacement` 发布；
+- 提交对精确 cut（`cut_id`、generation/version/header/mutation 链）做 CAS 并要求 live 的
+  exact-cut 读 pin，并发 catch-up/tail 发布会触发整批重试；
+- 只替换被选中 run 的描述符：未替换段、更新 tail、`data_files` 与 mutation 链保持精确身份；
+- 坏 run、预算超限、替换数量不匹配或 pin 失效都会**推迟整批**：不发布部分 CID，该 shard 在
+  本 claim 停止合并。
 
 **持久化游标与债务**
 
-claim receipt 保存合并游标（`vector_consolidation.resume_after`、`pass_has_debt`、`remaining`、`deferred_shards`、`publication_conflicts`），因此崩溃、租约过期或小页处理都会在下一个 claim 从下一个 shard 前缀继续，而不是从头重来。债务不会丢：report 记录 `remaining` 与 `deferred_shards`，`--trigger-consolidation` 可显式再排队一轮。
+claim receipt 保存合并游标（`vector_consolidation.resume_after`、`pass_has_debt`、`remaining`、
+`deferred_shards`、`publication_conflicts`），崩溃、租约过期或小页处理都会在下一个 claim 从下一个
+shard 前缀继续。债务不会丢：report 记录 `remaining` 与 `deferred_shards`。
 
 **物理进度让路给数据 catch-up**
 
-当同时携带两个动作的 claim 确实发布了合并工作时，bounded worker 只完成 `CONSOLIDATE`，记录 `vector_catchup.deferred`（`deferred_catchup`），把 `INDEX_CATCHUP` 留到下一次对账 pass 执行。这样物理重写与数据文件 catch-up 分属两个 pass；本 claim 没发布任何合并工作时则直接进入 catch-up。`online` profile 完全不合并（4.7 节）。
+当同时携带两个动作的 claim 确实发布了合并工作时，worker 只完成 `CONSOLIDATE`，记录
+`vector_catchup.deferred`（`deferred_catchup`），把 `INDEX_CATCHUP` 留到下一次对账 pass。本 claim
+没发布合并工作时则直接进入 catch-up。
 
 **准入：占用水位或阈值**
 
-`maintenance` profile 开启占用水位：用抓取到的 shard 视图中的三个真实信号对照 `target_segments = 8`、`target_bytes = 8 MiB`（编码后的 delta 字节）、`target_mutation_records = 16` 决定准入。
+用抓取到的 shard 视图中的三个真实信号对照 `target_segments = 8`、`target_bytes = 8 MiB`
+（编码后的 delta 字节）、`target_mutation_records = 16` 决定准入：
 
 - 所有信号都不超过目标 → 跳过（`no_work`，不发布）；
 - 任一信号超过目标 → 按配置宽度准入；
-- 任一信号达到目标的 2 倍及以上 → 批量宽度 +1（最多 4）。
+- 任一信号达到目标 2 倍及以上 → 批量宽度 +1（最多 4）。
 
-段数阈值 `--max-segments-per-cluster`（profile 预设：online 8 / maintenance 2）仍要求 cluster 超过阈值才产生工作，并决定合并后的段数下限（base + 1 个替换段）。未启用水位（旧阈值模式）时仅用阈值准入；`aggregate_run_budget` 可选择把未用容量共享给兼容的 run。两种策略收敛到同一段数下限；契约 A/B 中水位策略所需轮数至少少 30%。
-
-有界合并**不做**什么：不重训质心（全局漂移由 4.4 节重训处理）、不读原生数据文件、不删除对象（删除由第 7 节 registry GC 负责）。索引落后于新数据时，查询仍通过 pending tail 保持正确（第 5 节）。
+maintenance 预设的段数阈值为每 cluster 2 段：只有超过阈值才产生工作，并决定合并后的段数下限
+（base + 1 个替换段）；占用水位在其上再次把关。有界合并**不做**什么：不重训质心（全局漂移由
+4.4 节处理）、不读原生数据文件、不删除对象（第 7 节 registry GC 负责）。索引落后时查询仍通过
+pending tail 保持正确（第 5 节）。
 
 ### 4.6 什么时候会触发合并
 
-分两层看：
+数据版本前进后，worker 对账并入队 `INDEX_CATCHUP | CONSOLIDATE`，没有单独的“触发合并”命令。
+cluster 层：候选 run 是至少含两个 delta 段的 cluster，由预算与占用水位（4.5 节）决定是否准入；
+**没有 delta 的 cluster 不动**；整个 shard 都没有可合并 run 时本轮 `no_work`。显式
+`REINDEX`/重建会绕过合并直接重训该 shard。
 
-1. **什么时候进入合并阶段（claim 层）**：只有 claim 携带 `CONSOLIDATE` 动作才会执行合并。它来自：
-   - 数据版本前进 → 对账发现落后 → 入队（请求带 `INDEX_CATCHUP | CONSOLIDATE`）；
-   - 人工 `--trigger-consolidation` 按当前版本直接排队（不判断“是否需要”）；
-   - 当前 worker 必须处于维护配置（maintenance profile，或未设 `LAKESOUL_VECTOR_DEFER_CONSOLIDATION`）。online profile 会把该动作标记完成但不执行合并。
-2. **哪些 cluster 会被合并（cluster 层）**：`maintenance` profile 下，候选 run 是至少含两个 delta 段的 cluster，由预算与占用水位（4.5 节）决定是否准入；旧折叠路径取 `delta_vectors > 0` 的 cluster，按 delta 数量降序，且必须能取到完整段集合（base + 全部 delta，至少 2 段）。**没有 delta 的 cluster 不动**；整个 shard 都没有可合并 run 时本轮 `no_work`。
+### 4.7 维护调度
 
-补充两点：
+统一命令内置 **maintenance 预设**：20 ms 轮询、有界 encoded-run 合并、占用水位准入、自动 GC，
+且物理发布后把数据 catch-up 顺延到下一轮对账。旧的 `online` profile 以及独立的合并/GC 参数已移除；
+生产只需常驻一个 `lakesoul index_maintenance`（或让 `pg_endpoint` 托管它）。
 
-- `--max-segments-per-cluster`（profile 预设：online 8 / maintenance 2）是每个 cluster 的段数阈值：只有超过阈值才会产生合并工作，`maintenance` profile 还会叠加占用水位（4.5 节）；它同时决定合并后的段数下限（base + 1 个替换段）。它不再配置任何 split/merge 维护；
-- 非 balanced / 显式构建路径的触发是另一套：per-cluster `delta/base > max_delta_ratio`（默认 1.0）触发整 shard 重建，见 4.4。
+`rebuild_mode` 仍是表列配置，只控制 catch-up 时是否自动重训：
 
-### 4.7 online / maintenance 两个 profile
-
-| | `--profile online` | `--profile maintenance` |
+| 场景 | 同代合并 | 自动重训 |
 |---|---|---|
-| 轮询间隔 | 50 ms | 20 ms |
-| 执行 `CONSOLIDATE` | 否（标记完成但跳过） | 是：有界 encoded-run 替换（4.5 节） |
-| 准入策略 | 无（推迟） | 占用水位（8 段 / 8 MiB / 16 条 mutation） |
-| 合并阈值 `--max-segments-per-cluster` | 8 | 2 |
-| 物理发布后的数据 catch-up | 不适用 | 顺延到下一次对账 pass |
-| 适用 | 写入优先，维护让路 | 维护优先，追赶债 |
+| maintenance worker，`rebuild_mode=auto`（默认） | 有界 encoded-run 合并 + 占用水位 | 按 shard 漂移比例触发，与有界合并并存 |
+| maintenance worker，`rebuild_mode=none` | 有界 encoded-run 合并 + 占用水位 | 关闭（仍可压段；适合不希望重训的表） |
 
-选型建议：**写入密集时段用 online，维护窗口用 maintenance**；一个常驻进程也可以固定用 maintenance，代价是写尾延迟略差。实测 maintenance profile 把 1008 段收敛到 760 段、发布次数 996 → 510、ANN recall 0.975 不变。
-
-**`--profile` × `rebuild_mode`。** 选哪条同代合并路径由 worker 配置决定（`--profile maintenance` 或显式 `--bounded-consolidation`）；`rebuild_mode` 是表列配置，只决定 catch-up 时是否自动重训。两者的组合如下：
-
-| 场景 | 同代合并路径 | 自动重训 |
-|---|---|---|
-| `--profile maintenance`，`rebuild_mode=auto`（默认） | 有界 encoded-run 合并 + 占用水位 | 按漂移比例触发，与有界合并并存 |
-| `--profile maintenance`，`rebuild_mode=none` | 有界 encoded-run 合并 + 占用水位 | 关闭（只靠合并压段；适合隔离测试或不希望重训的表） |
-| `--profile online`（关闭有界路径；profile 导出 `LAKESOUL_VECTOR_DEFER_CONSOLIDATION=1`） | 走旧路径的本地 cluster 折叠，但合并被推迟：`CONSOLIDATE` 只应答完成、不执行合并 | 仍按 `rebuild_mode` 在 catch-up 触发 |
-| 无 profile 且未开 `--bounded-consolidation`（旧路径 rollout） | 除非 `LAKESOUL_VECTOR_DEFER_CONSOLIDATION` 要求推迟，否则执行旧路径本地 cluster 折叠 | 仍按 `rebuild_mode` 在 catch-up 触发 |
-
-生产上通常正是 `--profile maintenance` + `rebuild_mode=auto`：全局漂移由重训处理，同代 delta 债由有界合并按水位与预算折叠。`rebuild_mode=none` 不会切换合并路径，它只关闭自动重训。`LAKESOUL_VECTOR_DEFER_CONSOLIDATION=1` 同样会让有界维护 worker 推迟合并（例如 online profile 下又显式开了 `--bounded-consolidation`）。
-
-**online 到底会不会合并？** 不会。online 会设置 `LAKESOUL_VECTOR_DEFER_CONSOLIDATION=1`，worker 认领到带 `CONSOLIDATE` 的 claim 时**只把它标记为完成、不执行任何合并**（这是为了让合并不占用写入排空通道）。因此：
-
-- **只部署 online = 从不做 compaction**。段数在两次重训之间会持续上涨，查询延迟随之上升；
-- 段数并非无界：catch-up 阶段的重训不受该开关影响，mutation 链比例超阈值时会整 shard 重训、写全新 base，段数被重置回每 cluster 1 段。写少或变更比例长期低于 0.1 的表不会触发重训，这类表**只能靠 maintenance 窗口合并**；
-- 合并请求被"应答完成"后，只有出现新的数据版本才会重新排队。若想立刻补一轮合并，用 `lakesoul vector_maintenance --table-id <uuid> --trigger-consolidation`（需 maintenance 配置的 worker 执行）。
-
-所以生产上的两种正确形态是：① 常驻 maintenance（写尾延迟略差、段数恒定）；② 写高峰跑 online、低峰跑 maintenance 定时任务追债。实测 maintenance profile 把 1008 段收敛到 760 段、发布次数 996 → 510、ANN recall 0.975 不变。
-
-> `--profile` 会把四个 catch-up 开关按窗口一次性写好（`LAKESOUL_VECTOR_DEFER_CONSOLIDATION`、`LAKESOUL_VECTOR_LAGGING_PUBLICATION`、`LAKESOUL_VECTOR_CATCHUP_MIN_INTERVAL_MS`、`LAKESOUL_VECTOR_CONSOLIDATION_SKIP_OVER_BUDGET`）。手工改这些环境变量属于高级调参，先看 [性能基准](benchmarks.md) 的对照数据。
+worker 启动时一次性导出 catch-up 开关（`LAKESOUL_VECTOR_DEFER_CONSOLIDATION=0`、
+`LAKESOUL_VECTOR_LAGGING_PUBLICATION=0`、`LAKESOUL_VECTOR_CATCHUP_MIN_INTERVAL_MS=0`、
+`LAKESOUL_VECTOR_CONSOLIDATION_SKIP_OVER_BUDGET=1`）。手工改这些环境变量属于高级调参，先看
+[性能基准](benchmarks.md) 的对照数据。
 
 ### 4.8 观测合并
 
@@ -485,17 +466,14 @@ VECTOR_CONSOLIDATION_CLAIM actions=... completed=... runs=...
 
 ```bash
 # 队列水位：pending_versions / pending_epochs / attempts / last_error
-lakesoul vector_maintenance --stats --table-id <uuid>
-
-# 物理水位：当前 shard 的段数、字节数（最多 4096 个 shard）
-lakesoul vector_maintenance --stats --stats-shard-limit 128 --table-id <uuid>
+lakesoul index_maintenance --stats --table-id <uuid>
 ```
 
 对象存储读写计数（合并写放大）在进程退出时打印：
 
 ```bash
 export LAKESOUL_VECTOR_IO_ACCOUNT=1
-lakesoul vector_maintenance --once
+lakesoul index_maintenance --once
 # VECTOR_IO_ACCOUNT {"gets":...,"put_bytes":...,"segment_gets":...,"data_bytes":...}
 ```
 
@@ -527,60 +505,35 @@ session.explain(table.to_sql(query, top_k=10))    # 计划里是否出现 LakeSo
 | 属性 / 参数 | 默认 | 说明 | 什么时候改 |
 |---|---|---|---|
 | `vector_index_columns` | 无 | 向量索引声明（JSON 数组） | 建表/加列时 |
-| `vector_index_maintenance` | `deferred`（自动写入） | **唯一支持的模式**（写路径不做构建） | 不要改 |
-| `vector_maintenance_mode` | `balanced`（自动写入） | 让维护 worker 接管该表 | 不需要时可移除，退化为手动构建 |
+| `index_maintenance` | 缺省（文本默认 `inline`） | `deferred` 把文本补建交给统一 worker；`off` 关闭该表自动维护 | 仅用于显式关闭/切换文本维护 |
 | `vector_index_available` | `false`（发布后置 `true`） | 查询规划开关，由系统维护 | 不要手改 |
 | `shard_max_delta_ratio` | 0.1 | 整 shard 重训阈值（比例，与数据量无关） | 召回下降时调小（更频繁重训，成本更高） |
-| `max_delta_ratio` | 1.0 | 非 balanced 表的 per-cluster 重建阈值 | 只在非 balanced 表上有意义 |
-| `--profile` | `maintenance` | `online`（50 ms，仅 catch-up）/ `maintenance`（20 ms，含合并） | 写入优先用 online |
+| `max_delta_ratio` | 1.0 | per-cluster 重建阈值（仅 `shard_max_delta_ratio=0`） | 仅在关闭 shard 阈值时有意义 |
 | `--table-id` | 无（全部表） | 限定进程服务范围 | 按表隔离维护时 |
-| `--stats-shard-limit` | 0 | `--stats` 时附带物理水位（需 `--table-id`，上限 4096） | 排查段数问题 |
-| `--max-segments-per-cluster` | 由 profile 决定（online 8 / maintenance 2） | 每 cluster 保留段数目标（隐藏高级参数） | 一般不要动 |
+| `--once` | 关 | 执行一轮有界 pass 后退出 | 定时任务/运维 |
+| `--stats` | 关 | 打印只读水位 | 诊断 |
+| `--object-store-options` | 未设置 | 原生对象存储选项 JSON 文件 | S3/MinIO 部署 |
 | `LAKESOUL_VECTOR_MEMORY_BYTES` | 依部署 | 向量进程内存预算（L1） | 大索引/高并发查询 |
 | `LAKESOUL_VECTOR_CACHE` | 关闭 | 段缓存总开关（读路径加速） | 长跑建议开启 |
 | `LAKESOUL_CACHE_SIZE` / `LAKESOUL_CACHE_PATH` | 0 / 未设置 | L2 段缓存大小与路径 | 配合上一条 |
 
 调优三条经验：
 
-1. **写入规模大、churn 高**：缩短维护进程轮询或按表拆多个进程（claim 保证不重复），必要时用 maintenance profile 追债。
+1. **写入规模大、churn 高**：按元数据数据库常驻一个 `lakesoul index_maintenance`（或按表用 `--table-id`）；队列 claim 保证不重复，没有 profile 需要选择。
 2. **召回随时间下降**：先确认是否触发过重训（`--stats` 的 `index_epoch` 是否增长）；必要时临时调小 `shard_max_delta_ratio`。
-3. **CDC / 删除多的表**：维护进程不会自动接管这类表的向量索引，需要显式构建；查询结果始终由原生 MOR/CDC 语义决定。
+3. **CDC / 删除多的表**：CDC 表同样自动维护向量索引；CDC 证明带 `cdc_visibility_complete`，未覆盖的 CDC 尾部在追平前回退精确扫描。查询结果始终由原生 MOR/CDC 语义决定。
 
 ## 7. GC：索引对象为什么要单独回收
 
 索引对象是 MVCC 风格的不可变对象：每次发布写新的 pack / commit / 源覆盖证明，被更新版本取代的旧对象就变成垃圾。这与数据文件的生命周期不同，**不会因为数据提交而被顺带清掉**，需要单独回收。
 
-有两条回收路径：
-
-**1）自动回收（worker 内，默认关闭）**
-
-```bash
-lakesoul vector_maintenance --table-id <uuid> --vector-gc-auto
-```
-
-按 generation/lease/grace 做有界回收。注意它需要限定表范围，且默认关闭。
-
-**2）显式回收（推荐，可控）**
-
-CLI（分页、可断点续跑，适合大表维护窗口）：
-
-```bash
-lakesoul vector_maintenance \
-  --table-id <uuid> \
-  --gc-vector-index-pages --apply-vector-gc \
-  --gc-cursor-file /var/lib/lakesoul/gc-cursor.json \
-  --gc-pages 4 --gc-page-shards 2 --gc-page-objects 256
-```
-
-`--apply-vector-gc` 用于确认删除。`--gc-cursor-file` 保存最近一页的进度，便于重跑时继续。旧的直接 Python/Rust 回收入口（`table.gc_vector_index_objects()`、`gc_vector_index`）已禁用并返回明确错误；`gc_dropped_vector_index_objects()` 仍可用于 drop 重试。
-
-命令在读取或创建进度文件之前检查元数据库的 GC 注册表和安全限制。缺少对象或校验未通过时，命令以非零状态退出，并在标准错误中输出 `status=deferred_registry_unready`。请检查元数据库的初始化、迁移、对象归属、授权和触发器，再重试。已获准运行但没有可删除对象时，命令仍以 JSON 报告进度。对象退役后，注册表会保留永久墓碑，防止过期的发布任务重新引用该对象名，因此注册表会随退役对象名的数量增长。
+统一 worker 会自动回收已退役的向量对象：maintenance 预设在宽限期结束且没有 live 读/提交租约保护后，按 registry 准入做有界回收，只删除已退役的向量段对象。旧的独立维护命令及其手动 GC 参数已移除；drop 清理（`gc_dropped_vector_index_objects()`）仍可用于 drop 重试。GC 在读取或创建进度之前检查元数据库的 GC 注册表与安全限制；缺少对象或校验未通过时会在统计中体现为 deferred，不会删除未登记对象。对象退役后，注册表会保留永久墓碑，防止过期的发布任务重新引用该对象名，因此注册表会随退役对象名的数量增长。
 
 **长跑的实测限制（已定位，不是猜测）**
 
 - `retire_vector_objects` 有 **1024 次提交 / 16 MiB segments-json** 的历史预算；每轮局部合并写一条描述上千个段的 commit，几百轮后历史达 ~125 MiB，自动回收会保守 defer；
 - 1000 轮长跑中自动回收跑了 **7,330 次 pass、`objects_deleted=0`**；
-- 分页显式回收也受同一准入限制，且协议**刻意排除同代替换对象**——同代的旧 pack 要等 generation 切换后才能回收。所以清理平台的“高度”由重训周期（约 20 轮）决定。
+- 自动回收也受同一准入限制，且协议**刻意排除同代替换对象**——同代的旧 pack 要等 generation 切换后才能回收。所以清理平台的“高度”由重训周期（约 20 轮）决定。
 
 **`DROP VECTOR INDEX` 也会写 registry 墓碑**
 
@@ -596,7 +549,7 @@ lakesoul vector_maintenance \
 
 **验证过的运维配方**
 
-1000 轮 SIFT 长跑当时每 3 分钟执行一次旧的直接回收（该 API 现已禁用；上面的 registry 分页回收回收的是同样的旧 generation 对象）：
+1000 轮 SIFT 长跑当时每 3 分钟执行一次旧的直接回收（该 API 现已禁用；统一 worker 的 registry 自动回收针对的是同样的旧 generation 对象）：
 
 - **197 次 pass，回收 26,334 objects / 30.7 GB**；
 - 索引桶从峰值 ~1.24 GB 压到 **240–880 MB** 平台；磁盘稳定在 12–29 GB；
@@ -624,21 +577,21 @@ P        = 每轮发布新增字节 ≈ Σ(被本轮折叠的 cluster 的编码�
 T_retrain ≈ 重训间隔（轮），默认由 shard_max_delta_ratio 决定（实测约 21 轮）
 ```
 
-推论：**显式 GC 只回收"已过期"的对象，不能压低平台高度**；平台高度由"每轮发布量 × 重训周期"决定。要真正缩小，需要换代（重训/rebuild）后再 GC。
+推论：**GC 只回收"已过期"的对象，不能压低平台高度**；平台高度由"每轮发布量 × 重训周期"决定。要真正缩小，需要换代（重训/rebuild）后再让 GC 运行。
 
 SIFT 1000 轮实验（`benchmarks.md` 第 5 节的同一组数据）：
 
 | 项目 | 设置 / 结果 |
 |---|---|
 | 数据 | SIFT 100k → 600k 行，1000 轮 × 1500 upsert（1000 override + 500 append） |
-| 索引 | nlist=1024、total_bits=7、`shard_max_delta_ratio=0.1`、`K=2`、balanced daemon |
-| GC | 每 3 分钟显式 GC（`grace=0, keep_generations=1`） |
+| 索引 | nlist=1024、total_bits=7、`shard_max_delta_ratio=0.1`、`K=2`、统一维护 daemon |
+| GC | 每 3 分钟周期 GC（`grace=0, keep_generations=1`；历史直接 GC 长跑） |
 | 存活索引 `L` | 600k 行 × ≈300 B/行 ≈ **180 MB**（100k 时约 30 MB，可反推 `b_v`） |
 | 平台期桶体积 | **240–880 MB** ⇒ 历史残留 `R` ≈ 60–700 MB |
 | 隐含每轮发布量 | `P ≈ R / T_retrain ≈ 3–33 MB/轮`（600k 行时） |
 | 重训次数 | 46 次（约每 21 轮一次），每次换代后旧代对象才进入可回收 |
-| 周期显式 GC 累计 | 197 次 pass，回收 **26,334 objects / 30.7 GB** |
-| 结束状态 | rebuild 后 815 MB（新旧代并存）→ 最终显式 GC 后 **568 MB / 135 packs**（≈4.2 MB/pack） |
+| 周期 GC 累计 | 197 次 pass，回收 **26,334 objects / 30.7 GB** |
+| 结束状态 | rebuild 后 815 MB（新旧代并存）→ 最终 GC 后 **568 MB / 135 packs**（≈4.2 MB/pack） |
 | 自动回收 | 7,330 次 pass、`objects_deleted=0`：同代对象不可删 + 历史预算（1024 commit / 16 MiB）defer |
 | 查询影响 | 桶体积从峰值 ~1.24 GB 压到平台后：recall 0.9823–0.9909、p50 中位 2.89 ms、segK 恒为 1 |
 
@@ -646,13 +599,13 @@ SIFT 1000 轮实验（`benchmarks.md` 第 5 节的同一组数据）：
 
 | 阶段 | 特征 | 原因 | 该做什么 |
 |---|---|---|---|
-| ① 线性增长 | 桶体积随轮次近似线性上升，segK 也可能上升 | 发布速度 > 回收速度，或还没到换代 | 保持 worker 运行；确认 maintenance profile 在做折叠 |
+| ① 线性增长 | 桶体积随轮次近似线性上升，segK 也可能上升 | 发布速度 > 回收速度，或还没到换代 | 保持统一 worker 运行；确认有界合并生效 |
 | ② 平台 | 在 240–880 MB 区间波动 | 周期 GC 回收量 ≈ 发布量；剩余是"未换代不可回收"的对象 | 正常状态，不需要处理 |
-| ③ 换代/重建后阶梯下降 | 先短暂上升（新旧代并存），GC 后陡降 | 新 generation 发布 → 旧代对象解锁 → 显式 GC 回收 | 重训/rebuild 后补一次显式 GC（如上面的 815 MB → 568 MB） |
+| ③ 换代/重建后阶梯下降 | 先短暂上升（新旧代并存），GC 后陡降 | 新 generation 发布 → 旧代对象解锁 → 自动 GC 回收 | 重训/rebuild 后让统一 worker 运行 GC（如上面的 815 MB → 568 MB） |
 
 > 不要把桶体积当成"索引数据大小"：存活部分只有约 180 MB，其余是历史对象与未换代残留。判断健康度看 `L`（≈行数×`b_v`）、`R` 的平台是否稳定、以及 `--stats` 的 `max_cluster_segments`，而不是看绝对值。
 
-RBAC 部署中显式 GC 必须用服务角色连接；租户 session 的回收不会被准入，也不会删除任何对象。
+RBAC 部署中自动 GC 与维护队列工作由服务角色 worker 持有；租户 session 不能认领或回收向量元数据。
 
 ## 8. 不变量
 
@@ -670,9 +623,9 @@ RBAC 部署中显式 GC 必须用服务角色连接；租户 session 的回收�
 | 查询一直走精确扫描 | `table.properties["vector_index_available"]`；`EXPLAIN VERBOSE` | 为 `false` 说明从未发布：跑 worker 或显式构建；为 `true` 仍无 `LakeSoulVectorSearchExec`，看是否 CDC 表或 epoch 不一致 |
 | 写入后查询“看不到新数据” | `SELECT count(*)` 与索引 `--stats` 的 `completed_source_version` | 数据提交独立于索引；查询结果由数据决定，索引落后只影响延迟 |
 | 队列一直有债 | `--stats --table-id <uuid>` 的 `pending_versions`/`pending_epochs`/`attempts` | `attempts` 持续增长且 `last_error` 非空：看 worker 日志；`lease_owner` 为空说明没有 worker 在跑 |
-| 段数/延迟增长 | `--stats --stats-shard-limit 128 --table-id <uuid>` 看 `max_cluster_segments`；确认 profile | 段数不收敛：确认用的是 maintenance profile（含合并），或手动 `--trigger-consolidation` |
-| 召回下降 | `--stats` 的 `index_epoch` 是否增长；`shard_max_delta_ratio` | 长期不增长说明重训没触发：链/比例信号被关掉，或表未启用 balanced 维护 |
-| 索引目录持续增长 | 自动回收计数（`VECTOR_GC_AUTO` 日志）、是否安排显式 GC | 自动回收 defer 是已知限制，按第 7 节排显式 GC |
+| 段数/延迟增长 | 确认 `lakesoul index_maintenance` 在运行、`index_maintenance` 不是 `off` | 段数不收敛：查看 worker 日志/租约队列；自动 GC 与有界合并已内置 |
+| 召回下降 | `--stats` 的 `index_epoch` 是否增长；`shard_max_delta_ratio` | 长期不增长说明重训没触发：链/比例信号被关掉，或表未启用 worker 维护（`index_maintenance=off`） |
+| 索引目录持续增长 | 自动回收计数（`VECTOR_GC_AUTO` 日志）与 `lakesoul index_maintenance` 运行状态 | 自动回收 defer 是已知限制；历史预算与换代行为见第 7 节 |
 | 写入变慢 | 写路径是否还有显式 build；worker 负载；对象存储 IO | 写入不应包含任何索引构建；如仍有，检查调用方是否在写循环里调 `build_vector_index` |
 | worker 起不来/无权限 | 启动日志与 `--stats` | RBAC 下必须用元数据 owner 或 `BYPASSRLS` 服务角色 |
 
@@ -685,7 +638,7 @@ RBAC 部署中显式 GC 必须用服务角色连接；租户 session 的回收�
 | catch-up | 把新数据文件纳入索引的过程 |
 | delta 段 | 只包含新写入向量的段 |
 | base 段（v0） | 合并后的段，包含主键与完整编码 |
-| 局部合并（LIRE / compaction） | 不改质心的同代合并：旧路径把某 cluster 的 base + delta 折叠成一个新 v0 段；`maintenance` profile 在批量预算内把 cluster 的 delta run 替换成 1 个段（4.5 节） |
+| 局部合并（LIRE / compaction） | 不改质心的同代合并：有界 encoded-run 合并在批量预算内把 cluster 的 delta run 替换成 1 个段（4.5 节）；仅在关闭 shard 阈值时回退到 base+delta 折叠 |
 | 重训（retrain） | 重新 k-means，产生新 generation，全局替换 |
 | mutation 链 | 记录自上次重训以来变更主键的 durable 对象，是重训信号 |
 | segK | 一次查询需要读取的段数，应被合并控制在常数级 |

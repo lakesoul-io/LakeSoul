@@ -130,8 +130,9 @@ BEGIN
         RAISE EXCEPTION 'fresh meta_init.sql is missing the vector_gc_drop_matches helper';
     END IF;
 
-    -- The publication guard must fence dropped prefixes and normalize packed
-    -- byte-range references to their stored object name.
+    -- The publication guard must fence dropped prefixes, normalize packed
+    -- byte-range references to their stored object name, and protect the
+    -- mutation sidecar on mutation-only commits.
     IF NOT EXISTS (
         SELECT 1
           FROM pg_catalog.pg_proc p
@@ -142,8 +143,68 @@ BEGIN
                LIKE '%publication targets a dropped vector index prefix%'
            AND pg_catalog.pg_get_functiondef(p.oid)
                LIKE '%split_part(elem ->> ''filename'', ''#'', 1)%'
+           AND pg_catalog.pg_get_functiondef(p.oid)
+               LIKE '%index_commit.mutation_head contains an invalid object key%'
     ) THEN
-        RAISE EXCEPTION 'fresh meta_init.sql vector_gc_commit_guard must fence dropped prefixes and normalize packed references';
+        RAISE EXCEPTION 'fresh meta_init.sql vector_gc_commit_guard must fence dropped prefixes, normalize packed references, and protect mutation_head';
+    END IF;
+
+    -- The mutation registration trigger must fire on mutation_head updates as
+    -- well as inserts, so mutation-only commits protect their sidecar.
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_trigger t
+          JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid
+          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public'
+           AND c.relname = 'index_commit'
+           AND t.tgname = 'vector_gc_register_commit_refs'
+           AND NOT t.tgisinternal
+           AND pg_catalog.pg_get_triggerdef(t.oid)
+               LIKE '%UPDATE OF segments, shard_id, mutation_head%'
+    ) THEN
+        RAISE EXCEPTION 'fresh meta_init.sql vector_gc_register_commit_refs must fire on mutation_head updates';
+    END IF;
+
+    -- Protocol 3 is the only accepted source-proof protocol and carries CDC
+    -- visibility evidence in its own column.
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_attribute a
+          JOIN pg_catalog.pg_attrdef ad
+            ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+         WHERE a.attrelid = 'public.index_source_snapshot'::pg_catalog.regclass
+           AND a.attname = 'cdc_visibility_complete'
+           AND NOT a.attisdropped
+           AND a.atttypid = 'boolean'::pg_catalog.regtype
+           AND a.attnotnull
+           AND pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) = 'false'
+    ) THEN
+        RAISE EXCEPTION 'fresh meta_init.sql index_source_snapshot.cdc_visibility_complete must be boolean not null default false';
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_constraint c
+         WHERE c.conrelid = 'public.index_source_snapshot'::pg_catalog.regclass
+           AND c.conname = 'index_source_snapshot_protocol_version_check'
+           AND c.contype = 'c'
+           AND pg_catalog.pg_get_constraintdef(c.oid) LIKE '%protocol_version = 3%'
+    ) THEN
+        RAISE EXCEPTION 'fresh meta_init.sql must accept only source proof protocol 3';
+    END IF;
+
+    -- TEXT_CATCHUP (0b10000) widens the maintenance action mask to 0..31.
+    IF NOT EXISTS (
+        SELECT 1
+          FROM pg_catalog.pg_constraint c
+         WHERE c.conrelid = 'public.maintenance_queue'::pg_catalog.regclass
+           AND c.conname = 'maintenance_queue_action_mask_check'
+           AND c.contype = 'c'
+           AND pg_catalog.pg_get_constraintdef(c.oid) LIKE '%requested_actions >= 0%'
+           AND pg_catalog.pg_get_constraintdef(c.oid) LIKE '%requested_actions <= 31%'
+    ) THEN
+        RAISE EXCEPTION 'fresh meta_init.sql must allow maintenance action bits through TEXT_CATCHUP (0..31)';
     END IF;
 
     -- V4000006 installs these two owner-filtered SELECT policies. The registry
@@ -202,6 +263,114 @@ psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$fresh_db" -f script/meta_init.sq
 # This is intentionally a meta_init.sql-only test: assert the schema objects
 # before the migration runner is ever pointed at this database.
 assert_fresh_vector_gc_schema "$fresh_db"
+
+# A mutation-only commit (empty segments) and a mutation_head update must both
+# register/protect their sidecar in the owner-only GC registry; unsafe keys and
+# retired tombstones must fail closed.
+psql "${connection[@]}" -v ON_ERROR_STOP=1 -d "$fresh_db" >/dev/null <<'SQL'
+BEGIN;
+INSERT INTO public.index_shard (kind, index_prefix)
+VALUES ('vector', 'mutation-closure-probe');
+
+INSERT INTO public.index_commit
+    (shard_id, generation, version, header, segments, mutation_head, mutation_records)
+SELECT shard_id, 1, 1, '\x00'::bytea, '[]'::jsonb,
+       '_mutations/g00000001/first.delta', 1
+  FROM public.index_shard
+ WHERE kind = 'vector' AND index_prefix = 'mutation-closure-probe';
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM public.vector_gc_object_registry
+         WHERE index_prefix = 'mutation-closure-probe'
+           AND filename = '_mutations/g00000001/first.delta'
+    ) THEN
+        RAISE EXCEPTION 'mutation-only commit did not register its mutation_head';
+    END IF;
+END
+$$;
+
+-- Updating mutation_head must register the new sidecar as well.
+UPDATE public.index_commit
+   SET mutation_head = '_mutations/g00000001/second.checkpoint',
+       mutation_records = 2
+ WHERE shard_id = (SELECT shard_id FROM public.index_shard
+                    WHERE kind = 'vector' AND index_prefix = 'mutation-closure-probe')
+   AND generation = 1 AND version = 1;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM public.vector_gc_object_registry
+         WHERE index_prefix = 'mutation-closure-probe'
+           AND filename = '_mutations/g00000001/second.checkpoint'
+    ) THEN
+        RAISE EXCEPTION 'mutation_head update did not register the new sidecar';
+    END IF;
+END
+$$;
+
+-- A commit referencing both a segment and a sidecar must register both.
+INSERT INTO public.index_commit
+    (shard_id, generation, version, header, segments, mutation_head, mutation_records)
+SELECT shard_id, 1, 2, '\x00'::bytea,
+       '[{"filename":"cluster_probe.seg"}]'::jsonb,
+       '_mutations/g00000001/third.delta', 1
+  FROM public.index_shard
+ WHERE kind = 'vector' AND index_prefix = 'mutation-closure-probe';
+
+DO $$
+BEGIN
+    IF (SELECT count(*) FROM public.vector_gc_object_registry
+         WHERE index_prefix = 'mutation-closure-probe'
+           AND filename IN ('cluster_probe.seg', '_mutations/g00000001/third.delta')) <> 2 THEN
+        RAISE EXCEPTION 'segment and mutation_head references were not both registered';
+    END IF;
+END
+$$;
+
+-- A retired tombstone must reject any commit that references it again.
+UPDATE public.vector_gc_object_registry
+   SET retired_at = now(), delete_after = now()
+ WHERE index_prefix = 'mutation-closure-probe'
+   AND filename = '_mutations/g00000001/second.checkpoint';
+
+DO $$
+BEGIN
+    BEGIN
+        INSERT INTO public.index_commit
+            (shard_id, generation, version, header, segments, mutation_head, mutation_records)
+        SELECT shard_id, 1, 3, '\x00'::bytea, '[]'::jsonb,
+               '_mutations/g00000001/second.checkpoint', 2
+          FROM public.index_shard
+         WHERE kind = 'vector' AND index_prefix = 'mutation-closure-probe';
+        RAISE EXCEPTION 'retired mutation sidecar was resurrected';
+    EXCEPTION
+        WHEN SQLSTATE '55000' THEN NULL;
+    END;
+END
+$$;
+
+-- Unsafe relative keys must fail before registration.
+DO $$
+BEGIN
+    BEGIN
+        INSERT INTO public.index_commit
+            (shard_id, generation, version, header, segments, mutation_head, mutation_records)
+        SELECT shard_id, 1, 4, '\x00'::bytea, '[]'::jsonb,
+               '../escape.delta', 1
+          FROM public.index_shard
+         WHERE kind = 'vector' AND index_prefix = 'mutation-closure-probe';
+        RAISE EXCEPTION 'unsafe mutation_head was accepted';
+    EXCEPTION
+        WHEN SQLSTATE '22023' THEN NULL;
+    END;
+END
+$$;
+
+ROLLBACK;
+SQL
 
 schema_query="
 select 'column|' || table_schema || '.' || table_name || '.' || column_name || '|' || data_type || '|' || is_nullable

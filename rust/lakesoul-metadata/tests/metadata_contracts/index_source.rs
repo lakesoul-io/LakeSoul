@@ -273,22 +273,19 @@ async fn source_and_index_publish_atomically_and_stale_data_rolls_back()
         Some(&token)
     );
 
-    // A V1 publisher may have confused absent vector columns with explicit NULL.
-    // Its stored proof must stay unknown to V2 readers, even with a current guard.
+    // A proof carrying a mismatched protocol or missing its schema/partition
+    // evidence must fail closed; current readers never accept a partial proof.
+    // (The schema constrains the protocol column to the single supported
+    // version, so this corrupts the stored JSON evidence directly.)
     let pool = client.pooled_client().lock().await.clone();
     let connection = pool.get(lakesoul_metadata::QueryType::RW).await?;
-    connection.execute("update index_source_snapshot set protocol_version=1, proof=jsonb_set(proof,'{protocol_version}','1'::jsonb) #- '{schema,partition_spec}' where commit_id=$1", &[&published.commit_id]).await?;
-    assert!(store.lookup(published.commit_id).await?.is_none());
+    connection.execute("update index_source_snapshot set proof=jsonb_set(proof,'{protocol_version}','1'::jsonb) #- '{schema,partition_spec}' where commit_id=$1", &[&published.commit_id]).await?;
+    assert!(store.lookup(published.commit_id).await.is_err());
     assert!(
         store
             .lookup_many(&[published.commit_id, published.commit_id])
-            .await?
-            .is_empty()
-    );
-    assert!(
-        store
-            .has_stale_partition_head(&table_id, "-5", 0, 0)
-            .await?
+            .await
+            .is_err()
     );
     let json = serde_json::to_value(&proof).unwrap();
     connection.execute("update index_source_snapshot set protocol_version=$2,proof=$3 where commit_id=$1", &[&published.commit_id,&lakesoul_metadata::index_source::INDEX_SOURCE_PROTOCOL_VERSION,&json]).await?;

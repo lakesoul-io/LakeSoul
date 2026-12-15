@@ -12,6 +12,7 @@
 //! trains a fresh index, with one it appends a delta.  The returned
 //! [`ShardBuildOutcome`] carries the segment entries to publish.
 
+use arrow_array::RecordBatch;
 use futures::StreamExt;
 use futures::future::LocalBoxFuture;
 use lakesoul_common::misc::SecretMap;
@@ -19,14 +20,14 @@ use std::sync::{Arc, Mutex};
 
 use lakesoul_common::IndexKind;
 use lakesoul_vector::rabitq::segment::{IndexHeader, IndexStore, SegmentEntry};
-use lakesoul_vector::{IdAndVecBatch, IvfRabitqBuilder, VectorIndexConfig};
+use lakesoul_vector::{IdAndVecBatch, IvfRabitqBuilder, RabitqError, VectorIndexConfig};
 use object_store::ObjectStore;
 use tracing::{info, warn};
 
 use crate::index::commit::ResolvedIndex;
 use crate::index::key::{KeyCodec, KeyLayout};
-use crate::index::reader::{read_shard_batches, stream_shard_batches};
-use crate::vector::reader::extract_vector_batch;
+use crate::index::reader::{read_shard_batches_with_cdc, stream_shard_batches_with_cdc};
+use crate::vector::reader::{extract_vector_batch, filter_cdc_delete_rows};
 
 /// Env-gated diagnostic for the suffix read/decode phase of a build.
 ///
@@ -181,6 +182,12 @@ pub struct VectorShardIndexBuilder {
     target_prefix: Option<String>,
     output_subprefix: Option<String>,
     streaming_incremental: bool,
+    /// CDC change column included in the reader projection, when configured.
+    cdc_column: Option<String>,
+    /// Whether the native reader drops CDC `delete` tombstones after the
+    /// merge.  Fresh/rebuild builds set this; delta builds keep tombstones so
+    /// their primary keys can still be recorded as mutations.
+    cdc_filter_deletes: bool,
     /// Timer for the env-gated `VECTOR_READ_PHASE` diagnostic.
     read_timing: ReadPhaseTiming,
 }
@@ -193,6 +200,22 @@ fn streaming_build_enabled() -> bool {
     std::env::var("LAKESOUL_VECTOR_STREAMING_BUILD")
         .map(|value| value != "0")
         .unwrap_or(true)
+}
+
+/// Drop CDC `delete` tombstones from a batch before vector extraction.
+///
+/// Fresh/rebuild reads configure the native reader to drop tombstones after
+/// the merge, while delta reads keep them so their primary keys still mask
+/// older indexed copies.  Applying the mask on every path keeps both modes
+/// consistent, including the two streaming passes of a fresh build.
+fn visible_vector_batch(
+    batch: &RecordBatch,
+    cdc_column: Option<&str>,
+) -> crate::Result<RecordBatch> {
+    match cdc_column {
+        Some(column) => filter_cdc_delete_rows(batch, column),
+        None => Ok(batch.clone()),
+    }
 }
 
 impl VectorShardIndexBuilder {
@@ -221,8 +244,31 @@ impl VectorShardIndexBuilder {
                 "LAKESOUL_TRIAL_VECTOR_STREAMING_INCREMENTAL",
             )
             .is_ok_and(|value| value == "1"),
+            cdc_column: None,
+            cdc_filter_deletes: false,
             read_timing,
         }
+    }
+
+    /// Make this builder CDC-aware.
+    ///
+    /// `column` is appended to the reader projection after the primary-key and
+    /// vector columns so the builder can inspect CDC change rows.  With
+    /// `filter_deletes` set, the native reader is configured with
+    /// `OPTION_KEY_CDC_COLUMN` so merge-on-read drops `delete` tombstones
+    /// after the merge; fresh and rebuild builds use this.  Incremental delta
+    /// builds pass `false`: all source primary keys are still recorded as
+    /// mutations, while rows whose CDC value is exactly `"delete"` are
+    /// excluded from vector extraction.
+    pub fn with_cdc_column(
+        mut self,
+        column: impl Into<String>,
+        filter_deletes: bool,
+    ) -> Self {
+        let column = column.into();
+        self.cdc_column = (!column.is_empty()).then_some(column);
+        self.cdc_filter_deletes = filter_deletes;
+        self
     }
 
     /// Consume incremental source batches as the reader yields them instead
@@ -344,8 +390,6 @@ impl VectorShardIndexBuilder {
     }
 
     async fn build_impl(self) -> Result<ShardBuildOutcome, lakesoul_vector::RabitqError> {
-        use lakesoul_vector::RabitqError;
-
         self.validate_target_prefix()?;
         let index_prefix = self.index_prefix();
         // Cloned before any consuming call so exactly one diagnostic line is
@@ -359,7 +403,7 @@ impl VectorShardIndexBuilder {
             // the delta segment rewrite all cluster data (~2x write
             // amplification); the base segments carry their coverage.
             let delta_files = self.delta_input_files();
-            let stream = stream_shard_batches(
+            let stream = stream_shard_batches_with_cdc(
                 delta_files,
                 self.pk_columns.clone(),
                 vec![self.config.column_name.clone()],
@@ -368,6 +412,8 @@ impl VectorShardIndexBuilder {
                     .map(|(key, value)| (key.clone(), value.clone()))
                     .collect(),
                 self.default_fs.clone(),
+                self.cdc_column.clone(),
+                self.cdc_filter_deletes,
             );
             let outcome = self
                 .build_incremental_from_stream(base, index_prefix, stream)
@@ -468,8 +514,6 @@ impl VectorShardIndexBuilder {
     async fn rebuild_impl(
         self,
     ) -> Result<ShardBuildOutcome, lakesoul_vector::RabitqError> {
-        use lakesoul_vector::RabitqError;
-
         self.validate_target_prefix()?;
         let index_prefix = self.index_prefix();
         // Cloned before any consuming call so exactly one diagnostic line is
@@ -528,15 +572,15 @@ impl VectorShardIndexBuilder {
         &self,
         index_prefix: String,
     ) -> Result<Option<ShardBuildOutcome>, lakesoul_vector::RabitqError> {
-        use lakesoul_vector::RabitqError;
-
         let dim = self.config.dim;
         let column = self.config.column_name.clone();
         let nlist = self.config.nlist;
+        let cdc_column = self.cdc_column.clone();
+        let cdc_filter_deletes = self.cdc_filter_deletes;
         let mut builder: Option<IvfRabitqBuilder> = None;
         let mut codec: Option<KeyCodec> = None;
         let mut total = 0usize;
-        let mut pass1 = Box::pin(stream_shard_batches(
+        let mut pass1 = Box::pin(stream_shard_batches_with_cdc(
             self.file_paths.clone(),
             self.pk_columns.clone(),
             vec![column.clone()],
@@ -545,6 +589,8 @@ impl VectorShardIndexBuilder {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             self.default_fs.clone(),
+            cdc_column.clone(),
+            cdc_filter_deletes,
         ));
         while let Some(batch) = {
             self.read_timing.begin_read();
@@ -578,9 +624,10 @@ impl VectorShardIndexBuilder {
             }
             let extracted = self
                 .read_timing
-                .decode(|| {
+                .decode(|| -> crate::Result<IdAndVecBatch> {
+                    let visible = visible_vector_batch(&batch, cdc_column.as_deref())?;
                     extract_vector_batch(
-                        &batch,
+                        &visible,
                         codec.as_ref().expect("codec initialized with builder"),
                         &column,
                         dim,
@@ -624,7 +671,15 @@ impl VectorShardIndexBuilder {
             .collect::<std::collections::HashMap<_, _>>();
         let default_fs = self.default_fs.clone();
         let col2 = column.clone();
-        let raw = stream_shard_batches(files, pks, vec![column], options, default_fs);
+        let raw = stream_shard_batches_with_cdc(
+            files,
+            pks,
+            vec![column],
+            options,
+            default_fs,
+            cdc_column.clone(),
+            cdc_filter_deletes,
+        );
         let pass2_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let error_slot = Arc::clone(&pass2_error);
         let pass2_timing = self.read_timing.clone();
@@ -640,8 +695,10 @@ impl VectorShardIndexBuilder {
                     Ok(batch) => {
                         if batch.num_rows() == 0 { continue; }
                         pass2_timing.batch();
-                        match pass2_timing.decode(|| {
-                            extract_vector_batch(&batch, &codec, &col2, dim)
+                        match pass2_timing.decode(|| -> crate::Result<IdAndVecBatch> {
+                            let visible =
+                                visible_vector_batch(&batch, cdc_column.as_deref())?;
+                            extract_vector_batch(&visible, &codec, &col2, dim)
                         }) {
                             Ok(extracted) if !extracted.ids.is_empty() => yield extracted,
                             Ok(_) => {}
@@ -707,8 +764,6 @@ impl VectorShardIndexBuilder {
         key_kind: u64,
         all_batches: Vec<IdAndVecBatch>,
     ) -> Result<ShardBuildOutcome, lakesoul_vector::RabitqError> {
-        use lakesoul_vector::RabitqError;
-
         info!(
             "Building fresh vector index for column '{}' at '{}' ({} files)",
             self.config.column_name,
@@ -790,8 +845,6 @@ impl VectorShardIndexBuilder {
         header: IndexHeader,
         all_batches: Vec<IdAndVecBatch>,
     ) -> Result<ShardBuildOutcome, lakesoul_vector::RabitqError> {
-        use lakesoul_vector::RabitqError;
-
         let base_segments: Vec<SegmentEntry> = base
             .segments_as()
             .map_err(|e| RabitqError::Io(format!("invalid base segments: {}", e)))?;
@@ -874,13 +927,16 @@ impl VectorShardIndexBuilder {
     where
         S: futures::Stream<Item = crate::Result<arrow_array::RecordBatch>>,
     {
-        use lakesoul_vector::RabitqError;
-
         let mut stream = Box::pin(stream);
         let mut codec: Option<KeyCodec> = None;
         let mut builder: Option<IvfRabitqBuilder> = None;
         let mut source_keys = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let cdc_column = self.cdc_column.clone();
+        // The loaded index carries no selector path; remember the base's so the
+        // published header stays byte-identical to the base capture, matching
+        // the materialized incremental path.
+        let mut base_selector_path: Option<String> = None;
         let mut batch_count = 0usize;
         let mut total_vectors = 0usize;
         while let Some(batch) = {
@@ -910,6 +966,7 @@ impl VectorShardIndexBuilder {
                         "vector key layout changed; a rebuild from the complete shard snapshot is required",
                     ));
                 }
+                base_selector_path = header.selector_path.clone();
                 let segments = base.segments_as::<SegmentEntry>().map_err(|error| {
                     RabitqError::Io(format!("invalid base segments: {error}"))
                 })?;
@@ -931,9 +988,10 @@ impl VectorShardIndexBuilder {
             }
             let vectors = self
                 .read_timing
-                .decode(|| {
+                .decode(|| -> crate::Result<IdAndVecBatch> {
+                    let visible = visible_vector_batch(&batch, cdc_column.as_deref())?;
                     extract_vector_batch(
-                        &batch,
+                        &visible,
                         codec,
                         &self.config.column_name,
                         self.config.dim,
@@ -967,8 +1025,9 @@ impl VectorShardIndexBuilder {
         // duplicate membership set before segment serialization/IO peaks.
         drop(seen);
         let output = self.output_store(&index_prefix);
-        let (header, mut new_segments, _inserted_keys) =
+        let (mut header, mut new_segments, _inserted_keys) =
             builder.flush_with_mutations(&output).await?;
+        header.selector_path = base_selector_path;
         for segment in &mut new_segments {
             segment.data_files = self.file_paths.clone();
         }
@@ -1063,12 +1122,14 @@ impl VectorShardIndexBuilder {
         let vec_col = self.config.column_name.clone();
         let dim = self.config.dim;
 
-        let batches = read_shard_batches(
+        let batches = read_shard_batches_with_cdc(
             files,
             &self.pk_columns,
             std::slice::from_ref(&vec_col),
             &self.object_store_options,
             self.default_fs.as_deref(),
+            self.cdc_column.clone(),
+            self.cdc_filter_deletes,
         )
         .await?;
 
@@ -1086,9 +1147,16 @@ impl VectorShardIndexBuilder {
                 }
             }
         }
+        // Source keys come from every source row (CDC delete tombstones
+        // included) so they mask older indexed copies, while vector extraction
+        // only sees rows that are not CDC deletes.
+        let cdc_column = self.cdc_column.as_deref();
         let batches = batches
             .iter()
-            .map(|batch| extract_vector_batch(batch, &codec, &vec_col, dim))
+            .map(|batch| {
+                let visible = visible_vector_batch(batch, cdc_column)?;
+                extract_vector_batch(&visible, &codec, &vec_col, dim)
+            })
             .collect::<crate::Result<Vec<_>>>()?;
         Ok((Some(codec), batches, source_keys))
     }

@@ -71,14 +71,14 @@
   <text class="s" x="70" y="516">1024-commit / 16 MiB history budget; same-generation replacements excluded;</text>
   <text class="s" x="70" y="534">measured in the 1000-round run: 7,330 passes, objects_deleted = 0</text>
   <rect x="634" y="470" width="492" height="72" rx="10" fill="#0b2a22" stroke="#34d399"/>
-  <text class="h" x="650" y="494">Recommended: schedule explicit reclaim</text>
-  <text class="mono" x="650" y="516">lakesoul vector_maintenance --table-id &lt;uuid&gt; \</text>
-  <text class="mono" x="650" y="534">--gc-vector-index-pages --apply-vector-gc --gc-cursor-file …</text>
+  <text class="h" x="650" y="494">Automatic reclaim in the unified worker</text>
+  <text class="mono" x="650" y="516">lakesoul index_maintenance</text>
+  <text class="s" x="650" y="534">retired vector objects reclaimed without manual GC flags</text>
 
   <rect x="54" y="558" width="352" height="46" rx="10" fill="#12162e" stroke="#a78bfa"/>
   <text class="s" x="70" y="586">1000 rounds: 46 retrains (about every 21 rounds)</text>
   <rect x="426" y="558" width="352" height="46" rx="10" fill="#12162e" stroke="#a78bfa"/>
-  <text class="s" x="442" y="586">explicit GC: 197 passes / 26,334 objects / 30.7 GB</text>
+  <text class="s" x="442" y="586">reclaim: 197 passes / 26,334 objects / 30.7 GB</text>
   <rect x="798" y="558" width="328" height="46" rx="10" fill="#0b2a22" stroke="#34d399"/>
   <text class="s" x="814" y="586">bucket plateau 240–880 MB (peak ~1.24 GB)</text>
 </svg>
