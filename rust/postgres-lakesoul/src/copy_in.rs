@@ -235,6 +235,42 @@ struct CopyWrite {
     task: tokio::task::JoinHandle<PgWireResult<usize>>,
 }
 
+/// Opens a COPY that has received no data, as `COPY ... FROM STDIN` leaves the
+/// connection, and returns its execution. Finishing it writes nothing.
+#[cfg(test)]
+pub(crate) fn open_empty_copy(
+    client: &impl ClientInfo,
+    connection: Arc<ConnectionSession>,
+) -> Arc<ExecutionState> {
+    let options = CopyOptions {
+        format: CopyFormat::Text,
+        delimiter: b'\t',
+        null: b"\\N".to_vec(),
+        quote: b'"',
+        escape: b'"',
+        header: false,
+        force_null: Vec::new(),
+    };
+    let mut state = CopyInState::new(
+        ObjectName(Vec::new()),
+        Vec::new(),
+        Vec::new(),
+        &options,
+        TransactionStatus::Idle,
+    );
+    let execution = connection
+        .cancellation
+        .begin_statement(None, None)
+        .expect("the COPY statement is admitted");
+    state.activate(connection, Arc::clone(&execution), None);
+    *client
+        .session_extensions()
+        .get_or_insert_with(CopyInCell::default)
+        .0
+        .lock() = Some(state);
+    execution
+}
+
 /// The connection-local state of one copy-in.
 struct CopyInState {
     table: ObjectName,
@@ -361,8 +397,13 @@ impl CopyInState {
             drop(write.sender);
             let _ = write.task.await;
         }
+        self.end_execution(StatementOutcome::Failed);
+    }
+
+    /// Closes the statement execution, which returns its permit.
+    fn end_execution(&mut self, outcome: StatementOutcome) {
         if let Some(execution) = self.execution.take() {
-            execution.end_after_send(StatementOutcome::Failed);
+            execution.end_after_send(outcome);
             if let Some(connection) = &self.connection {
                 connection.cancellation.finish_execution(&execution);
             }
@@ -2599,19 +2640,21 @@ where
             return Err(error);
         }
     };
-    if let Some(execution) = state.execution.take() {
-        execution.end_after_send(StatementOutcome::Completed);
-        if let Some(connection) = &state.connection {
-            connection.cancellation.finish_execution(&execution);
-        }
-    }
-    state.statement_guard = None;
-    client
-        .send(PgWireBackendMessage::CommandComplete(
-            Tag::new("COPY").with_rows(rows).into(),
-        ))
-        .await?;
-    Ok(())
+    // The COPY succeeded here, whether or not the client reads the answer: a
+    // blocked `CommandComplete` must neither hold the statement's permit nor
+    // turn a finished write into a failed one.
+    state.end_execution(StatementOutcome::Completed);
+    drop(state);
+    let control = crate::transport::transport_control(client);
+    crate::transport::run_with_cleanup(control.as_deref(), async {
+        client
+            .send(PgWireBackendMessage::CommandComplete(
+                Tag::new("COPY").with_rows(rows).into(),
+            ))
+            .await
+            .map_err(PgWireError::from)
+    })
+    .await
 }
 
 /// Discard the open copy after a client `CopyFail`.

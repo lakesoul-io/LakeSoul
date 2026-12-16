@@ -50,7 +50,7 @@ use pgwire::api::{
 };
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::extendedquery::{
-    Bind, Close, Execute, Parse, Sync as PgSync, TARGET_TYPE_BYTE_PORTAL,
+    Bind, Close, Describe, Execute, Flush, Parse, Sync as PgSync, TARGET_TYPE_BYTE_PORTAL,
 };
 use pgwire::messages::response::{EmptyQueryResponse, ReadyForQuery, TransactionStatus};
 use pgwire::messages::simplequery::Query;
@@ -72,6 +72,7 @@ use crate::session::{PgSession, PgSessionFactory, SessionIdentity, SessionSettin
 use crate::session_settings::{
     SessionDefaults, SettingsGeneration, initialize_client_metadata,
 };
+use crate::transport::{ControlWriter, run_with_cleanup, transport_control};
 
 /// Drops the response a failed `Execute` would otherwise leave in its portal,
 /// and the statement registered for that portal.
@@ -519,11 +520,16 @@ impl LakeSoulQueryRouter {
                 ..SimpleBatch::default()
             });
             if statements.is_empty() {
-                client
-                    .feed(PgWireBackendMessage::EmptyQueryResponse(
-                        EmptyQueryResponse::new(),
-                    ))
-                    .await?;
+                let control = transport_control(client);
+                run_with_cleanup(control.as_deref(), async {
+                    client
+                        .feed(PgWireBackendMessage::EmptyQueryResponse(
+                            EmptyQueryResponse::new(),
+                        ))
+                        .await
+                        .map_err(PgWireError::from)
+                })
+                .await?;
             }
             // A batch PostgreSQL would run in an implicit transaction cannot
             // contain DDL: the metadata commit cannot be rolled back by the
@@ -571,11 +577,16 @@ impl LakeSoulQueryRouter {
                     return Err(crate::transaction_settings::refuse_set_local_in_batch());
                 }
                 if is_empty_query(&statement) {
-                    client
-                        .feed(PgWireBackendMessage::EmptyQueryResponse(
-                            EmptyQueryResponse::new(),
-                        ))
-                        .await?;
+                    let control = transport_control(client);
+                    run_with_cleanup(control.as_deref(), async {
+                        client
+                            .feed(PgWireBackendMessage::EmptyQueryResponse(
+                                EmptyQueryResponse::new(),
+                            ))
+                            .await
+                            .map_err(PgWireError::from)
+                    })
+                    .await?;
                     continue;
                 }
                 let execution = match pending.take() {
@@ -739,7 +750,7 @@ impl LakeSoulQueryRouter {
         // A failed statement can change settings too: a `COMMIT` that fails
         // restores the block's. The statement's own error comes first if the
         // connection is gone.
-        let reported = report_changes(client).await;
+        let reported = write_parameter_changes(client).await;
         outcome?;
         reported?;
         if copy_started {
@@ -749,7 +760,12 @@ impl LakeSoulQueryRouter {
         }
 
         client.set_state(PgWireConnectionState::ReadyForQuery);
-        send_ready_for_query(client, transaction_status).await?;
+        let control = transport_control(client);
+        run_with_cleanup(
+            control.as_deref(),
+            send_ready_for_query(client, transaction_status),
+        )
+        .await?;
         Ok(())
     }
 }
@@ -780,6 +796,9 @@ where
 }
 
 /// Sends one response of a SimpleQuery, mirroring the upstream service.
+///
+/// The statuses change only once the client has taken the whole response, so
+/// an interrupted send leaves them as they were.
 async fn send_response<C>(
     client: &mut C,
     response: Response,
@@ -787,51 +806,65 @@ async fn send_response<C>(
     failed: &mut bool,
 ) -> PgWireResult<()>
 where
-    C: Sink<PgWireBackendMessage> + Unpin,
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin,
     C::Error: std::fmt::Debug,
     PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
 {
+    let next_status = match &response {
+        Response::TransactionStart(_) => transaction_status.to_in_transaction_state(),
+        Response::TransactionEnd(_) => transaction_status.to_idle_state(),
+        Response::Error(_) => transaction_status.to_error_state(),
+        _ => *transaction_status,
+    };
+    let statement_failed = matches!(response, Response::Error(_));
+    let mut writer = ControlWriter::new(client);
+    let sent = write_response(&mut writer, response).await;
+    writer.finish(sent).await?;
+    *transaction_status = next_status;
+    *failed |= statement_failed;
+    Ok(())
+}
+
+/// Writes the frames of one SimpleQuery response.
+async fn write_response<W>(writer: &mut W, response: Response) -> PgWireResult<()>
+where
+    W: Sink<PgWireBackendMessage, Error = PgWireError> + Unpin,
+{
     match response {
         Response::EmptyQuery => {
-            client
+            writer
                 .feed(PgWireBackendMessage::EmptyQueryResponse(
                     EmptyQueryResponse::new(),
                 ))
-                .await?;
+                .await
         }
-        Response::Query(results) => {
-            send_query_response(client, results, true).await?;
-        }
-        Response::Execution(tag) => {
-            send_execution_response(client, tag).await?;
-        }
-        Response::TransactionStart(tag) => {
-            send_execution_response(client, tag).await?;
-            *transaction_status = transaction_status.to_in_transaction_state();
-        }
-        Response::TransactionEnd(tag) => {
-            send_execution_response(client, tag).await?;
-            *transaction_status = transaction_status.to_idle_state();
-        }
+        Response::Query(rows) => send_query_response(writer, rows, true).await,
+        Response::Execution(tag)
+        | Response::TransactionStart(tag)
+        | Response::TransactionEnd(tag) => send_execution_response(writer, tag).await,
         Response::Error(error) => {
-            client
+            writer
                 .feed(PgWireBackendMessage::ErrorResponse((*error).into()))
-                .await?;
-            *transaction_status = transaction_status.to_error_state();
-            *failed = true;
+                .await
         }
-        Response::CopyIn(result) => {
-            copy::send_copy_in_response(client, result).await?;
-        }
-        Response::CopyOut(result) => {
-            copy::send_copy_out_response(client, result).await?;
-        }
-        Response::CopyBoth(result) => {
-            copy::send_copy_both_response(client, result).await?;
-        }
+        Response::CopyIn(data) => copy::send_copy_in_response(writer, data).await,
+        Response::CopyOut(data) => copy::send_copy_out_response(writer, data).await,
+        Response::CopyBoth(data) => copy::send_copy_both_response(writer, data).await,
     }
-    Ok(())
 }
+
+/// Parameter discovery is session work. Only backpressure while sending the
+/// resulting ParameterStatus frames consumes the cleanup budget.
+async fn write_parameter_changes<C>(client: &mut C) -> PgWireResult<()>
+where
+    C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send,
+    C::Error: Into<PgWireError>,
+{
+    let mut writer = ControlWriter::new(client);
+    let sent = report_changes(&mut writer).await;
+    writer.finish(sent).await
+}
+
 fn is_empty_query(sql: &str) -> bool {
     sql.chars().all(|c| c == ';' || c.is_whitespace())
 }
@@ -1288,9 +1321,10 @@ impl StartupHandler for LakeSoulStartupHandler {
     ) -> PgWireResult<()>
     where
         C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        C::Error: std::fmt::Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+        C::Error: std::fmt::Debug + Into<PgWireError>,
     {
+        let mut writer = ControlWriter::new(client);
+        let client = &mut writer;
         match message {
             PgWireFrontendMessage::Startup(ref startup) => {
                 protocol_negotiation(client, startup).await?;
@@ -1320,7 +1354,7 @@ impl StartupHandler for LakeSoulStartupHandler {
             }
             _ => {}
         }
-        Ok(())
+        writer.finish(Ok(())).await
     }
 }
 
@@ -1895,8 +1929,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             + Send
             + Sync,
         C::PortalStore: PortalStore<Statement = Self::Statement>,
-        C::Error: std::fmt::Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+        C::Error: std::fmt::Debug + Into<PgWireError>,
     {
         let state = connection_session(client)?;
         // A statement is planned here, not in `Execute`: the upstream parser
@@ -1950,12 +1983,12 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             if let Some(qualified) = &qualified {
                 message.query = qualified.clone();
             }
-            <DfSessionService as ExtendedQueryHandler>::on_parse(
-                state.service.as_ref(),
-                client,
-                message,
-            )
-            .await
+            // Planning runs inside this call too; only `ParseComplete` falls
+            // under the cleanup deadline.
+            let service = state.service.as_ref();
+            let mut writer = ControlWriter::new(client);
+            let parsed = service.on_parse(&mut writer, message).await;
+            writer.finish(parsed).await
         })
         .await;
         match result {
@@ -2003,20 +2036,16 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             + Send
             + Sync,
         C::PortalStore: PortalStore<Statement = Self::Statement>,
-        C::Error: std::fmt::Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+        C::Error: std::fmt::Debug + Into<PgWireError>,
     {
         let state = connection_session(client)?;
         let portal = message
             .portal_name
             .clone()
             .unwrap_or_else(|| DEFAULT_NAME.to_string());
-        let result = <DfSessionService as ExtendedQueryHandler>::on_bind(
-            state.service.as_ref(),
-            client,
-            message,
-        )
-        .await;
+        let mut writer = ControlWriter::new(client);
+        let sent = state.service.on_bind(&mut writer, message).await;
+        let result = writer.finish(sent).await;
         // Forgotten only once the binding replaced the portal: a `Bind` that
         // failed (an unknown statement) leaves the existing portal, and the
         // statement running it, in place.
@@ -2053,8 +2082,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             + Send
             + Sync,
         C::PortalStore: PortalStore<Statement = Self::Statement>,
-        C::Error: std::fmt::Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+        C::Error: std::fmt::Debug + Into<PgWireError>,
     {
         // An unnamed portal is addressed by pgwire's default name, not by
         // "none".
@@ -2096,7 +2124,9 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             })
             .transpose()?;
         let Some(execution) = execution else {
-            return self._on_execute(client, message).await;
+            let mut writer = ControlWriter::new(client);
+            let result = self._on_execute(&mut writer, message).await;
+            return writer.finish(result).await;
         };
         // The stored plan was made at `Parse`; a `SET` since then leaves it
         // stale, and PostgreSQL runs a prepared statement with the settings
@@ -2118,10 +2148,15 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         // reading, instead of leaving the execution alive behind a blocked
         // socket write. When the limit ends it, the portal must not keep the
         // response it borrows - dropping that response is what releases the
-        // execution behind its rows.
+        // execution behind its rows. The writer adds the cleanup deadline to
+        // the control frames around those rows, not to the rows themselves.
         *recovered_block(client).0.lock() = false;
         let execute = tracing::Instrument::instrument(
-            self._on_execute(client, message),
+            async {
+                let mut writer = ControlWriter::new(client);
+                let result = self._on_execute(&mut writer, message).await;
+                writer.finish(result).await
+            },
             execution.span(),
         );
         let result = match with_cancellation(&execution, execute).await {
@@ -2179,8 +2214,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             + Send
             + Sync,
         C::PortalStore: PortalStore<Statement = Self::Statement>,
-        C::Error: std::fmt::Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+        C::Error: std::fmt::Debug + Into<PgWireError>,
     {
         let state = connection_session(client)?;
         let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
@@ -2193,12 +2227,9 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
                 state.cancellation.forget_statement(name)
             }
         }
-        <DfSessionService as ExtendedQueryHandler>::on_close(
-            state.service.as_ref(),
-            client,
-            message,
-        )
-        .await
+        let mut writer = ControlWriter::new(client);
+        let sent = state.service.on_close(&mut writer, message).await;
+        writer.finish(sent).await
     }
 
     /// `Sync` ends the implicit transaction and lets pgwire drop the unnamed
@@ -2212,17 +2243,43 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             + Send
             + Sync,
         C::PortalStore: PortalStore<Statement = Self::Statement>,
-        C::Error: std::fmt::Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+        C::Error: std::fmt::Debug + Into<PgWireError>,
     {
         let state = connection_session(client)?;
         state.cancellation.forget_portal(DEFAULT_NAME);
-        report_changes(client).await?;
-        <DfSessionService as ExtendedQueryHandler>::on_sync(
-            state.service.as_ref(),
-            client,
-            message,
-        )
+        let mut writer = ControlWriter::new(client);
+        report_changes(&mut writer).await?;
+        let sent = state.service.on_sync(&mut writer, message).await;
+        writer.finish(sent).await
+    }
+
+    async fn on_describe<C>(&self, client: &mut C, message: Describe) -> PgWireResult<()>
+    where
+        C: ClientInfo
+            + ClientPortalStore
+            + Sink<PgWireBackendMessage>
+            + Unpin
+            + Send
+            + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: std::fmt::Debug + Into<PgWireError>,
+    {
+        let state = connection_session(client)?;
+        let mut writer = ControlWriter::new(client);
+        let sent = state.service.on_describe(&mut writer, message).await;
+        writer.finish(sent).await
+    }
+
+    async fn on_flush<C>(&self, client: &mut C, _message: Flush) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: std::fmt::Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let control = transport_control(client);
+        run_with_cleanup(control.as_deref(), async {
+            client.flush().await.map_err(PgWireError::from)
+        })
         .await
     }
 

@@ -53,6 +53,7 @@ parking_lot.workspace = true
 clap.workspace = true
 rootcause.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 futures.workspace = true
