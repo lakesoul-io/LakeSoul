@@ -1782,6 +1782,57 @@ fn sum_count_rebuild_sql(view: &SumCountView, keyed: bool, epoch: i64) -> String
     }
 }
 
+/// Whether a `SUM`/`COUNT` view with `HAVING` can keep all groups in an
+/// auxiliary accumulator state.  The state has the same key/schema layout as
+/// the MV, so the existing keyed accumulator refresh can update it without
+/// scanning the source or MV.
+fn sum_count_having_state_eligible(view: &SumCountView) -> bool {
+    view.having.is_some()
+        && !view.group_keys.is_empty()
+        && view.group_exprs.is_empty()
+        && !view.source.primary_keys.is_empty()
+        && view.mv.primary_keys == view.group_keys
+        && view.mv.range_partition_columns.is_empty()
+}
+
+/// MV-side SQL for a `HAVING` sum/count refresh driven by the all-groups
+/// accumulator state.  `mv` holds the affected current MV rows, `state_now`
+/// the updated accumulator rows of the same groups, and `affected` the group
+/// keys touched by the window.
+fn sum_count_having_mv_sql(view: &SumCountView, epoch: i64) -> String {
+    let keys = quoted_list(&view.group_keys);
+    let columns = view
+        .mv
+        .schema
+        .fields()
+        .iter()
+        .map(|field| field.name().clone())
+        .filter(|name| name != IVM_ROW_KINDS_COLUMN && name != IVM_EPOCH_COLUMN)
+        .map(|name| quote_ident(&name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let having = view.having.as_deref().unwrap_or("true");
+    let active_match = key_join_condition_null_safe("a", "s", &view.group_keys);
+    let already_match = key_join_condition_null_safe("a", "p", &view.group_keys);
+    format!(
+        "with active as (select * from mv \
+                          where \"rowKinds\" = 'insert' and \"__ivm_epoch\" <> {epoch}), \
+         already as (select distinct {keys} from mv \
+                     where \"rowKinds\" = 'insert' and \"__ivm_epoch\" = {epoch}), \
+         deletes as (select {columns}, 'delete' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
+                     from active s \
+                     where exists (select 1 from affected a where {active_match})), \
+         inserts as (select {columns}, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
+                     from state_now p \
+                     where \"rowKinds\" = 'insert' and {count} > 0 and ({having}) \
+                       and not exists (select 1 from already a where {already_match})) \
+         select * from deletes union all select * from inserts \
+         order by {order}, \"rowKinds\"",
+        count = quote_ident(IVM_COUNT_COLUMN),
+        order = quoted_list(&refresh_order_columns(&view.mv, &view.group_keys)),
+    )
+}
+
 /// The CTE chain of one value-count refresh window. It defines `counts`
 /// (`(group, value) -> dcount`), `state_del` / `state_ins` (the state rows to
 /// write) and `merged` (the post-window state with `n_count`).
@@ -2344,6 +2395,53 @@ impl IvmRuntime {
         self.metadata.upsert_view(&view.view_id, &spec).await
     }
 
+    /// Create or reuse the all-groups accumulator state of a `HAVING`
+    /// sum/count view.
+    async fn ensure_sum_count_state(&self, view: &SumCountView) -> Result<IvmTable> {
+        if let Some(existing) = self
+            .metadata()
+            .get_state(&view.view_id, StateRole::SumCountState)
+            .await?
+        {
+            let table = self.open_table_by_id(&existing.table_id).await?;
+            if table.schema == view.mv.schema
+                && table.primary_keys == view.mv.primary_keys
+                && table.effective_bucket_columns() == view.group_keys.as_slice()
+            {
+                return Ok(table);
+            }
+            self.metadata()
+                .unregister_state(&view.view_id, StateRole::SumCountState)
+                .await?;
+            let _ = self
+                .client
+                .drop_table(&table.table_name, &table.namespace)
+                .await;
+        }
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let mut options = IvmTableOptions::new(
+            format!("{}__ivm_sum_state_{suffix}", view.mv.table_name),
+            format!("{}__ivm_sum_state_{suffix}", view.mv.table_path),
+            view.mv.schema.clone(),
+        )
+        .with_namespace(view.mv.namespace.clone())
+        .with_domain(view.mv.domain.clone())
+        .with_creator(view.mv.creator.clone())
+        .with_primary_keys(view.mv.primary_keys.clone())
+        .with_bucket_columns(view.group_keys.clone())
+        .with_cdc_column(IVM_ROW_KINDS_COLUMN)
+        .with_file_format(crate::table::keyed_state_file_format());
+        options.hash_bucket_num = view.mv.hash_bucket_num.clone();
+        if !view.mv.internal_columns.is_empty() {
+            options = options.with_internal_columns(view.mv.internal_columns.clone());
+        }
+        let table = self.create_table(options).await?;
+        self.metadata()
+            .register_state(&view.view_id, StateRole::SumCountState, &table)
+            .await?;
+        Ok(table)
+    }
+
     /// Refresh a `SUM`/`COUNT` view over the source changelog.
     ///
     /// The delta is aggregated in SQL (so any numeric value type works), the
@@ -2411,6 +2509,22 @@ impl IvmRuntime {
         if window.added_files.is_empty() {
             return Ok(None);
         }
+        let having_state = if sum_count_having_state_eligible(view) {
+            let state = self.ensure_sum_count_state(view).await?;
+            if state.current_files(&self.client).await?.is_empty()
+                && !view.mv.current_files(&self.client).await?.is_empty()
+            {
+                return Err(report!(
+                    "sum/count view {} lost its HAVING accumulator state; \
+                     a rebuild is required",
+                    view.view_id
+                )
+                .attach(RebuildRequired));
+            }
+            Some(state)
+        } else {
+            None
+        };
         // An internal view source materializes the old (delete) and new
         // (insert) payloads in its delta files.  A rebuild writes an
         // insert-only snapshot instead; when that snapshot is large, the
@@ -2570,6 +2684,99 @@ impl IvmRuntime {
         };
         let old_frame = cast_frame_columns(old_frame, &view.mv.schema, &view.group_keys)?;
         crate::runtime::trace_rss("sum_count old_frame");
+
+        if let Some(state) = &having_state {
+            // Maintain every group in the accumulator state, then project the
+            // changed groups passing HAVING into the MV.  Groups outside the
+            // MV remain in the state, so crossing the HAVING threshold never
+            // needs a source scan.
+            let key_exprs = view
+                .group_keys
+                .iter()
+                .map(|key| col(key.as_str()))
+                .collect::<Vec<_>>();
+            let mut affected = delta.clone().select(key_exprs.clone())?.distinct()?;
+            if keyed && !changelog {
+                affected = affected
+                    .union(old_frame.clone().select(key_exprs)?.distinct()?)?
+                    .distinct()?;
+            }
+            let active = self
+                .lookup_source_by_join_keys_null_safe(
+                    &context,
+                    state,
+                    affected.clone(),
+                    &view.group_keys,
+                    &state.primary_keys,
+                    true,
+                )
+                .await?;
+            let active = cast_frame_columns(active, &state.schema, &view.group_keys)?;
+            context.register_table("active_input", active.clone().into_view())?;
+            context.register_table("mv", active.into_view())?;
+            context.register_table("delta", delta.into_view())?;
+            if keyed && !changelog {
+                context.register_table("old", old_frame.into_view())?;
+            }
+            let state_view = SumCountView {
+                having: None,
+                ..view.clone()
+            };
+            let state_sql =
+                sum_count_refresh_sql(&state_view, keyed, epoch, changelog, true);
+            let state_ops = context.sql(&state_sql).await?;
+            let state_ops =
+                collapse_update_delta(&self.metadata, &context, state, state_ops).await?;
+            commit_ids.extend(
+                append_dataframe(state, &self.client, state_ops)
+                    .await?
+                    .commit_ids,
+            );
+            self.checkpoint_epoch_states(&record).await?;
+
+            let mv_context = refresh_session();
+            mv_context.register_table("affected", affected.clone().into_view())?;
+            let state_now = self
+                .lookup_source_by_join_keys_null_safe(
+                    &mv_context,
+                    state,
+                    affected.clone(),
+                    &view.group_keys,
+                    &state.primary_keys,
+                    true,
+                )
+                .await?;
+            let state_now =
+                cast_frame_columns(state_now, &state.schema, &view.group_keys)?;
+            mv_context.register_table("state_now", state_now.into_view())?;
+            let old_mv = self
+                .lookup_source_by_join_keys_null_safe(
+                    &mv_context,
+                    &view.mv,
+                    affected,
+                    &view.group_keys,
+                    &view.mv.primary_keys,
+                    true,
+                )
+                .await?;
+            let old_mv = cast_frame_columns(old_mv, &view.mv.schema, &view.group_keys)?;
+            mv_context.register_table("mv", old_mv.into_view())?;
+            let mv_sql = sum_count_having_mv_sql(view, epoch);
+            let frame = mv_context.sql(&mv_sql).await?;
+            let frame =
+                collapse_update_delta(&self.metadata, &mv_context, &view.mv, frame)
+                    .await?;
+            commit_ids.extend(
+                append_dataframe(&view.mv, &self.client, frame)
+                    .await?
+                    .commit_ids,
+            );
+            let mv_versions = output_partition_versions(&self.client, &view.mv).await?;
+            self.mark_epoch_committed(&record, &mv_versions, &commit_ids)
+                .await?;
+            self.advance_cursors(&view.view_id, window.cursors).await?;
+            return Ok(Some(epoch));
+        }
 
         let mut keyed_mv: Option<DataFrame> = None;
         let active_keyed =
@@ -3045,6 +3252,13 @@ impl IvmRuntime {
         let generation = self.metadata.bump_generation(&view.view_id).await?;
         self.metadata.delete_cursors(&view.view_id).await?;
         view.mv.truncate(&self.client).await?;
+        let having_state = if sum_count_having_state_eligible(view) {
+            let state = self.ensure_sum_count_state(view).await?;
+            state.truncate(&self.client).await?;
+            Some(state)
+        } else {
+            None
+        };
 
         let baseline = self.source_baseline(&view.source).await?;
         let mv_versions_before =
@@ -3084,14 +3298,54 @@ impl IvmRuntime {
         )?;
         context.register_table("src", frame.into_view())?;
         let rebuild_keyed = !view.source.primary_keys.is_empty();
-        let frame = context
-            .sql(&sum_count_rebuild_sql(view, rebuild_keyed, epoch))
-            .await?;
-        commit_ids.extend(
-            append_dataframe(&view.mv, &self.client, frame)
-                .await?
-                .commit_ids,
-        );
+        if let Some(state) = &having_state {
+            let state_view = SumCountView {
+                having: None,
+                ..view.clone()
+            };
+            let state_frame = context
+                .sql(&sum_count_rebuild_sql(&state_view, rebuild_keyed, epoch))
+                .await?;
+            commit_ids.extend(
+                append_dataframe(state, &self.client, state_frame)
+                    .await?
+                    .commit_ids,
+            );
+            self.checkpoint_epoch_states(&record).await?;
+            let mv_context = refresh_session();
+            mv_context
+                .register_table("state_src", Arc::new(self.table_provider(state)))?;
+            let columns = view
+                .mv
+                .schema
+                .fields()
+                .iter()
+                .map(|field| field.name().clone())
+                .filter(|name| name != IVM_ROW_KINDS_COLUMN && name != IVM_EPOCH_COLUMN)
+                .map(|name| quote_ident(&name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let having = view.having.as_deref().unwrap_or("true");
+            let sql = format!(
+                "select {columns}, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
+                 from state_src where \"rowKinds\" = 'insert' and ({having})"
+            );
+            let frame = mv_context.sql(&sql).await?;
+            commit_ids.extend(
+                append_dataframe(&view.mv, &self.client, frame)
+                    .await?
+                    .commit_ids,
+            );
+        } else {
+            let frame = context
+                .sql(&sum_count_rebuild_sql(view, rebuild_keyed, epoch))
+                .await?;
+            commit_ids.extend(
+                append_dataframe(&view.mv, &self.client, frame)
+                    .await?
+                    .commit_ids,
+            );
+        }
 
         let mv_versions = output_partition_versions(&self.client, &view.mv).await?;
         self.mark_epoch_committed(&record, &mv_versions, &commit_ids)

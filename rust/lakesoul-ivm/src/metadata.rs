@@ -114,6 +114,11 @@ pub enum StateRole {
     /// per subquery.  Lets a refresh skip the full re-evaluation when the
     /// values provably only shrink the passing set (or did not move).
     RowScalarValues,
+    /// The all-groups accumulator state of a `SUM`/`COUNT` view with a
+    /// `HAVING` predicate.  The MV only keeps groups passing `HAVING`, so the
+    /// state keeps every group's accumulator to update affected groups without
+    /// rescanning the source.
+    SumCountState,
     /// The row-level source state of a multi-aggregate view.  It stores every
     /// current source row keyed by the group keys plus the source primary key,
     /// so an affected group can be recomputed without scanning the source.
@@ -157,6 +162,7 @@ impl StateRole {
         match self {
             StateRole::Mv => "mv",
             StateRole::State => "state",
+            StateRole::SumCountState => "sum_count_state",
             StateRole::RowScalarValues => "row_scalar_values",
             StateRole::MultiAggRows => "multi_agg_rows",
             StateRole::MultiAggPartials => "multi_agg_partials",
@@ -193,6 +199,7 @@ impl StateRole {
         match value {
             "mv" => Ok(StateRole::Mv),
             "state" => Ok(StateRole::State),
+            "sum_count_state" => Ok(StateRole::SumCountState),
             "row_scalar_values" => Ok(StateRole::RowScalarValues),
             "multi_agg_rows" => Ok(StateRole::MultiAggRows),
             "multi_agg_partials" => Ok(StateRole::MultiAggPartials),

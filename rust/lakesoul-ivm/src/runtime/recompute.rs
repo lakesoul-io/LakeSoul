@@ -2908,6 +2908,9 @@ fn lookup_from(parts: &RecomputeParts<'_>) -> String {
         .lookup
         .as_ref()
         .expect("a lookup clause needs the lookup source");
+    if lookup.precomputed {
+        return "lookup".to_string();
+    }
     if !lookup.table.primary_keys.is_empty() {
         format!(
             "lookup where {}{}",
@@ -2998,6 +3001,44 @@ fn recompute_refresh_sql(
     epoch: i64,
     lookup_changed: bool,
 ) -> String {
+    recompute_refresh_sql_with_lookup(parts, epoch, lookup_changed, false)
+}
+
+fn recompute_refresh_sql_with_lookup(
+    parts: &RecomputeParts<'_>,
+    epoch: i64,
+    lookup_changed: bool,
+    precomputed_lookup: bool,
+) -> String {
+    let precomputed;
+    let parts = if precomputed_lookup && let Some(lookup) = parts.lookup.as_ref() {
+        precomputed = RecomputeParts {
+            view_id: parts.view_id,
+            source: parts.source,
+            mv: parts.mv,
+            group_keys: parts.group_keys,
+            group_exprs: parts.group_exprs,
+            aggregate_call: parts.aggregate_call.clone(),
+            column: parts.column.clone(),
+            extra_aggregates: parts.extra_aggregates.clone(),
+            distinct_columns: parts.distinct_columns,
+            lookup: Some(RecomputeLookup {
+                table: lookup.table,
+                aggregate: lookup.aggregate,
+                join_keys: lookup.join_keys,
+                right_keys: lookup.right_keys,
+                column: lookup.column,
+                filter: lookup.filter,
+                decreasing: lookup.decreasing,
+                precomputed: true,
+            }),
+            filter: parts.filter,
+            having: parts.having,
+        };
+        &precomputed
+    } else {
+        parts
+    };
     let keys = quoted_list(parts.group_keys);
     let columns = parts.aggregate_columns().join(", ");
     let agg = &parts.aggregate_call;
@@ -4004,7 +4045,9 @@ impl IvmRuntime {
         // stays exact.  The previous value is persisted in a tiny state
         // table (the MV does not carry the lookup column).
         let mut restricted_mv_frame: Option<DataFrame> = None;
+        let mut incomplete_lookup_batches = None;
         let mut lookup_new_value: Option<f64> = None;
+        let mut precomputed_lookup = false;
         if global_lookup_changed
             && parts.group_exprs.is_empty()
             && index.is_some()
@@ -4014,27 +4057,27 @@ impl IvmRuntime {
                 .is_some_and(|lookup| lookup.decreasing)
         {
             if let Some(lookup) = &parts.lookup {
-                lookup_new_value = match context
-                    .sql(&format!(
-                        "SELECT CAST(({}) AS DOUBLE) AS v FROM lookup",
-                        lookup.aggregate
-                    ))
-                    .await
+                let sql = format!(
+                    "SELECT ({}) AS {} FROM {}",
+                    lookup.aggregate,
+                    quote_ident(lookup.column),
+                    lookup_from(parts)
+                );
+                if let Ok(frame) = context.sql(&sql).await
+                    && let Ok(batches) = frame.collect().await
                 {
-                    Ok(frame) => match frame.collect().await {
-                        Ok(batches) => batches.iter().find_map(|batch| {
-                            batch
-                                .column(0)
-                                .as_any()
-                                .downcast_ref::<Float64Array>()
-                                .and_then(|values| {
-                                    (!values.is_null(0)).then_some(values.value(0))
-                                })
-                        }),
-                        Err(_) => None,
-                    },
-                    Err(_) => None,
-                };
+                    lookup_new_value = batches.iter().find_map(|batch| {
+                        if batch.num_rows() == 0 {
+                            return None;
+                        }
+                        let casted =
+                            arrow::compute::cast(batch.column(0), &DataType::Float64)
+                                .ok()?;
+                        let values = casted.as_any().downcast_ref::<Float64Array>()?;
+                        (!values.is_null(0)).then_some(values.value(0))
+                    });
+                    incomplete_lookup_batches = Some(batches);
+                }
             }
             let old_value = self
                 .read_lookup_state_value(parts.view_id, "lookup")
@@ -4044,6 +4087,13 @@ impl IvmRuntime {
                 .and_then(|text| text.parse::<f64>().ok());
             match (old_value, lookup_new_value) {
                 (Some(old), Some(new)) if new >= old - 1e-9 * (1.0 + old.abs()) => {
+                    if let Some(batches) = incomplete_lookup_batches.take()
+                        && let Ok(frame) = context.read_batches(batches)
+                    {
+                        let _ = context.deregister_table("lookup");
+                        context.register_table("lookup", frame.into_view())?;
+                        precomputed_lookup = true;
+                    }
                     let mv_now = self.current_table_frame(&context, parts.mv)?;
                     let mv_keys = mv_now.clone().select(key_exprs.clone())?.distinct()?;
                     affected = affected.union(mv_keys)?.distinct()?;
@@ -4052,7 +4102,11 @@ impl IvmRuntime {
                 _ => {}
             }
         }
-        let src = if !parts.group_keys.is_empty() && !global_lookup_changed {
+        let restricted_source =
+            precomputed_lookup && restricted_mv_frame.is_some() && index.is_some();
+        let src = if !parts.group_keys.is_empty()
+            && (!global_lookup_changed || restricted_source)
+        {
             if let Some(index) = &index {
                 self.read_recomputed_index_groups(
                     &context,
@@ -4108,7 +4162,12 @@ impl IvmRuntime {
         };
         context.register_table("mv", mv.into_view())?;
         let frame = context
-            .sql(&recompute_refresh_sql(parts, epoch, lookup_changed))
+            .sql(&recompute_refresh_sql_with_lookup(
+                parts,
+                epoch,
+                lookup_changed,
+                precomputed_lookup,
+            ))
             .await?;
         // The plan and its streaming readers are no longer needed: drop the
         // session before the metadata commit so no reader task/pooled
