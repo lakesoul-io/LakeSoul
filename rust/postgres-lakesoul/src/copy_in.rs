@@ -2599,19 +2599,28 @@ where
             return Err(error);
         }
     };
+    let control = crate::transport::transport_control(client);
+    let sent = crate::transport::run_with_cleanup(control.as_deref(), async {
+        client
+            .send(PgWireBackendMessage::CommandComplete(
+                Tag::new("COPY").with_rows(rows).into(),
+            ))
+            .await
+            .map_err(PgWireError::from)
+    })
+    .await;
     if let Some(execution) = state.execution.take() {
-        execution.end_after_send(StatementOutcome::Completed);
+        execution.end_after_send(if sent.is_ok() {
+            StatementOutcome::Completed
+        } else {
+            StatementOutcome::Failed
+        });
         if let Some(connection) = &state.connection {
             connection.cancellation.finish_execution(&execution);
         }
     }
     state.statement_guard = None;
-    client
-        .send(PgWireBackendMessage::CommandComplete(
-            Tag::new("COPY").with_rows(rows).into(),
-        ))
-        .await?;
-    Ok(())
+    sent
 }
 
 /// Discard the open copy after a client `CopyFail`.

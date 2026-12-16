@@ -763,7 +763,9 @@ not implemented.
 
 `--max-connections` / `LAKESOUL_PG_MAX_CONNECTIONS` bounds open sessions, and `--max-queries-per-user` / `--max-concurrent-queries` bound statements per user and server-wide; both admission checks and both slot grants happen under one lock, and `lakesoul_active_queries` plus `lakesoul_admission_rejected_total` expose them. `--max-result-rows`, `--max-result-bytes`, `--max-staged-files-per-transaction` and `--max-staged-bytes-per-transaction` bound results and staged transaction files (`0` means unlimited for these existing limits).
 
-`--server-execution-timeout-ms` / `LAKESOUL_PG_SERVER_EXECUTION_TIMEOUT_MS` (default `0`, unlimited) is a deadline clients cannot relax. Each execution round uses the tighter of this server deadline and the client's `statement_timeout` (including Parse planning and a resumed `Execute`), returns SQLSTATE `57014` when it expires, and releases the portal and statement slot (`server::tests::server_execution_timeout_cannot_be_relaxed_by_client`). A suspended portal still has no independent idle timer, and error/flush delivery after an expired deadline still has no separate transport cleanup deadline; those remain open in `.plans/qplan.md`.
+`--server-execution-timeout-ms` / `LAKESOUL_PG_SERVER_EXECUTION_TIMEOUT_MS` (default `0`, unlimited) is a deadline clients cannot relax. Each execution round uses the tighter of this server deadline and the client's `statement_timeout` (including Parse planning and a resumed `Execute`), returns SQLSTATE `57014` when it expires, and releases the portal and statement slot (`server::tests::server_execution_timeout_cannot_be_relaxed_by_client`).
+
+`--transport-cleanup-timeout-ms` / `LAKESOUL_PG_TRANSPORT_CLEANUP_TIMEOUT_MS` (default `1000`; `0` explicitly disables it) bounds final control responses, error delivery, `ReadyForQuery`, and flushes after execution work ends. The connection loop is owned by this crate (`src/transport.rs`) so it can bound pgwire's error path and drop the socket directly when the cleanup deadline expires, instead of waiting on a graceful close. Expiry records `lakesoul_transport_cleanup_timeout_total` and `lakesoul_forced_closures_total{reason}`, drops the socket and write buffers, and releases the connection and statement permits, portals, and staged files through the existing drop path. The deadline is a separate phase: it does not restart or extend an expired execution deadline, and normal row delivery remains under the execution deadline. It also applies to startup responses, SimpleQuery control responses, extended Bind/Describe/Close/Sync/Flush, and COPY's final `CommandComplete`. Covered by `server::tests::a_blocked_ready_for_query_is_bounded_by_transport_cleanup`, `server::tests::slow_reader_is_force_closed_after_execution_and_cleanup_deadlines`, and transport unit tests. A suspended portal still has no independent idle timer; that and cooperative cancellation limits remain open in `.plans/qplan.md`.
 
 ### Time travel: `lakesoul_table_scan(table, mode, value)`
 
@@ -817,8 +819,9 @@ the bin unit tests in `src/time_travel.rs` and `src/snapshot.rs`,
 ### Transport security: TLS
 
 The listener can terminate TLS itself. `--tls-cert` (PEM chain) and `--tls-key`
-(PEM PKCS#8) are passed to the fork's `ServerOptions`; `--require-tls` refuses
-a startup that did not negotiate TLS with `FATAL 28000`, the `hostssl`
+(PEM PKCS#8) are passed through `ServerOptions` to `src/transport.rs`, which
+builds the same rustls acceptor before accepting connections; `--require-tls`
+refuses a startup that did not negotiate TLS with `FATAL 28000`, the `hostssl`
 equivalent. Plain TLS-offering without the flag keeps the pre-TLS behaviour
 (PostgreSQL `ssl = on` without a `hostssl` rule).
 

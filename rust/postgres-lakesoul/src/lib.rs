@@ -10,9 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
-use datafusion_postgres::{
-    ServerOptions, TcpKeepalive, auth::AuthManager, serve_with_handlers,
-};
+use datafusion_postgres::{ServerOptions, TcpKeepalive, auth::AuthManager};
 use futures::future::BoxFuture;
 use lakesoul_common::misc::JiffTime;
 use lakesoul_datafusion::cli::{CoreArgs, DistributedArgs, IvmArgs};
@@ -83,6 +81,7 @@ mod temp_table;
 mod time_travel;
 mod transaction;
 mod transaction_settings;
+mod transport;
 mod truncate;
 mod update;
 mod update_from;
@@ -264,6 +263,16 @@ struct Cli {
         default_value_t = 0
     )]
     server_execution_timeout_ms: u64,
+
+    /// Deadline in milliseconds for final control responses, error delivery
+    /// and flush. Expiry destroys the connection and its buffers directly.
+    /// 0 disables the cleanup deadline explicitly; the default is finite.
+    #[clap(
+        long,
+        env = "LAKESOUL_PG_TRANSPORT_CLEANUP_TIMEOUT_MS",
+        default_value_t = 1000
+    )]
+    transport_cleanup_timeout_ms: u64,
 
     /// Maximum number of rows a statement may return, 0 for unlimited
     #[clap(long, env = "LAKESOUL_PG_MAX_RESULT_ROWS", default_value_t = 0)]
@@ -574,6 +583,7 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
     cancel::register_query_metrics();
     jobs::register_metrics();
     limits::register_limit_metrics();
+    transport::register_transport_metrics();
     transaction::register_metrics();
     alter::register_metrics();
     auth::register_metrics();
@@ -790,7 +800,7 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
     }
 
     info!(
-        "start serving on {}:{} (max_connections={}, max_queries_per_user={}, max_concurrent_queries={}, max_result_rows={}, max_result_bytes={}, server_execution_timeout_ms={}, max_staged_files_per_transaction={}, max_staged_bytes_per_transaction={}, max_jobs={})",
+        "start serving on {}:{} (max_connections={}, max_queries_per_user={}, max_concurrent_queries={}, max_result_rows={}, max_result_bytes={}, server_execution_timeout_ms={}, transport_cleanup_timeout_ms={}, max_staged_files_per_transaction={}, max_staged_bytes_per_transaction={}, max_jobs={})",
         cli.bind,
         cli.port,
         cli.max_connections,
@@ -799,6 +809,7 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
         cli.max_result_rows,
         cli.max_result_bytes,
         cli.server_execution_timeout_ms,
+        cli.transport_cleanup_timeout_ms,
         cli.max_staged_files_per_transaction,
         cli.max_staged_bytes_per_transaction,
         cli.max_jobs
@@ -822,6 +833,7 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
         max_result_rows: cli.max_result_rows,
         max_result_bytes: cli.max_result_bytes,
         server_execution_timeout_ms: cli.server_execution_timeout_ms,
+        transport_cleanup_timeout_ms: cli.transport_cleanup_timeout_ms,
         max_staged_files_per_transaction: cli.max_staged_files_per_transaction,
         max_staged_bytes_per_transaction: cli.max_staged_bytes_per_transaction,
     };
@@ -856,9 +868,10 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
         }
     };
 
+    let cleanup_timeout = limits.transport_cleanup_timeout();
     let handlers = Arc::new(LakeSoulHandlers::new(Arc::clone(&session_factory), limits));
     let server_result = tokio::select! {
-        result = serve_with_handlers(handlers, &server_opts) => Some(result),
+        result = transport::serve(handlers, &server_opts, cleanup_timeout) => Some(result),
         _ = shutdown_signal() => None,
     };
     // Children are separate processes. Stop them before this supervisor exits;
@@ -1162,6 +1175,7 @@ mod cli_probe_tests {
             "distributed_workers": cli.distributed.distributed_workers,
             "max_concurrent_queries": cli.max_concurrent_queries,
             "server_execution_timeout_ms": cli.server_execution_timeout_ms,
+            "transport_cleanup_timeout_ms": cli.transport_cleanup_timeout_ms,
             "tcp_keepalive_idle_secs": cli.tcp_keepalive_idle_secs,
             "tcp_keepalive_interval_secs": cli.tcp_keepalive_interval_secs,
             "tcp_keepalive_retries": cli.tcp_keepalive_retries,
@@ -1419,6 +1433,7 @@ mod cli_probe_tests {
         assert_eq!(defaults["max_connections"], 0);
         assert_eq!(defaults["max_concurrent_queries"], 0);
         assert_eq!(defaults["server_execution_timeout_ms"], 0);
+        assert_eq!(defaults["transport_cleanup_timeout_ms"], 1000);
         assert_eq!(defaults["tcp_keepalive_idle_secs"], 60);
         assert_eq!(defaults["tcp_keepalive_interval_secs"], 10);
         assert_eq!(defaults["tcp_keepalive_retries"], 6);
@@ -1430,6 +1445,7 @@ mod cli_probe_tests {
                 ("LAKESOUL_PG_MAX_CONNECTIONS", "64"),
                 ("LAKESOUL_PG_MAX_CONCURRENT_QUERIES", "32"),
                 ("LAKESOUL_PG_SERVER_EXECUTION_TIMEOUT_MS", "5000"),
+                ("LAKESOUL_PG_TRANSPORT_CLEANUP_TIMEOUT_MS", "250"),
                 ("LAKESOUL_PG_TCP_KEEPALIVE_IDLE_SECS", "0"),
             ],
             &[],
@@ -1439,6 +1455,7 @@ mod cli_probe_tests {
         assert_eq!(via_env["max_connections"], 64);
         assert_eq!(via_env["max_concurrent_queries"], 32);
         assert_eq!(via_env["server_execution_timeout_ms"], 5000);
+        assert_eq!(via_env["transport_cleanup_timeout_ms"], 250);
         assert_eq!(via_env["tcp_keepalive_idle_secs"], 0);
 
         // Explicitly passed values that equal the defaults still beat env.

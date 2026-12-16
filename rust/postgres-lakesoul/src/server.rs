@@ -50,7 +50,7 @@ use pgwire::api::{
 };
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::extendedquery::{
-    Bind, Close, Execute, Parse, Sync as PgSync, TARGET_TYPE_BYTE_PORTAL,
+    Bind, Close, Describe, Execute, Flush, Parse, Sync as PgSync, TARGET_TYPE_BYTE_PORTAL,
 };
 use pgwire::messages::response::{EmptyQueryResponse, ReadyForQuery, TransactionStatus};
 use pgwire::messages::simplequery::Query;
@@ -71,6 +71,7 @@ use crate::session::{PgSession, PgSessionFactory, SessionIdentity, SessionSettin
 use crate::session_settings::{
     SessionDefaults, SettingsGeneration, initialize_client_metadata,
 };
+use crate::transport::{run_with_cleanup, transport_control};
 
 /// Drops the response a failed `Execute` would otherwise leave in its portal,
 /// and the statement registered for that portal.
@@ -490,11 +491,16 @@ impl LakeSoulQueryRouter {
                 .map(|batch| (batch.statements, batch.has_transaction_control))
                 .unwrap_or_else(|| (vec![query_text], false));
             if statements.is_empty() {
-                client
-                    .feed(PgWireBackendMessage::EmptyQueryResponse(
-                        EmptyQueryResponse::new(),
-                    ))
-                    .await?;
+                let control = transport_control(client);
+                run_with_cleanup(control.as_deref(), async {
+                    client
+                        .feed(PgWireBackendMessage::EmptyQueryResponse(
+                            EmptyQueryResponse::new(),
+                        ))
+                        .await
+                        .map_err(PgWireError::from)
+                })
+                .await?;
             }
             // A batch PostgreSQL would run in an implicit transaction cannot
             // contain DDL: the metadata commit cannot be rolled back by the
@@ -522,11 +528,16 @@ impl LakeSoulQueryRouter {
                     return Err(crate::transaction_settings::refuse_set_local_in_batch());
                 }
                 if is_empty_query(&statement) {
-                    client
-                        .feed(PgWireBackendMessage::EmptyQueryResponse(
-                            EmptyQueryResponse::new(),
-                        ))
-                        .await?;
+                    let control = transport_control(client);
+                    run_with_cleanup(control.as_deref(), async {
+                        client
+                            .feed(PgWireBackendMessage::EmptyQueryResponse(
+                                EmptyQueryResponse::new(),
+                            ))
+                            .await
+                            .map_err(PgWireError::from)
+                    })
+                    .await?;
                     continue;
                 }
                 let execution = match pending.take() {
@@ -702,7 +713,12 @@ impl LakeSoulQueryRouter {
         }
 
         client.set_state(PgWireConnectionState::ReadyForQuery);
-        send_ready_for_query(client, transaction_status).await?;
+        let control = transport_control(client);
+        run_with_cleanup(
+            control.as_deref(),
+            send_ready_for_query(client, transaction_status),
+        )
+        .await?;
         Ok(())
     }
 }
@@ -1007,31 +1023,51 @@ impl LakeSoulStartupHandler {
             .insert::<Arc<ConnectionHandle>>(handle);
         client.session_extensions().insert::<ConnectionGuard>(guard);
 
-        client
-            .feed(PgWireBackendMessage::Authentication(Authentication::Ok))
-            .await?;
+        let control = transport_control(client);
+        run_with_cleanup(control.as_deref(), async {
+            client
+                .feed(PgWireBackendMessage::Authentication(Authentication::Ok))
+                .await
+                .map_err(PgWireError::from)
+        })
+        .await?;
         if let Some(parameters) = server_parameter_provider().server_parameters(client) {
             for (name, value) in parameters {
-                client
-                    .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
-                        name, value,
-                    )))
-                    .await?;
+                let control = transport_control(client);
+                run_with_cleanup(control.as_deref(), async {
+                    client
+                        .feed(PgWireBackendMessage::ParameterStatus(
+                            ParameterStatus::new(name, value),
+                        ))
+                        .await
+                        .map_err(PgWireError::from)
+                })
+                .await?;
             }
         }
-        client
-            .feed(PgWireBackendMessage::BackendKeyData(BackendKeyData::new(
-                pid, secret_key,
-            )))
-            .await?;
+        let control = transport_control(client);
+        run_with_cleanup(control.as_deref(), async {
+            client
+                .feed(PgWireBackendMessage::BackendKeyData(BackendKeyData::new(
+                    pid, secret_key,
+                )))
+                .await
+                .map_err(PgWireError::from)
+        })
+        .await?;
 
         self.establish_session(client, access).await?;
 
-        client
-            .send(PgWireBackendMessage::ReadyForQuery(ReadyForQuery::new(
-                TransactionStatus::Idle,
-            )))
-            .await?;
+        let control = transport_control(client);
+        run_with_cleanup(control.as_deref(), async {
+            client
+                .send(PgWireBackendMessage::ReadyForQuery(ReadyForQuery::new(
+                    TransactionStatus::Idle,
+                )))
+                .await
+                .map_err(PgWireError::from)
+        })
+        .await?;
         client.set_state(PgWireConnectionState::ReadyForQuery);
         Ok(())
     }
@@ -1149,12 +1185,17 @@ impl LakeSoulStartupHandler {
         // session was actually created with, and report the real time zone:
         // pgwire's own startup `ParameterStatus` is a fixed `Etc/UTC`.
         let time_zone = initialize_client_metadata(&session, client.metadata_mut());
-        client
-            .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
-                "TimeZone".to_string(),
-                time_zone,
-            )))
-            .await?;
+        let control = transport_control(client);
+        run_with_cleanup(control.as_deref(), async {
+            client
+                .feed(PgWireBackendMessage::ParameterStatus(ParameterStatus::new(
+                    "TimeZone".to_string(),
+                    time_zone,
+                )))
+                .await
+                .map_err(PgWireError::from)
+        })
+        .await?;
         let defaults = SessionDefaults::capture(
             &session.context,
             client.metadata(),
@@ -1209,16 +1250,26 @@ impl StartupHandler for LakeSoulStartupHandler {
     {
         match message {
             PgWireFrontendMessage::Startup(ref startup) => {
-                protocol_negotiation(client, startup).await?;
+                let control = transport_control(client);
+                run_with_cleanup(
+                    control.as_deref(),
+                    protocol_negotiation(client, startup),
+                )
+                .await?;
                 reject_plaintext_startup(client, self.session_factory.auth())?;
                 save_startup_parameters_to_metadata(client, startup);
                 if self.session_factory.auth().jwt.is_some() {
                     client.set_state(PgWireConnectionState::AuthenticationInProgress);
-                    client
-                        .send(PgWireBackendMessage::Authentication(
-                            Authentication::CleartextPassword,
-                        ))
-                        .await?;
+                    let control = transport_control(client);
+                    run_with_cleanup(control.as_deref(), async {
+                        client
+                            .send(PgWireBackendMessage::Authentication(
+                                Authentication::CleartextPassword,
+                            ))
+                            .await
+                            .map_err(PgWireError::from)
+                    })
+                    .await?;
                 } else {
                     self.complete_startup(client, None).await?;
                 }
@@ -1921,10 +1972,14 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             .portal_name
             .clone()
             .unwrap_or_else(|| DEFAULT_NAME.to_string());
-        let result = <DfSessionService as ExtendedQueryHandler>::on_bind(
-            state.service.as_ref(),
-            client,
-            message,
+        let control = transport_control(client);
+        let result = run_with_cleanup(
+            control.as_deref(),
+            <DfSessionService as ExtendedQueryHandler>::on_bind(
+                state.service.as_ref(),
+                client,
+                message,
+            ),
         )
         .await;
         // Forgotten only once the binding replaced the portal: a `Bind` that
@@ -2103,10 +2158,14 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
                 state.cancellation.forget_statement(name)
             }
         }
-        <DfSessionService as ExtendedQueryHandler>::on_close(
-            state.service.as_ref(),
-            client,
-            message,
+        let control = transport_control(client);
+        run_with_cleanup(
+            control.as_deref(),
+            <DfSessionService as ExtendedQueryHandler>::on_close(
+                state.service.as_ref(),
+                client,
+                message,
+            ),
         )
         .await
     }
@@ -2127,10 +2186,58 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
     {
         let state = connection_session(client)?;
         state.cancellation.forget_portal(DEFAULT_NAME);
-        <DfSessionService as ExtendedQueryHandler>::on_sync(
-            state.service.as_ref(),
-            client,
-            message,
+        let control = transport_control(client);
+        run_with_cleanup(
+            control.as_deref(),
+            <DfSessionService as ExtendedQueryHandler>::on_sync(
+                state.service.as_ref(),
+                client,
+                message,
+            ),
+        )
+        .await
+    }
+
+    async fn on_describe<C>(&self, client: &mut C, message: Describe) -> PgWireResult<()>
+    where
+        C: ClientInfo
+            + ClientPortalStore
+            + Sink<PgWireBackendMessage>
+            + Unpin
+            + Send
+            + Sync,
+        C::PortalStore: PortalStore<Statement = Self::Statement>,
+        C::Error: std::fmt::Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let state = connection_session(client)?;
+        let control = transport_control(client);
+        run_with_cleanup(
+            control.as_deref(),
+            <DfSessionService as ExtendedQueryHandler>::on_describe(
+                state.service.as_ref(),
+                client,
+                message,
+            ),
+        )
+        .await
+    }
+
+    async fn on_flush<C>(&self, client: &mut C, message: Flush) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: std::fmt::Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let state = connection_session(client)?;
+        let control = transport_control(client);
+        run_with_cleanup(
+            control.as_deref(),
+            <DfSessionService as ExtendedQueryHandler>::on_flush(
+                state.service.as_ref(),
+                client,
+                message,
+            ),
         )
         .await
     }

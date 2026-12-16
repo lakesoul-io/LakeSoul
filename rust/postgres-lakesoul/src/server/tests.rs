@@ -4607,3 +4607,256 @@ fn a_disabled_feature_refuses_only_its_own_ddl() {
     assert!(federation.refuse::<()>(&select).is_none());
     assert!(subscriptions.refuse::<()>(&select).is_none());
 }
+
+/// A `MockClient` whose flushes never complete, modelling a client that has
+/// stopped reading once the socket send buffer is full.
+struct StalledFlushClient {
+    inner: MockClient,
+}
+
+impl ClientInfo for StalledFlushClient {
+    fn socket_addr(&self) -> std::net::SocketAddr {
+        self.inner.socket_addr()
+    }
+
+    fn is_secure(&self) -> bool {
+        self.inner.is_secure()
+    }
+
+    fn protocol_version(&self) -> ProtocolVersion {
+        self.inner.protocol_version()
+    }
+
+    fn set_protocol_version(&mut self, version: ProtocolVersion) {
+        self.inner.set_protocol_version(version);
+    }
+
+    fn pid_and_secret_key(&self) -> (i32, SecretKey) {
+        self.inner.pid_and_secret_key()
+    }
+
+    fn set_pid_and_secret_key(&mut self, pid: i32, secret_key: SecretKey) {
+        self.inner.set_pid_and_secret_key(pid, secret_key);
+    }
+
+    fn state(&self) -> PgWireConnectionState {
+        self.inner.state()
+    }
+
+    fn set_state(&mut self, new_state: PgWireConnectionState) {
+        self.inner.set_state(new_state);
+    }
+
+    fn transaction_status(&self) -> TransactionStatus {
+        self.inner.transaction_status()
+    }
+
+    fn set_transaction_status(&mut self, new_status: TransactionStatus) {
+        self.inner.set_transaction_status(new_status);
+    }
+
+    fn metadata(&self) -> &HashMap<String, String> {
+        self.inner.metadata()
+    }
+
+    fn metadata_mut(&mut self) -> &mut HashMap<String, String> {
+        self.inner.metadata_mut()
+    }
+
+    fn session_extensions(&self) -> &SessionExtensions {
+        self.inner.session_extensions()
+    }
+
+    fn sni_server_name(&self) -> Option<&str> {
+        self.inner.sni_server_name()
+    }
+
+    fn client_certificates<'a>(&self) -> Option<&[rustls_pki_types::CertificateDer<'a>]> {
+        self.inner.client_certificates()
+    }
+}
+
+impl ClientPortalStore for StalledFlushClient {
+    type PortalStore = <MockClient as ClientPortalStore>::PortalStore;
+
+    fn portal_store(&self) -> &Self::PortalStore {
+        self.inner.portal_store()
+    }
+}
+
+impl Sink<PgWireBackendMessage> for StalledFlushClient {
+    type Error = std::io::Error;
+
+    fn poll_ready(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut self.get_mut().inner).poll_ready(cx)
+    }
+
+    fn start_send(
+        self: Pin<&mut Self>,
+        item: PgWireBackendMessage,
+    ) -> Result<(), Self::Error> {
+        Pin::new(&mut self.get_mut().inner).start_send(item)
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        Poll::Pending
+    }
+
+    fn poll_close(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        Poll::Pending
+    }
+}
+
+/// A final `ReadyForQuery` flush that the client stops reading must be bounded
+/// by the transport cleanup deadline, not by the execution deadline (which
+/// already ended when the statement completed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocked_ready_for_query_is_bounded_by_transport_cleanup() {
+    let factory = test_factory().await;
+    let mut inner = MockClient::new();
+    let _state = attach_session(&factory, &mut inner, "user_a").await;
+    inner
+        .session_extensions()
+        .insert(crate::transport::TransportControl::new(Some(
+            std::time::Duration::from_millis(20),
+        )));
+    let control = inner
+        .session_extensions()
+        .get::<crate::transport::TransportControl>()
+        .expect("transport control");
+    let mut client = StalledFlushClient { inner };
+    let router = LakeSoulQueryRouter::new();
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        <LakeSoulQueryRouter as SimpleQueryHandler>::on_query(
+            &router,
+            &mut client,
+            Query::new("select 1".to_string()),
+        ),
+    )
+    .await
+    .expect("the blocked final response must not hang");
+    let error = result.expect_err("a blocked ReadyForQuery must fail");
+    assert!(matches!(error, PgWireError::IoError(_)), "{error:?}");
+    assert!(control.cleanup_timed_out());
+    assert!(control.force_close_requested());
+}
+
+fn startup_packet(user: &str, database: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&196_608u32.to_be_bytes());
+    for (name, value) in [("user", user), ("database", database)] {
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(value.as_bytes());
+        body.push(0);
+    }
+    body.push(0);
+    let mut packet = Vec::with_capacity(body.len() + 4);
+    packet.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+    packet.extend_from_slice(&body);
+    packet
+}
+
+async fn read_until_ready(stream: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    loop {
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).await?;
+        let length = u32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; length.saturating_sub(4)];
+        stream.read_exact(&mut body).await?;
+        if header[0] == b'Z' {
+            return Ok(());
+        }
+    }
+}
+
+/// A client that never reads after sending a large query must not keep the
+/// connection, its statement slot, or its buffers alive once the execution
+/// deadline expires and the error response cannot be flushed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_reader_is_force_closed_after_execution_and_cleanup_deadlines() {
+    use tokio::io::AsyncWriteExt;
+
+    let factory = test_factory().await;
+    let limits = crate::limits::Limits {
+        max_connections: 4,
+        max_queries_per_user: 4,
+        max_concurrent_queries: 4,
+        server_execution_timeout_ms: 200,
+        transport_cleanup_timeout_ms: 100,
+        ..crate::limits::Limits::default()
+    };
+    let server_limits = crate::limits::ServerLimits::new(limits);
+    let cleanup = server_limits.transport_cleanup_timeout();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind test listener");
+    let addr = listener.local_addr().expect("listener address");
+    let handlers = Arc::new(super::LakeSoulHandlers::new(
+        Arc::clone(&factory),
+        Arc::clone(&server_limits),
+    ));
+    let server = tokio::spawn(crate::transport::serve_listener(
+        listener, handlers, None, None, cleanup,
+    ));
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    stream.set_nodelay(true).expect("nodelay");
+    stream
+        .write_all(&startup_packet("user_a", "default"))
+        .await
+        .expect("startup");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        read_until_ready(&mut stream),
+    )
+    .await
+    .expect("startup must finish promptly")
+    .expect("startup response");
+    assert_eq!(server_limits.state().connection_count(), 1);
+
+    let sql = "SELECT repeat('x', 4096) FROM generate_series(1, 100000)";
+    let mut message = Vec::with_capacity(sql.len() + 6);
+    message.push(b'Q');
+    message.extend_from_slice(&((sql.len() + 5) as u32).to_be_bytes());
+    message.extend_from_slice(sql.as_bytes());
+    message.push(0);
+    stream.write_all(&message).await.expect("send query");
+    // Do not read: the result fills the socket, the execution deadline fires,
+    // and the error response cannot be flushed. The cleanup deadline must then
+    // destroy the connection.
+    let started = std::time::Instant::now();
+    loop {
+        if server_limits.state().connection_count() == 0
+            && server_limits.state().total_query_count() == 0
+        {
+            break;
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "connection or statement slot was not released: connections={}, statements={}",
+            server_limits.state().connection_count(),
+            server_limits.state().total_query_count()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "forced close took {:?}",
+        started.elapsed()
+    );
+    server.abort();
+    drop(stream);
+}

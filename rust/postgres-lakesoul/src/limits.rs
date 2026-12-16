@@ -51,6 +51,10 @@ pub struct Limits {
     /// Unlike the client `statement_timeout`, clients cannot relax it; the
     /// effective deadline is always the tighter of the two.
     pub server_execution_timeout_ms: u64,
+    /// Deadline for final control responses, error delivery and flush, in
+    /// milliseconds. Zero disables the deadline explicitly; the production
+    /// default is finite. Expiry destroys the connection and its buffers.
+    pub transport_cleanup_timeout_ms: u64,
     /// Files one transaction block may stage before `COMMIT`, 0 for unlimited.
     ///
     /// A staged block holds unreferenced Parquet files and the metadata commit
@@ -73,6 +77,7 @@ impl Default for Limits {
             max_result_rows: 0,
             max_result_bytes: 0,
             server_execution_timeout_ms: 0,
+            transport_cleanup_timeout_ms: 0,
         }
     }
 }
@@ -90,6 +95,7 @@ impl Limits {
             max_result_rows: 0,
             max_result_bytes: 0,
             server_execution_timeout_ms: 0,
+            transport_cleanup_timeout_ms: 0,
         }
     }
 
@@ -359,6 +365,12 @@ impl ServerLimits {
         })
     }
 
+    /// The transport cleanup deadline, when configured.
+    pub fn transport_cleanup_timeout(&self) -> Option<Duration> {
+        (self.limits.transport_cleanup_timeout_ms > 0)
+            .then(|| Duration::from_millis(self.limits.transport_cleanup_timeout_ms))
+    }
+
     /// The deadline one execution round must respect: the tighter of the
     /// client's `statement_timeout` and the server-owned deadline (when one is
     /// configured). `None` means neither bound is active.
@@ -484,6 +496,7 @@ mod tests {
             max_result_rows: max_rows,
             max_result_bytes: 0,
             server_execution_timeout_ms: 0,
+            transport_cleanup_timeout_ms: 0,
         })
     }
 
