@@ -20,8 +20,10 @@ from lsbench.strict_tpch import (
     QuerySpec,
     judge,
     main,
+    parser,
     positive_float,
     render_scale,
+    resolve_paths,
     select_queries,
     summarize,
 )
@@ -39,6 +41,15 @@ class StrictInputTests(unittest.TestCase):
             render_scale("SELECT '{{OTHER}}'", "0.1")
         with self.assertRaises(ValueError):
             render_scale("SELECT {{SF}}", "NaN")
+
+    def test_sf100_uses_generated_answers_and_scales_q11(self):
+        args = parser().parse_args(
+            ["--port", "5433", "--database", "tpch_sf100", "--scale", "100"]
+        )
+        queries, answers = resolve_paths(args)
+        self.assertEqual(answers, queries.parent / "answers" / "sf100")
+        sql = (queries / "q11.sql").read_text(encoding="utf-8")
+        self.assertIn("0.0001 / 100.0", render_scale(sql, args.scale))
 
     def test_selection_rejects_duplicates_and_unknown_names(self):
         with self.assertRaises(ValueError):

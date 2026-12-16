@@ -8,12 +8,13 @@ TPC-H results.
 | Path | Purpose |
 |---|---|
 | `driver/` | `lsbench`, a stdlib-only async PG-wire driver (see `driver/README.md`) |
-| `workloads/tpch/` | q01–q22 with `{{SF}}` placeholders, answers for sf0.1/sf1/sf10 |
+| `workloads/tpch/` | q01–q22 with `{{SF}}` placeholders, checked-in answers for SF0.1/SF1/SF10 and [on-demand SF100 answers](workloads/tpch/README.md#sf100-on-demand) |
 | `workloads/mixes/` | load mixes: `short`, `cpu`, `mem`, `mixed` (paths relative to the mix file) |
 | `datagen/tpch.sh` | tpchgen → `lakesoul-console` loader (`LAYOUT=pk|pkmonth|nopk`, `SCHEMA`, `BUCKETS`, `CHUNKS`) |
 | `k8s/base` | patches over `../k8s` overlay: Recreate strategy, bench image |
 | `k8s/profiles/{small,medium,throttled}` | coordinator/worker requests and limits |
 | `k8s/profiles/pgwire` | 4 cores / 8 GiB Guaranteed coordinator and workers with 40Gi scratch PVCs, one per `Type=compute` node, apart from bench and observability Pods (single node vs PG-wire comparison) |
+| `k8s/profiles/pgwire-6c12g` | `pgwire` placement and scratch PVCs with 6 cores / 12 GiB per coordinator and worker |
 | `k8s/profiles/pgwire-single` | `pgwire` with discovery disabled and the conflicting Kubernetes service/namespace settings removed; use with `--workers 0`. Set `DATAFUSION_EXECUTION_TARGET_PARTITIONS=4` to match the distributed sessions' partition count. |
 | `k8s/profiles/{large,xl}` | definitions only (no cluster capacity) |
 | `k8s/components/sampler` | sidecar sampling cgroup v1 and `/proc` once per second |
@@ -27,8 +28,10 @@ TPC-H results.
 
 ## Requirements
 
-- `kubectl` context `external`, namespace `lakesoul`, with `lakesoul-secrets`
-  and `lakesoul-config` created out of band (see `../k8s/README.md`).
+- An active `kubectl` context pointing to the benchmark cluster, namespace
+  `lakesoul`, with the `lakesoul-secrets` and `lakesoul-registry` Secrets
+  created out of band (see `../k8s/README.md`; `lakesoul-config` is managed by
+  `../k8s/base/configmap.yaml`).
 - Observability requires the `lakesoul-grafana` Secret with an `admin-password` key; create it using the command in `../k8s/README.md`. `deploy` waits for Grafana as well as the query service, Prometheus and Tempo.
 - Service and bench images pushed under new tags (never overwrite `:dev`):
 
@@ -40,6 +43,23 @@ TPC-H results.
   ```
 
   Record every tag and digest in `results/images.json`.
+
+### SF100 driver image
+
+The default Git-based Nix build omits ignored answers. For SF100, first
+[generate the answers](workloads/tpch/README.md#sf100-on-demand) and load
+`lakesoul-bench:dev` as above. From the repository root, add only the answers
+as a separate layer before tagging and pushing the image:
+
+```sh
+docker build -t lakesoul-bench:sf100 -f - rust/postgres-lakesoul/benchmark/workloads/tpch/answers/sf100 <<'EOF'
+FROM lakesoul-bench:dev
+COPY q*.csv /bench/workloads/tpch/answers/sf100/
+EOF
+```
+
+Use the new image tag for the driver Job with `--sf 100` and
+`--answers /bench/workloads/tpch/answers/sf100`. Load the SF100 dataset separately.
 
 ## Workflow
 

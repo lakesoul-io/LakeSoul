@@ -57,7 +57,7 @@ All values remain the same at every scale except Q11's scale-adjusted fraction.
 
 ## Reference format and LakeSoul types
 
-`answers/sf1/qNN.csv` and `answers/sf0.1/qNN.csv` are UTF-8 RFC4180 CSVs with a header, comma separators, CRLF record separators, standard double-quote escaping, and NULL as an empty field. Decimal values retain the precision and scale of DuckDB's returned `decimal.Decimal`; floating-point values use Python's full round-trip representation. There is no display rounding. Dates are ISO `YYYY-MM-DD`.
+`answers/sf<scale>/qNN.csv` files are UTF-8 RFC4180 CSVs with a header, comma separators, CRLF record separators, standard double-quote escaping, and NULL as an empty field. Decimal values retain the precision and scale of DuckDB's returned `decimal.Decimal`; floating-point values use Python's full round-trip representation. There is no display rounding. Dates are ISO `YYYY-MM-DD`.
 
 The TPC-H schemas in [`../../../test_tables.sh`](../../../test_tables.sh) use:
 
@@ -88,9 +88,25 @@ For each scale, the generator invokes `uvx --from tpchgen-cli==3.0.0 tpchgen-cli
 
 Verification compares ordered result rows and column positions. Numeric tolerance is applied to typed DataFusion values versus the CSV's decimal strings. All queries are attempted even if one fails, and any mismatch exits nonzero. An engine or platform can vary floating-point low bits without invalidating the specified tolerance; byte-identical CSV regeneration is not the correctness criterion.
 
+### SF100 on demand
+
+From the repository root, generate only the 22 SF100 reference files:
+
+```sh
+uv run --script rust/postgres-lakesoul/benchmark/workloads/tpch/gen_answers.py --scales 100
+```
+
+The generator uses tpchgen-rs data and DuckDB, not DuckDB's `dbgen`. Set
+`TMPDIR` to a filesystem with room for the temporary Parquet data and DuckDB
+spill files. The output directory `answers/sf100/` is ignored by Git. The
+command does not regenerate SF0.1, SF1 or SF10, or load data into LakeSoul.
+
+The local strict driver selects this directory with `--scale 100`. For a
+cluster run, [include the answers in the driver image](../../README.md#sf100-driver-image).
+
 ### Recorded verification
 
-The first command above was run on 2026-10-16 with tpchgen-cli 3.0.0, DuckDB 1.5.6, and DataFusion 55.0.0. It generated **22 CSVs at each of SF0.1, SF1, and SF10 (66 total)**. DataFusion verification over the normalized tpchgen-rs SF0.1 data reported:
+The `--verify-datafusion` command with the default scales was run on 2026-10-16 with tpchgen-cli 3.0.0, DuckDB 1.5.6, and DataFusion 55.0.0. It generated **22 CSVs at each of SF0.1, SF1, and SF10 (66 total)**. DataFusion verification over the normalized tpchgen-rs SF0.1 data reported:
 
 ```text
 DataFusion SF0.1: 22/22 queries matched (abs<=0.01 OR rel<=1e-6)

@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+# 6 cores / 12 GiB Guaranteed coordinator and workers (max integer fit on
+# 8C/16G c9.2xlarge.2 compute nodes), inheriting pgwire placement and 40Gi PVCs.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../pgwire
+patches:
+  - path: resources.yaml
