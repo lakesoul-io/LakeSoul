@@ -54,7 +54,7 @@ Python 的 `search` / `search_batch`、DataFusion SQL 的 `array_distance` / `in
 
 ![索引大小对比：四个数据集、四种方法；LakeSoul 与 FAISS 同量级](./img/lakesoul-bench-10-index-size-zh.svg)
 
-*图 3：构建后的索引大小；对数坐标。LakeSoul 索引为 FAISS IVFPQ 的 0.66–1.08 倍，比 pgvector IVFFlat 小 2.6–4.6 倍，比 HNSW 小 4.4–9.0 倍。*
+*图 3：构建后的索引大小；对数坐标。LakeSoul 索引为 FAISS IVFPQ 的 0.93–1.52 倍（仅 GIST 上更小），比 pgvector IVFFlat 小 2.6–4.6 倍，比 HNSW 小 4.4–9.0 倍。*
 
 构建时间在四个数据集上都是 LakeSoul 最短：**2.4–49.5 s**，比最快基线快 3.2–8.1 倍、比 HNSW 快 46.8–100.9 倍。索引体积 **151.7–1503.8 MiB**，与 FAISS 高 m 配置同量级，远小于 pgvector float32 索引；FAISS 在 SIFT/GloVe/Deep 上略小，是因为高 m 接近逐维标量量化，低 m 时 recall 会下降。
 

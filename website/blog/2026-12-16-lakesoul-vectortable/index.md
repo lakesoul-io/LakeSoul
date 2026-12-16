@@ -58,7 +58,7 @@ This section compares LakeSoul VectorTable, pgvector IVFFlat, pgvector HNSW and 
 
 ![Index size across four datasets and four methods; LakeSoul is close to FAISS](./img/lakesoul-bench-02-index-size.svg)
 
-*Figure 3: Index size after build; log scale. LakeSoul's index is 0.66–1.08× FAISS IVFPQ, 2.6–4.6× smaller than pgvector IVFFlat, and 4.4–9.0× smaller than HNSW.*
+*Figure 3: Index size after build; log scale. LakeSoul's index is 0.93–1.52× FAISS IVFPQ (smaller only on GIST), 2.6–4.6× smaller than pgvector IVFFlat, and 4.4–9.0× smaller than HNSW.*
 
 LakeSoul has the shortest build time on all four datasets — **2.4–49.5 s**, 3.2–8.1× faster than the fastest baseline and 46.8–100.9× faster than HNSW. Its index is **151.7–1503.8 MiB**, on par with FAISS's high-`m` configuration and far below pgvector's float32 index; FAISS is slightly smaller on SIFT/GloVe/Deep because high `m` approaches per-dimension scalar quantization, while lower `m` costs recall.
 
