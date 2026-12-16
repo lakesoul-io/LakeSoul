@@ -206,7 +206,7 @@ async fn update_scenarios(h: &Harness) -> Result<()> {
     cdc_update_failures_publish_nothing(h).await?;
     cdc_update_column_named_like_the_version_column(h).await?;
     refused_updates_change_nothing(h).await?;
-    batch_with_leading_read_never_runs_the_update(h).await?;
+    batch_with_leading_read_rolls_back_on_later_error(h).await?;
     prepared_update_after_drop_and_recreate(h).await?;
     Ok(())
 }
@@ -1806,11 +1806,11 @@ async fn refused_updates_change_nothing(h: &Harness) -> Result<()> {
 
     let error = h
         .lake
-        .simple_query("UPDATE update_counters SET n = -1 WHERE id = 1; SELECT 1")
+        .simple_query("UPDATE update_counters SET n = -1 WHERE id = 1; SELECT * FROM missing_rollback_target")
         .await
-        .expect_err("UPDATE in a simple-query batch must be refused");
-    ensure_sqlstate(&error, FEATURE_NOT_SUPPORTED, "simple-query batch")?;
-    ensure_connection_usable(h, "simple-query batch").await?;
+        .expect_err("a later error in a simple-query batch must roll back its UPDATE");
+    ensure_sqlstate(&error, "42P01", "simple-query batch rollback")?;
+    ensure_connection_usable(h, "simple-query batch rollback").await?;
 
     let after = h.authoritative_snapshot().await?;
     ensure_snapshot_unchanged(&before, &after, "refusal matrix")?;
@@ -1895,15 +1895,16 @@ async fn refused_updates_change_nothing(h: &Harness) -> Result<()> {
          cdc=explicit,default,change-column-only,empty,zero-match \
          no-pk=2 append-only key-change partition-change \
          clause=RETURNING,FROM,CTE,MERGE,duplicate-set transaction=0A000 \
-         batch=0A000 snapshot=unchanged",
+         batch=rolled-back snapshot=unchanged",
         refusals.len()
     );
     Ok(())
 }
 
-/// A simple-query batch runs its leading read before the refused `UPDATE`, and
-/// the trailing `SET` sentinel must not run after the error.
-async fn batch_with_leading_read_never_runs_the_update(h: &Harness) -> Result<()> {
+/// A simple-query batch runs its leading read, stages the `UPDATE`, then a
+/// later failing statement rolls both back; the trailing `SET` sentinel must
+/// not run after the error.
+async fn batch_with_leading_read_rolls_back_on_later_error(h: &Harness) -> Result<()> {
     let table_id = table_id(h, COUNTERS).await?;
     let before = h.authoritative_snapshot().await?;
     let commits_before = committed_commits(h, &table_id).await?;
@@ -1911,10 +1912,11 @@ async fn batch_with_leading_read_never_runs_the_update(h: &Harness) -> Result<()
     let budget_before = compare::simple(&h.lake, "SHOW statement_timeout").await?;
     let sql = "SELECT count(*) AS n FROM update_counters; \
                UPDATE update_counters SET n = -1 WHERE id = 1; \
+               SELECT * FROM missing_rollback_target; \
                SET statement_timeout = '1ms'";
     let context = format!(
         "case=update-batch SQL={sql} protocol=simple-text expected SQLSTATE \
-         {FEATURE_NOT_SUPPORTED} after the leading read; the trailing SET must not run"
+         42P01 after the leading read; the trailing SET must not run"
     );
 
     let (error, names, rows) = {
@@ -1945,14 +1947,14 @@ async fn batch_with_leading_read_never_runs_the_update(h: &Harness) -> Result<()
     };
     ensure!(
         names == ["n"] && rows == vec![vec![Some(count.to_string())]],
-        "{context}: the leading read must execute before the refusal, \
+        "{context}: the leading read must execute before the failing statement, \
          actual names={names:?} rows={rows:?}"
     );
-    ensure_sqlstate(&error, FEATURE_NOT_SUPPORTED, &context)?;
+    ensure_sqlstate(&error, "42P01", &context)?;
 
     let budget_after = compare::simple(&h.lake, "SHOW statement_timeout").await?;
     compare::compare(&budget_after, &budget_before, true)
-        .context("the trailing SET after a refused UPDATE must not run")?;
+        .context("the trailing SET after the failing statement must not run")?;
     let after = h.authoritative_snapshot().await?;
     ensure_snapshot_unchanged(&before, &after, "simple-query batch")?;
     ensure_eq(
@@ -1963,8 +1965,8 @@ async fn batch_with_leading_read_never_runs_the_update(h: &Harness) -> Result<()
     ensure_connection_usable(h, "simple-query batch").await?;
 
     eprintln!(
-        "PASS case=update-batch leading-read=executed SQLSTATE={FEATURE_NOT_SUPPORTED} \
-         trailing-set=not-executed snapshot=unchanged"
+        "PASS case=update-batch leading-read=executed SQLSTATE=42P01 \
+         update=rolled-back trailing-set=not-executed snapshot=unchanged"
     );
     Ok(())
 }
