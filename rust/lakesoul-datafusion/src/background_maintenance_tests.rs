@@ -158,6 +158,7 @@ impl Fixture {
                 discard_retention: Duration::from_secs(0),
                 discard_page_size: NonZeroUsize::new(100).unwrap(),
                 partitions_per_tick: NonZeroUsize::new(100).unwrap(),
+                stale_stage_retention: Duration::from_secs(86_400),
                 shadow,
             },
             source: self.client.clone(),
@@ -309,6 +310,72 @@ async fn shadow_runner_leaves_files_metadata_and_queue_unchanged() -> TestResult
     Ok(())
 }
 
+#[tokio::test]
+async fn runner_sweeps_stale_staged_commits_and_shadow_previews_them() -> TestResult {
+    let fixture = Fixture::new().await?;
+    let stale_file = fixture._dir.path().join("stale.parquet");
+    std::fs::write(&stale_file, b"data")?;
+    let stale_path = stale_file.to_string_lossy().into_owned();
+    let pool = fixture.pool().await;
+    let conn = pool.get(QueryType::RW).await?;
+    let now_ms: i64 = conn
+        .query_one(
+            "select floor(extract(epoch from clock_timestamp())*1000)::bigint",
+            &[],
+        )
+        .await?
+        .get(0);
+    let table_id: String = conn
+        .query_one("select table_id from table_info limit 1", &[])
+        .await?
+        .get(0);
+    conn.execute(
+        "insert into data_commit_info
+             (table_id, partition_desc, commit_id, file_ops, commit_op, committed, timestamp, domain)
+         values ($1, 'p', '00000000-0000-0000-0000-000000000007',
+                 array[row($2, 'add', 10, '')::public.data_file_op],
+                 'AppendCommit', false, $3, 'public')",
+        &[&table_id, &stale_path, &(now_ms - 3 * 86_400_000)],
+    )
+    .await?;
+
+    let shutdown = CancellationToken::new();
+    let shadow = fixture.runner(true);
+    shadow
+        .tick(Instant::now() + Duration::from_secs(30), &shutdown)
+        .await?;
+    let staged: i64 = conn
+        .query_one(
+            "select count(*) from data_commit_info where committed is not true",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(staged, 1, "shadow tick must leave stale staged rows intact");
+    assert!(
+        !fixture.discard_paths().await?.contains(&stale_path),
+        "shadow tick must not enqueue stale files"
+    );
+
+    let live = fixture.runner(false);
+    live.tick(Instant::now() + Duration::from_secs(30), &shutdown)
+        .await?;
+    let staged: i64 = conn
+        .query_one(
+            "select count(*) from data_commit_info where committed is not true",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(staged, 0, "live tick must remove stale staged rows");
+    assert!(
+        fixture.discard_paths().await?.contains(&stale_path),
+        "live tick must queue the stale file for discard"
+    );
+    fixture.teardown().await?;
+    Ok(())
+}
+
 /// End-to-end deletion through the same session runtime `main` builds.
 ///
 /// This needs the CI RustFS service:
@@ -414,6 +481,7 @@ async fn s3_runner_deletes_warehouse_objects_and_keeps_foreign_bucket_paths() ->
             discard_retention: Duration::from_secs(0),
             discard_page_size: NonZeroUsize::new(100).unwrap(),
             partitions_per_tick: NonZeroUsize::new(100).unwrap(),
+            stale_stage_retention: Duration::from_secs(86_400),
             shadow: false,
         },
         source: client.clone(),
