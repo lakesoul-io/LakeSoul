@@ -815,12 +815,16 @@ pub struct LookupFileBatch {
 /// Vortex/Parquet handle and the mmapped index alive for the whole bucket, so
 /// a key batch only performs the index lookup and the row fetch.
 ///
-/// Keys must arrive sorted by the state primary-key prefix.  The per-file
-/// index cursor then walks each file's sorted index once instead of running a
-/// binary search per key.
+/// Keys must arrive sorted by the lookup key.  The per-file index cursor then
+/// walks each file's sorted index once instead of running a binary search per
+/// key.  Each file's fetched rows are emitted in table primary-key order, which
+/// is the order the downstream merge consumes regardless of which columns are
+/// used for the lookup.
 pub struct LookupSource {
     files: Vec<LookupFile>,
-    key_columns: Vec<String>,
+    /// Table primary-key columns; fetched batches are restored to this order
+    /// when the lookup key differs from the file's physical row order.
+    sort_columns: Vec<String>,
     memory_pool: Arc<dyn MemoryPool>,
 }
 
@@ -846,6 +850,7 @@ impl LookupSource {
         columns: &[String],
         types: &[DataType],
         table_schema: &SchemaRef,
+        primary_keys: &[String],
         defaults: &HashMap<String, String>,
     ) -> crate::Result<Option<Self>> {
         let memory_pool = state.runtime_env().memory_pool.clone();
@@ -855,7 +860,7 @@ impl LookupSource {
         if configs.is_empty() {
             return Ok(Some(Self {
                 files: Vec::new(),
-                key_columns: columns.to_vec(),
+                sort_columns: primary_keys.to_vec(),
                 memory_pool,
             }));
         }
@@ -899,7 +904,7 @@ impl LookupSource {
         debug!(files = files.len(), "opened persistent pk lookup source");
         Ok(Some(Self {
             files,
-            key_columns: columns.to_vec(),
+            sort_columns: primary_keys.to_vec(),
             memory_pool,
         }))
     }
@@ -932,7 +937,7 @@ impl LookupSource {
                 encoded.push(bytes);
             }
         }
-        let key_columns = self.key_columns.clone();
+        let sort_columns = self.sort_columns.clone();
         let mut output = Vec::with_capacity(self.files.len());
         for (file_index, file) in self.files.iter_mut().enumerate() {
             let row_scratch =
@@ -1004,9 +1009,12 @@ impl LookupSource {
             }
             .map_err(locator_error)?;
             let batches = if file.entry.index.has_row_ids() {
+                // Row id order is physical file order; restore the table
+                // primary-key order the merge expects, not the lookup-key order
+                // (a non-PK join key is not sorted the same way in the file).
                 sort_batches_by_key(
                     batches,
-                    &key_columns,
+                    &sort_columns,
                     &file.projected_schema,
                     &ledger,
                     &row_scratch,
@@ -1025,11 +1033,12 @@ impl LookupSource {
     }
 }
 
-/// Restore key order for a file whose index stores explicit row ids.
+/// Restore primary-key order for a file whose index stores explicit row ids.
 ///
 /// `take_rows` fetches in ascending file row order; a file with several
-/// sorted runs therefore returns rows in physical order, not in lookup-key
-/// order.  The per-file stream must stay sorted for the LakeSoul merge.
+/// sorted runs therefore returns rows in physical order, not in table
+/// primary-key order.  The per-file stream must stay sorted by primary key
+/// for the LakeSoul merge, which may differ from the lookup key.
 fn sort_batches_by_key(
     batches: Vec<RecordBatch>,
     key_columns: &[String],

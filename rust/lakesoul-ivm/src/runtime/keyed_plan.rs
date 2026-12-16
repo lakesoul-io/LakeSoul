@@ -1289,6 +1289,16 @@ async fn open_lookup_sources(
     key: &PkLookupKey,
     state_schema: &SchemaRef,
 ) -> DataFusionResult<Option<Vec<GroupLookupSource>>> {
+    // The persistent lookup streams each file through the sorted merge and
+    // joins that stream by the lookup key.  That ordering only agrees with
+    // the merger's primary-key order when the lookup key is the full primary
+    // key.  Arbitrary join keys (or partial primary-key prefixes, which may
+    // match several rows per key) use the fallback reader path instead.
+    if let PkLookupKey::Columns { table_columns, .. } = key
+        && table_columns != &table.primary_keys
+    {
+        return Ok(None);
+    }
     let Some((columns, types)) = lookup_key_spec(key, state_schema) else {
         return Ok(None);
     };
@@ -1694,7 +1704,10 @@ fn build_persistent_join(
     let join_type = if multi_match {
         JoinType::Inner
     } else if emit_unmatched {
-        JoinType::Left
+        // The state stream is the left side and the contribution is the
+        // right side (projection maps contribution columns first).  Preserve
+        // contribution rows without an old state row, e.g. a new group.
+        JoinType::Right
     } else {
         JoinType::Inner
     };

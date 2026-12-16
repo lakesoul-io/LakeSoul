@@ -1767,6 +1767,7 @@ impl IvmTable {
             columns,
             types,
             &self.schema,
+            &self.primary_keys,
             &defaults,
         )
         .await?;
