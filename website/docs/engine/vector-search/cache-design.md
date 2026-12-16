@@ -148,7 +148,7 @@ WHERE s.kind = 'vector' AND s.index_prefix = '<prefix>';
 ### 3.1 What is cached
 
 - **Whole-file granularity**: each immutable segment / mutation sidecar is one cache file; there is no 4 MiB data-page cache;
-- The cache directory is `<LAKESOUL_CACHE_PATH>/index-cache` (the unified root is the only directory setting; `LAKESOUL_INDEX_SSD_DIR` is ignored);
+- The cache directory is `<LAKESOUL_CACHE_PATH>/index-cache` (the unified root is the only directory setting);
 - The same directory and byte budget are shared with the PK locator's mmapped key indexes under `<root>/index-cache/pk`; the unified LRU keeps the total within `LAKESOUL_INDEX_SSD_BYTES`;
 - Builders write new segments into this cache and warm it; a query hit uses the local file directly, a miss reads the object store and fills the cache.
 

@@ -63,7 +63,6 @@ SPDX-License-Identifier: Apache-2.0
 | 内存 | ~60 GiB，无 swap；非独占宿主机 |
 | 存储 | MinIO `http://127.0.0.1:9000`，bucket `lakesoul-bench2`，path-style |
 | 元数据 | PostgreSQL 14，`127.0.0.1:5432/lakesoul_bench` |
-| L1 | 历史测量配置：已移除的 `LAKESOUL_VECTOR_MEMORY_BYTES=512MiB` |
 | L2 | `LAKESOUL_INDEX_SSD_BYTES=1GiB` |
 | 入口 | `table.search`（single）/ native batch / datafusion SQL / pgwire |
 | 索引 | deferred-only、显式 proof rebuild；小段 heap-read + mmap 有界 LRU 修复 |
@@ -110,13 +109,10 @@ SPDX-License-Identifier: Apache-2.0
 
 | 变量 | 取值 |
 |---|---|
-| `LAKESOUL_VECTOR_MEMORY_BYTES` | 测量时为 512MiB；**现已移除/忽略**（使用内部自适应预算） |
 | `LAKESOUL_INDEX_SSD_BYTES` | 1GiB（L2） |
 | `LAKESOUL_CACHE` / `LAKESOUL_CACHE_SIZE` | 1 / 1GiB（LakeSoul 通用缓存，非向量索引/decoded-block 缓存） |
 | `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` | 4GiB（当前默认是内部自适应预算，除非显式覆盖） |
-| `LAKESOUL_VECTOR_LAZY_INDEX` | 测量时为 auto；**现已忽略，始终按需加载** |
 | `LAKESOUL_VECTOR_EX_CODES` | 1 |
-| `LAKESOUL_VECTOR_CACHE` | 测量时为 1；**现已移除/忽略** |
 | `PYTHONPATH` | `python/src`（使用本机重建的扩展） |
 
 **隔离与清理**：每个数据集单独一次运行，独立 scratch root、pgwire/metrics 端口；同一时间只跑一个性能任务；每个 label 使用 fresh 进程和空 cache（build-cache 的 index-cache 会复制进来作为预热）；运行后删除 PG 表、MinIO prefix 与本地 cache。
@@ -179,7 +175,7 @@ PYTHONPATH=python/src python/.venv/bin/python .bench/bench.py \
 
 ### 4.2 sift-128（1M 行，L2，nlist=256）
 
-> **2026-12-15 复测**：本表为当前分支 `df9a0a161` 的复测结果，`single` 使用 200 条（`BENCH_SINGLE_NQ=200`），其余配置同 §2.3（nlist=256、bits=7、nprobe=64、batch_nq=10000、历史 L1=512MiB（已移除的 `LAKESOUL_VECTOR_MEMORY_BYTES`）、L2=1GiB、`exact_overfetch=1`、hash bucket=4）。原 20 条样本中 python index 首查 714.4 ms，使 single QPS 23.85 < exact 32.45；复测首查 54.2 ms，index single QPS 306.33 > exact 52.39。与合并前 `a8dda4687` 的旧表相比，batch index QPS 约低 15–20%、exact batch 更高；配置未变，差异来自当前分支构建与共享宿主机状态。复测元数据为当前 RBAC 环境 `55438/lakesoul_verify`（5432/lakesoul_bench 缺少 vector ledger 权限，build 失败），pgwire 为 `test-fast` 构建；索引与查询数据仍在 MinIO `lakesoul-bench2`。p99 采用线性插值：旧表 20 条样本时 p99 接近最大值，python index 首查 714.4 ms 主导了旧 p99 583.45 ms；复测 200 条样本下 python index 仅 2/200 条 >10 ms，p99 为 3.79 ms；若只取复测前 20 条，index p99 仍为 49.32/62.24/45.77 ms。exact 仍有 10/200 条 >50 ms，python exact p99 165.09 ms。
+> **2026-12-15 复测**：本表为当前分支 `df9a0a161` 的复测结果，`single` 使用 200 条（`BENCH_SINGLE_NQ=200`），其余配置同 §2.3（nlist=256、bits=7、nprobe=64、batch_nq=10000、L2=1GiB、`exact_overfetch=1`、hash bucket=4）。原 20 条样本中 python index 首查 714.4 ms，使 single QPS 23.85 < exact 32.45；复测首查 54.2 ms，index single QPS 306.33 > exact 52.39。与合并前 `a8dda4687` 的旧表相比，batch index QPS 约低 15–20%、exact batch 更高；配置未变，差异来自当前分支构建与共享宿主机状态。复测元数据为当前 RBAC 环境 `55438/lakesoul_verify`（5432/lakesoul_bench 缺少 vector ledger 权限，build 失败），pgwire 为 `test-fast` 构建；索引与查询数据仍在 MinIO `lakesoul-bench2`。p99 采用线性插值：旧表 20 条样本时 p99 接近最大值，python index 首查 714.4 ms 主导了旧 p99 583.45 ms；复测 200 条样本下 python index 仅 2/200 条 >10 ms，p99 为 3.79 ms；若只取复测前 20 条，index p99 仍为 49.32/62.24/45.77 ms。exact 仍有 10/200 条 >50 ms，python exact p99 165.09 ms。
 
 | API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -230,7 +226,7 @@ nprobe=512（历史参考，index + exact）：
 
 ### 4.5 gist-960 top_k=10（MinIO 运行，补充测量；nlist=256）
 
-本补充在完整 GIST-960 上测量常用的 `top_k=10` 设置，**表数据和索引对象全部存放在 MinIO**（`s3://lakesoul-bench2/...`），使用 Python API，数据集与索引配置同 §4.4：1,000,000 行、dim 960、L2、nlist=256、bits=7、nprobe=64、4 个 hash bucket、Vortex、历史 L1=512MiB（已移除的 `LAKESOUL_VECTOR_MEMORY_BYTES`）、L2=1GiB、`exact_overfetch=1`。运行日期 2026-12-15，16 vCPU / 60 GiB 共享宿主机，Python 扩展以 `test-fast` 构建，PostgreSQL 14 schema 位于 55438 端口。1M 行按 20 × 50k 提交（合计 63.6 s）；写入阶段只提交数据（deferred 维护下 `write_arrow` 不会内联构建向量索引）。随后 `rebuild_vector_index()` 耗时 16.6 s，构建查询所用的单一 proof-backed generation；索引 857 MiB（表 2.58 GiB）。测量口径与 native-batch harness 一致：20 次顺序单查（包含首次调用）、一次 1000-query 的 native batch，以及整批计时之后单独做 100-query chunk 采样得到 batch 分位数。
+本补充在完整 GIST-960 上测量常用的 `top_k=10` 设置，**表数据和索引对象全部存放在 MinIO**（`s3://lakesoul-bench2/...`），使用 Python API，数据集与索引配置同 §4.4：1,000,000 行、dim 960、L2、nlist=256、bits=7、nprobe=64、4 个 hash bucket、Vortex、L2=1GiB、`exact_overfetch=1`。运行日期 2026-12-15，16 vCPU / 60 GiB 共享宿主机，Python 扩展以 `test-fast` 构建，PostgreSQL 14 schema 位于 55438 端口。1M 行按 20 × 50k 提交（合计 63.6 s）；写入阶段只提交数据（deferred 维护下 `write_arrow` 不会内联构建向量索引）。随后 `rebuild_vector_index()` 耗时 16.6 s，构建查询所用的单一 proof-backed generation；索引 857 MiB（表 2.58 GiB）。测量口径与 native-batch harness 一致：20 次顺序单查（包含首次调用）、一次 1000-query 的 native batch，以及整批计时之后单独做 100-query chunk 采样得到 batch 分位数。
 
 | API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall@10 | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall@10 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -297,7 +293,7 @@ SIFT 100k → 600k，1000 轮 ×（1500 upsert：1000 override + 500 append）�
 
 ## 6. 缓存与 mmap（最新）
 
-- L1 测量使用现已移除的 `LAKESOUL_VECTOR_MEMORY_BYTES=512MiB`（当前使用内部自适应预算与 `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES`），L2 使用 `LAKESOUL_INDEX_SSD_BYTES=1GiB`；这些数据早于后续 cluster 元数据的 mmap 视图改造；
+- L2 使用 `LAKESOUL_INDEX_SSD_BYTES=1GiB`；这些数据早于后续 cluster 元数据的 mmap 视图改造；
 - 小段（≤1 MiB）直接读入内存，大段才 mmap；保留 mmap 数由 `LAKESOUL_SEGMENT_MAPPING_LIMIT`（默认 4096）限制。修复前每段一个永久 mmap，长跑会耗尽 `vm.max_map_count`（65530）导致无关分配失败；1000 轮长稳修复后 maps 峰值 1,349。
 - 缓存设计详见[缓存设计](cache-design.md)。
 

@@ -155,7 +155,7 @@ With `rebuild_mode = "auto"` (the default) the maintenance process evaluates dri
 - **when the shard threshold is disabled** (`shard_max_delta_ratio=0`), the per-cluster `delta_vectors / base_vectors > max_delta_ratio` (default 1.0) remains as a fallback;
 - `rebuild_mode = "none"` only appends deltas and never retrains.
 
-**On-demand cluster loading**: a query loads only the clusters it actually probes (centroids stay resident; cluster data is read on demand), avoiding loading the full index for every query. There is no eager/lazy switch; the old `LAKESOUL_VECTOR_LAZY_INDEX` is retained for compatibility and ignored (shards always load lazily). If the file of a single-segment cluster is already in the shared index disk cache (`SegmentByteCache`), FastScan binary codes, key bytes, the four f32 scalar columns and candidate ex are read zero-copy from the mmap (keys use a compact offset table; scalar columns read unaligned; small batch f32 params are copied aligned); multi-segment (base + delta) clusters, or clusters that miss the cache, are decoded whole resident.
+**On-demand cluster loading**: a query loads only the clusters it actually probes (centroids stay resident; cluster data is read on demand), avoiding loading the full index for every query. There is no eager/lazy switch; shards always load lazily. If the file of a single-segment cluster is already in the shared index disk cache (`SegmentByteCache`), FastScan binary codes, key bytes, the four f32 scalar columns and candidate ex are read zero-copy from the mmap (keys use a compact offset table; scalar columns read unaligned; small batch f32 params are copied aligned); multi-segment (base + delta) clusters, or clusters that miss the cache, are decoded whole resident.
 
 ## 4. Query execution
 
@@ -251,7 +251,7 @@ Cluster load path for a single query:
 
 ### 5.1 L1: process-memory cache
 
-L1 consists of several sub-caches, all inside the process, sharing an internal adaptive budget (40% of machine/cgroup memory, clamped to 1–32 GiB; there is no public vector-memory env) and evicted by byte-weighted LRU. The former `LAKESOUL_VECTOR_CACHE` and `LAKESOUL_VECTOR_MEMORY_BYTES` variables are removed and ignored.
+L1 consists of several sub-caches, all inside the process, sharing an internal adaptive budget (40% of machine/cgroup memory, clamped to 1–32 GiB) and evicted by byte-weighted LRU.
 
 **cluster cache**
 
@@ -287,7 +287,7 @@ The cluster and snapshot budgets intentionally overlap because snapshot entries 
 Index segments are immutable files; once cached on local SSD, an on-demand cluster can be mmap'd directly instead of downloading the whole segment from the object store every time. This is the prerequisite for zero-copy binary codes/keys/scalars/ex access, and it is the vector L2.
 
 - the cache granularity is one immutable segment file (also shared with small index artifacts read through `IndexStore`), not a 4 MiB data page;
-- L2 capacity is controlled by `LAKESOUL_INDEX_SSD_BYTES`: **1GiB** by default (unless explicitly set); `0` disables it. The directory is `<LAKESOUL_CACHE_PATH>/index-cache` (the single shared cache root; `LAKESOUL_INDEX_SSD_DIR` is ignored), and the budget is shared with PK locator mmap indexes. This budget is separate from the data-page DiskCache (`LAKESOUL_CACHE` / `LAKESOUL_CACHE_SIZE`); explicit `LAKESOUL_CACHE=0` disables all disk tiers;
+- L2 capacity is controlled by `LAKESOUL_INDEX_SSD_BYTES`: **1GiB** by default (unless explicitly set); `0` disables it. The directory is `<LAKESOUL_CACHE_PATH>/index-cache` (the single shared cache root), and the budget is shared with PK locator mmap indexes. This budget is separate from the data-page DiskCache (`LAKESOUL_CACHE` / `LAKESOUL_CACHE_SIZE`); explicit `LAKESOUL_CACHE=0` disables all disk tiers;
 - the number of retained `mmap`s is bounded by default (LRU limit 4096, overridable via `LAKESOUL_SEGMENT_MAPPING_LIMIT` within 64..16384). The byte budget alone is unsafe: a 1GiB cache holding many small (~15KB) IVF segments would retain tens of thousands of mappings, possibly exhausting `vm.max_map_count` (commonly 65530), after which any allocation needing a new mapping fails; evicted mappings are re-established on demand next time;
 - the build phase writes segments into this cache synchronously; on reads it prefers to mmap the local file, and falls back to the object store on a miss; segment fills use 2Q admission (second touch) over a shared byte-weighted LRU;
 - single-segment cluster with a file hit: binary codes, keys, the four f32 scalar columns and candidate ex are sliced zero-copy from the mmap (keys via a 4-byte offset table; scalar columns read unaligned little-endian values; only small per-batch f32 params are copied aligned), version/birth use uniform scalars; multi-segment (base + delta) clusters, or a file miss: the whole segment is decoded resident;

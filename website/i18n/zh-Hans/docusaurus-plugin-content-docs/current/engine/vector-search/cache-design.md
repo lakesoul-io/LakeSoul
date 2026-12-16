@@ -149,7 +149,7 @@ WHERE s.kind = 'vector' AND s.index_prefix = '<prefix>';
 ### 3.1 缓存什么
 
 - **整文件粒度**：每个 immutable segment / mutation sidecar 是一个缓存文件，不做 4 MiB 数据页粒度缓存；
-- 缓存目录为 `<LAKESOUL_CACHE_PATH>/index-cache`（统一根目录是唯一的目录配置，`LAKESOUL_INDEX_SSD_DIR` 会被忽略）；
+- 缓存目录为 `<LAKESOUL_CACHE_PATH>/index-cache`（统一根目录是唯一的目录配置）；
 - 同一目录和字节预算也与 PK locator 的 mmap 索引（`<root>/index-cache/pk`）共享，统一 LRU 将总占用限制在 `LAKESOUL_INDEX_SSD_BYTES` 内；
 - 构建器会把新段写入该缓存并预热；查询命中时直接用本地文件，未命中回源对象存储并尝试填充。
 

@@ -178,7 +178,7 @@ L3 Object Storage (source of truth)
   └─ data files + _vector_index/...
 ```
 
-Clusters are always loaded on demand: the old eager mode is gone, and `LAKESOUL_VECTOR_LAZY_INDEX` is ignored (compatibility only).
+Clusters are always loaded on demand; there is no eager mode.
 
 L1 / L2 only affect speed; object storage is the only source of truth. The cache key includes the identity of the actual `ObjectStore` (display form + storage options): same-named paths under different buckets/endpoints never reuse PK locators, decoded blocks, parsed vector shards or index segment cache contents, so data from one store is never mistaken for the same index.
 
@@ -209,7 +209,7 @@ These must be set **before** `import lakesoul` (configuration is parsed once at 
 | `LAKESOUL_CACHE_SIZE` | `1GiB` (when the data-page tier is enabled) | Capacity of the data-page DiskCache only; `0` disables the data-page tier |
 | `LAKESOUL_INDEX_SSD_BYTES` | `1GiB` | **Capacity of the shared index/derived disk cache**: vector L2 index segments and PK locator mmap indexes; `0` disables it; independent of the data-page cache |
 
-The vector L2 (index segment cache) defaults to **1 GiB**; use `LAKESOUL_INDEX_SSD_BYTES` to adjust it or set `0` to disable it. The data-page DiskCache is disabled when `LAKESOUL_CACHE` is unset; set `LAKESOUL_CACHE=1` to enable it, with capacity controlled by `LAKESOUL_CACHE_SIZE`. Decoded exact-rerank blocks use the separate disk-backed decoded-block cache (`<root>/blocks`, default 10% of the internal adaptive budget, or `LAKESOUL_VECTOR_BLOCK_CACHE_BYTES`). `LAKESOUL_INDEX_SSD_DIR` is no longer used; configure the single shared root with `LAKESOUL_CACHE_PATH`. `LAKESOUL_VECTOR_CACHE` and `LAKESOUL_VECTOR_MEMORY_BYTES` are removed and ignored.
+The vector L2 (index segment cache) defaults to **1 GiB**; use `LAKESOUL_INDEX_SSD_BYTES` to adjust it or set `0` to disable it. The data-page DiskCache is disabled when `LAKESOUL_CACHE` is unset; set `LAKESOUL_CACHE=1` to enable it, with capacity controlled by `LAKESOUL_CACHE_SIZE`. Decoded exact-rerank blocks use the separate disk-backed decoded-block cache (`<root>/blocks`, default 10% of the internal adaptive budget, or `LAKESOUL_VECTOR_BLOCK_CACHE_BYTES`).
 
 ```bash
 export LAKESOUL_CACHE=1

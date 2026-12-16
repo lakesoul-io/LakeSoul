@@ -163,7 +163,7 @@ segment 只有一种生产格式 **v2**（不可变，magic `LSV2`）：core 区
 - **关闭 shard 阈值时**（`shard_max_delta_ratio=0`）才沿用 per-cluster 的 `delta_vectors / base_vectors > max_delta_ratio`（默认 1.0）；
 - `rebuild_mode = "none"` 只追加 delta，不重训。
 
-**cluster 按需加载**：查询只加载实际 probe 到的 cluster（质心常驻、cluster 数据按需读取），避免为每个查询加载完整索引。该行为没有 eager/lazy 开关，旧 `LAKESOUL_VECTOR_LAZY_INDEX` 仅作兼容且不生效。单 segment 簇的文件若已在本机共享索引磁盘缓存（`SegmentByteCache`）中，FastScan binary codes、key 字节、四个 f32 标量列与候选 ex 从 mmap 零拷贝读取（key 使用紧凑 offset 表，标量列按未对齐读取），多 segment（base + delta）簇或未命中缓存的簇整段 resident 解码。
+**cluster 按需加载**：查询只加载实际 probe 到的 cluster（质心常驻、cluster 数据按需读取），避免为每个查询加载完整索引。该行为没有 eager/lazy 开关，始终按需加载。单 segment 簇的文件若已在本机共享索引磁盘缓存（`SegmentByteCache`）中，FastScan binary codes、key 字节、四个 f32 标量列与候选 ex 从 mmap 零拷贝读取（key 使用紧凑 offset 表，标量列按未对齐读取），多 segment（base + delta）簇或未命中缓存的簇整段 resident 解码。
 
 ## 4. 查询执行
 
@@ -261,7 +261,7 @@ L1 / L2 只影响速度，对象存储是唯一事实来源；所有缓存条目
 
 ### 5.1 L1：进程内存缓存
 
-L1 由多个子缓存组成，全部位于进程内，共享内部自适应预算（机器/cgroup 内存的 40%，clamp 到 1–32 GiB；没有公开的向量内存环境变量），按字节加权 LRU 淘汰。原 `LAKESOUL_VECTOR_CACHE` 与 `LAKESOUL_VECTOR_MEMORY_BYTES` 已移除并忽略。
+L1 由多个子缓存组成，全部位于进程内，共享内部自适应预算（机器/cgroup 内存的 40%，clamp 到 1–32 GiB），按字节加权 LRU 淘汰。
 
 **cluster cache**
 
@@ -297,7 +297,7 @@ cluster 与 snapshot 预算有意重叠，因为 snapshot 条目引用同一批 
 索引段是不可变文件；缓存在本地 SSD 后，按需加载的 cluster 可以直接 mmap，而不必每次从对象存储整段下载。这是 binary codes/keys/标量列/ex 零拷贝访问的前提，也是向量检索的 L2。
 
 - 缓存粒度是一个不可变 segment 文件（也与 `IndexStore` 读取的小型索引产物共享），不是 4 MiB 数据页；
-- L2 容量由 `LAKESOUL_INDEX_SSD_BYTES` 控制：默认 **1GiB**（未显式设置时），设 `0` 关闭；目录为 `<LAKESOUL_CACHE_PATH>/index-cache`（统一缓存根目录，`LAKESOUL_INDEX_SSD_DIR` 会被忽略），预算与 PK locator mmap 索引共享；注意它与数据页 DiskCache（`LAKESOUL_CACHE` / `LAKESOUL_CACHE_SIZE`）是两份独立预算；显式 `LAKESOUL_CACHE=0` 会同时关闭所有磁盘层；
+- L2 容量由 `LAKESOUL_INDEX_SSD_BYTES` 控制：默认 **1GiB**（未显式设置时），设 `0` 关闭；目录为 `<LAKESOUL_CACHE_PATH>/index-cache`（统一缓存根目录），预算与 PK locator mmap 索引共享；注意它与数据页 DiskCache（`LAKESOUL_CACHE` / `LAKESOUL_CACHE_SIZE`）是两份独立预算；显式 `LAKESOUL_CACHE=0` 会同时关闭所有磁盘层；
 - 保留的 `mmap` 数量默认有界（LRU 上限 4096，可用 `LAKESOUL_SEGMENT_MAPPING_LIMIT` 覆盖 64..16384）。只看字节预算不安全：1GiB 缓存装大量小（~15KB）IVF 段会保留数万个映射，可能耗尽 `vm.max_map_count`（常见 65530），之后任何需要新映射的分配都会失败；被淘汰的映射会在下次按需重新建立；
 - build 阶段会把 segment 同步写入该缓存；读取时优先 mmap 本地文件，命中失败再回源对象存储；segment 填充使用 2Q 准入（二次访问），叠加共享字节加权 LRU；
 - 单 segment 簇且文件命中：FastScan binary codes、key 字节、四个 f32 标量列与候选 ex 都按偏移从 mmap 零拷贝访问（key 使用 4 字节 offset 表，标量列按未对齐 little-endian f32 读取；仅少量每批 f32 参数复制到对齐缓冲），version/birth 使用 uniform 标量；多 segment（base + delta）簇或文件未命中：整段 resident 解码；

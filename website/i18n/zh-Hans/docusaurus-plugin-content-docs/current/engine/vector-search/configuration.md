@@ -137,7 +137,7 @@ L3 Object Storage（source of truth）
   └─ 数据文件 + _vector_index/...
 ```
 
-cluster 始终按需加载：旧的 eager 模式已移除，`LAKESOUL_VECTOR_LAZY_INDEX` 仅作兼容且不再生效。
+cluster 始终按需加载，没有 eager 模式。
 
 L1 / L2 只影响速度，对象存储是唯一事实来源。缓存键包含实际 `ObjectStore` 的身份（display 形式 + 存储选项）：不同 bucket / endpoint 的同名路径不会复用 PK locator、decoded block、parsed vector shard 或索引段缓存内容，避免把另一个 store 的数据当成同一份索引。
 
@@ -168,7 +168,7 @@ exact 路径的候选行读取同样不经过数据页缓存：候选行通过 r
 | `LAKESOUL_CACHE_SIZE` | `1GiB`（启用数据页缓存时） | 仅数据页 DiskCache 的容量；`0` 关闭数据页缓存 |
 | `LAKESOUL_INDEX_SSD_BYTES` | `1GiB` | **共享索引/派生磁盘缓存容量**：向量 L2 索引段 + PK locator mmap 索引；`0` 关闭；独立于数据页缓存 |
 
-向量 L2（索引段缓存）默认 **1 GiB**，可用 `LAKESOUL_INDEX_SSD_BYTES` 调整或设 `0` 关闭。数据页 DiskCache 在 `LAKESOUL_CACHE` 未设置时关闭；设为 `1` 开启，容量由 `LAKESOUL_CACHE_SIZE` 控制。exact 的 decoded block 使用独立的磁盘缓存（`<root>/blocks`，默认内部自适应预算的 10%，或 `LAKESOUL_VECTOR_BLOCK_CACHE_BYTES`）。`LAKESOUL_INDEX_SSD_DIR` 已不再使用，请通过 `LAKESOUL_CACHE_PATH` 配置唯一缓存根目录。`LAKESOUL_VECTOR_CACHE` 和 `LAKESOUL_VECTOR_MEMORY_BYTES` 已移除并忽略。
+向量 L2（索引段缓存）默认 **1 GiB**，可用 `LAKESOUL_INDEX_SSD_BYTES` 调整或设 `0` 关闭。数据页 DiskCache 在 `LAKESOUL_CACHE` 未设置时关闭；设为 `1` 开启，容量由 `LAKESOUL_CACHE_SIZE` 控制。exact 的 decoded block 使用独立的磁盘缓存（`<root>/blocks`，默认内部自适应预算的 10%，或 `LAKESOUL_VECTOR_BLOCK_CACHE_BYTES`）。
 
 ```bash
 export LAKESOUL_CACHE=1

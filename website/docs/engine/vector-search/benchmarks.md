@@ -63,7 +63,6 @@ Lowering glove's nprobe to 64/128 brings batch QPS back to 1679–1880/1298–14
 | Memory | ~60 GiB, no swap; shared host |
 | Storage | MinIO `http://127.0.0.1:9000`, bucket `lakesoul-bench2`, path-style |
 | Metadata | PostgreSQL 14, `127.0.0.1:5432/lakesoul_bench` |
-| L1 | 历史测量配置：已移除的 `LAKESOUL_VECTOR_MEMORY_BYTES=512MiB` |
 | L2 | `LAKESOUL_INDEX_SSD_BYTES=1GiB` |
 | Entries | `table.search` (single) / native batch / datafusion SQL / pgwire |
 | Index | deferred-only with explicit proof rebuild; small-segment heap-read + bounded mmap LRU |
@@ -110,13 +109,10 @@ Lowering glove's nprobe to 64/128 brings batch QPS back to 1679–1880/1298–14
 
 | Variable | Value |
 |---|---|
-| `LAKESOUL_VECTOR_MEMORY_BYTES` | 512MiB at measurement time; **removed/ignored now** (internal adaptive budget is used) |
 | `LAKESOUL_INDEX_SSD_BYTES` | 1GiB (L2) |
 | `LAKESOUL_CACHE` / `LAKESOUL_CACHE_SIZE` | 1 / 1GiB (general LakeSoul cache, not vector index/decoded-block cache) |
 | `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` | 4GiB (current default is the internal adaptive budget unless overridden) |
-| `LAKESOUL_VECTOR_LAZY_INDEX` | auto at measurement time; **ignored now, shards always load lazily** |
 | `LAKESOUL_VECTOR_EX_CODES` | 1 |
-| `LAKESOUL_VECTOR_CACHE` | 1 at measurement time; **removed/ignored now** |
 | `PYTHONPATH` | `python/src` (locally rebuilt extension) |
 
 **Isolation and cleanup**: one dataset at a time, with its own scratch root and pgwire/metrics ports; no concurrent performance jobs; every label uses a fresh process and an empty cache (the build-cache index-cache is copied in as warm data); PG tables, MinIO prefixes and local caches are removed after the run.
@@ -179,7 +175,7 @@ The `nlist` for each dataset in this section: deep-image-96 **1024**, glove-200 
 
 ### 4.2 sift-128 (1M rows, L2, nlist=256)
 
-> **2026-12-15 re-test**: this table is a re-run on the current branch `df9a0a161`; `single` uses 200 queries (`BENCH_SINGLE_NQ=200`), and all other settings match §2.3 (nlist=256, bits=7, nprobe=64, batch_nq=10000, historical L1=512MiB via the now-removed `LAKESOUL_VECTOR_MEMORY_BYTES`, L2=1GiB, `exact_overfetch=1`, 4 hash buckets). In the old 20-query sample, python index had a 714.4 ms first query, making single QPS 23.85 < exact 32.45; the re-test's first query is 54.2 ms, and index single QPS is 306.33 > exact 52.39. Compared with the pre-merge `a8dda4687` table, batch index QPS is about 15–20% lower while exact batch is higher; the configuration is unchanged and the difference comes from the current branch build and shared host. The re-test used the current RBAC metadata environment `55438/lakesoul_verify` (5432/lakesoul_bench lacks the vector ledger privilege and the build failed), with a `test-fast` pgwire build; index and query data remained on MinIO `lakesoul-bench2`. Percentiles use linear interpolation: in the old 20-query table p99 is close to the maximum and python index's 714.4 ms first call dominated the old p99 of 583.45 ms; with the 200-query re-test python index has only 2/200 queries >10 ms, so p99 is 3.79 ms; using only the first 20 re-test queries, index p99 would still be 49.32/62.24/45.77 ms. Exact still has 10/200 python queries >50 ms, with python exact p99 at 165.09 ms.
+> **2026-12-15 re-test**: this table is a re-run on the current branch `df9a0a161`; `single` uses 200 queries (`BENCH_SINGLE_NQ=200`), and all other settings match §2.3 (nlist=256, bits=7, nprobe=64, batch_nq=10000, L2=1GiB, `exact_overfetch=1`, 4 hash buckets). In the old 20-query sample, python index had a 714.4 ms first query, making single QPS 23.85 < exact 32.45; the re-test's first query is 54.2 ms, and index single QPS is 306.33 > exact 52.39. Compared with the pre-merge `a8dda4687` table, batch index QPS is about 15–20% lower while exact batch is higher; the configuration is unchanged and the difference comes from the current branch build and shared host. The re-test used the current RBAC metadata environment `55438/lakesoul_verify` (5432/lakesoul_bench lacks the vector ledger privilege and the build failed), with a `test-fast` pgwire build; index and query data remained on MinIO `lakesoul-bench2`. Percentiles use linear interpolation: in the old 20-query table p99 is close to the maximum and python index's 714.4 ms first call dominated the old p99 of 583.45 ms; with the 200-query re-test python index has only 2/200 queries >10 ms, so p99 is 3.79 ms; using only the first 20 re-test queries, index p99 would still be 49.32/62.24/45.77 ms. Exact still has 10/200 python queries >50 ms, with python exact p99 at 165.09 ms.
 
 | API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -234,7 +230,7 @@ This supplement measures the common `top_k=10` setting on the full GIST-960
 dataset with **all table data and index objects on MinIO**
 (`s3://lakesoul-bench2/...`), using the Python API and the same dataset/index
 configuration as §4.4: 1,000,000 rows, dim 960, L2, nlist=256, bits=7,
-nprobe=64, 4 hash buckets, Vortex, historical L1=512MiB (`LAKESOUL_VECTOR_MEMORY_BYTES`, removed), L2=1GiB, `exact_overfetch=1`.
+nprobe=64, 4 hash buckets, Vortex, L2=1GiB, `exact_overfetch=1`.
 Run on 2026-12-15 on a 16 vCPU / 60 GiB shared host with the `test-fast`
 Python extension and the PostgreSQL 14 schema on port 55438. The 1M rows were
 loaded as 20 × 50k commits (63.6 s total); this write phase committed data
@@ -316,7 +312,7 @@ Full percentiles, GC logs and the raw JSON were captured by the benchmark run; t
 
 ## 6. Cache and mmap (latest)
 
-- L1 measurements used the now-removed `LAKESOUL_VECTOR_MEMORY_BYTES=512MiB` (current runs use the internal adaptive budget and `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES`), L2 used `LAKESOUL_INDEX_SSD_BYTES=1GiB`; these numbers predate the later mmap-view reductions of cluster metadata;
+- L2 used `LAKESOUL_INDEX_SSD_BYTES=1GiB`; these numbers predate the later mmap-view reductions of cluster metadata;
 - segments up to 1 MiB are read into memory; only larger segments are mmap-ed, and the number of retained mappings is bounded by `LAKESOUL_SEGMENT_MAPPING_LIMIT` (default 4096). Before the fix every segment kept a permanent mapping, long runs exhausted `vm.max_map_count` (65530) and unrelated allocations failed; the 1000-round run keeps peak maps at 1,349.
 - See [Cache design](cache-design.md) for details.
 
