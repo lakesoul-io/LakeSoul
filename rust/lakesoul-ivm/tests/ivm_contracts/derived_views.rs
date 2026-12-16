@@ -3411,23 +3411,20 @@ async fn a_min_max_step_makes_min_over_min_maintainable() {
         lakesoul_ivm::MinMaxKind::Min,
     )
     .unwrap();
-    let mv = runtime
-        .create_table(
-            IvmTableOptions::new(
-                format!("ivm_der6_mv_{suffix}"),
-                table_path(&dir, "mv"),
-                lakesoul_ivm::min_max_mv_schema_for(
-                    &step_schema,
-                    &["g".to_string()],
-                    "value",
-                    lakesoul_ivm::MinMaxKind::Min,
-                )
-                .unwrap(),
-            )
-            .with_primary_keys(vec!["g".to_string()]),
+    let mut mv_options = IvmTableOptions::new(
+        format!("ivm_der6_mv_{suffix}"),
+        table_path(&dir, "mv"),
+        lakesoul_ivm::min_max_mv_schema_for(
+            &step_schema,
+            &["g".to_string()],
+            "value",
+            lakesoul_ivm::MinMaxKind::Min,
         )
-        .await
-        .unwrap();
+        .unwrap(),
+    )
+    .with_primary_keys(vec!["g".to_string()]);
+    mv_options.hash_bucket_num = "8".to_string();
+    let mv = runtime.create_table(mv_options).await.unwrap();
     let executor = IvmSqlExecutor::new(runtime);
     let runtime = executor.runtime();
     // The step is a MIN aggregate with its own value-count state table.
@@ -3453,6 +3450,21 @@ async fn a_min_max_step_makes_min_over_min_maintainable() {
     let step = derived_step_view(runtime, &mv)
         .await
         .expect("the inner MIN is a derived step");
+    let step_table = runtime.open_table_by_id(&step).await.unwrap();
+    assert_eq!(step_table.hash_bucket_num, "8");
+    let state_tables = runtime.metadata().list_states(&step).await.unwrap();
+    let value_state = state_tables
+        .iter()
+        .find(|state| state.role == lakesoul_ivm::StateRole::State)
+        .expect("the MIN step has a value-count state table");
+    let value_table = runtime
+        .open_table_by_id(&value_state.table_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        value_table.hash_bucket_num, "8",
+        "the value-count state table must inherit the target bucket layout"
+    );
     assert_eq!(
         read_value_mv(runtime, &mv).await,
         full_min(runtime, &fact).await

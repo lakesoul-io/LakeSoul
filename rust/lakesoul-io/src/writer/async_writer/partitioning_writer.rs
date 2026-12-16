@@ -2,29 +2,41 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Implementation of the partitioning writer, which repartitions the record batches by primary keys and range partitions before writing.
+//! Implementation of the partitioning writer.
+//!
+//! The writer hashes rows into LakeSoul's persisted hash buckets *before*
+//! sorting, then sorts each bucket independently and writes one file per
+//! bucket per rolling window.  Sorting after repartitioning matches the
+//! default write plan's parallelism: a large append no longer funnels every
+//! row through one global `SortExec` before the bucket split.  Each bucket
+//! task owns a bounded sort window, so a 600M-row bootstrap cannot turn into
+//! one unbounded sort spill while still writing sorted bucket files for
+//! merge-on-read.
 
 use std::{collections::HashMap, sync::Arc};
 
-use arrow_array::RecordBatch;
-use arrow_schema::{SchemaRef, SortOptions};
+use arrow::array::{ArrayRef, RecordBatch, UInt64Array};
+use arrow::datatypes::{DataType, Field, SchemaRef};
+use arrow::row::{RowConverter, SortField};
+use arrow_schema::SortOptions;
+use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion_common::DataFusionError;
-use datafusion_common_runtime::{JoinSet, SpawnedTask};
-use datafusion_physical_expr::{
-    LexOrdering, PhysicalSortExpr,
-    expressions::{Column, col},
+use datafusion_execution::{
+    TaskContext, memory_pool::FairSpillPool, runtime_env::RuntimeEnvBuilder,
 };
+use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr, expressions::Column};
 use datafusion_physical_plan::{
-    ExecutionPlan, ExecutionPlanProperties, Partitioning, PhysicalExpr,
-    metrics::{ExecutionPlanMetricsSet, MetricsSet},
-    projection::ProjectionExec,
+    ExecutionPlan,
+    metrics::{Metric, MetricsSet},
     sorts::sort::SortExec,
-    stream::RecordBatchReceiverStream,
 };
 use datafusion_session::Session;
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use rootcause::{Report, bail, report};
-use tokio::{sync::mpsc::Sender, time::Instant};
+use tokio::{
+    sync::mpsc::{Receiver, Sender, channel},
+    task::JoinHandle,
+};
 
 use crate::{
     Result,
@@ -34,378 +46,794 @@ use crate::{
         columnar_values_to_partition_desc, columnar_values_to_sub_path,
         get_batch_memory_size, get_columnar_values, transform::uniform_schema,
     },
-    physical_plan::{
-        repartition::RepartitionByRangeAndHashExec,
-        self_incremental_index_column::SelfIncrementalIndexColumnExec,
-    },
     session::LakeSoulIOSession,
-    utils::random_str,
+    utils::{hash::create_hashes, random_str},
     writer::{SendableWriter, create_leaf_writer},
 };
 
-use super::{AsyncBatchWriter, FlushOutput, ReceiverStreamExec};
+use super::{AsyncBatchWriter, FlushOutput};
 
-/// Wrap the async writer with a RepartitionExec to
-/// dynamic repartitioning the batches before write to async writer
-pub struct PartitioningAsyncWriter {
-    /// The schema of the partitioning writer.
-    schema: SchemaRef,
-    /// The sender to async multi-part file writer.
-    sorter_sender: Option<Sender<Result<RecordBatch, DataFusionError>>>,
-    /// The join handle of the partitioning execution plan.
-    spawned_task: Option<SpawnedTask<Result<Vec<FlushOutput>>>>,
-    /// The external error of the partitioning execution plan.
-    err: Option<Report>,
-    /// The buffered size of the partitioning writer.
-    buffered_size: u64,
-    /// The ['LakeSoulIOSession'] used by the partitioning writer.
-    io_session: Arc<LakeSoulIOSession>,
-    /// The metric set of the partitioning writer.
-    metrics: ExecutionPlanMetricsSet,
+const INCREMENTAL_INDEX_COLUMN: &str = "__self_incremental_index__";
+
+/// The schema and sort/write settings shared by every bucket task.
+struct BucketWriterParams {
+    /// Input schema after the optional stable-sort index column was appended.
+    sort_schema: SchemaRef,
+    /// Physical schema stored in the bucket files (aux sort columns removed).
+    writer_schema: SchemaRef,
+    writer_io_config: LakeSoulIOConfig,
+    io_config_builder: LakeSoulIOConfigBuilder,
+    range_partitions: Arc<Vec<String>>,
+    /// Indices in `sort_schema` producing `writer_schema` in file order.
+    output_indices: Vec<usize>,
+    /// Indices in `writer_schema` excluding range partition columns.
+    data_projection: Vec<usize>,
+    /// Ordering inside one bucket: range, primary keys, aux sort columns.
+    sort_columns: Vec<(String, SortOptions)>,
+    rolling_rows: usize,
+    rolling_bytes: u64,
+    physical_format: PhysicalFormat,
+    bucket_count: usize,
+    bucket_columns: Vec<String>,
+    stable_sort: bool,
 }
 
-type NestedFlushOutputResult = Result<JoinSet<Result<Vec<FlushOutput>>>>;
+struct BucketOutcome {
+    outputs: Vec<FlushOutput>,
+    metrics: Vec<Arc<Metric>>,
+}
+
+struct WorkerOutcome {
+    outputs: Vec<FlushOutput>,
+    metrics: Vec<Arc<Metric>>,
+}
+
+/// Write rows into dynamically partitioned / bucketed files.
+///
+/// Rows are split by LakeSoul's persisted hash, then each bucket is sorted
+/// and written by its own task.  `file_rolling_rows`/`file_rolling_bytes`
+/// bound one bucket's sort window; when reached, that bucket flushes a sorted
+/// file and starts the next window, so the writer never needs to hold or sort
+/// the full append in one operator.
+pub struct PartitioningAsyncWriter {
+    schema: SchemaRef,
+    sender: Option<Sender<std::result::Result<RecordBatch, DataFusionError>>>,
+    task: Option<JoinHandle<Result<WorkerOutcome>>>,
+    err: Option<Report>,
+    buffered_size: u64,
+    io_session: Arc<LakeSoulIOSession>,
+    metrics: MetricsSet,
+}
 
 impl PartitioningAsyncWriter {
     pub fn try_new(io_session: Arc<LakeSoulIOSession>) -> Result<Self> {
-        let io_config = io_session.io_config();
+        let io_config = io_session.io_config().clone();
         let schema = io_config.target_schema.0.clone();
-        let metrics = ExecutionPlanMetricsSet::new();
-        let receiver_stream_builder = RecordBatchReceiverStream::builder(
-            schema.clone(),
-            io_config.receiver_capacity,
-        );
-        let tx = receiver_stream_builder.tx();
-        let recv_exec = ReceiverStreamExec::new(receiver_stream_builder, schema.clone());
-        let partitioning_exec = PartitioningAsyncWriter::create_partitioning_exec(
-            recv_exec,
-            io_config,
-            metrics.clone(),
-        )?;
-
-        // launch one async task per *input* partition
-
-        let mut writer_io_config = io_config.clone();
-
-        if !io_config.aux_sort_cols.is_empty() {
-            let schema = io_config.target_schema.0.clone();
-            // O(nm), n = number of target schema fields, m = number of aux sort cols
-            let proj_indices = schema
-                .fields
-                .iter()
-                .filter(|f| !io_config.aux_sort_cols.contains(f.name()))
-                .map(|f| {
-                    schema
-                        .index_of(f.name().as_str())
-                        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
-                })
-                .collect::<Result<Vec<usize>, DataFusionError>>()?;
-            let writer_schema = Arc::new(schema.project(&proj_indices)?);
-            writer_io_config.target_schema = IOSchema(uniform_schema(writer_schema));
-        }
-
-        let range_partitions = io_config.range_partitions.clone();
-        let physical_format = io_config.physical_format()?;
-
-        let mut spawned_tasks = vec![];
-
-        let write_id = random_str(16);
-
-        for i in 0..partitioning_exec.output_partitioning().partition_count() {
-            let sink_task = SpawnedTask::spawn(Self::pull_and_sink(
-                partitioning_exec.clone(),
-                i,
-                LakeSoulIOConfigBuilder::from(writer_io_config.clone()),
-                Arc::new(range_partitions.clone()), // TODO clone and arc
-                write_id.clone(),
-                physical_format,
-                io_session.clone(),
-            ));
-
-            // In a separate task, wait for each input to be done
-            // (and pass along any errors, including panic!s)
-            spawned_tasks.push(sink_task);
-        }
-
-        let spawned_task = SpawnedTask::spawn(Self::await_and_summary(spawned_tasks));
-
+        let params = Arc::new(build_params(io_config.clone(), &io_session)?);
+        let capacity = io_config.receiver_capacity.max(1);
+        let (sender, receiver) =
+            channel::<std::result::Result<RecordBatch, DataFusionError>>(capacity);
+        let task = tokio::spawn(run_worker(receiver, params, io_session.clone()));
         Ok(Self {
             schema,
-            sorter_sender: Some(tx),
-            spawned_task: Some(spawned_task),
+            sender: Some(sender),
+            task: Some(task),
             err: None,
             buffered_size: 0,
             io_session,
-            metrics,
+            metrics: MetricsSet::new(),
+        })
+    }
+}
+
+fn build_params(
+    io_config: LakeSoulIOConfig,
+    _io_session: &Arc<LakeSoulIOSession>,
+) -> Result<BucketWriterParams> {
+    let target_schema = io_config.target_schema.0.clone();
+    let stable_sort = io_config.stable_sort();
+    let mut sort_columns = Vec::new();
+    for column in io_config
+        .range_partitions_slice()
+        .iter()
+        .chain(io_config.primary_keys_slice())
+        .chain(io_config.aux_sort_cols_slice())
+    {
+        if !sort_columns.iter().any(|(existing, _)| existing == column) {
+            sort_columns.push((column.clone(), SortOptions::default()));
+        }
+    }
+    let sort_schema = if stable_sort {
+        let mut fields = target_schema.fields().iter().cloned().collect::<Vec<_>>();
+        fields.push(Arc::new(Field::new(
+            INCREMENTAL_INDEX_COLUMN,
+            DataType::UInt64,
+            false,
+        )));
+        sort_columns.push((INCREMENTAL_INDEX_COLUMN.to_string(), SortOptions::default()));
+        Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            target_schema.metadata().clone(),
+        ))
+    } else {
+        target_schema.clone()
+    };
+    for (column, _) in &sort_columns {
+        if sort_schema.field_with_name(column).is_err() {
+            bail!(
+                "sort column {column:?} is not part of the input schema for {}",
+                io_config.primary_keys_slice().join(",")
+            );
+        }
+    }
+
+    let aux_sort_cols = io_config.aux_sort_cols_slice();
+    let writer_schema = if aux_sort_cols.is_empty() {
+        target_schema.clone()
+    } else {
+        let fields = target_schema
+            .fields()
+            .iter()
+            .filter(|field| !aux_sort_cols.contains(field.name()))
+            .cloned()
+            .collect::<Vec<_>>();
+        Arc::new(arrow_schema::Schema::new(fields))
+    };
+    let output_indices = writer_schema
+        .fields()
+        .iter()
+        .map(|field| {
+            sort_schema.index_of(field.name()).map_err(|error| {
+                report!(
+                    "writer field {} missing from sort schema: {error}",
+                    field.name()
+                )
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let range_partitions = io_config.range_partitions_slice().to_vec();
+    let data_projection = writer_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| !range_partitions.contains(field.name()))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+
+    let primary_keys = io_config.primary_keys_slice();
+    let bucket_count = if primary_keys.is_empty() && range_partitions.is_empty() {
+        1
+    } else {
+        io_config.get_hash_bucket_num()?.max(1)
+    };
+    let bucket_columns = io_config.hash_partitioning_columns_slice().to_vec();
+    let physical_format = io_config.physical_format()?;
+    let mut writer_io_config = io_config.clone();
+    writer_io_config.target_schema = IOSchema(uniform_schema(writer_schema.clone()));
+    let io_config_builder = LakeSoulIOConfigBuilder::from(writer_io_config.clone());
+    let rolling_rows = io_config.file_rolling_rows();
+    let rolling_bytes = io_config.file_rolling_bytes();
+    Ok(BucketWriterParams {
+        sort_schema,
+        writer_schema,
+        writer_io_config,
+        io_config_builder,
+        range_partitions: Arc::new(range_partitions),
+        output_indices,
+        data_projection,
+        sort_columns,
+        rolling_rows,
+        rolling_bytes,
+        physical_format,
+        bucket_count,
+        bucket_columns,
+        stable_sort,
+    })
+}
+
+/// Give each bucket task its own slice of the writer memory pool.
+///
+/// A shared `FairSpillPool` lets spillable sort consumers fill the whole
+/// pool; a later `SortExec` then cannot reserve its unspillable 10 MB merge
+/// workspace and fails.  Isolating each bucket keeps the total budget
+/// (`pool_size / bucket_count` each) while ensuring every concurrent sort
+/// can reserve merge memory and spill independently.
+fn bucket_task_context(
+    io_session: &LakeSoulIOSession,
+    bucket_count: usize,
+) -> Result<Arc<TaskContext>> {
+    let base = io_session.task_ctx();
+    let Some(pool_size) = io_session.io_config().pool_size() else {
+        return Ok(base);
+    };
+    let slice = (pool_size / bucket_count.max(1)).max(1);
+    let runtime_env = RuntimeEnvBuilder::from_runtime_env(base.runtime_env().as_ref())
+        .with_memory_pool(Arc::new(FairSpillPool::new(slice)))
+        .build_arc()
+        .map_err(|error| report!("create per-bucket writer runtime: {error}"))?;
+    Ok(Arc::new(TaskContext::new(
+        base.task_id(),
+        base.session_id(),
+        base.session_config().clone(),
+        base.scalar_functions().clone(),
+        base.higher_order_functions().clone(),
+        base.aggregate_functions().clone(),
+        base.window_functions().clone(),
+        runtime_env,
+    )))
+}
+
+async fn run_worker(
+    mut input: Receiver<std::result::Result<RecordBatch, DataFusionError>>,
+    params: Arc<BucketWriterParams>,
+    io_session: Arc<LakeSoulIOSession>,
+) -> Result<WorkerOutcome> {
+    let capacity = 2;
+    let mut senders = Vec::with_capacity(params.bucket_count.max(1));
+    let mut handles = Vec::with_capacity(params.bucket_count.max(1));
+    let task_count = params.bucket_count.max(1);
+    for bucket in 0..task_count {
+        let (tx, rx) =
+            channel::<std::result::Result<RecordBatch, DataFusionError>>(capacity);
+        senders.push(tx);
+        let params = Arc::clone(&params);
+        let io_session = Arc::clone(&io_session);
+        handles.push(tokio::spawn(async move {
+            bucket_worker(bucket, rx, params, io_session).await
+        }));
+    }
+
+    let mut index = 0u64;
+    let mut failure: Option<Report> = None;
+    let mut external_abort = false;
+    while let Some(item) = input.recv().await {
+        let batch = match item {
+            Ok(batch) => batch,
+            Err(error) => {
+                if let DataFusionError::Internal(ref msg) = error
+                    && msg == "external abort"
+                {
+                    external_abort = true;
+                } else {
+                    failure = Some(report!("partitioning writer input: {error}"));
+                }
+                break;
+            }
+        };
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let batch = if params.stable_sort {
+            let rows = batch.num_rows();
+            let index_array =
+                Arc::new(UInt64Array::from_iter_values(index..index + rows as u64))
+                    as ArrayRef;
+            index += rows as u64;
+            let mut columns = batch.columns().to_vec();
+            columns.push(index_array);
+            RecordBatch::try_new(params.sort_schema.clone(), columns)
+                .map_err(|error| report!("append stable sort index: {error}"))?
+        } else {
+            batch
+        };
+        if let Err(error) = route_batch(&batch, &params, &senders).await {
+            failure = Some(error);
+            break;
+        }
+    }
+
+    if failure.is_some() || external_abort {
+        for sender in &senders {
+            let _ = sender
+                .send(Err(DataFusionError::Internal("external abort".to_string())))
+                .await;
+        }
+        drop(senders);
+        for handle in &handles {
+            handle.abort();
+        }
+        // Reap aborted tasks so their file writers are dropped before the
+        // caller observes the abort.
+        for handle in handles {
+            let _ = handle.await;
+        }
+        if external_abort {
+            return Ok(WorkerOutcome {
+                outputs: Vec::new(),
+                metrics: Vec::new(),
+            });
+        }
+        return Err(failure.unwrap_or_else(|| report!("partitioning writer aborted")));
+    }
+
+    drop(senders);
+    let mut outcomes = Vec::with_capacity(handles.len());
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(outcome)) => outcomes.push(outcome),
+            Ok(Err(error)) => {
+                failure = Some(error);
+                break;
+            }
+            Err(error) => {
+                failure = Some(report!("bucket writer task failed: {error}"));
+                break;
+            }
+        }
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    let mut outputs = Vec::new();
+    let mut metrics = Vec::new();
+    for outcome in outcomes {
+        outputs.extend(outcome.outputs);
+        metrics.extend(outcome.metrics);
+    }
+    Ok(WorkerOutcome { outputs, metrics })
+}
+
+async fn route_batch(
+    batch: &RecordBatch,
+    params: &BucketWriterParams,
+    senders: &[Sender<std::result::Result<RecordBatch, DataFusionError>>],
+) -> Result<()> {
+    if params.bucket_count <= 1 || params.bucket_columns.is_empty() || senders.len() <= 1
+    {
+        senders[0]
+            .send(Ok(batch.clone()))
+            .await
+            .map_err(|error| report!("send bucket batch: {error}"))?;
+        return Ok(());
+    }
+    let arrays = params
+        .bucket_columns
+        .iter()
+        .map(|column| {
+            batch.column_by_name(column).cloned().ok_or_else(|| {
+                report!("bucket column {column:?} missing from writer batch")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut hashes = vec![0u32; batch.num_rows()];
+    create_hashes(&arrays, &mut hashes)?;
+    let bucket_count = params.bucket_count as u32;
+    let mut buckets: Vec<Vec<u32>> =
+        (0..params.bucket_count).map(|_| Vec::new()).collect();
+    for (row, hash) in hashes.into_iter().enumerate() {
+        buckets[(hash % bucket_count) as usize].push(row as u32);
+    }
+    for (bucket, rows) in buckets.into_iter().enumerate() {
+        if rows.is_empty() {
+            continue;
+        }
+        let indices = arrow::array::UInt32Array::from(rows);
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|column| {
+                arrow::compute::take(column.as_ref(), &indices, None)
+                    .map_err(|error| report!("split batch into bucket {bucket}: {error}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let split = RecordBatch::try_new(batch.schema(), columns)
+            .map_err(|error| report!("build bucket {bucket} batch: {error}"))?;
+        senders[bucket]
+            .send(Ok(split))
+            .await
+            .map_err(|error| report!("send bucket {bucket} batch: {error}"))?;
+    }
+    Ok(())
+}
+
+async fn bucket_worker(
+    bucket: usize,
+    mut input: Receiver<std::result::Result<RecordBatch, DataFusionError>>,
+    params: Arc<BucketWriterParams>,
+    io_session: Arc<LakeSoulIOSession>,
+) -> Result<BucketOutcome> {
+    let mut pending = Vec::new();
+    let mut pending_rows = 0usize;
+    let mut pending_bytes = 0u64;
+    let mut outputs = Vec::new();
+    let mut metrics = Vec::new();
+    let mut range_splitter = RangeSplitter::try_new(
+        &params.writer_schema,
+        params.range_partitions.as_slice(),
+    )?;
+    let sort_ctx = bucket_task_context(&io_session, params.bucket_count)?;
+
+    while let Some(item) = input.recv().await {
+        let batch = match item {
+            Ok(batch) => batch,
+            Err(error) => {
+                if let DataFusionError::Internal(ref msg) = error
+                    && msg == "external abort"
+                {
+                    return Ok(BucketOutcome {
+                        outputs: Vec::new(),
+                        metrics: Vec::new(),
+                    });
+                }
+                return Err(report!("bucket {bucket} input: {error}"));
+            }
+        };
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let bytes = get_batch_memory_size(&batch)? as u64;
+        let chunk_rows = bucket_chunk_rows(&params, &batch, bytes);
+        if chunk_rows >= batch.num_rows() {
+            if window_full(
+                &params,
+                pending_rows,
+                pending_bytes,
+                batch.num_rows(),
+                bytes,
+            ) {
+                let (window_outputs, window_metrics) = flush_window(
+                    bucket,
+                    std::mem::take(&mut pending),
+                    &params,
+                    &io_session,
+                    &sort_ctx,
+                    &mut range_splitter,
+                )
+                .await?;
+                outputs.extend(window_outputs);
+                metrics.extend(window_metrics);
+                pending_rows = 0;
+                pending_bytes = 0;
+            }
+            pending_rows += batch.num_rows();
+            pending_bytes += bytes;
+            pending.push(batch);
+            if window_full(&params, pending_rows, pending_bytes, 0, 0) {
+                let (window_outputs, window_metrics) = flush_window(
+                    bucket,
+                    std::mem::take(&mut pending),
+                    &params,
+                    &io_session,
+                    &sort_ctx,
+                    &mut range_splitter,
+                )
+                .await?;
+                outputs.extend(window_outputs);
+                metrics.extend(window_metrics);
+                pending_rows = 0;
+                pending_bytes = 0;
+            }
+            continue;
+        }
+
+        let mut offset = 0;
+        while offset < batch.num_rows() {
+            let length = chunk_rows.min(batch.num_rows() - offset);
+            let slice = batch.slice(offset, length);
+            let slice_bytes = get_batch_memory_size(&slice)? as u64;
+            if window_full(&params, pending_rows, pending_bytes, length, slice_bytes) {
+                let (window_outputs, window_metrics) = flush_window(
+                    bucket,
+                    std::mem::take(&mut pending),
+                    &params,
+                    &io_session,
+                    &sort_ctx,
+                    &mut range_splitter,
+                )
+                .await?;
+                outputs.extend(window_outputs);
+                metrics.extend(window_metrics);
+                pending_rows = 0;
+                pending_bytes = 0;
+            }
+            pending_rows += length;
+            pending_bytes += slice_bytes;
+            pending.push(slice);
+            offset += length;
+            if window_full(&params, pending_rows, pending_bytes, 0, 0) {
+                let (window_outputs, window_metrics) = flush_window(
+                    bucket,
+                    std::mem::take(&mut pending),
+                    &params,
+                    &io_session,
+                    &sort_ctx,
+                    &mut range_splitter,
+                )
+                .await?;
+                outputs.extend(window_outputs);
+                metrics.extend(window_metrics);
+                pending_rows = 0;
+                pending_bytes = 0;
+            }
+        }
+    }
+
+    if !pending.is_empty() {
+        let (window_outputs, window_metrics) = flush_window(
+            bucket,
+            pending,
+            &params,
+            &io_session,
+            &sort_ctx,
+            &mut range_splitter,
+        )
+        .await?;
+        outputs.extend(window_outputs);
+        metrics.extend(window_metrics);
+    }
+    Ok(BucketOutcome { outputs, metrics })
+}
+
+fn window_full(
+    params: &BucketWriterParams,
+    rows: usize,
+    bytes: u64,
+    add_rows: usize,
+    add_bytes: u64,
+) -> bool {
+    (params.rolling_rows > 0 && rows.saturating_add(add_rows) >= params.rolling_rows)
+        || (params.rolling_bytes > 0
+            && bytes.saturating_add(add_bytes) >= params.rolling_bytes)
+}
+
+fn bucket_chunk_rows(
+    params: &BucketWriterParams,
+    batch: &RecordBatch,
+    bytes: u64,
+) -> usize {
+    let rows = batch.num_rows();
+    let mut limit = rows;
+    if params.rolling_rows > 0 {
+        limit = limit.min(params.rolling_rows);
+    }
+    if params.rolling_bytes > 0 && rows > 0 {
+        let rows_by_bytes = ((params.rolling_bytes as u128).saturating_mul(rows as u128)
+            / bytes.max(1) as u128)
+            .max(1) as usize;
+        limit = limit.min(rows_by_bytes);
+    }
+    limit.max(1)
+}
+
+/// Split a sorted batch into contiguous range-partition groups.
+struct RangeSplitter {
+    columns: Vec<String>,
+    converter: Option<RowConverter>,
+}
+
+impl RangeSplitter {
+    fn try_new(schema: &SchemaRef, columns: &[String]) -> Result<Self> {
+        let converter = if columns.is_empty() {
+            None
+        } else {
+            let fields = columns
+                .iter()
+                .map(|column| {
+                    let field = schema.field_with_name(column).map_err(|error| {
+                        report!("range partition column {column:?} missing: {error}")
+                    })?;
+                    Ok(SortField::new(field.data_type().clone()))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Some(RowConverter::new(fields).map_err(|error| {
+                report!("build range partition row converter: {error}")
+            })?)
+        };
+        Ok(Self {
+            columns: columns.to_vec(),
+            converter,
         })
     }
 
-    /// return [`RepartitionBydRangeAndHashExec`]
-    fn create_partitioning_exec(
-        input: ReceiverStreamExec,
-        io_config: &LakeSoulIOConfig,
-        metrics: ExecutionPlanMetricsSet,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        let mut aux_sort_cols = io_config.aux_sort_cols.clone();
-        let input: Arc<dyn ExecutionPlan> = if io_config.stable_sort() {
-            aux_sort_cols.push("__self_incremental_index__".to_string());
-            info!(
-                "input schema of self incremental index exec: {}",
-                input.schema()
-            );
-            Arc::new(SelfIncrementalIndexColumnExec::new(Arc::new(input)))
-        } else {
-            Arc::new(input)
-        };
-        let input_schema = input.schema();
-        let sort_exprs: Vec<PhysicalSortExpr> = io_config
-            .range_partitions
-            .iter()
-            .chain(io_config.primary_keys.iter())
-            // add aux sort cols to sort expr
-            .chain(aux_sort_cols.iter())
-            .map(|sort_column| {
-                let col =
-                    Column::new_with_schema(sort_column.as_str(), input_schema.as_ref())?;
-                Ok(PhysicalSortExpr {
-                    expr: Arc::new(col),
-                    options: SortOptions::default(),
-                })
-            })
-            .collect::<Result<Vec<PhysicalSortExpr>>>()?;
-
-        let sort_exec = if let Some(ordering) = LexOrdering::new(sort_exprs) {
-            Arc::new(SortExec::new(ordering, input))
-        } else {
-            return Ok(input);
-        };
-        // see if we need to prune aux sort cols
-        let sort_exec: Arc<dyn ExecutionPlan> = if aux_sort_cols.is_empty() {
-            sort_exec
-        } else {
-            // O(nm), n = number of target schema fields, m = number of aux sort cols
-            let proj_expr: Vec<(Arc<dyn PhysicalExpr>, String)> = io_config
-                .target_schema
-                .0
-                .fields
+    fn split(&self, batch: &RecordBatch) -> Result<Vec<RecordBatch>> {
+        if self.columns.is_empty() || batch.num_rows() <= 1 {
+            return Ok(vec![batch.clone()]);
+        }
+        let arrays =
+            self.columns
                 .iter()
-                .filter_map(|f| {
-                    if aux_sort_cols.contains(f.name()) {
-                        // exclude aux sort cols
-                        None
-                    } else {
-                        Some(
-                            col(f.name().as_str(), &io_config.target_schema.0)
-                                .map(|e| (e, f.name().clone())),
-                        )
-                    }
-                })
-                .collect::<Result<Vec<(Arc<dyn PhysicalExpr>, String)>, DataFusionError>>(
-                )?;
-            Arc::new(ProjectionExec::try_new(proj_expr, sort_exec)?)
-        };
-
-        let exec_plan = if io_config.primary_keys.is_empty()
-            && io_config.range_partitions.is_empty()
-        {
-            sort_exec
-        } else {
-            let sorted_schema = sort_exec.schema();
-
-            let range_partitioning_expr: Vec<Arc<dyn PhysicalExpr>> = io_config
-                .range_partitions
-                .iter()
-                .map(|col| {
-                    let idx = sorted_schema.index_of(col.as_str())?;
-                    Ok(Arc::new(Column::new(col.as_str(), idx)) as Arc<dyn PhysicalExpr>)
+                .map(|column| {
+                    batch.column_by_name(column).cloned().ok_or_else(|| {
+                        report!("range column {column:?} missing from batch")
+                    })
                 })
                 .collect::<Result<Vec<_>>>()?;
+        let rows = self
+            .converter
+            .as_ref()
+            .expect("converter is present when range columns are nonempty")
+            .convert_columns(&arrays)
+            .map_err(|error| report!("encode range partition values: {error}"))?;
+        let mut slices = Vec::new();
+        let mut start = 0;
+        for row in 1..batch.num_rows() {
+            if rows.row(row).as_ref() != rows.row(start).as_ref() {
+                slices.push(batch.slice(start, row - start));
+                start = row;
+            }
+        }
+        slices.push(batch.slice(start, batch.num_rows() - start));
+        Ok(slices)
+    }
+}
 
-            let hash_partitioning_expr: Vec<Arc<dyn PhysicalExpr>> = io_config
-                .hash_partitioning_columns_slice()
-                .iter()
-                .map(|col| {
-                    let idx = sorted_schema.index_of(col.as_str())?;
-                    Ok(Arc::new(Column::new(col.as_str(), idx)) as Arc<dyn PhysicalExpr>)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let hash_partitioning = Partitioning::Hash(
-                hash_partitioning_expr,
-                io_config.get_hash_bucket_num()?,
-            );
-
-            Arc::new(RepartitionByRangeAndHashExec::try_new(
-                sort_exec,
-                range_partitioning_expr,
-                hash_partitioning,
-                metrics,
-            )?)
-        };
-
-        Ok(exec_plan)
+async fn flush_window(
+    bucket: usize,
+    batches: Vec<RecordBatch>,
+    params: &BucketWriterParams,
+    io_session: &Arc<LakeSoulIOSession>,
+    sort_ctx: &Arc<TaskContext>,
+    range_splitter: &mut RangeSplitter,
+) -> Result<(Vec<FlushOutput>, Vec<Arc<Metric>>)> {
+    if batches.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut writers: HashMap<String, SendableWriter> = HashMap::new();
+    let mut metrics = Vec::new();
+    let result: Result<()> = async {
+        if params.sort_columns.is_empty() {
+            for batch in batches {
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let batch = project_batch(&batch, &params.output_indices)?;
+                write_routed_batch(
+                    bucket,
+                    batch,
+                    params,
+                    io_session,
+                    range_splitter,
+                    &mut writers,
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+        let (sort_exec, mut stream) = execute_sort(params, batches, sort_ctx)?;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(|error| report!("bucket sort stream: {error}"))?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let batch = project_batch(&batch, &params.output_indices)?;
+            write_routed_batch(
+                bucket,
+                batch,
+                params,
+                io_session,
+                range_splitter,
+                &mut writers,
+            )
+            .await?;
+        }
+        drop(stream);
+        if let Some(ms) = sort_exec.metrics() {
+            metrics.extend(ms.iter().cloned());
+        }
+        Ok::<(), Report>(())
+    }
+    .await;
+    if let Err(error) = result {
+        for (_, writer) in writers {
+            let _ = writer.abort_and_close().await;
+        }
+        return Err(error);
     }
 
-    async fn pull_and_sink(
-        input: Arc<dyn ExecutionPlan>,
-        partition: usize,
-        io_config_builder: LakeSoulIOConfigBuilder,
-        range_partitions: Arc<Vec<String>>,
-        write_id: String,
-        physical_format: PhysicalFormat,
-        io_session: Arc<LakeSoulIOSession>,
-    ) -> Result<JoinSet<Result<Vec<FlushOutput>>>> {
-        let mut data = input.execute(partition, io_session.task_ctx())?;
-        // O(nm), n = number of data fields, m = number of range partitions
-        let schema_projection_excluding_range = data
-            .schema()
-            .fields()
+    let mut outputs = Vec::new();
+    let mut flush_tasks = Vec::with_capacity(writers.len());
+    for (partition_desc, writer) in writers {
+        flush_tasks.push(async move {
+            let mut written = writer.flush_and_close().await?;
+            for output in &mut written {
+                output.partition_desc = partition_desc.clone();
+            }
+            Ok::<Vec<FlushOutput>, Report>(written)
+        });
+    }
+    for result in futures::future::join_all(flush_tasks).await {
+        outputs.extend(result?);
+    }
+    Ok((outputs, metrics))
+}
+
+fn execute_sort(
+    params: &BucketWriterParams,
+    batches: Vec<RecordBatch>,
+    task_ctx: &Arc<TaskContext>,
+) -> Result<(
+    Arc<SortExec>,
+    datafusion::execution::SendableRecordBatchStream,
+)> {
+    let sort_exprs = params
+        .sort_columns
+        .iter()
+        .map(|(name, options)| {
+            let column = Column::new_with_schema(name, params.sort_schema.as_ref())
+                .map_err(|error| report!("sort column {name:?}: {error}"))?;
+            Ok(PhysicalSortExpr {
+                expr: Arc::new(column),
+                options: *options,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let ordering = LexOrdering::new(sort_exprs)
+        .ok_or_else(|| report!("partitioning writer has empty sort expressions"))?;
+    let input = {
+        let partitions = [batches];
+        MemorySourceConfig::try_new_exec(&partitions, params.sort_schema.clone(), None)
+            .map_err(|error| report!("write window memory input: {error}"))?
+    };
+    let sort_exec = Arc::new(SortExec::new(ordering, input));
+    let stream = sort_exec
+        .execute(0, Arc::clone(task_ctx))
+        .map_err(|error| report!("execute bucket sort: {error}"))?;
+    Ok((sort_exec, stream))
+}
+
+fn project_batch(batch: &RecordBatch, indices: &[usize]) -> Result<RecordBatch> {
+    if indices.len() == batch.num_columns()
+        && indices
             .iter()
             .enumerate()
-            .filter_map(
-                |(idx, field)| match range_partitions.contains(field.name()) {
-                    true => None,
-                    false => Some(idx),
-                },
-            )
-            .collect::<Vec<_>>();
+            .all(|(index, selected)| index == *selected)
+    {
+        return Ok(batch.clone());
+    }
+    batch
+        .project(indices)
+        .map_err(|error| report!("project sorted batch: {error}"))
+}
 
-        let mut err = None;
-
-        let mut partitioned_writer = HashMap::<String, SendableWriter>::new();
-        let mut flush_join_set = JoinSet::new();
-        while let Some(batch_result) = data.next().await {
-            match batch_result {
-                Ok(batch) => {
-                    debug!("batch[{}]", batch.num_rows());
-                    let columnar_values =
-                        get_columnar_values(&batch, range_partitions.clone())?;
-                    let partition_desc =
-                        columnar_values_to_partition_desc(&columnar_values);
-                    let partition_sub_path =
-                        columnar_values_to_sub_path(&columnar_values);
-                    let batch_excluding_range =
-                        batch.project(&schema_projection_excluding_range)?;
-
-                    let file_absolute_path = format!(
-                        "{}{}part-{}_{:0>4}.{}",
-                        io_config_builder.prefix(),
-                        partition_sub_path,
-                        write_id,
-                        partition,
-                        physical_format.extension()
-                    );
-
-                    if !partitioned_writer.contains_key(&partition_desc) {
-                        // TODO only files diff
-                        debug!("new writer for {}", partition_desc);
-                        let config = io_config_builder
-                            .clone()
-                            .with_files(vec![file_absolute_path])
-                            .build();
-
-                        let new_session = Arc::new(io_session.with_io_config(config));
-
-                        let writer = create_leaf_writer(new_session)?;
-                        partitioned_writer.insert(partition_desc.clone(), writer);
-                    }
-
-                    if let Some(async_writer) =
-                        partitioned_writer.get_mut(&partition_desc)
-                    {
-                        async_writer
-                            .write_record_batch(batch_excluding_range)
-                            .await?;
-                    }
-                }
-                // received abort signal
-                Err(e) => {
-                    error!("received abort signal: {}", e);
-                    err = Some(e);
-                    break;
-                }
-            }
+async fn write_routed_batch(
+    bucket: usize,
+    batch: RecordBatch,
+    params: &BucketWriterParams,
+    io_session: &Arc<LakeSoulIOSession>,
+    range_splitter: &mut RangeSplitter,
+    writers: &mut HashMap<String, SendableWriter>,
+) -> Result<()> {
+    let slices = range_splitter.split(&batch)?;
+    for slice in slices {
+        if slice.num_rows() == 0 {
+            continue;
         }
-        if let Some(e) = err {
-            for (desc, writer) in partitioned_writer {
-                if let Err(abort_err) = writer.abort_and_close().await {
-                    warn!("Failed to abort writer for partition {desc}: {abort_err}");
-                }
-            }
-
-            if let DataFusionError::Internal(ref msg) = e
-                && msg == "external abort"
-            {
-                debug!("External abort signal received");
-                return Ok(flush_join_set);
-            }
-
-            Err(e.into())
+        let columnar_values =
+            get_columnar_values(&slice, Arc::clone(&params.range_partitions))?;
+        let partition_desc = columnar_values_to_partition_desc(&columnar_values);
+        let sub_path = columnar_values_to_sub_path(&columnar_values);
+        if !writers.contains_key(&partition_desc) {
+            let file_path = format!(
+                "{}{}part-{}_{:0>4}.{}",
+                params.writer_io_config.prefix(),
+                sub_path,
+                random_str(16),
+                bucket,
+                params.physical_format.extension()
+            );
+            let config = params
+                .io_config_builder
+                .clone()
+                .with_files(vec![file_path])
+                .build();
+            let session = Arc::new(io_session.with_io_config(config));
+            let writer = create_leaf_writer(session)?;
+            writers.insert(partition_desc.clone(), writer);
+        }
+        let data_batch = if params.range_partitions.is_empty() {
+            slice
         } else {
-            for (partition_desc, writer) in partitioned_writer.into_iter() {
-                flush_join_set.spawn(async move {
-                    let instant = Instant::now();
-                    let writer_flush_results = writer.flush_and_close().await?;
-                    info!(
-                        "Flushed writer {:?}",
-                        writer_flush_results
-                            .iter()
-                            .map(|o| {
-                                (
-                                    o.file_path.clone(),
-                                    o.object_meta.size,
-                                    o.row_count,
-                                    &o.other_info,
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    );
-                    debug!(
-                        "Partition {} flushed in {:?} ms\n",
-                        partition_desc,
-                        instant.elapsed().as_millis()
-                    );
-                    Ok(writer_flush_results
-                        .into_iter()
-                        .map(|mut output| {
-                            output.partition_desc = partition_desc.clone();
-                            output
-                        })
-                        .collect::<Vec<_>>())
-                });
-            }
-
-            Ok(flush_join_set)
-        }
+            slice
+                .project(&params.data_projection)
+                .map_err(|error| report!("project range partition columns: {error}"))?
+        };
+        writers
+            .get_mut(&partition_desc)
+            .expect("writer was inserted above")
+            .write_record_batch(data_batch)
+            .await?;
     }
-
-    async fn await_and_summary(
-        tasks: Vec<SpawnedTask<NestedFlushOutputResult>>,
-    ) -> Result<Vec<FlushOutput>> {
-        let output = futures::stream::iter(tasks)
-            .then(|task| async {
-                let join_set = task.await??;
-                Ok::<JoinSet<_>, Report>(join_set)
-            })
-            .map_ok(|mut js| {
-                futures::stream::poll_fn(move |cx| match js.poll_join_next(cx) {
-                    std::task::Poll::Ready(Some(Ok(res))) => {
-                        std::task::Poll::Ready(Some(res))
-                    }
-                    std::task::Poll::Ready(Some(Err(e))) => {
-                        std::task::Poll::Ready(Some(Err(report!(e).into_dynamic())))
-                    }
-                    std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
-                    std::task::Poll::Pending => std::task::Poll::Pending,
-                })
-            })
-            .try_flatten_unordered(Some(8)) // io_bound task may increase this
-            .try_collect::<Vec<_>>()
-            .await?
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        Ok(output)
-    }
+    Ok(())
 }
 
 #[async_trait::async_trait]
@@ -414,90 +842,79 @@ impl AsyncBatchWriter for PartitioningAsyncWriter {
         if let Some(err) = &self.err {
             bail!("Already failed by {}", err)
         }
-
         let memory_size = get_batch_memory_size(&batch)? as u64;
         let sender = self
-            .sorter_sender
+            .sender
             .as_ref()
-            .ok_or(report!("sorter sender not available"))?;
-        let send_result = sender.send(Ok(batch)).await;
-        self.buffered_size += memory_size;
-        match send_result {
-            Ok(_) => Ok(()),
-            // cannel has been closed, indicating error happened during sort write
-            Err(send_err) => {
-                error!("Error sending record batch to sorter: {}", send_err);
-
-                if let Some(task) = self.spawned_task.take() {
-                    match task.await {
-                        Ok(res) => {
-                            self.err = res.err();
-                        }
-                        Err(join_err) => {
-                            self.err = Some(report!(join_err).into_dynamic());
-                        }
+            .ok_or_else(|| report!("partitioning writer sender is closed"))?;
+        if let Err(send_err) = sender.send(Ok(batch)).await {
+            if let Some(task) = self.task.take() {
+                match task.await {
+                    Ok(Err(error)) => self.err = Some(error),
+                    Ok(Ok(_)) => {
+                        self.err = Some(report!("partitioning writer exited early"))
                     }
-                    info!("wait spawned tasks finished");
-                } else {
-                    self.err = Some(report!(format!("{send_err}")).into_dynamic());
+                    Err(error) => {
+                        self.err =
+                            Some(report!("partitioning writer task failed: {error}"));
+                    }
                 }
-
-                Err(self
-                    .err
-                    .as_ref()
-                    .map(|e| report!("{e}"))
-                    .unwrap_or_else(|| report!("write failed by {send_err})")))
+            } else {
+                self.err = Some(report!("partitioning writer send failed: {send_err}"));
             }
+            return Err(self
+                .err
+                .as_ref()
+                .map(|error| report!("{error}"))
+                .unwrap_or_else(|| {
+                    report!("partitioning writer send failed: {send_err}")
+                }));
         }
+        self.buffered_size += memory_size;
+        Ok(())
     }
 
     async fn flush(&mut self) -> Result<Vec<FlushOutput>> {
-        if let Some(join_handle) = self.spawned_task.take() {
-            let sender = self
-                .sorter_sender
-                .take()
-                .ok_or(report!("already flushed or aborted"))?;
-            drop(sender);
-
-            let span = info_span!("partitioning writer flush");
-            let _guard = span.enter();
-
-            let res = join_handle.await?;
-
-            info!("flush completed");
-            res
-        } else {
-            bail!("writer already aborted or flushed, cannot flush")
+        let Some(task) = self.task.take() else {
+            bail!("writer already aborted or flushed")
+        };
+        self.sender.take();
+        let span = tracing::info_span!("partitioning writer flush");
+        let _guard = span.enter();
+        match task.await {
+            Ok(Ok(outcome)) => {
+                self.metrics = MetricsSet::new();
+                for metric in outcome.metrics {
+                    self.metrics.push(metric);
+                }
+                tracing::info!("flush completed");
+                Ok(outcome.outputs)
+            }
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(report!("partitioning writer task failed: {error}")),
         }
     }
 
     async fn abort(&mut self) -> Result<()> {
-        if let Some(join_handle) = self.spawned_task.take() {
-            let sender = self
-                .sorter_sender
-                .take()
-                .ok_or(report!("already flushed or aborted"))?;
-            // send abort signal to the task
-            sender
+        let Some(task) = self.task.take() else {
+            return Ok(());
+        };
+        if let Some(sender) = self.sender.take() {
+            let _ = sender
                 .send(Err(DataFusionError::Internal("external abort".to_string())))
-                .await
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            drop(sender);
-            let _ = join_handle
-                .await
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            Ok(())
-        } else {
-            // previous error has already aborted writer
-            Ok(())
+                .await;
+        }
+        match task.await {
+            Ok(Ok(_)) | Ok(Err(_)) => Ok(()),
+            Err(error) => Err(report!("partitioning writer task failed: {error}")),
         }
     }
 
     async fn close(mut self: Box<Self>) -> Result<()> {
+        let _ = &mut self;
         Ok(())
     }
 
-    #[instrument(skip(self), err)]
     async fn flush_and_close(mut self: Box<Self>) -> Result<Vec<FlushOutput>> {
         let this = &mut *self;
         let output = this.flush().await?;
@@ -505,7 +922,6 @@ impl AsyncBatchWriter for PartitioningAsyncWriter {
         Ok(output)
     }
 
-    #[instrument(skip(self), err)]
     async fn flush_and_close_with_metrics(
         mut self: Box<Self>,
     ) -> Result<(Vec<FlushOutput>, Option<MetricsSet>)> {
@@ -516,7 +932,6 @@ impl AsyncBatchWriter for PartitioningAsyncWriter {
         Ok((output, metrics))
     }
 
-    #[instrument(skip(self), err)]
     async fn abort_and_close(mut self: Box<Self>) -> Result<()> {
         let this = &mut *self;
         this.abort().await?;
@@ -535,8 +950,7 @@ impl AsyncBatchWriter for PartitioningAsyncWriter {
         &self.io_session
     }
 
-    /// Get the metrics of this writer.
     fn metrics(&self) -> Option<MetricsSet> {
-        Some(self.metrics.clone_inner())
+        Some(self.metrics.clone())
     }
 }

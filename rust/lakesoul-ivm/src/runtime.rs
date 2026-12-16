@@ -3331,7 +3331,7 @@ pub(crate) fn refresh_session() -> SessionContext {
                     elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
                     "refresh session created"
                 );
-                return context;
+                return with_join_build_side_rule(context);
             }
             Err(error) => {
                 tracing::error!(
@@ -3342,12 +3342,46 @@ pub(crate) fn refresh_session() -> SessionContext {
             }
         }
     }
-    template_session(crate::config::template())
+    with_join_build_side_rule(template_session(crate::config::template()))
+}
+
+/// Ensure a refresh session has the generic LakeSoul join rule before
+/// DataFusion's `JoinSelection`.  Sessions created through the coordinator
+/// factory already install it; embedded refresh sessions add it here so
+/// composite join outputs still pick the smaller hash build side.
+fn with_join_build_side_rule(context: SessionContext) -> SessionContext {
+    let state = context.state();
+    let mut rules = state.physical_optimizers().to_vec();
+    if rules.iter().any(|rule| {
+        rule.name() == "lakesoul_join_selection" || rule.name() == "ivm_join_build_side"
+    }) {
+        return context;
+    }
+    let position = rules
+        .iter()
+        .position(|rule| rule.name() == "join_selection")
+        .unwrap_or(2.min(rules.len()));
+    rules.insert(
+        position,
+        std::sync::Arc::new(lakesoul_io::physical_plan::LakeSoulJoinRule::default()),
+    );
+    let state = datafusion::execution::SessionStateBuilder::new_from_existing(state)
+        .with_physical_optimizer_rules(rules)
+        .build();
+    SessionContext::new_with_state(state)
 }
 
 /// A refresh session built from `config`'s template, for when no factory is
 /// installed or the factory fails.
-fn template_session(config: crate::config::IvmRuntimeConfig) -> SessionContext {
+fn template_session(mut config: crate::config::IvmRuntimeConfig) -> SessionContext {
+    // Refresh plans join wide state rows (for example the eight source row
+    // identities) on internal streams.  The host session disables hash joins
+    // for its range-scan writer, but refresh inputs are streaming providers:
+    // SortMergeJoin would force a multi-column sort on every branch and make
+    // physical optimization and execution scale with the key width.  The
+    // distributed refresh factory already forces hash joins for the same
+    // reason.
+    config.session.options_mut().optimizer.prefer_hash_join = true;
     let context = SessionContext::new_with_config_rt(config.session, config.runtime);
     // Stored expressions were planned in the embedder's session and may call
     // its functions.
@@ -3482,7 +3516,7 @@ pub(crate) fn refresh_session_local() -> SessionContext {
                     elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
                     "local refresh session created"
                 );
-                return context;
+                return with_join_build_side_rule(context);
             }
             Err(error) => {
                 tracing::error!(
@@ -6731,13 +6765,13 @@ impl IvmRuntime {
         for partition in self.client.get_all_partition_info(&source.table_id).await? {
             let files = self
                 .client
-                .get_data_files_of_single_partition(&partition)
+                .get_data_file_infos_of_single_partition(&partition)
                 .await?;
             if !files.is_empty() {
-                groups.push(PartitionFiles {
-                    partition_desc: partition.partition_desc.clone(),
+                groups.push(PartitionFiles::from_infos(
+                    partition.partition_desc.clone(),
                     files,
-                });
+                ));
             }
             cursors.push(Cursor {
                 source_table_id: source.table_id.clone(),
@@ -7241,6 +7275,12 @@ impl IvmRuntime {
                 continue;
             }
 
+            let total_bytes = partition
+                .added_files
+                .iter()
+                .filter(|file| file.size > 0)
+                .map(|file| file.size as u64)
+                .sum();
             added_files.push(PartitionFiles {
                 partition_desc: partition.partition_desc.clone(),
                 files: partition
@@ -7248,6 +7288,7 @@ impl IvmRuntime {
                     .iter()
                     .map(|file| file.path.clone())
                     .collect(),
+                total_bytes,
             });
             before_versions.insert(
                 partition.partition_desc.clone(),

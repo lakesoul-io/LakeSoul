@@ -257,7 +257,7 @@ where
         Fixtures::Distributed => DISTRIBUTED_SUITE_TIMEOUT,
         _ => SUITE_TIMEOUT,
     };
-    let mut state = StartupState::new()
+    let mut state = StartupState::new(&fixtures)
         .await
         .context("create SQL compatibility harness")?;
 
@@ -366,6 +366,30 @@ impl Harness {
             .collect())
     }
 
+    /// `hashBucketNum` property of every table in this suite's namespace.
+    pub async fn table_hash_buckets(&self) -> Result<Vec<(String, String)>> {
+        let pool = self.state.meta.pooled_client();
+        let client = {
+            let guard = pool.lock().await;
+            guard.clone()
+        };
+        let rows = client
+            .query(
+                "select table_name, coalesce(properties->>'hashBucketNum', '')
+                 from table_info
+                 where table_namespace = $1
+                 order by table_name",
+                lakesoul_metadata::QueryType::RO,
+                &[&self.lake_namespace],
+            )
+            .await
+            .map_err(|error| anyhow!("list table hash buckets: {error}"))?;
+        Ok(rows
+            .iter()
+            .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+            .collect())
+    }
+
     async fn shutdown(self) -> CleanupOutcome {
         let Harness {
             lake,
@@ -407,6 +431,9 @@ struct StartupState {
     /// Local disk cache directory for the server child, when the fixture
     /// enables `LAKESOUL_CACHE`.
     cache_dir: Option<PathBuf>,
+    /// Persistent TPC-H fixture manifest/state, when the run was given a
+    /// fixture directory.
+    tpch_fixture: Option<tpch::TpchFixtureState>,
     /// Set for a `--jwt-auth` server: signs the harness's own tokens.
     jwt: Option<Arc<JwtServer>>,
     /// Start the server with `--rbac` as well.
@@ -427,17 +454,34 @@ struct StartupState {
 }
 
 impl StartupState {
-    async fn new() -> Result<Self> {
+    async fn new(fixtures: &Fixtures) -> Result<Self> {
+        let persistent = match fixtures {
+            Fixtures::Tpch(config) => tpch::persistent_fixture_for_new(config)?,
+            _ => None,
+        };
         let uuid = Uuid::new_v4().simple().to_string();
         let suffix = &uuid[..16];
-        let namespace = format!("sqlcompat_{suffix}");
+        let fresh_namespace = format!("sqlcompat_{suffix}");
         let reference_schema = format!("sqlcompat_ref_{suffix}");
+        let (namespace, persistent_warehouse, tpch_fixture) = match persistent {
+            Some((state, persisted_namespace)) => {
+                let namespace = if persisted_namespace.is_empty() {
+                    fresh_namespace
+                } else {
+                    persisted_namespace
+                };
+                let warehouse = state.warehouse_dir.clone();
+                (namespace, Some(warehouse), Some(state))
+            }
+            None => (fresh_namespace, None, None),
+        };
 
         let temp_dir = tempfile::Builder::new()
             .prefix("lakesoul-sql-compat-")
             .tempdir()
             .context("create disposable warehouse directory")?;
-        let warehouse_dir = temp_dir.path().join("warehouse");
+        let warehouse_dir =
+            persistent_warehouse.unwrap_or_else(|| temp_dir.path().join("warehouse"));
         std::fs::create_dir_all(&warehouse_dir)
             .with_context(|| format!("create {}", warehouse_dir.display()))?;
         let warehouse_url = format!("file://{}", warehouse_dir.to_string_lossy());
@@ -496,6 +540,7 @@ impl StartupState {
             namespace_created: false,
             ivm: false,
             cache_dir: None,
+            tpch_fixture,
             jwt: None,
             rbac: false,
             domain_namespaces: Vec::new(),
@@ -508,8 +553,14 @@ impl StartupState {
     }
 
     async fn prepare(&mut self, fault: Option<&str>, fixtures: Fixtures) -> Result<()> {
+        let reusable_fixture = self
+            .tpch_fixture
+            .as_ref()
+            .is_some_and(|fixture| fixture.reused);
         self.create_reference_fixtures().await?;
-        self.create_lake_fixtures().await?;
+        if !reusable_fixture {
+            self.create_lake_fixtures().await?;
+        }
         match fixtures {
             Fixtures::Base => {}
             Fixtures::JwtAuth => {
@@ -563,7 +614,14 @@ impl StartupState {
                     );
                     workers.start(&self.warehouse_url).await?;
                 }
-                self.create_tpch_fixtures(&config).await?;
+                match self.tpch_fixture.as_ref().map(|fixture| fixture.reused) {
+                    Some(true) => self.reuse_tpch_fixture(&config).await?,
+                    Some(false) => {
+                        self.create_tpch_fixtures(&config).await?;
+                        self.capture_tpch_fixture_manifest(&config).await?;
+                    }
+                    None => self.create_tpch_fixtures(&config).await?,
+                }
             }
         }
         let _startup = STARTUP_GATE.lock().await;
@@ -868,7 +926,14 @@ impl StartupState {
             .arg("--max-queries-per-user")
             .arg("16")
             .args(["--max-result-rows", "0", "--max-result-bytes", "0"])
-            .args(["--memory-limit", "0", "--vortex-decode-budget", "0"])
+            .args([
+                "--memory-limit",
+                &std::env::var("LAKESOUL_MEMORY_LIMIT")
+                    .unwrap_or_else(|_| "0".to_string()),
+                "--vortex-decode-budget",
+                &std::env::var("LAKESOUL_VORTEX_DECODE_BUDGET")
+                    .unwrap_or_else(|_| "0".to_string()),
+            ])
             // Deferred-index maintenance has its own unit tests; a background
             // child in every contract suite would only add noise.
             .args(["--index-maintenance-executor", "off"])
@@ -1114,14 +1179,20 @@ impl StartupState {
                 }
             };
 
+        let retained_fixture = self.tpch_fixture.as_ref().and_then(|fixture| {
+            fixture
+                .manifest
+                .clone()
+                .filter(|_| !fixture.drop_on_cleanup)
+        });
         let mut namespaces = std::mem::take(&mut self.extra_namespaces);
-        if self.namespace_created {
+        if self.namespace_created && retained_fixture.is_none() {
             namespaces.push((
                 self.namespace.clone(),
                 std::mem::take(&mut self.created_tables),
             ));
         }
-        if namespaces.is_empty() {
+        if namespaces.is_empty() && retained_fixture.is_none() {
             outcome
                 .resources
                 .push("metadata namespaces were not created".to_string());
@@ -1138,6 +1209,15 @@ impl StartupState {
                 namespace,
                 tables,
                 recorded,
+                &mut outcome,
+            )
+            .await;
+        }
+        if let Some(manifest) = retained_fixture {
+            self.retain_persistent_namespace(
+                metadata.as_ref().map(|(client, _)| client),
+                self.namespace.clone(),
+                manifest.protected_tables,
                 &mut outcome,
             )
             .await;
@@ -1245,7 +1325,149 @@ impl StartupState {
             }
         }
 
+        if let Some(fixture) = self.tpch_fixture.take() {
+            let retain = fixture.manifest.is_some() && !fixture.drop_on_cleanup;
+            if !retain {
+                match std::fs::remove_dir_all(&fixture.root) {
+                    Ok(()) => outcome.resources.push(format!(
+                        "persistent fixture directory {} removed",
+                        fixture.root.display()
+                    )),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => outcome.errors.push(format!(
+                        "remove persistent fixture directory {}: {error}",
+                        fixture.root.display()
+                    )),
+                }
+            }
+        }
+
         outcome
+    }
+
+    /// Clean a persistent TPC-H fixture namespace without dropping its
+    /// fixture tables: drop every benchmark/derived table and its warehouse
+    /// directory, then verify only the retained fixture metadata remains.
+    async fn retain_persistent_namespace(
+        &self,
+        metadata: Option<&Client>,
+        namespace: String,
+        protected: Vec<String>,
+        outcome: &mut CleanupOutcome,
+    ) {
+        let Some(client) = metadata else {
+            outcome.errors.push(format!(
+                "persistent fixture namespace {namespace} was not cleaned: no cleanup connection"
+            ));
+            return;
+        };
+        let rows = match state::namespace_table_records(client, &namespace).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                outcome.errors.push(format!(
+                    "list persistent fixture tables in {namespace}: {error:#}"
+                ));
+                return;
+            }
+        };
+        let mut protected_ids = Vec::new();
+        let mut missing = Vec::new();
+        for name in &protected {
+            match rows.iter().find(|(_, table_name, _)| table_name == name) {
+                Some((table_id, _, _)) => protected_ids.push(table_id.clone()),
+                None => missing.push(name.clone()),
+            }
+        }
+        if !missing.is_empty() {
+            outcome.errors.push(format!(
+                "persistent fixture namespace {namespace} is missing fixture table(s): {}",
+                missing.join(", ")
+            ));
+        }
+        let mut non_fixture_ids = Vec::new();
+        let mut dropped = 0_usize;
+        let mut cleaned = true;
+        for (table_id, table_name, table_path) in &rows {
+            if protected.iter().any(|name| name == table_name) {
+                continue;
+            }
+            non_fixture_ids.push(table_id.clone());
+            let meta = Arc::clone(&self.meta);
+            let drop_result = bounded(CLEANUP_TIMEOUT, "drop metadata table", async {
+                meta.delete_table_by_table_id_cascade(table_id, table_path)
+                    .await
+                    .map_err(|error| format!("{error:?}"))
+            })
+            .await;
+            match drop_result {
+                Ok(()) => {
+                    outcome
+                        .resources
+                        .push(format!("metadata table {namespace}.{table_name} dropped"));
+                    let directory = PathBuf::from(
+                        table_path
+                            .strip_prefix("file://")
+                            .unwrap_or(table_path.as_str()),
+                    );
+                    if !directory.starts_with(&self.warehouse_dir) {
+                        cleaned = false;
+                        outcome.errors.push(format!(
+                            "table directory {} is outside persistent fixture warehouse {}",
+                            directory.display(),
+                            self.warehouse_dir.display()
+                        ));
+                    } else {
+                        match std::fs::remove_dir_all(&directory) {
+                            Ok(()) => {}
+                            Err(error)
+                                if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                cleaned = false;
+                                outcome.errors.push(format!(
+                                    "remove table directory {}: {error}",
+                                    directory.display()
+                                ));
+                            }
+                        }
+                    }
+                    dropped += 1;
+                }
+                Err(error) => {
+                    cleaned = false;
+                    outcome.errors.push(format!(
+                        "drop metadata table {namespace}.{table_name}: {error}"
+                    ));
+                }
+            }
+        }
+        match state::non_fixture_namespace_residue(
+            client,
+            &namespace,
+            &protected_ids,
+            &non_fixture_ids,
+        )
+        .await
+        {
+            Ok(residue) if residue.is_empty() => {}
+            Ok(residue) => {
+                cleaned = false;
+                outcome.errors.push(format!(
+                    "non-fixture metadata rows remain in persistent fixture namespace {namespace}: {residue}"
+                ));
+            }
+            Err(error) => {
+                cleaned = false;
+                outcome.errors.push(format!(
+                    "count non-fixture metadata residue in {namespace}: {error:#}"
+                ));
+            }
+        }
+        if cleaned && missing.is_empty() {
+            outcome.resources.push(format!(
+                "persistent fixture namespace {namespace} retained with {} fixture table(s) and {dropped} non-fixture table(s) dropped",
+                protected.len()
+            ));
+        }
     }
 
     /// Drop every table of `namespace`, then delete the namespace row only if

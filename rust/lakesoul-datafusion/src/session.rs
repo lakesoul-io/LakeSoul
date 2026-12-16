@@ -22,6 +22,7 @@ use datafusion::execution::memory_pool::{
 };
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::optimizer::{Optimizer, OptimizerRule};
+use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -36,7 +37,9 @@ use datafusion_distributed::{
 use lakesoul_io::config::{LakeSoulIOConfig, LakeSoulIOConfigBuilder};
 use lakesoul_io::object_store::{register_hdfs_object_store, register_s3_object_store};
 use lakesoul_io::object_store_metrics::MonitoredObjectStore;
-use lakesoul_io::physical_plan::{LakeSoulScanExec, MergeParquetExec};
+use lakesoul_io::physical_plan::{
+    LakeSoulAggregateStageRule, LakeSoulJoinRule, LakeSoulScanExec, MergeParquetExec,
+};
 use object_store::local::LocalFileSystem;
 use rootcause::{bail, report};
 use std::fmt;
@@ -894,6 +897,13 @@ impl LakeSoulSessionFactory {
             .with_optimizer_rule(Arc::new(
                 crate::planner::text_search_rule::TextSearchPushdownRule,
             ))
+            .with_optimizer_rule(Arc::new(crate::planner::join_reorder::JoinReorderRule))
+            .with_optimizer_rule(Arc::new(
+                crate::planner::aggregate_join_reuse::AggregateJoinReuseRule,
+            ))
+            .with_optimizer_rule(Arc::new(
+                crate::planner::semi_anti_join_pushdown::SemiAntiJoinPushdownRule,
+            ))
             .with_physical_optimizer_rule(Arc::new(
                 crate::planner::text_score_rule::TextScoreProjectionRule,
             ));
@@ -1035,6 +1045,43 @@ impl LakeSoulSessionFactory {
         #[cfg(feature = "ivm")]
         {
             state = lakesoul_ivm::runtime::with_keyed_lookup_rule(state);
+        }
+        let memory_limit = match self.memory_pool.memory_limit() {
+            MemoryLimit::Finite(bytes) => Some(bytes),
+            MemoryLimit::Infinite | MemoryLimit::Unknown => None,
+        };
+        let join_rule = Arc::new(LakeSoulJoinRule::for_memory_limit(memory_limit));
+        let aggregate_rule = Arc::new(LakeSoulAggregateStageRule);
+        let join_rule_name = join_rule.name().to_string();
+        let aggregate_rule_name = aggregate_rule.name().to_string();
+        let mut physical_rules = state.physical_optimizers().to_vec();
+        let mut modified_rules = false;
+        if !physical_rules
+            .iter()
+            .any(|rule| rule.name() == aggregate_rule_name)
+        {
+            let position = physical_rules
+                .iter()
+                .position(|rule| rule.name() == "join_selection")
+                .unwrap_or(physical_rules.len());
+            physical_rules.insert(position, aggregate_rule);
+            modified_rules = true;
+        }
+        if !physical_rules
+            .iter()
+            .any(|rule| rule.name() == join_rule_name)
+        {
+            let position = physical_rules
+                .iter()
+                .position(|rule| rule.name() == "join_selection")
+                .unwrap_or(physical_rules.len());
+            physical_rules.insert(position, join_rule);
+            modified_rules = true;
+        }
+        if modified_rules {
+            state = SessionStateBuilder::new_from_existing(state)
+                .with_physical_optimizer_rules(physical_rules)
+                .build();
         }
         state.table_factories_mut().insert(
             "LAKESOUL".to_string(),

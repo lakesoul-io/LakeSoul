@@ -12,14 +12,14 @@
 //! function whose signature never exposes a visitor type, so callers do not
 //! re-monomorphise the visitor chain.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use datafusion::sql::sqlparser::ast::{
-    DataType as SqlDataType, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, LimitClause, ObjectName, Query,
-    SetExpr, Statement, TableAliasColumnDef, TableFactor, Value, ValueWithSpan, Visit,
-    VisitMut, Visitor, VisitorMut,
+    CteAsMaterialized, DataType as SqlDataType, Expr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, LimitClause,
+    ObjectName, ObjectNamePart, Query, SetExpr, Statement, TableAliasColumnDef,
+    TableFactor, Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
 };
 use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 
@@ -468,6 +468,99 @@ impl VisitorMut for SettingsTableVisitor {
     }
 }
 
+/// Materialize `WITH` CTEs that are referenced more than once.
+///
+/// PostgreSQL materializes a CTE by default and DataFusion inlines it unless
+/// the statement says `AS MATERIALIZED`.  For a CTE with more than one
+/// reference, inlining evaluates the body once per reference (for example a
+/// TPC-H revenue CTE used by both the main query and a scalar subquery).
+/// Marking those CTEs as `MATERIALIZED` restores single evaluation; DataFusion
+/// spills the buffered result when it exceeds the memory budget.
+///
+/// Explicit `MATERIALIZED` / `NOT MATERIALIZED`, recursive `WITH`, and queries
+/// that do not parse are left alone.
+pub fn rewrite_multi_use_ctes(sql: &str) -> Option<String> {
+    if !sql.to_ascii_lowercase().contains("with") {
+        return None;
+    }
+    let mut statements =
+        datafusion_postgres::datafusion_pg_catalog::sql::PostgresCompatibilityParser::new()
+            .parse(sql)
+            .ok()?;
+    if statements.len() != 1 {
+        return None;
+    }
+    let query = match &mut statements[0] {
+        Statement::Query(query) => query,
+        Statement::Insert(insert) => insert.source.as_deref_mut()?,
+        _ => return None,
+    };
+    let with = query.with.as_ref()?;
+    if with.recursive {
+        return None;
+    }
+    let candidates: HashSet<String> = with
+        .cte_tables
+        .iter()
+        .filter(|cte| cte.materialized.is_none() && cte.alias.name.quote_style.is_none())
+        .map(|cte| cte.alias.name.value.to_ascii_lowercase())
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    {
+        let mut counter = CteReferenceCounter {
+            candidates: &candidates,
+            counts: &mut counts,
+        };
+        let _ = Visit::visit(&*query, &mut counter);
+    }
+    let selected: HashSet<String> = counts
+        .into_iter()
+        .filter(|(_, count)| *count > 1)
+        .map(|(name, _)| name)
+        .collect();
+    if selected.is_empty() {
+        return None;
+    }
+    let mut changed = false;
+    if let Some(with) = &mut query.with {
+        for cte in &mut with.cte_tables {
+            if cte.materialized.is_none()
+                && cte.alias.name.quote_style.is_none()
+                && selected.contains(&cte.alias.name.value.to_ascii_lowercase())
+            {
+                cte.materialized = Some(CteAsMaterialized::Materialized);
+                changed = true;
+            }
+        }
+    }
+    changed.then(|| statements[0].to_string())
+}
+
+struct CteReferenceCounter<'a> {
+    candidates: &'a HashSet<String>,
+    counts: &'a mut HashMap<String, usize>,
+}
+
+impl Visitor for CteReferenceCounter<'_> {
+    type Break = ();
+
+    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<Self::Break> {
+        if relation.0.len() == 1
+            && let Some(ObjectNamePart::Identifier(ident)) = relation.0.first()
+            && ident.quote_style.is_none()
+        {
+            let name = ident.value.to_ascii_lowercase();
+            if self.candidates.contains(&name) {
+                *self.counts.entry(name).or_default() += 1;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// Whether a statement references the virtual `pg_cursors` relation.
 pub fn references_pg_cursors(statement: &Statement) -> bool {
     references_pg_cursors_impl(statement)
@@ -503,7 +596,40 @@ fn references_pg_cursors_impl(statement: &Statement) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::rewrite_scalar_function_aliases;
+    use super::{rewrite_multi_use_ctes, rewrite_scalar_function_aliases};
+
+    #[test]
+    fn multi_use_ctes_are_materialized() {
+        let sql = "WITH revenue AS (SELECT s_suppkey, sum(l_extendedprice) AS total FROM lineitem GROUP BY s_suppkey) \
+                   SELECT s_suppkey, total FROM revenue WHERE total = (SELECT max(total) FROM revenue)";
+        let rewritten = rewrite_multi_use_ctes(sql).expect("rewrite");
+        assert!(
+            rewritten.to_ascii_lowercase().contains("as materialized"),
+            "{rewritten}"
+        );
+        assert_eq!(
+            rewritten
+                .to_ascii_lowercase()
+                .matches("as materialized")
+                .count(),
+            1,
+            "{rewritten}"
+        );
+    }
+
+    #[test]
+    fn single_use_and_explicit_ctes_are_left_alone() {
+        for sql in [
+            "WITH once AS (SELECT 1 AS x) SELECT * FROM once",
+            "WITH revenue AS NOT MATERIALIZED (SELECT 1 AS total) SELECT max(total) FROM revenue",
+            "WITH revenue AS MATERIALIZED (SELECT 1 AS total) SELECT max(total) FROM revenue",
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) SELECT * FROM t",
+            "SELECT 1",
+            "WITH broken AS (SELECT",
+        ] {
+            assert_eq!(rewrite_multi_use_ctes(sql), None, "{sql}");
+        }
+    }
 
     #[test]
     fn generate_series_alias_names_its_column() {

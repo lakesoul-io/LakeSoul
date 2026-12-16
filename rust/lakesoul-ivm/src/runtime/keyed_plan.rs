@@ -781,6 +781,7 @@ pub(crate) fn groups_by_bucket(
                 out[bucket].push(PartitionFiles {
                     partition_desc: group.partition_desc.clone(),
                     files,
+                    total_bytes: 0,
                 });
             }
         }
@@ -1289,6 +1290,7 @@ async fn open_lookup_sources(
     groups: &[PartitionFiles],
     key: &PkLookupKey,
     state_schema: &SchemaRef,
+    memory_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> DataFusionResult<Option<Vec<GroupLookupSource>>> {
     // The persistent lookup streams each file through the sorted merge and
     // joins that stream by the lookup key.  That ordering only agrees with
@@ -1311,11 +1313,10 @@ async fn open_lookup_sources(
         // A data-file read failure is a query error, not a reason to fall
         // back to the regular reader path.  Only `None` (locator not
         // applicable) falls back.
-        let source_and_config =
-            table
-                .open_lookup_source(group, &columns, &types)
-                .await
-                .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+        let source_and_config = table
+            .open_lookup_source(group, &columns, &types, Arc::clone(&memory_pool))
+            .await
+            .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
         let Some((source, config)) = source_and_config else {
             tracing::warn!(
                 table = %table.table_name,
@@ -2202,11 +2203,14 @@ impl IvmPkLookupExec {
                     loop {
                         match state {
                             PersistentLookupState::Unopened => {
+                                let memory_pool =
+                                    context.runtime_env().memory_pool.clone();
                                 let opened = open_lookup_sources(
                                     &table,
                                     groups.as_slice(),
                                     &key,
                                     &state_schema,
+                                    memory_pool,
                                 )
                                 .await?;
                                 let Some(sources) =
@@ -4004,6 +4008,7 @@ mod tests {
                 "file:///tmp/part-a_0000.parquet".to_string(),
                 "file:///tmp/part-b_0003.parquet".to_string(),
             ],
+            total_bytes: 0,
         }];
         let split = groups_by_bucket(groups, 4);
         assert_eq!(split.len(), 4);
@@ -4482,6 +4487,7 @@ mod bucket_ownership_tests {
                 vec![PartitionFiles {
                     partition_desc: "-5".to_string(),
                     files: vec![format!("bucket-{bucket}.vortex")],
+                    total_bytes: 0,
                 }]
             })
             .collect();

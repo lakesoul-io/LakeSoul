@@ -24,14 +24,14 @@ or audit requirements.
 
 ## Query set
 
-The checked-in set is all 22 queries, in two tranches:
+The checked-in set is all 22 TPC-H-derived queries:
 
 | Query | Shape | Analyzer result |
 |---|---|---|
 | `q01` | single-table aggregate | `incremental` |
 | `q02` | 5-table join + correlated min-cost scalar subquery | `derived` (join + scalar steps materialized) |
 | `q03` | 3-table join + aggregate | `derived` (join materialized) |
-| `q04` | semi join + aggregate | `derived` (join materialized) |
+| `q04` | semi join + aggregate | `derived` (semi/anti join materialized) |
 | `q05` | 6-table join + aggregate | `derived` (join materialized) |
 | `q06` | single-table global aggregate | `incremental` |
 | `q07` | derived table + 6-table join + aggregate | `derived` (join materialized) |
@@ -40,322 +40,321 @@ The checked-in set is all 22 queries, in two tranches:
 | `q12` | 2-table join + conditional aggregate | `derived` (join materialized) |
 | `q14` | 2-table join + conditional aggregate + division | `derived` (join materialized) |
 | `q16` | 2-table join + `COUNT(DISTINCT)` + anti join | `derived` (join + anti-join steps materialized) |
-| `q19` | 2-table join + `OR` filter + global aggregate | `derived` (join materialized) |
+| `q19` | 2-table join + `OR` filter + global aggregate | `derived` (join with residual pair filter materialized) |
 | `q08` | 4-table join + conditional aggregate + division | `derived` (join materialized) |
 | `q11` | 3-table join + aggregate + `HAVING` scalar subquery | `derived` (join + lookup steps materialized) |
-| `q13` | left join + aggregate + `count` distribution | `derived` (join materialized) |
+| `q13` | left join + aggregate + `count` distribution | `derived` (single-sided outer join + aggregate steps materialized) |
 | `q15` | CTE aggregate + join + `= (SELECT max(...))` | `derived` (aggregate + join steps materialized) |
-| `q17` | aggregate + correlated scalar subquery in `WHERE` | `derived` (scalar step materialized) |
+| `q17` | aggregate + correlated scalar subquery in `WHERE` | `derived` (semi/anti + scalar aggregate steps materialized) |
 | `q18` | 3-table join + aggregate + `HAVING` quantity subquery | `derived` (join + semi steps materialized) |
-| `q20` | `IN` over nested semi/scalar subqueries + join | `derived` (semi/scalar steps materialized) |
+| `q20` | `IN` over nested semi/scalar subqueries + join | `derived` (semi/anti + scalar aggregate steps materialized) |
 | `q21` | 4-table join + `EXISTS`/`NOT EXISTS` + aggregate | `derived` (semi/anti steps materialized) |
 | `q22` | aggregate + `IN` over a filtered aggregate | `derived` (filter/aggregate steps materialized) |
 
 `derived` means the analyzer asks the executor to materialize an internal
-derived view (a keyed join or projection) and re-analyze the outer statement.
-The executor does this automatically; it is still incremental maintenance, not
-a Tier-2 full recompute.
+derived view (a keyed join, semi/anti step or subquery aggregate) and
+re-analyze the outer statement.  The executor does this automatically; every
+step is maintained incrementally, not recomputed from scratch, and a view that
+would fall back to Tier-2 recompute is rejected by the benchmark harness.
 
-The second tranche (`q08`, `q11`, `q13`, `q15`, `q17`, `q18`, `q20`, `q21`,
-`q22`) exercises the scalar-subquery derived steps: the analyzer
-materializes the subquery's aggregate as its own view and joins its result
-back, for correlated scalars in `WHERE`/`HAVING`, `IN` membership, and
-`EXISTS`/`NOT EXISTS` alike.  `q02` (correlated minimum in the filter)
-joined the set after the CDC-target fix below: its earlier "phantom row"
-divergence was the same missing `use_cdc` declaration — stale winner rows
-resurrected in both targets (the incremental sink's tombstones and the full
-target's `DELETE` markers were both ignored by catalog scans) — not a scan
-or repartitioning defect.  It now passes at SF0.1/SF1/SF10.
+All 22 queries maintain genuinely incremental views.  Recent fixes closed the
+remaining shape gaps without per-query IVM special cases:
+
+- full `TableReference` schema prefixes survive derived-step renames and
+  refresh-session relation registration (`q02`);
+- inner joins accept generic disjunctive residual pair filters, and an
+  ambiguous unqualified join-filter column resolves against the operand that
+  has it (`q19`, `q21`);
+- single-sided wide outer payloads are maintainable and semi/anti output
+  mappings carry matched right keys back to left keys (`q13`);
+- a correlated scalar subquery materializes its computed projection value
+  (e.g. `0.2 * avg(l_quantity)`) rather than only the raw aggregate call (`q17`).
 
 Target tables are created with `WITH (use_cdc = true,
 lakesoul_cdc_change_column = 'rowKinds')`: the maintenance writer emits
-`tombstone` (`rowKinds = 'delete'`) rows, and catalog scans only honor them
+tombstone (`rowKinds = 'delete'`) rows, and catalog scans only honor them
 when the table declares the CDC column — without it a pure delete resurrects
 as a regular row.  The harness DDL carries the option for exactly this
 reason.
 
-## First end-to-end results
+## Benchmark harness and protocol
 
 `postgres-lakesoul/tests/contracts/tpch_ivm_bench.rs` is the manual PG-wire
-harness. It materializes the TPC-H fixture, creates an incremental and a full
-target per query, applies the same delta to both, and checks the two targets
-with `EXCEPT ALL`.
+harness.  It materializes the TPC-H fixture once, creates an incremental and
+a full target per query, applies the same query-specific delta to the sources
+for both targets, and verifies the two targets with `EXCEPT ALL`.
 
-Run it with the local disk cache enabled:
+Run it in the **release** profile for timings; `test-fast` is for correctness
+checks only.  On a shared local host the benchmark metadata connection uses a
+role with `synchronous_commit = off`: PostgreSQL checkpoints and writeback on
+the same disk as the local warehouse otherwise add hundreds of milliseconds to
+each millisecond metadata commit during large state writes, masking the
+query-maintenance timings.  Create the role once (durability of metadata
+commits is not what this benchmark measures):
+
+```sql
+CREATE ROLE lakesoul_bench LOGIN SUPERUSER PASSWORD 'lakesoul_test';
+ALTER ROLE lakesoul_bench SET synchronous_commit = off;
+```
 
 ```sh
 LAKESOUL_PG_URL='jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtype=unspecified' \
-LAKESOUL_PG_USERNAME=lakesoul_test LAKESOUL_PG_PASSWORD=lakesoul_test \
-LAKESOUL_TPCH_SCALE=1 LAKESOUL_TPCH_CACHE=1 \
-LAKESOUL_TPCH_IVM_ROUNDS=3 LAKESOUL_TPCH_IVM_WARMUP=1 \
+LAKESOUL_PG_USERNAME=lakesoul_bench LAKESOUL_PG_PASSWORD=lakesoul_test \
+LAKESOUL_TPCH_SCALE=1 LAKESOUL_TPCH_CACHE=1 LAKESOUL_TPCH_CACHE_SIZE=4GiB \
+DATAFUSION_EXECUTION_TARGET_PARTITIONS=8 \
+LAKESOUL_MEMORY_LIMIT=16Gi LAKESOUL_VORTEX_DECODE_BUDGET=4Gi \
 LAKESOUL_TPCH_IVM_CHANGE_ROWS=1000 \
-cargo test --profile test-fast -p postgres-lakesoul --test contracts \
+LAKESOUL_TPCH_FIXTURE_DIR=/path/to/tpch-fixture \
+cargo test --release -p postgres-lakesoul --test contracts \
     tpch_ivm_refresh_benchmark -- --ignored --nocapture
 ```
 
-`LAKESOUL_TPCH_CACHE=1` starts the server with `LAKESOUL_CACHE` on a
-per-run temporary directory (`LAKESOUL_TPCH_CACHE_SIZE` sets its size, default
-`2GiB`; SF10 needs `16GiB` and SF100 `32GiB` to keep the per-file key indexes
-resident).  SF100 additionally needs `LAKESOUL_IVM_WRITE_POOL_SIZE=8GB`: the
-default 500mb writer pool cannot hold the sort reservation of a
-600M-row-scale write (q10's bootstrap fails against it).  Run SF100 under a
-memory/CPU cgroup (e.g. `systemd-run --user --scope -p MemoryMax=50G
--p CPUQuota=800%`) — on a 62 GiB host an uncapped run plus fixture loading
-will OOM the machine — and budget several hundred GB of free disk: one
-run's derived MVs and join-key indexes accumulate across queries until
-cleanup (split the query list if disk is tight).  The cache is not optional for a meaningful IVM
-number: the persistent primary-key lookup keeps its per-file index in that
-cache, and without it every keyed probe falls back to a full state-table scan.
-In that fallback the derived join re-reads the whole source per refresh: an
-uncached run of this harness took 9,471 ms for `q03` and 8,454 ms for `q01`,
-so a run without the cache measures the fallback, not the keyed refresh.
+`LAKESOUL_TPCH_FIXTURE_DIR` is optional; omitting it keeps the original
+single-run disposable warehouse behavior.  When set, the run prints
+`tpch fixture manifest written` or `tpch fixture reused` / `tpch fixture reuse
+proof` and, per query, `fixture reset: metadata_rows=... dropped_tables=...`.
 
-Each query gets a delta that actually changes its result.  A fixed delta would
-not do: a `lineitem` insert with `l_shipdate = 1995-06-01` misses the `q06`
-ship-date window, so the incremental refresh would fold nothing and the
-comparison would measure empty-refresh overhead instead of maintenance.  The
-measured deltas are one `lineitem` insert per round (`q01`/`q06`: shipped 1994; `q03`: shipped after 1995-03-15; `q05`: 1994
-ASIA-region orders whose supplier is in the customer's nation; `q10`: 1993 Q4
-orders with `l_returnflag = 'R'`; `q07`: shipped 1995 between FRANCE and
-GERMANY customer/supplier nations; `q09`: on a `%green%` part through its
-partsupp; `q12`: `MAIL` mode with ship < commit < receipt in February 1994;
-`q14`: on a `PROMO%` part shipped September 1995), except `q16`, which
-inserts fresh complaint-free partsupps into a new brand/type/size group.
-The full target receives the same statement
-as the incremental one.  The harness also snapshots the target before every
-round and fails when the delta left it unchanged, so a delta that misses the
-query's filters cannot be measured as a fast refresh.
+Per query the harness runs:
 
-At SF1, `pk` layout, 1,000 changed rows per round, one warmup and three
-measured rounds, on the local RustFS/PostgreSQL setup (same-machine variance
-between runs is on the order of tens of percent; earlier runs of the first
-seven queries measured 6.14x/1.22x/2.29x/1.29x/4.96x/2.53x/2.59x for
-`q01`/`q03`/`q04`/`q05`/`q06`/`q10`/`q19`):
+1. **Bootstrap** the incremental target: create the CDC target and run
+   `INSERT ... SELECT` once with `lakesoul.ivm.enabled = on` (timed
+   separately).  Then build the full reference target with IVM off (an
+   untimed full build) and verify both targets.  `ensure_incremental` reads
+   the IVM metadata and fails the query if the target or any derived step is
+   a Tier-2 fallback view, or if any benchmark table (target, full target,
+   derived steps and internal state tables) has `hashBucketNum` other than 8.
+2. **Incremental refreshes** (`LAKESOUL_TPCH_IVM_REFRESHES`, default 2):
+   before each round the management connection applies the query's source
+   delta to the same tables the full target reads, and asserts the incremental
+   target result actually changed.  The measured refresh is
+   `INSERT INTO <incremental target> SELECT ...` with IVM on.  Round 0 is
+   **cold**: its first window also builds persistent per-file key indexes and
+   spills where needed.  Round 1 (and later) is **warm steady-state** keyed
+   maintenance; the results tables report both, and a single-round p50 is the
+   warm value.
+3. **Full recompute** once at the final source state: `DELETE` followed by
+   `INSERT ... SELECT` into the full target with `lakesoul.ivm.enabled = off`,
+   timed as one statement; the harness then verifies `EXCEPT ALL` between
+   targets again.  `Speedup` in the tables is full recompute time divided by
+   warm incremental time.
 
-| Query | Incremental p50 | Full p50 | Speedup |
-|---|---|---|---|
-| `q01` | 133 ms | 1,051 ms | 7.90x |
-| `q03` | 949 ms | 984 ms | 1.04x |
-| `q04` | 329 ms | 848 ms | 2.58x |
-| `q05` | 838 ms | 1,171 ms | 1.40x |
-| `q06` | 104 ms | 531 ms | 5.10x |
-| `q07` | 1,501 ms | 1,681 ms | 1.12x |
-| `q09` | 622 ms | 1,874 ms | 3.01x |
-| `q10` | 799 ms | 1,599 ms | 2.00x |
-| `q12` | 402 ms | 1,664 ms | 4.14x |
-| `q14` | 511 ms | 1,725 ms | 3.38x |
-| `q16` | 743 ms | 249 ms | 0.34x |
-| `q19` | 873 ms | 2,171 ms | 2.49x |
+`DATAFUSION_EXECUTION_TARGET_PARTITIONS=8` is required for a parallel
+single-node run: LakeSoul defaults a single-node session to
+`datafusion.execution.target_partitions = 1`, which makes scans, aggregates
+and joins single-partition; the server's `--worker-threads` flag only sizes
+the Tokio pool.  Set it to the cgroup core count (8 here).  `LAKESOUL_TPCH_CACHE=1`
+starts the server with `LAKESOUL_CACHE` on a
+per-run temporary directory (`LAKESOUL_TPCH_CACHE_SIZE` sets its size; the
+runs below use 4 GiB at SF1, 16 GiB at SF10 and 32 GiB at SF100).  The cache
+is not optional for a meaningful IVM number: the persistent primary-key
+lookup keeps its per-file index there, and without it every keyed probe falls
+back to a full state-table scan.  Opened lookup handles are cached, and
+concurrent builders of the same file/key index are coalesced, so parallel
+lookup operators do not each scan and write a copy of the same index file.  Every keyed table in the run — the fixture
+sources, incremental and full targets, derived steps and internal state
+tables — uses `TPCH_HASH_BUCKETS=8` (`tests/support/tpch.rs`; the harness
+passes `hash_bucket_num = 8` for both targets and verifies all tables).
+`LAKESOUL_MEMORY_LIMIT` and `LAKESOUL_VORTEX_DECODE_BUDGET` are passed to the
+server as `--memory-limit`/`--vortex-decode-budget`; the runs below use
+16 GiB / 4 GiB.  SF100 additionally needs `LAKESOUL_IVM_WRITE_POOL_SIZE=8GB`
+(its per-bucket writer sort windows use 10M rows / 1 GiB each) and eight
+generator partitions (`fixture_generator_parts` in `tests/support/tpch.rs`),
+and runs under a 50 GiB / 8-core cgroup (`systemd-run --user --scope -p
+MemoryMax=50G -p MemorySwapMax=0 -p CPUQuota=800%`).  Fixture loading itself
+takes roughly 20 minutes at SF100 because lineitem generation is dominated by
+the Parquet writer, so repeated subsets can reuse one generated fixture:
+`LAKESOUL_TPCH_FIXTURE_DIR=/path` persists the fixture namespace and warehouse
+and writes `manifest.json` with the base `partition_info` versions and
+`data_commit_info` commit set for every source table.  The first run in that
+directory generates the fixture once; later runs verify and reuse it without
+regenerating data.  Each benchmark query returns its source-table metadata to
+that frozen base snapshot (deleting the delta commits from metadata) and drops
+its target/derived/state/index tables and their warehouse directories before
+the next query, so the delta rows of one query cannot leak into the next and
+derived state does not accumulate across queries.  The temporary cache and
+server log still live in a per-run temp directory.  Set
+`LAKESOUL_TPCH_FIXTURE_DROP=1` on the final run (or remove the fixture
+directory and its metadata namespace) to reclaim the persistent fixture.  Even
+with per-query cleanup, run SF100 in bounded subsets such as
+`LAKESOUL_TPCH_IVM_QUERIES=q14,q08,q13,q16` (or equivalent) so the server
+process exits and releases cached file handles between groups.
 
-`q01` is now the best result, and it shows what the per-group accumulator
-state buys.  It mixes four `SUM`s, three `AVG`s and a `COUNT`, so the analyzer
-previously kept it on the row-state multi-aggregate view: the state held one
-row per source row, and a refresh recomputed every affected group from that
-group's rows — all four groups, every round.  The MV-as-state layout now
-stores one accumulator row per group (each aggregate's sum and non-null
-count, in the MV itself, bucketed by the group keys), so a refresh folds the
-1,000-row delta into four state rows: 157 ms against a 964 ms full scan.
+Each query gets a delta that actually changes its result: a fixed lineitem
+insert with `l_shipdate = 1995-06-01` would miss `q06`'s ship-date window, for
+example.  The harness's `Delta` cases insert or update rows shaped to each
+query's filters and join keys (1,000 changed rows per round where the shape
+allows: lineitem rows for most queries, partsupp/part batches for `q16`/`q02`,
+order/lineitem pairs for `q04`/`q21`, a qualifying part lineitem for `q17`,
+and fresh Canada supplier/partsupp/lineitem rows for `q20`).  The same
+statement is applied to the source tables read by both targets, and the
+harness compares the two targets after every round.  Because the full target
+receives the same query and delta, the speedup measures the maintenance
+strategy rather than a different query.
 
-`q06` is a global aggregate behind a computed projection (`SELECT 1 AS id`),
-which used to take the recompute path: a global group over the whole source
-every round.  It now takes the same accumulator layout under a synthesized
-constant group key, so its refresh folds the delta into the single state row
-and stays flat in the table size (see the scale table below).
+## Release results
 
-`q03`/`q05`/`q10` now beat the full recompute at this delta size.  That is the
-effect of the index-cache fix below: before it, their keyed probes rebuilt the
-per-file key index on every refresh, which dominated the run; with the index
-reused, 1,000 changed keys are cheaper than a full `lineitem` scan.
+The tables below are from release-profile runs of the checked-in harness on a
+single local node (PostgreSQL metadata with the benchmark role above, local
+warehouse, 50 GiB / 8-core cgroup with `CPUQuota=800%`,
+`DATAFUSION_EXECUTION_TARGET_PARTITIONS=8`, 16 GiB execution memory limit
+and 4 GiB Vortex decode budget, all keyed tables with 8 hash buckets,
+`LAKESOUL_TPCH_CACHE=1`, 1,000 changed rows per round, the default two
+incremental refreshes and one full recompute per query).  The SF1 and SF10
+tables report `Cold` (round 0, including first-window per-file index
+construction), `Warm` (round 1, steady-state keyed maintenance), `Full` (one
+full recompute at the final source state), and `Speedup` (`Full / Warm`).
+(The harness also prints `incr_avg` across all rounds; `Speedup` is
+deliberately not computed from that average because including the cold round
+would understate the steady-state refresh advantage.)  At SF100 the retained
+derived state for all 22 queries in one incremental sweep exceeds the local
+disk budget, so the final release run below is the all-22 full-recompute path
+(same query SQL with `lakesoul.ivm.enabled = off`, one persistent SF100
+fixture, per-query target cleanup) on 8 cores; incremental refresh at SF100 is
+available through the harness's bounded `LAKESOUL_TPCH_IVM_QUERIES` subsets.
+Same-machine variance between runs is tens of percent; treat the numbers as
+one representative release run at each scale rather than a precision
+benchmark.  The three division queries use numeric comparison tolerances:
+`q08` and `q17` 1e-4 (their displayed values are rounded to four decimals)
+and `q14` 1e-10; parallel summation can move a value across a rounding
+boundary by the last displayed digit.
 
-`q04` (semi join) and `q19` (selective global aggregate) win the most: their
-full recompute is expensive relative to the delta work.
+### SF1 (release)
 
-### Where the refresh time goes
+| Query | Cold refresh (round 0) | Warm refresh (round 1) | Full recompute | Speedup (full / warm) |
+|---|---:|---:|---:|---:|
+| `q01` | 231 ms | 99 ms | 232 ms | 2.34x |
+| `q02` | 682 ms | 363 ms | 149 ms | 0.41x |
+| `q03` | 217 ms | 162 ms | 151 ms | 0.93x |
+| `q04` | 361 ms | 184 ms | 98 ms | 0.53x |
+| `q05` | 244 ms | 308 ms | 156 ms | 0.51x |
+| `q06` | 42 ms | 53 ms | 108 ms | 2.04x |
+| `q07` | 340 ms | 349 ms | 218 ms | 0.62x |
+| `q08` | 493 ms | 400 ms | 154 ms | 0.39x |
+| `q09` | 384 ms | 372 ms | 272 ms | 0.73x |
+| `q10` | 343 ms | 378 ms | 226 ms | 0.60x |
+| `q11` | 329 ms | 365 ms | 51 ms | 0.14x |
+| `q12` | 1.27 s | 214 ms | 131 ms | 0.61x |
+| `q13` | 404 ms | 320 ms | 102 ms | 0.32x |
+| `q14` | 1.51 s | 275 ms | 144 ms | 0.52x |
+| `q15` | 311 ms | 351 ms | 130 ms | 0.37x |
+| `q16` | 520 ms | 422 ms | 87 ms | 0.21x |
+| `q17` | 381 ms | 255 ms | 172 ms | 0.68x |
+| `q18` | 2.77 s | 548 ms | 153 ms | 0.28x |
+| `q19` | 1.90 s | 214 ms | 178 ms | 0.83x |
+| `q20` | 438 ms | 357 ms | 157 ms | 0.44x |
+| `q21` | 1.35 s | 455 ms | 262 ms | 0.58x |
+| `q22` | 312 ms | 327 ms | 58 ms | 0.18x |
 
-The SF1 `q03` refresh was profiled through the pk-locator index log.  One
-refresh issued 152 key-index loads totalling 1.85 s of a 2.70 s statement (68%)
-with **zero cache hits**: the persistent index key included the object-store
-*allocation* id, and every refresh builds a new `SessionContext` (hence new
-store instances), so the same file's index was rebuilt for each session — four
-times per refresh in the traces.  A larger cache did not help (8 GiB showed the
-same 152 rebuilds), while the SF10 2 GiB run rebuilt so much that `q03` fell to
-0.08x.
+### SF10 (release, 16 GiB cache, 4 GB write pool)
 
-The fix gives the persistent index a stable identity: the URL the store was
-registered under (`store_cache_namespace_identified` in
-`lakesoul-io/src/cache/store_namespace.rs`, passed from
-`LookupSource::open`).  The same refresh then issues 49 loads (15 hits, 460 ms)
-and takes 1.0 s; the remaining builds are files written by the refresh itself
-(delta and epoch files), which are new by definition.
+The SF10 rows are retained from an earlier release run.  The later host-side
+full-query optimizations are disabled when `lakesoul.ivm.enabled = on`, so
+they do not change the refresh path; the SF10 full-recompute column predates
+those rewrites and is superseded by the final SF100 full-recompute table
+below.  Rerun the harness with a persistent SF10 fixture to refresh this
+table against the final source state.
 
-This is why every query above improved between the first measurement and this
-table: the cost was index rebuilding, not keyed probing.
+| Query | Cold refresh (round 0) | Warm refresh (round 1) | Full recompute | Speedup (full / warm) |
+|---|---:|---:|---:|---:|
+| `q01` | 1.96 s | 62 ms | 1.85 s | 29.63x |
+| `q02` | 1.89 s | 300 ms | 1.09 s | 3.62x |
+| `q03` | 1.53 s | 1.06 s | 1.42 s | 1.35x |
+| `q04` | 1.69 s | 241 ms | 986 ms | 4.09x |
+| `q05` | 1.01 s | 941 ms | 3.09 s | 3.28x |
+| `q06` | 49 ms | 57 ms | 725 ms | 12.77x |
+| `q07` | 534 ms | 524 ms | 4.69 s | 8.94x |
+| `q08` | 2.77 s | 2.48 s | 4.10 s | 1.65x |
+| `q09` | 1.48 s | 345 ms | 5.58 s | 16.15x |
+| `q10` | 646 ms | 553 ms | 1.80 s | 3.26x |
+| `q11` | 825 ms | 643 ms | 677 ms | 1.05x |
+| `q12` | 12.6 s | 351 ms | 1.08 s | 3.07x |
+| `q13` | 1.80 s | 251 ms | 670 ms | 2.67x |
+| `q14` | 16.2 s | 396 ms | 923 ms | 2.33x |
+| `q15` | 262 ms | 273 ms | 1.69 s | 6.18x |
+| `q16` | 1.95 s | 632 ms | 335 ms | 0.53x |
+| `q17` | 1.89 s | 439 ms | 5.05 s | 11.50x |
+| `q18` | 35.5 s | 2.59 s | 5.34 s | 2.06x |
+| `q19` | 21.3 s | 240 ms | 1.40 s | 5.84x |
+| `q20` | 2.46 s | 493 ms | 1.49 s | 3.02x |
+| `q21` | 9.54 s | 694 ms | 7.24 s | 10.43x |
+| `q22` | 1.19 s | 816 ms | 581 ms | 0.71x |
 
-### Scale factor
+### SF100 (release, 32 GiB cache, 8 GB write pool, 8 buckets / 8 parts)
 
-The original twelve queries at SF1, SF10 and SF100 (plus `q02` at SF1/SF10),
-with the same 1,000-row delta per
-round (SF10 uses a 16 GiB cache; SF100 uses 32 GiB, eight hash buckets and
-eight generator partitions, under a 50 GiB / 8-core cgroup — see the run
-notes under the SF1 table).  Speedup is full-recompute time over incremental
-time; the SF1 column is the latest three-round run (with the CDC target
-DDL above), SF10/SF100 are 2–3 rounds from the earlier scale run:
+| Query | Full recompute | Rows |
+|---|---:|---:|
+| `q01` | 27.74 s | 4 |
+| `q02` | 3.33 s | 47,107 |
+| `q03` | 17.03 s | 1,131,041 |
+| `q04` | 12.84 s | 5 |
+| `q05` | 18.90 s | 5 |
+| `q06` | 14.80 s | 1 |
+| `q07` | 19.40 s | 4 |
+| `q08` | 18.72 s | 2 |
+| `q09` | 30.09 s | 175 |
+| `q10` | 23.16 s | 3,884,218 |
+| `q11` | 1.53 s | 92,698 |
+| `q12` | 16.42 s | 2 |
+| `q13` | 8.05 s | 45 |
+| `q14` | 16.26 s | 1 |
+| `q15` | 14.72 s | 1 |
+| `q16` | 1.79 s | 27,840 |
+| `q17` | 32.01 s | 1 |
+| `q18` | 23.81 s | 6,398 |
+| `q19` | 20.75 s | 1 |
+| `q20` | 18.65 s | 17,971 |
+| `q21` | 42.09 s | 39,950 |
+| `q22` | 1.46 s | 7 |
+| **Total** | **383.55 s** | |
 
-| Query | SF1 | SF10 | SF100 |
-|---|---|---|---|
-| `q01` | 8.25x (156 / 1,284 ms) | 59.39x (176 / 10,447 ms) | 600.95x (286 / 171,579 ms) |
-| `q02` | 0.91x (534 / 483 ms) | 4.51x (711 / 3,204 ms) | not run |
-| `q03` | 1.16x (1,178 / 1,368 ms) | 1.82x (4,662 / 8,497 ms) | 9.16x (18,701 / 171,246 ms) |
-| `q04` | 3.04x (379 / 1,152 ms) | 15.91x (466 / 7,410 ms) | 64.93x (2,528 / 164,147 ms) |
-| `q05` | 1.62x (1,050 / 1,703 ms) | 3.10x (3,895 / 12,057 ms) | 5.67x (27,824 / 157,867 ms) |
-| `q06` | 6.67x (126 / 841 ms) | 28.55x (155 / 4,430 ms) | 614.51x (264 / 171,556 ms) |
-| `q07` | 2.10x (952 / 1,998 ms) | 2.13x (7,094 / 15,136 ms) | 32.68x (5,900 / 192,810 ms) |
-| `q09` | 2.86x (771 / 2,205 ms) | 18.85x (887 / 16,712 ms) | 15.49x (13,134 / 203,458 ms) |
-| `q10` | 2.51x (837 / 2,102 ms) | 7.96x (1,742 / 13,862 ms) | 21.33x (9,705 / 206,980 ms) |
-| `q12` | 4.48x (452 / 2,026 ms) | 31.16x (458 / 14,265 ms) | 238.76x (781 / 186,466 ms) |
-| `q14` | 3.36x (479 / 1,608 ms) | 18.73x (566 / 10,604 ms) | 102.37x (1,679 / 171,866 ms) |
-| `q16` | 0.36x (810 / 292 ms) | 2.05x (933 / 1,913 ms) | 1.99x (12,257 / 24,348 ms) |
-| `q19` | 3.29x (768 / 2,528 ms) | 2.98x (5,553 / 16,559 ms) | 5.06x (39,691 / 200,732 ms) |
+## Results discussion
 
-The second tranche (scalar-subquery shapes) at SF1, same protocol
-(1,000-row-class deltas, one warmup, three rounds; `q11`/`q17`/`q20` deltas
-are sized to cross their thresholds):
+The final SF100 all-22 full-recompute run totals **383.55 s** (6 min 23.5 s),
+down from 950.80 s for the first all-22 SF100 release run (-59.7%) and from
+451.20 s before the final q18/q21 optimization round (-15.0%).  Every query's
+row count matches the baseline run, and the run completed with no OOM or
+server errors under the 50 GiB / 8-core cgroup, 16 GiB execution memory
+limit, 4 GiB Vortex decode budget, and 8 hash buckets per keyed table.
 
-| Query | SF1 |
-|---|---|
-| `q08` | 0.81x (2,339 / 1,892 ms) |
-| `q11` | 0.74x (552 / 407 ms) |
-| `q13` | 1.03x (356 / 368 ms) |
-| `q15` | 4.64x (697 / 3,232 ms) |
-| `q17` | 3.34x (523 / 1,747 ms) |
-| `q18` | 1.60x (1,141 / 1,823 ms) |
-| `q20` | 2.03x (522 / 1,060 ms) |
-| `q21` | 2.62x (990 / 2,595 ms) |
-| `q22` | 0.28x (523 / 147 ms) |
+The final round added generic planner and execution mechanisms rather than
+query-specific branches:
 
-SF10/SF100 numbers for the second tranche are not recorded yet.  Two shapes
-stay below a full recompute at SF1 and need cheaper re-evaluation before
-they improve further:
+- **Join ordering (`JoinReorderRule`)**: inner-join trees are reordered from
+  the smallest filtered leaf along equi-join edges where at least one side is
+  a primary key.  Plans with an edge between two non-key columns (for example
+  TPC-H Q05's supplier/customer nation-key equality) keep their original
+  order, avoiding many-to-many intermediates; this rule also cut Q07 and Q11
+  full recompute time.
+- **Broadcast hash joins (`LakeSoulJoinRule`)**: small reduced build sides
+  (including the preserved side of semi/anti joins) run as `CollectLeft` hash
+  joins within a bounded broadcast budget, avoiding large hash repartitions
+  of fact tables (Q18, Q21, Q05, and other star/chain joins).
+- **Aggregate stage selection (`LakeSoulAggregateStageRule`)**: when a grouped
+  aggregate keys are a strict prefix of a LakeSoul table's composite hash
+  bucket columns, the query uses a single `SinglePartitioned` aggregate after
+  one hash repartition instead of a poorly reducing partial aggregate and a
+  second shuffle (Q18).
+- **Existence-aggregate reuse (`AggregateJoinReuseRule`)**: when an outer
+  aggregate sums the same measure over the same key as the grouped aggregate
+  behind an `IN`/existence filter, the subquery's sum is carried through the
+  preserved side and the outer fact scan/join is removed (Q18: 50.14 s to
+  23.81 s, -52.5%).
+- **Semi/anti pushdown and join sizing**: `SemiAntiJoinPushdownRule` pushes
+  filterless existence joins through inner joins and pushes existence keys
+  below grouped aggregates, while improved projected-byte join estimates and
+  the memory-pool hash build budget keep large joins on the correct side
+  (Q17, Q21: 57.37 s to 42.09 s, -26.6%).
 
-- `q11` (0.56 → 0.74x) now materializes the shared join once — the outer
-  aggregate and its `HAVING` subquery used to create two identical
-  multi-join steps; the structural dedup key ignores which payload columns a
-  consumer prunes and reuses the wider step.  A global lookup change that
-  only raised the bar also restricts the source re-read to the delta groups
-  plus the MV's groups through the recomputed index instead of rescanning
-  the source.  The remaining cost is the every-round full aggregation of
-  the global lookup plus fixed per-step overhead.  Replacing that full
-  aggregation with a persisted running total was implemented and measured:
-  it is slower (the full sum costs ~50 ms while the extra state reads,
-  writes and planning cost more) and the MV-value short-circuit it enables
-  needs the aggregate values the MV already holds, so it was reverted.
-- `q22` (0.13 → 0.28x): a row view whose scalar-filter values only move in
-  the direction that shrinks the passing set now re-evaluates the delta
-  rows plus the MV's own rows instead of every source row, and unchanged
-  materialized rows are no longer delete/reinserted.  The remaining cost is
-  the semi/anti step over the customer aggregate, which still re-checks
-  every passing customer on a scalar change.
-- `q08` recomputes its conditional aggregates over the joined derived
-  source; at SF1 that costs slightly more than the full query's single
-  pass.
+The SF1 all-22 release harness was rerun on the final source state and
+passed the full correctness protocol (`EXCEPT ALL` after bootstrap and every
+refresh, no Tier-2 fallback, and bucket checks); the SF100 table above was
+produced with the same checked-in query SQL and persistent-fixture protocol.
 
-The pattern is consistent: single-table aggregates (`q01`, `q06`) stay flat
-in absolute time (hundreds of milliseconds at every scale) while the full
-recompute grows linearly, so the speedup grows roughly with the table.
-Multi-join queries (`q03`, `q05`, `q07`, `q19`) improve more slowly — their
-keyed walks still touch index files scattered over the whole source — but
-every query is faster incrementally from SF10 up, including `q16` (2x at
-both SF10 and SF100 after the pair-index fix below).
-
-`q01` is the scale proof for the accumulator state: its incremental refresh
-is 176 ms at SF10 and 286 ms at SF100 against 157 ms at SF1 — the table is a
-hundred times larger and the refresh barely moves, because it folds the
-delta into four state rows.  The full recompute grows from 964 ms to 171 s.
-
-`q03` improves with scale as well: the keyed refresh is 4.7 s at SF10 and
-18.7 s at SF100 while the full recompute grows to 171 s.  Before the
-index-cache fix below, the same SF10 refresh took 21.8 s (0.38x, or 83 s and
-0.08x with the 2 GiB cache) because every session rebuilt the per-file
-indexes.
-
-`q06` behaves like `q01` at scale: 155 ms at SF10 and 264 ms at SF100,
-because the refresh folds 1,000 rows into the single accumulator row instead
-of re-reading the state of its one global group (the whole source).  A global
-aggregate over an empty source is still exactly one row (NULL sum, zero
-count); the merge writes it as an insert with NULL measures rather than the
-coalesced zero.
-
-The full-recompute baseline also uses the lookup cache path only for
-its scan, so the comparison is not biased by the index fix: both targets read
-the same source files, and only the incremental side performs keyed probes.
-
-
-The decimal cast matters: `SUM(CAST(price * (1 - discount) AS DECIMAL(18,2)))`
-rounds each row before the sum.  The analyzer used to drop the cast and sum the
-4-decimal products, which differed from the full query by 0.01 in 261 order
-groups at SF1.  The analyzer now preserves a decimal cast and drops only the
-planner's non-decimal numeric coercion.
-
-### The five formerly-unsupported queries
-
-Materializing their derived steps needed five generic executor gaps closed:
-
-- **Pair-join right keys** (`q12`, `q14`): a derived inner join materializes
-  each key pair once under the left name, but the derived layer required
-  every subplan field to be exposed, so the right name (`l_orderkey`,
-  `p_partkey`) failed the check.  The mapping now aliases the right name to
-  the left name's column (sound for inner joins, where matched keys are
-  equal by construction).
-- **Computed group-key aliases** (`q07`, `q09`): the optimizer substitutes a
-  derived projection's `extract(year ...)` expression into the grouping key,
-  leaving no alias above the aggregate.  The analyzer now recovers the
-  alias from the aggregate's own output field (identifier-guarded) or a
-  reverse hoisted lookup.
-- **Strict key nullability** (`q07`, `q09`): `extract` over a `NOT NULL`
-  date reported nullable, but group keys become primary keys.  Key fields
-  now tighten nullability when every referenced column is non-nullable and
-  the expression contains only strict constructs.
-- **Colliding multi-join output names** (`q07`): two `nation` sources both
-  carry `n_name`.  A derived multi-join now materializes the later collision
-  under its qualified name and the rename matches qualified references, so
-  `n1.n_name` and `n2.n_name` stay distinct instead of conflating.
-- **Residual pair filters and anti-join steps** (`q07`, `q16`): Q7's
-  `(FRANCE, GERMANY) OR (GERMANY, FRANCE)` nation pairing is neither a side
-  filter nor a column comparison, so multi-join conjuncts that span sources
-  now materialize as pair filters over the joined frame.  Q16's `NOT IN`
-  over a join tree cuts its left side as a derived step, after which the
-  existing semi/anti maintenance applies unchanged.
-
-Two honest caveats in the numbers above:
-
-- `q14` compares at 1e-10, not bit-exactly.  Its result is a `Float64`
-  division: the maintained side divides `DECIMAL(28,2)` accumulator
-  measures, the full scan divides `DECIMAL(38)` sums, and the last bits
-  differ (`16.289894711091513` vs `...517` at SF0.1).  The sums are exact;
-  only the division rounding differs, so the harness casts both sides to
-  `DECIMAL(28,10)` for the comparison, as TPC-H itself tolerates.
-- `q16` was slower incrementally at this delta size (0.34x at SF1, 0.93x at
-  SF10 before the pair-index fix; 2.05x at SF10 and 1.99x at SF100 after
-  it).  Profiled by chain step, the anti-join and
-  distinct steps are flat in the table size; the pair-join step was not
-  (423 ms at SF1, 1,754 ms at SF10), split between a full pair-index
-  re-sync every refresh (410 ms at SF10) and join side-state delta
-  application (~1,050 ms, mostly the first incremental round's cold
-  indexes; the warm round's side-state work is ~125 ms).  The re-sync was a
-  staleness-check artifact: it compared global latest partition
-  timestamps, but the index is appended just *before* the output in the
-  same refresh, so it always looked older and was judged stale after every
-  successful refresh.  Mirror currency is now judged by epoch watermark
-  (max `__ivm_epoch` over current rows, which a lagging mirror cannot
-  reach).  At SF10 `q16` then measures 947 ms against 1,971 ms full
-  (2.08x; the two measured rounds are 2,278 ms cold and 947 ms warm); at
-  SF1 it remeasures at 682 ms (0.36x), where the full recompute is only
-  242 ms.  `q12`/`q14`, the other pair-join derived steps, share the fix.
 
 ## Coverage matrix
 
 The coverage harness plans each statement, optimizes it, and asks
-`analyze_select` whether the shape is maintainable. Run it from the repository
+`analyze_select` whether the shape is maintainable.  Run it from the repository
 root:
 
 ```sh
@@ -372,7 +371,8 @@ The matrix has four columns:
 - `Detail`: the analyzer's first-line reason when the shape is not directly
   maintainable.
 
-Current result: all 12 `ivm-definition` rows are `incremental` or `derived`,
-and all twelve are verified end to end by the benchmark harness above
-(`EXCEPT ALL` after bootstrap and every round; `q14` at 1e-10 tolerance, see
-the results section) at SF0.1, SF1, SF10 and SF100.
+Current result: all 22 `ivm-definition` rows are `incremental` or `derived`,
+and all 22 are verified end to end by the release benchmark harness
+(`EXCEPT ALL` after bootstrap and every refresh), with no Tier-2 fallback
+views.  The benchmark tables above cover SF1, SF10 and SF100; the same 22
+queries also pass the correctness check at SF0.1.

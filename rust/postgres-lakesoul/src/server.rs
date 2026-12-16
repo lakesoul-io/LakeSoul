@@ -184,7 +184,7 @@ where
 }
 
 /// Rewrite DDL sqlparser cannot parse to the sentinel SELECT its hook claims.
-fn rewrite_special_statements(sql: &str) -> PgWireResult<String> {
+fn rewrite_special_statements(sql: &str, ivm_enabled: bool) -> PgWireResult<String> {
     // `ALTER TABLE ... RESET (...)` is not in sqlparser either; it becomes the
     // `SET (k = NULL)` form `DdlStatementHook` reads as a reset.
     let sql = crate::alter::rewrite_reset_options(sql).unwrap_or_else(|| sql.to_string());
@@ -205,6 +205,14 @@ fn rewrite_special_statements(sql: &str) -> PgWireResult<String> {
     // psql's `\d` policy query is replaced by the compatibility parser's
     // blacklist; rewrite it to a projection the planner can run.
     let sql = crate::catalog_compat::rewrite(&sql).unwrap_or(sql);
+    // PostgreSQL materializes a multi-referenced CTE; DataFusion inlines it
+    // unless asked, which would evaluate the body once per reference. IVM
+    // analyzes the original statement shape, so its INSERTs stay untouched.
+    let sql = if ivm_enabled {
+        sql
+    } else {
+        postgres_pgcompat_visitors::rewrite_multi_use_ctes(&sql).unwrap_or(sql)
+    };
     // `generate_series(...) x` names its column `x` in PostgreSQL.
     let sql =
         postgres_pgcompat_visitors::rewrite_scalar_function_aliases(&sql).unwrap_or(sql);
@@ -477,7 +485,10 @@ impl LakeSoulQueryRouter {
             // Subscription and federation DDL are not in sqlparser. Rewrite a
             // single such statement to the internal sentinel SELECT its hook
             // claims; a mixed batch is rejected here.
-            let query_text = rewrite_special_statements(&query_text)?;
+            let query_text = rewrite_special_statements(
+                &query_text,
+                crate::ivm::ivm_enabled(&state.session.context),
+            )?;
             // COPY takes over the connection until `CopyDone`; the rest of a
             // batch would never run. The check runs on the text because the
             // parser reads everything after `COPY ... FROM STDIN;` as inline
@@ -1681,7 +1692,10 @@ impl SimpleQueryHandler for LakeSoulQueryRouter {
         let state = connection_session(client)?;
         // `on_query` rewrites the batch before splitting; this direct entry
         // point (used by tests and embedded callers) does the same.
-        let query = rewrite_special_statements(query)?;
+        let query = rewrite_special_statements(
+            query,
+            crate::ivm::ivm_enabled(&state.session.context),
+        )?;
         let query = query.as_str();
         // The whole text in one call: `on_query` hands a statement of a batch
         // - or a single statement - to every bounded execution, and this call
@@ -1800,7 +1814,10 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             {
                 message.query = rewritten;
             }
-            message.query = rewrite_special_statements(&message.query)?;
+            message.query = rewrite_special_statements(
+                &message.query,
+                crate::ivm::ivm_enabled(&state.session.context),
+            )?;
             reject_prepared_batch(&message.query)?;
             let original_sql = message.query.clone();
             let qualified = crate::search_path::qualify_for_context(
