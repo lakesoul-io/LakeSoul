@@ -317,6 +317,32 @@ impl LakeSoulTable {
         self.build_writer(object_store_options, None).await
     }
 
+    /// Delete data files written for this table that were never published.
+    ///
+    /// Used by writers whose metadata commit definitely failed: the objects
+    /// are unreferenced, so removing them prevents orphan files. A file that
+    /// is already gone is ignored.
+    pub async fn remove_unreferenced_files(&self, files: &[String]) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let mut builder = create_io_config_builder(
+            self.client.clone(),
+            None,
+            false,
+            self.table_namespace(),
+            Default::default(),
+            Default::default(),
+        )
+        .await?;
+        builder = builder.with_prefix(self.table_info.table_path.clone());
+        let sess_ctx = create_session_context_with_planner(&mut builder.build(), None)?;
+        crate::datasource::file_format::remove_files(&sess_ctx.task_ctx(), files)
+            .await
+            .map_err(|error| report!("remove unreferenced files: {error}"))?;
+        Ok(())
+    }
+
     /// Build a writer whose spill/sort reservations come from `memory_pool`.
     ///
     /// A parallel snapshot creates several writers; passing one shared pool to
