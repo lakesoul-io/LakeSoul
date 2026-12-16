@@ -50,6 +50,11 @@ pub const MAX_BATCH_QUERIES: usize = 65_536;
 pub const MAX_BATCH_INPUT_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_QUERY_WINDOW: usize = 256;
 
+/// One candidate request: query index, candidate index, and row offset.
+type CandidateRequests = Vec<(usize, usize, u32)>;
+/// A group of candidate reads against one opened data-file source.
+type CandidateJob = (Arc<VectorBlockSource>, CandidateRequests);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeBatchOptions {
     pub top_k: usize,
@@ -1149,10 +1154,7 @@ impl NativeBatchSnapshot {
                 let mut owners: HashMap<(usize, IndexKey), u64> =
                     HashMap::with_capacity(keys.len());
                 let mut blocks = 0u64;
-                let mut row_jobs: Vec<(
-                    Arc<VectorBlockSource>,
-                    Vec<(usize, usize, u32)>,
-                )> = Vec::new();
+                let mut row_jobs: Vec<CandidateJob> = Vec::new();
                 // Open and retain only a bounded group of sources. A many-file
                 // table must not pin every file's key mapping for the whole window.
                 for file_group in files.chunks(io_concurrency) {
@@ -1180,7 +1182,7 @@ impl NativeBatchSnapshot {
                         }
                     }
                 })?;
-                    let mut jobs = Vec::new();
+                    let mut jobs: Vec<CandidateJob> = Vec::new();
                     for (shard_index, source, rank) in opened {
                         cancelled(&stop)?;
                         let mut requests = Vec::new();
