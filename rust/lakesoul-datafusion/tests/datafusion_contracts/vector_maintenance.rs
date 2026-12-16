@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Float32Builder, Int64Array, ListBuilder, RecordBatch};
+use arrow::array::{Float32Builder, Int64Array, ListBuilder, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::prelude::SessionContext;
 use lakesoul_datafusion::cli::CoreArgs;
@@ -119,6 +119,15 @@ fn batch(ids: &[i64], updated: bool) -> RecordBatch {
     .unwrap()
 }
 
+fn cdc_batch(ids: &[i64], op: &str) -> RecordBatch {
+    let values = batch(ids, false);
+    let mut fields = values.schema().fields().iter().cloned().collect::<Vec<_>>();
+    fields.push(Arc::new(Field::new("op", DataType::Utf8, true)));
+    let mut columns = values.columns().to_vec();
+    columns.push(Arc::new(StringArray::from(vec![op; ids.len()])));
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+}
+
 fn null_batch(id: i64) -> RecordBatch {
     let mut vectors = ListBuilder::new(Float32Builder::new());
     vectors.append(false);
@@ -156,46 +165,29 @@ async fn create_vector_table(
     } else {
         ""
     };
-    let balanced_options = r#", 'vector_maintenance' '{"mode":"balanced"}'"#;
     let cdc_column = if cdc { ", op VARCHAR" } else { "" };
     ctx.sql(&format!(
         "CREATE EXTERNAL TABLE {table_ref} (id BIGINT NOT NULL PRIMARY KEY, \
          vec FLOAT[]{cdc_column}) STORED AS LAKESOUL LOCATION '{}' \
          OPTIONS ('vector_index_columns' '{config}', 'hashBucketNum' '1', \
-                  'file_format' 'vortex', 'vector_index_maintenance' 'deferred'{balanced_options}{cdc_options})",
+                  'file_format' 'vortex'{cdc_options})",
         location.display(),
     ))
     .await?
     .collect()
     .await?;
-    let mut info = client
+    let info = client
         .get_table_info_by_table_name(name, "default")
         .await?
         .expect("created table metadata");
-    // Keep the explicit stored policy stable for deferred setup, including CDC.
-    // Unsupported ANN visibility must not prohibit ordinary LakeSoul tables.
-    let mut properties: serde_json::Value = serde_json::from_str(&info.properties)?;
-    properties["vector_index_maintenance"] = serde_json::json!("deferred");
-    properties["vector_maintenance"] = serde_json::json!({"mode":"balanced"});
     if cdc {
+        let properties: serde_json::Value = serde_json::from_str(&info.properties)?;
         assert_eq!(
             properties["lakesoul_cdc_change_column"], "op",
             "SQL factory preserves the effective CDC change column"
         );
-        properties["use_cdc"] = serde_json::json!("true");
-        properties["lakesoul_cdc_change_column"] = serde_json::json!("op");
+        assert_eq!(properties["use_cdc"], "true");
     }
-    let deferred_properties = properties.to_string();
-    assert!(
-        client
-            .update_table_properties_if_unchanged(
-                &info.table_id,
-                &info.properties,
-                &deferred_properties,
-            )
-            .await?
-    );
-    info.properties = deferred_properties;
     Ok(info)
 }
 
@@ -511,22 +503,53 @@ async fn verified_maintenance_builds_delta_noop_and_rejects_cdc() -> Result<()> 
     let cdc_name = format!("verified_vector_cdc_{}", uuid::Uuid::new_v4().simple());
     let cdc_info =
         create_vector_table(&ctx, &client, root.path(), &cdc_name, true).await?;
-    let cdc_error = vector_maintenance::maintain_verified_vector_indexes(
+    let cdc_table = LakeSoulTable::try_new_with_client_and_table_info(
+        Arc::clone(&client),
+        cdc_info.clone(),
+    )
+    .await?;
+    let cdc_ids = (0..8).collect::<Vec<_>>();
+    cdc_table
+        .execute_upsert(cdc_batch(&cdc_ids, "insert"))
+        .await?;
+    cdc_table.execute_upsert(cdc_batch(&[3], "delete")).await?;
+    let cdc_report = vector_maintenance::maintain_verified_vector_indexes(
         client.as_ref(),
         &cdc_info.table_id,
         &keys,
         &HashMap::new(),
     )
-    .await
-    .expect_err("CDC source visibility is not supported by this publisher");
-    assert!(cdc_error.to_string().contains("CDC tables"));
+    .await?;
+    assert_eq!(
+        cdc_report.published, 1,
+        "CDC table must get a verified index"
+    );
+    let cdc_prefix = lakesoul_io::index::prefix::canonical_index_prefix(
+        &cdc_info.table_path,
+        "-5",
+        0,
+        lakesoul_common::IndexKind::Vector,
+        "vec",
+    )?;
+    let cdc_view = catalog
+        .resolve(&cdc_prefix)
+        .await?
+        .expect("CDC index commit");
+    let cdc_proof = source_store
+        .lookup(cdc_view.commit_id)
+        .await?
+        .expect("CDC commit carries a source proof");
+    assert!(cdc_proof.visibility_complete);
     assert!(
-        client
-            .vector_index_catalog()
-            .list_shards_under(&cdc_info.table_path)
-            .await?
-            .is_empty(),
-        "unsupported CDC maintenance must publish no index"
+        cdc_proof.cdc_visibility_complete,
+        "CDC proof must certify delete-tombstone visibility"
+    );
+    assert_proof_matches_source(&client, &cdc_info.table_id, &cdc_proof).await?;
+    // The verified index-only query path must serve CDC tables now.
+    let nearest = nearest_id(&ctx, &cdc_name, true).await?;
+    assert!(
+        cdc_ids.contains(&nearest) && nearest != 3,
+        "CDC index-only query returned {nearest}"
     );
 
     client.drop_table(&table_name, "default").await?;
@@ -551,7 +574,6 @@ async fn balanced_index_failure_does_not_fail_the_committed_lakehouse_write() ->
         serde_json::from_str(properties["vector_index_columns"].as_str().unwrap())?;
     configs[0]["dim"] = serde_json::json!(DIM + 1);
     properties["vector_index_columns"] = serde_json::json!(configs.to_string());
-    properties["vector_index_maintenance"] = serde_json::json!("deferred");
     client
         .update_table_properties(&info.table_id, &properties.to_string())
         .await?;
@@ -633,16 +655,7 @@ async fn balanced_policy_preserves_cdc_creation_writes_and_tombstones() -> Resul
         create_lakesoul_session_config()?,
     )?;
     let name = format!("balanced_cdc_{}", uuid::Uuid::new_v4().simple());
-    let mut info = create_vector_table(&ctx, &client, root.path(), &name, true).await?;
-    let mut properties: serde_json::Value = serde_json::from_str(&info.properties)?;
-    properties["vector_index_maintenance"] = serde_json::json!("inline");
-    client
-        .update_table_properties(&info.table_id, &properties.to_string())
-        .await?;
-    info = client
-        .get_table_info_by_table_id(&info.table_id)
-        .await?
-        .unwrap();
+    let info = create_vector_table(&ctx, &client, root.path(), &name, true).await?;
     let table =
         LakeSoulTable::try_new_with_client_and_table_info(client.clone(), info.clone())
             .await?;
@@ -701,6 +714,14 @@ async fn balanced_policy_preserves_cdc_creation_writes_and_tombstones() -> Resul
         63
     );
     assert_ne!(nearest_id(&ctx, &name, false).await?, 17);
+    let report = vector_maintenance::maintain_verified_vector_indexes(
+        client.as_ref(),
+        &info.table_id,
+        &["id".to_string()],
+        &HashMap::new(),
+    )
+    .await?;
+    assert!(report.published >= 1, "CDC table must publish an index");
     let prefix = lakesoul_io::index::prefix::canonical_index_prefix(
         &info.table_path,
         "-5",
@@ -708,13 +729,45 @@ async fn balanced_policy_preserves_cdc_creation_writes_and_tombstones() -> Resul
         lakesoul_common::IndexKind::Vector,
         "vec",
     )?;
+    let view = client
+        .vector_index_catalog()
+        .resolve(&prefix)
+        .await?
+        .expect("CDC table must resolve a verified index");
+    let proof = IndexSourceStore::new(client.pooled_client().lock().await.clone())
+        .lookup(view.commit_id)
+        .await?
+        .expect("CDC commit carries a source proof");
+    assert!(proof.visibility_complete && proof.cdc_visibility_complete);
+    // ANN index-only must exclude the deleted key and still return every
+    // visible row.
+    ctx.sql("SET lakesoul_vector_search.rerank = 'index'")
+        .await?
+        .collect()
+        .await?;
+    ctx.sql("SET lakesoul_vector_search.nprobe = 4")
+        .await?
+        .collect()
+        .await?;
+    let query = format!(
+        r#"SELECT id FROM "lakesoul".default.{name} ORDER BY array_distance(vec, ARRAY[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]) LIMIT 64"#
+    );
+    let plan = ctx.sql(&query).await?.create_physical_plan().await?;
+    let rows = datafusion::physical_plan::collect(plan.clone(), ctx.task_ctx()).await?;
+    assert!(verified_query_count(plan.as_ref()) > 0, "{plan:?}");
+    let mut ids = Vec::new();
+    for batch in &rows {
+        let array = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        ids.extend(array.values().iter().copied());
+    }
+    assert_eq!(ids.len(), 63, "deleted CDC key must be masked once");
     assert!(
-        client
-            .vector_index_catalog()
-            .resolve(&prefix)
-            .await?
-            .is_none(),
-        "unsupported visibility never publishes an unproven index"
+        !ids.contains(&17),
+        "deleted CDC key returned by ANN: {ids:?}"
     );
     client
         .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
@@ -736,7 +789,7 @@ async fn vector_policy_preserves_custom_merge_and_historical_views() -> Result<(
     )?;
     let name = format!("lakehouse_merge_{}", uuid::Uuid::new_v4().simple());
     let cfg = serde_json::json!([{"column":"vec","dim":DIM,"nlist":4,"total_bits":7,"metric":"L2","rebuild_mode":"none","gc_enabled":false}]);
-    ctx.sql(&format!(r#"CREATE EXTERNAL TABLE "lakesoul".default.{name} (id BIGINT NOT NULL PRIMARY KEY,vec FLOAT[],total BIGINT) STORED AS LAKESOUL LOCATION '{}' OPTIONS ('file_format' 'vortex','hashBucketNum' '1','vector_index_columns' '{}','vector_index_maintenance' 'deferred','vector_maintenance' '{{"mode":"balanced"}}')"#,root.path().join(&name).display(),cfg)).await?.collect().await?;
+    ctx.sql(&format!(r#"CREATE EXTERNAL TABLE "lakesoul".default.{name} (id BIGINT NOT NULL PRIMARY KEY,vec FLOAT[],total BIGINT) STORED AS LAKESOUL LOCATION '{}' OPTIONS ('file_format' 'vortex','hashBucketNum' '1','vector_index_columns' '{}')"#,root.path().join(&name).display(),cfg)).await?.collect().await?;
     let info = client
         .get_table_info_by_table_name(&name, "default")
         .await?
@@ -839,7 +892,7 @@ async fn partial_column_suffix_rebuilds_without_masking_inherited_vectors() -> R
     )?;
     let name = format!("vector_partial_{}", uuid::Uuid::new_v4().simple());
     let cfg = serde_json::json!([{"column":"vec","dim":DIM,"nlist":4,"total_bits":7,"metric":"L2","rebuild_mode":"none","gc_enabled":false}]);
-    ctx.sql(&format!(r#"CREATE EXTERNAL TABLE "lakesoul".default.{name} (id BIGINT NOT NULL PRIMARY KEY,vec FLOAT[],payload BIGINT) STORED AS LAKESOUL LOCATION '{}' OPTIONS ('file_format' 'vortex','hashBucketNum' '1','vector_index_columns' '{}','vector_index_maintenance' 'deferred','vector_maintenance' '{{"mode":"balanced"}}')"#,root.path().join(&name).display(),cfg)).await?.collect().await?;
+    ctx.sql(&format!(r#"CREATE EXTERNAL TABLE "lakesoul".default.{name} (id BIGINT NOT NULL PRIMARY KEY,vec FLOAT[],payload BIGINT) STORED AS LAKESOUL LOCATION '{}' OPTIONS ('file_format' 'vortex','hashBucketNum' '1','vector_index_columns' '{}')"#,root.path().join(&name).display(),cfg)).await?.collect().await?;
     let info = client
         .get_table_info_by_table_name(&name, "default")
         .await?
@@ -1115,72 +1168,56 @@ async fn vector_owned_defer_keeps_mixed_text_inline_until_worker() -> Result<()>
         &CoreArgs::default(),
         create_lakesoul_session_config()?,
     )?;
-    for (options, shared_mode) in [
-        (
-            r#", 'vector_maintenance' '{"mode":"balanced"}', 'vector_index_maintenance' 'deferred'"#,
-            None,
-        ),
-        (
-            r#", 'vector_maintenance' '{"mode":"balanced"}', 'vector_index_maintenance' 'deferred', 'index_maintenance' 'inline'"#,
-            Some("inline"),
-        ),
-    ] {
-        let name = format!("mixed_vector_defer_{}", uuid::Uuid::new_v4().simple());
-        let info =
-            create_auxiliary_table(&ctx, &client, root.path(), &name, true, options)
-                .await?;
-        let properties: serde_json::Value = serde_json::from_str(&info.properties)?;
-        assert_eq!(properties["vector_index_maintenance"], "deferred");
-        assert_eq!(
-            properties
-                .get("index_maintenance")
-                .and_then(serde_json::Value::as_str),
-            shared_mode,
-        );
-        let table = LakeSoulTable::try_new_with_client_and_table_info(
-            client.clone(),
-            info.clone(),
-        )
-        .await?;
-        table.execute_upsert(auxiliary_batch(true)).await?;
-        assert_native_auxiliary_rows(&ctx, &name).await?;
-        assert_inline_text(&ctx, &client, &info).await?;
-        assert!(
-            client
-                .vector_index_catalog()
-                .list_shards_under(&info.table_path)
-                .await?
-                .is_empty()
-        );
-        let before = native_auxiliary_stamp(&client, &info).await?;
-        let worker = lakesoul_datafusion::vector_worker::VectorWorkerConfig {
-            table_id: Some(info.table_id.clone()),
-            ..Default::default()
-        };
-        let report = lakesoul_datafusion::vector_worker::run_vector_maintenance_once(
-            client.clone(),
-            &format!("mixed-vector-worker-{}", uuid::Uuid::new_v4().simple()),
-            HashMap::new(),
-            &worker,
-        )
-        .await?;
-        assert!(
-            report.catchup.published > 0,
-            "explicit worker serves deferred vector work: {report:?}"
-        );
-        assert!(
-            !client
-                .vector_index_catalog()
-                .list_shards_under(&info.table_path)
-                .await?
-                .is_empty()
-        );
-        assert_eq!(before, native_auxiliary_stamp(&client, &info).await?);
-        assert_inline_text(&ctx, &client, &info).await?;
-        client
-            .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
+    let name = format!("mixed_vector_default_{}", uuid::Uuid::new_v4().simple());
+    // A vector declaration owns vector maintenance by default; text stays
+    // inline unless the shared `index_maintenance` deferred mode is requested.
+    let info =
+        create_auxiliary_table(&ctx, &client, root.path(), &name, true, "").await?;
+    let properties: serde_json::Value = serde_json::from_str(&info.properties)?;
+    assert!(properties.get("index_maintenance").is_none());
+    assert!(properties.get("vector_index_maintenance").is_none());
+    assert!(properties.get("vector_maintenance").is_none());
+    let table =
+        LakeSoulTable::try_new_with_client_and_table_info(client.clone(), info.clone())
             .await?;
-    }
+    table.execute_upsert(auxiliary_batch(true)).await?;
+    assert_native_auxiliary_rows(&ctx, &name).await?;
+    assert_inline_text(&ctx, &client, &info).await?;
+    assert!(
+        client
+            .vector_index_catalog()
+            .list_shards_under(&info.table_path)
+            .await?
+            .is_empty()
+    );
+    let before = native_auxiliary_stamp(&client, &info).await?;
+    let worker = lakesoul_datafusion::vector_worker::VectorWorkerConfig {
+        table_id: Some(info.table_id.clone()),
+        ..Default::default()
+    };
+    let report = lakesoul_datafusion::vector_worker::run_vector_maintenance_once(
+        client.clone(),
+        &format!("mixed-vector-worker-{}", uuid::Uuid::new_v4().simple()),
+        HashMap::new(),
+        &worker,
+    )
+    .await?;
+    assert!(
+        report.catchup.published > 0,
+        "the default worker serves vector work: {report:?}"
+    );
+    assert!(
+        !client
+            .vector_index_catalog()
+            .list_shards_under(&info.table_path)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(before, native_auxiliary_stamp(&client, &info).await?);
+    assert_inline_text(&ctx, &client, &info).await?;
+    client
+        .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
+        .await?;
     Ok(())
 }
 
@@ -1194,15 +1231,8 @@ async fn vector_owned_options_preserve_text_defaults_and_shared_defer() -> Resul
         create_lakesoul_session_config()?,
     )?;
     let name = format!("pure_text_defaults_{}", uuid::Uuid::new_v4().simple());
-    let info = create_auxiliary_table(
-        &ctx,
-        &client,
-        root.path(),
-        &name,
-        false,
-        ", 'vector_index_maintenance' 'ignored_without_vector_opt_in'",
-    )
-    .await?;
+    let info =
+        create_auxiliary_table(&ctx, &client, root.path(), &name, false, "").await?;
     let properties: serde_json::Value = serde_json::from_str(&info.properties)?;
     for key in [
         "index_maintenance",
@@ -1252,12 +1282,12 @@ async fn vector_owned_options_preserve_text_defaults_and_shared_defer() -> Resul
         root.path(),
         &name,
         true,
-        r#", 'vector_maintenance' '{"mode":"balanced"}', 'index_maintenance' 'deferred'"#,
+        r#", 'index_maintenance' 'deferred'"#,
     )
     .await?;
     let properties: serde_json::Value = serde_json::from_str(&info.properties)?;
     assert_eq!(properties["index_maintenance"], "deferred");
-    assert_eq!(properties["vector_index_maintenance"], "deferred");
+    assert!(properties.get("vector_index_maintenance").is_none());
     assert_eq!(properties["vector_index_available"], false);
     let table =
         LakeSoulTable::try_new_with_client_and_table_info(client.clone(), info.clone())
@@ -1294,18 +1324,12 @@ async fn vector_owned_deferred_failure_keeps_text_inline_and_manual_errors() -> 
         create_lakesoul_session_config()?,
     )?;
     let name = format!("mixed_vector_failure_{}", uuid::Uuid::new_v4().simple());
-    let mut info = create_auxiliary_table(
-        &ctx,
-        &client,
-        root.path(),
-        &name,
-        true,
-        r#", 'vector_maintenance' '{"mode":"balanced"}'"#,
-    )
-    .await?;
+    let mut info =
+        create_auxiliary_table(&ctx, &client, root.path(), &name, true, "").await?;
     let mut properties: serde_json::Value = serde_json::from_str(&info.properties)?;
-    assert_eq!(properties["vector_index_maintenance"], "deferred");
     assert!(properties.get("index_maintenance").is_none());
+    assert!(properties.get("vector_index_maintenance").is_none());
+    assert_eq!(properties["vector_index_available"], false);
     let mut configs: serde_json::Value =
         serde_json::from_str(properties["vector_index_columns"].as_str().unwrap())?;
     configs[0]["dim"] = serde_json::json!(DIM + 1);
@@ -1360,10 +1384,8 @@ async fn vector_owned_defer_preserves_text_parse_errors() -> Result<()> {
         create_lakesoul_session_config()?,
     )?;
     let name = format!("vector_defer_text_error_{}", uuid::Uuid::new_v4().simple());
-    let info = create_auxiliary_table(
-        &ctx, &client, root.path(), &name, true,
-        r#", 'vector_maintenance' '{"mode":"balanced"}', 'vector_index_maintenance' 'deferred'"#,
-    ).await?;
+    let info =
+        create_auxiliary_table(&ctx, &client, root.path(), &name, true, "").await?;
     let table =
         LakeSoulTable::try_new_with_client_and_table_info(client.clone(), info.clone())
             .await?;
@@ -1392,6 +1414,75 @@ async fn vector_owned_defer_preserves_text_parse_errors() -> Result<()> {
     );
     assert_native_auxiliary_rows(&ctx, &name).await?;
     assert_eq!(before, native_auxiliary_stamp(&client, &info).await?);
+    client
+        .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_maintenance_off_skips_all_automatic_index_work() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let client = Arc::new(MetaDataClient::from_env().await?);
+    let ctx = create_lakesoul_session_ctx_with_config(
+        client.clone(),
+        &CoreArgs::default(),
+        create_lakesoul_session_config()?,
+    )?;
+    let name = format!("maintenance_off_{}", uuid::Uuid::new_v4().simple());
+    let info = create_auxiliary_table(
+        &ctx,
+        &client,
+        root.path(),
+        &name,
+        true,
+        ", 'index_maintenance' 'off'",
+    )
+    .await?;
+    let properties: serde_json::Value = serde_json::from_str(&info.properties)?;
+    assert_eq!(properties["index_maintenance"], "off");
+    assert_eq!(properties["vector_index_available"], false);
+    let table =
+        LakeSoulTable::try_new_with_client_and_table_info(client.clone(), info.clone())
+            .await?;
+    table.execute_upsert(auxiliary_batch(true)).await?;
+    assert_native_auxiliary_rows(&ctx, &name).await?;
+    let text = client
+        .index_catalog::<lakesoul_text::TextSplitEntry>(lakesoul_common::IndexKind::Text);
+    assert!(
+        text.list_shards_under(&info.table_path).await?.is_empty(),
+        "index_maintenance=off must skip inline text builds"
+    );
+    assert!(
+        client
+            .vector_index_catalog()
+            .list_shards_under(&info.table_path)
+            .await?
+            .is_empty()
+    );
+    let worker = lakesoul_datafusion::vector_worker::VectorWorkerConfig {
+        table_id: Some(info.table_id.clone()),
+        ..Default::default()
+    };
+    let report = lakesoul_datafusion::vector_worker::run_vector_maintenance_once(
+        client.clone(),
+        &format!("off-worker-{}", uuid::Uuid::new_v4().simple()),
+        HashMap::new(),
+        &worker,
+    )
+    .await?;
+    assert_eq!(
+        report.reconciled, 0,
+        "off tables are not reconciled: {report:?}"
+    );
+    assert_eq!(report.completed, 0);
+    assert!(
+        client
+            .vector_index_catalog()
+            .list_shards_under(&info.table_path)
+            .await?
+            .is_empty()
+    );
     client
         .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
         .await?;

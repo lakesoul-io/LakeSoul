@@ -11,6 +11,11 @@ use rootcause::{bail, report};
 
 type Result<T> = std::result::Result<T, rootcause::Report>;
 
+/// Default number of training vectors per IVF centroid.
+pub const DEFAULT_SAMPLE_PER_CENTROID: usize = 64;
+/// Upper bound accepted for `sample_per_centroid`.
+pub const MAX_SAMPLE_PER_CENTROID: usize = 4096;
+
 /// 向量索引配置。
 ///
 /// 通过表属性 `vector_index_columns`（JSON）解析。支持单列（对象）或多列（数组）：
@@ -21,6 +26,8 @@ type Result<T> = std::result::Result<T, rootcause::Report>;
 /// - `column`（必填）：向量列名
 /// - `dim`（必填）：向量维度
 /// - `nlist`（默认 256）：IVF 聚类数
+/// - `sample_per_centroid`（默认 64）：k-means 训练时每个 centroid 的采样数；
+///   训练样本数为 `min(shard_rows, nlist * sample_per_centroid)`，1-4096
 /// - `total_bits`（默认 7）：RaBitQ 总位数，1-16
 /// - `metric`（默认 `"L2"`）：`"L2"` 或 `"IP"`
 /// - `rotator_type`（默认 `"FhtKac"`）：`"FhtKac"` 或 `"Matrix"`
@@ -37,6 +44,8 @@ pub struct VectorIndexConfig {
     pub dim: usize,
     /// IVF 聚类数
     pub nlist: usize,
+    /// k-means training vectors per centroid (reservoir capacity = nlist * this)
+    pub sample_per_centroid: usize,
     /// RaBitQ 总位数，1-16
     pub total_bits: usize,
     /// 距离度量
@@ -59,6 +68,7 @@ impl Default for VectorIndexConfig {
             column_name: String::new(),
             dim: 0,
             nlist: 256,
+            sample_per_centroid: DEFAULT_SAMPLE_PER_CENTROID,
             total_bits: 7,
             metric: Metric::L2,
             rotator_type: RotatorType::FhtKacRotator,
@@ -77,6 +87,8 @@ struct JsonEntry {
     dim: usize,
     #[serde(default = "default_nlist")]
     nlist: usize,
+    #[serde(default = "default_sample_per_centroid")]
+    sample_per_centroid: usize,
     #[serde(default = "default_total_bits")]
     total_bits: usize,
     #[serde(default = "default_metric")]
@@ -95,6 +107,9 @@ struct JsonEntry {
 
 fn default_nlist() -> usize {
     256
+}
+fn default_sample_per_centroid() -> usize {
+    DEFAULT_SAMPLE_PER_CENTROID
 }
 fn default_total_bits() -> usize {
     7
@@ -124,6 +139,14 @@ impl JsonEntry {
             bail!(
                 "invalid vector index column '{}': dim must be > 0",
                 self.column
+            );
+        }
+        if !(1..=MAX_SAMPLE_PER_CENTROID).contains(&self.sample_per_centroid) {
+            bail!(
+                "invalid sample_per_centroid {} for column '{}': must be in 1..={}",
+                self.sample_per_centroid,
+                self.column,
+                MAX_SAMPLE_PER_CENTROID
             );
         }
         if !(1..=16).contains(&self.total_bits) {
@@ -170,6 +193,7 @@ impl JsonEntry {
             column_name: self.column,
             dim: self.dim,
             nlist: self.nlist,
+            sample_per_centroid: self.sample_per_centroid,
             total_bits: self.total_bits,
             metric,
             rotator_type,
@@ -214,6 +238,7 @@ mod tests {
         assert_eq!(configs[0].column_name, "emb");
         assert_eq!(configs[0].dim, 768);
         assert_eq!(configs[0].nlist, 256);
+        assert_eq!(configs[0].sample_per_centroid, 64);
         assert_eq!(configs[0].total_bits, 7);
         assert!(matches!(configs[0].metric, Metric::L2));
         assert!(matches!(
@@ -254,6 +279,26 @@ mod tests {
             RotatorType::MatrixRotator
         ));
         assert!(!configs[1].use_faster_config);
+    }
+
+    #[test]
+    fn test_parse_json_sample_per_centroid() {
+        let configs = VectorIndexConfig::parse_json(
+            r#"{"column":"emb","dim":8,"nlist":256,"sample_per_centroid":256}"#,
+        )
+        .unwrap();
+        assert_eq!(configs[0].sample_per_centroid, 256);
+    }
+
+    #[test]
+    fn test_parse_json_bad_sample_per_centroid() {
+        for raw in [
+            r#"{"column":"emb","dim":8,"sample_per_centroid":0}"#,
+            r#"{"column":"emb","dim":8,"sample_per_centroid":4097}"#,
+        ] {
+            let result = VectorIndexConfig::parse_json(raw);
+            assert!(result.is_err(), "expected {raw} to be rejected");
+        }
     }
 
     #[test]

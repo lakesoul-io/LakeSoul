@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="560" viewBox="0 0 1100 560" role="img" aria-labelledby="title desc">
+  <title id="title">向量缓存的版本、失效与 GC 保护</title>
+  <desc id="desc">版本 v1 被查询快照和读租约使用；新数据或新索引提交产生 v2，head token 变化使快照缓存失效。v1 对象不会立即删除，必须等待读租约、pin 和 grace，之后才进入 registry retired 与 deleted 状态。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#91a8bf"/></marker>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M28 0H0V28" fill="none" stroke="#14243a" stroke-width="1"/></pattern>
+    <style>
+      .title{font:700 22px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#eef7ff}.h{font:650 16px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#e6f2ff}.t{font:13px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#bfd3e6}.s{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#9fb3c8}.mono{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;fill:#9fb3c8}.edge{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#d6e6f2}
+    </style>
+  </defs>
+  <rect width="1100" height="560" fill="#0a101c"/><rect width="1100" height="560" fill="url(#grid)"/>
+  <text class="title" x="36" y="42">缓存版本与安全失效：读者先保护，GC 后回收</text>
+  <text class="s" x="36" y="66">缓存不决定可见性；head/source proof/epoch 决定是否复用，read lease/pin 决定旧对象何时可以删除</text>
+
+  <line x1="95" y1="300" x2="1025" y2="300" stroke="#647b91" stroke-width="2" marker-end="url(#arrow)"/>
+  <text class="edge" x="96" y="326">时间 →</text>
+
+  <circle cx="170" cy="300" r="12" fill="#38bdf8"/><text class="h" x="150" y="270">t0</text>
+  <rect x="85" y="110" width="250" height="108" rx="12" fill="#0d2237" stroke="#38bdf8" stroke-width="1.5"/>
+  <text class="h" x="107" y="140">v1：索引提交</text><text class="mono" x="107" y="163">commit_id / head=v1</text><text class="t" x="107" y="187">segment + source proof</text><text class="s" x="107" y="207">L1/L2 可以缓存不可变对象</text>
+  <path d="M170 288V220" stroke="#91a8bf" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <rect x="370" y="350" width="250" height="108" rx="12" fill="#102b2a" stroke="#34d399" stroke-width="1.5"/>
+  <text class="h" x="392" y="380">查询使用 v1</text><text class="t" x="392" y="403">snapshot cache 命中</text><text class="t" x="392" y="424">index_read_lease / pin 持有</text><text class="s" x="392" y="445">旧 segment 绝不能被 GC 删除</text>
+  <path d="M320 300C360 330 380 350 430 350" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#arrow)"/>
+  <text class="edge" x="322" y="331">读快照</text>
+
+  <circle cx="560" cy="300" r="12" fill="#f59e0b"/><text class="h" x="540" y="270">t1</text>
+  <rect x="445" y="110" width="250" height="108" rx="12" fill="#3a2b1e" stroke="#f59e0b" stroke-width="1.5"/>
+  <text class="h" x="467" y="140">v2：新提交</text><text class="mono" x="467" y="163">commit_id / head=v2</text><text class="t" x="467" y="187">新数据或新索引版本</text><text class="s" x="467" y="207">head token 变化</text>
+  <path d="M560 288V220" stroke="#f59e0b" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <rect x="730" y="350" width="280" height="108" rx="12" fill="#2d2340" stroke="#a78bfa" stroke-width="1.5"/>
+  <text class="h" x="752" y="380">snapshot cache 失效</text><text class="t" x="752" y="403">v1 ≠ v2 → 重新解析 proof</text><text class="t" x="752" y="424">新查询读取 v2；旧读仍可读 v1</text><text class="s" x="752" y="445">缓存 miss 不是数据错误</text>
+  <path d="M610 300C670 330 720 350 760 350" fill="none" stroke="#a78bfa" stroke-width="2" marker-end="url(#arrow)"/>
+  <text class="edge" x="650" y="331">失效 / 重建</text>
+
+  <circle cx="860" cy="300" r="12" fill="#fb923c"/><text class="h" x="840" y="270">t2</text>
+  <rect x="745" y="110" width="300" height="108" rx="12" fill="#3a2522" stroke="#fb923c" stroke-width="1.5"/>
+  <text class="h" x="767" y="140">读者释放后才可回收</text><text class="t" x="767" y="163">lease/pin 全部释放 + grace 到期</text><text class="t" x="767" y="185">registry：retired → deleted</text><text class="s" x="767" y="206">墓碑保留，旧名字不可复活</text>
+  <path d="M860 288V220" stroke="#fb923c" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <rect x="85" y="490" width="960" height="38" rx="9" fill="#102b2a" stroke="#34d399"/>
+  <text class="t" x="105" y="515">关键保证：旧查询读的是自己的 v1 快照，新查询读 v2；GC 只删除没有读者、超过 grace 且已登记的旧对象。</text>
+</svg>

@@ -35,7 +35,7 @@ use crate::pooled_client::QueryType;
 mod vector_microbatch_suffix;
 pub use vector_microbatch_suffix::VectorMicrobatchFile;
 
-const ACTION_MASK: i32 = 0b1111;
+const ACTION_MASK: i32 = 0b11111;
 const INITIAL_SOURCE_VERSION: i32 = -1;
 const INITIAL_INDEX_EPOCH: i64 = -1;
 const MAX_RETRY_DELAY_SECONDS: i32 = 300;
@@ -53,6 +53,9 @@ impl MaintenanceActions {
     pub const CONSOLIDATE: Self = Self(0b0100);
     /// Retrain the index from the current source snapshot.
     pub const RETRAIN: Self = Self(0b1000);
+    /// Catch up deferred text indexes. Owned by the unified maintenance
+    /// executor; does not advance vector source watermarks by itself.
+    pub const TEXT_CATCHUP: Self = Self(0b10000);
 
     /// Construct a mask only when it contains known action bits.
     pub fn from_bits(bits: i32) -> Option<Self> {
@@ -2100,7 +2103,11 @@ mod tests {
             MaintenanceActions::DATA_COMPACT | MaintenanceActions::INDEX_CATCHUP,
             MaintenanceActions::from_bits(0b0011).unwrap()
         );
-        assert!(MaintenanceActions::from_bits(0b1_0000).is_none());
+        assert_eq!(
+            MaintenanceActions::from_bits(0b1_0000).unwrap(),
+            MaintenanceActions::TEXT_CATCHUP
+        );
+        assert!(MaintenanceActions::from_bits(0b10_0000).is_none());
         assert!(MaintenanceActions::from_bits(-1).is_none());
         assert!(
             MaintenanceRequest::new("t", "p", -1, -1, MaintenanceActions::default(), 0)

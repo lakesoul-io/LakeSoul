@@ -70,9 +70,6 @@ indexMaintenance:
       limits:
         cpu: "1"
         memory: 2Gi
-    execution:
-      memoryLimit: 1Gi
-      vortexDecodeBudget: 256Mi
 
 auth:
   jwt: false

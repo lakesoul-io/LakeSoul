@@ -1135,6 +1135,8 @@ fn vector_index_config(args: &Args, dim: usize) -> VectorIndexConfig {
         column_name: VEC_COLUMN.to_string(),
         dim,
         nlist: args.nlist,
+        sample_per_centroid: 64,
+
         total_bits: args.total_bits,
         metric: args.metric,
         rotator_type: RotatorType::FhtKacRotator,
@@ -2032,6 +2034,8 @@ fn table_config(
         params: VectorIndexParams {
             dim,
             nlist: args.nlist,
+            sample_per_centroid: 64,
+
             total_bits: args.total_bits,
             metric: metric_str(args.metric).to_string(),
             rotator_type: "FhtKac".to_string(),
@@ -2808,6 +2812,8 @@ async fn run_sql(args: &Args, dataset: &Dataset) -> Result<Value, String> {
         params: VectorIndexParams {
             dim,
             nlist: args.nlist,
+            sample_per_centroid: 64,
+
             total_bits: args.total_bits,
             metric: metric_str(args.metric).to_string(),
             rotator_type: "FhtKac".to_string(),

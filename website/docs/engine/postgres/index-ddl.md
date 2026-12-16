@@ -131,35 +131,40 @@ files. `lakesoul_rebuild_index` is the SQL function form; its kind argument is
 `lakesoul_drop_vector_index` require the table owner or a space administrator,
 even though they are invoked as `SELECT` functions.
 
-## Deferred maintenance
+## Background index maintenance
 
-With `index_maintenance = 'deferred'`, writes commit data files only. The index
-is built by a separate process:
+Vector indexes declared with `vector_index_columns` are maintained automatically
+by one unified process: writes commit data files only, and the worker publishes
+verified source proofs, performs catch-up, bounded same-generation consolidation,
+ratio retraining and automatic GC. `index_maintenance = 'off'` is the only
+table-level opt-out. Text indexes stay `inline` unless the table sets
+`index_maintenance = 'deferred'`, which defers text catch-up to the same worker.
 
 - `lakesoul pg_endpoint --index-maintenance-executor local` starts and supervises
-  one `lakesoul index_runner` child. This is the all-in-one default.
+  one `lakesoul index_maintenance` child. This is the all-in-one default.
 - `--index-maintenance-executor external` leaves it to a separate Deployment.
-  The Helm chart's `indexMaintenance.mode=runner` runs `lakesoul index_runner`;
-  `coordinator` uses the local child, and `off` disables deferred builds.
-- The runner scans metadata for deferred tables and builds pending shards. It
-  holds a lease in `maintenance.lease`, so several coordinators and runners do
-  not duplicate the work.
+  The Helm chart's `indexMaintenance.mode=runner` runs
+  `lakesoul index_maintenance`; `coordinator` uses the local child, and `off`
+  disables background index maintenance.
+- Vector work is coordinated through the durable `maintenance_queue`; deferred
+  text catch-up holds a lease in `maintenance.lease`, so several coordinators
+  and runners do not duplicate work.
 
-To run the builder yourself, start one or more `lakesoul index_runner`
-processes with the same metadata and object-store environment as the endpoint:
+To run the unified worker yourself, start one or more
+`lakesoul index_maintenance` processes with the same metadata and object-store
+environment as the endpoint:
 
 ```bash
-lakesoul index_runner \
-  --index-runner-id "$HOSTNAME" \
-  --index-maintenance-poll-ms 5000 \
-  --index-lease-ttl-ms 60000
+lakesoul index_maintenance --object-store-options /etc/lakesoul/object-store.json
 ```
 
-A deferred vector declaration starts unavailable. Until the runner builds it,
-the planner keeps the exact ordered scan instead of requesting index-only
-ordering. If a build fails, the declaration stays unavailable and the exact
-scan keeps answering. Text search on a not-yet-built deferred declaration
-reports that the index is not built until the runner has built it.
+A newly declared vector index starts unavailable. Until the worker (or an
+explicit build) publishes a verified source proof, the planner keeps the exact
+ordered scan instead of requesting the proof-gated index-only path. If a build
+fails, the declaration stays unavailable and the exact scan keeps answering (or
+the candidate/exact path uses an existing coverage-only index). Text search on a
+not-yet-built deferred declaration reports that the index is not built until the
+worker has built it.
 
 The lease table is created by `script/meta_init.sql`.
 

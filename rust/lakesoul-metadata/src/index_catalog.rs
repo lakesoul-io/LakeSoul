@@ -2510,7 +2510,8 @@ async fn vector_gc_current_owner(
     let row = tx.query_opt(
         "select s.shard_id,c.generation,p.proof,p.table_id,p.partition_desc,p.column_name, \
                 p.bucket_id,p.source_partition_version,p.index_epoch,p.schema_identity, \
-                p.codebook_id,p.protocol_version,p.visibility_complete \
+                p.codebook_id,p.protocol_version,p.visibility_complete, \
+                p.cdc_visibility_complete \
          from public.table_info t join index_shard s on s.kind='vector' and s.index_prefix=$1 \
          join lateral (select commit_id,generation,superseded_at from index_commit \
            where shard_id=s.shard_id order by generation desc,version desc limit 1) c on true \

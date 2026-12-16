@@ -183,32 +183,16 @@ impl Fixture {
             "CREATE EXTERNAL TABLE \"lakesoul\".default.{name} (\
              id BIGINT NOT NULL PRIMARY KEY, vec FLOAT[]) STORED AS LAKESOUL \
              LOCATION '{}' OPTIONS ('vector_index_columns' '{config}', \
-             'hashBucketNum' '{buckets}', 'file_format' 'vortex', \
-             'vector_index_maintenance' 'deferred', \
-             'vector_maintenance' '{{\"mode\":\"balanced\"}}')",
+             'hashBucketNum' '{buckets}', 'file_format' 'vortex')",
             root.path().join(&name).display(),
         ))
         .await?
         .collect()
         .await?;
-        let mut info = client
+        let info = client
             .get_table_info_by_table_name(&name, "default")
             .await?
             .expect("created table metadata");
-        let mut properties: serde_json::Value = serde_json::from_str(&info.properties)?;
-        properties["vector_index_maintenance"] = serde_json::json!("deferred");
-        properties["vector_maintenance"] = serde_json::json!({"mode":"balanced"});
-        let properties = properties.to_string();
-        assert!(
-            client
-                .update_table_properties_if_unchanged(
-                    &info.table_id,
-                    &info.properties,
-                    &properties,
-                )
-                .await?
-        );
-        info.properties = properties;
         let table = LakeSoulTable::try_new_with_client_and_table_info(
             client.clone(),
             info.clone(),

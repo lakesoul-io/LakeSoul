@@ -24,31 +24,41 @@ use lakesoul_datafusion::vector_index::{
     declare_vector_index as declare_vector_index_impl, drop_vector_index_with_store,
     gc_dropped_vector_index_objects as gc_dropped_objects_impl,
     mark_vector_index_available as mark_vector_index_available_impl,
+    mark_vector_index_available_for_table,
 };
 use lakesoul_io::index::commit::ResolvedIndex;
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
-use lakesoul_io::index::prefix::shard_index_prefix;
+use lakesoul_io::index::prefix::{canonical_index_prefix, shard_index_prefix};
 use lakesoul_io::object_store_metrics::{
     MonitoredObjectStore, VectorIoSnapshot, vector_io_accounting_enabled, vector_io_snapshot,
 };
 use lakesoul_io::vector::builder::VectorShardIndexBuilder;
 #[cfg(feature = "ci-unify")]
 use lakesoul_metadata::MetaDataClient;
-use lakesoul_metadata::index_catalog::{CommitMode, IndexCommitView, VectorSegmentEntry};
+use lakesoul_metadata::VectorBatchMetadata;
+use lakesoul_metadata::index_catalog::{
+    CommitMode, IndexCommitView, IndexSourcePublication, VectorSegmentEntry,
+};
+use lakesoul_metadata::index_source::{
+    IndexSourceCapture, IndexSourceSnapshot, canonical_source_path, source_file_bucket,
+    table_cdc_column, table_index_epoch, table_schema_identity, validate_visibility_properties,
+};
+use lakesoul_vector::rabitq::segment::IndexHeader;
 use lakesoul_vector::{IndexKey, Metric, RotatorType, SegmentEntry, VectorIndexConfig};
 use object_store::ObjectStore;
 use object_store::aws::AmazonS3Builder;
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use tokio::runtime::Runtime;
+use uuid::Uuid;
 
 /// Parse a table's ``vector_index_columns`` property into a list of config dicts.
 ///
 /// The Rust side is the single source of truth for parsing
 /// (``VectorIndexConfig::parse_json``). Each returned dict has keys:
-/// ``column``, ``dim``, ``nlist``, ``total_bits``, ``metric``,
-/// ``rotator_type``, ``seed``, ``use_faster_config``, ``rebuild_mode``,
-/// ``max_delta_ratio``.
+/// ``column``, ``dim``, ``nlist``, ``sample_per_centroid``, ``total_bits``,
+/// ``metric``, ``rotator_type``, ``seed``, ``use_faster_config``,
+/// ``rebuild_mode``, ``max_delta_ratio``.
 ///
 /// Args:
 ///     value: JSON (single object or array) from the ``vector_index_columns``
@@ -73,6 +83,7 @@ fn parse_vector_index_configs(py: Python<'_>, value: String) -> PyResult<Vec<Py<
         d.set_item("column", c.column_name)?;
         d.set_item("dim", c.dim)?;
         d.set_item("nlist", c.nlist)?;
+        d.set_item("sample_per_centroid", c.sample_per_centroid)?;
         d.set_item("total_bits", c.total_bits)?;
         d.set_item("metric", metric_str(c.metric))?;
         d.set_item("rotator_type", rotator_type_str(c.rotator_type))?;
@@ -105,6 +116,13 @@ fn rotator_type_str(rotator: RotatorType) -> &'static str {
 /// index using two-pass streaming, and persists to object storage under
 /// ``index_prefix``.
 ///
+/// When ``table_id`` is supplied, the builder captures the coherent source
+/// metadata snapshot, resolves the canonical shard prefix and complete file
+/// order, and publishes an ``index_source_snapshot`` proof atomically with the
+/// index commit (CDC tables get tombstone-aware builds). ``file_paths`` then
+/// identify which shard is being built; direct writer-only calls without a
+/// table id keep the file-derived prefix and coverage-only commit.
+///
 /// Args:
 ///     store_config: dict with S3 credentials. Keys:
 ///         ``type`` ("s3" or "local"),
@@ -116,6 +134,8 @@ fn rotator_type_str(rotator: RotatorType) -> &'static str {
 ///     vector_column: name of the vector column (FixedSizeList<Float32>)
 ///     dim: vector dimension
 ///     nlist: number of IVF clusters (default 256)
+///     sample_per_centroid: k-means training vectors per centroid (default 64);
+///         the reservoir keeps at most nlist * sample_per_centroid vectors
 ///     total_bits: RaBitQ total bits (default 7)
 ///     metric: distance metric, "L2" or "IP" (InnerProduct)
 ///     rotator_type: rotation type, "FhtKac" or "Matrix" (default "FhtKac")
@@ -137,6 +157,7 @@ fn rotator_type_str(rotator: RotatorType) -> &'static str {
     rotator_type = String::from("FhtKac"),
     seed = 42,
     use_faster_config = true,
+    sample_per_centroid = 64,
     rebuild_mode = String::from("auto"),
     max_delta_ratio = 1.0,
     shard_max_delta_ratio = 0.1,
@@ -155,6 +176,7 @@ fn build_shard_vector_index(
     rotator_type: String,
     seed: u64,
     use_faster_config: bool,
+    sample_per_centroid: usize,
     rebuild_mode: String,
     max_delta_ratio: f64,
     shard_max_delta_ratio: f64,
@@ -172,6 +194,7 @@ fn build_shard_vector_index(
         rotator_type,
         seed,
         use_faster_config,
+        sample_per_centroid,
         false,
         rebuild_mode,
         max_delta_ratio,
@@ -183,8 +206,11 @@ fn build_shard_vector_index(
 /// Rebuild a vector index shard from scratch (fresh IVF k-means over all of
 /// the shard's data files, published as a new index generation).
 ///
-/// *file_paths* must contain **all** active data files of the shard (base +
-/// earlier deltas + the latest batch), not just newly written ones.
+/// With ``table_id`` the rebuild reads the complete active file list from the
+/// coherent metadata snapshot, publishes a fresh verified proof, and uses the
+/// canonical shard prefix. *file_paths* must identify the shard (all active
+/// files in the normal caller); direct writer-only calls without a table id
+/// rebuild only the supplied files and remain coverage-only.
 ///
 /// Returns:
 ///     "ok" on success, raises RuntimeError on failure
@@ -201,6 +227,7 @@ fn build_shard_vector_index(
     rotator_type = String::from("FhtKac"),
     seed = 42,
     use_faster_config = true,
+    sample_per_centroid = 64,
     rebuild_mode = String::from("auto"),
     max_delta_ratio = 1.0,
     shard_max_delta_ratio = 0.1,
@@ -219,6 +246,7 @@ fn rebuild_shard_vector_index(
     rotator_type: String,
     seed: u64,
     use_faster_config: bool,
+    sample_per_centroid: usize,
     rebuild_mode: String,
     max_delta_ratio: f64,
     shard_max_delta_ratio: f64,
@@ -236,6 +264,7 @@ fn rebuild_shard_vector_index(
         rotator_type,
         seed,
         use_faster_config,
+        sample_per_centroid,
         true,
         rebuild_mode,
         max_delta_ratio,
@@ -246,13 +275,11 @@ fn rebuild_shard_vector_index(
 
 /// Rebuild a table's vector index through the proof-publishing Rust path.
 ///
-/// The per-shard builders used by the Python drivers publish legacy
-/// coverage-only commits: they do not write `index_source_snapshot` rows, so
-/// a deferred/balanced table rebuilt through them cannot serve the verified
-/// index-only single-query path (it falls back to an exact full scan).  This
-/// entry calls the same rebuild used by the worker and `REINDEX`: it captures
-/// the verified source proof, publishes the new generation atomically, and
-/// bumps the index epoch.
+/// The per-shard builders publish verified source proofs when given a metadata
+/// table id; this entry remains the full-table atomic rebuild used by the
+/// worker and `REINDEX`: it captures proofs for every shard, publishes the new
+/// generation, and bumps the index epoch before capture so availability and
+/// proof epochs stay aligned.
 ///
 /// Returns:
 ///     A short status string; raises RuntimeError on failure.
@@ -323,6 +350,181 @@ fn indexed_coverage(view: &IndexCommitView<VectorSegmentEntry>) -> Vec<String> {
     }
 }
 
+fn runtime_error(message: impl std::fmt::Display) -> PyErr {
+    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(message.to_string())
+}
+
+/// Whether a captured base index header matches the configuration a Python
+/// build is about to use. A mismatch must retrain from the complete source
+/// snapshot instead of appending a delta with an incompatible codebook.
+fn header_matches_config(
+    view: &IndexCommitView<VectorSegmentEntry>,
+    config: &VectorIndexConfig,
+) -> bool {
+    IndexHeader::deserialize(&view.header).is_ok_and(|header| {
+        header.dim == config.dim
+            && header.metric == config.metric
+            && header.total_bits == config.total_bits
+            && header.rotator_type == config.rotator_type
+    })
+}
+
+/// The Python explicit-build drift policy: rebuild when a cluster accumulates
+/// too many runs, a cluster delta/base ratio passes `max_delta_ratio`, or the
+/// shard ratio passes `shard_max_delta_ratio`.
+fn drift_rebuild_needed(
+    view: &IndexCommitView<VectorSegmentEntry>,
+    config: &VectorIndexConfig,
+    shard_max_delta_ratio: f64,
+) -> bool {
+    if !config.rebuild_mode.eq_ignore_ascii_case("auto") {
+        return false;
+    }
+    let stats = view.cluster_stats();
+    let base_rows: u64 = stats.iter().map(|c| c.base_vectors as u64).sum();
+    let delta_rows: u64 = stats.iter().map(|c| c.delta_vectors as u64).sum();
+    let shard_ratio = if base_rows == 0 {
+        0.0
+    } else {
+        delta_rows as f32 / base_rows as f32
+    };
+    // Python writes append one delta run per shard per write and have no
+    // background worker to fold them. Keep the run count bounded by rebuilding
+    // the shard from its complete active file set, mirroring the maintenance
+    // worker's K target. `None` means the documented `0` (disabled).
+    let segment_bound: Option<usize> = match std::env::var("LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+    {
+        Some(0) => None,
+        Some(limit) => Some(limit),
+        None => Some(2),
+    };
+    let max_segments_per_cluster = {
+        let mut counts: HashMap<u32, usize> = HashMap::new();
+        for segment in &view.segments {
+            *counts.entry(segment.cluster_id).or_insert(0) += 1;
+        }
+        counts.values().copied().max().unwrap_or(0)
+    };
+    let runs_out_of_bound = segment_bound.is_some_and(|limit| max_segments_per_cluster >= limit);
+    runs_out_of_bound
+        || stats
+            .iter()
+            .any(|cluster| cluster.delta_ratio() > config.max_delta_ratio)
+        || (shard_max_delta_ratio > 0.0 && shard_ratio > shard_max_delta_ratio as f32)
+}
+
+/// Canonical shard identity and complete active file list from one metadata
+/// snapshot. Source proofs are only truthful against this exact file order.
+struct SnapshotShardContext {
+    partition_desc: String,
+    bucket_id: u32,
+    complete_files: Vec<String>,
+    file_exist_cols: HashMap<String, String>,
+}
+
+fn snapshot_shard_context(
+    snapshot: &VectorBatchMetadata,
+    provided_raw: &[String],
+) -> PyResult<SnapshotShardContext> {
+    let provided: Vec<String> = provided_raw
+        .iter()
+        .map(|path| canonical_source_path(path))
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|error| {
+            runtime_error(format!(
+                "vector index build files cannot be proven as source identities: {error}"
+            ))
+        })?;
+    let mut anchor: Option<(String, String)> = None;
+    'anchor: for path in &provided {
+        for file in &snapshot.data_files {
+            if canonical_source_path(&file.path).ok().as_deref() == Some(path.as_str()) {
+                anchor = Some((path.clone(), file.partition_desc.clone()));
+                break 'anchor;
+            }
+        }
+    }
+    let (anchor_path, partition_desc) = anchor.ok_or_else(|| {
+        runtime_error("vector index build files are not active in the current source snapshot")
+    })?;
+    let bucket_id = source_file_bucket(&anchor_path).map_err(|error| {
+        runtime_error(format!(
+            "vector index build files have an unprovable source bucket: {error}"
+        ))
+    })?;
+    let mut complete_files: Vec<String> = Vec::new();
+    let mut file_exist_cols: HashMap<String, String> = HashMap::new();
+    for file in &snapshot.data_files {
+        if file.partition_desc != partition_desc {
+            continue;
+        }
+        let canonical = canonical_source_path(&file.path).map_err(|error| {
+            runtime_error(format!(
+                "vector source snapshot contains an invalid file identity: {error}"
+            ))
+        })?;
+        if source_file_bucket(&canonical).map_err(|error| {
+            runtime_error(format!(
+                "vector source snapshot contains an invalid bucket: {error}"
+            ))
+        })? == bucket_id
+        {
+            file_exist_cols.insert(canonical.clone(), file.file_exist_cols.clone());
+            complete_files.push(canonical);
+        }
+    }
+    if complete_files.is_empty() {
+        return Err(runtime_error(
+            "vector source snapshot has no active files for the requested shard",
+        ));
+    }
+    for path in &provided {
+        if let Some(file) = snapshot
+            .data_files
+            .iter()
+            .find(|file| canonical_source_path(&file.path).ok().as_deref() == Some(path.as_str()))
+            && (file.partition_desc != partition_desc
+                || source_file_bucket(path).ok() != Some(bucket_id))
+        {
+            return Err(runtime_error(
+                "vector index build received files from multiple shards",
+            ));
+        }
+    }
+    Ok(SnapshotShardContext {
+        partition_desc,
+        bucket_id,
+        complete_files,
+        file_exist_cols,
+    })
+}
+
+/// Build choice for one Python shard publication.
+struct ShardBuildPlan {
+    mode: CommitMode,
+    /// Files the native builder reads (delta: pending suffix; rebuild: full
+    /// active shard in metadata order).
+    files: Vec<String>,
+    /// Files recorded as newly covered by this commit.
+    coverage_files: Vec<String>,
+    /// Exact catalog view captured before building; used for CAS and to pin a
+    /// delta base.
+    base: Option<IndexCommitView<VectorSegmentEntry>>,
+    /// Source proof to publish atomically, when the shard could be tied to a
+    /// coherent metadata snapshot.
+    proof: Option<IndexSourceSnapshot>,
+    /// CDC change column for builder tombstone handling, if the table uses CDC.
+    cdc_column: Option<String>,
+    /// No new source files and no drift: nothing to publish.
+    noop: bool,
+    /// The index content is current, but the captured source snapshot moved
+    /// (partition version or metadata snapshot); publish a proof-only delta
+    /// so index-only queries remain on the verified path.
+    proof_only: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_shard_vector_index(
     store_config: HashMap<String, String>,
@@ -336,6 +538,7 @@ fn run_shard_vector_index(
     rotator_type: String,
     seed: u64,
     use_faster_config: bool,
+    sample_per_centroid: usize,
     force_rebuild: bool,
     rebuild_mode: String,
     max_delta_ratio: f64,
@@ -365,10 +568,18 @@ fn run_shard_vector_index(
         }
     };
 
+    if !(1..=lakesoul_vector::config::MAX_SAMPLE_PER_CENTROID).contains(&sample_per_centroid) {
+        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+            "sample_per_centroid must be in 1..={} (got {sample_per_centroid})",
+            lakesoul_vector::config::MAX_SAMPLE_PER_CENTROID
+        )));
+    }
+
     let config = VectorIndexConfig {
         column_name: vector_column,
         dim,
         nlist,
+        sample_per_centroid,
         total_bits,
         metric,
         rotator_type,
@@ -385,7 +596,7 @@ fn run_shard_vector_index(
         .cloned()
         .or_else(|| store_config.get("bucket").map(|b| format!("s3://{}", b)));
 
-    let index_prefix = shard_index_prefix(&file_paths, IndexKind::Vector, &config.column_name);
+    let file_prefix = shard_index_prefix(&file_paths, IndexKind::Vector, &config.column_name);
     let new_files = file_paths.clone();
     let builder_store_options = SecretMap::from(object_store_options);
 
@@ -397,7 +608,8 @@ fn run_shard_vector_index(
     })?;
 
     let io_before = vector_io_accounting_enabled().then(vector_io_snapshot);
-    let index_prefix_for_log = index_prefix.clone();
+    let actual_prefix = Arc::new(std::sync::Mutex::new(file_prefix.clone()));
+    let actual_prefix_writer = Arc::clone(&actual_prefix);
     let published_mode = Arc::new(std::sync::Mutex::new(String::from("none")));
     let published_mode_writer = Arc::clone(&published_mode);
     let result = runtime.block_on(async move {
@@ -408,19 +620,114 @@ fn run_shard_vector_index(
                     "vector index build requires metadata access: {error}"
                 ))
             })?;
+        // Source proofs bind the table's current vector index epoch. Python
+        // builds must settle the availability/epoch transition before capture,
+        // exactly like the Rust worker and full-table rebuild: the first build
+        // flips `vector_index_available` from false to true and bumps the
+        // epoch, which would otherwise stale every proof published below.
+        #[cfg(feature = "ci-unify")]
+        if let Some(id) = &table_id {
+            let info = client
+                .get_table_info_by_table_id(id)
+                .await
+                .map_err(|error| {
+                    runtime_error(format!(
+                        "vector index build could not read table metadata for '{id}': {error}"
+                    ))
+                })?
+                .ok_or_else(|| {
+                    runtime_error(format!(
+                        "vector index build source table '{id}' disappeared"
+                    ))
+                })?;
+            mark_vector_index_available_for_table(&client, &info, true)
+                .await
+                .map_err(|error| {
+                    runtime_error(format!(
+                        "vector index build could not publish availability/epoch for '{id}': {error}"
+                    ))
+                })?;
+        }
         let catalog = client.vector_index_catalog();
-        let resolved = catalog.resolve(&index_prefix).await.map_err(|error| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                "failed to resolve vector index at '{index_prefix}': {error}"
-            ))
-        })?;
+        let snapshot = match &table_id {
+            Some(id) => Some(
+                client
+                    .vector_batch_metadata(id)
+                    .await
+                    .map_err(|error| {
+                        runtime_error(format!(
+                            "vector index build could not capture source snapshot for '{id}': {error}"
+                        ))
+                    })?
+                    .ok_or_else(|| {
+                        runtime_error(format!(
+                            "vector index build source table '{id}' disappeared"
+                        ))
+                    })?,
+            ),
+            None => None,
+        };
+        let shard_context = match &snapshot {
+            Some(snapshot) => Some(snapshot_shard_context(snapshot, &new_files)?),
+            None => None,
+        };
+        // Proof publications must use the canonical metadata shard prefix
+        // (`root/_vector_index/column/logical-partition/bucket`), not the
+        // file-derived compatibility prefix, because the proof identity uses
+        // the logical partition descriptor. Writer-only low-level builds
+        // without a table id keep the file-derived prefix.
+        let index_prefix = match (&snapshot, &shard_context) {
+            (Some(snapshot), Some(context)) => canonical_index_prefix(
+                &snapshot.table_info.table_path,
+                &context.partition_desc,
+                context.bucket_id,
+                IndexKind::Vector,
+                &config.column_name,
+            )
+            .map_err(|error| {
+                runtime_error(format!(
+                    "could not derive canonical vector index prefix: {error}"
+                ))
+            })?,
+            _ => file_prefix.clone(),
+        };
+        if let Ok(mut prefix) = actual_prefix_writer.lock() {
+            *prefix = index_prefix.clone();
+        }
+        // An explicit build may recover a dropped index whose declaration was
+        // kept (`drop_vector_index(keep_declaration=true)`). Clear its drop
+        // tombstone before building, then publish a fresh generation. A
+        // concurrent drop still wins through the commit's tombstone check.
+        let dropped = if snapshot.is_some() {
+            catalog.is_dropped(&index_prefix).await.map_err(|error| {
+                runtime_error(format!(
+                    "vector index build could not inspect drop state at '{index_prefix}': {error}"
+                ))
+            })?
+        } else {
+            false
+        };
+        if dropped {
+            catalog.clear_dropped(&index_prefix).await.map_err(|error| {
+                runtime_error(format!(
+                    "vector index build could not clear drop tombstone at '{index_prefix}': {error}"
+                ))
+            })?;
+        }
+        let force_rebuild = force_rebuild || dropped;
+        // When a coherent source snapshot is available, use its captured index
+        // view as the build expectation; the commit's source proof must match
+        // the same snapshot. Writer-only low-level calls without `table_id`
+        // keep resolving the head directly and remain coverage-only.
+        let resolved = match &snapshot {
+            Some(snapshot) => snapshot.index_views.get(&index_prefix).cloned(),
+            None => catalog.resolve(&index_prefix).await.map_err(|error| {
+                runtime_error(format!(
+                    "failed to resolve vector index at '{index_prefix}': {error}"
+                ))
+            })?,
+        };
 
-        // The same drift policy as the datafusion writer paths: once any
-        // cluster's delta/base ratio passes ``max_delta_ratio`` the shard is
-        // retrained from its complete indexed file set instead of appending
-        // another delta. Without this the python write path appended deltas
-        // forever, keeping the first commit's centroids and losing InnerProduct
-        // probe quality on 200+-dimensional data.
         let make_builder = |files: Vec<String>, config: VectorIndexConfig| {
             VectorShardIndexBuilder::new(
                 store.clone(),
@@ -432,142 +739,361 @@ fn run_shard_vector_index(
             )
             .with_index_prefix(index_prefix.clone())
         };
-        let (mode, builder, base_pin, covered_files) = match &resolved {
-            Some(view) if !force_rebuild => {
-                let stats = view.cluster_stats();
-                let base_rows: u64 = stats.iter().map(|c| c.base_vectors as u64).sum();
-                let delta_rows: u64 = stats.iter().map(|c| c.delta_vectors as u64).sum();
-                let shard_ratio = if base_rows == 0 {
-                    0.0
-                } else {
-                    delta_rows as f32 / base_rows as f32
-                };
-                // Python writes append one delta run per shard per write and
-                // have no background worker to fold them.  The native query
-                // kernel ranks candidates from every run, and once a cluster
-                // accumulates several runs the index-only ordering drifts from
-                // the exact ordering (candidates still contain the true
-                // neighbours).  Keep the run count bounded by rebuilding the
-                // shard from its complete active file set, mirroring the
-                // maintenance worker's K target.
-                // `None` means the operator set the documented `0` (disabled).
-                let segment_bound: Option<usize> = match std::env::var(
-                    "LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS",
-                )
-                .ok()
-                .and_then(|value| value.trim().parse::<usize>().ok())
-                {
-                    Some(0) => None,
-                    Some(limit) => Some(limit),
-                    None => Some(2),
-                };
-                let max_segments_per_cluster = {
-                    let mut counts: HashMap<u32, usize> = HashMap::new();
-                    for segment in &view.segments {
-                        *counts.entry(segment.cluster_id).or_insert(0) += 1;
-                    }
-                    counts.values().copied().max().unwrap_or(0)
-                };
-                let runs_out_of_bound = config.rebuild_mode.eq_ignore_ascii_case("auto")
-                    && segment_bound
-                        .is_some_and(|limit| max_segments_per_cluster >= limit);
-                let drift = config.rebuild_mode.eq_ignore_ascii_case("auto")
-                    && (runs_out_of_bound
-                        || stats
-                            .iter()
-                            .any(|cluster| cluster.delta_ratio() > config.max_delta_ratio)
-                        || (shard_max_delta_ratio > 0.0
-                            && shard_ratio > shard_max_delta_ratio as f32));
-                if drift {
-                    // Prefer the shard's current active data files (same
-                    // source as the Rust explicit rebuild). Falling back to
-                    // indexed coverage + new files can miss files after
-                    // compaction and produce a lower-recall rebuild.
-                    let active_files = match &table_id {
-                        Some(id) => client
-                            .get_data_files_by_table_id(id)
-                            .await
-                            .ok()
-                            .map(|files| {
-                                files
-                                    .into_iter()
-                                    .filter(|file| {
-                                        shard_index_prefix(
-                                            std::slice::from_ref(file),
-                                            IndexKind::Vector,
-                                            &config.column_name,
-                                        ) == index_prefix
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .filter(|files: &Vec<String>| !files.is_empty()),
-                        None => None,
+
+        let plan: ShardBuildPlan = if let Some(snapshot) = &snapshot {
+            let table = &snapshot.table_info;
+            let properties: serde_json::Value = serde_json::from_str(&table.properties)
+                .map_err(|error| {
+                    runtime_error(format!(
+                        "vector source snapshot has invalid table properties: {error}"
+                    ))
+                })?;
+            validate_visibility_properties(&properties).map_err(|error| {
+                runtime_error(format!(
+                    "vector index build refuses source proof for malformed visibility properties: {error}"
+                ))
+            })?;
+            let index_epoch = table_index_epoch(&properties).map_err(|error| {
+                runtime_error(format!("invalid vector index epoch in table properties: {error}"))
+            })?;
+            let schema_identity = table_schema_identity(table).map_err(|error| {
+                runtime_error(format!("could not derive source schema identity: {error}"))
+            })?;
+            let cdc_column = table_cdc_column(&properties);
+
+            let context = shard_context.as_ref().ok_or_else(|| {
+                runtime_error("vector source snapshot context disappeared")
+            })?;
+            let partition_desc = context.partition_desc.clone();
+            let bucket_id = context.bucket_id;
+            let complete = context.complete_files.clone();
+
+            let base_proof = match &resolved {
+                Some(view) => catalog
+                    .source_store()
+                    .await
+                    .lookup(view.commit_id)
+                    .await
+                    .map_err(|error| {
+                        runtime_error(format!(
+                            "vector index build could not load source proof at '{index_prefix}': {error}"
+                        ))
+                    })?,
+                None => None,
+            };
+            // A delta publication is only truthful when the base commit is
+            // already proof-backed, covers exactly its proof's source files, and
+            // uses the same codebook/header configuration.
+            let base_compatible = match (&resolved, &base_proof) {
+                (Some(view), Some(proof)) => {
+                    let coverage_matches = match view.covered_files.as_deref() {
+                        Some(coverage) => {
+                            let actual: HashSet<String> = coverage
+                                .iter()
+                                .map(|file| canonical_source_path(&file.path))
+                                .collect::<std::result::Result<_, _>>()
+                                .map_err(|error| {
+                                    runtime_error(format!(
+                                        "base index coverage has an invalid source path: {error}"
+                                    ))
+                                })?;
+                            let expected: HashSet<&str> = proof
+                                .source_files
+                                .iter()
+                                .map(|file| file.path.as_str())
+                                .collect();
+                            actual.len() == coverage.len()
+                                && actual.len() == expected.len()
+                                && actual.iter().all(|path| expected.contains(path.as_str()))
+                        }
+                        None => false,
                     };
-                    let mut all_files = active_files.unwrap_or_else(|| {
-                        let mut files = indexed_coverage(view);
-                        files.extend(new_files.iter().cloned());
-                        files
-                    });
-                    // The builder assigns per-file source ranks in list order,
-                    // and a later rank must mean a newer version of the same
-                    // primary key.  Never re-sort here: the metadata list is
-                    // commit-ordered, while sorting scrambles the ranks so a
-                    // stale vector can beat the current one (observed as a
-                    // steady recall drop after repeated rebuilds).
-                    all_files.extend(new_files.iter().cloned());
-                    let mut seen = HashSet::new();
-                    all_files.retain(|file| seen.insert(file.clone()));
-                    log::info!(
-                        "vector shard '{index_prefix}' drifted past max_delta_ratio={}; rebuilding from {} files",
-                        config.max_delta_ratio,
-                        all_files.len()
-                    );
+                    coverage_matches && header_matches_config(view, &config)
+                }
+                _ => false,
+            };
+            let drift = !force_rebuild
+                && resolved
+                    .as_ref()
+                    .is_some_and(|view| drift_rebuild_needed(view, &config, shard_max_delta_ratio));
+            let delta_candidate = if !force_rebuild && resolved.is_some() && base_compatible {
+                let base = base_proof.as_ref().ok_or_else(|| {
+                    runtime_error("base compatibility was recorded without a source proof")
+                })?;
+                let candidate = IndexSourceSnapshot::capture(
+                    snapshot,
+                    &complete,
+                    IndexSourceCapture {
+                        partition_desc: partition_desc.clone(),
+                        column: config.column_name.clone(),
+                        bucket_id,
+                        index_epoch,
+                        schema_identity: schema_identity.clone(),
+                        codebook_id: base.codebook_id.clone(),
+                        visibility_complete: true,
+                    },
+                )
+                .map_err(|error| {
+                    runtime_error(format!(
+                        "could not capture vector source proof for '{index_prefix}': {error}"
+                    ))
+                })?;
+                candidate.allows_delta_from(base).then_some(candidate)
+            } else {
+                None
+            };
+            let missing = delta_candidate.as_ref().and_then(|_| {
+                base_proof.as_ref().and_then(|base| {
+                    complete
+                        .get(base.source_files.len()..)
+                        .map(|files| files.to_vec())
+                })
+            });
+            // Files that omit the vector column mean "vector unchanged"; a
+            // delta read of only those files would turn them into null/masked
+            // values. Rebuild from the complete MOR snapshot in that case, as
+            // the worker does for sparse suffixes.
+            let sparse_suffix = missing.as_ref().is_some_and(|files| {
+                files.iter().any(|path| {
+                    let Some(columns) = context.file_exist_cols.get(path) else {
+                        return true;
+                    };
+                    let fields: HashSet<&str> = columns
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|field| !field.is_empty())
+                        .collect();
+                    !fields.contains(config.column_name.as_str())
+                        || !pk_columns
+                            .iter()
+                            .all(|key| fields.contains(key.as_str()))
+                })
+            });
+            let can_delta = delta_candidate.is_some() && !sparse_suffix;
+            let source_snapshot_advanced =
+                delta_candidate.as_ref().is_some_and(|candidate| {
+                    base_proof.as_ref().is_some_and(|base| {
+                        candidate.source_partition_version
+                            != base.source_partition_version
+                            || candidate.metadata_snapshot != base.metadata_snapshot
+                    })
+                });
+            let (mode, files, coverage_files, noop, proof_only) =
+                if can_delta
+                    && missing.as_ref().is_some_and(|files| !files.is_empty())
+                    && !drift
+                {
+                    let missing = missing.unwrap_or_default();
+                    (CommitMode::Delta, missing.clone(), missing, false, false)
+                } else if can_delta
+                    && missing.as_ref().is_some_and(|files| files.is_empty())
+                    && !drift
+                {
+                    if source_snapshot_advanced {
+                        (CommitMode::Delta, Vec::new(), Vec::new(), false, true)
+                    } else {
+                        (CommitMode::Delta, Vec::new(), Vec::new(), true, false)
+                    }
+                } else {
                     (
                         CommitMode::Rebuild,
-                        make_builder(all_files.clone(), config.clone()),
-                        None,
-                        all_files,
+                        complete.clone(),
+                        complete.clone(),
+                        false,
+                        false,
                     )
-                } else {
-                    let resolved = to_resolved_shard(&index_prefix, view).map_err(|e| {
-                        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                            "failed to serialize vector index segments: {e}"
+                };
+            let proof = if noop {
+                None
+            } else if mode == CommitMode::Delta {
+                delta_candidate
+            } else {
+                Some(
+                    IndexSourceSnapshot::capture(
+                        snapshot,
+                        &complete,
+                        IndexSourceCapture {
+                            partition_desc,
+                            column: config.column_name.clone(),
+                            bucket_id,
+                            index_epoch,
+                            schema_identity,
+                            codebook_id: Uuid::new_v4().to_string(),
+                            visibility_complete: true,
+                        },
+                    )
+                    .map_err(|error| {
+                        runtime_error(format!(
+                            "could not capture vector source proof for '{index_prefix}': {error}"
                         ))
-                    })?;
-                    let pins = [(index_prefix.clone(), view.commit_id)];
-                    let pin = catalog
-                        .acquire_pinned_read_views(&pins, "python-vector-build")
-                        .await
-                        .map_err(|error| {
-                            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                "vector index build could not pin captured base at '{index_prefix}': {error}"
-                            ))
-                        })?;
-                    (
-                        CommitMode::Delta,
-                        make_builder(new_files.clone(), config.clone()).with_base(resolved),
-                        Some(pin),
-                        new_files.clone(),
-                    )
-                }
+                    })?,
+                )
+            };
+            if drift && !noop {
+                log::info!(
+                    "vector shard '{index_prefix}' drifted past its rebuild thresholds; retraining from {} files",
+                    complete.len()
+                );
             }
-            _ => (
-                CommitMode::Rebuild,
-                make_builder(new_files.clone(), config.clone()),
-                None,
-                new_files.clone(),
-            ),
+            ShardBuildPlan {
+                mode,
+                files,
+                coverage_files,
+                base: resolved,
+                proof,
+                cdc_column,
+                noop,
+                proof_only,
+            }
+        } else {
+            // Writer-only low-level builds have no metadata table id, so they
+            // cannot prove a source snapshot; preserve the historical
+            // coverage-only behavior for those direct callers.
+            match &resolved {
+                Some(view) if !force_rebuild => {
+                    if drift_rebuild_needed(view, &config, shard_max_delta_ratio) {
+                        let mut all_files = indexed_coverage(view);
+                        all_files.extend(new_files.iter().cloned());
+                        let mut seen = HashSet::new();
+                        all_files.retain(|file| seen.insert(file.clone()));
+                        log::info!(
+                            "vector shard '{index_prefix}' drifted past max_delta_ratio={}; rebuilding from {} files",
+                            config.max_delta_ratio,
+                            all_files.len()
+                        );
+                        ShardBuildPlan {
+                            mode: CommitMode::Rebuild,
+                            files: all_files.clone(),
+                            coverage_files: all_files,
+                            base: resolved,
+                            proof: None,
+                            cdc_column: None,
+                            noop: false,
+                            proof_only: false,
+                        }
+                    } else {
+                        ShardBuildPlan {
+                            mode: CommitMode::Delta,
+                            files: new_files.clone(),
+                            coverage_files: new_files.clone(),
+                            base: resolved,
+                            proof: None,
+                            cdc_column: None,
+                            noop: false,
+                            proof_only: false,
+                        }
+                    }
+                }
+                _ => ShardBuildPlan {
+                    mode: CommitMode::Rebuild,
+                    files: new_files.clone(),
+                    coverage_files: new_files.clone(),
+                    base: resolved,
+                    proof: None,
+                    cdc_column: None,
+                    noop: false,
+                    proof_only: false,
+                },
+            }
         };
+
+        if plan.noop {
+            return Ok("ok".to_string());
+        }
+        if plan.proof_only {
+            let base = plan.base.as_ref().ok_or_else(|| {
+                runtime_error(format!(
+                    "vector proof refresh at '{index_prefix}' has no captured base"
+                ))
+            })?;
+            let proof = plan.proof.as_ref().ok_or_else(|| {
+                runtime_error(format!(
+                    "vector proof refresh at '{index_prefix}' has no captured proof"
+                ))
+            })?;
+            let coverage = base.covered_files.clone().ok_or_else(|| {
+                runtime_error(format!(
+                    "vector proof refresh at '{index_prefix}' has no base coverage"
+                ))
+            })?;
+            let publication = IndexSourcePublication {
+                mode: CommitMode::Delta,
+                expected: (base.generation, base.version),
+                mutation_head: base.mutation_head.clone(),
+                mutation_records: base.mutation_records,
+                source: proof,
+            };
+            catalog
+                .commit_with_source_coverage(
+                    &index_prefix,
+                    &base.header,
+                    &[],
+                    publication,
+                    &coverage,
+                )
+                .await
+                .map_err(|error| {
+                    runtime_error(format!(
+                        "vector source proof refresh at '{index_prefix}' failed: {error}"
+                    ))
+                })?;
+            if let Ok(mut label) = published_mode_writer.lock() {
+                *label = "delta".to_string();
+            }
+            return Ok("ok".to_string());
+        }
         if let Ok(mut label) = published_mode_writer.lock() {
-            *label = match mode {
+            *label = match plan.mode {
                 CommitMode::Rebuild => "rebuild".to_string(),
                 CommitMode::Delta => "delta".to_string(),
             };
         }
+        let base_pin = if plan.mode == CommitMode::Delta {
+            let base = plan.base.as_ref().ok_or_else(|| {
+                runtime_error(format!(
+                    "vector delta build at '{index_prefix}' has no captured base"
+                ))
+            })?;
+            let pins = [(index_prefix.clone(), base.commit_id)];
+            Some(
+                catalog
+                    .acquire_pinned_read_views(&pins, "python-vector-build")
+                    .await
+                    .map_err(|error| {
+                        runtime_error(format!(
+                            "vector index build could not pin captured base at '{index_prefix}': {error}"
+                        ))
+                    })?,
+            )
+        } else {
+            None
+        };
+        let mut builder = make_builder(plan.files.clone(), config.clone());
+        if let Some(cdc_column) = &plan.cdc_column {
+            // Rebuilds read the MOR/CDC-visible rows and drop tombstones;
+            // deltas read raw event rows and turn deletes into mutation keys.
+            builder = builder.with_cdc_column(
+                cdc_column.clone(),
+                plan.mode == CommitMode::Rebuild,
+            );
+        }
+        if plan.mode == CommitMode::Delta {
+            let base = plan.base.as_ref().ok_or_else(|| {
+                runtime_error(format!(
+                    "vector delta build at '{index_prefix}' has no captured base view"
+                ))
+            })?;
+            let resolved_shard = to_resolved_shard(&index_prefix, base).map_err(|error| {
+                runtime_error(format!(
+                    "failed to serialize vector index segments: {error}"
+                ))
+            })?;
+            builder = builder.with_base(resolved_shard);
+        }
         let check_base_pin = || -> PyResult<()> {
             if let Some(pin) = &base_pin {
                 pin.ensure_valid().map_err(|error| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
                         "vector index build lost its captured base pin at '{index_prefix}': {error}"
                     ))
                 })?;
@@ -577,7 +1103,7 @@ fn run_shard_vector_index(
         let result = async {
             check_base_pin()?;
             // Let the build drain its object-store work before checking the pin again.
-            let build_result = if mode == CommitMode::Rebuild {
+            let build_result = if plan.mode == CommitMode::Rebuild {
                 builder.rebuild().await
             } else {
                 builder.build().await
@@ -596,28 +1122,55 @@ fn run_shard_vector_index(
 
             if !outcome.new_segments.is_empty() || !outcome.upserted_keys.is_empty() {
                 let segments =
-                    to_catalog_segments(&outcome.new_segments, &covered_files);
+                    to_catalog_segments(&outcome.new_segments, &plan.coverage_files);
                 if let Err(error) = check_base_pin() {
                     discard_unpublished_vector_segments(&store, &outcome).await;
                     return Err(error);
                 }
-                // Keep the pin until mutation preparation and catalog CAS return.
-                lakesoul_vector::vector_commit::commit_vector_build(
-                    &store,
-                    &catalog,
-                    &outcome.index_prefix,
-                    &outcome.header,
-                    segments,
-                    outcome.upserted_keys,
-                    mode,
-                    resolved.as_ref(),
-                )
-                .await
-                .map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                        "vector index commit failed: {e}"
-                    ))
+                let committed = if let Some(proof) = &plan.proof {
+                    lakesoul_vector::vector_commit::commit_vector_build_with_source(
+                        &store,
+                        &catalog,
+                        &outcome.index_prefix,
+                        &outcome.header,
+                        segments,
+                        outcome.upserted_keys,
+                        plan.mode,
+                        plan.base.as_ref(),
+                        proof,
+                    )
+                    .await
+                } else {
+                    lakesoul_vector::vector_commit::commit_vector_build(
+                        &store,
+                        &catalog,
+                        &outcome.index_prefix,
+                        &outcome.header,
+                        segments,
+                        outcome.upserted_keys,
+                        plan.mode,
+                        plan.base.as_ref(),
+                    )
+                    .await
+                };
+                let committed = committed.map_err(|e| {
+                    runtime_error(format!("vector index commit failed: {e}"))
                 })?;
+                if committed.is_none()
+                    && catalog
+                        .is_dropped(&outcome.index_prefix)
+                        .await
+                        .map_err(|error| {
+                            runtime_error(format!(
+                                "vector index build could not verify drop state: {error}"
+                            ))
+                        })?
+                {
+                    return Err(runtime_error(format!(
+                        "vector index shard '{}' was dropped during the build",
+                        outcome.index_prefix
+                    )));
+                }
             }
             Ok("ok".to_string())
         }
@@ -637,9 +1190,13 @@ fn run_shard_vector_index(
             .lock()
             .map(|label| label.clone())
             .unwrap_or_else(|_| "unknown".to_string());
+        let prefix_label = actual_prefix
+            .lock()
+            .map(|prefix| prefix.clone())
+            .unwrap_or_else(|_| "<unknown>".to_string());
         println!(
-            "VECTOR_PUBLISH_IO mode={mode_label} force_rebuild={force_rebuild} puts={} put_bytes={} prefix={}",
-            delta.puts, delta.put_bytes, index_prefix_for_log,
+            "VECTOR_PUBLISH_IO mode={mode_label} force_rebuild={force_rebuild} puts={} put_bytes={} prefix={prefix_label}",
+            delta.puts, delta.put_bytes,
         );
     }
     result
@@ -1098,7 +1655,7 @@ fn gc_shard_vector_index(
     }
     let _ = (&py, &store_config, &vector_column, keep_generations);
     Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
-        "direct vector index GC is disabled; use `lakesoul vector_maintenance --gc-vector-index-pages` with a provisioned GC registry",
+        "direct vector index GC is disabled; `lakesoul index_maintenance` reclaims retired vector objects automatically through the provisioned GC registry",
     ))
 }
 

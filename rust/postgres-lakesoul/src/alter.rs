@@ -17,8 +17,9 @@
 //! * `ALTER [COLUMN] name DROP NOT NULL` on a non-key column;
 //! * `SET (option = value, ...)` / `RESET (option, ...)` for supported table
 //!   options that leave the physical layout intact, including the Vortex
-//!   writer options and `SET (vector_index_maintenance = 'deferred')` to opt
-//!   an existing vector index into balanced maintenance.
+//!   writer options and `index_maintenance` (inline, deferred or off). Vector
+//!   maintenance is automatic for a declared index; there is no separate
+//!   opt-in switch.
 //!
 //! Everything else is refused before metadata is touched, with `0A000` unless
 //! PostgreSQL has a more specific SQLSTATE. Several actions in one statement
@@ -50,7 +51,6 @@ use lakesoul_datafusion::vector_index::{
     VECTOR_INDEX_AVAILABLE_KEY, VECTOR_INDEX_COLUMNS_KEY, VECTOR_INDEX_EPOCH_KEY,
     parse_vector_index_columns, vector_index_epoch,
 };
-use lakesoul_datafusion::vector_maintenance::balanced_visibility_supported;
 use lakesoul_io::file_format::PhysicalFormat;
 use lakesoul_metadata::{
     LakeSoulMetaDataError, MetaDataClientRef, QueryType, TableDefinitionUpdate,
@@ -74,12 +74,12 @@ const UNDEFINED_TABLE: &str = "42P01";
 const INTERNAL_ERROR: &str = "XX000";
 
 /// Options `ALTER TABLE` may change without altering how existing data files
-/// are laid out or read. Vector maintenance is an opt-in for a declared index.
+/// are laid out or read. Vector maintenance starts automatically when a vector
+/// index is declared; `index_maintenance=off` is the only opt-out.
 const MUTABLE_OPTIONS: &[&str] = &[
     "vortex_row_block_size",
     "vortex_data_block_target_bytes",
     "index_maintenance",
-    "vector_index_maintenance",
     "vector_index_columns",
     "text_index_columns",
 ];
@@ -297,13 +297,6 @@ fn option_change(entry: &SqlOption) -> PgWireResult<(String, Option<String>)> {
     let name = key.value.to_lowercase();
     check_mutable_option(&name)?;
     if matches!(value, Expr::Value(literal) if literal.value == Value::Null) {
-        if name == "vector_index_maintenance" {
-            return Err(feature_not_supported(
-                "ALTER TABLE can enable vector_index_maintenance with SET \
-                 (vector_index_maintenance = 'deferred')"
-                    .to_string(),
-            ));
-        }
         return Ok((name, None));
     }
     let (name, value) = table_option(entry)?;
@@ -464,7 +457,6 @@ pub(crate) fn plan_alter(
     let original_properties = properties.clone();
     let mut schema: Schema = current.clone();
     let mut notices = Vec::new();
-    let mut enable_vector_maintenance = false;
     for action in actions {
         match action {
             AlterAction::AddColumn {
@@ -539,10 +531,6 @@ pub(crate) fn plan_alter(
             }
             AlterAction::Options(changes) => {
                 for (key, value) in changes {
-                    if key == "vector_index_maintenance" {
-                        enable_vector_maintenance = true;
-                        continue;
-                    }
                     match value {
                         Some(value) => {
                             check_option_takes_effect(table, key, |name| {
@@ -586,9 +574,7 @@ pub(crate) fn plan_alter(
              SELECT lakesoul_drop_vector_index(...) so index files are cleaned up"
         )));
     }
-    if (vector_changed || enable_vector_maintenance)
-        && let Some(raw) = &vector_after
-    {
+    if vector_changed && let Some(raw) = &vector_after {
         let canonical = crate::index_ddl::canonical_index_property(
             table,
             VECTOR_INDEX_COLUMNS_KEY,
@@ -618,33 +604,7 @@ pub(crate) fn plan_alter(
             );
         }
     }
-    let maintenance_changed = if enable_vector_maintenance {
-        if vector_after.is_none() {
-            return Err(feature_not_supported(format!(
-                "ALTER TABLE on \"{table}\" requires vector_index_columns to enable vector maintenance"
-            )));
-        }
-        if !balanced_visibility_supported(&serde_json::to_string(&properties).unwrap()) {
-            return Err(feature_not_supported(format!(
-                "ALTER TABLE on \"{table}\" requires a non-CDC table to enable balanced vector maintenance"
-            )));
-        }
-        let maintenance = [
-            ("vector_index_maintenance", "deferred"),
-            ("vector_maintenance_mode", "balanced"),
-        ];
-        let changed = maintenance.iter().any(|(key, value)| {
-            properties.get(*key).and_then(|current| current.as_str()) != Some(*value)
-        });
-        for (key, value) in maintenance {
-            properties
-                .insert(key.to_owned(), serde_json::Value::String(value.to_owned()));
-        }
-        changed
-    } else {
-        false
-    };
-    if vector_changed || maintenance_changed {
+    if vector_changed {
         let next = vector_index_epoch(&table_info.properties)
             .checked_add(1)
             .filter(|epoch| i64::try_from(*epoch).is_ok())
@@ -1233,55 +1193,49 @@ mod tests {
     }
 
     #[test]
-    fn enable_vector_maintenance_on_an_existing_index() {
-        let mut info = vector_with_properties(serde_json::json!({
-            "index_maintenance": "deferred",
-            "vector_index_epoch": 7,
-            "vector_index_available": true,
-        }));
-        let sql = "ALTER TABLE t SET (vector_index_maintenance = 'DEFERRED')";
-        let before: serde_json::Value = serde_json::from_str(&info.properties).unwrap();
-        let (update, _) = plan_on(&info, sql).unwrap();
-        assert!(update.schema.is_none());
-        let properties = update.properties.unwrap();
-        assert_eq!(properties["vector_index_maintenance"], "deferred");
-        assert_eq!(properties["vector_maintenance_mode"], "balanced");
-        assert_eq!(properties["vector_index_epoch"], 8);
-        assert_eq!(properties["vector_index_available"], false);
-        assert_eq!(
-            properties["vector_index_columns"],
-            before["vector_index_columns"]
-        );
-        assert_eq!(properties["index_maintenance"], before["index_maintenance"]);
-        assert_eq!(
-            properties["vortex_row_block_size"],
-            before["vortex_row_block_size"]
-        );
-
-        info.properties = properties.to_string();
-        assert!(plan_on(&info, sql).unwrap().0.is_empty());
-    }
-
-    #[test]
-    fn enabling_vector_maintenance_validates_options_and_table_definition() {
-        let enable = "ALTER TABLE t SET (vector_index_maintenance = 'deferred')";
-        let cdc = vector_with_properties(serde_json::json!({"use_cdc": true}));
-        let empty =
-            vector_with_properties(serde_json::json!({"vector_index_columns": "[]"}));
-        for table in [base(), empty, cdc] {
-            assert_eq!(code(&plan_on(&table, enable).unwrap_err()), "0A000");
+    fn legacy_vector_maintenance_option_is_removed() {
+        // Vector maintenance starts automatically with a vector index; the
+        // old opt-in property and its reset spelling are no longer accepted.
+        for sql in [
+            "ALTER TABLE t SET (vector_index_maintenance = 'deferred')",
+            "ALTER TABLE t SET (vector_maintenance_mode = 'balanced')",
+        ] {
+            for table in [
+                vector_table(),
+                base(),
+                vector_with_properties(serde_json::json!({"use_cdc": true})),
+            ] {
+                assert_eq!(code(&plan_on(&table, sql).unwrap_err()), "0A000");
+            }
         }
-        let unsupported = "ALTER TABLE t SET (vector_index_maintenance = 'unsupported')";
-        assert_eq!(
-            code(&plan_on(&vector_table(), unsupported).unwrap_err()),
-            "22023"
-        );
         let reset =
             rewrite_reset_options("ALTER TABLE t RESET (vector_index_maintenance)")
                 .unwrap();
         assert_eq!(
             code(&plan_on(&vector_table(), &reset).unwrap_err()),
             "0A000"
+        );
+    }
+
+    #[test]
+    fn index_maintenance_accepts_off_for_vector_tables() {
+        let sql = "ALTER TABLE t SET (index_maintenance = 'off')";
+        let (update, _) = plan_on(&vector_table(), sql).unwrap();
+        let properties = update.properties.unwrap();
+        assert_eq!(properties["index_maintenance"], "off");
+        let with_off = vector_with_properties(serde_json::json!({
+            "index_maintenance": "off",
+        }));
+        let reset =
+            rewrite_reset_options("ALTER TABLE t RESET (index_maintenance)").unwrap();
+        let (update, _) = plan_on(&with_off, &reset).unwrap();
+        assert!(
+            !update
+                .properties
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("index_maintenance")
         );
     }
 

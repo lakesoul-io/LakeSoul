@@ -35,6 +35,10 @@ class LakeSoulScanConfig:
     scan_partitions: tuple[LakeSoulScanPlanPartition, ...]
     partitions: Mapping[str, str]
     object_store_options: Mapping[str, str]
+    # Trusted metadata table identity used to provide canonical vector shard
+    # layouts to native readers that would otherwise derive a file-parent
+    # prefix (the legacy partitioned layout).
+    table_path: str | None = None
     batch_size: int = DEFAULT_BATCH_SIZE
     thread_count: int = 1
     rank: int | None = None

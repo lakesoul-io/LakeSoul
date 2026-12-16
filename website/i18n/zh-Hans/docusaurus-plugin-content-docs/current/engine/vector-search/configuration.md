@@ -22,6 +22,7 @@ SPDX-License-Identifier: Apache-2.0
 | `column` | 必填 | 向量列名 |
 | `dim` | 必填 | 向量维度，必须与 `FixedSizeList` 长度一致 |
 | `nlist` | `256` | IVF cluster 数；实际会被 clamp 到 `min(nlist, N)` |
+| `sample_per_centroid` | `64` | k-means 每个 centroid 的训练向量数（`1`–`4096`）；有效样本 `min(shard_rows, nlist × sample_per_centroid)` |
 | `total_bits` | `7` | RaBitQ 总位数，支持 `1`–`9` |
 | `metric` | `L2` | 距离度量：`L2` 或 `IP`（内积） |
 | `rotator_type` | `FhtKac` | 旋转方式：`FhtKac` 或 `Matrix` |
@@ -37,20 +38,23 @@ SPDX-License-Identifier: Apache-2.0
 参数调优经验：
 
 - `nlist`：每 bucket 约 `sqrt(rows)`；10 万行约 256–512，100 万行约 1024–4096。越大 cluster 越细、构建越慢，需要更大的 `nprobe` 才能覆盖。
+- `sample_per_centroid`：每个 centroid 的训练向量数（默认 `64`）。只采样训练 centroid 的 reservoir，shard 内所有向量仍会全部量化并写入索引；小 shard 自动全量训练，不需要按 shard 行数配置。高维或召回不足时可调到 `128`/`256`（构建内存和 k-means 时间随 `nlist × sample_per_centroid × dim` 增长）。
 - `total_bits`：`7`（默认）召回最好、索引最大；`3` / `1` 更省空间/带宽，召回下降。
 - `metric`：必须与查询一致；cosine 需要写入时归一化后使用 IP。
 - `hash_bucket_num`（建表选项）：大表 4–16 并行构建，小表 1–2；不是索引 JSON 的字段。
 - `rebuild_mode=auto` 配合 `max_delta_ratio` 适合数据分布会漂移的表；`none` 适合只追加、分布稳定的表。
 
-> 漂移策略在**补建/显式构建路径**上评估（数据写路径只提交数据）：`rebuild_mode=auto` 时可被 per-cluster `max_delta_ratio` 或 shard 级 `shard_max_delta_ratio` 触发（balanced 表使用后者、信号来自 mutation 链），重建读取该 shard 的完整 active 数据文件。构建/重建后如果复用旧的查询 session，可能读到旧快照；验证时重开 session 或设置 `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`。
+> 漂移策略在**补建/显式构建路径**上评估（数据写路径只提交数据）：`rebuild_mode=auto` 时由 shard 级 `shard_max_delta_ratio` 触发重建（默认 worker 策略，信号来自 mutation 链）；仅当 `shard_max_delta_ratio=0` 关闭 shard 级策略时，才回退到 per-cluster `max_delta_ratio`。重建读取该 shard 的完整 active 数据文件。构建/重建后如果复用旧的查询 session，可能读到旧快照；验证时重开 session 或设置 `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0`。
 
 ## 维护与压缩
 
-索引维护是 **deferred 单一模式**：写路径（Rust/DataFusion writer 与 Python SDK）只提交数据，不再构建/重建向量索引；索引由常驻维护 worker（`lakesoul vector_maintenance`）通过既有 claim/lease/staging 控制面、同代合并（局部折叠或有界 encoded-run 替换）与比例重训发布。没有 worker 时查询按 availability 回退 exact scan（或对已覆盖文件走 index+exact 混合），结果正确但无索引加速；`table.build_vector_index()` / `table.rebuild_vector_index()` 只作为运维/测试的一次性构建入口。RBAC 部署中，worker 和显式 build 必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接；见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
+向量索引维护**默认自动开启**。只要声明 `vector_index_columns`，写路径（Rust/DataFusion writer 与 Python SDK）只提交湖仓原生数据，由统一的常驻进程 `lakesoul index_maintenance` 通过持久化维护队列发布带源覆盖证明的索引，并完成补建、同代有界合并、按比例重训、旧对象自动 GC，以及延迟文本索引补建。不需要任何表属性来开启。
+
+把 `index_maintenance=off` 写进表属性即可关闭该表的自动维护。文本索引默认仍为 `inline`；`index_maintenance=deferred` 会同时把文本和向量维护交给统一 worker。`table.build_vector_index()` / `table.rebuild_vector_index()` 仍保留为运维/测试的一次性构建入口。所有公开的 Python 向量构建入口都会发布源覆盖证明：`build_vector_index()`、全表 `rebuild_vector_index()` 以及指定分区的 `rebuild_vector_index(partition_desc=...)`。全表 rebuild 会重训并推进 epoch；增量构建与分区 rebuild 复用当前 epoch，并会为分区快照已推进但文件未变的 shard 刷新证明。只有不携带元数据 table id 的底层 shard builder 直接调用仍是 coverage-only。没有 worker 时查询按证明/覆盖情况回退 exact scan（或已覆盖文件的 index+exact 混合路径），结果正确但失去索引加速。RBAC 部署中，worker 和显式构建必须以元数据表 owner 或 `BYPASSRLS` 服务角色连接；见[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
 
 阈值全部是比例值，不随数据集大小变化。
 
-### balanced 表（推荐）
+### 自动维护（默认）
 
 ```python
 catalog.create_table(
@@ -59,77 +63,57 @@ catalog.create_table(
     schema=schema,
     primary_keys=["id"],
     hash_bucket_num=4,
-    # 新建含 vector_index 的表会自动持久化
-    #   vector_index_maintenance=deferred
-    #   vector_maintenance_mode=balanced
-    # 无需手工设置；worker 会据此接管 catch-up / 同代合并 / 重训。
-    properties={},
     vector_index=[{
         "column": "embedding",
         "dim": 768,
         "nlist": 1024,
-        "max_delta_ratio": 1.0,          # cluster 级漂移
+        "sample_per_centroid": 64,       # 可选；默认 64，高维/召回优先可调 128/256
+        "max_delta_ratio": 1.0,          # cluster 级漂移（仅回退路径）
         "shard_max_delta_ratio": 0.1,    # shard 级均匀漂移（0 关闭）
     }],
 )
 ```
 
-`vector_maintenance_mode=balanced` 的表会由 worker 自动执行：
+声明了向量索引的表由 worker 自动维护：
 
-- **没有 split/merge/reassign 开关**：已发布的维护路径只做同代合并（折叠 / encoded-run 替换）与按漂移触发的整 shard 重训；cluster 级 split、merge、边界 reassign 不在其中，也没有任何环境变量能触发它们；
-- **同代合并（CONSOLIDATE 的默认行为）**：`vector_index_maintenance=deferred` 的表由 worker 发布带 source proof 的索引。`maintenance` profile 执行**有界 encoded-run 合并**：在每 claim 预算内把一个 cluster 的 delta run 替换成同 codebook 的一个段，每批只发布一次同 cut 原子提交，claim receipt 保存恢复游标，物理发布后把数据 catch-up 顺延到下一个 pass（上限与流程见[维护页](upsert-compaction.md) 4.5）。旧路径（无 profile / 关闭有界合并）则把每个被触达 cluster 的当前 posting + 新向量（应用 durable mutation）折叠成**一份新的 v0 base segment**，在同一 generation 内原子替换该 cluster 的 layout。两条路径都让未触达的 cluster 保持原段不动，所以维护成本与**变更行数**成正比、与 shard 大小无关；
-- **整 shard 重训只用于全局漂移**：deferred + balanced 且配置了正 `shard_max_delta_ratio` 的表，只有 shard 级比例被超过时才重训全部 centroid（阈值是比例、与数据量无关），局部漂移由同一 claim 内的 local rewrite 处理；不需要额外开关，表属性已表达意图；写路径不做任何索引构建。worker 的合并范围由哪些 cluster 收到 delta/形成 run 决定（见[维护页](upsert-compaction.md) 4.6）；`--max-segments-per-cluster`（profile 预设：online 8 / maintenance 2）是每个 cluster 的段数阈值，超过后才产生合并工作，同时也是合并后段数的下限（base + 1 个替换段）；`maintenance` profile 还会叠加占用水位做准入；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS`（默认 2，0 关闭）只作用于 **Python 增量构建路径**的 cluster 段数上界，不是查询侧限制。显式重建必须保持 active 文件列表的 data commit 顺序（builder 按列表顺序分配 source rank、rank 越大越新，重排序会让旧版本压过新版本并使 recall 下降）；
-- **周期性全量重训（保证长时间 upsert 质量）**：同代合并会让基于 delta 段的漂移信号永远为 0，因此 worker 改用 durable mutation 链作为信号——链中的 entry 恰好是“自上次重训以来变更的 key”，且合并**不会**清链。当 `变更行数 / 存活行数 > shard_max_delta_ratio`（默认 0.1）时，对该 shard 做全量重训（重新 k-means、新 generation 原子切换；同时应用 mutation、清空链、重置对象布局）。重训节奏因此随**变更比例**而非绝对行数缩放：10 万行、每轮 2% 变更约 5 轮一次；100 万行、每轮 0.2% 变更约 50 轮一次。切换是原子的，查询在切换前继续读旧 generation。
-- **GC**：回收旧 generation 的 pack/segment/staging 对象与不再被任何 commit 引用的 selector。
+- **没有 split/merge/reassign 开关**：维护路径只做同代合并（折叠 / encoded-run 替换）与按漂移触发的整 shard 重训；cluster 级 split、merge、边界 reassign 不在其中，也没有任何环境变量能触发它们；
+- **同代合并**：内置的 maintenance 预设执行**有界 encoded-run 合并**：在每 claim 预算内把一个 cluster 的 delta run 替换成同 codebook 的一个段，每批只发布一次同 cut 原子提交，claim receipt 保存恢复游标，物理发布后把数据 catch-up 顺延到下一个 pass（上限与流程见[维护页](upsert-compaction.md) 4.5）。未触达的 cluster 保持原段不动，所以维护成本与**变更行数**成正比、与 shard 大小无关。per-cluster `max_delta_ratio` 重建仅在显式设置 `shard_max_delta_ratio=0` 时作为回退；
+- **整 shard 重训只用于全局漂移**：配置了正 `shard_max_delta_ratio` 时，只有 shard 级变更比例超过阈值才重训全部 centroid（阈值是比例、与数据量无关），局部漂移由同一 claim 内的同代合并处理。worker 用 durable mutation 链统计“自上次重训以来变更的行数”（合并不会清链）；当 `变更行数 / 存活行数 > shard_max_delta_ratio`（默认 0.1）时，对该 shard 做全量重训（重新 k-means、新 generation 原子切换；同时应用 mutation、清空链、重置对象布局）。重训节奏因此随**变更比例**而非绝对行数缩放；
+- **GC**：统一 worker 周期性回收旧 generation 的向量段对象与不再被任何 commit 引用的 staging 产物；不会删除湖仓原生数据、MOR/CDC 文件，也不会删除仍被 live commit 引用的 mutation sidecar。
 
-### 为已有表启用向量维护
+### 为已有表调整维护
 
-对于已声明 `vector_index_columns` 的非 CDC 表，用拥有表 DDL 权限的账号通过 LakeSoul 的 PostgreSQL 端点执行：
+对于已声明 `vector_index_columns` 的表，无需再开启任何东西。规划器会保持索引不可用，直到 worker 或显式 Python 构建发布源覆盖证明；worker 在下次对账时发现该表。若要关闭自动维护：
 
 ```sql
-ALTER TABLE docs SET (vector_index_maintenance = 'deferred');
+ALTER TABLE docs SET (index_maintenance = 'off');
 ```
 
-这条语句会在同一个事务中设置 `vector_index_maintenance=deferred` 和 `vector_maintenance_mode=balanced`。首次变更时推进 `vector_index_epoch`，并将索引标记为不可用，直到索引发布当前版本的源覆盖证明。两项属性已经就绪时，重复执行不会推进 epoch 或重置可用状态。worker 会在下次对账时发现这张表，也可以运行 `lakesoul vector_maintenance --table-id <table_id> --once --profile=maintenance` 开始补建。
+旧的 `vector_index_maintenance` / `vector_maintenance_mode` / `vector_maintenance` 属性在向量检索发布前已移除，传入会被直接拒绝，不做兼容转换。
 
 | 属性 | 用途 |
 |---|---|
-| `vector_index_maintenance` | 设为 `deferred` 表示向量索引由后台维护。 |
-| `vector_maintenance_mode` | 设为 `balanced` 后，向量 worker 会接管。缺少此属性时，结构化属性 `vector_maintenance: {"mode": "balanced"}` 也能启用该策略。 |
-| `index_maintenance` | 通用 `index_runner` 的选表条件。它维护文本索引，也能为向量 worker 无法接管的表构建只记录文件覆盖范围的向量索引。缺少 `vector_index_available` 时，查询规划器也会参考 `index_maintenance=deferred` 来判断初始可用性。 |
+| `vector_index_columns` | 声明向量索引。只声明它就会开启自动后台维护。 |
+| `index_maintenance` | `inline`（文本默认）、`deferred`（文本与向量都交给统一 worker）或 `off`（关闭该表的自动维护）。 |
+| `vector_index_available` | 派生标记：初始 `false`，worker 或显式构建发布源覆盖证明后置为 `true`。 |
 
-### worker 与显式维护
+### 统一 worker 与显式维护
 
-用 `lakesoul vector_maintenance` 为符合条件的 `balanced` 向量索引发布源覆盖证明。通用 `lakesoul index_runner` 将此类向量索引交给向量 worker，并继续维护同一张表上配置为后台维护的文本索引。
-
-`--profile` 是**同一个 worker 的两套调度预设**（不是两套实现，也不是表属性）：`online`（50 ms 轮询、只做 catch-up、合并推迟）与 `maintenance`（20 ms 轮询、开启有界 encoded-run 合并与占用水位准入）。省略 `--profile` 则不套用任何预设，回到逐项显式配置。注意 online 会把 `CONSOLIDATE` 标记完成但不执行合并：**只跑 online 等于从不 compaction**，段数只会在重训之间增长（表格见[维护页](upsert-compaction.md)，含 4.7 节的 `--profile` × `rebuild_mode` 组合矩阵），需要 maintenance 窗口或 `--trigger-consolidation` 补做。
+`lakesoul index_maintenance` 是唯一的后台维护命令，内置 maintenance 预设（20 ms 轮询、有界 encoded-run 合并、占用水位准入与自动 GC），不再有 profile 或 GC 开关。`--once` 执行一轮有界 pass，`--table-id` 限定单表，`--stats` 打印只读水位。
 
 ```bash
-# 追平数据并构建待处理 shard（在线写入后）
-lakesoul vector_maintenance --table-id <table_id> --once --profile=online \
+# 常驻生产进程（所有表；多进程通过队列 claim/lease 协同）
+lakesoul index_maintenance --object-store-options /path/to/options.json
+
+# 针对单表执行一轮有界对账/claim pass
+lakesoul index_maintenance --once --table-id <table_id> \
   --object-store-options /path/to/options.json
 
-# 执行一轮维护（有界同代合并 + 按比例重训）
-lakesoul vector_maintenance --table-id <table_id> --trigger-consolidation
-lakesoul vector_maintenance --table-id <table_id> --once --profile=maintenance \
-  --object-store-options /path/to/options.json
-
-# 显式 GC（分页扫描，安全删除旧 generation 对象）
-lakesoul vector_maintenance --table-id <table_id> --gc-vector-index-pages \
-  --apply-vector-gc --gc-pages 20 --gc-page-objects 4096 \
-  --gc-cursor-file /tmp/vector-gc.json \
-  --object-store-options /path/to/options.json
+# 只读维护状态
+lakesoul index_maintenance --stats --table-id <table_id>
 ```
 
-### 常驻 daemon（生产推荐）
-
-```bash
-# 一个进程可服务所有表（省略 --table-id）；多进程通过 claim/lease 协同
-lakesoul vector_maintenance --profile=maintenance --poll-millis 100 \
-  --vector-gc-auto=true --object-store-options /path/to/options.json
-```
-
-`--vector-gc-auto=true` 周期性回收被取代的向量对象；maintenance profile 只保证局部合并有界，垃圾回收仍需显式 GC 或该开关。
+旧的 `lakesoul index_runner`、`lakesoul vector_maintenance` 命令及其调优参数、手动 GC 调用均已移除；一个进程、一组参数即可完成全部后台维护。
 
 ## 缓存层级
 
@@ -248,7 +232,7 @@ exact 路径按 block 解码候选行（不是整文件 payload）。以下变�
 |---|---|---|
 | `LAKESOUL_VECTOR_INDEX_LEASE_TTL_SECS` | `300` | 交互式单查 reader lease 的 TTL（秒）；原生 batch 的读租约固定为 120 秒 TTL、30 秒续租 |
 | `LAKESOUL_VECTOR_EXACT_OVERFETCH` | 取会话设置（10） | 进程级覆盖 exact 模式每 bucket 的候选倍数 |
-| `LAKESOUL_INDEX_GC_EVERY` | `16` | 文本索引写路径 GC 的节流；向量写入不构建索引，向量回收走 registry/分页 GC，不使用该变量 |
+| `LAKESOUL_INDEX_GC_EVERY` | `16` | 文本索引写路径 GC 的节流；向量写入不构建索引，向量回收走 registry/自动 GC，不使用该变量 |
 | `LAKESOUL_VECTOR_SEARCH_PROFILE` | 关闭 | 设置后打印每个 bucket 的耗时（排障） |
 | `LAKESOUL_VECTOR_QUERY_TRACE` | 关闭 | 设置后打印每 query 的 `clusters / block_reads / candidates / lazy_loads` 及 native batch fallback 原因 |
 | `LAKESOUL_VECTOR_SNAPSHOT_CACHE` | 开 | 设为 `0` 关闭查询快照缓存；写入/rebuild 后复用旧 session 时建议关闭或重开 session |

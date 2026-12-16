@@ -20,7 +20,104 @@ L3  object store
     └── data files + _vector_index/... (the only source of truth)
 ```
 
-Principle: **the object store is always authoritative**; L1/L2 only affect latency, never correctness. Every miss can be rebuilt from the source, and every invalidation is safe.
+![Vector search L1/L2/L3 read path](/img/vector-cache-read-path.en.svg)
+
+### 1.1 Three boundaries to remember
+
+1. **Caches are not the source of truth.** L1 and L2 cache only published, immutable index/read results; actual visibility is decided by `index_commit`, `index_source_snapshot`, epoch/guard and the LakeSoul data snapshot in PostgreSQL.
+2. **Caches never bypass lakehouse semantics.** Even on a cache hit, results must still follow the current table snapshot, primary-key merge-on-read, CDC delete tombstones and filter predicates; a hit must never resurrect a deleted row.
+3. **A cache miss is a normal path.** Cold starts, head changes, eviction, process restarts or an object-store bucket switch all cause misses. A miss only adds fallback and decoding cost; it never changes the result.
+
+### 1.2 Actual query path
+
+A `search` / `search_batch` call roughly performs the following:
+
+1. **Resolve the snapshot**: read the current table/index head and validate the source proof, epoch, covered files and read lease; reuse the resolved result on a snapshot-cache hit.
+2. **Load candidate clusters**: check the process-memory L1 cluster cache first; on a hit, run IVF probing directly.
+3. **Read segments**: on an L1 miss, check the local-SSD L2 immutable segment cache; on an L2 hit, decode only the necessary core into L1 and read the v2 segment's ex region as an offset slice.
+4. **Object-store fallback**: on an L2 miss, read the segment/sidecar from L3, verify it, fill L2 through a temporary file, `fsync` and atomic rename, then build the L1 resident data.
+5. **Process results**: ANN produces candidate primary keys; with `rerank=exact`, read the raw vector column and exactly re-rank through the decoded-block cache; when coverage is incomplete, score the uncovered files exactly.
+
+```text
+snapshot/head validation
+       │
+       ├─ snapshot cache hit ───────┐
+       └─ miss → PostgreSQL/proof ──┘
+                    │
+       L1 cluster cache hit? ── yes → IVF probe
+                    │ no
+       L2 immutable segment hit? ── yes → decode core → IVF probe
+                    │ no
+       L3 object store → verify → atomically fill L2 → L1 → IVF probe
+                    │
+       candidate keys → MOR/CDC/filter validation → exact rerank (optional) → top-k
+```
+
+Here "cache hit" and "index coverage" are different concepts: an L1/L2 hit only means the index objects were read quickly. If the current `index_commit` does not cover newly written data files, those uncovered files still require exact scoring.
+
+### 1.3 Version changes, cache invalidation and GC
+
+![Cache version invalidation and GC protection](/img/vector-cache-versioning.en.svg)
+
+Cache keys do not hide mutable "current state" inside files. A new data commit or index commit changes the head token, so the snapshot cache is invalidated and revalidated. An old query that already holds an `index_read_lease`/pin can still safely read the old version; new queries read the new version.
+
+An old segment is not deleted merely because a new version exists. It must simultaneously satisfy:
+
+- no active read lease, pin or running query references it;
+- `grace_seconds` has elapsed;
+- it has been registered as retired in `vector_gc_object_registry`;
+- deletion is acknowledged by writing `deleted_at` after the object is removed.
+
+Registry tombstones preserve object identity and prevent a late old publisher from reusing a deleted segment/pack name. In other words: **caches can be evicted and old objects can be GC'd, but cache misses cannot bypass version fences and tombstones.**
+
+### 1.4 Index metadata and version lookup
+
+Vector indexes have three kinds of metadata, stored in PostgreSQL and the object store with different responsibilities:
+
+| Location | Object | Purpose |
+|---|---|---|
+| `table_info.properties` | `vector_index_columns`, `vector_index_epoch`, `vector_index_available` | Declares indexed columns, the current epoch (drop/rebuild fence) and the planner switch for index availability |
+| PostgreSQL `index_shard` | `shard_id`, `kind`, `index_prefix` | Maps a logical shard (table path + vector column + partition + hash bucket) to an integer `shard_id` |
+| PostgreSQL `index_commit` | `commit_id`, `shard_id`, `generation`, `version`, `header`, `segments`, `covered_files`, `mutation_head`, `mutation_records`, `superseded_at` | Stores the index version and layout. `header` is the serialized `IndexHeader` (dim, metric, selector path, etc.); `segments` are segment descriptors; `covered_files` are the data files covered by this index version |
+| PostgreSQL `index_source_snapshot` | keyed by `commit_id` | Stores the source proof: `table_id`, partition/column/bucket, `source_partition_version`, `index_epoch`, `schema_identity`, `codebook_id`, `visibility_complete`, the proof file list and `table_guard` |
+| PostgreSQL `index_read_lease` / `index_lease` | `lease_id`, `commit_id`, `generation`, `version`, `expires_at`, etc. | Read protection for an exact `(prefix, commit_id)`; GC and drop must wait for lease release and grace |
+| PostgreSQL `index_drop` / `vector_gc_object_registry` | prefix/object-name tombstones | Prevent an old publisher from recreating a dropped prefix or reusing a deleted object name |
+| Object store `_vector_index/...` | immutable segment, pack, mutation/selector sidecar | The actual index bytes; object names are referenced by `segments`/`mutation_head`/`header.selector_path` |
+
+**How a query locates a version:**
+
+1. Read the table path, vector column configuration, `vector_index_epoch` and `vector_index_available` from `table_info`, and determine the data snapshot and active data files for this query;
+2. Derive the index prefix from the files' partition descriptor, hash bucket and column name:
+   `{table_path}/_vector_index/{column}/{partition_path}/{bucket}`;
+   find the matching shard through `index_shard(kind='vector', index_prefix=...)`;
+3. Resolve the current head on that shard:
+   `index_commit WHERE shard_id=... ORDER BY generation DESC, version DESC LIMIT 1`;
+   obtain `commit_id / generation / version / header / segments / covered_files / mutation_*`;
+4. Read `index_source_snapshot` by `commit_id` and verify that the source proof, epoch, covered files, `table_guard` and current data snapshot match; on mismatch, unpublished index, drop or epoch mismatch, fall back to an exact scan;
+5. Acquire an `index_read_lease`/pin for the matching `(prefix, commit_id)`; if a new commit arrives meanwhile, old queries keep reading the old version and new queries resolve the new head;
+6. Read immutable index objects from the object store according to `header` and `segments`; object identity, version and checksums are still validated before reading.
+
+Version identity has two layers:
+
+- **Logical version**: `(generation, version)`. `generation` advances on a whole-shard rebuild/retrain; `version` is the commit sequence within one generation; the head is the first row ordered descending by both;
+- **Exact identity**: `commit_id`. Pins/leases, source proofs and GC registration all key on `commit_id`; `superseded_at` marks an old commit replaced by a new head (it may still be referenced by old queries or retained history until read protection is released and GC reclaims it).
+
+For troubleshooting, query the current head and proof directly:
+
+```sql
+SELECT s.index_prefix, c.commit_id, c.generation, c.version,
+       c.superseded_at, p.source_partition_version, p.index_epoch, p.visibility_complete
+FROM index_shard s
+JOIN LATERAL (
+  SELECT * FROM index_commit
+  WHERE shard_id = s.shard_id
+  ORDER BY generation DESC, version DESC LIMIT 1
+) c ON true
+LEFT JOIN index_source_snapshot p ON p.commit_id = c.commit_id
+WHERE s.kind = 'vector' AND s.index_prefix = '<prefix>';
+```
+
+`session.explain(sql)` shows whether a query used `LakeSoulVectorSearchExec`; set `LAKESOUL_VECTOR_QUERY_TRACE=1` to see resolution/hit/fallback diagnostics; active `index_read_lease` rows directly show the `commit_id`, `generation` and `version` pinned by running queries.
 
 ## 2. L1: process memory
 
@@ -89,20 +186,77 @@ Measured: before the fix the same phase reached 26k–63k maps; after it, a 1000
 - Segment files are immutable: a name/content change produces a new key, and deleting a local cache file never breaks reads (a miss re-fetches);
 - Mutable state is never cached: source proof/epoch/availability are validated at the snapshot layer; L2 only caches immutable segment data.
 
-## 4. L3: object store
+### 3.6 Cache key, state and invalidation matrix
 
-- Data files and `_vector_index/` are the only source of truth;
-- Reading from the object store is the normal cold-start/miss path; object-store jitter amplifies p99;
-- The vector side does not reuse the shared DiskCache data-page semantics: L2 is a dedicated index-segment cache; exact candidate vectors are decoded block-wise into the decoded-blocks cache (an L1 layer).
+| Cached object | Primary key | When reused | When invalidated / re-fetched |
+|---|---|---|---|
+| snapshot cache | table identity + head token + epoch + query source definition | table, data head, index head and source proof all match | new data commit, new index commit, drop/rebuild, epoch/guard change |
+| L1 cluster cache | object-store allocation identity + segment identity + cluster/layout | immutable segment identity is unchanged and resident data stays within budget | LRU/byte eviction, segment identity change, process restart |
+| L2 segment cache | bucket/endpoint allocation identity + relative object path + content/version identity | immutable segment under the same object-store allocation | file evicted, object missing, version/content key change, process rebuild |
+| decoded blocks | data-file allocation identity + file version + block position | exact rerank reads the same data-file block repeatedly | data-file version change, cache eviction, block checksum failure |
+| mmap mapping | L2 file identity + mapping range | a large segment's ex/core needs zero-copy access | mapping LRU eviction; an `Arc` still held by a query is never forcibly invalidated |
 
-## 5. Process boundaries and concurrency
+**Do not key only by path.** Two buckets, endpoints or object-store allocations can share the same relative path; the key must include allocation identity, otherwise segment data from table A could be served to table B.
 
-- All caches are **in-process**; separate processes (query process, maintenance worker, benchmark process) have independent budgets and do not share;
-- A local SSD directory can be used by several processes, but capacity/eviction is per process, which may duplicate files; prefer one directory per process or accept duplication;
-- After a restart L1 is empty and L2 lazily adopts existing files; the first queries after a cold start read the object store, and warmup reduces p50;
-- Rebuilt cache instances in the same process can reuse existing L2 files; cross-process reuse is not guaranteed.
+**Do not put mutable metadata in L2.** `vector_index_available`, source proof, epoch, coverage and leases belong to the snapshot/metadata layer; L2 only stores immutable segment bytes. When a new head arrives, only the snapshot needs invalidation; local segment files do not need to be scanned and modified.
 
-## 6. Capacity planning
+## 4. Cache hits, misses, and concurrency safety
+
+### 4.1 How hits and misses affect latency
+
+- **Snapshot hit**: avoids PostgreSQL metadata queries, source-proof parsing, shard resolution and part of lease setup; the query still validates read protection.
+- **L1 cluster hit**: avoids segment decoding and runs IVF/FastScan directly; this is the hot path that dominates p50.
+- **L2 hit**: avoids object-store network reads; small segments are usually heap-read, large segments use bounded mmap.
+- **L3 fallback**: reads the object store on cold starts or misses and may fill L2/L1; object-store jitter amplifies p99 most.
+- **Decoded-block hit**: only affects `rerank=exact` or exact scoring of uncovered files; it does not change the ANN candidate set.
+
+A single query can combine several states: snapshot hit, some clusters hitting L1, some segments hitting L2, one cold segment falling back to L3, and exact scoring of uncovered new files. This is normal multi-level cache behavior, not an anomaly.
+
+### 4.2 Atomic fill and concurrent reads
+
+L2 writes use a temporary file, `fsync` and atomic `rename`. Therefore:
+
+- a query never sees a half-written segment;
+- two threads missing at the same time may cause duplicate fetches or a fill race, but never a corrupted segment;
+- before reading, the reader still validates file size, magic/version, content identity and the ex span; on validation failure it deletes the local bad copy and re-fetches;
+- eviction only removes the local fast path; it never deletes the source of truth in the object store and never interrupts a query already holding an `Arc`.
+
+L1/L2 are not distributed shared caches. Several processes can point at the same SSD directory, but each process has its own budget and mapping LRU; the same segment may be cached multiple times. For query processes, maintenance workers and benchmark processes, use separate directories or explicitly accept duplicate usage.
+
+### 4.3 Restart and warmup
+
+After a restart:
+
+1. L1 cluster cache, snapshot cache and decoded blocks are all empty;
+2. the L2 directory is lazily scanned; only files actually accessed are validated and adopted;
+3. the first wave of queries falls back to L3 and rebuilds L1;
+4. after the hot shards are warmed up, p50 recovers and L3 jitter has less effect on later queries.
+
+Warm up with the real query distribution rather than scanning every segment. A full scan easily pollutes the 2Q/LRU and evicts the true hot set.
+
+## 5. L3: object store
+
+### 5.1 L3 fallback and consistency
+
+L3 is the only source of truth, containing:
+
+- LakeSoul data files (Parquet/Vortex);
+- immutable segments, packs, mutation/selector sidecars and manifests under `_vector_index/...`;
+- index metadata in PostgreSQL describing visibility, source proofs, epochs and coverage.
+
+Object-store reads are the normal path for cold starts and L2 misses. Object-store latency directly amplifies the first query and p99, but never changes results; even if the local SSD is wiped, queries can rebuild L2/L1 from L3.
+
+L2 does not reuse the general data-page DiskCache semantics: L2 is a dedicated whole-file cache for vector index segments; exact candidate vectors are decoded block-wise into the L1 decoded-block cache.
+
+## 6. Process boundaries, concurrency, and version protection
+
+- All L1 caches are **in-process**; query processes, maintenance workers, Python processes and benchmark processes do not share memory budgets;
+- The L2 directory may be accessed by several processes, but each process independently computes capacity and eviction, so duplicate files and duplicate fetches are possible;
+- Rebuilding a cache instance within one process can reuse existing L2 files; cross-process reuse is not a protocol guarantee;
+- When a query holds an `index_read_lease`/pin, GC cannot delete the old segments it is reading; a new head only causes later queries to re-resolve and never breaks an in-flight query;
+- Cache eviction, process restarts and snapshot invalidation are recoverable events, not index corruption.
+
+## 7. Capacity planning
 
 | Scenario | L1 | L2 | Notes |
 |---|---|---|---|
@@ -113,7 +267,7 @@ Measured: before the fix the same phase reached 26k–63k maps; after it, a 1000
 
 Rule of thumb: **L2 should at least cover the index files of the hot shards**; L1 must leave room for the query budget and build/maintenance workers. Under memory pressure, protect L2 first: resident core + zero-copy ex gives the largest gain.
 
-## 7. Diagnostics and environment variables
+## 8. Diagnostics and environment variables
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -130,7 +284,7 @@ Rule of thumb: **L2 should at least cover the index files of the hot shards**; L
 - Inspect the mapping cache with `segment_mapping_stats()` / `/proc/<pid>/maps`;
 - When p50 rises, check L2 hit rate and mapping count first, then snapshot reuse and duplicate probing (see query optimization).
 
-## 8. FAQ
+## 9. FAQ
 
 - **"Enough memory but still OOM"**: check whether the mmap count approaches `vm.max_map_count`; upgrade to a build with heap-read/bounded LRU, or temporarily lower `LAKESOUL_INDEX_SSD_BYTES`;
 - **p50 worsens after restart**: expected when L2 is not reused/lazily adopted; warm up or keep the cache directory;

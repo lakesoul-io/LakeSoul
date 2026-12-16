@@ -693,6 +693,8 @@ fn index_config(a: &Args) -> VectorIndexTableConfig {
         params: VectorIndexParams {
             dim: a.dim,
             nlist: a.nlist,
+            sample_per_centroid: 64,
+
             total_bits: a.bits,
             metric: "L2".into(),
             rotator_type: "FhtKac".into(),

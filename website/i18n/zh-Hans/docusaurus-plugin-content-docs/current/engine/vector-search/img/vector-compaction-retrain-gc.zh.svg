@@ -71,14 +71,14 @@
   <text class="s" x="70" y="516">1024 commit / 16 MiB 历史预算；同一代替换对象被协议排除；</text>
   <text class="s" x="70" y="534">1000 轮长跑实测 7,330 次 pass、objects_deleted = 0</text>
   <rect x="634" y="470" width="492" height="72" rx="10" fill="#0b2a22" stroke="#34d399"/>
-  <text class="h" x="650" y="494">推荐：安排显式回收</text>
-  <text class="mono" x="650" y="516">lakesoul vector_maintenance --table-id &lt;uuid&gt; \</text>
-  <text class="mono" x="650" y="534">--gc-vector-index-pages --apply-vector-gc --gc-cursor-file …</text>
+  <text class="h" x="650" y="494">统一 worker 自动回收</text>
+  <text class="mono" x="650" y="516">lakesoul index_maintenance</text>
+  <text class="s" x="650" y="534">自动回收退休向量对象，无需手动 GC 参数</text>
 
   <rect x="54" y="558" width="352" height="46" rx="10" fill="#12162e" stroke="#a78bfa"/>
   <text class="s" x="70" y="586">1000 轮重训 46 次（约每 21 轮一次）</text>
   <rect x="426" y="558" width="352" height="46" rx="10" fill="#12162e" stroke="#a78bfa"/>
-  <text class="s" x="442" y="586">显式 GC：197 pass / 26,334 objects / 30.7 GB</text>
+  <text class="s" x="442" y="586">回收：197 pass / 26,334 objects / 30.7 GB</text>
   <rect x="798" y="558" width="328" height="46" rx="10" fill="#0b2a22" stroke="#34d399"/>
   <text class="s" x="814" y="586">桶体积平台 240–880 MB（峰值 ~1.24 GB）</text>
 </svg>

@@ -929,6 +929,8 @@ fn vector_configs() -> Vec<crate::vector_index::VectorIndexTableConfig> {
         params: crate::vector_index::VectorIndexParams {
             dim: DIM,
             nlist: 4,
+            sample_per_centroid: 64,
+
             total_bits: 7,
             metric: "L2".to_string(),
             rotator_type: "FhtKac".to_string(),
@@ -2182,14 +2184,14 @@ async fn cluster_skew_triggers_rebuild_even_when_shard_ratio_is_low() {
         .with_schema(vector_schema())
         .with_primary_keys(vec!["id".to_string()])
         .with_hash_bucket_num("1");
-    // The shard-level trigger is set to 1.0 so that it stays below its
-    // threshold throughout this test: only the per-cluster rule can rebuild
-    // here, which is what the test isolates.
+    // The shard-level trigger is disabled (0.0) so that only the explicit
+    // per-cluster fallback rule can rebuild here; worker-default tables use
+    // the shard-level threshold and fold local drift instead.
     create_table_with_vector_index(
         client.clone(),
         table_name,
         builder.build(),
-        &vector_configs_with_shard_ratio(1.0),
+        &vector_configs_with_shard_ratio(0.0),
     )
     .await
     .unwrap();
@@ -3367,8 +3369,8 @@ async fn sql_vector_search_cdc_drops_tombstones() {
         .execute_upsert(make_cdc_vector_batch(&ids, &vectors, &ops))
         .await
         .unwrap();
-    // CDC tables are not served by the maintenance worker (CDC-aware MOR is
-    // required); build the index explicitly for this query-path test.
+    // The worker maintains CDC tables too; this query-path test builds the
+    // index explicitly so it does not depend on the worker loop.
     table.rebuild_vector_index().await.unwrap();
     assert_vector_index_built(table_name);
 
@@ -3388,9 +3390,8 @@ async fn sql_vector_search_cdc_drops_tombstones() {
         ))
         .await
         .unwrap();
-    // The explicit build must cover the delete files too: CDC tables are not
-    // served by the maintenance worker, so refresh the explicit index here (it
-    // still keeps the tombstone vectors; the candidate reader drops them).
+    // The explicit build must cover the delete files too; it keeps the
+    // tombstone vectors, and the candidate reader drops them.
     table.rebuild_vector_index().await.unwrap();
 
     let ctx = crate::create_lakesoul_session_ctx(client, &default_args()).unwrap();
@@ -4488,16 +4489,8 @@ async fn vector_search_covers_files_the_index_does_not_cover() {
         .await
         .unwrap();
 
-    // The out-of-band builder indexes batch A; batch B is written (and
+    // The verified maintenance pass indexes batch A; batch B is written (and
     // committed) after it, so the index cannot know about it.
-    let built = crate::index_maintenance::build_pending_indices(
-        client.clone(),
-        table_name,
-        "default",
-    )
-    .await
-    .unwrap();
-    assert!(built > 0, "the deferred build must index batch A");
     maintain_vector_indices(&client, table_name).await;
     assert_vector_index_built(table_name);
 

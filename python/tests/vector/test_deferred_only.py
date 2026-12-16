@@ -2,12 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Vector maintenance is deferred-only.
+"""Vector maintenance is deferred-only and automatic by default.
 
-A table created with ``vector_index=`` persists the deferred maintenance mode
-and the balanced worker policy, starts with the index unavailable, never builds
-the index inside the write call, and only publishes it through an explicit
-build (or the maintenance worker).  ``inline`` is rejected.
+A table created with ``vector_index=`` starts with the index unavailable and
+never builds it inside the write call; the unified background worker (or an
+explicit build) publishes it.  The legacy vector policy properties are rejected
+at creation time.
 """
 
 from __future__ import annotations
@@ -72,8 +72,10 @@ def test_create_table_defaults_to_deferred_only(tmp_path) -> None:
             vector_index=[{"column": "vec", "dim": DIM, "nlist": 4, "total_bits": 7}],
         )
         properties = table.properties
-        assert properties.get("vector_index_maintenance") == "deferred"
-        assert properties.get("vector_maintenance_mode") == "balanced"
+        assert properties.get("vector_index_maintenance") is None
+        assert properties.get("vector_maintenance_mode") is None
+        assert properties.get("vector_maintenance") is None
+        assert properties.get("index_maintenance") is None
         assert properties.get("vector_index_available") is False
 
         # The write commits data only; no index objects are produced.
@@ -97,7 +99,7 @@ def test_create_table_rejects_inline_maintenance(tmp_path) -> None:
     name = "vec_inline_rejected"
     path = str(tmp_path / name)
     try:
-        with pytest.raises(ValueError, match="no longer supported"):
+        with pytest.raises(ValueError, match="was removed"):
             catalog.create_table(
                 name,
                 path=f"file://{path}",

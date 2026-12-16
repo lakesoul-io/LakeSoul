@@ -49,7 +49,7 @@ use datafusion_postgres::pgwire;
 use lakesoul_common::IndexKind;
 use lakesoul_common::misc::SecretMap;
 use lakesoul_datafusion::datasource::table_provider::LakeSoulTableProvider;
-use lakesoul_datafusion::index_maintenance::build_pending_indices_for_table_with_options;
+use lakesoul_datafusion::index_maintenance::build_pending_text_indices_for_table_with_options;
 use lakesoul_datafusion::text_index::{
     DropTextIndexOptions, TextIndexTableConfig, declare_text_index_for_table,
     drop_text_index_for_table, parse_text_index_columns,
@@ -688,18 +688,45 @@ impl IndexStatementHook {
         let object_store_options = self.object_store_options.clone();
         let client_ref = Arc::clone(&self.client);
         let build_info = table_info.clone();
+        let build_kind = spec.kind;
+        let build_column = spec.column.clone();
+        let build_pks = primary_keys.clone();
         let built = match run_index_build(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|error| rootcause::report!("create runtime: {error}"))?;
-            runtime
-                .block_on(build_pending_indices_for_table_with_options(
-                    client_ref,
-                    build_info,
-                    object_store_options,
-                ))
-                .map_err(|error| rootcause::report!("{error}"))
+            runtime.block_on(async move {
+                if build_kind == IndexKind::Vector {
+                    // Vector CREATE INDEX is an explicit synchronous rebuild:
+                    // it must publish a source proof (and CDC visibility for
+                    // CDC tables) before returning.  Do not route it through
+                    // the worker catch-up claim path: the resident maintenance
+                    // worker can claim the freshly enqueued row first, leaving
+                    // the catch-up with zero work and the index unavailable
+                    // while CREATE INDEX already returned success.
+                    let options = object_store_options.into_inner().into();
+                    let built =
+                        lakesoul_datafusion::vector_index::rebuild_vector_index_columns_for_table(
+                            client_ref.as_ref(),
+                            &build_info,
+                            &build_pks,
+                            Some(vec![build_column]),
+                            options,
+                        )
+                        .await
+                        .map_err(|error| rootcause::report!("{error}"))?;
+                    Ok(built)
+                } else {
+                    build_pending_text_indices_for_table_with_options(
+                        client_ref,
+                        build_info,
+                        object_store_options,
+                    )
+                    .await
+                    .map_err(|error| rootcause::report!("{error}"))
+                }
+            })
         })
         .await
         {

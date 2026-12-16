@@ -24,8 +24,8 @@ directory remains the minimal hand-applied example.
 - S3 / RustFS warehouse;
 - one coordinator and at least two workers;
 - `subscriptions.mode=runner` so subscribers do not share the coordinator Pod;
-- `indexMaintenance.mode=runner` so deferred-index builds run outside the
-  coordinator Pod.
+- `indexMaintenance.mode=runner` so background index maintenance runs outside
+  the coordinator Pod.
 
 Create the secrets first:
 
@@ -96,13 +96,16 @@ rely on the single runner replica.
 
 | `indexMaintenance.mode` | Behaviour |
 | --- | --- |
-| `runner` (default) | A separate `index-maintenance-runner` Deployment runs `lakesoul index_runner` and builds pending indexes for tables with `index_maintenance=deferred`. |
-| `coordinator` | The coordinator supervises one child process. Use this only when the coordinator stays at one replica. |
-| `off` | Deferred-index builds are disabled; `CREATE INDEX` on an inline table still builds synchronously. |
+| `runner` (default) | A separate `index-maintenance-runner` Deployment runs `lakesoul index_maintenance`, which handles automatic vector maintenance (CDC and non-CDC) and deferred text catch-up. |
+| `coordinator` | The coordinator supervises one `lakesoul index_maintenance` child. Use this only when the coordinator stays at one replica. |
+| `off` | Background index maintenance is disabled; `CREATE INDEX` on an inline table still builds synchronously. |
 
-The runner takes a lease in `maintenance.lease`, so a rolling update or two
-runners never build the same table at once. The metadata schema must include
-that table (`script/meta_init.sql` or `script/metadata_migrate.py`).
+Vector work is coordinated through the durable `maintenance_queue`; deferred text
+catch-up holds a lease in `maintenance.lease`. A rolling update or two workers
+therefore do not duplicate work. The metadata schema must include the queue and
+lease tables (`script/meta_init.sql` or `script/metadata_migrate.py`). The old
+`--poll-ms`, lease TTL and runner tuning values were removed: the maintenance
+preset is built into `lakesoul index_maintenance`.
 
 ## Background maintenance
 

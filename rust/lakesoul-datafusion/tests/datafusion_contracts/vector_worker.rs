@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::array::{Float32Builder, Int64Array, ListBuilder, RecordBatch};
+use arrow::array::{Float32Builder, Int64Array, ListBuilder, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::prelude::SessionContext;
 use lakesoul_datafusion::cli::CoreArgs;
@@ -92,33 +92,17 @@ async fn create_balanced_table(
         "CREATE EXTERNAL TABLE {table_ref} (id BIGINT NOT NULL PRIMARY KEY, vec FLOAT[]) \
          STORED AS LAKESOUL LOCATION '{}' OPTIONS \
          ('vector_index_columns' '{config}', 'hashBucketNum' '1', \
-          'file_format' 'vortex', 'vector_index_maintenance' 'deferred', \
-          'vector_maintenance' '{{\"mode\":\"balanced\"}}')",
+          'file_format' 'vortex')",
         location.display(),
     ))
     .await?
     .collect()
     .await?;
 
-    let mut info = client
+    let info = client
         .get_table_info_by_table_name(&table_name, "default")
         .await?
         .expect("created table metadata");
-    let mut properties: serde_json::Value = serde_json::from_str(&info.properties)?;
-    properties["vector_index_maintenance"] = serde_json::json!("deferred");
-    properties["vector_maintenance"] = serde_json::json!({"mode": "balanced"});
-    let properties = properties.to_string();
-    assert!(
-        client
-            .update_table_properties_if_unchanged(
-                &info.table_id,
-                &info.properties,
-                &properties
-            )
-            .await?
-    );
-    info.properties = properties;
-
     let table = LakeSoulTable::try_new_with_client_and_table_info(
         Arc::clone(client),
         info.clone(),
@@ -896,6 +880,226 @@ async fn vector_worker_reconciles_a_stale_guard_without_native_hooks() -> Result
             .await?
             .unwrap()
             .table_guard_current
+    );
+    client
+        .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)
+        .await?;
+    Ok(())
+}
+
+fn cdc_worker_batch(ids: &[i64], overrides: &[(i64, f32)], op: &str) -> RecordBatch {
+    let mut vectors = ListBuilder::new(Float32Builder::new());
+    for id in ids {
+        let constant = overrides
+            .iter()
+            .find(|(overridden, _)| overridden == id)
+            .map(|(_, value)| *value);
+        for dim in 0..DIM {
+            let value =
+                constant.unwrap_or_else(|| 1.0 + *id as f32 * 0.01 + dim as f32 * 0.001);
+            vectors.values().append_value(value);
+        }
+        vectors.append(true);
+    }
+    let mut fields = vector_schema().fields().iter().cloned().collect::<Vec<_>>();
+    fields.push(Arc::new(Field::new("op", DataType::Utf8, true)));
+    RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        vec![
+            Arc::new(Int64Array::from(ids.to_vec())),
+            Arc::new(vectors.finish()),
+            Arc::new(StringArray::from(vec![op; ids.len()])),
+        ],
+    )
+    .unwrap()
+}
+
+/// CDC tables are maintained automatically: the worker builds a CDC-complete
+/// proof, masks deletes, and follows updates and reinserts across deltas.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_maintains_cdc_table_updates_deletes_and_reinserts() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let client = Arc::new(MetaDataClient::from_env().await?);
+    let ctx = create_lakesoul_session_ctx_with_config(
+        client.clone(),
+        &CoreArgs::default(),
+        create_lakesoul_session_config()?.with_batch_size(256),
+    )?;
+    let table_name = format!("vector_cdc_worker_{}", uuid::Uuid::new_v4().simple());
+    let config = serde_json::json!([{
+        "column": "vec",
+        "dim": DIM,
+        "nlist": 4,
+        "total_bits": 7,
+        "metric": "L2",
+        "rebuild_mode": "none",
+        "gc_enabled": false,
+    }])
+    .to_string();
+    ctx.sql(&format!(
+        "CREATE EXTERNAL TABLE \"lakesoul\".default.{table_name} \
+         (id BIGINT NOT NULL PRIMARY KEY, vec FLOAT[], op VARCHAR) \
+         STORED AS LAKESOUL LOCATION '{}' OPTIONS \
+         ('vector_index_columns' '{config}', 'hashBucketNum' '1', \
+          'file_format' 'vortex', 'use_cdc' 'true', 'cdc_column' 'op')",
+        root.path().join(&table_name).display(),
+    ))
+    .await?
+    .collect()
+    .await?;
+    let info = client
+        .get_table_info_by_table_name(&table_name, "default")
+        .await?
+        .expect("created CDC table");
+    let table = LakeSoulTable::try_new_with_client_and_table_info(
+        Arc::clone(&client),
+        info.clone(),
+    )
+    .await?;
+    let ids = (0..64).collect::<Vec<_>>();
+    table
+        .execute_upsert(cdc_worker_batch(&ids, &[(0, 0.0)], "insert"))
+        .await?;
+
+    let config_worker = vector_worker::VectorWorkerConfig {
+        table_id: Some(info.table_id.clone()),
+        ..Default::default()
+    };
+    let first = vector_worker::run_vector_maintenance_once(
+        Arc::clone(&client),
+        "cdc-worker-first",
+        HashMap::new(),
+        &config_worker,
+    )
+    .await?;
+    assert_eq!(first.failed, 0);
+    assert!(first.catchup.published > 0, "first CDC build: {first:?}");
+    assert_eq!(nearest_id(&ctx, &table_name).await?, 0);
+
+    // Update 63 to the query point, delete 0 and 2, then reinsert 2.
+    table
+        .execute_upsert(cdc_worker_batch(&[63], &[(63, 0.0)], "update"))
+        .await?;
+    table
+        .execute_upsert(cdc_worker_batch(&[0, 2], &[], "delete"))
+        .await?;
+    table
+        .execute_upsert(cdc_worker_batch(&[2], &[(2, 0.1)], "insert"))
+        .await?;
+    let second = vector_worker::run_vector_maintenance_once(
+        Arc::clone(&client),
+        "cdc-worker-second",
+        HashMap::new(),
+        &config_worker,
+    )
+    .await?;
+    assert_eq!(second.failed, 0);
+    assert!(
+        second.catchup.published > 0,
+        "incremental CDC update: {second:?}"
+    );
+
+    let prefix = lakesoul_io::index::prefix::canonical_index_prefix(
+        &info.table_path,
+        "-5",
+        0,
+        lakesoul_common::IndexKind::Vector,
+        "vec",
+    )?;
+    let catalog = client.vector_index_catalog();
+    let view = catalog.resolve(&prefix).await?.expect("CDC index commit");
+    let proof = catalog
+        .source_store()
+        .await
+        .lookup(view.commit_id)
+        .await?
+        .expect("CDC proof");
+    assert!(proof.visibility_complete && proof.cdc_visibility_complete);
+    assert!(view.mutation_head.is_some());
+    assert_eq!(nearest_id(&ctx, &table_name).await?, 63);
+    let count = ctx
+        .sql(&format!(
+            "SELECT COUNT(*) FROM \"lakesoul\".default.{table_name}"
+        ))
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(
+        count[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        63,
+        "deleted CDC rows must be masked while reinserted rows remain visible"
+    );
+    let rows = ctx
+        .sql(&format!(
+            "SELECT id FROM \"lakesoul\".default.{table_name} WHERE id IN (0, 2)"
+        ))
+        .await?
+        .collect()
+        .await?;
+    let ids: Vec<i64> = rows
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(ids, vec![2], "deleted id 0 absent, reinserted id 2 present");
+
+    // A payload projection still takes the CDC-aware candidate path and never
+    // exposes a tombstone row.
+    ctx.sql("SET lakesoul_vector_search.rerank = 'index'")
+        .await?
+        .collect()
+        .await?;
+    ctx.sql("SET lakesoul_vector_search.nprobe = 4")
+        .await?
+        .collect()
+        .await?;
+    let rows = ctx
+        .sql(&format!(
+            "SELECT id, op FROM \"lakesoul\".default.{table_name} \
+             ORDER BY array_distance(vec, ARRAY[0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]) LIMIT 5"
+        ))
+        .await?
+        .collect()
+        .await?;
+    let projected: Vec<(i64, String)> = rows
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let ops = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..batch.num_rows())
+                .map(|row| (ids.value(row), ops.value(row).to_string()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(projected.len(), 5);
+    assert!(
+        projected.iter().all(|(_, op)| op != "delete"),
+        "CDC payload query returned tombstones: {projected:?}"
+    );
+    assert!(
+        projected.iter().any(|(id, _)| *id == 63),
+        "updated CDC row missing from payload query: {projected:?}"
     );
     client
         .delete_table_by_table_id_cascade(&info.table_id, &info.table_path)

@@ -32,8 +32,7 @@ but start independently.
 | `lakesoul pg_endpoint` | PostgreSQL wire endpoint and query coordinator |
 | `lakesoul worker` | Distributed worker executing scan, shuffle and merge stages |
 | `lakesoul subscribe` | One logical-replication subscriber process |
-| `lakesoul index_runner` | Builds pending indexes for `index_maintenance = deferred` tables |
-| `lakesoul vector_maintenance` | Maintains vector indexes with catch-up, compaction, retraining and GC |
+| `lakesoul index_maintenance` | Runs automatic vector maintenance (catch-up, compaction, retraining, GC) and deferred text catch-up in one process |
 | `lakesoul subscription_runner` | Supervises subscriber processes for the external subscription executor |
 
 Build it from the repository root:
@@ -58,15 +57,14 @@ list:
 lakesoul pg_endpoint --help
 lakesoul worker --help
 lakesoul subscribe --help
-lakesoul index_runner --help
-lakesoul vector_maintenance --help
+lakesoul index_maintenance --help
 lakesoul subscription_runner --help
 ```
 
-The `index_runner` and `subscription_runner` subcommands reuse the endpoint
-parser. Their `--help` lists shared metadata, object-store and memory flags
-alongside runner-specific options. `vector_maintenance` has its own maintenance
-parser and reads metadata credentials from `LAKESOUL_PG_*`.
+The `subscription_runner` subcommand reuses the endpoint parser. Its `--help`
+lists shared metadata, object-store and memory flags alongside runner-specific
+options. `index_maintenance` has its own parser and reads metadata credentials
+from `LAKESOUL_PG_*`.
 
 ### Role commands
 
@@ -80,21 +78,20 @@ parser and reads metadata credentials from `LAKESOUL_PG_*`.
 - `lakesoul subscribe --subscription-id <id>` runs one subscriber stored in
   metadata. The subscription supervisor starts it automatically; run it by hand
   only for debugging or with a custom supervisor.
-- `lakesoul index_runner` builds pending indexes for tables with
-  `index_maintenance = deferred`. In `local` mode the endpoint starts and
-  supervises that subcommand itself; `external` leaves it to a separate
-  Deployment. Run one or more instances: a lease in `maintenance.lease` keeps
-  the work single-owner.
-- `lakesoul vector_maintenance --profile maintenance` runs background vector
-  index maintenance. It supports resident operation, one-shot catch-up with
-  `--once`, read-only `--stats` and explicit paginated GC. Deployment and flag
-  examples are in [Upsert and compaction](../vector-search/upsert-compaction.md).
+- `lakesoul index_maintenance` runs background vector index maintenance
+  (automatic by default for CDC and non-CDC tables) plus deferred text catch-up.
+  It supports resident operation, one bounded pass with `--once`, table scope
+  with `--table-id`, and read-only `--stats`; the maintenance preset and
+  automatic GC are built in. Deployment examples are in
+  [Upsert and compaction](../vector-search/upsert-compaction.md).
+  In `local` mode the endpoint starts and supervises that subcommand itself;
+  `external` leaves it to a separate Deployment.
 - `lakesoul subscription_runner` runs the subscription supervisor for
   `--subscription-executor external`. It owns `lakesoul subscribe` children and
   their leases; run one replica.
 
-The endpoint still accepts `--index-maintenance-runner` and
-`--subscription-runner` as the underlying flags for the two runner modes.
+The endpoint still accepts `--subscription-runner` as the underlying flag for
+the subscription runner mode.
 
 ## Start it
 

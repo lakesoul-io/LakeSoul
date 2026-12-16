@@ -86,13 +86,11 @@ def _assert_per_partition_indexes(table_path: str, result) -> int:
         table_path.replace("file://", "").replace("s3://", "").replace("s3a://", "")
     )
     for partition, bucket in shards:
-        # The index lives under the reader's per-partition prefix:
-        #   {table}/{partition}/_vector_index/vec/-5/{bucket}  (partitioned)
-        #   {table}/_vector_index/vec/-5/{bucket}              (non-partitioned)
-        segments = [local_path]
-        if partition != "-5":
-            segments.append(partition)
-        segments += ["_vector_index", "vec", "-5", str(bucket)]
+        # Proof-published explicit builds use the canonical metadata shard
+        # prefix, independent of physical compaction directories:
+        #   {table}/_vector_index/vec/{logical-partition}/{bucket}
+        #   {table}/_vector_index/vec/-5/{bucket}  (non-partitioned)
+        segments = [local_path, "_vector_index", "vec", partition or "-5", str(bucket)]
         idx_dir = os.path.join(*segments)
         if not glob.glob(os.path.join(idx_dir, "*.seg")):
             missing.append((partition, bucket, idx_dir))

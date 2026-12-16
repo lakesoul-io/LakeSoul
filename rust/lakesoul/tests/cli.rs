@@ -35,8 +35,7 @@ fn top_level_help_lists_the_roles() {
         "pg_endpoint",
         "worker",
         "subscribe",
-        "index_runner",
-        "vector_maintenance",
+        "index_maintenance",
         "subscription_runner",
     ] {
         assert!(stdout.contains(role), "missing {role} in:\n{stdout}");
@@ -50,70 +49,36 @@ fn endpoint_help_comes_from_the_endpoint_parser() {
     assert!(stdout.contains("--warehouse-prefix"), "{stdout}");
     assert!(stdout.contains("--tls-cert"), "{stdout}");
     assert!(stdout.contains("--subscription-runner"), "{stdout}");
-    assert!(stdout.contains("--index-maintenance-runner"), "{stdout}");
+    assert!(stdout.contains("--index-maintenance-executor"), "{stdout}");
 }
 
 #[test]
-fn index_runner_help_comes_from_the_endpoint_parser() {
-    let (code, stdout, stderr) = output(&["index_runner", "--help"]);
+fn index_maintenance_help_lists_the_unified_flags() {
+    let (code, stdout, stderr) = output(&["index_maintenance", "--help"]);
     assert_eq!(code, 0, "stderr: {stderr}");
-    assert!(stdout.contains("Build pending indexes"), "{stdout}");
-    assert!(stdout.contains("--index-maintenance-poll-ms"), "{stdout}");
-    assert!(stdout.contains("--index-lease-ttl-ms"), "{stdout}");
-}
-
-#[test]
-fn vector_maintenance_help_comes_from_the_maintenance_parser() {
-    let (code, stdout, stderr) = output(&["vector_maintenance", "--help"]);
-    assert_eq!(code, 0, "stderr: {stderr}");
-    assert!(stdout.contains("lakesoul vector_maintenance"), "{stdout}");
-    for flag in [
-        "--profile <online|maintenance>",
-        "--once",
-        "--table-id",
-        "--stats",
-        "--trigger-consolidation",
-        "--gc-vector-index-pages",
-        "--object-store-options",
-    ] {
+    for flag in ["--once", "--table-id", "--stats", "--object-store-options"] {
         assert!(stdout.contains(flag), "missing {flag} in:\n{stdout}");
     }
-    assert!(!stdout.contains("--microbatch"), "{stdout}");
-}
-
-#[test]
-fn vector_maintenance_rejects_invalid_profile_before_connecting() {
-    let (code, stdout, stderr) = output(&["vector_maintenance", "--profile=offline"]);
-    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(stderr.contains("offline"), "{stderr}");
-    assert!(stderr.contains("online, maintenance"), "{stderr}");
-}
-
-#[test]
-fn vector_maintenance_keeps_gc_flag_dependencies() {
-    let (code, stdout, stderr) = output(&[
-        "vector_maintenance",
+    // The old role-specific tuning and manual GC flags are gone.
+    for legacy in [
+        "--profile",
         "--gc-vector-index-pages",
-        "--table-id",
-        "table_a",
         "--gc-cursor-file",
-        "/tmp/lakesoul-cli-test-gc.json",
-    ]);
-    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(stderr.contains("--apply-vector-gc"), "{stderr}");
+        "--trigger-consolidation",
+        "--microbatch",
+    ] {
+        assert!(
+            !stdout.contains(legacy),
+            "legacy flag {legacy} in:\n{stdout}"
+        );
+    }
 }
 
 #[test]
-fn vector_maintenance_passes_advanced_flags_to_the_role() {
-    let (code, stdout, stderr) = output(&[
-        "vector_maintenance",
-        "--profile=maintenance",
-        "--microbatch",
-        "--microbatch-max-wait-ms=0",
-    ]);
+fn index_maintenance_rejects_removed_role_flags() {
+    let (code, stdout, stderr) = output(&["index_maintenance", "--profile=online"]);
     assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(stderr.contains("--microbatch-max-wait-ms"), "{stderr}");
-    assert!(stderr.contains("1..=60000"), "{stderr}");
+    assert!(stderr.contains("--profile"), "{stderr}");
 }
 
 #[test]

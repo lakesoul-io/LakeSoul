@@ -28,7 +28,7 @@ LakeSoul 的向量索引是表上的**可重建 sidecar**，不改变原生数�
 读入 shard 的 active data files（按源文件 rank 顺序）
         │
         ▼
-reservoir sampling（采样训练集，上限与 nlist 相关）
+reservoir sampling（采样训练集，上限 = nlist × sample_per_centroid）
         │
         ▼
 k-means（默认 15 轮迭代）得到 nlist 个 centroid
@@ -54,7 +54,8 @@ flush_pending：生成不可变 segment（SEGV2 格式，v2 段支持 core 常�
 
 ### 2.1 采样与 k-means
 
-- 采样使用 **reservoir sampling**，避免把完整 shard 读入内存；样本量随 `nlist` 缩放，保证每簇有足够的训练点；
+- 采样使用 **reservoir sampling**，避免把完整 shard 读入内存；reservoir 最多保留 `min(shard_rows, nlist × sample_per_centroid)` 条训练向量（默认 `sample_per_centroid=64`，即每 centroid 64 条），第二遍仍会流式量化并写入 shard 的全部向量；
+- `sample_per_centroid` 可配置（`1`–`4096`）：默认 `64`；高维或多模态数据在 centroid 质量或召回不足时可调到 `128`/`256`。小 shard 会自动使用全部行，因此不需要按 shard 行数配置；训练内存与 k-means 时间随 `nlist × sample_per_centroid × dim` 增长；
 - k-means 默认迭代 15 轮，使用固定种子（默认 42）保证同一输入可重复；
 - 训练目标为 L2 / inner product / cosine 对应的距离度量（cosine 会先归一化向量）。
 
@@ -82,9 +83,9 @@ flush_pending：生成不可变 segment（SEGV2 格式，v2 段支持 core 常�
 
 | 入口 | 用途 | 说明 |
 |---|---|---|
-| `table.build_vector_index(column=..., rebuild=False)` | 一次性增量构建/补建 | 只处理未覆盖的新文件并追加 delta segment；该路径不写 source proof，需要单条快路径时再跑 worker `--once` |
-| `table.build_vector_index(..., rebuild=True)` / `rebuild_vector_index()` | 全量重训 | 从 active files 重新训练 centroid，新 generation 原子切换并写 source proof |
-| `lakesoul vector_maintenance --once` / daemon | 生产内索引发布 | 通过 claim/lease/staging 做 catch-up、同代合并（局部折叠或有界 encoded-run 替换）、比例重训 |
+| `table.build_vector_index(column=..., rebuild=False)` | 一次性增量构建/补建 | 从完整 active shard 快照出发，只处理未覆盖的新文件并发布 source proof；分区快照推进但文件未变的 shard 会刷新 proof |
+| `table.build_vector_index(..., rebuild=True)` / `rebuild_vector_index()` | 全量重训 | 从 active files 重新训练 centroid，新 generation 原子切换并发布 source proof（全表 rebuild 推进 epoch） |
+| `lakesoul index_maintenance`（`--once` 或 daemon） | 生产内索引发布 | 通过 claim/lease/staging 做 catch-up、同代有界 encoded-run 合并、比例重训与自动 GC |
 | Python `build_table_index("vector", rebuild=True)` | 基准/测试驱动 | 与上面 rebuild 等价，bench 脚本使用该入口 |
 
 **deferred 模式下写路径不会构建索引**：写入只提交数据（通常 ~50 ms），索引由维护 worker 或上述显式入口发布。RBAC 部署中，上述所有发布入口都需要元数据表 owner 或 `BYPASSRLS` 服务角色；租户可以读取索引，但不能发布向量元数据。详见 [Upsert 与 Compaction](upsert-compaction.md) 与[工作空间与 RBAC](../../operations/workspace-and-rbac.md#索引元数据与向量维护)。
@@ -104,7 +105,7 @@ flush_pending：生成不可变 segment（SEGV2 格式，v2 段支持 core 常�
 
 ### 5.1 关于 `faster_config`
 
-`use_faster_config=True`（默认）使用更快的 k-means/量化配置；对召回极其敏感的场景可以关闭，用更精确但更慢的配置做离线重建。构建参数（nlist/bits/rotator/seed）建议固定在表声明里，避免不同构建路径产生不一致的索引。
+`use_faster_config=True`（默认）使用更快的 k-means/量化配置；对召回极其敏感的场景可以关闭，用更精确但更慢的配置做离线重建。构建参数（nlist/sample_per_centroid/bits/rotator/seed）建议固定在表声明里，避免不同构建路径产生不一致的索引。
 
 ## 6. 典型构建耗时参考
 
@@ -121,6 +122,7 @@ flush_pending：生成不可变 segment（SEGV2 格式，v2 段支持 core 常�
 | 参数 | 默认 | 建议 |
 |---|---|---|
 | `nlist` | 1024（SIFT/Deep/Glove），256（GIST 等） | 数据量小时可降到 `sqrt(rows)` 量级；召回优先可增大，但构建和常驻 centroid 内存同比增加 |
+| `sample_per_centroid` | 64 | 每个 centroid 的训练向量数；64 保持原构建开销，高维或召回敏感 shard 可用 128/256；内存约 `nlist × sample_per_centroid × dim × 4`（另加旋转副本） |
 | `total_bits` | 7 | 7 为通用折中；8–9 提升召回但索引更大；1–5 用于内存受限或高压缩场景（需实测召回） |
 | `rotator_type` | `FhtKac` | 一般不需要改；随机旋转更慢 |
 | `hash_bucket_num` | 4 | 影响 shard 并行度与单 shard 行数；过小会放大单 shard 构建时间 |

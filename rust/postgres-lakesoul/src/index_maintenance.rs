@@ -2,27 +2,28 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-//! Background builder for tables that use `index_maintenance = deferred`.
+//! Background index maintenance: the unified maintenance command and the
+//! deferred text-index catch-up loop it runs.
 //!
-//! Writes to a deferred table commit data files only.  `lakesoul index_runner`
-//! (or the child the coordinator starts in `local` mode) scans the metadata
-//! for such tables and builds the shards whose active files are not covered by
-//! an index commit yet.
-//!
-//! The runner holds a lease in `maintenance.lease`, so several coordinators
-//! and an external Kubernetes Deployment can run at the same time and only
-//! one of them does the work.  The lease is longer than the poll interval and
-//! is renewed by a heartbeat while a large table is being built.
+//! The unified command owns the durable vector maintenance queue (catch-up,
+//! bounded consolidation, retraining) and the deferred text-index scan in one
+//! process.  Text catch-up holds a lease in `maintenance.lease`, so a rolling
+//! update or two runners never build the same text shards at once.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::ValueEnum;
+use clap::{Parser, ValueEnum};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use lakesoul_common::misc::SecretMap;
-use lakesoul_metadata::{MetaDataClientRef, QueryType};
+use lakesoul_datafusion::vector_maintenance::vector_maintenance_stats;
+use lakesoul_datafusion::vector_worker::{
+    AutoCompactionProfile, CONSOLIDATION_RUNS_PER_PUBLICATION, VectorWorkerConfig,
+    run_vector_maintenance_once, run_vector_maintenance_worker,
+};
+use lakesoul_metadata::{MetaDataClient, MetaDataClientRef, QueryType};
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -61,6 +62,188 @@ pub fn run(
         lease_ttl,
     ));
     future
+}
+
+/// Unified background maintenance command arguments.
+///
+/// One command owns both automatic vector maintenance (catch-up, bounded
+/// consolidation, retraining and the maintenance queue) and deferred text
+/// catch-up. It takes no tuning flags: the maintenance profile is compiled in,
+/// and table scope is the only operator knob.
+#[derive(Debug, Parser)]
+#[command(
+    about = "Run automatic background maintenance for text, vector and CDC indexes"
+)]
+struct MaintenanceArgs {
+    /// Run one bounded reconciliation/claim pass and exit.
+    #[arg(long)]
+    once: bool,
+    /// Restrict work to one metadata table ID.
+    #[arg(long)]
+    table_id: Option<String>,
+    /// Print read-only vector maintenance status and exit.
+    #[arg(long)]
+    stats: bool,
+    /// JSON object of native object-store options (optional; secrets are never logged).
+    #[arg(long, value_name = "FILE")]
+    object_store_options: Option<PathBuf>,
+}
+
+fn install_maintenance_environment() {
+    // The process is still single-threaded here; downstream vector readers
+    // consult these switches when a catch-up/consolidation pass starts.
+    let profile = AutoCompactionProfile::Maintenance;
+    // SAFETY: no Tokio runtime or worker thread exists yet.
+    unsafe {
+        for (name, value) in profile.catchup_environment() {
+            std::env::set_var(name, value);
+        }
+    }
+}
+
+/// Parse and run the unified maintenance command.
+pub fn run_index_maintenance_with_args<I, T>(bin_name: &str, args: I) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let args = MaintenanceArgs::parse_from(
+        std::iter::once(std::ffi::OsString::from(bin_name))
+            .chain(args.into_iter().map(Into::into)),
+    );
+    install_maintenance_environment();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            rootcause::report!("failed to start the tokio runtime: {error}")
+        })?;
+    runtime.block_on(run_maintenance_async(args))
+}
+
+async fn run_maintenance_async(args: MaintenanceArgs) -> Result<()> {
+    let owner = format!(
+        "index-maintenance-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let options: std::collections::HashMap<String, String> =
+        if let Some(path) = args.object_store_options {
+            serde_json::from_slice(&tokio::fs::read(path).await?)?
+        } else {
+            // Match the endpoint/child environment (AWS_*, LAKESOUL_WAREHOUSE):
+            // the pg endpoint's supervised child and Helm deployments carry
+            // object-store credentials as environment variables.
+            lakesoul_datafusion::cli::CoreArgs::from_env().s3_options()
+        };
+    let client = Arc::new(MetaDataClient::from_env().await?);
+    if args.stats {
+        let stats =
+            vector_maintenance_stats(&client, args.table_id.as_deref(), 0).await?;
+        println!("{}", serde_json::to_string_pretty(&stats)?);
+        return Ok(());
+    }
+    let preset = AutoCompactionProfile::Maintenance.preset();
+    let config = VectorWorkerConfig {
+        table_id: args.table_id.clone(),
+        poll_interval_millis: Some(preset.poll_interval_millis),
+        max_segments_per_cluster: preset.max_segments_per_cluster,
+        bounded_consolidation: preset.bounded_consolidation,
+        watermark_consolidation: preset.watermark_consolidation,
+        consolidation_runs_per_publication: CONSOLIDATION_RUNS_PER_PUBLICATION,
+        // The unified command is the only long-running maintenance owner; it
+        // reclaims retired vector objects automatically so removing the old
+        // manual GC flags does not leak old generations.
+        vector_gc_auto: true,
+        ..VectorWorkerConfig::default()
+    };
+    if args.once {
+        let vector = run_vector_maintenance_once(
+            Arc::clone(&client),
+            &owner,
+            options.clone(),
+            &config,
+        )
+        .await?;
+        let text = run_once(
+            Arc::clone(&client),
+            SecretMap::from_map(options),
+            owner,
+            args.table_id,
+        )
+        .await?;
+        println!("vector={vector:?} text_built={text}");
+        return Ok(());
+    }
+    // Vector maintenance owns the durable maintenance queue. Deferred text
+    // catch-up runs in the same process with its own table scan and lease;
+    // failures are isolated so one index kind never stops the other.
+    let vector_client = Arc::clone(&client);
+    let vector_owner = owner.clone();
+    let vector_options = options.clone();
+    let vector_task = tokio::spawn(async move {
+        if let Err(error) = run_vector_maintenance_worker(
+            vector_client,
+            &vector_owner,
+            vector_options,
+            config,
+            None,
+        )
+        .await
+        {
+            warn!(%error, "vector maintenance loop stopped");
+        }
+    });
+    let text = run(
+        client,
+        SecretMap::from_map(options),
+        owner,
+        Duration::from_secs(5),
+        Duration::from_secs(60),
+    )
+    .await;
+    vector_task.abort();
+    text?;
+    Ok(())
+}
+
+/// One bounded text-index catch-up sweep. Used by the unified maintenance
+/// command's --once mode and tests; no long-lived process is started.
+pub async fn run_once(
+    meta: MetaDataClientRef,
+    object_store_options: SecretMap,
+    owner: String,
+    table_id: Option<String>,
+) -> Result<usize> {
+    ensure_lease_table(&meta).await?;
+    if !acquire_lease(&meta, &owner, Duration::from_secs(60)).await? {
+        return Ok(0);
+    }
+    let candidates = deferred_tables(&meta).await?;
+    let mut built = 0usize;
+    for (candidate_id, namespace, table) in candidates {
+        if table_id
+            .as_deref()
+            .is_some_and(|wanted| wanted != candidate_id)
+        {
+            continue;
+        }
+        match build_table(
+            Arc::clone(&meta),
+            candidate_id,
+            table,
+            namespace,
+            object_store_options.clone(),
+        )
+        .await
+        {
+            Ok(count) => built += count,
+            Err(error) => warn!(%error, "deferred text index build failed"),
+        }
+    }
+    let _ = release_lease(&meta, &owner).await;
+    Ok(built)
 }
 
 async fn run_impl(
@@ -178,8 +361,6 @@ impl LocalSupervisor {
 pub fn spawn_local_supervisor(
     program: PathBuf,
     program_args: Vec<std::ffi::OsString>,
-    poll_interval: Duration,
-    lease_ttl: Duration,
 ) -> LocalSupervisor {
     let (shutdown, mut shutdown_rx) = watch::channel(false);
     let handle = tokio::spawn(async move {
@@ -188,12 +369,9 @@ pub fn spawn_local_supervisor(
             let mut command = Command::new(&program);
             command
                 .args(&program_args)
-                .arg("--no-metrics")
-                .arg("--index-maintenance-poll-ms")
-                .arg(poll_interval.as_millis().to_string())
-                .arg("--index-lease-ttl-ms")
-                .arg(lease_ttl.as_millis().to_string())
-                // The child is a worker, not another coordinator.
+                // The child is a worker, not another coordinator. The unified
+                // command carries its own defaults; no maintenance flags are
+                // required in deployment.
                 .env_remove("LAKESOUL_PG_INDEX_MAINTENANCE_EXECUTOR")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::inherit())
@@ -404,8 +582,7 @@ async fn deferred_tables(
             "select table_id, table_namespace, table_name \
              from table_info \
              where properties ->> 'index_maintenance' = 'deferred' \
-               and (properties ->> 'vector_index_columns' is not null \
-                    or properties ->> 'text_index_columns' is not null) \
+               and properties ->> 'text_index_columns' is not null \
              order by table_namespace, pg_schema, table_name",
             QueryType::RO,
             &[],
@@ -443,7 +620,7 @@ async fn build_table(
                 else {
                     return Ok(0);
                 };
-                lakesoul_datafusion::index_maintenance::build_pending_runner_indices_for_table(
+                lakesoul_datafusion::index_maintenance::build_pending_text_indices_for_table_with_options(
                     meta,
                     table_info,
                     object_store_options,

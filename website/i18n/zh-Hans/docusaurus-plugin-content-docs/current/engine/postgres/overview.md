@@ -24,8 +24,7 @@ SPDX-License-Identifier: Apache-2.0
 | `lakesoul pg_endpoint` | PostgreSQL wire 端点和查询 coordinator |
 | `lakesoul worker` | 执行 scan、shuffle 和 merge 阶段的分布式 worker |
 | `lakesoul subscribe` | 单个逻辑复制订阅进程 |
-| `lakesoul index_runner` | 为 `index_maintenance = deferred` 的表构建 pending 索引 |
-| `lakesoul vector_maintenance` | 补建、合并、重训和回收向量索引 |
+| `lakesoul index_maintenance` | 在一个进程中完成自动向量维护（补建、合并、重训、自动 GC）与延迟文本补建 |
 | `lakesoul subscription_runner` | external 订阅执行模式下管理订阅子进程的 supervisor |
 
 从仓库根目录构建：
@@ -46,25 +45,23 @@ cargo build --profile binary -p lakesoul --bin lakesoul
 lakesoul pg_endpoint --help
 lakesoul worker --help
 lakesoul subscribe --help
-lakesoul index_runner --help
-lakesoul vector_maintenance --help
+lakesoul index_maintenance --help
 lakesoul subscription_runner --help
 ```
 
-`index_runner` 和 `subscription_runner` 复用端点的 parser，它们的 `--help`
-同时列出共享的 metadata、对象存储和内存参数，以及 runner 自己的参数。
-`vector_maintenance` 使用专门的维护参数，通过 `LAKESOUL_PG_*` 读取元数据凭据。
+`subscription_runner` 复用端点的 parser，它的 `--help` 同时列出共享的 metadata、
+对象存储和内存参数，以及 runner 自己的参数。`index_maintenance` 使用专门的维护
+parser，通过 `LAKESOUL_PG_*` 读取元数据凭据。
 
 ### 角色子命令
 
 - `lakesoul pg_endpoint` 启动 PostgreSQL wire server 和查询 coordinator。参数见[运维](operations.md)；本地启动示例见[启动](#启动)。
 - `lakesoul worker` 加入分布式执行集群，执行 scan、shuffle 和 merge 阶段。它需要和端点相同的元数据与 warehouse 配置；示例见[Compaction 与清理](compaction-and-cleanup.md#压缩)。
 - `lakesoul subscribe --subscription-id <id>` 运行 metadata 中保存的单个订阅。订阅 supervisor 会自动拉起它；只有调试或使用自定义 supervisor 时才需要手工启动。
-- `lakesoul index_runner` 为 `index_maintenance = deferred` 的表构建 pending 索引。在 `local` 模式下，端点会自己启动并监督这个子命令；`external` 把它交给独立 Deployment。可以运行一个或多个实例：`maintenance.lease` 中的租约保证同一时间只有一个实例在工作。
-- `lakesoul vector_maintenance --profile maintenance` 运行后台向量索引维护。支持常驻、`--once` 单次补建、只读 `--stats` 和显式分页 GC，部署和参数示例见 [Upsert 与 Compaction](../vector-search/upsert-compaction.md)。
+- `lakesoul index_maintenance` 统一运行后台向量索引维护（CDC 与非 CDC 表默认自动维护）和延迟文本补建。支持常驻、`--once` 一轮有界处理、`--table-id` 限定单表、只读 `--stats`；maintenance 预设和自动 GC 已内置。部署示例见 [Upsert 与 Compaction](../vector-search/upsert-compaction.md)。在 `local` 模式下，端点会自己启动并监督这个子命令；`external` 把它交给独立 Deployment。
 - `lakesoul subscription_runner` 在 `--subscription-executor external` 时运行订阅 supervisor，管理 `lakesoul subscribe` 子进程及其租约；只应运行一个副本。
 
-端点仍然接受 `--index-maintenance-runner` 和 `--subscription-runner`，作为这两个 runner 模式的底层参数。
+端点仍然接受 `--subscription-runner`，作为订阅 runner 模式的底层参数。
 
 ## 启动
 

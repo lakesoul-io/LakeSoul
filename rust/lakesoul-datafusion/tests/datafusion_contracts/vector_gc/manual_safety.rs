@@ -768,7 +768,7 @@ async fn automatic_gc_reclaims_retired_objects_and_bytes() {
     let policy = AutomaticVectorGcConfig::default();
     let report = automatic_vector_gc_once(
         Arc::clone(&client),
-        &info.table_id,
+        Some(&info.table_id),
         &HashMap::new(),
         &mut cursor,
         &policy,

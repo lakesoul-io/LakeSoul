@@ -19,8 +19,8 @@ use lakesoul_metadata::index_catalog::{
     CommitMode, IndexCommitView, IndexSourcePublication, VectorSegmentEntry,
 };
 use lakesoul_metadata::index_source::{
-    INDEX_SOURCE_PROTOCOL_VERSION, IndexSourceCapture, IndexSourceSnapshot,
-    IndexSourceStore, canonical_source_path, source_file_bucket,
+    IndexSourceCapture, IndexSourceSnapshot, IndexSourceStore, canonical_source_path,
+    source_file_bucket,
 };
 use lakesoul_vector::rabitq::segment::IndexHeader;
 use lakesoul_vector::vector_commit::commit_vector_build_with_source;
@@ -113,13 +113,38 @@ pub struct VerifiedMaintenanceReport {
     pub shards: Vec<PublishedShard>,
 }
 
-/// Explicit vector-only opt in. The flat scalar survives native engines' existing
-/// string-valued property maps. The earlier typed object remains supported;
-/// missing/invalid policy and string-encoded objects keep the legacy default.
+/// Whether automatic vector maintenance owns this table.
+///
+/// Declaring a non-empty `vector_index_columns` enables it by default;
+/// `index_maintenance = off` is the only table-level opt-out. The removed
+/// legacy policy fields are still tolerated here so old test fixtures and
+/// in-flight metadata rows keep their previous meaning; new tables never write
+/// them and the SQL/CLI create paths reject them.
 pub fn balanced_policy_enabled(properties: &str) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(properties) else {
         return false;
     };
+    if value
+        .get("index_maintenance")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("off"))
+    {
+        return false;
+    }
+    // Declaring a vector index enables automatic background maintenance by
+    // default; no deferred/balanced property is required. The legacy policy
+    // fields remain accepted only for old test fixtures and are not written by
+    // the current table-creation path.
+    let has_vector = value
+        .get("vector_index_columns")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|raw| {
+            let trimmed = raw.trim();
+            !trimmed.is_empty() && trimmed != "[]"
+        });
+    if has_vector {
+        return true;
+    }
     if let Some(mode) = value.get("vector_maintenance_mode") {
         return mode.as_str() == Some("balanced");
     }
@@ -482,6 +507,13 @@ async fn maintain_source_snapshot(
                 Some(view) => source_store.lookup(view.commit_id).await?,
                 None => None,
             };
+            // CDC visibility must be proven by a CDC-aware base proof; a
+            // missing/old proof means catch-up must rebuild from the complete
+            // MOR snapshot instead of appending a delta.
+            let cdc_column = table_cdc_column(&properties);
+            let cdc_aware_base = old
+                .as_ref()
+                .is_some_and(|proof| proof.cdc_visibility_complete);
             let old_guard_current = if let Some(base) = base {
                 let token = source_store.head_token(&prefix).await?;
                 if token
@@ -611,8 +643,10 @@ async fn maintain_source_snapshot(
             } else {
                 None
             };
-            let builder = |files: Vec<String>| -> crate::Result<VectorShardIndexBuilder> {
-                let builder = VectorShardIndexBuilder::new(
+            let builder = |files: Vec<String>,
+                           cdc_filter_deletes: bool|
+             -> crate::Result<VectorShardIndexBuilder> {
+                let mut builder = VectorShardIndexBuilder::new(
                     store.clone(),
                     config.clone(),
                     files,
@@ -621,6 +655,13 @@ async fn maintain_source_snapshot(
                     None,
                 )
                 .with_index_prefix(prefix.clone());
+                if let Some(cdc_column) = &cdc_column {
+                    // Full rebuilds read the native MOR/CDC-visible rows;
+                    // incremental deltas read raw events and convert delete
+                    // rows into mutation masks in the builder.
+                    builder =
+                        builder.with_cdc_column(cdc_column.clone(), cdc_filter_deletes);
+                }
                 Ok(if let Some(staging) = &staging {
                     builder.with_output_subprefix(staging.clone())?
                 } else {
@@ -684,16 +725,18 @@ async fn maintain_source_snapshot(
             } else {
                 false
             };
-            let should_rebuild = config.rebuild_mode.eq_ignore_ascii_case("auto")
-                && (stale_retrain
-                    || base.is_some_and(|view| {
-                        drift_rebuild_required(
-                            &view.cluster_stats(),
-                            config.max_delta_ratio,
-                            table_config.management.shard_max_delta_ratio,
-                            local_maintenance,
-                        )
-                    }));
+            let cdc_requires_rebuild = cdc_column.is_some() && !cdc_aware_base;
+            let should_rebuild = cdc_requires_rebuild
+                || (config.rebuild_mode.eq_ignore_ascii_case("auto")
+                    && (stale_retrain
+                        || base.is_some_and(|view| {
+                            drift_rebuild_required(
+                                &view.cluster_stats(),
+                                config.max_delta_ratio,
+                                table_config.management.shard_max_delta_ratio,
+                                local_maintenance,
+                            )
+                        })));
             if !should_rebuild && let (Some(start), Some(base)) = (pending_start, base) {
                 // Publication-admission throttle: the background catch-up may
                 // publish a proof that lags the live DATA frontier, and each such
@@ -720,7 +763,7 @@ async fn maintain_source_snapshot(
                     }
                 }
                 read_views.ensure_valid()?;
-                let delta = builder(raw_files[start..].to_vec())?
+                let delta = builder(raw_files[start..].to_vec(), false)?
                     .with_base(to_resolved_index(&prefix, base)?);
                 let result = tokio::select! {
                     result = delta.build() => result,
@@ -739,7 +782,7 @@ async fn maintain_source_snapshot(
                 None => {
                     proof.codebook_id = uuid::Uuid::new_v4().to_string();
                     read_views.ensure_valid()?;
-                    let rebuild = builder(raw_files.clone())?;
+                    let rebuild = builder(raw_files.clone(), true)?;
                     let result = tokio::select! {
                         result = rebuild.rebuild() => result,
                         _ = read_views.cancelled() => bail!("vector rebuild lease expired; retry a fresh snapshot"),
@@ -878,25 +921,7 @@ pub(crate) fn proof_allows_delta(
     old: &IndexSourceSnapshot,
     current: &IndexSourceSnapshot,
 ) -> bool {
-    old.protocol_version == INDEX_SOURCE_PROTOCOL_VERSION
-        && old.visibility_complete
-        && old.table_id == current.table_id
-        && old.table_path == current.table_path
-        && old.partition_desc == current.partition_desc
-        && old.column == current.column
-        && old.bucket_id == current.bucket_id
-        && old.index_epoch == current.index_epoch
-        && old.schema_identity == current.schema_identity
-        && old.schema == current.schema
-        && old.table_properties == current.table_properties
-        && old.source_partition_version <= current.source_partition_version
-        && current.source_files.starts_with(&old.source_files)
-        && current
-            .metadata_snapshot
-            .starts_with(&old.metadata_snapshot)
-        && (old.source_partition_version < current.source_partition_version
-            || (old.metadata_snapshot == current.metadata_snapshot
-                && old.source_files == current.source_files))
+    current.allows_delta_from(old)
 }
 
 /// Whether the whole-shard drift rebuild must run.
@@ -942,10 +967,25 @@ pub fn stale_rows_require_retrain(stale_rows: u64, live_rows: u64, ratio: f32) -
 /// (`vector_index_maintenance = deferred`). Deferred writes only append data
 /// files, so the durable worker owns catch-up and local layout rewrites.
 fn deferred_worker_owns_index(properties: &serde_json::Value) -> bool {
-    properties
-        .get("vector_index_maintenance")
+    if properties
+        .get("index_maintenance")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"))
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("off"))
+    {
+        return false;
+    }
+    let has_vector = properties
+        .get("vector_index_columns")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|raw| {
+            let trimmed = raw.trim();
+            !trimmed.is_empty() && trimmed != "[]"
+        });
+    has_vector
+        || properties
+            .get("vector_index_maintenance")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("deferred"))
 }
 
 /// Eligibility for the optional balanced optimizer, never a restriction on
@@ -959,24 +999,28 @@ fn reject_unsupported_visibility(properties: &serde_json::Value) -> crate::Resul
     if !properties.is_object() {
         bail!("table properties must be a JSON object")
     }
-    let cdc = match properties.get("use_cdc") {
-        None | Some(serde_json::Value::Bool(false)) => false,
-        Some(serde_json::Value::Bool(true)) => true,
-        Some(serde_json::Value::String(value)) if value == "false" => false,
-        Some(serde_json::Value::String(value)) if value == "true" => true,
+    // CDC tables are first-class: tombstones and versions are resolved by the
+    // CDC-aware builder and reflected in the mutation sidecar. Only reject
+    // malformed property shapes; never refuse a valid CDC table.
+    match properties.get("use_cdc") {
+        None | Some(serde_json::Value::Bool(_)) => {}
+        Some(serde_json::Value::String(value))
+            if value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("false") => {}
         Some(_) => bail!("unknown use_cdc value; refusing vector source proof"),
-    };
-    let change_column = match properties.get("lakesoul_cdc_change_column") {
-        None => false,
-        Some(serde_json::Value::String(value)) => !value.is_empty(),
+    }
+    match properties.get("lakesoul_cdc_change_column") {
+        None => {}
+        Some(serde_json::Value::String(_)) => {}
         Some(_) => bail!("unknown CDC change column; refusing vector source proof"),
-    };
-    if cdc || change_column {
-        bail!(
-            "verified vector maintenance does not publish for CDC tables; CDC-aware MOR is required"
-        )
     }
     Ok(())
+}
+
+/// CDC change column name used by the vector builder, matching the native
+/// default when `use_cdc` is enabled without an explicit column property.
+pub(crate) fn table_cdc_column(properties: &serde_json::Value) -> Option<String> {
+    lakesoul_metadata::index_source::table_cdc_column(properties)
 }
 
 pub(crate) fn source_index_epoch(properties: &serde_json::Value) -> crate::Result<i64> {

@@ -151,8 +151,8 @@ All of these build actions happen during **index catch-up or an explicit build**
 
 With `rebuild_mode = "auto"` (the default) the maintenance process evaluates drift during **catch-up/build**, not on every data write:
 
-- **balanced tables** (the default for new tables, `vector_maintenance_mode=balanced`) use the **mutation-chain ratio**: keys changed since the last retrain / live keys > `shard_max_delta_ratio` (default 0.1) retrains the whole shard. Local folding never clears the chain, so the drift signal survives;
-- **non-balanced tables** keep the per-cluster `delta_vectors / base_vectors > max_delta_ratio` (default 1.0);
+- **worker-maintained tables** (the default whenever `vector_index_columns` is declared) use the **mutation-chain ratio**: keys changed since the last retrain / live keys > `shard_max_delta_ratio` (default 0.1) retrains the whole shard. Local folding never clears the chain, so the drift signal survives;
+- **when the shard threshold is disabled** (`shard_max_delta_ratio=0`), the per-cluster `delta_vectors / base_vectors > max_delta_ratio` (default 1.0) remains as a fallback;
 - `rebuild_mode = "none"` only appends deltas and never retrains.
 
 **On-demand cluster loading**: a query loads only the clusters it actually probes (centroids stay resident; cluster data is read on demand), avoiding loading the full index for every query. There is no eager/lazy switch; the old `LAKESOUL_VECTOR_LAZY_INDEX` has been removed. If the file of a single-segment cluster is already in the local index cache (IndexSsdCache), the cluster keeps only the core resident (binary/ids/scalars) and candidate ex is read zero-copy from the mmap; multi-segment (base + delta) clusters, or clusters that miss the cache, are decoded whole resident.
@@ -322,7 +322,7 @@ In-process cache hit statistics (hits/misses/evictions) are exposed via metrics;
 - **Commit concurrency**: `index_commit` has `unique(shard_id, generation, version)`; commits validate `expected`, and on conflict the caller rewrites the sidecar and retries; random segment suffixes prevent overwrites.
 - **Read consistency**: a query first `resolve`s to a `commit_id` and loads the segment list of that commit; it holds a lease during loading (default 300 seconds for a single query, overridable via `LAKESOUL_VECTOR_INDEX_LEASE_TTL_SECS`) and can release it once loading finishes and the data is cached; native batch / fixed-snapshot reads use `index_read_lease` (120 s TTL, renewed every 30 s), and a failed renewal cancels the batch query.
 - **drop tombstone**: `drop_vector_index` deletes only the derived index. By default it removes the declaration; when the declaration is kept, `vector_index_available=false` and the planner automatically falls back to a normal scan. drop writes a tombstone to prevent old writers from rebuilding, and bumps `vector_index_epoch` to invalidate metadata/snapshot/L1/lazy caches; physical cleanup waits for the grace period and active read leases to be released, registers every removed object as a retired GC-registry tombstone before deleting it and acknowledges it afterwards (and `gc_dropped_vector_index_objects` repeats both phases on retry). The publication trigger rejects vector commits into a dropped prefix and, once the prefix tombstone is cleared, any publication reference to a retired segment/pack object name (packed byte-range references normalize to their object name); data files and the lakehouse write/commit path are untouched.
-- **GC**: object reclamation is registry-backed. Every vector publication registers its segment/pack object names in `vector_gc_object_registry`; a GC pass (`lakesoul vector_maintenance --gc-vector-index-pages --apply-vector-gc`, or the automatic worker when enabled) retires old-generation objects, waits for pins/leases and grace, deletes them and acknowledges the tombstones; `DROP VECTOR INDEX` cleanup registers its own removals (see the drop-tombstone bullet). Same-generation replacements stay unreclaimable until a generation switch, and long runs can exceed the history budget, so schedule explicit paged GC as described in [Upsert and compaction](upsert-compaction.md). Content-addressed selector GC and unpublished build-output rollback register every removed object as a retired+deleted tombstone (and defer the deletion when the registry is not provisioned); `DROP TABLE` / `DROP PARTITION` retire and acknowledge every registry row under the removed path in the same metadata transaction through owner-owned `SECURITY DEFINER` delete triggers on `table_info` / `partition_info` (so tenant DDL needs no registry privileges while the registry stays owner-only), leaving object files to the native directory cleanup. Legacy direct vector GC (`gc_vector_index`, `table.gc_vector_index_objects`) is disabled; `LAKESOUL_INDEX_GC_EVERY` only amortizes the text-index write-path GC.
+- **GC**: object reclamation is registry-backed. Every vector publication registers its segment/pack object names in `vector_gc_object_registry`; the unified worker's automatic GC retires old-generation objects, waits for pins/leases and grace, deletes them and acknowledges the tombstones; `DROP VECTOR INDEX` cleanup registers its own removals (see the drop-tombstone bullet). Same-generation replacements stay unreclaimable until a generation switch, and long runs can exceed the history budget and defer reclaim; the unified worker reclaims automatically once a generation switch releases the objects, and no manual GC command remains (see [Upsert and compaction](upsert-compaction.md)). Content-addressed selector GC and unpublished build-output rollback register every removed object as a retired+deleted tombstone (and defer the deletion when the registry is not provisioned); `DROP TABLE` / `DROP PARTITION` retire and acknowledge every registry row under the removed path in the same metadata transaction through owner-owned `SECURITY DEFINER` delete triggers on `table_info` / `partition_info` (so tenant DDL needs no registry privileges while the registry stays owner-only), leaving object files to the native directory cleanup. Legacy direct vector GC (`gc_vector_index`, `table.gc_vector_index_objects`) is disabled; `LAKESOUL_INDEX_GC_EVERY` only amortizes the text-index write-path GC.
 - **Build failure**: index build failures are reported/logged but do not roll back committed data; segments produced by a successful build whose commit failed become orphans and are reclaimed by a later GC.
 
 ## 7. Design trade-offs
@@ -350,6 +350,7 @@ In-process cache hit statistics (hits/misses/evictions) are exposed via metrics;
 
 ### 8.2 Index parameters
 
+- `sample_per_centroid`: training vectors per IVF centroid (default 64); the effective reservoir is `min(shard_rows, nlist × sample_per_centroid)`. Raise to 128/256 for high-dimensional or recall-sensitive shards; unlike a fixed per-shard sample size, this scales with nlist and still works when shard row counts are unknown.
 - `total_bits`: 1 bit is fastest but has low recall; 3 is the space/recall knee; 7 is the production default; 8/9 have diminishing returns and a larger index (Deep 9 bit 1.8GB exceeds L2).
 - `nprobe`: the main recall knob. GloVe 512, SIFT 64, GIST 64, Deep 32 can serve as starting points; batch scenarios can trade a smaller nprobe for throughput.
 - `exact`: enable when higher recall is needed; the row lookup makes a single query about 48–57ms, 3–10× that of index-only.
@@ -372,13 +373,13 @@ The vector index is a **sidecar built after the fact**: the write path only comm
 |---|---|---|---|---|
 | ① Data commit (sync) | Writer (SQL/Python/pgwire/DataFusion writer) | Write immutable data files + commit a data commit | data files + data commit | data lands first; **the write path builds no index**, and an index failure never rolls data back |
 | ② Reconcile and enqueue (async) | Maintenance worker | Compare `desired_source_version` / `completed_source_version`, index epoch and the data frontier; `enqueue_maintenance` when behind | maintenance-queue row | idempotent; duplicate requests are merged |
-| ③ Catch-up | Worker / `index_runner` / explicit build | Read uncovered files → rotate → nearest centroid → quantize → staging delta segments | staging under `_builds/<lease>/` | build failures affect the index only and can be retried; staging orphans are reclaimed by GC |
+| ③ Catch-up | Unified worker (`lakesoul index_maintenance`) / explicit build | Read uncovered files → rotate → nearest centroid → quantize → staging delta segments | staging under `_builds/<lease>/` | build failures affect the index only and can be retried; staging orphans are reclaimed by GC |
 | ④ Publish (CAS) | Same as above | Write `index_commit` + `index_source_snapshot` (source proof) in one transaction | new commit row | conflict → re-resolve and retry; old commits are never overwritten |
 | ⑤ Query visibility | Query | The next `resolve` sees the new commit; active files not covered by that commit are exactly scored by the reader | commit_id | old commits stay readable within lease/grace, enabling rollback |
 
 Key point: **data files are immutable, index objects are immutable, and the catalog commit is the only visibility switch**. Upsert on the index side is therefore not an in-place update but "append a delta + update the mutation mask + publish a new commit", and **data commit and index readiness do not depend on each other**.
 
-> Explicit builds differ by entry point: Python `table.build_vector_index()` uses the per-shard builder and writes **coverage-only** commits without `index_source_snapshot`, so a deferred/balanced table built this way still cannot use the verified single-query index-only fast path; `table.rebuild_vector_index()`, `REINDEX TABLE` and the maintenance worker share one publication path that writes the source proof and bumps the epoch.
+> Explicit Python vector builds use the same proof-capture primitives: `table.build_vector_index()` and a **partition-scoped** `rebuild_vector_index(partition_desc=...)` go through the per-shard builder, which captures the coherent source snapshot, uses the canonical metadata shard prefix, publishes `index_commit` + `index_source_snapshot` atomically, and refreshes proofs for untouched shards whose partition snapshot advanced. A **full-table** `rebuild_vector_index()`, `REINDEX TABLE` and the maintenance worker retrain and publish proofs with an epoch bump. Only direct low-level shard-builder calls without metadata table identity remain coverage-only.
 
 ### 9.2 How base / delta / mutation cooperate
 
@@ -399,7 +400,7 @@ visible(key) = no such key in mutation
 
 ![One local compaction: cluster C7's base segment and two delta segments (segK=3) are folded into one v0 segment (segK=1) inside the same generation — read base and deltas, apply the mutation chain, pick each key's newest vector by source rank, re-encode; the publish replaces only C7's segment list, other clusters keep their segments, and every cluster folded in the round goes into one pack object](/img/vector-compaction-fold.en.svg)
 
-For balanced tables the maintenance worker folds a cluster's base and delta segments into one new v0 segment **without retraining centroids and without changing the generation**:
+For worker-maintained tables the unified maintenance executor replaces a cluster's delta run with one same-codebook segment **without retraining centroids and without changing the generation**:
 
 1. Read the cluster's base and all deltas (bounded by the `max_segments` budget);
 2. Apply the durable mutation chain so every key resolves to its newest version;
@@ -409,7 +410,7 @@ For balanced tables the maintenance worker folds a cluster's base and delta segm
 6. Publish by **atomic layout replacement**: only the touched clusters' segment lists change, **untouched clusters keep their old segments**;
 7. Old segments are not deleted immediately; they wait for a generation switch + read-lease release + grace, then GC reclaims them.
 
-Consolidation is **claim-driven**: a maintenance-window worker reclaims a claim carrying `CONSOLIDATE`. The `maintenance` profile spends the claim on **bounded encoded-run replacement**: at most 8 shards, 4 encoded runs and a 20 s deadline per claim, each run bounded by 32 MiB / 32k rows / 4 MiB keys. All runs admitted for the same cut are published by **one atomic replacement commit** (one CID) under the exact cut pin and claim staging; a corrupt run, budget overflow, length mismatch or lost pin defers the whole batch, so no partial CID is published. The claim receipt keeps a durable cursor (`resume_after`, `pass_has_debt`) that the next claim resumes from, and a claim that published physical work completes only `CONSOLIDATE`, yielding `INDEX_CATCHUP` to the next reconciliation pass. The legacy worker path (no profile) folds the clusters with `delta_vectors > 0` locally. `--trigger-consolidation` queues one round for the current version. Clusters without deltas and data files stay untouched.
+Consolidation is **claim-driven**: the unified worker reclaims a claim carrying `CONSOLIDATE`. The built-in maintenance preset spends the claim on **bounded encoded-run replacement**: at most 8 shards, 4 encoded runs and a 20 s deadline per claim, each run bounded by 32 MiB / 32k rows / 4 MiB keys. All runs admitted for the same cut are published by **one atomic replacement commit** (one CID) under the exact cut pin and claim staging; a corrupt run, budget overflow, length mismatch or lost pin defers the whole batch, so no partial CID is published. The claim receipt keeps a durable cursor (`resume_after`, `pass_has_debt`) that the next claim resumes from, and a claim that published physical work completes only `CONSOLIDATE`, yielding `INDEX_CATCHUP` to the next reconciliation pass. New data versions are enqueued by reconciliation; there is no separate trigger command. Clusters without deltas and data files stay untouched.
 
 > Cluster split / merge / boundary reassignment and the automatic generation repack prototype are **not part of the shipped maintenance path**. When the centroid distribution itself must change, use the retrain path in 9.4 (or `REINDEX TABLE`).
 
@@ -417,19 +418,19 @@ Consolidation is **claim-driven**: a maintenance-window worker reclaims a claim 
 
 | Trigger | Condition | Action | Impact |
 |---|---|---|---|
-| balanced-table ratio retrain | keys changed since the last retrain / live keys > `shard_max_delta_ratio` (default 0.1, 0 disables) | full-shard retrain: re-read active files, re-run k-means, new generation, clear the mutation chain | fixes global drift; same-generation consolidation keeps the chain, so the signal survives |
-| non-balanced per-cluster | any cluster `delta/base > max_delta_ratio` (default 1.0) | full-shard rebuild | evaluated on the catch-up/explicit-build path only |
+| worker-maintained ratio retrain | keys changed since the last retrain / live keys > `shard_max_delta_ratio` (default 0.1, 0 disables) | full-shard retrain: re-read active files, re-run k-means, new generation, clear the mutation chain | fixes global drift; same-generation consolidation keeps the chain, so the signal survives |
+| per-cluster fallback | any cluster `delta/base > max_delta_ratio` (default 1.0) | full-shard rebuild | only when `shard_max_delta_ratio=0` disables the shard threshold |
 | explicit operations | `REINDEX TABLE` / `rebuild_vector_index()` | retrain and publish immediately | no worker wait; good for immediate online repair |
 
 ### 9.5 The three kinds of "rewrite"
 
 | Kind | Retrains? | Generation | Cost | Use |
 |---|---|---|---|---|
-| local fold (LIRE, legacy path) | No, same codebook | unchanged | Low (only touched clusters are rewritten) | merge segments, apply mutations, keep segK near a constant; used without bounded configuration |
-| bounded encoded-run replacement (`maintenance` profile) | No, same codebook | unchanged | Low–medium (a cluster's delta run becomes one segment; one atomic same-cut publication per batch) | same-generation debt under `--profile maintenance`; see [Upsert and compaction](upsert-compaction.md) 4.5 |
+| local fold (LIRE fallback) | No, same codebook | unchanged | Low (only touched clusters are rewritten) | merge segments, apply mutations, keep segK near a constant; fallback when `shard_max_delta_ratio=0` disables the bounded shard policy |
+| bounded encoded-run replacement (built-in maintenance preset) | No, same codebook | unchanged | Low–medium (a cluster's delta run becomes one segment; one atomic same-cut publication per batch) | same-generation debt under automatic maintenance; see [Upsert and compaction](upsert-compaction.md) 4.5 |
 | retrain (rebuild) | Yes, k-means + requantization | +1 | High (reads all shard data) | drift repair, quality degradation, configuration changes, over-long mutation chains |
 
-In the 1000-round SIFT run (100k → 600k rows) the shard was retrained 46 times (about every 21 rounds), and periodic explicit GC held the index bucket at a 240–880 MB plateau; see [Benchmarks](benchmarks.md) for the numbers and how to reproduce them.
+In the 1000-round SIFT run (100k → 600k rows) the shard was retrained 46 times (about every 21 rounds), and periodic GC (a historical direct sweep before the unified worker) held the index bucket at a 240–880 MB plateau; see [Benchmarks](benchmarks.md) for the numbers and how to reproduce them.
 
 ## 10. Query execution design: what one query actually does
 
@@ -531,10 +532,10 @@ read shard data → sampled/streaming k-means (nlist centroids)
 
 - **Zero index cost on the write path**: a data commit writes files and metadata only; the maintenance worker builds the index afterwards;
 - Catch-up reads only uncovered files and never rewrites history; the source proof makes it repeatable, concurrent-safe and crash-retryable;
-- Same-generation consolidation replaces only the touched clusters' segments (local fold, or bounded encoded-run replacement with one atomic same-cut publication per batch), cutting object count and write amplification;
+- Same-generation consolidation replaces only the touched clusters' segments (bounded encoded-run replacement with one atomic same-cut publication per batch; local fold only as the `shard_max_delta_ratio=0` fallback), cutting object count and write amplification;
 - Retraining is triggered by the mutation-chain ratio so same-generation consolidation cannot swallow the drift signal; the cost scales with the change ratio, not the dataset size;
-- Bounded consolidation: the `maintenance` profile replaces at most 4 encoded delta runs across 8 shards per claim, and each run is capped at 32 MiB / 32k rows; the legacy fold path rewrites only clusters that received deltas, so a claim finishes inside its lease;
-- GC reclaims old-generation objects only after keep+grace, and a selector only when no commit references it; automatic reclaim is bounded by the history budget, so long runs need explicit GC as a backstop.
+- Bounded consolidation: the built-in maintenance preset replaces at most 4 encoded delta runs across 8 shards per claim, and each run is capped at 32 MiB / 32k rows; local fold rewrites only clusters that received deltas, so a claim finishes inside its lease;
+- GC reclaims old-generation objects only after keep+grace, and a selector only when no commit references it; automatic reclaim is bounded by the history budget, so long runs may defer until a generation switch, which the unified worker handles automatically (no manual GC command).
 
 ## 12. Measurements and tuning cheat sheet
 
@@ -542,10 +543,10 @@ read shard data → sampled/streaming k-means (nlist centroids)
 |---|---|
 | low latency/high throughput | `rerank='index'`, tune `nprobe` starting from 32–64; L2 cache ≥ index bytes |
 | high recall | increase `nprobe`, `total_bits`, or use `rerank='exact'` + `exact_overfetch` |
-| write/update heavy | keep `lakesoul vector_maintenance` resident (balanced tables); lower `shard_max_delta_ratio` when needed |
+| write/update heavy | keep `lakesoul index_maintenance` resident; lower `shard_max_delta_ratio` when needed |
 | uniform drift | rely on the shard-level `shard_max_delta_ratio` (default 0.1, can be lowered to 0.02–0.05) |
-| object count/bucket growth | schedule explicit paged GC (`lakesoul vector_maintenance --gc-vector-index-pages --apply-vector-gc`); automatic reclaim defers in long runs |
-| index never becomes usable | check `lease_owner` / `pending_*` in `--stats` and that the worker role may publish; new-table vector indexes are not handled by `index_runner` |
+| object count/bucket growth | automatic GC runs in `lakesoul index_maintenance`; check its registry/lease deferrals and history budget |
+| index never becomes usable | check `lease_owner` / `pending_*` in `lakesoul index_maintenance --stats` and that the worker role may publish; confirm `index_maintenance` is not `off` |
 | verify query path | `LAKESOUL_VECTOR_QUERY_TRACE=1` to see fallbacks; after a write reopen the session or set `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0` |
 
 For the query interface and SQL syntax see the [API reference](api.md), for cache/index parameters see [Configuration](configuration.md), for measured numbers see [Benchmarks](benchmarks.md), and for maintenance/GC operations see [Upsert and compaction](upsert-compaction.md).

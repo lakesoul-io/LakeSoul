@@ -4,12 +4,10 @@
 
 """Fresh explicit vector-index builds must publish ``vector_index_available``.
 
-Regression for the 10M benchmark finding: a table created with
-``vector_index_maintenance='deferred'`` starts with the planner fast path
-disabled, and the explicit Python drivers (``build_vector_index`` /
-``build_partition_index`` / ``build_table_index``) publish index commits without
-updating the flag.  Every ``ORDER BY <distance> LIMIT k`` query then planned as a
-plain scan + sort even though the index existed.
+A table that declares a vector index starts with the planner fast path disabled
+until the index is built.  The explicit Python drivers (``build_vector_index`` /
+``build_partition_index`` / ``build_table_index``) must mark the index available
+so every ``ORDER BY <distance> LIMIT k`` query can plan as an index scan.
 
 The test is opt-in like ``test_s3_vector_search.py``: it needs PostgreSQL
 credentials and a writable S3/MinIO bucket.
@@ -81,7 +79,6 @@ def test_explicit_build_publishes_vector_index_available():
         schema=schema,
         primary_keys=["id"],
         hash_bucket_num=2,
-        properties={"vector_index_maintenance": "deferred"},
         vector_index=[
             {"column": "vec", "dim": DIM, "nlist": 8, "total_bits": 7, "metric": "IP"}
         ],

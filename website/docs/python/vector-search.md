@@ -32,20 +32,28 @@ table = catalog.create_table(
     path="s3://bucket/path/doc_embeddings",
     schema=schema,
     primary_keys=["id"],
-    vector_index=[{"column": "vec", "dim": 768, "metric": "L2"}],
+    vector_index=[{
+        "column": "vec",
+        "dim": 768,
+        "metric": "L2",
+        "sample_per_centroid": 64,  # optional; default 64, 128/256 for high-dim or recall
+    }],
 )
 
-table.write_arrow(rows)          # commits data and maintains the index
+table.write_arrow(rows)          # commits data; the worker or an explicit build publishes the vector index
 
 hits = table.search(query, top_k=10, rerank="exact")
 print(hits.to_pydict())
 ```
 
 - `create_table(..., vector_index=[...])` stores the configuration in the
-  `vector_index_columns` property. In the deferred mode, `write_arrow` and
-  `write_daft` only commit data; a `lakesoul vector_maintenance` worker
-  publishes the index asynchronously (queries fall back to an exact scan until
-  the source proof is ready). In RBAC deployments the worker and explicit
+  `vector_index_columns` property and accepts the build parameters in
+  [configuration](../engine/vector-search/configuration.md), including
+  `sample_per_centroid` (default 64 training vectors per IVF centroid; raise to
+  128/256 for high-dimensional or recall-sensitive shards). Background maintenance is automatic: the
+  write path commits only native LakeSoul data and a `lakesoul index_maintenance`
+  worker publishes the index asynchronously (queries fall back to an exact scan
+  until the source proof is ready). In RBAC deployments the worker and explicit
   rebuilds must connect as the metadata table owner or a `BYPASSRLS` service
   role; see [Workspace and RBAC](../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
 - `table.search` returns an Arrow table ordered by distance. The default
@@ -54,7 +62,9 @@ print(hits.to_pydict())
   against one snapshot.
 - `table.build_vector_index()`, `table.rebuild_vector_index()` and
   `table.drop_vector_index()` maintain the derived index without touching table
-  data.
+  data. Explicit builds publish verified source proofs, including
+  partition-scoped rebuilds; incremental builds also refresh proofs for
+  untouched shards when the partition snapshot advances.
 
 The full Python, SQL and pgwire surface is in the
 [vector-search API reference](../engine/vector-search/api.md); index parameters

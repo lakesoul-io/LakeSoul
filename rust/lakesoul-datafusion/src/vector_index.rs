@@ -95,11 +95,13 @@ pub fn vector_index_available(properties: &str) -> bool {
     {
         return flag;
     }
-    let deferred = ["vector_index_maintenance", "index_maintenance"]
+    let deferred_or_off = ["vector_index_maintenance", "index_maintenance"]
         .iter()
         .filter_map(|key| value.get(*key).and_then(|value| value.as_str()))
-        .any(|mode| mode.eq_ignore_ascii_case("deferred"));
-    !deferred
+        .any(|mode| {
+            mode.eq_ignore_ascii_case("deferred") || mode.eq_ignore_ascii_case("off")
+        });
+    !deferred_or_off
 }
 
 /// Process-local view of whether a table's declared vector index is usable.
@@ -231,6 +233,10 @@ fn default_nlist() -> usize {
     256
 }
 
+fn default_sample_per_centroid() -> usize {
+    lakesoul_vector::config::DEFAULT_SAMPLE_PER_CENTROID
+}
+
 fn default_total_bits() -> usize {
     7
 }
@@ -259,6 +265,10 @@ pub struct VectorIndexParams {
     /// Number of IVF clusters.
     #[serde(default = "default_nlist")]
     pub nlist: usize,
+    /// k-means training vectors per centroid; reservoir capacity is
+    /// `nlist * sample_per_centroid` (default 64).
+    #[serde(default = "default_sample_per_centroid")]
+    pub sample_per_centroid: usize,
     /// RaBitQ total bits (1-16).
     #[serde(default = "default_total_bits")]
     pub total_bits: usize,
@@ -296,6 +306,7 @@ impl IndexTableConfig<VectorIndexParams> {
             column_name: self.column.clone(),
             dim: self.params.dim,
             nlist: self.params.nlist,
+            sample_per_centroid: self.params.sample_per_centroid,
             total_bits: self.params.total_bits,
             metric,
             rotator_type,
@@ -399,6 +410,15 @@ pub fn validate_vector_index_configs(
             bail!(
                 "vector index column '{column}': total_bits must be between 1 and 9 (got {})",
                 config.params.total_bits
+            );
+        }
+        if !(1..=lakesoul_vector::config::MAX_SAMPLE_PER_CENTROID)
+            .contains(&config.params.sample_per_centroid)
+        {
+            bail!(
+                "vector index column '{column}': sample_per_centroid must be in 1..={} (got {})",
+                lakesoul_vector::config::MAX_SAMPLE_PER_CENTROID,
+                config.params.sample_per_centroid
             );
         }
         let rotator = config.params.rotator_type.to_uppercase();
@@ -1612,9 +1632,10 @@ async fn auto_build_vector_index_impl(
             }
             built += 1;
             let gc_ms = 0.0;
-            // Vector object deletion must go through the registry-backed paged
+            // Vector object deletion must go through the registry-backed
             // retirement protocol. The write path never performs physical vector
-            // GC; operators use lakesoul vector_maintenance --gc-vector-index-pages.
+            // GC; the unified `lakesoul index_maintenance` worker reclaims
+            // retired objects automatically.
             let _ = management.gc_enabled;
             debug!(
                 prefix = %prefix,
@@ -1806,7 +1827,8 @@ async fn rebuild_vector_index_for_table_impl(
             // rows. A newer delta must make this whole replacement retry.
             let build_base = catalog.resolve(&prefix).await?;
             let covered_files = files.clone();
-            let result = VectorShardIndexBuilder::new(
+            let cdc_column = crate::vector_maintenance::table_cdc_column(&properties);
+            let mut builder = VectorShardIndexBuilder::new(
                 store.clone(),
                 vector_config.clone(),
                 files,
@@ -1814,9 +1836,13 @@ async fn rebuild_vector_index_for_table_impl(
                 object_store_options.clone(),
                 None,
             )
-            .with_index_prefix(prefix.clone())
-            .rebuild()
-            .await;
+            .with_index_prefix(prefix.clone());
+            if let Some(cdc_column) = &cdc_column {
+                // Explicit rebuilds use the complete MOR/CDC-visible snapshot,
+                // matching the verified worker retrain path.
+                builder = builder.with_cdc_column(cdc_column.clone(), true);
+            }
+            let result = builder.rebuild().await;
             match result {
                 Ok(outcome) => {
                     let commit_segments =
@@ -2062,6 +2088,7 @@ mod tests {
         assert!(!vector_index_available(
             r#"{"index_maintenance":"deferred"}"#
         ));
+        assert!(!vector_index_available(r#"{"index_maintenance":"off"}"#));
         // The explicit flag wins over the maintenance mode.
         assert!(vector_index_available(
             r#"{"vector_index_available":true,"vector_index_maintenance":"deferred"}"#
@@ -2411,6 +2438,7 @@ mod tests {
             params: VectorIndexParams {
                 dim: 8,
                 nlist: 4,
+                sample_per_centroid: 64,
                 total_bits: 7,
                 metric: "L2".to_string(),
                 rotator_type: "FhtKac".to_string(),
@@ -2446,13 +2474,22 @@ mod tests {
             "default is auto"
         );
         assert_eq!(configs[0].management.max_delta_ratio, 1.0);
+        assert_eq!(configs[0].params.sample_per_centroid, 64);
 
         let configs = parse_vector_index_columns(Some(
-            r#"[{"column":"vec","dim":8,"rebuild_mode":"none","max_delta_ratio":0.25}]"#,
+            r#"[{"column":"vec","dim":8,"rebuild_mode":"none","max_delta_ratio":0.25,"sample_per_centroid":256}]"#,
         ))
         .unwrap();
         assert_eq!(configs[0].management.rebuild_mode, "none");
         assert_eq!(configs[0].management.max_delta_ratio, 0.25);
+        assert_eq!(configs[0].params.sample_per_centroid, 256);
+        let native = configs[0].to_vector_index_config().unwrap();
+        assert_eq!(native.sample_per_centroid, 256);
+        let serialized = vector_index_columns_to_json(&configs);
+        assert!(
+            serialized.contains("\"sample_per_centroid\":256"),
+            "{serialized}"
+        );
         validate_vector_index_configs(&configs, &schema(), &["id".to_string()]).unwrap();
     }
 
@@ -2513,6 +2550,18 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("max_delta_ratio"), "{err}");
+    }
+
+    #[test]
+    fn validate_rejects_bad_sample_per_centroid() {
+        for bad in [0, 4097] {
+            let mut cfg = config("auto", 1.0);
+            cfg.params.sample_per_centroid = bad;
+            let err =
+                validate_vector_index_configs(&[cfg], &schema(), &["id".to_string()])
+                    .unwrap_err();
+            assert!(err.to_string().contains("sample_per_centroid"), "{err}");
+        }
     }
 
     #[test]

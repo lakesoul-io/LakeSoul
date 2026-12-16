@@ -108,16 +108,16 @@ Vector index publication therefore runs as the metadata table owner or a
 `BYPASSRLS` service role, for example a role that holds
 `base_super_admin_role`:
 
-- `lakesoul vector_maintenance` (daemon or `--once`);
+- `lakesoul index_maintenance` (daemon or `--once`);
 - explicit `table.rebuild_vector_index()`;
-- vector-object GC and other derived-layout maintenance.
+- automatic vector-object GC and other derived-layout maintenance.
 
 A tenant session that tries to publish vector metadata receives an explicit
 `vector maintenance requires the metadata owner or a BYPASSRLS service role`
 error; normal writes are unaffected because they commit data only and the
-worker publishes the index asynchronously. Explicit GC from a tenant session is
-not admitted (it returns without reclaiming anything); schedule it with a
-service-role connection.
+worker publishes the index asynchronously. Automatic GC and maintenance-queue
+work stay with the service-role worker; a tenant session cannot claim or reclaim
+vector metadata.
 
 These policies only control index control-plane metadata. Data files, commits,
 snapshots, MOR/CDC and time travel are unchanged.

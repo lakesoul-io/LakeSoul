@@ -313,8 +313,8 @@ impl VectorWorkerConfig {
                 bail!("vector microbatch requires bounded_consolidation")
             }
         }
-        if self.vector_gc_auto && (self.table_id.is_none() || self.claim_limit != 1) {
-            bail!("automatic vector gc requires a table scope and claim_limit=1");
+        if self.vector_gc_auto && self.claim_limit != 1 {
+            bail!("automatic vector gc requires claim_limit=1");
         }
         if let Some(delay) = self.ready_consolidation_poll {
             if !self.bounded_consolidation
@@ -858,10 +858,9 @@ pub async fn run_vector_maintenance_worker(
                 .unwrap_or(true)
         {
             last_automatic_gc = Some(Instant::now());
-            let table_id = config.table_id.clone().unwrap_or_default();
             match crate::vector_gc::automatic::automatic_vector_gc_once(
                 Arc::clone(&client),
-                &table_id,
+                config.table_id.as_deref(),
                 &options,
                 &mut automatic_gc_cursor,
                 &automatic_gc_policy,
@@ -1828,10 +1827,10 @@ mod bounded_scheduler_tests {
     }
 
     #[test]
-    /// Automatic expired-object reclamation stays opt-in and needs a single
-    /// table scope, so a daemon-wide worker cannot sweep every table.
-    #[test]
-    fn vector_gc_auto_is_opt_in_and_table_scoped() {
+    /// Automatic expired-object reclamation stays opt-in and keeps one claim
+    /// at a time; an omitted table scope sweeps every table in the same
+    /// daemon, while a table id narrows the cursor to that table.
+    fn vector_gc_auto_is_opt_in_and_requires_single_claim() {
         let mut config = VectorWorkerConfig::default();
         assert!(!config.vector_gc_auto);
         config
@@ -1839,7 +1838,9 @@ mod bounded_scheduler_tests {
             .expect("default configuration stays valid");
 
         config.vector_gc_auto = true;
-        assert!(config.validate().is_err(), "auto gc without a table scope");
+        config
+            .validate()
+            .expect("daemon-wide auto gc is valid without a table scope");
 
         config.table_id = Some("tbl".to_string());
         config.validate().expect("table-scoped auto gc is valid");

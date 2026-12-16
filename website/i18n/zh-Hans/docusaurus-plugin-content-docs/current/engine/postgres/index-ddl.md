@@ -118,34 +118,32 @@ SELECT lakesoul_rebuild_index('docs', 'all');  -- all | vector | text
 `text`。在 `--rbac` 下，`lakesoul_rebuild_index` 和
 `lakesoul_drop_vector_index` 虽然以 `SELECT` 函数调用，也要求表 owner 或空间管理员。
 
-## Deferred 维护
+## 后台索引维护
 
-设置 `index_maintenance = 'deferred'` 后，写入只提交数据文件。索引由独立进程
-构建：
+用 `vector_index_columns` 声明的向量索引由统一进程自动维护：写入只提交数据文件，
+worker 发布源覆盖证明，完成补建、有界同代合并、比例重训与自动 GC。`index_maintenance = 'off'`
+是唯一的表级关闭开关。文本索引默认仍为 `inline`；设置 `index_maintenance = 'deferred'`
+会把文本补建交给同一个 worker。
 
 - `lakesoul pg_endpoint --index-maintenance-executor local` 会拉起并监督一个
-  `lakesoul index_runner` 子进程；all-in-one 默认使用这个模式。
+  `lakesoul index_maintenance` 子进程；all-in-one 默认使用这个模式。
 - `--index-maintenance-executor external` 交给独立 Deployment；Helm 的
-  `indexMaintenance.mode=runner` 会运行 `lakesoul index_runner`，`coordinator`
-  使用本地子进程，`off` 关闭 deferred 构建。
-- runner 扫描 metadata 中的 deferred 表并构建 pending 分片。它会在
-  `maintenance.lease` 中持有租约，因此多个 coordinator 和 runner 不会重复
-  构建。
+  `indexMaintenance.mode=runner` 会运行 `lakesoul index_maintenance`，`coordinator`
+  使用本地子进程，`off` 关闭后台索引维护。
+- 向量任务通过持久化 `maintenance_queue` 协调；延迟文本补建在 `maintenance.lease`
+  中持有租约，因此多个 coordinator 和 runner 不会重复工作。
 
-要自己运行 builder，可以启动一个或多个 `lakesoul index_runner` 进程，并给它们
+要自己运行统一维护进程，可以启动一个或多个 `lakesoul index_maintenance` 进程，并给它们
 和端点相同的 metadata 与对象存储配置：
 
 ```bash
-lakesoul index_runner \
-  --index-runner-id "$HOSTNAME" \
-  --index-maintenance-poll-ms 5000 \
-  --index-lease-ttl-ms 60000
+lakesoul index_maintenance --object-store-options /etc/lakesoul/object-store.json
 ```
 
-deferred 向量声明初始是不可用的。runner 构建完成前，planner 会保留精确排序
-扫描，而不是请求 index-only 排序；构建失败时声明保持不可用，精确扫描继续
-返回正确结果。尚未构建的 deferred 文本索引会明确报告索引尚未构建，直到
-runner 完成构建。
+新声明的向量索引初始不可用。worker（或显式构建）发布源覆盖证明前，planner 会保留精确
+排序扫描，而不是请求证明门控的 index-only 路径；构建失败时声明保持不可用，精确扫描继续
+返回正确结果（已有 coverage-only 索引时仍可走 candidate/exact 路径）。尚未构建的延迟文本
+索引会明确报告索引尚未构建，直到 worker 完成构建。
 
 租约表由 `script/meta_init.sql` 创建。
 

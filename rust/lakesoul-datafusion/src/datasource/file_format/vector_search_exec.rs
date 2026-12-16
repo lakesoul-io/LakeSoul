@@ -63,7 +63,7 @@ use lakesoul_metadata::index_catalog::{
 };
 use lakesoul_metadata::index_source::{
     INDEX_SOURCE_PROTOCOL_VERSION, IndexSourceHeadToken, IndexSourceSnapshot,
-    canonical_source_path,
+    canonical_source_path, table_properties_use_cdc,
 };
 use lakesoul_vector::{IndexHeader, IndexKey, SegmentEntry};
 
@@ -106,6 +106,8 @@ fn verified_source_bound_head_matches(
     };
     proof.protocol_version == INDEX_SOURCE_PROTOCOL_VERSION
         && proof.visibility_complete
+        && (!table_properties_use_cdc(&proof.table_properties)
+            || proof.cdc_visibility_complete)
         && head.visibility_complete
         && head.table_guard_current
         && head.protocol_version == Some(INDEX_SOURCE_PROTOCOL_VERSION)
@@ -138,6 +140,8 @@ fn verified_source_base_matches(
     if proof.validate().is_err()
         || proof.protocol_version != INDEX_SOURCE_PROTOCOL_VERSION
         || !proof.visibility_complete
+        || (table_properties_use_cdc(&proof.table_properties)
+            && !proof.cdc_visibility_complete)
         || !head.visibility_complete
         || !head.table_guard_current
         || head.protocol_version != Some(INDEX_SOURCE_PROTOCOL_VERSION)
@@ -589,6 +593,12 @@ impl GroupFiles {
 }
 
 /// Current commits of one scan's shards, resolved with one catalog call.
+type PinnedReaderViews<'a> = (
+    &'a ResolvedShards,
+    &'a std::collections::HashMap<String, Vec<Arc<IndexLease>>>,
+);
+
+#[derive(Clone)]
 struct ResolvedShards {
     views: std::collections::HashMap<
         String,
@@ -832,8 +842,87 @@ impl LakeSoulVectorSearchExec {
         self
     }
 
+    /// Validate the source proof for a query that still needs data rows
+    /// (payload projection or exact re-rank), so the reader path can search
+    /// the verified index and defer payload reads instead of falling back to a
+    /// full MOR scan. Returns `None` when the proof is missing, stale, or the
+    /// source is not fully covered; the caller then keeps the exact full-scan
+    /// fallback.
+    async fn verified_candidate_snapshot(
+        &self,
+        context: &Arc<TaskContext>,
+    ) -> DFResult<Option<Arc<CachedSnapshot>>> {
+        if !self.verified_source_mode || self.vector_search.columns.len() != 1 {
+            return Ok(None);
+        }
+        let store = context
+            .runtime_env()
+            .object_store(self.object_store_url.clone())
+            .map_err(|error| {
+                DataFusionError::External(
+                    rootcause::report!("failed to get object store: {}", error)
+                        .into_boxed_error(),
+                )
+            })?;
+        let groups = self
+            .file_groups
+            .iter()
+            .enumerate()
+            .map(|(index, group)| self.group_files(index, group))
+            .collect::<DFResult<Vec<_>>>()?;
+        let layout =
+            KeyLayout::from_schema(self.file_schema.as_ref(), &self.primary_keys)
+                .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+        let expected_key_kind = layout.kind_hash();
+        let cdc_free = self.cdc_column.is_empty();
+        match self
+            .expected_snapshot(
+                &store,
+                &groups,
+                expected_key_kind,
+                cdc_free,
+                None,
+                false,
+                true,
+            )
+            .await
+        {
+            Ok(Some((snapshot, _, _))) => return Ok(Some(snapshot)),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "verified candidate proof validation failed; trying coverage fallback"
+                );
+            }
+        }
+        // Explicit Python/legacy one-shot builders may still publish a
+        // coverage-only commit without a source proof. The candidate reader
+        // path re-reads rows and enforces CDC tombstones and mutation masks, so
+        // coverage is sufficient to keep exact/payload searches accelerated.
+        // Index-only ordering remains proof-gated.
+        self.record_diagnostic(VectorDiagnostic::SourceProofMismatch);
+        Ok(self
+            .expected_snapshot(
+                &store,
+                &groups,
+                expected_key_kind,
+                false,
+                None,
+                false,
+                false,
+            )
+            .await?
+            .map(|(snapshot, _, _)| snapshot))
+    }
+
     fn pending_tail_eligible(&self) -> bool {
         self.verified_source_index_only_eligible()
+            // Pending tail currently merges only visible suffix rows. CDC
+            // tombstones in uncovered files must not be ignored by an
+            // index-only path, so CDC tables use the exact/reader fallback
+            // until CDC-aware tail exclusions are implemented.
+            && self.cdc_column.is_empty()
             && self.vector_search.narrow
             && self.source_client.is_some()
             && self.query_source.is_some()
@@ -1315,6 +1404,66 @@ impl LakeSoulVectorSearchExec {
         parallelism: usize,
         search: bool,
     ) -> DFResult<Vec<LakeSoulIOConfig>> {
+        self.build_configs_with_resolved(
+            read_schema,
+            filters,
+            nprobe,
+            parallelism,
+            search,
+            None,
+        )
+    }
+
+    /// Build reader configs from an already verified and pinned snapshot. The
+    /// caller keeps the snapshot guard alive for the duration of the read, so
+    /// candidate searches do not re-resolve a potentially different head
+    /// between proof validation and index probing.
+    fn build_configs_from_snapshot(
+        &self,
+        snapshot: &CachedSnapshot,
+        read_schema: &SchemaRef,
+        filters: Vec<datafusion::logical_expr::Expr>,
+        nprobe: usize,
+        parallelism: usize,
+    ) -> DFResult<Vec<LakeSoulIOConfig>> {
+        let views = ResolvedShards {
+            views: snapshot
+                .shards
+                .iter()
+                .map(|slot| (slot.prefix.clone(), Some(Arc::clone(&slot.view))))
+                .collect(),
+        };
+        let leases_by_prefix = snapshot
+            .verified_read_guard
+            .as_ref()
+            .map(|guard| {
+                let checked = checked_vector_lease(Arc::clone(guard));
+                views
+                    .views
+                    .keys()
+                    .map(|prefix| (prefix.clone(), vec![Arc::clone(&checked)]))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.build_configs_with_resolved(
+            read_schema,
+            filters,
+            nprobe,
+            parallelism,
+            true,
+            Some((&views, &leases_by_prefix)),
+        )
+    }
+
+    fn build_configs_with_resolved(
+        &self,
+        read_schema: &SchemaRef,
+        filters: Vec<datafusion::logical_expr::Expr>,
+        nprobe: usize,
+        parallelism: usize,
+        search: bool,
+        pre_resolved: Option<PinnedReaderViews<'_>>,
+    ) -> DFResult<Vec<LakeSoulIOConfig>> {
         let groups = self
             .file_groups
             .iter()
@@ -1335,7 +1484,9 @@ impl LakeSoulVectorSearchExec {
         let t_handoff = std::time::Instant::now();
         let mut handoff_ms = 0.0_f64;
         let mut resolve_ms = 0.0_f64;
-        let (views, leases_by_prefix) = if search {
+        let (views, leases_by_prefix) = if let Some((views, leases)) = pre_resolved {
+            (views.clone(), leases.clone())
+        } else if search {
             #[cfg(test)]
             if self.reject_index_metadata {
                 return Err(DataFusionError::Execution(
@@ -1420,7 +1571,6 @@ impl LakeSoulVectorSearchExec {
         }
         if !self.vector_search.order_by
             || !self.vector_search.is_single()
-            || !self.cdc_column.is_empty()
             || !self.partition_cols.is_empty()
         {
             return false;
@@ -1437,7 +1587,9 @@ impl LakeSoulVectorSearchExec {
         self.verified_source_mode
             && self.index_only_eligible()
             && self.filter.is_none()
-            && self.cdc_filter.is_none()
+            // A CDC table always carries a defensive cdc_filter for reader
+            // fallbacks; an index-only path may ignore it only after the
+            // verified proof attests cdc_visibility_complete.
             && self.vector_search.filter.is_none()
     }
 
@@ -1857,6 +2009,7 @@ impl LakeSoulVectorSearchExec {
                 true,
                 Some(context),
                 true,
+                false,
             )
             .await?
         {
@@ -2134,6 +2287,7 @@ impl LakeSoulVectorSearchExec {
         cdc_free: bool,
         tail_context: Option<&Arc<TaskContext>>,
         keys_only: bool,
+        allow_non_index_only: bool,
     ) -> DFResult<Option<(Arc<CachedSnapshot>, f64, bool)>> {
         let _snapshot_timer = self.diagnostic_timer(VectorDiagnostic::Snapshot);
         match self
@@ -2144,6 +2298,7 @@ impl LakeSoulVectorSearchExec {
                 cdc_free,
                 tail_context,
                 keys_only,
+                allow_non_index_only,
                 false,
             )
             .await
@@ -2160,6 +2315,7 @@ impl LakeSoulVectorSearchExec {
                         cdc_free,
                         tail_context,
                         keys_only,
+                        allow_non_index_only,
                         true,
                     )
                     .await
@@ -2184,6 +2340,7 @@ impl LakeSoulVectorSearchExec {
         cdc_free: bool,
         tail_context: Option<&Arc<TaskContext>>,
         keys_only: bool,
+        allow_non_index_only: bool,
         force_fresh: bool,
     ) -> DFResult<Option<(Arc<CachedSnapshot>, f64, bool)>> {
         let cache_key = format!(
@@ -2203,7 +2360,17 @@ impl LakeSoulVectorSearchExec {
         let mut prefixes = expected_prefixes.clone();
         prefixes.sort_unstable();
         prefixes.dedup();
-        let verified = cdc_free && self.verified_source_index_only_eligible();
+        // CDC tables need the verified source path for both index-only and
+        // exact re-rank. Non-CDC exact queries keep their existing coverage
+        // gate, while CDC exact queries may only proceed after the proof
+        // attests CDC visibility completeness.
+        let cdc_verified_exact = !self.cdc_column.is_empty()
+            && self.verified_source_mode
+            && !self.vector_search.order_by
+            && self.vector_search.narrow;
+        let verified = (cdc_free
+            && (self.verified_source_index_only_eligible() || cdc_verified_exact))
+            || (self.verified_source_mode && allow_non_index_only);
         let source_store = if verified {
             Some(self.catalog.source_store().await)
         } else {
@@ -2777,7 +2944,6 @@ impl LakeSoulVectorSearchExec {
         if self.vector_search.order_by
             || !self.vector_search.is_single()
             || !self.vector_search.narrow
-            || !self.cdc_column.is_empty()
             || !self.partition_cols.is_empty()
             || !self.exact_ranking_matches_sort()
             || self.keep_rows() == 0
@@ -2961,7 +3127,15 @@ impl LakeSoulVectorSearchExec {
             .map(|(index, group)| self.group_files(index, group))
             .collect::<DFResult<Vec<_>>>()?;
         let (snapshot, _, _) = match self
-            .expected_snapshot(store, &groups, expected_key_kind, false, None, false)
+            .expected_snapshot(
+                store,
+                &groups,
+                expected_key_kind,
+                false,
+                None,
+                false,
+                false,
+            )
             .await?
         {
             Some(resolved) => resolved,
@@ -3160,7 +3334,15 @@ impl LakeSoulVectorSearchExec {
             .collect::<DFResult<Vec<_>>>()?;
         let groups_ms = t_groups.elapsed().as_secs_f64() * 1000.0;
         let (snapshot, resolve_ms, snapshot_cached) = match self
-            .expected_snapshot(store, &groups, expected_key_kind, true, None, false)
+            .expected_snapshot(
+                store,
+                &groups,
+                expected_key_kind,
+                true,
+                None,
+                false,
+                false,
+            )
             .await?
         {
             Some(resolved) => resolved,
@@ -3896,34 +4078,8 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
         );
         let entered = span.enter();
 
-        // Phase 1 reads only the columns the ranking needs.  When the plan
-        // above has no filter between the scan and the sort and a limit, the
-        // scan keeps only the rows that limit may return and fetches the
-        // payload columns for those rows in a second pass
-        // (`lakesoul_vector_search.deferred_payload`).
         let schema = Arc::clone(&self.schema);
-        let defer_payload =
-            !self.verified_source_mode && self.defers_payload(context.session_config());
         let partitioned = !self.partition_cols.is_empty();
-        let mut ranking_schema = if defer_payload {
-            self.ranking_schema()
-        } else {
-            Arc::clone(&self.file_schema)
-        };
-        if partitioned {
-            // A partitioned read must carry the partition columns in the
-            // schema handed to the native reader: `io_partition_schema`
-            // resolves every configured range partition against that schema.
-            // The reader fills the values from the file group.
-            ranking_schema = self.reader_schema();
-        }
-        if self.verified_source_mode {
-            ranking_schema = self.verified_fallback_schema.clone().ok_or_else(|| {
-                DataFusionError::Execution(
-                    "verified vector fallback requires the complete source schema".into(),
-                )
-            })?;
-        }
         let profile = std::env::var("LAKESOUL_VECTOR_SEARCH_PROFILE").is_ok();
         let t_exec = std::time::Instant::now();
         // Fast path: for a primary-key-only projection of the index-only
@@ -4022,9 +4178,61 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
                 "vector_search",
             ));
         }
+        // Reader-path selection: a verified table may still need data rows
+        // (payload projection or exact re-rank). Validate and pin the source
+        // proof first; a valid snapshot keeps the candidate-search and
+        // deferred-payload fast path, while an invalid proof falls back to the
+        // full exact MOR scan.
+        let wants_deferred_payload = self.defers_payload(context.session_config());
+        let candidate_snapshot =
+            if self.verified_source_mode && !self.verified_source_index_only_eligible() {
+                tokio::task::block_in_place(|| {
+                    lakesoul_io::session::GLOBAL_RUNTIME
+                        .block_on(self.verified_candidate_snapshot(&context))
+                })?
+            } else {
+                None
+            };
+        let candidate_search = candidate_snapshot.is_some();
+        let defer_payload =
+            (!self.verified_source_mode || candidate_search) && wants_deferred_payload;
+        let verified_full_scan = self.verified_source_mode && !candidate_search;
+        // Phase 1 reads only the columns the ranking needs.  When the plan
+        // above has no filter between the scan and the sort and a limit, the
+        // scan keeps only the rows that limit may return and fetches the
+        // payload columns for those rows in a second pass
+        // (`lakesoul_vector_search.deferred_payload`).
+        let mut ranking_schema = if defer_payload {
+            self.ranking_schema()
+        } else {
+            Arc::clone(&self.file_schema)
+        };
+        if partitioned {
+            // A partitioned read must carry the partition columns in the
+            // schema handed to the native reader: `io_partition_schema`
+            // resolves every configured range partition against that schema.
+            // The reader fills the values from the file group.
+            ranking_schema = self.reader_schema();
+        }
+        if verified_full_scan {
+            ranking_schema = self.verified_fallback_schema.clone().ok_or_else(|| {
+                DataFusionError::Execution(
+                    "verified vector fallback requires the complete source schema".into(),
+                )
+            })?;
+        }
         let t_phase = std::time::Instant::now();
-        let configs =
-            self.build_configs(&ranking_schema, Vec::new(), nprobe, parallelism)?;
+        let configs = if let Some(snapshot) = candidate_snapshot.as_ref() {
+            self.build_configs_from_snapshot(
+                snapshot,
+                &ranking_schema,
+                Vec::new(),
+                nprobe,
+                parallelism,
+            )?
+        } else {
+            self.build_configs(&ranking_schema, Vec::new(), nprobe, parallelism)?
+        };
         let build_ms = t_phase.elapsed().as_secs_f64() * 1000.0;
         let t_phase = std::time::Instant::now();
         let candidates = Self::read_configs(configs, &context, &span, profile)?;
@@ -4046,7 +4254,7 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
         // result correct (the reader path returns exactly the same ranking)
         // for tables whose index is not maintained, e.g. CDC tables where
         // verified maintenance refuses to publish.
-        let index_unavailable = !self.verified_source_mode
+        let index_unavailable = !verified_full_scan
             && self.vector_search.order_by
             && self.vector_search.is_single()
             && candidates.iter().any(|batch| {
@@ -4055,10 +4263,10 @@ impl ExecutionPlan for LakeSoulVectorSearchExec {
                     .field_with_name(lakesoul_io::vector::score::VECTOR_DISTANCE_FIELD)
                     .is_err()
             });
-        let batches = if self.verified_source_mode || index_unavailable {
+        let batches = if verified_full_scan || index_unavailable {
             datafusion::physical_plan::metrics::MetricBuilder::new(&self.metrics)
                 .counter(
-                    if self.verified_source_mode {
+                    if verified_full_scan {
                         "verified_source_mor_fallback"
                     } else {
                         "vector_search_exact_fallback"
@@ -5323,6 +5531,7 @@ mod verified_source_tests {
             schema_identity: "schema".into(),
             codebook_id: "book".into(),
             visibility_complete: true,
+            cdc_visibility_complete: false,
             schema: IndexSourceSchema {
                 table_schema: "[]".into(),
                 partition_spec: "p;id".into(),

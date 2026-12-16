@@ -1252,55 +1252,31 @@ impl LakeSoulTableProvider {
             .or_else(|| cmd.options.get("index_maintenance"))
             .cloned();
         if let Some(value) = &index_maintenance
-            && !matches!(value.to_ascii_lowercase().as_str(), "inline" | "deferred")
+            && !matches!(
+                value.to_ascii_lowercase().as_str(),
+                "inline" | "deferred" | "off"
+            )
         {
             return Err(report!(
-                "invalid index_maintenance option '{value}': expects inline or deferred"
+                "invalid index_maintenance option '{value}': expects inline, deferred or off"
             ));
         }
-
-        let vector_maintenance = cmd
-            .options
-            .get("format.vector_maintenance")
-            .or_else(|| cmd.options.get("vector_maintenance"))
-            .map(|value| serde_json::from_str::<serde_json::Value>(value))
-            .transpose()
-            .map_err(|error| report!("invalid vector_maintenance JSON: {error}"))?;
-        if let Some(policy) = &vector_maintenance
-            && (!policy.is_object()
-                || !matches!(
-                    policy.get("mode").and_then(|mode| mode.as_str()),
-                    Some("balanced" | "legacy")
-                ))
+        // Vector background maintenance is the default whenever a vector index
+        // is declared; only `index_maintenance=off` opts out. The old
+        // vector-specific policy properties were removed and are rejected
+        // rather than silently interpreted.
+        if cmd.options.contains_key("format.vector_maintenance")
+            || cmd.options.contains_key("vector_maintenance")
+            || cmd.options.contains_key("format.vector_index_maintenance")
+            || cmd.options.contains_key("vector_index_maintenance")
+            || cmd.options.contains_key("format.vector_maintenance_mode")
+            || cmd.options.contains_key("vector_maintenance_mode")
         {
             return Err(report!(
-                "vector_maintenance expects a typed object with balanced or legacy mode"
+                "vector maintenance policy properties were removed; vector indexes are maintained automatically unless index_maintenance=off"
             ));
         }
-        // Vector maintenance is deferred-only: declaring a vector index always
-        // persists `vector_index_maintenance=deferred` and the balanced worker
-        // policy, regardless of the generic `index_maintenance` mode (which
-        // still controls text indexes). Reject unsupported vector mode values
-        // instead of silently changing the requested policy.
-        let (vector_index_maintenance, vector_maintenance) = if vector_index_columns
-            .is_some()
-        {
-            let requested = cmd
-                .options
-                .get("format.vector_index_maintenance")
-                .or_else(|| cmd.options.get("vector_index_maintenance"))
-                .map(String::as_str);
-            if requested.is_some_and(|mode| !mode.eq_ignore_ascii_case("deferred")) {
-                return Err(report!(
-                    "vector_index_maintenance must be deferred; vector indexes are maintained by the deferred worker",
-                ));
-            }
-            let policy = vector_maintenance
-                .unwrap_or_else(|| serde_json::json!({"mode": "balanced"}));
-            (Some("deferred".to_string()), Some(policy))
-        } else {
-            (None, vector_maintenance)
-        };
+        let (vector_index_maintenance, vector_maintenance) = (None, None);
         let (table_schema, table_schema_arrow_ipc, table_schema_arrow_ipc_json_hash) =
             schema_to_metadata_parts(logical_schema.as_ref());
 
@@ -2443,8 +2419,28 @@ impl LakeSoulTableProvider {
                     })
             }
         };
+        // The CDC change column is an internal merge/filter input. It is part
+        // of the candidate schema only; when the query did not project it, the
+        // scan's output schema must not expose it, otherwise a CDC table could
+        // never take the primary-key-only index-only path.
+        let cdc_column = self.io_config.cdc_column();
+        let cdc_requested =
+            !cdc_column.is_empty() && scan_schema.field_with_name(&cdc_column).is_ok();
+        let output_schema = if cdc_requested {
+            Arc::clone(&merged_schema)
+        } else {
+            Arc::new(Schema::new_with_metadata(
+                merged_schema
+                    .fields()
+                    .iter()
+                    .filter(|field| field.name() != cdc_column.as_str())
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                merged_schema.metadata().clone(),
+            ))
+        };
         let exec = crate::datasource::file_format::LakeSoulVectorSearchExec::try_new(
-            merged_schema.clone(),
+            output_schema,
             merged_schema.clone(),
             projected_file_schema,
             self.table_partition_cols().to_vec(),
@@ -2470,9 +2466,7 @@ impl LakeSoulTableProvider {
                 .map(|part| part.partition.clone())
                 .collect(),
         ))
-        .with_verified_source_mode(crate::vector_maintenance::balanced_policy_enabled(
-            &self.table_info.properties,
-        ))
+        .with_verified_source_mode(true)
         .with_verified_fallback_schema(Arc::clone(&self.file_schema));
         let exec: Arc<dyn ExecutionPlan> = Arc::new(exec);
         if profile {

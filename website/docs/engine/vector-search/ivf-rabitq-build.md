@@ -28,7 +28,7 @@ Each shard is built independently; the builder logs the per-stage time:
 read the shard's active data files (source rank order)
         │
         ▼
-reservoir sampling (training sample size scales with nlist)
+reservoir sampling (training sample size = nlist × sample_per_centroid)
         │
         ▼
 k-means (15 iterations by default) → nlist centroids
@@ -54,7 +54,8 @@ write the object store → commit index_commit (segments, mutation chain, header
 
 ### 2.1 Sampling and k-means
 
-- **Reservoir sampling** avoids loading a whole shard into memory; the sample size scales with `nlist` so every cluster has enough training points;
+- **Reservoir sampling** avoids loading a whole shard into memory; the reservoir keeps `min(shard_rows, nlist × sample_per_centroid)` training vectors (default `sample_per_centroid=64`, i.e. 64 per centroid), while pass 2 still streams and quantizes every shard row;
+- `sample_per_centroid` is configurable (`1`–`4096`): `64` is the default; raise it to `128`/`256` for high-dimensional or multi-modal data when centroids or recall are unstable. Small shards automatically train on all rows, so no per-shard sizing is required; training memory and k-means time grow with `nlist × sample_per_centroid × dim`;
 - k-means iterates 15 times by default with a fixed seed (42 by default) so the same input is reproducible;
 - Training uses the L2 / inner-product / cosine distance (cosine normalizes vectors first).
 
@@ -82,9 +83,9 @@ write the object store → commit index_commit (segments, mutation chain, header
 
 | Entry point | Purpose | Notes |
 |---|---|---|
-| `table.build_vector_index(column=..., rebuild=False)` | one-shot incremental build/catch-up | only processes uncovered files; appends delta segments (coverage-only; no source proof) |
-| `table.build_vector_index(..., rebuild=True)` / `rebuild_vector_index()` | full retrain | retrains centroids from active files and switches to a new generation atomically |
-| `lakesoul vector_maintenance --once` / daemon | production index publication | claim/lease/staging catch-up, same-generation consolidation (fold / bounded encoded-run replacement) and ratio retraining |
+| `table.build_vector_index(column=..., rebuild=False)` | one-shot incremental build/catch-up | resolves the complete active shard snapshot, appends only uncovered files and publishes a source proof; proof-refreshes untouched shards when the partition snapshot advances |
+| `table.build_vector_index(..., rebuild=True)` / `rebuild_vector_index()` | full retrain | retrains centroids from active files, switches to a new generation atomically and publishes source proofs (full-table rebuild bumps the epoch) |
+| `lakesoul index_maintenance` (`--once` or daemon) | production index publication | claim/lease/staging catch-up, same-generation bounded encoded-run consolidation, ratio retraining and automatic GC |
 | Python `build_table_index("vector", rebuild=True)` | benchmarks/tests | equivalent to rebuild; used by the bench harness |
 
 **In deferred mode the write path never builds the index**: writes commit data only (typically ~50 ms) and the worker or the explicit entry points above publish index updates. In RBAC deployments every publication entry point above requires the metadata table owner or a `BYPASSRLS` service role; tenants can read the index but do not publish vector metadata. See [Upsert and Compaction](upsert-compaction.md) and [Workspace and RBAC](../../operations/workspace-and-rbac.md#index-metadata-and-vector-maintenance).
@@ -104,7 +105,7 @@ write the object store → commit index_commit (segments, mutation chain, header
 
 ### 5.1 About `faster_config`
 
-`use_faster_config=True` (default) uses faster k-means/quantization settings; for recall-critical offline rebuilds it can be disabled to use the more accurate but slower configuration. Keep build parameters (nlist/bits/rotator/seed) in the table declaration so different build paths cannot produce inconsistent indexes.
+`use_faster_config=True` (default) uses faster k-means/quantization settings; for recall-critical offline rebuilds it can be disabled to use the more accurate but slower configuration. Keep build parameters (nlist/sample_per_centroid/bits/rotator/seed) in the table declaration so different build paths cannot produce inconsistent indexes.
 
 ## 6. Typical build cost
 
@@ -121,6 +122,7 @@ These numbers include object-store I/O and metadata commits; absolute times vary
 | Parameter | Default | Recommendation |
 |---|---|---|
 | `nlist` | 1024 (SIFT/Deep/Glove), 256 (GIST etc.) | Small datasets can use ~`sqrt(rows)`; larger values favor recall but cost build time and centroid memory |
+| `sample_per_centroid` | 64 | Training vectors per centroid; 64 keeps the original build cost. Use 128/256 for high-dimensional or recall-sensitive shards; memory ≈ `nlist × sample_per_centroid × dim × 4` (plus a rotated copy) |
 | `total_bits` | 7 | 7 is the general compromise; 8–9 improve recall with a larger index; 1–5 for memory-constrained/high-compression cases (measure recall) |
 | `rotator_type` | `FhtKac` | Usually no change needed; random rotation is slower |
 | `hash_bucket_num` | 4 | Affects shard parallelism and rows/shard; too small increases single-shard build time |

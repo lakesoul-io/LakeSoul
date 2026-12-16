@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="560" viewBox="0 0 1100 560" role="img" aria-labelledby="title desc">
+  <title id="title">Cache versions, invalidation and GC protection</title>
+  <desc id="desc">Version v1 is pinned by a query snapshot and read lease; a new data or index commit produces v2 and the head-token change invalidates the snapshot cache. v1 objects are not deleted immediately: they wait for read leases, pins and grace, then move through registry retired and deleted states.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#91a8bf"/></marker>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M28 0H0V28" fill="none" stroke="#14243a" stroke-width="1"/></pattern>
+    <style>
+      .title{font:700 22px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#eef7ff}.h{font:650 16px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#e6f2ff}.t{font:13px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#bfd3e6}.s{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#9fb3c8}.mono{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;fill:#9fb3c8}.edge{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;fill:#d6e6f2}
+    </style>
+  </defs>
+  <rect width="1100" height="560" fill="#0a101c"/><rect width="1100" height="560" fill="url(#grid)"/>
+  <text class="title" x="36" y="42">Cache versions and safe invalidation: readers first, GC later</text>
+  <text class="s" x="36" y="66">Caches do not decide visibility; head/source proof/epoch decide reuse, and read leases/pins decide when old objects may be deleted</text>
+
+  <line x1="95" y1="300" x2="1025" y2="300" stroke="#647b91" stroke-width="2" marker-end="url(#arrow)"/>
+  <text class="edge" x="96" y="326">time →</text>
+
+  <circle cx="170" cy="300" r="12" fill="#38bdf8"/><text class="h" x="150" y="270">t0</text>
+  <rect x="85" y="110" width="250" height="108" rx="12" fill="#0d2237" stroke="#38bdf8" stroke-width="1.5"/>
+  <text class="h" x="107" y="140">v1: index commit</text><text class="mono" x="107" y="163">commit_id / head=v1</text><text class="t" x="107" y="187">segment + source proof</text><text class="s" x="107" y="207">L1/L2 may cache immutable objects</text>
+  <path d="M170 288V220" stroke="#91a8bf" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <rect x="370" y="350" width="250" height="108" rx="12" fill="#102b2a" stroke="#34d399" stroke-width="1.5"/>
+  <text class="h" x="392" y="380">Query uses v1</text><text class="t" x="392" y="403">snapshot cache hit</text><text class="t" x="392" y="424">index_read_lease / pin held</text><text class="s" x="392" y="445">old segments must not be GC'd</text>
+  <path d="M320 300C360 330 380 350 430 350" fill="none" stroke="#34d399" stroke-width="2" marker-end="url(#arrow)"/>
+  <text class="edge" x="322" y="331">read snapshot</text>
+
+  <circle cx="560" cy="300" r="12" fill="#f59e0b"/><text class="h" x="540" y="270">t1</text>
+  <rect x="445" y="110" width="250" height="108" rx="12" fill="#3a2b1e" stroke="#f59e0b" stroke-width="1.5"/>
+  <text class="h" x="467" y="140">v2: new commit</text><text class="mono" x="467" y="163">commit_id / head=v2</text><text class="t" x="467" y="187">new data or index version</text><text class="s" x="467" y="207">head token changes</text>
+  <path d="M560 288V220" stroke="#f59e0b" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <rect x="730" y="350" width="280" height="108" rx="12" fill="#2d2340" stroke="#a78bfa" stroke-width="1.5"/>
+  <text class="h" x="752" y="380">snapshot cache invalidated</text><text class="t" x="752" y="403">v1 ≠ v2 → re-resolve proof</text><text class="t" x="752" y="424">new queries v2; old readers v1</text><text class="s" x="752" y="445">cache miss is not a data error</text>
+  <path d="M610 300C670 330 720 350 760 350" fill="none" stroke="#a78bfa" stroke-width="2" marker-end="url(#arrow)"/>
+  <text class="edge" x="650" y="331">invalidate / rebuild</text>
+
+  <circle cx="860" cy="300" r="12" fill="#fb923c"/><text class="h" x="840" y="270">t2</text>
+  <rect x="745" y="110" width="300" height="108" rx="12" fill="#3a2522" stroke="#fb923c" stroke-width="1.5"/>
+  <text class="h" x="767" y="140">Reclaim after readers release</text><text class="t" x="767" y="163">leases/pins released + grace expired</text><text class="t" x="767" y="185">registry: retired → deleted</text><text class="s" x="767" y="206">tombstones keep old names from reviving</text>
+  <path d="M860 288V220" stroke="#fb923c" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <rect x="85" y="490" width="960" height="38" rx="9" fill="#102b2a" stroke="#34d399"/>
+  <text class="t" x="105" y="515">Key guarantee: old queries read v1, new queries read v2; GC deletes only old objects with no readers, past grace, and registered.</text>
+</svg>

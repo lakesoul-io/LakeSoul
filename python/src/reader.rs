@@ -70,6 +70,7 @@ async fn index_catalogs() -> Option<IndexCatalogs> {
 async fn resolve_vector_shards(
     file_urls: &[String],
     vector_columns: &[String],
+    options: &Option<Vec<(String, String)>>,
 ) -> Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)> {
     if vector_columns.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -77,10 +78,21 @@ async fn resolve_vector_shards(
     let Some(catalogs) = index_catalogs().await else {
         return Ok((Vec::new(), Vec::new()));
     };
+    let identity = options
+        .as_ref()
+        .and_then(|options| {
+            options.iter().find(|(key, _)| {
+                key == lakesoul_io::vector::search::OPTION_KEY_VECTOR_SHARD_IDENTITY
+            })
+        })
+        .and_then(|(_, value)| {
+            serde_json::from_str::<lakesoul_io::vector::search::VectorShardIdentity>(value).ok()
+        });
     crate::index::resolve_pinned_vector_shards(
         &catalogs.vector,
         file_urls,
         vector_columns,
+        identity.as_ref(),
         |view| {
             let mut segments: Vec<SegmentEntry> = view
                 .segments
@@ -135,7 +147,8 @@ async fn resolve_all_shards(
     options: &Option<Vec<(String, String)>>,
     vector_columns: &[String],
 ) -> Result<(Vec<ResolvedIndex>, Vec<Arc<IndexLease>>)> {
-    let (mut shards, mut leases) = resolve_vector_shards(file_urls, vector_columns).await?;
+    let (mut shards, mut leases) =
+        resolve_vector_shards(file_urls, vector_columns, options).await?;
     let (text_shards, text_leases) = resolve_text_shards(file_urls, options).await;
     shards.extend(text_shards);
     leases.extend(text_leases);

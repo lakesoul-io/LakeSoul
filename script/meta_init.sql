@@ -975,15 +975,18 @@ create table if not exists index_source_snapshot
     index_epoch              bigint not null check (index_epoch >= 0),
     schema_identity          text not null check (length(schema_identity) > 0),
     codebook_id              text not null check (length(codebook_id) > 0),
-    protocol_version         integer not null check (protocol_version in (1, 2)),
+    protocol_version         integer not null check (protocol_version = 3),
     -- No default: only a trusted row-visibility-aware publisher can assert this.
     visibility_complete      boolean not null,
+    -- CDC-aware row visibility evidence; only meaningful with visibility_complete.
+    cdc_visibility_complete  boolean not null default false,
     proof                    jsonb not null check (jsonb_typeof(proof) = 'object'),
     table_guard              bytea
 );
 
 -- Old proofs without a guard stay ineligible until republished and validated.
 alter table index_source_snapshot add column if not exists table_guard bytea;
+alter table index_source_snapshot add column if not exists cdc_visibility_complete boolean not null default false;
 
 create index if not exists index_source_snapshot_source_index
     on index_source_snapshot (table_id, partition_desc, source_partition_version, index_epoch);
@@ -1023,7 +1026,7 @@ create table if not exists maintenance_queue
     constraint maintenance_queue_state_check
         check (state in ('idle', 'pending', 'running', 'backoff')),
     constraint maintenance_queue_action_mask_check
-        check (requested_actions between 0 and 15),
+        check (requested_actions between 0 and 31),
     constraint maintenance_queue_version_order_check
         check (
             desired_source_version >= -1
@@ -1062,6 +1065,13 @@ create table if not exists maintenance_queue
         )
 );
 
+-- Widen the action mask for pre-release tables that only allowed bits 0..3.
+alter table maintenance_queue
+    drop constraint if exists maintenance_queue_action_mask_check;
+alter table maintenance_queue
+    add constraint maintenance_queue_action_mask_check
+    check (requested_actions between 0 and 31);
+
 create index if not exists maintenance_queue_ready_index
     on maintenance_queue (priority desc, next_run_at, table_id, partition_desc)
     where state in ('pending', 'backoff');
@@ -1074,6 +1084,8 @@ comment on table maintenance_queue is
     'Durable coalesced maintenance requests and fenced worker lease state';
 comment on column maintenance_queue.progress is
     'Opaque per-target JSON receipts; action semantics belong to the executor';
+comment on column maintenance_queue.requested_actions is
+    'Action bitmask: 0b00001 DATA_COMPACT, 0b00010 INDEX_CATCHUP, 0b00100 CONSOLIDATE, 0b01000 RETRAIN, 0b10000 TEXT_CATCHUP';
 comment on sequence maintenance_queue_lease_token_seq is
     'Global noncycling claim fence; never restart when queue rows are deleted or recreated';
 comment on column maintenance_queue.desired_source_version is
@@ -1084,14 +1096,15 @@ comment on column maintenance_queue.desired_source_version is
 -- SPDX-License-Identifier: Apache-2.0
 
 -- This upgrade changes only the optional vector source-proof table.
--- V2 publishers refuse suffix-only visibility for unknown/partial column files.
--- Old V1 rows remain stored for compatibility but V2 readers treat them as
--- unproved until an independent vector rebuild republishes current evidence.
+-- Protocol 3 carries CDC-aware visibility evidence. The vector feature is
+-- unreleased, so pre-release protocol 1/2 rows are removed instead of being
+-- kept for compatibility; an independent rebuild republishes current evidence.
 alter table index_source_snapshot
     drop constraint if exists index_source_snapshot_protocol_version_check;
+delete from index_source_snapshot where protocol_version <> 3;
 alter table index_source_snapshot
     add constraint index_source_snapshot_protocol_version_check
-    check (protocol_version in (1, 2));
+    check (protocol_version = 3);
 
 -- SPDX-FileCopyrightText: 2026 LakeSoul Contributors
 --
@@ -1185,20 +1198,29 @@ begin
             -- Retain the proof and its commit identity. Every reader must see
             -- the proof as incomplete until a trusted build publishes a new one.
             execute pg_catalog.format(
-                'update %I.index_source_snapshot set visibility_complete = false,
-                    proof = pg_catalog.jsonb_set(proof, ''{visibility_complete}'', ''false''::jsonb)
-                 where visibility_complete or proof->''visibility_complete'' is distinct from ''false''::jsonb',
+                'update %I.index_source_snapshot
+                    set visibility_complete = false,
+                        cdc_visibility_complete = false,
+                        proof = pg_catalog.jsonb_set(
+                            pg_catalog.jsonb_set(proof, ''{visibility_complete}'', ''false''::jsonb),
+                            ''{cdc_visibility_complete}'', ''false''::jsonb)
+                  where visibility_complete or cdc_visibility_complete
+                     or proof->''visibility_complete'' is distinct from ''false''::jsonb
+                     or proof->''cdc_visibility_complete'' is distinct from ''false''::jsonb',
                 metadata_schema);
         else
+            -- Non-vector work bits are DATA_COMPACT (0b00001), RETRAIN
+            -- (0b01000) and TEXT_CATCHUP (0b10000): mask 0b11001 = 25. Vector
+            -- work is INDEX_CATCHUP (0b00010) and CONSOLIDATE (0b00100).
             execute pg_catalog.format(
-                'select exists (select 1 from %I.maintenance_queue where requested_actions & 9 <> 0)',
+                'select exists (select 1 from %I.maintenance_queue where requested_actions & 25 <> 0)',
                 metadata_schema) into has_nonvector_work;
             if has_nonvector_work then
                 raise exception using errcode = '55000',
                     message = 'pre-security maintenance queue contains non-vector work; the metadata owner must review and resolve those rows before migrating';
             end if;
             -- Reconciliation reconstructs vector requests from current metadata.
-            execute pg_catalog.format('delete from %I.maintenance_queue where requested_actions & 9 = 0',
+            execute pg_catalog.format('delete from %I.maintenance_queue where requested_actions & 25 = 0',
                                       metadata_schema);
         end if;
 
@@ -1256,17 +1278,22 @@ $vector_metadata_security$;
 --   (`retired_at`). Pending-delete and deleted rows
 --   keep `retired_at` non-null forever; a retired row can never become live
 --   again.
--- * Every vector `index_commit` INSERT or UPDATE of `segments`/`shard_id`
---   takes the existing per-prefix transaction advisory lock
---   (`lakesoul:index:vector:{prefix}`, hashtextextended(..., 73409521) -- the
---   same lock identity used by index_read_lease/index_source), registers the
---   referenced object names as LIVE rows with ON CONFLICT DO NOTHING, then
---   SELECT ... FOR SHARE locks every referenced row and fails closed unless
---   the visible live row count equals the distinct referenced object name
---   count and no row is retired. Packed segment references append
---   `#<offset>:<len>` to the object name; both the raw reference and the
---   normalized object name must be safe keys, and the registry/retirement
---   identity is the object name.
+-- * Every vector `index_commit` INSERT or UPDATE of
+--   `segments`/`shard_id`/`mutation_head` takes the existing per-prefix
+--   transaction advisory lock (`lakesoul:index:vector:{prefix}`,
+--   hashtextextended(..., 73409521) -- the same lock identity used by
+--   index_read_lease/index_source), registers the referenced object names as
+--   LIVE rows with ON CONFLICT DO NOTHING, then SELECT ... FOR SHARE locks
+--   every referenced row and fails closed unless the visible live row count
+--   equals the distinct referenced object name count and no row is retired.
+--   The referenced set is the deduplicated union of segment object names and
+--   `mutation_head`, so mutation-only commits with empty `segments` protect
+--   their sidecar too. Packed segment references append `#<offset>:<len>` to
+--   the object name; both the raw reference and the normalized object name
+--   must be safe keys, and the registry/retirement identity is the object
+--   name. `mutation_head` is a direct relative sidecar name such as
+--   `_mutations/g00000001/<txid>.delta` or `.checkpoint`; it is validated with
+--   the same key checks and registered verbatim (it is never packed).
 --   - A retired row visible to the publisher fails immediately.
 --   - A stale REPEATABLE READ snapshot makes FOR SHARE raise a serialization
 --     failure for a row GC changed after the snapshot.
@@ -1494,6 +1521,7 @@ begin
                 select * from (values
                     ('shard_id', 'int8', true),
                     ('segments', 'jsonb', true),
+                    ('mutation_head', 'text', false),
                     ('commit_id', 'int8', true),
                     ('generation', 'int8', true),
                     ('version', 'int8', true)
@@ -1878,12 +1906,39 @@ begin
         raise exception using errcode = '22023',
             message = 'vector GC registry: index_commit.segments contains an invalid object key';
     end if;
+    -- A mutation sidecar is a direct relative object name, never a packed
+    -- reference. Delete/update-only commits may have empty segments, so this
+    -- reference must be validated and registered alongside segment objects.
+    if new.mutation_head is not null then
+        if new.mutation_head = ''
+           or pg_catalog.length(new.mutation_head) > 2048
+           or pg_catalog.left(new.mutation_head, 1) = '/'
+           or pg_catalog.strpos(new.mutation_head, pg_catalog.chr(92)) > 0
+           or new.mutation_head like '%//%'
+           or new.mutation_head ~ '(^|/)[.][.]?(/|$)'
+           or new.mutation_head ~ '[[:cntrl:]]'
+           or new.mutation_head ~ '/$'
+           or pg_catalog.strpos(new.mutation_head, '#') > 0
+        then
+            raise exception using errcode = '22023',
+                message = 'vector GC registry: index_commit.mutation_head contains an invalid object key';
+        end if;
+    end if;
+    -- Union and deduplicate segment object names with the mutation sidecar.
+    -- The early return below is reached only when neither is referenced, so
+    -- mutation-only commits still register and lock their sidecar.
     select coalesce(
-               pg_catalog.array_agg(distinct pg_catalog.split_part(elem ->> 'filename', '#', 1)
-                                    order by pg_catalog.split_part(elem ->> 'filename', '#', 1)),
+               pg_catalog.array_agg(distinct referenced.filename
+                                    order by referenced.filename),
                array[]::text[])
       into referenced_names
-      from pg_catalog.jsonb_array_elements(new.segments) as elem;
+      from (
+          select pg_catalog.split_part(elem ->> 'filename', '#', 1) as filename
+            from pg_catalog.jsonb_array_elements(new.segments) as elem
+          union all
+          select new.mutation_head
+           where new.mutation_head is not null
+      ) as referenced;
     referenced_count := coalesce(
         pg_catalog.array_length(referenced_names, 1), 0);
     if referenced_count = 0 then
@@ -2149,7 +2204,7 @@ $vector_gc_lease_guard_body$ || '$vector_gc_lease_guard_body$;';
         metadata_schema);
     execute pg_catalog.format(
         'create trigger vector_gc_register_commit_refs
-             before insert or update of segments, shard_id
+             before insert or update of segments, shard_id, mutation_head
              on %I.index_commit
              for each row execute function %I.vector_gc_commit_guard()',
         metadata_schema, metadata_schema);

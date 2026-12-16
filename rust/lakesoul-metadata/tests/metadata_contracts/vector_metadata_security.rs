@@ -47,10 +47,10 @@ async fn insert_proofs(tx: &Transaction<'_>) -> Result<()> {
             source_partition_version, index_epoch, schema_identity, codebook_id,
             protocol_version, visibility_complete, proof)
          values
-           (1,'first','-5','vec',0,0,0,'schema','codebook',2,true,
-            '{\"visibility_complete\":true,\"extra\":\"preserved\"}'),
-           (2,'second','-5','vec',0,0,0,'schema','codebook',2,true,
-            '{\"visibility_complete\":true}');",
+           (1,'first','-5','vec',0,0,0,'schema','codebook',3,true,
+            '{\"visibility_complete\":true,\"cdc_visibility_complete\":false,\"extra\":\"preserved\"}'),
+           (2,'second','-5','vec',0,0,0,'schema','codebook',3,true,
+            '{\"visibility_complete\":true,\"cdc_visibility_complete\":false}');",
     )
     .await?;
     Ok(())
@@ -252,7 +252,10 @@ async fn vector_permissions_follow_native_visibility_and_deny_tenant_writes() ->
                            (select distinct pg_catalog.unnest($1::pg_catalog.int8[]) as requested_id) requested
                            join index_source_snapshot proof on proof.commit_id = requested.requested_id
                          where proof.protocol_version = $2 order by proof.commit_id",
-                        &[&requested, &2_i32],
+                        &[
+                            &requested,
+                            &lakesoul_metadata::index_source::INDEX_SOURCE_PROTOCOL_VERSION,
+                        ],
                     )
                     .await?;
                 let expected_commit = if visible == "first" { 1_i64 } else { 2_i64 };
@@ -279,7 +282,7 @@ async fn vector_permissions_follow_native_visibility_and_deny_tenant_writes() ->
             "insert into maintenance_queue(table_id, partition_desc) values ($1, 'other')",
             "insert into index_source_snapshot select 3, table_id, partition_desc, column_name,
                     bucket_id, source_partition_version, index_epoch, schema_identity, codebook_id,
-                    protocol_version, visibility_complete, proof, table_guard
+                    protocol_version, visibility_complete, cdc_visibility_complete, proof, table_guard
              from index_source_snapshot where table_id = $1",
         ] {
             let attempt = tx.transaction().await?;

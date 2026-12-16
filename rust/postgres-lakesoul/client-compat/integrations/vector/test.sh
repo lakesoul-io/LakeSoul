@@ -12,6 +12,7 @@ set -euo pipefail
 
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$DIR/../versions.env"
+source "$DIR/../download.sh"
 
 CACHE=${CLIENT_COMPAT_CACHE:-"$HOME/.cache/lakesoul-client-compat"}
 VECTOR_BIN=${VECTOR_BIN:-"$CACHE/vector-$VECTOR_VERSION/bin/vector"}
@@ -32,7 +33,7 @@ trap 'stop_vector; rm -f "$CFG"' EXIT
 if [[ ! -x "$VECTOR_BIN" ]]; then
   mkdir -p "$CACHE"
   echo "downloading vector $VECTOR_VERSION" >&2
-  curl -fsSL "$URL" -o "$ARCHIVE"
+  fetch_url "$ARCHIVE" "$URL"
   rm -rf "$CACHE/vector-$VECTOR_VERSION"
   mkdir -p "$CACHE/vector-$VECTOR_VERSION"
   tar -xzf "$ARCHIVE" -C "$CACHE/vector-$VECTOR_VERSION" --strip-components=2
