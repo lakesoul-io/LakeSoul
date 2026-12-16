@@ -62,7 +62,7 @@ use tracing::{debug, info, warn};
 
 use crate::cancel::{
     CancelRegistration, CancelRegistry, ExecutionState, LakeSoulCancelHandler,
-    QueryCancellation, guard_response, statement_timeout, with_cancellation,
+    QueryCancellation, guard_response, with_cancellation,
 };
 use crate::limits::{ConnectionPermit, ServerLimits, StatementOutcome};
 use crate::parameter_status::{ReportedParameters, report_changes};
@@ -452,7 +452,7 @@ impl LakeSoulQueryRouter {
         // including comment-only text, from requests that carry a statement.
         let mut pending = match state
             .cancellation
-            .begin_statement(statement_timeout(client), None)
+            .begin_statement(state.cancellation.execution_timeout(client), None)
         {
             Ok(execution) => Some(execution),
             Err(refused) => {
@@ -580,9 +580,10 @@ impl LakeSoulQueryRouter {
                 }
                 let execution = match pending.take() {
                     Some(execution) => execution,
-                    None => state
-                        .cancellation
-                        .begin_statement(statement_timeout(client), None)?,
+                    None => state.cancellation.begin_statement(
+                        state.cancellation.execution_timeout(client),
+                        None,
+                    )?,
                 };
                 let _statement = state
                     .session
@@ -1818,7 +1819,7 @@ impl SimpleQueryHandler for LakeSoulQueryRouter {
         // has no batch to split.
         let execution = state
             .cancellation
-            .begin_statement(statement_timeout(client), None)?;
+            .begin_statement(state.cancellation.execution_timeout(client), None)?;
         let _statement = state
             .session
             .label_statement(execution.query_id(), &execution.span());
@@ -1907,7 +1908,9 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
             .name
             .clone()
             .unwrap_or_else(|| DEFAULT_NAME.to_string());
-        let execution = state.cancellation.begin_parse(statement_timeout(client))?;
+        let execution = state
+            .cancellation
+            .begin_parse(state.cancellation.execution_timeout(client))?;
         let _statement = state
             .session
             .label_statement(execution.query_id(), &execution.span());
@@ -2088,7 +2091,7 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
                 state.cancellation.begin_execution(
                     &portal.name,
                     &portal.statement.id,
-                    statement_timeout(client),
+                    state.cancellation.execution_timeout(client),
                 )
             })
             .transpose()?;
@@ -2245,9 +2248,10 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         // fetch and the sending watch. Only a direct call (a test) starts one.
         let execution = match state.cancellation.execution_for(&portal.name) {
             Some(execution) => execution,
-            None => state
-                .cancellation
-                .begin_statement(statement_timeout(client), Some(&portal.name))?,
+            None => state.cancellation.begin_statement(
+                state.cancellation.execution_timeout(client),
+                Some(&portal.name),
+            )?,
         };
         let _statement = state
             .session
