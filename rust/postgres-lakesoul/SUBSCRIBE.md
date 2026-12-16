@@ -365,6 +365,11 @@ child without repeating the command line.
   batch of large TOAST values from pinning unbounded memory.
 - A batch is published with one `commit_data_commit_infos` call per table. The
   commit id is `high = 0x4c53504700000000`, `low = last commit_lsn` in the batch.
+- If publication definitely fails (the batch's commit ids are confirmed
+  unpublished), the subscriber deletes its staged `data_commit_info` rows and
+  written files before returning the error, so a retry writes and commits a
+  fresh attempt. If the outcome is unknown (a commit is already published or
+  the metadata check fails), the files are retained.
 - On startup, the latest partition snapshot of the target is scanned for that
   magic; its maximum `low` is the durable watermark. Transactions at or below
   the watermark are skipped, so replaying from an older slot position is a
