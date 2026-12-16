@@ -605,7 +605,9 @@ def test_partitioned_cdc_batch_covers_pure_delete_partition() -> None:
     days = ["2026-01-01", "2026-01-02"]
     day_values = [days[index % len(days)] for index in range(count)]
 
-    def cdc_table(ids: np.ndarray, values: np.ndarray, ops: list[str], dts: list[str]) -> pa.Table:
+    def cdc_table(
+        ids: np.ndarray, values: np.ndarray, ops: list[str], dts: list[str]
+    ) -> pa.Table:
         return pa.table(
             {
                 "id": pa.array(np.asarray(ids, dtype=np.int64), type=pa.int64()),
@@ -621,9 +623,7 @@ def test_partitioned_cdc_batch_covers_pure_delete_partition() -> None:
             }
         )
 
-    schema = cdc_table(
-        np.arange(count), vectors, ["insert"] * count, day_values
-    ).schema
+    schema = cdc_table(np.arange(count), vectors, ["insert"] * count, day_values).schema
     table = catalog.create_table(
         name,
         path=f"file://{path}",
