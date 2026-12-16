@@ -160,9 +160,9 @@ pub async fn compact_encoded_snapshot(
             header.ex_bits,
         );
         for row in 0..source_cluster.num_vectors {
-            let key = &source_cluster.ids[row];
+            let key = source_cluster.ids.key(row);
             let birth = source_cluster.ids_birth[row];
-            if !mutation.is_none_or(|state| state.is_valid(key, birth)) {
+            if !mutation.is_none_or(|state| state.is_valid(&key, birth)) {
                 continue;
             }
             if !live_keys.insert(key.clone()) {
@@ -171,7 +171,7 @@ pub async fn compact_encoded_snapshot(
 
             let quantized = source_cluster.reconstruct_packed_vector(row);
             compacted.append_packed_for_build(
-                key.clone(),
+                key,
                 &quantized.binary_code_packed,
                 &quantized.ex_code_packed,
                 QuantizedParams {
@@ -204,13 +204,13 @@ pub async fn compact_encoded_snapshot(
             cluster.centroid,
             header.padded_dim,
             header.ex_bits,
-            cluster.ids,
+            cluster.ids.into_owned(),
             cluster.batch_data,
             cluster.ex_codes_packed,
-            cluster.f_add_ex,
-            cluster.f_rescale_ex,
-            cluster.delta,
-            cluster.vl,
+            cluster.f_add_ex.into_owned(),
+            cluster.f_rescale_ex.into_owned(),
+            cluster.delta.into_owned(),
+            cluster.vl.into_owned(),
         );
         let file_size = write_segment(output, &filename, &data, segment_version).await?;
         bytes_after =
@@ -349,9 +349,9 @@ pub async fn compact_encoded_cluster(
     );
     let mut live_keys = HashSet::<IndexKey>::new();
     for row in 0..source_cluster.num_vectors {
-        let key = &source_cluster.ids[row];
+        let key = source_cluster.ids.key(row);
         let birth = source_cluster.ids_birth[row];
-        if !mutation.is_valid(key, birth) {
+        if !mutation.is_valid(&key, birth) {
             continue;
         }
         if !live_keys.insert(key.clone()) {
@@ -359,7 +359,7 @@ pub async fn compact_encoded_cluster(
         }
         let quantized = source_cluster.reconstruct_packed_vector(row);
         compacted.append_packed_for_build(
-            key.clone(),
+            key,
             &quantized.binary_code_packed,
             &quantized.ex_code_packed,
             QuantizedParams {
@@ -387,13 +387,13 @@ pub async fn compact_encoded_cluster(
         compacted.centroid,
         header.padded_dim,
         header.ex_bits,
-        compacted.ids,
+        compacted.ids.into_owned(),
         compacted.batch_data,
         compacted.ex_codes_packed,
-        compacted.f_add_ex,
-        compacted.f_rescale_ex,
-        compacted.delta,
-        compacted.vl,
+        compacted.f_add_ex.into_owned(),
+        compacted.f_rescale_ex.into_owned(),
+        compacted.delta.into_owned(),
+        compacted.vl.into_owned(),
     );
     let file_size = write_segment(output, &filename, &data, segment_version).await?;
     Ok(EncodedCompactionResult {
@@ -567,8 +567,9 @@ pub async fn compact_encoded_run(
         });
         data.birth_version = entry.birth_version;
         let cluster = ClusterData::from_segment(data);
-        for (row, key) in cluster.ids.iter().enumerate() {
-            if !mutation.is_valid(key, cluster.ids_birth[row]) {
+        for row in 0..cluster.num_vectors {
+            let key = cluster.ids.key(row);
+            if !mutation.is_valid(&key, cluster.ids_birth[row]) {
                 continue;
             }
             if !live_keys.insert(key.clone()) {
@@ -586,7 +587,7 @@ pub async fn compact_encoded_run(
             check_run_budget("output bytes", output_bytes, budget.max_output_bytes)?;
             reconstruction
                 .get_or_insert_with(|| RunReconstruction::new(header.padded_dim))
-                .append(destination, &cluster, row, key);
+                .append(destination, &cluster, row, &key);
         }
     }
 
@@ -600,13 +601,13 @@ pub async fn compact_encoded_run(
         cluster.centroid,
         header.padded_dim,
         header.ex_bits,
-        cluster.ids,
+        cluster.ids.into_owned(),
         cluster.batch_data,
         cluster.ex_codes_packed,
-        cluster.f_add_ex,
-        cluster.f_rescale_ex,
-        cluster.delta,
-        cluster.vl,
+        cluster.f_add_ex.into_owned(),
+        cluster.f_rescale_ex.into_owned(),
+        cluster.delta.into_owned(),
+        cluster.vl.into_owned(),
     );
     let filename = segment_filename(cluster_id, segment_version);
     let file_size = write_segment(output, &filename, &data, segment_version).await?;
@@ -680,10 +681,10 @@ impl RunReconstruction {
                 f_add: source.batch_f_add(batch)[lane],
                 f_rescale: source.batch_f_rescale(batch)[lane],
                 f_error: source.batch_f_error(batch)[lane],
-                delta: source.delta[row],
-                vl: source.vl[row],
-                f_add_ex: source.f_add_ex[row],
-                f_rescale_ex: source.f_rescale_ex[row],
+                delta: source.delta.at(row),
+                vl: source.vl.at(row),
+                f_add_ex: source.f_add_ex.at(row),
+                f_rescale_ex: source.f_rescale_ex.at(row),
             },
         );
     }
@@ -1111,9 +1112,9 @@ pub async fn compact_cluster_data(
     );
     let mut live_keys = HashSet::<IndexKey>::new();
     for row in 0..source_cluster.num_vectors {
-        let key = &source_cluster.ids[row];
+        let key = source_cluster.ids.key(row);
         let birth = source_cluster.ids_birth[row];
-        if !mutation.is_valid(key, birth) {
+        if !mutation.is_valid(&key, birth) {
             continue;
         }
         if !live_keys.insert(key.clone()) {
@@ -1121,7 +1122,7 @@ pub async fn compact_cluster_data(
         }
         let quantized = source_cluster.reconstruct_packed_vector(row);
         compacted.append_packed_for_build(
-            key.clone(),
+            key,
             &quantized.binary_code_packed,
             &quantized.ex_code_packed,
             QuantizedParams {
@@ -1143,13 +1144,13 @@ pub async fn compact_cluster_data(
         compacted.centroid,
         header.padded_dim,
         header.ex_bits,
-        compacted.ids,
+        compacted.ids.into_owned(),
         compacted.batch_data,
         compacted.ex_codes_packed,
-        compacted.f_add_ex,
-        compacted.f_rescale_ex,
-        compacted.delta,
-        compacted.vl,
+        compacted.f_add_ex.into_owned(),
+        compacted.f_rescale_ex.into_owned(),
+        compacted.delta.into_owned(),
+        compacted.vl.into_owned(),
     );
     Ok((data, coverage, bytes_before, physical_before, live_after))
 }
@@ -1272,7 +1273,10 @@ mod encoded_size_tests {
             padded_dim,
             ex_bits,
             ids,
+            mapped_ids: None,
+            mapped_scalars: None,
             batch_data: vec![0u8; batch_bytes],
+            mapped_batch: None,
             ex_codes_packed,
             ex_base: 0,
             ex_stride: 0,

@@ -95,7 +95,7 @@
   <!-- Backfill and fill order -->
 
   <rect x="278" y="390" width="280" height="105" rx="12" fill="#3a2522" stroke="#fb923c" stroke-width="1.2"/>
-  <text class="h" x="298" y="420">回源与填充（L2/L3 miss）</text><text class="t" x="298" y="443">L3 → 校验 → 临时文件 + fsync</text><text class="t" x="298" y="464">原子 rename → L2 → core 进 L1</text><text class="s" x="298" y="485">L2/L3 命中走同一条 probe 路径</text>
+  <text class="h" x="298" y="420">回源与填充（L2/L3 miss）</text><text class="t" x="298" y="443">L3 → 校验 → 临时文件 + 原子 rename</text><text class="t" x="298" y="464">原子 rename → L2 → core 进 L1</text><text class="s" x="298" y="485">L2/L3 命中走同一条 probe 路径</text>
 
   <rect x="38" y="590" width="1124" height="42" rx="10" fill="#102b2a" stroke="#34d399"/>
   <text class="t" x="58" y="616">一致性：head / source proof / epoch / read lease 校验在 snapshot 层完成；L1/L2 只缓存不可变数据，失效后可从 L3 重建。</text>

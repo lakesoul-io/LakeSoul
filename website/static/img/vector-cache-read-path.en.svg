@@ -95,7 +95,7 @@
   <!-- Backfill and fill order -->
 
   <rect x="278" y="390" width="280" height="105" rx="12" fill="#3a2522" stroke="#fb923c" stroke-width="1.2"/>
-  <text class="h" x="298" y="420">Fetch and fill (L2/L3 miss)</text><text class="t" x="298" y="443">L3 → verify → temp file + fsync</text><text class="t" x="298" y="464">atomic rename → L2 → core to L1</text><text class="s" x="298" y="485">L2/L3 hits use one probe path</text>
+  <text class="h" x="298" y="420">Fetch and fill (L2/L3 miss)</text><text class="t" x="298" y="443">L3 → verify → temp file + atomic rename</text><text class="t" x="298" y="464">atomic rename → L2 → core to L1</text><text class="s" x="298" y="485">L2/L3 hits use one probe path</text>
 
   <rect x="38" y="590" width="1124" height="42" rx="10" fill="#102b2a" stroke="#34d399"/>
   <text class="t" x="58" y="616">Consistency: head / source proof / epoch / read lease are validated at the snapshot layer; L1/L2 cache immutable data and can rebuild from L3.</text>

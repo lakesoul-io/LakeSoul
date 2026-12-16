@@ -164,19 +164,20 @@ async fn write_cluster_chunk(
     let version = flush.versions[cid];
     flush.versions[cid] = version.saturating_add(1);
     let num_vectors = cluster.num_vectors as u32;
+    let ids = std::mem::take(cluster.ids.ensure_owned());
     let data = ClusterSegmentData::from_cluster_data(
         cid as u32,
         version,
         cluster.centroid.clone(),
         cluster.padded_dim,
         cluster.ex_bits,
-        std::mem::take(&mut cluster.ids),
+        ids,
         std::mem::take(&mut cluster.batch_data),
         std::mem::take(&mut cluster.ex_codes_packed),
-        std::mem::take(&mut cluster.f_add_ex),
-        std::mem::take(&mut cluster.f_rescale_ex),
-        std::mem::take(&mut cluster.delta),
-        std::mem::take(&mut cluster.vl),
+        std::mem::take(&mut cluster.f_add_ex).into_owned(),
+        std::mem::take(&mut cluster.f_rescale_ex).into_owned(),
+        std::mem::take(&mut cluster.delta).into_owned(),
+        std::mem::take(&mut cluster.vl).into_owned(),
     );
     let (filename, file_size) = if let Some(pack) = &flush.pack {
         // Concatenate the serialized segment into the shard pack and record
@@ -646,16 +647,17 @@ impl IvfRabitqBuilder {
                     .iter()
                     .map(|c| ClusterData {
                         centroid: c.clone(),
-                        ids: Vec::new(),
-                        ids_version: Vec::new(),
-                        ids_birth: Vec::new(),
+                        ids: crate::rabitq::ivf::cluster::ClusterKeys::default(),
+                        ids_version: Default::default(),
+                        ids_birth: Default::default(),
                         batch_data: Vec::new(),
+                        mapped_batch: None,
                         ex_codes_packed: ExCodeStore::default(),
                         ex_spans: Vec::new(),
-                        f_add_ex: Vec::new(),
-                        f_rescale_ex: Vec::new(),
-                        delta: Vec::new(),
-                        vl: Vec::new(),
+                        f_add_ex: Default::default(),
+                        f_rescale_ex: Default::default(),
+                        delta: Default::default(),
+                        vl: Default::default(),
                         num_vectors: 0,
                         padded_dim,
                         ex_bits,
@@ -937,13 +939,13 @@ impl IvfRabitqBuilder {
                             cluster.centroid,
                             cluster.padded_dim,
                             cluster.ex_bits,
-                            cluster.ids,
+                            cluster.ids.into_owned(),
                             cluster.batch_data,
                             cluster.ex_codes_packed,
-                            cluster.f_add_ex,
-                            cluster.f_rescale_ex,
-                            cluster.delta,
-                            cluster.vl,
+                            cluster.f_add_ex.into_owned(),
+                            cluster.f_rescale_ex.into_owned(),
+                            cluster.delta.into_owned(),
+                            cluster.vl.into_owned(),
                         );
                         let bytes = crate::rabitq::segment::serialize_segment_auto(
                             &seg_data,
@@ -1003,13 +1005,13 @@ impl IvfRabitqBuilder {
                                     cluster.centroid,
                                     cluster.padded_dim,
                                     cluster.ex_bits,
-                                    cluster.ids,
+                                    cluster.ids.into_owned(),
                                     cluster.batch_data,
                                     cluster.ex_codes_packed,
-                                    cluster.f_add_ex,
-                                    cluster.f_rescale_ex,
-                                    cluster.delta,
-                                    cluster.vl,
+                                    cluster.f_add_ex.into_owned(),
+                                    cluster.f_rescale_ex.into_owned(),
+                                    cluster.delta.into_owned(),
+                                    cluster.vl.into_owned(),
                                 );
                                 let file_size =
                                     write_segment(istore, &fname, &seg_data, new_version)

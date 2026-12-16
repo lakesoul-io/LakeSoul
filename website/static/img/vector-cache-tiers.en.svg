@@ -15,7 +15,7 @@
 
   <rect x="30" y="28" width="600" height="164" rx="14" fill="#eef4ff" stroke="#6b9bd2" stroke-width="1.5"/>
   <text class="title" x="52" y="58">L1 · process memory</text>
-  <text class="mono" x="220" y="57">LAKESOUL_VECTOR_MEMORY_BYTES</text>
+  <text class="mono" x="220" y="57">internal adaptive budget</text>
   <g>
     <rect x="52" y="76" width="172" height="94" rx="10" fill="#ffffff" stroke="#c7d9f2"/>
     <text class="h" x="68" y="101">centroid selector</text>

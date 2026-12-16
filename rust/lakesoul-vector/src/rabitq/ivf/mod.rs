@@ -272,7 +272,7 @@ impl<'a> KeyFilter<'a> {
         }
     }
 
-    fn permits(self, key: &IndexKey) -> bool {
+    fn permits_bytes(self, key: &[u8]) -> bool {
         match self {
             Self::Allow(keys) => keys.contains(key),
             Self::Exclude(keys) | Self::ExcludeControlled(keys, _) => !keys.contains(key),
@@ -282,9 +282,9 @@ impl<'a> KeyFilter<'a> {
         }
     }
 
-    fn lane_mask(self, ids: &[IndexKey]) -> u32 {
-        ids.iter().enumerate().fold(0, |mask, (lane, key)| {
-            mask | (u32::from(self.permits(key)) << lane)
+    fn lane_mask(self, keys: &ClusterKeys, start: usize, end: usize) -> u32 {
+        (start..end).enumerate().fold(0, |mask, (lane, index)| {
+            mask | (u32::from(self.permits_bytes(keys.key_bytes(index))) << lane)
         })
     }
 }
@@ -350,11 +350,17 @@ impl PreparedClusterMask {
         let mut deny = Vec::new();
         deny.try_reserve_exact(rows.div_ceil(32)).ok()?;
         deny.resize(rows.div_ceil(32), 0u32);
-        for (row, id) in cluster.ids.iter().chain(&cluster.pending_ids).enumerate() {
+        let id_count = cluster.ids.len();
+        for row in 0..rows {
             if row.is_multiple_of(32) && cancelled() {
                 return None;
             }
-            if keys.contains(id) {
+            let denied = if row < id_count {
+                keys.contains(cluster.ids.key_bytes(row))
+            } else {
+                keys.contains(&cluster.pending_ids[row - id_count])
+            };
+            if denied {
                 deny[row / 32] |= 1 << (row % 32);
             }
         }
@@ -971,14 +977,14 @@ impl IvfRabitqIndex {
             return 0;
         }
         self.flush_all_pending();
-        let key_set: HashSet<&IndexKey> = keys.iter().collect();
+        let key_set: HashSet<&[u8]> = keys.iter().map(IndexKey::as_bytes).collect();
         let mut newly_invalid = 0usize;
         for (cid, cluster) in self.clusters.iter_mut().enumerate() {
             let old_mask = &self.invalid_masks[cid];
             let mut valid = Vec::with_capacity(cluster.num_vectors);
-            for (index, key) in cluster.ids.iter().enumerate() {
+            for index in 0..cluster.ids.len() {
                 let was_valid = old_mask.position_is_valid(index);
-                let now_valid = !key_set.contains(key);
+                let now_valid = !key_set.contains(cluster.ids.key_bytes(index));
                 if was_valid && !now_valid {
                     newly_invalid += 1;
                 }
@@ -1055,14 +1061,18 @@ impl IvfRabitqIndex {
         // Find which cluster contains this vector ID
         for (cid, cluster) in self.clusters.iter().enumerate() {
             if let Some(local_idx) =
-                cluster.ids.iter().enumerate().find_map(|(index, id)| {
-                    (id == vector_id
-                        && self
-                            .invalid_masks
-                            .get(cid)
-                            .is_none_or(|mask| mask.position_is_valid(index)))
-                    .then_some(index)
-                })
+                cluster
+                    .ids
+                    .iter_bytes()
+                    .enumerate()
+                    .find_map(|(index, id)| {
+                        (id == vector_id.as_bytes()
+                            && self
+                                .invalid_masks
+                                .get(cid)
+                                .is_none_or(|mask| mask.position_is_valid(index)))
+                        .then_some(index)
+                    })
             {
                 // Found the vector, now reconstruct it
 
@@ -1105,8 +1115,8 @@ impl IvfRabitqIndex {
                 }
 
                 // Step 3: Reconstruct in rotated space
-                let delta = cluster.delta[local_idx];
-                let vl = cluster.vl[local_idx];
+                let delta = cluster.delta.at(local_idx);
+                let vl = cluster.vl.at(local_idx);
                 let mut rotated_reconstructed = vec![0.0f32; self.padded_dim];
                 for i in 0..self.padded_dim {
                     rotated_reconstructed[i] =
@@ -1187,11 +1197,12 @@ impl IvfRabitqIndex {
         // V3: Save ClusterData with unified memory layout
         eprintln!("DEBUG SAVE: Saving {} clusters", self.clusters.len());
         for (i, cluster) in self.clusters.iter().enumerate() {
+            let batch_bytes = cluster.batch_bytes();
             eprintln!(
                 "DEBUG SAVE: Cluster {}: num_vectors={}, batch_data.len()={}",
                 i,
                 cluster.num_vectors,
-                cluster.batch_data.len()
+                batch_bytes.len()
             );
             if cluster.centroid.len() != self.padded_dim {
                 return Err(RabitqError::InvalidPersistence(
@@ -1218,28 +1229,27 @@ impl IvfRabitqIndex {
             write_u64(&mut writer, entry_count, Some(&mut hasher))?;
 
             // Save vector keys (length-prefixed arrow-Row encoded keys)
-            for id in &cluster.ids {
-                let key = id.as_bytes();
+            for index in 0..cluster.ids.len() {
+                let key = cluster.ids.key_bytes(index);
                 write_u64(&mut writer, key.len() as u64, Some(&mut hasher))?;
                 writer.write_all(key)?;
                 hasher.update(key);
             }
 
             // Save batch_data (contiguous memory block)
-            let batch_data_len =
-                u64::try_from(cluster.batch_data.len()).map_err(|_| {
-                    RabitqError::InvalidPersistence(
-                        "batch_data size exceeds persistence limits",
-                    )
-                })?;
+            let batch_data_len = u64::try_from(batch_bytes.len()).map_err(|_| {
+                RabitqError::InvalidPersistence(
+                    "batch_data size exceeds persistence limits",
+                )
+            })?;
 
             // DEBUG: Output cluster info
             // eprintln!("Serializing cluster: num_vectors={}, batch_data.len()={}",
             //           cluster.num_vectors, cluster.batch_data.len());
 
             write_u64(&mut writer, batch_data_len, Some(&mut hasher))?;
-            writer.write_all(&cluster.batch_data)?;
-            hasher.update(&cluster.batch_data);
+            writer.write_all(batch_bytes)?;
+            hasher.update(batch_bytes);
 
             // Save packed ex_codes (C++-style on-demand unpacking)
             eprintln!(
@@ -1265,20 +1275,20 @@ impl IvfRabitqIndex {
             }
 
             // Save ex parameters
-            for &val in &cluster.f_add_ex {
+            for val in cluster.f_add_ex.iter() {
                 write_f32(&mut writer, val, Some(&mut hasher))?;
             }
-            for &val in &cluster.f_rescale_ex {
+            for val in cluster.f_rescale_ex.iter() {
                 write_f32(&mut writer, val, Some(&mut hasher))?;
             }
 
             // Write delta (reconstruction parameters)
-            for &val in &cluster.delta {
+            for val in cluster.delta.iter() {
                 write_f32(&mut writer, val, Some(&mut hasher))?;
             }
 
             // Write vl (reconstruction parameters)
-            for &val in &cluster.vl {
+            for val in cluster.vl.iter() {
                 write_f32(&mut writer, val, Some(&mut hasher))?;
             }
         }
@@ -1486,15 +1496,20 @@ impl IvfRabitqIndex {
             let mut cluster = ClusterData {
                 ex_spans: Vec::new(),
                 centroid,
-                ids_version: vec![0; ids.len()],
-                ids_birth: vec![0; ids.len()],
-                ids,
+                ids_version: crate::rabitq::ivf::cluster::IndexColumn::per_item(
+                    vec![0; ids.len()],
+                ),
+                ids_birth: crate::rabitq::ivf::cluster::IndexColumn::per_item(
+                    vec![0; ids.len()],
+                ),
+                ids: crate::rabitq::ivf::cluster::ClusterKeys::owned(ids),
                 batch_data,
+                mapped_batch: None,
                 ex_codes_packed,
-                f_add_ex,
-                f_rescale_ex,
-                delta,
-                vl,
+                f_add_ex: crate::rabitq::ivf::cluster::F32Column::owned(f_add_ex),
+                f_rescale_ex: crate::rabitq::ivf::cluster::F32Column::owned(f_rescale_ex),
+                delta: crate::rabitq::ivf::cluster::F32Column::owned(delta),
+                vl: crate::rabitq::ivf::cluster::F32Column::owned(vl),
                 num_vectors,
                 padded_dim,
                 ex_bits,
@@ -2022,7 +2037,7 @@ impl IvfRabitqIndex {
             let request_lane_mask = prepared_mask.as_ref().map_or_else(
                 || {
                     filter.map_or(u32::MAX, |filter| {
-                        filter.lane_mask(&cluster.ids[batch_start..batch_end])
+                        filter.lane_mask(&cluster.ids, batch_start, batch_end)
                     })
                 },
                 |mask| !mask.deny[batch_idx],
@@ -2108,7 +2123,7 @@ impl IvfRabitqIndex {
 
                 // Materialize the key only for candidates that survive the
                 // batch mask (the pruned majority never gets copied).
-                let vector_id = cluster.ids[global_idx].clone();
+                let vector_id = cluster.ids.key(global_idx);
 
                 // Use pre-computed values (vectorized above)
                 let ip_x0_qr = ip_x0_qr_values[i];
@@ -2130,8 +2145,8 @@ impl IvfRabitqIndex {
                         query_precomp.binary_scale,
                         query_precomp.kbx_sum_q,
                         g_add,
-                        cluster.f_add_ex[global_idx],
-                        cluster.f_rescale_ex[global_idx],
+                        cluster.f_add_ex.at(global_idx),
+                        cluster.f_rescale_ex.at(global_idx),
                         Some(self.ip_func),
                     );
                 }
@@ -2221,7 +2236,7 @@ impl IvfRabitqIndex {
                 return;
             }
             let permitted = prepared_mask.map_or_else(
-                || filter.is_none_or(|filter| filter.permits(vec_id)),
+                || filter.is_none_or(|filter| filter.permits_bytes(vec_id.as_bytes())),
                 |mask| mask.permits(cluster.num_vectors + row),
             );
             if !permitted {
@@ -2336,13 +2351,13 @@ impl IvfRabitqIndex {
                 cluster.centroid.clone(),
                 self.padded_dim,
                 self.ex_bits,
-                cluster.ids.clone(),
-                cluster.batch_data.clone(),
+                cluster.ids.to_index_keys(),
+                cluster.batch_bytes().to_vec(),
                 cluster.ex_codes_packed.clone(),
-                cluster.f_add_ex.clone(),
-                cluster.f_rescale_ex.clone(),
-                cluster.delta.clone(),
-                cluster.vl.clone(),
+                cluster.f_add_ex.to_vec(),
+                cluster.f_rescale_ex.to_vec(),
+                cluster.delta.to_vec(),
+                cluster.vl.to_vec(),
             );
             let file_size = write_segment(istore, &fname, &seg_data, version).await?;
             entries.push(SegmentEntry {
@@ -2480,7 +2495,7 @@ impl IvfRabitqIndex {
                 .map(|index| {
                     mutation.is_none_or(|state| {
                         state.is_valid(
-                            &cluster.ids[index],
+                            &cluster.ids.key(index),
                             cluster.ids_birth.get(index).copied().unwrap_or(0),
                         )
                     })
@@ -2696,7 +2711,10 @@ impl crate::rabitq::segment::ClusterSegmentData {
             padded_dim,
             ex_bits,
             ids,
+            mapped_ids: None,
+            mapped_scalars: None,
             batch_data,
+            mapped_batch: None,
             ex_codes_packed,
             ex_base: 0,
             ex_stride: 0,
@@ -2753,24 +2771,25 @@ impl ClusterData {
     /// Retire incoming keys from new-only builder buffers. Kept rows are
     /// repacked through the same staging path, leaving a partial tail open.
     fn remove_keys_for_build(&mut self, keys: &HashSet<&IndexKey>) {
+        let key_bytes: HashSet<&[u8]> = keys.iter().map(|key| key.as_bytes()).collect();
         if !self
             .ids
-            .iter()
-            .chain(&self.pending_ids)
-            .chain(&self.build_pending.ids)
-            .any(|id| keys.contains(id))
+            .iter_bytes()
+            .chain(self.pending_ids.iter().map(IndexKey::as_bytes))
+            .chain(self.build_pending.ids.iter().map(IndexKey::as_bytes))
+            .any(|id| key_bytes.contains(id))
         {
             return;
         }
         self.flush_pending();
         let mut kept = Self::new(self.centroid.clone(), self.padded_dim, self.ex_bits);
-        for (index, id) in self.ids.iter().enumerate() {
-            if keys.contains(id) {
+        for index in 0..self.ids.len() {
+            if key_bytes.contains(self.ids.key_bytes(index)) {
                 continue;
             }
             let q = self.reconstruct_packed_vector(index);
             kept.append_packed_for_build(
-                id.clone(),
+                self.ids.key(index),
                 &q.binary_code_packed,
                 &q.ex_code_packed,
                 QuantizedParams {
@@ -2816,6 +2835,7 @@ impl ClusterData {
         if count == 0 {
             return;
         }
+        self.ensure_owned_batch();
         debug_assert!(count <= simd::FASTSCAN_BATCH_SIZE);
         debug_assert_eq!(self.num_vectors % simd::FASTSCAN_BATCH_SIZE, 0);
 
@@ -2919,14 +2939,14 @@ impl ClusterData {
             },
             ex_bits: self.ex_bits as u8,
             dim: padded_dim,
-            delta: self.delta[vec_idx],
-            vl: self.vl[vec_idx],
+            delta: self.delta.at(vec_idx),
+            vl: self.vl.at(vec_idx),
             f_add: self.batch_f_add(batch_idx)[in_batch],
             f_rescale: self.batch_f_rescale(batch_idx)[in_batch],
             f_error: self.batch_f_error(batch_idx)[in_batch],
             residual_norm: 0.0,
-            f_add_ex: self.f_add_ex[vec_idx],
-            f_rescale_ex: self.f_rescale_ex[vec_idx],
+            f_add_ex: self.f_add_ex.at(vec_idx),
+            f_rescale_ex: self.f_rescale_ex.at(vec_idx),
         }
     }
 
@@ -2934,6 +2954,7 @@ impl ClusterData {
     /// repack both in 32-vector batches. Without this, appending a full batch
     /// after a partial flush leaves ids and (batch, slot) positions misaligned.
     fn repack_tail_with_pending(&mut self, tail: usize) {
+        self.ensure_owned_batch();
         let padded_dim = self.padded_dim;
         let dim_bytes = padded_dim / 8;
         let stride = Self::batch_stride(padded_dim);
@@ -2949,7 +2970,7 @@ impl ClusterData {
         self.ids.extend_from_slice(&new_ids);
         let new_versions = std::mem::take(&mut self.pending_ids_version);
         let added = new_versions.len();
-        self.ids_version.extend_from_slice(&new_versions);
+        self.ids_version.extend(new_versions);
         self.ids_birth.extend(std::iter::repeat_n(u64::MAX, added));
 
         self.batch_data
@@ -3038,6 +3059,7 @@ impl ClusterData {
     /// Flush groups of 32 pending vectors into the batch layout, including
     /// any remainder (< 32) padded with zeros.
     fn flush_pending(&mut self) {
+        self.ensure_owned_batch();
         self.flush_build_pending();
         if self.pending_ids.is_empty() {
             return;
@@ -4108,7 +4130,7 @@ mod build_pending_tests {
                     actual.ex_codes_packed, expected.ex_codes_packed,
                     "bits={total_bits} metric={metric:?}"
                 );
-                let bits = |values: &[f32]| {
+                let bits = |values: &F32Column| {
                     values.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
                 };
                 assert_eq!(bits(&actual.f_add_ex), bits(&expected.f_add_ex));
@@ -4250,7 +4272,7 @@ mod build_pending_tests {
                     assert_eq!(got.batch_data, want.batch_data, "{context}");
                     assert_eq!(got.ex_codes_packed, want.ex_codes_packed, "{context}");
                     let bits =
-                        |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                        |v: &F32Column| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
                     assert_eq!(bits(&got.f_add_ex), bits(&want.f_add_ex), "{context}");
                     assert_eq!(
                         bits(&got.f_rescale_ex),

@@ -217,14 +217,14 @@ pub fn register_s3_object_store_with_cache(
 /// If no region is provided, default to us-east-1.
 /// Bucket name would be retrieved from file names.
 /// Currently only one s3 object store with one bucket is supported.
-/// With `LAKESOUL_CACHE` set, reads go through the process-wide local disk
-/// cache (`LAKESOUL_CACHE_SIZE`, `LAKESOUL_CACHE_PATH`).
+/// With a truthy `LAKESOUL_CACHE`, reads go through the process-wide data-page
+/// disk cache (`LAKESOUL_CACHE_SIZE`, rooted at `<LAKESOUL_CACHE_PATH>/pages`).
 pub fn register_s3_object_store(
     url: &Url,
     config: &LakeSoulIOConfig,
     runtime: &RuntimeEnv,
 ) -> Result<()> {
-    if std::env::var("LAKESOUL_CACHE").is_ok() {
+    if lakesoul_vector::cache_config::config().page_cache_enabled() {
         return register_s3_object_store_with_cache(
             url,
             config,

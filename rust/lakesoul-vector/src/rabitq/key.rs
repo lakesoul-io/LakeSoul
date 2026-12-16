@@ -8,6 +8,9 @@
 //! primary-key locator uses for its per-file key indexes, so a key returned
 //! by a search can be looked up there without decoding.
 
+use std::borrow::Borrow;
+use std::hash::{Hash, Hasher};
+
 use smallvec::SmallVec;
 
 /// Inline capacity: a single 8-byte integer field (null mask + payload) and
@@ -15,8 +18,20 @@ use smallvec::SmallVec;
 const INLINE_KEY_BYTES: usize = 16;
 
 /// An external vector key: an opaque, variable-length byte string.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Default, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, Debug, Default, PartialOrd, Ord)]
 pub struct IndexKey(SmallVec<[u8; INLINE_KEY_BYTES]>);
+
+impl Hash for IndexKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
+    }
+}
+
+impl Borrow<[u8]> for IndexKey {
+    fn borrow(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
 
 impl IndexKey {
     /// Wrap raw key bytes.

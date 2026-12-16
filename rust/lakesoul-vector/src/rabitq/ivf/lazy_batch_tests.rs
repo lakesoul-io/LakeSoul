@@ -190,7 +190,7 @@ async fn lazy_cache_identity_includes_store_and_commit() {
     let (first_index, queries) = fixture(Metric::L2, 3, 64);
     let mut second_index = first_index.clone();
     for cluster in &mut second_index.clusters {
-        for key in &mut cluster.ids {
+        for key in cluster.ids.ensure_owned() {
             let bytes: [u8; 8] = key.as_bytes().try_into().unwrap();
             *key = IndexKey::new((u64::from_le_bytes(bytes) + 10000).to_le_bytes());
         }
@@ -563,7 +563,7 @@ async fn prepared_lazy_cancel_retry_and_store_commit_tail_identity_are_isolated(
     let (header, segments) = persist(Arc::clone(&first_store), &prefix, &index).await;
     let mut second_index = index.clone();
     for cluster in &mut second_index.clusters {
-        for id in &mut cluster.ids {
+        for id in cluster.ids.ensure_owned() {
             *id = IndexKey::new(
                 (u64::from_le_bytes(id.as_bytes().try_into().unwrap()) + 10_000)
                     .to_le_bytes(),

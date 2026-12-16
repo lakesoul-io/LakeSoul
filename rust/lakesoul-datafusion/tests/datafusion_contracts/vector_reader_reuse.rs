@@ -119,7 +119,6 @@ fn updated_table_sql_reuses_locator_namespace() {
                 command
                     .env(CHILD, root.path())
                     .env("LAKESOUL_CACHE", "1")
-                    .env("LAKESOUL_VECTOR_CACHE", "1")
                     .env("LAKESOUL_VECTOR_SNAPSHOT_CACHE", "1")
                     .env("LAKESOUL_VECTOR_INDEX_ONLY", "1")
                     .env("LAKESOUL_CACHE_SIZE", "64MiB")

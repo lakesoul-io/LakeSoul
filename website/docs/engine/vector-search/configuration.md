@@ -164,33 +164,37 @@ The vector cache is **in-process** and has three layers:
 
 ```text
 L1 Memory (in-process)
-  ├─ cluster cache (only loads probed clusters, decoded on demand)
-  ├─ snapshot (DataFusion query snapshot)
-  └─ decoded block (exact candidate blocks)
+  ├─ cluster metadata cache (centroid, per-batch f32 params, small key offset tables)
+  └─ snapshot (DataFusion query snapshot)
 
-L2 Local SSD
-  └─ index segment cache (IndexSsdCache: immutable v2 segment / mutation files,
-      core resident after mmap + zero-copy ex; LAKESOUL_INDEX_SSD_BYTES, default 1GiB)
+L2 Local SSD (all under LAKESOUL_CACHE_PATH)
+  ├─ index-cache/ — vector segment cache (SegmentByteCache: immutable v2 segment /
+  │    mutation files, mmap views for binary codes / keys / scalar columns / ex;
+  │    LAKESOUL_INDEX_SSD_BYTES, default 1GiB) + PK locator mmap indexes
+  ├─ blocks/ — generic decoded-block cache (mmap'd through page cache)
+  └─ pages/ — data-page cache (LAKESOUL_CACHE / LAKESOUL_CACHE_SIZE)
 
 L3 Object Storage (source of truth)
   └─ data files + _vector_index/...
 ```
 
-Clusters are always loaded on demand: the old eager mode and the `LAKESOUL_VECTOR_LAZY_INDEX` switch have been removed.
+Clusters are always loaded on demand; there is no eager mode.
 
 L1 / L2 only affect speed; object storage is the only source of truth. The cache key includes the identity of the actual `ObjectStore` (display form + storage options): same-named paths under different buckets/endpoints never reuse PK locators, decoded blocks, parsed vector shards or index segment cache contents, so data from one store is never mistaken for the same index.
 
 ### Lifecycle
 
 - **Within the same process**, a rebuilt cache instance still hits local files already written: the cache identity (including the process nonce) stays stable during one `ObjectStore` allocation;
-- **After a process restart the index segment cache (L2) is rebuilt from scratch**: the old directory contents are only lazily scanned on first access, adopted/evicted by mtime and the current budget, and then rebuilt on demand;
+- **After a process restart the index segment cache (L2) is adopted from disk**: files left by an earlier process are validated on first access, adopted into the LRU, and trimmed to the current budget by modification time; only missing or invalid segments are rebuilt from object storage;
 - Practical effect: hot queries within the same process hit L1/L2; the first query after a cold start still has to load index segments or candidate blocks from object storage.
 
 ### Relationship with the general page cache
 
-Index segments under `_vector_index/` are immutable objects that each cold shard reads only once, so index segment reads **bypass the general read-through page cache** (going directly to the inner store), avoiding the extra overhead of "one HEAD + one local page write" and avoiding squeezing the general DiskCache capacity; local persistent caching of index segments is handled by the L2 index segment cache (`LAKESOUL_INDEX_SSD_BYTES`).
+Index segments under `_vector_index/` are immutable objects that each cold shard reads only once, so index segment reads **bypass the data-page read-through cache** (going directly to the inner store), avoiding the extra overhead of "one HEAD + one local page write" and avoiding squeezing the data-page cache capacity; local persistent caching of index segments is handled by the shared index disk cache (`LAKESOUL_INDEX_SSD_BYTES`, under `<LAKESOUL_CACHE_PATH>/index-cache`).
 
-Candidate-row reads on the exact path also bypass the read-through page cache: candidate rows issue many one-off small range reads through a raw store alias (avoiding per-read page cache accounting and duplicate caching), and the decoded candidate blocks enter the decoded-block cache — L1 is a separate block cache (`LAKESOUL_VECTOR_BLOCK_CACHE_BYTES`, about 30% of L1 by default); decoded blocks share the general DiskCache with data pages (`LAKESOUL_CACHE_SIZE`, with an independent `vector-blocks/...` key space, enabled after setting `LAKESOUL_CACHE`), not the index segment cache. So when the exact working set is large, reserve enough `LAKESOUL_CACHE_SIZE` for blocks, otherwise they will evict each other with data pages.
+The same shared index disk cache also holds the PK locator's mmapped key indexes (`<root>/index-cache/pk`): they are immutable derived index files, share the `LAKESOUL_INDEX_SSD_BYTES` byte budget and LRU with vector segments, and are independent of `LAKESOUL_CACHE` (which only controls the data-page cache).
+
+Candidate-row reads on the exact path also bypass the data-page page cache: candidate rows issue many one-off small range reads through a raw store alias (avoiding per-read page cache accounting and duplicate caching), and decoded candidate blocks go into the generic disk-backed decoded-block cache under `<LAKESOUL_CACHE_PATH>/blocks` (keyed by store namespace, data-file identity, column/field and block layout). A hit mmaps the block through the kernel page cache instead of copying it into an anonymous heap LRU; the mapping lasts only for the query. Its capacity defaults to 10% of the internal adaptive budget and can be overridden with `LAKESOUL_VECTOR_BLOCK_CACHE_BYTES`; it is independent of `LAKESOUL_CACHE_SIZE` (data pages). Explicit `LAKESOUL_CACHE=0` disables every disk tier, including decoded blocks and the vector index cache.
 
 ## Runtime configuration
 
@@ -200,41 +204,35 @@ These must be set **before** `import lakesoul` (configuration is parsed once at 
 
 | Variable | Default | Effect |
 |---|---|---|
-| `LAKESOUL_VECTOR_CACHE` | on | Master switch for the vector cache; `0` / `false` disables L1 and the L2 index segment cache (index-only gets slower, exact falls back to the reader) |
-| `LAKESOUL_VECTOR_MEMORY_BYTES` | adaptive when unset (~40% of machine memory, clamped to 1–32 GiB) | Total L1 budget, split internally across cluster / snapshot / block |
-| `LAKESOUL_CACHE` | unset | Enables the local-disk cache (read-through page cache, decoded-block L2, PK locator cache); any value enables it, and capacity is determined by `LAKESOUL_CACHE_SIZE`. The decoded-block L2 of the exact path and the native batch exact fast path depend on it |
-| `LAKESOUL_CACHE_PATH` | `lakesoul_cache_dir` | Root directory of the general DiskCache (data pages, PK index, decoded blocks); not the vector L2 |
-| `LAKESOUL_CACHE_SIZE` | `1GiB` (when `LAKESOUL_CACHE` is enabled) | Capacity of the general DiskCache; `0` disables it |
-| `LAKESOUL_INDEX_SSD_BYTES` | `1GiB` (when the vector cache is on; `0` disables) | **Capacity of the vector L2 index segment cache**; its directory and budget are independent of the general DiskCache |
-| `LAKESOUL_INDEX_SSD_DIR` | `<LAKESOUL_CACHE_PATH>/index-cache` | Directory of `IndexSsdCache` |
+| `LAKESOUL_CACHE` | unset | Disk cache switch. Unset: data-page cache off, vector index/decoded-block disk caches use their budgets. Truthy (`1`/`true`/`on`/other non-empty): data-page cache on as well. `0` / `false` / `off`: disable **all** disk tiers (pages, index-cache, blocks), including vector segment and decoded-block caches |
+| `LAKESOUL_CACHE_PATH` | `lakesoul_cache_dir` | Unified local disk cache root: data pages in `<root>/pages`; immutable index/derived files (vector segments, PK locator indexes) in `<root>/index-cache`; decoded blocks in `<root>/blocks` |
+| `LAKESOUL_CACHE_SIZE` | `1GiB` (when the data-page tier is enabled) | Capacity of the data-page DiskCache only; `0` disables the data-page tier |
+| `LAKESOUL_INDEX_SSD_BYTES` | `1GiB` | **Capacity of the shared index/derived disk cache**: vector L2 index segments and PK locator mmap indexes; `0` disables it; independent of the data-page cache |
 
-The vector L2 (index segment cache) defaults to **1 GiB** when the vector cache is on; use `LAKESOUL_INDEX_SSD_BYTES` to adjust it or set `0` to disable it. The general DiskCache is disabled by default: set `LAKESOUL_CACHE` (e.g. `LAKESOUL_CACHE=1`) to enable caching of data pages/PK/decoded blocks, with capacity controlled by `LAKESOUL_CACHE_SIZE`.
+The vector L2 (index segment cache) defaults to **1 GiB**; use `LAKESOUL_INDEX_SSD_BYTES` to adjust it or set `0` to disable it. The data-page DiskCache is disabled when `LAKESOUL_CACHE` is unset; set `LAKESOUL_CACHE=1` to enable it, with capacity controlled by `LAKESOUL_CACHE_SIZE`. Decoded exact-rerank blocks use the separate disk-backed decoded-block cache (`<root>/blocks`, default 10% of the internal adaptive budget, or `LAKESOUL_VECTOR_BLOCK_CACHE_BYTES`).
 
 ```bash
-export LAKESOUL_VECTOR_CACHE=1
-export LAKESOUL_VECTOR_MEMORY_BYTES=8GiB
 export LAKESOUL_CACHE=1
 export LAKESOUL_CACHE_PATH=/data/lakesoul/cache
 export LAKESOUL_CACHE_SIZE=100GiB
 
-# Optional: independent persistent cache for index files
+# Optional: independent persistent cache for index files (vector segments + PK indexes)
 export LAKESOUL_INDEX_SSD_BYTES=20GiB
-export LAKESOUL_INDEX_SSD_DIR=/data/lakesoul/index-cache
 ```
 
-### L1 internal budgets
+### Internal memory budgets
 
-When using the unified `LAKESOUL_VECTOR_CACHE` / `LAKESOUL_VECTOR_MEMORY_BYTES` configuration surface, the L1 budget is roughly split as follows:
+There is no public vector-memory environment variable. In-memory cache metadata and the default query admission budget use an internal adaptive budget: **40% of the machine/cgroup memory limit, clamped to 1–32 GiB**. It is split as follows:
 
 ```text
-LAKESOUL_VECTOR_MEMORY_BYTES
-  ├─ cluster cache          ~60%
-  ├─ decoded block cache    ~30% (when exact is active)
-  ├─ snapshot               ~10% (clamped to 64MiB–512MiB)
-  └─ query / Arrow          remaining
+internal adaptive budget
+  ├─ cluster metadata budget  ~90%   (overridable via LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES)
+  ├─ snapshot budget          ~90%   (shares cluster shard Arcs; overridable via LAKESOUL_VECTOR_SNAPSHOT_CACHE_BYTES)
+  ├─ decoded-block disk budget ~10%  (disk capacity under <root>/blocks; overridable via LAKESOUL_VECTOR_BLOCK_CACHE_BYTES)
+  └─ query work              controlled separately by LAKESOUL_VECTOR_QUERY_BUDGET_BYTES (default: internal adaptive budget)
 ```
 
-Older deployments (which only set the legacy variables and do not use the unified configuration surface) keep the historical defaults: 512 MiB of parsed indexes, 512 MiB of snapshots, 256 MiB of block cache.
+Large decoded segment data (binary codes, keys, scalar columns, ex payload) lives in the mmap/page cache and is not anonymous heap; the cluster budget mostly bounds remaining metadata and the number of retained mappings. Explicit `LAKESOUL_CACHE=0` disables all disk tiers and zeroes the cache budgets, while the query working-set budget remains available.
 
 ### Vector block tuning (expert parameters)
 
@@ -242,22 +240,22 @@ The exact path decodes candidate rows block by block (not a whole-file payload).
 
 | Variable | Default | Notes |
 |---|---|---|
-| `LAKESOUL_VECTOR_BLOCK_BYTES` | `256KiB` | Target block size in bytes; the block row count is derived from the row width |
-| `LAKESOUL_VECTOR_BLOCK_ROWS` | derived | Set the number of rows per block directly (overrides the byte-derived result) |
-| `LAKESOUL_VECTOR_BLOCK_CACHE_BYTES` | ~30% of the L1 budget | L1 decoded-block cache capacity |
+| `LAKESOUL_VECTOR_BLOCK_BYTES` | unset (fixed 256 rows) | When set, target block size in bytes; the block row count is derived from the row width |
+| `LAKESOUL_VECTOR_BLOCK_ROWS` | 256 | Set the number of rows per block directly (overrides byte-derived result) |
+| `LAKESOUL_VECTOR_BLOCK_CACHE_BYTES` | 10% of the internal adaptive budget | Disk-backed decoded-block cache capacity (bytes under `<LAKESOUL_CACHE_PATH>/blocks`, read via mmap/page cache) |
 | `LAKESOUL_VECTOR_BLOCK_SOURCE_CACHE` | on | Whether to reuse an already-open `VectorBlockSource`; `0` disables |
-| `LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES` | ~60% of the L1 budget | L1 cluster cache capacity |
-| `LAKESOUL_VECTOR_SNAPSHOT_CACHE_BYTES` | ~10% of the L1 budget | L1 snapshot cache capacity |
+| `LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES` | 90% of the internal adaptive budget | Cluster metadata cache capacity |
+| `LAKESOUL_VECTOR_SNAPSHOT_CACHE_BYTES` | 90% of the internal adaptive budget | Snapshot cache capacity |
 
 ### Storage format and layout
 
 The vector index has exactly one production format and no experimental layout switches:
 
 - New indexes always write **v2 segments**: the core region (header, centroid, ids, batch data, scalars) comes first, the ex payload has a fixed stride, and there are per-vector CRCs, a core CRC and a fixed trailer;
-- For a cluster with a single segment whose segment file is in the local L2, L1 keeps only the core resident and slices candidate ex data from the mmap with zero copy;
+- For a cluster with a single segment whose file is in the local L2, FastScan binary codes, key bytes, the four f32 scalar columns and candidate ex data are sliced zero-copy from the mmap; keys use a 4-byte offset table, scalar columns read unaligned little-endian f32, and only small per-batch FastScan f32 params are copied to an aligned buffer; version/birth use uniform scalars;
 - Clusters with multiple segments (base + delta), or clusters whose files are not in L2, decode the whole segment residently (a single read); correctness does not depend on the cache.
 
-The local index cache is configured with `LAKESOUL_INDEX_SSD_BYTES`: **1GiB** by default under the unified vector cache surface; set it explicitly to `0` to disable it (the legacy configuration surface keeps the opt-in semantics). When enabled, hot indexes use the zero-copy layout; when not enabled, all clusters are loaded residently. `LAKESOUL_VECTOR_SEARCH_PROFILE` still prints batch diagnostics to stderr (`[batch-refine]`, `[ex-split]`).
+The local index cache is configured with `LAKESOUL_INDEX_SSD_BYTES`: **1GiB** by default; set it explicitly to `0` to disable it. The cache lives at `<LAKESOUL_CACHE_PATH>/index-cache` and its budget is shared with PK locator indexes. When enabled, hot indexes use the zero-copy layout; when not enabled, all clusters are loaded residently. `LAKESOUL_VECTOR_SEARCH_PROFILE` still prints batch diagnostics to stderr (`[batch-refine]`, `[ex-split]`).
 
 ### Metadata freshness
 
@@ -307,8 +305,7 @@ The pgwire `ivfflat.probes` is a connection-local setting, default 64; `0` is re
 ## Cache cleanup and FAQ
 
 ```bash
-rm -rf "$LAKESOUL_CACHE_PATH"      # general DiskCache, decoded blocks, PK index
-rm -rf "$LAKESOUL_INDEX_SSD_DIR"   # vector L2: index segment cache
+rm -rf "$LAKESOUL_CACHE_PATH"      # unified root: pages/ (data pages), index-cache/ (vector segments + PK indexes), blocks/ (decoded blocks)
 ```
 
 There is no separate payload directory (the exact path no longer generates whole-file payloads).
@@ -317,9 +314,9 @@ There is no separate payload directory (the exact path no longer generates whole
 |---|---|---|
 | First query is slow | index / blocks not cached | warm up (run one search first), configure `LAKESOUL_INDEX_SSD_BYTES` |
 | index-only is slow after restart | index not in L2 | enable `LAKESOUL_INDEX_SSD_BYTES` |
-| exact is repeatedly slow | L2 too small or not configured | increase `LAKESOUL_CACHE_SIZE` |
-| exact falls back to the plain reader | no L2 or cache disabled | enable `LAKESOUL_CACHE_SIZE` |
+| exact is repeatedly slow | decoded-block cache too small or not configured | increase `LAKESOUL_VECTOR_BLOCK_CACHE_BYTES` |
+| exact falls back to the plain reader | all disk caches disabled or decoded-block budget zero | unset `LAKESOUL_CACHE=0` and ensure a positive block budget |
 | cache configuration has no effect | set after `import lakesoul` | restart the process and set it before import |
-| `IndexSsd` has no effect | only `LAKESOUL_CACHE_SIZE` was set | explicitly set `LAKESOUL_INDEX_SSD_BYTES` |
+| vector L2 or PK index has no effect | index disk cache disabled | set `LAKESOUL_INDEX_SSD_BYTES` to a positive size |
 | low recall | `nprobe` / `total_bits` too small | increase the parameters or rebuild the index |
 | slow writes | every small batch triggers a **text** index build (vector indexes are off the write path) | set `auto_build_vector_index=False` for text and build once after batching; vector indexes are left to the worker |

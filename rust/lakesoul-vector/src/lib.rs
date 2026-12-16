@@ -11,6 +11,7 @@ pub mod cache_config;
 pub mod compaction;
 pub mod config;
 pub mod estimate;
+pub mod index_disk;
 pub mod rabitq;
 /// Catalog publication of vector commits (requires the `catalog` feature).
 #[cfg(feature = "catalog")]

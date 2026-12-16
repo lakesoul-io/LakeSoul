@@ -1,0 +1,397 @@
+// SPDX-FileCopyrightText: Copyright 2026 LakeSoul Contributors
+//
+// SPDX-License-Identifier: Apache-2.0
+
+//! Shared local disk cache for immutable derived index files.
+//!
+//! Vector index segments and PK locator mmap indexes are both immutable
+//! derived artifacts: they can be rebuilt from the source data, are read with
+//! `mmap` (or `pread` when small), and must not be evicted by ordinary data
+//! page scans.  This module owns their shared directory and byte budget
+//! (`LAKESOUL_INDEX_SSD_BYTES`) with a process-wide LRU.
+//!
+//! Files are addressed by path; callers choose a namespace and a stable key
+//! and validate the file contents on open (segment magic/key or index
+//! header/fingerprints).  Eviction unlinks files: open descriptors and
+//! existing mappings remain valid on Unix, so a query that already opened an
+//! entry is never invalidated underneath itself.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::Mutex;
+use uuid::Uuid;
+
+pub const SEGMENTS_NAMESPACE: &str = "segments";
+pub const PK_NAMESPACE: &str = "pk";
+
+struct State {
+    entries: HashMap<PathBuf, u64>,
+    order: VecDeque<PathBuf>,
+    used: u64,
+    capacity: u64,
+    root: Option<PathBuf>,
+    /// Namespace directories already created under `root`.
+    dirs: HashMap<String, PathBuf>,
+}
+
+pub struct IndexDiskCache {
+    state: Mutex<State>,
+}
+
+impl IndexDiskCache {
+    pub fn new(capacity: u64, root: PathBuf) -> Self {
+        let root = if capacity == 0 {
+            None
+        } else {
+            match std::fs::create_dir_all(&root) {
+                Ok(()) => {
+                    prune_root(&root, capacity);
+                    Some(root)
+                }
+                Err(_) => None,
+            }
+        };
+        let capacity = if root.is_some() { capacity } else { 0 };
+        Self {
+            state: Mutex::new(State {
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                used: 0,
+                capacity,
+                root,
+                dirs: HashMap::new(),
+            }),
+        }
+    }
+
+    pub fn capacity(&self) -> u64 {
+        self.state.lock().capacity
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.state.lock().capacity > 0
+    }
+
+    pub fn used_bytes(&self) -> u64 {
+        self.state.lock().used
+    }
+
+    /// Tracked byte usage of one namespace directory (e.g. `segments` or `pk`).
+    pub fn used_bytes_in(&self, namespace: &str) -> u64 {
+        let state = self.state.lock();
+        state
+            .entries
+            .iter()
+            .filter(|(path, _)| {
+                path.parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|name| name.to_str())
+                    == Some(namespace)
+            })
+            .map(|(_, size)| *size)
+            .sum()
+    }
+
+    pub fn len(&self) -> usize {
+        self.state.lock().entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn namespace_dir(state: &mut State, namespace: &str) -> Option<PathBuf> {
+        if let Some(dir) = state.dirs.get(namespace) {
+            return Some(dir.clone());
+        }
+        let root = state.root.as_ref()?;
+        let dir = root.join(namespace);
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            tracing::debug!(
+                "failed to create index cache dir {}: {error}",
+                dir.display()
+            );
+            return None;
+        }
+        state.dirs.insert(namespace.to_string(), dir.clone());
+        Some(dir)
+    }
+
+    /// Stable path for one immutable cache entry.
+    fn path_for_state(
+        state: &mut State,
+        namespace: &str,
+        key: &str,
+        extension: &str,
+    ) -> Option<PathBuf> {
+        let dir = Self::namespace_dir(state, namespace)?;
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in key.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        Some(dir.join(format!("{hash:016x}.{extension}")))
+    }
+
+    pub fn path_for(
+        &self,
+        namespace: &str,
+        key: &str,
+        extension: &str,
+    ) -> Option<PathBuf> {
+        let mut state = self.state.lock();
+        Self::path_for_state(&mut state, namespace, key, extension)
+    }
+
+    pub fn temporary_path(&self, namespace: &str) -> Option<PathBuf> {
+        let mut state = self.state.lock();
+        let dir = Self::namespace_dir(&mut state, namespace)?;
+        Some(dir.join(format!("{}.tmp", Uuid::new_v4())))
+    }
+
+    /// Look up a resident entry and mark it recently used.
+    pub fn lookup(&self, path: &Path) -> Option<u64> {
+        let mut state = self.state.lock();
+        let size = *state.entries.get(path)?;
+        touch(&mut state, path);
+        Some(size)
+    }
+
+    /// Adopt an existing file into the LRU on first access after restart.
+    pub fn adopt(&self, path: &Path) -> Option<u64> {
+        {
+            let mut state = self.state.lock();
+            if let Some(size) = state.entries.get(path).copied() {
+                touch(&mut state, path);
+                return Some(size);
+            }
+        }
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() == 0 {
+            return None;
+        }
+        let size = meta.len();
+        let mut state = self.state.lock();
+        if state.entries.contains_key(path) {
+            touch(&mut state, path);
+            return state.entries.get(path).copied();
+        }
+        if !Self::insert_locked(&mut state, path.to_path_buf(), size) {
+            return None;
+        }
+        Some(size)
+    }
+
+    /// Insert or refresh a complete file that already exists at `path`.
+    /// Returns false when the entry is not cacheable (disabled, empty, or
+    /// larger than the whole budget).
+    pub fn insert(&self, path: PathBuf, size: u64) -> bool {
+        let mut state = self.state.lock();
+        Self::insert_locked(&mut state, path, size)
+    }
+
+    fn insert_locked(state: &mut State, path: PathBuf, size: u64) -> bool {
+        if state.capacity == 0 || size == 0 || size > state.capacity {
+            let _ = std::fs::remove_file(&path);
+            return false;
+        }
+        if let Some(old_size) = state.entries.remove(&path) {
+            state.used = state.used.saturating_sub(old_size);
+            remove_from_order(&mut state.order, &path);
+        }
+        while state.used + size > state.capacity {
+            let Some(oldest) = state.order.pop_front() else {
+                break;
+            };
+            if let Some(old_size) = state.entries.remove(&oldest) {
+                state.used = state.used.saturating_sub(old_size);
+                let _ = std::fs::remove_file(&oldest);
+            }
+        }
+        state.entries.insert(path.clone(), size);
+        state.used = state.used.saturating_add(size);
+        state.order.push_back(path);
+        true
+    }
+
+    /// Forget an entry and unlink its backing file.
+    pub fn invalidate(&self, path: &Path) -> Option<u64> {
+        let mut state = self.state.lock();
+        let old = state.entries.remove(path);
+        if let Some(old) = old {
+            state.used = state.used.saturating_sub(old);
+            remove_from_order(&mut state.order, path);
+        }
+        let _ = std::fs::remove_file(path);
+        old
+    }
+}
+
+fn touch(state: &mut State, path: &Path) {
+    remove_from_order(&mut state.order, path);
+    state.order.push_back(path.to_path_buf());
+}
+
+fn remove_from_order(order: &mut VecDeque<PathBuf>, path: &Path) {
+    if let Some(position) = order.iter().position(|candidate| candidate == path) {
+        order.remove(position);
+    }
+}
+
+/// Global shared index disk cache configured by `LAKESOUL_INDEX_SSD_BYTES`
+/// and rooted at `<LAKESOUL_CACHE_PATH>/index-cache`.
+pub fn global() -> &'static Arc<IndexDiskCache> {
+    static GLOBAL: OnceLock<Arc<IndexDiskCache>> = OnceLock::new();
+    GLOBAL.get_or_init(|| {
+        let config = crate::cache_config::config();
+        Arc::new(IndexDiskCache::new(
+            config.index_disk_bytes() as u64,
+            PathBuf::from(config.index_ssd_path()),
+        ))
+    })
+}
+
+/// Whether the shared index disk cache is enabled.
+pub fn enabled() -> bool {
+    crate::cache_config::config().index_disk_bytes() > 0
+}
+
+/// Delete files under `root` until their total size fits `capacity`, and
+/// discard leftover temporary files from interrupted writes.
+fn prune_root(root: &Path, capacity: u64) {
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    collect_files(root, &mut files, &mut total);
+    if total > capacity {
+        files.sort_by_key(|(_, _, modified)| *modified);
+        for (path, size, _) in files {
+            if total <= capacity {
+                break;
+            }
+            let _ = std::fs::remove_file(&path);
+            total = total.saturating_sub(size);
+        }
+    }
+}
+
+fn collect_files(
+    dir: &Path,
+    files: &mut Vec<(PathBuf, u64, std::time::SystemTime)>,
+    total: &mut u64,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_files(&path, files, total);
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        if path.extension().is_some_and(|ext| ext == "tmp") {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let size = meta.len();
+        if size == 0 {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        *total = total.saturating_add(size);
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        files.push((path, size, modified));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lru_evicts_oldest_and_unlinks_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = IndexDiskCache::new(30, dir.path().to_path_buf());
+        let mut paths = Vec::new();
+        for index in 0..3 {
+            let path = cache
+                .path_for(SEGMENTS_NAMESPACE, &format!("k{index}"), "seg")
+                .unwrap();
+            std::fs::write(&path, [index as u8; 10]).unwrap();
+            assert!(cache.insert(path.clone(), 10));
+            paths.push(path);
+        }
+        assert_eq!(cache.used_bytes(), 30);
+        // Touch the oldest entry so the second becomes the LRU victim.
+        assert_eq!(cache.lookup(&paths[0]), Some(10));
+        let path = cache.path_for(SEGMENTS_NAMESPACE, "k3", "seg").unwrap();
+        std::fs::write(&path, [3u8; 10]).unwrap();
+        assert!(cache.insert(path.clone(), 10));
+        assert_eq!(cache.used_bytes(), 30);
+        assert!(cache.lookup(&paths[0]).is_some());
+        assert!(cache.lookup(&paths[1]).is_none());
+        assert!(!paths[1].exists());
+        assert!(cache.lookup(&paths[2]).is_some());
+        assert!(cache.lookup(&path).is_some());
+    }
+
+    #[test]
+    fn adopt_restores_existing_files_within_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("segments").join("existing.seg");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, [1u8; 16]).unwrap();
+        let cache = IndexDiskCache::new(64, dir.path().to_path_buf());
+        assert_eq!(cache.adopt(&path), Some(16));
+        assert_eq!(cache.lookup(&path), Some(16));
+        // A file over the whole budget is not adopted.
+        let huge = dir.path().join("segments").join("huge.seg");
+        std::fs::write(&huge, [2u8; 128]).unwrap();
+        assert_eq!(cache.adopt(&huge), None);
+    }
+
+    #[test]
+    fn namespaces_share_one_budget_and_report_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = IndexDiskCache::new(20, dir.path().to_path_buf());
+        let seg = cache
+            .path_for(SEGMENTS_NAMESPACE, "segment-key", "seg")
+            .unwrap();
+        let pk1 = cache.path_for(PK_NAMESPACE, "pk-key-1", "idx").unwrap();
+        std::fs::write(&seg, [1u8; 10]).unwrap();
+        std::fs::write(&pk1, [2u8; 10]).unwrap();
+        assert!(cache.insert(seg.clone(), 10));
+        assert!(cache.insert(pk1.clone(), 10));
+        assert_eq!(cache.used_bytes(), 20);
+        assert_eq!(cache.used_bytes_in(SEGMENTS_NAMESPACE), 10);
+        assert_eq!(cache.used_bytes_in(PK_NAMESPACE), 10);
+        // Touch the segment so the PK entry becomes the shared LRU victim.
+        assert!(cache.lookup(&seg).is_some());
+        let pk2 = cache.path_for(PK_NAMESPACE, "pk-key-2", "idx").unwrap();
+        std::fs::write(&pk2, [3u8; 10]).unwrap();
+        assert!(cache.insert(pk2.clone(), 10));
+        assert!(!pk1.exists());
+        assert_eq!(cache.used_bytes_in(SEGMENTS_NAMESPACE), 10);
+        assert_eq!(cache.used_bytes_in(PK_NAMESPACE), 10);
+        assert_eq!(cache.used_bytes(), 20);
+    }
+
+    #[test]
+    fn disabled_cache_has_no_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = IndexDiskCache::new(0, dir.path().to_path_buf());
+        assert!(!cache.enabled());
+        assert!(cache.path_for(SEGMENTS_NAMESPACE, "key", "seg").is_none());
+        assert!(cache.temporary_path(PK_NAMESPACE).is_none());
+    }
+}

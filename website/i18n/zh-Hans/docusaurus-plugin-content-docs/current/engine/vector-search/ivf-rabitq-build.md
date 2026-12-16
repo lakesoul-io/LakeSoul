@@ -76,8 +76,8 @@ flush_pending：生成不可变 segment（SEGV2 格式，v2 段支持 core 常�
 
 - **分片并行**：shard 之间互相独立，构建器可以按 shard 并行（Python 侧由 worker/daemon 决定并行度；`build_vector_index` 默认按分区和 bucket 展开）；
 - **单 shard 内部流式处理**：采样、rotate、GEMM、quantise 都按块处理，内存占用与 shard 大小基本无关；
-- **内存预算**：进程级向量内存由 `LAKESOUL_VECTOR_MEMORY_BYTES`（默认依部署配置）约束；查询侧还有独立的 query memory budget 与 L1/L2 缓存预算，构建和查询共享同一进程时建议给构建留出余量；
-- **v2 段布局**减少常驻内存：查询时每个簇只常驻 core，ex 字节按需读取；这对 GIST/Deep 这类大 dim 数据集尤其重要。
+- **内存预算**：查询准入默认使用内部自适应预算（机器/cgroup 内存 40%，1–32 GiB），可用 `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` 覆盖；没有公开的向量内存环境变量。构建内存属于调用方 DataFusion session/worker 配置；构建和查询共享同一进程时建议给构建留出余量；
+- **v2 段布局**减少常驻内存：缓存的单 segment 簇通过 mmap 访问 binary codes、keys、标量列与 ex payload，仅复制少量每批 FastScan f32 参数；多 segment 或未命中缓存的簇走 resident 解码。这对 GIST/Deep 这类大 dim 数据集尤其重要。
 
 ## 4. 构建入口与触发方式
 
@@ -93,7 +93,7 @@ flush_pending：生成不可变 segment（SEGV2 格式，v2 段支持 core 常�
 ## 5. 构建优化清单（按收益排序）
 
 1. **流式 + 分块 GEMM**：避免 `n × nlist` 距离矩阵，内存与 shard 大小解耦；
-2. **v2 段 core/ex 分离**：查询常驻内存只保留 core，ex 按需读，降低 L1 压力；
+2. **v2 段 core/ex 分离**：缓存的单 segment 簇通过 mmap 访问 binary codes、keys、标量列与 ex，堆内只保留小型元数据/参数，降低 L1 压力；
 3. **确定性采样与固定种子**：构建结果可复现，重建/回滚可对比；
 4. **shard 并行**：4 个 hash bucket 天然四路并行，构建时间近似线性下降；
 5. **增量 delta 构建**：catch-up 只索引新文件，不重写历史段；
@@ -126,7 +126,7 @@ flush_pending：生成不可变 segment（SEGV2 格式，v2 段支持 core 常�
 | `total_bits` | 7 | 7 为通用折中；8–9 提升召回但索引更大；1–5 用于内存受限或高压缩场景（需实测召回） |
 | `rotator_type` | `FhtKac` | 一般不需要改；随机旋转更慢 |
 | `hash_bucket_num` | 4 | 影响 shard 并行度与单 shard 行数；过小会放大单 shard 构建时间 |
-| `LAKESOUL_VECTOR_MEMORY_BYTES` | 依部署 | 构建与查询共享进程时，给构建留够内存并观察 RSS |
+| `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` | 内部自适应预算 | 查询侧准入上限；构建内存需单独通过 DataFusion/worker 配置控制 |
 
 ## 8. 验证与诊断
 
