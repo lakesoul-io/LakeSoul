@@ -2009,11 +2009,16 @@ impl ExtendedQueryHandler for LakeSoulQueryRouter {
         // stale, and PostgreSQL runs a prepared statement with the settings
         // current at execution. Bounded like the parse it repeats.
         if let Some(portal) = stored.as_ref() {
-            run_under_limit(
+            if let Err(error) = run_under_limit(
                 &execution,
                 self.replan_if_stale(client, state.as_ref(), portal),
             )
-            .await?;
+            .await
+            {
+                execution.end(StatementOutcome::Failed);
+                release_portal(client, &state.cancellation, &portal.name, &execution);
+                return Err(error);
+            }
         }
         // Fetching the portal and sending its rows happen inside this future:
         // bounding it is what stops a statement whose client has stopped
