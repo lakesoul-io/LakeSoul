@@ -1520,6 +1520,23 @@ impl MetaDataClient {
         Ok(true)
     }
 
+    /// Reclaim one page of stale staged `data_commit_info` rows.
+    ///
+    /// Only unpublished, unpinned rows older than `cutoff_ms` that no
+    /// partition snapshot references are selected. Non-shadow calls delete
+    /// them and queue their added files for physical discard in one
+    /// transaction; rows locked by active publishers are skipped.
+    pub async fn sweep_stale_staged_commits(
+        &self,
+        cutoff_ms: i64,
+        limit: usize,
+        shadow: bool,
+    ) -> Result<crate::staged_cleanup::StaleStagedSweepReport> {
+        let pool = self.client.lock().await.clone();
+        let mut connection = pool.get(QueryType::RW).await?;
+        crate::staged_cleanup::sweep_page(&mut connection, cutoff_ms, limit, shadow).await
+    }
+
     pub async fn delete_table_path_id_by_table_id(&self, table_id: &str) -> Result<i32> {
         self.execute_update(
             DaoType::DeleteTablePathIdByTableId as i32,
