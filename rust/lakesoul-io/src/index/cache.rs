@@ -17,10 +17,11 @@
 //! (see [`store_identity`]).  Two different stores can serve the same relative
 //! path, so their identities must not collide either.
 //!
-//! Capacity is a byte budget ([`ENV_CACHE_BYTES`], default 512 MiB, `0`
-//! disables the cache); entries are evicted by weighted LRU.  Entries are
-//! type-erased because one process may search several index kinds, which
-//! keeps the cache and its byte accounting shared.
+//! Capacity is a byte budget derived from the internal adaptive vector
+//! metadata budget (no public env knob; explicit `LAKESOUL_CACHE=0` disables
+//! the cache); entries are evicted by weighted LRU.  Entries are type-erased
+//! because one process may search several index kinds, which keeps the cache
+//! and its byte accounting shared.
 
 use std::any::Any;
 use std::hash::{Hash, Hasher};
@@ -54,12 +55,12 @@ struct ErasedEntry {
 static CACHE: LazyLock<Option<Cache<String, ErasedEntry>>> = LazyLock::new(|| {
     let capacity = lakesoul_vector::cache_config::config().cluster_bytes() as u64;
     if capacity == 0 {
-        info!("index cache disabled by LAKESOUL_VECTOR_CACHE=0");
+        info!("index cache disabled by LAKESOUL_CACHE=0");
         return None;
     }
     info!(
         capacity_bytes = capacity,
-        "index cache initialized (LAKESOUL_VECTOR_MEMORY_BYTES)"
+        "index cache initialized (internal adaptive budget)"
     );
     metrics::describe_counter!(
         "lakesoul_index_cache_evictions_total",

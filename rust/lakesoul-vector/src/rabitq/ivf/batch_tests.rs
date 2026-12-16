@@ -370,8 +370,12 @@ fn prepared_direct_and_tiled_masks_preserve_width_metric_probe_order_and_warm_ha
                 index
                     .clusters
                     .iter()
-                    .flat_map(|c| c.ids.iter().chain(&c.pending_ids))
-                    .cloned()
+                    .flat_map(|c| {
+                        c.ids
+                            .to_index_keys()
+                            .into_iter()
+                            .chain(c.pending_ids.iter().cloned())
+                    })
                     .collect(),
             );
             let all = PreparedIvfExclusions::for_eager(

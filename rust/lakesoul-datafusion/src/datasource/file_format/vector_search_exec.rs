@@ -341,6 +341,12 @@ pub(crate) fn invalidate_snapshot_prefix(prefix: &str) {
 }
 
 fn snapshot_cache_put(entry: Arc<CachedSnapshot>) {
+    // Lazy shard handles are tiny and also live in the process-wide lazy-shard
+    // cache; an eager fallback shard owns the whole decoded index, so the
+    // snapshot cache must not pin it past the eager index cache's budget.
+    if entry.shards.iter().any(|slot| slot.shard.is_eager()) {
+        return;
+    }
     if entry.bytes > snapshot_cache_bytes() {
         return;
     }

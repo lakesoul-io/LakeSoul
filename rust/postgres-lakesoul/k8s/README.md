@@ -352,9 +352,10 @@ share the `CoreArgs` CLI (`--warehouse-prefix`, `--endpoint`, …).
 
 | Local disk cache (coordinator, worker, console) | Default | Meaning |
 |---|---|---|
-| `LAKESOUL_CACHE` | unset (off) | Any value, even `false`, puts the warehouse S3 store behind a read-through page cache (4 MiB pages) on local disk, shared by every session of the process. Also enables the primary-key index cache. |
-| `LAKESOUL_CACHE_SIZE` | `1GiB` | Cache capacity. Must end in `KiB`, `MiB`, `GiB` or `TiB`, e.g. `5GiB`; any other suffix (`5Gi`, `5G`) silently falls back to 1 GiB. |
-| `LAKESOUL_CACHE_PATH` | `lakesoul_cache_dir` in the working directory | Cache directory, emptied at startup. Use the scratch volume, e.g. `/var/scratch/lakesoul-cache`, with a size well below the scratch PVC (20Gi coordinator, 40Gi worker), which also holds spill files. |
+| `LAKESOUL_CACHE` | unset (off) | Truthy values (anything except `0`/`false`/`off`) put the warehouse S3 store behind a read-through page cache (4 MiB pages) on local disk under `<LAKESOUL_CACHE_PATH>/pages`, shared by every session of the process. Decoded exact-rerank blocks live separately under `<root>/blocks` (vector block budget), and the PK locator index cache under `<root>/index-cache` (`LAKESOUL_INDEX_SSD_BYTES`). |
+| `LAKESOUL_CACHE_SIZE` | `1GiB` | Data-page cache capacity. Accepts `KiB`/`MiB`/`GiB`/`TiB` or a raw byte count (e.g. `5GiB`, `1024`); `0` disables it. |
+| `LAKESOUL_INDEX_SSD_BYTES` | `1GiB` | Shared immutable index/derived disk cache (vector segments + PK locator mmap indexes) under `<LAKESOUL_CACHE_PATH>/index-cache`; `0` disables it. Independent of `LAKESOUL_CACHE`. |
+| `LAKESOUL_CACHE_PATH` | `lakesoul_cache_dir` in the working directory | Unified cache root: `<root>/pages` (emptied at startup) and `<root>/index-cache` (adopted and trimmed to budget on startup). Use the scratch volume, e.g. `/var/scratch/lakesoul-cache`, with a size well below the scratch PVC (20Gi coordinator, 40Gi worker), which also holds spill files. |
 
 These budgets govern DataFusion execution reservations, not process RSS,
 LakeSoul IO pools or writer-internal buffers. Spill files use DataFusion's

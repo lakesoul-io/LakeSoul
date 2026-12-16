@@ -36,7 +36,7 @@ L3  对象存储
 1. **解析 snapshot**：读取当前表/索引 head，验证 source proof、epoch、覆盖文件和读 lease；snapshot cache 命中时复用解析结果。
 2. **加载候选簇**：先查进程内 L1 cluster cache；命中则直接进行 IVF probe。
 3. **读取 segment**：L1 未命中时查本地 SSD L2 的 immutable segment；L2 命中后只把必要的 core 解码进 L1，v2 segment 的 ex 区域按偏移切片读取。
-4. **对象存储回源**：L2 未命中时，从 L3 读取 segment/sidecar，校验后通过临时文件、`fsync` 和原子 rename 填充 L2，再建立 L1 resident 数据。
+4. **对象存储回源**：L2 未命中时，从 L3 读取 segment/sidecar，校验后通过临时文件和原子 rename 填充 L2，再建立 L1 resident 数据。
 5. **处理结果**：ANN 产生候选 primary key；`rerank=exact` 时读取原始向量列并使用 decoded-block cache 精确重排；覆盖不完整时，对未覆盖文件执行精确评分。
 
 ```text
@@ -124,37 +124,40 @@ WHERE s.kind = 'vector' AND s.index_prefix = '<prefix>';
 
 ### 2.1 cluster cache
 
-- 按“簇”缓存查询需要的 core 数据（centroid、ids、binary codes、batch 参数等），ex 字节不常驻；
+- 按“簇”缓存查询需要的元数据（centroid）；对命中本地 L2 的 v2 segment，FastScan binary codes、key 字节与四个 f32 标量列（`f_add_ex`/`f_rescale_ex`/`delta`/`vl`）都直接从 segment mmap 零拷贝访问（key 用每向量 4 字节 offset 表；标量列按任意字节偏移读取 little-endian f32），仅每批少量 FastScan f32 参数复制到对齐缓冲；ex 字节不常驻；单 segment 簇的 version/birth 使用 uniform 标量表示；
 - 多 segment 簇（base + delta/局部重写段）在查询时合并；合并后的 resident 布局会缓存，但正确性不依赖缓存；
-- 容量由 `LAKESOUL_VECTOR_MEMORY_BYTES`（进程级）约束；查询还会受单独的 query memory budget 限制，超出时给出可操作错误而不是静默换页/交换；
+- 容量由内部自适应元数据预算约束（机器/cgroup 内存的 40%，clamp 到 1–32 GiB，无公开环境变量）；查询另受 query admission 预算限制（`LAKESOUL_VECTOR_QUERY_BUDGET_BYTES`，默认等于该自适应预算），超出时给出可操作错误而不是静默换页/交换；
 - 淘汰按字节/访问顺序进行；淘汰只影响后续命中率。
 
 ### 2.2 query snapshot cache
 
 - 缓存“某个数据/索引版本下的 shard 解析结果 + 可用性/source proof 校验”；
 - 以表 + head token 为键；head 变化（新数据 commit 或新 index commit）自动失效；
-- 同一版本的连续/批量查询只准备一次 snapshot，显著降低元数据解析和租约获取开销；
+- 同一版本的连续/批量查询只准备一次 snapshot，显著降低元数据解析和租约获取开销；包含完整物化 eager 回退 shard 的 snapshot 不会被保留，避免 snapshot cache 把整份解码索引钉在 eager cache 预算之外；
 - 批量入口 `search_batch` 在窗口内复用该 snapshot；跨表/跨版本不会混用。
 
-### 2.3 decoded blocks
+### 2.3 decoded blocks（磁盘通用缓存）
 
-- exact rerank / 精确重查按需读取向量列，按块解码并缓存；
-- 缓存键包含数据文件分配身份与块位置，避免不同 bucket/endpoint 的同路径对象互相污染；
-- 未命中时回源对象存储；命中后减少重复随机读。
+- exact rerank / 精确重查按需读取向量列，按块解码并缓存到 `<LAKESOUL_CACHE_PATH>/blocks` 下的通用 decoded-block 缓存（`lakesoul-io::cache::decoded_block`）；
+- 文件通过临时文件 + 原子 rename 写入，读取时只读 mmap；mapping 仅随本次查询句柄存活，因此没有匿名按块堆 LRU，活跃映射数受查询工作集限制；
+- 缓存键包含 store 命名空间、文件身份、字段身份、块位置与块布局（block rows/行字节数/总行数/布局版本），避免不同 store、字段或布局变化互相污染；
+- 缓存预算默认为内部自适应预算的 10%，可用 `LAKESOUL_VECTOR_BLOCK_CACHE_BYTES` 覆盖；独立于 `LAKESOUL_CACHE_SIZE`（数据页），显式 `LAKESOUL_CACHE=0` 会关闭包括本层在内的所有磁盘层；
+- 未命中时从数据文件解码并回填；命中后通过内核 page cache 映射块，减少重复随机读。
 
 ## 3. L2：索引段缓存（本地 SSD）
 
 ### 3.1 缓存什么
 
 - **整文件粒度**：每个 immutable segment / mutation sidecar 是一个缓存文件，不做 4 MiB 数据页粒度缓存；
-- 缓存目录默认 `<LAKESOUL_CACHE_PATH>/index-cache`，可用 `LAKESOUL_INDEX_SSD_DIR` 指定；
+- 缓存目录为 `<LAKESOUL_CACHE_PATH>/index-cache`（统一根目录是唯一的目录配置）；
+- 同一目录和字节预算也与 PK locator 的 mmap 索引（`<root>/index-cache/pk`）共享，统一 LRU 将总占用限制在 `LAKESOUL_INDEX_SSD_BYTES` 内；
 - 构建器会把新段写入该缓存并预热；查询命中时直接用本地文件，未命中回源对象存储并尝试填充。
 
 ### 3.2 容量与淘汰
 
-- 字节预算 `LAKESOUL_INDEX_SSD_BYTES`：默认 **1 GiB**（向量缓存开启时）；`0` 关闭 L2；
-- 淘汰按 2Q/LRU 策略（首次访问只读不填，第二次访问才入缓存）减少一次性扫描污染；
-- 写入通过临时文件 + `fsync` + 原子 `rename`，避免读到半截文件；淘汰只 unlink 文件；
+- 字节预算 `LAKESOUL_INDEX_SSD_BYTES`：默认 **1 GiB**；`0` 关闭索引磁盘缓存（向量 segment 与 PK locator 索引）。显式 `LAKESOUL_CACHE=0` 也全局关闭所有磁盘层；未设置则保留这些缓存预算；
+- segment 填充使用 2Q 准入（首次访问只读不填，第二次访问才准入），叠加共享字节 LRU（同时覆盖 PK locator 索引）减少一次性扫描污染；
+- 写入通过临时文件 + 原子 `rename`，避免读到半截文件；淘汰只 unlink 文件；
 - 重启后目录被懒扫描接管，超出预算的旧文件按修改时间修剪；**跨进程不共享容量**，每个进程独立计算；
 - 建议预算 ≥ 索引热集（例如 GIST 883 MB、Deep 1.5 GB 量级的数据集需要相应预算；预算不足会退化为 resident 解码，QPS 下降）。
 
@@ -162,7 +165,7 @@ WHERE s.kind = 'vector' AND s.index_prefix = '<prefix>';
 
 v2 segment 把 core 与 ex 分区：
 
-- 缓存命中时只把 **core** 解码进 L1，ex 字节通过段文件偏移**零拷贝切片**读取候选；
+- 缓存命中时 FastScan binary codes、key 字节、四个 f32 标量列与候选 ex 字节都通过段文件偏移**零拷贝访问**（key 使用 4 字节 offset 表，标量列按未对齐 little-endian f32 读取；仅少量每批 FastScan 参数复制到对齐缓冲）；version/birth 使用 uniform 标量；
 - 多段簇或缓存未命中时回退为 resident 解码，保证正确性；
 - 校验候选 ex span 时若发现文件/偏移不匹配（例如缓存被替换），会自动回退重读，避免错误召回。
 
@@ -190,6 +193,10 @@ v2 segment 把 core 与 ex 分区：
 
 ### 3.6 缓存键、状态和失效矩阵
 
+- 数据文件与 `_vector_index/` 是唯一事实源；
+- 查询回源是冷启动/缓存未命中时的正常路径；对象存储抖动会放大 p99；
+- 向量侧不使用共享 DiskCache 的数据页缓存语义：L2 是独立索引/派生磁盘缓存（向量 segment 与 PK locator 索引共享）；exact 候选向量按块解码并进入独立的磁盘 decoded-block 缓存（`<root>/blocks`，mmap 走 page cache）。
+
 | 缓存对象 | 主要键 | 何时复用 | 何时失效/回源 |
 |---|---|---|---|
 | snapshot cache | 表身份 + head token + epoch + 查询源定义 | 表、数据 head、索引 head 和 source proof 都一致 | 新 data commit、新 index commit、drop/rebuild、epoch/guard 变化 |
@@ -216,7 +223,7 @@ v2 segment 把 core 与 ex 分区：
 
 ### 4.2 原子填充和并发读
 
-L2 写入使用临时文件、`fsync` 和原子 `rename`。因此：
+L2 写入使用临时文件和原子 `rename`。因此：
 
 - 查询不会看到半个 segment；
 - 两个线程同时 miss 时，最多产生重复回源或一次填充竞争，不会产生损坏的 segment；
@@ -248,7 +255,7 @@ L3 是唯一事实源，包含：
 
 对象存储读取是冷启动和 L2 miss 时的正常路径。对象存储延迟会直接放大首个查询和 p99，但不会改变结果；即使本地 SSD 被清空，查询也能从 L3 重建 L2/L1。
 
-L2 不复用普通数据页 DiskCache 的语义：L2 是专门面向向量索引段的整文件缓存；exact 候选向量则按数据 block 解码，进入 L1 decoded-block cache。
+L2 不复用普通数据页 DiskCache 的语义：L2 是专门面向向量索引段的整文件缓存；exact 候选向量则按数据 block 解码，进入 `<LAKESOUL_CACHE_PATH>/blocks` 下的磁盘 decoded-block 缓存（mmap 走 page cache）。
 
 ## 6. 进程边界、并发与版本保护
 
@@ -260,23 +267,25 @@ L2 不复用普通数据页 DiskCache 的语义：L2 是专门面向向量索引
 
 ## 7. 容量规划建议
 
-| 场景 | L1 | L2 | 说明 |
+| 场景 | 进程/查询内存（历史口径） | L2 | 说明 |
 |---|---|---|---|
 | 100k SIFT（~30 MB 编码） | 512 MiB–2 GiB | 1 GiB | 默认即可，命中率高 |
 | 1M SIFT（~300 MB 量级） | 2–4 GiB | ≥ 1 GiB 或索引大小 | 取决于查询并发与热集 |
 | GIST/Deep 大 dim | 4 GiB+ | ≥ 索引热集（数百 MB–1.5 GB） | 预算不足 QPS 明显下降 |
 | 多进程混部 | 各自限制 | 各自目录/共享目录 | 注意总量不要超过物理内存/SSD |
 
-经验：**L2 预算至少覆盖热 shard 的索引文件**；L1 要留出 query budget 与构建/维护 worker 的内存；内存紧张时优先保 L2，因为 core 常驻 + ex 零拷贝的收益最大。
+L1 列是 mmap 视图改造前的历史进程内存口径；当前元数据缓存使用内部自适应默认，数据本身位于 mmap/page cache，并发查询工作内存应配置 `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES`。经验：**L2 预算至少覆盖热 shard 的索引文件**；同时给 query budget 与构建/维护 worker 留出内存。内存紧张时优先保 L2，binary codes/keys/标量列/ex 的 mmap 视图收益最大。
 
 ## 8. 诊断指标与环境变量
 
 | 环境变量 | 默认 | 作用 |
 |---|---|---|
-| `LAKESOUL_VECTOR_CACHE` | 开 | 向量缓存总开关（依据部署） |
-| `LAKESOUL_VECTOR_MEMORY_BYTES` | 依部署 | L1 进程内存预算 |
-| `LAKESOUL_INDEX_SSD_BYTES` | 1 GiB | L2 字节预算；0 关闭 |
-| `LAKESOUL_INDEX_SSD_DIR` | `<LAKESOUL_CACHE_PATH>/index-cache` | L2 目录 |
+| `LAKESOUL_CACHE` | 未设置 | 磁盘缓存开关；未设置保持各层默认（数据页关闭，索引/decoded block 开启），真值同时开启数据页，`0`/`false`/`off` 关闭所有磁盘层 |
+| `LAKESOUL_CACHE_PATH` | `lakesoul_cache_dir` | 统一缓存根目录（`pages/`、`index-cache/`、`blocks/`） |
+| `LAKESOUL_CACHE_SIZE` | 1 GiB | 数据页缓存容量（启用时）；0 关闭数据页缓存 |
+| `LAKESOUL_INDEX_SSD_BYTES` | 1 GiB | 共享索引/派生磁盘缓存字节预算（向量 segment + PK locator 索引）；0 关闭 |
+| `LAKESOUL_VECTOR_BLOCK_CACHE_BYTES` | 内部自适应预算的 10% | `<root>/blocks` decoded-block 磁盘缓存容量 |
+| `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` | 内部自适应预算 | 向量查询内存准入上限 |
 | `LAKESOUL_SEGMENT_MAPPING_LIMIT` | 4096 | 保留的段 mmap 数量上限（64–16384） |
 | `LAKESOUL_SEGMENT_HEAP_READ_MAX_BYTES` | 1 MiB | 小段 heap-read 阈值；0 关闭 |
 | `LAKESOUL_VECTOR_*_TIMING`、`VECTOR_READ_PHASE` | 关 | 查询/读阶段耗时诊断 |

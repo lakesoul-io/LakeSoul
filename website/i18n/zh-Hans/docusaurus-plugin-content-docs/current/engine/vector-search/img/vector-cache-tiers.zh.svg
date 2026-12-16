@@ -18,7 +18,7 @@
 
   <rect x="30" y="28" width="600" height="164" rx="14" fill="#0d2237" stroke="#38bdf8" stroke-width="1.5"/>
   <text class="title" x="52" y="58">L1 · 进程内存</text>
-  <text class="mono" x="220" y="57">LAKESOUL_VECTOR_MEMORY_BYTES</text>
+  <text class="mono" x="220" y="57">internal adaptive budget</text>
   <g>
     <rect x="52" y="76" width="172" height="94" rx="10" fill="#0f1b2d" stroke="#1d4c6e"/>
     <text class="h" x="68" y="101">centroid selector</text>

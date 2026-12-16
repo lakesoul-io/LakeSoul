@@ -102,7 +102,7 @@ IndexKey = arrow_row_encode(pk_col_1, pk_col_2, ...)
 
 Segments have exactly one production format, **v2** (immutable, magic `LSV2`): the core region (cluster id/version, `padded_dim`, centroids, ids, 1-bit code per vector, scalar and quantization factors) comes first, the ex payload follows at a fixed stride, and the file ends with a per-vector CRC table, the core CRC and a fixed trailer; `birth_version` is not inside the segment but recorded in the catalog's segment JSON. The index header is serialized separately (magic `RBQH`, containing `dim`, `metric`, `rotator`, `total_bits`, `key_kind`).
 
-At read time the layout is chosen automatically: for a single-segment cluster whose file is in the local L2, L1 keeps only the core resident and candidate ex is sliced zero-copy from the mmap; for multi-segment (base + delta) clusters, or when the file is not in L2, the whole segment is decoded resident. Correctness does not depend on the cache. The centroid selector of the whole shard is written to the content-addressed `_selectors/<sha256>.bin`, referenced by the index header (v3); an old index header without that reference falls back to the fixed `selector_v1.bin`.
+At read time the layout is chosen automatically: for a single-segment cluster whose file is in the local L2, FastScan binary codes, key bytes, the four f32 scalar columns and candidate ex bytes are sliced zero-copy from the mmap (keys use a 4-byte offset table per vector; scalar columns read unaligned little-endian f32; only the small per-batch f32 params are copied into aligned buffers), and version/birth use uniform scalars; for multi-segment (base + delta) clusters, or when the file is not in L2, the whole segment is decoded resident. Correctness does not depend on the cache. The centroid selector of the whole shard is written to the content-addressed `_selectors/<sha256>.bin`, referenced by the index header (v3); an old index header without that reference falls back to the fixed `selector_v1.bin`.
 
 
 Commit protocol:
@@ -155,7 +155,7 @@ With `rebuild_mode = "auto"` (the default) the maintenance process evaluates dri
 - **when the shard threshold is disabled** (`shard_max_delta_ratio=0`), the per-cluster `delta_vectors / base_vectors > max_delta_ratio` (default 1.0) remains as a fallback;
 - `rebuild_mode = "none"` only appends deltas and never retrains.
 
-**On-demand cluster loading**: a query loads only the clusters it actually probes (centroids stay resident; cluster data is read on demand), avoiding loading the full index for every query. There is no eager/lazy switch; the old `LAKESOUL_VECTOR_LAZY_INDEX` has been removed. If the file of a single-segment cluster is already in the local index cache (IndexSsdCache), the cluster keeps only the core resident (binary/ids/scalars) and candidate ex is read zero-copy from the mmap; multi-segment (base + delta) clusters, or clusters that miss the cache, are decoded whole resident.
+**On-demand cluster loading**: a query loads only the clusters it actually probes (centroids stay resident; cluster data is read on demand), avoiding loading the full index for every query. There is no eager/lazy switch; shards always load lazily. If the file of a single-segment cluster is already in the shared index disk cache (`SegmentByteCache`), FastScan binary codes, key bytes, the four f32 scalar columns and candidate ex are read zero-copy from the mmap (keys use a compact offset table; scalar columns read unaligned; small batch f32 params are copied aligned); multi-segment (base + delta) clusters, or clusters that miss the cache, are decoded whole resident.
 
 ## 4. Query execution
 
@@ -226,8 +226,8 @@ The vector cache is **in-process** and divided into three tiers:
 
 | Tier | Content | Medium | Role |
 |---|---|---|---|
-| L1 | cluster cache (on-demand loaded clusters), query snapshots, decoded blocks, block source / file handles | process memory | zero parsing/zero IO for hot queries |
-| L2 | **index segment cache IndexSsdCache** (immutable v2 segment bytes, with core/ex splitting enabled) | local SSD (default `<LAKESOUL_CACHE_PATH>/index-cache`) | vector L2: index segments are mmap'd on a hit, core resident + ex zero-copy |
+| L1 | cluster cache (on-demand loaded clusters), query snapshots, block source / file handles | process memory | zero parsing/zero IO for hot queries |
+| L2 | index segment cache + PK locator indexes (`<root>/index-cache`), disk-backed decoded blocks (`<root>/blocks`, mmap/page cache), data pages (`<root>/pages`) | local SSD under `LAKESOUL_CACHE_PATH` | vector L2: index segments are mmap'd on a hit, core resident + ex zero-copy; decoded blocks are mmap'd via page cache |
 | L3 | data files and `_vector_index/` objects | object store | source of truth |
 
 L1 / L2 only affect speed; the object store is the single source of truth; all cache entries can be dropped at any time and rebuilt from L3.
@@ -251,47 +251,47 @@ Cluster load path for a single query:
 
 ### 5.1 L1: process-memory cache
 
-L1 consists of several sub-caches, all inside the process, sharing the `LAKESOUL_VECTOR_MEMORY_BYTES` budget (when unset it adapts to the machine: ~40% of memory, clamped to 1–32 GiB) and evicted by a byte-weighted LRU:
+L1 consists of several sub-caches, all inside the process, sharing an internal adaptive budget (40% of machine/cgroup memory, clamped to 1–32 GiB) and evicted by byte-weighted LRU.
 
 **cluster cache**
 
-- each shard has one `moka` weighted LRU (weighted by the entry's `memory_bytes`) that caches only the decoded data of the clusters a query actually probes; capacity comes from the L1 cluster budget;
-- the key is `(kind, store identity, index prefix, cluster id)`. Store identity is derived from the store configuration (different handles of the same store get the same identity, while different endpoints/buckets/local roots never share entries); the vector path uses an in-process store namespace token (stable for the lifetime of one `ObjectStore` allocation, not shared across different stores);
-- `commit_id` is validated before reuse: when the commit advances (incremental commit, rebuild, recreate after drop), old entries no longer hit and are reloaded and replaced under the new commit;
-- concurrent misses use singleflight (`try_get_with`), so concurrent queries for the same key load only once;
-- an entry exceeding the budget is not retained (moka evicts it immediately); subsequent queries reload it and log a warning; evictions are counted in `lakesoul_index_cache_evictions_total`;
+- the lazy cluster cache is sharded (64 byte-weighted LRU shards) and caches only the cluster metadata a query actually probes; mapped binary codes/keys/scalar columns/ex payload remain in the segment mmap and are not copied into heap;
+- the key is `(store namespace token, index prefix, commit_id, cluster id)`. The namespace token is stable for one `ObjectStore` allocation and prevents two stores with the same prefix from sharing entries;
+- `commit_id` is part of the key: when the commit advances (incremental commit, rebuild, recreate after drop), old entries no longer hit and are reloaded under the new commit;
+- concurrent misses use singleflight, so concurrent queries for the same key load only once;
+- an eager fallback shard cache (moka weighted LRU) exists only for shards that cannot be opened lazily; snapshot caching skips entries containing eager shards so it cannot pin a full decoded index;
 - on a hit, neither an object store read nor a reader lease is needed.
 
 **snapshot, decoded block and handles**
 
 - **query snapshot / provider**: the DataFusion-side snapshot shard cache (at most 2 entries) reuses the resolution result within the same query plan; table metadata additionally has a freshness window controlled by `LAKESOUL_METADATA_TTL_MS` (disabled by default); `LAKESOUL_VECTOR_SNAPSHOT_CACHE=0` disables the snapshot cache;
-- **decoded block L1**: exact candidate blocks, keyed by `(source_hash, field_hash, block_id)` where `source_hash` includes the store identity, with capacity from the L1 block budget;
+- **decoded block cache**: exact candidate blocks live in the generic disk-backed cache under `<LAKESOUL_CACHE_PATH>/blocks`, keyed by store identity + file identity + field + block layout; a hit mmaps the block through the page cache (no anonymous per-block LRU), with capacity from the vector block budget (`LAKESOUL_VECTOR_BLOCK_CACHE_BYTES`);
 - **block source / file handles**: `VectorBlockSource` open results are cached by data file + column layout (at most 16; `LAKESOUL_VECTOR_BLOCK_SOURCE_CACHE=0` disables it); Vortex file handles and primary-key row indexes are cached by `(store identity, file path)`; data files are immutable, so no invalidation is needed.
 
 **L1 budget**
 
-When using the unified `LAKESOUL_VECTOR_CACHE` / `LAKESOUL_VECTOR_MEMORY_BYTES` configuration surface (memory adapts when not set):
+The internal adaptive budget is cut as follows (these are implementation defaults, not a new env variable):
 
 ```text
-LAKESOUL_VECTOR_MEMORY_BYTES
-  ├─ cluster cache (probed clusters)       ≈60%   (overridable via LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES)
-  ├─ decoded block cache                   ≈30%   (overridable via LAKESOUL_VECTOR_BLOCK_CACHE_BYTES)
-  ├─ snapshot                              ≈10%, clamped to 64MiB–512MiB
-  └─ query / Arrow buffers                 remaining
+internal adaptive budget (40% of machine/cgroup memory, 1–32 GiB)
+  ├─ cluster metadata budget               ≈90%   (overridable via LAKESOUL_VECTOR_CLUSTER_CACHE_BYTES)
+  ├─ snapshot budget                       ≈90%   (shares shard Arcs; overridable via LAKESOUL_VECTOR_SNAPSHOT_CACHE_BYTES)
+  ├─ decoded-block disk budget             ≈10%   (capacity under <root>/blocks; overridable via LAKESOUL_VECTOR_BLOCK_CACHE_BYTES)
+  └─ query work                            bounded separately by LAKESOUL_VECTOR_QUERY_BUDGET_BYTES (default: internal adaptive budget)
 ```
 
-With the legacy configuration surface (only the old variables set, unified surface not enabled), the historical defaults remain: 512 MiB cluster cache, 512 MiB snapshot, 256 MiB block cache. The L1 total is shared by the in-process cache instances, and `LAKESOUL_VECTOR_CACHE=0` disables the L1 vector cache (index-only becomes slower and exact falls back to the normal reader path).
+The cluster and snapshot budgets intentionally overlap because snapshot entries reference the same shard handles; decoded blocks are a disk budget rather than anonymous heap. Explicit `LAKESOUL_CACHE=0` disables every disk tier (pages, index-cache, blocks) and zeroes cache budgets while keeping the query working-set budget.
 
 ### 5.2 L2: index segment cache (enable in production)
 
-Index segments are immutable whole files; once cached on local SSD, an on-demand cluster can be mmap'd directly instead of downloading the whole segment from the object store every time. This is the prerequisite for "core resident + ex zero-copy", and it is the vector L2.
+Index segments are immutable files; once cached on local SSD, an on-demand cluster can be mmap'd directly instead of downloading the whole segment from the object store every time. This is the prerequisite for zero-copy binary codes/keys/scalars/ex access, and it is the vector L2.
 
-- the cache granularity is the **whole index file** (segment / mutation), not a 4 MiB data page;
-- L2 capacity is controlled by `LAKESOUL_INDEX_SSD_BYTES`: **1GiB** by default when the vector cache is enabled (unless explicitly set); `0` disables it; the directory takes `LAKESOUL_INDEX_SSD_DIR` first and otherwise defaults to `<LAKESOUL_CACHE_PATH>/index-cache` under the unified surface. This budget is separate from the generic DiskCache (`LAKESOUL_CACHE_SIZE`);
+- the cache granularity is one immutable segment file (also shared with small index artifacts read through `IndexStore`), not a 4 MiB data page;
+- L2 capacity is controlled by `LAKESOUL_INDEX_SSD_BYTES`: **1GiB** by default (unless explicitly set); `0` disables it. The directory is `<LAKESOUL_CACHE_PATH>/index-cache` (the single shared cache root), and the budget is shared with PK locator mmap indexes. This budget is separate from the data-page DiskCache (`LAKESOUL_CACHE` / `LAKESOUL_CACHE_SIZE`); explicit `LAKESOUL_CACHE=0` disables all disk tiers;
 - the number of retained `mmap`s is bounded by default (LRU limit 4096, overridable via `LAKESOUL_SEGMENT_MAPPING_LIMIT` within 64..16384). The byte budget alone is unsafe: a 1GiB cache holding many small (~15KB) IVF segments would retain tens of thousands of mappings, possibly exhausting `vm.max_map_count` (commonly 65530), after which any allocation needing a new mapping fails; evicted mappings are re-established on demand next time;
-- the build phase writes segments into this cache synchronously; on reads it prefers to mmap the local file, and falls back to the object store on a miss;
-- single-segment cluster with a file hit: L1 keeps only the core (binary/ids/scalars) and candidate ex is sliced zero-copy from the mmap by offset; multi-segment (base + delta) clusters, or a file miss: the whole segment is decoded resident;
-- write path: temporary file → `fsync` → atomic `rename`; eviction deletes the local file; at startup the directory is adopted lazily and trimmed to the budget;
+- the build phase writes segments into this cache synchronously; on reads it prefers to mmap the local file, and falls back to the object store on a miss; segment fills use 2Q admission (second touch) over a shared byte-weighted LRU;
+- single-segment cluster with a file hit: binary codes, keys, the four f32 scalar columns and candidate ex are sliced zero-copy from the mmap (keys via a 4-byte offset table; scalar columns read unaligned little-endian values; only small per-batch f32 params are copied aligned), version/birth use uniform scalars; multi-segment (base + delta) clusters, or a file miss: the whole segment is decoded resident;
+- write path: temporary file → atomic `rename`; eviction deletes the local file; the shared directory is trimmed to the byte budget at startup and existing files are adopted lazily on access;
 - capacity recommendation ≥ index bytes (GIST 883MB, Deep 1.50GB). When insufficient, the excess goes resident and QPS drops.
 
 The cache only affects the read path, not correctness: a missing, corrupt or checksum-failing file falls back to resident decoding.
@@ -300,9 +300,9 @@ The cache only affects the read path, not correctness: a missing, corrupt or che
 
 The object store is the single source of truth. Index reads bypass the data lake's generic page cache:
 
-- reads of index segments under `_vector_index/` **bypass the read-through page cache** (matched by path segment) and go directly to the inner store: these objects are read only once per cold shard, so caching them only adds one HEAD + one local page write; when local persistent caching is needed, use the L2 index segment cache (`IndexSsdCache`) described above;
-- exact candidate row reads go through the **raw store alias**: candidates are many one-shot small range reads, so they read the object store directly and do no page-cache accounting; decoded candidate blocks enter the L1 decoded-block cache; for data-lake cache configuration see [Configuration](configuration.md).
-- reads of ordinary (non-vector) data files still go through the generic page cache, so the vector index bypass does not affect the cache budget of other lakehouse queries.
+- reads of index segments under `_vector_index/` **bypass the read-through page cache** (matched by path segment) and go directly to the inner store: these objects are read only once per cold shard, so caching them only adds one HEAD + one local page write; local persistent caching is handled by the shared index disk cache (`SegmentByteCache`) described above;
+- exact candidate row reads go through the **raw store alias**: candidates are many one-shot small range reads, so they read the object store directly and do no data-page-cache accounting; decoded candidate blocks enter the disk-backed decoded-block cache under `<root>/blocks` (mmap through the kernel page cache); for cache configuration see [Configuration](configuration.md).
+- reads of ordinary (non-vector) data files still go through the data-page cache (`<LAKESOUL_CACHE_PATH>/pages`), so the vector index bypass does not affect the cache budget of other lakehouse queries; PK locator mmap indexes share the index cache budget instead of the data-page budget.
 
 ### 5.4 Lifetime and invalidation
 
@@ -335,7 +335,7 @@ In-process cache hit statistics (hits/misses/evictions) are exposed via metrics;
 | global revision + birth_version + mutation | correct visibility of upserts/deletes across clusters; deletes need no segment rewrite | one extra mask step when a query loads the index; chain corruption requires falling back to an exact scan |
 | index-only by default (`rerank='index'`), exact optional | default queries do not read vector columns; low latency, high throughput | distances are quantized; high-recall scenarios must switch to exact |
 | IndexKey uses arrow-Row encoding | order-preserving, supports composite primary keys, consistent with the LakeSoul file layout | primary-key schema changes cause a `key_kind` mismatch and require a rebuild |
-| v2 segment + on-demand core/ex loading | L1 keeps only the core, candidate ex is mmap'd zero-copy from local L2; hot-query throughput is about 2× | requires local index cache coverage; multi-segment clusters remain resident |
+| v2 segment + on-demand loading | FastScan codes, keys, f32 scalar columns and candidate ex are mmap'd zero-copy from local L2; only small metadata/params stay in L1; hot-query throughput improvement is measured historically (~2×) | requires local index cache coverage; multi-segment clusters remain resident |
 | two-level vector cache + `_vector_index`/candidate-block IO bypassing the page cache | no duplicate caching, no squeezing of the data-lake cache budget, predictable cold-start and hot-query behavior | caches are in-process, not shared across nodes/processes; a restart requires re-warming |
 
 ## 8. Deployment and tuning recommendations
@@ -345,7 +345,7 @@ In-process cache hit statistics (hits/misses/evictions) are exposed via metrics;
 | Cache | Recommendation | Rationale |
 |---|---|---|
 | index segment cache (`LAKESOUL_INDEX_SSD_BYTES`, a separate budget) | ≥ index bytes (GIST 883MB, Deep 1.50GB), at least covering hot shards | only a file hit gives core-resident + ex zero-copy; without it everything is resident, and GIST drops from 154 to 44 QPS |
-| L1 (`LAKESOUL_VECTOR_MEMORY_BYTES`) | the default 512MiB is enough; for Deep, ≥1GiB is recommended | GIST's core is small, and 256MiB already gives about 151 QPS; Deep 256MiB 87.6 → 1GiB 128.0 → 2GiB 145.8 QPS |
+| process/query memory (`LAKESOUL_VECTOR_QUERY_BUDGET_BYTES`, default internal adaptive budget) | the historical 512MiB measurement was enough for GIST; for Deep, ≥1GiB was faster | GIST's core is small, and 256MiB already gives about 151 QPS; Deep 256MiB 87.6 → 1GiB 128.0 → 2GiB 145.8 QPS (historical benchmark before mmap views) |
 | cold start | warm up with representative queries or pre-fill the index cache | the first query reads resident, so cold-start latency is significantly higher |
 
 ### 8.2 Index parameters
@@ -513,7 +513,7 @@ read shard data → sampled/streaming k-means (nlist centroids)
 | Optimization | Method | Effect/boundary |
 |---|---|---|
 | on-demand cluster loading | load only the probed clusters; centroids stay resident | avoids loading the full index; multi-segment clusters need merging |
-| two-level cache | L1 core resident + L2 immutable segment mmap zero-copy | 2× hot-query throughput; requires local SSD cache covering the index |
+| two-level cache | L1 metadata + L2 immutable segment mmap views | measured ~2× hot-query throughput historically; requires local SSD cache covering the index |
 | 32-wide FastScan | SIMD batch coarse estimation | the main compute optimization, limited by memory bandwidth |
 | lower-bound pruning | stage 1 skips anything below the heap lower bound | reduces ex-code reads and refinement |
 | batch windows | reuse snapshot/index/block, amortize scheduling | higher throughput, single-query latency unchanged |
@@ -523,8 +523,8 @@ read shard data → sampled/streaming k-means (nlist centroids)
 
 ### 11.4 Cache design highlights (see Section 5 for details)
 
-- **L1**: cluster cache (invalidated by commit_id, singleflight, byte-wise LRU), snapshot, decoded block, block source/handles;
-- **L2**: the index segment cache controlled by `LAKESOUL_INDEX_SSD_BYTES` (independent of the generic DiskCache `LAKESOUL_CACHE_SIZE`), caching whole files, read via mmap, written via atomic rename, evicted by LRU;
+- **L1**: cluster cache (invalidated by commit_id, singleflight, byte-wise LRU), snapshot, block source/handles;
+- **L2**: `<root>/index-cache` — the index segment cache and PK locator indexes controlled by `LAKESOUL_INDEX_SSD_BYTES` (independent of `LAKESOUL_CACHE_SIZE`), read via mmap, written via atomic rename, evicted by LRU; `<root>/blocks` — generic disk-backed decoded-block cache (mmap through the page cache, vector block budget); `<root>/pages` — data-page cache (`LAKESOUL_CACHE` / `LAKESOUL_CACHE_SIZE`);
 - **L3**: object store; `_vector_index/` reads bypass the data-lake page cache, avoiding one-shot cold shards polluting the cache budget;
 - the cache only affects speed: a miss/corruption at any tier falls back to the next tier, and the object store is always the single source of truth.
 

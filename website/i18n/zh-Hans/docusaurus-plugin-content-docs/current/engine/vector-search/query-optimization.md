@@ -78,7 +78,7 @@ deferred 模式下的关键行为：**写入只提交数据，索引由维护 wo
 
 查询延迟主要由三部分组成：**snapshot/元数据解析 + 候选簇加载（L1/L2）+ 精确重查/返回列读取**。
 
-- L1（进程内存）：cluster core、query snapshot、decoded blocks；命中最快；
+- L1（进程内存）：cluster 元数据（很小）、query snapshot 与每查询工作缓冲；FastScan codes/keys/标量列/ex 与 decoded blocks 来自本地 mmap/page cache；
 - L2（本地 SSD 索引段缓存）：整段文件缓存，命中后 core 常驻、ex 零拷贝读取；
 - L3（对象存储）：未命中时回源；冷启动/首次查询明显慢于稳态。
 
@@ -112,8 +112,8 @@ deferred 模式下的关键行为：**写入只提交数据，索引由维护 wo
 | `lakesoul_vector_search.rerank` | `index`/默认精确校验 | `exact` 更准但读放大 |
 | `lakesoul_vector_search.exact_overfetch` | 依场景 | exact 重排候选倍数 |
 | `lakesoul_vector_search.deferred_payload` | `true` | 两阶段读 payload |
-| `LAKESOUL_VECTOR_MEMORY_BYTES` | 依部署 | 查询/索引进程内存预算 |
-| `LAKESOUL_INDEX_SSD_BYTES` | 1 GiB | L2 段缓存，影响稳态延迟 |
+| `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` | 内部自适应预算（机器/cgroup 内存 40%，1–32 GiB） | 向量查询内存准入上限 |
+| `LAKESOUL_INDEX_SSD_BYTES` | 1 GiB | 共享索引/派生磁盘缓存（向量 segment + PK locator 索引），影响稳态延迟 |
 
 ## 9. 诊断与常见问题
 

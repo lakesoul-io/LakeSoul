@@ -78,7 +78,7 @@ Key deferred behavior: **writes commit data only and the maintenance worker (or 
 
 Query latency has three components: **snapshot/metadata resolution + candidate cluster loading (L1/L2) + exact re-read/payload columns**.
 
-- L1 (process memory): cluster cores, query snapshots, decoded blocks; fastest on hit;
+- L1 (process memory): cluster metadata (small), query snapshots, and per-query working buffers; FastScan codes/keys/scalar columns/ex and decoded blocks come from local mmap/page cache;
 - L2 (local SSD segment cache): whole-segment files; on a hit core is resident and ex is read zero-copy;
 - L3 (object store): source on a miss; cold start/first queries are visibly slower than steady state.
 
@@ -112,8 +112,8 @@ Absolute numbers vary with hardware, object store and concurrency; see [Benchmar
 | `lakesoul_vector_search.rerank` | `index`/default exact validation | `exact` is more accurate but reads more |
 | `lakesoul_vector_search.exact_overfetch` | scenario-dependent | exact-rerank candidate multiplier |
 | `lakesoul_vector_search.deferred_payload` | `true` | two-phase payload reads |
-| `LAKESOUL_VECTOR_MEMORY_BYTES` | deployment | query/index process memory budget |
-| `LAKESOUL_INDEX_SSD_BYTES` | 1 GiB | L2 segment cache; affects steady-state latency |
+| `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` | internal adaptive budget (40% machine/cgroup memory, 1–32 GiB) | Vector query memory admission limit |
+| `LAKESOUL_INDEX_SSD_BYTES` | 1 GiB | Shared index/derived disk cache (vector segments + PK locator indexes); affects steady-state latency |
 
 ## 9. Diagnostics and FAQ
 

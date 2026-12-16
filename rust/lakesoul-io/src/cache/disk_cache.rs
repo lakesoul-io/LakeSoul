@@ -214,9 +214,7 @@ pub struct DiskCache {
 
 impl DiskCache {
     pub fn new(disk_capacity: usize, page_size: usize) -> Self {
-        let root_path = lakesoul_vector::cache_config::config()
-            .disk_path()
-            .to_string();
+        let root_path = lakesoul_vector::cache_config::config().pages_path();
         Self::with_path(disk_capacity, page_size, PathBuf::from(root_path))
     }
 
@@ -652,9 +650,10 @@ impl PageCache for DiskCache {
 /// Whole-file entries of the [`DiskCache`].
 ///
 /// The page cache stores fixed-size pages and serves them as [`Bytes`]; some
-/// callers (e.g. the mmapped pk index) need a complete local file they can map
-/// into memory.  These entries share the page cache's directory, moka instance,
-/// capacity budget and LRU eviction.
+/// callers need a complete local file they can map into memory.  These entries
+/// share the page cache's directory, moka instance, capacity budget and LRU
+/// eviction.  (Immutable derived indexes such as the PK locator now live in
+/// `lakesoul_vector::index_disk` with their own budget instead.)
 impl DiskCache {
     /// Whether the cache can hold anything at all.
     pub fn is_enabled(&self) -> bool {

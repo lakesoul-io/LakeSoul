@@ -63,7 +63,6 @@ Lowering glove's nprobe to 64/128 brings batch QPS back to 1679–1880/1298–14
 | Memory | ~60 GiB, no swap; shared host |
 | Storage | MinIO `http://127.0.0.1:9000`, bucket `lakesoul-bench2`, path-style |
 | Metadata | PostgreSQL 14, `127.0.0.1:5432/lakesoul_bench` |
-| L1 | `LAKESOUL_VECTOR_MEMORY_BYTES=512MiB` |
 | L2 | `LAKESOUL_INDEX_SSD_BYTES=1GiB` |
 | Entries | `table.search` (single) / native batch / datafusion SQL / pgwire |
 | Index | deferred-only with explicit proof rebuild; small-segment heap-read + bounded mmap LRU |
@@ -110,13 +109,10 @@ Lowering glove's nprobe to 64/128 brings batch QPS back to 1679–1880/1298–14
 
 | Variable | Value |
 |---|---|
-| `LAKESOUL_VECTOR_MEMORY_BYTES` | 512MiB (L1) |
 | `LAKESOUL_INDEX_SSD_BYTES` | 1GiB (L2) |
-| `LAKESOUL_CACHE` / `LAKESOUL_CACHE_SIZE` | 1 / 1GiB (general LakeSoul cache, not vector L1/L2) |
-| `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` | 4GiB |
-| `LAKESOUL_VECTOR_LAZY_INDEX` | auto |
+| `LAKESOUL_CACHE` / `LAKESOUL_CACHE_SIZE` | 1 / 1GiB (general LakeSoul cache, not vector index/decoded-block cache) |
+| `LAKESOUL_VECTOR_QUERY_BUDGET_BYTES` | 4GiB (current default is the internal adaptive budget unless overridden) |
 | `LAKESOUL_VECTOR_EX_CODES` | 1 |
-| `LAKESOUL_VECTOR_CACHE` | 1 (build/query stages) |
 | `PYTHONPATH` | `python/src` (locally rebuilt extension) |
 
 **Isolation and cleanup**: one dataset at a time, with its own scratch root and pgwire/metrics ports; no concurrent performance jobs; every label uses a fresh process and an empty cache (the build-cache index-cache is copied in as warm data); PG tables, MinIO prefixes and local caches are removed after the run.
@@ -179,7 +175,7 @@ The `nlist` for each dataset in this section: deep-image-96 **1024**, glove-200 
 
 ### 4.2 sift-128 (1M rows, L2, nlist=256)
 
-> **2026-12-15 re-test**: this table is a re-run on the current branch `df9a0a161`; `single` uses 200 queries (`BENCH_SINGLE_NQ=200`), and all other settings match §2.3 (nlist=256, bits=7, nprobe=64, batch_nq=10000, L1=512MiB, L2=1GiB, `exact_overfetch=1`, 4 hash buckets). In the old 20-query sample, python index had a 714.4 ms first query, making single QPS 23.85 < exact 32.45; the re-test's first query is 54.2 ms, and index single QPS is 306.33 > exact 52.39. Compared with the pre-merge `a8dda4687` table, batch index QPS is about 15–20% lower while exact batch is higher; the configuration is unchanged and the difference comes from the current branch build and shared host. The re-test used the current RBAC metadata environment `55438/lakesoul_verify` (5432/lakesoul_bench lacks the vector ledger privilege and the build failed), with a `test-fast` pgwire build; index and query data remained on MinIO `lakesoul-bench2`. Percentiles use linear interpolation: in the old 20-query table p99 is close to the maximum and python index's 714.4 ms first call dominated the old p99 of 583.45 ms; with the 200-query re-test python index has only 2/200 queries >10 ms, so p99 is 3.79 ms; using only the first 20 re-test queries, index p99 would still be 49.32/62.24/45.77 ms. Exact still has 10/200 python queries >50 ms, with python exact p99 at 165.09 ms.
+> **2026-12-15 re-test**: this table is a re-run on the current branch `df9a0a161`; `single` uses 200 queries (`BENCH_SINGLE_NQ=200`), and all other settings match §2.3 (nlist=256, bits=7, nprobe=64, batch_nq=10000, L2=1GiB, `exact_overfetch=1`, 4 hash buckets). In the old 20-query sample, python index had a 714.4 ms first query, making single QPS 23.85 < exact 32.45; the re-test's first query is 54.2 ms, and index single QPS is 306.33 > exact 52.39. Compared with the pre-merge `a8dda4687` table, batch index QPS is about 15–20% lower while exact batch is higher; the configuration is unchanged and the difference comes from the current branch build and shared host. The re-test used the current RBAC metadata environment `55438/lakesoul_verify` (5432/lakesoul_bench lacks the vector ledger privilege and the build failed), with a `test-fast` pgwire build; index and query data remained on MinIO `lakesoul-bench2`. Percentiles use linear interpolation: in the old 20-query table p99 is close to the maximum and python index's 714.4 ms first call dominated the old p99 of 583.45 ms; with the 200-query re-test python index has only 2/200 queries >10 ms, so p99 is 3.79 ms; using only the first 20 re-test queries, index p99 would still be 49.32/62.24/45.77 ms. Exact still has 10/200 python queries >50 ms, with python exact p99 at 165.09 ms.
 
 | API | rerank | nprobe | single p50 ms | single p90 ms | single p99 ms | single QPS | single recall | batch QPS | batch p50 ms | batch p90 ms | batch p99 ms | batch recall |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -234,7 +230,7 @@ This supplement measures the common `top_k=10` setting on the full GIST-960
 dataset with **all table data and index objects on MinIO**
 (`s3://lakesoul-bench2/...`), using the Python API and the same dataset/index
 configuration as §4.4: 1,000,000 rows, dim 960, L2, nlist=256, bits=7,
-nprobe=64, 4 hash buckets, Vortex, L1=512MiB, L2=1GiB, `exact_overfetch=1`.
+nprobe=64, 4 hash buckets, Vortex, L2=1GiB, `exact_overfetch=1`.
 Run on 2026-12-15 on a 16 vCPU / 60 GiB shared host with the `test-fast`
 Python extension and the PostgreSQL 14 schema on port 55438. The 1M rows were
 loaded as 20 × 50k commits (63.6 s total); this write phase committed data
@@ -316,7 +312,7 @@ Full percentiles, GC logs and the raw JSON were captured by the benchmark run; t
 
 ## 6. Cache and mmap (latest)
 
-- L1 `LAKESOUL_VECTOR_MEMORY_BYTES=512MiB` (this page), L2 `LAKESOUL_INDEX_SSD_BYTES=1GiB`;
+- L2 used `LAKESOUL_INDEX_SSD_BYTES=1GiB`; these numbers predate the later mmap-view reductions of cluster metadata;
 - segments up to 1 MiB are read into memory; only larger segments are mmap-ed, and the number of retained mappings is bounded by `LAKESOUL_SEGMENT_MAPPING_LIMIT` (default 4096). Before the fix every segment kept a permanent mapping, long runs exhausted `vm.max_map_count` (65530) and unrelated allocations failed; the 1000-round run keeps peak maps at 1,349.
 - See [Cache design](cache-design.md) for details.
 
@@ -401,7 +397,7 @@ Each combination runs 200 queries including the first one; GIST only has the two
 - **Parameter trade-offs match the existing benchmark**: larger `probes` raises recall and cost; larger `lists` lowers the scanned candidate fraction (`probes/lists`) for the same `probes`, reducing latency and recall. On SIFT, `lists=1024, probes=64` (6.25% scanned) gives p50 40.30 ms and recall 0.9916, while `lists=256, probes=64` (25%) gives 118.33 ms and 0.9999; on GloVe, `lists=1024, probes=64` gives 51.46 ms / 0.8629, `lists=256, probes=64` gives 210.01 ms / 0.9456, and `lists=1024, probes=256` (25%) gives 197.73 ms / 0.9629.
 - **Build cost grows with dimension, lists and training size**: on SIFT, `lists=256 → 1024` raises build time from 35.1 s to 135.7 s and build RSS from 2193 MiB to 2726 MiB, while the index itself is nearly the same (521.9 → 525.2 MiB); GIST-960 (1M rows, 960-d) takes 396.1 s, 8157 MiB build RSS and 3907.8 MiB index at `lists=256`; GloVe `lists=256 → 1024` takes 69.4 s → 238.4 s and 2458 → 3939 MiB; Deep (9.99M×96) at `lists=256` takes 262.9 s, 6096 MiB build RSS and a 3903.4 MiB index; `lists=1024` takes 734.7 s, 8308 MiB build RSS and a 3906.5 MiB index.
 - **Query latency is driven by scan volume and vector dimension**: at the same 25% candidate fraction, GIST-960 (`lists=256, probes=64`, 1M×960) has p50 722.1 ms while GloVe-200 (`lists=256, probes=64`, 1.18M×200) has 210.0 ms; GIST at only 6.25% (`probes=16`) already measures 209.8 ms, close to GloVe at 25%. The full-precision float32 scan cost of 960-d vectors is very visible. pgvector IVFFlat reads full-precision float32 vectors, so dimension and candidate volume translate directly into memory-bandwidth/CPU cost.
-- **Both RSS metrics include shared buffers**: query-backend peaks are about 1.0–1.4 GiB for SIFT/GloVe and 3.9–4.1 GiB for Deep and GIST (more 9.99M-row or 960-d table/index pages resident); build RSS is higher, up to 8308 MiB for Deep and 8157 MiB for GIST. This is not "index-only memory", and it is not directly comparable with LakeSoul settings such as `LAKESOUL_VECTOR_MEMORY_BYTES`.
+- **Both RSS metrics include shared buffers**: query-backend peaks are about 1.0–1.4 GiB for SIFT/GloVe and 3.9–4.1 GiB for Deep and GIST (more 9.99M-row or 960-d table/index pages resident); build RSS is higher, up to 8308 MiB for Deep and 8157 MiB for GIST. This is not "index-only memory", and it is not directly comparable with LakeSoul's query working-set budget (`LAKESOUL_VECTOR_QUERY_BUDGET_BYTES`, default internal adaptive budget).
 - **Deep (9.99M×96)**: `lists=256, probes=32` gives p50 568.72 ms and recall 0.9932; `lists=1024, probes=32` gives 136.84 ms / 0.9746; `lists=1024, probes=64` gives 266.53 ms / 0.9931; query RSS is about 3.9–4.1 GiB. Although it has 9.99M rows, the 96-d vectors are short enough that its latency is below GIST-960's 722 ms group.
 - **Relationship to LakeSoul §4**: under this sequential-single-query scope, native pgvector IVFFlat p50 is tens to hundreds of milliseconds; LakeSoul's index path for the same datasets in §4 is millisecond-level and supports native batch (materially higher batch QPS). This comes mainly from algorithm and interface differences (full-precision scan vs IVF+RaBitQ compressed codes, L1/L2 caches, native batch, different memory/RSS scopes) and should not be read as a same-algorithm speed ratio; the pgvector numbers provide an external baseline.
 - **Limitations**: IVFFlat only, no HNSW; GIST has only a subset of groups; 200 query samples are suitable for trend-level quantiles; the shared host adds roughly ±10% QPS variation. Raw JSON and the runner are archived outside the repository with the run.

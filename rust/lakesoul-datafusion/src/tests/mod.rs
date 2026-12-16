@@ -79,15 +79,13 @@ fn init() {
     // Allow an isolated test runner to keep its cache separate from other jobs.
     let cache_path = env::var_os("LAKESOUL_CACHE_PATH")
         .unwrap_or_else(|| "/tmp/lakesoul-datafusion-test-cache".into());
-    // Cache configuration is a process-wide lazy value.  Individual tests set
+    // Cache configuration is a process-wide lazy value. Individual tests set
     // LAKESOUL_CACHE before their first query, but another test may initialize
-    // the config first; pin both the legacy and the unified names here.
+    // the config first; pin the shared cache root and page-cache settings here.
     unsafe {
         std::env::set_var("LAKESOUL_CACHE", "1");
-        std::env::set_var("LAKESOUL_VECTOR_CACHE", "1");
         std::env::set_var("LAKESOUL_CACHE_PATH", cache_path);
         std::env::set_var("LAKESOUL_CACHE_SIZE", "4GiB");
-        std::env::set_var("LAKESOUL_VECTOR_MEMORY_BYTES", "1GiB");
         std::env::set_var("LAKESOUL_VECTOR_BLOCK_ROWS", "256");
     }
     tokio::runtime::Builder::new_multi_thread()

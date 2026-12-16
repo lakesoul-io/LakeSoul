@@ -736,7 +736,7 @@ fn scan_cluster_block_major(
         let request = prepared_mask.map_or_else(
             || {
                 filter.map_or(u32::MAX, |filter| {
-                    filter.lane_mask(&cluster.ids[start..start + actual])
+                    filter.lane_mask(&cluster.ids, start, start + actual)
                 })
             },
             |mask| !mask.deny[batch_idx],
@@ -808,9 +808,9 @@ fn scan_cluster_block_major(
                     let total_term = precomputed.binary_scale * ip[lane]
                         + ex_dot
                         + precomputed.kbx_sum_q;
-                    distance = cluster.f_add_ex[position]
+                    distance = cluster.f_add_ex.at(position)
                         + probe.g_add
-                        + cluster.f_rescale_ex[position] * total_term;
+                        + cluster.f_rescale_ex.at(position) * total_term;
                 }
                 if !distance.is_finite() {
                     continue;
@@ -823,7 +823,7 @@ fn scan_cluster_block_major(
                     &mut query.heap,
                     top_k,
                     HeapCandidate {
-                        id: cluster.ids[position].clone(),
+                        id: cluster.ids.key(position),
                         version: cluster.ids_version[position],
                         birth_version: cluster.ids_birth[position],
                         distance,
@@ -847,7 +847,7 @@ fn scan_cluster_block_major(
             return false;
         }
         let permitted = prepared_mask.map_or_else(
-            || filter.is_none_or(|filter| filter.permits(id)),
+            || filter.is_none_or(|filter| filter.permits_bytes(id.as_bytes())),
             |mask| mask.permits(cluster.num_vectors + row),
         );
         if !permitted {
