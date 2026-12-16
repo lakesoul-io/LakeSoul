@@ -759,6 +759,12 @@ leaves the search path on its exact fallback.
 size of the affected partitions, not the number of rows deleted. `MERGE` is
 not implemented.
 
+### Server resource limits and the server-owned deadline
+
+`--max-connections` / `LAKESOUL_PG_MAX_CONNECTIONS` bounds open sessions, and `--max-queries-per-user` / `--max-concurrent-queries` bound statements per user and server-wide; both admission checks and both slot grants happen under one lock, and `lakesoul_active_queries` plus `lakesoul_admission_rejected_total` expose them. `--max-result-rows`, `--max-result-bytes`, `--max-staged-files-per-transaction` and `--max-staged-bytes-per-transaction` bound results and staged transaction files (`0` means unlimited for these existing limits).
+
+`--server-execution-timeout-ms` / `LAKESOUL_PG_SERVER_EXECUTION_TIMEOUT_MS` (default `0`, unlimited) is a deadline clients cannot relax. Each execution round uses the tighter of this server deadline and the client's `statement_timeout` (including Parse planning and a resumed `Execute`), returns SQLSTATE `57014` when it expires, and releases the portal and statement slot (`server::tests::server_execution_timeout_cannot_be_relaxed_by_client`). A suspended portal still has no independent idle timer, and error/flush delivery after an expired deadline still has no separate transport cleanup deadline; those remain open in `.plans/qplan.md`.
+
 ### Time travel: `lakesoul_table_scan(table, mode, value)`
 
 The SQL entry point for the provider's `snapshot_view()`. The three arguments

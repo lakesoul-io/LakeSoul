@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError};
 use parking_lot::Mutex;
@@ -46,6 +47,10 @@ pub struct Limits {
     pub max_result_rows: usize,
     /// Bytes of encoded rows a statement may send, 0 for unlimited.
     pub max_result_bytes: usize,
+    /// Server-owned execution deadline in milliseconds, 0 for unlimited.
+    /// Unlike the client `statement_timeout`, clients cannot relax it; the
+    /// effective deadline is always the tighter of the two.
+    pub server_execution_timeout_ms: u64,
     /// Files one transaction block may stage before `COMMIT`, 0 for unlimited.
     ///
     /// A staged block holds unreferenced Parquet files and the metadata commit
@@ -67,6 +72,7 @@ impl Default for Limits {
             max_staged_bytes_per_transaction: 0,
             max_result_rows: 0,
             max_result_bytes: 0,
+            server_execution_timeout_ms: 0,
         }
     }
 }
@@ -83,6 +89,7 @@ impl Limits {
             max_staged_bytes_per_transaction: 0,
             max_result_rows: 0,
             max_result_bytes: 0,
+            server_execution_timeout_ms: 0,
         }
     }
 
@@ -352,6 +359,20 @@ impl ServerLimits {
         })
     }
 
+    /// The deadline one execution round must respect: the tighter of the
+    /// client's `statement_timeout` and the server-owned deadline (when one is
+    /// configured). `None` means neither bound is active.
+    pub fn effective_timeout(&self, client: Option<Duration>) -> Option<Duration> {
+        let server = (self.limits.server_execution_timeout_ms > 0)
+            .then(|| Duration::from_millis(self.limits.server_execution_timeout_ms));
+        match (client, server) {
+            (Some(client), Some(server)) => Some(client.min(server)),
+            (Some(client), None) => Some(client),
+            (None, Some(server)) => Some(server),
+            (None, None) => None,
+        }
+    }
+
     /// Whether a result of `rows` rows and `bytes` encoded bytes may be sent.
     ///
     /// One row can be arbitrarily large, so a row count alone is not a bound.
@@ -462,7 +483,36 @@ mod tests {
             max_staged_bytes_per_transaction: 0,
             max_result_rows: max_rows,
             max_result_bytes: 0,
+            server_execution_timeout_ms: 0,
         })
+    }
+
+    #[test]
+    fn server_execution_timeout_caps_the_client_timeout() {
+        let server = ServerLimits::new(Limits {
+            server_execution_timeout_ms: 5,
+            ..Limits::default()
+        });
+        assert_eq!(
+            server.effective_timeout(None),
+            Some(Duration::from_millis(5))
+        );
+        assert_eq!(
+            server.effective_timeout(Some(Duration::from_millis(60_000))),
+            Some(Duration::from_millis(5)),
+            "a client timeout cannot relax the server deadline"
+        );
+        assert_eq!(
+            server.effective_timeout(Some(Duration::from_millis(2))),
+            Some(Duration::from_millis(2)),
+            "the tighter client timeout still applies"
+        );
+        let unlimited = ServerLimits::new(Limits::default());
+        assert_eq!(unlimited.effective_timeout(None), None);
+        assert_eq!(
+            unlimited.effective_timeout(Some(Duration::from_millis(2))),
+            Some(Duration::from_millis(2))
+        );
     }
 
     #[test]

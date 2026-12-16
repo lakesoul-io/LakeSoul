@@ -1246,6 +1246,54 @@ async fn a_set_statement_timeout_bounds_the_next_statement() {
     }
 }
 
+/// The server-owned execution deadline bounds a statement even when the
+/// client sets a longer `statement_timeout`, and returns the slot afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_execution_timeout_cannot_be_relaxed_by_client() {
+    let factory = test_factory().await;
+    let mut client = MockClient::new();
+    let state = attach_session_with_limits(
+        &factory,
+        &mut client,
+        "user_a",
+        Limits {
+            server_execution_timeout_ms: 1,
+            max_queries_per_user: 1,
+            ..Limits::default()
+        },
+    )
+    .await;
+    let router = LakeSoulQueryRouter::new();
+    HeldRows::install(&state);
+    client.metadata_mut().insert(
+        crate::cancel::STATEMENT_TIMEOUT_KEY.to_string(),
+        "60000".to_string(),
+    );
+
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        router.run_statements(&mut client, "select x from held_rows()".to_string()),
+    )
+    .await
+    .expect("the server deadline must end the statement")
+    .expect_err("a statement past the server deadline must fail");
+    match error {
+        PgWireError::UserError(info) => {
+            assert_eq!(info.code, "57014");
+            assert!(
+                info.message.contains("statement timeout"),
+                "{}",
+                info.message
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(
+        state.cancellation.begin_statement(None, None).is_ok(),
+        "the timed-out statement must return its slot"
+    );
+}
+
 /// Planning happens at Parse, so that phase is its own bounded execution:
 /// while it runs the statement is the connection's current one, and when it
 /// returns nothing is in flight any more.

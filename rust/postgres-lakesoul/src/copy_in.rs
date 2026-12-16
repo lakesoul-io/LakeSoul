@@ -74,7 +74,7 @@ use lakesoul_datafusion::distributed::headers::StatementIdGuard;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
-use crate::cancel::{ExecutionState, statement_timeout};
+use crate::cancel::ExecutionState;
 use crate::ddl::{feature_not_supported, normalize_column_ident};
 use crate::insert::{check_write_target, request_context, target_reference};
 use crate::limits::StatementOutcome;
@@ -623,7 +623,7 @@ where
     let mut state = plan_copy_state(request, session_context, client).await?;
     let execution = connection
         .cancellation
-        .begin_statement(statement_timeout(client), None)?;
+        .begin_statement(connection.cancellation.execution_timeout(client), None)?;
     let statement_guard = connection
         .session
         .label_statement(execution.query_id(), &execution.span());

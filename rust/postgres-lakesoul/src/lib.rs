@@ -255,6 +255,16 @@ struct Cli {
     #[clap(long, env = "LAKESOUL_PG_MAX_CONCURRENT_QUERIES", default_value_t = 0)]
     max_concurrent_queries: usize,
 
+    /// Server-owned execution deadline in milliseconds, 0 for unlimited.
+    /// Clients cannot relax it with `statement_timeout`; the tighter of the
+    /// two deadlines applies.
+    #[clap(
+        long,
+        env = "LAKESOUL_PG_SERVER_EXECUTION_TIMEOUT_MS",
+        default_value_t = 0
+    )]
+    server_execution_timeout_ms: u64,
+
     /// Maximum number of rows a statement may return, 0 for unlimited
     #[clap(long, env = "LAKESOUL_PG_MAX_RESULT_ROWS", default_value_t = 0)]
     max_result_rows: usize,
@@ -780,7 +790,7 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
     }
 
     info!(
-        "start serving on {}:{} (max_connections={}, max_queries_per_user={}, max_concurrent_queries={}, max_result_rows={}, max_result_bytes={}, max_staged_files_per_transaction={}, max_staged_bytes_per_transaction={}, max_jobs={})",
+        "start serving on {}:{} (max_connections={}, max_queries_per_user={}, max_concurrent_queries={}, max_result_rows={}, max_result_bytes={}, server_execution_timeout_ms={}, max_staged_files_per_transaction={}, max_staged_bytes_per_transaction={}, max_jobs={})",
         cli.bind,
         cli.port,
         cli.max_connections,
@@ -788,6 +798,7 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
         cli.max_concurrent_queries,
         cli.max_result_rows,
         cli.max_result_bytes,
+        cli.server_execution_timeout_ms,
         cli.max_staged_files_per_transaction,
         cli.max_staged_bytes_per_transaction,
         cli.max_jobs
@@ -810,6 +821,7 @@ async fn main_inner_impl(cli: Cli) -> Result<()> {
         max_concurrent_queries: cli.max_concurrent_queries,
         max_result_rows: cli.max_result_rows,
         max_result_bytes: cli.max_result_bytes,
+        server_execution_timeout_ms: cli.server_execution_timeout_ms,
         max_staged_files_per_transaction: cli.max_staged_files_per_transaction,
         max_staged_bytes_per_transaction: cli.max_staged_bytes_per_transaction,
     };
@@ -1149,6 +1161,7 @@ mod cli_probe_tests {
             "ivm_view_parallelism": cli.ivm_runtime.view_parallelism,
             "distributed_workers": cli.distributed.distributed_workers,
             "max_concurrent_queries": cli.max_concurrent_queries,
+            "server_execution_timeout_ms": cli.server_execution_timeout_ms,
             "tcp_keepalive_idle_secs": cli.tcp_keepalive_idle_secs,
             "tcp_keepalive_interval_secs": cli.tcp_keepalive_interval_secs,
             "tcp_keepalive_retries": cli.tcp_keepalive_retries,
@@ -1405,6 +1418,7 @@ mod cli_probe_tests {
         assert_eq!(defaults["port"], 5432);
         assert_eq!(defaults["max_connections"], 0);
         assert_eq!(defaults["max_concurrent_queries"], 0);
+        assert_eq!(defaults["server_execution_timeout_ms"], 0);
         assert_eq!(defaults["tcp_keepalive_idle_secs"], 60);
         assert_eq!(defaults["tcp_keepalive_interval_secs"], 10);
         assert_eq!(defaults["tcp_keepalive_retries"], 6);
@@ -1415,6 +1429,7 @@ mod cli_probe_tests {
                 ("LAKESOUL_PG_PORT", "15432"),
                 ("LAKESOUL_PG_MAX_CONNECTIONS", "64"),
                 ("LAKESOUL_PG_MAX_CONCURRENT_QUERIES", "32"),
+                ("LAKESOUL_PG_SERVER_EXECUTION_TIMEOUT_MS", "5000"),
                 ("LAKESOUL_PG_TCP_KEEPALIVE_IDLE_SECS", "0"),
             ],
             &[],
@@ -1423,6 +1438,7 @@ mod cli_probe_tests {
         assert_eq!(via_env["port"], 15432);
         assert_eq!(via_env["max_connections"], 64);
         assert_eq!(via_env["max_concurrent_queries"], 32);
+        assert_eq!(via_env["server_execution_timeout_ms"], 5000);
         assert_eq!(via_env["tcp_keepalive_idle_secs"], 0);
 
         // Explicitly passed values that equal the defaults still beat env.
