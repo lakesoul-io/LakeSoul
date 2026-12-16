@@ -187,7 +187,7 @@ fn verified_source_base_matches(
     identity_prefix == expected_prefix && proof_prefix == expected_prefix
 }
 
-fn verified_source_proof_matches(
+pub(crate) fn verified_source_proof_matches(
     expected_prefix: &str,
     active_files: &[String],
     identity: Option<&VectorShardIdentity>,
@@ -1835,6 +1835,7 @@ impl LakeSoulVectorSearchExec {
             // carried per shard below.
             table_path: self.object_store_url.as_str().to_string(),
             column: column.column.clone(),
+            cdc_column: String::new(),
             epoch: 0,
             dim: query.len(),
             metric: column.metric.clone(),
@@ -4535,7 +4536,7 @@ impl VectorSearchCounters {
 /// True for `FixedSizeList`/`List` columns of 32/64-bit floats, the vector
 /// types the exact ranking can read.
 /// Squared L2 distance of two stored vectors, eight lanes at a time.
-fn row_squared_distance(stored: &[f32], query: &[f32]) -> f32 {
+pub(crate) fn row_squared_distance(stored: &[f32], query: &[f32]) -> f32 {
     if stored.len() != query.len() {
         return f32::INFINITY;
     }
@@ -4558,7 +4559,7 @@ fn row_squared_distance(stored: &[f32], query: &[f32]) -> f32 {
 }
 
 /// Inner product of two stored vectors, eight lanes at a time.
-fn row_dot(stored: &[f32], query: &[f32]) -> f32 {
+pub(crate) fn row_dot(stored: &[f32], query: &[f32]) -> f32 {
     if stored.len() != query.len() {
         return f32::NEG_INFINITY;
     }

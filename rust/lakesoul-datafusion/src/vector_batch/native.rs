@@ -10,17 +10,27 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use arrow::datatypes::{DataType, Schema};
+use datafusion::common::{Column, ScalarValue};
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::SessionState;
+use datafusion::logical_expr::Expr;
 use futures::{StreamExt, TryStreamExt};
+use lakesoul_io::config::{
+    LakeSoulIOConfigBuilder, OPTION_KEY_CDC_COLUMN, OPTION_KEY_FILE_FILTER_PUSHDOWN,
+};
 use lakesoul_io::file_format::PhysicalFormat;
 use lakesoul_io::index::key::{KeyCodec, KeyLayout};
 use lakesoul_io::pk_locator::{PrefixMatch, VectorBlockSource};
+use lakesoul_io::reader::{LakeSoulReader, SyncSendableMutableLakeSoulReader};
+use lakesoul_io::vector::reader::extract_vector_batch;
 use lakesoul_io::vector::search::{
     LoadedShard, VectorHit, VectorShardIdentity, load_typed_shard_with_strategy,
 };
 use lakesoul_metadata::error::LakeSoulMetaDataError;
-use lakesoul_metadata::index_catalog::{IndexReadLeaseGuard, VectorCatalog};
+use lakesoul_metadata::index_catalog::{
+    IndexCommitView, IndexReadLeaseGuard, VectorCatalog, VectorSegmentEntry,
+};
+use lakesoul_metadata::index_source::{table_cdc_column, table_properties_use_cdc};
 use lakesoul_metadata::transfusion::DataFileInfo;
 use lakesoul_vector::rabitq::segment::IndexHeader;
 use lakesoul_vector::{IndexKey, SegmentEntry};
@@ -30,6 +40,9 @@ use rootcause::compat::boxed_error::IntoBoxedError;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 
+use crate::datasource::file_format::vector_search_exec::{
+    accumulate_exact_scores, row_dot, row_squared_distance, verified_source_proof_matches,
+};
 use crate::datasource::table_provider::LakeSoulTableProvider;
 
 pub const DEFAULT_WORK_MEMORY: usize = 128 * 1024 * 1024;
@@ -135,6 +148,10 @@ pub struct NativeBatchSnapshotDescriptor {
     pub table_id: String,
     pub table_path: String,
     pub column: String,
+    /// Change column of a CDC table.  Empty for non-CDC tables; exact CDC
+    /// re-rank uses it to read live rows through the native merge-on-read path.
+    #[serde(default)]
+    pub cdc_column: String,
     pub epoch: u64,
     pub dim: usize,
     pub metric: String,
@@ -318,7 +335,7 @@ fn snapshot_shard_files(
     table_root: &str,
     files: &[DataFileInfo],
     column: &str,
-) -> Result<Vec<(String, Option<String>, Vec<String>)>> {
+) -> Result<Vec<(String, Option<String>, Vec<String>, VectorShardIdentity)>> {
     let mut groups: BTreeMap<(String, u32), Vec<String>> = BTreeMap::new();
     for file in files {
         let bucket_id = file
@@ -352,11 +369,169 @@ fn snapshot_shard_files(
             // `<root>/_vector_index/.../<partition>`.  Keep both candidates so
             // the batch snapshot resolves whichever layout is committed.
             let legacy = identity.legacy_prefix_for_column(column).ok();
-            Ok((canonical, legacy, files))
+            Ok((canonical, legacy, files, identity))
         })
         .collect::<Result<Vec<_>>>()?;
     shards.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(shards)
+}
+
+/// Native CDC batches are only fast when every shard commit carries a source
+/// proof that proves both file coverage and CDC tombstone visibility.  The SQL
+/// verified-source path already enforces this per query; batch has to enforce
+/// the same gate before it skips the reader verification pass.
+fn cdc_proof_missing(reason: impl Into<String>) -> DataFusionError {
+    DataFusionError::NotImplemented(format!(
+        "native CDC batch requires a complete verified source proof: {}",
+        reason.into()
+    ))
+}
+
+async fn validate_cdc_source_proofs(
+    catalog: &VectorCatalog,
+    shards_to_prove: &[(String, Vec<String>, VectorShardIdentity, i64)],
+    views: &HashMap<String, IndexCommitView<VectorSegmentEntry>>,
+    column: &str,
+    epoch: u64,
+) -> Result<()> {
+    if shards_to_prove.is_empty() {
+        return Ok(());
+    }
+    let source_store = catalog.source_store().await;
+    let mut prefixes: Vec<String> = shards_to_prove
+        .iter()
+        .map(|(prefix, _, _, _)| prefix.clone())
+        .collect();
+    prefixes.sort_unstable();
+    prefixes.dedup();
+    let heads = source_store
+        .head_tokens(&prefixes)
+        .await
+        .map_err(metadata_error)?;
+    let mut commit_ids: Vec<i64> = shards_to_prove
+        .iter()
+        .map(|(_, _, _, commit_id)| *commit_id)
+        .collect();
+    commit_ids.sort_unstable();
+    commit_ids.dedup();
+    let mut proofs = HashMap::with_capacity(commit_ids.len());
+    // `lookup_many` deliberately caps a request at 256 CIDs; chunk so a wide
+    // table with hundreds of hash buckets stays eligible.
+    for chunk in commit_ids.chunks(64) {
+        let found = source_store
+            .lookup_many(chunk)
+            .await
+            .map_err(metadata_error)?;
+        proofs.extend(found);
+    }
+
+    for (prefix, files, identity, commit_id) in shards_to_prove {
+        let Some(view) = views.get(prefix) else {
+            return Err(cdc_proof_missing(format!(
+                "shard {prefix:?} disappeared from the captured snapshot"
+            )));
+        };
+        let Some(head) = heads.get(prefix) else {
+            return Err(cdc_proof_missing(format!(
+                "shard {prefix:?} has no current index head"
+            )));
+        };
+        let Some(proof) = proofs.get(commit_id) else {
+            return Err(cdc_proof_missing(format!(
+                "shard {prefix:?} commit {commit_id} has no protocol-3 source proof"
+            )));
+        };
+        if !table_properties_use_cdc(&proof.table_properties)
+            || !proof.cdc_visibility_complete
+        {
+            return Err(cdc_proof_missing(format!(
+                "shard {prefix:?} commit {commit_id} does not attest CDC visibility completeness"
+            )));
+        }
+        if !verified_source_proof_matches(
+            prefix,
+            files,
+            Some(identity),
+            column,
+            epoch,
+            view,
+            Some(proof),
+            head,
+        ) {
+            return Err(cdc_proof_missing(format!(
+                "shard {prefix:?} commit {commit_id} proof does not match the current CDC snapshot"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Read the current, CDC-visible vector of each candidate primary key from one
+/// bucket.  The native reader performs merge-on-read and drops `delete`
+/// tombstones, so exact CDC re-rank never has to guess which same-rank file is
+/// the newest version (or resurrect a deleted row).
+#[allow(clippy::too_many_arguments)]
+async fn read_live_cdc_vectors(
+    files: Vec<String>,
+    ids: Vec<i64>,
+    schema: Arc<Schema>,
+    table_path: String,
+    cdc_column: String,
+    vector_column: String,
+    dim: usize,
+    layout: KeyLayout,
+    cancel: Arc<AtomicBool>,
+) -> Result<HashMap<IndexKey, Vec<f32>>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let id_filter = Expr::Column(Column::new_unqualified("id")).in_list(
+        ids.into_iter()
+            .map(|id| Expr::Literal(ScalarValue::Int64(Some(id)), None))
+            .collect(),
+        false,
+    );
+    let config = LakeSoulIOConfigBuilder::default()
+        .with_files(files)
+        .with_primary_keys(vec!["id".to_string()])
+        .with_schema(schema)
+        .with_prefix(table_path)
+        .with_filters(vec![id_filter])
+        .with_option(OPTION_KEY_FILE_FILTER_PUSHDOWN, "true")
+        .with_option(OPTION_KEY_CDC_COLUMN, cdc_column)
+        .build();
+    let task_cancel = Arc::clone(&cancel);
+    tokio::task::spawn_blocking(move || -> Result<HashMap<IndexKey, Vec<f32>>> {
+        cancelled(&task_cancel)?;
+        let codec = KeyCodec::new(layout)
+            .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+        let reader = LakeSoulReader::new(config)
+            .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+        let mut sync_reader =
+            SyncSendableMutableLakeSoulReader::new_with_global_runtime(reader);
+        sync_reader
+            .start_blocked()
+            .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+        let mut rows: HashMap<IndexKey, Vec<f32>> = HashMap::new();
+        while let Some(batch) = sync_reader.next_rb_blocked() {
+            cancelled(&task_cancel)?;
+            let batch = batch
+                .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+            let extracted = extract_vector_batch(&batch, &codec, &vector_column, dim)
+                .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+            for (index, key) in extracted.ids.into_iter().enumerate() {
+                let start = index * dim;
+                rows.entry(key)
+                    .or_insert_with(|| extracted.vectors[start..start + dim].to_vec());
+            }
+        }
+        cancelled(&task_cancel)?;
+        Ok(rows)
+    })
+    .await
+    .map_err(|error| {
+        DataFusionError::Execution(format!("CDC exact candidate read task: {error}"))
+    })?
 }
 
 impl NativeBatchSnapshot {
@@ -385,11 +560,6 @@ impl NativeBatchSnapshot {
         {
             return Err(DataFusionError::NotImplemented(
                 "native SQL batch requires one Int64 primary key named id".into(),
-            ));
-        }
-        if !provider.io_config.cdc_column().is_empty() {
-            return Err(DataFusionError::NotImplemented(
-                "native SQL batch requires a table without a CDC change column".into(),
             ));
         }
         let path = provider
@@ -444,23 +614,13 @@ impl NativeBatchSnapshot {
             {
                 return Err(DataFusionError::Execution("target schema/location changed after planning; retry batch statement".into()));
             }
-            let fresh_properties: crate::catalog::LakeSoulTableProperty =
-                serde_json::from_str(&metadata.table_info.properties).map_err(
-                    |error| {
-                        DataFusionError::Execution(format!(
-                            "invalid table properties: {error}"
-                        ))
-                    },
-                )?;
-            if fresh_properties
-                .cdc_change_column
-                .as_deref()
-                .is_some_and(|column| !column.is_empty())
-            {
-                return Err(DataFusionError::NotImplemented(
-                    "native SQL batch requires a snapshot without CDC".into(),
-                ));
-            }
+            let properties: serde_json::Value = serde_json::from_str(
+                &metadata.table_info.properties,
+            )
+            .map_err(|error| {
+                DataFusionError::Execution(format!("invalid table properties: {error}"))
+            })?;
+            let cdc_column = table_cdc_column(&properties);
             if !crate::vector_index::vector_index_available(
                 &metadata.table_info.properties,
             ) {
@@ -486,13 +646,21 @@ impl NativeBatchSnapshot {
                     "batch metric does not match target index".into(),
                 ));
             }
+            let epoch =
+                crate::vector_index::vector_index_epoch(&metadata.table_info.properties);
             let groups = snapshot_shard_files(
                 &metadata.table_info.table_path,
                 &metadata.data_files,
                 column,
             )?;
             let mut shards = Vec::with_capacity(groups.len());
-            for (canonical, legacy, files) in groups {
+            let mut cdc_proof_shards: Vec<(
+                String,
+                Vec<String>,
+                VectorShardIdentity,
+                i64,
+            )> = Vec::new();
+            for (canonical, legacy, files, identity) in groups {
                 let resolved = if metadata.index_views.contains_key(&canonical) {
                     canonical
                 } else if let Some(legacy) =
@@ -523,6 +691,14 @@ impl NativeBatchSnapshot {
                 }
                 let (segments, coverage) = super::segments_with_coverage(view);
                 validate_coverage(&files, &coverage)?;
+                if cdc_column.is_some() {
+                    cdc_proof_shards.push((
+                        prefix.clone(),
+                        files.clone(),
+                        identity,
+                        view.commit_id,
+                    ));
+                }
                 shards.push(NativeBatchShardDescriptor {
                     index_prefix: prefix,
                     commit_id: view.commit_id,
@@ -535,6 +711,16 @@ impl NativeBatchSnapshot {
                     mutation_head: view.mutation_head.clone(),
                     mutation_records: view.mutation_records,
                 });
+            }
+            if cdc_column.is_some() {
+                validate_cdc_source_proofs(
+                    &catalog,
+                    &cdc_proof_shards,
+                    &metadata.index_views,
+                    column,
+                    epoch,
+                )
+                .await?;
             }
             let pins: Vec<_> = shards
                 .iter()
@@ -553,9 +739,8 @@ impl NativeBatchSnapshot {
                     table_id: metadata.table_info.table_id.clone(),
                     table_path: metadata.table_info.table_path.clone(),
                     column: column.into(),
-                    epoch: crate::vector_index::vector_index_epoch(
-                        &metadata.table_info.properties,
-                    ),
+                    cdc_column: cdc_column.clone().unwrap_or_default(),
+                    epoch,
                     dim: config.params.dim,
                     metric: index_metric.into(),
                     schema: provider.file_schema.as_ref().clone(),
@@ -882,6 +1067,9 @@ impl NativeBatchSnapshot {
         options: &NativeBatchOptions,
         cancel: Arc<AtomicBool>,
     ) -> Result<Vec<Vec<NativeBatchHit>>> {
+        if !self.descriptor.cdc_column.is_empty() {
+            return self.exact_rerank_cdc(queries, hits, options, cancel).await;
+        }
         cancelled(&cancel)?;
         let schema = Arc::new(self.descriptor.schema.clone());
         let declared_field = schema.field_with_name(&self.descriptor.column)?;
@@ -961,6 +1149,10 @@ impl NativeBatchSnapshot {
                 let mut owners: HashMap<(usize, IndexKey), u64> =
                     HashMap::with_capacity(keys.len());
                 let mut blocks = 0u64;
+                let mut row_jobs: Vec<(
+                    Arc<VectorBlockSource>,
+                    Vec<(usize, usize, u32)>,
+                )> = Vec::new();
                 // Open and retain only a bounded group of sources. A many-file
                 // table must not pin every file's key mapping for the whole window.
                 for file_group in files.chunks(io_concurrency) {
@@ -1024,8 +1216,39 @@ impl NativeBatchSnapshot {
                             }
                         }
                         if !requests.is_empty() {
-                            jobs.push((source, requests));
+                            if input.len() == 1 {
+                                // Single-query exact re-rank uses the same
+                                // row-level candidate read and shared exact
+                                // scorer as the SQL fused exact path instead of
+                                // the block-major batch scorer.  Decoding whole
+                                // 32-256 row blocks for scattered candidates
+                                // made a single query several times slower than
+                                // the SQL path.  The per-file reads are collected
+                                // and run in parallel below, matching the SQL
+                                // path's one candidate-read task per bucket.
+                                row_jobs.push((source, requests));
+                            } else {
+                                jobs.push((source, requests));
+                            }
                         }
+                    }
+                    // `map_batch_jobs` starts at most one worker per job.  A
+                    // batch request yields only one job per data file, so it
+                    // would use just `files` workers for all candidate reads.
+                    // Split each file's requests into enough jobs to fill the
+                    // configured parallelism; block reads still share the
+                    // per-source decoded-block cache.
+                    if jobs.len() < parallelism {
+                        let target = parallelism.max(1);
+                        let per_job = target.div_ceil(jobs.len().max(1));
+                        let mut split = Vec::with_capacity(target);
+                        for (source, requests) in jobs {
+                            let chunk = requests.len().div_ceil(per_job).max(1);
+                            for part in requests.chunks(chunk) {
+                                split.push((Arc::clone(&source), part.to_vec()));
+                            }
+                        }
+                        jobs = split;
                     }
                     let scored = lakesoul_vector::rabitq::ivf::batch::map_batch_jobs(
                         jobs,
@@ -1057,6 +1280,41 @@ impl NativeBatchSnapshot {
                         "ANN key missing from exact batch snapshot".into(),
                     ));
                 }
+                if !row_jobs.is_empty() {
+                    let scored = lakesoul_vector::rabitq::ivf::batch::map_batch_jobs(
+                        row_jobs,
+                        parallelism,
+                        |(source, requests)| -> Result<_> {
+                            cancelled(&stop)?;
+                            let rows: Vec<u32> =
+                                requests.iter().map(|(_, _, row)| *row).collect();
+                            let array = source.take_rows(&rows).ok_or_else(|| {
+                                DataFusionError::Execution(
+                                    "exact batch candidate row read failed".into(),
+                                )
+                            })?;
+                            let mut scores = vec![0.0f64; rows.len()];
+                            accumulate_exact_scores(
+                                &array,
+                                &input[0],
+                                ascending,
+                                &mut scores,
+                            )?;
+                            Ok((requests, scores))
+                        },
+                    );
+                    for scored in scored {
+                        let (requests, scores) = scored?;
+                        blocks += requests.len() as u64;
+                        for ((q, c, _), score) in requests.iter().zip(scores) {
+                            candidates[*q][*c].1.score = if ascending {
+                                score as f32
+                            } else {
+                                -score as f32
+                            };
+                        }
+                    }
+                }
                 let rows = candidates
                     .into_iter()
                     .map(|hits| finalize_hits(&codec, hits, k, ascending))
@@ -1076,6 +1334,111 @@ impl NativeBatchSnapshot {
             .rerank_blocks
             .fetch_add(blocks, Ordering::Relaxed);
         cancelled(&cancel)?;
+        self.ensure_valid()?;
+        Ok(rows)
+    }
+
+    /// Exact re-rank for CDC tables.
+    ///
+    /// `VectorBlockSource` selects the newest file by coverage rank, which is
+    /// insufficient when a CDC update/tombstone appends another version of the
+    /// same primary key in a separate file: index candidates are live, but a
+    /// raw read can see two equally ranked files or a delete tombstone.  Re-read
+    /// the candidate rows through the native merge-on-read path so CDC
+    /// visibility is applied before exact scoring; keys that are no longer live
+    /// are dropped instead of being resurrected by the raw block reader.
+    async fn exact_rerank_cdc(
+        &self,
+        queries: &[Vec<f32>],
+        hits: Vec<Vec<(usize, VectorHit)>>,
+        options: &NativeBatchOptions,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<Vec<NativeBatchHit>>> {
+        cancelled(&cancel)?;
+        self.lease.ensure_valid().map_err(metadata_error)?;
+        let layout = KeyLayout::from_schema(&self.descriptor.schema, &["id".into()])
+            .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+        let codec = KeyCodec::new(layout.clone())
+            .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
+        let candidates: Vec<Vec<(usize, VectorHit)>> =
+            hits.into_iter().map(deduplicate_hits).collect();
+        let shard_count = self.descriptor.shards.len();
+        let mut keys_by_shard: Vec<Vec<IndexKey>> = vec![Vec::new(); shard_count];
+        let mut seen: Vec<HashSet<IndexKey>> =
+            (0..shard_count).map(|_| HashSet::new()).collect();
+        for query_hits in &candidates {
+            for (shard, hit) in query_hits {
+                if seen[*shard].insert(hit.key.clone()) {
+                    keys_by_shard[*shard].push(hit.key.clone());
+                }
+            }
+        }
+        let schema = Arc::new(self.descriptor.schema.clone());
+        let table_path = self.descriptor.table_path.clone();
+        let cdc_column = self.descriptor.cdc_column.clone();
+        let vector_column = self.descriptor.column.clone();
+        let dim = self.dim();
+        let mut reads = Vec::new();
+        for (shard_index, keys) in keys_by_shard.into_iter().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
+            let refs: Vec<&IndexKey> = keys.iter().collect();
+            let ids = super::decode_ids_refs(&codec, &refs)?;
+            let files = self.descriptor.shards[shard_index].files.clone();
+            let schema = Arc::clone(&schema);
+            let table_path = table_path.clone();
+            let cdc_column = cdc_column.clone();
+            let vector_column = vector_column.clone();
+            let layout = layout.clone();
+            let cancel = Arc::clone(&cancel);
+            reads.push(async move {
+                let map = read_live_cdc_vectors(
+                    files,
+                    ids,
+                    schema,
+                    table_path,
+                    cdc_column,
+                    vector_column,
+                    dim,
+                    layout,
+                    cancel,
+                )
+                .await?;
+                Ok::<_, DataFusionError>((shard_index, map))
+            });
+        }
+        let mut read_stream = futures::stream::iter(reads)
+            .buffer_unordered(options.effective_parallelism().max(1));
+        let mut live_by_shard: Vec<HashMap<IndexKey, Vec<f32>>> =
+            (0..shard_count).map(|_| HashMap::new()).collect();
+        while let Some(result) = read_stream.next().await {
+            let (shard_index, map) = result?;
+            live_by_shard[shard_index] = map;
+        }
+        let l2 = self.metric() == "L2";
+        let mut candidates = candidates;
+        for (query_index, query_hits) in candidates.iter_mut().enumerate() {
+            let query = &queries[query_index];
+            for (shard, hit) in query_hits.iter_mut() {
+                hit.score = match live_by_shard[*shard].get(&hit.key) {
+                    Some(stored) if stored.len() == query.len() => {
+                        if l2 {
+                            row_squared_distance(stored, query)
+                        } else {
+                            row_dot(stored, query)
+                        }
+                    }
+                    _ => f32::NAN,
+                };
+            }
+        }
+        let rows = candidates
+            .into_iter()
+            .map(|hits| finalize_hits(&codec, hits, options.top_k, l2))
+            .collect::<Result<Vec<_>>>()?;
+        cancelled(&cancel)?;
+        self.lease.ensure_valid().map_err(metadata_error)?;
         self.ensure_valid()?;
         Ok(rows)
     }
@@ -1185,6 +1548,7 @@ mod tests {
             table_id: "table-1".to_string(),
             table_path: "file:///tmp/table".to_string(),
             column: "vec".to_string(),
+            cdc_column: String::new(),
             epoch: 3,
             dim: 2,
             metric: "L2".to_string(),
@@ -1279,12 +1643,22 @@ mod tests {
                 (
                     "table/_vector_index/vec/p=compactdir1/q=2/3".into(),
                     Some("table/p=compactdir1/q=2/_vector_index/vec/-5/3".into()),
-                    vec![files[0].path.clone(), files[2].path.clone()]
+                    vec![files[0].path.clone(), files[2].path.clone()],
+                    VectorShardIdentity {
+                        table_root: "s3://bucket/table".into(),
+                        partition_desc: "p=compactdir1,q=2".into(),
+                        bucket_id: 3,
+                    },
                 ),
                 (
                     "table/_vector_index/vec/p=other/q=2/3".into(),
                     Some("table/p=other/q=2/_vector_index/vec/-5/3".into()),
-                    vec![files[1].path.clone()]
+                    vec![files[1].path.clone()],
+                    VectorShardIdentity {
+                        table_root: "s3://bucket/table".into(),
+                        partition_desc: "p=other,q=2".into(),
+                        bucket_id: 3,
+                    },
                 ),
             ]
         );

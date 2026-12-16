@@ -1420,4 +1420,158 @@ mod tests {
         std::fs::remove_dir_all(&query_location).unwrap();
         check.unwrap();
     }
+
+    /// Native batch CDC support through the final PostgreSQL session: the
+    /// same `VectorBatchSearchExec` path used by pgwire must filter delete
+    /// tombstones and return the live updated row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_batch_functions_support_cdc_tables() {
+        use datafusion::arrow::array::{
+            Float32Builder, Int64Array, ListBuilder, StringArray,
+        };
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+
+        let metadata =
+            Arc::new(lakesoul_metadata::MetaDataClient::from_env().await.unwrap());
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!("pg_native_batch_cdc_{}_{}", std::process::id(), unique);
+        let location = std::env::temp_dir().join(&name);
+        let base = lakesoul_datafusion::create_lakesoul_session_ctx(
+            metadata.clone(),
+            &CoreArgs::from_env(),
+        )
+        .unwrap();
+        let config =
+            r#"[{"column":"vec","dim":8,"nlist":2,"total_bits":7,"metric":"L2"}]"#;
+        base.sql(&format!(
+            "CREATE EXTERNAL TABLE lakesoul.default.{name} (id BIGINT NOT NULL PRIMARY KEY, vec FLOAT[] NOT NULL, op VARCHAR) STORED AS LAKESOUL LOCATION '{}' OPTIONS ('vector_index_columns' '{config}', 'hashBucketNum' '1', 'use_cdc' 'true', 'cdc_column' 'op')",
+            location.display()
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+        let table_info = metadata
+            .get_table_info_by_table_name(&name, "default")
+            .await
+            .unwrap()
+            .unwrap();
+        let table =
+            lakesoul_datafusion::lakesoul_table::LakeSoulTable::try_new_with_client_and_table_info(
+                metadata.clone(),
+                table_info.clone(),
+            )
+            .await
+            .unwrap();
+        let rows = |rows: &[(i64, [f32; 8], &str)]| -> RecordBatch {
+            let mut vectors = ListBuilder::new(Float32Builder::new());
+            for (_, vector, _) in rows {
+                for value in vector {
+                    vectors.values().append_value(*value);
+                }
+                vectors.append(true);
+            }
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new(
+                    "vec",
+                    DataType::List(Arc::new(Field::new("item", DataType::Float32, true))),
+                    true,
+                ),
+                Field::new("op", DataType::Utf8, true),
+            ]));
+            RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int64Array::from(
+                        rows.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(vectors.finish()),
+                    Arc::new(StringArray::from(
+                        rows.iter().map(|(_, _, op)| *op).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .unwrap()
+        };
+        // Four live keys after id 3 is deleted and id 2 is updated. Both id 2
+        // and the new id 4 are at the query point; id 3's tombstone is also at
+        // the query point, so returning it would be immediately visible.
+        table
+            .execute_upsert(rows(&[
+                (0, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "insert"),
+                (1, [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "insert"),
+                (2, [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], "insert"),
+                (3, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "insert"),
+            ]))
+            .await
+            .unwrap();
+        table
+            .execute_upsert(rows(&[
+                (2, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "update"),
+                (3, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "delete"),
+                (4, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], "insert"),
+            ]))
+            .await
+            .unwrap();
+        lakesoul_datafusion::vector_index::rebuild_vector_index_for_table(
+            metadata.as_ref(),
+            &table_info,
+            &["id".to_string()],
+            SecretMap::new(),
+        )
+        .await
+        .unwrap();
+        let factory = PgSessionFactory::new(
+            metadata.clone(),
+            &CoreArgs::from_env(),
+            Arc::new(AuthManager::new()),
+        )
+        .unwrap();
+        let session = factory
+            .create_session(
+                SessionIdentity {
+                    user: "lakesoul_test".into(),
+                    database: "default".into(),
+                    access: None,
+                },
+                &SessionSettings::default(),
+            )
+            .await
+            .unwrap();
+        let context = &session.context;
+        let queries_json = serde_json::to_string(&vec![vec![0.0f32; 8]; 2]).unwrap();
+        for rerank in ["index", "exact"] {
+            let sql = format!(
+                "SELECT id FROM lakesoul_vector_search_batch('{name}', 'vec', '{queries_json}', 4, 2, 'L2', '{rerank}') ORDER BY query_id, rank"
+            );
+            let rows = context.sql(&sql).await.unwrap().collect().await.unwrap();
+            let ids: Vec<i64> = rows
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            assert_eq!(ids.len(), 8, "{rerank} result rows: {ids:?}");
+            assert!(
+                !ids.contains(&3),
+                "deleted CDC row must not appear: {ids:?}"
+            );
+            assert!(ids.contains(&4), "live CDC row must appear: {ids:?}");
+        }
+        metadata.drop_table(&name, "default").await.unwrap();
+        std::fs::remove_dir_all(&location).unwrap();
+    }
 }

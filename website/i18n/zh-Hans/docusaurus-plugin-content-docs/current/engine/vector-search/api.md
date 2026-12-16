@@ -320,7 +320,7 @@ batch.ids                     # 每个 query 一个主键列表
 batch.to_arrow()              # (query_id, rank, id[, distance])
 ```
 
-`search_batch` 优先走原生快照批量入口（整批 query 只解析一次 shard、只做一轮排序）；当表不满足原生入口条件（单 `Int64` 主键且列名 `id`；exact 模式还要求覆盖性证明、`LAKESOUL_CACHE` decoded-block 缓存和每个文件的 index rank）时，自动退回逐 query SQL，结果 id 一致但更慢。
+`search_batch` 优先走原生快照批量入口（整批 query 只解析一次 shard、只做一轮排序）；当表不满足原生入口条件（单 `Int64` 主键且列名 `id`；exact 模式还要求覆盖性证明、`LAKESOUL_CACHE` decoded-block 缓存和每个文件的 index rank）时，自动退回逐 query SQL，结果 id 一致但更慢。CDC 表满足“每个 shard 都有协议 3 的完整 source proof，且 `visibility_complete` 与 `cdc_visibility_complete` 均通过”时也可使用原生入口；exact 路径通过原生 merge-on-read reader 读取候选行，确保 CDC 删除墓碑被过滤。
 
 直接使用原生入口（不静默回退，错误直接暴露）：
 
@@ -595,7 +595,8 @@ SELECT * FROM lakesoul_vector_search_batch(
 
 - 参数不支持 placeholder / 动态表达式，必须是字面量；
 - `queries_json` 不超过 64 MiB 且最多 65,536 个 query；
-- 表必须有单个 `Int64` 主键且列名为 `id`；当前索引 commit 必须覆盖快照的全部文件、无 mutation chain、无 CDC 列、向量列为定长 `Float32`；不满足时明确报错（不会静默回退）；
+- 表必须有单个 `Int64` 主键且列名为 `id`；当前索引 commit 必须精确覆盖快照的全部文件，向量列为定长 `Float32`；不满足时明确报错（不会静默回退）；
+- CDC 表进入原生批量入口时，每个 shard commit 都必须携带协议 3 的完整 source proof，且 `visibility_complete` 与 `cdc_visibility_complete` 与当前 guard/epoch/codebook 一致。满足时 index-only 直接使用 CDC-aware 索引，exact 重排通过原生 merge-on-read reader 读取候选行，删除墓碑不会复活；缺少或不完整的 CDC 证明会明确报错；
 - 执行预算用 `SET lakesoul_vector_batch.*` 调整：
 
 | Key | 默认 | 说明 |

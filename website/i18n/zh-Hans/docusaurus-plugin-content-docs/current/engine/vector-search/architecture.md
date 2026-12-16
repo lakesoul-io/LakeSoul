@@ -486,6 +486,7 @@ table.search_batch(
 
 - 查询先 `resolve` 到一个索引 commit，**索引只覆盖该提交时的文件**；本次查询活动文件中未被覆盖的部分由 reader 对每个请求精确补分（`birth_version=u64::MAX`），因此索引落后不会漏读新行；
 - “候选免校验”优化（`can_skip_candidate_verification` / `can_skip_verification`）只在**覆盖完整**、无 CDC 列、mutation 链为空等条件同时成立时才生效；存在 pending 文件时保留校验，把漏掉的候选补回来；
+- CDC 批量查询只有在每个 shard commit 都携带 `visibility_complete` 与 `cdc_visibility_complete` 的完整 source proof 时才会进入原生批量路径；index-only 使用 CDC-aware 索引，exact 重排通过原生 merge-on-read reader 读取候选行，确保 CDC 删除墓碑不会被返回；
 - 索引不可用（drop/从未发布）、epoch/guard 不一致、mutation 链损坏、主键 schema（`key_kind`）变化时，规划器/reader 回退 exact scan，正确性优先；
 - `LAKESOUL_VECTOR_QUERY_TRACE=1` 会打印每 query 的 `clusters / query_clusters / block_reads / lazy_loads / candidates` 以及 fallback 原因。
 

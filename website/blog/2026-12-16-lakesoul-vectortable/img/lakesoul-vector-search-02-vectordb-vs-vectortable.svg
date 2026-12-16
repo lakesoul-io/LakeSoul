@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="620" viewBox="0 0 1600 620" role="img" aria-label="独立向量数据库与 LakeSoul VectorTable 对比">
+<style>
+  .layer { font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 26px; font-weight: 700; fill: #111827; }
+  .title { font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 21px; font-weight: 600; fill: #111827; }
+  .sub   { font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 16px; font-weight: 400; fill: #374151; }
+  .tiny  { font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 13.5px; font-weight: 400; fill: #4b5563; }
+  .tiny-i{ font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 13.5px; font-style: italic; fill: #4b5563; }
+  .mono  { font-family: 'Noto Sans Mono CJK SC', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; font-size: 15px; fill: #1f2937; }
+  .mono-s{ font-family: 'Noto Sans Mono CJK SC', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; font-size: 13.5px; fill: #374151; }
+  .big   { font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 22px; font-weight: 700; fill: #111827; }
+  .pane  { fill: #f3f4f6; stroke: #111827; stroke-width: 2; }
+  .group { fill: #ffffff; stroke: #374151; stroke-width: 1.7; stroke-dasharray: 7 5; }
+  .box   { fill: #ffffff; stroke: #111827; stroke-width: 1.8; }
+  .blue  { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.8; }
+  .orange{ fill: #fff7ed; stroke: #d97706; stroke-width: 1.8; }
+  .green { fill: #ecfdf5; stroke: #059669; stroke-width: 1.8; }
+  .purple{ fill: #f5f3ff; stroke: #7c3aed; stroke-width: 1.8; }
+  .core  { fill: #dbeafe; stroke: #2563eb; stroke-width: 1.7; }
+  .ex    { fill: #ffedd5; stroke: #d97706; stroke-width: 1.7; }
+  .softgray { fill: #f8fafc; stroke: #64748b; stroke-width: 1.6; }
+  .arrow { fill: none; stroke: #374151; stroke-width: 2; }
+  .hair  { fill: none; stroke: #6b7280; stroke-width: 1.3; }
+  .dash  { stroke-dasharray: 6 5; }
+  .hline { fill: none; stroke: #cbd5e1; stroke-width: 1; }
+  .tick  { fill: none; stroke: #94a3b8; stroke-width: 1.2; }
+  .cellB { fill: #93c5fd; stroke: #2563eb; stroke-width: 0.6; }
+  .cellO { fill: #fdba74; stroke: #d97706; stroke-width: 0.6; }
+  .cellG { fill: #86efac; stroke: #059669; stroke-width: 0.6; }
+  .cellP { fill: #c4b5fd; stroke: #7c3aed; stroke-width: 0.6; }
+  .cellN { fill: #e5e7eb; stroke: #9ca3af; stroke-width: 0.6; }
+</style>
+
+  <defs>
+    <marker id="ar" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#374151"/>
+    </marker>
+    <marker id="arB" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arO" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#d97706"/>
+    </marker>
+    <marker id="arG" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#059669"/>
+    </marker>
+    <marker id="arP" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#7c3aed"/>
+    </marker>
+  </defs>
+
+<rect width="1600" height="620" fill="#ffffff"/>
+  <text x="48" y="62" class="big" text-anchor="start" >（a）两套系统</text>
+  <text x="852" y="62" class="big" text-anchor="start" >（b）一张表</text>
+  <line x1="800" y1="34" x2="800" y2="592" class="hline" stroke="#cbd5e1" marker-end="none"/>
+  <rect x="270" y="96" width="240" height="72" rx="6" class="box"/>
+  <rect x="288" y="118" width="32" height="24" rx="3" fill="#ffffff" stroke="#374151" stroke-width="1.5"/>
+  <line x1="288" y1="126" x2="320" y2="126" stroke="#374151" stroke-width="1.5"/>
+  <circle cx="295" cy="122" r="1.4" fill="#374151"/>
+  <circle cx="300" cy="122" r="1.4" fill="#374151"/>
+  <text x="332" y="130" class="title" text-anchor="start" >应用</text>
+  <text x="332" y="154" class="sub" text-anchor="start" >读两套系统</text>
+  <line x1="400" y1="168" x2="200" y2="228" class="arrow" marker-end="url(#ar)"/>
+  <line x1="400" y1="168" x2="600" y2="228" class="arrow" marker-end="url(#ar)"/>
+  <text x="270" y="190" class="tiny-i" text-anchor="start" >查询</text>
+  <text x="520" y="190" class="tiny-i" text-anchor="start" >查询</text>
+  <rect x="60" y="232" width="280" height="344" rx="6" class="box"/>
+  <text x="80" y="266" class="title" text-anchor="start" >湖仓</text>
+  <text x="80" y="292" class="sub" text-anchor="start" >行 + 向量</text>
+  <rect x="80" y="310" width="62" height="38" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="142" y="310" width="62" height="38" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="204" y="310" width="62" height="38" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="266" y="310" width="62" height="38" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="80" y="348" width="62" height="38" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="142" y="348" width="62" height="38" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="204" y="348" width="62" height="38" rx="2" class="box" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+  <rect x="266" y="348" width="62" height="38" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="80" y="386" width="62" height="38" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="142" y="386" width="62" height="38" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="204" y="386" width="62" height="38" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="266" y="386" width="62" height="38" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <path d="M 92 458 H 129.44 L 144 472.56 V 524 H 92 Z" fill="#dbeafe" stroke="#2563eb" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M 129.44 458 V 472.56 H 144" fill="none" stroke="#2563eb" stroke-width="1.6"/>
+  <line x1="99" y1="482.6" x2="137" y2="482.6" stroke="#2563eb" stroke-width="1.1"/>
+  <line x1="99" y1="496.4" x2="137" y2="496.4" stroke="#2563eb" stroke-width="1.1"/>
+  <line x1="99" y1="510.2" x2="137" y2="510.2" stroke="#2563eb" stroke-width="1.1"/>
+  <text x="164" y="482" class="sub" text-anchor="start" style="font-weight:600;fill:#111827">数据文件</text>
+  <text x="164" y="506" class="mono-s" text-anchor="start" >Parquet / Vortex</text>
+  <text x="164" y="530" class="tiny" text-anchor="start" >一份行数据</text>
+  <rect x="460" y="232" width="280" height="344" rx="6" class="box"/>
+  <text x="480" y="266" class="title" text-anchor="start" >向量数据库</text>
+  <text x="480" y="292" class="sub" text-anchor="start" >索引 + 行与属性</text>
+  <path d="M 486 328 A 46.0 12 0 0 1 578 328 L 578 412 A 46.0 12 0 0 1 486 412 Z" fill="#fff7ed" stroke="#d97706" stroke-width="1.7"/>
+  <ellipse cx="532.0" cy="328" rx="46.0" ry="12" fill="#fff7ed" stroke="#d97706" stroke-width="1.7"/>
+  <path d="M 486 356.0 A 46.0 12 0 0 0 578 356.0" fill="none" stroke="#d97706" stroke-width="1.19"/>
+  <path d="M 486 384.0 A 46.0 12 0 0 0 578 384.0" fill="none" stroke="#d97706" stroke-width="1.19"/>
+  <circle cx="508" cy="344" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="508" cy="358" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="508" cy="372" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="522" cy="344" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="522" cy="358" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="522" cy="372" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="536" cy="344" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="536" cy="358" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="536" cy="372" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <text x="486" y="450" class="sub" text-anchor="start" style="font-weight:600;fill:#111827">索引</text>
+  <path d="M 616 322 H 653.44 L 668 336.56 V 388 H 616 Z" fill="#ffedd5" stroke="#d97706" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M 653.44 322 V 336.56 H 668" fill="none" stroke="#d97706" stroke-width="1.6"/>
+  <line x1="623" y1="346.6" x2="661" y2="346.6" stroke="#d97706" stroke-width="1.1"/>
+  <line x1="623" y1="360.4" x2="661" y2="360.4" stroke="#d97706" stroke-width="1.1"/>
+  <line x1="623" y1="374.2" x2="661" y2="374.2" stroke="#d97706" stroke-width="1.1"/>
+  <text x="616" y="414" class="sub" text-anchor="start" style="font-weight:600;fill:#111827">行与属性</text>
+  <text x="480" y="482" class="sub" text-anchor="start" style="font-weight:600;fill:#111827">第二份副本</text>
+  <text x="480" y="506" class="mono-s" text-anchor="start" >行 + 属性</text>
+  <text x="480" y="530" class="tiny" text-anchor="start" >外部同步</text>
+  <line x1="340" y1="400" x2="460" y2="400" class="arrow" marker-end="url(#ar)" marker-start="url(#ar)"/>
+  <rect x="348" y="372" width="104" height="22" rx="3" class="box" fill="#ffffff" stroke="#ffffff" stroke-width="0.5"/>
+  <text x="400.0" y="387.0" text-anchor="middle" style="font:400 12px 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; fill:#4b5563">ETL / 双写</text>
+  <text x="400" y="444" class="tiny-i" text-anchor="start" >同步</text>
+  <rect x="1100" y="96" width="240" height="72" rx="6" class="box"/>
+  <rect x="1118" y="118" width="32" height="24" rx="3" fill="#ffffff" stroke="#374151" stroke-width="1.5"/>
+  <line x1="1118" y1="126" x2="1150" y2="126" stroke="#374151" stroke-width="1.5"/>
+  <circle cx="1125" cy="122" r="1.4" fill="#374151"/>
+  <circle cx="1130" cy="122" r="1.4" fill="#374151"/>
+  <text x="1162" y="130" class="title" text-anchor="start" >应用</text>
+  <text x="1162" y="154" class="sub" text-anchor="start" >SQL / pgwire / Python</text>
+  <line x1="1220" y1="168" x2="1220" y2="228" class="arrow" marker-end="url(#ar)"/>
+  <rect x="860" y="232" width="620" height="344" rx="6" class="box"/>
+  <text x="880" y="266" class="title" text-anchor="start" >VectorTable</text>
+  <text x="880" y="292" class="sub" text-anchor="start" >一张表目录</text>
+  <rect x="884" y="312" width="272" height="196" rx="5" class="blue"/>
+  <text x="904" y="342" class="sub" text-anchor="start" style="font-weight:600;fill:#111827">数据文件</text>
+  <rect x="900" y="356" width="61" height="34" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="961" y="356" width="61" height="34" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="1022" y="356" width="61" height="34" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="1083" y="356" width="61" height="34" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="900" y="390" width="61" height="34" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="961" y="390" width="61" height="34" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="1022" y="390" width="61" height="34" rx="2" class="box" fill="#dbeafe" stroke="#2563eb" stroke-width="1.25"/>
+  <rect x="1083" y="390" width="61" height="34" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="900" y="424" width="61" height="34" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="961" y="424" width="61" height="34" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="1022" y="424" width="61" height="34" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <rect x="1083" y="424" width="61" height="34" rx="2" class="box" fill="#ffffff" stroke="#94a3b8" stroke-width="1.25"/>
+  <path d="M 906 454 H 931.92 L 942 464.08 V 500 H 906 Z" fill="#dbeafe" stroke="#2563eb" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M 931.92 454 V 464.08 H 942" fill="none" stroke="#2563eb" stroke-width="1.6"/>
+  <line x1="913" y1="474.1" x2="935" y2="474.1" stroke="#2563eb" stroke-width="1.1"/>
+  <line x1="913" y1="487.0" x2="935" y2="487.0" stroke="#2563eb" stroke-width="1.1"/>
+  <text x="952" y="474" class="sub" text-anchor="start" >行 + 向量</text>
+  <text x="952" y="496" class="mono-s" text-anchor="start" >Parquet / Vortex</text>
+  <rect x="1184" y="312" width="272" height="196" rx="5" class="orange"/>
+  <text x="1204" y="342" class="sub" text-anchor="start" style="font-weight:600;fill:#111827">_vector_index</text>
+  <circle cx="1212" cy="362" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1212" cy="376" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1212" cy="390" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1226" cy="362" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1226" cy="376" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1226" cy="390" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1240" cy="362" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1240" cy="376" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1240" cy="390" r="3.5" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <text x="1212" y="448" class="sub" text-anchor="start" >主键 + 编码</text>
+  <text x="1212" y="472" class="sub" text-anchor="start" style="font-weight:600;fill:#b45309">无行数据</text>
+  <text x="1212" y="496" class="mono-s" text-anchor="start" >{column}/{partition}/{bucket}/</text>
+  <line x1="1184" y1="426" x2="1156" y2="426" class="arrow" marker-end="url(#ar)"/>
+  <text x="1170" y="414" class="tiny" text-anchor="middle" >pk</text>
+  <text x="880" y="548" class="tiny" text-anchor="start" >快照 · 过滤 · 权限 · merge-on-read</text>
+</svg>

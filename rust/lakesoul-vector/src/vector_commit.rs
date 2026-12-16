@@ -233,7 +233,8 @@ async fn commit_vector_build_inner(
             // search re-scored those files exactly and merged the result with
             // the index hits.  A delta segment carries only the files of its own
             // commit, so keeping the list costs a few paths per segment.
-            let covered_files = inherited_coverage(current, &segments, revision);
+            let covered_files =
+                inherited_coverage(current, &segments, revision, source.as_ref());
             let phase = std::time::Instant::now();
             let (head, records) = if upserted_keys.is_empty() {
                 (current.mutation_head.clone(), current.mutation_records)
@@ -355,6 +356,7 @@ fn inherited_coverage(
     current: &IndexCommitView<VectorSegmentEntry>,
     new_segments: &[VectorSegmentEntry],
     revision: u64,
+    source: Option<&SourceCommit<'_>>,
 ) -> Option<Vec<CoveredDataFile>> {
     let mut merged: std::collections::BTreeMap<String, u64> =
         std::collections::BTreeMap::new();
@@ -388,6 +390,16 @@ fn inherited_coverage(
         for file in &segment.data_files {
             let rank = merged.entry(file.clone()).or_insert(0);
             *rank = (*rank).max(revision);
+        }
+    }
+    // A CDC delta can contain only tombstones: there is no new vector segment,
+    // so the delete file would otherwise be absent from `covered_files` even
+    // though the source proof covers the complete snapshot.  Cover every file
+    // the verified proof attests; existing ranks are preserved and files that
+    // only arrived in this revision are stamped with it.
+    if let Some(source) = source {
+        for file in &source.proof.source_files {
+            merged.entry(file.path.clone()).or_insert(revision);
         }
     }
     Some(

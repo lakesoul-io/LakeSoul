@@ -53,7 +53,7 @@ deferred 模式下的关键行为：**写入只提交数据，索引由维护 wo
 
 - 带 `WHERE` 的 vector 查询不会直接返回“过滤前 top-k 再丢行”，而是**先召回更大的候选集**，再用原生 reader 做谓词/墓碑校验，必要时扩大 overfetch 直到凑够或达到上限；
 - 候选文件的覆盖校验必须依据 index_commit 的**commit 级 `covered_files`**（source-proof 提交不再把每个 segment 的 `data_files` 复制到所有 cluster）。若仍按 per-segment 列表校验，deferred/filtered 查询会误判未覆盖并退化为 limit-before-filter；该问题已修复（候选覆盖为 O(files)）；
-- CDC 表（`use_cdc` / 删除墓碑）由 native MOR reader 处理；维护 worker 不负责 CDC 表的自动发布，CDC 表需要显式 build/专用路径（详见 API 文档）。
+- CDC 表（`use_cdc` / 删除墓碑）由 native MOR reader 处理；统一维护 worker 会自动发布 CDC 表索引，其证明携带 `cdc_visibility_complete`。未覆盖的 CDC 尾部在追平前回退精确扫描；缺少完整 CDC 证明的索引提交不用于 index-only 排序。
 
 ### 3.3 rerank：index vs exact
 
@@ -121,7 +121,7 @@ deferred 模式下的关键行为：**写入只提交数据，索引由维护 wo
 - **p50 随轮次增长**：检查是否有重复探测、snapshot 是否复用、段数是否失控（segK 由内置维护预设的有界合并控制：收到 delta 的 cluster 会被替换成 1 段；`LAKESOUL_VECTOR_MAX_CLUSTER_SEGMENTS` 只作用于 Python 增量构建路径，不约束查询）；
 - **p99 尖峰**：GC/重建与查询并发、对象存储抖动、L2 miss 都会放大 p99；用 `LAKESOUL_VECTOR_*_TIMING`/`VECTOR_READ_PHASE` 等诊断变量分解；
 - **过滤结果不足**：检查 overfetch、墓碑/CDC 语义与候选覆盖；过滤路径不会以错误结果换速度；
-- **CDC 表**：维护 worker 不自动发布 CDC 表索引，需显式构建/专用 MOR 路径，查询结果仍以原生 CDC 读为准。
+- **CDC 表**：统一维护 worker 会自动发布带 `cdc_visibility_complete` 证明的 CDC 表索引；如果证明缺失/不完整或 CDC 尾部尚未覆盖，查询回退精确扫描/原生 reader 路径，结果仍以原生 CDC 读为准。
 
 ## 10. 不变量
 

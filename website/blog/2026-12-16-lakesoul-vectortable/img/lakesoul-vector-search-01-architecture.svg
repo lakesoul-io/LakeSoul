@@ -1,0 +1,216 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1010" viewBox="0 0 1600 1010" role="img" aria-label="LakeSoul VectorTable 组件架构">
+<style>
+  .layer { font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 26px; font-weight: 700; fill: #111827; }
+  .title { font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 21px; font-weight: 600; fill: #111827; }
+  .sub   { font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 16px; font-weight: 400; fill: #4b5563; }
+  .tiny  { font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 13px; font-weight: 400; fill: #6b7280; }
+  .tiny-i{ font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 13px; font-style: italic; fill: #6b7280; }
+  .mono  { font-family: 'Noto Sans Mono CJK SC', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; font-size: 15px; fill: #374151; }
+  .mono-s{ font-family: 'Noto Sans Mono CJK SC', 'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', monospace; font-size: 13.5px; fill: #4b5563; }
+  .big   { font-family: 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; font-size: 22px; font-weight: 700; fill: #111827; }
+  .pane  { fill: #f3f4f6; stroke: #111827; stroke-width: 2; }
+  .group { fill: #ffffff; stroke: #374151; stroke-width: 1.7; stroke-dasharray: 7 5; }
+  .box   { fill: #ffffff; stroke: #111827; stroke-width: 1.8; }
+  .blue  { fill: #eff6ff; stroke: #2563eb; stroke-width: 1.8; }
+  .orange{ fill: #fff7ed; stroke: #d97706; stroke-width: 1.8; }
+  .green { fill: #ecfdf5; stroke: #059669; stroke-width: 1.8; }
+  .purple{ fill: #f5f3ff; stroke: #7c3aed; stroke-width: 1.8; }
+  .core  { fill: #dbeafe; stroke: #2563eb; stroke-width: 1.7; }
+  .ex    { fill: #ffedd5; stroke: #d97706; stroke-width: 1.7; }
+  .softgray { fill: #f8fafc; stroke: #64748b; stroke-width: 1.6; }
+  .arrow { fill: none; stroke: #374151; stroke-width: 2; }
+  .hair  { fill: none; stroke: #6b7280; stroke-width: 1.3; }
+  .dash  { stroke-dasharray: 6 5; }
+  .hline { fill: none; stroke: #cbd5e1; stroke-width: 1; }
+  .tick  { fill: none; stroke: #94a3b8; stroke-width: 1.2; }
+  .cellB { fill: #93c5fd; stroke: #2563eb; stroke-width: 0.6; }
+  .cellO { fill: #fdba74; stroke: #d97706; stroke-width: 0.6; }
+  .cellG { fill: #86efac; stroke: #059669; stroke-width: 0.6; }
+  .cellP { fill: #c4b5fd; stroke: #7c3aed; stroke-width: 0.6; }
+  .cellN { fill: #e5e7eb; stroke: #9ca3af; stroke-width: 0.6; }
+</style>
+
+  <defs>
+    <marker id="ar" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#374151"/>
+    </marker>
+    <marker id="arB" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arO" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#d97706"/>
+    </marker>
+    <marker id="arG" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#059669"/>
+    </marker>
+    <marker id="arP" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L9,4.5 L0,9 z" fill="#7c3aed"/>
+    </marker>
+  </defs>
+
+<rect width="1600" height="1010" fill="#ffffff"/>
+  <rect x="40" y="28" width="1520" height="132" rx="14" class="pane"/>
+  <text x="68" y="104" class="layer" text-anchor="start" >接入</text>
+  <rect x="40" y="204" width="1520" height="252" rx="14" class="pane"/>
+  <text x="68" y="324" class="layer" text-anchor="start" >查询引擎</text>
+  <rect x="40" y="500" width="1520" height="236" rx="14" class="pane"/>
+  <text x="68" y="626" class="layer" text-anchor="start" >存储</text>
+  <rect x="40" y="780" width="1520" height="196" rx="14" class="pane"/>
+  <text x="68" y="874" class="layer" text-anchor="start" >维护</text>
+  <text x="68" y="900" class="sub" text-anchor="start" style="font-size:14.5px">lakesoul-io</text>
+  <rect x="236" y="50" width="300" height="88" rx="6" class="box"/>
+  <text x="254" y="83" class="title" text-anchor="start" >SQL / DataFusion</text>
+  <text x="254" y="109" class="sub" text-anchor="start" >array_distance · inner_product</text>
+  <rect x="568" y="50" width="300" height="88" rx="6" class="box"/>
+  <text x="586" y="83" class="title" text-anchor="start" >pgwire</text>
+  <text x="586" y="109" class="sub" text-anchor="start" >psycopg · &lt;-&gt; · &lt;#&gt; · &lt;=&gt;</text>
+  <rect x="900" y="50" width="300" height="88" rx="6" class="box"/>
+  <text x="918" y="83" class="title" text-anchor="start" >Python</text>
+  <text x="918" y="109" class="sub" text-anchor="start" >search · search_batch</text>
+  <rect x="1232" y="50" width="300" height="88" rx="6" class="box"/>
+  <text x="1250" y="83" class="title" text-anchor="start" >原生批量</text>
+  <text x="1250" y="109" class="sub" text-anchor="start" >vector_batch_search</text>
+  <rect x="236" y="232" width="300" height="98" rx="6" class="box"/>
+  <rect x="269" y="243" width="9" height="9" fill="#ffffff" stroke="#111827" stroke-width="1.4"/>
+  <rect x="258" y="263" width="9" height="9" fill="#ffffff" stroke="#111827" stroke-width="1.4"/>
+  <rect x="280" y="263" width="9" height="9" fill="#ffffff" stroke="#111827" stroke-width="1.4"/>
+  <path d="M 273.5 252 L 262.5 263 M 273.5 252 L 284.5 263" fill="none" stroke="#111827" stroke-width="1.4"/>
+  <text x="296" y="262" class="title" text-anchor="start" >DataFusion 规划器</text>
+  <text x="254" y="288" class="sub" text-anchor="start" >top-k 下推</text>
+  <rect x="568" y="232" width="300" height="98" rx="6" class="box"/>
+  <circle cx="599" cy="263" r="10.5" fill="none" stroke="#111827" stroke-width="2.1"/>
+  <line x1="606.6" y1="270.6" x2="617.1" y2="281.1" stroke="#111827" stroke-width="2.1" stroke-linecap="round"/>
+  <text x="622" y="262" class="title" text-anchor="start" >向量检索执行器</text>
+  <text x="586" y="288" class="mono-s" text-anchor="start" >LakeSoulVectorSearchExec</text>
+  <text x="586" y="306" class="mono-s" text-anchor="start" >VectorBatchSearchExec</text>
+  <rect x="900" y="232" width="300" height="98" rx="6" class="box"/>
+  <circle cx="925" cy="251" r="3.4" fill="#93c5fd" stroke="#2563eb" stroke-width="1"/>
+  <circle cx="925" cy="261" r="3.4" fill="#93c5fd" stroke="#2563eb" stroke-width="1"/>
+  <circle cx="925" cy="271" r="3.4" fill="#93c5fd" stroke="#2563eb" stroke-width="1"/>
+  <circle cx="935" cy="251" r="3.4" fill="#93c5fd" stroke="#2563eb" stroke-width="1"/>
+  <circle cx="935" cy="261" r="3.4" fill="#93c5fd" stroke="#2563eb" stroke-width="1"/>
+  <circle cx="935" cy="271" r="3.4" fill="#93c5fd" stroke="#2563eb" stroke-width="1"/>
+  <circle cx="945" cy="251" r="3.4" fill="#93c5fd" stroke="#2563eb" stroke-width="1"/>
+  <circle cx="945" cy="261" r="3.4" fill="#93c5fd" stroke="#2563eb" stroke-width="1"/>
+  <circle cx="945" cy="271" r="3.4" fill="#93c5fd" stroke="#2563eb" stroke-width="1"/>
+  <text x="954" y="262" class="title" text-anchor="start" >lakesoul-vector</text>
+  <text x="918" y="288" class="sub" text-anchor="start" >IVF + RaBitQ · FastScan</text>
+  <rect x="1232" y="232" width="300" height="98" rx="6" class="box"/>
+  <rect x="1251" y="237" width="7" height="7" fill="#ffffff" stroke="#111827" stroke-width="1"/>
+  <rect x="1251" y="246" width="7" height="7" fill="#ffffff" stroke="#111827" stroke-width="1"/>
+  <rect x="1251" y="255" width="7" height="7" fill="#ffffff" stroke="#111827" stroke-width="1"/>
+  <rect x="1260" y="237" width="7" height="7" fill="#ffffff" stroke="#111827" stroke-width="1"/>
+  <rect x="1260" y="246" width="7" height="7" fill="#ffffff" stroke="#111827" stroke-width="1"/>
+  <rect x="1260" y="255" width="7" height="7" fill="#ffffff" stroke="#111827" stroke-width="1"/>
+  <rect x="1269" y="237" width="7" height="7" fill="#ffffff" stroke="#111827" stroke-width="1"/>
+  <rect x="1269" y="246" width="7" height="7" fill="#ffffff" stroke="#111827" stroke-width="1"/>
+  <rect x="1269" y="255" width="7" height="7" fill="#ffffff" stroke="#111827" stroke-width="1"/>
+  <text x="1286" y="262" class="title" text-anchor="start" >LakeSoulReader</text>
+  <text x="1250" y="288" class="sub" text-anchor="start" >分片 · 租约 · 主键定位 · MOR</text>
+  <line x1="536" y1="274" x2="568" y2="274" class="arrow" marker-end="url(#ar)"/>
+  <text x="552" y="225" class="tiny" text-anchor="middle" >top-k</text>
+  <line x1="868" y1="274" x2="900" y2="274" class="arrow" marker-end="url(#ar)"/>
+  <text x="884" y="225" class="tiny" text-anchor="middle" >ANN</text>
+  <line x1="1200" y1="274" x2="1232" y2="274" class="arrow" marker-end="url(#ar)"/>
+  <text x="1216" y="225" class="tiny" text-anchor="middle" >主键</text>
+  <rect x="236" y="354" width="1296" height="64" rx="8" class="blue"/>
+  <rect x="255" y="371" width="22" height="8" rx="2" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+  <rect x="252" y="381" width="22" height="8" rx="2" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+  <rect x="255" y="391" width="22" height="8" rx="2" fill="#dbeafe" stroke="#2563eb" stroke-width="1.4"/>
+  <text x="286" y="393" class="title" text-anchor="start" >VectorCache</text>
+  <text x="430" y="393" class="sub" text-anchor="start" >L1 进程内存 · L2 本地 SSD</text>
+  <line x1="1068" y1="330" x2="1068" y2="352" class="arrow" marker-end="url(#ar)"/>
+  <line x1="1382" y1="330" x2="1382" y2="352" class="arrow" marker-end="url(#ar)"/>
+  <rect x="236" y="532" width="560" height="172" rx="6" class="box"/>
+  <path d="M 252 552.44 A 16.0 6.44 0 0 1 284 552.44 L 284 585.56 A 16.0 6.44 0 0 1 252 585.56 Z" fill="#f8fafc" stroke="#111827" stroke-width="1.6"/>
+  <ellipse cx="268.0" cy="552.44" rx="16.0" ry="6.44" fill="#f8fafc" stroke="#111827" stroke-width="1.6"/>
+  <path d="M 252 563.48 A 16.0 6.44 0 0 0 284 563.48" fill="none" stroke="#111827" stroke-width="1.1199999999999999"/>
+  <path d="M 252 574.5200000000001 A 16.0 6.44 0 0 0 284 574.5200000000001" fill="none" stroke="#111827" stroke-width="1.1199999999999999"/>
+  <text x="298" y="566" class="title" text-anchor="start" >PostgreSQL</text>
+  <text x="298" y="592" class="sub" text-anchor="start" >控制 / 元数据</text>
+  <rect x="260" y="603" width="160" height="24" rx="4" class="softgray"/>
+  <text x="269" y="620" class="mono-s" text-anchor="start" >index_shard</text>
+  <rect x="260" y="631" width="160" height="24" rx="4" class="softgray"/>
+  <text x="269" y="648" class="mono-s" text-anchor="start" >index_commit</text>
+  <rect x="260" y="659" width="160" height="24" rx="4" class="softgray"/>
+  <text x="269" y="676" class="mono-s" text-anchor="start" >index_read_lease</text>
+  <rect x="512" y="603" width="230" height="24" rx="4" class="softgray"/>
+  <text x="521" y="620" class="mono-s" text-anchor="start" >index_source_snapshot</text>
+  <rect x="512" y="631" width="246" height="24" rx="4" class="softgray"/>
+  <text x="521" y="648" class="mono-s" text-anchor="start" >vector_gc_object_registry</text>
+  <rect x="828" y="532" width="704" height="172" rx="6" class="box"/>
+  <text x="848" y="566" class="title" text-anchor="start" >对象存储</text>
+  <text x="848" y="592" class="sub" text-anchor="start" >表数据 + 向量索引</text>
+  <rect x="848" y="612" width="300" height="76" rx="5" class="blue"/>
+  <path d="M 860 624 H 880.16 L 888 631.84 V 662 H 860 Z" fill="#dbeafe" stroke="#2563eb" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M 880.16 624 V 631.84 H 888" fill="none" stroke="#2563eb" stroke-width="1.6"/>
+  <line x1="867" y1="641.8" x2="881" y2="641.8" stroke="#2563eb" stroke-width="1.1"/>
+  <line x1="867" y1="651.9" x2="881" y2="651.9" stroke="#2563eb" stroke-width="1.1"/>
+  <text x="900" y="644" class="sub" text-anchor="start" style="font-weight:600;fill:#111827">表数据文件</text>
+  <text x="900" y="666" class="mono-s" text-anchor="start" >Parquet / Vortex</text>
+  <rect x="1170" y="612" width="340" height="76" rx="5" class="orange"/>
+  <circle cx="1184" cy="628" r="3.3" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1184" cy="638" r="3.3" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1184" cy="648" r="3.3" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1194" cy="628" r="3.3" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1194" cy="638" r="3.3" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1194" cy="648" r="3.3" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1204" cy="628" r="3.3" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1204" cy="638" r="3.3" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <circle cx="1204" cy="648" r="3.3" fill="#fdba74" stroke="#d97706" stroke-width="1"/>
+  <text x="1218" y="644" class="sub" text-anchor="start" style="font-weight:600;fill:#111827">_vector_index</text>
+  <text x="1218" y="666" class="mono-s" text-anchor="start" >{column}/{partition}/{bucket}/</text>
+  <rect x="236" y="812" width="300" height="120" rx="6" class="box"/>
+  <path d="M 254 832 H 271.28 L 278 838.72 V 862 H 254 Z" fill="#ffffff" stroke="#374151" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M 271.28 832 V 838.72 H 278" fill="none" stroke="#374151" stroke-width="1.6"/>
+  <line x1="261" y1="848.7" x2="271" y2="848.7" stroke="#374151" stroke-width="1.1"/>
+  <line x1="261" y1="855.4" x2="271" y2="855.4" stroke="#374151" stroke-width="1.1"/>
+  <path d="M 258 836 H 275.28 L 282 842.72 V 866 H 258 Z" fill="#ffffff" stroke="#374151" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M 275.28 836 V 842.72 H 282" fill="none" stroke="#374151" stroke-width="1.6"/>
+  <line x1="265" y1="852.7" x2="275" y2="852.7" stroke="#374151" stroke-width="1.1"/>
+  <line x1="265" y1="859.4" x2="275" y2="859.4" stroke="#374151" stroke-width="1.1"/>
+  <path d="M 262 840 H 279.28 L 286 846.72 V 870 H 262 Z" fill="#ffffff" stroke="#374151" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M 279.28 840 V 846.72 H 286" fill="none" stroke="#374151" stroke-width="1.6"/>
+  <line x1="269" y1="856.7" x2="279" y2="856.7" stroke="#374151" stroke-width="1.1"/>
+  <line x1="269" y1="863.4" x2="279" y2="863.4" stroke="#374151" stroke-width="1.1"/>
+  <line x1="290" y1="856" x2="298" y2="856" stroke="#374151" stroke-width="1.6"/>
+  <path d="M 294 852 L 298 856 L 294 860" fill="none" stroke="#374151" stroke-width="1.6"/>
+  <text x="312" y="846" class="title" text-anchor="start" >StreamBuild</text>
+  <text x="312" y="878" class="sub" text-anchor="start" >两遍构建</text>
+  <text x="312" y="900" class="sub" text-anchor="start" >蓄水池采样 · 分块 GEMM</text>
+  <rect x="568" y="812" width="300" height="120" rx="6" class="box"/>
+  <rect x="588" y="834" width="38" height="8" rx="2" fill="#dbeafe" stroke="#2563eb" stroke-width="1.3"/>
+  <rect x="588" y="847" width="30" height="8" rx="2" fill="#dcfce7" stroke="#059669" stroke-width="1.3"/>
+  <rect x="592" y="860" width="34" height="8" rx="2" fill="#dcfce7" stroke="#059669" stroke-width="1.3"/>
+  <text x="644" y="846" class="title" text-anchor="start" >VectorLSM</text>
+  <text x="644" y="878" class="sub" text-anchor="start" >base + delta + mutation 链</text>
+  <text x="644" y="900" class="sub" text-anchor="start" >同代合并</text>
+  <rect x="900" y="812" width="300" height="120" rx="6" class="box"/>
+  <path d="M 927.6 839.4 h16.8" fill="none" stroke="#111827" stroke-width="1.7" stroke-linecap="round"/>
+  <path d="M 926.4 843.3 h19.2 l-2.9 16.8 h-13.4 Z" fill="#ffffff" stroke="#111827" stroke-width="1.7" stroke-linejoin="round"/>
+  <path d="M 932.4 839.4 v-3.9 h7.2 v3.9" fill="none" stroke="#111827" stroke-width="1.7"/>
+  <text x="976" y="846" class="title" text-anchor="start" >GC</text>
+  <text x="976" y="878" class="sub" text-anchor="start" >租约 + grace</text>
+  <text x="976" y="900" class="sub" text-anchor="start" >对象登记表</text>
+  <rect x="1232" y="812" width="300" height="120" rx="6" class="box"/>
+  <rect x="1250" y="834" width="38" height="30" rx="5" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
+  <path d="M 1259 851 L 1266 858 L 1279 843" fill="none" stroke="#7c3aed" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="1308" y="846" class="title" text-anchor="start" >VCP</text>
+  <text x="1308" y="878" class="sub" text-anchor="start" >原子索引提交</text>
+  <text x="1308" y="900" class="sub" text-anchor="start" >CoverProof</text>
+  <line x1="800" y1="160" x2="800" y2="200" class="arrow" marker-end="url(#ar)"/>
+  <rect x="812" y="170" width="72" height="20" rx="3" class="box" fill="#ffffff" stroke="#ffffff" stroke-width="0.5"/>
+  <text x="848.0" y="184.0" text-anchor="middle" style="font:400 12.5px 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; fill:#4b5563">请求</text>
+  <line x1="520" y1="456" x2="520" y2="496" class="arrow" marker-end="url(#ar)" marker-start="url(#ar)"/>
+  <rect x="532" y="466" width="142" height="20" rx="3" class="box" fill="#ffffff" stroke="#ffffff" stroke-width="0.5"/>
+  <text x="603.0" y="480.0" text-anchor="middle" style="font:400 12.5px 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; fill:#4b5563">分片 / 覆盖证明 / 租约</text>
+  <line x1="1160" y1="456" x2="1160" y2="496" class="arrow" marker-end="url(#ar)" marker-start="url(#ar)"/>
+  <rect x="1172" y="466" width="128" height="20" rx="3" class="box" fill="#ffffff" stroke="#ffffff" stroke-width="0.5"/>
+  <text x="1236.0" y="480.0" text-anchor="middle" style="font:400 12.5px 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; fill:#4b5563">表 / 索引 I/O</text>
+  <line x1="520" y1="780" x2="520" y2="740" class="arrow" marker-end="url(#ar)" marker-start="url(#ar)"/>
+  <rect x="532" y="750" width="192" height="20" rx="3" class="box" fill="#ffffff" stroke="#ffffff" stroke-width="0.5"/>
+  <text x="628.0" y="764.0" text-anchor="middle" style="font:400 12.5px 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; fill:#4b5563">VCP 提交 + CoverProof</text>
+  <line x1="1160" y1="780" x2="1160" y2="740" class="arrow" marker-end="url(#ar)" marker-start="url(#ar)"/>
+  <rect x="1172" y="750" width="112" height="20" rx="3" class="box" fill="#ffffff" stroke="#ffffff" stroke-width="0.5"/>
+  <text x="1228.0" y="764.0" text-anchor="middle" style="font:400 12.5px 'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif; fill:#4b5563">段 / GC</text>
+</svg>

@@ -324,7 +324,7 @@ batch.ids                     # one primary-key list per query
 batch.to_arrow()              # (query_id, rank, id[, distance])
 ```
 
-`search_batch` prefers the native snapshot batch entry point (the whole batch of queries resolves the shard once and does a single round of sorting); when the table does not satisfy the native entry point requirements (a single `Int64` primary key named `id`; exact mode additionally requires coverage proof, the `LAKESOUL_CACHE` decoded-block cache and a per-file index rank), it automatically falls back to per-query SQL: same ids, but slower.
+`search_batch` prefers the native snapshot batch entry point (the whole batch of queries resolves the shard once and does a single round of sorting); when the table does not satisfy the native entry point requirements (a single `Int64` primary key named `id`; exact mode additionally requires coverage proof, the `LAKESOUL_CACHE` decoded-block cache and a per-file index rank), it automatically falls back to per-query SQL: same ids, but slower. A CDC table is eligible for the native entry when every shard carries a verified protocol-3 source proof with `visibility_complete` and `cdc_visibility_complete`; the exact path reads candidate rows through the native merge-on-read reader so CDC tombstones are applied.
 
 Use the native entry point directly (no silent fallback; errors surface as-is):
 
@@ -599,7 +599,8 @@ Output columns: `query_id`, `rank`, `id`, `distance`. Limits:
 
 - Parameters do not support placeholders / dynamic expressions; they must be literals;
 - `queries_json` must not exceed 64 MiB and at most 65,536 queries are allowed;
-- The table must have a single `Int64` primary key named `id`; the current index commit must cover all files in the snapshot, with no mutation chain, no CDC column, and the vector column must be fixed-size `Float32`; when this does not hold an explicit error is raised (no silent fallback);
+- The table must have a single `Int64` primary key named `id`; the current index commit must cover all files in the snapshot exactly, and the vector column must be fixed-size `Float32`; when this does not hold an explicit error is raised (no silent fallback);
+- A CDC table is eligible for the native batch entry only when every shard commit carries a verified protocol-3 source proof with `visibility_complete` and `cdc_visibility_complete` that match the current guard/epoch/codebook. Index-only ranking then trusts the CDC-aware index, while exact re-rank reads candidate rows through the native merge-on-read reader so deleted CDC rows are not returned; a missing or incomplete CDC proof raises an explicit error;
 - Execution budgets are tuned with `SET lakesoul_vector_batch.*`:
 
 | Key | Default | Meaning |

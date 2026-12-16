@@ -1,0 +1,119 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1010" viewBox="0 0 1600 1010" role="img" aria-label="索引大小（越低越好）">
+<defs>
+<filter id="soft" x="-10%" y="-10%" width="120%" height="120%"><feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#111827" flood-opacity="0.06"/></filter>
+</defs>
+<rect width="1600" height="1010" fill="#ffffff"/>
+<text x="64" y="52" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="31" font-weight="750" fill="#111827">索引大小（越低越好）</text>
+<text x="64" y="82" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="15" fill="#6b7280">每个数据集一个压缩索引 · MiB，对数坐标 · 越低越好</text>
+<circle cx="72" cy="116" r="7" fill="#d97706"/>
+<text x="86" y="121" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="700" fill="#b45309">LakeSoul VectorTable（本文方法）</text>
+<circle cx="367.0" cy="116" r="7" fill="#3b82f6"/>
+<text x="381.0" y="121" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500" fill="#374151">pgvector IVFFlat</text>
+<circle cx="543.4" cy="116" r="7" fill="#8b5cf6"/>
+<text x="557.4" y="121" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500" fill="#374151">pgvector HNSW</text>
+<circle cx="696.0999999999999" cy="116" r="7" fill="#10b981"/>
+<text x="710.0999999999999" y="121" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="500" fill="#374151">FAISS IVFPQ</text>
+<g filter="url(#soft)"><rect x="64" y="150" width="720" height="368" rx="16" fill="#fbfcfd" stroke="#e5e7eb" stroke-width="1.2"/></g>
+<text x="88" y="188" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="700" fill="#111827">SIFT-128</text>
+<text x="88" y="210" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#6b7280">1.0M × 128 · L2</text>
+<line x1="272.0" y1="226" x2="272.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="272.0" y1="428" x2="272.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="272.0" y="454" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">100</text>
+<line x1="472.0" y1="226" x2="472.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="472.0" y1="428" x2="472.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="472.0" y="454" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1k</text>
+<line x1="672.0" y1="226" x2="672.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="672.0" y1="428" x2="672.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="672.0" y="454" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">10k</text>
+<text x="260" y="253.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">FAISS IVFPQ</text>
+<rect x="272" y="236" width="22.8" height="25" rx="4" fill="#10b981"/>
+<text x="302.8" y="253.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">130 MiB</text>
+<text x="260" y="304.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#b45309">LakeSoul</text>
+<rect x="272" y="287" width="36.2" height="25" rx="4" fill="#d97706"/>
+<text x="316.2" y="304.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#b45309">152 MiB</text>
+<text x="260" y="355.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector IVF</text>
+<rect x="272" y="338" width="143.5" height="25" rx="4" fill="#3b82f6"/>
+<text x="423.5" y="355.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">522 MiB</text>
+<text x="260" y="406.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector HNSW</text>
+<rect x="272" y="389" width="178.7" height="25" rx="4" fill="#8b5cf6"/>
+<text x="458.7" y="406.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">782 MiB</text>
+<line x1="272" y1="428" x2="672" y2="428" stroke="#cbd5e1" stroke-width="1"/>
+<g filter="url(#soft)"><rect x="816" y="150" width="720" height="368" rx="16" fill="#fbfcfd" stroke="#e5e7eb" stroke-width="1.2"/></g>
+<text x="840" y="188" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="700" fill="#111827">GIST-960</text>
+<text x="840" y="210" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#6b7280">1.0M × 960 · L2</text>
+<line x1="1024.0" y1="226" x2="1024.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1024.0" y1="428" x2="1024.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1024.0" y="454" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">100</text>
+<line x1="1224.0" y1="226" x2="1224.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1224.0" y1="428" x2="1224.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1224.0" y="454" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1k</text>
+<line x1="1424.0" y1="226" x2="1424.0" y2="428" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1424.0" y1="428" x2="1424.0" y2="434" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1424.0" y="454" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">10k</text>
+<text x="1012" y="253.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#b45309">LakeSoul</text>
+<rect x="1024" y="236" width="186.6" height="25" rx="4" fill="#d97706"/>
+<text x="1218.6" y="253.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#b45309">857 MiB</text>
+<text x="1012" y="304.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">FAISS IVFPQ</text>
+<rect x="1024" y="287" width="193.2" height="25" rx="4" fill="#10b981"/>
+<text x="1225.2" y="304.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">925 MiB</text>
+<text x="1012" y="355.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector IVF</text>
+<rect x="1024" y="338" width="318.4" height="25" rx="4" fill="#3b82f6"/>
+<text x="1350.4" y="355.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">3908 MiB</text>
+<text x="1012" y="406.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector HNSW</text>
+<rect x="1024" y="389" width="377.1" height="25" rx="4" fill="#8b5cf6"/>
+<text x="1409.1" y="406.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">7684 MiB</text>
+<line x1="1024" y1="428" x2="1424" y2="428" stroke="#cbd5e1" stroke-width="1"/>
+<g filter="url(#soft)"><rect x="64" y="548" width="720" height="368" rx="16" fill="#fbfcfd" stroke="#e5e7eb" stroke-width="1.2"/></g>
+<text x="88" y="586" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="700" fill="#111827">GloVe-200</text>
+<text x="88" y="608" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#6b7280">1.18M × 200 · IP, normalized</text>
+<line x1="272.0" y1="624" x2="272.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="272.0" y1="826" x2="272.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="272.0" y="852" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">100</text>
+<line x1="472.0" y1="624" x2="472.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="472.0" y1="826" x2="472.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="472.0" y="852" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1k</text>
+<line x1="672.0" y1="624" x2="672.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="672.0" y1="826" x2="672.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="672.0" y="852" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">10k</text>
+<text x="260" y="651.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">FAISS IVFPQ</text>
+<rect x="272" y="634" width="74.5" height="25" rx="4" fill="#10b981"/>
+<text x="354.5" y="651.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">236 MiB</text>
+<text x="260" y="702.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#b45309">LakeSoul</text>
+<rect x="272" y="685" width="100.7" height="25" rx="4" fill="#d97706"/>
+<text x="380.7" y="702.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#b45309">319 MiB</text>
+<text x="260" y="753.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector IVF</text>
+<rect x="272" y="736" width="202.7" height="25" rx="4" fill="#3b82f6"/>
+<text x="482.7" y="753.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">1032 MiB</text>
+<text x="260" y="804.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector HNSW</text>
+<rect x="272" y="787" width="237.6" height="25" rx="4" fill="#8b5cf6"/>
+<text x="517.6" y="804.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">1541 MiB</text>
+<line x1="272" y1="826" x2="672" y2="826" stroke="#cbd5e1" stroke-width="1"/>
+<g filter="url(#soft)"><rect x="816" y="548" width="720" height="368" rx="16" fill="#fbfcfd" stroke="#e5e7eb" stroke-width="1.2"/></g>
+<text x="840" y="586" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="700" fill="#111827">Deep-96</text>
+<text x="840" y="608" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" fill="#6b7280">9.99M × 96 · IP, normalized</text>
+<line x1="1024.0" y1="624" x2="1024.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1024.0" y1="826" x2="1024.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1024.0" y="852" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">100</text>
+<line x1="1224.0" y1="624" x2="1224.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1224.0" y1="826" x2="1224.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1224.0" y="852" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">1k</text>
+<line x1="1424.0" y1="624" x2="1424.0" y2="826" stroke="#e5e7eb" stroke-width="1"/>
+<line x1="1424.0" y1="826" x2="1424.0" y2="832" stroke="#cbd5e1" stroke-width="1"/>
+<text x="1424.0" y="852" text-anchor="middle" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">10k</text>
+<text x="1012" y="651.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">FAISS IVFPQ</text>
+<rect x="1024" y="634" width="199.2" height="25" rx="4" fill="#10b981"/>
+<text x="1231.2" y="651.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">991 MiB</text>
+<text x="1012" y="702.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#b45309">LakeSoul</text>
+<rect x="1024" y="685" width="235.4" height="25" rx="4" fill="#d97706"/>
+<text x="1267.4" y="702.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#b45309">1504 MiB</text>
+<text x="1012" y="753.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector IVF</text>
+<rect x="1024" y="736" width="318.4" height="25" rx="4" fill="#3b82f6"/>
+<text x="1350.4" y="753.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">3907 MiB</text>
+<text x="1012" y="804.0" text-anchor="end" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="500" fill="#374151">pgvector HNSW</text>
+<rect x="1024" y="787" width="364.0" height="25" rx="4" fill="#8b5cf6"/>
+<text x="1396.0" y="804.2" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="650" fill="#111827">6610 MiB</text>
+<line x1="1024" y1="826" x2="1424" y2="826" stroke="#cbd5e1" stroke-width="1"/>
+<rect x="64" y="938" width="1472" height="1" fill="#e5e7eb"/>
+<text x="64" y="970" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="15" font-weight="650" fill="#b45309">LakeSoul 索引与 FAISS IVFPQ 同量级（0.66–1.08 倍），比 pgvector IVFFlat 小 2.6–4.6 倍、比 HNSW 小 4.4–9.0 倍。</text>
+<text x="64" y="994" font-family="'Noto Sans CJK SC', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#6b7280">LakeSoul：7-bit IVF+RaBitQ；pgvector：float32 IVFFlat/HNSW；FAISS：高 m IVFPQ（SIFT m=128、GIST m=960、GloVe m=200、Deep m=96，8-bit）。</text>
+</svg>
