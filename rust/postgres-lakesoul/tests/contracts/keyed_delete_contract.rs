@@ -190,11 +190,28 @@ async fn delete_rollback_and_statement_order() -> Result<()> {
             let before = h.authoritative_snapshot().await?;
             assert_eq!(lake.execute(&delete, &[&99i64]).await?, 0);
             assert_eq!(h.authoritative_snapshot().await?, before, "DELETE 0 publishes nothing");
+            let messages = lake
+                .simple_query("SELECT 1; DELETE FROM delete_items WHERE part = 999")
+                .await?;
+            let completions = messages
+                .iter()
+                .filter_map(|message| match message {
+                    tokio_postgres::SimpleQueryMessage::CommandComplete(rows) => Some(*rows),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(completions, vec![1, 0]);
             let error = lake
-                .simple_query("SELECT 1; DELETE FROM delete_items")
+                .simple_query("DELETE FROM delete_items WHERE part = 2; SELECT * FROM missing_rollback_target")
                 .await
-                .expect_err("a simple-query batch cannot commit its DELETE");
-            common::ensure_sqlstate(&error, "0A000", "DELETE in a simple-query batch")?;
+                .expect_err("a later error in a simple-query batch must roll back its DELETE");
+            common::ensure_sqlstate(&error, "42P01", "DELETE simple-query batch rollback")?;
+            assert_eq!(delete_items(&lake).await?, original);
+            assert_eq!(
+                h.authoritative_snapshot().await?,
+                before,
+                "implicit batch rollback preserves published metadata and every old warehouse file"
+            );
             let error = lake
                 .prepare("DELETE FROM delete_items WHERE val")
                 .await

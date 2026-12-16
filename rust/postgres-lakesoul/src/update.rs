@@ -29,9 +29,10 @@
 //! into a correlated assignment and an `EXISTS` before planning. Other
 //! `UPDATE ... FROM` shapes, tables without a primary key, `appendOnly` tables,
 //! tables with a non-overwrite merge operator, assignments to a primary-key,
-//! range-partition or CDC change column, and a multi-statement simple-query
-//! batch outside an explicit block are refused with `0A000`. Inside a
-//! transaction block an `UPDATE` is staged and published by `COMMIT`. `UPDATE ... RETURNING`
+//! range-partition or CDC change column are refused with `0A000`. Inside a
+//! transaction block or a multi-statement simple-query implicit transaction,
+//! an `UPDATE` is staged and published when the block or batch commits; a
+//! later statement failure rolls the batch back. `UPDATE ... RETURNING`
 //! returns the new rows projected from the same read-modify-write plan the
 //! sink commits (columns and `*`, not expressions); changing a key is still
 //! refused because it would leave the old row behind without a delete path.
