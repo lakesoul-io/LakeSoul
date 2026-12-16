@@ -1554,6 +1554,42 @@ impl MetaDataClient {
         .await
     }
 
+    /// Delete staged, unpublished data commits owned by one writer.
+    ///
+    /// A definite publication failure can leave rows inserted by
+    /// [`Self::commit_data_commit_infos`] with `committed=false`; readers
+    /// cannot see them, but partition TTL cleanup defers the partition while
+    /// they exist. Only rows that are still uncommitted and unpinned are
+    /// removed, so a commit that concurrently became visible is never deleted.
+    pub async fn delete_staged_data_commit_infos(
+        &self,
+        table_id: &str,
+        commits: &[(String, uuid::Uuid)],
+    ) -> Result<u64> {
+        if commits.is_empty() {
+            return Ok(0);
+        }
+        let guard = self.client.lock().await.clone();
+        let mut connection = guard.get(QueryType::RW).await?;
+        let transaction = connection.transaction().await?;
+        let statement = transaction
+            .prepare(
+                "delete from data_commit_info \
+                 where table_id = $1::TEXT and partition_desc = $2::TEXT \
+                   and commit_id = $3::UUID and committed is not true \
+                   and pinned is not true",
+            )
+            .await?;
+        let mut deleted = 0u64;
+        for (partition_desc, commit_id) in commits {
+            deleted += transaction
+                .execute(&statement, &[&table_id, partition_desc, commit_id])
+                .await?;
+        }
+        transaction.commit().await?;
+        Ok(deleted)
+    }
+
     pub async fn delete_table_info_by_id_and_path(
         &self,
         id: &str,

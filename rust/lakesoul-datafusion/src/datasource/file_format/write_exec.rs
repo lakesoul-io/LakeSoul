@@ -1917,6 +1917,16 @@ async fn wait_for_commit(
                 ..Default::default()
             });
         }
+        let ids: Vec<(String, uuid::Uuid)> = commits
+            .iter()
+            .map(|commit| {
+                let id = commit.commit_id.expect("commit id assigned above");
+                (
+                    commit.partition_desc.clone(),
+                    uuid::Uuid::from_u64_pair(id.high, id.low),
+                )
+            })
+            .collect();
         let (publication, remove_on_error) = if atomic {
             let result = client.commit_append(&original_table, commits).await;
             let aborted = matches!(&result, Err(error) if !matches!(error,
@@ -1925,23 +1935,17 @@ async fn wait_for_commit(
         } else {
             // Keep the old staging/publication and visibility check for
             // callers that have not opted into atomic append.
-            let ids: Vec<_> = commits
-                .iter()
-                .map(|commit| {
-                    let id = commit.commit_id.expect("commit id assigned above");
-                    (
-                        commit.partition_desc.clone(),
-                        uuid::Uuid::from_u64_pair(id.high, id.low).to_string(),
-                    )
-                })
-                .collect();
             let result = client.commit_data_commit_infos(commits).await;
             let mut aborted = result.is_err();
             if aborted && matches!(&commit_guard, Some(CommitGuard::Streamed { .. })) {
                 let primary = client.primary_only().await;
                 for (partition, id) in &ids {
                     match primary
-                        .get_single_data_commit_info(&table_id, partition, id)
+                        .get_single_data_commit_info(
+                            &table_id,
+                            partition,
+                            &id.to_string(),
+                        )
                         .await
                     {
                         Ok(Some(info)) if info.committed => {
@@ -1959,6 +1963,16 @@ async fn wait_for_commit(
             (result.map(|_| ()), aborted)
         };
         if let Err(error) = publication {
+            let mut cleanup_errors = Vec::new();
+            if remove_on_error
+                && !atomic
+                && let Err(cleanup) = client
+                    .delete_staged_data_commit_infos(&table_id, &ids)
+                    .await
+            {
+                cleanup_errors
+                    .push(format!("failed to delete staged metadata: {cleanup}"));
+            }
             if remove_on_error {
                 if let Some(CommitGuard::Streamed {
                     context,
@@ -1967,15 +1981,14 @@ async fn wait_for_commit(
                 {
                     let files = attempted_files.lock().await;
                     if let Err(cleanup) = remove_files(context, &files).await {
-                        if !atomic {
-                            return Err(rootcause::report!(DataFusionError::Execution(
-                                format!("{error}; {cleanup}")
-                            ))
-                            .into());
+                        if atomic {
+                            // Keep the original typed publication conflict for
+                            // the client. Retrying deletion durably is separate
+                            // work.
+                            warn!(table = %table_name, %error, %cleanup, "failed to clean rejected append files");
+                        } else {
+                            cleanup_errors.push(cleanup.to_string());
                         }
-                        // Keep the original typed publication conflict for the
-                        // client. Retrying deletion durably is separate work.
-                        warn!(table = %table_name, %error, %cleanup, "failed to clean rejected append files");
                     }
                 }
             } else if atomic {
@@ -1984,6 +1997,13 @@ async fn wait_for_commit(
                     %error,
                     "append commit outcome is unknown; retaining its files"
                 );
+            }
+            if !cleanup_errors.is_empty() {
+                return Err(rootcause::report!(DataFusionError::Execution(format!(
+                    "{error}; {}",
+                    cleanup_errors.join("; ")
+                )))
+                .into());
             }
             return Err(error.into());
         }

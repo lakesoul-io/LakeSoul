@@ -599,9 +599,35 @@ impl LakeSoulTable {
 
         // 提交所有DataCommitInfo
         debug!("Committing DataCommitInfo={:?}", data_commit_info_list);
-        self.client
+        let ids: Vec<(String, uuid::Uuid)> = data_commit_info_list
+            .iter()
+            .map(|commit| {
+                let id = commit.commit_id.expect("commit id assigned above");
+                (
+                    commit.partition_desc.clone(),
+                    uuid::Uuid::from_u64_pair(id.high, id.low),
+                )
+            })
+            .collect();
+        if let Err(error) = self
+            .client
             .commit_data_commit_infos(data_commit_info_list)
-            .await?;
+            .await
+        {
+            if let Err(cleanup) = self
+                .client
+                .delete_staged_data_commit_infos(&self.table_info.table_id, &ids)
+                .await
+            {
+                return Err(rootcause::report!(
+                    datafusion::error::DataFusionError::Execution(format!(
+                        "{error}; failed to delete staged metadata: {cleanup}"
+                    ))
+                )
+                .into());
+            }
+            return Err(error.into());
+        }
 
         Ok(())
     }
