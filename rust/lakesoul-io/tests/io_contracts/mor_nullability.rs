@@ -24,7 +24,9 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_datasource::memory::MemorySourceConfig;
 use futures::{StreamExt, TryStreamExt};
 use lakesoul_io::config::LakeSoulIOConfig;
-use lakesoul_io::physical_plan::merge::MergeParquetExec;
+use lakesoul_io::physical_plan::merge::{
+    MergeInput, MergeParquetExec, MergeSource, merge_input_scan,
+};
 use lakesoul_io::reader::LakeSoulReader;
 use object_store::ObjectMeta;
 use parquet::arrow::ArrowWriter;
@@ -96,20 +98,26 @@ fn config(schema: &SchemaRef, files: Vec<String>, operator: &str) -> LakeSoulIOC
         .build()
 }
 
+fn paired(inputs: Vec<Arc<dyn ExecutionPlan>>) -> Vec<MergeInput> {
+    inputs
+        .into_iter()
+        .enumerate()
+        .map(|(i, plan)| MergeInput {
+            plan,
+            source: MergeSource::from_file_path(i, "", false),
+        })
+        .collect()
+}
+
 fn memory_plan(
     requested: &SchemaRef,
     inputs: Vec<Arc<dyn ExecutionPlan>>,
     operator: &str,
 ) -> MergeParquetExec {
-    // UseLast derives one compaction flag per configured input file. These
-    // labels identify memory streams; no file is scanned or compact-path bypass used.
-    let files = (0..inputs.len())
-        .map(|index| format!("memory-input-{index}.parquet"))
-        .collect();
     MergeParquetExec::new_with_inputs(
         Arc::clone(requested),
-        inputs,
-        config(requested, files, operator),
+        paired(inputs),
+        config(requested, vec![], operator),
         Arc::new(HashMap::new()),
     )
     .expect("construct native merge plan")
@@ -677,7 +685,7 @@ async fn null_composite_primary_key_components_are_rejected_at_runtime() {
                 .build();
             let plan = MergeParquetExec::new_with_inputs(
                 Arc::clone(&requested),
-                vec![memory_input(&physical, vec![invalid])],
+                paired(vec![memory_input(&physical, vec![invalid])]),
                 io_config,
                 Arc::new(HashMap::new()),
             )
@@ -752,10 +760,17 @@ async fn parquet_constructor_and_native_reader_keep_partial_update_nullability()
         .collect();
     for operator in ["UseLast", "UseLastNotNull"] {
         let io_config = config(&requested, paths.clone(), operator);
-        let plan = MergeParquetExec::new(
+        let plan = MergeParquetExec::new_with_inputs(
             Arc::clone(&requested),
-            configs.clone(),
+            paired(
+                configs
+                    .iter()
+                    .cloned()
+                    .map(|config| merge_input_scan(config, io_config.primary_keys_slice()))
+                    .collect(),
+            ),
             io_config.clone(),
+            Arc::new(HashMap::new()),
         )
         .unwrap();
         let expected_second = if operator == "UseLastNotNull" {
@@ -815,10 +830,10 @@ async fn injected_partition_values_remain_non_null_with_partial_value_updates() 
             .build();
         let plan = MergeParquetExec::new_with_inputs(
             Arc::clone(&requested),
-            vec![
+            paired(vec![
                 memory_input(&physical, vec![numeric_batch(&physical, &[(1, Some(10))])]),
                 memory_input(&partial.schema(), vec![partial]),
-            ],
+            ]),
             io_config,
             Arc::new(HashMap::from([("region".to_string(), "west".to_string())])),
         )

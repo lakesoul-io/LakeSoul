@@ -23,7 +23,9 @@ mod api {
         PARQUET_READ_OPTION_PREFIX, ScanFile, ScanWorkUnit, capture_read_options,
         restore_read_options,
     };
-    pub use super::merge::MergeParquetExec;
+    pub use super::merge::{
+        DedupPolicy, MergeInput, MergeParquetExec, MergeScanInput, MergeSource,
+    };
     pub use super::repartition::RepartitionByRangeAndHashExec;
     pub use super::self_incremental_index_column::SelfIncrementalIndexColumnExec;
 }

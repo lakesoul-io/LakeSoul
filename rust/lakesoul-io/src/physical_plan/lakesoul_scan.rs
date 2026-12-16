@@ -59,7 +59,9 @@ use crate::file_format::{
     LakeSoulFormatRegistry, PhysicalFormat, acquire_metadata_fetch_permit,
     append_only_scan_exec, flatten_one_file_scan_config, strip_partition_columns,
 };
-use crate::physical_plan::merge::{MergeParquetExec, MergeWorkUnit, merge_input_scan};
+use crate::physical_plan::merge::{
+    MergeParquetExec, MergeScanInput, MergeSource, MergeWorkUnit,
+};
 use crate::pk_locator::{KeyConstraint, try_build_key_inputs};
 use crate::session::LakeSoulIOSession;
 
@@ -83,6 +85,7 @@ const MAX_PIECES_PER_FILE: usize = 1024;
 /// the real size before the file is read, and never invents zero.
 #[derive(Debug, Clone)]
 pub struct ScanFile {
+    pub source: MergeSource,
     /// The file's full URL, e.g. `s3://bucket/table/part-0.parquet`.
     pub path: String,
     /// The physical format the file is stored in.
@@ -98,7 +101,7 @@ pub struct ScanFile {
 /// every row they contain carries.
 #[derive(Debug, Clone)]
 pub struct ScanWorkUnit {
-    /// The unit's files, in merge version order.
+    /// Each file carries its own version precedence.
     pub files: Vec<ScanFile>,
     /// One value per table partition column, as written in the table path.
     pub default_column_value: HashMap<String, String>,
@@ -811,10 +814,16 @@ async fn initialize_unit(
                         None,
                     )
                     .await?;
-                    Ok::<(usize, FileScanConfig), DataFusionError>((
-                        index,
-                        flattened.config,
-                    ))
+                    let mut source = file.source;
+                    if primary_keys.is_empty() {
+                        // Byte ranges of an append-only file may share a source.
+                        source.precedence = index;
+                    }
+                    let scan = MergeScanInput {
+                        config: flattened.config,
+                        source,
+                    };
+                    Ok::<_, DataFusionError>((index, scan))
                 }
             })
             .boxed() // Workaround https://github.com/rust-lang/rust/issues/64552
@@ -823,27 +832,22 @@ async fn initialize_unit(
             .await?;
     // Initialization ran concurrently; the unit's order did not change.
     per_file_configs.sort_unstable_by_key(|(index, _)| *index);
-    let per_file_configs: Vec<FileScanConfig> = per_file_configs
+    let per_file_configs: Vec<MergeScanInput> = per_file_configs
         .into_iter()
         .map(|(_, file_config)| file_config)
         .collect();
-    let file_paths: Vec<String> = per_file_configs
-        .iter()
-        .filter_map(|file_config| {
-            let file = file_config.file_groups.first()?.files().first()?;
-            Some(file.path().to_string())
-        })
-        .collect();
-    let mut unit_io_config = config.io_config.clone();
-    unit_io_config.set_files(file_paths.clone());
     if primary_keys.is_empty() {
         let format = unit.files[0].physical_format;
         if unit.files.iter().all(|file| file.physical_format == format) {
             let format = registry.file_format(format);
+            let configs: Vec<_> = per_file_configs
+                .iter()
+                .map(|scan| scan.config.clone())
+                .collect();
             if let Some(leaf) = append_only_scan_exec(
                 session,
                 format.as_ref(),
-                &per_file_configs,
+                &configs,
                 output_schema,
             )
             .map_err(|error| DataFusionError::External(error.into_boxed_error()))?
@@ -853,23 +857,24 @@ async fn initialize_unit(
         }
     }
     let inputs = match config.key_constraint.as_ref() {
-        Some(constraint) => match try_build_key_inputs(
+        Some(constraint) => try_build_key_inputs(
             session,
-            &unit_io_config,
+            &config.io_config,
             &per_file_configs,
             constraint,
             config.min_index_rows,
         )
-        .await?
-        {
-            Some(inputs) => inputs,
-            None => merge_inputs(&per_file_configs, primary_keys),
-        },
-        None => merge_inputs(&per_file_configs, primary_keys),
-    };
+        .await?,
+        None => None,
+    }
+    .unwrap_or_else(|| {
+        per_file_configs
+            .into_iter()
+            .map(|scan| scan.into_input(primary_keys))
+            .collect()
+    });
     let work_unit = MergeWorkUnit {
         input_range: 0..inputs.len(),
-        files: file_paths,
         default_column_value: Arc::new(unit.default_column_value.clone()),
         lane: 0,
     };
@@ -878,22 +883,10 @@ async fn initialize_unit(
         Arc::new(primary_keys.to_vec()),
         Arc::new(config.io_config.merge_operators.clone()),
         inputs,
-        unit_io_config,
+        config.io_config.clone(),
         vec![work_unit],
         1,
     )?))
-}
-
-/// One merge input per file, in the unit's version order.
-fn merge_inputs(
-    configs: &[FileScanConfig],
-    primary_keys: &[String],
-) -> Vec<Arc<dyn ExecutionPlan>> {
-    configs
-        .iter()
-        .cloned()
-        .map(|config| merge_input_scan(config, primary_keys))
-        .collect()
 }
 
 /// The file-free scan template of one physical format for one object store.
@@ -1143,7 +1136,13 @@ fn validate_units(
                 unit.lane
             ));
         }
+        let mut versions = std::collections::HashSet::new();
         for file in &unit.files {
+            if merge_on_read && !versions.insert(file.source.precedence) {
+                return Err(DataFusionError::Internal(
+                    "duplicate merge precedence within scan work unit".into(),
+                ));
+            }
             let extension_format = PhysicalFormat::from_extension(&file.path)
                 .map_err(|error| DataFusionError::External(error.into_boxed_error()))?;
             if extension_format.extension() != file.physical_format.extension() {

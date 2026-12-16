@@ -45,8 +45,8 @@ use lakesoul_io::config::{
     LakeSoulIOConfig,
 };
 use lakesoul_io::file_format::{LakeSoulFormatRegistry, compute_project_column_indices};
-use lakesoul_io::physical_plan::lakesoul_scan::{
-    LakeSoulScanConfig, LakeSoulScanExec, ScanFile, ScanWorkUnit,
+use lakesoul_io::physical_plan::{
+    LakeSoulScanConfig, LakeSoulScanExec, MergeSource, ScanFile, ScanWorkUnit,
 };
 use lakesoul_io::vector::search::VectorShardIdentity;
 use lakesoul_metadata::MetaDataClientRef;
@@ -651,12 +651,21 @@ impl LakeSoulTableProvider {
             .is_some_and(|handle| handle.has_staged_writes())
     }
 
-    fn scan_file_from_info(&self, info: &DataFileInfo) -> DFResult<ScanFile> {
+    fn scan_file_from_info(
+        &self,
+        precedence: usize,
+        info: &DataFileInfo,
+    ) -> DFResult<ScanFile> {
         let physical_format =
             self.format_registry
                 .physical_format_for_path(&info.path)
                 .map_err(|report| DataFusionError::External(report.into_boxed_error()))?;
         Ok(ScanFile {
+            source: MergeSource::from_file_path(
+                precedence,
+                &info.path,
+                self.io_config.is_compacted(),
+            ),
             path: info.path.clone(),
             // `<= 0` is the writer's unknown-size sentinel. It must stay
             // `None`; execution may HEAD the file after its first poll.
@@ -719,7 +728,8 @@ impl LakeSoulTableProvider {
             Self::partition_default_values(partition, self.table_partition_cols())?;
         let scan_files = files
             .iter()
-            .map(|info| self.scan_file_from_info(info))
+            .enumerate()
+            .map(|(i, info)| self.scan_file_from_info(i, info))
             .collect::<DFResult<Vec<_>>>()?;
         if self.primary_keys.is_empty() {
             // One unit per contiguous same-format run. Files stay in snapshot
@@ -3736,6 +3746,7 @@ mod tests {
     fn lazy_unit(partition: &str, bucket: u32) -> ScanWorkUnit {
         ScanWorkUnit {
             files: vec![ScanFile {
+                source: MergeSource::from_file_path(0, "", false),
                 path: format!("{partition}_{bucket:04}.parquet"),
                 physical_format: lakesoul_io::file_format::PhysicalFormat::Parquet,
                 size: None,

@@ -39,7 +39,9 @@ use rootcause::report;
 use crate::Result;
 use crate::compaction::analyze::InputSummary;
 use crate::config::{IOSchema, LakeSoulIOConfig, LakeSoulIOConfigBuilder};
-use crate::physical_plan::merge::{MergeParquetExec, merge_input_scan};
+use crate::physical_plan::merge::{
+    MergeInput, MergeParquetExec, MergeSource, merge_input_scan,
+};
 use crate::session::LakeSoulIOSession;
 
 /// Reserved column carrying the source file index of a merged row.
@@ -141,10 +143,15 @@ pub async fn merge_pk_winners(
         ));
     }
 
-    let mut inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::with_capacity(scan_configs.len());
+    let mut inputs = Vec::with_capacity(scan_configs.len());
     for (file, scan_config) in scan_configs.into_iter().enumerate() {
+        let path = scan_config.file_groups[0].files()[0].path();
+        let source = MergeSource::from_file_path(file, path.as_ref(), config.is_compacted());
         let input = merge_input_scan(scan_config, primary_keys);
-        inputs.push(Arc::new(SourceTagExec::new(input, file as i64)));
+        inputs.push(MergeInput {
+            plan: Arc::new(SourceTagExec::new(input, file as i64)),
+            source,
+        });
     }
 
     let mut merged_fields = pk_schema

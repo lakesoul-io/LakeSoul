@@ -93,11 +93,77 @@ fn primary_key_ordering(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DedupPolicy {
+    Required,
+    ProvenUnique,
+}
+
+impl DedupPolicy {
+    /// Compaction guarantees unique keys in `/compactdir` outputs. Writers must
+    /// reserve that path marker for compacted files. Other paths require dedup.
+    pub fn from_file_path(path: &str) -> Self {
+        if path.contains("/compactdir") || path.starts_with("compactdir") {
+            Self::ProvenUnique
+        } else {
+            Self::Required
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeSource {
+    /// Higher versions win within one atomic merge. Gaps are allowed.
+    pub precedence: usize,
+    pub dedup: DedupPolicy,
+    /// Explicit planning contract independent of per-stream uniqueness.
+    pub single_input_bypass: bool,
+}
+
+impl MergeSource {
+    pub fn from_file_path(
+        precedence: usize,
+        path: &str,
+        single_input_bypass: bool,
+    ) -> Self {
+        Self {
+            precedence,
+            dedup: DedupPolicy::from_file_path(path),
+            single_input_bypass,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MergeInput {
+    pub plan: Arc<dyn ExecutionPlan>,
+    pub source: MergeSource,
+}
+
+#[derive(Debug, Clone)]
+pub struct MergeScanInput {
+    pub config: FileScanConfig,
+    pub source: MergeSource,
+}
+
+impl MergeScanInput {
+    pub fn into_input(self, primary_keys: &[String]) -> MergeInput {
+        MergeInput {
+            plan: merge_input_scan(self.config, primary_keys),
+            source: self.source,
+        }
+    }
+}
+
+struct MergeStreamInput {
+    stream: SendableRecordBatchStream,
+    source: MergeSource,
+}
+
 /// One atomic MOR merge. Child order is file/version order within this unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeWorkUnit {
     pub input_range: Range<usize>,
-    pub files: Vec<String>,
     pub default_column_value: Arc<HashMap<String, String>>,
     pub lane: usize,
 }
@@ -112,7 +178,7 @@ pub struct MergeParquetExec {
     /// The merge operators of the merge on read operation.
     merge_operators: Arc<HashMap<String, String>>,
     /// The input execution plans of the merge on read operation.
-    inputs: Vec<Arc<dyn ExecutionPlan>>,
+    inputs: Vec<MergeInput>,
     /// The io config of the merge on read operation.
     io_config: LakeSoulIOConfig, // try use arc
     /// Atomic bucket merges, assigned to bounded, sequential execution lanes.
@@ -131,7 +197,7 @@ impl MergeParquetExec {
     /// reject actual NULLs under a non-null declaration.
     fn merged_schema_with_input_nullability(
         merged_schema: SchemaRef,
-        inputs: &[Arc<dyn ExecutionPlan>],
+        inputs: &[MergeInput],
         partition_columns: &[String],
         primary_keys: &[String],
     ) -> SchemaRef {
@@ -140,8 +206,10 @@ impl MergeParquetExec {
             if !field.is_nullable()
                 && !partition_columns.contains(field.name())
                 && !primary_keys.contains(field.name())
-                && inputs.iter().any(|plan| {
-                    plan.schema()
+                && inputs.iter().any(|input| {
+                    input
+                        .plan
+                        .schema()
                         .column_with_name(field.name())
                         .is_none_or(|(_, input_field)| input_field.is_nullable())
                 })
@@ -159,29 +227,14 @@ impl MergeParquetExec {
         }
     }
 
-    /// Create a new Parquet reader execution plan provided file list and schema.
-    pub fn new(
-        merged_schema: SchemaRef,
-        flatten_configs: Vec<FileScanConfig>,
-        io_config: LakeSoulIOConfig,
-    ) -> Result<Self> {
-        let inputs = flatten_configs
-            .into_iter()
-            .map(|config| merge_input_scan(config, io_config.primary_keys_slice()))
-            .collect();
-        let defaults = Arc::new(io_config.default_column_value.clone());
-        Self::new_with_inputs(merged_schema, inputs, io_config, defaults)
-    }
-
     pub fn new_with_inputs(
         schema: SchemaRef,
-        inputs: Vec<Arc<dyn ExecutionPlan>>,
+        inputs: Vec<MergeInput>,
         io_config: LakeSoulIOConfig,
         default_column_value: Arc<HashMap<String, String>>,
     ) -> Result<Self> {
         let work_units = vec![MergeWorkUnit {
             input_range: 0..inputs.len(),
-            files: io_config.files_slice().to_vec(),
             default_column_value,
             lane: 0,
         }];
@@ -191,7 +244,7 @@ impl MergeParquetExec {
     /// Build bucket-local merges sharing one schema and a bounded set of lanes.
     pub fn new_with_work_units(
         schema: SchemaRef,
-        inputs: Vec<Arc<dyn ExecutionPlan>>,
+        inputs: Vec<MergeInput>,
         io_config: LakeSoulIOConfig,
         work_units: Vec<MergeWorkUnit>,
         partition_count: usize,
@@ -216,7 +269,7 @@ impl MergeParquetExec {
             partition_count,
         )?)
     }
-    /// Rebuild a [`MergeParquetExec`] from its encoded parts.
+    /// Build a merge using the output schema frozen during planning.
     ///
     /// Unlike [`Self::new_with_inputs`], the provided `merged_schema` is used
     /// as-is: input-driven nullability refinement must be identical to what the
@@ -226,7 +279,7 @@ impl MergeParquetExec {
         merged_schema: SchemaRef,
         primary_keys: Arc<Vec<String>>,
         merge_operators: Arc<HashMap<String, String>>,
-        inputs: Vec<Arc<dyn ExecutionPlan>>,
+        mut inputs: Vec<MergeInput>,
         io_config: LakeSoulIOConfig,
         work_units: Vec<MergeWorkUnit>,
         partition_count: usize,
@@ -247,6 +300,18 @@ impl MergeParquetExec {
                     "MergeParquetExec has invalid work-unit spans or lane assignment"
                         .into(),
                 ));
+            }
+            // Stream index breaks ties in the hot path, so canonicalize once here.
+            let versions = &mut inputs[unit.input_range.clone()];
+            if !versions.is_sorted_by(|a, b| a.source.precedence < b.source.precedence) {
+                versions.sort_by_key(|input| input.source.precedence);
+                if versions.windows(2).any(|pair| {
+                    pair[0].source.precedence == pair[1].source.precedence
+                }) {
+                    return Err(DataFusionError::Internal(
+                        "duplicate merge precedence within work unit".into(),
+                    ));
+                }
             }
             end = unit.input_range.end;
         }
@@ -346,7 +411,7 @@ impl ExecutionPlan for MergeParquetExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        self.inputs.iter().collect()
+        self.inputs.iter().map(|input| &input.plan).collect()
     }
 
     fn apply_expressions(
@@ -367,7 +432,14 @@ impl ExecutionPlan for MergeParquetExec {
         }
         Ok(Arc::new(Self {
             merged_schema: self.schema(),
-            inputs,
+            inputs: inputs
+                .into_iter()
+                .zip(&self.inputs)
+                .map(|(plan, input)| MergeInput {
+                    plan,
+                    source: input.source,
+                })
+                .collect(),
             primary_keys: self.primary_keys(),
             merge_operators: self.merge_operators(),
             io_config: self.io_config.clone(),
@@ -397,14 +469,15 @@ impl ExecutionPlan for MergeParquetExec {
             .collect();
         let primary_keys = self.primary_keys();
         let merge_operators = self.merge_operators();
-        let io_config = self.io_config.clone();
+        let skip_merge = self.io_config.skip_merge_on_read();
         let merged_schema = schema.clone();
         let stream = try_stream! {
             for unit in units {
                 // No child of a later unit is executed until this merged stream
                 // has been exhausted and dropped, including its retained buffers.
                 let mut streams = Vec::with_capacity(unit.input_range.len());
-                for input in &inputs[unit.input_range.clone()] {
+                for paired in &inputs[unit.input_range.clone()] {
+                    let input = &paired.plan;
                     let input_partition_count = input.output_partitioning().partition_count();
                     if input_partition_count != 1 {
                         Err(DataFusionError::Internal(format!(
@@ -412,7 +485,7 @@ impl ExecutionPlan for MergeParquetExec {
                         )))?;
                     }
                     let stream = input.execute(0, context.clone())?;
-                    streams.push(match input_files(input) {
+                    let stream = match input_files(input) {
                         Some(files) => instrument_record_batch_stream(
                             stream,
                             info_span!(
@@ -428,13 +501,12 @@ impl ExecutionPlan for MergeParquetExec {
                             "file_scan",
                         ),
                         None => stream,
-                    });
+                    };
+                    streams.push(MergeStreamInput { stream, source: paired.source });
                 }
                 let reservation = MemoryConsumer::new(format!("LakeSoulMerge[{partition}]"))
                     .with_can_spill(false)
                     .register(&context.runtime_env().memory_pool);
-                let mut config = io_config.clone();
-                config.set_files(unit.files);
                 let mut merged = merge_stream(
                     streams,
                     merged_schema.clone(),
@@ -442,7 +514,7 @@ impl ExecutionPlan for MergeParquetExec {
                     unit.default_column_value,
                     merge_operators.clone(),
                     context.session_config().batch_size(),
-                    config,
+                    skip_merge,
                     reservation,
                 ).map_err(crate::stream::merge_memory::merge_error)?;
                 while let Some(batch) = merged.next().await {
@@ -500,31 +572,26 @@ fn input_files(input: &Arc<dyn ExecutionPlan>) -> Option<InputFiles<'_>> {
 
 /// Merge the streams into a single stream.
 fn merge_stream(
-    streams: Vec<SendableRecordBatchStream>,
+    streams: Vec<MergeStreamInput>,
     merged_schema: SchemaRef,
     primary_keys: Arc<Vec<String>>,
     default_column_value: Arc<HashMap<String, String>>,
     merge_operators: Arc<HashMap<String, String>>,
     batch_size: usize,
-    config: LakeSoulIOConfig,
+    skip_merge: bool,
     reservation: MemoryReservation,
 ) -> Result<SendableRecordBatchStream> {
-    debug!(
-        "merge_stream with config= {:?}, {:?}",
-        &config, default_column_value
-    );
-    let merge_on_read = if config.skip_merge_on_read() || config.primary_keys.is_empty() {
+    let merge_on_read = if skip_merge || primary_keys.is_empty() {
         info!("skip merge on read");
         false
     } else {
-        !(config.files.len() == 1
-            && config.merge_operators.is_empty()
-            && config.is_compacted())
+        !matches!(streams.as_slice(), [input]
+            if merge_operators.is_empty() && input.source.single_input_bypass)
     };
     let merge_stream = if !merge_on_read {
         info!("not merge on read use DefaultColumnStream");
         Box::pin(DefaultColumnStream::new_from_streams_with_default(
-            streams,
+            streams.into_iter().map(|input| input.stream).collect(),
             merged_schema,
             default_column_value,
         ))
@@ -575,7 +642,7 @@ fn merge_stream(
 
         let streams = streams
             .into_iter()
-            .map(|s| {
+            .map(|MergeStreamInput { stream: s, source }| {
                 let stream: SendableRecordBatchStream = if keys_need_defaults {
                     Box::pin(DefaultColumnStream::new_from_streams_with_default(
                         vec![s],
@@ -588,15 +655,9 @@ fn merge_stream(
                         physical_schema.clone(),
                     ))
                 };
-                SortedStream::new(stream)
+                SortedStream::new(stream, source.dedup)
             })
             .collect();
-        let is_compacted = config
-            .files
-            .iter()
-            .map(|f| f.contains("/compactdir"))
-            .collect::<Vec<_>>();
-        info!("is_compacted: {:?}", is_compacted);
         build_sorted_stream_merger(
             streams,
             primary_keys,
@@ -606,7 +667,6 @@ fn merge_stream(
             default_column_value.clone(),
             merge_ops,
             reservation,
-            is_compacted,
         )?
     };
     Ok(merge_stream)
@@ -879,13 +939,12 @@ mod tests {
         let mut work_units = Vec::new();
         for (index, versions) in units.into_iter().enumerate() {
             let start = inputs.len();
-            let files = (0..versions.len())
-                .map(|file| format!("unit{index}-version{file}.parquet"))
-                .collect();
-            inputs.extend(versions);
+            inputs.extend(versions.into_iter().enumerate().map(|(i, plan)| MergeInput {
+                plan,
+                source: MergeSource::from_file_path(i, "", false),
+            }));
             work_units.push(MergeWorkUnit {
                 input_range: start..inputs.len(),
-                files,
                 default_column_value: Arc::new(HashMap::new()),
                 lane: index % lanes,
             });
@@ -935,6 +994,105 @@ mod tests {
             batches.push(batch?);
         }
         Ok(batches)
+    }
+
+    fn paired_version(i: usize, ids: &[i32], path: &str) -> MergeInput {
+        MergeInput {
+            plan: version(ids, i as i32),
+            source: MergeSource::from_file_path(i, path, false),
+        }
+    }
+
+    fn paired_merge(inputs: Vec<MergeInput>) -> Result<MergeParquetExec> {
+        MergeParquetExec::new_with_inputs(
+            kv_schema(),
+            inputs,
+            LakeSoulIOConfigBuilder::new().with_primary_key("id").build(),
+            Arc::new(HashMap::new()),
+        )
+    }
+
+    #[tokio::test]
+    async fn canonical_versions_survive_regrouping_and_child_replacement() {
+        let pool = Arc::new(MergeTrackingPool::default());
+        for order in [[0usize, 1, 2], [0, 2, 1]] {
+            let versions = [
+                paired_version(0, &[1], "/compactdir/base"),
+                paired_version(1, &[1], "middle"),
+                paired_version(2, &[1], "last"),
+            ];
+            let inputs = order.into_iter().map(|i| versions[i].clone()).collect();
+            let exec = Arc::new(paired_merge(inputs).unwrap());
+            for (child, input) in exec.children().into_iter().zip(&versions) {
+                assert!(Arc::ptr_eq(child, &input.plan));
+            }
+            let batches = collect_lane(&exec, 0, task_context(&pool)).await.unwrap();
+            assert_eq!(rows(&batches), [(1, 2)]);
+            assert!(exec.clone().with_new_children(vec![]).is_err());
+            let children = (3..6).map(|i| version(&[1], i)).collect();
+            let replaced = exec.with_new_children(children).unwrap();
+            let replaced = replaced.downcast_ref::<MergeParquetExec>().unwrap();
+            for (input, original) in replaced.inputs.iter().zip(&versions) {
+                assert_eq!(input.source, original.source);
+            }
+            let batches = collect_lane(replaced, 0, task_context(&pool)).await.unwrap();
+            assert_eq!(rows(&batches), [(1, 5)]);
+        }
+        let duplicate = vec![paired_version(7, &[1], "a"), paired_version(7, &[2], "b")];
+        assert!(paired_merge(duplicate).is_err());
+    }
+
+    #[tokio::test]
+    async fn proven_unique_still_requires_merge_key_validation() {
+        let input = paired_version(1, &[1], "/compactdir/c");
+        assert_eq!(input.source.dedup, DedupPolicy::ProvenUnique);
+        let config = LakeSoulIOConfigBuilder::new().with_primary_key("missing").build();
+        let exec = MergeParquetExec::new_with_inputs(
+            kv_schema(),
+            vec![input],
+            config,
+            Arc::new(HashMap::new()),
+        )
+        .unwrap();
+        let pool = Arc::new(MergeTrackingPool::default());
+        assert!(collect_lane(&exec, 0, task_context(&pool)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn gaps_do_not_transfer_dedup_or_enable_bypass() {
+        let pool = Arc::new(MergeTrackingPool::default());
+        for base in [0, 1] {
+            let mut inputs = vec![
+                paired_version(base, &[1], "/compactdir/c"),
+                paired_version(2, &[1, 2, 2], "delta"),
+            ];
+            for input in &mut inputs {
+                input.source.single_input_bypass = true;
+            }
+            let exec = paired_merge(inputs).unwrap();
+            let batches = collect_lane(&exec, 0, task_context(&pool)).await.unwrap();
+            assert_eq!(rows(&batches), [(1, 2), (2, 2)]);
+        }
+        let cases = [(true, false, 2), (false, false, 1), (true, true, 1)];
+        for (bypass, operator, count) in cases {
+            let mut input = paired_version(2, &[1, 1], "delta");
+            input.source.single_input_bypass = bypass;
+            let mut config = LakeSoulIOConfigBuilder::new()
+                .with_files(vec!["dropped", "delta"])
+                .with_primary_key("id");
+            if operator {
+                config = config.with_merge_op("v".into(), "UseLast".into());
+            }
+            let exec = MergeParquetExec::new_with_inputs(
+                kv_schema(),
+                vec![input],
+                config.build(),
+                Arc::new(HashMap::new()),
+            )
+            .unwrap();
+            let batches = collect_lane(&exec, 0, task_context(&pool)).await.unwrap();
+            assert_eq!(rows(&batches).len(), count);
+        }
     }
 
     /// Six units over two lanes: each lane opens its units one after another,
@@ -1048,7 +1206,14 @@ mod tests {
 
         let exec = MergeParquetExec::new_with_inputs(
             merged_schema,
-            inputs,
+            inputs
+                .into_iter()
+                .enumerate()
+                .map(|(i, plan)| MergeInput {
+                    plan,
+                    source: MergeSource::from_file_path(i, "", false),
+                })
+                .collect(),
             LakeSoulIOConfigBuilder::new().build(),
             Arc::new(HashMap::new()),
         )

@@ -55,7 +55,7 @@ use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, LazyLock};
 
-use crate::physical_plan::merge::merge_input_scan;
+use crate::physical_plan::merge::{MergeInput, MergeScanInput, merge_input_scan};
 use crate::stream::merge_memory::MergeMemory;
 use arrow::array::{Array, ArrayRef, AsArray};
 use arrow::compute::{SortColumn, cast, lexsort_to_indices, take};
@@ -2500,10 +2500,10 @@ fn single_data_file(config: &FileScanConfig) -> Option<(StorePath, PhysicalForma
 pub async fn try_build_key_inputs(
     state: &dyn Session,
     io_config: &LakeSoulIOConfig,
-    configs: &[FileScanConfig],
+    configs: &[MergeScanInput],
     constraint: &KeyConstraint,
     min_index_rows: u64,
-) -> DFResult<Option<Vec<Arc<dyn ExecutionPlan>>>> {
+) -> DFResult<Option<Vec<MergeInput>>> {
     if !pk_index_cache_enabled() {
         return Ok(None);
     }
@@ -2523,7 +2523,7 @@ pub async fn try_build_key_inputs(
     }
     // All configs come from one table, so the key layout is taken from the
     // first one and the candidates are encoded once for every file.
-    let file_schema = configs[0].file_schema();
+    let file_schema = configs[0].config.file_schema();
     let mut types = Vec::with_capacity(constraint.columns.len());
     for column in &constraint.columns {
         let Ok(field) = file_schema.field_with_name(column) else {
@@ -2584,11 +2584,11 @@ pub async fn try_build_key_inputs(
 pub async fn try_build_key_inputs_encoded(
     state: &dyn Session,
     io_config: &LakeSoulIOConfig,
-    configs: &[FileScanConfig],
+    configs: &[MergeScanInput],
     columns: &[String],
     expected_kind: u64,
     keys: &[IndexKey],
-) -> DFResult<Option<Vec<Arc<dyn ExecutionPlan>>>> {
+) -> DFResult<Option<Vec<MergeInput>>> {
     if !pk_index_cache_enabled()
         || keys.is_empty()
         || keys.len() > io_config.max_pk_candidates()
@@ -2601,7 +2601,7 @@ pub async fn try_build_key_inputs_encoded(
     {
         return Ok(None);
     }
-    let file_schema = configs[0].file_schema();
+    let file_schema = configs[0].config.file_schema();
     let mut types = Vec::with_capacity(columns.len());
     for column in columns {
         let Ok(field) = file_schema.field_with_name(column) else {
@@ -2653,7 +2653,7 @@ pub async fn try_build_key_inputs_encoded(
 #[allow(clippy::too_many_arguments)]
 async fn build_key_inputs(
     state: &dyn Session,
-    configs: &[FileScanConfig],
+    configs: &[MergeScanInput],
     columns: &[String],
     types: &[DataType],
     encoded: &[&[u8]],
@@ -2662,7 +2662,7 @@ async fn build_key_inputs(
     bulk: bool,
     min_index_rows: u64,
     primary_keys: &[String],
-) -> DFResult<Option<Vec<Arc<dyn ExecutionPlan>>>> {
+) -> DFResult<Option<Vec<MergeInput>>> {
     let profile = std::env::var("LAKESOUL_PK_PROFILE").is_ok();
     let t_total = std::time::Instant::now();
     let mut n_files = 0usize;
@@ -2683,7 +2683,7 @@ async fn build_key_inputs(
     // small files IVM writes per append disable the index.
     let mut total_rows: u64 = 0;
     let mut session: Option<VortexSession> = None;
-    for config in configs {
+    for MergeScanInput { config, .. } in configs {
         let Some((location, format)) = single_data_file(config) else {
             return Ok(None);
         };
@@ -2719,7 +2719,7 @@ async fn build_key_inputs(
     // This path has no partition constants: a key column that is not stored
     // in the file is left to the regular reader (and its partition defaults).
     let no_defaults = Arc::new(HashMap::new());
-    for config in configs {
+    for MergeScanInput { config, source } in configs {
         if single_data_file(config).is_none() {
             return Ok(None);
         }
@@ -2734,14 +2734,17 @@ async fn build_key_inputs(
             && !ints.iter().any(|value| *value >= min && *value <= max)
         {
             n_pruned += 1;
-            inputs.push(empty_input(&projected_schema)?);
+            inputs.push(MergeInput {
+                plan: empty_input(&projected_schema)?,
+                source: *source,
+            });
             continue;
         }
         let Ok(store) = state.runtime_env().object_store(&config.object_store_url) else {
             return Ok(None);
         };
         n_files += 1;
-        inputs.push(Arc::new(PkLookupExec::new(
+        let plan = Arc::new(PkLookupExec::new(
             config.clone(),
             primary_keys.to_vec(),
             columns.to_vec(),
@@ -2755,7 +2758,11 @@ async fn build_key_inputs(
             Arc::clone(&no_defaults),
             Arc::clone(&memory_pool),
             profile,
-        )?));
+        )?);
+        inputs.push(MergeInput {
+            plan,
+            source: *source,
+        });
     }
     if profile {
         eprintln!(
@@ -4332,9 +4339,7 @@ mod tests {
     use datafusion::datasource::file_format::FileFormat;
     use datafusion::datasource::file_format::parquet::ParquetFormat;
     use datafusion::datasource::listing::PartitionedFile;
-    use datafusion::datasource::physical_plan::{
-        FileGroup, FileScanConfig, FileScanConfigBuilder,
-    };
+    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
     use datafusion::datasource::table_schema::TableSchema;
     use datafusion::execution::SessionState;
     use datafusion::execution::memory_pool::{
@@ -5129,19 +5134,36 @@ mod tests {
     }
 
     fn write_ids_parquet(dir: &std::path::Path, name: &str, ids: &[i64]) -> ObjectMeta {
+        write_locator_rows(dir, name, ids, ids, false)
+    }
+
+    fn write_locator_rows(
+        dir: &std::path::Path,
+        name: &str,
+        ids: &[i64],
+        values: &[i64],
+        split_rows: bool,
+    ) -> ObjectMeta {
         let schema = locator_schema();
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
                 Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef,
-                Arc::new(Int64Array::from(ids.to_vec())) as ArrayRef,
+                Arc::new(Int64Array::from(values.to_vec())) as ArrayRef,
             ],
         )
         .unwrap();
         let path = dir.join(name);
         let file = std::fs::File::create(&path).unwrap();
         let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
-        writer.write(&batch).unwrap();
+        if split_rows {
+            for i in 0..ids.len() {
+                writer.write(&batch.slice(i, 1)).unwrap();
+                writer.flush().unwrap();
+            }
+        } else {
+            writer.write(&batch).unwrap();
+        }
         writer.close().unwrap();
         ObjectMeta {
             location: ObjectPath::from(name),
@@ -5177,15 +5199,21 @@ mod tests {
         store_url: ObjectStoreUrl,
         schema: Arc<Schema>,
         meta: ObjectMeta,
-    ) -> FileScanConfig {
-        FileScanConfigBuilder::new(
+    ) -> super::MergeScanInput {
+        let source = crate::physical_plan::MergeSource::from_file_path(
+            0,
+            meta.location.as_ref(),
+            false,
+        );
+        let config = FileScanConfigBuilder::new(
             store_url,
             ParquetFormat::default().file_source(TableSchema::new(schema, Vec::new())),
         )
         .with_file_groups(vec![FileGroup::new(vec![PartitionedFile::new_from_meta(
             meta,
         )])])
-        .build()
+        .build();
+        super::MergeScanInput { config, source }
     }
 
     fn id_constraint(ids: impl IntoIterator<Item = i64>) -> KeyConstraint {
@@ -5415,6 +5443,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn candidate_replacements_keep_sources_including_pruned_files() {
+        use crate::physical_plan::{DedupPolicy, MergeParquetExec};
+        use datafusion::common::{ScalarValue, Statistics, stats::Precision};
+
+        enable_locator_cache();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("compactdir")).unwrap();
+        let pool = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let (state, store) = locator_session(dir.path(), pool);
+        let schema = locator_schema();
+        let scan = |i, name: &str, ids: &[i64], values: &[i64]| {
+            let meta = write_locator_rows(dir.path(), name, ids, values, true);
+            let mut scan = locator_config(store.clone(), schema.clone(), meta);
+            scan.source.precedence = i;
+            scan.source.single_input_bypass = i == 1;
+            let mut stats = Statistics::new_unknown(&schema);
+            let key = &mut stats.column_statistics[0];
+            key.min_value = Precision::Exact(ScalarValue::Int64(ids.first().copied()));
+            key.max_value = Precision::Exact(ScalarValue::Int64(ids.last().copied()));
+            let group = scan.config.file_groups.remove(0);
+            scan.config
+                .file_groups
+                .push(group.with_statistics(Arc::new(stats)));
+            scan
+        };
+        let scans = vec![
+            scan(4, "delta.parquet", &[1, 2, 2], &[11, 20, 21]),
+            scan(1, "outside.parquet", &[99], &[99]),
+            scan(0, "compactdir/c.parquet", &[1, 3], &[10, 30]),
+        ];
+        assert_eq!(scans[0].source.dedup, DedupPolicy::Required);
+        assert_eq!(scans[2].source.dedup, DedupPolicy::ProvenUnique);
+        let io = LakeSoulIOConfig::builder()
+            .with_primary_key("id")
+            .with_batch_size(1)
+            .build();
+        let inputs = super::try_build_key_inputs(
+            &state,
+            &io,
+            &scans,
+            &id_constraint([1, 2, 3]),
+            1,
+        )
+        .await
+        .unwrap()
+        .expect("locator applies");
+        assert_eq!(inputs.len(), scans.len());
+        for (input, scan) in inputs.iter().zip(&scans) {
+            assert_eq!(input.source, scan.source);
+        }
+        assert_eq!(inputs[1].plan.name(), "EmptyExec");
+        let merge = MergeParquetExec::new_with_inputs(
+            schema,
+            inputs,
+            io,
+            Arc::new(HashMap::new()),
+        )
+        .unwrap();
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_batch_size(1),
+            state.runtime_env().clone(),
+        );
+        let batches = datafusion::physical_plan::collect(Arc::new(merge), ctx.task_ctx())
+            .await
+            .unwrap();
+        let values: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap()
+            })
+            .collect();
+        assert_eq!(values, [Some(11), Some(21), Some(30)]);
+    }
+
+    #[tokio::test]
     async fn candidate_buffer_reservation_follows_retained_batches() {
         enable_locator_cache();
         let dir = tempfile::tempdir().unwrap();
@@ -5446,7 +5549,7 @@ mod tests {
             "planning must not fetch or reserve candidate batches"
         );
 
-        let mut stream = inputs[0].execute(0, state.task_ctx()).unwrap();
+        let mut stream = inputs[0].plan.execute(0, state.task_ctx()).unwrap();
         let batch = stream.next().await.unwrap().unwrap();
         assert_eq!(batch.num_rows(), 3);
         assert!(
@@ -5504,7 +5607,7 @@ mod tests {
         .await
         .unwrap()
         .expect("the locator applies");
-        let mut stream = inputs[0].execute(0, state.task_ctx()).unwrap();
+        let mut stream = inputs[0].plan.execute(0, state.task_ctx()).unwrap();
         let first = stream.next().await.unwrap().unwrap();
         let mut rows = first.num_rows();
         assert!(rows > 0);
@@ -5549,7 +5652,7 @@ mod tests {
         .await
         .unwrap()
         .expect("the leaf is planned before the index is known");
-        let mut stream = inputs[0].execute(0, state.task_ctx()).unwrap();
+        let mut stream = inputs[0].plan.execute(0, state.task_ctx()).unwrap();
         let mut rows = 0;
         while let Some(batch) = stream.next().await {
             rows += batch.unwrap().num_rows();
@@ -5617,7 +5720,7 @@ mod tests {
         .unwrap()
         .expect("300 rows are worth indexing as one unit of sixteen");
         assert_eq!(inputs.len(), 1);
-        let mut stream = inputs[0].execute(0, state.task_ctx()).unwrap();
+        let mut stream = inputs[0].plan.execute(0, state.task_ctx()).unwrap();
         let rows = stream.next().await.unwrap().unwrap().num_rows();
         assert_eq!(rows, 1, "the lookup returns the candidate row");
     }
@@ -5647,7 +5750,7 @@ mod tests {
         .await
         .expect("planning only builds the streaming leaf")
         .expect("the locator applies");
-        let mut stream = inputs[0].execute(0, state.task_ctx()).unwrap();
+        let mut stream = inputs[0].plan.execute(0, state.task_ctx()).unwrap();
         assert!(
             stream.next().await.unwrap().is_err(),
             "memory exhaustion must propagate at execution time, not fall back"
