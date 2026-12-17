@@ -508,14 +508,12 @@ pub(super) fn analyze_join(
                                 left,
                                 right,
                             )?;
-                            if request.derived {
-                                // As in the plain semi/anti path: the step
-                                // MV is keyed by the left primary key, which
-                                // a membership projection may not carry.
-                                for key in &left.primary_keys {
-                                    if !output_columns.contains(key) {
-                                        output_columns.push(key.clone());
-                                    }
+                            // As in the plain semi/anti path: the MV is keyed
+                            // by the left primary key, which a membership
+                            // projection may not carry.
+                            for key in &left.primary_keys {
+                                if !output_columns.contains(key) {
+                                    output_columns.push(key.clone());
                                 }
                             }
                             return Ok(ViewSpec::SemiAnti {
@@ -5044,6 +5042,20 @@ mod tests {
             analyzed.spec,
             ViewSpec::SemiAnti { anti: false, .. }
         ));
+
+        // A membership projection that selects no left primary key still
+        // materializes that key: the semi/anti MV is keyed by it.
+        let analyzed = analyze_multi(
+            "select a.v from src a join src b on a.k = b.k",
+            vec![source_table("src"), source_table("b")],
+        )
+        .await
+        .unwrap();
+        let ViewSpec::SemiAnti { output_columns, .. } = analyzed.spec else {
+            panic!("expected a membership semi spec");
+        };
+        assert!(output_columns.contains(&"k".to_string()));
+        assert!(output_columns.contains(&"v".to_string()));
     }
 
     #[tokio::test]

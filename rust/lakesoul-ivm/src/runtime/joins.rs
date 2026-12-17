@@ -3869,8 +3869,16 @@ impl IvmRuntime {
         {
             return Ok(frame);
         }
+        let right_prefix = view
+            .key_exprs
+            .left
+            .iter()
+            .chain(&view.key_exprs.right)
+            .all(|expr| expr.is_empty())
+            && super::join_state::join_keys_form_pk_prefix(&view.right, right_join_keys);
         if view.right.primary_keys.is_empty()
             || !super::join_state::join_side_needs_state(&view.right, right_join_keys)
+            || right_prefix
         {
             let keys = view
                 .join_keys
@@ -3878,8 +3886,8 @@ impl IvmRuntime {
                 .map(|key| col(key.as_str()))
                 .collect::<Vec<_>>();
             let contribution = delta_left.clone().select(keys)?.distinct()?;
-            return self
-                .lookup_source_by_join_keys(
+            return if view.null_safe {
+                self.lookup_source_by_join_keys_null_safe(
                     context,
                     &view.right,
                     contribution,
@@ -3887,7 +3895,18 @@ impl IvmRuntime {
                     right_join_keys,
                     true,
                 )
-                .await;
+                .await
+            } else {
+                self.lookup_source_by_join_keys(
+                    context,
+                    &view.right,
+                    contribution,
+                    &view.join_keys,
+                    right_join_keys,
+                    true,
+                )
+                .await
+            };
         }
         Err(report!("right join state lookup is unavailable"))
     }
@@ -4041,15 +4060,42 @@ impl IvmRuntime {
         if view.left.primary_keys.is_empty() {
             return Err(report!("left join state lookup is unavailable"));
         }
-        self.lookup_source_by_join_keys(
-            context,
-            &view.left,
-            contribution,
-            &view.join_keys,
-            &view.left.primary_keys,
-            true,
-        )
-        .await
+        // A plain PK-prefix join key needs no side state: probe the source's
+        // own locator by the prefix columns.  Otherwise the source can only
+        // serve the lookup when its primary key equals the join key set.
+        let left_prefix = view
+            .key_exprs
+            .left
+            .iter()
+            .chain(&view.key_exprs.right)
+            .all(|expr| expr.is_empty())
+            && super::join_state::join_keys_form_pk_prefix(&view.left, &view.join_keys);
+        let table_columns = if left_prefix {
+            view.join_keys.clone()
+        } else {
+            view.left.primary_keys.clone()
+        };
+        if view.null_safe {
+            self.lookup_source_by_join_keys_null_safe(
+                context,
+                &view.left,
+                contribution,
+                &view.join_keys,
+                &table_columns,
+                true,
+            )
+            .await
+        } else {
+            self.lookup_source_by_join_keys(
+                context,
+                &view.left,
+                contribution,
+                &view.join_keys,
+                &table_columns,
+                true,
+            )
+            .await
+        }
     }
 }
 
