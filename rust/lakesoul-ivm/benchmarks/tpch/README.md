@@ -222,28 +222,28 @@ boundary by the last displayed digit.
 
 | Query | Cold refresh (round 0) | Warm refresh (round 1) | Full recompute | Speedup (full / warm) |
 |---|---:|---:|---:|---:|
-| `q01` | 296 ms | 87 ms | 242 ms | 2.79x |
-| `q02` | 642 ms | 353 ms | 158 ms | 0.45x |
-| `q03` | 228 ms | 172 ms | 138 ms | 0.80x |
-| `q04` | 341 ms | 222 ms | 98 ms | 0.44x |
-| `q05` | 241 ms | 220 ms | 151 ms | 0.69x |
-| `q06` | 46 ms | 56 ms | 119 ms | 2.14x |
-| `q07` | 259 ms | 826 ms | 224 ms | 0.27x |
-| `q08` | 701 ms | 461 ms | 172 ms | 0.37x |
-| `q09` | 451 ms | 362 ms | 285 ms | 0.79x |
-| `q10` | 363 ms | 369 ms | 234 ms | 0.63x |
-| `q11` | 320 ms | 325 ms | 54 ms | 0.17x |
-| `q12` | 199 ms | 184 ms | 123 ms | 0.67x |
-| `q13` | 447 ms | 271 ms | 82 ms | 0.30x |
-| `q14` | 281 ms | 242 ms | 134 ms | 0.55x |
-| `q15` | 330 ms | 307 ms | 130 ms | 0.42x |
-| `q16` | 522 ms | 457 ms | 94 ms | 0.21x |
-| `q17` | 383 ms | 705 ms | 168 ms | 0.24x |
-| `q18` | 3.24 s | 524 ms | 152 ms | 0.29x |
-| `q19` | 247 ms | 226 ms | 164 ms | 0.73x |
-| `q20` | 480 ms | 364 ms | 160 ms | 0.44x |
-| `q21` | 1.79 s | 478 ms | 276 ms | 0.58x |
-| `q22` | 965 ms | 323 ms | 52 ms | 0.16x |
+| `q01` | 272 ms | 100 ms | 240 ms | 2.40x |
+| `q02` | 605 ms | 322 ms | 143 ms | 0.44x |
+| `q03` | 217 ms | 152 ms | 129 ms | 0.85x |
+| `q04` | 344 ms | 181 ms | 90 ms | 0.50x |
+| `q05` | 332 ms | 222 ms | 163 ms | 0.73x |
+| `q06` | 65 ms | 65 ms | 111 ms | 1.70x |
+| `q07` | 331 ms | 386 ms | 217 ms | 0.56x |
+| `q08` | 432 ms | 354 ms | 179 ms | 0.51x |
+| `q09` | 515 ms | 331 ms | 282 ms | 0.85x |
+| `q10` | 390 ms | 354 ms | 248 ms | 0.70x |
+| `q11` | 334 ms | 293 ms | 52 ms | 0.18x |
+| `q12` | 145 ms | 192 ms | 138 ms | 0.72x |
+| `q13` | 465 ms | 320 ms | 106 ms | 0.33x |
+| `q14` | 201 ms | 262 ms | 136 ms | 0.52x |
+| `q15` | 340 ms | 285 ms | 116 ms | 0.41x |
+| `q16` | 478 ms | 359 ms | 61 ms | 0.17x |
+| `q17` | 374 ms | 267 ms | 172 ms | 0.64x |
+| `q18` | 2.73 s | 500 ms | 157 ms | 0.31x |
+| `q19` | 153 ms | 152 ms | 163 ms | 1.07x |
+| `q20` | 537 ms | 353 ms | 166 ms | 0.47x |
+| `q21` | 1.29 s | 410 ms | 277 ms | 0.67x |
+| `q22` | 281 ms | 262 ms | 54 ms | 0.21x |
 
 ### SF10 (release, 16 GiB cache, 4 GB write pool)
 
@@ -252,8 +252,10 @@ full-query optimizations are disabled when `lakesoul.ivm.enabled = on`, so
 they do not change the refresh path, and the later refresh-session
 optimizations (lazy join side-state materialization, join mirror epoch cache,
 `HAVING` accumulator state and globally bounded `HAVING` lookup rescans) are
-not reflected in this table either.  Rerun the harness with a persistent SF10
-fixture to refresh these rows against the final source state.
+not reflected in this table either, nor are the later typed scalar/lookup
+accumulator states, lazy multi-join key indexes, or refresh-session hash-build
+budget demotion.  Rerun the harness with a persistent SF10 fixture to refresh
+these rows against the final source state.
 
 | Query | Cold refresh (round 0) | Warm refresh (round 1) | Full recompute | Speedup (full / warm) |
 |---|---:|---:|---:|---:|
@@ -329,19 +331,24 @@ run-to-run variance.
 | `q03` | 103.75 s | 7.40 s | 1.26 s | 17.28 s | 13.67x |
 | `q04` | 160.83 s | 384.60 s | 434 ms | 13.81 s | 31.79x |
 | `q06` | 25.20 s | 90 ms | 83 ms | 14.94 s | 180.14x |
-| `q11` | 34.77 s | 7.99 s | 3.19 s | 1.72 s | 0.54x |
+| `q10` | 49.40 s | 7.44 s | 1.30 s | 23.78 s | 18.24x |
+| `q11` | 2.19 s | 1.32 s | 761 ms | 1.68 s | 2.21x |
 | `q15` | 25.73 s | 666 ms | 588 ms | 15.52 s | 26.40x |
 | `q16` | 72.40 s | 20.41 s | 3.20 s | 1.71 s | 0.53x |
 | `q19` | 756.65 s | 856 ms | 368 ms | 20.89 s | 56.82x |
-| `q22` | 53.64 s | 11.84 s | 5.18 s | 1.43 s | 0.28x |
+| `q22` | 57.59 s | 4.63 s | 447 ms | 1.47 s | 3.29x |
 
 The subset spans simple/global aggregates (`q01`, `q06`), derived joins and
-multi-aggregates (`q02`, `q03`, `q15`, `q16`, `q19`), a semi-join aggregate
-(`q04`), a global `HAVING` lookup (`q11`) and a row view with a scalar
-subquery (`q22`).  The heavy derived-state bootstraps (`q18`, `q21`) were not
-completed in the bounded SF100 attempt; `q10` also hit the 16 GiB execution
-memory limit during incremental bootstrap (`ResourcesExhausted` in
-non-spillable hash-join inputs while materializing its derived join state).
+multi-aggregates (`q02`, `q03`, `q10`, `q15`, `q16`, `q19`), a semi-join
+aggregate (`q04`), a global `HAVING` lookup (`q11`) and a row view with a
+scalar subquery (`q22`).  The `q01`–`q19` rows other than `q10`, `q11` and
+`q22` are retained from the earlier bounded-subset measurement; `q10`, `q11`
+and `q22` were rerun against the final source state (including the
+refresh-session hash-build budget demotion, typed accumulator states and lazy
+multi-join key indexes).  The heavy derived-state bootstraps (`q18`, `q21`)
+were not completed in the bounded SF100 attempt: materializing their
+semi/anti plus multi-join derived states writes hundreds of millions of state
+rows before any refresh runs.
 
 ## Results discussion
 
@@ -411,14 +418,51 @@ that the host-side planner rewrites do not affect:
   in the first measurement to 3.20 s (and from 33.0 s after the routing fix to
   3.20 s after the cold-index warmup).
 
-The SF100 bounded subset shows the expected split: aggregate/join queries
-with affected-key maintenance (`q01`, `q02`, `q03`, `q04`, `q06`, `q15`,
-`q19`) reach 7.7x–180x speedup over the full recompute, while `q11` (still
-rescanning its global lookup table once per refresh) and `q22` (a row view
-whose scalar-subquery change re-evaluates the scalar input and MV) remain
-slower than full recompute at SF100.  Materializing large derived join states
-also explains the long SF100 bootstrap times (`q19` 12.6 min) and why the
-all-22 IVM sweep stays a bounded-subset evaluation.
+The final refresh-path round closed the remaining SF100 gaps in this bounded
+subset with generic mechanisms:
+
+- **Refresh-session hash-build budget demotion**: non-distributed refresh
+  sessions install `LakeSoulJoinRule::enforce_hash_budget()` (one eighth of
+  the ordinary estimate, minimum 64 MiB); a directly planned hash join whose
+  build side exceeds the budget falls back to a spillable
+  `SortMergeJoinExec`.  Host sessions keep their ordinary selection.  This
+  fixed `q10`'s SF100 `ResourcesExhausted` failure (non-spillable hash-join
+  inputs while materializing its derived join state): it now completes with
+  a 49.4 s bootstrap, 1.30 s warm refresh and 18.24x speedup.
+- **Incremental scalar-subquery filter state (`q22`)**: the analyzer
+  recognizes a decomposable global `AVG`/`SUM` over one filtered table, the
+  runtime maintains a typed additive accumulator keyed by subquery index from
+  the source window, rewrites the still-present scalar subquery in the filter
+  to a literal of the same result type, and on shrinking scalar changes
+  retracts only the MV rows that fail the new bound plus the delta keys
+  instead of rescanning the whole MV.  SF100 warm refresh fell from 5.18 s
+  (0.28x) to 447 ms (3.29x).
+- **Incremental global `HAVING` lookup state and narrowed retraction
+  (`q11`)**: the global lookup aggregate keeps a typed accumulator state
+  updated from the lookup source window, evaluates its one-row `lookup`
+  value without rescanning the lookup source, and on unchanged/decreasing
+  lookup values selects only MV groups that fail the stored `HAVING`
+  predicate instead of all MV groups.  Multi-join join-key indexes are now
+  seeded lazily the first time a delta walk probes that source through a
+  non-PK join key (and a rebuild unregisters/drops stale index state rather
+  than eagerly copying every source at bootstrap).  Together this cut `q11`
+  SF100 bootstrap from 34.77 s to 2.19 s, cold refresh from 7.99 s to 1.32 s,
+  and warm refresh from 3.19 s (0.54x) to 761 ms (2.21x).
+
+The SF100 bounded subset now has every measured query faster than its full
+recompute except `q16` (0.53x, whose tiny 1.7 s full recompute is dominated by
+keyed lookup/index overhead).  The smallest remaining IVM margins are `q11`
+(2.21x) and `q22` (3.29x), whose refreshes still perform derived/keyed state
+lookups and several metadata state commits.  The heavy derived-state
+bootstraps remain the limiting factor for a single all-22 SF100 sweep:
+`q19` takes 12.6 min, and `q18`/`q21` were not completed in the bounded
+attempt.  Enabling `SemiAntiJoinPushdownRule` inside IVM refresh sessions was
+tested to reduce those derived states but failed `q18`'s shape analysis (`a
+lookup chain must be left-deep`, target-view schema mismatch) and was
+reverted; the semi/anti materialization remains a known structural
+limitation.  Materializing large derived join states also explains the long
+SF100 bootstrap times and why the all-22 IVM sweep stays a bounded-subset
+evaluation.
 
 The SF1 all-22 release harness was rerun on the final source state and
 passed the full correctness protocol (`EXCEPT ALL` after bootstrap and every

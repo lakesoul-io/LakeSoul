@@ -3373,9 +3373,17 @@ fn with_join_build_side_rule(context: SessionContext) -> SessionContext {
         .iter()
         .position(|rule| rule.name() == "join_selection")
         .unwrap_or(2.min(rules.len()));
+    let memory_limit = match context.runtime_env().memory_pool.memory_limit() {
+        datafusion::execution::memory_pool::MemoryLimit::Finite(bytes) => Some(bytes),
+        datafusion::execution::memory_pool::MemoryLimit::Infinite
+        | datafusion::execution::memory_pool::MemoryLimit::Unknown => None,
+    };
     rules.insert(
         position,
-        std::sync::Arc::new(lakesoul_io::physical_plan::LakeSoulJoinRule::default()),
+        std::sync::Arc::new(
+            lakesoul_io::physical_plan::LakeSoulJoinRule::for_memory_limit(memory_limit)
+                .enforce_hash_budget(),
+        ),
     );
     let state = datafusion::execution::SessionStateBuilder::new_from_existing(state)
         .with_physical_optimizer_rules(rules)
@@ -5007,6 +5015,114 @@ async fn row_filter_predicate(
         return Ok(Some(parse_filter(context, &view.source.schema, filter)?));
     }
     parse_scalar_filter(context, view, filter).await.map(Some)
+}
+
+/// A row filter whose scalar subqueries are replaced by their maintained
+/// values, so evaluating it no longer re-scans the scalar inputs.
+async fn row_filter_predicate_with_values(
+    context: &SessionContext,
+    view: &RowView,
+    values: Option<&[f64]>,
+) -> Result<Option<Expr>> {
+    let Some(filter) = view.filter.as_deref() else {
+        return Ok(None);
+    };
+    if let (Some(scalar), Some(values)) = (&view.scalar, values)
+        && !scalar.values.is_empty()
+        && scalar.values.len() == values.len()
+    {
+        let mut rewritten = filter.to_string();
+        let mut complete = true;
+        for (spec, value) in scalar.values.iter().zip(values) {
+            if !value.is_finite() {
+                complete = false;
+                break;
+            }
+            let needle = format!("({})", spec.sql);
+            if !rewritten.contains(&needle) {
+                complete = false;
+                break;
+            }
+            let Some(literal) = row_scalar_sql_literal(spec, *value) else {
+                complete = false;
+                break;
+            };
+            rewritten = rewritten.replace(&needle, &literal);
+        }
+        if complete {
+            return Ok(Some(parse_filter(
+                context,
+                &view.source.schema,
+                &rewritten,
+            )?));
+        }
+    }
+    row_filter_predicate(context, view).await
+}
+
+/// Render a maintained scalar value as a SQL literal of the subquery's result
+/// type, so a rewritten filter compares in the same type as the subquery.
+fn row_scalar_sql_literal(spec: &RowScalarValueSpec, value: f64) -> Option<String> {
+    if !value.is_finite() {
+        return None;
+    }
+    let result_type = spec
+        .aggregate
+        .as_ref()
+        .map(|aggregate| aggregate.result.as_str())
+        .filter(|result| !result.is_empty())
+        .map(decode_data_type)
+        .transpose()
+        .ok()
+        .flatten();
+    Some(match result_type {
+        Some(DataType::Decimal128(precision, scale)) => {
+            format!("CAST({value} AS DECIMAL({precision},{scale}))")
+        }
+        Some(DataType::Float64) | None => format!("CAST({value} AS DOUBLE)"),
+        Some(other) => {
+            tracing::debug!(
+                result_type = ?other,
+                "row scalar literal type not supported; using double"
+            );
+            format!("CAST({value} AS DOUBLE)")
+        }
+    })
+}
+
+/// The SQL predicate selecting the MV rows that fail the new scalar bounds.
+/// A shrinking scalar change can only retract rows in this set; `None` falls
+/// back to re-evaluating every MV row.
+fn row_scalar_failure_sql(view: &RowView, values: Option<&[f64]>) -> Option<String> {
+    let (Some(scalar), Some(values)) = (&view.scalar, values) else {
+        return None;
+    };
+    if scalar.values.is_empty() || scalar.values.len() != values.len() {
+        return None;
+    }
+    let mut clauses = Vec::with_capacity(scalar.values.len());
+    for (spec, value) in scalar.values.iter().zip(values) {
+        let comparison = spec.comparison.as_ref()?;
+        if comparison
+            .columns
+            .iter()
+            .any(|column| view.mv.schema.field_with_name(column).is_err())
+        {
+            return None;
+        }
+        let literal = row_scalar_sql_literal(spec, *value)?;
+        clauses.push(format!(
+            "NOT (({}) {} {literal})",
+            comparison.expr, comparison.operator
+        ));
+    }
+    Some(
+        clauses
+            .iter()
+            .map(|clause| format!("({clause})"))
+            .collect::<Vec<_>>()
+            .join(" OR "),
+    )
 }
 
 /// Plan a row filter that contains scalar subqueries.

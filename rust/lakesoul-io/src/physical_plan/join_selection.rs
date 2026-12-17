@@ -68,6 +68,7 @@ const SCAN_MEMORY_EXPANSION_DEN: usize = 2;
 pub struct LakeSoulJoinRule {
     hash_build_budget_bytes: usize,
     broadcast_build_budget_bytes: usize,
+    demote_oversized_hash_joins: bool,
 }
 
 impl Default for LakeSoulJoinRule {
@@ -83,6 +84,7 @@ impl LakeSoulJoinRule {
             hash_build_budget_bytes,
             broadcast_build_budget_bytes: hash_build_budget_bytes
                 .max(SMALL_BROADCAST_BUILD_BYTES),
+            demote_oversized_hash_joins: false,
         }
     }
 
@@ -92,9 +94,68 @@ impl LakeSoulJoinRule {
             Some(bytes) => Self {
                 hash_build_budget_bytes: (bytes / 6).max(64 * 1024 * 1024),
                 broadcast_build_budget_bytes: (bytes / 8).max(32 * 1024 * 1024),
+                demote_oversized_hash_joins: false,
             },
             None => Self::new(DEFAULT_HASH_BUILD_BUDGET_BYTES),
         }
+    }
+
+    /// Enforce the build budget on joins that were planned directly as hash
+    /// joins (for example a refresh session with `prefer_hash_join = true`):
+    /// an oversized unspillable hash build falls back to a spillable
+    /// sort-merge join.  Host sessions keep their own selection.  The
+    /// enforcing budget is deliberately conservative (an eighth of the
+    /// ordinary estimate) because refresh plans often stack several joins
+    /// whose build sides share the same finite pool, while hash joins cannot
+    /// spill.
+    pub fn enforce_hash_budget(mut self) -> Self {
+        self.demote_oversized_hash_joins = true;
+        self.hash_build_budget_bytes =
+            (self.hash_build_budget_bytes / 8).max(64 * 1024 * 1024);
+        self
+    }
+
+    /// Fall back from an oversized hash join to a sort-merge join, keeping
+    /// the original input order and output projection so the schema is
+    /// unchanged.
+    fn demote_hash_join(
+        &self,
+        join: &HashJoinExec,
+        left: usize,
+        right: usize,
+    ) -> DFResult<Option<Arc<dyn ExecutionPlan>>> {
+        if !self.demote_oversized_hash_joins
+            || join.null_aware
+            || join.dynamic_filter_expr().is_some()
+            || join.on().is_empty()
+        {
+            return Ok(None);
+        }
+        let smaller = left.min(right);
+        if smaller <= self.hash_build_budget_bytes {
+            return Ok(None);
+        }
+        let sort_merge = SortMergeJoinExec::try_new(
+            Arc::clone(join.left()),
+            Arc::clone(join.right()),
+            join.on().to_vec(),
+            join.filter().cloned(),
+            *join.join_type(),
+            vec![datafusion::arrow::compute::SortOptions::default(); join.on().len()],
+            join.null_equality(),
+        )?;
+        let sort_merge = if join.projection.is_some() {
+            Arc::new(
+                sort_merge.with_projection(
+                    join.projection
+                        .as_ref()
+                        .map(|projection| projection.to_vec()),
+                )?,
+            )
+        } else {
+            Arc::new(sort_merge)
+        };
+        Ok(Some(sort_merge))
     }
 
     /// Choose a broadcast (`CollectLeft`) hash join when a small build side
@@ -489,6 +550,9 @@ impl PhysicalOptimizerRule for LakeSoulJoinRule {
             {
                 return Ok(Transformed::no(node));
             }
+            if let Some(sort_merge) = self.demote_hash_join(join, left, right)? {
+                return Ok(Transformed::yes(sort_merge));
+            }
             if left > right && right > 0 {
                 return join.swap_inputs(mode).map(Transformed::yes);
             }
@@ -521,6 +585,13 @@ mod tests {
         let tiny = LakeSoulJoinRule::for_memory_limit(Some(1024 * 1024));
         assert_eq!(tiny.hash_build_budget_bytes, 64 * 1024 * 1024);
         assert_eq!(tiny.broadcast_build_budget_bytes, 32 * 1024 * 1024);
+        let enforcing = LakeSoulJoinRule::for_memory_limit(Some(16 * 1024 * 1024 * 1024))
+            .enforce_hash_budget();
+        assert!(enforcing.demote_oversized_hash_joins);
+        assert_eq!(
+            enforcing.hash_build_budget_bytes,
+            ((16 * 1024 * 1024 * 1024) / 6 / 8).max(64 * 1024 * 1024)
+        );
         let unbounded = LakeSoulJoinRule::for_memory_limit(None);
         assert_eq!(
             unbounded.hash_build_budget_bytes,

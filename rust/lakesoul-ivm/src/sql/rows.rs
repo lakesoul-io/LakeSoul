@@ -337,60 +337,131 @@ fn render_scalar_term(
     // The passing set's direction as the scalar grows: `other > subq`
     // shrinks it, `subq > other` grows it; equality is not monotonic and
     // poisons the direction for the whole filter.
-    let (decreasing, rendered, sql) = match (binary.left.as_ref(), binary.right.as_ref())
-    {
-        (Expr::ScalarSubquery(subquery), other) if !contains_scalar_subquery(other) => {
-            let sql = render_scalar_subquery(subquery, tables, scalars)?;
-            let decreasing = match binary.op {
-                Operator::Gt | Operator::GtEq => Some(false),
-                Operator::Lt | Operator::LtEq => Some(true),
-                _ => None,
-            };
-            (
-                decreasing,
-                format!("({sql}) {operator} {}", render_filter(other)?),
-                sql,
-            )
-        }
-        (other, Expr::ScalarSubquery(subquery)) if !contains_scalar_subquery(other) => {
-            let sql = render_scalar_subquery(subquery, tables, scalars)?;
-            let decreasing = match binary.op {
-                Operator::Gt | Operator::GtEq => Some(true),
-                Operator::Lt | Operator::LtEq => Some(false),
-                _ => None,
-            };
-            (
-                decreasing,
-                format!("{} {operator} ({sql})", render_filter(other)?),
-                sql,
-            )
-        }
-        _ => {
-            return Err(unsupported(
-                "a scalar subquery is only maintained standalone in a comparison",
-            ));
-        }
-    };
+    let (decreasing, rendered, sql, aggregate, comparison) =
+        match (binary.left.as_ref(), binary.right.as_ref()) {
+            (Expr::ScalarSubquery(subquery), other)
+                if !contains_scalar_subquery(other) =>
+            {
+                let (sql, aggregate) = render_scalar_subquery(subquery, tables, scalars)?;
+                let decreasing = match binary.op {
+                    Operator::Gt | Operator::GtEq => Some(false),
+                    Operator::Lt | Operator::LtEq => Some(true),
+                    _ => None,
+                };
+                let comparison = plain_column_comparison(other, flip_operator(binary.op));
+                (
+                    decreasing,
+                    format!("({sql}) {operator} {}", render_filter(other)?),
+                    sql,
+                    aggregate,
+                    comparison,
+                )
+            }
+            (other, Expr::ScalarSubquery(subquery))
+                if !contains_scalar_subquery(other) =>
+            {
+                let (sql, aggregate) = render_scalar_subquery(subquery, tables, scalars)?;
+                let decreasing = match binary.op {
+                    Operator::Gt | Operator::GtEq => Some(true),
+                    Operator::Lt | Operator::LtEq => Some(false),
+                    _ => None,
+                };
+                let comparison = plain_column_comparison(other, binary.op);
+                (
+                    decreasing,
+                    format!("{} {operator} ({sql})", render_filter(other)?),
+                    sql,
+                    aggregate,
+                    comparison,
+                )
+            }
+            _ => {
+                return Err(unsupported(
+                    "a scalar subquery is only maintained standalone in a comparison",
+                ));
+            }
+        };
     match decreasing {
         None => *direction_poisoned = true,
-        Some(decreasing) => match scalar_values.iter().find(|value| value.sql == sql) {
+        Some(decreasing) => match scalar_values.iter_mut().find(|value| value.sql == sql)
+        {
             Some(existing) if existing.decreasing != decreasing => {
                 *direction_poisoned = true;
             }
-            Some(_) => {}
-            None => scalar_values.push(RowScalarValueSpec { sql, decreasing }),
+            Some(existing) => {
+                if existing.aggregate.is_none() {
+                    existing.aggregate = aggregate;
+                }
+                if existing.comparison.is_none() {
+                    existing.comparison = comparison;
+                }
+            }
+            None => scalar_values.push(RowScalarValueSpec {
+                sql,
+                decreasing,
+                aggregate,
+                comparison,
+            }),
         },
     }
     Ok(rendered)
 }
 
+/// Normalize a plain-column comparison to have the column expression on the
+/// left.  The optimizer may coerce the column to the scalar's type with a
+/// CAST, which is part of the rendered expression.
+fn plain_column_comparison(
+    expr: &Expr,
+    operator: Operator,
+) -> Option<RowScalarComparison> {
+    let operator = match operator {
+        Operator::Gt => ">",
+        Operator::GtEq => ">=",
+        Operator::Lt => "<",
+        Operator::LtEq => "<=",
+        _ => return None,
+    };
+    let mut columns = Vec::new();
+    expr.apply(|node| {
+        if let Expr::Column(column) = node
+            && !columns.contains(&column.name)
+        {
+            columns.push(column.name.clone());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .ok()?;
+    if columns.is_empty() {
+        return None;
+    }
+    Some(RowScalarComparison {
+        expr: render_filter(expr).ok()?,
+        columns,
+        operator: operator.to_string(),
+    })
+}
+
+/// Reverse a comparison operator when moving the scalar subquery from the
+/// left side to the right side (`scalar < col` is `col > scalar`).
+fn flip_operator(operator: Operator) -> Operator {
+    match operator {
+        Operator::Gt => Operator::Lt,
+        Operator::GtEq => Operator::LtEq,
+        Operator::Lt => Operator::Gt,
+        Operator::LtEq => Operator::GtEq,
+        other => other,
+    }
+}
+
 /// Render one scalar subquery to self-contained SQL over its tables, which the
-/// refresh registers under the names the SQL refers to.
+/// refresh registers under the names the SQL refers to.  When the subquery is
+/// a decomposable global aggregate over one filtered table, its incremental
+/// description is returned alongside the SQL.
 fn render_scalar_subquery(
     subquery: &Subquery,
     tables: &HashMap<String, IvmTable>,
     scalars: &mut Vec<ScalarTableSpec>,
-) -> Result<String> {
+) -> Result<(String, Option<RowScalarAggregateSpec>)> {
     if !subquery.outer_ref_columns.is_empty() {
         return Err(unsupported("a correlated scalar subquery"));
     }
@@ -428,7 +499,58 @@ fn render_scalar_subquery(
     }
     let statement = datafusion::sql::unparser::plan_to_sql(&subquery.subquery)
         .map_err(|error| unsupported(format!("a scalar subquery {error}")))?;
-    Ok(statement.to_string())
+    // Recognize the incremental aggregate shape without making analysis fail
+    // for other scalar subqueries: unsupported shapes simply omit it and the
+    // refresh keeps evaluating the SQL.
+    let aggregate_spec = scalar_aggregate_spec(aggregate, tables).ok().flatten();
+    Ok((statement.to_string(), aggregate_spec))
+}
+
+/// The incremental description of a scalar subquery's global aggregate, when
+/// it is a single non-distinct `AVG`/`SUM` over one filtered table whose
+/// result is a double or decimal (the filter comparison can then use the
+/// maintained value rendered as a literal of that result type).
+fn scalar_aggregate_spec(
+    aggregate: &Aggregate,
+    tables: &HashMap<String, IvmTable>,
+) -> Result<Option<RowScalarAggregateSpec>> {
+    if !aggregate.group_expr.is_empty() || aggregate.aggr_expr.len() != 1 {
+        return Ok(None);
+    }
+    let result_type = aggregate.schema.field(0).data_type().clone();
+    let supported_type = matches!(result_type, DataType::Float64)
+        || matches!(result_type, DataType::Decimal128(_, _));
+    if !supported_type {
+        return Ok(None);
+    }
+    let Expr::AggregateFunction(function) = &aggregate.aggr_expr[0] else {
+        return Ok(None);
+    };
+    let function_name = function.func.name().to_ascii_lowercase();
+    if !matches!(function_name.as_str(), "avg" | "sum") {
+        return Ok(None);
+    }
+    if function.params.distinct || function.params.filter.is_some() {
+        return Ok(None);
+    }
+    if function.params.args.len() != 1 {
+        return Ok(None);
+    }
+    if matches!(result_type, DataType::Decimal128(_, _)) && function_name != "avg" {
+        return Ok(None);
+    }
+    let (source, filter) =
+        collect_filtered_source(&aggregate.input, tables, "a scalar subquery")?;
+    let Ok(argument) = render_expression(&function.params.args[0]) else {
+        return Ok(None);
+    };
+    Ok(Some(RowScalarAggregateSpec {
+        table_id: source.table_id.clone(),
+        function: function_name,
+        argument: Some(argument),
+        filter,
+        result: encode_data_type(&result_type)?,
+    }))
 }
 
 /// The aggregate family: SUM/COUNT, MIN/MAX and COUNT(DISTINCT)/SUM(DISTINCT).

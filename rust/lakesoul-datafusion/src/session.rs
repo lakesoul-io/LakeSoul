@@ -1182,9 +1182,11 @@ impl lakesoul_ivm::config::IvmSessionFactory for IvmRefreshSessionFactory {
             .factory
             .create_session(&LakeSoulSessionOptions::default())
             .map_err(|error| rootcause::report!("create IVM refresh session: {error}"))?;
-        let context = refresh_session_with_memory_catalog(context).map_err(|error| {
-            rootcause::report!("prepare IVM refresh session: {error}")
-        })?;
+        let context = refresh_session_with_memory_catalog(
+            context,
+            self.factory.distributed.is_none(),
+        )
+        .map_err(|error| rootcause::report!("prepare IVM refresh session: {error}"))?;
         Ok(context.as_ref().clone())
     }
 
@@ -1192,7 +1194,11 @@ impl lakesoul_ivm::config::IvmSessionFactory for IvmRefreshSessionFactory {
         let context = self.factory.create_local_session().map_err(|error| {
             rootcause::report!("create local IVM refresh session: {error}")
         })?;
-        let context = refresh_session_with_memory_catalog(context).map_err(|error| {
+        let context = refresh_session_with_memory_catalog(
+            context,
+            self.factory.distributed.is_none(),
+        )
+        .map_err(|error| {
             rootcause::report!("prepare local IVM refresh session: {error}")
         })?;
         Ok(context.as_ref().clone())
@@ -1215,6 +1221,7 @@ const IVM_REFRESH_SCHEMA: &str = "public";
 #[cfg(feature = "ivm")]
 fn refresh_session_with_memory_catalog(
     session: Arc<SessionContext>,
+    enforce_hash_budget: bool,
 ) -> Result<Arc<SessionContext>> {
     let state = session.state();
     let mut config = state.config().clone();
@@ -1226,9 +1233,32 @@ fn refresh_session_with_memory_catalog(
         IVM_REFRESH_CATALOG.to_string(),
         IVM_REFRESH_SCHEMA.to_string(),
     );
-    let state = SessionStateBuilder::new_from_existing(state)
-        .with_config(config)
-        .build();
+    let memory_limit = match state.runtime_env().memory_pool.memory_limit() {
+        MemoryLimit::Finite(bytes) => Some(bytes),
+        MemoryLimit::Infinite | MemoryLimit::Unknown => None,
+    };
+    let mut rules = state.physical_optimizers().to_vec();
+    let mut state_builder =
+        SessionStateBuilder::new_from_existing(state).with_config(config);
+    if enforce_hash_budget {
+        let enforcing = Arc::new(
+            LakeSoulJoinRule::for_memory_limit(memory_limit).enforce_hash_budget(),
+        ) as Arc<dyn PhysicalOptimizerRule + Send + Sync>;
+        if let Some(position) = rules
+            .iter()
+            .position(|rule| rule.name() == "lakesoul_join_selection")
+        {
+            rules[position] = enforcing;
+        } else {
+            let position = rules
+                .iter()
+                .position(|rule| rule.name() == "join_selection")
+                .unwrap_or(rules.len());
+            rules.insert(position, enforcing);
+        }
+        state_builder = state_builder.with_physical_optimizer_rules(rules);
+    }
+    let state = state_builder.build();
     let context = SessionContext::new_with_state(state);
     context.register_catalog(
         IVM_REFRESH_CATALOG.to_string(),

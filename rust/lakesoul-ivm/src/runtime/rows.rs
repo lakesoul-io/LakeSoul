@@ -37,6 +37,51 @@ pub struct RowScalarValueSpec {
     /// True when the passing set shrinks as the scalar value grows
     /// (`col > (subquery)`), false when it grows (`col < (subquery)`).
     pub decreasing: bool,
+    /// The decomposable global aggregate behind the subquery, when the
+    /// analyzer recognized one (`AVG`/`SUM`/`COUNT` over one filtered table).
+    /// An incremental refresh maintains its accumulator from the table's
+    /// delta instead of re-evaluating the subquery over the full table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aggregate: Option<RowScalarAggregateSpec>,
+    /// The plain-column comparison against this scalar, normalized with the
+    /// column on the left.  Lets a restricted shrinking refresh select only
+    /// the MV rows that can fail the new bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<RowScalarComparison>,
+}
+
+/// A plain-column comparison expression `expr operator (scalar subquery)`,
+/// normalized with the column expression on the left.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowScalarComparison {
+    /// The rendered left-hand expression over unqualified source columns.
+    pub expr: String,
+    /// Every source column the expression reads, so a restricted refresh can
+    /// check the MV materializes them.
+    pub columns: Vec<String>,
+    /// The comparison operator with the column expression on the left (`>`,
+    /// `>=`, `<` or `<=`).
+    pub operator: String,
+}
+
+/// The decomposable aggregate of a scalar filter subquery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowScalarAggregateSpec {
+    /// The source table id the subquery aggregates.
+    pub table_id: String,
+    /// The aggregate function name (`avg` or `sum`).
+    pub function: String,
+    /// The rendered argument expression over the source columns; `None` is
+    /// `COUNT(*)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument: Option<String>,
+    /// The rendered predicate the source rows must satisfy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+    /// The encoded result type of the scalar subquery, so the maintained
+    /// value can be rendered as a literal of the same SQL type.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub result: String,
 }
 
 /// The typed scalar subquery inputs of a [`RowView`]: the SQL name and table
@@ -60,6 +105,58 @@ enum RowScalarMode {
     /// The values only moved in the direction that shrinks the passing
     /// set: re-evaluate the delta rows plus the rows the MV holds.
     Restricted,
+}
+
+/// The additive accumulator of one decomposable scalar subquery.
+#[derive(Debug, Clone, Copy)]
+struct RowScalarAccumulator {
+    sum: f64,
+    count: i64,
+}
+
+/// The result of one incremental scalar-value update.
+struct RowScalarUpdate {
+    old_values: Vec<f64>,
+    values: Vec<f64>,
+    accumulators: Vec<Option<RowScalarAccumulator>>,
+}
+
+fn classify_row_scalar_values(
+    specs: &[RowScalarValueSpec],
+    old_values: Option<&[f64]>,
+    new_values: &[f64],
+) -> RowScalarMode {
+    let Some(old_values) = old_values else {
+        return RowScalarMode::Full;
+    };
+    if old_values.len() != new_values.len() || specs.len() != new_values.len() {
+        return RowScalarMode::Full;
+    }
+    let tolerance = |old: f64| 1e-9 * (1.0 + old.abs());
+    if old_values
+        .iter()
+        .zip(new_values)
+        .all(|(old, new)| (new - old).abs() <= tolerance(*old))
+    {
+        return RowScalarMode::DeltaOnly;
+    }
+    let shrinking =
+        old_values
+            .iter()
+            .zip(new_values)
+            .zip(specs)
+            .all(|((old, new), spec)| {
+                if spec.decreasing {
+                    *new >= *old - tolerance(*old)
+                } else {
+                    *new <= *old + tolerance(*old)
+                }
+            });
+    if shrinking {
+        RowScalarMode::Restricted
+    } else {
+        RowScalarMode::Full
+    }
 }
 
 /// A projection (and optional filter) of one source.
@@ -658,7 +755,43 @@ impl IvmRuntime {
         let mut commit_ids = Vec::new();
         let keyed = !view.source.primary_keys.is_empty();
 
-        let context = self.scalar_context_with_state(view).await?;
+        let mut scalar_new_values = None;
+        let mut scalar_new_accumulators = None;
+        let mut predicate_values = None;
+        let mut scalar_mode = RowScalarMode::DeltaOnly;
+        if scalar_changed {
+            if let Some(update) =
+                self.update_row_scalar_values(view, &scalar_windows).await?
+            {
+                scalar_mode = classify_row_scalar_values(
+                    &view
+                        .scalar
+                        .as_ref()
+                        .map(|scalar| scalar.values.as_slice())
+                        .unwrap_or(&[]),
+                    Some(&update.old_values),
+                    &update.values,
+                );
+                predicate_values = Some(update.values.clone());
+                scalar_new_values = Some(update.values);
+                scalar_new_accumulators = Some(update.accumulators);
+            }
+        } else if let Some(scalar) = &view.scalar
+            && !scalar.values.is_empty()
+        {
+            predicate_values = self.read_row_scalar_values(view).await?;
+        }
+        let literal_predicate = view.scalar.as_ref().is_some_and(|scalar| {
+            !scalar.values.is_empty()
+                && predicate_values
+                    .as_ref()
+                    .is_some_and(|values| values.len() == scalar.values.len())
+        });
+        let context = if view.scalar.is_some() && !literal_predicate {
+            self.scalar_context_with_state(view).await?
+        } else {
+            refresh_session()
+        };
         // Computed before the delta read moves `window.added_files`.
         let partitions = row_mv_partitions(view, &window);
         let delta = if outer_changed {
@@ -667,7 +800,12 @@ impl IvmRuntime {
             dataframe(&context, Vec::new(), &view.source.schema)?
         };
         let output_exprs = row_projection(view, &context)?;
-        let predicate = row_filter_predicate(&context, view).await?;
+        let predicate = if literal_predicate {
+            row_filter_predicate_with_values(&context, view, predicate_values.as_deref())
+                .await?
+        } else {
+            row_filter_predicate(&context, view).await?
+        };
 
         if keyed {
             let key_names = view
@@ -686,11 +824,11 @@ impl IvmRuntime {
             // The MV is read as a streaming provider (optionally restricted
             // to the touched range partitions); the semi-joins below select
             // the affected keys, so no key list is collected.
-            let (scalar_mode, scalar_new_values) = if scalar_changed {
-                self.classify_row_scalar(view, &context).await?
-            } else {
-                (RowScalarMode::DeltaOnly, None)
-            };
+            if scalar_changed && scalar_new_values.is_none() {
+                let (mode, values) = self.classify_row_scalar(view, &context).await?;
+                scalar_mode = mode;
+                scalar_new_values = values;
+            }
             let (source_now, mv, affected) = if scalar_mode == RowScalarMode::Full {
                 let source_now = filter_deletes(
                     self.current_table_frame(&context, &view.source)?,
@@ -745,30 +883,73 @@ impl IvmRuntime {
             } else if scalar_mode == RowScalarMode::Restricted {
                 // The scalar values only moved in the direction that shrinks
                 // the passing set: rows outside the MV that did not change
-                // still fail, so re-evaluation covers the delta rows plus
-                // the rows the MV currently holds.
+                // still fail.  When every bounded comparison is a plain MV
+                // column predicate, select only the MV rows that fail the
+                // new bound and re-evaluate those keys plus the delta keys
+                // instead of every row the MV holds.
                 let mv_now = self.current_table_frame(&context, &view.mv)?;
-                let mv_keys = mv_now.clone().select(key_exprs.clone())?.distinct()?;
-                let source_for_mv = self
-                    .lookup_source_by_join_keys_null_safe(
-                        &context,
-                        &view.source,
-                        mv_keys.clone(),
-                        &view.mv.primary_keys,
-                        &view.source.primary_keys,
-                        true,
-                    )
-                    .await?;
-                let delta_clean =
-                    filter_deletes(delta.clone(), change_column(&view.source))?;
-                let source_now = delta_clean.union(source_for_mv)?.distinct()?;
-                let affected = delta
-                    .clone()
-                    .select(key_exprs.clone())?
-                    .distinct()?
-                    .union(mv_keys)?
-                    .distinct()?;
-                (source_now, mv_now, affected)
+                let failure = row_scalar_failure_sql(view, predicate_values.as_deref());
+                let delta_keys = delta.clone().select(key_exprs.clone())?.distinct()?;
+                if let Some(failure) = failure {
+                    // One scan of the MV yields the old rows of both the
+                    // delta keys and the rows that fail the new bounds.
+                    context
+                        .register_table("__ivm_mv_scan", mv_now.into_view())
+                        .map_err(|error| {
+                            report!("cannot register row MV scan: {error}")
+                        })?;
+                    context
+                        .register_table(
+                            "__ivm_delta_keys",
+                            delta_keys.clone().into_view(),
+                        )
+                        .map_err(|error| {
+                            report!("cannot register row delta keys: {error}")
+                        })?;
+                    let key_condition = view
+                        .source
+                        .primary_keys
+                        .iter()
+                        .map(|key| {
+                            format!("m.{} = d.{}", quote_ident(key), quote_ident(key))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" AND ");
+                    let sql = format!(
+                        "SELECT m.* FROM __ivm_mv_scan m \
+                         WHERE ({failure}) OR EXISTS ( \
+                             SELECT 1 FROM __ivm_delta_keys d WHERE {key_condition})"
+                    );
+                    let mv = context.sql(&sql).await.map_err(|error| {
+                        report!("row scalar restricted MV scan failed: {error}")
+                    })?;
+                    let affected = delta_keys
+                        .union(mv.clone().select(key_exprs.clone())?.distinct()?)?
+                        .distinct()?;
+                    // Failing keys already fail the new predicate, so their
+                    // source rows cannot contribute passing rows; only the
+                    // delta rows need re-evaluation.
+                    let source_now =
+                        filter_deletes(delta.clone(), change_column(&view.source))?;
+                    (source_now, mv, affected)
+                } else {
+                    let mv_keys = mv_now.clone().select(key_exprs.clone())?.distinct()?;
+                    let source_for_mv = self
+                        .lookup_source_by_join_keys_null_safe(
+                            &context,
+                            &view.source,
+                            mv_keys.clone(),
+                            &view.source.primary_keys,
+                            &view.source.primary_keys,
+                            true,
+                        )
+                        .await?;
+                    let delta_clean =
+                        filter_deletes(delta.clone(), change_column(&view.source))?;
+                    let source_now = delta_clean.union(source_for_mv)?.distinct()?;
+                    let affected = delta_keys.union(mv_keys)?.distinct()?;
+                    (source_now, mv_now, affected)
+                }
             } else {
                 // The changed keys include delete tombstones: their state row
                 // must be retracted even though no new row survives.
@@ -883,6 +1064,12 @@ impl IvmRuntime {
             if let Some(values) = &scalar_new_values {
                 commit_ids
                     .extend(self.persist_row_scalar_values(view, values, epoch).await?);
+                if let Some(accumulators) = &scalar_new_accumulators {
+                    commit_ids.extend(
+                        self.persist_row_scalar_accumulators(view, accumulators, epoch)
+                            .await?,
+                    );
+                }
             }
         } else {
             // A CDC tombstone (`delete`) is not a row: an
@@ -914,6 +1101,171 @@ impl IvmRuntime {
         }
         self.advance_cursors(&view.view_id, cursors).await?;
         Ok(Some(epoch))
+    }
+
+    /// Update one decomposable scalar subquery's accumulator from a source
+    /// window: the changed keys' old rows are subtracted and their new rows
+    /// added, filtered by the subquery's own predicate.
+    async fn scalar_delta_contribution(
+        &self,
+        table: &IvmTable,
+        window: &SourceWindow,
+        spec: &RowScalarAggregateSpec,
+    ) -> Result<(f64, i64)> {
+        if window.added_files.is_empty() {
+            return Ok((0.0, 0));
+        }
+        let Some(argument) = spec.argument.as_deref() else {
+            return Err(report!(
+                "scalar aggregate {} has no argument",
+                spec.function
+            ));
+        };
+        let context = refresh_session();
+        let raw = self.groups_table_frame(&context, table, window.added_files.clone())?;
+        let columns = table
+            .schema
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .filter(|name| name != IVM_ROW_KINDS_COLUMN && name != IVM_EPOCH_COLUMN)
+            .collect::<Vec<_>>();
+        let new_rows = filter_deletes(raw.clone(), change_column(table))?;
+        let new_rows = project_frame(new_rows, &columns)?;
+        let old_rows = if !table.primary_keys.is_empty() {
+            let key_exprs = table
+                .primary_keys
+                .iter()
+                .map(|key| column_expr(key))
+                .collect::<Vec<_>>();
+            let keys = raw.select(key_exprs)?.distinct()?;
+            let before = self
+                .lookup_source_before_by_pks(&context, table, window, keys)
+                .await?;
+            let before = filter_deletes(before, change_column(table))?;
+            project_frame(before, &columns)?
+        } else {
+            let empty = dataframe(&context, Vec::new(), &table.schema)?;
+            project_frame(empty, &columns)?
+        };
+        let (mut old_rows, mut new_rows) = (old_rows, new_rows);
+        if let Some(filter) = spec.filter.as_deref() {
+            let predicate = parse_filter(&context, &table.schema, filter)?;
+            old_rows = old_rows.filter(predicate.clone())?;
+            new_rows = new_rows.filter(predicate)?;
+        }
+        let old_rows = old_rows.with_column("__ivm_w", lit(-1i64))?;
+        let new_rows = new_rows.with_column("__ivm_w", lit(1i64))?;
+        let rows = old_rows.union(new_rows)?;
+        context
+            .register_table("__ivm_scalar_delta", rows.into_view())
+            .map_err(|error| report!("cannot register scalar delta: {error}"))?;
+        let sql = format!(
+            "SELECT CAST(COALESCE(SUM(CASE WHEN \"__ivm_w\" > 0 THEN CAST(({argument}) AS DOUBLE) ELSE NULL END), 0.0) \
+                       - COALESCE(SUM(CASE WHEN \"__ivm_w\" < 0 THEN CAST(({argument}) AS DOUBLE) ELSE NULL END), 0.0) AS DOUBLE) AS d_sum, \
+                    CAST(COALESCE(SUM(CASE WHEN \"__ivm_w\" > 0 AND ({argument}) IS NOT NULL THEN 1 ELSE 0 END), 0) \
+                       - COALESCE(SUM(CASE WHEN \"__ivm_w\" < 0 AND ({argument}) IS NOT NULL THEN 1 ELSE 0 END), 0) AS BIGINT) AS d_count \
+             FROM __ivm_scalar_delta"
+        );
+        let batches = context
+            .sql(&sql)
+            .await
+            .map_err(|error| report!("scalar delta aggregate failed: {error}"))?
+            .collect()
+            .await?;
+        for batch in &batches {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let sum = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Float64Array>()
+                .ok_or_else(|| report!("scalar delta sum is not double"))?;
+            let count = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .ok_or_else(|| report!("scalar delta count is not bigint"))?;
+            return Ok((
+                if sum.is_null(0) { 0.0 } else { sum.value(0) },
+                if count.is_null(0) { 0 } else { count.value(0) },
+            ));
+        }
+        Ok((0.0, 0))
+    }
+
+    /// Incrementally update every scalar value of a row view from the scalar
+    /// input windows.  Returns `None` when any subquery is not decomposable
+    /// or its accumulator state is missing, so the caller falls back to the
+    /// full scalar evaluation.
+    async fn update_row_scalar_values(
+        &self,
+        view: &RowView,
+        scalar_windows: &[SourceWindow],
+    ) -> Result<Option<RowScalarUpdate>> {
+        let Some(scalar) = &view.scalar else {
+            return Ok(None);
+        };
+        if scalar.values.is_empty() || view.mv.primary_keys != view.source.primary_keys {
+            return Ok(None);
+        }
+        let Some(old_values) = self.read_row_scalar_values(view).await? else {
+            return Ok(None);
+        };
+        if old_values.len() != scalar.values.len() {
+            return Ok(None);
+        }
+        let mut accumulators = self.read_row_scalar_accumulators(view).await?;
+        let mut values = Vec::with_capacity(scalar.values.len());
+        let mut new_accumulators = Vec::with_capacity(scalar.values.len());
+        for (index, spec) in scalar.values.iter().enumerate() {
+            let Some(aggregate) = &spec.aggregate else {
+                return Ok(None);
+            };
+            let Some((table_index, (_, table))) = scalar
+                .tables
+                .iter()
+                .enumerate()
+                .find(|(_, (_, table))| table.table_id == aggregate.table_id)
+            else {
+                return Ok(None);
+            };
+            let Some(window) = scalar_windows.get(table_index) else {
+                return Ok(None);
+            };
+            let Some(accumulator) = accumulators.remove(&index) else {
+                return Ok(None);
+            };
+            let (delta_sum, delta_count) = self
+                .scalar_delta_contribution(table, window, aggregate)
+                .await?;
+            let sum = accumulator.sum + delta_sum;
+            let count = accumulator.count + delta_count;
+            if count < 0 || !sum.is_finite() {
+                return Ok(None);
+            }
+            let value = match aggregate.function.as_str() {
+                "avg" => {
+                    if count == 0 {
+                        return Ok(None);
+                    }
+                    sum / count as f64
+                }
+                "sum" => sum,
+                _ => return Ok(None),
+            };
+            if !value.is_finite() {
+                return Ok(None);
+            }
+            values.push(value);
+            new_accumulators.push(Some(RowScalarAccumulator { sum, count }));
+        }
+        Ok(Some(RowScalarUpdate {
+            old_values,
+            values,
+            accumulators: new_accumulators,
+        }))
     }
 
     /// Classify a scalar-filter change by comparing the subquery values
@@ -962,34 +1314,13 @@ impl IvmRuntime {
             }
             new_values.push(values.value(0));
         }
-        let Some(old_values) = self.read_row_scalar_values(view).await? else {
-            return Ok((RowScalarMode::Full, Some(new_values)));
-        };
-        if old_values.len() != new_values.len() {
-            return Ok((RowScalarMode::Full, Some(new_values)));
-        }
-        let tolerance = |old: f64| 1e-9 * (1.0 + old.abs());
-        if old_values
-            .iter()
-            .zip(&new_values)
-            .all(|(old, new)| (new - old).abs() <= tolerance(*old))
-        {
-            return Ok((RowScalarMode::DeltaOnly, Some(new_values)));
-        }
-        let shrinking = old_values.iter().zip(&new_values).zip(&scalar.values).all(
-            |((old, new), spec)| {
-                if spec.decreasing {
-                    *new >= *old - tolerance(*old)
-                } else {
-                    *new <= *old + tolerance(*old)
-                }
-            },
+        let old_values = self.read_row_scalar_values(view).await?;
+        let mode = classify_row_scalar_values(
+            &scalar.values,
+            old_values.as_deref(),
+            &new_values,
         );
-        if shrinking {
-            Ok((RowScalarMode::Restricted, Some(new_values)))
-        } else {
-            Ok((RowScalarMode::Full, Some(new_values)))
-        }
+        Ok((mode, Some(new_values)))
     }
 
     /// The persisted previous scalar values of a row view, aligned with
@@ -1090,6 +1421,249 @@ impl IvmRuntime {
         Ok(Some(table))
     }
 
+    /// Read the persisted additive accumulators, keyed by subquery index.
+    async fn read_row_scalar_accumulators(
+        &self,
+        view: &RowView,
+    ) -> Result<std::collections::HashMap<usize, RowScalarAccumulator>> {
+        let mut accumulators = std::collections::HashMap::new();
+        let Some(state) = self.open_row_scalar_accumulator_state(view, false).await?
+        else {
+            return Ok(accumulators);
+        };
+        let context = refresh_session();
+        context
+            .register_table("scalar_accumulator", Arc::new(self.table_provider(&state)))
+            .map_err(|error| report!("cannot register scalar accumulator: {error}"))?;
+        let batches = context
+            .sql("SELECT name, sum_value, count_value FROM scalar_accumulator")
+            .await
+            .map_err(|error| report!("cannot read scalar accumulator: {error}"))?
+            .collect()
+            .await?;
+        for batch in &batches {
+            let names = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>();
+            let sums = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow_array::Float64Array>();
+            let counts = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>();
+            let (Some(names), Some(sums), Some(counts)) = (names, sums, counts) else {
+                continue;
+            };
+            for row in 0..batch.num_rows() {
+                if sums.is_null(row) || counts.is_null(row) {
+                    continue;
+                }
+                if let Ok(index) = names.value(row).parse::<usize>() {
+                    accumulators.insert(
+                        index,
+                        RowScalarAccumulator {
+                            sum: sums.value(row),
+                            count: counts.value(row),
+                        },
+                    );
+                }
+            }
+        }
+        Ok(accumulators)
+    }
+
+    /// Open (and when `create` holds, create) the additive accumulator state
+    /// of a row view's decomposable scalar subqueries.
+    async fn open_row_scalar_accumulator_state(
+        &self,
+        view: &RowView,
+        create: bool,
+    ) -> Result<Option<IvmTable>> {
+        let scalar = view.scalar.as_ref();
+        if scalar.is_none_or(|scalar| {
+            !scalar.values.iter().any(|value| value.aggregate.is_some())
+        }) {
+            return Ok(None);
+        }
+        if let Some(existing) = self
+            .metadata
+            .get_state(&view.view_id, StateRole::RowScalarAccumulator)
+            .await?
+        {
+            return self.open_table_by_id(&existing.table_id).await.map(Some);
+        }
+        if !create {
+            return Ok(None);
+        }
+        let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("name", DataType::Utf8, false),
+            Field::new("sum_value", DataType::Float64, true),
+            Field::new("count_value", DataType::Int64, true),
+            Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false),
+            Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false),
+        ]));
+        let mut options = IvmTableOptions::new(
+            format!("{}__ivm_row_scalar_acc_{suffix}", view.mv.table_name),
+            format!("{}__ivm_row_scalar_acc_{suffix}", view.mv.table_path),
+            schema,
+        )
+        .with_namespace(view.mv.namespace.clone())
+        .with_domain(view.mv.domain.clone())
+        .with_creator(view.mv.creator.clone())
+        .with_primary_keys(vec!["name".to_string()])
+        .with_cdc_column(IVM_ROW_KINDS_COLUMN)
+        .with_file_format(crate::table::keyed_state_file_format());
+        options.hash_bucket_num = view.mv.hash_bucket_num.clone();
+        let table = create_ivm_table(&self.client, options).await?;
+        self.metadata
+            .register_state(&view.view_id, StateRole::RowScalarAccumulator, &table)
+            .await?;
+        Ok(Some(table))
+    }
+
+    /// Persist updated additive accumulators (delete + insert per subquery
+    /// index), matching [`Self::persist_row_scalar_values`].
+    async fn persist_row_scalar_accumulators(
+        &self,
+        view: &RowView,
+        accumulators: &[Option<RowScalarAccumulator>],
+        epoch: i64,
+    ) -> Result<Vec<String>> {
+        if accumulators.iter().all(Option::is_none) {
+            return Ok(Vec::new());
+        }
+        let Some(state) = self.open_row_scalar_accumulator_state(view, true).await?
+        else {
+            return Ok(Vec::new());
+        };
+        let context = refresh_session();
+        let unions = accumulators
+            .iter()
+            .enumerate()
+            .filter_map(|(index, accumulator)| {
+                let accumulator = (*accumulator)?;
+                Some(format!(
+                    "SELECT '{index}' AS name, CAST({} AS DOUBLE) AS sum_value, CAST({} AS BIGINT) AS count_value",
+                    accumulator.sum, accumulator.count
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        if unions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let base = context
+            .sql(&unions)
+            .await
+            .map_err(|error| report!("cannot build scalar accumulator rows: {error}"))?;
+        let ops = base
+            .clone()
+            .with_column(IVM_ROW_KINDS_COLUMN, lit("delete"))?
+            .with_column(IVM_EPOCH_COLUMN, lit(epoch))?
+            .union(
+                base.with_column(IVM_ROW_KINDS_COLUMN, lit("insert"))?
+                    .with_column(IVM_EPOCH_COLUMN, lit(epoch))?,
+            )?
+            .sort_by(vec![
+                column_expr("name"),
+                column_expr(IVM_EPOCH_COLUMN),
+                column_expr(IVM_ROW_KINDS_COLUMN),
+            ])?;
+        let outcome = append_dataframe(&state, &self.client, ops).await?;
+        Ok(outcome.commit_ids)
+    }
+
+    /// Compute the initial scalar values and additive accumulators from the
+    /// full scalar input tables, for a row view rebuild.
+    async fn initialize_row_scalar_state(
+        &self,
+        view: &RowView,
+        context: &SessionContext,
+    ) -> Result<Option<(Vec<f64>, Vec<Option<RowScalarAccumulator>>)>> {
+        let Some(scalar) = &view.scalar else {
+            return Ok(None);
+        };
+        if scalar.values.is_empty() || view.mv.primary_keys != view.source.primary_keys {
+            return Ok(None);
+        }
+        let mut values = Vec::with_capacity(scalar.values.len());
+        let mut accumulators = Vec::with_capacity(scalar.values.len());
+        for spec in &scalar.values {
+            let Some(aggregate) = &spec.aggregate else {
+                return Ok(None);
+            };
+            let Some(argument) = aggregate.argument.as_deref() else {
+                return Ok(None);
+            };
+            let Some((name, _)) = scalar
+                .tables
+                .iter()
+                .find(|(_, table)| table.table_id == aggregate.table_id)
+            else {
+                return Ok(None);
+            };
+            let filter = aggregate
+                .filter
+                .as_deref()
+                .map(|filter| format!(" WHERE ({filter})"))
+                .unwrap_or_default();
+            let sql = format!(
+                "SELECT CAST(COALESCE(SUM(CAST(({argument}) AS DOUBLE)), 0.0) AS DOUBLE) AS sum_value, \
+                        CAST(COUNT(({argument})) AS BIGINT) AS count_value \
+                 FROM {name}{filter}"
+            );
+            let batches = match context.sql(&sql).await {
+                Ok(frame) => match frame.collect().await {
+                    Ok(batches) => batches,
+                    Err(_) => return Ok(None),
+                },
+                Err(_) => return Ok(None),
+            };
+            let Some(batch) = batches.iter().find(|batch| batch.num_rows() > 0) else {
+                return Ok(None);
+            };
+            let Some(sums) = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::Float64Array>()
+            else {
+                return Ok(None);
+            };
+            let Some(counts) = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+            else {
+                return Ok(None);
+            };
+            if sums.is_null(0) || counts.is_null(0) {
+                return Ok(None);
+            }
+            let sum = sums.value(0);
+            let count = counts.value(0);
+            let value = match aggregate.function.as_str() {
+                "avg" => {
+                    if count == 0 {
+                        return Ok(None);
+                    }
+                    sum / count as f64
+                }
+                "sum" => sum,
+                _ => return Ok(None),
+            };
+            if !value.is_finite() {
+                return Ok(None);
+            }
+            values.push(value);
+            accumulators.push(Some(RowScalarAccumulator { sum, count }));
+        }
+        Ok(Some((values, accumulators)))
+    }
+
     /// Persist the scalar values a successful refresh evaluated, replacing
     /// the previous refresh's rows (delete + insert per subquery index).
     async fn persist_row_scalar_values(
@@ -1147,6 +1721,9 @@ impl IvmRuntime {
         if let Some(state) = self.open_row_scalar_state(view, false).await? {
             state.truncate(&self.client).await?;
         }
+        if let Some(state) = self.open_row_scalar_accumulator_state(view, false).await? {
+            state.truncate(&self.client).await?;
+        }
 
         let baseline = self
             .source_baseline_for_filter(&view.source, view.filter.as_deref())
@@ -1176,12 +1753,27 @@ impl IvmRuntime {
         let epoch = record.epoch;
         let mut commit_ids = Vec::new();
 
-        let context = self.scalar_context_with_state(view).await?;
+        let context = if view.scalar.is_some() {
+            self.scalar_context_with_state(view).await?
+        } else {
+            refresh_session()
+        };
+        let initial_scalar_state = if view.scalar.is_some() {
+            self.initialize_row_scalar_state(view, &context).await?
+        } else {
+            None
+        };
         let mut rows = filter_deletes(
             self.groups_table_frame(&context, &view.source, baseline.groups.clone())?,
             change_column(&view.source),
         )?;
-        if let Some(predicate) = row_filter_predicate(&context, view).await? {
+        let predicate = if let Some((values, _)) = &initial_scalar_state {
+            row_filter_predicate_with_values(&context, view, Some(values.as_slice()))
+                .await?
+        } else {
+            row_filter_predicate(&context, view).await?
+        };
+        if let Some(predicate) = predicate {
             rows = rows.filter(predicate)?;
         }
         let output_exprs = row_projection(view, &context)?;
@@ -1202,6 +1794,13 @@ impl IvmRuntime {
             .await?
             .commit_ids,
         );
+        if let Some((values, accumulators)) = &initial_scalar_state {
+            commit_ids.extend(self.persist_row_scalar_values(view, values, epoch).await?);
+            commit_ids.extend(
+                self.persist_row_scalar_accumulators(view, accumulators, epoch)
+                    .await?,
+            );
+        }
 
         let mv_versions = output_partition_versions(&self.client, &view.mv).await?;
         self.mark_epoch_committed(&record, &mv_versions, &commit_ids)

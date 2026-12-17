@@ -114,6 +114,12 @@ pub enum StateRole {
     /// per subquery.  Lets a refresh skip the full re-evaluation when the
     /// values provably only shrink the passing set (or did not move).
     RowScalarValues,
+    /// The additive accumulator state (sum and count) behind a row view's
+    /// decomposable scalar filter subquery: one row per subquery index.
+    RowScalarAccumulator,
+    /// The accumulator state of a recomputed view's global `HAVING` lookup
+    /// aggregate: one row holding the typed running aggregate values.
+    LookupAggregateState,
     /// The all-groups accumulator state of a `SUM`/`COUNT` view with a
     /// `HAVING` predicate.  The MV only keeps groups passing `HAVING`, so the
     /// state keeps every group's accumulator to update affected groups without
@@ -164,6 +170,8 @@ impl StateRole {
             StateRole::State => "state",
             StateRole::SumCountState => "sum_count_state",
             StateRole::RowScalarValues => "row_scalar_values",
+            StateRole::RowScalarAccumulator => "row_scalar_accumulator",
+            StateRole::LookupAggregateState => "lookup_aggregate_state",
             StateRole::MultiAggRows => "multi_agg_rows",
             StateRole::MultiAggPartials => "multi_agg_partials",
             StateRole::RecomputedIndex => "recomputed_index",
@@ -201,6 +209,8 @@ impl StateRole {
             "state" => Ok(StateRole::State),
             "sum_count_state" => Ok(StateRole::SumCountState),
             "row_scalar_values" => Ok(StateRole::RowScalarValues),
+            "row_scalar_accumulator" => Ok(StateRole::RowScalarAccumulator),
+            "lookup_aggregate_state" => Ok(StateRole::LookupAggregateState),
             "multi_agg_rows" => Ok(StateRole::MultiAggRows),
             "multi_agg_partials" => Ok(StateRole::MultiAggPartials),
             "recomputed_index" => Ok(StateRole::RecomputedIndex),
