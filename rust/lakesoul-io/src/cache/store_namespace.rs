@@ -81,13 +81,23 @@ impl StoreCacheNamespace {
 static IDENTITIES: LazyLock<Mutex<HashMap<String, u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Whether a registered URL names a store whose contents live only in this
+/// process.  Two `memory://` registrations with the same URL can serve
+/// completely different data, so sharing a persistent cache namespace between
+/// them would return another store's index.  Allocation identity already
+/// distinguishes them within the process.
+fn ephemeral_store_url(identity: &str) -> bool {
+    url::Url::parse(identity).is_ok_and(|url| url.scheme().eq_ignore_ascii_case("memory"))
+}
+
 /// A namespace with a stable identity when one is known, falling back to the
 /// store allocation.
 pub(crate) fn store_cache_namespace_identified(
     store: &Arc<dyn ObjectStore>,
     identity: Option<&str>,
 ) -> Arc<StoreCacheNamespace> {
-    let Some(identity) = identity else {
+    let Some(identity) = identity.filter(|identity| !ephemeral_store_url(identity))
+    else {
         return store_cache_namespace(store);
     };
     let store_id = {
@@ -156,5 +166,16 @@ mod tests {
         );
         let other = store_cache_namespace_identified(&first, Some("s3://bucket-b"));
         assert_ne!(one.token(), other.token());
+    }
+
+    #[test]
+    fn memory_urls_keep_allocation_namespaces() {
+        let first: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let second: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let one = store_cache_namespace_identified(&first, Some("memory://bucket-a"));
+        let two = store_cache_namespace_identified(&second, Some("memory://bucket-a"));
+        assert_ne!(one.token(), two.token());
+        assert_eq!(one.token(), store_cache_namespace(&first).token());
+        assert_eq!(two.token(), store_cache_namespace(&second).token());
     }
 }

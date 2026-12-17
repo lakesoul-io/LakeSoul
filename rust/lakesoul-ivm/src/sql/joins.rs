@@ -4586,8 +4586,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let ViewSpec::LeftJoin { output_columns, .. } = analyzed.spec else {
-            panic!("expected a left join spec");
+        // The right side is keyed by the join key, so the outer join uses the
+        // lookup layout and carries the left primary keys itself.
+        let ViewSpec::LookupJoin { output_columns, .. } = analyzed.spec else {
+            panic!("expected a lookup join spec");
         };
         assert_eq!(output_columns.len(), 1);
         assert_eq!(output_columns[0].side, JoinSide::Right);

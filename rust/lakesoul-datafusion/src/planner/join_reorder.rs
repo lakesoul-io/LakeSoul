@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::tree_node::Transformed;
-use datafusion::common::{Column, DFSchema, Result as DFResult};
+use datafusion::common::{Column, Constraint, DFSchema, Result as DFResult};
 use datafusion::datasource::source_as_provider;
 use datafusion::logical_expr::{
     Aggregate, BinaryExpr, Expr, Filter, Join, JoinType, LogicalPlan, Operator,
@@ -395,13 +395,33 @@ fn leaf_unique_on(plan: &LogicalPlan, key: &Column) -> bool {
             let Ok(provider) = source_as_provider(&scan.source) else {
                 return false;
             };
-            let Some(provider) = provider.downcast_ref::<LakeSoulTableProvider>() else {
+            if let Some(provider) = provider.downcast_ref::<LakeSoulTableProvider>()
+                && provider.primary_keys.len() == 1
+                && provider.primary_keys[0] == column.name
+            {
+                return true;
+            }
+            let Ok(field_index) = provider.schema().index_of(column.name()) else {
                 return false;
             };
-            provider.primary_keys.len() == 1 && provider.primary_keys[0] == column.name
+            provider
+                .constraints()
+                .is_some_and(|constraints| unique_on_column(constraints, field_index))
         }
         _ => false,
     }
+}
+
+fn unique_on_column(
+    constraints: &datafusion::common::Constraints,
+    column: usize,
+) -> bool {
+    constraints.iter().any(|constraint| {
+        let indices = match constraint {
+            Constraint::PrimaryKey(indices) | Constraint::Unique(indices) => indices,
+        };
+        indices.len() == 1 && indices[0] == column
+    })
 }
 
 fn find_leaf(expr: &Expr, leaves: &[LogicalPlan]) -> Option<usize> {
@@ -549,9 +569,9 @@ mod tests {
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::common::Statistics;
     use datafusion::common::stats::Precision;
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::common::{Constraints, Statistics};
     use datafusion::datasource::MemTable;
     use datafusion::datasource::TableProvider;
     use datafusion::execution::session_state::SessionStateBuilder;
@@ -563,12 +583,17 @@ mod tests {
     struct SizedMemTable {
         inner: MemTable,
         bytes: usize,
+        constraints: Option<Constraints>,
     }
 
     #[async_trait::async_trait]
     impl TableProvider for SizedMemTable {
         fn schema(&self) -> datafusion::arrow::datatypes::SchemaRef {
             self.inner.schema()
+        }
+
+        fn constraints(&self) -> Option<&Constraints> {
+            self.constraints.as_ref()
         }
 
         fn table_type(&self) -> TableType {
@@ -592,7 +617,13 @@ mod tests {
         }
     }
 
-    fn sized_table(ctx: &SessionContext, name: &str, columns: &[&str], bytes: usize) {
+    fn sized_table(
+        ctx: &SessionContext,
+        name: &str,
+        columns: &[&str],
+        bytes: usize,
+        unique: Option<usize>,
+    ) {
         let schema = Arc::new(Schema::new(
             columns
                 .iter()
@@ -608,8 +639,18 @@ mod tests {
         )
         .unwrap();
         let inner = MemTable::try_new(schema, vec![vec![batch]]).unwrap();
-        ctx.register_table(name, Arc::new(SizedMemTable { inner, bytes }))
-            .unwrap();
+        let constraints = unique.map(|column| {
+            Constraints::new_unverified(vec![Constraint::PrimaryKey(vec![column])])
+        });
+        ctx.register_table(
+            name,
+            Arc::new(SizedMemTable {
+                inner,
+                bytes,
+                constraints,
+            }),
+        )
+        .unwrap();
     }
 
     fn scan_names(plan: &LogicalPlan, out: &mut Vec<String>) {
@@ -632,9 +673,9 @@ mod tests {
             .with_optimizer_rule(Arc::new(JoinReorderRule))
             .build();
         let ctx = SessionContext::new_with_state(state);
-        sized_table(&ctx, "facts", &["k", "d", "x"], 1_000_000);
-        sized_table(&ctx, "dims", &["k", "d", "name"], 10_000);
-        sized_table(&ctx, "filtered", &["d", "flag"], 100);
+        sized_table(&ctx, "facts", &["k", "d", "x"], 1_000_000, None);
+        sized_table(&ctx, "dims", &["k", "d", "name"], 10_000, Some(0));
+        sized_table(&ctx, "filtered", &["d", "flag"], 100, Some(0));
 
         let df = ctx
             .sql(

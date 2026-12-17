@@ -247,6 +247,21 @@ fn bucket_task_context(
         return Ok(base);
     };
     let slice = (pool_size / bucket_count.max(1)).max(1);
+    // SortExec reserves `sort_spill_reservation_bytes` up front for its merge
+    // workspace; the session's value is sized for the whole writer pool.  A
+    // high bucket count slices the pool far below that value (for example
+    // 500 MB across 64 buckets), so scale the reservation with the slice or
+    // every bucket sort fails before reading its first row.
+    let mut session_config = base.session_config().clone();
+    let base_reserve = session_config
+        .options()
+        .execution
+        .sort_spill_reservation_bytes;
+    let reserve = (slice / 50).min(base_reserve).max(1);
+    session_config
+        .options_mut()
+        .execution
+        .sort_spill_reservation_bytes = reserve;
     let runtime_env = RuntimeEnvBuilder::from_runtime_env(base.runtime_env().as_ref())
         .with_memory_pool(Arc::new(FairSpillPool::new(slice)))
         .build_arc()
@@ -254,7 +269,7 @@ fn bucket_task_context(
     Ok(Arc::new(TaskContext::new(
         base.task_id(),
         base.session_id(),
-        base.session_config().clone(),
+        session_config,
         base.scalar_functions().clone(),
         base.higher_order_functions().clone(),
         base.aggregate_functions().clone(),
