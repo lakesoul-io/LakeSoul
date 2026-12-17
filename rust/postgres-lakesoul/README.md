@@ -128,18 +128,21 @@ commit `724edf9bde9d356724ad384a2e196edc3c9f80f7`. Original SQL, `.out`,
 record has original SQL/output line references. The first selection contains
 60 queries and 41 setup statements from `subselect.sql` and `join.sql`; SQL is
 unchanged and answers come from PostgreSQL's checked-in outputs. Of these,
-56 queries and all 41 setup statements enter `tests/slt/pg/upstream/` and the
+58 queries and all 41 setup statements enter `tests/slt/pg/upstream/` and the
 ordinary four protocol/execution runners, including eight `join.sql` queries
-enabled by the `USING` join fix. The second selection adds 22 self-contained
-queries from `aggregates.sql` and `window.sql`: 18 run in the normal gate,
-including six `RANGE` frame queries near the `smallint`/`int`/`bigint` limits
-enabled by the `generate_series` alias fix. CI needs no source downloads.
+enabled by the `USING` join fix and two `subselect.sql` queries enabled by the
+PostgreSQL-compatible FLOAT text formatter. The second selection adds 22
+self-contained queries from `aggregates.sql` and `window.sql`: 20 run in the
+normal gate, including six `RANGE` frame queries near the
+`smallint`/`int`/`bigint` limits enabled by the `generate_series` alias fix, the
+bounded sliding-frame `bool_and`/`bool_or` query enabled by the `retract_batch`
+fix, and the `lag`/`lead` query over an unconstrained `::numeric` enabled by
+the minimal-scale numeric formatter. CI needs no source downloads.
 
-The eight incompatible queries across both batches keep strict PostgreSQL
-answers in `tests/known_defects/upstream/`. They cover scalar UNION parsing,
-simple FLOAT formatting, the scale of an unconstrained `::numeric` cast, outer
-references in aggregate FILTER and sliding boolean aggregates. They are not
-counted as passing coverage. One named ignored test first validates the
+The four incompatible queries across both batches keep strict PostgreSQL
+answers in `tests/known_defects/upstream/`. They cover scalar UNION parsing
+and outer references in aggregate FILTER. They are not counted as passing
+coverage. A named ignored test first validates the
 reference PostgreSQL answers, then checks
 every LakeSoul query in all four protocol/execution combinations and reports all
 failures; a fixture failure still stops that suite. Run it explicitly:

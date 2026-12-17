@@ -27,7 +27,9 @@
 //! left untouched; a scale PostgreSQL cannot put in the 14-bit `dscale` field
 //! is still rejected.
 
-use datafusion::arrow::datatypes::DataType;
+use bytes::BufMut;
+use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion_postgres::pgwire::api::Type;
 use datafusion_postgres::pgwire::api::results::{FieldFormat, QueryResponse, Response};
 use datafusion_postgres::pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use datafusion_postgres::pgwire::messages::data::DataRow;
@@ -156,25 +158,40 @@ fn push_header(payload: &mut Vec<u8>, ndigits: u16, weight: i16, sign: u16, dsca
     payload.extend_from_slice(&dscale.to_be_bytes());
 }
 
-/// The scale of each DECIMAL result column, in output order. `None` marks a
-/// column that is not a `Decimal128`.
+/// Binary DECIMAL column configuration, in output order.
+#[derive(Debug, Clone, Copy)]
+struct NumericColumn {
+    scale: u32,
+    /// True for DataFusion's unconstrained `numeric` (`Decimal128(38, 10)` with
+    /// no `pg.typmod`): PostgreSQL keeps each value's own dscale, which Arrow's
+    /// fixed column scale cannot carry, so the rewrite renders the minimal
+    /// scale (trailing fractional zeros removed).
+    trim: bool,
+}
+
+/// The configuration of each DECIMAL result column, in output order. `None`
+/// marks a column that is not a `Decimal128`.
 ///
 /// The rewrite only touches columns the response encodes in binary; the scale
 /// is needed before that filter. `Decimal256` is left to the upstream encoder,
 /// which now emits the exact Arrow value with its scale.
-pub(crate) fn decimal_scale_columns(
-    arrow_types: &[DataType],
-) -> PgWireResult<Vec<Option<u32>>> {
-    arrow_types
+fn decimal_scale_columns(fields: &[Field]) -> PgWireResult<Vec<Option<NumericColumn>>> {
+    fields
         .iter()
-        .map(|data_type| match data_type {
-            DataType::Decimal128(_, scale) => {
+        .map(|field| match field.data_type() {
+            DataType::Decimal128(precision, scale) => {
                 if *scale < 0 {
                     return Err(unsupported_decimal_error(format!(
                         "negative DECIMAL scale {scale} is not supported"
                     )));
                 }
-                Ok(Some(*scale as u32))
+                let trim = *precision == 38
+                    && *scale == 10
+                    && crate::pg_types::pg_typmod(field).is_none();
+                Ok(Some(NumericColumn {
+                    scale: *scale as u32,
+                    trim,
+                }))
             }
             // Decimal256 is encoded directly by arrow-pg, which preserves
             // the declared scale; the local rewrite only fixes Decimal128
@@ -203,17 +220,17 @@ fn unsupported_decimal_error(message: String) -> PgWireError {
 /// response.
 pub(crate) fn rewrite_decimal_scale(
     response: Response,
-    arrow_types: &[DataType],
+    fields: &[Field],
 ) -> PgWireResult<Response> {
     let Response::Query(query) = response else {
         return Ok(response);
     };
-    if query.row_schema.len() != arrow_types.len() {
+    if query.row_schema.len() != fields.len() {
         return Ok(Response::Query(query));
     }
 
-    let scales = decimal_scale_columns(arrow_types)?;
-    let columns: Vec<Option<u32>> = query
+    let scales = decimal_scale_columns(fields)?;
+    let columns: Vec<Option<NumericColumn>> = query
         .row_schema
         .iter()
         .zip(scales)
@@ -242,43 +259,219 @@ pub(crate) fn rewrite_decimal_scale(
     Ok(Response::Query(rewritten))
 }
 
-/// Rewrites the zero DECIMAL cells of one row, leaving every other byte alone.
-fn rewrite_row(mut row: DataRow, columns: &[Option<u32>]) -> PgWireResult<DataRow> {
+/// Rewrites the zero DECIMAL cells of one row, and trims unconstrained numeric
+/// cells to their minimal scale, leaving every other byte alone.
+fn rewrite_row(
+    mut row: DataRow,
+    columns: &[Option<NumericColumn>],
+) -> PgWireResult<DataRow> {
     if columns.iter().all(Option::is_none) || row.field_count as usize != columns.len() {
         return Ok(row);
     }
 
+    let mut out = bytes::BytesMut::with_capacity(row.data.len());
     let mut offset = 0usize;
-    for (index, scale) in columns.iter().enumerate() {
+    for column in columns {
         let length = cell_length(&row.data, offset)?;
+        let header = &row.data[offset..offset + 4];
         offset += 4;
-        match (scale, length) {
-            (_, None) => {}
-            (Some(scale), Some(length)) => {
-                let start = offset;
-                let end = offset + length;
-                if is_zero_numeric(&row.data[start..end]) {
-                    let payload =
-                        encode_numeric(0, *scale).map_err(|e| e.into_pgwire())?;
-                    // A zero cell is only the header: substituting the whole
-                    // payload keeps the row length (and its encoded size) the
-                    // same, so no re-buffering is needed.
-                    if payload.len() != length {
-                        return Err(PgWireError::ApiError(Box::new(
-                            std::io::Error::other(format!(
-                                "column {index}: zero numeric payload is {length} bytes, expected {}",
-                                payload.len()
-                            )),
-                        )));
-                    }
-                    row.data[start..end].copy_from_slice(&payload);
-                }
+        let Some(length) = length else {
+            out.put_slice(header);
+            continue;
+        };
+        let cell = &row.data[offset..offset + length];
+        offset += length;
+        let Some(column) = column else {
+            out.put_i32(length as i32);
+            out.put_slice(cell);
+            continue;
+        };
+        let replacement = if column.trim {
+            trim_numeric_payload(cell)
+        } else if is_zero_numeric(cell) {
+            Some(encode_numeric(0, column.scale).map_err(|e| e.into_pgwire())?)
+        } else {
+            None
+        };
+        match replacement {
+            Some(payload) => {
+                out.put_i32(i32::try_from(payload.len()).map_err(|_| malformed_row())?);
+                out.put_slice(&payload);
             }
-            (None, _) => {}
+            None => {
+                out.put_i32(length as i32);
+                out.put_slice(cell);
+            }
         }
-        offset += length.unwrap_or(0);
     }
+    if offset != row.data.len() {
+        return Err(malformed_row());
+    }
+    row.data = out;
     Ok(row)
+}
+
+/// Decodes a binary `numeric` payload, removes trailing fractional zeros and
+/// re-encodes it at the minimal display scale. Returns `None` when the payload
+/// is malformed or already minimal.
+fn trim_numeric_payload(cell: &[u8]) -> Option<Vec<u8>> {
+    if cell.len() < NUMERIC_HEADER_LEN {
+        return None;
+    }
+    let ndigits = u16::from_be_bytes([cell[0], cell[1]]) as usize;
+    let weight = i16::from_be_bytes([cell[2], cell[3]]) as i32;
+    let sign = u16::from_be_bytes([cell[4], cell[5]]);
+    let dscale = u16::from_be_bytes([cell[6], cell[7]]) as usize;
+    if !matches!(sign, NUMERIC_POS | NUMERIC_NEG)
+        || cell.len() != NUMERIC_HEADER_LEN + ndigits * 2
+    {
+        return None;
+    }
+    let mut digits = String::with_capacity(ndigits * 4);
+    for index in 0..ndigits {
+        let offset = NUMERIC_HEADER_LEN + index * 2;
+        let group = u16::from_be_bytes([cell[offset], cell[offset + 1]]);
+        digits.push_str(&format!("{group:04}"));
+    }
+    let integer_len = (weight + 1) * 4;
+    let (integer, fraction) = if integer_len <= 0 {
+        (
+            "0".to_string(),
+            format!("{}{}", "0".repeat((-integer_len) as usize), digits),
+        )
+    } else if integer_len >= digits.len() as i32 {
+        (
+            format!(
+                "{}{}",
+                digits,
+                "0".repeat((integer_len as usize) - digits.len())
+            ),
+            String::new(),
+        )
+    } else {
+        let split = integer_len as usize;
+        (digits[..split].to_string(), digits[split..].to_string())
+    };
+    let mut fraction = fraction;
+    if fraction.len() > dscale {
+        fraction.truncate(dscale);
+    }
+    while fraction.len() < dscale {
+        fraction.push('0');
+    }
+    let trimmed = fraction.trim_end_matches('0');
+    if trimmed.len() == fraction.len() {
+        return None;
+    }
+    let mantissa_text = {
+        let integer = integer.trim_start_matches('0');
+        let mut text = String::with_capacity(integer.len() + trimmed.len());
+        text.push_str(if integer.is_empty() { "0" } else { integer });
+        text.push_str(trimmed);
+        text
+    };
+    let magnitude = mantissa_text.parse::<i128>().ok()?;
+    let mantissa = if sign == NUMERIC_NEG && magnitude != 0 {
+        -magnitude
+    } else {
+        magnitude
+    };
+    encode_numeric(mantissa, trimmed.len() as u32).ok()
+}
+
+/// Rewrites text-encoded NUMERIC cells whose column has DataFusion's
+/// unconstrained numeric scale (`Decimal(38, 10)`) to the minimal display
+/// scale, matching PostgreSQL for `1::numeric` (`1`) and `1.5::numeric`
+/// (`1.5`). A declared `numeric(38, 10)` cannot be told apart in the simple
+/// protocol, where only the wire type is available; its cells keep the column
+/// scale only when they do not carry ten fractional digits.
+pub(crate) fn rewrite_numeric_text(response: Response) -> PgWireResult<Response> {
+    let Response::Query(query) = response else {
+        return Ok(response);
+    };
+    let columns: Vec<bool> = query
+        .row_schema
+        .iter()
+        .map(|field| {
+            field.format() == FieldFormat::Text && *field.datatype() == Type::NUMERIC
+        })
+        .collect();
+    if columns.iter().all(|keep| !*keep) {
+        return Ok(Response::Query(query));
+    }
+    let QueryResponse {
+        command_tag,
+        row_schema,
+        data_rows,
+        ..
+    } = query;
+    let mut rewritten = QueryResponse::new(
+        row_schema,
+        Box::pin(
+            data_rows.map(move |row| row.and_then(|row| rewrite_text_row(row, &columns))),
+        ),
+    );
+    rewritten.command_tag = command_tag;
+    Ok(Response::Query(rewritten))
+}
+
+fn rewrite_text_row(mut row: DataRow, columns: &[bool]) -> PgWireResult<DataRow> {
+    if !columns.iter().any(|keep| *keep) || row.field_count as usize != columns.len() {
+        return Ok(row);
+    }
+    let mut out = bytes::BytesMut::with_capacity(row.data.len());
+    let mut offset = 0usize;
+    for keep in columns {
+        let length = cell_length(&row.data, offset)?;
+        let header = &row.data[offset..offset + 4];
+        offset += 4;
+        let Some(length) = length else {
+            out.put_slice(header);
+            continue;
+        };
+        let cell = &row.data[offset..offset + length];
+        offset += length;
+        let replacement = if *keep {
+            trim_numeric_text_cell(cell)
+        } else {
+            None
+        };
+        match replacement {
+            Some(replacement) => {
+                out.put_i32(
+                    i32::try_from(replacement.len()).map_err(|_| malformed_row())?,
+                );
+                out.put_slice(&replacement);
+            }
+            None => {
+                out.put_i32(length as i32);
+                out.put_slice(cell);
+            }
+        }
+    }
+    if offset != row.data.len() {
+        return Err(malformed_row());
+    }
+    row.data = out;
+    Ok(row)
+}
+
+fn trim_numeric_text_cell(cell: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(cell).ok()?;
+    let (integer, fraction) = text.split_once('.')?;
+    if fraction.len() != 10 || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = fraction.trim_end_matches('0');
+    if trimmed.len() == fraction.len() {
+        return None;
+    }
+    let mut out = integer.as_bytes().to_vec();
+    if !trimmed.is_empty() {
+        out.push(b'.');
+        out.extend_from_slice(trimmed.as_bytes());
+    }
+    Some(out)
 }
 
 /// Length of the cell starting at `offset`, or `None` for SQL NULL.
@@ -317,7 +510,7 @@ mod tests {
     use rust_decimal::Decimal;
     use tokio_postgres::types::{ToSql, Type};
 
-    use super::encode_numeric;
+    use super::{encode_numeric, trim_numeric_payload, trim_numeric_text_cell};
 
     /// The bytes the upstream encoder emits for `value` (rust_decimal via
     /// postgres-types). Nonzero values must stay byte-identical to this.
@@ -386,5 +579,42 @@ mod tests {
         assert_eq!(encoded[6..8], [0, 0]);
         assert_eq!(encoded[8..], [0, 1]);
         assert_eq!(encoded, upstream_bytes("-1"));
+    }
+    #[test]
+    fn unconstrained_numeric_trims_to_the_minimal_scale() {
+        for (mantissa, expected_mantissa, expected_scale) in [
+            (10_000_000_000, 1, 0),
+            (15_000_000_000, 15, 1),
+            (-15_000_000_000, -15, 1),
+            (0, 0, 0),
+        ] {
+            let encoded = encode_numeric(mantissa, 10).unwrap();
+            let trimmed = trim_numeric_payload(&encoded).expect("trailing zeros trim");
+            assert_eq!(
+                trimmed,
+                encode_numeric(expected_mantissa, expected_scale).unwrap(),
+                "mantissa {mantissa} at scale 10"
+            );
+        }
+        let already_minimal = encode_numeric(1_234_567_891, 10).unwrap();
+        assert!(trim_numeric_payload(&already_minimal).is_none());
+    }
+
+    #[test]
+    fn unconstrained_numeric_text_trims_ten_fractional_zeros() {
+        for (text, expected) in [
+            ("1.0000000000", Some("1")),
+            ("1.5000000000", Some("1.5")),
+            ("-2.0000000000", Some("-2")),
+            ("0.0000000000", Some("0")),
+            ("1.2500000000", Some("1.25")),
+            ("1.00", None),
+            ("1.000000000", None),
+            ("123", None),
+        ] {
+            let actual = trim_numeric_text_cell(text.as_bytes())
+                .map(|bytes| String::from_utf8(bytes).unwrap());
+            assert_eq!(actual.as_deref(), expected, "text {text}");
+        }
     }
 }
