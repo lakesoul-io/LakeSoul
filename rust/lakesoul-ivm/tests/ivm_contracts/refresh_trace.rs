@@ -314,6 +314,20 @@ async fn multi_join_incremental_refresh_has_no_full_scan() {
     let execution = executor.execute(&statement).await.unwrap();
     assert_eq!(execution.action.label(), "incremental");
 
+    // The first incremental walk lazily seeds the narrow join-key indexes
+    // from the current source snapshot.  Every later incremental window must
+    // use the maintained indexes without scanning a source in full.
+    buffer.lock().expect("trace buffer").clear();
+    sources[1]
+        .append_batch(
+            executor.runtime().client(),
+            left_batch(&[(2, 12, 3, "insert")]),
+        )
+        .await
+        .unwrap();
+    let execution = executor.execute(&statement).await.unwrap();
+    assert_eq!(execution.action.label(), "incremental");
+
     let trace = last_refresh_trace(&buffer, "multi_join");
     assert!(
         trace.contains("full_scan=false"),
@@ -330,10 +344,11 @@ async fn multi_join_incremental_refresh_has_no_full_scan() {
     }
 }
 
-/// A scalar-subquery change re-evaluates the current source, but the old view
-/// rows come from a keyed MV lookup, not a full MV scan.
+/// A scalar-subquery change only shrinks the passing set, so the refresh
+/// re-evaluates the delta rows plus the MV rows that fail the new bound; it
+/// must not fall back to scanning the source in full.
 #[tokio::test(flavor = "current_thread")]
-async fn scalar_subquery_refresh_does_not_scan_the_view() {
+async fn scalar_subquery_refresh_does_not_scan_the_source() {
     let runtime = IvmRuntime::from_env().await.unwrap();
     runtime.init_schema().await.unwrap();
     let dir = tempdir().unwrap();
@@ -420,8 +435,8 @@ async fn scalar_subquery_refresh_does_not_scan_the_view() {
 
     let trace = last_refresh_trace(&buffer, "row");
     assert!(
-        !trace.contains(&mv.table_name),
-        "a scalar-subquery refresh scanned its MV in full: {trace}"
+        !trace.contains(&source.table_name),
+        "a scalar-subquery refresh scanned its source in full: {trace}"
     );
 
     let runtime = executor.runtime();

@@ -971,7 +971,24 @@ fn register_fallback_relation(
     ];
     names.sort();
     names.dedup();
+    let default_schema = context
+        .copied_config()
+        .options()
+        .catalog
+        .default_schema
+        .clone();
+    let mut registered: Vec<(String, String)> = Vec::new();
     for name in names {
+        let reference = TableReference::from(name.as_str());
+        let schema = reference
+            .schema()
+            .unwrap_or(default_schema.as_str())
+            .to_string();
+        let key = (schema, reference.table().to_string());
+        if registered.contains(&key) {
+            continue;
+        }
+        registered.push(key);
         register_relation(context, &name, provider.clone())?;
     }
     Ok(())

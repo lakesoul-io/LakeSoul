@@ -2877,6 +2877,21 @@ fn validate_multi_agg_view(view: &MultiAggView) -> Result<()> {
 /// non-NULL tuples of a deduplicated subquery instead.
 /// Project the lookup delta onto the joined group key names, so it can take
 /// part in the affected-group union.
+/// Materialize `batches` while preserving `schema` when the result has no
+/// rows.  DataFusion's `read_batches` derives the schema from the first batch
+/// and otherwise produces a zero-field frame.
+fn materialize_batches(
+    context: &SessionContext,
+    batches: Vec<RecordBatch>,
+    schema: &SchemaRef,
+) -> Result<DataFrame> {
+    if batches.is_empty() {
+        dataframe(context, Vec::new(), schema)
+    } else {
+        Ok(context.read_batches(batches)?)
+    }
+}
+
 fn project_lookup_keys(
     frame: DataFrame,
     lookup: &RecomputeLookup<'_>,
@@ -3608,8 +3623,12 @@ impl IvmRuntime {
         // Materialize the one-row lookup frame.  The refresh SQL (and the
         // narrowed HAVING scan) reference it several times; leaving it lazy
         // re-executes the underlying lookup-source delta lookup per reference.
+        let schema = Arc::new(frame.schema().as_arrow().clone());
         let batches = frame.collect().await?;
-        context.register_table("lookup", context.read_batches(batches)?.into_view())?;
+        context.register_table(
+            "lookup",
+            materialize_batches(context, batches, &schema)?.into_view(),
+        )?;
         let batches = context
             .sql(&format!("SELECT CAST({column} AS DOUBLE) AS v FROM lookup"))
             .await?
@@ -4423,8 +4442,9 @@ impl IvmRuntime {
                 .as_ref()
                 .is_some_and(|lookup| lookup.join_keys.is_empty())
         {
+            let schema = Arc::new(old_frame.schema().as_arrow().clone());
             let batches = old_frame.collect().await?;
-            old_frame = context.read_batches(batches)?;
+            old_frame = materialize_batches(&context, batches, &schema)?;
         }
         if let Some(index) = &index {
             commit_ids.extend(
@@ -4619,28 +4639,33 @@ impl IvmRuntime {
                                  WHERE NOT COALESCE(({having}), false) OR EXISTS ( \
                                      SELECT 1 FROM __ivm_affected_keys a WHERE {key_condition})"
                             );
-                            if let Ok(candidates) = context.sql(&sql).await
-                                && let Ok(batches) = candidates.collect().await
-                                && let Ok(materialized) = context.read_batches(batches)
-                            {
-                                let failing = materialized
-                                    .clone()
-                                    .filter(
-                                        column_expr("__ivm_having_fails").eq(lit(true)),
-                                    )?
-                                    .select(key_exprs.clone())?
-                                    .distinct()?;
-                                affected = affected.union(failing)?.distinct()?;
-                                let mv_columns = parts
-                                    .mv
-                                    .schema
-                                    .fields()
-                                    .iter()
-                                    .map(|field| column_expr(field.name()))
-                                    .collect::<Vec<_>>();
-                                restricted_mv_frame =
-                                    Some(materialized.select(mv_columns)?);
-                                narrowed = true;
+                            if let Ok(candidates) = context.sql(&sql).await {
+                                let schema =
+                                    Arc::new(candidates.schema().as_arrow().clone());
+                                if let Ok(batches) = candidates.collect().await
+                                    && let Ok(materialized) =
+                                        materialize_batches(&context, batches, &schema)
+                                {
+                                    let failing = materialized
+                                        .clone()
+                                        .filter(
+                                            column_expr("__ivm_having_fails")
+                                                .eq(lit(true)),
+                                        )?
+                                        .select(key_exprs.clone())?
+                                        .distinct()?;
+                                    affected = affected.union(failing)?.distinct()?;
+                                    let mv_columns = parts
+                                        .mv
+                                        .schema
+                                        .fields()
+                                        .iter()
+                                        .map(|field| column_expr(field.name()))
+                                        .collect::<Vec<_>>();
+                                    restricted_mv_frame =
+                                        Some(materialized.select(mv_columns)?);
+                                    narrowed = true;
+                                }
                             }
                         }
                         if !narrowed {
@@ -4695,8 +4720,9 @@ impl IvmRuntime {
         // Materialize the bounded affected source rows once; the SQL then
         // reuses the in-memory batches.
         let src = if restricted_source {
+            let schema = Arc::new(src.schema().as_arrow().clone());
             let batches = src.collect().await?;
-            context.read_batches(batches)?
+            materialize_batches(&context, batches, &schema)?
         } else {
             src
         };
